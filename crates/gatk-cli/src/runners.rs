@@ -13414,13 +13414,37 @@ fn vcf_known_sites(
     path: &str,
     known_sites: &mut gatk_tools::base_recalibrator::KnownSites,
 ) -> Result<(), Thrown> {
-    use std::io::BufRead;
+    use std::io::{BufRead, Read};
     let cannot_read = || Thrown::user(gatk_tools::read_walker_refusal::cannot_read(path, false));
     let refused = |error: &htsjdk_vcf::reader::ReadError| Thrown::user(format!("{error:?}"));
     let mut site = |record: &htsjdk_vcf::variant::VariantContext| {
         known_sites.push(&record.contig, record.start as i32, record.stop as i32)
     };
-    let mut input = std::io::BufReader::new(std::fs::File::open(path).map_err(|_| cannot_read())?);
+    // A bgzipped VCF (`dbsnp.vcf.gz`, the best-practices form) is inflated as it is read (#1453);
+    // GATK refuses one without its index, so the port does too.
+    let open = || -> Result<Box<dyn BufRead>, Thrown> {
+        let mut file =
+            std::io::BufReader::new(std::fs::File::open(path).map_err(|_| cannot_read())?);
+        if file
+            .fill_buf()
+            .map_err(|_| cannot_read())?
+            .starts_with(&[0x1f, 0x8b])
+        {
+            if !std::path::Path::new(&format!("{path}.tbi")).exists() {
+                return Err(Thrown::user(format!(
+                    "An index is required but was not found for file {}. Support for \
+                     unindexed block-compressed files has been temporarily disabled. Try running \
+                     IndexFeatureFile on the input.",
+                    java_absolute_path(path)
+                )));
+            }
+            return Ok(Box::new(std::io::BufReader::new(
+                flate2::read::MultiGzDecoder::new(file),
+            )));
+        }
+        Ok(Box::new(file))
+    };
+    let mut input = open()?;
 
     // The header is every line up to `#CHROM`, which is what the reader takes as its header.
     let mut head = String::new();
@@ -13439,7 +13463,10 @@ fn vcf_known_sites(
     if !file.header.samples.is_empty() {
         // The whole file, header included: a record's INFO is decoded against the declarations
         // above it, and a reader given an empty header answers nothing at all.
-        let text = std::fs::read_to_string(path).map_err(|_| cannot_read())?;
+        let mut text = String::new();
+        open()?
+            .read_to_string(&mut text)
+            .map_err(|_| cannot_read())?;
         let file =
             htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| refused(&failure.error))?;
         file.records.iter().for_each(&mut site);
