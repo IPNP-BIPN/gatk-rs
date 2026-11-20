@@ -239,7 +239,10 @@ def render(inventory, tools, fixtures, limits):
         "outcome matched the reference, at the **t** level shown. **Fuzzer branches** are the reference's JaCoCo "
         "probes reached (a proxy for branches, not a percentage), how many of them only the "
         "fuzzer's mutants reached, and how many of the cases it kept the port answered "
-        "differently, re-run out of process (`tools/fuzz/run_fuzz.py`). A sibling port's goldens are not vendored "
+        "differently, re-run out of process (`tools/fuzz/run_fuzz.py`). **Test resources** are the "
+        "invocations the reference's own integration tests make on `src/test/resources`, read from "
+        "their sources and replayed on both sides (`tools/coverage/test_resources.py`): matched over "
+        "replayed, then those excluded in writing and those the extractor could not read. A sibling port's goldens are not vendored "
         "here, so its counts read `not vendored`; its own repository holds them.",
         "",
         "Each run's inputs, toolchain and container are in the `provenance` artefact CI keeps "
