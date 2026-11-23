@@ -2231,6 +2231,7 @@ fn print_reads_from(
         &filter,
         level,
         deflater,
+        flag(parser, "create-output-bam-md5"),
     )
     .map_err(|error| Thrown::user(format!("{error:?}")))?
     .map_err(|error| {
@@ -2239,10 +2240,10 @@ fn print_reads_from(
     if let Some(bai) = written.index {
         reads_output::write_file(&reads_output::bam_index_path(output), &bai)?;
     }
-    if flag(parser, "create-output-bam-md5") {
+    if let Some(md5) = written.md5 {
         // The digest APPENDS where the index replaces: `out.bam` is checksummed by `out.bam.md5`,
         // and the file is the thirty-two hex characters and nothing else.
-        reads_output::write_file(&format!("{output}.md5"), written.md5.as_bytes())?;
+        reads_output::write_file(&format!("{output}.md5"), md5.as_bytes())?;
     }
     // The tool returns nothing, so `handleResult` prints nothing.
     Ok(None)
