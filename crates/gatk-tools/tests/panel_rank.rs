@@ -190,7 +190,10 @@ fn every_panel_writes_the_eigensamples_the_reference_writes() {
                 // `e`, or `signal..cap` where the reference counted noise (PanelRankDump.java).
                 let count = cells[4].strip_prefix("eigensamples=").expect("a count");
                 let count: (usize, usize) = match count.split_once("..") {
-                    Some((low, high)) => (low.parse().expect("a bound"), high.parse().expect("a bound")),
+                    Some((low, high)) => (
+                        low.parse().expect("a bound"),
+                        high.parse().expect("a bound"),
+                    ),
                     None => {
                         let exact = count.parse().expect("a number");
                         (exact, exact)
