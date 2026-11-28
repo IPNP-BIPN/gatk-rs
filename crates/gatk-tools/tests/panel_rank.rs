@@ -9,7 +9,8 @@
 //! # What this suite is for
 //!
 //!  * **`numEigensamples` lower than `min(requested, surviving)`**, on panels whose trailing values
-//!    are rounding noise;
+//!    are rounding noise. Where the reference counts noise its count moves with the order Spark sums
+//!    in, which a CI run showed at `local[1]` too, so the golden holds only the bounds it falls in;
 //!  * **the values above the noise, to eleven digits**, where the reference takes `dgesdd`, up to
 //!    128 samples;
 //!  * **the count alone** where ARPACK answers and the port does not take its path, on panels with
@@ -186,8 +187,15 @@ fn every_panel_writes_the_eigensamples_the_reference_writes() {
         let cells: Vec<&str> = line.split('\t').collect();
         match cells[0] {
             "rank" => {
+                // `e`, or `signal..cap` where the reference counted noise (PanelRankDump.java).
                 let count = cells[4].strip_prefix("eigensamples=").expect("a count");
-                let count: usize = count.parse().expect("a number");
+                let count: (usize, usize) = match count.split_once("..") {
+                    Some((low, high)) => (low.parse().expect("a bound"), high.parse().expect("a bound")),
+                    None => {
+                        let exact = count.parse().expect("a number");
+                        (exact, exact)
+                    }
+                };
                 let surviving = cells[3].strip_prefix("surviving=").expect("a count");
                 let surviving: usize = surviving.parse().expect("a number");
                 eigensamples.insert(cells[1].to_string(), (count, surviving));
@@ -207,8 +215,14 @@ fn every_panel_writes_the_eigensamples_the_reference_writes() {
         let (k, surviving, values) = answer(&run);
         let (count, expected_surviving) = eigensamples[run.label];
         assert_eq!(surviving, expected_surviving, "{}", run.label);
-        assert_eq!(values.len(), count, "{}", run.label);
-        if count < k {
+        let (low, high) = count;
+        assert!(
+            (low..=high).contains(&values.len()),
+            "{}: {} not in {low}..={high}",
+            run.label,
+            values.len()
+        );
+        if values.len() < k {
             lower += 1;
         }
         if exact(surviving, k) {
