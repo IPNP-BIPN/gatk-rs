@@ -202,6 +202,22 @@ fn collect_read_counts_file() {
     };
     assert_eq!(read(&hdf5_path), tsv);
     assert_eq!(read(&tsv_path), tsv);
+
+    // The gCNV runners read the HDF5 as that text through the same table readers as a TSV path.
+    use gatk_tools::model_segments_tool as tables;
+    let (hdf5, tsv) = (hdf5_path.to_str().unwrap(), tsv_path.to_str().unwrap());
+    let text = read(&hdf5_path);
+    assert_eq!(
+        format!(
+            "{:?}",
+            tables::read_interval_spans_text(hdf5, &text).unwrap()
+        ),
+        format!("{:?}", tables::read_interval_spans(tsv).unwrap())
+    );
+    assert_eq!(
+        tables::read_sample_rows_text(hdf5, &text).unwrap(),
+        tables::read_sample_rows(tsv).unwrap()
+    );
 }
 
 /// The control: rename the one link in the root's object header without fixing its checksum. A
