@@ -2493,24 +2493,10 @@ fn write_pathseq_bam(
     input_partitions: &[usize],
 ) -> Result<(), Thrown> {
     let sort_order = header.attributes.get("SO").map(str::to_string);
-    let compare: Option<fn(&BamRecord, &BamRecord) -> std::cmp::Ordering> =
-        match sort_order.as_deref() {
-            Some("coordinate") => Some(htsjdk_bam::coordinate::compare),
-            Some("queryname") => Some(htsjdk_bam::query_name::compare),
-            _ => None,
-        };
-    let partitions = match compare {
-        Some(compare) => range_partitions(reads, reducers, input_partitions, compare)?,
-        None => vec![reads.to_vec()],
-    };
-    write_spark_indexed(
-        parser,
-        header,
-        sort_order.as_deref(),
-        &partitions,
-        output,
-        (true, true),
-    )
+    let sort_order = sort_order.as_deref();
+    let taken = take_reads(parser, sort_order, reads.iter().cloned().map(Ok), output)?;
+    let parts = partition_reads(taken, reducers, Some(input_partitions), output)?;
+    write_spark_indexed(parser, header, sort_order, parts, output, (true, true))
 }
 
 /// `new PSFilter`'s arguments, over a dictionary `checkAndClearHeaderSequences` emptied.
@@ -3437,14 +3423,16 @@ pub fn sort_sam_spark(parser: &Parser) -> Outcome {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
     let filter = read_filter(parser, &filters, &header)?;
-    let records = gatk_tools::read_walker::traverse(&source, &intervals, &filter)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+    let filter: &dyn Fn(&BamRecord) -> bool = &filter;
+    let records = gatk_tools::read_walker::traverse_iter(&source, &intervals, false, filter)
+        .map_err(|error| Thrown::user(format!("{error:?}")))?
+        .map(|record| record.map_err(|error| Thrown::user(format!("{error:?}"))));
     // `SparkSortOrder`'s two constants, which Barclay has already checked; an enum, so read as a
     // scalar rather than as text.
     let order = scalar(parser, "sort-order").unwrap_or_else(|| "coordinate".to_string());
     let mut sorted = header.clone();
     sorted.set_sort_order(&order);
-    write_spark_reads(parser, &sorted, &records, &output, true)?;
+    write_spark_sorted(parser, &sorted, records, &output)?;
     Ok(None)
 }
 
@@ -3703,7 +3691,14 @@ fn sanitize_reads(
     let partitions = if name_grouped {
         vec![kept]
     } else {
-        sorted_partitions(parser, Some("queryname"), &kept)?
+        let output = argument(parser, "output").unwrap_or_default();
+        let records = kept.into_iter().map(Ok);
+        collect_partitions(sorted_partitions(
+            parser,
+            Some("queryname"),
+            records,
+            &output,
+        )?)?
     };
 
     let mut out = Vec::with_capacity(partitions.len());
@@ -3970,7 +3965,8 @@ fn write_reverted(
             ),
         ));
     }
-    write_spark_partitions(parser, header, Some(sort_order), partitions, output)
+    let parts = parts_of(partitions.iter().map(Vec::as_slice));
+    write_spark_partitions(parser, header, Some(sort_order), parts, output)
 }
 
 /// `ExtractOriginalAlignmentRecordsByNameSpark.runTool`: `getUnfilteredReads`, so `--read-filter`
@@ -4302,8 +4298,9 @@ pub fn compare_duplicates_spark(parser: &Parser) -> Outcome {
                 .filter(|record| names.contains(record.read_name.as_str()))
                 .cloned()
                 .collect();
-            let partitions = sorted_partitions(parser, sort_order.as_deref(), &kept)?;
-            write_spark_partitions(parser, &written, sort_order.as_deref(), &partitions, path)?;
+            let records = kept.into_iter().map(Ok);
+            let parts = sorted_partitions(parser, sort_order.as_deref(), records, path)?;
+            write_spark_partitions(parser, &written, sort_order.as_deref(), parts, path)?;
         }
     }
 
@@ -4720,46 +4717,49 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
         .enumerate()
         .map(|(index, sequence)| (sequence.name.as_str(), index as i32))
         .collect();
-    let mut partitions: Vec<Vec<BamRecord>> = Vec::new();
-    for (source, own) in sources.iter().zip(&own_headers) {
-        let translate = |record: &mut BamRecord| {
-            let index = |old: i32| match usize::try_from(old) {
-                Ok(at) => own
-                    .sequences
-                    .get(at)
-                    .and_then(|sequence| contigs.get(sequence.name.as_str()).copied())
-                    .unwrap_or(old),
-                Err(_) => old,
+    let contigs = &contigs;
+    // The reads of one input, as `getReads` gives them. The marking goes over them twice, once for
+    // the names that are not duplicates and once to mark and write, so they are never all held.
+    let traversal =
+        |at: usize| -> Result<Box<dyn Iterator<Item = Result<BamRecord, Thrown>> + '_>, Thrown> {
+            let own = &own_headers[at];
+            let translate = move |record: &mut BamRecord| {
+                let index = |old: i32| match usize::try_from(old) {
+                    Ok(at) => own
+                        .sequences
+                        .get(at)
+                        .and_then(|sequence| contigs.get(sequence.name.as_str()).copied())
+                        .unwrap_or(old),
+                    Err(_) => old,
+                };
+                record.reference_index = index(record.reference_index);
+                record.mate_reference_index = index(record.mate_reference_index);
             };
-            record.reference_index = index(record.reference_index);
-            record.mate_reference_index = index(record.mate_reference_index);
+            let translating = merged.merged_dictionaries;
+            let filter = &filter;
+            let records = gatk_tools::read_walker::traverse_iter(
+                &sources[at],
+                &intervals,
+                false,
+                move |record: &BamRecord| {
+                    if translating {
+                        let mut record = record.clone();
+                        translate(&mut record);
+                        filter(&record)
+                    } else {
+                        filter(record)
+                    }
+                },
+            )
+            .map_err(traversal_failure)?;
+            Ok(Box::new(records.map(move |record| {
+                let mut record = record.map_err(traversal_failure)?;
+                if translating {
+                    translate(&mut record);
+                }
+                Ok(record)
+            })))
         };
-        let mut records = if merged.merged_dictionaries {
-            gatk_tools::read_walker::traverse(source, &intervals, &|record: &BamRecord| {
-                let mut record = record.clone();
-                translate(&mut record);
-                filter(&record)
-            })
-        } else {
-            gatk_tools::read_walker::traverse(source, &intervals, &filter)
-        }
-        .map_err(|error| match error {
-            // Disq's query, in the executor, over a file that lacks a contig the merge has.
-            gatk_engine::reads::ReadsError::ContigNotInDictionary(contig) => {
-                eprintln!("ERROR Executor - Exception in task 0.0 in stage 0.0 (TID 0)");
-                Thrown::non_user(
-                    "org.apache.spark.SparkException",
-                    format!("Contig {contig} not present in reads sequence dictionary"),
-                )
-            }
-            error => Thrown::user(format!("{error:?}")),
-        })?;
-        if merged.merged_dictionaries {
-            records.iter_mut().for_each(translate);
-        }
-        partitions.push(records);
-    }
-    drop(filter);
 
     let (remove_all, remove_sequencing) = (
         flag(parser, "remove-all-duplicates"),
@@ -4771,7 +4771,33 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
         remove_sequencing,
         argument(parser, "read-name-regex").as_deref(),
         number_or(parser, "optical-duplicate-pixel-distance", 100),
-    )?;
+    );
+    // `querynameSortReadsIfNecessary`: one partition, sorted, unless the header promises the names
+    // are grouped, when each input is one.
+    let grouped = header.attributes.get("SO") == Some("queryname")
+        || header.attributes.get("GO") == Some("query");
+    // The first pass: what the grouping reads off each mapped read. A refusal of the traversal
+    // comes before the refusals of the arguments, as when the reads were gathered first.
+    let libraries = md::library_index(&header);
+    let mut summaries: Vec<Vec<md::Summary>> = Vec::new();
+    let mut ordinal = 0u64;
+    let mut hit_indices = false;
+    for at in 0..sources.len() {
+        let partition = if grouped { at } else { 0 };
+        summaries.resize_with(partition + 1, Vec::new);
+        for record in traversal(at)? {
+            let record = record?;
+            hit_indices |= md::hit_index(&record).is_some();
+            if let Ok(settings) = &settings {
+                if !gatk_engine::read::is_unmapped(&record) {
+                    let summary = md::summarize(&record, ordinal, &header, settings, &libraries);
+                    summaries[partition].push(summary);
+                }
+            }
+            ordinal += 1;
+        }
+    }
+    let settings = settings?;
 
     // `getHeaderReadGroupIndexMap`, on the driver.
     if header.read_groups.is_empty() {
@@ -4781,15 +4807,27 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
              your reads",
         ));
     }
-    // `querynameSortReadsIfNecessary`.
-    let grouped = header.attributes.get("SO") == Some("queryname")
-        || header.attributes.get("GO") == Some("query");
     if !grouped {
-        let mut records: Vec<BamRecord> = partitions.into_iter().flatten().collect();
-        records.sort_by(htsjdk_bam::query_name::compare);
-        partitions = vec![records];
+        // The sort is stable, as Spark's `TimSort` is.
+        summaries[0].sort_by(md::query_name_order);
     }
-    let marked = md::mark(partitions, &header, &settings).map_err(|failure| {
+    // A refusal that prints the reads of a name finds them by a third traversal.
+    let mut render = |_: usize, ordinals: &[u64]| -> Vec<String> {
+        let mut found: Vec<Option<String>> = vec![None; ordinals.len()];
+        let mut ordinal = 0u64;
+        for at in 0..sources.len() {
+            for record in traversal(at).into_iter().flatten().flatten() {
+                for (slot, wanted) in found.iter_mut().zip(ordinals) {
+                    if *wanted == ordinal {
+                        *slot = Some(gatk_engine::assembly_region::render_read(&record, &header));
+                    }
+                }
+                ordinal += 1;
+            }
+        }
+        found.into_iter().map(Option::unwrap_or_default).collect()
+    };
+    let failure = |failure: gatk_tools::mark_duplicates_spark::TaskFailure| {
         // Measured on one partition: a queryname sort of its own takes two stages and a task,
         // and the zip comes two stages and a task after the grouping.
         let (stage, task) = match (grouped, failure.late) {
@@ -4800,35 +4838,85 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
         };
         eprintln!("ERROR Executor - Exception in task 0.0 in stage {stage}.0 (TID {task})");
         Thrown::non_user("org.apache.spark.SparkException", failure.message)
-    })?;
-    if let Some(metrics) = argument(parser, "metrics-file") {
+    };
+    let mut answers = md::answers(&summaries, &settings, &mut render).map_err(failure)?;
+    drop(summaries);
+
+    // The second pass: each read marked, counted for the metrics, and kept unless removed.
+    let mut metrics = md::Metrics::default();
+    let traversed = (0..sources.len()).flat_map(
+        |at| -> Box<dyn Iterator<Item = (usize, Result<BamRecord, Thrown>)> + '_> {
+            let partition = if grouped { at } else { 0 };
+            match traversal(at) {
+                Ok(records) => Box::new(records.map(move |record| (partition, record))),
+                Err(error) => Box::new(std::iter::once((partition, Err(error)))),
+            }
+        },
+    );
+    let marked = traversed.filter_map(|(partition, record)| {
+        let mut record = match record {
+            Ok(record) => record,
+            Err(error) => return Some(Err(error)),
+        };
+        let optical = answers.mark(partition, &mut record);
+        metrics.add(&record, optical, &header);
+        let removed = if remove_all {
+            gatk_engine::read::is_duplicate(&record)
+        } else {
+            remove_sequencing
+                && matches!(
+                    record.tags.get(htsjdk_bam::tag::Tag::new(b"DT")),
+                    Some(htsjdk_bam::tag::TagValue::Str(kind)) if kind == "SQ"
+                )
+        };
+        (!removed).then_some(Ok(record))
+    });
+    // The marked reads come in the input's order, where the reference's come in the name order.
+    // The coordinate sort is stable, so the two only differ between reads it ties; those share a
+    // name and every flag, which the name order ties as well, except through the `HI` tag. When a
+    // read carries one, the name order is restored first.
+    let mut sorted = header.clone();
+    sorted.set_sort_order("coordinate");
+    let (written, sort_order) = disq_header(&sorted);
+    let taken = if !grouped && hit_indices {
+        let by_name = take_reads(parser, Some("queryname"), marked, &output)?;
+        let by_name = partition_reads(by_name, 1, None, &output)?.filter_map(|part| match part {
+            Ok((_, record)) => record.map(|record| Ok(record.into_owned())),
+            Err(error) => Some(Err(error)),
+        });
+        take_reads(parser, sort_order.as_deref(), by_name, &output)?
+    } else {
+        take_reads(parser, sort_order.as_deref(), marked, &output)?
+    };
+    if let Some(path) = argument(parser, "metrics-file") {
         let headers = vec![
             crate::command_line::expanded(tool, parser),
             format!("Started on: {}", java_display_now()),
         ];
-        std::fs::write(&metrics, md::metrics_file(&marked, &header, &headers)).map_err(
-            |error| Thrown::non_user(PORT_FAILURE, format!("could not write {metrics}: {error}")),
-        )?;
+        std::fs::write(&path, metrics.file(&header, &headers)).map_err(|error| {
+            Thrown::non_user(PORT_FAILURE, format!("could not write {path}: {error}"))
+        })?;
     }
-    let kept: Vec<BamRecord> = marked
-        .reads
-        .into_iter()
-        .filter(|record| {
-            if remove_all {
-                !gatk_engine::read::is_duplicate(record)
-            } else if remove_sequencing {
-                !matches!(
-                    record.tags.get(htsjdk_bam::tag::Tag::new(b"DT")),
-                    Some(htsjdk_bam::tag::TagValue::Str(kind)) if kind == "SQ"
-                )
-            } else {
-                true
-            }
-        })
-        .collect();
-    header.set_sort_order("coordinate");
-    write_spark_reads(parser, &header, &kept, &output, true)?;
+    // `write_spark_sorted` past the sort, the metrics being written before the reads.
+    refuse_spark_cram_3_0(parser, &output)?;
+    let parts = partition_reads(taken, recommended_reducers(parser), None, &output)?;
+    write_spark_partitions(parser, &written, sort_order.as_deref(), parts, &output)?;
     Ok(None)
+}
+
+/// A refusal of the traversal, as `getReads` raises it.
+fn traversal_failure(error: gatk_engine::reads::ReadsError) -> Thrown {
+    match error {
+        // Disq's query, in the executor, over a file that lacks a contig the merge has.
+        gatk_engine::reads::ReadsError::ContigNotInDictionary(contig) => {
+            eprintln!("ERROR Executor - Exception in task 0.0 in stage 0.0 (TID 0)");
+            Thrown::non_user(
+                "org.apache.spark.SparkException",
+                format!("Contig {contig} not present in reads sequence dictionary"),
+            )
+        }
+        error => Thrown::user(format!("{error:?}")),
+    }
 }
 
 /// `MarkDuplicatesSparkArgumentCollection`, with the optical finder's two settings as the caller's
@@ -4998,14 +5086,34 @@ fn write_spark_reads(
     output: &str,
     sort_to_header: bool,
 ) -> Result<(), Thrown> {
+    if sort_to_header {
+        return write_spark_sorted(parser, header, records.iter().cloned().map(Ok), output);
+    }
     refuse_spark_cram_3_0(parser, output)?;
     let (header, sort_order) = disq_header(header);
-    let partitions = if sort_to_header {
-        sorted_partitions(parser, sort_order.as_deref(), records)?
-    } else {
-        vec![records.to_vec()]
-    };
-    write_spark_partitions(parser, &header, sort_order.as_deref(), &partitions, output)
+    write_spark_partitions(
+        parser,
+        &header,
+        sort_order.as_deref(),
+        parts_of([records]),
+        output,
+    )
+}
+
+/// [`write_spark_reads`] sorting to the header, the reads taken as they come: they are all taken,
+/// their refusals with them, before anything is written.
+fn write_spark_sorted(
+    parser: &Parser,
+    header: &SamHeader,
+    records: impl IntoIterator<Item = Result<BamRecord, Thrown>>,
+    output: &str,
+) -> Result<(), Thrown> {
+    let (header, sort_order) = disq_header(header);
+    let taken = take_reads(parser, sort_order.as_deref(), records, output)?;
+    refuse_spark_cram_3_0(parser, output)?;
+    let reducers = recommended_reducers(parser);
+    let parts = partition_reads(taken, reducers, None, output)?;
+    write_spark_partitions(parser, &header, sort_order.as_deref(), parts, output)
 }
 
 /// [`write_spark_reads`] for the aligners, which call `ReadsSparkSink.writeReads` themselves, by the
@@ -5018,20 +5126,21 @@ fn write_aligned_reads(
     sort_to_header: bool,
 ) -> Result<(), Thrown> {
     let (header, sort_order) = disq_header(header);
-    let partitions = if sort_to_header {
-        sorted_partitions(parser, sort_order.as_deref(), records)?
-    } else {
-        vec![records.to_vec()]
-    };
     let sort_order = sort_order.as_deref();
-    write_spark_indexed(
-        parser,
-        &header,
-        sort_order,
-        &partitions,
-        output,
-        (true, true),
-    )
+    let both = (true, true);
+    if sort_to_header {
+        let parts = sorted_partitions(parser, sort_order, records.iter().cloned().map(Ok), output)?;
+        write_spark_indexed(parser, &header, sort_order, parts, output, both)
+    } else {
+        write_spark_indexed(
+            parser,
+            &header,
+            sort_order,
+            parts_of([records]),
+            output,
+            both,
+        )
+    }
 }
 
 /// The header as Disq writes it, `GO` and then `SO` moved behind what else `@HD` holds, and its order.
@@ -5048,131 +5157,244 @@ fn disq_header(header: &SamHeader) -> (SamHeader, Option<String>) {
     (header, sort_order)
 }
 
+/// A read of the output and the partition it is written in, partitions in order; `None` opens a
+/// partition that may hold nothing, which `--sharded-output` still writes a part for.
+type Part<'a> = Result<(usize, Option<std::borrow::Cow<'a, BamRecord>>), Thrown>;
+
+/// Partitions already in memory, as [`write_spark_indexed`] takes them.
+fn parts_of<'a>(
+    partitions: impl IntoIterator<Item = &'a [BamRecord]>,
+) -> impl Iterator<Item = Part<'a>> {
+    partitions
+        .into_iter()
+        .enumerate()
+        .flat_map(|(index, partition)| {
+            std::iter::once(Ok((index, None))).chain(
+                partition
+                    .iter()
+                    .map(move |record| Ok((index, Some(std::borrow::Cow::Borrowed(record))))),
+            )
+        })
+}
+
+/// The parts back in memory, for a caller that goes over the partitions itself.
+fn collect_partitions<'a>(
+    parts: impl Iterator<Item = Part<'a>>,
+) -> Result<Vec<Vec<BamRecord>>, Thrown> {
+    let mut partitions: Vec<Vec<BamRecord>> = Vec::new();
+    for part in parts {
+        let (index, record) = part?;
+        partitions.resize_with(partitions.len().max(index + 1), Vec::new);
+        if let Some(record) = record {
+            partitions[index].push(record.into_owned());
+        }
+    }
+    Ok(partitions)
+}
+
 /// [`write_spark_reads`] past the sort: the header as Disq writes it, and one stream per partition.
-fn write_spark_partitions(
+fn write_spark_partitions<'a>(
     parser: &Parser,
     header: &SamHeader,
     sort_order: Option<&str>,
-    partitions: &[Vec<BamRecord>],
+    parts: impl IntoIterator<Item = Part<'a>>,
     output: &str,
 ) -> Result<(), Thrown> {
     let indices = (
         flag(parser, "create-output-bam-index"),
         flag(parser, "create-output-bam-splitting-index"),
     );
-    write_spark_indexed(parser, header, sort_order, partitions, output, indices)
+    write_spark_indexed(parser, header, sort_order, parts, output, indices)
 }
 
 /// [`write_spark_partitions`], told which of the `.bai` and the `.sbi` to write.
-fn write_spark_indexed(
+///
+/// The reads are written as they come, to a scratch file renamed over `output` once they all are,
+/// and both indices are built beside them.
+fn write_spark_indexed<'a>(
     parser: &Parser,
     header: &SamHeader,
     sort_order: Option<&str>,
-    partitions: &[Vec<BamRecord>],
+    parts: impl IntoIterator<Item = Part<'a>>,
     output: &str,
     (write_bai, write_sbi): (bool, bool),
 ) -> Result<(), Thrown> {
+    use std::io::Write;
     let (level, deflater) = output_compression(parser);
     let failed = |what: &str, error: String| {
         Thrown::non_user(PORT_FAILURE, format!("could not write {what}: {error}"))
     };
+    let mut parts = parts.into_iter().peekable();
     if flag(parser, "sharded-output") {
         let directory = std::path::Path::new(output);
         std::fs::create_dir_all(directory).map_err(|error| failed(output, error.to_string()))?;
-        for (index, partition) in partitions.iter().enumerate() {
-            let mut writer = htsjdk_bam::writer::BamWriter::with_compression(
-                Vec::new(),
-                header,
-                level,
-                deflater,
-            )
-            .map_err(|error| failed(output, error.to_string()))?;
-            for record in partition {
+        let open = |index: usize| {
+            std::fs::File::create(directory.join(format!("part-r-{index:05}.bam")))
+                .and_then(|file| {
+                    htsjdk_bam::writer::BamWriter::with_compression(
+                        std::io::BufWriter::new(file),
+                        header,
+                        level,
+                        deflater,
+                    )
+                })
+                .map_err(|error| failed(output, error.to_string()))
+        };
+        let close = |writer: htsjdk_bam::writer::BamWriter<std::io::BufWriter<std::fs::File>>| {
+            writer
+                .finish()
+                .and_then(|mut file| file.flush())
+                .map_err(|error| failed(output, error.to_string()))
+        };
+        let mut current: Option<(usize, _)> = None;
+        for part in parts {
+            let (index, record) = part?;
+            while current.as_ref().is_none_or(|(open, _)| *open < index) {
+                let next = current.as_ref().map_or(0, |(open, _)| open + 1);
+                if let Some((_, writer)) = current.take() {
+                    close(writer)?;
+                }
+                current = Some((next, open(next)?));
+            }
+            if let (Some(record), Some((_, writer))) = (record, current.as_mut()) {
                 writer
-                    .write(record)
+                    .write(&record)
                     .map_err(|error| failed(output, error.to_string()))?;
             }
-            let part = writer
-                .finish()
-                .map_err(|error| failed(output, error.to_string()))?;
-            std::fs::write(directory.join(format!("part-r-{index:05}.bam")), &part)
-                .map_err(|error| failed(output, error.to_string()))?;
+        }
+        if let Some((_, writer)) = current {
+            close(writer)?;
         }
         std::fs::write(directory.join("_SUCCESS"), b"")
             .map_err(|error| failed(output, error.to_string()))?;
         return Ok(());
     }
 
+    let path = std::path::Path::new(output);
     if output.ends_with(".sam") {
         // Disq's SAM writer: the text, whatever the partitions, and no index of any kind.
-        let records: Vec<BamRecord> = partitions.iter().flatten().cloned().collect();
-        let text = htsjdk_bam::sam_file::write_sam(header, &records)
-            .ok_or_else(|| failed(output, "the SAM text could not be built".to_string()))?;
-        return std::fs::write(output, text).map_err(|error| failed(output, error.to_string()));
+        let name_of = |index: i32| -> &str {
+            usize::try_from(index)
+                .ok()
+                .and_then(|index| header.sequences.get(index))
+                .map_or("*", |sequence| sequence.name.as_str())
+        };
+        let written = gatk_tools::sam_output::write_file(path, |out| {
+            let io = |error: std::io::Error| failed(output, error.to_string());
+            out.write_all(header.encode().as_bytes()).map_err(io)?;
+            for part in parts {
+                let Some(record) = part?.1 else { continue };
+                let line = htsjdk_bam::text::write_alignment(
+                    &record,
+                    name_of(record.reference_index),
+                    name_of(record.mate_reference_index),
+                )
+                .ok_or_else(|| failed(output, "the SAM text could not be built".to_string()))?;
+                out.write_all(line.as_bytes()).map_err(io)?;
+                out.write_all(b"\n").map_err(io)?;
+            }
+            Ok(())
+        })?;
+        return written.map_err(|error| failed(output, error.to_string()));
     }
-
-    // The header part: a header-only BAM without its terminator.
-    let mut header_part =
-        htsjdk_bam::writer::BamWriter::with_compression(Vec::new(), header, level, deflater)
-            .and_then(|writer| writer.finish())
-            .map_err(|error| failed(output, error.to_string()))?;
-    header_part.truncate(header_part.len() - htsjdk_bgzf::EMPTY_GZIP_BLOCK.len());
 
     // Each partition's records, whose offsets the splitting index records relative to the whole
     // file. `SBIIndexMerger` keeps every part's own offsets, counted from that part's first
     // record, shifted to where the part starts.
     let granularity = number_or(parser, "splitting-index-granularity", 4096).max(1) as u64;
-    let mut bam = header_part;
-    let mut offsets: Vec<u64> = Vec::new();
-    let mut encoded = Vec::new();
-    for partition in partitions {
-        let shift = (bam.len() as u64) << 16;
-        let mut stream = htsjdk_bgzf::BgzfWriter::with_deflater(Vec::new(), level, deflater);
-        for (index, record) in partition.iter().enumerate() {
-            encoded.clear();
-            record
-                .encode_into(&mut encoded)
-                .map_err(|error| failed(output, format!("{error:?}")))?;
-            if (index as u64).is_multiple_of(granularity) {
-                let pointer = stream
-                    .file_pointer()
-                    .map_err(|error| failed(output, error.to_string()))?;
-                offsets.push(shift + pointer);
+    // shortcut: the index is the one `BuildBamIndex` reads off the whole file; Disq merges one per
+    // part with `BAMIndexMerger`, which is the same index on every array row measured so far.
+    // Port the merger if a multi-partition row ever disagrees.
+    let mut indexer = (write_bai && sort_order == Some("coordinate")).then(|| {
+        htsjdk_bam::index::BamIndexer::new(header.sequences.iter().map(|s| s.length).collect())
+    });
+    let mut sbi = htsjdk_bam::sbi::SbiIndexWriter::new(1);
+    let mut records = 0u64;
+    let written = gatk_tools::sam_output::write_file(path, |out| {
+        let io = |error: std::io::Error| failed(output, error.to_string());
+        // The header part: a header-only BAM without its terminator.
+        let mut header_part =
+            htsjdk_bam::writer::BamWriter::with_compression(Vec::new(), header, level, deflater)
+                .and_then(|writer| writer.finish())
+                .map_err(io)?;
+        header_part.truncate(header_part.len() - htsjdk_bgzf::EMPTY_GZIP_BLOCK.len());
+        out.write_all(&header_part).map_err(io)?;
+        let mut length = header_part.len() as u64;
+        let mut encoded = Vec::new();
+        while let Some(Ok((partition, _))) = parts.peek() {
+            let partition = *partition;
+            let shift = length << 16;
+            let mut stream = htsjdk_bgzf::BgzfWriter::with_deflater(&mut *out, level, deflater);
+            // What `BuildBamIndex` records of a read: its chunk ends where the next read starts,
+            // and the last one of a part where the part ends, as a reader at the end of a block
+            // points at the next.
+            let mut last: Option<(BamRecord, htsjdk_bam::index::Chunk)> = None;
+            let mut index = 0u64;
+            while let Some(Ok((next, _))) = parts.peek() {
+                if *next != partition {
+                    break;
+                }
+                let Some(Ok((_, Some(record)))) = parts.next() else {
+                    continue;
+                };
+                encoded.clear();
+                record
+                    .encode_into(&mut encoded)
+                    .map_err(|error| failed(output, format!("{error:?}")))?;
+                let indexing = indexer.is_some();
+                if indexing || index.is_multiple_of(granularity) {
+                    let start = shift + stream.file_pointer().map_err(io)?;
+                    if index.is_multiple_of(granularity) {
+                        sbi.process_record(start)
+                            .map_err(|error| failed(&format!("{output}.sbi"), error))?;
+                    }
+                    if let (Some(indexer), Some((read, chunk))) = (&mut indexer, last.take()) {
+                        index_read(indexer, header, &read, chunk);
+                    }
+                    stream.write_all(&encoded).map_err(io)?;
+                    if indexing {
+                        let end = shift + stream.file_pointer().map_err(io)?;
+                        let chunk = htsjdk_bam::index::Chunk { start, end };
+                        last = Some((record.into_owned(), chunk));
+                    }
+                } else {
+                    stream.write_all(&encoded).map_err(io)?;
+                }
+                index += 1;
+                records += 1;
             }
-            std::io::Write::write_all(&mut stream, &encoded)
-                .map_err(|error| failed(output, error.to_string()))?;
+            stream.flush().map_err(io)?;
+            length += stream.file_pointer().map_err(io)? >> 16;
+            stream.into_inner_without_terminator().map_err(io)?;
+            if let (Some(indexer), Some((read, chunk))) = (&mut indexer, last) {
+                let chunk = htsjdk_bam::index::Chunk {
+                    end: length << 16,
+                    ..chunk
+                };
+                index_read(indexer, header, &read, chunk);
+            }
         }
-        let part = stream
-            .into_inner_without_terminator()
-            .map_err(|error| failed(output, error.to_string()))?;
-        bam.extend_from_slice(&part);
-    }
-    let terminator_offset = (bam.len() as u64) << 16;
-    bam.extend_from_slice(&htsjdk_bgzf::EMPTY_GZIP_BLOCK);
-    std::fs::write(output, &bam).map_err(|error| failed(output, error.to_string()))?;
+        if let Some(Err(_)) = parts.peek() {
+            return Err(parts.next().and_then(Result::err).expect("the refusal"));
+        }
+        out.write_all(&htsjdk_bgzf::EMPTY_GZIP_BLOCK).map_err(io)?;
+        Ok(length)
+    })?;
+    let length = written.map_err(|error| failed(output, error.to_string()))?;
 
-    if write_bai && sort_order == Some("coordinate") {
-        // shortcut: the index is built from the whole file; Disq merges one per part with
-        // `BAMIndexMerger`, which is the same index on every array row measured so far. Port the
-        // merger if a multi-partition row ever disagrees.
-        let bai = htsjdk_bam::build_index::build_bam_index(&bam)
-            .map_err(|error| failed(&format!("{output}.bai"), format!("{error:?}")))?;
-        std::fs::write(format!("{output}.bai"), bai)
+    if let Some(indexer) = indexer {
+        std::fs::write(format!("{output}.bai"), indexer.finish())
             .map_err(|error| failed(&format!("{output}.bai"), error.to_string()))?;
     }
     if write_sbi {
-        let mut sbi = htsjdk_bam::sbi::SbiIndexWriter::new(1);
-        for offset in &offsets {
-            sbi.process_record(*offset)
-                .map_err(|error| failed(&format!("{output}.sbi"), error))?;
-        }
+        let terminator_offset = length << 16;
+        let file_length = length + htsjdk_bgzf::EMPTY_GZIP_BLOCK.len() as u64;
         let mut index = sbi
-            .finish(terminator_offset, bam.len() as u64, None, None)
+            .finish(terminator_offset, file_length, None, None)
             .map_err(|error| failed(&format!("{output}.sbi"), error))?;
         // The merged header carries every record and the parts' granularity, where a writer fed
         // only the kept offsets counted those at a granularity of one.
-        let records: usize = partitions.iter().map(Vec::len).sum();
-        index[44..52].copy_from_slice(&(records as u64).to_le_bytes());
+        index[44..52].copy_from_slice(&records.to_le_bytes());
         index[52..60].copy_from_slice(&granularity.to_le_bytes());
         std::fs::write(format!("{output}.sbi"), index)
             .map_err(|error| failed(&format!("{output}.sbi"), error.to_string()))?;
@@ -5180,107 +5402,201 @@ fn write_spark_indexed(
     Ok(())
 }
 
-/// `SparkUtils.sortUsingElementsAsKeys` with `ReadsSparkSink.getSAMRecordComparator`: `sortByKey`
-/// over a `RangePartitioner` of `getRecommendedNumReducers()` partitions, with
+/// `BAMIndexer.processAlignment` for a read `BuildBamIndex` read back: bin 0 on a reference too
+/// long for the binning scheme or for a read with no start, else the read's own.
+fn index_read(
+    indexer: &mut htsjdk_bam::index::BamIndexer,
+    header: &SamHeader,
+    read: &BamRecord,
+    chunk: htsjdk_bam::index::Chunk,
+) {
+    use htsjdk_bam::bin::{compute_indexing_bin, BIN_GENOMIC_SPAN, NO_ALIGNMENT_START};
+    let too_large = usize::try_from(read.reference_index)
+        .ok()
+        .and_then(|index| header.sequences.get(index))
+        .is_some_and(|sequence| sequence.length > BIN_GENOMIC_SPAN);
+    let bin = if too_large || read.alignment_start == NO_ALIGNMENT_START {
+        0
+    } else {
+        compute_indexing_bin(read.alignment_start, read.alignment_end()).unwrap_or(0)
+    };
+    indexer.process(
+        read.reference_index,
+        read.alignment_start,
+        read.alignment_end(),
+        bin,
+        read.read_unmapped(),
+        chunk,
+    );
+}
+
+type Compare = fn(&BamRecord, &BamRecord) -> std::cmp::Ordering;
+
+/// What a sorted write holds in memory, at most, before its sorted runs spill to `--tmp-dir`.
+const SORT_BUDGET: usize = 128 << 20;
+
+/// The reads `sortSamRecordsToMatchHeader` takes: in the sort the header's order names, or as
+/// they came for any other order.
+enum Taken {
+    Sorting(
+        gatk_tools::external_sort::ExternalSorter<BamRecord, Compare>,
+        Compare,
+    ),
+    AsRead(Vec<BamRecord>),
+}
+
+/// Every read, into a stable sort with `ReadsSparkSink.getSAMRecordComparator`:
 /// `HeaderlessSAMRecordCoordinateComparator` for a coordinate-sorted header and htsjdk's
-/// `SAMRecordQueryNameComparator` for a queryname-sorted one. Any other order is written as it was
-/// read.
+/// `SAMRecordQueryNameComparator` for a queryname-sorted one. Any other order is written as it
+/// was read.
 ///
 /// The sort is stable, as Spark's `TimSort` is, so equal keys keep the traversal's order.
+fn take_reads(
+    parser: &Parser,
+    sort_order: Option<&str>,
+    records: impl IntoIterator<Item = Result<BamRecord, Thrown>>,
+    output: &str,
+) -> Result<Taken, Thrown> {
+    let compare: Compare = match sort_order {
+        Some("coordinate") => htsjdk_bam::coordinate::compare,
+        Some("queryname") => htsjdk_bam::query_name::compare,
+        _ => {
+            return records
+                .into_iter()
+                .collect::<Result<_, _>>()
+                .map(Taken::AsRead)
+        }
+    };
+    let directory = argument(parser, "tmp-dir")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let mut sorter =
+        gatk_tools::external_sort::ExternalSorter::new(compare, SORT_BUDGET, directory);
+    for record in records {
+        sorter.push(record?).map_err(sort_failure(output))?;
+    }
+    Ok(Taken::Sorting(sorter, compare))
+}
+
+/// A run that could not be written or read back, or a read its run refused, as the writer would.
+fn sort_failure(output: &str) -> impl Fn(std::io::Error) -> Thrown + '_ {
+    move |error| Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
+}
+
+/// `getRecommendedNumReducers`: the argument, else one per ten megabytes of input.
+fn recommended_reducers(parser: &Parser) -> usize {
+    let reducers = number_or(parser, "num-reducers", 0).max(0) as usize;
+    if reducers != 0 {
+        return reducers;
+    }
+    let mut inputs = arguments(parser, "input");
+    inputs.sort();
+    inputs.dedup();
+    let size: u64 = inputs
+        .iter()
+        .filter_map(|input| std::fs::metadata(input).ok())
+        .map(|data| data.len())
+        .sum();
+    1 + (size / (10 * 1024 * 1024)) as usize
+}
+
+/// `SparkUtils.sortUsingElementsAsKeys`: `sortByKey` over a `RangePartitioner` of
+/// `getRecommendedNumReducers()` partitions, as [`take_reads`] and [`partition_reads`] do it.
 fn sorted_partitions(
     parser: &Parser,
     sort_order: Option<&str>,
-    records: &[BamRecord],
-) -> Result<Vec<Vec<BamRecord>>, Thrown> {
-    let compare: fn(&BamRecord, &BamRecord) -> std::cmp::Ordering = match sort_order {
-        Some("coordinate") => htsjdk_bam::coordinate::compare,
-        Some("queryname") => htsjdk_bam::query_name::compare,
-        _ => return Ok(vec![records.to_vec()]),
-    };
-    // `getRecommendedNumReducers`: the argument, else one per ten megabytes of input.
-    let mut reducers = number_or(parser, "num-reducers", 0).max(0) as usize;
-    if reducers == 0 {
-        let mut inputs = arguments(parser, "input");
-        inputs.sort();
-        inputs.dedup();
-        let size: u64 = inputs
-            .iter()
-            .filter_map(|input| std::fs::metadata(input).ok())
-            .map(|data| data.len())
-            .sum();
-        reducers = 1 + (size / (10 * 1024 * 1024)) as usize;
-    }
-    range_partitions(records, reducers, &[records.len()], compare)
+    records: impl IntoIterator<Item = Result<BamRecord, Thrown>>,
+    output: &str,
+) -> Result<Box<dyn Iterator<Item = Part<'static>>>, Thrown> {
+    let taken = take_reads(parser, sort_order, records, output)?;
+    partition_reads(taken, recommended_reducers(parser), None, output)
 }
 
-/// The sort itself: `reducers` partitions over input partitions of the sizes given.
-fn range_partitions(
-    records: &[BamRecord],
-    reducers: usize,
-    input_partitions: &[usize],
-    compare: fn(&BamRecord, &BamRecord) -> std::cmp::Ordering,
-) -> Result<Vec<Vec<BamRecord>>, Thrown> {
-    let mut sorted = records.to_vec();
-    sorted.sort_by(compare);
-    let bounds = range_bounds(&sorted, reducers, input_partitions, compare)?;
-    let mut partitions: Vec<Vec<BamRecord>> = vec![Vec::new(); bounds.len() + 1];
-    for record in sorted {
-        // `getPartition`: the first bound the key is not greater than.
-        let partition = bounds
-            .iter()
-            .position(|bound| compare(&record, bound).is_le())
-            .unwrap_or(bounds.len());
-        partitions[partition].push(record);
-    }
-    Ok(partitions)
-}
-
+/// The sort itself: `reducers` partitions over input partitions of the sizes given, or one
+/// holding every read.
+///
 /// `RangePartitioner`'s bounds, the sketch taking every key: weight one each, then
-/// `determineBounds(candidates, min(partitions, candidates))`.
+/// `determineBounds(candidates, min(partitions, candidates))`. A read goes to the first bound it is
+/// not greater than (`getPartition`); the reads come in order, so that is decided as they pass.
 ///
 /// shortcut: input partitions each holding at most `sampleSizePerPartition` keys, where the sketch
 /// is the whole partition; more is a reservoir sample the port does not draw, and is refused by name.
-fn range_bounds(
-    sorted: &[BamRecord],
+fn partition_reads(
+    taken: Taken,
     partitions: usize,
-    input_partitions: &[usize],
-    compare: fn(&BamRecord, &BamRecord) -> std::cmp::Ordering,
-) -> Result<Vec<BamRecord>, Thrown> {
-    if partitions <= 1 || sorted.is_empty() {
-        return Ok(Vec::new());
-    }
-    let sample_size = (20.0 * partitions as f64).min(1e6);
-    let per_partition = (3.0 * sample_size / input_partitions.len() as f64).ceil() as usize;
-    if input_partitions.iter().any(|size| *size > per_partition) {
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            format!(
-                "Sorting {} reads into {partitions} partitions samples them, which this port does \
-                 not reproduce yet. This message is the port's own and not GATK's.",
-                sorted.len()
-            ),
-        ));
-    }
-    let partitions = partitions.min(sorted.len());
-    let step = sorted.len() as f64 / partitions as f64;
+    input_partitions: Option<&[usize]>,
+    output: &str,
+) -> Result<Box<dyn Iterator<Item = Part<'static>>>, Thrown> {
+    let (sorter, compare) = match taken {
+        Taken::AsRead(records) => {
+            let records = records
+                .into_iter()
+                .map(|record| Ok((0, Some(std::borrow::Cow::Owned(record)))));
+            return Ok(Box::new(std::iter::once(Ok((0, None))).chain(records)));
+        }
+        Taken::Sorting(sorter, compare) => (sorter, compare),
+    };
+    let count = sorter.len() as usize;
+    let bounds = if partitions <= 1 || count == 0 {
+        0
+    } else {
+        let single = [count];
+        let input_partitions = input_partitions.unwrap_or(&single);
+        let sample_size = (20.0 * partitions as f64).min(1e6);
+        let per_partition = (3.0 * sample_size / input_partitions.len() as f64).ceil() as usize;
+        if input_partitions.iter().any(|size| *size > per_partition) {
+            return Err(Thrown::non_user(
+                PORT_LIMITATION,
+                format!(
+                    "Sorting {count} reads into {partitions} partitions samples them, which this \
+                     port does not reproduce yet. This message is the port's own and not GATK's."
+                ),
+            ));
+        }
+        partitions.min(count) - 1
+    };
+    let step = count as f64 / (bounds + 1) as f64;
     let mut cumulative = 0.0f64;
     let mut target = step;
-    let mut bounds: Vec<BamRecord> = Vec::new();
-    for key in sorted {
-        if bounds.len() >= partitions - 1 {
-            break;
+    let mut found = 0usize;
+    let mut last_bound: Option<BamRecord> = None;
+    let mut sorted = sorter.finish().map_err(sort_failure(output))?;
+    let output = output.to_string();
+    let mut done = false;
+    Ok(Box::new(std::iter::from_fn(move || {
+        if done {
+            return None;
         }
-        cumulative += 1.0;
-        if cumulative >= target
-            && bounds
-                .last()
-                .is_none_or(|previous| compare(key, previous).is_gt())
-        {
-            bounds.push(key.clone());
-            target += step;
+        let Some(record) = sorted.next() else {
+            // The last partition, which no bound closes, may hold nothing.
+            done = true;
+            return Some(Ok((found, None)));
+        };
+        let record = match record {
+            Ok(record) => record,
+            Err(error) => {
+                done = true;
+                return Some(Err(sort_failure(&output)(error)));
+            }
+        };
+        let partition = match &last_bound {
+            Some(bound) if compare(&record, bound).is_le() => found - 1,
+            _ => found,
+        };
+        if found < bounds {
+            cumulative += 1.0;
+            if cumulative >= target
+                && last_bound
+                    .as_ref()
+                    .is_none_or(|previous| compare(&record, previous).is_gt())
+            {
+                last_bound = Some(record.clone());
+                found += 1;
+                target += step;
+            }
         }
-    }
-    Ok(bounds)
+        Some(Ok((partition, Some(std::borrow::Cow::Owned(record)))))
+    })))
 }
 
 /// `-O`, written with `print`: the text and no newline after it.
