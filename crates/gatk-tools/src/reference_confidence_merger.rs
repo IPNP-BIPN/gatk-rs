@@ -514,6 +514,36 @@ pub struct MergeNotes {
 
 impl Merger<'_> {
     /// `annotatorEngine.isRequestedReducibleRawKey(key)`.
+    /// Whether [`merge`](Self::merge) of `vc` alone at its own start, `<NON_REF>` removed, is a
+    /// record with the reference as its only allele, made without a refusal or a note.
+    ///
+    /// A GVCF's reference block, which is nearly every record of one: its merge keeps the
+    /// reference alone, and `bestMatchToOriginalGT` against that list calls every genotype
+    /// reference or no-call, so the re-genotyping that follows writes nothing. What could refuse
+    /// on the way is checked here as `merge` would meet it: the record's depth, each INFO value
+    /// as the one number the median reads, and each likelihood list's first entry. Anything else
+    /// -- a raw annotation, a list value, a somatic merge -- answers `false` and takes the merge.
+    pub fn is_inert_reference_block(&self, vc: &VariantContext, contig: &str, start: i64) -> bool {
+        !self.somatic
+            && vc.contig == contig
+            && vc.start == start
+            && vc.alleles.len() == 2
+            && vc.alleles[1] == non_ref()
+            && vc.attributes.iter().all(|(key, value)| {
+                let text = value_to_string(value);
+                !self.is_reducible_raw_key(key)
+                    && !text.contains(',')
+                    && parse_numeric(self.header, key, &text).is_some()
+            })
+            && vc_depth(vc).is_ok()
+            && vc.genotypes.iter().all(|genotype| {
+                genotype
+                    .pl
+                    .as_ref()
+                    .is_none_or(|pl| !pl.is_empty() && genotype.ploidy() >= 1)
+            })
+    }
+
     fn is_reducible_raw_key(&self, key: &str) -> bool {
         self.annotations.iter().any(|entry| {
             entry.kind == gatk_annotation::catalogue::Kind::Info

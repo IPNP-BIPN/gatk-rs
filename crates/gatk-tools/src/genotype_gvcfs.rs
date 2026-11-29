@@ -656,6 +656,16 @@ impl Engine<'_> {
         force_output: bool,
         random: &mut JavaRandom,
     ) -> Result<Option<VariantContext>, EngineError> {
+        // A lone reference block merges to the reference alone, which re-genotypes to nothing.
+        if !force_output
+            && !self.arguments.include_non_variants
+            && variants.len() == 1
+            && self
+                .merger
+                .is_inert_reference_block(&variants[0], contig, start)
+        {
+            return Ok(None);
+        }
         let to_process =
             variant_subset_to_process(start, variants, self.arguments.include_non_variants)?;
         let merged = self
