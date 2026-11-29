@@ -351,6 +351,34 @@ fn add_datum(
     Ok(())
 }
 
+/// Every record's `CHROM` and `POS` in a VCF, read from its lines without decoding them: the sites
+/// of a driving input the traversal will stream. `None` when the file cannot be read that way.
+fn add_streamed_sites(path: &str, sites: &mut Sites) -> Option<()> {
+    let (_, mut reader) = super::open_feature_stream(path).ok()?;
+    reader.read_header().ok()?;
+    let mut line = String::new();
+    while reader.next_line(&mut line).ok()? {
+        if line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.splitn(3, '\t');
+        let contig = fields.next()?;
+        // A POS the codec would refuse refuses the streamed traversal too, which restarts.
+        let Some(start) = fields.next().and_then(|start| start.parse::<i64>().ok()) else {
+            continue;
+        };
+        match sites.get_mut(contig) {
+            Some(starts) => {
+                starts.insert(start);
+            }
+            None => {
+                sites.entry(contig.to_string()).or_default().insert(start);
+            }
+        }
+    }
+    Some(())
+}
+
 /// The input's text read as a VCF, the way the port reads every driving file.
 /// A feature input streamed, keeping its header and the records that start at a driving site.
 ///
@@ -653,6 +681,12 @@ fn recalibrate(parser: &Parser, stream: bool) -> Outcome {
                 .entry(record.contig.clone())
                 .or_default()
                 .insert(record.start);
+        }
+    }
+    // A streamed input holds no records yet: its sites come from a first pass over its lines.
+    if readers.is_some() {
+        for input in &driving.inputs {
+            add_streamed_sites(&input.path, &mut sites).ok_or_else(restart)?;
         }
     }
     let mut resource_files = Vec::new();
