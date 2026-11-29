@@ -843,6 +843,25 @@ fn transcode_reads(
             Thrown::non_user(error.java_exception(), error.message())
         };
         let mut reader = htsjdk_cram::reader::CramReader::new(bytes).map_err(cram_refusal)?;
+        // `initializeReference` and then `validateCRAMDictionaryAgainstReference`, which asks the
+        // reference to carry every contig the reads name, all before the traversal decodes a read.
+        if let Some(dictionary) = reference_dictionary(parser)? {
+            if !flag(parser, "disable-sequence-dictionary-validation") {
+                gatk_tools::sequence_dictionary::validate(
+                    "reference",
+                    &dictionary.sequences,
+                    "reads",
+                    &reader.header.sequences,
+                    true,
+                    false,
+                )
+                .map_err(|refusal| Thrown {
+                    failure: Failure::User,
+                    exception: refusal.java_class(),
+                    message: Some(refusal.message()),
+                })?;
+            }
+        }
         let mut fasta = htsjdk_cram::reader::FastaReference::open(std::path::Path::new(&reference));
         let records = reader.read_all(&mut fasta).map_err(cram_refusal)?;
         let indexed = htsjdk_bam::sam_files::find_index(path).is_some();
@@ -884,6 +903,41 @@ fn transcode_reads(
         )
     };
     Ok(Some(Transcoded { bam, bai, header }))
+}
+
+/// `validateSequenceDictionaries`, which the argument turns off wholesale. The master block
+/// runs first and checks the reference before the reads; then the reference is checked against
+/// the reads on its own.
+fn validate_sequence_dictionaries(
+    parser: &Parser,
+    master: Option<&SamHeader>,
+    reference: Option<&SamHeader>,
+    header: &SamHeader,
+) -> Result<(), Thrown> {
+    if !flag(parser, "disable-sequence-dictionary-validation") {
+        if let Some(master) = master {
+            validate_against_master(master, "reads", &header.sequences)?;
+            if let Some(reference) = reference {
+                validate_against_master(master, "reference", &reference.sequences)?;
+            }
+        }
+        if let Some(reference) = reference {
+            gatk_tools::sequence_dictionary::validate(
+                "reference",
+                &reference.sequences,
+                "reads",
+                &header.sequences,
+                false,
+                false,
+            )
+            .map_err(|refusal| Thrown {
+                failure: Failure::User,
+                exception: refusal.java_class(),
+                message: Some(refusal.message()),
+            })?;
+        }
+    }
+    Ok(())
 }
 
 fn read_walker_startup(parser: &Parser, tool: &str) -> Result<ReadWalkerStart, Thrown> {
@@ -1078,32 +1132,7 @@ fn read_walker_startup_with(
         None => Vec::new(),
     };
 
-    // `validateSequenceDictionaries`, which the argument turns off wholesale. The master block
-    // runs first and checks the reference before the reads; then the reference is checked against
-    // the reads on its own.
-    if !flag(parser, "disable-sequence-dictionary-validation") {
-        if let Some(master) = &master {
-            validate_against_master(master, "reads", &header.sequences)?;
-            if let Some(reference) = &reference {
-                validate_against_master(master, "reference", &reference.sequences)?;
-            }
-        }
-        if let Some(reference) = &reference {
-            gatk_tools::sequence_dictionary::validate(
-                "reference",
-                &reference.sequences,
-                "reads",
-                &header.sequences,
-                false,
-                false,
-            )
-            .map_err(|refusal| Thrown {
-                failure: Failure::User,
-                exception: refusal.java_class(),
-                message: Some(refusal.message()),
-            })?;
-        }
-    }
+    validate_sequence_dictionaries(parser, master.as_ref(), reference.as_ref(), &header)?;
 
     // `setTraversalBounds`, which the traversal calls before it reads anything -- if the traversal
     // is a WALKER's. `ReadWalker.traverse` and `LocusWalker.traverse` make that call; a `GATKTool`
@@ -1132,6 +1161,147 @@ fn read_walker_startup_with(
         filters: resolved_filters,
     })
 }
+/// A SAM text or CRAM input whose records are decoded one at a time and never held.
+enum Stream {
+    Sam(std::io::BufReader<std::fs::File>),
+    Cram {
+        file: std::fs::File,
+        reference: String,
+    },
+}
+
+/// `CountReads` over SAM text or CRAM with no traversal bounds, which is every record in file
+/// order: the same answer as [`read_walker_startup`] then a whole-file traversal, without the
+/// in-memory BAM that path transcodes to, so the cost is one record at a time.
+///
+/// `None` hands the command line to that path, which answers for everything this does not take:
+/// a BAM, intervals, a named index, more than one input, and any file whose decode fails here
+/// (text that is not SAM, a CRAM that does not decode), so every refusal stays that path's own.
+/// The checks it makes before the reads are opened are made here in its order, so a refusal from
+/// one of those is the same refusal.
+fn streamed_count_reads(parser: &Parser) -> Result<Option<i64>, Thrown> {
+    use std::io::{BufRead, Read};
+    let filters = resolve_read_filters(parser, "CountReads")?;
+    let inputs = arguments(parser, "input");
+    if inputs.len() != 1
+        || !arguments(parser, "intervals").is_empty()
+        || !arguments(parser, "exclude-intervals").is_empty()
+        || argument(parser, "read-index").is_some()
+    {
+        return Ok(None);
+    }
+    let path = std::path::Path::new(&inputs[0]);
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Ok(None);
+    };
+    let mut magic = [0u8; 4];
+    if !path.is_file() || file.read_exact(&mut magic).is_err() {
+        return Ok(None);
+    }
+    let master = master_dictionary(parser)?;
+    let reference = reference_dictionary(parser)?;
+
+    let stream = if &magic == b"CRAM" {
+        let Some(fasta) = argument(parser, "reference") else {
+            return Ok(None);
+        };
+        let Ok(file) = std::fs::File::open(path) else {
+            return Ok(None);
+        };
+        Stream::Cram {
+            file,
+            reference: fasta,
+        }
+    } else if magic == gatk_tools::read_walker_refusal::BAM_MAGIC
+        || gatk_tools::read_walker_refusal::is_block_compressed(&magic)
+    {
+        return Ok(None);
+    } else {
+        let Ok(file) = std::fs::File::open(path) else {
+            return Ok(None);
+        };
+        Stream::Sam(std::io::BufReader::with_capacity(1 << 20, file))
+    };
+
+    // The dictionaries are validated against the reads' header, and the filter reads it too.
+    let prepare = |header: &SamHeader| {
+        validate_sequence_dictionaries(parser, master.as_ref(), reference.as_ref(), header)
+    };
+    let mut count = 0i64;
+    match stream {
+        Stream::Cram { file, reference } => {
+            // One container in memory at a time, not the file.
+            let Ok(mut reader) =
+                htsjdk_cram::reader::CramReader::from_read(std::io::BufReader::new(file))
+            else {
+                return Ok(None);
+            };
+            let mut fasta =
+                htsjdk_cram::reader::FastaReference::open(std::path::Path::new(&reference));
+            let header = reader.header.clone();
+            prepare(&header)?;
+            let filter = read_filter(parser, &filters, &header)?;
+            loop {
+                match reader.next_container(&mut fasta) {
+                    Ok(Some(records)) => {
+                        count += records.iter().filter(|record| filter(record)).count() as i64
+                    }
+                    Ok(None) => break,
+                    Err(_) => return Ok(None),
+                }
+            }
+        }
+        Stream::Sam(mut reader) => {
+            // The header lines, and the first record line, which is where the header read stops.
+            let mut line = Vec::new();
+            let mut text = String::new();
+            loop {
+                line.clear();
+                if reader.read_until(b'\n', &mut line).is_err() {
+                    return Ok(None);
+                }
+                if !line.starts_with(b"@") {
+                    break;
+                }
+                let Ok(header_line) = std::str::from_utf8(&line) else {
+                    return Ok(None);
+                };
+                text.push_str(header_line.trim_end_matches(['\n', '\r']));
+                text.push('\n');
+            }
+            let header = htsjdk_bam::reader::parse_header_text(&text);
+            prepare(&header)?;
+            let filter = read_filter(parser, &filters, &header)?;
+            let contigs: std::collections::HashMap<&str, i32> = header
+                .sequences
+                .iter()
+                .enumerate()
+                .map(|(index, sequence)| (sequence.name.as_str(), index as i32))
+                .collect();
+            while !line.is_empty() {
+                // `read_sam` skips blank lines, and `str::lines` drops a trailing `\r`.
+                let Ok(text) = std::str::from_utf8(&line) else {
+                    return Ok(None);
+                };
+                let text = text.trim_end_matches('\n').trim_end_matches('\r');
+                if !text.is_empty() {
+                    match htsjdk_bam::text_parse::parse_line(text, |name| {
+                        contigs.get(name).copied()
+                    }) {
+                        Ok(record) => count += filter(&record) as i64,
+                        Err(_) => return Ok(None),
+                    }
+                }
+                line.clear();
+                if reader.read_until(b'\n', &mut line).is_err() {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    Ok(Some(count))
+}
+
 /// `CountReads.doWork`, with the input read and the output written.
 ///
 /// Three things the `count-reads-plumbing` golden pins and this reproduces: the tool RETURNS the
@@ -1146,12 +1316,19 @@ pub fn count_reads(parser: &Parser) -> Outcome {
         header,
         intervals,
         filters,
-    } = read_walker_startup(parser, "CountReads")?;
+    } = match streamed_count_reads(parser)? {
+        Some(count) => return count_reads_answer(parser, count),
+        None => read_walker_startup(parser, "CountReads")?,
+    };
 
     let filter = read_filter(parser, &filters, &header)?;
     let count = gatk_tools::count_reads::count_reads(&source, &intervals, &filter)
         .map_err(|error| Thrown::user(format!("{error:?}")))?;
+    count_reads_answer(parser, count)
+}
 
+/// What `CountReads` answers once it has its count.
+fn count_reads_answer(parser: &Parser, count: i64) -> Outcome {
     if let Some(output) = argument(parser, "output") {
         // `print`, not `println`: the file is the number's digits and nothing else.
         std::fs::write(&output, gatk_tools::count_reads::output(count))
@@ -1852,8 +2029,7 @@ pub fn print_reads(parser: &Parser) -> Outcome {
         Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
     })?;
     if let Some(bai) = bai {
-        // The index REPLACES the output's extension: `out.bam` is indexed by `out.bai`.
-        let companion = std::path::Path::new(&output).with_extension("bai");
+        let companion = bai_companion(&output);
         std::fs::write(&companion, bai).map_err(|error| {
             Thrown::non_user(
                 PORT_FAILURE,
@@ -2379,7 +2555,7 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
         Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
     })?;
     if let Some(bai) = bai {
-        let companion = std::path::Path::new(&output).with_extension("bai");
+        let companion = bai_companion(&output);
         std::fs::write(&companion, bai).map_err(|error| {
             Thrown::non_user(
                 PORT_FAILURE,
@@ -2893,8 +3069,12 @@ pub fn pileup(parser: &Parser) -> Outcome {
         ));
     }
 
-    std::fs::write(&output, &text)
-        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
+    std::fs::write(&output, &text).map_err(|error| {
+        could_not_create_output_file(
+            &output,
+            &format!("exception {output} ({})", java_io_reason(&error)),
+        )
+    })?;
     Ok(None)
 }
 
@@ -3533,7 +3713,14 @@ pub fn annotate_vcf_with_expected_allele_fraction(parser: &Parser) -> Outcome {
     let mut rows = table_text
         .lines()
         .filter(|line| !line.starts_with('#') && !line.trim().is_empty());
-    let columns: Vec<&str> = rows.next().unwrap_or_default().split('\t').collect();
+    let Some(column_line) = rows.next() else {
+        return Err(bad_input(format!(
+            "format error in '{fractions_path}' at line {}: premature end of table: header line \
+             not found",
+            table_text.lines().count()
+        )));
+    };
+    let columns: Vec<&str> = column_line.split('\t').collect();
     let column = |name: &str| -> Result<usize, Thrown> {
         columns
             .iter()
@@ -3717,6 +3904,17 @@ pub fn annotate_vcf_with_bam_depth(parser: &Parser) -> Outcome {
                 description: "pooled bam depth".to_string(),
                 extra: Vec::new(),
             });
+    }
+    if flag(parser, "add-output-vcf-command-line") {
+        file.header
+            .lines
+            .push(htsjdk_vcf::header::HeaderLine::Unstructured {
+                key: "source".to_string(),
+                value: "AnnotateVcfWithBamDepth".to_string(),
+            });
+        if let Some(command_line) = command_line_header_line(parser, "AnnotateVcfWithBamDepth") {
+            file.header.lines.push(command_line);
+        }
     }
 
     let keep = variant_output_filter(parser, intervals.as_deref())?;
@@ -5235,14 +5433,27 @@ pub fn gather_bqsr_reports(parser: &Parser) -> Outcome {
 
     let mut texts = Vec::new();
     for path in &inputs {
-        texts.push(std::fs::read_to_string(path).map_err(|error| Thrown {
+        let refused = |error: std::io::Error| Thrown {
             failure: Failure::User,
             exception: gatk_tools::read_walker_refusal::COULD_NOT_READ,
             message: Some(format!(
                 "Couldn't read file {}. Error was: {error}",
                 java_absolute_path(path)
             )),
-        })?);
+        };
+        let bytes = std::fs::read(path).map_err(refused)?;
+        // `GATKReport` reads through `makeZippedInputStream`, so a gzipped report is read too.
+        let text = if bytes.starts_with(&[0x1f, 0x8b]) {
+            gunzip(&bytes).map_err(refused)?
+        } else {
+            String::from_utf8(bytes).map_err(|_| {
+                refused(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "stream did not contain valid UTF-8",
+                ))
+            })?
+        };
+        texts.push(text);
     }
     let borrowed: Vec<&str> = texts.iter().map(String::as_str).collect();
     // `GATKException` is not a user error, which is what puts it at status three; the empty input
@@ -6509,20 +6720,28 @@ pub fn print_read_counts(parser: &Parser) -> Outcome {
     // here answer by EXTENSION: `.counts.tsv` for the simple counts and `.rd.txt` for the depth
     // evidence. A file called `counts.tsv` has neither, so it is refused for having no codec
     // rather than read as the table it holds. Measured on four rows of this tool's array.
-    if !(input.ends_with(".counts.tsv") || input.ends_with(".rd.txt")) {
+    // Both codecs take the gzipped name too (`FORMAT_SUFFIX + ".gz"`).
+    let plain = input.strip_suffix(".gz").unwrap_or(&input);
+    if !(plain.ends_with(".counts.tsv") || plain.ends_with(".rd.txt")) {
         return Err(Thrown::user(format!(
             "Cannot read file://{} because no suitable codecs found",
             java_absolute_path(&input)
         )));
     }
-    let text = std::fs::read_to_string(&input).map_err(|_| {
+    let unreadable = || {
         Thrown::user(
             index_feature_file::Refusal::CouldNotReadInputFile {
                 path: input.clone(),
             }
             .message(),
         )
-    })?;
+    };
+    let bytes = std::fs::read(&input).map_err(|_| unreadable())?;
+    let text = if input.ends_with(".gz") {
+        gunzip(&bytes).map_err(|_| unreadable())?
+    } else {
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
 
     // The two headers this tool accepts, told apart the way the codecs tell them apart: a SAM
     // header begins with `@`, a depth header with its column names.
@@ -6583,7 +6802,9 @@ pub fn print_read_counts(parser: &Parser) -> Outcome {
     // header and all, which is what the golden measures and why they are written before the
     // refusal is raised.
     for (path, contents) in run.disk.files() {
-        write_file(&path, contents.as_bytes())?;
+        // The tool's own writer refuses a path it cannot open in these words.
+        std::fs::write(&path, contents.as_bytes())
+            .map_err(|_| Thrown::user(format!("Can't open {path} for output.")))?;
     }
     if let Some(error) = &run.error {
         // The class is borrowed from the error rather than a constant, so it is matched to one of
@@ -9271,7 +9492,12 @@ pub fn learn_read_orientation_model(parser: &Parser) -> Outcome {
             let mut out = Vec::new();
             flate2::read::MultiGzDecoder::new(bytes.as_slice())
                 .read_to_end(&mut out)
-                .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{input}: {error}")))?;
+                .map_err(|_| {
+                    Thrown::user(format!(
+                        "Could not extract data from: file://{}",
+                        java_absolute_path(input)
+                    ))
+                })?;
             out
         };
         let mut members = tar_members(&tar);
@@ -10432,8 +10658,29 @@ pub fn compare_references(parser: &Parser) -> Outcome {
             "Index 0 out of bounds for length 0",
         ));
     }
-    // FULL_ALIGNMENT runs mummer, which no row of this tool's array reaches: the mode's two
-    // non-default constants are held out of the fixtures for that reason.
+    // `runFindSNPS` writes its table only when the pair differs in sequence. FULL_ALIGNMENT runs
+    // mummer, which the oracle image cannot run either (`nucmer` exits 127).
+    let pair = &pairs[0];
+    if base_comparison == "FIND_SNPS_ONLY"
+        && pair.analysis.contains(&compare::Status::DifferInSequence)
+    {
+        let directory = argument(parser, "base-comparison-output").unwrap_or_default();
+        let mut compared = Vec::new();
+        for (name, length) in compare::snp_candidates(&table, &references) {
+            let bases = |path: &str| {
+                htsjdk_bam::fasta_index::IndexedFasta::open(std::path::Path::new(path))
+                    .and_then(|mut fasta| fasta.query(&name, 1, length))
+                    .map_err(|error| Thrown::user(error.message()))
+            };
+            let ours = bases(&paths[0])?;
+            let theirs = bases(&paths[1])?;
+            compared.push((name, ours, theirs));
+        }
+        let text = compare::find_snps_table(&pair.first, &pair.second, &compared);
+        let file = std::path::Path::new(&directory)
+            .join(format!("{}_{}_snps.tsv", pair.first, pair.second));
+        write_file(&file.to_string_lossy(), text.as_bytes())?;
+    }
     Ok(None)
 }
 
@@ -10497,6 +10744,27 @@ fn compare_references_read(
         references.push(compare::Reference { column, sequences });
     }
     Ok(references)
+}
+
+/// `UserException.MissingReferenceFaiFile`, which `CachingIndexedFastaSequenceFile.checkAndCreate`
+/// raises for a FASTA with no `.fai` beside it.
+fn missing_fai_refusal(reference: &str) -> Result<(), Thrown> {
+    let fai = format!("{reference}.fai");
+    if std::path::Path::new(reference).exists() && !std::path::Path::new(&fai).exists() {
+        return Err(Thrown {
+            failure: Failure::User,
+            exception:
+                "org.broadinstitute.hellbender.exceptions.UserException$MissingReferenceFaiFile",
+            message: Some(format!(
+                "Fasta index file file://{} for reference file://{} does not exist. Please see \
+                 https://gatk.broadinstitute.org/hc/articles/360035531652-FASTA-Reference-genome-format \
+                 for help creating it.",
+                java_absolute_path(&fai),
+                java_absolute_path(reference)
+            )),
+        });
+    }
+    Ok(())
 }
 
 /// `UserException.CouldNotCreateOutputFile`, whose message names the file first.
@@ -10673,8 +10941,8 @@ pub fn print_distant_mates(parser: &Parser) -> Outcome {
     std::fs::write(&output, &bytes)
         .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
     if let Some(bai) = bai {
-        // The index REPLACES the output's extension, and the digest APPENDS to it.
-        let companion = std::path::Path::new(&output).with_extension("bai");
+        // The digest APPENDS to the output's name, where the index replaces a `.bam`.
+        let companion = bai_companion(&output);
         std::fs::write(&companion, bai).map_err(|error| {
             Thrown::non_user(
                 PORT_FAILURE,
@@ -10805,7 +11073,7 @@ pub fn fix_misencoded_base_quality_reads(parser: &Parser) -> Outcome {
     std::fs::write(&output, &bytes)
         .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
     if let Some(bai) = bai {
-        let companion = std::path::Path::new(&output).with_extension("bai");
+        let companion = bai_companion(&output);
         std::fs::write(&companion, bai).map_err(|error| {
             Thrown::non_user(
                 PORT_FAILURE,
@@ -12499,7 +12767,7 @@ pub fn split_reads(parser: &Parser) -> Outcome {
             )
         })?;
         if let Some(index) = &file.index {
-            let companion = path.with_extension("bai");
+            let companion = bai_companion(&path.to_string_lossy());
             std::fs::write(&companion, index).map_err(|error| {
                 Thrown::non_user(
                     PORT_FAILURE,
@@ -13084,6 +13352,31 @@ fn reads_traversal_error(error: gatk_engine::reads::ReadsError) -> Thrown {
     }
 }
 
+/// `BAMFileWriter.createBamIndex`: `out.bam` is indexed by `out.bai`, any other name gets `.bai`
+/// appended (`out.tmp.bai`).
+fn bai_companion(output: &str) -> std::path::PathBuf {
+    match output.strip_suffix(".bam") {
+        Some(stem) => format!("{stem}.bai").into(),
+        None => format!("{output}.bai").into(),
+    }
+}
+
+/// A BAM the port wrote, as the SAM text htsjdk's SAM writer prints for the same header and records.
+fn bam_as_sam(bytes: &[u8]) -> Result<Vec<u8>, Thrown> {
+    let failed = |what: String| Thrown::non_user(PORT_FAILURE, what);
+    let bam =
+        htsjdk_bgzf::read::decompress_all(bytes).map_err(|error| failed(format!("{error:?}")))?;
+    let reader =
+        htsjdk_bam::reader::BamReader::new(&bam).map_err(|error| failed(format!("{error:?}")))?;
+    let header = reader.header.text.clone();
+    let records = reader
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| failed(format!("{error:?}")))?;
+    htsjdk_bam::sam_file::write_sam(&header, &records)
+        .map(String::into_bytes)
+        .ok_or_else(|| failed("records failed to encode as SAM".to_string()))
+}
+
 /// A BAM and the two files that follow it, written the way every read walker here writes them.
 fn write_bam(
     parser: &Parser,
@@ -13091,13 +13384,22 @@ fn write_bam(
     bytes: &[u8],
     bai: Option<Vec<u8>>,
 ) -> Result<Option<String>, Thrown> {
+    // `SAMFileWriterFactory.makeWriter` picks the format by extension: a `.sam` is the text, and
+    // `makeSAMWriter` never indexes.
+    let sam;
+    let (bytes, bai) = if output.ends_with(".sam") {
+        sam = bam_as_sam(bytes)?;
+        (sam.as_slice(), None)
+    } else {
+        (bytes, bai)
+    };
     std::fs::write(output, bytes)
         .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
     // htsjdk's writer builds an index only for a `SO:coordinate` file, whatever
     // `--create-output-bam-index` says: an unsorted or queryname BAM is written without one.
     let bai = bai.filter(|_| is_coordinate_sorted(bytes));
     if let Some(bai) = bai {
-        let companion = std::path::Path::new(output).with_extension("bai");
+        let companion = bai_companion(output);
         std::fs::write(&companion, bai).map_err(|error| {
             Thrown::non_user(
                 PORT_FAILURE,
@@ -13643,6 +13945,7 @@ pub fn shift_fasta(parser: &Parser) -> Outcome {
     // validates the dictionaries whether or not its traversal uses any of them, so those refusals
     // are this tool's refusals too.
     let master = master_dictionary(parser)?;
+    missing_fai_refusal(&reference_path)?;
     let mut reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
@@ -14276,6 +14579,18 @@ fn variants_in_traversal<'a>(
     intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
     input: &str,
 ) -> Result<Vec<&'a htsjdk_vcf::variant::VariantContext>, Thrown> {
+    Ok(traversal_indices(records, intervals, input)?
+        .into_iter()
+        .map(|index| &records[index])
+        .collect())
+}
+
+/// [`variants_in_traversal`] as indices into `records`, in traversal order.
+fn traversal_indices(
+    records: &[htsjdk_vcf::variant::VariantContext],
+    intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
+    input: &str,
+) -> Result<Vec<usize>, Thrown> {
     let spans: Vec<Locus> = records
         .iter()
         .map(|record| Locus {
@@ -14296,12 +14611,9 @@ fn variants_in_traversal<'a>(
     }
     Ok(gatk_engine::variant_source::traverse(&spans, intervals)
         .into_iter()
+        // `traverse` hands back references into `spans`; the offset is the index, without a scan.
         .map(|span| {
-            let index = spans
-                .iter()
-                .position(|other| std::ptr::eq(other, span))
-                .expect("a span of this list");
-            &records[index]
+            (span as *const Locus as usize - spans.as_ptr() as usize) / std::mem::size_of::<Locus>()
         })
         .collect())
 }
