@@ -7008,7 +7008,7 @@
     },
     {
       "id": "cram-output",
-      "status": "golden-pending",
+      "status": "oracle-backed",
       "needs_fixtures": true,
       "title": "what a read walker writes for an output named .cram, .sam or anything else",
       "harness": "tools/argument-conformance",
