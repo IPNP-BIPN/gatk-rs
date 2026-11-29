@@ -5666,9 +5666,7 @@ fn write_spark_indexed<'a>(
                             .map_err(|error| failed(&format!("{output}.sbi"), error))?;
                     }
                     if let (Some(indexer), Some((read, chunk))) = (&mut indexer, last.take()) {
-                        index_read(indexer, &read, chunk).map_err(|error| {
-                            failed(&format!("{output}.bai"), format!("{error:?}"))
-                        })?;
+                        index_read(indexer, header, &read, chunk);
                     }
                     stream.write_all(&encoded).map_err(io)?;
                     if indexing {
@@ -5690,8 +5688,7 @@ fn write_spark_indexed<'a>(
                     end: length << 16,
                     ..chunk
                 };
-                index_read(indexer, &read, chunk)
-                    .map_err(|error| failed(&format!("{output}.bai"), format!("{error:?}")))?;
+                index_read(indexer, header, &read, chunk);
             }
         }
         if let Some(Err(_)) = parts.peek() {
@@ -5722,20 +5719,32 @@ fn write_spark_indexed<'a>(
     Ok(())
 }
 
-/// `BAMIndexer.processAlignment` for a read `BuildBamIndex` read back. The bin is htsjdk-rs's to
-/// compute, from the positions; a read past `BIN_GENOMIC_SPAN` is its refusal.
+/// `BAMIndexer.processAlignment` for a read `BuildBamIndex` read back: bin 0 on a reference too
+/// long for the binning scheme or for a read with no start, else the read's own.
 fn index_read(
     indexer: &mut htsjdk_bam::index::BamIndexer,
+    header: &SamHeader,
     read: &BamRecord,
     chunk: htsjdk_bam::index::Chunk,
-) -> Result<(), htsjdk_bam::bin::BinError> {
+) {
+    use htsjdk_bam::bin::{compute_indexing_bin, BIN_GENOMIC_SPAN, NO_ALIGNMENT_START};
+    let too_large = usize::try_from(read.reference_index)
+        .ok()
+        .and_then(|index| header.sequences.get(index))
+        .is_some_and(|sequence| sequence.length > BIN_GENOMIC_SPAN);
+    let bin = if too_large || read.alignment_start == NO_ALIGNMENT_START {
+        0
+    } else {
+        compute_indexing_bin(read.alignment_start, read.alignment_end()).unwrap_or(0)
+    };
     indexer.process(
         read.reference_index,
         read.alignment_start,
         read.alignment_end(),
+        bin,
         read.read_unmapped(),
         chunk,
-    )
+    );
 }
 
 type Compare = fn(&BamRecord, &BamRecord) -> std::cmp::Ordering;
