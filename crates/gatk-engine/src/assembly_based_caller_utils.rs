@@ -21,8 +21,9 @@ use htsjdk_bam::tag::{Tag, TagValue};
 
 use crate::assembly_region::{AssemblyRegion, RegionError};
 use crate::clipping::{
-    clip_low_qual_ends, hard_clip_adaptor_sequence, hard_clip_soft_clipped_bases,
-    hard_clip_to_region, revert_soft_clipped_bases, ClipError, ClippingRepresentation,
+    changed, clip_low_qual_ends, clip_low_qual_ends_cow, hard_clip_adaptor_sequence_cow,
+    hard_clip_soft_clipped_bases, hard_clip_soft_clipped_bases_cow, hard_clip_to_region_cow,
+    revert_soft_clipped_bases, ClipError, ClippingRepresentation,
 };
 use crate::read;
 use crate::read_pileup::sample_name;
@@ -91,27 +92,45 @@ pub fn finalize_region(
     };
     let mut reads_to_use = Vec::new();
     let mut hard_clipped_reads_to_use = Vec::new();
-    for original in region.reads() {
+    // Each read is moved through the clips, and a clip that leaves it as it was hands it on
+    // instead of a copy; the region's reads are replaced below anyway.
+    for original in region.take_reads() {
+        let hard = if arguments.track_hardclipped_reads {
+            Some(original.clone())
+        } else {
+            None
+        };
         let unclipped = if arguments.dont_use_soft_clipped_bases
             || !(arguments.override_softclip_fragment_check
-                || read_utils::has_well_defined_fragment_size(original))
+                || read_utils::has_well_defined_fragment_size(&original))
         {
-            hard_clip_soft_clipped_bases(original, Some(header), 0)?
+            changed(hard_clip_soft_clipped_bases_cow(
+                &original,
+                Some(header),
+                0,
+            )?)
+            .unwrap_or(original)
         } else {
-            revert_soft_clipped_bases_keeping_span(original, header)?
+            revert_soft_clipped_bases_keeping_span(&original, header)?
         };
-        let read = clip_low_qual_ends(&unclipped, Some(header), min_tail_quality, tail)?;
-        if let Some(kept) = hard_clip_and_possibly_keep(region, &read, header)? {
+        let read = changed(clip_low_qual_ends_cow(
+            &unclipped,
+            Some(header),
+            min_tail_quality,
+            tail,
+        )?)
+        .unwrap_or(unclipped);
+        if let Some(kept) = hard_clip_and_possibly_keep(region, read, header)? {
             reads_to_use.push(kept);
         }
-        if arguments.track_hardclipped_reads {
+        if let Some(original) = hard {
             let hard = clip_low_qual_ends(
-                &hard_clip_soft_clipped_bases(original, Some(header), 0)?,
+                &hard_clip_soft_clipped_bases(&original, Some(header), 0)?,
                 Some(header),
                 min_tail_quality,
                 ClippingRepresentation::HardclipBases,
             )?;
-            if let Some(kept) = hard_clip_and_possibly_keep(region, &hard, header)? {
+            if let Some(kept) = hard_clip_and_possibly_keep(region, hard, header)? {
                 hard_clipped_reads_to_use.push(kept);
             }
         }
@@ -157,18 +176,20 @@ fn revert_soft_clipped_bases_keeping_span(
 /// if anything of it is left there.
 fn hard_clip_and_possibly_keep(
     region: &AssemblyRegion,
-    read: &BamRecord,
+    read: BamRecord,
     header: &SamHeader,
 ) -> Result<Option<BamRecord>, FinalizeError> {
-    if read_utils::start(read) > read_utils::end(read) || read::is_unmapped(read) {
+    if read_utils::start(&read) > read_utils::end(&read) || read::is_unmapped(&read) {
         return Ok(None);
     }
-    let adaptor_clipped = hard_clip_adaptor_sequence(read, Some(header))?;
+    let adaptor_clipped =
+        changed(hard_clip_adaptor_sequence_cow(&read, Some(header))?).unwrap_or(read);
     if adaptor_clipped.read_bases.is_empty() || adaptor_clipped.cigar.read_length() == 0 {
         return Ok(None);
     }
     let padded = region.padded_span();
-    let clipped = hard_clip_to_region(&adaptor_clipped, Some(header), padded.start, padded.end)?;
+    let clipped =
+        hard_clip_to_region_cow(&adaptor_clipped, Some(header), padded.start, padded.end)?;
     let contig = header
         .sequences
         .get(adaptor_clipped.reference_index as usize)
@@ -183,7 +204,7 @@ fn hard_clip_and_possibly_keep(
         && !clipped.read_bases.is_empty()
         && overlaps
     {
-        Ok(Some(clipped))
+        Ok(Some(changed(clipped).unwrap_or(adaptor_clipped)))
     } else {
         Ok(None)
     }

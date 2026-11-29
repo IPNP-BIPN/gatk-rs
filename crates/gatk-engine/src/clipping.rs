@@ -17,6 +17,8 @@
 //!    The reference sets the position to 1, hard-clips the overhang away, and sets it to 1 again,
 //!    because the first assignment is what makes the read's cached length right for the clip.
 
+use std::borrow::Cow;
+
 use htsjdk_bam::cigar::{Cigar, Op};
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
@@ -358,10 +360,18 @@ impl<'a> ReadClipper<'a> {
     /// it is shortened: the read shrinks as ops are applied, so the second op of a pair is
     /// interpreted against a read the first one already cut.
     pub fn clip_read(&mut self, algorithm: ClippingRepresentation) -> Result<BamRecord, ClipError> {
+        self.clip_read_cow(algorithm).map(Cow::into_owned)
+    }
+
+    /// [`ReadClipper::clip_read`], borrowing the read back when no op touched it.
+    pub fn clip_read_cow(
+        &mut self,
+        algorithm: ClippingRepresentation,
+    ) -> Result<Cow<'a, BamRecord>, ClipError> {
         if self.ops.is_empty() {
-            return Ok(self.read.clone());
+            return Ok(Cow::Borrowed(self.read));
         }
-        let mut clipped = std::borrow::Cow::Borrowed(self.read);
+        let mut clipped = Cow::Borrowed(self.read);
         for op in &self.ops {
             let read_length = clipped.read_bases.len() as i32;
             if op.start < read_length {
@@ -373,14 +383,14 @@ impl<'a> ReadClipper<'a> {
                 } else {
                     *op
                 };
-                clipped = std::borrow::Cow::Owned(fixed.apply(algorithm, &clipped, self.header)?);
+                clipped = Cow::Owned(fixed.apply(algorithm, &clipped, self.header)?);
             }
         }
         self.ops.clear();
         if clipped.read_bases.is_empty() {
-            return Ok(empty_read(&clipped));
+            return Ok(Cow::Owned(empty_read(&clipped)));
         }
-        Ok(clipped.into_owned())
+        Ok(clipped)
     }
 
     /// `ReadClipper.clipByReferenceCoordinates`: exactly one of the two bounds is `< 0`.
@@ -490,20 +500,33 @@ pub fn hard_clip_to_region(
     ref_start: i32,
     ref_stop: i32,
 ) -> Result<BamRecord, ClipError> {
+    hard_clip_to_region_cow(read, header, ref_start, ref_stop).map(Cow::into_owned)
+}
+
+/// [`hard_clip_to_region`], borrowing the read back when it lies inside the region.
+pub fn hard_clip_to_region_cow<'a>(
+    read: &'a BamRecord,
+    header: Option<&SamHeader>,
+    ref_start: i32,
+    ref_stop: i32,
+) -> Result<Cow<'a, BamRecord>, ClipError> {
     let alignment_start = read_utils::start(read);
     let alignment_stop = read_utils::end(read);
     if alignment_start <= ref_stop && alignment_stop >= ref_start {
         if alignment_start < ref_start && alignment_stop > ref_stop {
             hard_clip_both_ends_by_reference_coordinates(read, header, ref_start - 1, ref_stop + 1)
+                .map(Cow::Owned)
         } else if alignment_start < ref_start {
             hard_clip_by_reference_coordinates_left_tail(read, header, ref_start - 1)
+                .map(Cow::Owned)
         } else if alignment_stop > ref_stop {
             hard_clip_by_reference_coordinates_right_tail(read, header, ref_stop + 1)
+                .map(Cow::Owned)
         } else {
-            Ok(read.clone())
+            Ok(Cow::Borrowed(read))
         }
     } else {
-        Ok(empty_read(read))
+        Ok(Cow::Owned(empty_read(read)))
     }
 }
 
@@ -531,8 +554,18 @@ pub fn clip_low_qual_ends(
     low_qual: u8,
     algorithm: ClippingRepresentation,
 ) -> Result<BamRecord, ClipError> {
+    clip_low_qual_ends_cow(read, header, low_qual, algorithm).map(Cow::into_owned)
+}
+
+/// [`clip_low_qual_ends`], borrowing the read back when no end is clipped.
+pub fn clip_low_qual_ends_cow<'a>(
+    read: &'a BamRecord,
+    header: Option<&'a SamHeader>,
+    low_qual: u8,
+    algorithm: ClippingRepresentation,
+) -> Result<Cow<'a, BamRecord>, ClipError> {
     if read.read_bases.is_empty() {
-        return Ok(read.clone());
+        return Ok(Cow::Borrowed(read));
     }
     // The length is the read's, and the qualities are indexed with it: a read whose qualities are
     // absent has an empty array, and `getBaseQuality` runs past its end rather than answering.
@@ -558,7 +591,7 @@ pub fn clip_low_qual_ends(
         }
     }
     if left > right {
-        return Ok(empty_read(read));
+        return Ok(Cow::Owned(empty_read(read)));
     }
     let mut clipper = ReadClipper::new(read, header);
     if right < read_length - 1 {
@@ -573,7 +606,7 @@ pub fn clip_low_qual_ends(
             stop: left - 1,
         });
     }
-    clipper.clip_read(algorithm)
+    clipper.clip_read_cow(algorithm)
 }
 
 /// `ReadClipper.hardClipSoftClippedBases`, with `clipExtraBases` as the reference's
@@ -594,8 +627,17 @@ pub fn hard_clip_soft_clipped_bases(
     header: Option<&SamHeader>,
     extra_bases_to_clip: i32,
 ) -> Result<BamRecord, ClipError> {
+    hard_clip_soft_clipped_bases_cow(read, header, extra_bases_to_clip).map(Cow::into_owned)
+}
+
+/// [`hard_clip_soft_clipped_bases`], borrowing the read back when it has no soft clip.
+pub fn hard_clip_soft_clipped_bases_cow<'a>(
+    read: &'a BamRecord,
+    header: Option<&'a SamHeader>,
+    extra_bases_to_clip: i32,
+) -> Result<Cow<'a, BamRecord>, ClipError> {
     if read.read_bases.is_empty() {
-        return Ok(read.clone());
+        return Ok(Cow::Borrowed(read));
     }
 
     let mut read_index = 0i32;
@@ -633,7 +675,7 @@ pub fn hard_clip_soft_clipped_bases(
             stop: cut_left + extra_bases_to_clip,
         });
     }
-    clipper.clip_read(ClippingRepresentation::HardclipBases)
+    clipper.clip_read_cow(ClippingRepresentation::HardclipBases)
 }
 
 /// `ReadClipper.hardClipAdaptorSequence`.
@@ -646,16 +688,33 @@ pub fn hard_clip_adaptor_sequence(
     read: &BamRecord,
     header: Option<&SamHeader>,
 ) -> Result<BamRecord, ClipError> {
+    hard_clip_adaptor_sequence_cow(read, header).map(Cow::into_owned)
+}
+
+/// [`hard_clip_adaptor_sequence`], borrowing the read back when it is left untouched.
+pub fn hard_clip_adaptor_sequence_cow<'a>(
+    read: &'a BamRecord,
+    header: Option<&SamHeader>,
+) -> Result<Cow<'a, BamRecord>, ClipError> {
     let Some(boundary) = read_utils::adaptor_boundary(read) else {
-        return Ok(read.clone());
+        return Ok(Cow::Borrowed(read));
     };
     if !read_utils::is_inside_read(read, boundary) {
-        return Ok(read.clone());
+        return Ok(Cow::Borrowed(read));
     }
     if read::is_reverse_strand(read) {
-        hard_clip_by_reference_coordinates_left_tail(read, header, boundary)
+        hard_clip_by_reference_coordinates_left_tail(read, header, boundary).map(Cow::Owned)
     } else {
-        hard_clip_by_reference_coordinates_right_tail(read, header, boundary)
+        hard_clip_by_reference_coordinates_right_tail(read, header, boundary).map(Cow::Owned)
+    }
+}
+
+/// The owned read a `*_cow` clip gave, or `None` when it gave its input back unchanged, so the
+/// caller can keep the read it already owns instead of a copy.
+pub fn changed(clipped: Cow<'_, BamRecord>) -> Option<BamRecord> {
+    match clipped {
+        Cow::Owned(read) => Some(read),
+        Cow::Borrowed(_) => None,
     }
 }
 
