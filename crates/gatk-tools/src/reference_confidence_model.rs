@@ -113,7 +113,9 @@ pub fn calculate_ref_confidence(
     let partition = vec![Some(sample.to_string())];
     let states = ReadStateManager::new(partition.clone(), DownsamplingInfo::NONE)
         .map_err(|e| runtime(format!("{e:?}")))?;
-    let contexts = locus_iterator::contexts(
+    // `getPileupsOverReference`: the iterator is walked lazily, in step with the span's positions,
+    // and left where the span ends.
+    let mut contexts = locus_iterator::Contexts::new(
         reads,
         partition,
         header,
@@ -122,10 +124,15 @@ pub fn calculate_ref_confidence(
             include_ns: false,
         },
         states,
-    )
-    .map_err(|e| runtime(format!("{e:?}")))?;
-    // The span's contexts come in position order, so one cursor walks them with the positions.
-    let mut next_context = 0usize;
+        &|_| true,
+    );
+    let mut advance = || {
+        contexts
+            .next()
+            .transpose()
+            .map_err(|e| runtime(format!("{e:?}")))
+    };
+    let mut next = advance()?;
 
     let global_ref_offset = span.start - padded_start;
     let mut memo = Memo::new(ploidy);
@@ -141,14 +148,14 @@ pub fn calculate_ref_confidence(
             });
             continue;
         }
-        while contexts
-            .get(next_context)
+        while next
+            .as_ref()
             .is_some_and(|context| context.contig != span.contig || context.position < position)
         {
-            next_context += 1;
+            next = advance()?;
         }
-        let pileup = contexts
-            .get(next_context)
+        let pileup = next
+            .as_ref()
             .filter(|context| context.position == position)
             .map_or(&empty, |context| &context.pileup.elements);
         if let Some(somatic) = somatic {
