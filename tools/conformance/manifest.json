@@ -8766,7 +8766,7 @@
     },
     {
       "id": "port-limitations",
-      "status": "golden-pending",
+      "status": "oracle-backed",
       "needs_fixtures": true,
       "title": "what GATK does with what the port used to refuse as its own limitation",
       "harness": "tools/argument-conformance",
