@@ -342,6 +342,17 @@ impl ReadGroupCovariate {
         self.key_for_read_group(value)
     }
 
+    /// The key [`ReadGroupCovariate::record_values`] writes at every position, and its refusal.
+    pub fn key_for_read(
+        &self,
+        record: &BamRecord,
+        header: &SamHeader,
+    ) -> Result<i32, CovariateError> {
+        let group =
+            read_group::resolve(record, header).ok_or(CovariateError::NoReadGroupInHeader)?;
+        Ok(self.key_for_read_group(&ReadGroupCovariate::read_group_identifier(group)))
+    }
+
     pub fn maximum_key_value(&self) -> i32 {
         self.lookup.len() as i32 - 1
     }
@@ -527,6 +538,31 @@ impl ContextCovariate {
 
     /// `formatKey`: `None` for -1, which the reference spells as a Java null and never writes to a
     /// report.
+    /// The mismatch keys [`ContextCovariate::record_values`] writes, by read offset, into `keys`
+    /// (zero where it writes none), and its refusal: a counting pass without the indel tables reads
+    /// no other key.
+    pub fn substitution_keys(
+        &self,
+        record: &BamRecord,
+        header: Option<&SamHeader>,
+        keys: &mut Vec<i32>,
+    ) -> Result<(), CovariateError> {
+        let stranded_clipped_bases = self.stranded_clipped_bytes(record, header)?;
+        let context_at_each_cycle = read_context_at_each_position(
+            &stranded_clipped_bases,
+            self.mismatches_context_size,
+            self.mismatches_key_mask,
+        );
+        keys.clear();
+        keys.resize(record.read_bases.len(), 0);
+        let negative_strand = read::is_reverse_strand(record);
+        let length = stranded_clipped_bases.len();
+        for (i, context_key) in context_at_each_cycle.iter().enumerate() {
+            keys[stranded_offset(negative_strand, i, length)] = *context_key;
+        }
+        Ok(())
+    }
+
     pub fn format_key(&self, key: i32) -> Result<Option<String>, CovariateError> {
         if key == -1 {
             return Ok(None);
@@ -726,6 +762,26 @@ impl CycleCovariate {
 
     pub fn key_from_value(&self, cycle: i32) -> Result<i32, CovariateError> {
         key_from_cycle(cycle, self.maximum_cycle_value)
+    }
+
+    /// The substitution keys [`CycleCovariate::record_values`] writes, by read offset, into
+    /// `keys`, and its refusal at the same base: a counting pass without the indel tables reads no
+    /// other key, and an indel key is refused only where the substitution key at the same base is.
+    pub fn substitution_keys(
+        &self,
+        record: &BamRecord,
+        keys: &mut Vec<i32>,
+    ) -> Result<(), CovariateError> {
+        keys.clear();
+        for i in 0..record.read_bases.len() {
+            keys.push(cycle_key(
+                i as i32,
+                record,
+                false,
+                self.maximum_cycle_value,
+            )?);
+        }
+        Ok(())
     }
 
     pub fn maximum_key_value(&self) -> i32 {

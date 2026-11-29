@@ -77,7 +77,7 @@ pub const MAX_GATK_USABLE_Q_SCORE: i32 = 40;
 pub const MAX_REASONABLE_Q_SCORE: i32 = 60;
 
 /// See the module note. The constant, not the number the comment beside it names.
-const MULTIPLIER: f64 = 100_000.0;
+pub(crate) const MULTIPLIER: f64 = 100_000.0;
 
 /// One error and one non-error observation, added so a datum with no errors is not quality
 /// infinity.
@@ -333,6 +333,23 @@ impl RecalDatum {
             reported_quality: reported_quality as f64,
             empirical_quality: UNINITIALIZED_EMPIRICAL_QUALITY,
         })
+    }
+
+    /// A datum from counts already kept as this one keeps them, the mismatches multiplied by
+    /// [`MULTIPLIER`]: what the counting pass's flat cells hold. Not a reference method; the counts
+    /// come from [`RecalDatum::new`] and [`RecalDatum::increment`]'s own arithmetic, unchecked as
+    /// that is.
+    pub(crate) fn from_scaled_counts(
+        num_observations: i64,
+        scaled_mismatches: f64,
+        reported_quality: i8,
+    ) -> RecalDatum {
+        RecalDatum {
+            num_observations,
+            num_mismatches: scaled_mismatches,
+            reported_quality: reported_quality as f64,
+            empirical_quality: UNINITIALIZED_EMPIRICAL_QUALITY,
+        }
     }
 
     /// `combine(other)`: add another datum's counts in and re-estimate the reported quality.
