@@ -296,7 +296,9 @@ pub fn rewrite_to<E>(
             }
         }
     });
-    let written = write_bam_file(path, header, rewritten, create_index, level, deflater);
+    // shortcut: always hashed, as these tools did before `write_bam_file` learnt to skip it; pass
+    // `--create-output-bam-md5` down if the hash shows in a rewrite tool's profile.
+    let written = write_bam_file(path, header, rewritten, create_index, level, deflater, true);
     match (written, refusal) {
         (Err(_), Some(error)) => Err(RewriteError::Refusal(error)),
         (Err(error), None) => Err(RewriteError::Traversal(error)),
@@ -383,7 +385,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), whole);
-        assert_eq!(written.md5, crate::gather_bam_files::md5_file(&whole));
+        assert_eq!(written.md5, Some(crate::gather_bam_files::md5_file(&whole)));
     }
 
     #[test]

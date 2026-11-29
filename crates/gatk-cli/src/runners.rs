@@ -14064,7 +14064,7 @@ fn write_bam_companions(
     written: gatk_tools::sam_output::Written,
 ) -> Result<Option<String>, Thrown> {
     if let Some(bai) = written.index {
-        let companion = std::path::Path::new(output).with_extension("bai");
+        let companion = bai_companion(output);
         std::fs::write(&companion, bai).map_err(|error| {
             Thrown::non_user(
                 PORT_FAILURE,
@@ -14072,9 +14072,9 @@ fn write_bam_companions(
             )
         })?;
     }
-    if flag(parser, "create-output-bam-md5") {
+    if let (true, Some(md5)) = (flag(parser, "create-output-bam-md5"), written.md5) {
         let digest = format!("{output}.md5");
-        std::fs::write(&digest, written.md5).map_err(|error| {
+        std::fs::write(&digest, md5).map_err(|error| {
             Thrown::non_user(PORT_FAILURE, format!("could not write {digest}: {error}"))
         })?;
     }
@@ -14698,18 +14698,19 @@ pub fn callable_loci(parser: &Parser) -> Outcome {
     let filter = read_filter(parser, &filters, &header)?;
     // `getTraversalIntervals()`: the user's intervals, or every interval of the reference.
     // `hasUserSuppliedIntervals`: `-L unmapped` alone is an EMPTY list of intervals, not none.
-    let requested: Vec<gatk_engine::interval::SimpleInterval> = if intervals.is_empty() && !source.traverses_unmapped() {
-        known
-            .sequences
-            .iter()
-            .map(|sequence| {
-                gatk_engine::interval::SimpleInterval::new(&sequence.name, 1, sequence.length)
-                    .expect("a contig length is at least one")
-            })
-            .collect()
-    } else {
-        intervals.clone()
-    };
+    let requested: Vec<gatk_engine::interval::SimpleInterval> =
+        if intervals.is_empty() && !source.traverses_unmapped() {
+            known
+                .sequences
+                .iter()
+                .map(|sequence| {
+                    gatk_engine::interval::SimpleInterval::new(&sequence.name, 1, sequence.length)
+                        .expect("a contig length is at least one")
+                })
+                .collect()
+        } else {
+            intervals.clone()
+        };
     let thresholds = gatk_tools::callable_loci::Arguments {
         max_low_mapq: number_or(parser, "max-low-mapq", 1),
         min_mapping_quality: number_or(parser, "min-mapping-quality", 10),

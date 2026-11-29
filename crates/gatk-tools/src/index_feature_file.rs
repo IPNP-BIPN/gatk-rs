@@ -57,7 +57,7 @@
 // `VCFCodec.decodeLoc` and `BEDCodec.decodeLoc` are the codec's rather than this tool's, and two
 // tools reach them now, so they live in [`crate::feature_codec`]. They are re-exported here
 // because a caller that indexes a file names this module, not the codec.
-pub use crate::feature_codec::{codec_for, features, feature_of_line, Codec};
+pub use crate::feature_codec::{codec_for, feature_of_line, features, Codec};
 
 use htsjdk_bgzf::read::BgzfReader;
 use htsjdk_bgzf::{vfp, Deflater};
