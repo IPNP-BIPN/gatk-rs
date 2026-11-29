@@ -2184,6 +2184,13 @@ impl OnTheFlyIndex {
         }
     }
 
+    /// Whole lines, one or more, as a writer hands its text over.
+    pub(crate) fn add_text(&mut self, text: &str) {
+        for line in text.split_inclusive('\n') {
+            self.add_line(line);
+        }
+    }
+
     /// One line of the file, its newline included.
     pub(crate) fn add_line(&mut self, line: &str) {
         use htsjdk_tribble::index_write::Feature;
@@ -2208,6 +2215,7 @@ impl OnTheFlyIndex {
                     );
                 }
             }
+            self.at += line.len() as i64;
         }
         self.at += line.len() as i64;
     }
@@ -18653,9 +18661,9 @@ fn write_variant_companions(
 /// The output is written beside itself and renamed into place by [`finish`](Self::finish), so a
 /// run refused part way leaves none, as the whole-text writer did. A `.vcf.gz` is tabix indexed as
 /// it is written, at the pointer the BGZF stream reports before each record, which is what
-/// `IndexingVariantContextWriter` does. The rest of what the whole-text path does -- the shards of
-/// `--max-variants-per-shard`, an MD5, a `.idx`, and a tabix the records' order refuses -- is that
-/// path's, over the file read back.
+/// `IndexingVariantContextWriter` does, and a text file's `.idx` is built from each line as it is
+/// written. The rest of what the whole-text path does -- the shards of `--max-variants-per-shard`,
+/// an MD5, and a tabix the records' order refuses -- is that path's, over the file read back.
 pub(crate) struct VariantStreamWriter {
     output: String,
     sink: VariantSink,
@@ -18667,6 +18675,9 @@ pub(crate) struct VariantStreamWriter {
     /// A Picard writer refuses an unordered tabix before it writes a byte, so a tabix the records
     /// could not stream leaves no output and the caller writes the whole text instead.
     refuse_unstreamed_tabix: bool,
+    /// A text file's `.idx`, fed as the file is written, and the header's contig lines it lists
+    /// when no dictionary is given.
+    tribble: Option<(OnTheFlyIndex, Vec<(String, i32)>)>,
     line: String,
     _partial: PartialFile,
 }
@@ -18780,6 +18791,10 @@ impl VariantStreamWriter {
                 VariantSink::Plain(file)
             }
         };
+        let tribble = (create_index
+            && matches!(sink, VariantSink::Plain(_))
+            && index_feature_file::index_kind(output) != index_feature_file::IndexKind::Tabix)
+            .then(|| (OnTheFlyIndex::new(), header_dictionary(header)));
         let mut writer = VariantStreamWriter {
             output: output.to_string(),
             sink,
@@ -18788,6 +18803,7 @@ impl VariantStreamWriter {
             create_md5,
             index_dictionary: None,
             refuse_unstreamed_tabix: false,
+            tribble,
             line: String::new(),
             _partial: partial,
         };
@@ -18796,6 +18812,9 @@ impl VariantStreamWriter {
     }
 
     fn write_text(&mut self, text: &str) -> Result<(), Thrown> {
+        if let Some((index, _)) = &mut self.tribble {
+            index.add_text(text);
+        }
         let written = match &mut self.sink {
             VariantSink::Plain(file) => std::io::Write::write_all(file, text.as_bytes()),
             VariantSink::Bgzf(writer) => std::io::Write::write_all(writer, text.as_bytes()),
@@ -18875,10 +18894,10 @@ impl VariantStreamWriter {
         std::fs::rename(&self._partial.0, output).map_err(failed)?;
 
         let streamed = self.tabix.filter(|tabix| !tabix.failed);
-        let index_from_file = self.create_index && streamed.is_none();
+        let index_from_file = self.create_index && streamed.is_none() && self.tribble.is_none();
         if self.create_md5 || index_from_file {
-            // shortcut: an MD5, a `.idx` or a refused tabix read the whole output back, as the
-            // whole-text writer held it; stream them too when a large run asks for one.
+            // shortcut: an MD5 or a refused tabix read the whole output back, as the whole-text
+            // writer held it; stream them too when a large run asks for one.
             let bytes = std::fs::read(output).map_err(failed)?;
             let text = if output.ends_with(".gz") || output.ends_with(".bgz") {
                 String::from_utf8_lossy(
@@ -18896,8 +18915,20 @@ impl VariantStreamWriter {
                 &bytes,
                 index_from_file,
                 self.create_md5,
-                self.index_dictionary,
+                self.index_dictionary.clone(),
             )?;
+        }
+        if let Some((index, contigs)) = self.tribble {
+            let dictionary = self.index_dictionary.as_deref().unwrap_or(&contigs);
+            let size = std::fs::metadata(output).map_err(failed)?.len() as i64;
+            let index = index.finish(dictionary, output, size, modified_millis(output));
+            let companion = index_feature_file::default_output(output);
+            std::fs::write(&companion, index).map_err(|error| {
+                Thrown::non_user(
+                    PORT_FAILURE,
+                    format!("could not write {companion}: {error}"),
+                )
+            })?;
         }
         if let Some(tabix) = streamed {
             let (level, deflater) = output_compression(parser);
