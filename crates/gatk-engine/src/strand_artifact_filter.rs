@@ -676,4 +676,30 @@ mod tests {
             "and yet the prior moved"
         );
     }
+
+    /// A strand table deeper than sixty-one reads on a strand is answered: `binomialCoefficient`
+    /// is exact past `n = 61` in Commons Math, and chr20 at 30x has strand depths of 62 to 66.
+    #[test]
+    fn a_strand_deeper_than_sixty_one_reads_is_answered() {
+        for depth in 62..=70 {
+            let alt = depth / 3;
+            let table = parse_strand_bias_table(&format!(
+                "{},{}|{alt},{}",
+                depth - alt,
+                depth - alt - 1,
+                alt + 1
+            ))
+            .expect("parsed");
+            let steps = calculate_artifact_probabilities(
+                &table,
+                &[0],
+                INITIAL_STRAND_ARTIFACT_PRIOR,
+                INITIAL_ALPHA_STRAND,
+                INITIAL_BETA_STRAND,
+            )
+            .unwrap_or_else(|error| panic!("a strand depth of {depth}: {error:?}"));
+            let probability = error_probabilities(&steps)[0];
+            assert!((0.0..=1.0).contains(&probability), "{depth}: {probability}");
+        }
+    }
 }
