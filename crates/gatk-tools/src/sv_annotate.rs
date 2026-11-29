@@ -179,9 +179,7 @@ pub enum AnnotateError {
         end: i32,
     },
     /// `Integer.parseInt` on a BED header row, which the argument documentation asks for.
-    NumberFormat {
-        text: String,
-    },
+    NumberFormat { text: String },
 }
 
 impl AnnotateError {

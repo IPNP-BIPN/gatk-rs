@@ -162,89 +162,48 @@ pub struct ComplexEventInterval {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SvRecordError {
     /// `Utils.validate(!alleles.isEmpty(), ...)`.
-    MissingAltAllele {
-        id: String,
-    },
+    MissingAltAllele { id: String },
     /// More than one alternate that is not the `<DEL>`/`<DUP>` pair of a CNV.
-    MultiallelicNotSupported {
-        id: String,
-    },
+    MultiallelicNotSupported { id: String },
     /// A single alternate that is not symbolic, which names no record.
     ExpectedSymbolicAllele,
     /// A symbolic alternate whose name is no type.
-    NoValidType {
-        id: String,
-    },
+    NoValidType { id: String },
     /// A `CPX_TYPE` outside the map. See the module documentation for why this message cannot
     /// match.
-    InvalidComplexSubtype {
-        subtype: String,
-    },
+    InvalidComplexSubtype { subtype: String },
     /// A `CPX_INTERVALS` entry with no `_`.
-    ComplexIntervalFormat {
-        entry: String,
-    },
+    ComplexIntervalFormat { entry: String },
     /// A `CPX_INTERVALS` entry whose type is no constant.
-    ComplexIntervalType {
-        name: String,
-    },
+    ComplexIntervalType { name: String },
     /// A `CPX_INTERVALS` entry off the dictionary, printed as `SimpleInterval.toString()`.
-    ComplexIntervalOffDictionary {
-        interval: String,
-    },
+    ComplexIntervalOffDictionary { interval: String },
     /// A `CPX_INTERVALS` entry `new SimpleInterval(String)` does not parse.
-    ComplexIntervalUnparseable {
-        message: String,
-    },
+    ComplexIntervalUnparseable { message: String },
     /// `getAlgorithms`: no `ALGORITHMS` key at all.
-    MissingAlgorithms {
-        id: String,
-    },
+    MissingAlgorithms { id: String },
     /// `EvidenceTypes.valueOf` on an `EVIDENCE` entry the enum does not name.
-    UnknownEvidence {
-        name: String,
-    },
+    UnknownEvidence { name: String },
     /// `getStrands`: a `STRANDS` value that is not two characters long.
-    StrandsLength {
-        id: String,
-    },
+    StrandsLength { id: String },
     /// `getStrands`: a first character that is neither `+` nor `-`.
-    StartStrand {
-        id: String,
-    },
+    StartStrand { id: String },
     /// `getStrands`: a second character that is neither `+` nor `-`.
-    EndStrand {
-        id: String,
-    },
+    EndStrand { id: String },
     /// `getLength`: no `SVLEN` key on a type that reads it.
-    MissingLength {
-        id: String,
-    },
+    MissingLength { id: String },
     /// `getLength`: an `SVLEN` below `-1`, refused by `Utils.validate`.
-    NegativeLength {
-        id: String,
-    },
+    NegativeLength { id: String },
     /// `getAttributeAsInt` on a value `Integer.valueOf` refuses.
-    NotAnInteger {
-        text: String,
-    },
+    NotAnInteger { text: String },
     /// A BND or CTX without both `CHR2` and `END2`, the only refusal that is a `UserException`.
-    MissingSecondBreakpoint {
-        id: String,
-    },
+    MissingSecondBreakpoint { id: String },
     /// `validatePosition`: a breakpoint on a contig the dictionary does not name.
-    ContigNotInDictionary {
-        contig: String,
-    },
+    ContigNotInDictionary { contig: String },
     /// `validatePosition`: a breakpoint outside `[1, length]`.
-    InvalidPosition {
-        contig: String,
-        position: i32,
-    },
+    InvalidPosition { contig: String, position: i32 },
     /// `validateCoordinates`: the second breakpoint sorts before the first.
-    EndPrecedesStart {
-        id: String,
-    },
+    EndPrecedesStart { id: String },
 }
 
 impl SvRecordError {
