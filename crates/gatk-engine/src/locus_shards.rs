@@ -51,11 +51,22 @@ pub fn end_of_shard(shard_index: i32, shard_size: i32) -> i32 {
 /// `None` is the `IllegalArgumentException` the reference throws when either contig is absent from
 /// the dictionary: the comparison is refused rather than answered with an arbitrary order.
 pub fn compare_contigs(left: &str, right: &str, header: &SamHeader) -> Option<std::cmp::Ordering> {
+    // A traversal asks about the same contig over and over: the last answer is tried first, and
+    // kept only when that sequence has the name (a header's names are unique).
+    thread_local! {
+        static LAST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
     let index = |contig: &str| {
-        header
+        let last = LAST.get();
+        if header.sequences.get(last).is_some_and(|s| s.name == contig) {
+            return Some(last);
+        }
+        let found = header
             .sequences
             .iter()
-            .position(|sequence| sequence.name == contig)
+            .position(|sequence| sequence.name == contig)?;
+        LAST.set(found);
+        Some(found)
     };
     let left_index = index(left)?;
     let right_index = index(right)?;

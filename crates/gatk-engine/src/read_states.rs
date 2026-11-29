@@ -71,6 +71,10 @@ pub enum ReadStateError {
 pub struct ReadState<'a> {
     pub read: &'a BamRecord,
     pub machine: AlignmentStateMachine<'a>,
+    /// What `isBaseInsideAdaptor` reads of the read at every locus, which depends on the read
+    /// only: its adaptor boundary when that counts (`None` when it cannot be computed or the
+    /// fragment is longer than the adaptor size), and its strand.
+    pub adaptor: Option<(i32, bool)>,
 }
 
 /// `PerSampleReadStateManager`, with the leveling downsampler it levels a deep sample with.
@@ -325,7 +329,11 @@ impl<'a> ReadStateManager<'a> {
                     // Dropped in silence: a read that is all insertions and soft clips never
                     // reaches any pileup, and upstream calls that a todo rather than an error.
                     Ok(None) => continue,
-                    Ok(Some(_)) => states.push(ReadState { read, machine }),
+                    Ok(Some(_)) => states.push(ReadState {
+                        read,
+                        machine,
+                        adaptor: crate::locus_iterator::adaptor_of(read),
+                    }),
                     Err(error) => return Err(ReadStateError::Malformed(error)),
                 }
             }

@@ -52,6 +52,16 @@ pub fn is_base_inside_adaptor(read: &BamRecord, position: i32) -> bool {
     }
 }
 
+/// [`is_base_inside_adaptor`]'s two guards and boundary, once per read: the boundary and the
+/// strand, or `None` when no base of the read is inside an adaptor.
+pub fn adaptor_of(read: &BamRecord) -> Option<(i32, bool)> {
+    let boundary = read_utils::adaptor_boundary(read)?;
+    if read.inferred_insert_size > DEFAULT_ADAPTOR_SIZE {
+        return None;
+    }
+    Some((boundary, crate::read::is_reverse_strand(read)))
+}
+
 /// `AlignmentContext`: a locus and its pileup.
 pub struct AlignmentContext<'a> {
     pub contig: String,
@@ -171,7 +181,14 @@ impl<'a, 'h> Contexts<'a, 'h> {
                         continue;
                     }
                     let position = location.map(|(_, p)| p).unwrap_or(0);
-                    if is_base_inside_adaptor(state.read, position) {
+                    let inside = state.adaptor.is_some_and(|(boundary, reverse)| {
+                        if reverse {
+                            position <= boundary
+                        } else {
+                            position >= boundary
+                        }
+                    });
+                    if inside {
                         continue;
                     }
                     // Second exclusion: a D is dropped only for a read the adaptor test let
