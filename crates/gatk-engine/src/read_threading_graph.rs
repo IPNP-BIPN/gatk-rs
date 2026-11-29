@@ -32,7 +32,9 @@
 //! k-mer of a sequence is never its threading start. Both are the reference's behaviour.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashSet};
+
+use crate::fx_hash::{FxHashMap, FxHashSet};
 
 mod dangling_ends;
 pub mod junction_trees;
@@ -168,8 +170,8 @@ pub struct ReadThreadingGraph {
     /// `kmerToVertexMap`, a `LinkedHashMap`: the entries in insertion order (`None` once removed),
     /// and an index into them.
     kmer_entries: Vec<Option<(Vec<u8>, usize)>>,
-    kmer_index: HashMap<Vec<u8>, usize>,
-    non_unique: HashSet<Vec<u8>>,
+    kmer_index: FxHashMap<Vec<u8>, usize>,
+    non_unique: FxHashSet<Vec<u8>>,
     reference_path: Option<Vec<usize>>,
     ref_source: Option<Vec<u8>>,
     start_only_at_existing_vertex: bool,
@@ -205,8 +207,8 @@ impl ReadThreadingGraph {
             incoming: Vec::new(),
             pending: Vec::new(),
             kmer_entries: Vec::new(),
-            kmer_index: HashMap::new(),
-            non_unique: HashSet::new(),
+            kmer_index: FxHashMap::default(),
+            non_unique: FxHashSet::default(),
             reference_path: None,
             ref_source: None,
             start_only_at_existing_vertex: false,
@@ -300,7 +302,7 @@ impl ReadThreadingGraph {
     }
 
     /// `getNonUniqueKmers()`.
-    pub fn non_unique_kmers(&self) -> &HashSet<Vec<u8>> {
+    pub fn non_unique_kmers(&self) -> &FxHashSet<Vec<u8>> {
         &self.non_unique
     }
 
@@ -407,13 +409,15 @@ impl ReadThreadingGraph {
     }
 
     /// `determineNonUniques`: every k-mer seen twice within any one pending sequence.
-    fn determine_non_uniques(&self) -> HashSet<Vec<u8>> {
+    fn determine_non_uniques(&self) -> FxHashSet<Vec<u8>> {
         let k = self.kmer_size;
-        let mut non_unique = HashSet::new();
+        let mut non_unique = FxHashSet::default();
+        // One set for every sequence, cleared between them: it keeps its buckets.
+        let mut seen = FxHashSet::default();
         for (_, sequences) in &self.pending {
             for sequence in sequences {
                 // `determineNonUniqueKmers` starts at 0, not at `start`.
-                let mut seen = HashSet::new();
+                seen.clear();
                 if sequence.stop >= k {
                     for i in 0..=sequence.stop - k {
                         let kmer = &sequence.sequence[i..i + k];

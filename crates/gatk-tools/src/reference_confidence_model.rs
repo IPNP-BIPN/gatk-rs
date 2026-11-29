@@ -16,7 +16,7 @@
 //! array that counts soft clips but never fills them, so a read with both a soft clip and an
 //! indel ends in zero bytes.
 
-use std::collections::HashMap;
+use gatk_engine::fx_hash::FxHashMap;
 
 use gatk_engine::genotype_likelihood_calculator::gls_to_pls;
 use gatk_engine::interval::SimpleInterval;
@@ -124,15 +124,11 @@ pub fn calculate_ref_confidence(
         states,
     )
     .map_err(|e| runtime(format!("{e:?}")))?;
-    let by_position: HashMap<i32, usize> = contexts
-        .iter()
-        .enumerate()
-        .filter(|(_, context)| context.contig == span.contig)
-        .map(|(index, context)| (context.position, index))
-        .collect();
+    // The span's contexts come in position order, so one cursor walks them with the positions.
+    let mut next_context = 0usize;
 
     let global_ref_offset = span.start - padded_start;
-    let mut cache: HashMap<usize, Vec<bool>> = HashMap::new();
+    let mut memo = Memo::new(ploidy);
     let mut results = Vec::with_capacity(span.end as usize - span.start as usize + 1);
     let empty: Vec<PileupElement<'_>> = Vec::new();
     for position in span.start..=span.end {
@@ -145,10 +141,16 @@ pub fn calculate_ref_confidence(
             });
             continue;
         }
-        let pileup = by_position
-            .get(&position)
-            .map(|&index| &contexts[index].pileup.elements)
-            .unwrap_or(&empty);
+        while contexts
+            .get(next_context)
+            .is_some_and(|context| context.contig != span.contig || context.position < position)
+        {
+            next_context += 1;
+        }
+        let pileup = contexts
+            .get(next_context)
+            .filter(|context| context.position == position)
+            .map_or(&empty, |context| &context.pileup.elements);
         if let Some(somatic) = somatic {
             let ref_base = ref_bases[(offset + global_ref_offset) as usize];
             results.push(somatic_reference_confidence_context(
@@ -172,7 +174,7 @@ pub fn calculate_ref_confidence(
             position,
             offset,
             arguments,
-            &mut cache,
+            &mut memo,
         )?;
         results.push(match population {
             Some(priors) => priors.apply(&block).map_err(runtime)?,
@@ -222,14 +224,14 @@ fn reference_confidence_context(
     position: i32,
     offset: i32,
     arguments: &RefConfidenceArguments,
-    cache: &mut HashMap<usize, Vec<bool>>,
+    memo: &mut Memo,
 ) -> Result<VariantContext, EngineError> {
     let ref_offset = (offset + global_ref_offset) as usize;
     let ref_base = ref_bases[ref_offset];
-    let result = ref_vs_any(ploidy, pileup, position, ref_base, arguments)?;
+    let result = ref_vs_any(ploidy, pileup, position, ref_base, arguments, memo)?;
 
     let ref_allele = Allele::create(&[ref_base], true).map_err(|e| runtime(e.to_string()))?;
-    let non_ref = Allele::from_str("<NON_REF>", false).expect("a symbolic allele");
+    let non_ref = memo.non_ref.clone();
     let mut vc = VariantContext::new(
         contig,
         i64::from(position),
@@ -252,9 +254,13 @@ fn reference_confidence_context(
         ref_offset,
         ref_bases,
         arguments.indel_informative_depth_indel_size,
-        cache,
+        &mut memo.informative,
     );
-    let indel = indel_likelihoods(ploidy, informative.min(MAX_N_INDEL_INFORMATIVE_READS));
+    let indel = memo.indel[informative.min(MAX_N_INDEL_INFORMATIVE_READS)]
+        .get_or_insert_with(|| {
+            indel_likelihoods(ploidy, informative.min(MAX_N_INDEL_INFORMATIVE_READS))
+        })
+        .clone();
     let worst = if gq_log10_from_likelihoods(0, &indel) > gq_log10_from_likelihoods(0, &capped) {
         indel
     } else {
@@ -321,6 +327,32 @@ fn somatic_reference_confidence_context(
     Ok(vc)
 }
 
+/// What every base of one `calculateRefConfidence` call shares: the per-read indel bitsets, the
+/// constants `calcGenotypeLikelihoodsOfRefVsAny` recomputes per base, and `getIndelPLs` per read
+/// count, each computed once by the reference's own functions, so with the same bits.
+struct Memo {
+    informative: FxHashMap<usize, Vec<bool>>,
+    log10_ploidy: f64,
+    log10_one_third: f64,
+    // `log10(i)` and `log10(j)` per element in the reference.
+    log10_counts: Vec<f64>,
+    indel: Vec<Option<Vec<f64>>>,
+    non_ref: Allele,
+}
+
+impl Memo {
+    fn new(ploidy: usize) -> Self {
+        Memo {
+            informative: FxHashMap::default(),
+            log10_ploidy: jmath::math::log10(ploidy as f64),
+            log10_one_third: -jmath::math::log10(3.0),
+            log10_counts: (0..=ploidy).map(|k| jmath::math::log10(k as f64)).collect(),
+            indel: vec![None; MAX_N_INDEL_INFORMATIVE_READS + 1],
+            non_ref: Allele::from_str("<NON_REF>", false).expect("a symbolic allele"),
+        }
+    }
+}
+
 /// `RefVsAnyResult`: the likelihoods and the two depths.
 struct RefVsAny {
     likelihoods: Vec<f64>,
@@ -335,12 +367,11 @@ fn ref_vs_any(
     position: i32,
     ref_base: u8,
     arguments: &RefConfidenceArguments,
+    memo: &Memo,
 ) -> Result<RefVsAny, EngineError> {
     let count = ploidy + 1;
-    let log10_ploidy = jmath::math::log10(ploidy as f64);
-    let log10_one_third = -jmath::math::log10(3.0);
-    // `log10(i)` and `log10(j)` per element in the reference; the same values, computed once.
-    let log10_counts: Vec<f64> = (0..count).map(|k| jmath::math::log10(k as f64)).collect();
+    let (log10_ploidy, log10_one_third) = (memo.log10_ploidy, memo.log10_one_third);
+    let log10_counts = &memo.log10_counts;
     let mut result = RefVsAny {
         likelihoods: vec![0.0; count],
         ref_depth: 0,
@@ -453,7 +484,7 @@ fn reads_with_no_plausible_indels(
     ref_offset: usize,
     ref_bases: &[u8],
     max_indel_size: usize,
-    cache: &mut HashMap<usize, Vec<bool>>,
+    cache: &mut FxHashMap<usize, Vec<bool>>,
 ) -> usize {
     let mut informative = 0usize;
     for element in pileup {
