@@ -612,33 +612,52 @@ impl BaseRecalibrationEngine {
         scratch: &mut Scratch,
     ) -> Result<(), EngineError> {
         let covariates = &self.covariates;
-        // The key is the read's `RG` tag looked up in the header, so the last one is kept.
+        // The key is the read's `RG` tag looked up in the header: each header group's key is kept.
         let tag = read.tags.iter().find_map(|(tag, value)| match value {
             htsjdk_bam::tag::TagValue::Str(text) if tag.name() == *b"RG" => Some(text.as_str()),
             _ => None,
         });
-        let cached = match (&scratch.read_group, tag) {
-            (Some((seen, name, key)), Some(tag)) if std::ptr::eq(*seen, header) && name == tag => {
-                Some(*key)
-            }
-            _ => None,
-        };
-        let read_group = match cached {
+        if !scratch
+            .read_groups
+            .as_ref()
+            .is_some_and(|(seen, _)| std::ptr::eq(*seen, header))
+        {
+            let keys = header
+                .read_groups
+                .iter()
+                .map(|group| {
+                    covariates.read_group.key_from_value(
+                        &crate::covariates::ReadGroupCovariate::read_group_identifier(group),
+                    )
+                })
+                .collect();
+            scratch.read_groups = Some((header as *const SamHeader, keys));
+        }
+        let known = scratch.read_groups.as_ref().and_then(|(_, keys)| {
+            let tag = tag?;
+            // `read_group::resolve`'s own search: the first group of that ID.
+            let index = header
+                .read_groups
+                .iter()
+                .position(|group| group.id == tag)?;
+            Some(keys[index])
+        });
+        let read_group = match known {
             Some(key) => key,
-            None => {
-                let key = covariates
-                    .read_group
-                    .key_for_read(read, header)
-                    .map_err(EngineError::Covariate)?;
-                if let Some(tag) = tag {
-                    scratch.read_group = Some((header as *const SamHeader, tag.to_string(), key));
-                }
-                key
-            }
+            // No group of that ID, or no `RG` string: the covariate's own refusal.
+            None => covariates
+                .read_group
+                .key_for_read(read, header)
+                .map_err(EngineError::Covariate)?,
         };
         covariates
             .context
-            .substitution_keys(read, Some(header), &mut scratch.context)
+            .substitution_keys(
+                read,
+                Some(header),
+                &mut scratch.context_buffers,
+                &mut scratch.context,
+            )
             .map_err(EngineError::Covariate)?;
         covariates
             .cycle
@@ -979,9 +998,10 @@ struct Scratch {
     is_deletion: Vec<i32>,
     skip: Vec<bool>,
     context: Vec<i32>,
+    context_buffers: crate::covariates::ContextScratch,
     cycle: Vec<i32>,
-    /// The header, `RG` tag and read group key of the last read whose key was looked up.
-    read_group: Option<(*const SamHeader, String, i32)>,
+    /// A header and the read group key of each of its `@RG` lines, in its order.
+    read_groups: Option<(*const SamHeader, Vec<i32>)>,
 }
 
 /// A read's errors by event: the marks themselves when the BAQ array is flat, which is what
