@@ -581,11 +581,11 @@ impl BlockCombiner {
         {
             self.emit_current_block();
         }
-        let g = vc.genotypes[0].clone();
+        let g = &vc.genotypes[0];
         let hom_ref_like = g.is_hom_ref()
             || (g.is_no_call() && g.pl.as_ref().is_some_and(|pl| pl.first() == Some(&0)));
         if hom_ref_like && vc.alleles.len() == 2 && vc.alleles.iter().any(is_non_ref) {
-            if let Some(band) = self.add_hom_ref_site(&vc, &g)? {
+            if let Some(band) = self.add_hom_ref_site(&vc, g)? {
                 self.to_output.push(band);
             }
         } else {
@@ -726,7 +726,7 @@ impl ReblockingWriter {
             Some(_) => {}
         }
         let mut new_block = vc.clone();
-        let g = vc.genotypes[0].clone();
+        let g = &vc.genotypes[0];
         let hom_ref = is_hom_ref_reblocking(&g);
         if hom_ref && vc.start <= self.vcf_output_end {
             if vc.stop <= self.vcf_output_end {
@@ -1199,11 +1199,11 @@ impl SomaticBlockCombiner {
         {
             self.emit_current_block();
         }
-        let g = vc.genotypes[0].clone();
+        let g = &vc.genotypes[0];
         let hom_ref_like = g.is_hom_ref()
             || (g.is_no_call() && g.pl.as_ref().is_some_and(|pl| pl.first() == Some(&0)));
         if hom_ref_like && vc.alleles.len() == 2 && vc.alleles.iter().any(is_non_ref) {
-            if let Some(band) = self.add_hom_ref_site(&vc, &g)? {
+            if let Some(band) = self.add_hom_ref_site(&vc, g)? {
                 self.to_output.push(band);
             }
         } else {

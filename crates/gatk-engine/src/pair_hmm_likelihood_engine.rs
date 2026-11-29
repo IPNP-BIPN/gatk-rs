@@ -35,7 +35,7 @@ use crate::clipping::{hard_clip_soft_clipped_bases_cow, ClipError};
 use crate::dragstr::{dragstr_impute, DragstrError, DragstrParams};
 use crate::gpu;
 use crate::haplotype::Haplotype;
-use crate::pair_hmm::{fast_round, reads_likelihoods_given_haplotype_log10, HmmRead};
+use crate::pair_hmm::{fast_round, reads_likelihoods_given_haplotypes_log10, HmmRead};
 use crate::read_utils::{base_deletion_qualities, base_insertion_qualities};
 use crate::tsv_table::java_double_to_string;
 
@@ -349,13 +349,13 @@ impl PairHmmLikelihoodEngine {
             };
             // Otherwise one haplotype at a time against every read: the same bits as one pair at
             // a time.
-            if device.is_none() {
-                for (a, haplotype) in haplotype_bases.iter().enumerate() {
-                    reads_likelihoods_given_haplotype_log10(
-                        haplotype,
-                        &hmm_reads,
-                        &mut sample_values[a][..hmm_reads.len()],
-                    );
+            if device.is_none() && !hmm_reads.is_empty() {
+                let views: Vec<&[u8]> = haplotype_bases.iter().map(Vec::as_slice).collect();
+                let mut flat = vec![0.0; views.len() * hmm_reads.len()];
+                reads_likelihoods_given_haplotypes_log10(&views, &hmm_reads, &mut flat);
+                for (values, answers) in sample_values.iter_mut().zip(flat.chunks(hmm_reads.len()))
+                {
+                    values[..hmm_reads.len()].copy_from_slice(answers);
                 }
             }
             // The checks and the results file in the reference's order: read by read.
