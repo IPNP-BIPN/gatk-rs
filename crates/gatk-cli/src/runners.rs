@@ -14987,7 +14987,7 @@ pub fn reblock_gvcf(parser: &Parser) -> Outcome {
     // HaplotypeCaller engine queries: here `initializeFeatures` opens it, refusing what it cannot
     // read, and nothing reads a record.
     if let Some(path) = argument(parser, "population-callset") {
-        feature_variants(&path)?;
+        open_feature_input(&path)?;
     }
 
     let inputs = multi_variant::feature_inputs(parser);
@@ -15358,7 +15358,7 @@ pub fn gnarly_genotyper(parser: &Parser) -> Outcome {
     // HaplotypeCaller engine queries: here `initializeFeatures` opens it, refusing what it cannot
     // read, and nothing reads a record.
     if let Some(path) = argument(parser, "population-callset") {
-        feature_variants(&path)?;
+        open_feature_input(&path)?;
     }
     let VariantWalkerStart {
         input,
