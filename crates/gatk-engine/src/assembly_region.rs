@@ -307,6 +307,11 @@ impl AssemblyRegion {
     }
 
     /// `AssemblyRegion.clearReads()`, which clears **both** lists.
+    /// The reads, moved out: the region is left with none, as after [`Self::clear_reads`].
+    pub fn take_reads(&mut self) -> Vec<BamRecord> {
+        std::mem::take(&mut self.reads)
+    }
+
     pub fn clear_reads(&mut self) {
         self.reads.clear();
         self.hard_clipped_pileup_reads.clear();
