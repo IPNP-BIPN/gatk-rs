@@ -235,7 +235,7 @@ fn reference_confidence_context(
 ) -> Result<VariantContext, EngineError> {
     let ref_offset = (offset + global_ref_offset) as usize;
     let ref_base = ref_bases[ref_offset];
-    let result = ref_vs_any(ploidy, pileup, position, ref_base, arguments, memo)?;
+    let result = ref_vs_any(ploidy, pileup, position, ref_base, arguments, &mut *memo)?;
 
     let ref_allele = Allele::create(&[ref_base], true).map_err(|e| runtime(e.to_string()))?;
     let non_ref = memo.non_ref.clone();
@@ -339,10 +339,7 @@ fn somatic_reference_confidence_context(
 /// count, each computed once by the reference's own functions, so with the same bits.
 struct Memo {
     informative: FxHashMap<usize, Vec<bool>>,
-    log10_ploidy: f64,
-    log10_one_third: f64,
-    // `log10(i)` and `log10(j)` per element in the reference.
-    log10_counts: Vec<f64>,
+    terms: RefVsAnyTerms,
     indel: Vec<Option<Vec<f64>>>,
     non_ref: Allele,
 }
@@ -351,12 +348,73 @@ impl Memo {
     fn new(ploidy: usize) -> Self {
         Memo {
             informative: FxHashMap::default(),
-            log10_ploidy: jmath::math::log10(ploidy as f64),
-            log10_one_third: -jmath::math::log10(3.0),
-            log10_counts: (0..=ploidy).map(|k| jmath::math::log10(k as f64)).collect(),
+            terms: RefVsAnyTerms::new(ploidy),
             indel: vec![None; MAX_N_INDEL_INFORMATIVE_READS + 1],
             non_ref: Allele::from_str("<NON_REF>", false).expect("a symbolic allele"),
         }
+    }
+}
+
+/// What one pileup element adds to each genotype's likelihood in
+/// `calcGenotypeLikelihoodsOfRefVsAny`: `refLikelihood + log10(ploidy)` to hom-ref,
+/// `approximateLog10SumLog10(refLikelihood + log10(j), nonRefLikelihood + log10(i))` to each mixed
+/// genotype and `nonRefLikelihood + log10(ploidy)` to hom-non-ref. Those depend on the element's
+/// quality and on whether it is an alternate only, so each is computed once, by the reference's
+/// own expressions, the first time it is asked for.
+pub(crate) struct RefVsAnyTerms {
+    count: usize,
+    pub(crate) log10_ploidy: f64,
+    log10_one_third: f64,
+    // `log10(i)` and `log10(j)` per element in the reference.
+    log10_counts: Vec<f64>,
+    /// `count` terms per (quality, alternate), and whether they are filled yet.
+    values: Vec<f64>,
+    filled: Vec<bool>,
+}
+
+impl RefVsAnyTerms {
+    pub(crate) fn new(ploidy: usize) -> Self {
+        let count = ploidy + 1;
+        RefVsAnyTerms {
+            count,
+            log10_ploidy: jmath::math::log10(ploidy as f64),
+            log10_one_third: -jmath::math::log10(3.0),
+            log10_counts: (0..count).map(|k| jmath::math::log10(k as f64)).collect(),
+            values: vec![0.0; 512 * count],
+            filled: vec![false; 512],
+        }
+    }
+
+    pub(crate) fn get(&mut self, qual: u8, is_alt: bool) -> &[f64] {
+        let key = usize::from(qual) * 2 + usize::from(is_alt);
+        let count = self.count;
+        let terms = &mut self.values[key * count..(key + 1) * count];
+        if !self.filled[key] {
+            self.filled[key] = true;
+            let qual_to_error_log10 = f64::from(qual) * -0.1;
+            let (reference, non_ref) = if is_alt {
+                (
+                    qual_to_error_log10 + self.log10_one_third,
+                    qual_to_prob_log10(qual),
+                )
+            } else {
+                (
+                    qual_to_prob_log10(qual),
+                    qual_to_error_log10 + self.log10_one_third,
+                )
+            };
+            terms[0] = reference + self.log10_ploidy;
+            terms[count - 1] = non_ref + self.log10_ploidy;
+            let mut j = count as i64 - 2;
+            for (i, slot) in terms.iter_mut().enumerate().take(count - 1).skip(1) {
+                *slot = approximate_log10_sum_log10(
+                    reference + self.log10_counts[j as usize],
+                    non_ref + self.log10_counts[i],
+                );
+                j -= 1;
+            }
+        }
+        terms
     }
 }
 
@@ -374,11 +432,10 @@ fn ref_vs_any(
     position: i32,
     ref_base: u8,
     arguments: &RefConfidenceArguments,
-    memo: &Memo,
+    memo: &mut Memo,
 ) -> Result<RefVsAny, EngineError> {
     let count = ploidy + 1;
-    let (log10_ploidy, log10_one_third) = (memo.log10_ploidy, memo.log10_one_third);
-    let log10_counts = &memo.log10_counts;
+    let log10_ploidy = memo.terms.log10_ploidy;
     let mut result = RefVsAny {
         likelihoods: vec![0.0; count],
         ref_depth: 0,
@@ -412,35 +469,17 @@ fn ref_vs_any(
         read_count += 1;
         // `isAltAfterAssembly`.
         let is_alt = element.base() != ref_base || element.is_deletion();
-        let qual_to_error_log10 = f64::from(qual) * -0.1;
-        let (reference, non_ref) = if is_alt {
+        if is_alt {
             result.non_ref_depth += 1;
-            (
-                qual_to_error_log10 + log10_one_third,
-                qual_to_prob_log10(qual),
-            )
         } else {
             result.ref_depth += 1;
-            (
-                qual_to_prob_log10(qual),
-                qual_to_error_log10 + log10_one_third,
-            )
-        };
-        result.likelihoods[0] += reference + log10_ploidy;
-        result.likelihoods[count - 1] += non_ref + log10_ploidy;
-        let mut j = count as i64 - 2;
-        for (i, slot) in result
+        }
+        for (slot, term) in result
             .likelihoods
             .iter_mut()
-            .enumerate()
-            .take(count - 1)
-            .skip(1)
+            .zip(memo.terms.get(qual, is_alt))
         {
-            *slot += approximate_log10_sum_log10(
-                reference + log10_counts[j as usize],
-                non_ref + log10_counts[i],
-            );
-            j -= 1;
+            *slot += term;
         }
     }
     let denominator = read_count as f64 * log10_ploidy;

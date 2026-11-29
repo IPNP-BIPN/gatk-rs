@@ -19,9 +19,7 @@
 use gatk_engine::allele_frequency_calculator::{AlleleFrequencyCalculator, Priors};
 use gatk_engine::locus_iterator::AlignmentContext;
 use gatk_engine::math_utils::{max_element_index, qual_to_prob};
-use gatk_engine::pair_hmm::approximate_log10_sum_log10;
 use gatk_engine::pileup::PileupElement;
-use gatk_engine::qual_quantizer::qual_to_prob_log10;
 use gatk_engine::read_pileup::ReadPileup;
 use htsjdk_bam::cigar::Op;
 use htsjdk_bam::header::SamHeader;
@@ -130,11 +128,8 @@ pub struct ActiveRegionEvaluator {
     calculator: AlleleFrequencyCalculator,
     engine: GenotypingEngine,
     samples: Vec<String>,
-    // What `calcGenotypeLikelihoodsOfRefVsAny` recomputes at every locus: `log10(ploidy)`,
-    // `-log10(3)` and `log10(k)` for `k` up to the ploidy, by the same function.
-    log10_ploidy: f64,
-    log10_one_third: f64,
-    log10_counts: Vec<f64>,
+    // What each pileup element adds to each genotype, per quality and alternate-ness.
+    terms: crate::reference_confidence_model::RefVsAnyTerms,
 }
 
 impl ActiveRegionEvaluator {
@@ -175,9 +170,7 @@ impl ActiveRegionEvaluator {
             calculator,
             engine,
             samples,
-            log10_ploidy: jmath::math::log10(ploidy as f64),
-            log10_one_third: -jmath::math::log10(3.0),
-            log10_counts: (0..=ploidy).map(|k| jmath::math::log10(k as f64)).collect(),
+            terms: crate::reference_confidence_model::RefVsAnyTerms::new(ploidy),
         }
     }
 
@@ -302,14 +295,13 @@ impl ActiveRegionEvaluator {
     /// `calcGenotypeLikelihoodsOfRefVsAny(ploidy, pileup, refBase, minBaseQual, hqSoftClips,
     /// false, activeRegionAltMultiplier)`.
     fn ref_vs_any_likelihoods(
-        &self,
+        &mut self,
         pileup: &ReadPileup<'_>,
         ref_base: u8,
         soft_clips: &mut RunningAverage,
     ) -> Vec<f64> {
         let count = self.ploidy + 1;
-        let (log10_ploidy, log10_one_third) = (self.log10_ploidy, self.log10_one_third);
-        let log10_counts = &self.log10_counts;
+        let log10_ploidy = self.terms.log10_ploidy;
         let mut likelihoods = vec![0.0; count];
         let mut read_count = 0usize;
         for element in &pileup.elements {
@@ -325,33 +317,13 @@ impl ActiveRegionEvaluator {
             }
             read_count += 1;
             let is_alt = is_alt_before_assembly(element, ref_base);
-            let qual_to_error_log10 = f64::from(qual) * -0.1;
-            let (reference, non_ref) = if is_alt {
-                (
-                    qual_to_error_log10 + log10_one_third,
-                    qual_to_prob_log10(qual),
-                )
-            } else {
-                (
-                    qual_to_prob_log10(qual),
-                    qual_to_error_log10 + log10_one_third,
-                )
-            };
             let weight = if is_alt {
                 self.arguments.active_region_alt_multiplier
             } else {
                 1.0
             };
-            likelihoods[0] += weight * (reference + log10_ploidy);
-            likelihoods[count - 1] += weight * (non_ref + log10_ploidy);
-            let mut j = count as i64 - 2;
-            for (i, slot) in likelihoods.iter_mut().enumerate().take(count - 1).skip(1) {
-                *slot += weight
-                    * approximate_log10_sum_log10(
-                        reference + log10_counts[j as usize],
-                        non_ref + log10_counts[i],
-                    );
-                j -= 1;
+            for (slot, term) in likelihoods.iter_mut().zip(self.terms.get(qual, is_alt)) {
+                *slot += weight * term;
             }
             if is_alt && element.is_next_to_soft_clip() {
                 soft_clips.add(f64::from(count_high_quality_soft_clips(
