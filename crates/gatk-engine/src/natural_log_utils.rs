@@ -51,6 +51,23 @@ use jmath::strict_math::exp;
 
 use crate::math_utils::max_element_index;
 
+/// Java's `Math.exp`, chosen per target at compile time.
+///
+/// On aarch64 HotSpot has no `exp` intrinsic, so `Math.exp` is fdlibm, which
+/// [`jmath::strict_math::exp`] reproduces bit for bit (0 of 2,000,000 inputs differ). On x86-64
+/// it is the HotSpot `dexp` stub, which nothing here transcribes (decision 0014), so the host
+/// libm stays: it is ~1 ulp off on about 0.24% of inputs. Never dispatch on runtime CPU features.
+#[cfg(target_arch = "aarch64")]
+pub fn java_math_exp(x: f64) -> f64 {
+    exp(x)
+}
+
+/// Java's `Math.exp`, chosen per target at compile time: see the aarch64 definition.
+#[cfg(not(target_arch = "aarch64"))]
+pub fn java_math_exp(x: f64) -> f64 {
+    x.exp()
+}
+
 /// `LOG_ONE_HALF`, which is `Math.log(0.5)` and not a literal.
 pub fn log_one_half() -> f64 {
     log(0.5)
@@ -143,7 +160,9 @@ pub fn normalize_from_log_to_linear_space(array: &[f64]) -> Result<Vec<f64>, Non
     normalize_log(array, false)
 }
 
-/// [`normalize_from_log_to_linear_space`] through the **host** libm's `exp` instead of fdlibm's.
+/// [`normalize_from_log_to_linear_space`] through [`java_math_exp`] instead of fdlibm's `exp`.
+///
+/// That is fdlibm on aarch64 (exact against Java there) and the host libm on x86-64.
 ///
 /// The reference's `Math.exp` is a HotSpot intrinsic neither function reproduces (decisions 0014
 /// and 0025), so which stand-in a call site takes is a measurement, not a principle, exactly as
@@ -155,12 +174,11 @@ pub fn normalize_from_log_to_linear_space(array: &[f64]) -> Result<Vec<f64>, Non
 ///
 /// The measurement is x86-64's, where the host is glibc. Elsewhere the host is another libm (Apple's
 /// on aarch64) that is no closer to the intrinsic, and `SomaticClusteringModel`'s `one-alt-learned`
-/// row drifts 136 ulps through it, past the 90 it stays within on fdlibm, so off x86-64 this is
-/// fdlibm's `exp`.
+/// row drifts 136 ulps through it, past the 90 it stays within on fdlibm, which aarch64 takes here.
 pub fn normalize_from_log_to_linear_space_host_exp(
     array: &[f64],
 ) -> Result<Vec<f64>, NonFiniteSum> {
-    normalize_log_with(array, false, host_exp)
+    normalize_log_with(array, false, java_math_exp)
 }
 
 /// The `exp` every "host `exp`" call site takes: glibc's on x86-64, where each was measured closer

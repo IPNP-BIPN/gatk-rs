@@ -15,7 +15,7 @@
  "crates/gatk-engine/src/mann_whitney.rs": 1,
  "crates/gatk-engine/src/math_utils.rs": 2,
  "crates/gatk-engine/src/mutect_engine.rs": 1,
- "crates/gatk-engine/src/natural_log_utils.rs": 8,
+ "crates/gatk-engine/src/natural_log_utils.rs": 9,
  "crates/gatk-engine/src/pair_hmm.rs": 9,
  "crates/gatk-engine/src/recal_datum.rs": 3,
  "crates/gatk-engine/src/singular_value_decomposition.rs": 1,
