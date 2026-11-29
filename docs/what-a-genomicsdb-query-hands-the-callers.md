@@ -72,8 +72,6 @@ SelectVariants, whose genotype arguments are the defaults), with a `BadInput`.
 
 ## What the port refuses, in its own words
 
-* `--genomicsdb-use-bcf-codec`: the stream is then BCF read by `BCF2Codec`, whose records were
-  measured to differ from the VCF codec's and were not reproduced.
 * a workspace that is not on a local file system (`gendb.gs://`, `gendb.s3://`, ...);
 * an array with more than one fragment, which is what several import batches write: the native
   read merges fragments, and that merge was not measured;
