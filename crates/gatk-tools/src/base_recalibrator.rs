@@ -227,13 +227,14 @@ fn count_here<R: std::borrow::Borrow<BamRecord>>(
 ) -> Result<BaseRecalibrationEngine, BaseRecalibratorError> {
     let mut engine = BaseRecalibrationEngine::new(arguments.clone(), header)
         .map_err(BaseRecalibratorError::Engine)?;
+    let mut overlapping = Vec::new();
     for record in records {
         let record = record?;
         let record = record.borrow();
         let bases = fetched.of(record, header, contig_bases)?;
-        let overlapping = known_sites.overlapping(record, header);
+        known_sites.overlapping(record, header, &mut overlapping);
         engine
-            .process_read_in(record, header, &bases.view(), &overlapping)
+            .process_read_spans(record, header, &bases.view(), &overlapping)
             .map_err(BaseRecalibratorError::Engine)?;
     }
     Ok(engine)
@@ -275,6 +276,7 @@ fn count_on_threads<R: std::borrow::Borrow<BamRecord> + Send>(
                     let mut engine = BaseRecalibrationEngine::new(arguments.clone(), header)
                         .expect("the engine above was built from the same arguments");
                     let mut failed = None;
+                    let mut overlapping = Vec::new();
                     for items in batches {
                         // After a failure the lane is drained, not closed, so the traversal never
                         // blocks on it.
@@ -283,10 +285,13 @@ fn count_on_threads<R: std::borrow::Borrow<BamRecord> + Send>(
                         }
                         for (position, record, bases) in items {
                             let record = record.borrow();
-                            let overlapping = known_sites.overlapping(record, header);
-                            if let Err(error) =
-                                engine.process_read_in(record, header, &bases.view(), &overlapping)
-                            {
+                            known_sites.overlapping(record, header, &mut overlapping);
+                            if let Err(error) = engine.process_read_spans(
+                                record,
+                                header,
+                                &bases.view(),
+                                &overlapping,
+                            ) {
                                 failed = Some((position, BaseRecalibratorError::Engine(error)));
                                 break;
                             }
@@ -525,48 +530,61 @@ impl KnownSites {
     /// `new SimpleInterval(read)`, its aligned span, which is the walker's `FeatureContext` and
     /// `JoinReadsWithVariants`' query alike. A site in a soft clip alone is not one of them, and a
     /// read whose span is no valid interval is handed none. The engine ORs them into one mask, so
-    /// their order does not matter.
+    /// their order does not matter. They are all on the read's contig, so `out` holds their
+    /// `(start, end)` only.
     fn overlapping(
         &self,
         record: &BamRecord,
         header: &htsjdk_bam::header::SamHeader,
-    ) -> Vec<SimpleInterval> {
+        out: &mut Vec<(i32, i32)>,
+    ) {
+        out.clear();
         let Some(contig) = usize::try_from(record.reference_index)
             .ok()
             .and_then(|index| header.sequences.get(index))
         else {
-            return Vec::new();
+            return;
         };
         let start = record.alignment_start;
         let end = record.alignment_end();
         if start < 1 || end < start {
-            return Vec::new();
+            return;
         }
-        self.in_span(&contig.name, start, end)
+        self.spans_in(&contig.name, start, end, out);
     }
 
+    #[cfg(test)]
     fn in_span(&self, contig: &str, start: i32, end: i32) -> Vec<SimpleInterval> {
-        assert!(
-            self.sorted,
-            "the known sites are searched before they are sorted"
-        );
-        let Some(sites) = self.by_contig.get(contig) else {
-            return Vec::new();
-        };
-        let earliest = i64::from(start) - sites.longest;
-        let first = sites
-            .sites
-            .partition_point(|&(site_start, _)| i64::from(site_start) < earliest);
-        sites.sites[first..]
-            .iter()
-            .take_while(|&&(site_start, _)| site_start <= end)
-            .filter(|&&(_, site_end)| site_end >= start)
-            .map(|&(start, end)| SimpleInterval {
+        let mut spans = Vec::new();
+        self.spans_in(contig, start, end, &mut spans);
+        spans
+            .into_iter()
+            .map(|(start, end)| SimpleInterval {
                 contig: contig.to_string(),
                 start,
                 end,
             })
             .collect()
+    }
+
+    fn spans_in(&self, contig: &str, start: i32, end: i32, out: &mut Vec<(i32, i32)>) {
+        assert!(
+            self.sorted,
+            "the known sites are searched before they are sorted"
+        );
+        let Some(sites) = self.by_contig.get(contig) else {
+            return;
+        };
+        let earliest = i64::from(start) - sites.longest;
+        let first = sites
+            .sites
+            .partition_point(|&(site_start, _)| i64::from(site_start) < earliest);
+        out.extend(
+            sites.sites[first..]
+                .iter()
+                .take_while(|&&(site_start, _)| site_start <= end)
+                .filter(|&&(_, site_end)| site_end >= start),
+        );
     }
 }
 
