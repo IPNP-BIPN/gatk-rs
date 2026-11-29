@@ -387,13 +387,6 @@ impl TabixStream {
             .into_inner()
             .expect("a vector never fails to be written to"))
     }
-    write_tabix(
-        creator,
-        map.virtual_offset(map.text_length),
-        source,
-        deflater,
-        level,
-    )
 }
 
 /// [`build_tabix`] in one pass over the blocks, holding a line at a time rather than the text and
