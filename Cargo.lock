@@ -1144,6 +1144,7 @@ dependencies = [
  "fgkl-smithwaterman",
  "flate2",
  "gatk-corpus",
+ "gatk-gpu-kernels",
  "htsjdk-bam",
  "htsjdk-bgzf",
  "htsjdk-tribble",
@@ -1154,6 +1155,10 @@ dependencies = [
 
 [[package]]
 name = "gatk-fermilite"
+version = "0.1.0"
+
+[[package]]
+name = "gatk-gpu-kernels"
 version = "0.1.0"
 
 [[package]]

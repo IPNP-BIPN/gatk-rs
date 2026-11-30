@@ -1,13 +1,16 @@
 //! Milestone GPU: NVScoreVariants' convolutions on the device against `kernels::conv2d_on_host`,
 //! bit for bit, and the device's `fused` against the host's.
 //!
-//! Without `GATK_RS_GPU` these pass vacuously, which is the CPU run. With it they refuse to pass
-//! unless the device actually ran. No weights are needed: the host path is already held to the
-//! reference by `nv_score_variants_layers`, so random tensors at the models' shapes say enough.
+//! Every test holds two answers to the host's. The first is the Rust kernels of
+//! `crates/gatk-gpu-kernels` run on the host, the source a CUDA device's PTX is compiled from, so
+//! that arithmetic is checked on every run. The second is the device: without `GATK_RS_GPU` it is
+//! absent and skipped, which is the CPU run, and with it the tests refuse to pass unless the device
+//! actually ran. No weights are needed: the host path is already held to the reference by
+//! `nv_score_variants_layers`, so random tensors at the models' shapes say enough.
 
 use gatk_engine::gpu;
 use gatk_tools::nv_score_variants::kernels::{
-    conv2d_on_device, conv2d_on_host, fused, ConvWeights, Shape,
+    conv2d_on_device, conv2d_on_host, conv2d_on_host_kernels, fused, ConvWeights, Shape,
 };
 
 /// SplitMix64, so the cases are the same on every run without a dependency.
@@ -117,33 +120,45 @@ fn operands() -> (Vec<u32>, Vec<u32>, Vec<u32>) {
 fn the_device_fuses_and_adds_as_the_host_does() {
     let (a, b, c) = operands();
     for (operation, name) in [(0, "fused"), (1, "add")] {
-        let Some(device) = device_ran(gpu::f32_ops(operation, &a, &b, &c)) else {
-            return;
-        };
-        let mut wrong = 0;
-        for i in 0..a.len() {
-            let (x, y, z) = (
-                f32::from_bits(a[i]),
-                f32::from_bits(b[i]),
-                f32::from_bits(c[i]),
-            );
-            let host = if operation == 0 {
-                fused(x, y, z)
-            } else {
-                x + y
-            }
-            .to_bits();
-            if host != device[i] {
-                if wrong < 10 {
-                    eprintln!(
-                        "{name}({:08x}, {:08x}, {:08x}): host {host:08x}, device {:08x}",
-                        a[i], b[i], c[i], device[i]
-                    );
+        let answers = [
+            (
+                "the Rust kernels on the host",
+                Some(gpu::kernels_on_host::f32_ops(operation, &a, &b, &c)),
+            ),
+            (
+                "the device",
+                device_ran(gpu::f32_ops(operation, &a, &b, &c)),
+            ),
+        ];
+        for (path, answer) in answers {
+            let Some(device) = answer else {
+                continue;
+            };
+            let mut wrong = 0;
+            for i in 0..a.len() {
+                let (x, y, z) = (
+                    f32::from_bits(a[i]),
+                    f32::from_bits(b[i]),
+                    f32::from_bits(c[i]),
+                );
+                let host = if operation == 0 {
+                    fused(x, y, z)
+                } else {
+                    x + y
                 }
-                wrong += 1;
+                .to_bits();
+                if host != device[i] {
+                    if wrong < 10 {
+                        eprintln!(
+                            "{name}({:08x}, {:08x}, {:08x}): host {host:08x}, {path} {:08x}",
+                            a[i], b[i], c[i], device[i]
+                        );
+                    }
+                    wrong += 1;
+                }
             }
+            assert_eq!(wrong, 0, "{name} on {path}: {wrong} of {} differ", a.len());
         }
-        assert_eq!(wrong, 0, "{name}: {wrong} of {} differ", a.len());
     }
 }
 
@@ -164,20 +179,32 @@ fn convolve(input: Shape, outputs: usize, kernel: (usize, usize), bias_last: boo
         bias: &bias,
         bias_last,
     };
-    let Some(device) = device_ran(conv2d_on_device(&src, input, &conv)) else {
-        return;
-    };
     let (host, _) = conv2d_on_host(&src, input, &conv, 4);
-    assert_eq!(host.len(), device.len());
-    let wrong = (0..host.len())
-        .filter(|&i| host[i].to_bits() != device[i].to_bits())
-        .count();
-    assert_eq!(
-        wrong,
-        0,
-        "{input:?} -> {outputs}, kernel {kernel:?}: {wrong} of {} differ",
-        host.len()
-    );
+    let answers = [
+        (
+            "the Rust kernels on the host",
+            Some(conv2d_on_host_kernels(&src, input, &conv)),
+        ),
+        (
+            "the device",
+            device_ran(conv2d_on_device(&src, input, &conv)),
+        ),
+    ];
+    for (path, answer) in answers {
+        let Some(device) = answer else {
+            continue;
+        };
+        assert_eq!(host.len(), device.len());
+        let wrong = (0..host.len())
+            .filter(|&i| host[i].to_bits() != device[i].to_bits())
+            .count();
+        assert_eq!(
+            wrong,
+            0,
+            "{input:?} -> {outputs}, kernel {kernel:?}, on {path}: {wrong} of {} differ",
+            host.len()
+        );
+    }
 }
 
 #[test]
