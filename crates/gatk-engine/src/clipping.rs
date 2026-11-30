@@ -250,7 +250,22 @@ pub fn hard_clip_bases(
     let copy_start = if start == 0 { (stop + 1) as usize } else { 0 };
     let new_length = new_length as usize;
 
-    let mut clipped = record.clone();
+    // Everything but the bases, the qualities and the cigar, which are replaced below: copying
+    // them only to drop them was most of a clip.
+    let mut clipped = BamRecord {
+        read_name: record.read_name.clone(),
+        flags: record.flags,
+        reference_index: record.reference_index,
+        alignment_start: record.alignment_start,
+        mapping_quality: record.mapping_quality,
+        cigar: Cigar::default(),
+        mate_reference_index: record.mate_reference_index,
+        mate_alignment_start: record.mate_alignment_start,
+        inferred_insert_size: record.inferred_insert_size,
+        read_bases: Vec::new(),
+        base_qualities: Vec::new(),
+        tags: record.tags.clone(),
+    };
     hard_clip_attributes(
         &mut clipped,
         header,
