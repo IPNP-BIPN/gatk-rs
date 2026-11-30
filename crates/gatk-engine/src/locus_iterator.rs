@@ -131,6 +131,8 @@ pub struct Contexts<'a, 'h> {
     random: crate::java_random::JavaRandom,
     leveling: crate::well19937c::Well19937c,
     failed: bool,
+    /// The last contig a context was made on, its name shared with every pileup there.
+    contig: Option<(i32, std::sync::Arc<str>)>,
 }
 
 impl<'a, 'h> Contexts<'a, 'h> {
@@ -151,6 +153,7 @@ impl<'a, 'h> Contexts<'a, 'h> {
             random: crate::java_random::JavaRandom::gatk(),
             leveling: crate::well19937c::Well19937c::gatk(),
             failed: false,
+            contig: None,
         }
     }
 
@@ -208,14 +211,21 @@ impl<'a, 'h> Contexts<'a, 'h> {
 
             if !elements.is_empty() {
                 let (reference_index, position) = location.expect("elements imply a location");
-                let contig = header
-                    .sequences
-                    .get(reference_index as usize)
-                    .map(|s| s.name.clone())
-                    .unwrap_or_default();
-                let pileup = ReadPileup::new(&contig, position, elements);
+                let contig = match &self.contig {
+                    Some((index, name)) if *index == reference_index => name.clone(),
+                    _ => {
+                        let name: std::sync::Arc<str> = header
+                            .sequences
+                            .get(reference_index as usize)
+                            .map_or("", |s| s.name.as_str())
+                            .into();
+                        self.contig = Some((reference_index, name.clone()));
+                        name
+                    }
+                };
+                let pileup = ReadPileup::shared(contig.clone(), position, elements);
                 return Ok(Some(AlignmentContext {
-                    contig,
+                    contig: contig.to_string(),
                     position,
                     pileup,
                 }));
