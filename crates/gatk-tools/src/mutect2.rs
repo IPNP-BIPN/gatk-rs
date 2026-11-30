@@ -711,8 +711,21 @@ pub struct Resource {
     by_contig: std::collections::HashMap<String, (Vec<(i64, usize)>, i64)>,
 }
 
+/// A resource record as Mutect2 reads it: its locus, its alleles and its `AF`, and nothing else
+/// (no ID, filters, other INFO or genotypes), which holds a chromosome of gnomAD in a fraction of
+/// the memory.
+pub fn slim(mut vc: VariantContext) -> VariantContext {
+    vc.id = String::new();
+    vc.filters = None;
+    vc.attributes.retain(|(key, _)| key == "AF");
+    vc.attributes.shrink_to_fit();
+    vc.genotypes = Default::default();
+    vc
+}
+
 impl Resource {
     pub fn new(records: Vec<VariantContext>) -> Self {
+        let records: Vec<VariantContext> = records.into_iter().map(slim).collect();
         let mut by_contig: std::collections::HashMap<String, (Vec<(i64, usize)>, i64)> =
             std::collections::HashMap::new();
         for (at, vc) in records.iter().enumerate() {
