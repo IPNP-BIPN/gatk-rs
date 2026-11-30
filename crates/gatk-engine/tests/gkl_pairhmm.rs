@@ -491,3 +491,75 @@ fn glibc_log10_matches_libm() {
     );
     assert!(differ.is_empty());
 }
+
+type Kernel = dyn Fn(&[u8], &[HmmRead<'_>], &mut [f64]);
+
+/// Kernel time over `GKL_VECTORS_IN`: the Java kernel, then both GKL variants, best of three.
+#[test]
+#[ignore = "a timing; needs GKL_VECTORS_IN"]
+fn bench_kernels() {
+    let batches = parse(
+        &std::fs::read_to_string(std::env::var("GKL_VECTORS_IN").expect("GKL_VECTORS_IN")).unwrap(),
+    );
+    let reads: Vec<Vec<HmmRead<'_>>> = batches
+        .iter()
+        .map(|b| {
+            b.reads
+                .iter()
+                .map(|r| HmmRead {
+                    bases: &r.bases,
+                    quals: &r.q,
+                    insertion_quals: &r.i,
+                    deletion_quals: &r.d,
+                    gap_continuation: &r.c,
+                })
+                .collect()
+        })
+        .collect();
+    let cells: usize = batches
+        .iter()
+        .map(|b| {
+            b.reads.iter().map(|r| r.bases.len()).sum::<usize>()
+                * b.haps.iter().map(Vec::len).sum::<usize>()
+        })
+        .sum();
+    let time = |name: &str, run: &Kernel| {
+        let best = (0..3)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                for (batch, reads) in batches.iter().zip(&reads) {
+                    let mut out = vec![0.0; reads.len()];
+                    for hap in &batch.haps {
+                        run(hap, reads, &mut out);
+                        std::hint::black_box(&out);
+                    }
+                }
+                start.elapsed()
+            })
+            .min()
+            .unwrap();
+        eprintln!(
+            "{name}: {:.3} s, {:.3} ns/cell",
+            best.as_secs_f64(),
+            best.as_nanos() as f64 / cells as f64
+        );
+    };
+    // GKL_BENCH picks one kernel, so `/usr/bin/time -l` counts its instructions alone.
+    let only = std::env::var("GKL_BENCH").unwrap_or_default();
+    let wanted = |name: &str| only.is_empty() || only == name;
+    if wanted("java") {
+        time("java", &|h, r, o| {
+            gatk_engine::pair_hmm::reads_likelihoods_given_haplotype_log10(h, r, o)
+        });
+    }
+    if wanted("avx2") {
+        time("avx2", &|h, r, o| {
+            reads_likelihoods_given_haplotype_log10(Variant::Avx2, false, h, r, o)
+        });
+    }
+    if wanted("avx512") {
+        time("avx512", &|h, r, o| {
+            reads_likelihoods_given_haplotype_log10(Variant::Avx512, false, h, r, o)
+        });
+    }
+}
