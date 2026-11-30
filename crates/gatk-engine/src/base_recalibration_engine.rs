@@ -504,7 +504,7 @@ impl BaseRecalibrationEngine {
             // The whole read was inside the adaptor.
             return Ok(());
         }
-        no_platform_refusal(&read, header)?;
+        no_platform_refusal(read, header)?;
 
         let length = read.read_bases.len();
         // Buffers kept from read to read: the counting pass made a dozen vectors a read.
@@ -524,8 +524,8 @@ impl BaseRecalibrationEngine {
             ..
         } = &mut scratch;
         // `queryAndPrefetch(read.getContig(), read.getStart(), read.getEnd())`: the read's own span.
-        let span_start = crate::read_utils::start(&read).max(1) as usize - 1;
-        let span_end = (crate::read_utils::end(&read) as usize).min(reference.contig_length);
+        let span_start = crate::read_utils::start(read).max(1) as usize - 1;
+        let span_end = (crate::read_utils::end(read) as usize).min(reference.contig_length);
         let reference_bases = reference.slice(span_start, span_end);
         let n_errors =
             calculate_is_snp_or_indel(read, reference_bases, is_snp, is_insertion, is_deletion);
