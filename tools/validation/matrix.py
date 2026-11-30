@@ -83,11 +83,11 @@ def main(argv):
     js = jobs(args.root)
     results = []
     lines = ["# x86 validation: the port against GATK 4.7.0.0", ""]
-    lines += ["## Hosts", "", "| job | class | CPU | glibc | Java | GATK PairHMM (FASTEST_AVAILABLE) | port commit |",
-              "|---|---|---|---|---|---|---|"]
+    lines += ["## Hosts", "", "| job | class | CPU | glibc | Java | GATK PairHMM (FASTEST_AVAILABLE) | glibc log10 vs port's | port commit |",
+              "|---|---|---|---|---|---|---|---|"]
     for name, (_, h) in js.items():
         lines.append(f"| {name} | {h['class']} | {h['cpu']} | {h['glibc']} | {h['java']} | "
-                     f"{h.get('pairhmm', '')} | {h.get('port_commit', '')} |")
+                     f"{h.get('pairhmm', '')} | {h.get('glibc_log10_vs_port', '')} | {h.get('port_commit', '')} |")
     lines += ["", "Cells: records with a difference in that field / max |Δ|. `sites` is "
               "records only in the reference / only in the other side; `GT` counts genotypes "
               "that differ.", ""]

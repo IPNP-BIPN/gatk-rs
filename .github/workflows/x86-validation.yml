@@ -117,7 +117,7 @@ jobs:
         shell: bash
         run: |
           V=$RUNNER_TEMP/v.txt; G=$OUT/gkl; mkdir -p "$G"
-          GKL_VECTORS_OUT=$V cargo test --release -p gatk-engine --test gkl_pairhmm -- --ignored write_vectors
+          GKL_VECTORS_OUT=$V cargo test --release -p gatk-engine --test gkl_pairhmm -- --ignored --exact write_vectors
           if [ "$(uname -m)" != x86_64 ]; then
             cargo test --release -p gatk-engine --test gkl_pairhmm
             exit 0
@@ -138,21 +138,46 @@ jobs:
             v=avx2; [ $k = avx512 ] && v=avx512
             digests=; [ $k = avx512 ] && digests=$G/avx512.digests
             env ${digests:+GKL_DIGESTS_OUT=$digests} GKL_VECTORS_IN=$V GKL_ORACLE_OUT=$G/$k.out GKL_VARIANT=$v \
-              cargo test --release -p gatk-engine --test gkl_pairhmm -- --ignored --nocapture against_oracle \
+              cargo test --release -p gatk-engine --test gkl_pairhmm -- --ignored --nocapture --exact against_oracle \
               2>&1 | tee "$G/$k.port.txt" || status=1
             GKL_USE_DOUBLE=1 GKL_VECTORS_IN=$V GKL_ORACLE_OUT=$G/$k.double.out GKL_VARIANT=$v \
-              cargo test --release -p gatk-engine --test gkl_pairhmm -- --ignored --nocapture against_oracle \
+              cargo test --release -p gatk-engine --test gkl_pairhmm -- --ignored --nocapture --exact against_oracle \
               2>&1 | tee "$G/$k.double.port.txt" || status=1
           done
           exit $status
+
+      # glibc's log10f and log10, hashed over every positive normal float and 2^26 sampled doubles,
+      # against the libm the port's GKL emulation uses. Recorded, not gated: glibc 2.41 and later
+      # ship a correctly rounded log10f, which can move GKL's final log10 between runner images.
+      # "gatk" is the Broad image's glibc, which GATK's GKL uses; "host" is the runner's.
+      - name: glibc log10 against the port's
+        if: hashFiles('tools/gkl-pairhmm/logchk.c') != ''
+        shell: bash
+        run: |
+          G=$OUT/gkl; mkdir -p "$G"; L=$RUNNER_TEMP/logchk
+          gcc -O1 -fno-builtin -o "$L" tools/gkl-pairhmm/logchk.c -lm
+          "$L" > "$G/glibc-host.txt"; sides="host:$(getconf GNU_LIBC_VERSION | cut -d' ' -f2)"
+          if [ "$(uname -m)" = x86_64 ] && docker run --rm -v "$RUNNER_TEMP:$RUNNER_TEMP" "$BROAD_IMAGE" "$L" > "$G/glibc-gatk.txt"; then
+            sides="$sides gatk:$(docker run --rm "$BROAD_IMAGE" getconf GNU_LIBC_VERSION | cut -d' ' -f2)"
+          fi
+          for side in $sides; do
+            s=${side%%:*}
+            if GLIBC_LOG10_HASHES=$G/glibc-$s.txt cargo test --release -p gatk-engine --test gkl_pairhmm \
+                 -- --ignored --nocapture --exact glibc_log10_matches_libm > "$G/glibc-$s.port.txt" 2>&1; then
+              r=same; else r=differs; fi
+            echo "$side $r" | tee -a "$G/glibc-log10.txt"
+          done
 
       - name: Describe the host, and check that it measured what it says
         run: |
           python3 tools/validation/host.py "$OUT" "$(git rev-parse HEAD)"
           python3 - "$OUT/host.json" gatk-env.txt <<'EOF'
-          import json, sys
+          import json, os, sys
           h = json.load(open(sys.argv[1]))
           h["gatk_glibc"], h["java"] = open(sys.argv[2]).read().splitlines()[:2]
+          log10 = os.path.join(os.path.dirname(sys.argv[1]), "gkl", "glibc-log10.txt")
+          if os.path.exists(log10):
+              h["glibc_log10_vs_port"] = ", ".join(open(log10).read().split("\n")).strip(", ")
           json.dump(h, open(sys.argv[1], "w"), indent=1)
           if h["class"] in ("x86-avx512", "x86-avx2"):
               assert "AVX-accelerated native PairHMM" in h["pairhmm"] and "not supported" not in h["pairhmm"], \
