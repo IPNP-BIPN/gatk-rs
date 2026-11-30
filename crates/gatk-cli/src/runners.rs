@@ -2360,7 +2360,6 @@ impl OnTheFlyIndex {
                     );
                 }
             }
-            self.at += line.len() as i64;
         }
         self.at += line.len() as i64;
     }
@@ -9008,12 +9007,41 @@ pub fn filter_mutect_calls(parser: &Parser) -> Outcome {
     use htsjdk_vcf::header::HeaderLine;
     use htsjdk_vcf::variant::Value;
 
+    // The records are read twice, once to learn and once to write, and held only as the filters'
+    // `Record`s in between; `-L` and a GenomicsDB workspace keep the whole text.
+    let workspace = argument(parser, "variant")
+        .is_some_and(|path| genomicsdb_query_runner::genomicsdb_path(&path).is_some());
+    let (start, stream) = if workspace {
+        (variant_walker_startup(parser, "FilterMutectCalls")?, None)
+    } else {
+        variant_walker_startup_streamed(parser, "FilterMutectCalls")?
+    };
     let VariantWalkerStart {
         input,
-        text,
+        mut text,
         intervals,
         ..
-    } = variant_walker_startup(parser, "FilterMutectCalls")?;
+    } = start;
+    let mut stream = match stream {
+        Some(stream)
+            if gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref())
+                .is_none() =>
+        {
+            Some(stream)
+        }
+        Some((mut reader, _)) => {
+            let mut line = String::new();
+            while reader
+                .next_line(&mut line)
+                .map_err(|_| not_block_compressed(&input))?
+            {
+                text.push_str(&line);
+                text.push('\n');
+            }
+            None
+        }
+        None => None,
+    };
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
@@ -9153,6 +9181,35 @@ pub fn filter_mutect_calls(parser: &Parser) -> Outcome {
         let out = write_vcf_honouring_lenient(parser, &header, &records)?;
         write_variant_output(parser, &output, &out)
     };
+    // A streamed input's records are read after the refusals the whole text reported first, so
+    // a refusal is held until the rest of the file says whether it holds an unreadable record.
+    let header_lines = stream.as_ref().map_or(0, |(_, lines)| *lines);
+    let mut streamed = stream.take().map(|(reader, lines)| {
+        crate::vcf_stream::Records::new(crate::vcf_stream::Body::Stream(reader), &file, lines)
+    });
+    let record_refusal = |error| {
+        Thrown::user(format!(
+            "{:?}",
+            htsjdk_vcf::reader::ReadError::Record(error)
+        ))
+    };
+    // The rest of a streamed input's first refusal, and whether it is the file's own (which the
+    // whole text met before any record's).
+    let unreadable = |records: &mut Option<crate::vcf_stream::Records>| -> Option<(bool, Thrown)> {
+        let mut first = None;
+        for record in records.as_mut()? {
+            match record {
+                Err(crate::vcf_stream::Failure::Read(_)) => {
+                    return Some((true, not_block_compressed(&input)))
+                }
+                Err(crate::vcf_stream::Failure::Record(error)) if first.is_none() => {
+                    first = Some((false, record_refusal(error)));
+                }
+                _ => {}
+            }
+        }
+        first
+    };
 
     // `new Mutect2FilteringEngine(...)`, after the header is written: the contamination tables,
     // the orientation priors, then (outside the two modes that drop GermlineFilter) the segments.
@@ -9160,6 +9217,9 @@ pub fn filter_mutect_calls(parser: &Parser) -> Outcome {
     let (contamination_by_sample, priors_by_sample, segments_by_sample) = match models {
         Ok(models) => models,
         Err(thrown) => {
+            if let Some((_, thrown)) = unreadable(&mut streamed) {
+                return Err(thrown);
+            }
             write_records(&[])?;
             return Err(thrown);
         }
@@ -9176,6 +9236,9 @@ pub fn filter_mutect_calls(parser: &Parser) -> Outcome {
     // after the header is written.
     let stats_path = argument(parser, "stats").unwrap_or_else(|| format!("{input}.stats"));
     let Ok(stats) = std::fs::read_to_string(&stats_path) else {
+        if let Some((_, thrown)) = unreadable(&mut streamed) {
+            return Err(thrown);
+        }
         write_records(&[])?;
         let missing = fmc::MissingStatsTable { path: stats_path };
         return Err(Thrown {
@@ -9205,7 +9268,6 @@ pub fn filter_mutect_calls(parser: &Parser) -> Outcome {
         })
         .collect();
 
-    let kept = variants_in_traversal(&file.records, intervals.as_deref(), &input)?;
     let text_of = |value: &Value| value.format().unwrap_or_default();
     let values_of = |value: &Value| -> Vec<String> {
         match value {
@@ -9237,8 +9299,8 @@ pub fn filter_mutect_calls(parser: &Parser) -> Outcome {
         })
     };
 
-    let mut records: Vec<Record> = Vec::new();
-    for variant in &kept {
+    // One input record as the filters read it; an `Err` is the orientation model's refusal.
+    let mut record_of = |variant: &htsjdk_vcf::variant::VariantContext| -> Result<Record, Thrown> {
         variant.genotypes.decode();
         let reference = variant.reference();
         let reference_length = reference.len() as i32;
@@ -9422,10 +9484,7 @@ pub fn filter_mutect_calls(parser: &Parser) -> Outcome {
                 );
                 match posterior {
                     Ok(posterior) => posteriors.push(posterior),
-                    Err(error) => {
-                        write_records(&[])?;
-                        return Err(Thrown::non_user(error.class, error.message));
-                    }
+                    Err(error) => return Err(Thrown::non_user(error.class, error.message)),
                 }
             }
             Some(posteriors)
@@ -9433,7 +9492,7 @@ pub fn filter_mutect_calls(parser: &Parser) -> Outcome {
             None
         };
         let single_int = |key: &str| ints(variant, key).and_then(|values| values.first().copied());
-        records.push(Record {
+        Ok(Record {
             start: variant.start as i32,
             reference_length,
             alternates,
@@ -9460,8 +9519,51 @@ pub fn filter_mutect_calls(parser: &Parser) -> Outcome {
             contaminations,
             minor_allele_fractions,
             read_orientation_posteriors,
-        });
-    }
+        })
+    };
+    let mut records: Vec<Record> = Vec::new();
+    let kept = match streamed {
+        None => {
+            let kept = variants_in_traversal(&file.records, intervals.as_deref(), &input)?;
+            for variant in &kept {
+                match record_of(variant) {
+                    Ok(record) => records.push(record),
+                    Err(thrown) => {
+                        write_records(&[])?;
+                        return Err(thrown);
+                    }
+                }
+            }
+            Some(kept)
+        }
+        Some(_) => {
+            while let Some(variant) = streamed.as_mut().and_then(Iterator::next) {
+                let variant = match variant {
+                    Ok(variant) => variant,
+                    Err(crate::vcf_stream::Failure::Read(_)) => {
+                        return Err(not_block_compressed(&input))
+                    }
+                    Err(crate::vcf_stream::Failure::Record(error)) => {
+                        return Err(match unreadable(&mut streamed) {
+                            Some((true, thrown)) => thrown,
+                            _ => record_refusal(error),
+                        });
+                    }
+                };
+                match record_of(&variant) {
+                    Ok(record) => records.push(record),
+                    Err(thrown) => {
+                        if let Some((_, thrown)) = unreadable(&mut streamed) {
+                            return Err(thrown);
+                        }
+                        write_records(&[])?;
+                        return Err(thrown);
+                    }
+                }
+            }
+            None
+        }
+    };
 
     let arguments = fmc::ToolArguments {
         engine,
@@ -9486,9 +9588,10 @@ pub fn filter_mutect_calls(parser: &Parser) -> Outcome {
         }
     };
 
-    let mut written = Vec::new();
-    for (variant, applied) in kept.iter().zip(&result.records) {
-        let mut out = (*variant).clone();
+    drop(records);
+    let filtered = |mut out: htsjdk_vcf::variant::VariantContext,
+                    applied: &gatk_engine::apply_filters::AppliedRecord|
+     -> htsjdk_vcf::variant::VariantContext {
         let mut filters = applied.filters.clone();
         filters.sort();
         filters.dedup();
@@ -9503,9 +9606,60 @@ pub fn filter_mutect_calls(parser: &Parser) -> Outcome {
             out.attributes
                 .push((key.clone(), Value::Int(i64::from(*quality))));
         }
-        written.push(out);
+        out
+    };
+    match kept {
+        Some(kept) => {
+            let written: Vec<_> = kept
+                .iter()
+                .zip(&result.records)
+                .map(|(variant, applied)| filtered((*variant).clone(), applied))
+                .collect();
+            write_records(&written)?;
+        }
+        None => {
+            // The second reading: the same records, in the same order, written as they come.
+            let (_, mut reader) = open_feature_stream(&input)?;
+            let (_, lines) = reader
+                .read_header()
+                .map_err(|_| not_block_compressed(&input))?;
+            debug_assert_eq!(lines, header_lines);
+            let mut header = header.clone();
+            let sites_only = flag(parser, "sites-only-vcf-output");
+            if sites_only {
+                header.samples.clear();
+            }
+            let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&header).with_missing_fields(
+                if flag(parser, "lenient") {
+                    htsjdk_vcf::encoder::MissingFields::Allow
+                } else {
+                    htsjdk_vcf::encoder::MissingFields::Refuse
+                },
+            );
+            let mut writer = VariantStreamWriter::create(parser, &output, &header.write())?;
+            let source = crate::vcf_stream::Records::new(
+                crate::vcf_stream::Body::Stream(reader),
+                &file,
+                lines,
+            );
+            let mut line = String::new();
+            for (variant, applied) in source.zip(&result.records) {
+                let variant = variant.map_err(|_| not_block_compressed(&input))?;
+                variant.genotypes.decode();
+                let mut out = filtered(variant, applied);
+                if sites_only {
+                    out.genotypes = Vec::new().into();
+                }
+                line.clear();
+                encoder
+                    .encode_into(&out, &mut line)
+                    .map_err(encode_refusal)?;
+                line.push('\n');
+                writer.write_line(&line)?;
+            }
+            writer.finish(parser)?;
+        }
     }
-    write_records(&written)?;
     let stats_output = argument(parser, "filtering-stats")
         .unwrap_or_else(|| format!("{output}.filteringStats.tsv"));
     write_file(&stats_output, result.filtering_stats.as_bytes())?;
@@ -27770,4 +27924,32 @@ pub fn structural_variant_discoverer(parser: &Parser) -> Outcome {
         )
     })?;
     Ok(None)
+}
+
+#[cfg(test)]
+mod on_the_fly_index_tests {
+    use super::OnTheFlyIndex;
+
+    /// A record line moves the next feature's offset by its own length once, as a header line
+    /// does: the merge of the two streamed writers once counted every record twice.
+    #[test]
+    fn every_line_advances_the_offset_by_its_length() {
+        let lines = [
+            "##fileformat=VCFv4.2\n",
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+            "chr1\t10\t.\tA\tC\t.\t.\t.\n",
+            "chr1\t20\t.\tAT\tA\t.\t.\tEND=21\n",
+        ];
+        let mut index = OnTheFlyIndex::new();
+        let mut written = 0;
+        for line in lines {
+            assert_eq!(index.at, written);
+            index.add_line(line);
+            written += line.len() as i64;
+        }
+        assert_eq!(index.at, written);
+        let mut whole = OnTheFlyIndex::new();
+        whole.add_text(&lines.concat());
+        assert_eq!(whole.at, written);
+    }
 }

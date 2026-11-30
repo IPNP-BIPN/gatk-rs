@@ -227,19 +227,60 @@ pub fn calculate_artifact_probabilities(
                 reverse_alt_count: reverse_alt,
             });
         } else {
-            steps.push(strand_artifact_probability(
+            steps.push(remembered_strand_artifact_probability(
                 strand_artifact_prior,
-                total_forward,
-                total_reverse,
-                forward_alt,
-                reverse_alt,
-                size,
+                [total_forward, total_reverse, forward_alt, reverse_alt, size],
                 alpha_strand,
                 beta_strand,
             )?);
         }
     }
     Ok(steps)
+}
+
+/// The E steps already computed under the current parameters, keyed by the counts and indel size.
+type EStepCache = std::cell::RefCell<([u64; 3], std::collections::HashMap<[i32; 5], EStep>)>;
+
+thread_local! {
+    static E_STEPS: EStepCache = Default::default();
+}
+
+/// [`strand_artifact_probability`], computed once per counts under one set of parameters: a filter
+/// pass asks it for every record and the accumulation asks again for the same record, and it is a
+/// pure function of its arguments, so a remembered step is the same doubles.
+fn remembered_strand_artifact_probability(
+    strand_artifact_prior: f64,
+    counts: [i32; 5],
+    alpha_strand: f64,
+    beta_strand: f64,
+) -> Result<EStep, StrandArtifactError> {
+    let parameters = [
+        strand_artifact_prior.to_bits(),
+        alpha_strand.to_bits(),
+        beta_strand.to_bits(),
+    ];
+    E_STEPS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.0 != parameters {
+            *cache = (parameters, std::collections::HashMap::new());
+        }
+        if let Some(step) = cache.1.get(&counts) {
+            return Ok(*step);
+        }
+        let [forward, reverse, forward_alt, reverse_alt, size] = counts;
+        let step = strand_artifact_probability(
+            strand_artifact_prior,
+            forward,
+            reverse,
+            forward_alt,
+            reverse_alt,
+            size,
+            alpha_strand,
+            beta_strand,
+        )?;
+        cache.1.insert(counts, step);
+        Ok(step)
+    })
 }
 
 /// `ARTIFACT_PSEUDOCOUNT`.
@@ -675,5 +716,31 @@ mod tests {
             learned.strand_artifact_prior < learn_parameters(&[]).strand_artifact_prior,
             "and yet the prior moved"
         );
+    }
+
+    /// A strand table deeper than sixty-one reads on a strand is answered: `binomialCoefficient`
+    /// is exact past `n = 61` in Commons Math, and chr20 at 30x has strand depths of 62 to 66.
+    #[test]
+    fn a_strand_deeper_than_sixty_one_reads_is_answered() {
+        for depth in 62..=70 {
+            let alt = depth / 3;
+            let table = parse_strand_bias_table(&format!(
+                "{},{}|{alt},{}",
+                depth - alt,
+                depth - alt - 1,
+                alt + 1
+            ))
+            .expect("parsed");
+            let steps = calculate_artifact_probabilities(
+                &table,
+                &[0],
+                INITIAL_STRAND_ARTIFACT_PRIOR,
+                INITIAL_ALPHA_STRAND,
+                INITIAL_BETA_STRAND,
+            )
+            .unwrap_or_else(|error| panic!("a strand depth of {depth}: {error:?}"));
+            let probability = error_probabilities(&steps)[0];
+            assert!((0.0..=1.0).contains(&probability), "{depth}: {probability}");
+        }
     }
 }
