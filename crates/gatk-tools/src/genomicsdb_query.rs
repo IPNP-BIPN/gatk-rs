@@ -1061,6 +1061,8 @@ struct Cells<'a> {
     coordinates: Option<Ints>,
     columns: Vec<Column>,
     index: u64,
+    /// This cell's bytes in each column's sequence, kept from one cell to the next.
+    ranges: Vec<(u64, u64)>,
 }
 
 impl<'a> Cells<'a> {
@@ -1083,6 +1085,7 @@ impl<'a> Cells<'a> {
                     coordinates: None,
                     columns: Vec::new(),
                     index: 0,
+                    ranges: Vec::new(),
                 })
             }
             [one] => one,
@@ -1132,6 +1135,7 @@ impl<'a> Cells<'a> {
             coordinates: Some(coordinates),
             columns,
             index: 0,
+            ranges: Vec::new(),
         })
     }
 
@@ -1155,9 +1159,8 @@ impl<'a> Cells<'a> {
             .ok_or("an array's coordinates are cut short.")?;
         let index = self.index;
         self.index += 1;
-        let mut raw: Vec<&[u8]> = Vec::with_capacity(self.columns.len());
         // Each attribute advanced once, so that the bytes of every column are this cell's.
-        let mut ranges: Vec<(usize, u64, u64)> = Vec::with_capacity(self.columns.len());
+        self.ranges.clear();
         for at in 0..self.columns.len() {
             let (start, end) = match &mut self.columns[at] {
                 Column::Fixed { width, .. } => (index * *width, (index + 1) * *width),
@@ -1185,34 +1188,37 @@ impl<'a> Cells<'a> {
                     (start as u64, end as u64)
                 }
             };
-            ranges.push((at, start, end));
+            self.ranges.push((start, end));
         }
-        for (at, start, end) in &ranges {
-            let found = match &mut self.columns[*at] {
-                Column::Fixed { bytes, .. } => bytes.range(*start, *end)?.is_some(),
-                Column::Var { bytes, .. } => bytes.range(*start, *end)?.is_some(),
+        for at in 0..self.ranges.len() {
+            let (start, end) = self.ranges[at];
+            let found = match &mut self.columns[at] {
+                Column::Fixed { bytes, .. } => bytes.range(start, end)?.is_some(),
+                Column::Var { bytes, .. } => bytes.range(start, end)?.is_some(),
             };
             if !found {
-                return Err(match &self.columns[*at] {
-                    Column::Fixed { .. } => self.short(*at),
+                return Err(match &self.columns[at] {
+                    Column::Fixed { .. } => self.short(at),
                     Column::Var { .. } => {
                         "an array's variable-length offsets run past its data.".to_string()
                     }
                 });
             }
         }
-        for (at, start, end) in &ranges {
-            let bytes = match &self.columns[*at] {
+        let (columns, ranges) = (&self.columns, &self.ranges);
+        let raw = |at: usize| -> &[u8] {
+            let bytes = match &columns[at] {
                 Column::Fixed { bytes, .. } | Column::Var { bytes, .. } => bytes,
             };
-            raw.push(&bytes.window[(start - bytes.base) as usize..(end - bytes.base) as usize]);
-        }
+            let (start, end) = ranges[at];
+            &bytes.window[(start - bytes.base) as usize..(end - bytes.base) as usize]
+        };
         let config = self.config;
         let mut end = 0;
         for (slot_index, slot) in config.slots.iter().enumerate() {
             if slot.known == Known::End {
                 end = i64::from_le_bytes(
-                    raw[slot_index]
+                    raw(slot_index)
                         .get(..8)
                         .ok_or("an END value is short.")?
                         .try_into()
@@ -1227,7 +1233,7 @@ impl<'a> Cells<'a> {
                 if slot.known == Known::End {
                     fields.push(None);
                 } else {
-                    fields.push(field_data(slot, &config.fields[slot.vid], raw[slot_index])?);
+                    fields.push(field_data(slot, &config.fields[slot.vid], raw(slot_index))?);
                 }
             }
         }
@@ -1348,29 +1354,36 @@ fn field_data(slot: &Slot, field: &VidField, bytes: &[u8]) -> Result<Option<Data
             });
     }
     let data = match field.elem() {
+        // A null value is found before anything is allocated for it.
         Elem::Int => {
-            let values: Vec<i32> = bytes
-                .as_chunks::<4>()
-                .0
+            let chunks = bytes.as_chunks::<4>().0;
+            if chunks
                 .iter()
-                .map(|chunk| i32::from_le_bytes(*chunk))
-                .collect();
-            if values.iter().all(|value| *value == NULL_INT32) {
+                .all(|chunk| i32::from_le_bytes(*chunk) == NULL_INT32)
+            {
                 return Ok(None);
             }
-            Data::Int(values)
+            Data::Int(
+                chunks
+                    .iter()
+                    .map(|chunk| i32::from_le_bytes(*chunk))
+                    .collect(),
+            )
         }
         Elem::Float => {
-            let values: Vec<u32> = bytes
-                .as_chunks::<4>()
-                .0
+            let chunks = bytes.as_chunks::<4>().0;
+            if chunks
                 .iter()
-                .map(|chunk| u32::from_le_bytes(*chunk))
-                .collect();
-            if values.iter().all(|value| *value == NULL_FLOAT32) {
+                .all(|chunk| u32::from_le_bytes(*chunk) == NULL_FLOAT32)
+            {
                 return Ok(None);
             }
-            Data::Float(values)
+            Data::Float(
+                chunks
+                    .iter()
+                    .map(|chunk| u32::from_le_bytes(*chunk))
+                    .collect(),
+            )
         }
         Elem::Char => {
             if bytes.iter().all(|value| *value == NULL_CHAR) {
