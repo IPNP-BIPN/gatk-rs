@@ -269,7 +269,8 @@ fn overlapping_pairs(
     indices: &[usize],
 ) -> Result<Vec<(usize, usize)>, FinalizeError> {
     let mut pairs = Vec::new();
-    let mut waiting: Vec<(String, usize)> = Vec::new();
+    // Keyed by name: a name waits at most once, since its second read pairs with it at once.
+    let mut waiting: crate::fx_hash::FxHashMap<&str, usize> = Default::default();
     let mut last_start = -1;
     for &i in indices {
         let read = &reads[i];
@@ -285,12 +286,11 @@ fn overlapping_pairs(
         if singleton {
             continue;
         }
-        match waiting.iter().position(|(name, _)| name == &read.read_name) {
-            Some(position) => {
-                let (_, first) = waiting.remove(position);
-                pairs.push((first, i));
+        match waiting.remove(read.read_name.as_str()) {
+            Some(first) => pairs.push((first, i)),
+            None => {
+                waiting.insert(&read.read_name, i);
             }
-            None => waiting.push((read.read_name.clone(), i)),
         }
     }
     Ok(pairs)
