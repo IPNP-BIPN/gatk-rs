@@ -99,6 +99,9 @@ pub enum Failure {
     Read(std::io::Error),
 }
 
+/// Which record lines [`Records::skipping`] passes over.
+type Skip<'a> = Box<dyn FnMut(&str) -> bool + 'a>;
+
 /// The records after a header `read_vcf` established from `header_lines` lines of text.
 pub struct Records<'a> {
     body: Body<'a>,
@@ -113,6 +116,8 @@ pub struct Records<'a> {
     /// Set by [`Records::deferring`] over sorted samples: each record's genotypes are parsed when
     /// something first looks at them, as htsjdk's `LazyGenotypesContext` is (decision 0048).
     deferred: Option<(Arc<VcfGenotypeSource>, Option<Arc<str>>)>,
+    /// A record line this answers `true` for is counted and passed over without being decoded.
+    skip: Option<Skip<'a>>,
 }
 
 impl<'a> Records<'a> {
@@ -132,7 +137,15 @@ impl<'a> Records<'a> {
                     != std::cmp::Ordering::Greater
             }),
             deferred: None,
+            skip: None,
         }
+    }
+
+    /// The same records, less those whose line `skip` answers `true` for, which are counted as
+    /// records (the line numbers of later refusals do not move) and never decoded.
+    pub fn skipping(mut self, skip: impl FnMut(&str) -> bool + 'a) -> Self {
+        self.skip = Some(Box::new(skip));
+        self
     }
 
     /// [`Records::new`] whose genotypes are not parsed until something looks at them, for a tool
@@ -168,6 +181,12 @@ impl Iterator for Records<'_> {
                     Ok(false) => return None,
                     Err(error) => return Some(Err(Failure::Read(error))),
                 },
+            }
+            if !self.line.starts_with('#')
+                && self.skip.as_mut().is_some_and(|skip| skip(&self.line))
+            {
+                self.line_number += 1;
+                continue;
             }
             let line = self.line.as_str();
             let decoded = match decode_line_with(

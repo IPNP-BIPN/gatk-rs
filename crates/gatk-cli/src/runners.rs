@@ -4755,7 +4755,12 @@ pub fn variant_filtration(parser: &Parser) -> Outcome {
         }
     };
 
-    let records: Vec<filtration::Record> = kept.iter().map(filtration_record).collect();
+    let touches = touches_genotypes(&genotype, &tool_arguments);
+    let names = read_names(&site, &genotype);
+    let records: Vec<filtration::Record> = kept
+        .iter()
+        .map(|record| filtration_record(record, touches, &names))
+        .collect();
     let filtered = filtration::filter_records(&records, &site, &genotype, &mask, &tool_arguments);
 
     let mut written = kept.clone();
@@ -4827,23 +4832,47 @@ fn variant_filtration_streamed(parser: &Parser) -> Option<()> {
     }
     let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&header);
     let mut writer = VariantStreamWriter::create(parser, &output, &header.write()).ok()?;
-    let records = crate::vcf_stream::Records::new(
-        crate::vcf_stream::Body::Stream(lines),
-        &file,
-        header_lines,
-    );
+    let touches = touches_genotypes(&genotype, &tool_arguments);
+    let names = read_names(&site, &genotype);
+    let traversed = spans.map(|list| {
+        crate::by_locus::ByLocus::new(list.iter().map(|interval| {
+            (
+                interval.contig.as_str(),
+                interval.start as i64,
+                interval.end as i64,
+            )
+        }))
+    });
+    let reaches = |contig: &str, start: i64, stop: i64| {
+        traversed
+            .as_ref()
+            .is_none_or(|by| !by.overlapping(contig, start, stop).is_empty())
+    };
+    let body = crate::vcf_stream::Body::Stream(lines);
+    let records = if touches {
+        crate::vcf_stream::Records::new(body, &file, header_lines)
+    } else {
+        crate::vcf_stream::Records::deferring(body, &file, header_lines)
+    };
+    // A line `-L` does not reach is never decoded, as the reference's indexed query never reads
+    // it. shortcut: the lines are still inflated and split from the top of the file; seek with the
+    // `.tbi` when a small window of a large file needs it.
+    let records = records.skipping(|line| {
+        traversed.is_some()
+            && gatk_tools::feature_codec::feature_of_line(
+                line,
+                gatk_tools::feature_codec::Codec::Vcf,
+            )
+            .is_some_and(|feature| {
+                !reaches(&feature.contig, feature.start as i64, feature.end as i64)
+            })
+    });
     for record in records {
         let mut record = record.ok()?;
-        if let Some(list) = spans {
-            if !list.iter().any(|interval| {
-                interval.contig == record.contig
-                    && record.stop as i32 >= interval.start
-                    && record.start as i32 <= interval.end
-            }) {
-                continue;
-            }
+        if !reaches(&record.contig, record.start as i64, record.stop as i64) {
+            continue;
         }
-        let one = filtration_record(&record);
+        let one = filtration_record(&record, touches, &names);
         // The mask features this record can reach; the filter tests each of them as it would the
         // whole mask.
         let near: Vec<(String, i32, i32)> = masked
@@ -5128,9 +5157,33 @@ fn apply_filtration(
     }
 }
 
-/// A record as the filtering reads it: the INFO map, the genotype fields and the FILTER column.
+/// Whether `VariantFiltration.filter` rebuilds the genotypes: only for a genotype expression or
+/// `--set-filtered-genotype-to-no-call`. Otherwise they are never parsed and are written as the
+/// file had them, malformed or not, FT and all (measured against the reference).
+fn touches_genotypes(
+    genotype: &[gatk_tools::variant_filtration::MatchExp],
+    arguments: &gatk_tools::variant_filtration::Arguments,
+) -> bool {
+    !genotype.is_empty() || arguments.set_filtered_genotypes_to_no_call
+}
+
+/// Every name the expressions look up: a record's context needs no other entry.
+fn read_names<'a>(
+    site: &'a [gatk_tools::variant_filtration::MatchExp],
+    genotype: &'a [gatk_tools::variant_filtration::MatchExp],
+) -> std::collections::HashSet<&'a str> {
+    site.iter()
+        .chain(genotype)
+        .flat_map(|exp| exp.expression.identifiers())
+        .collect()
+}
+
+/// A record as the filtering reads it: the INFO map holding the `names` the expressions read, the
+/// genotype fields when `with_genotypes`, and the FILTER column.
 fn filtration_record(
     record: &htsjdk_vcf::variant::VariantContext,
+    with_genotypes: bool,
+    names: &std::collections::HashSet<&str>,
 ) -> gatk_tools::variant_filtration::Record {
     use gatk_tools::variant_filtration as filtration;
     // `VariantJEXLContext`'s fixed names come FIRST and the INFO attributes after them, because an
@@ -5144,54 +5197,61 @@ fn filtration_record(
     // codec decoded it to, and `FILTER` is text on both of its branches.
     use gatk_engine::jexl::Value as JexlValue;
     let mut info: filtration::Context = filtration::Context::new();
-    info.insert("CHROM".to_string(), JexlValue::Str(record.contig.clone()));
-    info.insert("POS".to_string(), JexlValue::Int(record.start as i32));
-    info.insert(
-        "QUAL".to_string(),
-        JexlValue::Double(-10.0 * record.log10_p_error),
-    );
-    info.insert(
-        "N_ALLELES".to_string(),
-        JexlValue::Int(record.alleles.len() as i32),
-    );
+    let mut fixed = |key: &str, value: &dyn Fn() -> JexlValue| {
+        if names.contains(key) {
+            info.insert(key.to_string(), value());
+        }
+    };
+    fixed("CHROM", &|| JexlValue::Str(record.contig.clone()));
+    fixed("POS", &|| JexlValue::Int(record.start as i32));
+    fixed("QUAL", &|| JexlValue::Double(-10.0 * record.log10_p_error));
+    fixed("N_ALLELES", &|| JexlValue::Int(record.alleles.len() as i32));
     let filtered = record
         .filters
         .as_ref()
         .is_some_and(|filters| !filters.is_empty());
-    info.insert(
-        "FILTER".to_string(),
-        JexlValue::Str(if filtered { "1" } else { "0" }.to_string()),
-    );
+    fixed("FILTER", &|| {
+        JexlValue::Str(if filtered { "1" } else { "0" }.to_string())
+    });
     for (key, value) in &record.attributes {
+        if !names.contains(key.as_str()) {
+            continue;
+        }
         if let Some(text) = value.format() {
             info.insert(key.clone(), JexlValue::Str(text));
         }
     }
     for filter in record.filters.iter().flatten() {
+        if !names.contains(filter.as_str()) {
+            continue;
+        }
         info.entry(filter.clone())
             .or_insert_with(|| JexlValue::Str("1".to_string()));
     }
-    let genotypes = record
-        .genotypes
-        .iter()
-        .map(|genotype| filtration::GenotypeFields {
-            fields: genotype
-                .extended
-                .iter()
-                .filter_map(|(key, value)| {
-                    value
-                        .format()
-                        .map(|text| (key.clone(), JexlValue::Str(text)))
-                })
-                .collect(),
-            filters: genotype
-                .filters
-                .as_ref()
-                .filter(|text| *text != "PASS" && *text != ".")
-                .map(|text| text.split(';').map(str::to_string).collect())
-                .unwrap_or_default(),
-        })
-        .collect();
+    let genotypes = (if with_genotypes {
+        &record.genotypes[..]
+    } else {
+        &[]
+    })
+    .iter()
+    .map(|genotype| filtration::GenotypeFields {
+        fields: genotype
+            .extended
+            .iter()
+            .filter_map(|(key, value)| {
+                value
+                    .format()
+                    .map(|text| (key.clone(), JexlValue::Str(text)))
+            })
+            .collect(),
+        filters: genotype
+            .filters
+            .as_ref()
+            .filter(|text| *text != "PASS" && *text != ".")
+            .map(|text| text.split(';').map(str::to_string).collect())
+            .unwrap_or_default(),
+    })
+    .collect();
     filtration::Record {
         contig: record.contig.clone(),
         start: record.start as i32,
