@@ -18060,6 +18060,20 @@ fn read_dbsnp(path: &str) -> Result<gatk_tools::genotype_gvcfs::Dbsnp, Thrown> {
     Ok(Dbsnp::new(file.records))
 }
 
+/// The `--dbsnp` records as a cursor the sites move forward, reading the file as they go.
+fn dbsnp_cursor(path: &str) -> Result<gatk_tools::genotype_gvcfs::Dbsnp, Thrown> {
+    let stopped = || Thrown::non_user(PORT_FAILURE, "the streamed --dbsnp read stopped");
+    let (_, mut reader) = open_feature_stream(path).map_err(|_| stopped())?;
+    let (header, lines) = reader.read_header().map_err(|_| stopped())?;
+    let file = htsjdk_vcf::reader::read_vcf(&header).map_err(|_| stopped())?;
+    // The records borrow the header for as long as the cursor reads: one header per run.
+    let file: &'static htsjdk_vcf::reader::VcfFile = Box::leak(Box::new(file));
+    let records =
+        crate::vcf_stream::Records::new(crate::vcf_stream::Body::Stream(reader), file, lines)
+            .map(|record| record.map_err(|failure| format!("{failure:?}")));
+    Ok(gatk_tools::genotype_gvcfs::Dbsnp::cursor(Box::new(records)))
+}
+
 fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
     use gatk_annotation::catalogue;
     use gatk_tools::genotype_gvcfs as ggvcfs;
@@ -18126,6 +18140,7 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
     // which is where an input with no index is refused.
     let dbsnp = argument(parser, "dbsnp");
     let dbsnp_records = match &dbsnp {
+        Some(path) if streamed => Some(dbsnp_cursor(path)?),
         Some(path) => Some(read_dbsnp(path)?),
         None => None,
     };

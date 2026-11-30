@@ -75,18 +75,124 @@ pub struct AnnotationEngine {
     pub founder_ids: Vec<String>,
 }
 
-/// The `--dbsnp` records by where they start, each site's in file order.
+/// The `--dbsnp` records by where they start, each site's in file order: every record indexed,
+/// or a cursor over the file that the sites asked about move forward.
 ///
 /// The overlap annotator reads a source's contig, start, ID and alleles, never its INFO, so the
 /// records keep none: dbSNP's whole INFO is most of its size.
-pub struct Dbsnp {
-    records: Vec<VariantContext>,
-    by_start: std::collections::HashMap<String, std::collections::HashMap<i64, Vec<usize>>>,
+pub enum Dbsnp {
+    Index {
+        records: Vec<VariantContext>,
+        by_start: std::collections::HashMap<String, std::collections::HashMap<i64, Vec<usize>>>,
+    },
+    Cursor(Box<std::cell::RefCell<DbsnpCursor>>),
+}
+
+/// A sorted VCF's records in file order; an `Err` is a record that could not be read.
+pub type DbsnpRecords = Box<dyn Iterator<Item = Result<VariantContext, String>>>;
+
+/// The records of a sorted `--dbsnp` read as the sites asked about advance, holding only the
+/// first record past the last site. Sites must come contig by contig and, on a contig, in
+/// increasing order; a site behind the cursor, or a file whose contigs or positions are out of
+/// that order, is an `Err` (the caller's to answer from the index), never a wrong answer.
+pub struct DbsnpCursor {
+    records: DbsnpRecords,
+    /// The record read past the last site, not yet asked for.
+    ahead: Option<VariantContext>,
+    /// The contig asked about, the last start asked for there, and whether a record of that
+    /// contig has been read.
+    contig: Option<String>,
+    start: i64,
+    reached: bool,
+    /// The last record read: its contig and start, to check the file's order.
+    last: Option<(String, i64)>,
+    /// The answer for the last site, which may be asked about again.
+    found: Vec<VariantContext>,
+    /// The contigs the cursor has gone past, asked about or skipped.
+    passed: std::collections::HashSet<String>,
+}
+
+impl DbsnpCursor {
+    fn read(&mut self) -> Result<Option<VariantContext>, String> {
+        if let Some(record) = self.ahead.take() {
+            return Ok(Some(record));
+        }
+        let Some(record) = self.records.next() else {
+            return Ok(None);
+        };
+        let mut record = record?;
+        record.attributes = Vec::new();
+        match &self.last {
+            Some((contig, start)) if *contig == record.contig && record.start < *start => {
+                return Err(format!(
+                    "--dbsnp is not sorted at {}:{}",
+                    record.contig, record.start
+                ));
+            }
+            Some((contig, _)) if *contig != record.contig => {
+                if self.passed.contains(&record.contig) {
+                    return Err(format!("--dbsnp's {} is not in one block", record.contig));
+                }
+                self.passed.insert(contig.clone());
+            }
+            _ => {}
+        }
+        self.last = Some((record.contig.clone(), record.start));
+        Ok(Some(record))
+    }
+
+    fn starting_at(&mut self, contig: &str, start: i64) -> Result<Vec<VariantContext>, String> {
+        if self.contig.as_deref() != Some(contig) {
+            // A contig already gone past may have had records the cursor skipped.
+            if self.passed.contains(contig) {
+                return Err(format!(
+                    "{contig} asked about after the --dbsnp cursor left it"
+                ));
+            }
+            if let Some(previous) = self.contig.replace(contig.to_string()) {
+                self.passed.insert(previous);
+            }
+            self.reached = false;
+            self.start = i64::MIN;
+        } else if start == self.start {
+            return Ok(self.found.clone());
+        } else if start < self.start {
+            return Err(format!(
+                "{contig}:{start} asked about behind the --dbsnp cursor"
+            ));
+        }
+        self.start = start;
+        let mut found = Vec::new();
+        while let Some(record) = self.read()? {
+            if record.contig != contig {
+                if self.reached {
+                    // The contig's records are over; this one is a later contig's.
+                    self.ahead = Some(record);
+                    break;
+                }
+                // A record skipped: its contig, asked about later, answers `Err`.
+                // shortcut: a contig with sites but no records skips the rest of the file, and
+                // a later contig then answers `Err`; a per-contig index seek would avoid that.
+                self.passed.insert(record.contig);
+                continue;
+            }
+            self.reached = true;
+            if record.start > start {
+                self.ahead = Some(record);
+                break;
+            }
+            if record.start == start {
+                found.push(record);
+            }
+        }
+        self.found = found.clone();
+        Ok(found)
+    }
 }
 
 impl Dbsnp {
     pub fn new(records: impl IntoIterator<Item = VariantContext>) -> Dbsnp {
-        let mut dbsnp = Dbsnp {
+        let mut dbsnp = Dbsnp::Index {
             records: Vec::new(),
             by_start: std::collections::HashMap::new(),
         };
@@ -97,30 +203,51 @@ impl Dbsnp {
         dbsnp
     }
 
-    /// One more record, after the others in file order; its INFO is the caller's to have dropped.
+    /// A cursor over `records`, a sorted file's in its order.
+    pub fn cursor(records: DbsnpRecords) -> Dbsnp {
+        Dbsnp::Cursor(Box::new(std::cell::RefCell::new(DbsnpCursor {
+            records,
+            ahead: None,
+            contig: None,
+            start: i64::MIN,
+            reached: false,
+            last: None,
+            found: Vec::new(),
+            passed: std::collections::HashSet::new(),
+        })))
+    }
+
+    /// One more indexed record, after the others in file order; its INFO is the caller's to
+    /// have dropped.
     pub fn push(&mut self, record: VariantContext) {
-        let index = self.records.len();
-        match self.by_start.get_mut(&record.contig) {
+        let Dbsnp::Index { records, by_start } = self else {
+            panic!("a record pushed to a cursor");
+        };
+        let index = records.len();
+        match by_start.get_mut(&record.contig) {
             Some(starts) => starts.entry(record.start).or_default().push(index),
             None => {
-                self.by_start
+                by_start
                     .entry(record.contig.clone())
                     .or_default()
                     .insert(record.start, vec![index]);
             }
         }
-        self.records.push(record);
+        records.push(record);
     }
 
     /// `getValues(dbSNP, start)`: the records starting at `start` on `contig`, in file order.
-    pub fn starting_at(&self, contig: &str, start: i64) -> Vec<&VariantContext> {
-        self.by_start
-            .get(contig)
-            .and_then(|starts| starts.get(&start))
-            .into_iter()
-            .flatten()
-            .map(|index| &self.records[*index])
-            .collect()
+    pub fn starting_at(&self, contig: &str, start: i64) -> Result<Vec<VariantContext>, String> {
+        match self {
+            Dbsnp::Index { records, by_start } => Ok(by_start
+                .get(contig)
+                .and_then(|starts| starts.get(&start))
+                .into_iter()
+                .flatten()
+                .map(|index| records[*index].clone())
+                .collect()),
+            Dbsnp::Cursor(cursor) => cursor.borrow_mut().starting_at(contig, start),
+        }
     }
 }
 
@@ -246,7 +373,13 @@ impl AnnotationEngine {
         // `variantOverlapAnnotator.annotateOverlaps(features, annotateRsID(features, annotated))`,
         // over the `--dbsnp` records `getValues(dbSNP, start)` returns: those starting here.
         if let Some(dbsnp) = &self.dbsnp {
-            let sources = dbsnp.starting_at(&out.contig, out.start);
+            let sources = dbsnp
+                .starting_at(&out.contig, out.start)
+                .map_err(|message| EngineError::Runtime {
+                    class: "java.lang.IllegalStateException".to_string(),
+                    message,
+                })?;
+            let sources: Vec<&VariantContext> = sources.iter().collect();
             out = crate::variant_overlap::annotate(&sources, &out).map_err(|message| {
                 EngineError::Runtime {
                     class: "java.lang.IllegalArgumentException".to_string(),
@@ -974,4 +1107,89 @@ pub fn walk(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod dbsnp_tests {
+    use super::*;
+
+    const DBSNP: &str = "##fileformat=VCFv4.2\n\
+        ##contig=<ID=chr1,length=1000>\n##contig=<ID=chr2,length=1000>\n\
+        ##contig=<ID=chr3,length=1000>\n\
+        #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+        chr1\t10\trs1\tA\tG\t.\t.\tX=1\nchr1\t10\trs2\tAT\tA\t.\t.\t.\n\
+        chr1\t12\trs3\tC\tT\t.\t.\t.\nchr1\t30\trs4\tG\tA\t.\t.\t.\n\
+        chr2\t5\trs5\tT\tC\t.\t.\t.\nchr2\t40\trs6\tT\tC\t.\t.\t.\n\
+        chr3\t7\trs7\tA\tC\t.\t.\t.\n";
+
+    fn records() -> Vec<VariantContext> {
+        htsjdk_vcf::reader::read_vcf(DBSNP)
+            .expect("the VCF")
+            .records
+    }
+
+    fn ids(found: Result<Vec<VariantContext>, String>) -> Vec<String> {
+        found
+            .expect("an answer")
+            .into_iter()
+            .map(|record| record.id.clone())
+            .collect()
+    }
+
+    /// The cursor answers each site, asked in order, as the index does, INFO dropped.
+    #[test]
+    fn the_cursor_answers_as_the_index_does() {
+        let index = Dbsnp::new(records());
+        let cursor = Dbsnp::cursor(Box::new(records().into_iter().map(Ok)));
+        let sites = [
+            ("chr1", 5),
+            ("chr1", 10),
+            ("chr1", 10),
+            ("chr1", 11),
+            ("chr1", 12),
+            ("chr1", 31),
+            ("chr2", 40),
+            ("chr3", 7),
+            ("chr3", 8),
+        ];
+        for (contig, start) in sites {
+            let want = ids(index.starting_at(contig, start));
+            assert_eq!(
+                ids(cursor.starting_at(contig, start)),
+                want,
+                "{contig}:{start}"
+            );
+        }
+        assert_eq!(ids(index.starting_at("chr1", 10)), ["rs1", "rs2"]);
+        let Dbsnp::Cursor(cell) = &cursor else {
+            unreachable!()
+        };
+        assert!(cell.borrow().ahead.is_none());
+    }
+
+    /// A site behind the cursor, or on a contig it has left or skipped, is refused, not answered.
+    #[test]
+    fn a_site_the_cursor_has_passed_is_refused() {
+        let cursor = || Dbsnp::cursor(Box::new(records().into_iter().map(Ok)));
+        let behind = cursor();
+        assert_eq!(ids(behind.starting_at("chr1", 12)), ["rs3"]);
+        assert!(behind.starting_at("chr1", 10).is_err());
+        let left = cursor();
+        assert_eq!(ids(left.starting_at("chr2", 5)), ["rs5"]);
+        assert!(left.starting_at("chr1", 10).is_err());
+        // chr2 has no site; chr3's search skips its records.
+        let skipped = cursor();
+        assert_eq!(ids(skipped.starting_at("chr1", 30)), ["rs4"]);
+        assert_eq!(ids(skipped.starting_at("chr3", 7)), ["rs7"]);
+        assert!(skipped.starting_at("chr2", 40).is_err());
+        // A contig with no records reads to the end; every contig skipped is then refused.
+        let absent = cursor();
+        assert!(ids(absent.starting_at("chrX", 1)).is_empty());
+        assert!(absent.starting_at("chr3", 7).is_err());
+        // A file out of order is refused once the cursor meets it.
+        let mut unsorted = records();
+        unsorted.swap(2, 3);
+        let unsorted = Dbsnp::cursor(Box::new(unsorted.into_iter().map(Ok)));
+        assert!(unsorted.starting_at("chr1", 31).is_err());
+    }
 }

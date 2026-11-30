@@ -890,7 +890,7 @@ fn inflate_one(data: &[u8]) -> Result<Option<(Vec<u8>, usize)>, Reason> {
 }
 
 /// A TileDB file's tiles, each its own zlib stream, inflated one at a time as they are reached:
-/// the file is read a few megabytes at a time.
+/// the file is read a quarter megabyte at a time, since a query holds every attribute open.
 struct TileFile {
     path: PathBuf,
     /// How much is read at a time.
@@ -906,7 +906,7 @@ impl TileFile {
             fs::File::open(path).map_err(|_| format!("{} cannot be read.", path.display()))?;
         Ok(TileFile {
             path: path.to_path_buf(),
-            chunk: 4 << 20,
+            chunk: 256 << 10,
             file: Some(file),
             compressed: Vec::new(),
             at: 0,
