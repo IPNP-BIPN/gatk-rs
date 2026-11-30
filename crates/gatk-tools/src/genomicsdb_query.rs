@@ -2493,12 +2493,13 @@ impl<'a> Operator<'a> {
             }
             let known = config.slots[slot].known;
             rows.clear();
-            rows.extend(
-                calls
-                    .iter()
-                    .enumerate()
-                    .map(|(index, call)| if call.valid { value(index, slot) } else { None }),
-            );
+            rows.extend(calls.iter().enumerate().map(|(index, call)| {
+                if call.valid {
+                    value(index, slot)
+                } else {
+                    None
+                }
+            }));
             let Some(column) = collect_and_extend(&rows, known == Known::Gt) else {
                 continue;
             };
@@ -3385,7 +3386,16 @@ mod tests {
 
     #[test]
     fn an_integer_is_written_as_to_string_writes_it() {
-        for value in [0, 7, -7, 10, 1_234_567, i64::from(i32::MIN), i64::MIN, i64::MAX] {
+        for value in [
+            0,
+            7,
+            -7,
+            10,
+            1_234_567,
+            i64::from(i32::MIN),
+            i64::MIN,
+            i64::MAX,
+        ] {
             let mut out = String::from("x");
             push_integer(value, &mut out);
             assert_eq!(out, format!("x{value}"));

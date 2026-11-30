@@ -18410,6 +18410,15 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
             &file,
             header_lines,
         );
+        // A plain reference block line is an inert block, which calls nothing: it is not decoded.
+        let samples = file.header.samples.len();
+        let records = if engine.merger.plain_reference_blocks_are_inert(&file.header) {
+            records.skipping(move |line| {
+                gatk_tools::reference_confidence_merger::is_plain_reference_block(line, samples)
+            })
+        } else {
+            records
+        };
         for record in records {
             let record = record.map_err(|_| stopped())?;
             let base = reference_base(&record.contig, record.start);
