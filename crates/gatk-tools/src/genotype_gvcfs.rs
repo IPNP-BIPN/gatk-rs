@@ -755,8 +755,8 @@ pub fn cleanup_genotype_annotations(
 ) -> Result<Vec<Genotype>, EngineError> {
     let mut recovered = Vec::with_capacity(vc.genotypes.len());
     for old in vc.genotypes.iter() {
-        let mut attrs = old.extended.clone();
         let mut built = old.clone();
+        let mut attrs = std::mem::take(&mut built.extended);
         let mut depth = old.dp.unwrap_or(0);
         if let Some(position) = attrs.iter().position(|(key, _)| key == MIN_DP_FORMAT_KEY) {
             depth = int_of(&attrs[position].1)?;
