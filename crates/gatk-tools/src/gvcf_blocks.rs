@@ -1083,9 +1083,9 @@ mod tests {
             };
             sites.push(Some(site("2", position, 2, gq, draw % 40 - 1)));
         }
-        let run = |light: bool| {
+        let run = |light: bool, floor_blocks: bool| {
             let partitions = parse_partitions(&[10, 20, 60]).unwrap();
-            let mut combiner = BlockCombiner::new(partitions, false, None);
+            let mut combiner = BlockCombiner::new(partitions, floor_blocks, None);
             let mut out = Vec::new();
             for entry in &sites {
                 let outcome = match entry {
@@ -1100,9 +1100,15 @@ mod tests {
             out.extend(combiner.drain().iter().map(|vc| format!("{vc:?}")));
             out
         };
-        let expected = run(false);
-        assert!(expected.len() > sites.len() + 4, "the run makes blocks");
-        assert_eq!(run(true), expected);
+        for floor_blocks in [false, true] {
+            let expected = run(false, floor_blocks);
+            assert!(expected.len() > sites.len() + 4, "the run makes blocks");
+            assert_eq!(
+                run(true, floor_blocks),
+                expected,
+                "floor_blocks {floor_blocks}"
+            );
+        }
     }
 
     #[test]
