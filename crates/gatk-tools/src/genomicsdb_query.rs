@@ -1003,7 +1003,16 @@ impl Bytes {
         }
         let drop = (start - self.base) as usize;
         if drop >= (1 << 20) && drop * 2 >= self.window.len() {
-            self.window.drain(..drop);
+            // `start` can lie past the window when the cells before it were skipped unread:
+            // whole tiles are let go of until it is held.
+            while self.base + (self.window.len() as u64) < start {
+                self.base += self.window.len() as u64;
+                self.window.clear();
+                if !self.fill()? {
+                    return Ok(None);
+                }
+            }
+            self.window.drain(..(start - self.base) as usize);
             self.base = start;
         }
         while self.base + (self.window.len() as u64) < end {
@@ -3714,6 +3723,17 @@ mod tests {
         // The front was let go of once a megabyte had been read past.
         assert!(bytes.range(0, 1).unwrap().is_none());
         assert_eq!(bytes.total().unwrap(), whole.len() as u64);
+        // A read that jumps tiles ahead of the window, as one past skipped cells does.
+        let mut bytes = Bytes::open(&path).unwrap();
+        for at in [0u64, 10, 1_500_000, 1_500_001, 3_900_000] {
+            let got = bytes
+                .range(at, at + 50)
+                .unwrap()
+                .expect("in range")
+                .to_vec();
+            assert_eq!(got, whole[at as usize..at as usize + 50], "at {at}");
+        }
+        assert!(bytes.range(5_000_000, 5_000_001).unwrap().is_none());
         std::fs::write(&path, &file[..file.len() - 3]).unwrap();
         let mut reader = TileFile::open(&path).unwrap();
         reader.chunk = 333;
