@@ -7442,6 +7442,7 @@ pub fn print_read_counts(parser: &Parser) -> Outcome {
 fn sv_read(
     record: &htsjdk_bam::record::BamRecord,
     header: &SamHeader,
+    contig_index: &std::collections::HashMap<&str, usize>,
 ) -> gatk_tools::collect_sv_evidence::Read {
     let contig_of = |index: i32| -> Option<String> {
         header
@@ -7451,7 +7452,9 @@ fn sv_read(
     };
     gatk_tools::collect_sv_evidence::Read {
         name: record.read_name.clone(),
-        contig_index: usize::try_from(record.reference_index).unwrap_or(usize::MAX),
+        contig_index: contig_of(record.reference_index)
+            .and_then(|name| contig_index.get(name.as_str()).copied())
+            .unwrap_or(usize::MAX),
         contig: contig_of(record.reference_index).unwrap_or_default(),
         start: record.alignment_start,
         mapping_quality: i32::from(record.mapping_quality),
@@ -7464,7 +7467,8 @@ fn sv_read(
         paired: record.flags & 0x1 != 0,
         properly_paired: record.flags & 0x2 != 0,
         mate_unmapped: record.flags & 0x8 != 0,
-        mate_contig_index: usize::try_from(record.mate_reference_index).ok(),
+        mate_contig_index: contig_of(record.mate_reference_index)
+            .and_then(|name| contig_index.get(name.as_str()).copied()),
         mate_contig: contig_of(record.mate_reference_index),
         mate_start: Some(record.mate_alignment_start),
         reverse_strand: record.flags & 0x10 != 0,
@@ -7479,6 +7483,9 @@ fn sv_read(
             .iter()
             .map(|quality| i32::from(*quality))
             .collect(),
+        adaptor_boundary: gatk_engine::read_utils::adaptor_boundary(record).filter(|_| {
+            record.inferred_insert_size <= gatk_engine::locus_iterator::DEFAULT_ADAPTOR_SIZE
+        }),
     }
 }
 
@@ -7491,6 +7498,7 @@ fn sv_read(
 /// record: a writer refuses a name it could not read back.
 pub fn collect_sv_evidence(parser: &Parser) -> Outcome {
     use gatk_tools::collect_sv_evidence as evidence;
+    use std::io::Write as _;
 
     let ReadWalkerStart {
         source,
@@ -7572,82 +7580,11 @@ pub fn collect_sv_evidence(parser: &Parser) -> Outcome {
         }
     }
 
-    let filter = read_filter(parser, &filters, &header)?;
-    let records = gatk_tools::read_walker::traverse(&source, &intervals, &filter)
-        .map_err(reads_traversal_error)?;
-    let reads: Vec<evidence::Read> = records
-        .iter()
-        .map(|record| sv_read(record, &header))
-        .collect();
-
-    if let Some(path) = &pair_file {
-        let mut text = String::new();
-        for pair in evidence::discordant_pairs(&reads) {
-            text.push_str(&format!(
-                "{}\t{}\t{}\t{}\t{}\t{}\n",
-                pair.contig,
-                pair.position,
-                if pair.strand { "+" } else { "-" },
-                pair.mate_contig,
-                pair.mate_position,
-                if pair.mate_strand { "+" } else { "-" }
-            ));
-        }
-        write_file(path, text.as_bytes())?;
-    }
-    if let Some(path) = &split_file {
-        let mut text = String::new();
-        for split in evidence::split_reads(&reads) {
-            text.push_str(&format!(
-                "{}\t{}\t{}\t{}\n",
-                split.contig,
-                split.position,
-                match split.side {
-                    evidence::Side::Left => "left",
-                    evidence::Side::Right => "right",
-                    evidence::Side::Middle => "middle",
-                },
-                split.count
-            ));
-        }
-        write_file(path, text.as_bytes())?;
-    }
-    if let Some(path) = &site_file {
-        let sites = match argument(parser, "site-depth-locs-vcf") {
-            Some(vcf) => {
-                let text = std::fs::read_to_string(&vcf).map_err(|_| {
-                    Thrown::user(
-                        index_feature_file::Refusal::CouldNotReadInputFile { path: vcf.clone() }
-                            .message(),
-                    )
-                })?;
-                let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
-                    failure: Failure::User,
-                    exception: "htsjdk.tribble.TribbleException",
-                    message: Some(failure.error.message()),
-                })?;
-                file.records
-                    .iter()
-                    .map(|record| evidence::Site {
-                        contig: record.contig.clone(),
-                        position: record.start as i32,
-                        reference: record.alleles[0].display_string(),
-                        alternates: record.alleles[1..]
-                            .iter()
-                            .map(|allele| allele.display_string())
-                            .collect(),
-                    })
-                    .collect()
-            }
-            None => Vec::new(),
-        };
-        // Each row carries the SAMPLE between the position and the four counts: the file is read
-        // back per sample, so the name travels with every record rather than in a header.
-        let sample = argument(parser, "sample-name").unwrap_or_default();
-        let mut text = String::new();
-        for depth in evidence::site_depths(
-            &reads,
-            &sites,
+    // `onTraversalStart` builds the two counters from their inputs before the first read.
+    let sample = argument(parser, "sample-name").unwrap_or_default();
+    let mut sites = match (&site_file, argument(parser, "site-depth-locs-vcf")) {
+        (Some(_), Some(vcf)) => Some(evidence::SiteCounter::new(
+            &sv_sites(&vcf)?,
             number_or(
                 parser,
                 "site-depth-min-mapq",
@@ -7658,7 +7595,122 @@ pub fn collect_sv_evidence(parser: &Parser) -> Outcome {
                 "site-depth-min-baseq",
                 evidence::DEFAULT_SITE_DEPTH_MIN_BASEQ,
             ),
-        ) {
+        )),
+        _ => None,
+    };
+    let mut depths = match (&depth_file, argument(parser, "depth-evidence-intervals")) {
+        (Some(_), Some(list)) => Some(evidence::DepthCounter::new(
+            &sv_depth_intervals(&list)?,
+            number_or(
+                parser,
+                "depth-evidence-min-mapq",
+                evidence::DEFAULT_DEPTH_EVIDENCE_MIN_MAPQ,
+            ),
+        )),
+        _ => None,
+    };
+    // The pairs are compared by the tool's dictionary, the best available one, not the reads': a
+    // mate on a contig it does not hold is never reported.
+    let dictionary = match master_dictionary(parser)? {
+        Some(master) => master,
+        None => reference_dictionary(parser)?.unwrap_or_else(|| header.clone()),
+    };
+    let contig_index: std::collections::HashMap<&str, usize> = dictionary
+        .sequences
+        .iter()
+        .enumerate()
+        .map(|(index, sequence)| (sequence.name.as_str(), index))
+        .collect();
+    let mut pair_out = pair_file.as_deref().map(evidence_writer).transpose()?;
+    let mut split_out = split_file.as_deref().map(evidence_writer).transpose()?;
+    let mut pairs = evidence::PairCollector::default();
+    let mut splits = evidence::SplitCollector::default();
+    // One locus of pairs, written sorted when the traversal leaves it.
+    let mut locus: Vec<evidence::DiscordantPair> = Vec::new();
+    let mut failed: Option<std::io::Error> = None;
+    let write_locus = |locus: &mut Vec<evidence::DiscordantPair>,
+                       out: &mut std::io::BufWriter<std::fs::File>|
+     -> std::io::Result<()> {
+        locus.sort_by(|a, b| {
+            evidence::same_locus_order(a, b, &|name| contig_index.get(name).copied())
+        });
+        for pair in locus.drain(..) {
+            writeln!(
+                out,
+                "{}\t{}\t{}\t{}\t{}\t{}\t{sample}",
+                pair.contig,
+                pair.position,
+                if pair.strand { "+" } else { "-" },
+                pair.mate_contig,
+                pair.mate_position,
+                if pair.mate_strand { "+" } else { "-" }
+            )?;
+        }
+        Ok(())
+    };
+    let mut write_split = |split: evidence::SplitRead| {
+        if let (Some(out), None) = (split_out.as_mut(), &failed) {
+            if let Err(error) = writeln!(
+                out,
+                "{}\t{}\t{}\t{}\t{sample}",
+                split.contig,
+                split.position,
+                split.side.name(),
+                split.count
+            ) {
+                failed = Some(error);
+            }
+        }
+    };
+
+    let filter = read_filter(parser, &filters, &header)?;
+    let records =
+        gatk_tools::read_walker::traverse_iter(&source, &intervals, false, |record: &BamRecord| {
+            filter(record)
+        })
+        .map_err(reads_traversal_error)?;
+    for record in records {
+        let record = record.map_err(reads_traversal_error)?;
+        let read = sv_read(&record, &header, &contig_index);
+        if let Some(out) = pair_out.as_mut() {
+            if let Some(pair) = pairs.apply(&read) {
+                if locus.last().is_some_and(|last| {
+                    (&last.contig, last.position) != (&pair.contig, pair.position)
+                }) {
+                    write_locus(&mut locus, out)
+                        .map_err(|error| evidence_failure(&pair_file, error))?;
+                }
+                locus.push(pair);
+            }
+        }
+        if split_file.is_some() {
+            splits.apply(&read, &mut write_split);
+        }
+        if let Some(sites) = sites.as_mut() {
+            sites.apply(&read);
+        }
+        if let Some(depths) = depths.as_mut() {
+            depths.apply(&read);
+        }
+    }
+    splits.finish(&mut write_split);
+    if let Some(error) = failed {
+        return Err(evidence_failure(&split_file, error));
+    }
+    if let Some(mut out) = pair_out {
+        write_locus(&mut locus, &mut out)
+            .and_then(|()| out.flush())
+            .map_err(|error| evidence_failure(&pair_file, error))?;
+    }
+    if let Some(mut out) = split_out {
+        out.flush()
+            .map_err(|error| evidence_failure(&split_file, error))?;
+    }
+    if let (Some(path), Some(sites)) = (&site_file, sites) {
+        // Each row carries the SAMPLE between the position and the four counts: the file is read
+        // back per sample, so the name travels with every record rather than in a header.
+        let mut text = String::new();
+        for depth in sites.finish() {
             text.push_str(&format!(
                 "{}\t{}\t{sample}\t{}\t{}\t{}\t{}\n",
                 depth.contig,
@@ -7671,49 +7723,11 @@ pub fn collect_sv_evidence(parser: &Parser) -> Outcome {
         }
         write_file(path, text.as_bytes())?;
     }
-    if let Some(path) = &depth_file {
-        let windows: Vec<(String, i32, i32)> = match argument(parser, "depth-evidence-intervals") {
-            Some(list) => {
-                let text = std::fs::read_to_string(&list).map_err(|_| {
-                    Thrown::user(
-                        index_feature_file::Refusal::CouldNotReadInputFile { path: list.clone() }
-                            .message(),
-                    )
-                })?;
-                let parsed: Vec<(String, i32, i32)> = text
-                    .lines()
-                    .filter(|line| !line.starts_with('@') && !line.trim().is_empty())
-                    .filter_map(|line| {
-                        let columns: Vec<&str> = line.split('\t').collect();
-                        Some((
-                            columns.first()?.to_string(),
-                            columns.get(1)?.parse().ok()?,
-                            columns.get(2)?.parse().ok()?,
-                        ))
-                    })
-                    .collect();
-                if parsed.is_empty() {
-                    return Err(Thrown::user(evidence::empty_intervals_message(&list)));
-                }
-                parsed
-            }
-            None => Vec::new(),
-        };
+    if let (Some(path), Some(depths)) = (&depth_file, depths) {
         // The depth file opens with a column line naming the sample, which is the one evidence
         // file of the four that has a header at all.
-        let mut text = format!(
-            "#Chr\tStart\tEnd\t{}\n",
-            argument(parser, "sample-name").unwrap_or_default()
-        );
-        for depth in evidence::depth_evidence(
-            &reads,
-            &windows,
-            number_or(
-                parser,
-                "depth-evidence-min-mapq",
-                evidence::DEFAULT_DEPTH_EVIDENCE_MIN_MAPQ,
-            ),
-        ) {
+        let mut text = format!("#Chr\tStart\tEnd\t{sample}\n");
+        for depth in depths.finish() {
             text.push_str(&format!(
                 "{}\t{}\t{}\t{}\n",
                 depth.contig, depth.start, depth.end, depth.count
@@ -7722,6 +7736,93 @@ pub fn collect_sv_evidence(parser: &Parser) -> Outcome {
         write_file(path, text.as_bytes())?;
     }
     Ok(None)
+}
+
+/// A plain-text evidence file, created before the first read as the writers are.
+fn evidence_writer(path: &str) -> Result<std::io::BufWriter<std::fs::File>, Thrown> {
+    std::fs::File::create(path)
+        .map(std::io::BufWriter::new)
+        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))
+}
+
+fn evidence_failure(path: &Option<String>, error: std::io::Error) -> Thrown {
+    Thrown::non_user(
+        PORT_FAILURE,
+        format!("{}: {error}", path.as_deref().unwrap_or_default()),
+    )
+}
+
+/// `--site-depth-locs-vcf`, block-compressed or not.
+fn sv_sites(vcf: &str) -> Result<Vec<gatk_tools::collect_sv_evidence::Site>, Thrown> {
+    let unreadable = || {
+        Thrown::user(
+            index_feature_file::Refusal::CouldNotReadInputFile {
+                path: vcf.to_string(),
+            }
+            .message(),
+        )
+    };
+    let bytes = std::fs::read(vcf).map_err(|_| unreadable())?;
+    let bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
+        htsjdk_bgzf::read::decompress_all(&bytes).map_err(|_| unreadable())?
+    } else {
+        bytes
+    };
+    let text = String::from_utf8(bytes).map_err(|_| unreadable())?;
+    let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
+        failure: Failure::User,
+        exception: "htsjdk.tribble.TribbleException",
+        message: Some(failure.error.message()),
+    })?;
+    Ok(file
+        .records
+        .iter()
+        .map(|record| gatk_tools::collect_sv_evidence::Site {
+            contig: record.contig.clone(),
+            position: record.start as i32,
+            reference: record.alleles[0].display_string(),
+            alternates: record.alleles[1..]
+                .iter()
+                .map(|allele| allele.display_string())
+                .collect(),
+        })
+        .collect())
+}
+
+/// `--depth-evidence-intervals`, as (contig, BED start, end).
+///
+/// An `.interval_list` is one-based and closed, so its start is moved back by one: GATK writes it
+/// and counts it as the BED start (measured on chr20 bins: `60001` is written `60000`).
+// shortcut: BED and Picard interval lists only; a `.list`/`.intervals` file is read as BED.
+fn sv_depth_intervals(list: &str) -> Result<Vec<(String, i32, i32)>, Thrown> {
+    let text = std::fs::read_to_string(list).map_err(|_| {
+        Thrown::user(
+            index_feature_file::Refusal::CouldNotReadInputFile {
+                path: list.to_string(),
+            }
+            .message(),
+        )
+    })?;
+    let one_based = list.to_lowercase().ends_with(".interval_list");
+    let parsed: Vec<(String, i32, i32)> = text
+        .lines()
+        .filter(|line| !line.starts_with('@') && !line.trim().is_empty())
+        .filter_map(|line| {
+            let columns: Vec<&str> = line.split('\t').collect();
+            let start: i32 = columns.get(1)?.parse().ok()?;
+            Some((
+                columns.first()?.to_string(),
+                if one_based { start - 1 } else { start },
+                columns.get(2)?.parse().ok()?,
+            ))
+        })
+        .collect();
+    if parsed.is_empty() {
+        return Err(Thrown::user(
+            gatk_tools::collect_sv_evidence::empty_intervals_message(list),
+        ));
+    }
+    Ok(parsed)
 }
 
 /// `VCFComparator`: two VCFs walked together, and the first difference no argument tolerates.
@@ -9797,13 +9898,11 @@ pub fn compose_str_table_file(parser: &Parser) -> Outcome {
     };
     let intervals = interval_arguments(parser, &dictionary)?.map(|parameters| parameters.intervals);
 
-    let mut contigs: Vec<(String, Vec<u8>)> = Vec::new();
-    for sequence in &dictionary.sequences {
-        let bases = reference
-            .query(&sequence.name, 1, sequence.length)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
-        contigs.push((sequence.name.clone(), bases));
-    }
+    let contigs: Vec<String> = dictionary
+        .sequences
+        .iter()
+        .map(|sequence| sequence.name.clone())
+        .collect();
     // `sortAndMergeIntervals(..., IntervalMergingRule.ALL)`: overlapping and adjacent intervals
     // become one, per contig.
     let mut chosen: Vec<(String, i64, i64)> = Vec::new();
@@ -9840,7 +9939,13 @@ pub fn compose_str_table_file(parser: &Parser) -> Outcome {
     let scan = if intervals.is_some() && chosen.is_empty() {
         str_table::Scan::default()
     } else {
-        str_table::scan(&contigs, &chosen, settings, &table)
+        // One contig's bases at a time, as the reference walker holds them.
+        str_table::scan(&contigs, &chosen, settings, &table, |index| {
+            let sequence = &dictionary.sequences[index];
+            reference
+                .query(&sequence.name, 1, sequence.length)
+                .map_err(|error| Thrown::user(format!("{error:?}")))
+        })?
     };
 
     let names: Vec<String> = dictionary
@@ -10152,44 +10257,94 @@ pub fn calibrate_dragstr_model(parser: &Parser) -> Outcome {
             .iter()
             .find(|s| s.name == interval.contig)
             .map_or(0, |s| i64::from(s.length));
-        let records =
-            gatk_tools::read_walker::traverse(&source, std::slice::from_ref(interval), &|_| true)
-                .map_err(reads_traversal_error)?;
-        let reads: Vec<cdm::PileRead> = records
+        let pile_read = |read: &BamRecord| {
+            // `find` reads the one tag out of the block, where `get` decodes every tag first.
+            let xq = match read.tags.find(htsjdk_bam::tag::Tag::new(b"XQ")).as_deref() {
+                Some(htsjdk_bam::tag::TagValue::Int(value)) => Some(*value as i32),
+                _ => None,
+            };
+            cdm::PileRead {
+                start: i64::from(read.alignment_start),
+                end: i64::from(read.alignment_end()),
+                mapping_quality: xq.unwrap_or(i32::from(read.mapping_quality)),
+                supplementary: read.flags & 0x800 != 0,
+                cigar: read
+                    .cigar
+                    .elements
+                    .iter()
+                    .map(|element| (element.op.to_char(), i64::from(element.length)))
+                    .collect(),
+            }
+        };
+        let kept = |read: &BamRecord| {
+            read.flags & (0x4 | 0x100 | 0x200) == 0 && read.alignment_start <= read.alignment_end()
+        };
+        let in_interval: Vec<&cdm::Site> = sites
             .iter()
-            .filter(|read| {
-                read.flags & (0x4 | 0x100 | 0x200) == 0
-                    && read.alignment_start <= read.alignment_end()
-            })
-            .map(|read| {
-                let xq = match read.tags.get(htsjdk_bam::tag::Tag::new(b"XQ")) {
-                    Some(htsjdk_bam::tag::TagValue::Int(value)) => Some(*value as i32),
-                    _ => None,
-                };
-                cdm::PileRead {
-                    start: i64::from(read.alignment_start),
-                    end: i64::from(read.alignment_end()),
-                    mapping_quality: xq.unwrap_or(i32::from(read.mapping_quality)),
-                    supplementary: read.flags & 0x800 != 0,
-                    cigar: read
-                        .cigar
-                        .elements
-                        .iter()
-                        .map(|element| (element.op.to_char(), i64::from(element.length)))
-                        .collect(),
-                }
+            .filter(|site| {
+                site.contig == contig_index as i32
+                    && site.start >= i64::from(interval.start)
+                    && site.start <= i64::from(interval.end)
             })
             .collect();
-        for site in sites.iter().filter(|site| {
-            site.contig == contig_index as i32
-                && site.start >= i64::from(interval.start)
-                && site.start <= i64::from(interval.end)
-        }) {
-            let overlapping: Vec<&cdm::PileRead> = reads
+        // Sites in start order over reads in start order (an interval query's): a window of the
+        // reads that can still reach a site, instead of every read of the contig held and scanned
+        // for every site, which on chr20 never finished. The table does not list a contig's sites
+        // in start order, so they are visited sorted and their cases added in the table's order,
+        // which is the order the down-sampling sees.
+        let mut order: Vec<usize> = (0..in_interval.len()).collect();
+        order.sort_by_key(|&index| in_interval[index].start);
+        let mut cases: Vec<Option<cdm::SiteCase>> = vec![None; in_interval.len()];
+        let records = gatk_tools::read_walker::traverse_iter(
+            &source,
+            std::slice::from_ref(interval),
+            false,
+            |_: &BamRecord| true,
+        )
+        .map_err(reads_traversal_error)?;
+        let mut records = records.peekable();
+        let mut window: std::collections::VecDeque<cdm::PileRead> =
+            std::collections::VecDeque::new();
+        let mut last_start = i64::MIN;
+        for &index in &order {
+            let site = in_interval[index];
+            while let Some(next) = records.peek() {
+                let read = match next {
+                    Ok(read) => read,
+                    Err(_) => {
+                        let error = records.next().expect("peeked").expect_err("an error");
+                        return Err(reads_traversal_error(error));
+                    }
+                };
+                if i64::from(read.alignment_start) > site.end() {
+                    break;
+                }
+                let read = records.next().expect("peeked").expect("not an error");
+                if !kept(&read) {
+                    continue;
+                }
+                let one = pile_read(&read);
+                if one.start < last_start {
+                    // An interval query needs an index, so its reads come sorted.
+                    return Err(Thrown::non_user(
+                        PORT_LIMITATION,
+                        "CalibrateDragstrModel over reads out of coordinate order is not \
+                         ported. This message is the port's own and not GATK's."
+                            .to_string(),
+                    ));
+                }
+                last_start = one.start;
+                window.push_back(one);
+            }
+            // A later site starts no earlier, so a read ending before this one is done.
+            window.retain(|read| read.end >= site.start);
+            let overlapping: Vec<&cdm::PileRead> = window
                 .iter()
                 .filter(|read| read.start <= site.end() && read.end >= site.start)
                 .collect();
-            let case = cdm::collect(site, &overlapping, padding, contig_length);
+            cases[index] = Some(cdm::collect(site, &overlapping, padding, contig_length));
+        }
+        for case in cases.into_iter().flatten() {
             all.add(case).map_err(|(index, length)| {
                 Thrown::non_user(
                     "java.lang.ArrayIndexOutOfBoundsException",
