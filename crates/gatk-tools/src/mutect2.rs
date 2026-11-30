@@ -42,7 +42,7 @@ use gatk_engine::assembly_region::AssemblyRegion;
 use gatk_engine::assembly_region_iterator::{group_intervals_by_contig, AssemblyRegionArgs};
 use gatk_engine::assembly_region_trimmer::{AssemblyRegionTrimmer, TrimmerArguments};
 use gatk_engine::assembly_region_walker::{traverse_with_pileups, Downsampler, WalkerReads};
-use gatk_engine::downsampling::mutect_downsample;
+use gatk_engine::downsampling::{indices_in, mutect_downsample_refs};
 use gatk_engine::event_map::{build_event_maps_for_haplotypes, event_start_positions, Event};
 use gatk_engine::fragment::Fragment;
 use gatk_engine::haplotype::Haplotype;
@@ -292,13 +292,14 @@ fn call_variants_with(
             || next.alignment_start >= first.alignment_start + arguments.downsampling_stride.max(1)
     };
     let run = |reads: &[BamRecord], random: &mut JavaRandom| {
-        mutect_downsample(
+        let kept = mutect_downsample_refs(
             reads,
             arguments.region.max_reads_per_alignment_start,
             arguments.max_suspicious_reads_per_alignment_start,
             arguments.downsampling_stride,
             random,
-        )
+        );
+        indices_in(reads, &kept)
     };
     let downsampler = Downsampler {
         new_batch: &new_batch,

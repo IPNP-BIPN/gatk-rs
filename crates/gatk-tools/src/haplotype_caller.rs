@@ -26,7 +26,7 @@ use gatk_engine::assembly_region_trimmer::{AssemblyRegionTrimmer, TrimmerArgumen
 use gatk_engine::assembly_region_walker::{
     needs_downsampler, traverse_with_pileups, Downsampler, WalkerReads,
 };
-use gatk_engine::downsampling::positional_downsample_with;
+use gatk_engine::downsampling::{indices_in, positional_downsample_refs};
 use gatk_engine::interval::SimpleInterval;
 use gatk_engine::java_random::JavaRandom;
 use gatk_engine::pair_hmm_likelihood_engine::LikelihoodEngineArguments;
@@ -534,14 +534,15 @@ fn call_variants_into(
     // `createDownsampler()`: a `PositionalDownsampler` only above zero.
     let run = |reads: &[BamRecord], random: &mut JavaRandom| {
         if needs_downsampler(&arguments.region) {
-            positional_downsample_with(
+            let kept = positional_downsample_refs(
                 reads,
                 arguments.region.max_reads_per_alignment_start as usize,
                 random,
                 arguments.non_random_downsampling,
-            )
+            );
+            indices_in(reads, &kept)
         } else {
-            reads.to_vec()
+            (0..reads.len()).collect()
         }
     };
     let downsampler = Downsampler {
