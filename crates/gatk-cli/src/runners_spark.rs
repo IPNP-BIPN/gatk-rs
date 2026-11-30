@@ -2549,15 +2549,7 @@ pub fn pathseq_score_spark(parser: &Parser) -> Outcome {
                 }
             }
         }
-        let unpaired = scored.reads.len() - scored.paired;
-        write_pathseq_bam(
-            parser,
-            &header,
-            &scored.reads,
-            &output,
-            reducers,
-            &[scored.paired, unpaired],
-        )?;
+        write_pathseq_bam(parser, &header, &scored.reads, &output, reducers)?;
     }
     Ok(None)
 }
@@ -2579,12 +2571,11 @@ fn write_pathseq_bam(
     reads: &[BamRecord],
     output: &str,
     reducers: usize,
-    input_partitions: &[usize],
 ) -> Result<(), Thrown> {
     let sort_order = header.attributes.get("SO").map(str::to_string);
     let sort_order = sort_order.as_deref();
     let taken = take_reads(parser, sort_order, reads.iter().cloned().map(Ok), output)?;
-    let parts = partition_reads(taken, reducers, Some(input_partitions), output)?;
+    let parts = partition_reads(taken, reducers, output)?;
     write_spark_indexed(parser, header, sort_order, parts, output, (true, true))
 }
 
@@ -2803,7 +2794,7 @@ pub fn pathseq_pipeline_spark(parser: &Parser) -> Outcome {
         let reducers = (total / per_output).max(1);
         // The header went through a broadcast, and Kryo gives it a group order.
         let (microbe, _) = disq_header(&microbe);
-        write_pathseq_bam(parser, &microbe, &reads, &output, reducers, &[reads.len()])?;
+        write_pathseq_bam(parser, &microbe, &reads, &output, reducers)?;
     }
     Ok(None)
 }
@@ -3548,14 +3539,7 @@ pub fn pathseq_bwa_spark(parser: &Parser) -> Outcome {
         pathseq_used_sequences(&mut header, &mut aligned, 1);
         let output = argument(parser, output).ok_or_else(null_pathseq_output)?;
         let reducers = pathseq_reducers(parser, &path);
-        write_pathseq_bam(
-            parser,
-            &header,
-            &aligned,
-            &output,
-            reducers,
-            &[aligned.len()],
-        )?;
+        write_pathseq_bam(parser, &header, &aligned, &output, reducers)?;
     }
     if !loaded {
         return Err(bad_input(
@@ -5165,7 +5149,7 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
     let (written, sort_order) = disq_header(&sorted);
     let taken = if !grouped && hit_indices {
         let by_name = take_reads(parser, Some("queryname"), marked, &output)?;
-        let by_name = partition_reads(by_name, 1, None, &output)?.filter_map(|part| match part {
+        let by_name = partition_reads(by_name, 1, &output)?.filter_map(|part| match part {
             Ok((_, record)) => record.map(|record| Ok(record.into_owned())),
             Err(error) => Some(Err(error)),
         });
@@ -5184,7 +5168,7 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
     }
     // `write_spark_sorted` past the sort, the metrics being written before the reads.
     refuse_spark_cram_3_0(parser, &output)?;
-    let parts = partition_reads(taken, recommended_reducers(parser), None, &output)?;
+    let parts = partition_reads(taken, recommended_reducers(parser), &output)?;
     write_spark_partitions(parser, &written, sort_order.as_deref(), parts, &output)?;
     Ok(None)
 }
@@ -5429,7 +5413,7 @@ fn write_spark_sorted(
     let taken = take_reads(parser, sort_order.as_deref(), records, output)?;
     refuse_spark_cram_3_0(parser, output)?;
     let reducers = recommended_reducers(parser);
-    let parts = partition_reads(taken, reducers, None, output)?;
+    let parts = partition_reads(taken, reducers, output)?;
     write_spark_partitions(parser, &header, sort_order.as_deref(), parts, output)
 }
 
@@ -5826,22 +5810,23 @@ fn sorted_partitions(
     output: &str,
 ) -> Result<Box<dyn Iterator<Item = Part<'static>>>, Thrown> {
     let taken = take_reads(parser, sort_order, records, output)?;
-    partition_reads(taken, recommended_reducers(parser), None, output)
+    partition_reads(taken, recommended_reducers(parser), output)
 }
 
-/// The sort itself: `reducers` partitions over input partitions of the sizes given, or one
-/// holding every read.
+/// The sort itself, into `reducers` partitions.
 ///
-/// `RangePartitioner`'s bounds, the sketch taking every key: weight one each, then
+/// `RangePartitioner`'s bounds as the sketch takes every key: weight one each, then
 /// `determineBounds(candidates, min(partitions, candidates))`. A read goes to the first bound it is
 /// not greater than (`getPartition`); the reads come in order, so that is decided as they pass.
 ///
-/// shortcut: input partitions each holding at most `sampleSizePerPartition` keys, where the sketch
-/// is the whole partition; more is a reservoir sample the port does not draw, and is refused by name.
+/// Past `sampleSizePerPartition` keys an input partition, Spark draws a reservoir sample instead,
+/// and its bounds differ. They are not reproduced, by decision: the bounds only decide where one
+/// part's BGZF stream ends and the next begins, so they change the compressed bytes and the `.bai`
+/// and `.sbi` offsets into them, never the decompressed reads. Splitting by count keeps the output
+/// a function of the reads alone, whatever the threads or the hardware.
 fn partition_reads(
     taken: Taken,
     partitions: usize,
-    input_partitions: Option<&[usize]>,
     output: &str,
 ) -> Result<Box<dyn Iterator<Item = Part<'static>>>, Thrown> {
     let (sorter, compare) = match taken {
@@ -5857,19 +5842,6 @@ fn partition_reads(
     let bounds = if partitions <= 1 || count == 0 {
         0
     } else {
-        let single = [count];
-        let input_partitions = input_partitions.unwrap_or(&single);
-        let sample_size = (20.0 * partitions as f64).min(1e6);
-        let per_partition = (3.0 * sample_size / input_partitions.len() as f64).ceil() as usize;
-        if input_partitions.iter().any(|size| *size > per_partition) {
-            return Err(Thrown::non_user(
-                PORT_LIMITATION,
-                format!(
-                    "Sorting {count} reads into {partitions} partitions samples them, which this \
-                     port does not reproduce yet. This message is the port's own and not GATK's."
-                ),
-            ));
-        }
         partitions.min(count) - 1
     };
     let step = count as f64 / (bounds + 1) as f64;
