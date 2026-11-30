@@ -23141,8 +23141,8 @@ pub fn sv_cluster(parser: &Parser) -> Outcome {
 fn sv_cluster_run(parser: &Parser, stream: bool) -> Outcome {
     let mut walker = SvClusterWalker::start(parser, "SVCluster", Vec::new(), stream)?;
     let mut engine = walker.engine(sv_cluster_linkage(parser));
-    let traversed = walker.traverse(|walker, record| {
-        let member = walker.member(&record)?;
+    let traversed = walker.traverse(|walker, mut record| {
+        let member = walker.member(&mut record)?;
         walker.add_and_build(&mut engine, member, &record)
     });
     if let Err(error) = traversed.and_then(|()| walker.build_all(engine.flush())) {
@@ -23227,9 +23227,9 @@ fn grouped_sv_cluster_run(parser: &Parser, stream: bool) -> Outcome {
         })
         .collect();
 
-    let traversed = walker.traverse(|walker, record| {
-        let record = &record;
-        let mut member = walker.member(record)?;
+    let traversed = walker.traverse(|walker, mut record| {
+        let mut member = walker.member(&mut record)?;
+        let record = &*record;
         let matches = engine
             .matches(&member.call.stratify_record(), thresholds)
             .map_err(|_| walker.wrapped(record, true))?;
@@ -23647,7 +23647,10 @@ impl<'p> SvClusterWalker<'p> {
     /// input's name in [`Self::input`], then the merge's own refusal if it stopped early.
     fn traverse(
         &mut self,
-        mut apply: impl FnMut(&mut Self, htsjdk_vcf::variant::VariantContext) -> Result<(), Thrown>,
+        mut apply: impl FnMut(
+            &mut Self,
+            std::borrow::Cow<'_, htsjdk_vcf::variant::VariantContext>,
+        ) -> Result<(), Thrown>,
     ) -> Result<(), Thrown> {
         let driving = self.driving.take().expect("one traversal");
         let names: Vec<String> = driving
@@ -23661,14 +23664,14 @@ impl<'p> SvClusterWalker<'p> {
                     Thrown::non_user(SV_CLUSTER_RESTART, "the streamed traversal stopped")
                 })?;
                 self.input.clone_from(&names[input]);
-                apply(self, record)?;
+                apply(self, std::borrow::Cow::Owned(record))?;
             }
             return Ok(());
         }
         let (order, failure) = driving.merged(self.intervals.as_deref())?;
         for (input, record) in order {
             self.input.clone_from(&names[input]);
-            apply(self, record.clone())?;
+            apply(self, std::borrow::Cow::Borrowed(record))?;
         }
         failure.map_or(Ok(()), Err)
     }
@@ -23692,14 +23695,21 @@ impl<'p> SvClusterWalker<'p> {
     }
 
     /// `SVClusterWalker.apply` up to `applyRecord`: the conversion, and `--fast-mode`'s carriers.
+    ///
+    /// A record the traversal owns gives its genotypes up rather than copying them: it is a
+    /// streamed run's, whose refusals are never shown (see [`Self::streamed_or_whole`]).
     fn member(
         &self,
-        record: &htsjdk_vcf::variant::VariantContext,
+        record: &mut std::borrow::Cow<'_, htsjdk_vcf::variant::VariantContext>,
     ) -> Result<gatk_tools::sv_collapser::Member, Thrown> {
         let call = gatk_tools::sv_call_record::create(record, &self.sequences)
             .map_err(|_| self.wrapped(record, false))?;
-        let mut genotypes: Vec<htsjdk_vcf::variant::Genotype> =
-            record.genotypes.iter().cloned().collect();
+        let mut genotypes: Vec<htsjdk_vcf::variant::Genotype> = match record {
+            std::borrow::Cow::Owned(owned) => {
+                std::mem::replace(&mut owned.genotypes, Vec::new().into()).into_vec()
+            }
+            std::borrow::Cow::Borrowed(borrowed) => borrowed.genotypes.iter().cloned().collect(),
+        };
         if self.fast_mode && call.sv_type != gatk_tools::sv_stratify::SvType::Cnv {
             let has_alt = record.alleles[1..]
                 .iter()
@@ -23770,7 +23780,7 @@ impl<'p> SvClusterWalker<'p> {
         for group in groups {
             let reference = &mut self.reference;
             let collapsed = collapser::collapse(
-                &group,
+                group,
                 self.breakpoints,
                 self.alternates,
                 collapser::FlagFieldLogic::Or,
@@ -23808,10 +23818,14 @@ impl<'p> SvClusterWalker<'p> {
                 | gatk_tools::sv_stratify::SvType::Dup
                 | gatk_tools::sv_stratify::SvType::Cnv
         );
-        for sample in &self.header.samples {
-            if genotypes.iter().any(|g| g.sample_name == *sample) {
-                continue;
-            }
+        let missing: Vec<usize> = {
+            let present: std::collections::HashSet<&str> =
+                genotypes.iter().map(|g| g.sample_name.as_str()).collect();
+            (0..self.header.samples.len())
+                .filter(|at| !present.contains(self.header.samples[*at].as_str()))
+                .collect()
+        };
+        for sample in missing.iter().map(|at| &self.header.samples[*at]) {
             let ploidy = ploidy_of(&self.ploidies, sample, &call.contig_a)?;
             let allele = if self.default_no_call {
                 htsjdk_vcf::allele::Allele::no_call()
