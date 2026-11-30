@@ -168,15 +168,14 @@ pub fn render_read(record: &BamRecord, header: &SamHeader) -> String {
 ///
 /// The null is what reaches `SimpleInterval`'s message, so it is rendered as the literal `null`
 /// Java prints rather than as an absent value.
-fn contig_name(record: &BamRecord, header: &SamHeader) -> String {
+fn contig_name<'h>(record: &BamRecord, header: &'h SamHeader) -> &'h str {
     if read::is_unmapped(record) {
-        return "null".to_string();
+        return "null";
     }
     usize::try_from(record.reference_index)
         .ok()
         .and_then(|index| header.sequences.get(index))
-        .map(|sequence| sequence.name.clone())
-        .unwrap_or_else(|| "null".to_string())
+        .map_or("null", |sequence| sequence.name.as_str())
 }
 
 fn contig_length(header: &SamHeader, contig: &str) -> Option<i32> {
@@ -306,12 +305,24 @@ impl AssemblyRegion {
         self.reads.len()
     }
 
-    /// `AssemblyRegion.clearReads()`, which clears **both** lists.
     /// The reads, moved out: the region is left with none, as after [`Self::clear_reads`].
     pub fn take_reads(&mut self) -> Vec<BamRecord> {
         std::mem::take(&mut self.reads)
     }
 
+    /// The region's spans and flags without its reads, for a holder that reads only those.
+    pub fn without_reads(&self) -> AssemblyRegion {
+        AssemblyRegion {
+            active_span: self.active_span.clone(),
+            padded_span: self.padded_span.clone(),
+            is_active: self.is_active,
+            reads: Vec::new(),
+            hard_clipped_pileup_reads: Vec::new(),
+            has_been_finalized: self.has_been_finalized,
+        }
+    }
+
+    /// `AssemblyRegion.clearReads()`, which clears **both** lists.
     pub fn clear_reads(&mut self) {
         self.reads.clear();
         self.hard_clipped_pileup_reads.clear();
@@ -324,8 +335,7 @@ impl AssemblyRegion {
 
     /// `AssemblyRegion.add`.
     pub fn add(&mut self, record: BamRecord, header: &SamHeader) -> Result<(), RegionError> {
-        let padded = self.padded_span.clone();
-        validate_addition(&self.reads, &record, &padded, header)?;
+        validate_addition(&self.reads, &record, &self.padded_span, header)?;
         self.reads.push(record);
         Ok(())
     }
@@ -337,8 +347,12 @@ impl AssemblyRegion {
         record: BamRecord,
         header: &SamHeader,
     ) -> Result<(), RegionError> {
-        let padded = self.padded_span.clone();
-        validate_addition(&self.hard_clipped_pileup_reads, &record, &padded, header)?;
+        validate_addition(
+            &self.hard_clipped_pileup_reads,
+            &record,
+            &self.padded_span,
+            header,
+        )?;
         self.hard_clipped_pileup_reads.push(record);
         Ok(())
     }
@@ -463,9 +477,13 @@ fn validate_addition(
     let start = read_utils::start(record);
     let end = read_utils::end(record);
     if read::is_unmapped(record) || start < 1 || end < start {
-        return Err(RegionError::InvalidReadInterval { contig, start, end });
+        return Err(RegionError::InvalidReadInterval {
+            contig: contig.to_string(),
+            start,
+            end,
+        });
     }
-    if !padded_span.overlaps(&contig, start, end) {
+    if !padded_span.overlaps(contig, start, end) {
         return Err(RegionError::ReadDoesNotOverlap {
             read_loc: format!("{contig}:{start}-{end}"),
             padded: render_interval(padded_span),
@@ -494,7 +512,7 @@ fn validate_addition(
 
 fn overlaps(record: &BamRecord, interval: &SimpleInterval, header: &SamHeader) -> bool {
     interval.overlaps(
-        &contig_name(record, header),
+        contig_name(record, header),
         read_utils::start(record),
         read_utils::end(record),
     )

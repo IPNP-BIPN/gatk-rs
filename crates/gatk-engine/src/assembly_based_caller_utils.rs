@@ -23,7 +23,7 @@ use crate::assembly_region::{AssemblyRegion, RegionError};
 use crate::clipping::{
     changed, clip_low_qual_ends, clip_low_qual_ends_cow, hard_clip_adaptor_sequence_cow,
     hard_clip_soft_clipped_bases, hard_clip_soft_clipped_bases_cow, hard_clip_to_region_cow,
-    revert_soft_clipped_bases, ClipError, ClippingRepresentation,
+    revert_soft_clipped_bases_owned, ClipError, ClippingRepresentation,
 };
 use crate::read;
 use crate::read_utils::{self, READ_INDEX_NOT_FOUND};
@@ -110,7 +110,7 @@ pub fn finalize_region(
             )?)
             .unwrap_or(original)
         } else {
-            revert_soft_clipped_bases_keeping_span(&original, header)?
+            revert_soft_clipped_bases_keeping_span(original, header)?
         };
         let read = changed(clip_low_qual_ends_cow(
             &unclipped,
@@ -154,12 +154,12 @@ pub fn finalize_region(
 /// `AssemblyBasedCallerUtils.revertSoftClippedBases`: the reverted read, with the soft span it had
 /// in `os` and `oe`.
 fn revert_soft_clipped_bases_keeping_span(
-    read: &BamRecord,
+    read: BamRecord,
     header: &SamHeader,
 ) -> Result<BamRecord, FinalizeError> {
-    let soft_start = read_utils::start(read);
-    let soft_end = read_utils::end(read);
-    let mut result = revert_soft_clipped_bases(read, Some(header))?;
+    let soft_start = read_utils::start(&read);
+    let soft_end = read_utils::end(&read);
+    let mut result = revert_soft_clipped_bases_owned(read, Some(header))?;
     result.tags.insert(
         Tag::new(ORIGINAL_SOFTCLIP_START_TAG),
         TagValue::Int(soft_start.into()),
