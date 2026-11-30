@@ -188,15 +188,11 @@ pub fn interval_alignment_contexts<T: Located>(
     out
 }
 
-/// `IntervalAlignmentContextIterator` as the iterator it is upstream: each locus is handed to `f`
-/// with the context it carries, and neither the loci nor the contexts are held past their turn.
-/// `EmittedLocus::context` counts the contexts drawn from `contexts`. The first error `f` answers
-/// stops the walk.
-/// A context's span, borrowed, for the comparisons below.
-struct Span<'s> {
-    contig: &'s str,
-    start: i32,
-    end: i32,
+/// A span, borrowed, for the comparisons below.
+pub(crate) struct Span<'s> {
+    pub(crate) contig: &'s str,
+    pub(crate) start: i32,
+    pub(crate) end: i32,
 }
 
 impl Located for Span<'_> {
@@ -231,6 +227,10 @@ fn context_position<'s, C: Located>(
     }
 }
 
+/// `IntervalAlignmentContextIterator` as the iterator it is upstream: each locus is handed to `f`
+/// with the context it carries, and neither the loci nor the contexts are held past their turn.
+/// `EmittedLocus::context` counts the contexts drawn from `contexts`. The first error `f` answers
+/// stops the walk.
 pub fn for_each_interval_context<C: Located, E>(
     contexts: impl Iterator<Item = C>,
     intervals: &[SimpleInterval],

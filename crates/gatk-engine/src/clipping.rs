@@ -559,6 +559,31 @@ pub fn revert_soft_clipped_bases(
     clipper.clip_read(ClippingRepresentation::RevertSoftclippedBases)
 }
 
+/// [`revert_soft_clipped_bases`] of a read the caller hands over: reverted in place, without the
+/// copy, unless the soft start falls before the contig.
+pub fn revert_soft_clipped_bases_owned(
+    mut read: BamRecord,
+    header: Option<&SamHeader>,
+) -> Result<BamRecord, ClipError> {
+    let elements = &read.cigar.elements;
+    let clipped_at_an_end = elements
+        .first()
+        .is_some_and(|e| matches!(e.op, Op::S | Op::H))
+        || elements
+            .last()
+            .is_some_and(|e| matches!(e.op, Op::S | Op::H));
+    if read.read_bases.is_empty() || elements.is_empty() || !clipped_at_an_end {
+        return Ok(read);
+    }
+    let new_start = read_utils::soft_start(&read);
+    if new_start <= 0 {
+        return revert_soft_clipped_bases(&read, header);
+    }
+    read.cigar = revert_soft_clips(&read.cigar)?;
+    read.alignment_start = new_start;
+    Ok(read)
+}
+
 /// `ReadClipper.clipLowQualEnds`.
 ///
 /// The right end is found first and the ops are added right-then-left, which matters: `clipRead`
