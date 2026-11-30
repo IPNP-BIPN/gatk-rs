@@ -254,12 +254,16 @@ fn plain_records_are_inert(workspace: &str, reference: &str) -> (usize, usize) {
         produce_gt: true,
         max_diploid_alt_alleles: 50,
         max_genotype_count: 1024,
+        drop_plain_reference_blocks: None,
     };
     let (mut plain, mut all) = (0, 0);
+    // The lines a query that drops plain reference blocks must still write, in order.
+    let mut kept = std::hash::DefaultHasher::new();
     let mut check = |text: &mut String| -> Result<(), String> {
         for line in text.lines() {
             all += 1;
             if !is_plain_reference_block(line, header.samples.len()) {
+                std::hash::Hash::hash(line, &mut kept);
                 continue;
             }
             plain += 1;
@@ -312,6 +316,39 @@ fn plain_records_are_inert(workspace: &str, reference: &str) -> (usize, usize) {
             )
             .expect("the query");
     }
+    // The same query, dropping them as it writes: every other line, in order, and no more.
+    let dropping = ExportOptions {
+        drop_plain_reference_blocks: Some(header.samples.len()),
+        ..options
+    };
+    let mut written = std::hash::DefaultHasher::new();
+    let mut lines = 0;
+    let mut collect = |text: &mut String| -> Result<(), String> {
+        for line in text.lines() {
+            lines += 1;
+            std::hash::Hash::hash(line, &mut written);
+        }
+        text.clear();
+        Ok(())
+    };
+    for array in workspace.arrays() {
+        workspace
+            .stream_with(
+                array,
+                array.start,
+                array.end,
+                &dropping,
+                &mut reference,
+                &mut out,
+                &mut collect,
+            )
+            .expect("the query");
+    }
+    assert_eq!(lines, all - plain);
+    assert_eq!(
+        std::hash::Hasher::finish(&written),
+        std::hash::Hasher::finish(&kept)
+    );
     (plain, all)
 }
 

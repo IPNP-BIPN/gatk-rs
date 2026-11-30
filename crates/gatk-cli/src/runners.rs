@@ -18104,18 +18104,18 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
     pedigree_refusal(parser, &resolved)?;
     flow_order_for_annotations(parser, &resolved)?;
     let stopped = || Thrown::non_user(PORT_FAILURE, "the streamed run stopped");
-    let (start, stream) = if streamed && genomicsdb_input(parser) {
+    let (start, stream, decide) = if streamed && genomicsdb_input(parser) {
         // `variant_walker_startup_streamed`'s order, with the workspace's query streamed.
         let _ = resolve_read_filters(parser, "GenotypeGVCFs")?;
         let input = argument(parser, "variant").expect("a GenomicsDB input");
-        let (start, stream) =
+        let (start, stream, decide) =
             genomicsdb_query_runner::genomicsdb_startup_streamed(parser, "GenotypeGVCFs", input)?;
-        (start, Some(stream))
+        (start, Some(stream), Some(decide))
     } else if streamed {
         let (start, stream) = variant_walker_startup_streamed(parser, "GenotypeGVCFs")?;
-        (start, Some(stream.ok_or_else(stopped)?))
+        (start, Some(stream.ok_or_else(stopped)?), None)
     } else {
-        (variant_walker_startup(parser, "GenotypeGVCFs")?, None)
+        (variant_walker_startup(parser, "GenotypeGVCFs")?, None, None)
     };
     let VariantWalkerStart {
         input,
@@ -18420,14 +18420,19 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
         };
         let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&header).with_missing_fields(missing);
         let mut writer = VariantStreamWriter::create(parser, &output, &header.write())?;
+        // A plain reference block line is an inert block, which calls nothing: it is not decoded,
+        // and a workspace query does not write it at all.
+        let samples = file.header.samples.len();
+        let inert = engine.merger.plain_reference_blocks_are_inert(&file.header);
+        if let Some(decide) = decide {
+            let _ = decide.send(inert.then_some(samples));
+        }
         let records = crate::vcf_stream::Records::new(
             crate::vcf_stream::Body::Stream(lines),
             &file,
             header_lines,
         );
-        // A plain reference block line is an inert block, which calls nothing: it is not decoded.
-        let samples = file.header.samples.len();
-        let records = if engine.merger.plain_reference_blocks_are_inert(&file.header) {
+        let records = if inert {
             records.skipping(move |line| {
                 gatk_tools::reference_confidence_merger::is_plain_reference_block(line, samples)
             })

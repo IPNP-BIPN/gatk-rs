@@ -38,6 +38,10 @@ pub struct ExportOptions {
     pub produce_gt: bool,
     pub max_diploid_alt_alleles: u32,
     pub max_genotype_count: u32,
+    /// `Some(samples)`: a record whose line
+    /// [`is_plain_reference_block`](crate::reference_confidence_merger::is_plain_reference_block)
+    /// takes for that many samples is not written, for a reader that would pass over it.
+    pub drop_plain_reference_blocks: Option<usize>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2000,6 +2004,9 @@ struct Operator<'a> {
     allele_slots: Vec<usize>,
     /// Each call's allele table, kept from one record to the next for its capacity.
     luts: Vec<Lut>,
+    /// The records [`Operator::takes_plain_reference_block`] took.
+    #[cfg(test)]
+    plain_taken: usize,
 }
 
 impl<'a> Operator<'a> {
@@ -2068,7 +2075,130 @@ impl<'a> Operator<'a> {
             dp_info_slot,
             allele_slots,
             luts: Vec::new(),
+            #[cfg(test)]
+            plain_taken: 0,
         }
+    }
+
+    /// Whether the record of `calls` from `begin` to `end`, a reference block alone whose merged
+    /// REF is `merged_ref`, is one whose line
+    /// [`is_plain_reference_block`](crate::reference_confidence_merger::is_plain_reference_block)
+    /// takes for `samples` samples, decided on the calls' fields before anything is assembled.
+    /// It takes only lines the grammar takes: one it leaves is written, and the grammar asked.
+    ///
+    /// Such a line is `CHROM POS . REF <NON_REF> . . END=n GT:GQ:MIN_DP:PL:DP` (INFO `.` when the
+    /// block is one base), every sample `0/0` or `0` with one GQ, MIN_DP and DP each and a PL per
+    /// genotype, every number of one to nine digits.
+    fn takes_plain_reference_block(
+        &self,
+        calls: &[Call],
+        begin: i64,
+        end: i64,
+        merged_ref: &str,
+        samples: usize,
+    ) -> bool {
+        let config = self.config;
+        let number = |value: i64| (0..=999_999_999).contains(&value);
+        let name = self.contig.name.as_bytes();
+        if !self.options.produce_gt
+            || samples == 0
+            || calls.len() != samples
+            || self.options.max_diploid_alt_alleles == 0
+            || calls.iter().any(|call| !call.valid)
+            || name.is_empty()
+            || name[0] == b'#'
+            || name.iter().any(|byte| *byte == b'\t' || *byte == b'\n')
+            || !number(begin - self.contig.offset + 1)
+            || (end > begin && !number(end - self.contig.offset + 1))
+            || merged_ref.len() != 1
+            || !b"ACGTN".contains(&merged_ref.as_bytes()[0])
+        {
+            return false;
+        }
+        let none = |slot: usize| calls.iter().all(|call| call.fields[slot].is_none());
+        // No ID, no INFO but END, no histogram.
+        if !config.id_slot.is_none_or(none)
+            || !self.info_slots.iter().all(|slot| none(*slot))
+            || !self
+                .histograms
+                .iter()
+                .all(|(bin, count, _)| none(*bin) || none(*count))
+        {
+            return false;
+        }
+        // The FORMAT columns written: GT first, then GQ, MIN_DP and PL in that order, and DP.
+        let mut inserted = Vec::with_capacity(3);
+        let (mut gt, mut gq, mut min_dp, mut pl, mut dp) = (None, None, None, None, None);
+        for slot in self.format_slots.iter().copied().chain(self.dp_info_slot) {
+            if none(slot) {
+                continue;
+            }
+            let field = config.field(slot);
+            match config.slots[slot].known {
+                Known::Gt if field.vcf_name == "GT" => gt = Some((slot, field.len() == Len::PP)),
+                Known::Gq | Known::MinDp | Known::Pl => {
+                    let known = config.slots[slot].known;
+                    inserted.push((known, field.vcf_name.as_str()));
+                    match known {
+                        Known::Gq => gq = Some(slot),
+                        Known::MinDp => min_dp = Some(slot),
+                        _ => pl = Some(slot),
+                    }
+                }
+                Known::DpFormat => dp = Some(slot),
+                // Summed into nothing a reference block writes, when integers: other values
+                // would be a column of their own.
+                Known::Dp
+                    if calls
+                        .iter()
+                        .all(|call| matches!(call.fields[slot], None | Some(Data::Int(_)))) => {}
+                _ => return false,
+            }
+        }
+        let (Some((gt, phased)), Some(gq), Some(min_dp), Some(pl), Some(dp)) =
+            (gt, gq, min_dp, pl, dp)
+        else {
+            return false;
+        };
+        if inserted
+            != [
+                (Known::Gq, "GQ"),
+                (Known::MinDp, "MIN_DP"),
+                (Known::Pl, "PL"),
+            ]
+        {
+            return false;
+        }
+        let one = |call: &Call, slot: usize| match &call.fields[slot] {
+            Some(Data::Int(values)) if values.len() == 1 && number(values[0] as i64) => {
+                Some(values[0])
+            }
+            _ => None,
+        };
+        calls.iter().all(|call| {
+            let ploidy = match &call.fields[gt] {
+                Some(Data::Int(values)) => match (values.as_slice(), phased) {
+                    ([0], _) => 1,
+                    ([0, 0], false) | ([0, 0, 0], true) => 2,
+                    _ => return false,
+                },
+                _ => return false,
+            };
+            let (Some(quality), Some(_), Some(_)) =
+                (one(call, gq), one(call, min_dp), one(call, dp))
+            else {
+                return false;
+            };
+            match &call.fields[pl] {
+                // A GQ and first PL of zero make the GT a no-call.
+                Some(Data::Int(values)) => {
+                    values.len() == ploidy + 1
+                        && values.iter().all(|value| number(*value as i64))
+                        && !(quality == 0 && values[0] == 0)
+                }
+                _ => false,
+            }
+        })
     }
 
     fn gt_phased(&self) -> bool {
@@ -2245,6 +2375,18 @@ impl<'a> Operator<'a> {
         }
         let reference_block_only =
             merged_ref.len() == 1 && merged_alts.len() == 1 && merged_alts[0] == "<NON_REF>";
+        if let Some(samples) = self.options.drop_plain_reference_blocks {
+            if reference_block_only
+                && self.takes_plain_reference_block(calls, begin, end, &merged_ref, samples)
+            {
+                #[cfg(test)]
+                {
+                    self.plain_taken += 1;
+                }
+                self.luts = luts;
+                return Ok(());
+            }
+        }
         let remapping = !reference_block_only;
         let merged_alleles = merged_alts.len() + 1;
         let too_many_alts = merged_alts.len() > self.options.max_diploid_alt_alleles as usize;
@@ -2356,10 +2498,7 @@ impl<'a> Operator<'a> {
         // INFO.
         let mut info: Vec<(&str, InfoValue)> = Vec::new();
         if end > begin {
-            info.push((
-                "END",
-                InfoValue::Ints(vec![end - self.contig.offset + 1]),
-            ));
+            info.push(("END", InfoValue::Ints(vec![end - self.contig.offset + 1])));
         }
         for slot in &self.info_slots {
             let field = config.field(*slot);
@@ -2662,8 +2801,18 @@ impl<'a> Operator<'a> {
                 out.push_str("\t.");
             }
         }
-        out.push('\n');
-        let _ = line_start;
+        if let Some(samples) = self.options.drop_plain_reference_blocks {
+            if crate::reference_confidence_merger::is_plain_reference_block(
+                &out[line_start..],
+                samples,
+            ) {
+                out.truncate(line_start);
+            } else {
+                out.push('\n');
+            }
+        } else {
+            out.push('\n');
+        }
         self.luts = luts;
         Ok(())
     }
@@ -3532,5 +3681,223 @@ mod tests {
             assert_eq!(genotype_index(genotype), index as u128);
         }
         assert_eq!(order[3], vec![0, 2]);
+    }
+
+    /// The vid map GenomicsDBImport writes for a HaplotypeCaller GVCF with the AS annotations.
+    const VID_FIELDS: &str = r#"{"fields": [{"name": "ID", "type": ["char"], "length": [{"variable_length_descriptor": "var"}]}, {"name": "LowQual", "type": ["Integer"], "vcf_field_class": ["FILTER"], "length": [{"variable_length_descriptor": "1"}]}, {"name": "AD", "type": ["Integer"], "vcf_field_class": ["FORMAT"], "length": [{"variable_length_descriptor": "R"}]}, {"name": "DP", "type": ["Integer"], "vcf_field_class": ["FORMAT", "INFO"], "length": [{"variable_length_descriptor": "1"}]}, {"name": "GQ", "type": ["Integer"], "vcf_field_class": ["FORMAT"], "length": [{"variable_length_descriptor": "1"}]}, {"name": "GT", "type": ["int"], "vcf_field_class": ["FORMAT"], "length": [{"variable_length_descriptor": "PP"}]}, {"name": "MIN_DP", "type": ["Integer"], "vcf_field_class": ["FORMAT"], "length": [{"variable_length_descriptor": "1"}]}, {"name": "PGT", "type": ["String"], "vcf_field_class": ["FORMAT"], "length": [{"variable_length_descriptor": "var"}]}, {"name": "PID", "type": ["String"], "vcf_field_class": ["FORMAT"], "length": [{"variable_length_descriptor": "var"}]}, {"name": "PL", "type": ["Integer"], "vcf_field_class": ["FORMAT"], "length": [{"variable_length_descriptor": "G"}]}, {"name": "PS", "type": ["Integer"], "vcf_field_class": ["FORMAT"], "length": [{"variable_length_descriptor": "1"}]}, {"name": "SB", "type": ["Integer"], "vcf_field_class": ["FORMAT"], "length": [{"variable_length_descriptor": "4"}]}, {"name": "AS_InbreedingCoeff", "type": ["Float"], "vcf_field_class": ["INFO"], "length": [{"variable_length_descriptor": "A"}]}, {"name": "AS_QD", "type": ["Float"], "vcf_field_class": ["INFO"], "length": [{"variable_length_descriptor": "A"}]}, {"name": "AS_RAW_BaseQRankSum", "type": ["float", "int"], "vcf_field_class": ["INFO"], "length": [{"variable_length_descriptor": "R"}, {"variable_length_descriptor": "var"}], "vcf_delimiter": ["|", ","], "VCF_field_combine_operation": "histogram_sum"}, {"name": "AS_RAW_MQ", "type": ["float"], "vcf_field_class": ["INFO"], "length": [{"variable_length_descriptor": "R"}, {"variable_length_descriptor": "var"}], "vcf_delimiter": ["|", ","], "VCF_field_combine_operation": "element_wise_sum", "disable_remap_missing_with_non_ref": true}, {"name": "AS_RAW_MQRankSum", "type": ["float", "int"], "vcf_field_class": ["INFO"], "length": [{"variable_length_descriptor": "R"}, {"variable_length_descriptor": "var"}], "vcf_delimiter": ["|", ","], "VCF_field_combine_operation": "histogram_sum"}, {"name": "AS_RAW_ReadPosRankSum", "type": ["float", "int"], "vcf_field_class": ["INFO"], "length": [{"variable_length_descriptor": "R"}, {"variable_length_descriptor": "var"}], "vcf_delimiter": ["|", ","], "VCF_field_combine_operation": "histogram_sum"}, {"name": "AS_SB_TABLE", "type": ["int"], "vcf_field_class": ["INFO"], "length": [{"variable_length_descriptor": "R"}, {"variable_length_descriptor": "var"}], "vcf_delimiter": ["|", ","], "VCF_field_combine_operation": "element_wise_sum", "disable_remap_missing_with_non_ref": true}, {"name": "BaseQRankSum", "type": ["Float"], "vcf_field_class": ["INFO"], "length": [{"variable_length_descriptor": "1"}]}, {"name": "END", "type": ["Integer"], "vcf_field_class": ["INFO"], "length": [{"variable_length_descriptor": "1"}]}, {"name": "ExcessHet", "type": ["Float"], "vcf_field_class": ["INFO"], "length": [{"variable_length_descriptor": "1"}]}, {"name": "InbreedingCoeff", "type": ["Float"], "vcf_field_class": ["INFO"], "length": [{"variable_length_descriptor": "1"}]}, {"name": "MLEAC", "type": ["Integer"], "vcf_field_class": ["INFO"], "length": [{"variable_length_descriptor": "A"}]}, {"name": "MLEAF", "type": ["Float"], "vcf_field_class": ["INFO"], "length": [{"variable_length_descriptor": "A"}]}, {"name": "MQRankSum", "type": ["Float"], "vcf_field_class": ["INFO"], "length": [{"variable_length_descriptor": "1"}]}, {"name": "RAW_MQandDP", "type": ["Integer"], "vcf_field_class": ["INFO"], "length": [{"variable_length_descriptor": "2"}], "VCF_field_combine_operation": "element_wise_sum"}, {"name": "ReadPosRankSum", "type": ["Float"], "vcf_field_class": ["INFO"], "length": [{"variable_length_descriptor": "1"}]}]}"#;
+
+    /// The array schema GenomicsDBImport writes with that vid map: (name, TileDB type, values).
+    const SCHEMA: &[(&str, u8, i32)] = &[
+        ("END", 1, 1),
+        ("REF", 4, i32::MAX),
+        ("ALT", 4, i32::MAX),
+        ("ID", 4, i32::MAX),
+        ("QUAL", 2, 1),
+        ("FILTER", 0, i32::MAX),
+        ("DP", 0, 1),
+        ("AS_InbreedingCoeff", 2, i32::MAX),
+        ("AS_QD", 2, i32::MAX),
+        ("AS_RAW_BaseQRankSum_tuple_element_0", 4, i32::MAX),
+        ("AS_RAW_BaseQRankSum_tuple_element_1", 4, i32::MAX),
+        ("AS_RAW_MQ", 4, i32::MAX),
+        ("AS_RAW_MQRankSum_tuple_element_0", 4, i32::MAX),
+        ("AS_RAW_MQRankSum_tuple_element_1", 4, i32::MAX),
+        ("AS_RAW_ReadPosRankSum_tuple_element_0", 4, i32::MAX),
+        ("AS_RAW_ReadPosRankSum_tuple_element_1", 4, i32::MAX),
+        ("AS_SB_TABLE", 4, i32::MAX),
+        ("BaseQRankSum", 2, 1),
+        ("ExcessHet", 2, 1),
+        ("InbreedingCoeff", 2, 1),
+        ("MLEAC", 0, i32::MAX),
+        ("MLEAF", 2, i32::MAX),
+        ("MQRankSum", 2, 1),
+        ("RAW_MQandDP", 0, 2),
+        ("ReadPosRankSum", 2, 1),
+        ("AD", 0, i32::MAX),
+        ("DP_FORMAT", 0, 1),
+        ("GQ", 0, 1),
+        ("GT", 0, i32::MAX),
+        ("MIN_DP", 0, 1),
+        ("PGT", 4, i32::MAX),
+        ("PID", 4, i32::MAX),
+        ("PL", 0, i32::MAX),
+        ("PS", 0, 1),
+        ("SB", 0, 4),
+    ];
+
+    struct Base;
+    impl ReferenceBase for Base {
+        fn base(&mut self, _: &str, _: i64) -> u8 {
+            b'a'
+        }
+    }
+
+    /// Every record the plain reference block check takes is one whose written line the grammar
+    /// takes: a plain record, and each one- or two-field change to it, over every field the
+    /// check reads.
+    #[test]
+    fn a_record_taken_as_plain_is_written_as_a_plain_line() {
+        use crate::reference_confidence_merger::is_plain_reference_block;
+        let json: Json = serde_json::from_str(VID_FIELDS).expect("the vid map");
+        let workspace = Workspace {
+            fields: vid_fields(&json).expect("the fields"),
+            contigs: Vec::new(),
+            samples: vec!["a".into(), "b".into()],
+            header_lines: Vec::new(),
+            arrays: Vec::new(),
+        };
+        let schema: Vec<SchemaAttribute> = SCHEMA
+            .iter()
+            .map(|(name, cell_type, values)| SchemaAttribute {
+                name: name.to_string(),
+                cell_type: *cell_type,
+                values: *values,
+            })
+            .collect();
+        let config = QueryConfig::new(&workspace, &schema).expect("the config");
+        let slot = |name: &str| {
+            (0..config.slots.len())
+                .find(|slot| config.field(*slot).name == name)
+                .expect(name)
+        };
+        let ints = |values: &[i32]| Some(Data::Int(values.to_vec()));
+        let mut plain = Call {
+            valid: true,
+            begin: 100,
+            end: 200,
+            deletion_or_mnv: false,
+            reference_block: true,
+            fields: vec![None; config.slots.len()],
+        };
+        plain.fields[slot("REF")] = Some(Data::Str(b"A".to_vec()));
+        plain.fields[slot("ALT")] = Some(Data::Alt(vec!["<NON_REF>".into()]));
+        plain.fields[slot("GT")] = ints(&[0, 0, 0]);
+        plain.fields[slot("GQ")] = ints(&[30]);
+        plain.fields[slot("MIN_DP")] = ints(&[10]);
+        plain.fields[slot("PL")] = ints(&[0, 30, 300]);
+        plain.fields[slot("DP_FORMAT")] = ints(&[12]);
+        let values: Vec<Option<Data>> = vec![
+            None,
+            ints(&[0]),
+            ints(&[1]),
+            ints(&[-1]),
+            ints(&[999_999_999]),
+            ints(&[1_000_000_000]),
+            ints(&[INT32_MISSING]),
+            ints(&[INT32_VECTOR_END]),
+            ints(&[NULL_INT32]),
+            ints(&[0, 0]),
+            ints(&[0, 1]),
+            ints(&[0, 0, 0]),
+            ints(&[0, 1, 0]),
+            ints(&[1, 0, 0]),
+            ints(&[0, 0, 1]),
+            ints(&[0, 0, 0, 0, 0]),
+            ints(&[0, 30]),
+            ints(&[5, 30]),
+            ints(&[0, 30, 300, 3]),
+            ints(&[0, INT32_VECTOR_END, 300]),
+            Some(Data::Float(vec![0])),
+            Some(Data::Str(b"A".to_vec())),
+            Some(Data::Str(b"a".to_vec())),
+            Some(Data::Str(b"N".to_vec())),
+            Some(Data::Str(b"AC".to_vec())),
+            Some(Data::Str(b";".to_vec())),
+            Some(Data::Str(b"rs1".to_vec())),
+            Some(Data::Alt(vec!["<NON_REF>".into()])),
+            Some(Data::Alt(vec!["C".into(), "<NON_REF>".into()])),
+            Some(Data::Multi(vec![vec![0, 0, 0, 0]])),
+        ];
+        // Each case: the calls and the record's span.
+        let mut cases: Vec<(Vec<Call>, i64, i64)> =
+            vec![(vec![plain.clone(), plain.clone()], 100, 200)];
+        for at in 0..2 {
+            for field in 0..config.slots.len() {
+                for value in &values {
+                    let mut calls = vec![plain.clone(), plain.clone()];
+                    calls[at].fields[field] = value.clone();
+                    cases.push((calls, 100, 200));
+                }
+            }
+            let mut calls = vec![plain.clone(), plain.clone()];
+            calls[at].valid = false;
+            cases.push((calls, 100, 200));
+        }
+        // Two fields at once: the haploid shapes, and a no-call by GQ and PL.
+        let pairs: Vec<[(&str, Option<Data>); 2]> = vec![
+            [("GT", ints(&[0])), ("PL", ints(&[0, 30]))],
+            [("GT", ints(&[0])), ("PL", ints(&[0, 30, 300]))],
+            [("GT", ints(&[0, 0])), ("PL", ints(&[0, 30, 300]))],
+            [("GQ", ints(&[0])), ("PL", ints(&[0, 30, 300]))],
+            [("GQ", ints(&[0])), ("PL", ints(&[5, 0, 300]))],
+            [("GT", ints(&[0])), ("GQ", ints(&[0]))],
+        ];
+        for pair in &pairs {
+            for at in 0..2 {
+                let mut calls = vec![plain.clone(), plain.clone()];
+                for (name, value) in pair {
+                    calls[at].fields[slot(name)] = value.clone();
+                }
+                cases.push((calls, 100, 200));
+            }
+        }
+        for (begin, end) in [
+            (100, 100),
+            (0, 0),
+            (998_999_999, 999_999_998),
+            (5, 999_999_999),
+        ] {
+            cases.push((vec![plain.clone(), plain.clone()], begin, end));
+        }
+        let mut taken = 0;
+        let mut checked = 0;
+        for name in ["chr1", "", "#1", "c\thr"] {
+            let contig = WorkspaceContig {
+                name: name.into(),
+                length: 2_000_000_000,
+                offset: 1,
+            };
+            for (calls, begin, end) in &cases {
+                let options = |drop| ExportOptions {
+                    produce_gt: true,
+                    max_diploid_alt_alleles: 50,
+                    max_genotype_count: 1024,
+                    drop_plain_reference_blocks: drop,
+                };
+                let (mut written, mut dropping) = (Base, Base);
+                let mut writer =
+                    Operator::new(&workspace, &config, &options(None), &contig, &mut written);
+                let mut line = String::new();
+                writer
+                    .operate(&mut calls.clone(), *begin, *end, &mut line)
+                    .expect("written");
+                let mut dropper = Operator::new(
+                    &workspace,
+                    &config,
+                    &options(Some(2)),
+                    &contig,
+                    &mut dropping,
+                );
+                let mut out = String::new();
+                dropper
+                    .operate(&mut calls.clone(), *begin, *end, &mut out)
+                    .expect("dropped");
+                checked += 1;
+                if dropper.plain_taken == 1 {
+                    taken += 1;
+                    assert!(out.is_empty());
+                    let changed: Vec<String> = (0..config.slots.len())
+                        .filter(|f| calls.iter().any(|call| call.fields[*f] != plain.fields[*f]))
+                        .map(|f| format!("{} {:?}", config.field(f).name, config.slots[f].known))
+                        .collect();
+                    assert!(
+                        is_plain_reference_block(line.trim_end_matches('\n'), 2),
+                        "{line} after {changed:?}"
+                    );
+                }
+            }
+        }
+        // The plain record and its harmless changes are taken; most changes are not.
+        assert!(taken > 50 && taken < checked / 2, "{taken} of {checked}");
     }
 }

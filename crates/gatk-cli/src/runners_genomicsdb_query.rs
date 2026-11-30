@@ -60,8 +60,13 @@ fn export_options(parser: &Parser, tool: &str) -> Result<ExportOptions, Thrown> 
         produce_gt,
         max_diploid_alt_alleles: max_diploid.max(0) as u32,
         max_genotype_count: max_genotype_count.max(0) as u32,
+        drop_plain_reference_blocks: None,
     })
 }
+
+/// Whether the streamed query drops plain reference block lines, and for how many samples: the
+/// reader says so once, before it reads; a reader that never does keeps every line.
+pub(super) type PlainDecision = std::sync::mpsc::SyncSender<Option<usize>>;
 
 /// A variant walker's startup over a GenomicsDB workspace: the header and dictionary the reader
 /// reports, the usual validation, and the text of every query the traversal makes.
@@ -99,19 +104,28 @@ pub(super) fn genomicsdb_startup_streamed(
     parser: &Parser,
     tool: &str,
     input: String,
-) -> Result<(VariantWalkerStart, (crate::vcf_stream::LineReader, usize)), Thrown> {
+) -> Result<
+    (
+        VariantWalkerStart,
+        (crate::vcf_stream::LineReader, usize),
+        PlainDecision,
+    ),
+    Thrown,
+> {
     let Opened {
         workspace,
         start,
         traversal,
-        options,
+        mut options,
         source,
     } = genomicsdb_open(parser, tool, input)?;
     drop(source);
     let reference = argument(parser, "reference").expect("a reference, checked at the open");
     let header_lines = start.text.lines().count();
     let (sender, receiver) = std::sync::mpsc::sync_channel::<Message>(4);
+    let (decide, decision) = std::sync::mpsc::sync_channel::<Option<usize>>(1);
     std::thread::spawn(move || {
+        options.drop_plain_reference_blocks = decision.recv().ok().flatten();
         let run = || -> Result<(), String> {
             let mut source =
                 gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference))
@@ -125,8 +139,12 @@ pub(super) fn genomicsdb_startup_streamed(
                 &mut bases,
                 &mut records,
                 &mut |text| {
+                    let capacity = text.capacity();
                     sender
-                        .send(Message::Text(std::mem::take(text)))
+                        .send(Message::Text(std::mem::replace(
+                            text,
+                            String::with_capacity(capacity),
+                        )))
                         .map_err(|_| "the reader of the query stopped.".to_string())
                 },
             )
@@ -148,6 +166,7 @@ pub(super) fn genomicsdb_startup_streamed(
             crate::vcf_stream::LineReader::new(Box::new(reader), true),
             header_lines,
         ),
+        decide,
     ))
 }
 
