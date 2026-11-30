@@ -63,46 +63,12 @@ fn seal(raw: &mut Vec<u8>, sealed: &mut Vec<u8>) {
     raw.clear();
 }
 
-/// The bytes [`seal`]ed blocks hold once decompressed.
-fn unsealed_length(sealed: &[u8]) -> usize {
-    let (mut at, mut total) = (0, 0);
-    while at < sealed.len() {
-        total += u32::from_le_bytes(sealed[at..at + 4].try_into().unwrap()) as usize;
-        at += 8 + u32::from_le_bytes(sealed[at + 4..at + 8].try_into().unwrap()) as usize;
-    }
-    total
-}
-
-/// Decompresses [`seal`]ed blocks onto `out`.
-fn unseal_onto(sealed: &[u8], out: &mut Vec<u8>) {
-    let mut at = 0;
-    while at < sealed.len() {
-        let raw = u32::from_le_bytes(sealed[at..at + 4].try_into().unwrap()) as usize;
-        let length = u32::from_le_bytes(sealed[at + 4..at + 8].try_into().unwrap()) as usize;
-        let start = out.len();
-        out.resize(start + raw, 0);
-        ZSTD.with_borrow_mut(|(_, decompressor)| {
-            decompressor.decompress_to_buffer(&sealed[at + 8..at + 8 + length], &mut out[start..])
-        })
+/// Decompresses one [`seal`]ed block, its `raw` bytes, into `out`.
+fn unseal(compressed: &[u8], raw: usize, out: &mut Vec<u8>) {
+    out.clear();
+    out.resize(raw, 0);
+    ZSTD.with_borrow_mut(|(_, decompressor)| decompressor.decompress_to_buffer(compressed, out))
         .expect("a block this process sealed decompresses");
-        at += 8 + length;
-    }
-}
-
-/// A part's sources decompressed into `scratch`, which a worker keeps from task to task so it
-/// holds one partition's buffer rather than allocating one a task; each source's range in it.
-fn unseal_into(sources: &[Block], scratch: &mut Vec<u8>) -> Vec<std::ops::Range<usize>> {
-    let sealed: Vec<std::borrow::Cow<[u8]>> = sources.iter().map(Block::sealed).collect();
-    scratch.clear();
-    scratch.reserve(sealed.iter().map(|sealed| unsealed_length(sealed)).sum());
-    sealed
-        .iter()
-        .map(|sealed| {
-            let start = scratch.len();
-            unseal_onto(sealed, scratch);
-            start..scratch.len()
-        })
-        .collect()
 }
 
 /// Where a local stage keeps its output: in memory up to `budget` bytes held in all, as Spark's
@@ -153,22 +119,44 @@ impl Block {
         }
     }
 
-    fn sealed(&self) -> std::borrow::Cow<'_, [u8]> {
+    /// The block at `*offset` decompressed into `out`, and `*offset` past it; false past the end.
+    /// A spilled one is read through `compressed`.
+    fn next_block(&self, offset: &mut usize, compressed: &mut Vec<u8>, out: &mut Vec<u8>) -> bool {
         use std::os::unix::fs::FileExt;
+        let at = *offset;
+        if at >= self.len() {
+            return false;
+        }
+        let length = |header: &[u8]| {
+            (
+                u32::from_le_bytes(header[..4].try_into().unwrap()) as usize,
+                u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize,
+            )
+        };
         match &self.0 {
-            Held::Memory(sealed) => std::borrow::Cow::Borrowed(sealed),
+            Held::Memory(sealed) => {
+                let (raw, size) = length(&sealed[at..]);
+                unseal(&sealed[at + 8..at + 8 + size], raw, out);
+                *offset += 8 + size;
+            }
             Held::Spilled {
-                file,
-                offset,
-                length,
+                file, offset: base, ..
             } => {
-                let mut bytes = vec![0u8; *length];
-                file.file
-                    .read_exact_at(&mut bytes, *offset)
-                    .expect("a spill file this process wrote reads back");
-                std::borrow::Cow::Owned(bytes)
+                let mut header = [0u8; 8];
+                let read = |bytes: &mut [u8], from: usize| {
+                    file.file
+                        .read_exact_at(bytes, base + from as u64)
+                        .expect("a spill file this process wrote reads back")
+                };
+                read(&mut header, at);
+                let (raw, size) = length(&header);
+                compressed.resize(size, 0);
+                read(compressed, at + 8);
+                unseal(compressed, raw, out);
+                *offset += 8 + size;
             }
         }
+        true
     }
 }
 
@@ -183,52 +171,299 @@ impl Drop for Block {
 /// A task's sealed output, one buffer a target, held in memory if the budget has room for all of
 /// it, else written to one spill file.
 fn hold(targets: Vec<Vec<u8>>, memory: &Memory) -> std::io::Result<Vec<Block>> {
-    static SPILLS: AtomicUsize = AtomicUsize::new(0);
     let total: usize = targets.iter().map(Vec::len).sum();
     if HELD.load(Ordering::Relaxed) + total <= memory.budget {
         return Ok(targets.into_iter().map(Block::memory).collect());
     }
-    let path = memory.directory.join(format!(
-        "gatk-rs-spark-{}-{}.spill",
-        std::process::id(),
-        SPILLS.fetch_add(1, Ordering::Relaxed)
-    ));
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(&path)?;
-    let file = std::sync::Arc::new(Spill { path, file });
-    let mut writer = BufWriter::new(&file.file);
-    for sealed in &targets {
-        writer.write_all(sealed)?;
-    }
-    writer.flush()?;
-    drop(writer);
-    let mut offset = 0u64;
-    Ok(targets
-        .iter()
-        .map(|sealed| {
-            let block = Block(Held::Spilled {
-                file: file.clone(),
-                offset,
-                length: sealed.len(),
-            });
-            offset += sealed.len() as u64;
-            block
+    spill(&targets, &memory.directory)
+}
+
+/// Sealed buffers written to one spill file under `directory`, a block each.
+fn spill(buffers: &[Vec<u8>], directory: &std::path::Path) -> std::io::Result<Vec<Block>> {
+    let mut file = SpillFile::new(directory)?;
+    buffers.iter().map(|sealed| file.append(sealed)).collect()
+}
+
+/// A spill file being written, a block at a time.
+struct SpillFile {
+    file: std::sync::Arc<Spill>,
+    length: u64,
+}
+
+impl SpillFile {
+    fn new(directory: &std::path::Path) -> std::io::Result<SpillFile> {
+        static SPILLS: AtomicUsize = AtomicUsize::new(0);
+        let path = directory.join(format!(
+            "gatk-rs-spark-{}-{}.spill",
+            std::process::id(),
+            SPILLS.fetch_add(1, Ordering::Relaxed)
+        ));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        Ok(SpillFile {
+            file: std::sync::Arc::new(Spill { path, file }),
+            length: 0,
         })
-        .collect())
+    }
+
+    fn append(&mut self, sealed: &[u8]) -> std::io::Result<Block> {
+        use std::os::unix::fs::FileExt;
+        self.file.file.write_all_at(sealed, self.length)?;
+        let block = Block(Held::Spilled {
+            file: self.file.clone(),
+            offset: self.length,
+            length: sealed.len(),
+        });
+        self.length += sealed.len() as u64;
+        Ok(block)
+    }
 }
 
 /// A stage's body: `(stage, blob, partition, inputs, emit)`. Each input (two for a zip, else one)
-/// is one buffer per source partition, in source order, each a run of frames ([`frames`]).
-pub(crate) type Tasks<'a> = dyn Fn(&str, &[u8], usize, &[Vec<&[u8]>], &mut dyn FnMut(i32, &[u8])) -> Result<(), Thrown>
+/// is one source per source partition, in source order, read with [`reader`].
+pub(crate) type Tasks<'a> = dyn Fn(&str, &[u8], usize, &[Vec<Source>], &mut dyn FnMut(i32, &[u8])) -> Result<(), Thrown>
     + Sync
     + 'a;
 
-/// The frames of one input, sources in order.
-pub(crate) fn input_frames<'b>(input: &'b [&'b [u8]]) -> impl Iterator<Item = &'b [u8]> {
-    input.iter().flat_map(|buffer| frames(buffer))
+/// One source partition's frames for a task: as the bridge piped them, or the sealed block a local
+/// stage holds.
+#[derive(Clone, Copy)]
+pub(crate) enum Source<'d> {
+    Raw(&'d [u8]),
+    Sealed(&'d Block),
+}
+
+/// Frames one at a time, each borrowed until the next is asked for.
+pub(crate) trait Frames {
+    fn next_frame(&mut self) -> Option<&[u8]>;
+}
+
+/// The frames of one input, its sources in order, a sealed block decompressed at a time.
+pub(crate) struct Reader<'d> {
+    sources: std::slice::Iter<'d, Source<'d>>,
+    raw: &'d [u8],
+    sealed: Option<(&'d Block, usize)>,
+    block: Vec<u8>,
+    compressed: Vec<u8>,
+    at: usize,
+}
+
+pub(crate) fn reader<'d>(input: &'d [Source<'d>]) -> Reader<'d> {
+    Reader {
+        sources: input.iter(),
+        raw: &[],
+        sealed: None,
+        block: Vec::new(),
+        compressed: Vec::new(),
+        at: 0,
+    }
+}
+
+/// The frame at the head of `buffer`, and where the next starts.
+fn frame_at(buffer: &[u8], at: usize) -> (usize, usize) {
+    let length = u32::from_le_bytes(buffer[at..at + 4].try_into().unwrap()) as usize;
+    (at + 4, at + 4 + length)
+}
+
+impl Frames for Reader<'_> {
+    fn next_frame(&mut self) -> Option<&[u8]> {
+        loop {
+            if !self.raw.is_empty() {
+                let (start, end) = frame_at(self.raw, 0);
+                let frame = &self.raw[start..end];
+                self.raw = &self.raw[end..];
+                return Some(frame);
+            }
+            if self.at < self.block.len() {
+                let (start, end) = frame_at(&self.block, self.at);
+                self.at = end;
+                return Some(&self.block[start..end]);
+            }
+            if let Some((block, offset)) = &mut self.sealed {
+                if block.next_block(offset, &mut self.compressed, &mut self.block) {
+                    self.at = 0;
+                    continue;
+                }
+                self.sealed = None;
+            }
+            match self.sources.next()? {
+                Source::Raw(raw) => self.raw = raw,
+                Source::Sealed(block) => self.sealed = Some((block, 0)),
+            }
+        }
+    }
+}
+
+/// [`Frames`] in `compare` order, stably, sorted in runs of at most `memory.budget` bytes; past one
+/// run, each is sealed into a spill file under `memory.directory` and the runs are merged.
+pub(crate) fn sort(
+    frames: &mut dyn Frames,
+    compare: fn(&[u8], &[u8]) -> std::cmp::Ordering,
+    memory: &Memory,
+) -> std::io::Result<Sorted> {
+    let mut runs = Vec::new();
+    let mut file: Option<SpillFile> = None;
+    let (mut buffer, mut ranges) = (Vec::new(), Vec::new());
+    let sort_run = |buffer: &[u8], ranges: &mut Vec<std::ops::Range<usize>>| {
+        ranges.sort_by(|a, b| compare(&buffer[a.clone()], &buffer[b.clone()]));
+    };
+    loop {
+        let frame = frames.next_frame();
+        let full =
+            !buffer.is_empty() && buffer.len() + frame.map_or(0, <[u8]>::len) > memory.budget;
+        if (full || (frame.is_none() && !runs.is_empty())) && !buffer.is_empty() {
+            sort_run(&buffer, &mut ranges);
+            let (mut raw, mut sealed) = (Vec::new(), Vec::new());
+            for range in ranges.drain(..) {
+                push_frame(&mut raw, &buffer[range]);
+                if raw.len() >= BLOCK {
+                    seal(&mut raw, &mut sealed);
+                }
+            }
+            seal(&mut raw, &mut sealed);
+            buffer.clear();
+            let file = match &mut file {
+                Some(file) => file,
+                None => file.insert(SpillFile::new(&memory.directory)?),
+            };
+            runs.push(file.append(&sealed)?);
+        }
+        let Some(frame) = frame else { break };
+        let start = buffer.len();
+        buffer.extend_from_slice(frame);
+        ranges.push(start..buffer.len());
+    }
+    if runs.is_empty() {
+        sort_run(&buffer, &mut ranges);
+        return Ok(Sorted::Memory {
+            buffer,
+            ranges,
+            next: 0,
+        });
+    }
+    let mut runs: Vec<Run> = runs
+        .into_iter()
+        .map(|block| Run {
+            block,
+            offset: 0,
+            compressed: Vec::new(),
+            buffer: Vec::new(),
+            at: 0,
+            frame: 0..0,
+        })
+        .collect();
+    let mut order = Vec::new();
+    for index in 0..runs.len() {
+        if runs[index].advance() {
+            insert(&runs, &mut order, index, compare);
+        }
+    }
+    Ok(Sorted::Merged {
+        runs,
+        order,
+        pending: None,
+        compare,
+    })
+}
+
+/// One spilled run of a [`sort`], read a block at a time.
+pub(crate) struct Run {
+    block: Block,
+    offset: usize,
+    compressed: Vec<u8>,
+    buffer: Vec<u8>,
+    at: usize,
+    frame: std::ops::Range<usize>,
+}
+
+impl Run {
+    fn advance(&mut self) -> bool {
+        while self.at >= self.buffer.len() {
+            if !self
+                .block
+                .next_block(&mut self.offset, &mut self.compressed, &mut self.buffer)
+            {
+                return false;
+            }
+            self.at = 0;
+        }
+        let (start, end) = frame_at(&self.buffer, self.at);
+        self.frame = start..end;
+        self.at = end;
+        true
+    }
+
+    fn current(&self) -> &[u8] {
+        &self.buffer[self.frame.clone()]
+    }
+}
+
+/// Puts run `index` into `order`, the runs by their current frame and, on a tie, by index.
+fn insert(
+    runs: &[Run],
+    order: &mut Vec<usize>,
+    index: usize,
+    compare: fn(&[u8], &[u8]) -> std::cmp::Ordering,
+) {
+    let at = order.partition_point(|other| {
+        compare(runs[*other].current(), runs[index].current())
+            .then(other.cmp(&index))
+            .is_lt()
+    });
+    order.insert(at, index);
+}
+
+/// What [`sort`] gives back.
+pub(crate) enum Sorted {
+    Memory {
+        buffer: Vec<u8>,
+        ranges: Vec<std::ops::Range<usize>>,
+        next: usize,
+    },
+    Merged {
+        runs: Vec<Run>,
+        order: Vec<usize>,
+        /// The run whose frame went out last, advanced when the next is asked for.
+        pending: Option<usize>,
+        compare: fn(&[u8], &[u8]) -> std::cmp::Ordering,
+    },
+}
+
+impl Frames for Sorted {
+    fn next_frame(&mut self) -> Option<&[u8]> {
+        match self {
+            Sorted::Memory {
+                buffer,
+                ranges,
+                next,
+            } => {
+                let range = ranges.get(*next)?.clone();
+                *next += 1;
+                Some(&buffer[range])
+            }
+            Sorted::Merged {
+                runs,
+                order,
+                pending,
+                compare,
+            } => {
+                if let Some(index) = pending.take() {
+                    if runs[index].advance() {
+                        insert(runs, order, index, *compare);
+                    }
+                }
+                if order.is_empty() {
+                    return None;
+                }
+                let index = order.remove(0);
+                *pending = Some(index);
+                Some(runs[index].current())
+            }
+        }
+    }
 }
 
 /// The frames of one buffer: a little-endian length, then that many bytes.
@@ -565,7 +800,7 @@ fn run_task(
     name: &str,
     blob: &[u8],
     partition: usize,
-    input: &[Vec<&[u8]>],
+    input: &[Vec<Source>],
     partitions: usize,
     sealed: bool,
 ) -> TaskOutput {
@@ -663,35 +898,34 @@ fn local_stage(
     std::thread::scope(|scope| {
         for _ in 0..threads.min(count).max(1) {
             scope.spawn(|| {
-                let mut scratch = vec![Vec::new(); parts.len()];
                 loop {
                     let partition = next.fetch_add(1, Ordering::Relaxed);
                     if partition >= count {
                         break;
                     }
-                    // Each source's blocks, decompressed for this task into the worker's own buffers.
-                    let ranges: Vec<Vec<std::ops::Range<usize>>> = parts
+                    // A consumed input's blocks are the task's, and go when it ends.
+                    let taken: Vec<Vec<Block>> = parts
                         .iter()
-                        .zip(&mut scratch)
-                        .map(|(part, scratch)| match part {
-                            Part::Kept(data) => unseal_into(&data[partition], scratch),
+                        .map(|part| match part {
+                            Part::Kept(_) => Vec::new(),
                             Part::Taken(data) => {
-                                let sealed =
-                                    data[partition].lock().unwrap().take().unwrap_or_default();
-                                unseal_into(&sealed, scratch)
+                                data[partition].lock().unwrap().take().unwrap_or_default()
                             }
                         })
                         .collect();
-                    let borrowed: Vec<Vec<&[u8]>> = ranges
+                    let sources: Vec<Vec<Source>> = parts
                         .iter()
-                        .zip(&scratch)
-                        .map(|(ranges, scratch)| {
-                            ranges.iter().map(|range| &scratch[range.clone()]).collect()
+                        .zip(&taken)
+                        .map(|(part, taken)| match part {
+                            Part::Kept(data) => {
+                                data[partition].iter().map(Source::Sealed).collect()
+                            }
+                            Part::Taken(_) => taken.iter().map(Source::Sealed).collect(),
                         })
                         .collect();
-                    let output =
-                        run_task(tasks, name, blob, partition, &borrowed, partitions, true);
-                    drop(borrowed);
+                    let output = run_task(tasks, name, blob, partition, &sources, partitions, true);
+                    drop(sources);
+                    drop(taken);
                     let held = hold(output.targets, memory).map_err(|error| {
                         bridge_failure(&format!(
                             "cannot spill to {}: {error}",
@@ -864,9 +1098,9 @@ fn serve_task(tasks: &Tasks) -> std::io::Result<()> {
         }
         sources[source].extend_from_slice(&frame[4..]);
     }
-    let borrowed: Vec<Vec<&[u8]>> = inputs
+    let borrowed: Vec<Vec<Source>> = inputs
         .iter()
-        .map(|sources| sources.iter().map(Vec::as_slice).collect())
+        .map(|sources| sources.iter().map(|raw| Source::Raw(raw)).collect())
         .collect();
     let output = run_task(tasks, &name, &blob, partition, &borrowed, partitions, false);
     drop(borrowed);
@@ -908,7 +1142,7 @@ mod tests {
         let tasks = |stage: &str,
                      _: &[u8],
                      partition: usize,
-                     input: &[Vec<&[u8]>],
+                     input: &[Vec<Source>],
                      emit: &mut dyn FnMut(i32, &[u8])|
          -> Result<(), Thrown> {
             match stage {
@@ -918,7 +1152,11 @@ mod tests {
                     }
                 }
                 _ => {
-                    let seen: Vec<u8> = input_frames(&input[0]).flatten().copied().collect();
+                    let mut seen = Vec::new();
+                    let mut frames = reader(&input[0]);
+                    while let Some(frame) = frames.next_frame() {
+                        seen.extend_from_slice(frame);
+                    }
                     emit(TO_DRIVER, &seen);
                     if stage == "gather" && partition == 1 {
                         return Err(Thrown::user("odd"));
@@ -958,5 +1196,41 @@ mod tests {
             .as_ref()
             .unwrap()
             .starts_with("[(0, [0, 0, 0, 2, 0, 4, 0, 6, 0, 8, 1, 0"));
+    }
+
+    #[test]
+    fn a_sort_past_its_budget_merges_its_runs_stably() {
+        // Frames of a key byte and their place; the sort looks at the key only.
+        let mut state = 0x2545_f491_u32;
+        let frames: Vec<Vec<u8>> = (0..5000u32)
+            .map(|at| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                let mut frame = vec![(state % 7) as u8];
+                frame.extend_from_slice(&at.to_le_bytes());
+                frame
+            })
+            .collect();
+        let mut expected = frames.clone();
+        expected.sort_by_key(|frame| frame[0]);
+        let mut raw = Vec::new();
+        for frame in &frames {
+            push_frame(&mut raw, frame);
+        }
+        let by_key: fn(&[u8], &[u8]) -> std::cmp::Ordering = |a, b| a[0].cmp(&b[0]);
+        for budget in [usize::MAX, 64, 1 << 12] {
+            let memory = Memory {
+                budget,
+                directory: std::env::temp_dir(),
+            };
+            let input = [Source::Raw(&raw)];
+            let mut sorted = sort(&mut reader(&input), by_key, &memory).unwrap();
+            let mut out = Vec::new();
+            while let Some(frame) = sorted.next_frame() {
+                out.push(frame.to_vec());
+            }
+            assert_eq!(out, expected, "{budget}");
+        }
     }
 }

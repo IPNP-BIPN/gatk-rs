@@ -83,8 +83,9 @@ A stage is a function of its partition and its inputs, so any scheduler gives th
 - `local[N]`: N threads in this process. A task's output is kept as zstd blocks, in memory up to
   what Spark's unified memory would hold (0.6 of `spark.driver.memory` past 300 MiB, so 434 MiB at
   Spark's default 1g; `--conf spark.driver.memory=` raises it), and past that in spill files under
-  `--tmp-dir`, read back when the next stage runs. `GATK_RS_SPARK_TRACE=1` prints each stage's time,
-  the process's resident size and what it holds.
+  `--tmp-dir`. A task reads its input a block at a time, and its two sorts take at most its share of
+  that memory a run, merging the runs from a spill file past one. `GATK_RS_SPARK_TRACE=1` prints each
+  stage's time, the process's resident size and what it holds.
 - A cluster master (`spark://`, `yarn`, `k8s://`, `mesos://`, `local-cluster[`): the binary runs
   `spark-submit --deploy-mode client --class org.gatkrs.spark.Bridge` with the tool's `--conf`
   properties, on `tools/spark-bridge` (one Java class, a jar under 10 KB). The bridge starts the same

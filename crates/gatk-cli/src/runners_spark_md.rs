@@ -6,7 +6,7 @@
 //! The two samplers are Spark's own ([`sampler`]); their seeds are the ids of the RDDs they sketch,
 //! counted as GATK 4.7.0.0 builds them (measured with `--spark-verbosity INFO`).
 
-use super::super::spark_exec::{self, input_frames, Cluster, Dataset, Input, TO_DRIVER};
+use super::super::spark_exec::{self, reader, Cluster, Dataset, Frames, Input, Source, TO_DRIVER};
 use super::*;
 use gatk_tools::mark_duplicates_spark as md;
 use gatk_tools::spark_sampler::{self as sampler, RangeLayout, Sketch};
@@ -91,11 +91,7 @@ fn name_grouped(header: &SamHeader) -> bool {
 
 /// A partition's frames with a same-name fix-up ([`same_name_fix`]) applied: its head dropped,
 /// the next partition's taken in.
-fn fixed_frames<'a>(
-    fix: &'a [u8],
-    partition: usize,
-    frames: &'a [&'a [u8]],
-) -> impl Iterator<Item = &'a [u8]> + 'a {
+fn fixed_frames<'a>(fix: &'a [u8], partition: usize, sources: &'a [Source<'a>]) -> Fixed<'a> {
     let mut skip = 0;
     let mut appended: &[u8] = &[];
     if !fix.is_empty() {
@@ -110,9 +106,38 @@ fn fixed_frames<'a>(
             at += 8 + length;
         }
     }
-    input_frames(frames)
-        .skip(skip)
-        .chain(spark_exec::frames(appended))
+    Fixed {
+        frames: reader(sources),
+        skip,
+        done: false,
+        appended,
+    }
+}
+
+/// [`fixed_frames`]: the partition's frames past the first `skip`, then the `appended` ones.
+struct Fixed<'a> {
+    frames: spark_exec::Reader<'a>,
+    skip: usize,
+    done: bool,
+    appended: &'a [u8],
+}
+
+impl Frames for Fixed<'_> {
+    fn next_frame(&mut self) -> Option<&[u8]> {
+        while self.skip > 0 && !self.done {
+            self.skip -= 1;
+            self.done = self.frames.next_frame().is_none();
+        }
+        if !self.done {
+            if let Some(frame) = self.frames.next_frame() {
+                return Some(frame);
+            }
+            self.done = true;
+        }
+        let frame = spark_exec::frames(self.appended).next()?;
+        self.appended = &self.appended[4 + frame.len()..];
+        Some(frame)
+    }
 }
 
 /// The RDD ids the samplers are seeded with, as GATK 4.7.0.0 counts them. Measured; see the module
@@ -176,30 +201,21 @@ fn drain<T>(
         }
     });
     let out = consume(&mut records);
-    drop(records);
     failure.map_or(Ok(out), Err)
 }
 
-fn decoded<'a>(frames: impl Iterator<Item = &'a [u8]> + 'a) -> Stream<'a> {
-    Box::new(frames.map(|frame| Ok(decode(frame))))
+fn decoded<'a>(mut frames: impl Frames + 'a) -> Stream<'a> {
+    Box::new(std::iter::from_fn(move || {
+        frames.next_frame().map(|frame| Ok(decode(frame)))
+    }))
 }
 
 /// The descriptor a task over Disq's partitions was handed.
-fn descriptor_of<'a>(input: &'a [Vec<&'a [u8]>]) -> &'a [u8] {
-    input[0]
-        .first()
-        .and_then(|buffer| spark_exec::frames(buffer).next())
-        .unwrap_or(&[])
-}
-
-/// Frames as one blob, the form [`unpack`] reads.
-fn concat(frames: &[&[u8]]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for frame in frames {
-        out.extend_from_slice(&(frame.len() as u32).to_le_bytes());
-        out.extend_from_slice(frame);
-    }
-    out
+fn descriptor_of(input: &[Vec<Source>]) -> Vec<u8> {
+    reader(&input[0])
+        .next_frame()
+        .map(<[u8]>::to_vec)
+        .unwrap_or_default()
 }
 
 impl Job<'_> {
@@ -277,10 +293,10 @@ impl Job<'_> {
         &'s self,
         fix: &'s [u8],
         partition: usize,
-        input: &'s [Vec<&'s [u8]>],
+        input: &'s [Vec<Source<'s>>],
     ) -> Result<(usize, Stream<'s>), Thrown> {
         let (index, records) = if fix.is_empty() {
-            self.unfiltered_reads(descriptor_of(input))
+            self.unfiltered_reads(&descriptor_of(input))
         } else {
             (partition, decoded(fixed_frames(fix, partition, &input[0])))
         };
@@ -294,7 +310,7 @@ impl Job<'_> {
         &'s self,
         fix: &'s [u8],
         partition: usize,
-        sorted: &'s [&'s [u8]],
+        sorted: &'s [Source<'s>],
     ) -> Result<Stream<'s>, Thrown> {
         let records = decoded(fixed_frames(fix, partition, sorted));
         if self.grouped {
@@ -329,13 +345,31 @@ impl Job<'_> {
         Thrown::non_user("org.apache.spark.SparkException", failure.message)
     }
 
+    /// A partition in `compare` order, stably, sorting at most this task's share of the local
+    /// memory budget at a time.
+    fn sorted(
+        &self,
+        input: &[Source],
+        compare: fn(&[u8], &[u8]) -> std::cmp::Ordering,
+    ) -> Result<spark_exec::Sorted, Thrown> {
+        let mut memory = local_memory(self.parser);
+        let master = scalar(self.parser, "spark-master").unwrap_or_else(|| "local[*]".to_string());
+        memory.budget /= spark_exec::local_threads(&master);
+        spark_exec::sort(&mut reader(input), compare, &memory).map_err(|error| {
+            Thrown::non_user(
+                PORT_FAILURE,
+                format!("cannot spill to {}: {error}", memory.directory.display()),
+            )
+        })
+    }
+
     /// The stages, by name.
     fn task(
         &self,
         stage: &str,
         blob: &[u8],
         partition: usize,
-        input: &[Vec<&[u8]>],
+        input: &[Vec<Source>],
         emit: &mut dyn FnMut(i32, &[u8]),
     ) -> Result<(), Thrown> {
         match stage {
@@ -365,7 +399,7 @@ impl Job<'_> {
                 let (index, records) = if stage == "qn.resample" {
                     self.reads_of(fix, partition, input)?
                 } else {
-                    (partition, decoded(input_frames(&input[0])))
+                    (partition, decoded(reader(&input[0])))
                 };
                 if imbalanced.contains(&index) {
                     let sample = drain(records, |records| {
@@ -392,7 +426,7 @@ impl Job<'_> {
             }
             // Input grouped by name: Disq's partitions, and the first name group of each.
             "read" => {
-                let (index, records) = self.unfiltered_reads(descriptor_of(input));
+                let (index, records) = self.unfiltered_reads(&descriptor_of(input));
                 let mut first = Vec::new();
                 let mut name: Option<String> = None;
                 let mut open = true;
@@ -416,16 +450,22 @@ impl Job<'_> {
             }
             // The shuffle's reduce side, sorted stably, and the first name group of the partition.
             "qn.sort" => {
-                let mut frames: Vec<&[u8]> = input_frames(&input[0]).collect();
-                frames.sort_by(|a, b| raw::query_name(a, b));
-                let first = frames
-                    .iter()
-                    .take_while(|frame| raw::name(frame) == raw::name(frames[0]))
-                    .count();
-                emit(TO_DRIVER, &concat(&frames[..first]));
-                for frame in &frames {
+                let mut frames = self.sorted(&input[0], raw::query_name)?;
+                let (mut first, mut name, mut open) = (Vec::new(), None::<Vec<u8>>, true);
+                while let Some(frame) = frames.next_frame() {
+                    if open {
+                        match &name {
+                            Some(name) if name.as_slice() != raw::name(frame) => open = false,
+                            _ => {
+                                name.get_or_insert_with(|| raw::name(frame).to_vec());
+                                first.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+                                first.extend_from_slice(frame);
+                            }
+                        }
+                    }
                     emit(partition as i32, frame);
                 }
+                emit(TO_DRIVER, &first);
             }
             // `transformToDuplicateNames`'s keying: each entry to the partition of its key, each
             // name answered here to the partition it came from, through the same shuffle.
@@ -481,7 +521,8 @@ impl Job<'_> {
             // `groupByKey` and `markDuplicateRecords`: each name to the partition it came from.
             "md.groups" => {
                 let mut entries = Vec::new();
-                for frame in input_frames(&input[0]) {
+                let mut frames = reader(&input[0]);
+                while let Some(frame) = frames.next_frame() {
                     if frame[0] == 0 {
                         entries.push(md::Entry::decode(&frame[1..]));
                     } else {
@@ -497,11 +538,14 @@ impl Job<'_> {
             "md.zip" => {
                 let layout = layout_of(&blob[..16]);
                 let records = self.marking_partition(&blob[16..], partition, &input[0])?;
-                let names = input_frames(&input[1]).map(|frame| {
-                    (
-                        String::from_utf8_lossy(&frame[4..]).into_owned(),
-                        i32::from_le_bytes(frame[..4].try_into().unwrap()),
-                    )
+                let mut frames = reader(&input[1]);
+                let names = std::iter::from_fn(|| {
+                    frames.next_frame().map(|frame| {
+                        (
+                            String::from_utf8_lossy(&frame[4..]).into_owned(),
+                            i32::from_le_bytes(frame[..4].try_into().unwrap()),
+                        )
+                    })
                 });
                 let mut answers =
                     md::Answers::of_partition(names, self.settings).map_err(|f| self.failure(f))?;
@@ -527,7 +571,8 @@ impl Job<'_> {
             // Each read to the partition of the coordinate order its key falls in.
             "coord.shuffle" => {
                 let bounds: Vec<&[u8]> = spark_exec::frames(blob).collect();
-                for frame in input_frames(&input[0]) {
+                let mut frames = reader(&input[0]);
+                while let Some(frame) = frames.next_frame() {
                     let target =
                         sampler::partition_of(&bounds, &frame, |a, b| raw::coordinate(a, b));
                     emit(target as i32, frame);
@@ -535,9 +580,8 @@ impl Job<'_> {
             }
             // Disq's writer over one partition, sorted stably.
             "write" => {
-                let mut frames: Vec<&[u8]> = input_frames(&input[0]).collect();
-                frames.sort_by(|a, b| raw::coordinate(a, b));
-                let report = write_part(self, partition, &frames)?;
+                let mut frames = self.sorted(&input[0], raw::coordinate)?;
+                let report = write_part(self, partition, &mut frames)?;
                 emit(TO_DRIVER, &report);
             }
             _ => unreachable!("no stage {stage}"),
@@ -679,7 +723,7 @@ fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
 /// One part: a whole BAM for `--sharded-output`, SAM lines for a `.sam`, else the part's BGZF
 /// blocks with no header and no terminator. Reports its record count and, for a BAM part, the
 /// offsets the `.sbi` keeps, relative to the part.
-fn write_part(job: &Job, partition: usize, frames: &[&[u8]]) -> Result<Vec<u8>, Thrown> {
+fn write_part(job: &Job, partition: usize, frames: &mut dyn Frames) -> Result<Vec<u8>, Thrown> {
     use std::io::Write;
     let output = job.output;
     let failed = |error: String| {
@@ -687,18 +731,26 @@ fn write_part(job: &Job, partition: usize, frames: &[&[u8]]) -> Result<Vec<u8>, 
     };
     let (level, deflater) = output_compression(job.parser);
     let (header, _) = disq_header(&sorted_header(job.header));
-    let mut report = (frames.len() as u64).to_le_bytes().to_vec();
-    let records = || frames.iter().map(|frame| decode(frame));
+    // The count first, filled in once the part is written.
+    let mut report = 0u64.to_le_bytes().to_vec();
+    let mut count = 0u64;
+    let mut records = std::iter::from_fn(|| {
+        frames.next_frame().map(|frame| {
+            count += 1;
+            decode(frame)
+        })
+    });
     if flag(job.parser, "sharded-output") {
         let mut writer =
             htsjdk_bam::writer::BamWriter::with_compression(Vec::new(), &header, level, deflater)
                 .map_err(|e| failed(e.to_string()))?;
-        for record in records() {
+        for record in records.by_ref() {
             writer.write(&record).map_err(|e| failed(e.to_string()))?;
         }
         let bytes = writer.finish().map_err(|e| failed(e.to_string()))?;
         let path = std::path::Path::new(output).join(format!("part-r-{partition:05}.bam"));
         write_atomically(&path, &bytes).map_err(|e| failed(e.to_string()))?;
+        report[..8].copy_from_slice(&count.to_le_bytes());
         return Ok(report);
     }
     let directory = parts_directory(job);
@@ -712,7 +764,7 @@ fn write_part(job: &Job, partition: usize, frames: &[&[u8]]) -> Result<Vec<u8>, 
                 .map_or("*", |sequence| sequence.name.as_str())
         };
         let mut text = Vec::new();
-        for record in records() {
+        for record in records.by_ref() {
             let line = htsjdk_bam::text::write_alignment(
                 &record,
                 name_of(record.reference_index),
@@ -723,18 +775,22 @@ fn write_part(job: &Job, partition: usize, frames: &[&[u8]]) -> Result<Vec<u8>, 
             text.push(b'\n');
         }
         write_atomically(&path, &text).map_err(|e| failed(e.to_string()))?;
+        report[..8].copy_from_slice(&count.to_le_bytes());
         return Ok(report);
     }
     let granularity = number_or(job.parser, "splitting-index-granularity", 4096).max(1) as u64;
     let mut stream = htsjdk_bgzf::BgzfWriter::with_deflater(Vec::new(), level, deflater);
     // A frame is the record as `encode` wrote it, which is what the writer would write again.
-    for (index, frame) in frames.iter().enumerate() {
-        if (index as u64).is_multiple_of(granularity) {
+    let mut index = 0u64;
+    while let Some(frame) = frames.next_frame() {
+        if index.is_multiple_of(granularity) {
             let pointer = stream.file_pointer().map_err(|e| failed(e.to_string()))?;
             report.extend_from_slice(&pointer.to_le_bytes());
         }
         stream.write_all(frame).map_err(|e| failed(e.to_string()))?;
+        index += 1;
     }
+    report[..8].copy_from_slice(&index.to_le_bytes());
     let bytes = stream
         .into_inner_without_terminator()
         .map_err(|e| failed(e.to_string()))?;
@@ -893,7 +949,7 @@ pub(super) fn run(job: &Job) -> Result<(), Thrown> {
         |stage: &str,
          blob: &[u8],
          partition: usize,
-         input: &[Vec<&[u8]>],
+         input: &[Vec<Source>],
          emit: &mut dyn FnMut(i32, &[u8])| job.task(stage, blob, partition, input, emit);
     spark_exec::run(&master, local_memory(job.parser), &tasks, |cluster| {
         drive(job, cluster)
