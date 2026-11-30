@@ -143,6 +143,19 @@
         "GATK does not ship on: decision #115, open. The ROADMAP measures nothing a gatk-rs tool prints",
         "within eleven orders of magnitude of 2^53. `docs/licence-compatibility-risk.md`."
       ]
+    },
+    {
+      "id": "jexl-read-filter",
+      "title": "--read-filter JexlExpressionReadTagValueFilter is refused",
+      "tools": [],
+      "verdict": "a refusal, not a divergence: every tool that takes --read-filter exits 3 (PortLimitation) on this one filter rather than answer differently",
+      "proof": [
+        "The filter is ported over a JEXL context, but building that context from a read",
+        "(`getAttributeAsString` of every tag) is not, and GATK throws mid-traversal on a read that",
+        "lacks a tag the expression names (`JexlException$Variable`), which the port's infallible read",
+        "filter cannot report (#1392). The other 55 filters and every argument they declare count what",
+        "GATK counts: suite `read-filter-arguments`, which lists this filter as the one refused."
+      ]
     }
   ]
 }
