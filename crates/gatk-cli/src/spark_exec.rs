@@ -34,7 +34,7 @@ const BRIDGE_ENV: &str = "GATK_RS_SPARK_BRIDGE";
 /// The size a task's frames for one target are sent in.
 const CHUNK: usize = 4 << 20;
 /// The size a local task's frames for one target are compressed in.
-const BLOCK: usize = 1 << 20;
+const BLOCK: usize = 256 << 10;
 
 thread_local! {
     /// A thread's zstd contexts, made once: a context a call is a large allocation a block.
@@ -91,10 +91,11 @@ fn unseal_onto(sealed: &[u8], out: &mut Vec<u8>) {
 
 /// A part's sources decompressed into `scratch`, which a worker keeps from task to task so it
 /// holds one partition's buffer rather than allocating one a task; each source's range in it.
-fn unseal_into(sources: &[Vec<u8>], scratch: &mut Vec<u8>) -> Vec<std::ops::Range<usize>> {
+fn unseal_into(sources: &[Block], scratch: &mut Vec<u8>) -> Vec<std::ops::Range<usize>> {
+    let sealed: Vec<std::borrow::Cow<[u8]>> = sources.iter().map(Block::sealed).collect();
     scratch.clear();
-    scratch.reserve(sources.iter().map(|sealed| unsealed_length(sealed)).sum());
-    sources
+    scratch.reserve(sealed.iter().map(|sealed| unsealed_length(sealed)).sum());
+    sealed
         .iter()
         .map(|sealed| {
             let start = scratch.len();
@@ -102,6 +103,121 @@ fn unseal_into(sources: &[Vec<u8>], scratch: &mut Vec<u8>) -> Vec<std::ops::Rang
             start..scratch.len()
         })
         .collect()
+}
+
+/// Where a local stage keeps its output: in memory up to `budget` bytes held in all, as Spark's
+/// unified memory holds shuffle blocks, and past it in spill files under `directory`.
+#[derive(Debug, Clone)]
+pub(crate) struct Memory {
+    pub(crate) budget: usize,
+    pub(crate) directory: std::path::PathBuf,
+}
+
+/// The sealed bytes local datasets hold in memory now.
+static HELD: AtomicUsize = AtomicUsize::new(0);
+
+/// One source's sealed frames for one target: in memory, or a range of a spill file.
+pub(crate) struct Block(Held);
+
+enum Held {
+    Memory(Vec<u8>),
+    Spilled {
+        file: std::sync::Arc<Spill>,
+        offset: u64,
+        length: usize,
+    },
+}
+
+/// A spill file, removed when the last block in it goes.
+struct Spill {
+    path: std::path::PathBuf,
+    file: std::fs::File,
+}
+
+impl Drop for Spill {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl Block {
+    fn memory(sealed: Vec<u8>) -> Block {
+        HELD.fetch_add(sealed.len(), Ordering::Relaxed);
+        Block(Held::Memory(sealed))
+    }
+
+    fn len(&self) -> usize {
+        match &self.0 {
+            Held::Memory(sealed) => sealed.len(),
+            Held::Spilled { length, .. } => *length,
+        }
+    }
+
+    fn sealed(&self) -> std::borrow::Cow<'_, [u8]> {
+        use std::os::unix::fs::FileExt;
+        match &self.0 {
+            Held::Memory(sealed) => std::borrow::Cow::Borrowed(sealed),
+            Held::Spilled {
+                file,
+                offset,
+                length,
+            } => {
+                let mut bytes = vec![0u8; *length];
+                file.file
+                    .read_exact_at(&mut bytes, *offset)
+                    .expect("a spill file this process wrote reads back");
+                std::borrow::Cow::Owned(bytes)
+            }
+        }
+    }
+}
+
+impl Drop for Block {
+    fn drop(&mut self) {
+        if let Held::Memory(sealed) = &self.0 {
+            HELD.fetch_sub(sealed.len(), Ordering::Relaxed);
+        }
+    }
+}
+
+/// A task's sealed output, one buffer a target, held in memory if the budget has room for all of
+/// it, else written to one spill file.
+fn hold(targets: Vec<Vec<u8>>, memory: &Memory) -> std::io::Result<Vec<Block>> {
+    static SPILLS: AtomicUsize = AtomicUsize::new(0);
+    let total: usize = targets.iter().map(Vec::len).sum();
+    if HELD.load(Ordering::Relaxed) + total <= memory.budget {
+        return Ok(targets.into_iter().map(Block::memory).collect());
+    }
+    let path = memory.directory.join(format!(
+        "gatk-rs-spark-{}-{}.spill",
+        std::process::id(),
+        SPILLS.fetch_add(1, Ordering::Relaxed)
+    ));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    let file = std::sync::Arc::new(Spill { path, file });
+    let mut writer = BufWriter::new(&file.file);
+    for sealed in &targets {
+        writer.write_all(sealed)?;
+    }
+    writer.flush()?;
+    drop(writer);
+    let mut offset = 0u64;
+    Ok(targets
+        .iter()
+        .map(|sealed| {
+            let block = Block(Held::Spilled {
+                file: file.clone(),
+                offset,
+                length: sealed.len(),
+            });
+            offset += sealed.len() as u64;
+            block
+        })
+        .collect())
 }
 
 /// A stage's body: `(stage, blob, partition, inputs, emit)`. Each input (two for a zip, else one)
@@ -137,7 +253,7 @@ fn push_frame(buffer: &mut Vec<u8>, frame: &[u8]) {
 /// A shuffled dataset: the partitions of the next stage.
 pub(crate) enum Dataset {
     /// `[target][source]`: the frames each source sent each target.
-    Local(Vec<Vec<Vec<u8>>>),
+    Local(Vec<Vec<Block>>),
     /// An RDD the bridge holds.
     Remote { id: i32, partitions: usize },
 }
@@ -168,7 +284,7 @@ pub(crate) struct Output {
 }
 
 enum Scheduler {
-    Local(usize),
+    Local(usize, Memory),
     Bridge(
         BufReader<std::net::TcpStream>,
         BufWriter<std::net::TcpStream>,
@@ -248,10 +364,34 @@ pub(crate) fn local_threads(master: &str) -> usize {
     }
 }
 
+fn tracing() -> bool {
+    std::env::var_os("GATK_RS_SPARK_TRACE").is_some()
+}
+
+/// With `GATK_RS_SPARK_TRACE` set, `what` on stderr with the time since the first trace and the
+/// process's resident size.
+pub(crate) fn trace(what: &str) {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    if !tracing() {
+        return;
+    }
+    let at = START.get_or_init(std::time::Instant::now).elapsed();
+    let rss = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .unwrap_or_default();
+    eprintln!(
+        "spark trace at {:.1} s, RSS {rss} KiB: {what}",
+        at.as_secs_f64()
+    );
+}
+
 /// Runs a tool's stage graph: in task mode, serves the one task the bridge piped in and exits;
 /// otherwise runs `driver` over the scheduler the master asks for.
 pub(crate) fn run<T>(
     master: &str,
+    memory: Memory,
     tasks: &Tasks,
     driver: impl FnOnce(&mut Cluster) -> Result<T, Thrown>,
 ) -> Result<T, Thrown> {
@@ -279,10 +419,12 @@ pub(crate) fn run<T>(
                 BufWriter::new(stream),
             )
         }
-        Err(_) => Scheduler::Local(local_threads(master)),
+        Err(_) => Scheduler::Local(local_threads(master), memory),
     };
     let mut cluster = Cluster { tasks, scheduler };
+    trace("start");
     let result = driver(&mut cluster);
+    trace("end");
     if let Scheduler::Bridge(_, writer) = &mut cluster.scheduler {
         let _ = writer.write_all(&[0]).and_then(|()| writer.flush());
     }
@@ -356,10 +498,11 @@ impl Cluster<'_> {
             }
             _ => Vec::new(),
         };
+        trace(&format!("stage {name} starts"));
         let started = std::time::Instant::now();
         let output = match &mut self.scheduler {
-            Scheduler::Local(threads) => {
-                local_stage(self.tasks, *threads, name, blob, input, partitions)?
+            Scheduler::Local(threads, memory) => {
+                local_stage(self.tasks, *threads, memory, name, blob, input, partitions)?
             }
             Scheduler::Bridge(reader, writer) => {
                 bridge_stage(reader, writer, name, blob, input, partitions)
@@ -378,21 +521,18 @@ impl Cluster<'_> {
         for id in consumed {
             self.release(Dataset::Remote { id, partitions: 0 });
         }
-        if std::env::var_os("GATK_RS_SPARK_TRACE").is_some() {
-            let rss = std::process::Command::new("ps")
-                .args(["-o", "rss=", "-p", &std::process::id().to_string()])
-                .output()
-                .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
-                .unwrap_or_default();
+        if tracing() {
             let held: usize = match &output.data {
-                Some(Dataset::Local(data)) => data.iter().flatten().map(Vec::len).sum(),
+                Some(Dataset::Local(data)) => data.iter().flatten().map(Block::len).sum(),
                 _ => 0,
             };
+            let parts = output.data.as_ref().map_or(0, Dataset::partitions);
             let collected: usize = collected.iter().map(|(_, frame)| frame.len()).sum();
-            eprintln!(
-                "spark stage {name}: {:.2} s, RSS {rss} KiB, output {held} B sealed, {collected} B to the driver",
-                started.elapsed().as_secs_f64()
-            );
+            trace(&format!(
+                "stage {name}: {:.2} s, output {held} B sealed in {parts} partitions ({} B in memory), {collected} B to the driver",
+                started.elapsed().as_secs_f64(),
+                HELD.load(Ordering::Relaxed)
+            ));
         }
         Ok(Output {
             data: output.data,
@@ -418,11 +558,8 @@ struct TaskOutput {
     driver: Vec<u8>,
 }
 
-/// A worker's buffers for a task's output, raw and sealed, one of each a target.
-type Pool = (Vec<Vec<u8>>, Vec<Vec<u8>>);
-
-/// Runs one task. With a `pool` of buffers (kept by a worker from task to task), each target's
-/// frames are [`seal`]ed blocks; without one, as they are.
+/// Runs one task. `sealed`: each target's frames are [`seal`]ed blocks, which a local stage
+/// holds; else as they are, for the bridge.
 fn run_task(
     tasks: &Tasks,
     name: &str,
@@ -430,21 +567,15 @@ fn run_task(
     partition: usize,
     input: &[Vec<&[u8]>],
     partitions: usize,
-    mut pool: Option<&mut Pool>,
+    sealed: bool,
 ) -> TaskOutput {
-    let sealed = pool.is_some();
-    let (mut targets, mut blocks) = pool
-        .as_mut()
-        .map(|pool| std::mem::take(&mut **pool))
-        .unwrap_or_default();
-    for buffers in [&mut targets, &mut blocks] {
-        buffers.resize_with(partitions, Vec::new);
-        buffers.iter_mut().for_each(Vec::clear);
-    }
     let mut output = TaskOutput {
-        targets,
+        targets: vec![Vec::new(); partitions],
         driver: Vec::new(),
     };
+    // A target's frames not yet sealed; at most a block a target, so a task over many targets
+    // holds little more than what it has sealed.
+    let mut raws: Vec<Vec<u8>> = vec![Vec::new(); if sealed { partitions } else { 0 }];
     let mut frame = Vec::new();
     let result = tasks(name, blob, partition, input, &mut |target, bytes| {
         if target == TO_DRIVER {
@@ -452,24 +583,20 @@ fn run_task(
             frame.push(0);
             frame.extend_from_slice(bytes);
             push_frame(&mut output.driver, &frame);
-        } else {
-            let raw = &mut output.targets[target as usize];
+        } else if sealed {
+            let raw = &mut raws[target as usize];
             push_frame(raw, bytes);
-            if sealed && raw.len() >= BLOCK {
-                seal(raw, &mut blocks[target as usize]);
+            if raw.len() >= BLOCK {
+                seal(raw, &mut output.targets[target as usize]);
             }
+        } else {
+            push_frame(&mut output.targets[target as usize], bytes);
         }
     });
-    if sealed {
-        for (raw, sealed) in output.targets.iter_mut().zip(&mut blocks) {
-            seal(raw, sealed);
-        }
-        // Held until the stage reads them, so at their size; the worker keeps the buffers.
-        let exact = blocks.iter().map(|sealed| sealed.to_vec()).collect();
-        let raws = std::mem::replace(&mut output.targets, exact);
-        if let Some(pool) = pool {
-            *pool = (raws, blocks);
-        }
+    for (raw, sealed) in raws.iter_mut().zip(&mut output.targets) {
+        seal(raw, sealed);
+        // Held until the stage reads it, so at its size.
+        sealed.shrink_to_fit();
     }
     if let Err(error) = result {
         // What the task sent before failing goes nowhere: the stage fails.
@@ -483,6 +610,7 @@ fn run_task(
 fn local_stage(
     tasks: &Tasks,
     threads: usize,
+    memory: &Memory,
     name: &str,
     blob: &[u8],
     input: Input,
@@ -491,10 +619,10 @@ fn local_stage(
     /// One input of a task: kept by the caller, or taken when the task runs so it is freed as
     /// soon as the task is done.
     enum Part<'d> {
-        Kept(&'d [Vec<Vec<u8>>]),
-        Taken(Vec<Mutex<Option<Vec<Vec<u8>>>>>),
+        Kept(&'d [Vec<Block>]),
+        Taken(Vec<Mutex<Option<Vec<Block>>>>),
     }
-    fn local(data: &Dataset) -> &[Vec<Vec<u8>>] {
+    fn local(data: &Dataset) -> &[Vec<Block>] {
         match data {
             Dataset::Local(data) => data.as_slice(),
             Dataset::Remote { .. } => unreachable!("a local stage over a bridge dataset"),
@@ -516,7 +644,7 @@ fn local_stage(
                     let (mut buffer, mut sealed) = (Vec::new(), Vec::new());
                     push_frame(&mut buffer, &descriptor);
                     seal(&mut buffer, &mut sealed);
-                    Mutex::new(Some(vec![sealed]))
+                    Mutex::new(Some(vec![Block::memory(sealed)]))
                 })
                 .collect(),
         )],
@@ -528,13 +656,14 @@ fn local_stage(
         Part::Kept(data) => data.len(),
         Part::Taken(data) => data.len(),
     };
-    let results: Vec<Mutex<Option<TaskOutput>>> = (0..count).map(|_| Mutex::new(None)).collect();
+    // Each task's frames for the driver and its blocks, by partition.
+    type Done = Mutex<Option<(Vec<u8>, Vec<Block>)>>;
+    let results: Vec<Done> = (0..count).map(|_| Mutex::new(None)).collect();
     let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..threads.min(count).max(1) {
             scope.spawn(|| {
                 let mut scratch = vec![Vec::new(); parts.len()];
-                let mut pool = Pool::default();
                 loop {
                     let partition = next.fetch_add(1, Ordering::Relaxed);
                     if partition >= count {
@@ -560,30 +689,37 @@ fn local_stage(
                             ranges.iter().map(|range| &scratch[range.clone()]).collect()
                         })
                         .collect();
-                    let output = run_task(
-                        tasks,
-                        name,
-                        blob,
-                        partition,
-                        &borrowed,
-                        partitions,
-                        Some(&mut pool),
-                    );
+                    let output =
+                        run_task(tasks, name, blob, partition, &borrowed, partitions, true);
                     drop(borrowed);
-                    *results[partition].lock().unwrap() = Some(output);
+                    let held = hold(output.targets, memory).map_err(|error| {
+                        bridge_failure(&format!(
+                            "cannot spill to {}: {error}",
+                            memory.directory.display()
+                        ))
+                    });
+                    *results[partition].lock().unwrap() = Some(match held {
+                        Ok(held) => (output.driver, held),
+                        Err(error) => {
+                            let mut driver = Vec::new();
+                            push_frame(&mut driver, &encode_failure(&error));
+                            (driver, Vec::new())
+                        }
+                    });
                 }
             });
         }
     });
-    let mut data: Vec<Vec<Vec<u8>>> = (0..partitions).map(|_| Vec::with_capacity(count)).collect();
+    let mut data: Vec<Vec<Block>> = (0..partitions).map(|_| Vec::with_capacity(count)).collect();
     let mut collected = Vec::new();
     for (partition, result) in results.into_iter().enumerate() {
-        let output = result.into_inner().unwrap().expect("every task ran");
-        for frame in frames(&output.driver) {
+        let (driver, held) = result.into_inner().unwrap().expect("every task ran");
+        for frame in frames(&driver) {
             collected.push((partition, frame.to_vec()));
         }
-        for (target, buffer) in output.targets.into_iter().enumerate() {
-            data[target].push(buffer);
+        let mut held = held.into_iter();
+        for target in &mut data {
+            target.push(held.next().unwrap_or_else(|| Block::memory(Vec::new())));
         }
     }
     Ok(Output {
@@ -732,7 +868,7 @@ fn serve_task(tasks: &Tasks) -> std::io::Result<()> {
         .iter()
         .map(|sources| sources.iter().map(Vec::as_slice).collect())
         .collect();
-    let output = run_task(tasks, &name, &blob, partition, &borrowed, partitions, None);
+    let output = run_task(tasks, &name, &blob, partition, &borrowed, partitions, false);
     drop(borrowed);
     drop(inputs);
     let mut stdout = BufWriter::with_capacity(1 << 20, std::io::stdout().lock());
@@ -792,10 +928,15 @@ mod tests {
             Ok(())
         };
         let mut answers = Vec::new();
-        for threads in [1, 3] {
+        // One thread holding everything, three spilling everything.
+        for (threads, budget) in [(1, usize::MAX), (3, 0)] {
+            let memory = Memory {
+                budget,
+                directory: std::env::temp_dir(),
+            };
             let mut cluster = Cluster {
                 tasks: &tasks,
-                scheduler: Scheduler::Local(threads),
+                scheduler: Scheduler::Local(threads, memory),
             };
             let spread = cluster
                 .stage("spread", &[], Input::Tasks(vec![vec![]; 4]), 2)

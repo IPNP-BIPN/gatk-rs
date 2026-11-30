@@ -988,6 +988,9 @@ impl Entry {
     }
 }
 
+/// A name answered: the partition it came from, the name, the value.
+pub type Answer = (usize, String, i32);
+
 /// The keying half of `transformToDuplicateNames` over one partition's mapped reads, which must be
 /// grouped by name: the entries to group by key, and the names answered without grouping.
 ///
@@ -997,7 +1000,7 @@ pub fn keyed(
     partition: usize,
     reads: &[Summary],
     render: &mut dyn FnMut(usize, &[u64]) -> Vec<String>,
-) -> Result<(Vec<Entry>, Vec<(usize, String, i32)>), TaskFailure> {
+) -> Result<(Vec<Entry>, Vec<Answer>), TaskFailure> {
     let mut entries: Vec<Entry> = Vec::new();
     let mut names: Vec<(usize, String, i32)> = Vec::new();
     // `spanByKey`: neighbours by name, so a name that comes back later is another group.

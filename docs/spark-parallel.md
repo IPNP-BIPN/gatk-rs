@@ -76,11 +76,15 @@ Spark 3.5.0's `RangePartitioner` (`gatk_tools::spark_sampler`): the sketch, the 
 imbalanced partition, `determineBounds`. Their seeds are RDD ids, counted as GATK 4.7.0.0 builds them
 (`rdd_ids`): 14 before the queryname sort for one input, 5 more for each `-I` past the first, 8 more
 for each other file, 4 for each file grouped by name; the coordinate sort's follows. Measured with
-`--spark-verbosity INFO` on 1 to 4 inputs.
+`--spark-verbosity INFO` on 1 to 8 inputs, a path given twice included.
 
 A stage is a function of its partition and its inputs, so any scheduler gives the same partitions:
 
-- `local[N]`: N threads in this process, the shuffle in memory.
+- `local[N]`: N threads in this process. A task's output is kept as zstd blocks, in memory up to
+  what Spark's unified memory would hold (0.6 of `spark.driver.memory` past 300 MiB, so 434 MiB at
+  Spark's default 1g; `--conf spark.driver.memory=` raises it), and past that in spill files under
+  `--tmp-dir`, read back when the next stage runs. `GATK_RS_SPARK_TRACE=1` prints each stage's time,
+  the process's resident size and what it holds.
 - A cluster master (`spark://`, `yarn`, `k8s://`, `mesos://`, `local-cluster[`): the binary runs
   `spark-submit --deploy-mode client --class org.gatkrs.spark.Bridge` with the tool's `--conf`
   properties, on `tools/spark-bridge` (one Java class, a jar under 10 KB). The bridge starts the same

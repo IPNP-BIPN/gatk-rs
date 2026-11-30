@@ -267,7 +267,7 @@ impl Job<'_> {
     fn filtered<'s>(&'s self, records: Stream<'s>) -> Result<Stream<'s>, Thrown> {
         let filter = read_filter(self.parser, self.filters, self.header)?;
         Ok(Box::new(records.filter(move |record| {
-            record.as_ref().map_or(true, |record| filter(record))
+            record.as_ref().map_or(true, &filter)
         })))
     }
 
@@ -796,6 +796,8 @@ fn assemble(job: &Job, reports: &[Vec<u8>]) -> Result<(), Thrown> {
         header_part.truncate(header_part.len() - htsjdk_bgzf::EMPTY_GZIP_BLOCK.len());
         out.write_all(&header_part).map_err(io)?;
         let mut length = header_part.len() as u64;
+        // One part's bytes and its reads, the buffers kept from part to part.
+        let (mut bytes, mut inflated) = (Vec::new(), Vec::new());
         for (index, report) in reports.iter().enumerate() {
             let shift = length << 16;
             records += u64_at(report, 0);
@@ -803,13 +805,13 @@ fn assemble(job: &Job, reports: &[Vec<u8>]) -> Result<(), Thrown> {
                 sbi.process_record(shift + u64_at(offset, 0))
                     .map_err(|error| failed(&format!("{output}.sbi"), error))?;
             }
-            let mut bytes = Vec::new();
+            bytes.clear();
             std::fs::File::open(part(index))
                 .and_then(|mut file| file.read_to_end(&mut bytes))
                 .map_err(io)?;
             out.write_all(&bytes).map_err(io)?;
             if let Some(indexer) = &mut indexer {
-                index_part(indexer, &header, &bytes, shift)
+                index_part(indexer, &header, &bytes, shift, &mut inflated)
                     .map_err(|e| failed(&format!("{output}.bai"), e))?;
             }
             length += bytes.len() as u64;
@@ -848,10 +850,11 @@ fn index_part(
     header: &SamHeader,
     part: &[u8],
     shift: u64,
+    data: &mut Vec<u8>,
 ) -> Result<(), String> {
     let mut reader = htsjdk_bgzf::BgzfReader::new(part);
     // The part's bytes, with each block's place in the part and in the inflated stream.
-    let mut data = Vec::new();
+    data.clear();
     let mut blocks: Vec<(u64, usize)> = Vec::new();
     while let Some(block) = reader.next_block().map_err(|e| format!("{e:?}"))? {
         blocks.push((block.block_address, data.len()));
@@ -892,7 +895,44 @@ pub(super) fn run(job: &Job) -> Result<(), Thrown> {
          partition: usize,
          input: &[Vec<&[u8]>],
          emit: &mut dyn FnMut(i32, &[u8])| job.task(stage, blob, partition, input, emit);
-    spark_exec::run(&master, &tasks, |cluster| drive(job, cluster))
+    spark_exec::run(&master, local_memory(job.parser), &tasks, |cluster| {
+        drive(job, cluster)
+    })
+}
+
+/// What a local master may hold of its shuffles before it spills: Spark's unified memory,
+/// `spark.memory.fraction` (0.6) of the heap past its 300 MiB reserve, for the heap
+/// `--conf spark.driver.memory` gives a local master, Spark's 1g without it (434 MiB held). The
+/// spill files go under `--tmp-dir`.
+fn local_memory(parser: &Parser) -> spark_exec::Memory {
+    const MIB: usize = 1 << 20;
+    let heap = arguments(parser, "conf")
+        .iter()
+        .find_map(|property| java_memory_size(property.strip_prefix("spark.driver.memory=")?))
+        .unwrap_or(1024 * MIB);
+    let budget = heap.saturating_sub(300 * MIB) / 10 * 6;
+    let directory = argument(parser, "tmp-dir")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    spark_exec::Memory { budget, directory }
+}
+
+/// A JVM memory size as Spark reads one (`Utils.byteStringAsBytes`): a number with an optional
+/// `k`, `m`, `g` or `t` (a `b` after it allowed), bytes without one.
+fn java_memory_size(text: &str) -> Option<usize> {
+    let text = text.trim().to_ascii_lowercase();
+    let text = text
+        .strip_suffix('b')
+        .filter(|t| !t.is_empty())
+        .unwrap_or(&text);
+    let (number, shift) = match text.as_bytes().last()? {
+        b'k' => (&text[..text.len() - 1], 10),
+        b'm' => (&text[..text.len() - 1], 20),
+        b'g' => (&text[..text.len() - 1], 30),
+        b't' => (&text[..text.len() - 1], 40),
+        _ => (text, 0),
+    };
+    number.parse::<usize>().ok().map(|n| n << shift)
 }
 
 fn drive(job: &Job, cluster: &mut Cluster) -> Result<(), Thrown> {
@@ -1040,6 +1080,7 @@ fn drive(job: &Job, cluster: &mut Cluster) -> Result<(), Thrown> {
         .into_iter()
         .map(|(_, report)| report)
         .collect();
+    spark_exec::trace("assemble");
     assemble(job, &reports)
 }
 

@@ -19,15 +19,14 @@ fn bytes_hash(data: &[u8], seed: i32) -> i32 {
         h ^ k.wrapping_mul(0x1b87_3593)
     };
     let mut h = seed;
-    let mut chunks = data.chunks_exact(4);
-    for chunk in &mut chunks {
-        let k = i32::from_le_bytes(chunk.try_into().unwrap());
+    let (chunks, tail) = data.as_chunks::<4>();
+    for chunk in chunks {
+        let k = i32::from_le_bytes(*chunk);
         h = mix_last(h, k)
             .rotate_left(13)
             .wrapping_mul(5)
             .wrapping_add(0xe654_6b64_u32 as i32);
     }
-    let tail = chunks.remainder();
     if !tail.is_empty() {
         let mut k = 0i32;
         for (at, byte) in tail.iter().enumerate() {
