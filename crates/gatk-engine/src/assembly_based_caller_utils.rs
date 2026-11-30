@@ -48,6 +48,9 @@ pub struct FinalizeArguments {
     pub soft_clip_low_quality_ends: bool,
     pub override_softclip_fragment_check: bool,
     pub track_hardclipped_reads: bool,
+    /// Whether a reverted read records its soft span in `os` and `oe`. Off only where the reads go
+    /// to a reference model that does not ask for that span, and are never written.
+    pub record_softclip_span: bool,
 }
 
 /// What `finalizeRegion` refuses.
@@ -110,7 +113,7 @@ pub fn finalize_region(
             )?)
             .unwrap_or(original)
         } else {
-            revert_soft_clipped_bases_keeping_span(original, header)?
+            revert_soft_clipped_bases_keeping_span(original, header, arguments.record_softclip_span)?
         };
         let read = changed(clip_low_qual_ends_cow(
             &unclipped,
@@ -156,10 +159,14 @@ pub fn finalize_region(
 fn revert_soft_clipped_bases_keeping_span(
     read: BamRecord,
     header: &SamHeader,
+    record_span: bool,
 ) -> Result<BamRecord, FinalizeError> {
     let soft_start = read_utils::start(&read);
     let soft_end = read_utils::end(&read);
     let mut result = revert_soft_clipped_bases_owned(read, Some(header))?;
+    if !record_span {
+        return Ok(result);
+    }
     result.tags.insert(
         Tag::new(ORIGINAL_SOFTCLIP_START_TAG),
         TagValue::Int(soft_start.into()),
