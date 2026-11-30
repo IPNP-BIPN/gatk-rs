@@ -7278,7 +7278,6 @@ fn sv_read(
 /// record: a writer refuses a name it could not read back.
 pub fn collect_sv_evidence(parser: &Parser) -> Outcome {
     use gatk_tools::collect_sv_evidence as evidence;
-    use std::io::Write as _;
 
     let ReadWalkerStart {
         source,
@@ -7332,34 +7331,6 @@ pub fn collect_sv_evidence(parser: &Parser) -> Outcome {
     if pair_file.is_none() && split_file.is_none() && site_file.is_none() && depth_file.is_none() {
         return Err(Thrown::user(evidence::NO_OUTPUT_MESSAGE));
     }
-    let outputs = [
-        ("pe", &pair_file),
-        ("sr", &split_file),
-        ("sd", &site_file),
-        ("rd", &depth_file),
-    ];
-    // A name the codecs accept can still select a writer this port does not carry: GATK writes a
-    // block-compressed name through BGZF at `--compression-level` with a tabix index beside it,
-    // and a `.bci` name through the binary container. Only plain text is written below, so the
-    // other two refuse here, after every name was tested and before anything is written.
-    for (kind, path) in outputs {
-        if let Some(name) = path {
-            if evidence::encoding(kind, name)
-                != Some(evidence::Encoding::Text {
-                    block_compressed: false,
-                })
-            {
-                return Err(Thrown::non_user(
-                    PORT_LIMITATION,
-                    format!(
-                        "{name} asks for block-compressed or .bci evidence, which this port does \
-                         not write yet. This message is the port's own and not GATK's."
-                    ),
-                ));
-            }
-        }
-    }
-
     // `onTraversalStart` builds the two counters from their inputs before the first read.
     let sample = argument(parser, "sample-name").unwrap_or_default();
     let mut sites = match (&site_file, argument(parser, "site-depth-locs-vcf")) {
@@ -7401,41 +7372,52 @@ pub fn collect_sv_evidence(parser: &Parser) -> Outcome {
         .enumerate()
         .map(|(index, sequence)| (sequence.name.as_str(), index))
         .collect();
-    let mut pair_out = pair_file.as_deref().map(evidence_writer).transpose()?;
-    let mut split_out = split_file.as_deref().map(evidence_writer).transpose()?;
+    // Every writer takes the tool's level, plain text ignoring it; the `.tbi` takes the static one.
+    let level = number_or(parser, "compression-level", 4) as u32;
+    let (index_level, deflater) = output_compression(parser);
+    let open = |kind: &str, path: &Option<String>| -> Result<Option<Sink>, Thrown> {
+        let Some(path) = path else { return Ok(None) };
+        let out = evidence_writer(path)?;
+        let encoding = evidence::encoding(kind, path).expect("every name was tested above");
+        let sequences = &dictionary.sequences;
+        match kind {
+            "pe" => Sink::new::<evidence::DiscordantPair>(
+                out, encoding, &sample, sequences, level, deflater,
+            ),
+            "sr" => {
+                Sink::new::<evidence::SplitRead>(out, encoding, &sample, sequences, level, deflater)
+            }
+            "sd" => {
+                Sink::new::<evidence::SiteDepth>(out, encoding, &sample, sequences, level, deflater)
+            }
+            _ => Sink::new::<evidence::DepthEvidence>(
+                out, encoding, &sample, sequences, level, deflater,
+            ),
+        }
+        .map(Some)
+        .map_err(|error| evidence_failure(&Some(path.clone()), error))
+    };
+    let mut pair_out = open("pe", &pair_file)?;
+    let mut split_out = open("sr", &split_file)?;
+    let site_out = open("sd", &site_file)?;
+    let depth_out = open("rd", &depth_file)?;
     let mut pairs = evidence::PairCollector::default();
     let mut splits = evidence::SplitCollector::default();
     // One locus of pairs, written sorted when the traversal leaves it.
     let mut locus: Vec<evidence::DiscordantPair> = Vec::new();
-    let mut failed: Option<std::io::Error> = None;
+    let mut failed: Option<evidence::SinkError> = None;
     let write_locus = |locus: &mut Vec<evidence::DiscordantPair>,
-                       out: &mut std::io::BufWriter<std::fs::File>|
-     -> std::io::Result<()> {
+                       out: &mut Sink|
+     -> Result<(), evidence::SinkError> {
         locus.sort_by(|a, b| evidence::pair_order(a, b, &|name| contig_index.get(name).copied()));
         for pair in locus.drain(..) {
-            writeln!(
-                out,
-                "{}\t{}\t{}\t{}\t{}\t{}\t{sample}",
-                pair.contig,
-                pair.position,
-                if pair.strand { "+" } else { "-" },
-                pair.mate_contig,
-                pair.mate_position,
-                if pair.mate_strand { "+" } else { "-" }
-            )?;
+            out.write(&pair)?;
         }
         Ok(())
     };
     let mut write_split = |split: evidence::SplitRead| {
         if let (Some(out), None) = (split_out.as_mut(), &failed) {
-            if let Err(error) = writeln!(
-                out,
-                "{}\t{}\t{}\t{}\t{sample}",
-                split.contig,
-                split.position,
-                split.side.name(),
-                split.count
-            ) {
+            if let Err(error) = out.write(&split) {
                 failed = Some(error);
             }
         }
@@ -7458,7 +7440,7 @@ pub fn collect_sv_evidence(parser: &Parser) -> Outcome {
                     .is_some_and(|last| last.position != pair.position)
                 {
                     write_locus(&mut locus, out)
-                        .map_err(|error| evidence_failure(&pair_file, error))?;
+                        .map_err(|error| sink_failure(&pair_file, error))?;
                 }
                 locus.push(pair);
             }
@@ -7475,45 +7457,37 @@ pub fn collect_sv_evidence(parser: &Parser) -> Outcome {
     }
     splits.finish(&mut write_split);
     if let Some(error) = failed {
-        return Err(evidence_failure(&split_file, error));
+        return Err(sink_failure(&split_file, error));
     }
+    let close = |out: Sink, path: &Option<String>| -> Result<(), Thrown> {
+        let (_, index) = out
+            .finish(index_level, deflater)
+            .map_err(|error| sink_failure(path, error))?;
+        match (index, path) {
+            (Some(index), Some(path)) => write_file(&format!("{path}.tbi"), &index),
+            _ => Ok(()),
+        }
+    };
     if let Some(mut out) = pair_out {
-        write_locus(&mut locus, &mut out)
-            .and_then(|()| out.flush())
-            .map_err(|error| evidence_failure(&pair_file, error))?;
+        write_locus(&mut locus, &mut out).map_err(|error| sink_failure(&pair_file, error))?;
+        close(out, &pair_file)?;
     }
-    if let Some(mut out) = split_out {
-        out.flush()
-            .map_err(|error| evidence_failure(&split_file, error))?;
+    if let Some(out) = split_out {
+        close(out, &split_file)?;
     }
-    if let (Some(path), Some(sites)) = (&site_file, sites) {
-        // Each row carries the SAMPLE between the position and the four counts: the file is read
-        // back per sample, so the name travels with every record rather than in a header.
-        let mut text = String::new();
+    if let (Some(mut out), Some(sites)) = (site_out, sites) {
         for depth in sites.finish() {
-            text.push_str(&format!(
-                "{}\t{}\t{sample}\t{}\t{}\t{}\t{}\n",
-                depth.contig,
-                depth.position,
-                depth.counts[0],
-                depth.counts[1],
-                depth.counts[2],
-                depth.counts[3]
-            ));
+            out.write(&depth)
+                .map_err(|error| sink_failure(&site_file, error))?;
         }
-        write_file(path, text.as_bytes())?;
+        close(out, &site_file)?;
     }
-    if let (Some(path), Some(depths)) = (&depth_file, depths) {
-        // The depth file opens with a column line naming the sample, which is the one evidence
-        // file of the four that has a header at all.
-        let mut text = format!("#Chr\tStart\tEnd\t{sample}\n");
+    if let (Some(mut out), Some(depths)) = (depth_out, depths) {
         for depth in depths.finish() {
-            text.push_str(&format!(
-                "{}\t{}\t{}\t{}\n",
-                depth.contig, depth.start, depth.end, depth.count
-            ));
+            out.write(&depth)
+                .map_err(|error| sink_failure(&depth_file, error))?;
         }
-        write_file(path, text.as_bytes())?;
+        close(out, &depth_file)?;
     }
     Ok(None)
 }
@@ -7523,6 +7497,23 @@ fn evidence_writer(path: &str) -> Result<std::io::BufWriter<std::fs::File>, Thro
     std::fs::File::create(path)
         .map(std::io::BufWriter::new)
         .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))
+}
+
+type Sink = gatk_tools::collect_sv_evidence::EvidenceSink<std::io::BufWriter<std::fs::File>>;
+
+fn sink_failure(
+    path: &Option<String>,
+    error: gatk_tools::collect_sv_evidence::SinkError,
+) -> Thrown {
+    use gatk_tools::collect_sv_evidence::SinkError;
+    use gatk_tools::feature_output_stream::BlockError;
+    match error {
+        SinkError::Block(BlockError::Tabix(error)) => {
+            Thrown::non_user(error.java_class(), error.message())
+        }
+        SinkError::Block(BlockError::Deflate(error)) => evidence_failure(path, error),
+        SinkError::User(message) => Thrown::user(message),
+    }
 }
 
 fn evidence_failure(path: &Option<String>, error: std::io::Error) -> Thrown {
