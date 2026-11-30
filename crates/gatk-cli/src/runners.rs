@@ -6746,7 +6746,9 @@ pub fn calculate_genotype_posteriors(parser: &Parser) -> Outcome {
             supporting
                 .entry((vc.contig.clone(), vc.start as i32))
                 .or_default()
-                .push(gatk_tools::calculate_genotype_posteriors::record_from_vc(vc));
+                .push(gatk_tools::calculate_genotype_posteriors::record_from_vc(
+                    vc,
+                ));
         }
     }
 
@@ -6807,7 +6809,7 @@ pub fn calculate_genotype_posteriors(parser: &Parser) -> Outcome {
             .get(&(vc.contig.clone(), record.start))
             .cloned()
             .unwrap_or_default();
-        let answer = posteriors::calculate_posterior_probs(
+        let answer = posteriors::try_calculate_posterior_probs(
             &record,
             &matching,
             if matching.is_empty() {
@@ -6816,7 +6818,13 @@ pub fn calculate_genotype_posteriors(parser: &Parser) -> Outcome {
                 0
             },
             &options,
-        );
+        )
+        .map_err(|refusal| {
+            Thrown::non_user(
+                "java.lang.IllegalStateException",
+                refusal.message(&vc.contig),
+            )
+        })?;
 
         if let Some(prior) = &answer.prior {
             vc.attributes.retain(|(key, _)| key != "PG");
@@ -6859,6 +6867,29 @@ pub fn calculate_genotype_posteriors(parser: &Parser) -> Outcome {
                             .join(","),
                     ),
                 ));
+            }
+        }
+        // `calculateChromosomeCounts(builder, true)` over the recalled genotypes, which a hom-ref
+        // block skips: the counts follow the new calls, and with no called allele left they go.
+        if answer.prior.is_some() {
+            let mut bridged = crate::variant_bridge::to_engine_for(&vc, false);
+            gatk_tools::select_variants::calculate_chromosome_counts(&mut bridged.record.variant);
+            vc = crate::variant_bridge::from_engine(&vc, &bridged.record);
+            let called: usize = vc
+                .genotypes
+                .iter()
+                .filter(|genotype| !genotype.is_filtered())
+                .map(|genotype| {
+                    genotype
+                        .alleles
+                        .iter()
+                        .filter(|allele| !allele.is_no_call())
+                        .count()
+                })
+                .sum();
+            if called == 0 {
+                vc.attributes
+                    .retain(|(key, _)| !matches!(key.as_str(), "AC" | "AF" | "AN"));
             }
         }
         written.push(vc);
@@ -18105,7 +18136,9 @@ pub fn variant_annotator(parser: &Parser) -> Outcome {
                             dbsnp_records
                                 .as_ref()
                                 .expect("every overlap is a comparison or dbSNP"),
-                            dbsnp_starts.as_ref().expect("dbSNP is indexed with its records"),
+                            dbsnp_starts
+                                .as_ref()
+                                .expect("dbSNP is indexed with its records"),
                         ),
                     };
                     index
@@ -18115,13 +18148,16 @@ pub fn variant_annotator(parser: &Parser) -> Outcome {
                         .collect()
                 })
                 .collect(),
-            dbsnp: dbsnp_records.as_ref().zip(dbsnp_starts.as_ref()).map(|(records, index)| {
-                index
-                    .starting_at(&vc.contig, vc.start)
-                    .into_iter()
-                    .map(|i| &records[i])
-                    .collect()
-            }),
+            dbsnp: dbsnp_records
+                .as_ref()
+                .zip(dbsnp_starts.as_ref())
+                .map(|(records, index)| {
+                    index
+                        .starting_at(&vc.contig, vc.start)
+                        .into_iter()
+                        .map(|i| &records[i])
+                        .collect()
+                }),
             resources: resource_records
                 .iter()
                 .zip(&resource_starts)
@@ -19538,8 +19574,14 @@ struct SelectTracks {
     families: Option<Vec<gatk_tools::select_variants::Family>>,
     invert_mendelian: bool,
     mendelian_threshold: f64,
-    discordance: Option<(Vec<gatk_tools::select_variants::Record>, crate::by_locus::ByLocus)>,
-    concordance: Option<(Vec<gatk_tools::select_variants::Record>, crate::by_locus::ByLocus)>,
+    discordance: Option<(
+        Vec<gatk_tools::select_variants::Record>,
+        crate::by_locus::ByLocus,
+    )>,
+    concordance: Option<(
+        Vec<gatk_tools::select_variants::Record>,
+        crate::by_locus::ByLocus,
+    )>,
 }
 
 impl SelectTracks {
@@ -19629,7 +19671,10 @@ fn select_variants_tracks(parser: &Parser, samples: &[String]) -> Result<SelectT
     };
     #[allow(clippy::type_complexity)]
     let track = |name: &str| -> Result<
-        Option<(Vec<gatk_tools::select_variants::Record>, crate::by_locus::ByLocus)>,
+        Option<(
+            Vec<gatk_tools::select_variants::Record>,
+            crate::by_locus::ByLocus,
+        )>,
         Thrown,
     > {
         let Some(path) = argument(parser, name) else {

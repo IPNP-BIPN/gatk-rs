@@ -5,7 +5,9 @@
 //! (the `Eager` branch of `read_vcf_with`) as an iterator: the same counter, the same `#` lines
 //! skipped without a count, and the same lazy genotype context over the line's own text.
 
-use htsjdk_vcf::genotype_parse::{parse_genotypes, GenotypeContext};
+use htsjdk_vcf::genotype_parse::{
+    parse_genotypes, DeferredVcfGenotypes, GenotypeContext, VcfGenotypeSource,
+};
 use htsjdk_vcf::genotypes_context::GenotypesContext;
 use htsjdk_vcf::header_parse::VcfVersion;
 use htsjdk_vcf::reader::VcfFile;
@@ -108,6 +110,9 @@ pub struct Records<'a> {
     line_number: usize,
     samples: Arc<[String]>,
     samples_were_already_sorted: bool,
+    /// Set by [`Records::deferring`] over sorted samples: each record's genotypes are parsed when
+    /// something first looks at them, as htsjdk's `LazyGenotypesContext` is (decision 0048).
+    deferred: Option<(Arc<VcfGenotypeSource>, Option<Arc<str>>)>,
 }
 
 impl<'a> Records<'a> {
@@ -126,7 +131,24 @@ impl<'a> Records<'a> {
                 htsjdk_vcf::genotype_type::compare_sample_names(&pair[0], &pair[1])
                     != std::cmp::Ordering::Greater
             }),
+            deferred: None,
         }
+    }
+
+    /// [`Records::new`] whose genotypes are not parsed until something looks at them, for a tool
+    /// that copies them through: the reference never parses those, so a malformed sample column
+    /// is copied rather than refused. A deferred block that fails to parse makes its `Deref`
+    /// panic, so a caller that reads genotypes uses [`Records::new`]. Samples not in sorted order
+    /// are parsed at the read, as `parseVCFLine` does.
+    pub fn deferring(body: Body<'a>, file: &'a VcfFile, header_lines: usize) -> Self {
+        let mut records = Self::new(body, file, header_lines);
+        if records.samples_were_already_sorted {
+            records.deferred = Some((
+                VcfGenotypeSource::new(file.header.clone(), file.codec_version),
+                None,
+            ));
+        }
+        records
     }
 }
 
@@ -163,6 +185,24 @@ impl Iterator for Records<'_> {
             self.line_number += 1;
             let mut variant = decoded.variant;
             if let Some(block) = decoded.genotype_block {
+                if let Some((source, shared)) = &mut self.deferred {
+                    // The codec's state a late parse quotes: the line read last.
+                    source.advance(self.line_number, line);
+                    let contig = match shared {
+                        Some(contig) if **contig == *variant.contig => Arc::clone(contig),
+                        _ => Arc::<str>::from(variant.contig.as_str()),
+                    };
+                    *shared = Some(Arc::clone(&contig));
+                    let parser = DeferredVcfGenotypes::on_shared_contig(
+                        source,
+                        variant.alleles.clone(),
+                        contig,
+                        variant.start,
+                    );
+                    variant.genotypes =
+                        GenotypesContext::deferred_vcf(block, self.samples.clone(), parser);
+                    return Some(Ok(variant));
+                }
                 let context = GenotypeContext {
                     line,
                     header: self.header,

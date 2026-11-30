@@ -48,7 +48,13 @@ fn streamed(
     let mut header = file.header.clone();
     header.samples = wanted.clone();
     let mut out = VcfStream::create(parser, output, &header, create_index, None)?;
-    for record in Records::new(Body::Stream(lines), &file, header_lines) {
+    // With no sample kept the genotypes are never looked at, so they are never parsed either.
+    let records = if wanted.is_empty() {
+        Records::deferring(Body::Stream(lines), &file, header_lines)
+    } else {
+        Records::new(Body::Stream(lines), &file, header_lines)
+    };
+    for record in records {
         let mut record = record.ok()?;
         if wanted.is_empty() {
             // `subsetToSamples` of no sample is `NO_GENOTYPES`, the genotypes never decoded.

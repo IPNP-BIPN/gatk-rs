@@ -6,13 +6,16 @@ use std::collections::HashMap;
 /// Each contig's features sorted by start, with the longest span among them: a feature that
 /// reaches `[start, stop]` starts in `[start - longest, stop]`.
 pub struct ByLocus {
-    contigs: HashMap<String, (Vec<(i64, i64, usize)>, i64)>,
+    contigs: HashMap<String, Contig>,
 }
+
+/// One contig's features as start, stop and list position, sorted by start, and the longest span.
+type Contig = (Vec<(i64, i64, usize)>, i64);
 
 impl ByLocus {
     /// The features' contig, start and stop, in the list's order.
     pub fn new<'a>(loci: impl IntoIterator<Item = (&'a str, i64, i64)>) -> Self {
-        let mut contigs: HashMap<String, (Vec<(i64, i64, usize)>, i64)> = HashMap::new();
+        let mut contigs: HashMap<String, Contig> = HashMap::new();
         for (index, (contig, start, stop)) in loci.into_iter().enumerate() {
             if !contigs.contains_key(contig) {
                 contigs.insert(contig.to_string(), Default::default());
@@ -76,7 +79,9 @@ mod tests {
     fn answers_what_a_scan_answers() {
         let mut seed = 7u64;
         let mut next = |bound: i64| {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((seed >> 33) as i64) % bound
         };
         let features: Vec<(&str, i64, i64)> = (0..400)
@@ -88,7 +93,13 @@ mod tests {
             .collect();
         let index = ByLocus::new(features.iter().copied());
         for _ in 0..2000 {
-            let contig = if next(3) == 0 { "c" } else if next(2) == 0 { "a" } else { "b" };
+            let contig = if next(3) == 0 {
+                "c"
+            } else if next(2) == 0 {
+                "a"
+            } else {
+                "b"
+            };
             let (start, stop) = (next(1100) - 50, next(1100) - 50);
             let scan: Vec<usize> = (0..features.len())
                 .filter(|&i| {

@@ -135,7 +135,7 @@ fn streamed(
     let mut stream = VcfStream::create(parser, output, &header, create_index, None)?;
     let mut sorter = Sorter::new(output, RUN);
     for ((lines, header_lines), file) in readers.into_iter().zip(&files) {
-        for record in Records::new(Body::Stream(lines), file, header_lines) {
+        for record in Records::deferring(Body::Stream(lines), file, header_lines) {
             let record = record.ok()?;
             let contig = *indexes.get(&record.contig)?;
             let from = sorter.text.len();
