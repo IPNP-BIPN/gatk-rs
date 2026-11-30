@@ -4783,14 +4783,15 @@ pub fn variant_filtration(parser: &Parser) -> Outcome {
     let keep = variant_output_filter(parser, intervals.as_deref())?;
     written.retain(|record| keep(record));
     apply_sites_only(parser, &mut file.header, &mut written);
-    let rendered =
-        htsjdk_vcf::vcf_file::write_vcf(&file.header, &written).map_err(|error| Thrown {
-            failure: Failure::User,
-            exception: "org.broadinstitute.hellbender.exceptions.UserException",
-            message: Some(format!("{error:?}")),
-        })?;
+    // A genotype rebuilt with an FT the header does not declare is the writer's
+    // `IllegalStateException` at that record, the records before it already in the file.
+    let (rendered, refusal) =
+        encode_vcf_until_refused(flag(parser, "lenient"), &file.header, &written);
     write_variant_output(parser, &output, &rendered)?;
-    Ok(None)
+    match refusal {
+        Some(refusal) => Err(refusal),
+        None => Ok(None),
+    }
 }
 
 /// [`variant_filtration`] a record at a time, written as it is filtered: a run whose filters look
@@ -4924,28 +4925,22 @@ fn filtration_arguments(
     // `filterExpressions` and `filterNames` are read in step: the nth expression carries the nth
     // name, and a name list shorter than the expression list is the parser's refusal rather than
     // this tool's.
-    let compile = |expressions: Vec<String>,
-                   names: Vec<String>|
-     -> Result<Vec<filtration::MatchExp>, Thrown> {
-        expressions
+    let compile = |pairs: Vec<(String, String)>| -> Result<Vec<filtration::MatchExp>, Thrown> {
+        pairs
             .iter()
-            .enumerate()
-            .map(|(index, text)| {
-                let name = names.get(index).cloned().unwrap_or_default();
-                filtration::MatchExp::new(&name, text).map_err(|error| {
+            .map(|(name, text)| {
+                filtration::MatchExp::new(name, text).map_err(|error| {
                     Thrown::user(format!("Invalid JEXL expression detected: {error:?}"))
                 })
             })
             .collect()
     };
-    let site = compile(
-        arguments(parser, "filter-expression"),
-        arguments(parser, "filter-name"),
-    )?;
-    let genotype = compile(
-        arguments(parser, "genotype-filter-expression"),
-        arguments(parser, "genotype-filter-name"),
-    )?;
+    let site = compile(filtration_pairs(parser, "filter-expression", "filter-name"))?;
+    let genotype = compile(filtration_pairs(
+        parser,
+        "genotype-filter-expression",
+        "genotype-filter-name",
+    ))?;
 
     let flag_of = |name: &str| flag(parser, name);
     let tool_arguments = filtration::Arguments {
@@ -4961,6 +4956,22 @@ fn filtration_arguments(
         mask_extension: number_or(parser, "mask-extension", 0),
     };
     Ok((site, genotype, tool_arguments))
+}
+
+/// The expressions given with their names. `initializeMatchExps(names, exps)` puts the pairs in a
+/// `HashMap`, so a repeated name keeps its LAST expression and is applied, and declared, once.
+/// Measured on GATK 4.7.0.0.
+fn filtration_pairs(parser: &Parser, expressions: &str, names: &str) -> Vec<(String, String)> {
+    let names = arguments(parser, names);
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for (index, text) in arguments(parser, expressions).into_iter().enumerate() {
+        let name = names.get(index).cloned().unwrap_or_default();
+        match pairs.iter_mut().find(|(known, _)| *known == name) {
+            Some(slot) => slot.1 = text,
+            None => pairs.push((name, text)),
+        }
+    }
+    pairs
 }
 
 /// `--mask`, a feature file read whole: what the tool asks of it is where its features are, and a
@@ -5022,27 +5033,22 @@ fn filtration_header(
             text.to_string()
         }
     };
-    for (index, expression) in arguments(parser, "filter-expression").iter().enumerate() {
-        if let Some(name) = arguments(parser, "filter-name").get(index) {
-            filter_lines.push((
-                name.clone(),
-                described(expression, tool_arguments.invert_filter_expression),
-            ));
-        }
+    for (name, expression) in filtration_pairs(parser, "filter-expression", "filter-name") {
+        filter_lines.push((
+            name,
+            described(&expression, tool_arguments.invert_filter_expression),
+        ));
     }
     // `possiblyInvertFilterExpression` reads `invertFilterExpression` and nothing else, and BOTH
     // loops call it: a genotype filter's DESCRIPTION is inverted by the site flag even though its
     // decision is inverted by the genotype one. Measured on this tool's array.
-    for (index, expression) in arguments(parser, "genotype-filter-expression")
-        .iter()
-        .enumerate()
+    for (name, expression) in
+        filtration_pairs(parser, "genotype-filter-expression", "genotype-filter-name")
     {
-        if let Some(name) = arguments(parser, "genotype-filter-name").get(index) {
-            filter_lines.push((
-                name.clone(),
-                described(expression, tool_arguments.invert_filter_expression),
-            ));
-        }
+        filter_lines.push((
+            name,
+            described(&expression, tool_arguments.invert_filter_expression),
+        ));
     }
     if has_mask {
         let description = argument(parser, "mask-description").unwrap_or_else(|| {
@@ -5152,12 +5158,44 @@ fn apply_filtration(
         "PASS" => Some(Vec::new()),
         names => Some(names.split(';').map(str::to_string).collect()),
     };
+    let mut no_calls = false;
     for sample in 0..record.genotypes.len() {
         if let Some(ft) = filtration::rendered_genotype_filter(filtered, sample) {
-            record.genotypes[sample].filters = Some(ft);
+            // An unfiltered genotype is held as `Some("")`, which writes PASS and which
+            // `isFiltered()`, and so the chromosome counts below, read as unfiltered.
+            record.genotypes[sample].filters = Some(if ft == "PASS" { String::new() } else { ft });
         }
         if filtered.no_called.get(sample).copied().unwrap_or(false) {
-            record.genotypes[sample].alleles = Vec::new();
+            // `noCallAlleles(getPloidy())`: as many no-calls as it had alleles, phasing kept.
+            let ploidy = record.genotypes[sample].alleles.len();
+            record.genotypes[sample].alleles = vec![htsjdk_vcf::allele::Allele::no_call(); ploidy];
+            no_calls = true;
+        }
+    }
+    if no_calls {
+        recount_chromosomes(record);
+    }
+}
+
+/// `calculateChromosomeCounts(vc, attributes, true, samples)`, which `setFilteredGenotypeToNocall`
+/// runs on a record it made a no-call in: `AN`, `AC` and `AF` from the genotypes as they now are,
+/// all three removed when nobody is called, `AC` and `AF` when there is no alternate.
+fn recount_chromosomes(record: &mut htsjdk_vcf::variant::VariantContext) {
+    let counts = htsjdk_vcf::chromosome_counts::calculate_chromosome_counts(record, true, &[]);
+    let stale: &[&str] = if counts.remove_stale {
+        &["AC", "AF", "AN"]
+    } else if counts.allele_count.is_none() {
+        &["AC", "AF"]
+    } else {
+        &[]
+    };
+    record
+        .attributes
+        .retain(|(key, _)| !stale.contains(&key.as_str()));
+    for (key, value) in counts.attributes() {
+        match record.attributes.iter_mut().find(|(name, _)| *name == key) {
+            Some(slot) => slot.1 = value,
+            None => record.attributes.push((key, value)),
         }
     }
 }
@@ -5240,21 +5278,17 @@ fn filtration_record(
     })
     .iter()
     .map(|genotype| filtration::GenotypeFields {
-        fields: genotype
-            .extended
-            .iter()
-            .filter_map(|(key, value)| {
-                value
-                    .format()
-                    .map(|text| (key.clone(), JexlValue::Str(text)))
-            })
-            .collect(),
+        // `GenotypeJEXLContext`: `GQ` and `DP` the genotype's own, `GT`, `FT` and the `is*`
+        // names, then its other fields; the record's context lies underneath.
+        fields: gatk_tools::select_variants::genotype_jexl_context(genotype),
+        // `getFilters().split(";")`, asked only of a genotype `isFiltered()` says is one.
         filters: genotype
             .filters
             .as_ref()
-            .filter(|text| *text != "PASS" && *text != ".")
+            .filter(|_| genotype.is_filtered())
             .map(|text| text.split(';').map(str::to_string).collect())
             .unwrap_or_default(),
+        called: genotype.is_called(),
     })
     .collect();
     filtration::Record {
@@ -26228,6 +26262,19 @@ pub(crate) fn write_vcf_strict_or_lenient(
     header: &htsjdk_vcf::header::VcfHeader,
     records: &[htsjdk_vcf::variant::VariantContext],
 ) -> Result<String, Thrown> {
+    match encode_vcf_until_refused(lenient, header, records) {
+        (text, None) => Ok(text),
+        (_, Some(refusal)) => Err(refusal),
+    }
+}
+
+/// [`write_vcf_strict_or_lenient`]'s text up to the record the encoder refuses, and the refusal:
+/// what a streaming writer has put in the file when the traversal stops.
+pub(crate) fn encode_vcf_until_refused(
+    lenient: bool,
+    header: &htsjdk_vcf::header::VcfHeader,
+    records: &[htsjdk_vcf::variant::VariantContext],
+) -> (String, Option<Thrown>) {
     use htsjdk_vcf::encoder::{MissingFields, VcfEncoder};
     let missing = if lenient {
         MissingFields::Allow
@@ -26237,12 +26284,14 @@ pub(crate) fn write_vcf_strict_or_lenient(
     let encoder = VcfEncoder::new(header).with_missing_fields(missing);
     let mut out = header.write();
     for record in records {
-        encoder
-            .encode_into(record, &mut out)
-            .map_err(encode_refusal)?;
+        let written = out.len();
+        if let Err(error) = encoder.encode_into(record, &mut out) {
+            out.truncate(written);
+            return (out, Some(encode_refusal(error)));
+        }
         out.push('\n');
     }
-    Ok(out)
+    (out, None)
 }
 
 /// What the strict VCF writer throws for a record it cannot encode.
