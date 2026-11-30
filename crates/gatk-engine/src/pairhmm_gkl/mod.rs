@@ -1,0 +1,439 @@
+//! Intel GKL 0.9.1's native PairHMM, the kernel GATK 4.7.0.0 loads for
+//! `--pair-hmm-implementation AVX_LOGLESS_CACHING` (and `_OMP`, the same kernel spread over
+//! threads), ported from the disassembly of the `libgkl_pairhmm.so` in the GATK jar (MIT, Intel).
+//!
+//! Each read × haplotype runs in f32 first, scaled by 2^120. A result under 1e-28 is recomputed
+//! in f64, scaled by 2^1020. The answer is `log10(f64) - 307.05…`, or, for an f32 result,
+//! `(double)(log10f(f32) - 36.1236f)`. Both logs are glibc's ([`glibc`]).
+//!
+//! GKL vectorises across anti-diagonals, which gives every cell the scalar recurrence:
+//!
+//! * `M = ((M[i-1][j-1]·MM + X[i-1][j-1]·GAPM) + Y[i-1][j-1]·GAPM) · distm`
+//! * `X = M[i-1][j]·MX + X[i-1][j]·XX`
+//! * `Y = M[i][j-1]·MY + Y[i][j-1]·YY`
+//! * row 0 is M = X = 0 and Y = 2^120/haplen; column 0 is zero; the result is
+//!   `Σj M[R][j] + Σj X[R][j]`, each sum taken in column order.
+//!
+//! Exactly two things change the bits:
+//!
+//! * **The x86 build.** On a CPU with AVX-512F/DQ/BW/VL, GKL runs its AVX-512 kernel, and gcc
+//!   fused four of the multiply-adds there, writing `a⊗b⊕c` for one rounding:
+//!   `M = (Y2⊗GAPM ⊕ (X2⊗GAPM ⊕ M2·MM))·distm`, `X = X1⊗XX ⊕ M1·MX` and `Y = Y1⊗YY ⊕ M1y·MY`.
+//!   The AVX2 kernel fuses nothing.
+//!   [`Variant::Avx512`] is the default ([`DEFAULT_VARIANT`]). It reproduces GATK 4.7.0.0 on an
+//!   AVX-512 host running glibc 2.35, which is the broadinstitute/gatk image.
+//!   `GATK_RS_GKL_PAIRHMM=avx2` selects the AVX2 kernel instead.
+//! * **Flush-to-zero.** GKL's `initNative` sets MXCSR.FTZ and leaves DAZ off. So every product
+//!   that would be subnormal is zero. A sum of terms that are each zero or normal cannot be
+//!   subnormal, so only products and fused multiply-adds are flushed. The flush is the x86 one,
+//!   applied after rounding.
+//!
+//! Tables:
+//!
+//! * GKL builds `ph2pr` and the match-to-match table at load time with the host's
+//!   `pow`/`powf`/`log10`/`log1p`. `data/*.bin` holds them as glibc 2.35 computes them. Only the
+//!   8256 match-to-match entries that qualities masked to 7 bits can reach are kept.
+//! * Bases map A, C, T, G, N to 0 to 4, and **every other byte to A**. N on either side matches.
+//! * Qualities are masked to 7 bits.
+//!
+//! Caveat, glibc: the tables and both logs are glibc 2.35's (the FMA ifunc variants of
+//! `log`/`logf`). A host with another glibc, or one without FMA, can give GATK other bits. That
+//! is most likely from glibc 2.41's correctly rounded `log10f`.
+
+mod glibc;
+#[doc(hidden)]
+pub use glibc::{log10 as glibc_log10, log10f as glibc_log10f};
+
+use crate::pair_hmm::HmmRead;
+use std::ops::{Add, Div, Mul, Sub};
+use std::sync::LazyLock;
+
+/// Which GKL x86 kernel to reproduce.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Variant {
+    /// `compute_full_prob_avx{s,d}`: no fused multiply-add.
+    Avx2,
+    /// `compute_full_prob_avx512{s,d}`: four fused multiply-adds per cell.
+    Avx512,
+}
+
+/// GATK's native PairHMM as `--pair-hmm-implementation AVX_LOGLESS_CACHING(_OMP)` loads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Native {
+    pub variant: Variant,
+    /// `--native-pair-hmm-use-double-precision`: every pair in f64.
+    pub use_double: bool,
+}
+
+/// What [`variant`] returns when `GATK_RS_GKL_PAIRHMM` is unset (decided by the user).
+pub const DEFAULT_VARIANT: Variant = Variant::Avx512;
+
+/// The variant `GATK_RS_GKL_PAIRHMM` names (`avx2` or `avx512`), else [`DEFAULT_VARIANT`].
+///
+/// # Panics
+///
+/// On any other value: a misspelt variant would silently give the other host's bits.
+pub fn variant() -> Variant {
+    static VARIANT: LazyLock<Variant> =
+        LazyLock::new(
+            || match std::env::var("GATK_RS_GKL_PAIRHMM").ok().as_deref() {
+                None | Some("") => DEFAULT_VARIANT,
+                Some("avx2") => Variant::Avx2,
+                Some("avx512") => Variant::Avx512,
+                Some(other) => panic!("GATK_RS_GKL_PAIRHMM={other}: expected avx2 or avx512"),
+            },
+        );
+    *VARIANT
+}
+
+/// The arithmetic the kernel needs, for f32 and f64.
+trait Real:
+    Copy
+    + PartialOrd
+    + Add<Output = Self>
+    + Sub<Output = Self>
+    + Mul<Output = Self>
+    + Div<Output = Self>
+{
+    const ZERO: Self;
+    const ONE: Self;
+    const THREE: Self;
+    const MIN_POSITIVE: Self;
+    fn fused(self, b: Self, c: Self) -> Self;
+    fn from_len(n: usize) -> Self;
+}
+
+macro_rules! real {
+    ($t:ty) => {
+        impl Real for $t {
+            const ZERO: Self = 0.0;
+            const ONE: Self = 1.0;
+            const THREE: Self = 3.0;
+            const MIN_POSITIVE: Self = <$t>::MIN_POSITIVE;
+            #[inline(always)]
+            fn fused(self, b: Self, c: Self) -> Self {
+                self.mul_add(b, c)
+            }
+            #[inline(always)]
+            fn from_len(n: usize) -> Self {
+                n as i32 as $t
+            }
+        }
+    };
+}
+real!(f32);
+real!(f64);
+
+/// x86 FTZ on a non-negative value.
+// shortcut: an exact product just under MIN_POSITIVE that rounds up to it is kept here, where x86
+// (tininess after rounding, unbounded exponent) flushes a sliver of those; never seen, measure if
+// a pair ever lands exactly on MIN_POSITIVE.
+#[inline(always)]
+fn ftz<T: Real>(v: T) -> T {
+    if v < T::MIN_POSITIVE {
+        T::ZERO
+    } else {
+        v
+    }
+}
+
+struct Tables<T> {
+    ph2pr: [T; 128],
+    m2m: Vec<T>,
+    initial: T,
+}
+
+fn floats<const W: usize, T>(bytes: &[u8], from: fn([u8; W]) -> T) -> Vec<T> {
+    bytes.as_chunks::<W>().0.iter().map(|c| from(*c)).collect()
+}
+
+static F32: LazyLock<Tables<f32>> = LazyLock::new(|| Tables {
+    ph2pr: floats(include_bytes!("data/ph2pr_f32.bin"), f32::from_le_bytes)
+        .try_into()
+        .unwrap(),
+    m2m: floats(include_bytes!("data/m2m_f32.bin"), f32::from_le_bytes),
+    initial: f32::from_bits(0x7b80_0000),
+});
+static F64: LazyLock<Tables<f64>> = LazyLock::new(|| Tables {
+    ph2pr: floats(include_bytes!("data/ph2pr_f64.bin"), f64::from_le_bytes)
+        .try_into()
+        .unwrap(),
+    m2m: floats(include_bytes!("data/m2m_f64.bin"), f64::from_le_bytes),
+    initial: f64::from_bits(0x7fb0_0000_0000_0000),
+});
+/// `ContextBase<float>::LOG10_INITIAL_CONSTANT`: 36.1236f, not 120·log10(2).
+const LOG10_INITIAL_F32: f32 = f32::from_bits(0x4210_7e91);
+/// `ContextBase<double>::LOG10_INITIAL_CONSTANT`.
+const LOG10_INITIAL_F64: f64 = f64::from_bits(0x4073_30cf_3d4e_da85);
+/// `MIN_ACCEPTED`: an f32 result under it is recomputed in f64.
+const MIN_ACCEPTED: f32 = f32::from_bits(0x10fd_87b6);
+
+/// `ConvertChar`: A C T G N, everything else A.
+fn code(base: u8) -> u8 {
+    match base {
+        b'C' => 1,
+        b'T' => 2,
+        b'G' => 3,
+        b'N' => 4,
+        _ => 0,
+    }
+}
+
+/// One read row's transitions and its distm for each of the five haplotype codes.
+#[derive(Clone, Copy)]
+struct Row<T, const N: usize> {
+    mm: [T; N],
+    gapm: [T; N],
+    mx: [T; N],
+    xx: [T; N],
+    my: [T; N],
+    yy: [T; N],
+    dist: [[T; N]; 5],
+}
+
+#[derive(Clone, Copy)]
+struct Cell<T, const N: usize> {
+    m: [T; N],
+    x: [T; N],
+    y: [T; N],
+}
+
+fn rows<T: Real, const N: usize>(tables: &Tables<T>, reads: &[&HmmRead<'_>]) -> Vec<Row<T, N>> {
+    let height = reads.iter().map(|r| r.bases.len()).max().unwrap_or(0);
+    let zero = [T::ZERO; N];
+    let mut out = vec![
+        Row {
+            mm: zero,
+            gapm: zero,
+            mx: zero,
+            xx: zero,
+            my: zero,
+            yy: zero,
+            dist: [zero; 5],
+        };
+        height
+    ];
+    for (lane, read) in reads.iter().enumerate() {
+        for (k, row) in out.iter_mut().enumerate().take(read.bases.len()) {
+            let i = (read.insertion_quals[k] & 127) as usize;
+            let d = (read.deletion_quals[k] & 127) as usize;
+            let c = (read.gap_continuation[k] & 127) as usize;
+            let (hi, lo) = (i.max(d), i.min(d));
+            row.mm[lane] = tables.m2m[hi * (hi + 1) / 2 + lo];
+            row.gapm[lane] = T::ONE - tables.ph2pr[c];
+            row.mx[lane] = tables.ph2pr[i];
+            row.xx[lane] = tables.ph2pr[c];
+            row.my[lane] = tables.ph2pr[d];
+            row.yy[lane] = tables.ph2pr[c];
+            let distm = tables.ph2pr[(read.quals[k] & 127) as usize];
+            let read_code = code(read.bases[k]);
+            for (h, dist) in row.dist.iter_mut().enumerate() {
+                let matches = read_code == 4 || h == 4 || read_code as usize == h;
+                dist[lane] = if matches {
+                    T::ONE - distm
+                } else {
+                    distm / T::THREE
+                };
+            }
+        }
+    }
+    out
+}
+
+/// `compute_full_prob` for up to `N` reads (one per lane) against one haplotype. Each lane does
+/// its own pair's operations in GKL's order, so lanes never mix and the vector width cannot
+/// move a bit. `FUSED` picks the AVX-512 build.
+#[inline(always)]
+fn full_prob<T: Real, const N: usize, const FUSED: bool>(
+    tables: &Tables<T>,
+    haplotype: &[u8],
+    reads: &[&HmmRead<'_>],
+    out: &mut [T],
+) {
+    let width = haplotype.len();
+    let hap: Vec<u8> = haplotype.iter().map(|&b| code(b)).collect();
+    let rows = rows::<T, N>(tables, reads);
+    let zero = [T::ZERO; N];
+    let initial_y = tables.initial / T::from_len(width);
+    let mut prev = vec![
+        Cell {
+            m: zero,
+            x: zero,
+            y: [initial_y; N],
+        };
+        width + 1
+    ];
+    let mut cur = vec![
+        Cell {
+            m: zero,
+            x: zero,
+            y: zero,
+        };
+        width + 1
+    ];
+    for (k, row) in rows.iter().enumerate() {
+        cur[0] = Cell {
+            m: zero,
+            x: zero,
+            y: zero,
+        };
+        for j in 1..=width {
+            let (diag, up, left) = (prev[j - 1], prev[j], cur[j - 1]);
+            let dist = &row.dist[hap[j - 1] as usize];
+            let mut cell = Cell {
+                m: zero,
+                x: zero,
+                y: zero,
+            };
+            // One index across every lane array keeps the body a plain lane-wise loop.
+            #[allow(clippy::needless_range_loop)]
+            for l in 0..N {
+                if FUSED {
+                    let t = ftz(diag.m[l] * row.mm[l]);
+                    let t = ftz(diag.x[l].fused(row.gapm[l], t));
+                    let t = ftz(diag.y[l].fused(row.gapm[l], t));
+                    cell.m[l] = ftz(t * dist[l]);
+                    cell.x[l] = ftz(up.x[l].fused(row.xx[l], ftz(up.m[l] * row.mx[l])));
+                    cell.y[l] = ftz(left.y[l].fused(row.yy[l], ftz(left.m[l] * row.my[l])));
+                } else {
+                    let t = ftz(diag.m[l] * row.mm[l]) + ftz(diag.x[l] * row.gapm[l]);
+                    cell.m[l] = ftz((t + ftz(diag.y[l] * row.gapm[l])) * dist[l]);
+                    cell.x[l] = ftz(up.m[l] * row.mx[l]) + ftz(up.x[l] * row.xx[l]);
+                    cell.y[l] = ftz(left.m[l] * row.my[l]) + ftz(left.y[l] * row.yy[l]);
+                }
+            }
+            cur[j] = cell;
+        }
+        for (lane, read) in reads.iter().enumerate() {
+            if read.bases.len() == k + 1 {
+                let (mut sum_m, mut sum_x) = (T::ZERO, T::ZERO);
+                for cell in &cur[1..] {
+                    sum_m = sum_m + cell.m[lane];
+                    sum_x = sum_x + cell.x[lane];
+                }
+                out[lane] = sum_m + sum_x;
+            }
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+}
+
+/// Lanes per pass: 8 f32 or 4 f64 fill two NEON or one AVX2 register; the 512-bit body doubles them.
+const LANES: usize = 8;
+
+// Inlined so the x86 wrapper's target features reach the lane loop.
+#[inline(always)]
+fn pass<T: Real, const FUSED: bool>(
+    tables: &Tables<T>,
+    haplotype: &[u8],
+    reads: &[&HmmRead<'_>],
+    out: &mut [T],
+) {
+    for (group, values) in reads.chunks(LANES).zip(out.chunks_mut(LANES)) {
+        full_prob::<T, LANES, FUSED>(tables, haplotype, group, values);
+    }
+}
+
+/// [`pass`] in each instruction set the host has, the same source in each.
+fn dispatch<T: Real>(
+    variant: Variant,
+    tables: &Tables<T>,
+    haplotype: &[u8],
+    reads: &[&HmmRead<'_>],
+    out: &mut [T],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn avx2<T: Real, const FUSED: bool>(
+            t: &Tables<T>,
+            h: &[u8],
+            r: &[&HmmRead<'_>],
+            o: &mut [T],
+        ) {
+            pass::<T, FUSED>(t, h, r, o)
+        }
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: both features were detected on this host.
+            return unsafe {
+                match variant {
+                    Variant::Avx2 => avx2::<T, false>(tables, haplotype, reads, out),
+                    Variant::Avx512 => avx2::<T, true>(tables, haplotype, reads, out),
+                }
+            };
+        }
+    }
+    match variant {
+        Variant::Avx2 => pass::<T, false>(tables, haplotype, reads, out),
+        Variant::Avx512 => pass::<T, true>(tables, haplotype, reads, out),
+    }
+}
+
+/// GKL's `computeLikelihoodsNative` for every read against one haplotype, into `out` in read
+/// order. `use_double` is `--native-pair-hmm-use-double-precision`.
+pub fn reads_likelihoods_given_haplotype_log10(
+    variant: Variant,
+    use_double: bool,
+    haplotype: &[u8],
+    reads: &[HmmRead<'_>],
+    out: &mut [f64],
+) {
+    let all: Vec<&HmmRead<'_>> = reads.iter().collect();
+    let mut single = vec![0.0f32; reads.len()];
+    if !use_double {
+        dispatch(variant, &F32, haplotype, &all, &mut single);
+    }
+    let fallback: Vec<usize> = (0..reads.len())
+        .filter(|&r| use_double || single[r] < MIN_ACCEPTED)
+        .collect();
+    let mut double = vec![0.0f64; fallback.len()];
+    let again: Vec<&HmmRead<'_>> = fallback.iter().map(|&r| &reads[r]).collect();
+    dispatch(variant, &F64, haplotype, &again, &mut double);
+    for (r, value) in single.iter().enumerate() {
+        if !use_double && *value >= MIN_ACCEPTED {
+            out[r] = (glibc::log10f(*value) - LOG10_INITIAL_F32) as f64;
+        }
+    }
+    for (&r, value) in fallback.iter().zip(&double) {
+        out[r] = log10_or_minus_infinity(*value) - LOG10_INITIAL_F64;
+    }
+}
+
+/// The raw `compute_full_prob` answers for one pair, f32 then f64, before any log: what the
+/// oracle harness prints beside each likelihood. `scalar` runs one lane in the baseline
+/// instruction set, the reference every vector body is held to.
+#[doc(hidden)]
+pub fn full_prob_pair(
+    variant: Variant,
+    scalar: bool,
+    haplotype: &[u8],
+    read: &HmmRead<'_>,
+) -> (f32, f64) {
+    let (mut single, mut double) = ([0.0f32], [0.0f64]);
+    let reads = [read];
+    match (scalar, variant) {
+        (true, Variant::Avx2) => {
+            full_prob::<f32, 1, false>(&F32, haplotype, &reads, &mut single);
+            full_prob::<f64, 1, false>(&F64, haplotype, &reads, &mut double);
+        }
+        (true, Variant::Avx512) => {
+            full_prob::<f32, 1, true>(&F32, haplotype, &reads, &mut single);
+            full_prob::<f64, 1, true>(&F64, haplotype, &reads, &mut double);
+        }
+        (false, _) => {
+            dispatch(variant, &F32, haplotype, &reads, &mut single);
+            dispatch(variant, &F64, haplotype, &reads, &mut double);
+        }
+    }
+    (single[0], double[0])
+}
+
+/// glibc's `log10`, with its answers for zero (an f64 result flushed away entirely) and below.
+fn log10_or_minus_infinity(value: f64) -> f64 {
+    if value > 0.0 {
+        glibc::log10(value)
+    } else {
+        f64::NEG_INFINITY
+    }
+}

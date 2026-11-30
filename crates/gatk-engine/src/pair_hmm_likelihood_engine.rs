@@ -124,6 +124,9 @@ pub struct LikelihoodEngineArguments {
     pub dragstr_params: Option<DragstrParams>,
     /// `--pair-hmm-results-file`: every read-haplotype pair scored, appended as it is.
     pub results_file: Option<std::path::PathBuf>,
+    /// `AVX_LOGLESS_CACHING(_OMP)`: GKL's native kernel ([`crate::pairhmm_gkl`]) instead of the
+    /// Java one.
+    pub native_pair_hmm: Option<crate::pairhmm_gkl::Native>,
 }
 
 impl Default for LikelihoodEngineArguments {
@@ -141,6 +144,7 @@ impl Default for LikelihoodEngineArguments {
             modify_soft_clipped_bases: false,
             dragstr_params: None,
             results_file: None,
+            native_pair_hmm: None,
         }
     }
 }
@@ -349,7 +353,17 @@ impl PairHmmLikelihoodEngine {
             };
             // Otherwise one haplotype at a time against every read: the same bits as one pair at
             // a time.
-            if device.is_none() {
+            if let (None, Some(native)) = (&device, self.arguments.native_pair_hmm) {
+                for (a, haplotype) in haplotype_bases.iter().enumerate() {
+                    crate::pairhmm_gkl::reads_likelihoods_given_haplotype_log10(
+                        native.variant,
+                        native.use_double,
+                        haplotype,
+                        &hmm_reads,
+                        &mut sample_values[a][..hmm_reads.len()],
+                    );
+                }
+            } else if device.is_none() {
                 for (a, haplotype) in haplotype_bases.iter().enumerate() {
                     reads_likelihoods_given_haplotype_log10(
                         haplotype,
