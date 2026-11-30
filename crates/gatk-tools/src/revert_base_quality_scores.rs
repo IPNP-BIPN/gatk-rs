@@ -196,6 +196,80 @@ pub fn revert_base_quality_scores_with(
     )?))
 }
 
+/// [`revert_base_quality_scores_with`] written to `path` as the reads come, which holds neither the
+/// reads nor the BAM.
+///
+/// A refusal ends the run as the reference's does: its writer is closed on the way out, so `path`
+/// holds the header and the reads before the one refused, and the `.bai` of those. The index comes
+/// back either way, beside how the run ended.
+pub fn revert_base_quality_scores_to(
+    path: &std::path::Path,
+    source: &ReadsDataSource,
+    options: &Options,
+    filter: &dyn Fn(&BamRecord) -> bool,
+    level: u32,
+    deflater: htsjdk_bgzf::Deflater,
+) -> (
+    Option<Vec<u8>>,
+    Result<(), crate::sam_output::RewriteError<RevertError>>,
+) {
+    use crate::sam_output::RewriteError;
+    let records = match crate::read_walker::traverse_iter(source, &options.intervals, false, filter)
+    {
+        Ok(records) => records,
+        Err(error) => return (None, Err(RewriteError::Traversal(error))),
+    };
+    let header = header_for_sam_writer(source.header(), TOOL_NAME, options);
+    let create_index = options.create_output_bam_index && crate::sam_output::indexes(&header);
+    let io = |error: std::io::Error| (None, Err(RewriteError::Io(error)));
+    let file = match std::fs::File::create(path) {
+        Ok(file) => std::io::BufWriter::with_capacity(1 << 20, file),
+        Err(error) => return io(error),
+    };
+    let writer =
+        match htsjdk_bam::writer::BamWriter::with_compression(file, &header, level, deflater) {
+            Ok(writer) => writer,
+            Err(error) => return io(error),
+        };
+    let mut writer = if create_index {
+        writer.with_index()
+    } else {
+        writer
+    };
+    let mut ended = Ok(());
+    for record in records {
+        let mut read = match record {
+            Ok(read) => read,
+            Err(error) => {
+                ended = Err(RewriteError::Traversal(error));
+                break;
+            }
+        };
+        if let Err(refusal) = revert(&mut read) {
+            ended = Err(RewriteError::Refusal(refusal));
+            break;
+        }
+        if let Err(error) = writer.write(&read) {
+            ended = Err(RewriteError::Io(std::io::Error::other(format!(
+                "{error:?}"
+            ))));
+            break;
+        }
+    }
+    let finished = if create_index {
+        writer
+            .finish_with_index()
+            .map(|(out, bai)| (out, Some(bai)))
+    } else {
+        writer.finish().map(|out| (out, None))
+    };
+    match finished.and_then(|(out, bai)| out.into_inner().map_err(|e| e.into_error()).map(|_| bai))
+    {
+        Ok(bai) => (bai, ended),
+        Err(error) => io(error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
