@@ -256,7 +256,13 @@ pub fn call_variants(
         contig_bases,
         random,
         assembly_variants,
-        &mut |region_calls| calls.extend(region_calls),
+        &mut |region_calls| {
+            calls.extend(
+                region_calls
+                    .into_iter()
+                    .map(crate::reference_confidence_model::RefRecord::into_variant_context),
+            )
+        },
     );
     match outcome {
         Ok(()) => Ok(calls),
@@ -282,7 +288,7 @@ pub fn call_variants_to(
     contig_bases: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
     random: &mut JavaRandom,
     assembly_variants: Option<&std::sync::Mutex<crate::assembly_variants_out::AssemblyVariantsOut>>,
-    sink: &mut dyn FnMut(Vec<VariantContext>),
+    sink: &mut dyn FnMut(Vec<crate::reference_confidence_model::RefRecord>),
 ) -> Result<(), HaplotypeCallerError> {
     // `HaplotypeCallerGenotypingDebugger.initialize`, as the engine starts: its stream is never
     // closed, but writes through, so the file holds what was printed before any failure.
@@ -405,7 +411,7 @@ fn call_variants_into(
     assembly_variants: Option<&std::sync::Mutex<crate::assembly_variants_out::AssemblyVariantsOut>>,
     alm: Option<&std::sync::Mutex<crate::allele_likelihood_writer::AlleleLikelihoodWriter>>,
     assembly_state: Option<&std::sync::Mutex<String>>,
-    calls: &mut dyn FnMut(Vec<VariantContext>),
+    calls: &mut dyn FnMut(Vec<crate::reference_confidence_model::RefRecord>),
 ) -> Result<(), HaplotypeCallerError> {
     let header_samples = samples_from_header(header);
     let partition: Vec<Option<String>> = header_samples.iter().cloned().map(Some).collect();

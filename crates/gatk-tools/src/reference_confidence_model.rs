@@ -39,6 +39,58 @@ use crate::calculate_genotype_posteriors::gq_log10_from_likelihoods;
 use crate::genotyping_engine::EngineError;
 use crate::gvcf_blocks::calculate_gq_from_pls;
 
+/// One base's hom-ref record over `<NON_REF>`, before it is made a `VariantContext`: the GVCF
+/// block combiner folds most of them into a block and needs only these values, so the eight
+/// allocations of a record are made only for a base that is written as one.
+#[derive(Debug, Clone)]
+pub struct RefSite {
+    pub contig: std::sync::Arc<str>,
+    pub position: i64,
+    pub sample: std::sync::Arc<str>,
+    pub ref_allele: Allele,
+    pub non_ref: Allele,
+    pub ploidy: usize,
+    pub ref_depth: i32,
+    pub non_ref_depth: i32,
+    pub gq: i32,
+    pub pl: Vec<i32>,
+}
+
+impl RefSite {
+    /// The record `makeReferenceConfidenceVariantContext` builds.
+    pub fn into_variant_context(self) -> VariantContext {
+        let mut vc = VariantContext::new(
+            &self.contig,
+            self.position,
+            vec![self.ref_allele.clone(), self.non_ref],
+        );
+        vc.stop = self.position;
+        let mut genotype = Genotype::new(&self.sample, vec![self.ref_allele; self.ploidy]);
+        genotype.ad = Some(vec![self.ref_depth, self.non_ref_depth]);
+        genotype.dp = Some(self.ref_depth + self.non_ref_depth);
+        genotype.gq = Some(self.gq);
+        genotype.pl = Some(self.pl);
+        vc.genotypes = GenotypesContext::new(vec![genotype]);
+        vc
+    }
+}
+
+/// What the reference model hands on for a base: a call, or a hom-ref site.
+#[derive(Debug, Clone)]
+pub enum RefRecord {
+    Call(VariantContext),
+    Site(RefSite),
+}
+
+impl RefRecord {
+    pub fn into_variant_context(self) -> VariantContext {
+        match self {
+            RefRecord::Call(vc) => vc,
+            RefRecord::Site(site) => site.into_variant_context(),
+        }
+    }
+}
+
 /// `ReferenceConfidenceModel.BASE_QUAL_THRESHOLD`.
 const BASE_QUAL_THRESHOLD: u8 = 6;
 /// `MAX_N_INDEL_INFORMATIVE_READS`.
@@ -108,6 +160,39 @@ pub fn calculate_ref_confidence(
     somatic: Option<&SomaticRefConfidence>,
     population: Option<&crate::population_priors::PopulationPriors>,
 ) -> Result<Vec<VariantContext>, EngineError> {
+    Ok(calculate_ref_confidence_records(
+        ref_bases,
+        span,
+        padded_start,
+        evidence,
+        sample,
+        ploidy,
+        variant_calls,
+        header,
+        arguments,
+        somatic,
+        population,
+    )?
+    .into_iter()
+    .map(RefRecord::into_variant_context)
+    .collect())
+}
+
+/// [`calculate_ref_confidence`], each hom-ref base left a [`RefSite`].
+#[allow(clippy::too_many_arguments)]
+pub fn calculate_ref_confidence_records(
+    ref_bases: &[u8],
+    span: &SimpleInterval,
+    padded_start: i32,
+    evidence: Vec<&BamRecord>,
+    sample: &str,
+    ploidy: usize,
+    variant_calls: &[VariantContext],
+    header: &SamHeader,
+    arguments: &RefConfidenceArguments,
+    somatic: Option<&SomaticRefConfidence>,
+    population: Option<&crate::population_priors::PopulationPriors>,
+) -> Result<Vec<RefRecord>, EngineError> {
     // Sorted as references, not copies: the same stable sort with the same comparator.
     let mut reads = evidence;
     reads.sort_by(|a, b| read_utils::compare_read_coordinate(a, b));
@@ -133,16 +218,18 @@ pub fn calculate_ref_confidence(
 
     let global_ref_offset = span.start - padded_start;
     let mut memo = Memo::new(ploidy, informative);
+    let (contig, sample_name): (std::sync::Arc<str>, std::sync::Arc<str>) =
+        (span.contig.as_str().into(), sample.into());
     let mut results = Vec::with_capacity(span.end as usize - span.start as usize + 1);
     let empty: Vec<PileupElement<'_>> = Vec::new();
     for position in span.start..=span.end {
         let offset = position - span.start;
         let overlapping = overlapping_variant_context(&span.contig, position, variant_calls);
         if let Some(site) = overlapping.filter(|site| site.start == i64::from(position)) {
-            results.push(match population {
+            results.push(RefRecord::Call(match population {
                 Some(priors) => priors.apply(site).map_err(runtime)?,
                 None => site.clone(),
-            });
+            }));
             continue;
         }
         while next
@@ -160,7 +247,7 @@ pub fn calculate_ref_confidence(
             .map_or(&empty, |context| &context.pileup.elements);
         if let Some(somatic) = somatic {
             let ref_base = ref_bases[(offset + global_ref_offset) as usize];
-            results.push(somatic_reference_confidence_context(
+            results.push(RefRecord::Call(somatic_reference_confidence_context(
                 ploidy,
                 ref_base,
                 sample,
@@ -168,24 +255,28 @@ pub fn calculate_ref_confidence(
                 &span.contig,
                 position,
                 somatic,
-            )?);
+            )?));
             continue;
         }
-        let block = reference_confidence_context(
+        let site = reference_confidence_context(
             ploidy,
             ref_bases,
-            sample,
+            &sample_name,
             global_ref_offset,
             pileup,
-            &span.contig,
+            &contig,
             position,
             offset,
             arguments,
             &mut memo,
         )?;
         results.push(match population {
-            Some(priors) => priors.apply(&block).map_err(runtime)?,
-            None => block,
+            Some(priors) => RefRecord::Call(
+                priors
+                    .apply(&site.into_variant_context())
+                    .map_err(runtime)?,
+            ),
+            None => RefRecord::Site(site),
         });
     }
     Ok(results)
@@ -224,15 +315,15 @@ fn overlapping_variant_context<'v>(
 fn reference_confidence_context(
     ploidy: usize,
     ref_bases: &[u8],
-    sample: &str,
+    sample: &std::sync::Arc<str>,
     global_ref_offset: i32,
     pileup: &[PileupElement<'_>],
-    contig: &str,
+    contig: &std::sync::Arc<str>,
     position: i32,
     offset: i32,
     arguments: &RefConfidenceArguments,
     memo: &mut Memo,
-) -> Result<VariantContext, EngineError> {
+) -> Result<RefSite, EngineError> {
     let ref_offset = (offset + global_ref_offset) as usize;
     let ref_base = ref_bases[ref_offset];
     let result = ref_vs_any(ploidy, pileup, position, ref_base, arguments, &mut *memo)?;
@@ -246,15 +337,6 @@ fn reference_confidence_context(
         }
     };
     let non_ref = memo.non_ref.clone();
-    let mut vc = VariantContext::new(
-        contig,
-        i64::from(position),
-        vec![ref_allele.clone(), non_ref],
-    );
-    vc.stop = i64::from(position);
-    let mut genotype = Genotype::new(sample, vec![ref_allele; ploidy]);
-    genotype.ad = Some(vec![result.ref_depth, result.non_ref_depth]);
-    genotype.dp = Some(result.ref_depth + result.non_ref_depth);
 
     // `doIndelRefConfCalc`: the SNP likelihoods capped by the hom-ref one, against the indel
     // likelihoods of the informative reads, and the less confident of the two.
@@ -282,10 +364,18 @@ fn reference_confidence_context(
         &capped[..]
     };
     let pls = gls_to_pls(worst);
-    genotype.gq = Some(calculate_gq_from_pls(&pls)?);
-    genotype.pl = Some(pls);
-    vc.genotypes = GenotypesContext::new(vec![genotype]);
-    Ok(vc)
+    Ok(RefSite {
+        contig: contig.clone(),
+        position: i64::from(position),
+        sample: sample.clone(),
+        ref_allele,
+        non_ref,
+        ploidy,
+        ref_depth: result.ref_depth,
+        non_ref_depth: result.non_ref_depth,
+        gq: calculate_gq_from_pls(&pls)?,
+        pl: pls,
+    })
 }
 
 /// `makeReferenceConfidenceVariantContext` under `SomaticReferenceConfidenceModel`: the depths and
