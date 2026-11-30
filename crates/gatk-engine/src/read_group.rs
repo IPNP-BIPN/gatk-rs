@@ -15,9 +15,10 @@ pub fn resolve<'a>(record: &BamRecord, header: &'a SamHeader) -> Option<&'a Read
     let tag = htsjdk_bam::tag::Tag::new(b"RG");
     // The last byte first: a run's group names share a long prefix and differ in the lane.
     let find = |id: &str| {
-        header.read_groups.iter().find(|group| {
-            group.id.as_bytes().last() == id.as_bytes().last() && group.id == id
-        })
+        header
+            .read_groups
+            .iter()
+            .find(|group| group.id.as_bytes().last() == id.as_bytes().last() && group.id == id)
     };
     match record.tags.with_str(tag, |id| id.map(find)) {
         Some(group) => group,

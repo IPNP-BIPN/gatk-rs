@@ -38,7 +38,6 @@ use crate::assembly_result_set::{
 };
 use crate::cigar_utils::calculate_cigar;
 use crate::clipping::{hard_clip_soft_clipped_bases_cow, ClipError};
-use std::borrow::Cow;
 use crate::graph_dot;
 use crate::haplotype::Haplotype;
 use crate::haplotype_alignment::HaplotypeCigarError;
@@ -51,6 +50,7 @@ use crate::read_threading_graph::{
 };
 use crate::seq_graph::{SeqGraph, SeqGraphError};
 use crate::smith_waterman::{SmithWatermanAligner, SwOverhangStrategy, SwParameters};
+use std::borrow::Cow;
 
 /// `DEFAULT_NUM_PATHS_PER_GRAPH`.
 pub const DEFAULT_NUM_PATHS_PER_GRAPH: usize = 128;
@@ -502,7 +502,9 @@ impl ReadThreadingAssembler {
                     match hard_clip_soft_clipped_bases_cow(read, Some(header), 0)
                         .map_err(AssemblerError::Clip)?
                     {
-                        Cow::Borrowed(read) => (read.read_bases.clone(), read.base_qualities.clone()),
+                        Cow::Borrowed(read) => {
+                            (read.read_bases.clone(), read.base_qualities.clone())
+                        }
                         Cow::Owned(clipped) => (clipped.read_bases, clipped.base_qualities),
                     };
                 Ok(SampleRead {

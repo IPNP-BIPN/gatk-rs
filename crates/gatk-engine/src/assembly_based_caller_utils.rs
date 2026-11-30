@@ -113,7 +113,11 @@ pub fn finalize_region(
             )?)
             .unwrap_or(original)
         } else {
-            revert_soft_clipped_bases_keeping_span(original, header, arguments.record_softclip_span)?
+            revert_soft_clipped_bases_keeping_span(
+                original,
+                header,
+                arguments.record_softclip_span,
+            )?
         };
         let read = changed(clip_low_qual_ends_cow(
             &unclipped,

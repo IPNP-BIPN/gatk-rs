@@ -166,12 +166,19 @@ fn every_clipped_read_is_the_read_the_reference_produced() {
         };
         if let Some(owned) = owned {
             let owned = owned.map_or_else(|_| "E".to_string(), |r| render(&r));
-            assert_eq!(owned, expected, "{} owned: {operation}", records[index].read_name);
+            assert_eq!(
+                owned, expected,
+                "{} owned: {operation}",
+                records[index].read_name
+            );
             owned_compared += 1;
         }
         compared += 1;
     }
     assert!(compared > 0, "the golden carries no clipped reads");
-    assert!(owned_compared > 0, "the golden carries no region or adaptor clips");
+    assert!(
+        owned_compared > 0,
+        "the golden carries no region or adaptor clips"
+    );
     println!("{compared} clipped reads, all identical");
 }
