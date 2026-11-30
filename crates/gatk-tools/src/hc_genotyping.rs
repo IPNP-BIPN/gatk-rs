@@ -607,7 +607,7 @@ pub fn assign_genotype_likelihoods_full(
             let mut call = if call.alleles.len() == merged_allele_count {
                 call
             } else {
-                reverse_trim_alleles(&call).map_err(refused)?
+                reverse_trim_alleles(call).map_err(refused)?
             };
             if suspicious_locations.contains(&loc) {
                 set_attribute(
