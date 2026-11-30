@@ -91,7 +91,7 @@ const MINIMUM_READ_LENGTH_AFTER_TRIMMING: usize = 10;
 const MAX_QUAL: f64 = 93.0;
 
 /// Everything the command line decides for one run.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Mutect2Arguments {
     pub region: AssemblyRegionArgs,
     /// `PileupDetectionArgumentCollection`.
