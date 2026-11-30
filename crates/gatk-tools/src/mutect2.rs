@@ -1497,10 +1497,12 @@ fn call_mutations(
         let log10 = |x: f64| x * jmath::math::log10(std::f64::consts::E);
         let doubles =
             |values: Vec<f64>| Value::List(values.into_iter().map(Value::Double).collect());
-        // `getNegativeLogPopulationAFAnnotation`, from the germline records overlapping the start.
+        // `getNegativeLogPopulationAFAnnotation`, from `featureContext.getValues(germline, loc)`:
+        // the region's records that START at the call, not every one overlapping it.
         let germline: Vec<&VariantContext> = arguments
             .germline_resource
             .overlapping(&merged.contig, merged.start, merged.start)
+            .filter(|vc| vc.start == i64::from(merged.start))
             .collect();
         let frequencies =
             germline_alt_allele_frequencies(&emitted_alleles, &germline, arguments.default_af)?;
@@ -1542,11 +1544,11 @@ fn call_mutations(
                 ),
             ));
         }
+        // `featureContext.getValues(pon, mergedVC.getStart())`: a panel record STARTING there.
         if arguments
             .panel_of_normals
             .overlapping(&merged.contig, merged.start, merged.start)
-            .next()
-            .is_some()
+            .any(|vc| vc.start == i64::from(merged.start))
         {
             vc.attributes.push(("PON".to_string(), Value::Bool(true)));
         }
