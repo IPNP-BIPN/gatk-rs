@@ -42,7 +42,7 @@ Blocker 1, per step (from the owner, 2026-11-24):
 
 | # | item | PR | state |
 |---|---|---|---|
-| R1 | Release workflow: `v*` tag → draft release, Linux x86-64, Linux arm64, macOS arm64, sha256, pinned 1.97.1, no `target-cpu=native`, smoke-tested on `qemu64` | gatk-rs #1511; picard-rs #483 | **amber**: dry run on the PR |
+| R1 | Release workflow: `v*` tag → draft release, Linux x86-64, Linux arm64, macOS arm64, sha256 + SHA256SUMS + install notes, pinned 1.98.0, `dist` profile, Linux against glibc 2.17 (gated with `objdump -T`, run on CentOS 7), no `target-cpu=native`, smoke-tested on `qemu64` | gatk-rs #1511; picard-rs #483 | **amber**: dry run on the PR |
 | R2 | One version per workspace (`[workspace.package] version`) | gatk-rs #1511, picard-rs #483, htsjdk-rs #289 | **amber** |
 | R3 | LICENSE, NOTICE and THIRD-PARTY-NOTICES cover GATK (Apache-2.0), Picard and htsjdk (MIT) and every ported third party; each archive carries the licence of every linked crate | gatk-rs #1511, picard-rs #483, htsjdk-rs #289 | **amber** |
 | R4 | README (install, usage, what is byte-identical and how it is proven), CHANGELOG, [known-limits.md](known-limits.md) | gatk-rs #1511, picard-rs #483 | **amber** |
@@ -57,8 +57,10 @@ Blocker 1, per step (from the owner, 2026-11-24):
   Apache Commons Math (Apache-2.0) into MIT trees. THIRD-PARTY-NOTICES now carries the Apache
   licence and Commons Math's NOTICE; whether those files should say the ported portions remain
   under Apache-2.0 is the maintainer's call.
-- **glibc.** The Linux binaries are built on Ubuntu 24.04 and need glibc 2.39 or later. Building on
-  22.04 (glibc 2.35) or against musl would reach older hosts.
+- **glibc.** Settled: the Linux binaries are built with cargo-zigbuild against glibc 2.17 and the
+  workflow fails if one needs a newer symbol. musl would reach every Linux but changes the libm
+  behind the host `exp`, `ln` and `pow` sites that remain (#1611); it is back on the table once
+  those go through FDLIBM.
 
 ## Cutting the release (once every blocker is green)
 
