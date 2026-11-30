@@ -488,7 +488,9 @@
       ],
       "--intervals": [
         "chr1:1-6000",
-        "chr1:50000-60000"
+        "chr1:50000-60000",
+        "unmapped",
+        "/work/fixtures/unmapped.intervals"
       ]
     },
     "CreateHadoopBamSplittingIndex": {
@@ -5125,49 +5127,45 @@
     },
     "CombineGVCFs": {
       "$why": [
-        "The corpus is combineGvcfsFixtures in MakeFixtures.java: GVCFs over cgv_ref.fasta, whose",
-        "chr1 is mutect_ref.fasta's and whose chr2 is 500 fixed bases. --variant is a collection and a",
-        "row gives it one value, so each value is a .list of the files one run merges: cg_abc.list is",
-        "the three that merge (a diploid sample with a deletion, a multiallelic SNP, a phased pair and",
-        "a zero-depth block; a second diploid sample whose blocks run into that deletion, with a SNP",
-        "under it and an insertion at the multiallelic site; and a haploid sample with a longer",
-        "deletion), cg_ab.list and cg_bc.list two of them each, so the diploid pair merges without the",
-        "haploid sample and the haploid one merges with a single diploid. cg_mnp_pair.list puts",
-        "cg_a beside an MNP, which apply() refuses, and",
-        "cg_nonref_pair.list beside a variant with no <NON_REF>, which the merger refuses. Both",
-        "refusals sit at chr1:100, so a row whose interval misses that site answers instead.",
-        "--intervals is absent, a window starting inside cg_a's deletion (so",
-        "--ignore-variants-starting-outside-interval has a record to drop and the merger a deletion",
-        "to trim), or a window on chr2 over the hom-var SNP. --exclude-intervals cuts the phased pair",
-        "out or nothing. --break-bands-at-multiples-of is 0 or 100, which splits the chr1 blocks at",
-        "100, 200 and 300; --convert-to-base-pair-resolution is the special case of 1.",
-        "--annotation-group, --annotation and --annotations-to-exclude decide which raw keys the",
-        "merger combines: the default group, the allele-specific one, AS_RMSMappingQuality added, and",
-        "ExcessHet or RMSMappingQuality removed. Every input carries both the raw and the",
-        "allele-specific keys. Removing RMSMappingQuality is refused whenever a group selects it:",
-        "Barclay records every selected annotation that declares an argument as a predecessor, given",
-        "or not, and GATK refuses to disable one the tool does not name individually.",
-        "--dbsnp is cg_dbsnp.vcf or absent. The merger never reads its records; it adds the DB header",
-        "line, which is what a row can observe.",
-        "--reference is held at cgv_ref.fasta: the corpus has no second reference carrying both",
-        "contigs at these lengths, and any other refuses every row on the dictionary check.",
-        "--sequence-dictionary is held out for the same reason: both shared dictionaries name chr1 at",
-        "100 kb or chrOther, which the dictionary check refuses on every row.",
-        "--input and --read-index are held out: this tool reads no reads.",
-        "--pedigree and --founder-id are held out: they feed only the pedigree annotations",
-        "(InbreedingCoeff, ExcessHet, PossibleDeNovo), none of which is reducible, and the merger",
-        "combines reducible annotations alone, so no row could observe them.",
-        "--flow-order-for-annotations is held out: it feeds only the flow-based annotations, and the",
-        "corpus holds no flow data.",
-        "--variant-output-filtering is held at ANYWHERE: any other mode needs -L, and a third of the",
-        "rows have none. --max-variants-per-shard is held at 0: above it the reference writes one file",
-        "per shard, a writer this port does not carry, and the generator's other value is -1, which the",
-        "parser refuses. --disable-read-filter is held at WellformedReadFilter: the shared",
-        "MappedReadFilter is also a --read-filter value, and a row naming it on both sides is refused",
-        "for the conflict. No read filter reaches a variant walker.",
-        "--add-output-vcf-command-line and --create-output-variant-index are held at FALSE for the",
-        "reason every variant writer holds them: one writes the run's own time into the header and",
-        "the other writes the output file's last-modified time into an index."
+        "The corpus is combineGvcfsFixtures in MakeFixtures.java: GVCFs over cgv_ref.fasta, whose chr1 is",
+        "mutect_ref.fasta's and whose chr2 is 500 fixed bases. --variant is a collection and a row gives it",
+        "one value, so each value is a .list of the files one run merges: cg_abc.list is the three that merge",
+        "(a diploid sample with a deletion, a multiallelic SNP, a phased pair and a zero-depth block; a",
+        "second diploid sample whose blocks run into that deletion, with a SNP under it and an insertion at",
+        "the multiallelic site; and a haploid sample with a longer deletion), cg_ab.list and cg_bc.list two",
+        "of them each, so the diploid pair merges without the haploid sample and the haploid one merges with",
+        "a single diploid. cg_mnp_pair.list puts cg_a beside an MNP, which apply() refuses, and",
+        "cg_nonref_pair.list beside a variant with no <NON_REF>, which the merger refuses. Both refusals sit",
+        "at chr1:100, so a row whose interval misses that site answers instead. --intervals is absent, a",
+        "window starting inside cg_a's deletion (so --ignore-variants-starting-outside-interval has a record",
+        "to drop and the merger a deletion to trim), or a window on chr2 over the hom-var SNP. --exclude-",
+        "intervals cuts the phased pair out or nothing. --break-bands-at-multiples-of is 0 or 100, which",
+        "splits the chr1 blocks at 100, 200 and 300; --convert-to-base-pair-resolution is the special case of",
+        "1. --annotation-group, --annotation and --annotations-to-exclude decide which raw keys the merger",
+        "combines: the default group, the allele-specific one, AS_RMSMappingQuality added, and ExcessHet or",
+        "RMSMappingQuality removed. Every input carries both the raw and the allele-specific keys. Removing",
+        "RMSMappingQuality is refused whenever a group selects it: Barclay records every selected annotation",
+        "that declares an argument as a predecessor, given or not, and GATK refuses to disable one the tool",
+        "does not name individually. --dbsnp is cg_dbsnp.vcf or absent. The merger never reads its records;",
+        "it adds the DB header line, which is what a row can observe. --reference is held at cgv_ref.fasta:",
+        "the corpus has no second reference carrying both contigs at these lengths, and any other refuses",
+        "every row on the dictionary check. --sequence-dictionary is held out for the same reason: both",
+        "shared dictionaries name chr1 at 100 kb or chrOther, which the dictionary check refuses on every",
+        "row. --input and --read-index are held out: this tool reads no reads. --pedigree and --founder-id",
+        "are held out: they feed only the pedigree annotations (InbreedingCoeff, ExcessHet, PossibleDeNovo),",
+        "none of which is reducible, and the merger combines reducible annotations alone, so no row could",
+        "observe them. --flow-order-for-annotations is held out: it feeds only the flow-based annotations,",
+        "and the corpus holds no flow data. --variant-output-filtering is held at ANYWHERE: any other mode",
+        "needs -L, and a third of the rows have none. --max-variants-per-shard is held at 0: above it the",
+        "reference writes one file per shard, a writer this port does not carry, and the generator's other",
+        "value is -1, which the parser refuses. --disable-read-filter is held at WellformedReadFilter: the",
+        "shared MappedReadFilter is also a --read-filter value, and a row naming it on both sides is refused",
+        "for the conflict. No read filter reaches a variant walker. --add-output-vcf-command-line and",
+        "--create-output-variant-index are held at FALSE for the reason every variant writer holds them: one",
+        "writes the run's own time into the header and the other writes the output file's last-modified time",
+        "into an index. --annotation also asks for HmerIndelLength and --flow-order-for-annotations is absent",
+        "or TGCA: a flow annotation is not one this tool computes, so it adds its header line and the order",
+        "is only validated, refused when no flow annotation is asked for."
       ],
       "--variant": [
         "/work/fixtures/cg_abc.list",
@@ -5206,7 +5204,8 @@
       ],
       "--annotation": [
         "null",
-        "AS_RMSMappingQuality"
+        "AS_RMSMappingQuality",
+        "HmerIndelLength"
       ],
       "--annotations-to-exclude": [
         "null",
@@ -5218,7 +5217,10 @@
       "--read-index": [],
       "--pedigree": [],
       "--founder-id": [],
-      "--flow-order-for-annotations": [],
+      "--flow-order-for-annotations": [
+        "<unset>",
+        "TGCA"
+      ],
       "--add-output-vcf-command-line": [
         "false"
       ],
@@ -5444,11 +5446,13 @@
     "FlowPairHMMAlignReadsToHaplotypes": {
       "$why": [
         "flow.bam as for AddFlowBaseQuality: 60 reads, so one full buffer of fifty and a final one of ten,",
-        "each taking the flow order and class of its first read. haplotypes.fasta is the reference stretch,",
-        "a copy with three substitutions, one with a three-base deletion and one shorter than any read;",
-        "haplotypes_dup.fasta repeats the reference's bases under a second name. --ref-haplotype names",
-        "the first, the second, or nothing in the file. --aligner PairHMM is the engine refusal;",
-        "FlowBasedHMM is not ported and left out. The PairHMM engine's own paths are held."
+        "each taking the flow order and class of its first read. haplotypes.fasta is the reference stretch, a",
+        "copy with three substitutions, one with a three-base deletion and one shorter than any read;",
+        "haplotypes_dup.fasta repeats the reference's bases under a second name. --ref-haplotype names the",
+        "first, the second, or nothing in the file. --aligner PairHMM is the engine refusal; FlowBasedHMM is",
+        "not ported and left out. The PairHMM engine's own paths are held. --dragstr-params-path and",
+        "--pair-hmm-results-file are absent, given or (the parameters) a file that does not exist: this tool",
+        "builds its aligner itself and reads neither, so every value answers the same."
       ],
       "--input": [
         "/work/fixtures/flow.bam"
@@ -5528,8 +5532,15 @@
         "false",
         "true"
       ],
-      "--dragstr-params-path": [],
-      "--pair-hmm-results-file": [],
+      "--dragstr-params-path": [
+        "<unset>",
+        "/work/fixtures/dragstr.txt",
+        "/work/fixtures/no_such_dragstr.txt"
+      ],
+      "--pair-hmm-results-file": [
+        "<unset>",
+        "/work/out/pairhmm_results.txt"
+      ],
       "--read-index": [],
       "--sequence-dictionary": [],
       "--exclude-intervals": [],
@@ -5690,37 +5701,37 @@
     },
     "VCFComparator": {
       "$why": [
-        "Two pairs of inputs, each actual one difference away from its expected per site, in position",
-        "order: a single-sample GVCF pair (QUAL, an INFO rank sum, the PLs and so the GQ, a genotype DP,",
-        "the phasing, a dbSNP id, a GQ-zero variant actual lacks, a 1/2 made 0/1 and a filter) and a",
-        "two-sample VCF pair (the site DP, InbreedingCoeff, QD, a multiallelic AC and a GQ). Which",
-        "difference a row reaches first is what its tolerances decide, and the answer names it.",
-        "--variant is TAGGED: the tool reads its inputs by tag, so each value is a whole set of tagged",
-        "inputs (`$tagged`): a GVCF pair, the same GVCF twice with the tags reversed, the VCF pair, one",
-        "single-sample VCF with no <NON_REF> under both tags, two inputs neither tagged expected, and one",
-        "input alone. The last three are the three refusals before the comparison.",
-        "No pair lets a record's genotypes leave an allele uncalled. Trimming that allele recomputes the",
-        "record's annotations through GATK's annotation engine, which is not ported: the claim excludes",
-        "those records, and --annotation, --annotation-group, --annotations-to-exclude, --pedigree and",
-        "--founder-id, which configure that engine alone, are held out.",
-        "--positions-only is mutually exclusive with eight of the other tolerances, and",
-        "--allow-new-stars with --allow-extra-alleles: every row sets every argument, so both are held",
-        "out, --positions-only because it has the most partners.",
-        "--input and --read-index carry no value: the walker opens reads it never consults.",
-        "--ignore-attribute carries the rank sum that differs and the site DP that differs, so each",
-        "value silences a different complaint.",
-        "--read-filter-tag-op, --keep-reverse-strand-only and --dont-require-soft-clips-both-ends belong to",
-        "read filters no row enables, and --allow-old-rms-mapping-quality-annotation-data,",
-        "--assembly-complexity-reference-mode and --dirichlet-keep-prior-in-count to annotations: each is",
-        "refused without its plugin, and every row would set it.",
-        "A run that finds nothing prints nothing, so every accepted row answers the same and",
-        "distinct_outputs is one by construction: what varies is WHICH complaint a rejected row reports."
+        "Two pairs of inputs, each actual one difference away from its expected per site, in position order:",
+        "a single-sample GVCF pair (QUAL, an INFO rank sum, the PLs and so the GQ, a genotype DP, the",
+        "phasing, a dbSNP id, a GQ-zero variant actual lacks, a 1/2 made 0/1 and a filter) and a two-sample",
+        "VCF pair (the site DP, InbreedingCoeff, QD, a multiallelic AC and a GQ). Which difference a row",
+        "reaches first is what its tolerances decide, and the answer names it. --variant is TAGGED: the tool",
+        "reads its inputs by tag, so each value is a whole set of tagged inputs (`$tagged`): a GVCF pair, the",
+        "same GVCF twice with the tags reversed, the VCF pair, one single-sample VCF with no <NON_REF> under",
+        "both tags, two inputs neither tagged expected, and one input alone. The last three are the three",
+        "refusals before the comparison. The trim pair calls one alternate of two at every variant, so the",
+        "trim drops the other and the record keeps only the keys the annotation engine claims, an allele-",
+        "specific one subset to the called alleles: actual differs in DP (Coverage), in ReadPosRankSum, in",
+        "the dropped allele's AS_RAW_MQ and in a called allele's AS_SB_TABLE. --annotation (AS_QualByDepth),",
+        "--annotation-group (either standard group alone) and --annotations-to-exclude (Coverage or",
+        "ReadPosRankSumTest) decide which of those a row reports. --pedigree and --founder-id are held out.",
+        "--positions-only is mutually exclusive with eight of the other tolerances, and --allow-new-stars",
+        "with --allow-extra-alleles: every row sets every argument, so both are held out, --positions-only",
+        "because it has the most partners. --input and --read-index carry no value: the walker opens reads it",
+        "never consults. --ignore-attribute carries the rank sum that differs and the site DP that differs,",
+        "so each value silences a different complaint. --read-filter-tag-op, --keep-reverse-strand-only and",
+        "--dont-require-soft-clips-both-ends belong to read filters no row enables, and --allow-old-rms-",
+        "mapping-quality-annotation-data, --assembly-complexity-reference-mode and --dirichlet-keep-prior-in-",
+        "count to annotations: each is refused without its plugin, and every row would set it. A run that",
+        "finds nothing prints nothing, so every accepted row answers the same and distinct_outputs is one by",
+        "construction: what varies is WHICH complaint a rejected row reports."
       ],
       "$tagged": [
         "--variant"
       ],
       "--variant": [
         "expected:/work/fixtures/vcfc_expected.g.vcf actual:/work/fixtures/vcfc_actual.g.vcf",
+        "expected:/work/fixtures/vcfc_trim_expected.g.vcf actual:/work/fixtures/vcfc_trim_actual.g.vcf",
         "actual:/work/fixtures/vcfc_same.g.vcf expected:/work/fixtures/vcfc_expected.g.vcf",
         "expected:/work/fixtures/vcfc_expected.vcf actual:/work/fixtures/vcfc_actual.vcf",
         "expected:/work/fixtures/vcfc_plain.vcf actual:/work/fixtures/vcfc_plain.vcf",
@@ -5775,9 +5786,20 @@
         "2147483647",
         "100"
       ],
-      "--annotation": [],
-      "--annotation-group": [],
-      "--annotations-to-exclude": [],
+      "--annotation": [
+        "<unset>",
+        "AS_QualByDepth"
+      ],
+      "--annotation-group": [
+        "<unset>",
+        "StandardAnnotation",
+        "AS_StandardAnnotation"
+      ],
+      "--annotations-to-exclude": [
+        "<unset>",
+        "Coverage",
+        "ReadPosRankSumTest"
+      ],
       "--read-filter-tag-op": [],
       "--keep-reverse-strand-only": [],
       "--dont-require-soft-clips-both-ends": [],
@@ -6074,7 +6096,8 @@
       ],
       "--annotation": [
         "null",
-        "StrandBiasBySample"
+        "StrandBiasBySample",
+        "HmerIndelLength"
       ],
       "--annotations-to-exclude": [
         "null",
@@ -6083,7 +6106,10 @@
       "--population-callset": [],
       "--pedigree": [],
       "--founder-id": [],
-      "--flow-order-for-annotations": [],
+      "--flow-order-for-annotations": [
+        "<unset>",
+        "TGCA"
+      ],
       "--sequence-dictionary": [],
       "--input": [],
       "--read-index": [],
@@ -6103,29 +6129,28 @@
         "ANYWHERE"
       ],
       "$why": [
-        "The inputs are one sample, sR, over cgv_ref.fasta: rb_s.g.vcf walks every branch of",
-        "regenotypeVC (blocks in three bands, a weak het, a 0/0 call with an alternate, a dropped",
-        "deletion whose gap is filled with a block, a no-call called from its PLs, a block with a GQ",
-        "and no PL, a LowQual SNP, a GQ0 block, TREE_SCORE, EXTRA, an A-length AFA and a FORMAT SPARE,",
-        "a hom-var with MQ and no RAW_MQandDP, and a spanning deletion under a deletion);",
-        "rb_shards.list is it with its chr2 shard; cg_a and cg_c are the CombineGVCFs samples;",
-        "rb_missing.g.vcf has a block with neither GQ nor PL, refused unless",
-        "--allow-missing-hom-ref-data; cg_ab.list is two samples, refused at startup.",
-        "--gvcf-gq-bands takes one value per row, so the default [20, 100] is only ever the row's",
-        "absence: 60 and 10 re-band, and 101 is refused as malformed after the output file exists.",
-        "--annotations-to-keep EXTRA keeps an unrecognised key and AFA is refused as allele-length;",
-        "--format-annotations-to-remove removes SPARE or SB from the genotypes and the header.",
-        "--population-callset, --pedigree, --founder-id and --flow-order-for-annotations are held",
-        "out: the port does not carry the population priors or the pedigree and flow annotations.",
-        "--reference is held at cgv_ref.fasta, the one reference carrying both contigs.",
-        "--sequence-dictionary, --input and --read-index are held out, as for CombineGVCFs.",
-        "--add-output-vcf-command-line and --create-output-variant-index are held at FALSE for the",
-        "reason every variant writer holds them: one writes the run's own time into the header and",
-        "the other writes the output file's last-modified time into an index.",
-        "--max-variants-per-shard is held at 0 and --disable-read-filter at WellformedReadFilter, for",
-        "the reasons CombineGVCFs gives.",
-        "--variant-output-filtering is held at ANYWHERE: every other mode needs -L, and a row",
-        "without one refuses the whole command line before the tool runs."
+        "The inputs are one sample, sR, over cgv_ref.fasta: rb_s.g.vcf walks every branch of regenotypeVC",
+        "(blocks in three bands, a weak het, a 0/0 call with an alternate, a dropped deletion whose gap is",
+        "filled with a block, a no-call called from its PLs, a block with a GQ and no PL, a LowQual SNP, a",
+        "GQ0 block, TREE_SCORE, EXTRA, an A-length AFA and a FORMAT SPARE, a hom-var with MQ and no",
+        "RAW_MQandDP, and a spanning deletion under a deletion); rb_shards.list is it with its chr2 shard;",
+        "cg_a and cg_c are the CombineGVCFs samples; rb_missing.g.vcf has a block with neither GQ nor PL,",
+        "refused unless --allow-missing-hom-ref-data; cg_ab.list is two samples, refused at startup. --gvcf-",
+        "gq-bands takes one value per row, so the default [20, 100] is only ever the row's absence: 60 and 10",
+        "re-band, and 101 is refused as malformed after the output file exists. --annotations-to-keep EXTRA",
+        "keeps an unrecognised key and AFA is refused as allele-length; --format-annotations-to-remove",
+        "removes SPARE or SB from the genotypes and the header. --population-callset, --pedigree and",
+        "--founder-id are held out: the port does not carry the population priors or the pedigree",
+        "annotations. --reference is held at cgv_ref.fasta, the one reference carrying both contigs.",
+        "--sequence-dictionary, --input and --read-index are held out, as for CombineGVCFs. --add-output-vcf-",
+        "command-line and --create-output-variant-index are held at FALSE for the reason every variant writer",
+        "holds them: one writes the run's own time into the header and the other writes the output file's",
+        "last-modified time into an index. --max-variants-per-shard is held at 0 and --disable-read-filter at",
+        "WellformedReadFilter, for the reasons CombineGVCFs gives. --variant-output- filtering is held at",
+        "ANYWHERE: every other mode needs -L, and a row without one refuses the whole command line before the",
+        "tool runs. --annotation also asks for HmerIndelLength and --flow-order-for- annotations is absent or",
+        "TGCA: a flow annotation is not one this tool computes, so it adds its header line and the order is",
+        "only validated, refused when no flow annotation is asked for."
       ]
     },
     "GnarlyGenotyper": {
@@ -6319,7 +6344,11 @@
         "false"
       ],
       "--pedigree": [],
-      "--ancestral-alignments": [],
+      "--ancestral-alignments": [
+        "<unset>",
+        "/work/fixtures/ve_ancestral.fasta",
+        "/work/fixtures/no_such_ancestral.fasta"
+      ],
       "--input": [],
       "--read-index": [],
       "--sequence-dictionary": [],
@@ -6336,21 +6365,23 @@
       "$why": [
         "ve_eval2.vcf is two diploid samples written by hand over cgv_ref.fasta: a SNP shared with",
         "ve_eval.vcf, a LowQual SNP, a deletion, an insertion, an MNP, an AC0 site, a doubly filtered",
-        "triallelic SNP, a mixed site, a symbolic deletion, a phased SNP and a 20-base deletion on",
-        "chr2. ve_eval.vcf is the reference's own GenotypeGVCFs over cg_combined.g.vcf, whose haploid",
-        "sample VariantAFEvaluator refuses. It comes second, since the first value fills the rows.",
-        "--stratification-module and --eval-module each name one module per row beside the standard",
-        "ones, and not every module: AlleleFrequency, CpG, Contig and the rest cross into tens of",
-        "thousands of states, and the reference ran out of heap on five of them together. Each was",
-        "compared by hand against the oracle instead. Family and MendelianViolationEvaluator need a",
-        "pedigree, which the port refuses, so --pedigree and --ancestral-alignments are held out and",
-        "--list is held at false: all three are port limitations.",
-        "--selectExps and --selectNames carry two paired values and no null, because a row pairing",
-        "one with the other's absence measures one IllegalArgumentException on every such row.",
-        "ve_strat_noidx.bed is refused at the first eval IntervalStratification queries, and",
-        "ve_cnv.bed is indexed because VariantSummary queries it for a CNV with no comp.",
-        "--input, --read-index, --sequence-dictionary and --variant-output-filtering are held out,",
-        "as for CombineGVCFs, and the writer holds are the ones every variant tool keeps."
+        "triallelic SNP, a mixed site, a symbolic deletion, a phased SNP and a 20-base deletion on chr2.",
+        "ve_eval.vcf is the reference's own GenotypeGVCFs over cg_combined.g.vcf, whose haploid sample",
+        "VariantAFEvaluator refuses. It comes second, since the first value fills the rows. --stratification-",
+        "module and --eval-module each name one module per row beside the standard ones, and not every",
+        "module: AlleleFrequency, CpG, Contig and the rest cross into tens of thousands of states, and the",
+        "reference ran out of heap on five of them together. Each was compared by hand against the oracle",
+        "instead. Family and MendelianViolationEvaluator need a pedigree, which the port refuses, so",
+        "--pedigree is held out and --list is held at false: both are port limitations. --selectExps and",
+        "--selectNames carry two paired values and no null, because a row pairing one with the other's",
+        "absence measures one IllegalArgumentException on every such row. ve_strat_noidx.bed is refused at",
+        "the first eval IntervalStratification queries, and ve_cnv.bed is indexed because VariantSummary",
+        "queries it for a CNV with no comp. --input, --read-index, --sequence- dictionary and --variant-",
+        "output-filtering are held out, as for CombineGVCFs, and the writer holds are the ones every variant",
+        "tool keeps. --ancestral-alignments is absent, ve_ancestral.fasta (cgv_ref's chr1 with every third",
+        "base swapped for its transition partner, and chr2 in lower case) or a file that does not exist:",
+        "every eval then carries the bases it spans as ANCESTRALALLELE, which CountVariants and",
+        "TiTvVariantEvaluator read."
       ]
     },
     "VariantAnnotator": {
@@ -7560,7 +7591,11 @@
         "false"
       ],
       "--pedigree": [],
-      "--ancestral-alignments": [],
+      "--ancestral-alignments": [
+        "<unset>",
+        "/work/fixtures/ve_ancestral.fasta",
+        "/work/fixtures/no_such_ancestral.fasta"
+      ],
       "--input": [],
       "--read-index": [],
       "--sequence-dictionary": [],
@@ -7576,17 +7611,19 @@
       ],
       "$why": [
         "AlleleFrequencyQC is VariantEval with its modules and stratifiers preset, so every VariantEval",
-        "argument is still declared and still parsed, and --eval-module, --stratification-module and",
-        "the two do-not-use flags are varied to show that the presets override them. -O is the metrics",
-        "file; --debugFile is where the report goes, and null sends it to a temporary file nothing",
-        "compares. --eval is tagged: the Thousand Genomes set is given again as a second eval track,",
-        "which is what puts two rows in each allele-frequency bin, in either order; the call set alone",
-        "leaves one row per bin and a statistic of nought; afqc_eval_noalias.vcf has no ##sampleAlias",
-        "line and is the NullPointerException the tool raises before VariantEval starts. --comparison",
-        "null leaves the comp-AF stratifier without a comp. The reference runs in the Broad's image and",
-        "the port in one with R ($past_the_interpreter), so a run that gets as far as the plot draws it:",
-        "the PNGs are compared by pixel size and resolution, and the combined figure the port adds is not.",
-        "--pedigree, --ancestral-alignments and --list are held out as for VariantEval."
+        "argument is still declared and still parsed, and --eval-module, --stratification-module and the two",
+        "do-not-use flags are varied to show that the presets override them. -O is the metrics file;",
+        "--debugFile is where the report goes, and null sends it to a temporary file nothing compares. --eval",
+        "is tagged: the Thousand Genomes set is given again as a second eval track, which is what puts two",
+        "rows in each allele-frequency bin, in either order; the call set alone leaves one row per bin and a",
+        "statistic of nought; afqc_eval_noalias.vcf has no ##sampleAlias line and is the NullPointerException",
+        "the tool raises before VariantEval starts. --comparison null leaves the comp-AF stratifier without a",
+        "comp. The reference runs in the Broad's image and the port in one with R ($past_the_interpreter), so",
+        "a run that gets as far as the plot draws it: the PNGs are compared by pixel size and resolution, and",
+        "the combined figure the port adds is not. --pedigree and --list are held out as for VariantEval.",
+        "--ancestral-alignments is absent, ve_ancestral.fasta (cgv_ref's chr1 with every third base swapped",
+        "for its transition partner, and chr2 in lower case) or a file that does not exist: every eval then",
+        "carries the bases it spans as ANCESTRALALLELE, which CountVariants and TiTvVariantEvaluator read."
       ]
     },
     "GroundTruthScorer": {
@@ -7635,8 +7672,15 @@
       "--pair-hmm-implementation": [
         "FASTEST_AVAILABLE"
       ],
-      "--pair-hmm-results-file": [],
-      "--dragstr-params-path": [],
+      "--pair-hmm-results-file": [
+        "<unset>",
+        "/work/out/pairhmm_results.txt"
+      ],
+      "--dragstr-params-path": [
+        "<unset>",
+        "/work/fixtures/dragstr.txt",
+        "/work/fixtures/no_such_dragstr.txt"
+      ],
       "--flow-fill-empty-bins-value": [
         "0.001",
         "0",
@@ -7702,14 +7746,15 @@
         "gt.bam is the tool's own corpus: substitutions at shared sites, an insertion and a deletion that",
         "make cycle skips, a left, a right and a two-sided soft clip (only a one-sided clip is clipped),",
         "reverse reads and an rq tag that is a float, an integer or absent; flow_snv.bam is the mapper's.",
-        "--likelihood-calculation-engine must be FlowBased: PairHMM is the refusal",
-        "onTraversalStart makes before the CSV is opened. gt_prior_short.csv is the index the prior",
-        "reader runs past. --report-file is never paired with --omit-zeros-from-report false: the",
-        "four-level table is then five million rows whatever the reads say, so the pair measures the",
-        "writer's patience; the constraint says so. --pair-hmm-results-file and --dragstr-params-path",
-        "belong to the PairHMM engine, which the tool refuses, and the implementation is held at its",
-        "default for the same reason.",
-        "--gt-no-output, --add-mean-call and the other switches name false first, so the rows the generator fills write the CSV."
+        "--likelihood-calculation-engine must be FlowBased: PairHMM is the refusal onTraversalStart makes",
+        "before the CSV is opened. gt_prior_short.csv is the index the prior reader runs past. --report-file",
+        "is never paired with --omit-zeros-from-report false: the four-level table is then five million rows",
+        "whatever the reads say, so the pair measures the writer's patience; the constraint says so.",
+        "--gt-no-output, --add-mean-call and the other switches name false first, so the rows the generator",
+        "fills write the CSV. --dragstr-params-path is absent, dragstr.txt or a file that does not exist, and",
+        "--pair-hmm-results-file absent or given: the engine factory parses the parameters and opens the",
+        "results file for a PairHMM engine, which the tool then refuses, so the missing file is refused first",
+        "and the results file is left empty; the FlowBased engine reads neither."
       ],
       "--gt-no-output": [
         "false",
@@ -7813,8 +7858,15 @@
       "--pair-hmm-implementation": [
         "FASTEST_AVAILABLE"
       ],
-      "--pair-hmm-results-file": [],
-      "--dragstr-params-path": [],
+      "--pair-hmm-results-file": [
+        "<unset>",
+        "/work/out/pairhmm_results.txt"
+      ],
+      "--dragstr-params-path": [
+        "<unset>",
+        "/work/fixtures/dragstr.txt",
+        "/work/fixtures/no_such_dragstr.txt"
+      ],
       "--flow-fill-empty-bins-value": [
         "0.001",
         "0",
@@ -7878,13 +7930,16 @@
       ],
       "$why": [
         "gt.bam over its two ancestors: gt_maternal.fasta carries substitutions at 650, 700 and 820,",
-        "gt_paternal.fasta a two-base insertion after 760, and gtrb/ the translation tables between",
-        "them; gtrb_late/ starts its tables at 620, so the reads before it index a table at minus one.",
-        "The reads carry tm tags of Q, Z and AQ, one-sided and two-sided soft clips and both strands.",
-        "--subsampling-ratio is held at one: the tool draws from an unseeded java.util.Random, so any",
-        "other ratio in (0, 1) is a different answer on every run of the reference itself. --gt-debug",
-        "is held at false: it only logs. PairHMM is the engine refusal onTraversalStart makes after",
-        "opening both ancestral references."
+        "gt_paternal.fasta a two-base insertion after 760, and gtrb/ the translation tables between them;",
+        "gtrb_late/ starts its tables at 620, so the reads before it index a table at minus one. The reads",
+        "carry tm tags of Q, Z and AQ, one-sided and two-sided soft clips and both strands.",
+        "--subsampling-ratio is held at one: the tool draws from an unseeded java.util.Random, so any other",
+        "ratio in (0, 1) is a different answer on every run of the reference itself. --gt-debug is held at",
+        "false: it only logs. PairHMM is the engine refusal onTraversalStart makes after opening both",
+        "ancestral references. --dragstr-params-path is absent, dragstr.txt or a file that does not exist,",
+        "and --pair-hmm-results-file absent or given: the engine factory parses the parameters and opens the",
+        "results file for a PairHMM engine, which the tool then refuses, so the missing file is refused first",
+        "and the results file is left empty; the FlowBased engine reads neither."
       ]
     },
     "HaplotypeBasedVariantRecaller": {
@@ -8128,17 +8183,19 @@
     },
     "FilterAlignmentArtifacts": {
       "$why": [
-        "faa_ref.fasta is two random contigs and faa.img the reference's own BwaMemIndexImageCreator over it. faa.bam",
-        "and faa2.bam tile both contigs with reads that copy the reference base for base, so NO read supports any",
-        "call: the realignment (the Mutect2 assembler, the PairHMM and BWA-MEM over the unitigs), which this port does",
-        "not carry, has nothing to realign on any row, and what the array measures is the walker around it: which",
-        "calls are read, which are skipped as filtered, and what the output carries. The realignment arguments",
-        "(--kmer-size, --minimum-seed-length, --drop-ratio, --seed-split-factor, the score and mismatch thresholds,",
-        "--max-reasonable-fragment-length, --num-regular-contigs, --indel-start-tolerance) are varied and answer",
-        "nothing on this corpus, which is the honest reading of their rows. --bam-output is not given: it writes the",
-        "assembled haplotypes. --smith-waterman leaves out AVX_ENABLED, which refuses on a machine without AVX and so",
-        "measures the runner's CPU. A plain VCF output with an index is forbidden because its .idx records the",
-        "output's modification time; the command line is held off because it records the date."
+        "faa_ref.fasta is two random contigs and faa.img the reference's own BwaMemIndexImageCreator over it.",
+        "faa.bam and faa2.bam tile both contigs with reads that copy the reference base for base, so NO read",
+        "supports any call: the realignment (the Mutect2 assembler, the PairHMM and BWA-MEM over the",
+        "unitigs), which this port does not carry, has nothing to realign on any row, and what the array",
+        "measures is the walker around it: which calls are read, which are skipped as filtered, and what the",
+        "output carries. The realignment arguments (--kmer-size, --minimum-seed-length, --drop-ratio, --seed-",
+        "split-factor, the score and mismatch thresholds, --max-reasonable-fragment-length, --num-regular-",
+        "contigs, --indel-start-tolerance) are varied and answer nothing on this corpus, which is the honest",
+        "reading of their rows. --bam-output is absent or haplotypes.bam: the writer the tool opens is never",
+        "closed, so the BAM and its .bai are left empty. --smith-waterman leaves out AVX_ENABLED, which",
+        "refuses on a machine without AVX and so measures the runner's CPU. A plain VCF output with an index",
+        "is forbidden because its .idx records the output's modification time; the command line is held off",
+        "because it records the date."
       ],
       "--variant": [
         "/work/fixtures/faa.vcf",
@@ -8158,7 +8215,10 @@
         "/work/out/filtered.vcf",
         "/work/out/filtered.vcf.gz"
       ],
-      "--bam-output": [],
+      "--bam-output": [
+        "<unset>",
+        "/work/out/haplotypes.bam"
+      ],
       "--read-index": [],
       "--sequence-dictionary": [],
       "--smith-waterman": [
@@ -12298,6 +12358,8 @@
       "--intervals": [
         "chr1:1-6000",
         "chr1:50000-60000",
+        "unmapped",
+        "/work/fixtures/unmapped.intervals",
         "<unset>"
       ],
       "--output": [
@@ -12337,7 +12399,9 @@
       "$why": [
         "--intervals and --exclude-intervals take <unset> as a value so the array has rows",
         "that run without -L at all: Disq reads the whole file there, and the locus walker",
-        "shards the whole dictionary, which no row measured while every row set -L."
+        "shards the whole dictionary, which no row measured while every row set -L.",
+        "unmapped and an interval file ending in it are -L values too: reads2.bam ends in an",
+        "unplaced unmapped read, which only they bring into the output."
       ]
     },
     "PileupSpark": {
