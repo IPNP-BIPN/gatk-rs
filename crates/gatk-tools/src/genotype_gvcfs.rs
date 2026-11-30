@@ -69,10 +69,59 @@ pub struct AnnotationEngine {
     /// `rawAnnotationsToKeep`: the raw keys of the annotations `--keep-specific-combined-raw-
     /// annotation` named.
     pub raw_keys_to_keep: Vec<&'static str>,
-    /// The `--dbsnp` records, in file order, when the argument was given.
-    pub dbsnp: Option<Vec<VariantContext>>,
+    /// The `--dbsnp` records, when the argument was given.
+    pub dbsnp: Option<Dbsnp>,
     /// The founders `ExcessHet` and `InbreedingCoeff` count: `--founder-id`'s, then the pedigree's.
     pub founder_ids: Vec<String>,
+}
+
+/// The `--dbsnp` records by where they start, each site's in file order.
+///
+/// The overlap annotator reads a source's contig, start, ID and alleles, never its INFO, so the
+/// records keep none: dbSNP's whole INFO is most of its size.
+pub struct Dbsnp {
+    records: Vec<VariantContext>,
+    by_start: std::collections::HashMap<String, std::collections::HashMap<i64, Vec<usize>>>,
+}
+
+impl Dbsnp {
+    pub fn new(records: impl IntoIterator<Item = VariantContext>) -> Dbsnp {
+        let mut dbsnp = Dbsnp {
+            records: Vec::new(),
+            by_start: std::collections::HashMap::new(),
+        };
+        for mut record in records {
+            record.attributes = Vec::new();
+            dbsnp.push(record);
+        }
+        dbsnp
+    }
+
+    /// One more record, after the others in file order; its INFO is the caller's to have dropped.
+    pub fn push(&mut self, record: VariantContext) {
+        let index = self.records.len();
+        match self.by_start.get_mut(&record.contig) {
+            Some(starts) => starts.entry(record.start).or_default().push(index),
+            None => {
+                self.by_start
+                    .entry(record.contig.clone())
+                    .or_default()
+                    .insert(record.start, vec![index]);
+            }
+        }
+        self.records.push(record);
+    }
+
+    /// `getValues(dbSNP, start)`: the records starting at `start` on `contig`, in file order.
+    pub fn starting_at(&self, contig: &str, start: i64) -> Vec<&VariantContext> {
+        self.by_start
+            .get(contig)
+            .and_then(|starts| starts.get(&start))
+            .into_iter()
+            .flatten()
+            .map(|index| &self.records[*index])
+            .collect()
+    }
 }
 
 pub(crate) fn value_of(annotation: AnnotationValue) -> Value {
@@ -197,10 +246,7 @@ impl AnnotationEngine {
         // `variantOverlapAnnotator.annotateOverlaps(features, annotateRsID(features, annotated))`,
         // over the `--dbsnp` records `getValues(dbSNP, start)` returns: those starting here.
         if let Some(dbsnp) = &self.dbsnp {
-            let sources: Vec<&VariantContext> = dbsnp
-                .iter()
-                .filter(|record| record.contig == out.contig && record.start == out.start)
-                .collect();
+            let sources = dbsnp.starting_at(&out.contig, out.start);
             out = crate::variant_overlap::annotate(&sources, &out).map_err(|message| {
                 EngineError::Runtime {
                     class: "java.lang.IllegalArgumentException".to_string(),

@@ -563,21 +563,39 @@ impl Workspace {
         reference: &mut dyn ReferenceBase,
         out: &mut String,
     ) -> Result<(), Reason> {
+        self.stream_with(array, begin, end, options, reference, out, &mut |_| Ok(()))
+    }
+
+    /// [`stream`](Self::stream), with `flush` handed `out` whenever it holds a megabyte or more
+    /// of whole records, to take them away; `out` is never read back, so what is taken is final.
+    /// The cells are read a tile at a time, never the whole array.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_with(
+        &self,
+        array: &ArrayDir,
+        begin: i64,
+        end: i64,
+        options: &ExportOptions,
+        reference: &mut dyn ReferenceBase,
+        out: &mut String,
+        flush: &mut dyn FnMut(&mut String) -> Result<(), Reason>,
+    ) -> Result<(), Reason> {
         let schema = read_schema(&array.path.join("__array_schema.tdb"))?;
         let config = QueryConfig::new(self, &schema)?;
         let contig = self.contig(&array.contig)?;
-        let cells = read_cells(&array.path, &schema, &config)?;
+        let mut cells = Cells::open(&array.path, &schema, &config)?;
         let column_begin = contig.offset + begin - 1;
         let column_end = contig.offset + end.min(contig.length) - 1;
         let mut operator = Operator::new(self, &config, options, contig, reference);
         scan(
             &config,
-            &cells,
+            &mut cells,
             self.samples.len(),
             column_begin,
             column_end,
             &mut operator,
             out,
+            flush,
         )
     }
 
@@ -825,7 +843,9 @@ fn read_schema(path: &Path) -> Result<Vec<SchemaAttribute>, Reason> {
         .collect())
 }
 
-fn inflate_one(data: &[u8]) -> Result<(Vec<u8>, usize), Reason> {
+/// One zlib stream from the front of `data`: the inflated bytes and the bytes it used, or `None`
+/// when `data` ends before the stream does.
+fn inflate_one(data: &[u8]) -> Result<Option<(Vec<u8>, usize)>, Reason> {
     use libz_sys::*;
     use std::mem::MaybeUninit;
 
@@ -846,7 +866,7 @@ fn inflate_one(data: &[u8]) -> Result<(Vec<u8>, usize), Reason> {
         let stream = stream.assume_init_mut();
         stream.next_in = data.as_ptr() as *mut Bytef;
         stream.avail_in = data.len() as uInt;
-        let mut out: Vec<u8> = Vec::with_capacity(data.len() * 4 + 64);
+        let mut out: Vec<u8> = Vec::with_capacity((data.len() * 4 + 64).min(1 << 20));
         let result = loop {
             if out.capacity() == out.len() {
                 out.reserve(out.capacity());
@@ -857,28 +877,385 @@ fn inflate_one(data: &[u8]) -> Result<(Vec<u8>, usize), Reason> {
             let status = inflate(stream, Z_NO_FLUSH);
             out.set_len(out.len() + spare - stream.avail_out as usize);
             match status {
-                Z_STREAM_END => break Ok(stream.total_in as usize),
+                Z_STREAM_END => break Ok(Some(stream.total_in as usize)),
                 Z_OK => {}
                 Z_BUF_ERROR if stream.avail_in > 0 => {}
+                Z_BUF_ERROR => break Ok(None),
                 _ => break Err(corrupt()),
             }
         };
         inflateEnd(stream);
-        result.map(|used| (out, used))
+        result.map(|used| used.map(|used| (out, used)))
     }
 }
 
-/// Each tile of a TileDB file, inflated on its own.
-fn tiles(path: &Path) -> Result<Vec<Vec<u8>>, Reason> {
-    let bytes = fs::read(path).map_err(|_| format!("{} cannot be read.", path.display()))?;
-    let mut rest = &bytes[..];
-    let mut out = Vec::new();
-    while !rest.is_empty() {
-        let (tile, used) = inflate_one(rest)?;
-        out.push(tile);
-        rest = &rest[used..];
+/// A TileDB file's tiles, each its own zlib stream, inflated one at a time as they are reached:
+/// the file is read a few megabytes at a time.
+struct TileFile {
+    path: PathBuf,
+    /// How much is read at a time.
+    chunk: usize,
+    file: Option<fs::File>,
+    compressed: Vec<u8>,
+    at: usize,
+}
+
+impl TileFile {
+    fn open(path: &Path) -> Result<TileFile, Reason> {
+        let file =
+            fs::File::open(path).map_err(|_| format!("{} cannot be read.", path.display()))?;
+        Ok(TileFile {
+            path: path.to_path_buf(),
+            chunk: 4 << 20,
+            file: Some(file),
+            compressed: Vec::new(),
+            at: 0,
+        })
     }
-    Ok(out)
+
+    fn next_tile(&mut self) -> Result<Option<Vec<u8>>, Reason> {
+        use std::io::Read;
+        loop {
+            if self.at < self.compressed.len() {
+                if let Some((tile, used)) = inflate_one(&self.compressed[self.at..])? {
+                    self.at += used;
+                    return Ok(Some(tile));
+                }
+            }
+            let Some(file) = &mut self.file else {
+                // What is left is a tile cut short, which the whole read refused too.
+                return if self.at < self.compressed.len() {
+                    Err("an array tile is not a zlib stream.".to_string())
+                } else {
+                    Ok(None)
+                };
+            };
+            self.compressed.drain(..self.at);
+            self.at = 0;
+            let had = self.compressed.len();
+            self.compressed.resize(had + self.chunk.max(had), 0);
+            let read = file
+                .read(&mut self.compressed[had..])
+                .map_err(|_| format!("{} cannot be read.", self.path.display()))?;
+            self.compressed.truncate(had + read);
+            if read == 0 {
+                self.file = None;
+            }
+        }
+    }
+}
+
+/// A TileDB file's inflated bytes as one sequence, held from the first byte still wanted.
+struct Bytes {
+    tiles: TileFile,
+    window: Vec<u8>,
+    /// Where `window[0]` is in the sequence.
+    base: u64,
+    done: bool,
+}
+
+impl Bytes {
+    fn open(path: &Path) -> Result<Bytes, Reason> {
+        Ok(Bytes {
+            tiles: TileFile::open(path)?,
+            window: Vec::new(),
+            base: 0,
+            done: false,
+        })
+    }
+
+    /// Bytes `start..end` of the sequence, or `None` when it ends before `end` or `start` was
+    /// already let go of; everything before `start` is let go of.
+    fn range(&mut self, start: u64, end: u64) -> Result<Option<&[u8]>, Reason> {
+        if start < self.base || end < start {
+            return Ok(None);
+        }
+        let drop = (start - self.base) as usize;
+        if drop >= (1 << 20) && drop * 2 >= self.window.len() {
+            self.window.drain(..drop);
+            self.base = start;
+        }
+        while self.base + (self.window.len() as u64) < end {
+            if !self.fill()? {
+                return Ok(None);
+            }
+        }
+        let from = (start - self.base) as usize;
+        Ok(Some(&self.window[from..(end - self.base) as usize]))
+    }
+
+    /// The length of the whole sequence, every tile read.
+    fn total(&mut self) -> Result<u64, Reason> {
+        while self.fill()? {}
+        Ok(self.base + self.window.len() as u64)
+    }
+
+    fn fill(&mut self) -> Result<bool, Reason> {
+        if self.done {
+            return Ok(false);
+        }
+        match self.tiles.next_tile()? {
+            Some(tile) => {
+                self.window.extend_from_slice(&tile);
+                Ok(true)
+            }
+            None => {
+                self.done = true;
+                Ok(false)
+            }
+        }
+    }
+}
+
+/// A file of delta-coded integers, `stride` interleaved sequences, each tile coded on its own.
+struct Ints {
+    tiles: TileFile,
+    stride: usize,
+    values: Vec<i64>,
+    at: usize,
+}
+
+impl Ints {
+    fn open(path: &Path, stride: usize) -> Result<Ints, Reason> {
+        Ok(Ints {
+            tiles: TileFile::open(path)?,
+            stride,
+            values: Vec::new(),
+            at: 0,
+        })
+    }
+
+    fn next(&mut self) -> Result<Option<i64>, Reason> {
+        while self.at == self.values.len() {
+            let Some(tile) = self.tiles.next_tile()? else {
+                return Ok(None);
+            };
+            self.values = delta_decode(&tile, self.stride);
+            self.at = 0;
+        }
+        self.at += 1;
+        Ok(Some(self.values[self.at - 1]))
+    }
+}
+
+/// One attribute's cells, in cell order.
+enum Column {
+    Fixed {
+        bytes: Bytes,
+        width: u64,
+    },
+    Var {
+        offsets: Ints,
+        next: Option<i64>,
+        bytes: Bytes,
+    },
+}
+
+/// The cells of the array's one fragment, in TileDB's column-major order, read a tile at a time.
+///
+/// What [`Cells::next`] hands back is what the whole read held, cell for cell; a cell's fields
+/// are decoded only when asked for, which an END copy past the first pass never is.
+struct Cells<'a> {
+    config: &'a QueryConfig,
+    names: Vec<String>,
+    coordinates: Option<Ints>,
+    columns: Vec<Column>,
+    index: u64,
+}
+
+impl<'a> Cells<'a> {
+    fn open(
+        array: &Path,
+        schema: &[SchemaAttribute],
+        config: &'a QueryConfig,
+    ) -> Result<Cells<'a>, Reason> {
+        let fragments: Vec<PathBuf> = fs::read_dir(array)
+            .map_err(|_| "an array cannot be listed.".to_string())?
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.join("__tiledb_fragment.tdb").is_file())
+            .collect();
+        let fragment = match fragments.as_slice() {
+            [] => {
+                return Ok(Cells {
+                    config,
+                    names: Vec::new(),
+                    coordinates: None,
+                    columns: Vec::new(),
+                    index: 0,
+                })
+            }
+            [one] => one,
+            _ => return Err(
+                "an array holds more than one fragment, from more than one import batch, which \
+                 this port's GenomicsDB reader has not measured."
+                    .into(),
+            ),
+        };
+        let coordinates = Ints::open(&fragment.join("__coords.tdb"), 2)?;
+        let mut columns = Vec::with_capacity(schema.len());
+        for attribute in schema {
+            let size: u64 = match attribute.cell_type {
+                0 | 2 => 4,
+                1 => 8,
+                4 => 1,
+                _ => {
+                    return Err(format!(
+                        "attribute {} has a TileDB type this port's GenomicsDB reader does not \
+                         read.",
+                        attribute.name
+                    ))
+                }
+            };
+            let file = fragment.join(format!("{}.tdb", attribute.name));
+            columns.push(if attribute.values == i32::MAX {
+                let mut offsets = Ints::open(&file, 1)?;
+                let next = offsets.next()?;
+                Column::Var {
+                    offsets,
+                    next,
+                    bytes: Bytes::open(&fragment.join(format!("{}_var.tdb", attribute.name)))?,
+                }
+            } else {
+                Column::Fixed {
+                    bytes: Bytes::open(&file)?,
+                    width: (size * attribute.values.max(0) as u64).max(1),
+                }
+            });
+        }
+        Ok(Cells {
+            config,
+            names: schema
+                .iter()
+                .map(|attribute| attribute.name.clone())
+                .collect(),
+            coordinates: Some(coordinates),
+            columns,
+            index: 0,
+        })
+    }
+
+    fn short(&self, at: usize) -> Reason {
+        format!(
+            "attribute {} does not have a value for every cell.",
+            self.names[at]
+        )
+    }
+
+    /// The next cell, its fields decoded when `decode` says so of its column and END.
+    fn next(&mut self, decode: &dyn Fn(i64, i64) -> bool) -> Result<Option<Cell>, Reason> {
+        let Some(coordinates) = &mut self.coordinates else {
+            return Ok(None);
+        };
+        let Some(row) = coordinates.next()? else {
+            return self.finish().map(|()| None);
+        };
+        let column = coordinates
+            .next()?
+            .ok_or("an array's coordinates are cut short.")?;
+        let index = self.index;
+        self.index += 1;
+        let mut raw: Vec<&[u8]> = Vec::with_capacity(self.columns.len());
+        // Each attribute advanced once, so that the bytes of every column are this cell's.
+        let mut ranges: Vec<(usize, u64, u64)> = Vec::with_capacity(self.columns.len());
+        for at in 0..self.columns.len() {
+            let (start, end) = match &mut self.columns[at] {
+                Column::Fixed { width, .. } => (index * *width, (index + 1) * *width),
+                Column::Var {
+                    offsets,
+                    next,
+                    bytes,
+                } => {
+                    let Some(start) = *next else {
+                        return Err(format!(
+                            "attribute {} does not have a value for every cell.",
+                            self.names[at]
+                        ));
+                    };
+                    *next = offsets.next()?;
+                    let end = match *next {
+                        Some(end) => end,
+                        None => bytes.total()? as i64,
+                    };
+                    if start < 0 || end < 0 {
+                        return Err(
+                            "an array's variable-length offsets run past its data.".to_string()
+                        );
+                    }
+                    (start as u64, end as u64)
+                }
+            };
+            ranges.push((at, start, end));
+        }
+        for (at, start, end) in &ranges {
+            let found = match &mut self.columns[*at] {
+                Column::Fixed { bytes, .. } => bytes.range(*start, *end)?.is_some(),
+                Column::Var { bytes, .. } => bytes.range(*start, *end)?.is_some(),
+            };
+            if !found {
+                return Err(match &self.columns[*at] {
+                    Column::Fixed { .. } => self.short(*at),
+                    Column::Var { .. } => {
+                        "an array's variable-length offsets run past its data.".to_string()
+                    }
+                });
+            }
+        }
+        for (at, start, end) in &ranges {
+            let bytes = match &self.columns[*at] {
+                Column::Fixed { bytes, .. } | Column::Var { bytes, .. } => bytes,
+            };
+            raw.push(&bytes.window[(start - bytes.base) as usize..(end - bytes.base) as usize]);
+        }
+        let config = self.config;
+        let mut end = 0;
+        for (slot_index, slot) in config.slots.iter().enumerate() {
+            if slot.known == Known::End {
+                end = i64::from_le_bytes(
+                    raw[slot_index]
+                        .get(..8)
+                        .ok_or("an END value is short.")?
+                        .try_into()
+                        .expect("8 bytes"),
+                );
+            }
+        }
+        let mut fields = Vec::new();
+        if decode(column, end) {
+            fields.reserve_exact(config.slots.len());
+            for (slot_index, slot) in config.slots.iter().enumerate() {
+                if slot.known == Known::End {
+                    fields.push(None);
+                } else {
+                    fields.push(field_data(slot, &config.fields[slot.vid], raw[slot_index])?);
+                }
+            }
+        }
+        if row < 0 {
+            return Err("a cell has a negative row.".into());
+        }
+        Ok(Some(Cell {
+            row: row as usize,
+            column,
+            end,
+            fields,
+        }))
+    }
+
+    /// Past the last cell: every attribute must have ended there too.
+    fn finish(&mut self) -> Result<(), Reason> {
+        self.coordinates = None;
+        for at in 0..self.columns.len() {
+            let ended = match &mut self.columns[at] {
+                Column::Fixed { bytes, width } => bytes.total()? / *width == self.index,
+                Column::Var { next, .. } => next.is_none(),
+            };
+            if !ended {
+                return Err(self.short(at));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A tile of TileDB's delta filter undone.
@@ -1003,109 +1380,6 @@ fn field_data(slot: &Slot, field: &VidField, bytes: &[u8]) -> Result<Option<Data
         }
     };
     Ok(Some(data))
-}
-
-/// The cells of the array's one fragment, in TileDB's column-major order.
-fn read_cells(
-    array: &Path,
-    schema: &[SchemaAttribute],
-    config: &QueryConfig,
-) -> Result<Vec<Cell>, Reason> {
-    let fragments: Vec<PathBuf> = fs::read_dir(array)
-        .map_err(|_| "an array cannot be listed.".to_string())?
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.join("__tiledb_fragment.tdb").is_file())
-        .collect();
-    let fragment =
-        match fragments.as_slice() {
-            [] => return Ok(Vec::new()),
-            [one] => one,
-            _ => return Err(
-                "an array holds more than one fragment, from more than one import batch, which \
-                 this port's GenomicsDB reader has not measured."
-                    .into(),
-            ),
-        };
-    let mut coordinates = Vec::new();
-    for tile in tiles(&fragment.join("__coords.tdb"))? {
-        coordinates.extend(delta_decode(&tile, 2));
-    }
-    let count = coordinates.len() / 2;
-    let mut columns: Vec<Vec<Vec<u8>>> = Vec::with_capacity(schema.len());
-    for attribute in schema {
-        let size = match attribute.cell_type {
-            0 | 2 => 4,
-            1 => 8,
-            4 => 1,
-            _ => {
-                return Err(format!(
-                    "attribute {} has a TileDB type this port's GenomicsDB reader does not read.",
-                    attribute.name
-                ))
-            }
-        };
-        let file = fragment.join(format!("{}.tdb", attribute.name));
-        let mut cells = Vec::with_capacity(count);
-        if attribute.values == i32::MAX {
-            let mut offsets = Vec::with_capacity(count);
-            for tile in tiles(&file)? {
-                offsets.extend(delta_decode(&tile, 1));
-            }
-            let data: Vec<u8> =
-                tiles(&fragment.join(format!("{}_var.tdb", attribute.name)))?.concat();
-            for (index, offset) in offsets.iter().enumerate() {
-                let end = offsets.get(index + 1).copied().unwrap_or(data.len() as i64);
-                cells.push(
-                    data.get(*offset as usize..end as usize)
-                        .ok_or("an array's variable-length offsets run past its data.")?
-                        .to_vec(),
-                );
-            }
-        } else {
-            let width = size * attribute.values.max(0) as usize;
-            let data = tiles(&file)?.concat();
-            cells.extend(data.chunks_exact(width.max(1)).map(<[u8]>::to_vec));
-        }
-        if cells.len() != count {
-            return Err(format!(
-                "attribute {} does not have a value for every cell.",
-                attribute.name
-            ));
-        }
-        columns.push(cells);
-    }
-    let mut out = Vec::with_capacity(count);
-    for index in 0..count {
-        let mut fields = Vec::with_capacity(config.slots.len());
-        let mut end = 0;
-        for (slot_index, slot) in config.slots.iter().enumerate() {
-            let bytes = &columns[slot_index][index];
-            if slot.known == Known::End {
-                end = i64::from_le_bytes(
-                    bytes
-                        .get(..8)
-                        .ok_or("an END value is short.")?
-                        .try_into()
-                        .expect("8 bytes"),
-                );
-                fields.push(None);
-            } else {
-                fields.push(field_data(slot, &config.fields[slot.vid], bytes)?);
-            }
-        }
-        let row = coordinates[2 * index];
-        if row < 0 {
-            return Err("a cell has a negative row.".into());
-        }
-        out.push(Cell {
-            row: row as usize,
-            column: coordinates[2 * index + 1],
-            end,
-            fields,
-        });
-    }
-    Ok(out)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1319,32 +1593,51 @@ fn handle_ranges(
 }
 
 /// `scan_and_operate` over one queried column interval, with spanning deletions handled.
+///
+/// The cells come a tile at a time. The first pass, `gt_get_column`, reads ahead only until
+/// every row has been seen, after which the whole read's pass only skipped; the cells it read
+/// ahead are the main pass's first.
+#[allow(clippy::too_many_arguments)]
 fn scan(
     config: &QueryConfig,
-    cells: &[Cell],
+    cells: &mut Cells,
     rows: usize,
     begin: i64,
     end: i64,
     operator: &mut Operator,
     out: &mut String,
+    flush: &mut dyn FnMut(&mut String) -> Result<(), Reason>,
 ) -> Result<(), Reason> {
     let mut calls = vec![Call::default(); rows];
-    for cell in cells {
+    let checked = |cell: Cell| -> Result<Cell, Reason> {
         if cell.row >= rows {
             return Err("a cell's row is not one of the workspace's callsets.".into());
         }
-    }
+        Ok(cell)
+    };
+    // A cell before `begin` is never looked at; one after it is, and an END copy only here.
+    let first_pass = |column: i64, _: i64| column >= begin;
+    let main_pass = |column: i64, cell_end: i64| column >= begin && column <= cell_end;
     // gt_get_column: the first cell at or after `begin` in each row.
-    let first = cells.partition_point(|cell| cell.column < begin);
+    let mut ahead: std::collections::VecDeque<Cell> = std::collections::VecDeque::new();
     let mut seen = vec![false; rows];
-    for cell in &cells[first..] {
-        if seen[cell.row] {
+    let mut unseen = rows;
+    while unseen > 0 {
+        let Some(cell) = cells.next(&first_pass)? else {
+            break;
+        };
+        let cell = checked(cell)?;
+        if cell.column < begin {
             continue;
         }
-        seen[cell.row] = true;
-        if cell.column > cell.end || cell.column == begin {
-            fill_row(config, &mut calls[cell.row], cell);
+        if !seen[cell.row] {
+            seen[cell.row] = true;
+            unseen -= 1;
+            if cell.column > cell.end || cell.column == begin {
+                fill_row(config, &mut calls[cell.row], &cell);
+            }
         }
+        ahead.push_back(cell);
     }
     let mut deletions = calls
         .iter()
@@ -1355,13 +1648,32 @@ fn scan(
     } else {
         -1
     };
-    let forward = cells.partition_point(|cell| cell.column < begin + 1);
+    // The cells from `begin + 1`: those read ahead, then the rest of the array.
+    while ahead.front().is_some_and(|cell| cell.column < begin + 1) {
+        ahead.pop_front();
+    }
+    let mut next_cell =
+        |ahead: &mut std::collections::VecDeque<Cell>| -> Result<Option<Cell>, Reason> {
+            if let Some(cell) = ahead.pop_front() {
+                return Ok(Some(cell));
+            }
+            loop {
+                let Some(cell) = cells.next(&main_pass)? else {
+                    return Ok(None);
+                };
+                let cell = checked(cell)?;
+                if cell.column > begin {
+                    return Ok(Some(cell));
+                }
+            }
+        };
     if current < 0 {
-        if let Some(cell) = cells.get(forward) {
+        if let Some(cell) = next_cell(&mut ahead)? {
             current = cell.column;
+            ahead.push_front(cell);
         }
     }
-    for cell in &cells[forward..] {
+    while let Some(cell) = next_cell(&mut ahead)? {
         if cell.column > cell.end {
             continue;
         }
@@ -1377,6 +1689,9 @@ fn scan(
                 operator,
                 out,
             )?;
+            if out.len() >= 1 << 20 {
+                flush(out)?;
+            }
             current = cell.column;
         }
         let call = &mut calls[cell.row];
@@ -1393,7 +1708,7 @@ fn scan(
             }
         }
         *call = Call::default();
-        fill_row(config, call, cell);
+        fill_row(config, call, &cell);
         if call.deletion_or_mnv {
             deletions += 1;
         }
@@ -1406,7 +1721,8 @@ fn scan(
         &mut deletions,
         operator,
         out,
-    )
+    )?;
+    flush(out)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3053,6 +3369,83 @@ fn unordered_order(codes: &[u64]) -> Result<Vec<usize>, Reason> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tiles read a few bytes at a time, so that every tile is cut by a read, come back as the
+    /// whole file inflated tile by tile would; the bytes past them are let go of and still
+    /// served in order; a tile cut short at the end of the file is refused.
+    #[test]
+    fn tiles_read_in_pieces_are_the_whole_files_tiles() {
+        use libz_sys::*;
+        let tiles: Vec<Vec<u8>> = (0..40u32)
+            .map(|tile| {
+                (0..(100_000 + tile * 37))
+                    .map(|i| (i * 7 + i / 13 + tile) as u8)
+                    .collect()
+            })
+            .collect();
+        let mut file = Vec::new();
+        for tile in &tiles {
+            // SAFETY: a pure function of the length.
+            let mut size = unsafe { compressBound(tile.len() as uLong) };
+            let mut compressed = vec![0u8; size as usize];
+            // SAFETY: `compressed` holds `size` bytes and `tile` its length.
+            let status = unsafe {
+                compress2(
+                    compressed.as_mut_ptr(),
+                    &mut size,
+                    tile.as_ptr(),
+                    tile.len() as uLong,
+                    6,
+                )
+            };
+            assert_eq!(status, Z_OK);
+            file.extend_from_slice(&compressed[..size as usize]);
+        }
+        let dir = std::env::temp_dir().join(format!("gatk-tools-tiles-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.tdb");
+        std::fs::write(&path, &file).unwrap();
+        for chunk in [7, 4096, 1 << 20] {
+            let mut reader = TileFile::open(&path).unwrap();
+            reader.chunk = chunk;
+            let mut read = Vec::new();
+            while let Some(tile) = reader.next_tile().unwrap() {
+                read.push(tile);
+            }
+            assert_eq!(read, tiles, "chunk {chunk}");
+        }
+        let whole: Vec<u8> = tiles.concat();
+        let mut bytes = Bytes::open(&path).unwrap();
+        bytes.tiles.chunk = 1000;
+        let mut at = 0u64;
+        while at + 50 <= whole.len() as u64 {
+            let got = bytes
+                .range(at, at + 50)
+                .unwrap()
+                .expect("in range")
+                .to_vec();
+            assert_eq!(got, whole[at as usize..at as usize + 50]);
+            at += 41;
+        }
+        // The front was let go of once a megabyte had been read past.
+        assert!(bytes.range(0, 1).unwrap().is_none());
+        assert_eq!(bytes.total().unwrap(), whole.len() as u64);
+        std::fs::write(&path, &file[..file.len() - 3]).unwrap();
+        let mut reader = TileFile::open(&path).unwrap();
+        reader.chunk = 333;
+        let refused = loop {
+            match reader.next_tile() {
+                Ok(Some(_)) => {}
+                Ok(None) => break None,
+                Err(reason) => break Some(reason),
+            }
+        };
+        assert_eq!(
+            refused.as_deref(),
+            Some("an array tile is not a zlib stream.")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn kputd_text(d: f64) -> String {
         let mut out = String::new();
