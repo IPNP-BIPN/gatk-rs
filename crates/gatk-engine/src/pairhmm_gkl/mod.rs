@@ -22,7 +22,9 @@
 //!   The AVX2 kernel fuses nothing.
 //!   [`Variant::Avx512`] is the default ([`DEFAULT_VARIANT`]). It reproduces GATK 4.7.0.0 on an
 //!   AVX-512 host running glibc 2.35, which is the broadinstitute/gatk image.
-//!   `GATK_RS_GKL_PAIRHMM=avx2` selects the AVX2 kernel instead.
+//!   `GATK_RS_GKL_PAIRHMM=avx2` selects the AVX2 kernel instead. Either runs in any instruction
+//!   set; on x86 `GATK_RS_GKL_PAIRHMM_ISA=avx512f|avx2|baseline` caps the body (default the
+//!   widest the host has), so one AVX-512 host can test all three.
 //! * **Flush-to-zero.** GKL's `initNative` sets MXCSR.FTZ and leaves DAZ off. So every product
 //!   that would be subnormal is zero. A sum of terms that are each zero or normal cannot be
 //!   subnormal, so only products and fused multiply-adds are flushed. The flush is the x86 one,
