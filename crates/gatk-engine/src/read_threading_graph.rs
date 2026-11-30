@@ -100,14 +100,27 @@ pub struct Edge {
     pub multiplicity: i32,
     current_single_sample: i32,
     /// `PriorityQueue<Integer>`, a min-heap: the smallest is what `poll` drops and `peek` reads.
-    single_sample: BinaryHeap<Reverse<i32>>,
+    single_sample: Kept,
     capacity: usize,
+}
+
+/// The kept per-sample counts. With one pruning sample, HaplotypeCaller's default, the queue never
+/// holds more than one count after a flush, the largest so far, so that is all that is kept.
+#[derive(Debug, Clone)]
+enum Kept {
+    One(i32),
+    Heap(BinaryHeap<Reverse<i32>>),
 }
 
 impl Edge {
     fn new(source: usize, target: usize, is_ref: bool, multiplicity: i32, capacity: usize) -> Edge {
-        let mut single_sample = BinaryHeap::with_capacity(capacity + 1);
-        single_sample.push(Reverse(multiplicity));
+        let single_sample = if capacity == 1 {
+            Kept::One(multiplicity)
+        } else {
+            let mut heap = BinaryHeap::with_capacity(capacity + 1);
+            heap.push(Reverse(multiplicity));
+            Kept::Heap(heap)
+        };
         Edge {
             source,
             target,
@@ -128,16 +141,25 @@ impl Edge {
     /// `flushSingleSampleMultiplicity`: the current sample's count joins the queue, which keeps
     /// only the largest `capacity` of them.
     fn flush_single_sample_multiplicity(&mut self) {
-        self.single_sample.push(Reverse(self.current_single_sample));
-        if self.single_sample.len() == self.capacity + 1 {
-            self.single_sample.pop();
+        match &mut self.single_sample {
+            // Pushed to a queue of one, then the smaller of the two polled.
+            Kept::One(kept) => *kept = (*kept).max(self.current_single_sample),
+            Kept::Heap(heap) => {
+                heap.push(Reverse(self.current_single_sample));
+                if heap.len() == self.capacity + 1 {
+                    heap.pop();
+                }
+            }
         }
         self.current_single_sample = 0;
     }
 
     /// `getPruningMultiplicity()`: `singleSampleMultiplicities.peek()`, the smallest kept.
     pub fn pruning_multiplicity(&self) -> i32 {
-        self.single_sample.peek().map(|value| value.0).unwrap_or(0)
+        match &self.single_sample {
+            Kept::One(kept) => *kept,
+            Kept::Heap(heap) => heap.peek().map(|value| value.0).unwrap_or(0),
+        }
     }
 }
 
@@ -169,7 +191,8 @@ pub struct ReadThreadingGraph {
     pending: Vec<(String, Vec<SequenceForKmers>)>,
     /// `kmerToVertexMap`, a `LinkedHashMap`: the entries in insertion order (`None` once removed),
     /// and an index into them.
-    kmer_entries: Vec<Option<(Vec<u8>, usize)>>,
+    /// The vertex of each tracked k-mer, whose sequence is the k-mer.
+    kmer_entries: Vec<Option<usize>>,
     kmer_index: FxHashMap<Vec<u8>, usize>,
     non_unique: FxHashSet<Vec<u8>>,
     reference_path: Option<Vec<usize>>,
@@ -297,8 +320,11 @@ impl ReadThreadingGraph {
     }
 
     /// `kmerToVertexMap`, in its order.
-    pub fn kmer_to_vertex(&self) -> impl Iterator<Item = &(Vec<u8>, usize)> + '_ {
-        self.kmer_entries.iter().flatten()
+    pub fn kmer_to_vertex(&self) -> impl Iterator<Item = (&[u8], usize)> + '_ {
+        self.kmer_entries
+            .iter()
+            .flatten()
+            .map(|&vertex| (self.vertices[vertex].sequence.as_slice(), vertex))
     }
 
     /// `getNonUniqueKmers()`.
@@ -402,7 +428,7 @@ impl ReadThreadingGraph {
             }
         }
         self.already_built = true;
-        for (_, vertex) in self.kmer_entries.iter().flatten() {
+        for vertex in self.kmer_entries.iter().flatten() {
             self.vertices[*vertex].additional_info.push('+');
         }
         Ok(())
@@ -516,8 +542,9 @@ impl ReadThreadingGraph {
         if offset == -1 {
             return;
         }
-        let incoming = self.incoming[vertex].clone();
-        for edge in incoming {
+        // By index: the recursion changes multiplicities, never the incoming lists.
+        for index in 0..self.incoming[vertex].len() {
+            let edge = self.incoming[vertex][index];
             let previous = self.edges[edge].source;
             let suffix = self.vertices[previous].suffix();
             if suffix == original[offset as usize]
@@ -544,8 +571,7 @@ impl ReadThreadingGraph {
         }
         self.kmer_index
             .get(kmer)
-            .and_then(|&entry| self.kmer_entries[entry].as_ref())
-            .map(|(_, vertex)| *vertex)
+            .and_then(|&entry| self.kmer_entries[entry])
     }
 
     /// `createVertex`: a new vertex, tracked unless its k-mer is non-unique or already tracked.
@@ -561,7 +587,7 @@ impl ReadThreadingGraph {
         if !self.non_unique.contains(kmer) && !self.kmer_index.contains_key(kmer) {
             self.kmer_index
                 .insert(kmer.to_vec(), self.kmer_entries.len());
-            self.kmer_entries.push(Some((kmer.to_vec(), vertex)));
+            self.kmer_entries.push(Some(vertex));
         }
         vertex
     }
