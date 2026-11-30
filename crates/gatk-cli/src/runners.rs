@@ -1647,6 +1647,11 @@ fn open_feature_stream(
             .message(),
         )
     })?;
+    Ok((codec, open_line_stream(input)?))
+}
+
+/// The lines of `input`, block compressed or not, whatever its name says it holds.
+fn open_line_stream(input: &str) -> Result<crate::vcf_stream::LineReader, Thrown> {
     let missing = || {
         Thrown::user(format!(
             "Couldn't read file file://{}. Error was: It doesn't exist.",
@@ -1665,7 +1670,7 @@ fn open_feature_stream(
     } else {
         crate::vcf_stream::LineReader::new(Box::new(file), false)
     };
-    Ok((codec, reader))
+    Ok(reader)
 }
 
 /// What [`open_feature_input`] says of a block compressed file it cannot decompress as UTF-8.
@@ -4869,7 +4874,7 @@ fn variant_filtration_streamed(parser: &Parser) -> Option<()> {
     });
     for record in records {
         let mut record = record.ok()?;
-        if !reaches(&record.contig, record.start as i64, record.stop as i64) {
+        if !reaches(&record.contig, record.start, record.stop) {
             continue;
         }
         let one = filtration_record(&record, touches, &names);
@@ -23719,6 +23724,57 @@ impl gatk_tools::apply_vqsr::AllelicRecalRecord for RecalVariant<'_> {
     }
 }
 
+/// The recal records at each locus a streamed traversal reaches, read in step with it: both files
+/// are in the dictionary's order, which the `.idx` the query needs guarantees for the recal file.
+struct RecalCursor<'a> {
+    records: std::iter::Peekable<crate::vcf_stream::Records<'a>>,
+    contigs: Vec<String>,
+    /// The locus asked last, the recal records at it, and the key of the last record read.
+    at: Option<gatk_tools::multi_variant::Key>,
+    group: Vec<htsjdk_vcf::variant::VariantContext>,
+    read: Option<gatk_tools::multi_variant::Key>,
+}
+
+impl RecalCursor<'_> {
+    /// The recal records starting at `contig:start`, in file order. `None` where the cursor cannot
+    /// answer as the whole file's lookup does: a traversal or a recal file out of the dictionary's
+    /// order, or a recal line that does not parse.
+    fn at(&mut self, contig: &str, start: i64) -> Option<&[htsjdk_vcf::variant::VariantContext]> {
+        use gatk_tools::multi_variant::key_of;
+        let key = key_of(&self.contigs, contig, start);
+        key.0?;
+        if self.at == Some(key) {
+            return Some(&self.group);
+        }
+        if self.at.is_some_and(|at| at > key) {
+            return None;
+        }
+        self.group.clear();
+        while let Some(next) = self.records.peek() {
+            let next = next.as_ref().ok()?;
+            let read = key_of(&self.contigs, &next.contig, next.start);
+            // A contig the traversal's dictionary lacks is one no record of it asks for.
+            if read.0.is_none() {
+                self.records.next();
+                continue;
+            }
+            if self.read.is_some_and(|last| last > read) {
+                return None;
+            }
+            if read > key {
+                break;
+            }
+            self.read = Some(read);
+            let record = self.records.next()?.ok()?;
+            if read == key {
+                self.group.push(record);
+            }
+        }
+        self.at = Some(key);
+        Some(&self.group)
+    }
+}
+
 /// `ApplyVQSR`: a VQSR recal file and its tranches applied to the variants they were built from.
 ///
 /// The cut, the filter names, the header lines and both filtering paths are
@@ -23791,35 +23847,75 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
     let recal_path = argument(parser, "recal-file").ok_or_else(|| {
         Thrown::command_line("Argument recal-file was missing: Argument 'recal-file' is required")
     })?;
-    let recal_bytes = std::fs::read(&recal_path).map_err(|_| {
-        Thrown::user(
-            index_feature_file::Refusal::CouldNotReadInputFile {
-                path: java_absolute_path(&recal_path),
-            }
-            .message(),
-        )
-    })?;
-    let recal_text = if gatk_tools::read_walker_refusal::is_block_compressed(&recal_bytes) {
-        let mut inflated = String::new();
-        std::io::Read::read_to_string(
-            &mut flate2::read::MultiGzDecoder::new(recal_bytes.as_slice()),
-            &mut inflated,
-        )
-        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{recal_path}: {error}")))?;
-        inflated
-    } else {
-        String::from_utf8_lossy(&recal_bytes).into_owned()
-    };
-    let recal_file = htsjdk_vcf::reader::read_vcf(&recal_text)
-        .map_err(|failure| Thrown::user(format!("{:?}", failure.error)))?;
     let recal_indexed = has_feature_index(&recal_path);
+    // Streamed, the recal file is read as the traversal reaches it, as the reference's indexed
+    // query reads it, rather than held whole: a third of a gigabyte for a chr20 SNP recal. Anything
+    // the stream cannot read starts the run again whole, which refuses in its own words.
+    let recal_stream = match readers.is_some() {
+        true => {
+            let mut lines = open_line_stream(&recal_path).map_err(|_| restart())?;
+            let (text, count) = lines.read_header().map_err(|_| restart())?;
+            let header = htsjdk_vcf::reader::read_vcf(&text).map_err(|_| restart())?;
+            Some((header, lines, count))
+        }
+        false => None,
+    };
+    let (recal_header, recal_lines) = match recal_stream {
+        Some((header, lines, count)) => (Some(header), Some((lines, count))),
+        None => (None, None),
+    };
+    let mut recal_cursor = recal_header
+        .as_ref()
+        .zip(recal_lines)
+        .map(|(file, (lines, count))| RecalCursor {
+            records: crate::vcf_stream::Records::deferring(
+                crate::vcf_stream::Body::Stream(lines),
+                file,
+                count,
+            )
+            .peekable(),
+            contigs: driving.merged.contigs(),
+            at: None,
+            group: Vec::new(),
+            read: None,
+        });
+    let recal_file = match &recal_cursor {
+        Some(_) => None,
+        None => {
+            let recal_bytes = std::fs::read(&recal_path).map_err(|_| {
+                Thrown::user(
+                    index_feature_file::Refusal::CouldNotReadInputFile {
+                        path: java_absolute_path(&recal_path),
+                    }
+                    .message(),
+                )
+            })?;
+            let recal_text = if gatk_tools::read_walker_refusal::is_block_compressed(&recal_bytes) {
+                let mut inflated = String::new();
+                std::io::Read::read_to_string(
+                    &mut flate2::read::MultiGzDecoder::new(recal_bytes.as_slice()),
+                    &mut inflated,
+                )
+                .map_err(|error| {
+                    Thrown::non_user(PORT_FAILURE, format!("{recal_path}: {error}"))
+                })?;
+                inflated
+            } else {
+                String::from_utf8_lossy(&recal_bytes).into_owned()
+            };
+            Some(
+                htsjdk_vcf::reader::read_vcf(&recal_text)
+                    .map_err(|failure| Thrown::user(format!("{:?}", failure.error)))?,
+            )
+        }
+    };
     // The recal records by contig and start, each list in file order: the query below asks for a
     // start, so a scan of the whole file per record found the same ones.
     let mut recal_at: std::collections::HashMap<
         (&str, _),
         Vec<&htsjdk_vcf::variant::VariantContext>,
     > = std::collections::HashMap::new();
-    for other in &recal_file.records {
+    for other in recal_file.iter().flat_map(|file| &file.records) {
         recal_at
             .entry((other.contig.as_str(), other.start))
             .or_default()
@@ -24007,7 +24103,9 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
     // streamed reader's failure of any kind starts the run again.
     let records: Box<dyn Iterator<Item = Result<(usize, Cow<'_, _>), Thrown>>> =
         match readers.take() {
-            Some(readers) => Box::new(driving.stream(readers).map(|item| {
+            // `ApplyVQSR.apply` sets INFO and FILTER only: the genotypes are copied through as
+            // the file had them, which is what the reference writes (measured).
+            Some(readers) => Box::new(driving.stream_deferring(readers).map(|item| {
                 item.map(|(input, record)| (input, Cow::Owned(record)))
                     .map_err(|_| restart())
             })),
@@ -24048,7 +24146,7 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
         writer.write(&encoder, &record)
     };
     for item in records {
-        let (source, record) = match item {
+        let (source, owned) = match item {
             Ok(item) => item,
             Err(thrown) if thrown.exception == VQSR_RESTART => return Err(thrown),
             Err(thrown) => {
@@ -24056,7 +24154,7 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
                 return Err(thrown);
             }
         };
-        let record: &htsjdk_vcf::variant::VariantContext = &record;
+        let record: &htsjdk_vcf::variant::VariantContext = &owned;
         let input = driving.inputs[source].input.name();
         // `MultiVariantWalker.traverse` catches whatever `apply` throws and rethrows it as a
         // `GATKException` naming the locus and the whole record, so the cause is not what prints.
@@ -24076,12 +24174,22 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
             writer.finish(parser)?;
             return Err(wrapped());
         }
-        let recals: Vec<RecalVariant> = recal_at
-            .get(&(record.contig.as_str(), record.start))
+        let at: Vec<&htsjdk_vcf::variant::VariantContext> = match &mut recal_cursor {
+            Some(cursor) => match cursor.at(&record.contig, record.start) {
+                Some(group) => group.iter().collect(),
+                None => return Err(restart()),
+            },
+            None => recal_at
+                .get(&(record.contig.as_str(), record.start))
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect(),
+        };
+        let recals: Vec<RecalVariant> = at
             .into_iter()
-            .flatten()
             .filter(|other| other.start <= record.stop && other.stop >= record.start)
-            .map(|other| RecalVariant(other))
+            .map(RecalVariant)
             .collect();
         let kind = variant_type(record);
         let of_mode = is_of_mode(kind);
@@ -24091,14 +24199,11 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
             write(&mut writer, Cow::Borrowed(record))?;
             continue;
         }
-        let mut out = record.clone();
-        let set = |out: &mut htsjdk_vcf::variant::VariantContext, key: &str, value: Value| match out
-            .attributes
-            .iter_mut()
-            .find(|(name, _)| name == key)
-        {
-            Some(slot) => slot.1 = value,
-            None => out.attributes.push((key.to_string(), value)),
+        // What the record is given, set on it once it is decided: the decision reads the record
+        // as it arrived, and the record is then moved into the output rather than copied.
+        let mut sets: Vec<(&str, Value)> = Vec::new();
+        let set = |sets: &mut Vec<(&'static str, Value)>, key: &'static str, value: Value| {
+            sets.push((key, value))
         };
         // The cause's record text reaches no one: a refusal below is reported as `wrapped()`.
         let description = "";
@@ -24115,13 +24220,13 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
                     return Err(wrapped());
                 }
             };
-            set(&mut out, vqsr::VQS_LOD_KEY, Value::Str(annotation.vqslod));
-            set(&mut out, vqsr::CULPRIT_KEY, Value::Str(annotation.culprit));
+            set(&mut sets, vqsr::VQS_LOD_KEY, Value::Str(annotation.vqslod));
+            set(&mut sets, vqsr::CULPRIT_KEY, Value::Str(annotation.culprit));
             if annotation.positive_label {
-                set(&mut out, vqsr::POSITIVE_LABEL_KEY, Value::Bool(true));
+                set(&mut sets, vqsr::POSITIVE_LABEL_KEY, Value::Bool(true));
             }
             if annotation.negative_label {
-                set(&mut out, vqsr::NEGATIVE_LABEL_KEY, Value::Bool(true));
+                set(&mut sets, vqsr::NEGATIVE_LABEL_KEY, Value::Bool(true));
             }
             cut.filter(lod)
         } else {
@@ -24159,10 +24264,10 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
                 }
             };
             if annotations.positive_label {
-                set(&mut out, vqsr::POSITIVE_LABEL_KEY, Value::Bool(true));
+                set(&mut sets, vqsr::POSITIVE_LABEL_KEY, Value::Bool(true));
             }
             if annotations.negative_label {
-                set(&mut out, vqsr::NEGATIVE_LABEL_KEY, Value::Bool(true));
+                set(&mut sets, vqsr::NEGATIVE_LABEL_KEY, Value::Bool(true));
             }
             for (key, list) in [
                 (vqsr::AS_FILTER_STATUS_KEY, &annotations.filter_status),
@@ -24170,7 +24275,7 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
                 (vqsr::AS_CULPRIT_KEY, &annotations.culprit),
             ] {
                 if !list.is_empty() {
-                    set(&mut out, key, Value::Str(list.join(vqsr::LIST_DELIMITER)));
+                    set(&mut sets, key, Value::Str(list.join(vqsr::LIST_DELIMITER)));
                 }
             }
             let previous_status = attribute_as_string(record, vqsr::AS_FILTER_STATUS_KEY);
@@ -24183,6 +24288,13 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
                 &cut,
             )
         };
+        let mut out = owned.into_owned();
+        for (key, value) in sets {
+            match out.attributes.iter_mut().find(|(name, _)| name == key) {
+                Some(slot) => slot.1 = value,
+                None => out.attributes.push((key.to_string(), value)),
+            }
+        }
         out.filters = match filter.as_str() {
             vqsr::PASSES_FILTERS => Some(Vec::new()),
             vqsr::UNFILTERED => None,
@@ -28507,5 +28619,73 @@ mod on_the_fly_index_tests {
         let mut whole = OnTheFlyIndex::new();
         whole.add_text(&lines.concat());
         assert_eq!(whole.at, written);
+    }
+}
+
+#[cfg(test)]
+mod recal_cursor_tests {
+    use super::RecalCursor;
+    use crate::vcf_stream::{Body, Records};
+
+    fn cursor<'a>(file: &'a htsjdk_vcf::reader::VcfFile, body: &'a str) -> RecalCursor<'a> {
+        RecalCursor {
+            records: Records::deferring(Body::Text(body.lines()), file, 3).peekable(),
+            contigs: vec!["chr1".to_string(), "chr2".to_string()],
+            at: None,
+            group: Vec::new(),
+            read: None,
+        }
+    }
+
+    const HEADER: &str = "##fileformat=VCFv4.2\n##INFO=<ID=VQSLOD,Number=1,Type=Float,Description=\"v\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
+
+    fn starts(group: Option<&[htsjdk_vcf::variant::VariantContext]>) -> Option<Vec<String>> {
+        group.map(|group| {
+            group
+                .iter()
+                .map(|record| {
+                    format!(
+                        "{}:{}{}",
+                        record.contig,
+                        record.start,
+                        record.alleles[1].display_string()
+                    )
+                })
+                .collect()
+        })
+    }
+
+    /// The lookup answers what the whole file's `(contig, start)` map answers: every record at the
+    /// locus in file order, nothing for a locus the recal file lacks, the same group again for a
+    /// second record at one start, and records on a contig outside the dictionary passed over.
+    #[test]
+    fn each_locus_gets_the_records_starting_there() {
+        let file = htsjdk_vcf::reader::read_vcf(HEADER).unwrap();
+        let body = "chr1\t10\t.\tA\tC\t.\t.\tVQSLOD=1\nchr1\t10\t.\tA\tG\t.\t.\tVQSLOD=2\nchr1\t15\t.\tA\tT\t.\t.\tVQSLOD=3\nchrUn\t1\t.\tA\tT\t.\t.\tVQSLOD=4\nchr2\t5\t.\tA\tT\t.\t.\tVQSLOD=5\n";
+        let mut recal = cursor(&file, body);
+        assert_eq!(
+            starts(recal.at("chr1", 10)),
+            Some(vec!["chr1:10C".into(), "chr1:10G".into()])
+        );
+        assert_eq!(
+            starts(recal.at("chr1", 10)),
+            Some(vec!["chr1:10C".into(), "chr1:10G".into()])
+        );
+        assert_eq!(starts(recal.at("chr1", 12)), Some(vec![]));
+        assert_eq!(starts(recal.at("chr2", 5)), Some(vec!["chr2:5T".into()]));
+        assert_eq!(starts(recal.at("chr2", 9)), Some(vec![]));
+    }
+
+    /// A recal file or a traversal out of order is no answer: the run starts again whole.
+    #[test]
+    fn an_order_it_cannot_follow_is_none() {
+        let file = htsjdk_vcf::reader::read_vcf(HEADER).unwrap();
+        let unsorted = "chr1\t20\t.\tA\tC\t.\t.\tVQSLOD=1\nchr1\t10\t.\tA\tG\t.\t.\tVQSLOD=2\n";
+        assert!(cursor(&file, unsorted).at("chr1", 30).is_none());
+        let body = "chr1\t10\t.\tA\tC\t.\t.\tVQSLOD=1\n";
+        let mut recal = cursor(&file, body);
+        assert!(recal.at("chr1", 20).is_some());
+        assert!(recal.at("chr1", 10).is_none());
+        assert!(recal.at("chrUn", 10).is_none());
     }
 }
