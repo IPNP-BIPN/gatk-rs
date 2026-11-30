@@ -380,7 +380,7 @@ impl AnnotationEngine {
                     message,
                 })?;
             let sources: Vec<&VariantContext> = sources.iter().collect();
-            out = crate::variant_overlap::annotate(&sources, &out).map_err(|message| {
+            out = crate::variant_overlap::annotate(&sources, out).map_err(|message| {
                 EngineError::Runtime {
                     class: "java.lang.IllegalArgumentException".to_string(),
                     message,
@@ -570,17 +570,18 @@ fn annotate(
     use gatk_annotation as a;
     // `PedigreeAnnotation.getFounderGenotypes`: every genotype, or only the founders' when any.
     let founders = || {
-        let mut subset = vc.clone();
-        if !founder_ids.is_empty() {
-            subset.genotypes = htsjdk_vcf::genotypes_context::GenotypesContext::new(
-                vc.genotypes
-                    .iter()
-                    .filter(|g| founder_ids.contains(&g.sample_name))
-                    .cloned()
-                    .collect(),
-            );
+        if founder_ids.is_empty() {
+            return std::borrow::Cow::Borrowed(vc);
         }
-        subset
+        let mut subset = vc.clone();
+        subset.genotypes = htsjdk_vcf::genotypes_context::GenotypesContext::new(
+            vc.genotypes
+                .iter()
+                .filter(|g| founder_ids.contains(&g.sample_name))
+                .cloned()
+                .collect(),
+        );
+        std::borrow::Cow::Owned(subset)
     };
     let from_trait = |annotation: &dyn InfoFieldAnnotation| -> Vec<(String, Value)> {
         annotation
@@ -673,14 +674,14 @@ fn variant_subset_to_process(
     start: i64,
     variants: &[VariantContext],
     include_non_variants: bool,
-) -> Result<Vec<VariantContext>, EngineError> {
+) -> Result<&[VariantContext], EngineError> {
     if !include_non_variants {
-        return Ok(variants.to_vec());
+        return Ok(variants);
     }
     let matching: Vec<&VariantContext> = variants.iter().filter(|vc| vc.start == start).collect();
     match matching.len() {
-        0 => Ok(variants.to_vec()),
-        1 => Ok(vec![matching[0].clone()]),
+        0 => Ok(variants),
+        1 => Ok(std::slice::from_ref(matching[0])),
         _ => Err(EngineError::Runtime {
             class: "java.lang.IllegalStateException".to_string(),
             message: format!(
@@ -850,7 +851,7 @@ impl Engine<'_> {
         let merged = self
             .merger
             .merge(
-                &to_process,
+                to_process,
                 contig,
                 start,
                 Some(reference_base),
@@ -933,11 +934,12 @@ impl Engine<'_> {
                 let with_annotations =
                     self.annotations
                         .finalize_annotations(with_genotyping, &original, random)?;
-                let trimmed = crate::variant_trim::reverse_trim_alleles(&with_annotations)
-                    .map_err(|message| EngineError::Runtime {
+                let trimmed = crate::variant_trim::reverse_trim_alleles(with_annotations).map_err(
+                    |message| EngineError::Runtime {
                         class: "java.lang.IllegalStateException".to_string(),
                         message,
-                    })?;
+                    },
+                )?;
                 let genotypes =
                     self.subset_allele_specific_format_fields(&trimmed.genotypes, &relevant);
                 let mut out = trimmed;
