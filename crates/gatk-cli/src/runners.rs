@@ -3501,8 +3501,8 @@ pub fn check_reference_compatibility(parser: &Parser) -> Outcome {
 
 /// A feature file's text, decompressed when it is block compressed.
 ///
-/// The codec is chosen by the file's NAME, which is `FeatureManager`'s rule, and a name no codec
-/// claims is the refusal `IndexFeatureFile` gives.
+/// The codec is chosen as `FeatureManager` chooses it, by content for a VCF and by name for a BED,
+/// and a file no codec claims is the refusal `IndexFeatureFile` gives.
 fn feature_text(path: &str) -> Result<String, Thrown> {
     if gatk_tools::feature_codec::codec_for(path).is_none() {
         return Err(Thrown::user(
@@ -10560,8 +10560,8 @@ pub(crate) fn variant_resources(
 
 /// A `FeatureInput<VariantContext>`: the file's records and the samples its header declares.
 ///
-/// The codec is chosen by the file's NAME, which is `FeatureManager`'s rule, and a name no codec
-/// claims is the same refusal `IndexFeatureFile` gives.
+/// The codec is chosen as `FeatureManager` chooses it, by content for a VCF and by name for a BED,
+/// and a file no codec claims is the same refusal `IndexFeatureFile` gives.
 fn feature_variants(
     path: &str,
 ) -> Result<(Vec<htsjdk_vcf::variant::VariantContext>, Vec<String>), Thrown> {
