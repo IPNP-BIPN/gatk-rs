@@ -271,10 +271,15 @@ fn count_on_threads<R: std::borrow::Borrow<BamRecord> + Send>(
     // per worker filled round robin stalled the traversal on whichever lane was full.
     let (to_workers, batches) = mpsc::sync_channel::<Vec<Item<R>>>(2 * workers);
     let batches = std::sync::Mutex::new(batches);
+    // Counted batches come back to the traversal, which drops their reads and fills them again:
+    // reads made on this thread and freed on the workers, a few GB a second, left the freed pages
+    // resident (chr20's peak RSS went from 200 MB to 300-900 MB, varying with the load).
+    let (to_refill, emptied) = mpsc::channel::<Vec<Item<R>>>();
     let (counted, here) = std::thread::scope(|scope| {
         let batches = &batches;
         let lanes: Vec<_> = (0..workers)
             .map(|_| {
+                let to_refill = to_refill.clone();
                 scope.spawn(move || {
                     // Built from the arguments and header the engine above was built from, so it
                     // cannot fail where that one did not.
@@ -293,10 +298,10 @@ fn count_on_threads<R: std::borrow::Borrow<BamRecord> + Send>(
                     while let Some(items) = next() {
                         // After a failure the queue is still drained, so the traversal never
                         // blocks on it.
-                        if failed.is_some() {
-                            continue;
-                        }
-                        for (position, record, bases) in items {
+                        for (position, record, bases) in &items {
+                            if failed.is_some() {
+                                break;
+                            }
                             let record = record.borrow();
                             known_sites.overlapping(record, header, &mut overlapping);
                             if let Err(error) = engine.process_read_spans(
@@ -305,10 +310,11 @@ fn count_on_threads<R: std::borrow::Borrow<BamRecord> + Send>(
                                 &bases.view(),
                                 &overlapping,
                             ) {
-                                failed = Some((position, BaseRecalibratorError::Engine(error)));
-                                break;
+                                failed = Some((*position, BaseRecalibratorError::Engine(error)));
                             }
                         }
+                        // Refused only once the traversal is over and wants no more.
+                        let _ = to_refill.send(items);
                     }
                     (engine.counted(), failed)
                 })
@@ -337,7 +343,14 @@ fn count_on_threads<R: std::borrow::Borrow<BamRecord> + Send>(
             items.push((position, record, bases));
             if items.len() == batch {
                 // A send fails only if every worker panicked, which the join below reports.
-                let _ = to_workers.send(std::mem::replace(&mut items, Vec::with_capacity(batch)));
+                let refill = match emptied.try_recv() {
+                    Ok(mut counted) => {
+                        counted.clear();
+                        counted
+                    }
+                    Err(_) => Vec::with_capacity(batch),
+                };
+                let _ = to_workers.send(std::mem::replace(&mut items, refill));
             }
         }
         if !items.is_empty() {
