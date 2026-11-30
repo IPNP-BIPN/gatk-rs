@@ -592,6 +592,41 @@ impl Adj {
     }
 }
 
+/// A map keyed by contig, one slot per contig and strand: the per-walk visit data, which a
+/// `HashMap` spent most of `removeThinContigs` hashing.
+struct CtgMap<V> {
+    slots: Vec<Option<V>>,
+}
+
+impl<V> CtgMap<V> {
+    fn new(contigs: usize) -> Self {
+        CtgMap {
+            slots: std::iter::repeat_with(|| None).take(2 * contigs).collect(),
+        }
+    }
+    fn slot(contig: Ctg) -> usize {
+        2 * contig.index as usize + contig.rc as usize
+    }
+    fn contains_key(&self, contig: Ctg) -> bool {
+        self.get(contig).is_some()
+    }
+    fn get(&self, contig: Ctg) -> Option<&V> {
+        self.slots.get(Self::slot(contig)).and_then(Option::as_ref)
+    }
+    fn get_mut(&mut self, contig: Ctg) -> Option<&mut V> {
+        self.slots
+            .get_mut(Self::slot(contig))
+            .and_then(Option::as_mut)
+    }
+    fn insert(&mut self, contig: Ctg, value: V) {
+        let slot = Self::slot(contig);
+        if slot >= self.slots.len() {
+            self.slots.resize_with(slot + 1, || None);
+        }
+        self.slots[slot] = Some(value);
+    }
+}
+
 /// A `Contig`: a `ContigImpl`, or (`rc`) its `ContigRCImpl`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct Ctg {
@@ -1232,6 +1267,19 @@ impl Graph {
         }
     }
 
+    /// `list` without the copy.
+    fn view(&self, view: ListView) -> impl Iterator<Item = Ctg> + '_ {
+        let raw = self.raw(view);
+        let n = raw.len();
+        (0..n).map(move |i| {
+            if view.reflected {
+                raw[n - 1 - i].rc()
+            } else {
+                raw[i]
+            }
+        })
+    }
+
     fn list(&self, view: ListView) -> Vec<Ctg> {
         let raw = self.raw(view);
         if view.reflected {
@@ -1586,24 +1634,39 @@ impl Graph {
     ) -> Result<(), AssemblyError> {
         contigs.sort_by_key(|c| self.max_observations(*c));
         let mut next_visit = 0;
+        // GATK walks the whole graph again after each removal. Marks only ever turn on, and a
+        // component the removal did not touch walks exactly as before, so only the removed
+        // contig's components (both strands) are walked again. That needs every link to be
+        // mutual; if one is not, every walk is kept.
+        let incremental = self.links_mutual(contigs);
+        let mut component: CtgMap<i32> = CtgMap::new(self.contigs.len());
+        let mut touched: Option<[Option<i32>; 2]> = None;
         loop {
-            let mut cut_data: HashMap<Ctg, (i32, i32)> = HashMap::new();
+            let mut cut_data = CtgMap::new(self.contigs.len());
+            let mut roots: Vec<i32> = Vec::new();
+            let mut cuts: Vec<Ctg> = Vec::new();
             for &contig in contigs.iter() {
-                if cut_data.contains_key(&contig) {
+                if cut_data.contains_key(contig) {
                     continue;
                 }
+                if let Some(touched) = touched {
+                    if !touched.contains(&component.get(contig).copied()) {
+                        continue;
+                    }
+                }
                 next_visit += 1;
+                roots.push(next_visit);
                 cut_data.insert(contig, (next_visit, next_visit));
                 let mut children = 0;
                 for next in self.list(Graph::successors(contig)) {
-                    if !cut_data.contains_key(&next) {
-                        self.find_cuts(next, contig, &mut next_visit, &mut cut_data);
+                    if !cut_data.contains_key(next) {
+                        self.find_cuts(next, contig, &mut next_visit, &mut cut_data, &mut cuts);
                         children += 1;
                     }
                 }
                 for next in self.list(Graph::predecessors(contig)) {
-                    if !cut_data.contains_key(&next) {
-                        self.find_cuts(next, contig, &mut next_visit, &mut cut_data);
+                    if !cut_data.contains_key(next) {
+                        self.find_cuts(next, contig, &mut next_visit, &mut cut_data, &mut cuts);
                         children += 1;
                     }
                 }
@@ -1611,11 +1674,30 @@ impl Graph {
                     self.set_marked(contig, true);
                 }
             }
+            for cut in cuts {
+                self.set_marked(cut, true);
+            }
+            // A walk's visits run from its root's on: label each contig walked with that root.
+            for (slot, data) in cut_data.slots.iter().enumerate() {
+                if let Some((visit, _)) = data {
+                    let root = roots[roots.partition_point(|root| root <= visit) - 1];
+                    if slot >= component.slots.len() {
+                        component.slots.resize_with(slot + 1, || None);
+                    }
+                    component.slots[slot] = Some(root);
+                }
+            }
             let mut removed = false;
             for position in 0..contigs.len() {
                 let contig = contigs[position];
                 if self.max_observations(contig) < min_thin_observations && !self.is_marked(contig)
                 {
+                    if incremental {
+                        touched = Some([
+                            component.get(contig).copied(),
+                            component.get(contig.rc()).copied(),
+                        ]);
+                    }
                     self.unlink_contig(contig)?;
                     contigs.remove(position);
                     removed = true;
@@ -1630,37 +1712,52 @@ impl Graph {
         Ok(())
     }
 
+    /// Whether every successor link has its predecessor link back, and the reverse, so a walk
+    /// over both lists reaches the same contigs from any of them.
+    fn links_mutual(&self, contigs: &[Ctg]) -> bool {
+        contigs.iter().flat_map(|&c| [c, c.rc()]).all(|tig| {
+            self.list(Graph::successors(tig))
+                .into_iter()
+                .all(|next| self.list_contains(Graph::predecessors(next), tig))
+                && self
+                    .list(Graph::predecessors(tig))
+                    .into_iter()
+                    .all(|prev| self.list_contains(Graph::successors(prev), tig))
+        })
+    }
+
+    /// One walk of `findCuts`. It only reads the graph: the contigs it finds to be cuts go to
+    /// `cuts`, to be marked once the walk is done.
     fn find_cuts(
-        &mut self,
+        &self,
         contig: Ctg,
         parent: Ctg,
         next_visit: &mut i32,
-        cut_data: &mut HashMap<Ctg, (i32, i32)>,
+        cut_data: &mut CtgMap<(i32, i32)>,
+        cuts: &mut Vec<Ctg>,
     ) -> (i32, i32) {
         *next_visit += 1;
         let visit = *next_visit;
         let mut min_visit = visit;
         cut_data.insert(contig, (visit, visit));
-        let neighbours: Vec<Ctg> = self
-            .list(Graph::successors(contig))
-            .into_iter()
-            .chain(self.list(Graph::predecessors(contig)))
-            .collect();
+        let neighbours = self
+            .view(Graph::successors(contig))
+            .chain(self.view(Graph::predecessors(contig)));
         for next in neighbours {
             if next == parent {
                 continue;
             }
-            match cut_data.get(&next).copied() {
+            match cut_data.get(next).copied() {
                 Some((next_visit_num, _)) => {
                     min_visit = min_visit.min(next_visit_num);
                     cut_data.insert(contig, (visit, min_visit));
                 }
                 None => {
-                    let (_, next_min) = self.find_cuts(next, contig, next_visit, cut_data);
+                    let (_, next_min) = self.find_cuts(next, contig, next_visit, cut_data, cuts);
                     min_visit = min_visit.min(next_min);
                     cut_data.insert(contig, (visit, min_visit));
                     if next_min >= visit {
-                        self.set_marked(contig, true);
+                        cuts.push(contig);
                     }
                 }
             }
@@ -1771,10 +1868,10 @@ impl Graph {
             self.set_cycle_member(contig, false);
         }
         let mut deque: Vec<Ctg> = Vec::new();
-        let mut walk: HashMap<Ctg, (i32, i32)> = HashMap::new();
+        let mut walk = CtgMap::new(self.contigs.len());
         let mut next_visit = 0;
         for &contig in contigs {
-            if !walk.contains_key(&contig) {
+            if !walk.contains_key(contig) {
                 self.mark_cycles_recursion(contig, &mut deque, &mut next_visit, &mut walk);
             }
         }
@@ -1785,7 +1882,7 @@ impl Graph {
         contig: Ctg,
         deque: &mut Vec<Ctg>,
         next_visit: &mut i32,
-        walk: &mut HashMap<Ctg, (i32, i32)>,
+        walk: &mut CtgMap<(i32, i32)>,
     ) -> i32 {
         *next_visit += 1;
         let visit = *next_visit;
@@ -1793,7 +1890,7 @@ impl Graph {
         walk.insert(contig, (visit, visit));
         deque.push(contig);
         for successor in self.list(Graph::successors(contig)) {
-            match walk.get(&successor).copied() {
+            match walk.get(successor).copied() {
                 None => {
                     let recursion = self.mark_cycles_recursion(successor, deque, next_visit, walk);
                     min_visit = min_visit.min(recursion);
@@ -1802,21 +1899,21 @@ impl Graph {
                     min_visit = min_visit.min(successor_visit);
                 }
             }
-            let (own_visit, _) = walk[&contig];
+            let (own_visit, _) = *walk.get(contig).expect("walk data");
             walk.insert(contig, (own_visit, min_visit));
         }
-        let (own_visit, _) = walk[&contig];
+        let (own_visit, _) = *walk.get(contig).expect("walk data");
         if own_visit == min_visit {
             let mut tig = deque.pop().expect("a deque entry");
             if tig == contig {
-                let entry = walk.get_mut(&tig).expect("walk data");
+                let entry = walk.get_mut(tig).expect("walk data");
                 entry.0 = i32::MAX;
                 if self.list_contains(Graph::successors(tig), tig) {
                     self.set_cycle_member(tig, true);
                 }
             } else {
                 loop {
-                    walk.get_mut(&tig).expect("walk data").0 = i32::MAX;
+                    walk.get_mut(tig).expect("walk data").0 = i32::MAX;
                     self.set_cycle_member(tig, true);
                     if tig == contig {
                         break;
@@ -1848,28 +1945,6 @@ impl Graph {
             PathPart::Gap(sequence) => Graph::gap_last_call(sequence),
             PathPart::Contig { contig, stop, .. } => self.base_at(*contig, stop - 1),
         }
-    }
-
-    fn part_rc(&self, part: &PathPart) -> PathPart {
-        match part {
-            PathPart::Gap(sequence) => PathPart::Gap(reverse_complement_bases(sequence)),
-            PathPart::Contig {
-                contig,
-                start,
-                stop,
-            } => {
-                let rev_base = self.size(*contig) - KSIZE as i32 + 1;
-                PathPart::Contig {
-                    contig: contig.rc(),
-                    start: rev_base - stop,
-                    stop: rev_base - start,
-                }
-            }
-        }
-    }
-
-    fn path_rc(&self, path: &[PathPart]) -> Vec<PathPart> {
-        path.iter().rev().map(|part| self.part_rc(part)).collect()
     }
 
     fn zero_length_gap(&self, current: &PathPart) -> PathPart {
@@ -2202,6 +2277,8 @@ impl Graph {
         too_many: i32,
         map: &TransitMap,
     ) -> Result<Vec<Traversal>, TooComplex> {
+        // Only the contigs of each path and of its reverse complement are ever matched: list them once.
+        let paths = &path_contigs(paths);
         let mut set = TraversalSet::new(too_many);
         let mut list: Vec<Ctg> = Vec::new();
         for &contig in contigs {
@@ -2284,7 +2361,7 @@ impl Graph {
         contig: Ctg,
         predecessor: Ctg,
         list: &mut Vec<Ctg>,
-        paths: &[Vec<PathPart>],
+        paths: &PathContigs,
         map: &TransitMap,
         set: &mut TraversalSet,
     ) -> Result<(), TooComplex> {
@@ -2325,7 +2402,7 @@ impl Graph {
         &mut self,
         contig: Ctg,
         list: &mut Vec<Ctg>,
-        paths: &[Vec<PathPart>],
+        paths: &PathContigs,
         map: &TransitMap,
         set: &mut TraversalSet,
     ) -> Result<(), TooComplex> {
@@ -2387,18 +2464,20 @@ impl Graph {
         }
     }
 
-    fn find_longest_paths(&self, to_match: &[Ctg], paths: &[Vec<PathPart>]) -> Vec<Vec<Ctg>> {
+    /// `findLongestPaths`: each path, then its reverse complement, in order. A path without
+    /// `to_match[0]` cannot match, so only the paths holding it are tested.
+    fn find_longest_paths(&self, to_match: &[Ctg], paths: &PathContigs) -> Vec<Vec<Ctg>> {
         let mut longest: Vec<Vec<Ctg>> = Vec::new();
-        for path in paths {
-            self.test_path(path, to_match, &mut longest);
-            let rc = self.path_rc(path);
-            self.test_path(&rc, to_match, &mut longest);
+        let Some(holding) = to_match.first().and_then(|first| paths.holding.get(first)) else {
+            return longest;
+        };
+        for &index in holding {
+            self.test_path(&paths.contigs[index as usize], to_match, &mut longest);
         }
         longest
     }
 
-    fn test_path(&self, path: &[PathPart], to_match: &[Ctg], longest: &mut Vec<Vec<Ctg>>) {
-        let contigs: Vec<Option<Ctg>> = path.iter().map(PathPart::contig).collect();
+    fn test_path(&self, contigs: &[Option<Ctg>], to_match: &[Ctg], longest: &mut Vec<Vec<Ctg>>) {
         let want: Vec<Option<Ctg>> = to_match.iter().copied().map(Some).collect();
         let found = if want.len() > contigs.len() {
             None
@@ -2817,6 +2896,34 @@ fn add_sub_path(sub: Vec<Ctg>, longest: &mut Vec<Vec<Ctg>>) {
 
 fn is_prefix(first: &[Ctg], second: &[Ctg]) -> bool {
     first.len() <= second.len() && first == &second[..first.len()]
+}
+
+/// Each path's contigs (`None` for a gap), then those of its reverse complement (`pathRC`), and
+/// for each contig the paths holding it, in that order.
+struct PathContigs {
+    contigs: Vec<Vec<Option<Ctg>>>,
+    holding: HashMap<Ctg, Vec<u32>>,
+}
+
+fn path_contigs(paths: &[Vec<PathPart>]) -> PathContigs {
+    let contigs: Vec<Vec<Option<Ctg>>> = paths
+        .iter()
+        .flat_map(|path| {
+            let forward: Vec<Option<Ctg>> = path.iter().map(PathPart::contig).collect();
+            let reverse = forward.iter().rev().map(|tig| tig.map(Ctg::rc)).collect();
+            [forward, reverse]
+        })
+        .collect();
+    let mut holding: HashMap<Ctg, Vec<u32>> = HashMap::new();
+    for (index, path) in contigs.iter().enumerate() {
+        for tig in path.iter().flatten() {
+            let list = holding.entry(*tig).or_default();
+            if list.last() != Some(&(index as u32)) {
+                list.push(index as u32);
+            }
+        }
+    }
+    PathContigs { contigs, holding }
 }
 
 fn traversal_rc(traversal: &[Ctg]) -> Traversal {

@@ -27300,8 +27300,17 @@ pub fn local_assembler(parser: &Parser) -> Outcome {
         .iter()
         .map(|interval| interval.end - interval.start + 1)
         .sum();
-    let assembly = la::assemble(&reads, region_size, &settings)
-        .map_err(|error| Thrown::non_user(error.class, error.message))?;
+    // The graph walks recurse once per contig (GATK runs them on the JVM's -Xss stack); a
+    // megabase overflows the 8 MiB main thread, so they get a 1 GiB stack, reserved, not touched.
+    let assembly = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(1 << 30)
+            .spawn_scoped(scope, || la::assemble(&reads, region_size, &settings))
+            .expect("spawn the assembly thread")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+    .map_err(|error| Thrown::non_user(error.class, error.message))?;
 
     // `onTraversalSuccess` defaults both paths to the assembly's name, gzipped.
     let gfa_path =
