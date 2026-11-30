@@ -826,6 +826,15 @@ pub fn prepare_region(
                     other => calling(format!("{other:?}")),
                 })?
         }
+        // Without stepwise filtering nothing scores the reads again, so the likelihoods keep them.
+        (_, None) => first_engine
+            .compute_read_likelihoods_owned(
+                &haplotypes,
+                context.header,
+                context.samples,
+                std::mem::take(&mut reads),
+            )
+            .map_err(calling)?,
         _ => first_engine
             .compute_read_likelihoods(&haplotypes, context.header, context.samples, &reads)
             .map_err(calling)?,

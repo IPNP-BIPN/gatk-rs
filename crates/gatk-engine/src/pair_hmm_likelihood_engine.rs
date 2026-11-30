@@ -278,6 +278,17 @@ impl PairHmmLikelihoodEngine {
         samples: &[String],
         reads: &[Vec<BamRecord>],
     ) -> Result<AlleleLikelihoods<BamRecord, Haplotype>, LikelihoodEngineError> {
+        self.compute_read_likelihoods_owned(haplotypes, samples, reads.to_vec())
+    }
+
+    /// [`Self::compute_read_likelihoods`], the result keeping the reads it is given rather than
+    /// copies of them.
+    pub fn compute_read_likelihoods_owned(
+        &self,
+        haplotypes: &[Haplotype],
+        samples: &[String],
+        reads: Vec<Vec<BamRecord>>,
+    ) -> Result<AlleleLikelihoods<BamRecord, Haplotype>, LikelihoodEngineError> {
         // `initializePairHMM`: refused for haplotypes with no bases, before any read is looked at.
         let haplotype_max_length = haplotypes
             .iter()
@@ -293,7 +304,7 @@ impl PairHmmLikelihoodEngine {
         // The length of each read's `HMMQuals`, which the fixed threshold reads, and the qualities,
         // which the dynamic one reads.
         let mut hmm_qualities: Vec<Vec<Vec<u8>>> = Vec::with_capacity(samples.len());
-        for sample_reads in reads {
+        for sample_reads in &reads {
             let processed = self.modify_read_qualities(sample_reads)?;
             Self::print_processed(&processed, sample_reads, None);
             let mut sample_values = vec![vec![0.0; processed.len()]; haplotypes.len()];
@@ -400,7 +411,7 @@ impl PairHmmLikelihoodEngine {
         let mut result = AlleleLikelihoods::new(
             SampleList::new(samples),
             AlleleList::new(haplotypes),
-            reads.to_vec(),
+            reads,
             values,
         )
         .map_err(LikelihoodEngineError::Likelihoods)?;
