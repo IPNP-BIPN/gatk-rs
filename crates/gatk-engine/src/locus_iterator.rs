@@ -135,6 +135,8 @@ pub struct Contexts<'a, 'h> {
     contig: Option<(i32, std::sync::Arc<str>)>,
     /// A pileup's element list handed back by [`Self::recycle`], filled again for the next locus.
     spare: Vec<PileupElement<'a>>,
+    /// The contig name of a context handed back, given to the next context on that contig.
+    spare_contig: String,
 }
 
 impl<'a, 'h> Contexts<'a, 'h> {
@@ -157,6 +159,7 @@ impl<'a, 'h> Contexts<'a, 'h> {
             failed: false,
             contig: None,
             spare: Vec::new(),
+            spare_contig: String::new(),
         }
     }
 
@@ -166,6 +169,7 @@ impl<'a, 'h> Contexts<'a, 'h> {
         let mut elements = context.pileup.elements;
         elements.clear();
         self.spare = elements;
+        self.spare_contig = context.contig;
     }
 
     fn step(&mut self) -> Result<Option<AlignmentContext<'a>>, ReadStateError> {
@@ -239,8 +243,13 @@ impl<'a, 'h> Contexts<'a, 'h> {
                     }
                 };
                 let pileup = ReadPileup::shared(contig.clone(), position, elements);
+                let name = if *self.spare_contig == *contig {
+                    std::mem::take(&mut self.spare_contig)
+                } else {
+                    contig.to_string()
+                };
                 return Ok(Some(AlignmentContext {
-                    contig: contig.to_string(),
+                    contig: name,
                     position,
                     pileup,
                 }));
