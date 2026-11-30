@@ -31,7 +31,7 @@ use htsjdk_bam::record::BamRecord;
 use htsjdk_vcf::variant::VariantContext;
 
 use crate::ramp_files::{OnRamp, OnRampType};
-use crate::reference_confidence_model::calculate_ref_confidence;
+use crate::reference_confidence_model::{calculate_ref_confidence_records, RefRecord};
 
 use crate::genotyping_engine::GenotypingEngine;
 use crate::hc_genotyping::{
@@ -169,11 +169,24 @@ fn unclipped_read_length(read: &BamRecord) -> i32 {
 
 /// `HaplotypeCallerEngine.callRegion` without reference confidence: the region's calls.
 pub fn call_region(
-    mut region: AssemblyRegion,
+    region: AssemblyRegion,
     context: &CallRegionContext<'_>,
     engine: &mut GenotypingEngine,
     annotator: Option<CallAnnotator<'_>>,
 ) -> Result<Vec<VariantContext>, RegionAssemblyError> {
+    Ok(call_region_records(region, context, engine, annotator)?
+        .into_iter()
+        .map(RefRecord::into_variant_context)
+        .collect())
+}
+
+/// [`call_region`], its hom-ref sites left as [`RefRecord::Site`] for the GVCF block combiner.
+pub fn call_region_records(
+    mut region: AssemblyRegion,
+    context: &CallRegionContext<'_>,
+    engine: &mut GenotypingEngine,
+    annotator: Option<CallAnnotator<'_>>,
+) -> Result<Vec<RefRecord>, RegionAssemblyError> {
     let calling = |e: String| RegionAssemblyError::Calling(e);
     // `referenceModelForNoVariation` answers nothing outside reference-confidence mode.
     // `--just-determine-active-regions`: both engines leave before anything.
@@ -1075,7 +1088,7 @@ fn finish_region(
     suspicious: &std::collections::BTreeSet<i32>,
     pre_filtering: Option<(&AlleleLikelihoods<BamRecord, Haplotype>, &[Haplotype])>,
     given: &[gatk_engine::event_map::Event],
-) -> Result<Vec<VariantContext>, RegionAssemblyError> {
+) -> Result<Vec<RefRecord>, RegionAssemblyError> {
     let calling = |e: String| RegionAssemblyError::Calling(e);
     // `genotype()`'s `filterNonPassingReads`, in the ramped engine: after the likelihoods.
     use gatk_engine::genotyper_debug as debugger;
@@ -1134,7 +1147,7 @@ fn finish_region(
             .map_err(calling)?;
     }
     if !context.genotyping.emit_reference_confidence {
-        return Ok(calls);
+        return Ok(calls.into_iter().map(RefRecord::Call).collect());
     }
 
     // `containsCalls`: a genotype with any allele called.
@@ -1173,7 +1186,7 @@ fn finish_region(
         ));
     }
     result.extend(
-        calculate_ref_confidence(
+        calculate_ref_confidence_records(
             &reference_haplotype.bases(),
             genotyping_region.span(),
             genotyping_region.padded_span().start,
@@ -1205,7 +1218,7 @@ fn reference_model_for_no_variation(
     mut region: AssemblyRegion,
     needs_to_be_finalized: bool,
     context: &CallRegionContext<'_>,
-) -> Result<Vec<VariantContext>, RegionAssemblyError> {
+) -> Result<Vec<RefRecord>, RegionAssemblyError> {
     if !context.genotyping.emit_reference_confidence {
         return Ok(Vec::new());
     }
@@ -1243,7 +1256,7 @@ fn reference_model_for_no_variation(
             gatk_engine::read_group::attribute(read, context.header, "SM") == Some(sample.as_str())
         })
         .collect();
-    calculate_ref_confidence(
+    calculate_ref_confidence_records(
         ref_bases,
         region.span(),
         padded.start,

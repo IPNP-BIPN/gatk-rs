@@ -37,7 +37,7 @@ use crate::genotyping_engine::{Configuration, GenotypePriors, GenotypingEngine};
 use crate::haplotype_caller_engine::{ActiveRegionEvaluator, ActivityType, IsActiveArguments};
 use crate::hc_genotyping::{CallAnnotator, HcGenotypingArguments};
 use crate::hc_region::{
-    assembler_from, call_region, AssemblerArguments, CallRegionContext, RegionAssemblyArguments,
+    assembler_from, call_region_records, AssemblerArguments, CallRegionContext, RegionAssemblyArguments,
     RegionAssemblyError,
 };
 use crate::variant_annotator_engine::Engine as AnnotatorEngine;
@@ -123,7 +123,7 @@ pub struct HaplotypeCallerError {
     /// The calls of the regions before the failing one. The reference has already handed them to
     /// its writer, and closes it in a `finally`, so an error the writer raises over them is the
     /// one the run reports.
-    pub calls_before: Vec<VariantContext>,
+    pub calls_before: Vec<crate::reference_confidence_model::RefRecord>,
     /// Raised as the engine is built, before the VCF writer exists: nothing is written.
     pub at_startup: bool,
 }
@@ -236,6 +236,37 @@ pub fn call_variants(
         &std::cell::RefCell<crate::assembly_variants_out::AssemblyVariantsOut>,
     >,
 ) -> Result<Vec<VariantContext>, HaplotypeCallerError> {
+    Ok(call_variant_records(
+        reads,
+        header,
+        intervals,
+        arguments,
+        annotator,
+        contig_bases,
+        random,
+        assembly_variants,
+    )?
+    .into_iter()
+    .map(crate::reference_confidence_model::RefRecord::into_variant_context)
+    .collect())
+}
+
+/// [`call_variants`], its hom-ref sites left as
+/// [`RefRecord::Site`](crate::reference_confidence_model::RefRecord::Site) for the GVCF block
+/// combiner.
+#[allow(clippy::too_many_arguments)]
+pub fn call_variant_records(
+    reads: &[BamRecord],
+    header: &SamHeader,
+    intervals: &[SimpleInterval],
+    arguments: &HaplotypeCallerArguments,
+    annotator: &AnnotatorEngine,
+    contig_bases: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
+    random: &mut JavaRandom,
+    assembly_variants: Option<
+        &std::cell::RefCell<crate::assembly_variants_out::AssemblyVariantsOut>,
+    >,
+) -> Result<Vec<crate::reference_confidence_model::RefRecord>, HaplotypeCallerError> {
     // `HaplotypeCallerGenotypingDebugger.initialize`, as the engine starts: its stream is never
     // closed, but writes through, so the file holds what was printed before any failure.
     let _genotyper_debug = arguments
@@ -370,7 +401,7 @@ fn call_variants_into(
     >,
     alm: Option<&std::cell::RefCell<crate::allele_likelihood_writer::AlleleLikelihoodWriter>>,
     assembly_state: Option<&std::cell::RefCell<String>>,
-    calls: &mut Vec<VariantContext>,
+    calls: &mut Vec<crate::reference_confidence_model::RefRecord>,
 ) -> Result<(), HaplotypeCallerError> {
     let header_samples = samples_from_header(header);
     let partition: Vec<Option<String>> = header_samples.iter().cloned().map(Some).collect();
@@ -724,7 +755,7 @@ fn call_variants_into(
                     .expect("an engine per custom ploidy"),
                 None => &mut engine,
             };
-            let region_calls = call_region(
+            let region_calls = call_region_records(
                 traversed.region,
                 &context,
                 local_engine,
