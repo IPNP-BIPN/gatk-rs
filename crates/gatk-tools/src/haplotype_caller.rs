@@ -38,6 +38,7 @@ use htsjdk_vcf::variant::VariantContext;
 use crate::genotyping_engine::{Configuration, GenotypePriors, GenotypingEngine};
 use crate::haplotype_caller_engine::{ActiveRegionEvaluator, ActivityType, IsActiveArguments};
 use crate::hc_genotyping::{CallAnnotator, HcGenotypingArguments};
+use crate::reference_confidence_model::RefRecord;
 use crate::hc_region::{
     assembler_from, genotype_region, prepare_region, AssemblerArguments, CallRegionContext,
     RegionAssemblyArguments, RegionAssemblyError,
@@ -256,7 +257,9 @@ pub fn call_variants(
         contig_bases,
         random,
         assembly_variants,
-        &mut |region_calls| calls.extend(region_calls),
+        &mut |region_calls| {
+            calls.extend(region_calls.into_iter().map(RefRecord::into_variant_context))
+        },
     );
     match outcome {
         Ok(()) => Ok(calls),
@@ -271,7 +274,8 @@ pub fn call_variants(
 
 /// [`call_variants`], handing each region's calls to `sink` as they are made, so that a writer
 /// can take them without the run's calls ever being held together (#1452). The error's
-/// `calls_before` is empty: the sink has had them.
+/// `calls_before` is empty: the sink has had them. Hom-ref sites come as [`RefRecord::Site`], for
+/// the GVCF block combiner to fold without building their records.
 #[allow(clippy::too_many_arguments)]
 pub fn call_variants_to(
     reads: &WalkerReads<'_>,
@@ -282,7 +286,7 @@ pub fn call_variants_to(
     contig_bases: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
     random: &mut JavaRandom,
     assembly_variants: Option<&std::sync::Mutex<crate::assembly_variants_out::AssemblyVariantsOut>>,
-    sink: &mut dyn FnMut(Vec<VariantContext>),
+    sink: &mut dyn FnMut(Vec<RefRecord>),
 ) -> Result<(), HaplotypeCallerError> {
     // `HaplotypeCallerGenotypingDebugger.initialize`, as the engine starts: its stream is never
     // closed, but writes through, so the file holds what was printed before any failure.
@@ -405,7 +409,7 @@ fn call_variants_into(
     assembly_variants: Option<&std::sync::Mutex<crate::assembly_variants_out::AssemblyVariantsOut>>,
     alm: Option<&std::sync::Mutex<crate::allele_likelihood_writer::AlleleLikelihoodWriter>>,
     assembly_state: Option<&std::sync::Mutex<String>>,
-    calls: &mut dyn FnMut(Vec<VariantContext>),
+    calls: &mut dyn FnMut(Vec<RefRecord>),
 ) -> Result<(), HaplotypeCallerError> {
     let header_samples = samples_from_header(header);
     let partition: Vec<Option<String>> = header_samples.iter().cloned().map(Some).collect();
