@@ -592,6 +592,77 @@ impl Adj {
     }
 }
 
+/// Every contig's neighbour list as `findCuts` reads it, packed by slot (`CtgMap::slot`), and
+/// the contigs `removeThinContigs` has unlinked since.
+struct Links {
+    start: Vec<u32>,
+    next: Vec<u32>,
+    dead: Vec<bool>,
+}
+
+impl Links {
+    fn range(&self, slot: usize) -> std::ops::Range<usize> {
+        self.start[slot] as usize..self.start[slot + 1] as usize
+    }
+    fn live(&self, slot: usize) -> impl Iterator<Item = usize> + '_ {
+        self.next[self.range(slot)]
+            .iter()
+            .map(|&n| n as usize)
+            .filter(|&n| !self.dead[n])
+    }
+}
+
+fn slot_ctg(slot: usize) -> Ctg {
+    Ctg {
+        index: (slot / 2) as u32,
+        rc: slot % 2 == 1,
+    }
+}
+
+/// `findCuts`' state: GATK's int visit counter, and per slot the pass that last visited it
+/// (`DEAD` once unlinked) with its visit number, side by side for the walk's sake.
+struct CutWalk {
+    next_visit: i32,
+    pass: u32,
+    state: Vec<(u32, i32)>,
+    walked: Vec<usize>,
+    cuts: Vec<usize>,
+}
+
+const DEAD: u32 = u32::MAX;
+
+impl CutWalk {
+    fn enter(&mut self, slot: usize) -> i32 {
+        self.next_visit = self.next_visit.wrapping_add(1);
+        self.state[slot] = (self.pass, self.next_visit);
+        self.walked.push(slot);
+        self.next_visit
+    }
+
+    /// `findCuts`: the lowest visit reachable from `slot`'s subtree; cuts go to `self.cuts`.
+    fn cuts_from(&mut self, links: &Links, slot: usize, parent: usize) -> i32 {
+        let visit = self.enter(slot);
+        let mut min_visit = visit;
+        for at in links.range(slot) {
+            let next = links.next[at] as usize;
+            let (pass, next_visit) = self.state[next];
+            if pass == DEAD || next == parent {
+                continue;
+            }
+            if pass == self.pass {
+                min_visit = min_visit.min(next_visit);
+            } else {
+                let next_min = self.cuts_from(links, next, slot);
+                min_visit = min_visit.min(next_min);
+                if next_min >= visit {
+                    self.cuts.push(slot);
+                }
+            }
+        }
+        min_visit
+    }
+}
+
 /// A map keyed by contig, one slot per contig and strand: the per-walk visit data, which a
 /// `HashMap` spent most of `removeThinContigs` hashing.
 struct CtgMap<V> {
@@ -1633,72 +1704,99 @@ impl Graph {
         min_thin_observations: i32,
     ) -> Result<(), AssemblyError> {
         contigs.sort_by_key(|c| self.max_observations(*c));
-        let mut next_visit = 0;
         // GATK walks the whole graph again after each removal. Marks only ever turn on, and a
         // component the removal did not touch walks exactly as before, so only the removed
-        // contig's components (both strands) are walked again. That needs every link to be
-        // mutual; if one is not, every walk is kept.
+        // contig's components (both strands) are walked again; a skipped walk still advances
+        // the visit counter by its size, so the numbers (and their int overflow) stay GATK's.
+        // That needs every link to be mutual; if one is not, every walk is kept.
         let incremental = self.links_mutual(contigs);
-        let mut component: CtgMap<i32> = CtgMap::new(self.contigs.len());
-        let mut touched: Option<[Option<i32>; 2]> = None;
+        let mut links = self.links();
+        let mut walk = CutWalk {
+            next_visit: 0,
+            pass: 0,
+            state: vec![(0, 0); links.dead.len()],
+            walked: Vec::new(),
+            cuts: Vec::new(),
+        };
+        // The walk (1-based; 0 for none) that last reached each slot, and each walk's size.
+        let mut walk_of: Vec<u32> = vec![0; links.dead.len()];
+        let mut walk_size: Vec<u32> = vec![0];
+        let mut walk_pass: Vec<u32> = vec![0];
+        let mut touched: Option<[u32; 2]> = None;
         loop {
-            let mut cut_data = CtgMap::new(self.contigs.len());
-            let mut roots: Vec<i32> = Vec::new();
-            let mut cuts: Vec<Ctg> = Vec::new();
+            walk.pass += 1;
             for &contig in contigs.iter() {
-                if cut_data.contains_key(contig) {
+                let slot = CtgMap::<()>::slot(contig);
+                if walk.state[slot].0 == walk.pass {
                     continue;
                 }
                 if let Some(touched) = touched {
-                    if !touched.contains(&component.get(contig).copied()) {
+                    let earlier = walk_of[slot] as usize;
+                    if !touched.contains(&walk_of[slot]) {
+                        if walk_pass[earlier] != walk.pass {
+                            walk_pass[earlier] = walk.pass;
+                            walk.next_visit =
+                                walk.next_visit.wrapping_add(walk_size[earlier] as i32);
+                        }
                         continue;
                     }
                 }
-                next_visit += 1;
-                roots.push(next_visit);
-                cut_data.insert(contig, (next_visit, next_visit));
+                walk.walked.clear();
+                walk.enter(slot);
                 let mut children = 0;
-                for next in self.list(Graph::successors(contig)) {
-                    if !cut_data.contains_key(next) {
-                        self.find_cuts(next, contig, &mut next_visit, &mut cut_data, &mut cuts);
-                        children += 1;
-                    }
-                }
-                for next in self.list(Graph::predecessors(contig)) {
-                    if !cut_data.contains_key(next) {
-                        self.find_cuts(next, contig, &mut next_visit, &mut cut_data, &mut cuts);
+                for at in links.range(slot) {
+                    let next = links.next[at] as usize;
+                    if !links.dead[next] && walk.state[next].0 != walk.pass {
+                        walk.cuts_from(&links, next, slot);
                         children += 1;
                     }
                 }
                 if children >= 2 {
                     self.set_marked(contig, true);
                 }
-            }
-            for cut in cuts {
-                self.set_marked(cut, true);
-            }
-            // A walk's visits run from its root's on: label each contig walked with that root.
-            for (slot, data) in cut_data.slots.iter().enumerate() {
-                if let Some((visit, _)) = data {
-                    let root = roots[roots.partition_point(|root| root <= visit) - 1];
-                    if slot >= component.slots.len() {
-                        component.slots.resize_with(slot + 1, || None);
-                    }
-                    component.slots[slot] = Some(root);
+                let id = walk_size.len() as u32;
+                walk_size.push(walk.walked.len() as u32);
+                walk_pass.push(walk.pass);
+                for &walked in &walk.walked {
+                    walk_of[walked] = id;
                 }
+            }
+            for cut in walk.cuts.drain(..) {
+                self.set_marked(slot_ctg(cut), true);
             }
             let mut removed = false;
             for position in 0..contigs.len() {
                 let contig = contigs[position];
                 if self.max_observations(contig) < min_thin_observations && !self.is_marked(contig)
                 {
+                    let (forward, reverse) =
+                        (CtgMap::<()>::slot(contig), CtgMap::<()>::slot(contig.rc()));
                     if incremental {
-                        touched = Some([
-                            component.get(contig).copied(),
-                            component.get(contig.rc()).copied(),
-                        ]);
+                        touched = Some([walk_of[forward], walk_of[reverse]]);
                     }
+                    let neighbours: Vec<usize> = links
+                        .range(forward)
+                        .chain(links.range(reverse))
+                        .map(|at| links.next[at] as usize)
+                        .collect();
                     self.unlink_contig(contig)?;
+                    links.dead[forward] = true;
+                    links.dead[reverse] = true;
+                    walk.state[forward].0 = DEAD;
+                    walk.state[reverse].0 = DEAD;
+                    // The packed lists stand for the graph's only while each neighbour's list
+                    // lost exactly the removed contig; if not, pack them again from the graph.
+                    let stale = neighbours
+                        .iter()
+                        .any(|&n| !links.dead[n] && !self.neighbours(n).eq(links.live(n)));
+                    if stale {
+                        links = self.links();
+                        for state in &mut walk.state {
+                            if state.0 == DEAD {
+                                state.0 = 0;
+                            }
+                        }
+                    }
                     contigs.remove(position);
                     removed = true;
                     break;
@@ -1710,6 +1808,30 @@ impl Graph {
         }
         contigs.sort_by_key(|c| self.id(*c));
         Ok(())
+    }
+
+    /// The neighbours `findCuts` walks from a slot: its successors, then its predecessors.
+    fn neighbours(&self, slot: usize) -> impl Iterator<Item = usize> + '_ {
+        let contig = slot_ctg(slot);
+        self.view(Graph::successors(contig))
+            .chain(self.view(Graph::predecessors(contig)))
+            .map(CtgMap::<()>::slot)
+    }
+
+    fn links(&self) -> Links {
+        let slots = 2 * self.contigs.len();
+        let mut start = Vec::with_capacity(slots + 1);
+        let mut next = Vec::new();
+        start.push(0);
+        for slot in 0..slots {
+            next.extend(self.neighbours(slot).map(|n| n as u32));
+            start.push(next.len() as u32);
+        }
+        Links {
+            start,
+            next,
+            dead: vec![false; slots],
+        }
     }
 
     /// Whether every successor link has its predecessor link back, and the reverse, so a walk
@@ -1724,45 +1846,6 @@ impl Graph {
                     .into_iter()
                     .all(|prev| self.list_contains(Graph::successors(prev), tig))
         })
-    }
-
-    /// One walk of `findCuts`. It only reads the graph: the contigs it finds to be cuts go to
-    /// `cuts`, to be marked once the walk is done.
-    fn find_cuts(
-        &self,
-        contig: Ctg,
-        parent: Ctg,
-        next_visit: &mut i32,
-        cut_data: &mut CtgMap<(i32, i32)>,
-        cuts: &mut Vec<Ctg>,
-    ) -> (i32, i32) {
-        *next_visit += 1;
-        let visit = *next_visit;
-        let mut min_visit = visit;
-        cut_data.insert(contig, (visit, visit));
-        let neighbours = self
-            .view(Graph::successors(contig))
-            .chain(self.view(Graph::predecessors(contig)));
-        for next in neighbours {
-            if next == parent {
-                continue;
-            }
-            match cut_data.get(next).copied() {
-                Some((next_visit_num, _)) => {
-                    min_visit = min_visit.min(next_visit_num);
-                    cut_data.insert(contig, (visit, min_visit));
-                }
-                None => {
-                    let (_, next_min) = self.find_cuts(next, contig, next_visit, cut_data, cuts);
-                    min_visit = min_visit.min(next_min);
-                    cut_data.insert(contig, (visit, min_visit));
-                    if next_min >= visit {
-                        cuts.push(contig);
-                    }
-                }
-            }
-        }
-        (visit, min_visit)
     }
 
     /// `unlinkContig`.
@@ -2488,7 +2571,7 @@ impl Graph {
         if let Some(match_index) = found {
             let suffix = match_index + want.len();
             if suffix < contigs.len() {
-                let sub = self.extract_sub_path(&contigs, suffix);
+                let sub = self.extract_sub_path(contigs, suffix);
                 add_sub_path(sub, longest);
             }
         }
@@ -3407,6 +3490,39 @@ fn trim_clips(fwd: &mut BamRecord, rev: &mut BamRecord) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_walk_finds_the_cut_and_skips_an_unlinked_slot() {
+        // 0 - 2 - 4, plus 6 linked to 2 but unlinked: 2 is the only cut once 6 is dead.
+        let adjacency: [&[u32]; 8] = [&[2], &[], &[0, 4, 6], &[], &[2], &[], &[2], &[]];
+        let mut start = vec![0u32];
+        let mut next = Vec::new();
+        for list in adjacency {
+            next.extend_from_slice(list);
+            start.push(next.len() as u32);
+        }
+        let mut links = Links {
+            start,
+            next,
+            dead: vec![false; 8],
+        };
+        links.dead[6] = true;
+        let mut walk = CutWalk {
+            next_visit: i32::MAX - 1,
+            pass: 1,
+            state: vec![(0, 0); 8],
+            walked: Vec::new(),
+            cuts: Vec::new(),
+        };
+        walk.state[6].0 = DEAD;
+        walk.enter(0);
+        walk.cuts_from(&links, 2, 0);
+        assert_eq!(walk.cuts, vec![2]);
+        assert_eq!(walk.walked, vec![0, 2, 4]);
+        // GATK's int counter wraps past i32::MAX.
+        assert_eq!(walk.next_visit, i32::MIN + 1);
+        assert_eq!(links.live(2).collect::<Vec<_>>(), vec![0, 4]);
+    }
 
     #[test]
     fn reverse_complement_matches_the_table() {
