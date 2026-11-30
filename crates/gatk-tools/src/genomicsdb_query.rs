@@ -584,11 +584,11 @@ impl Workspace {
         out: &mut String,
         flush: &mut dyn FnMut(&mut String) -> Result<(), Reason>,
     ) -> Result<(), Reason> {
-        let schema = read_schema(&array.path.join("__array_schema.tdb"))?;
+        let (schema, capacity) = read_schema(&array.path.join("__array_schema.tdb"))?;
         let config = QueryConfig::new(self, &schema)?;
         let contig = self.contig(&array.contig)?;
-        let mut cells = Cells::open(&array.path, &schema, &config)?;
         let column_begin = contig.offset + begin - 1;
+        let mut cells = Cells::open(&array.path, &schema, &config, column_begin, capacity)?;
         let column_end = contig.offset + end.min(contig.length) - 1;
         let mut operator = Operator::new(self, &config, options, contig, reference);
         scan(
@@ -607,7 +607,7 @@ impl Workspace {
     /// prints it, `#CHROM` line included.
     pub fn header(&self) -> Result<String, Reason> {
         let array = self.arrays.first().ok_or("the workspace has no arrays.")?;
-        let schema = read_schema(&array.path.join("__array_schema.tdb"))?;
+        let (schema, _) = read_schema(&array.path.join("__array_schema.tdb"))?;
         let config = QueryConfig::new(self, &schema)?;
         let mut lines: Vec<String> = Vec::new();
         let fileformat = self
@@ -796,8 +796,8 @@ impl ByteReader<'_> {
     }
 }
 
-/// `ArraySchema::deserialize`, keeping the attributes.
-fn read_schema(path: &Path) -> Result<Vec<SchemaAttribute>, Reason> {
+/// `ArraySchema::deserialize`, keeping the attributes and the tile capacity.
+fn read_schema(path: &Path) -> Result<(Vec<SchemaAttribute>, u64), Reason> {
     let bytes = fs::read(path).map_err(|_| "an array has no readable schema.".to_string())?;
     let mut reader = ByteReader {
         bytes: &bytes,
@@ -810,7 +810,8 @@ fn read_schema(path: &Path) -> Result<Vec<SchemaAttribute>, Reason> {
     }
     reader.string()?;
     reader.string()?;
-    reader.take(3 + 8)?;
+    reader.take(3)?;
+    let capacity = u64::from_le_bytes(reader.take(8)?.try_into().expect("eight bytes"));
     let count = reader.i32()?.max(0) as usize;
     let names = (0..count)
         .map(|_| reader.string())
@@ -835,7 +836,7 @@ fn read_schema(path: &Path) -> Result<Vec<SchemaAttribute>, Reason> {
                 .into(),
         );
     }
-    Ok(names
+    let attributes = names
         .into_iter()
         .zip(types)
         .zip(values)
@@ -844,7 +845,96 @@ fn read_schema(path: &Path) -> Result<Vec<SchemaAttribute>, Reason> {
             cell_type,
             values,
         })
-        .collect())
+        .collect();
+    Ok((attributes, capacity))
+}
+
+/// Where tile `tile` starts in each attribute's file, then in the coordinates', and in each
+/// variable-length attribute's data file (zero for a fixed-length one).
+struct TileStart {
+    tile: u64,
+    offsets: Vec<u64>,
+    var_offsets: Vec<u64>,
+}
+
+fn book_i64(input: &mut impl std::io::Read) -> Result<i64, Reason> {
+    let mut bytes = [0u8; 8];
+    input
+        .read_exact(&mut bytes)
+        .map_err(|_| "an array's book-keeping is shorter than TileDB writes it.".to_string())?;
+    Ok(i64::from_le_bytes(bytes))
+}
+
+fn book_skip(input: &mut impl std::io::Read, count: i64) -> Result<(), Reason> {
+    let count = count.max(0) as u64;
+    let skipped = std::io::copy(
+        &mut std::io::Read::take(&mut *input, count),
+        &mut std::io::sink(),
+    )
+    .map_err(|_| "an array's book-keeping cannot be read.".to_string())?;
+    if skipped < count {
+        return Err("an array's book-keeping is shorter than TileDB writes it.".into());
+    }
+    Ok(())
+}
+
+/// The fragment's first tile whose last cell is at or past column `begin`, from its
+/// book-keeping (`BookKeeping::load`'s layout), or `None` when that is the first tile: the cells
+/// before it are all before `begin`, which a query never looks at, so it need not inflate them.
+fn tile_start(fragment: &Path, attributes: usize, begin: i64) -> Result<Option<TileStart>, Reason> {
+    let path = fragment.join("__book_keeping.tdb.gz");
+    let file = fs::File::open(&path).map_err(|_| format!("{} cannot be read.", path.display()))?;
+    // Streamed: a whole contig's book-keeping is a quarter gigabyte inflated.
+    let mut input =
+        std::io::BufReader::with_capacity(1 << 16, flate2::read::MultiGzDecoder::new(file));
+    let input = &mut input;
+    let domain = book_i64(input)?;
+    book_skip(input, domain)?;
+    let tiles = book_i64(input)?;
+    book_skip(input, tiles.saturating_mul(32))?;
+    if book_i64(input)? != tiles || tiles <= 1 {
+        return Ok(None);
+    }
+    let mut tile = tiles - 1;
+    for at in 0..tiles {
+        let mut bounds = [0i64; 4];
+        for bound in &mut bounds {
+            *bound = book_i64(input)?;
+        }
+        // Cells are in column order, so a tile's last cell has its last column.
+        if bounds[3] >= begin {
+            tile = at;
+            book_skip(input, (tiles - at - 1) * 32)?;
+            break;
+        }
+    }
+    if tile == 0 {
+        return Ok(None);
+    }
+    let pick = |input: &mut std::io::BufReader<_>, fixed: bool| -> Result<u64, Reason> {
+        let count = book_i64(input)?;
+        if fixed && count == 0 {
+            return Ok(0);
+        }
+        if count != tiles {
+            return Err("an array's book-keeping does not list every tile.".into());
+        }
+        book_skip(input, tile * 8)?;
+        let offset = book_i64(input)?;
+        book_skip(input, (tiles - tile - 1) * 8)?;
+        u64::try_from(offset).map_err(|_| "an array's book-keeping has a negative offset.".into())
+    };
+    let offsets = (0..=attributes)
+        .map(|_| pick(input, false))
+        .collect::<Result<Vec<_>, _>>()?;
+    let var_offsets = (0..attributes)
+        .map(|_| pick(input, true))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(TileStart {
+        tile: tile as u64,
+        offsets,
+        var_offsets,
+    }))
 }
 
 /// libdeflate's decompressor, which inflates a whole zlib stream at once.
@@ -929,6 +1019,21 @@ impl TileFile {
             at: 0,
             inflater: Inflater::new()?,
         })
+    }
+
+    /// From the tile at `offset` in the file on.
+    fn seek(&mut self, offset: u64) -> Result<(), Reason> {
+        use std::io::Seek;
+        let unreadable = || format!("{} cannot be read.", self.path.display());
+        if self.file.is_none() {
+            self.file = Some(fs::File::open(&self.path).map_err(|_| unreadable())?);
+        }
+        let file = self.file.as_mut().expect("opened");
+        file.seek(std::io::SeekFrom::Start(offset))
+            .map_err(|_| unreadable())?;
+        self.compressed.clear();
+        self.at = 0;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -1024,6 +1129,15 @@ impl Bytes {
         Ok(Some(&self.window[from..(end - self.base) as usize]))
     }
 
+    /// From the tile at `offset` in the file on, which is byte `base` of the sequence.
+    fn seek(&mut self, offset: u64, base: u64) -> Result<(), Reason> {
+        self.tiles.seek(offset)?;
+        self.window.clear();
+        self.base = base;
+        self.done = false;
+        Ok(())
+    }
+
     /// The length of the whole sequence, every tile read.
     fn total(&mut self) -> Result<u64, Reason> {
         while self.fill()? {}
@@ -1058,6 +1172,14 @@ impl Ints {
             at: 0,
             tile: Vec::new(),
         })
+    }
+
+    /// From the tile at `offset` in the file on.
+    fn seek(&mut self, offset: u64) -> Result<(), Reason> {
+        self.tiles.seek(offset)?;
+        self.values.clear();
+        self.at = 0;
+        Ok(())
     }
 
     fn next(&mut self) -> Result<Option<i64>, Reason> {
@@ -1102,10 +1224,14 @@ struct Cells<'a> {
 }
 
 impl<'a> Cells<'a> {
+    /// The cells from the tile holding column `begin` on, when the fragment's tiles hold
+    /// `capacity` cells each but its last.
     fn open(
         array: &Path,
         schema: &[SchemaAttribute],
         config: &'a QueryConfig,
+        begin: i64,
+        capacity: u64,
     ) -> Result<Cells<'a>, Reason> {
         let fragments: Vec<PathBuf> = fs::read_dir(array)
             .map_err(|_| "an array cannot be listed.".to_string())?
@@ -1162,7 +1288,7 @@ impl<'a> Cells<'a> {
                 }
             });
         }
-        Ok(Cells {
+        let mut cells = Cells {
             config,
             names: schema
                 .iter()
@@ -1172,7 +1298,46 @@ impl<'a> Cells<'a> {
             columns,
             index: 0,
             ranges: Vec::new(),
-        })
+        };
+        if capacity > 0 {
+            if let Some(start) = tile_start(fragment, schema.len(), begin)? {
+                cells.seek(&start, capacity)?;
+            }
+        }
+        Ok(cells)
+    }
+
+    /// Every file from tile `start.tile` on: the cells before it are never handed back.
+    fn seek(&mut self, start: &TileStart, capacity: u64) -> Result<(), Reason> {
+        let index = start.tile * capacity;
+        self.index = index;
+        if let Some(coordinates) = &mut self.coordinates {
+            coordinates.seek(start.offsets[self.columns.len()])?;
+        }
+        for (at, column) in self.columns.iter_mut().enumerate() {
+            match column {
+                Column::Fixed { bytes, width } => {
+                    bytes.seek(start.offsets[at], index * *width)?;
+                }
+                Column::Var {
+                    offsets,
+                    next,
+                    bytes,
+                } => {
+                    offsets.seek(start.offsets[at])?;
+                    *next = offsets.next()?;
+                    // Offsets are into the whole data, so the tile's first is where it starts.
+                    let base = next.ok_or_else(|| {
+                        format!(
+                            "attribute {} does not have a value for every cell.",
+                            self.names[at]
+                        )
+                    })?;
+                    bytes.seek(start.var_offsets[at], base.max(0) as u64)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Column `at`'s bytes of this cell into its window.
@@ -3677,7 +3842,9 @@ mod tests {
             })
             .collect();
         let mut file = Vec::new();
+        let mut starts = Vec::new();
         for tile in &tiles {
+            starts.push(file.len() as u64);
             // SAFETY: a pure function of the length.
             let mut size = unsafe { compressBound(tile.len() as uLong) };
             let mut compressed = vec![0u8; size as usize];
@@ -3734,6 +3901,14 @@ mod tests {
             assert_eq!(got, whole[at as usize..at as usize + 50], "at {at}");
         }
         assert!(bytes.range(5_000_000, 5_000_001).unwrap().is_none());
+        // Seeking to a tile, as a query from mid-contig does, after a read from the front.
+        let base: u64 = tiles[..17].iter().map(|tile| tile.len() as u64).sum();
+        bytes.seek(starts[17], base).unwrap();
+        let got = bytes
+            .range(base + 3, base + 200_000)
+            .unwrap()
+            .expect("in range");
+        assert_eq!(got, &whole[base as usize + 3..base as usize + 200_000]);
         std::fs::write(&path, &file[..file.len() - 3]).unwrap();
         let mut reader = TileFile::open(&path).unwrap();
         reader.chunk = 333;

@@ -2091,6 +2091,89 @@ fn zlib_deflate(data: &[u8], window_bits: i32) -> Vec<u8> {
     })
 }
 
+/// A gzip stream (windowBits 15 + 16, the default level) deflated a megabyte at a time.
+struct Gzip {
+    stream: Box<std::mem::MaybeUninit<libz_sys::z_stream>>,
+    pending: Vec<u8>,
+    out: Vec<u8>,
+}
+
+impl Gzip {
+    fn new() -> Gzip {
+        use libz_sys::*;
+        let mut stream = Box::new(std::mem::MaybeUninit::<z_stream>::zeroed());
+        // SAFETY: a zeroed z_stream with null allocators is what `deflateInit2_` documents as the
+        // start state; it is boxed so that it never moves.
+        let status = unsafe {
+            deflateInit2_(
+                stream.as_mut_ptr(),
+                Z_DEFAULT_COMPRESSION,
+                Z_DEFLATED,
+                15 + 16,
+                8,
+                Z_DEFAULT_STRATEGY,
+                zlibVersion(),
+                std::mem::size_of::<z_stream>() as i32,
+            )
+        };
+        assert_eq!(status, Z_OK, "deflateInit2_ takes these constant arguments");
+        Gzip {
+            stream,
+            pending: Vec::with_capacity(1 << 20),
+            out: Vec::new(),
+        }
+    }
+
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        self.pending.extend_from_slice(bytes);
+        if self.pending.len() >= 1 << 20 {
+            self.deflate(libz_sys::Z_NO_FLUSH);
+        }
+    }
+
+    fn deflate(&mut self, flush: i32) {
+        use libz_sys::*;
+        // SAFETY: `deflateInit2_` initialised the stream; `pending` and the spare room of `out`
+        // outlive each call, and `out` grows until deflate has taken all of `pending` (and, for
+        // Z_FINISH, ended the stream).
+        unsafe {
+            let stream = self.stream.assume_init_mut();
+            stream.next_in = self.pending.as_ptr() as *mut Bytef;
+            stream.avail_in = self.pending.len() as uInt;
+            loop {
+                self.out.reserve(1 << 16);
+                let room = self.out.capacity() - self.out.len();
+                stream.next_out = self.out.as_mut_ptr().add(self.out.len());
+                stream.avail_out = room as uInt;
+                let status = deflate(stream, flush);
+                let written = room - stream.avail_out as usize;
+                self.out.set_len(self.out.len() + written);
+                if flush == Z_FINISH {
+                    if status == Z_STREAM_END {
+                        break;
+                    }
+                    assert_eq!(status, Z_OK, "deflate makes progress");
+                } else if stream.avail_in == 0 && stream.avail_out != 0 {
+                    break;
+                }
+            }
+        }
+        self.pending.clear();
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        self.deflate(libz_sys::Z_FINISH);
+        std::mem::take(&mut self.out)
+    }
+}
+
+impl Drop for Gzip {
+    fn drop(&mut self) {
+        // SAFETY: the stream was initialised by `deflateInit2_` and is ended once.
+        unsafe { libz_sys::deflateEnd(self.stream.as_mut_ptr()) };
+    }
+}
+
 /// The delta filter TileDB applies before gzip to a tile of offsets (`stride` 1) or of coordinates
 /// (`stride` 2), each stream starting from zero.
 fn delta_encode(values: &[i64], stride: usize) -> Vec<u8> {
@@ -2125,12 +2208,18 @@ pub struct FragmentWriter<'s> {
 struct AttributeFiles {
     file: Option<std::io::BufWriter<std::fs::File>>,
     var_file: Option<std::io::BufWriter<std::fs::File>>,
-    length: i64,
-    var_length: i64,
     position: i64,
-    tile_offsets: Vec<i64>,
-    var_offsets: Vec<i64>,
-    var_sizes: Vec<i64>,
+    /// Per tile, the compressed size in the file, then in the var file, then the var data's size:
+    /// the book-keeping's offsets and sizes, held as `u32`s since they are kept for the whole run.
+    tile_sizes: Vec<u32>,
+    var_tile_sizes: Vec<u32>,
+    var_sizes: Vec<u32>,
+}
+
+/// A tile's size as the book-keeping holds it until the end.
+fn tile_size(length: usize) -> Result<u32, Reason> {
+    u32::try_from(length)
+        .map_err(|_| "a tile is past 4 GiB, which this port does not lay out.".to_string())
 }
 
 fn append(
@@ -2201,7 +2290,6 @@ impl<'s> FragmentWriter<'s> {
         for (index, attribute) in self.schema.attributes.iter().enumerate() {
             let files = &mut self.files[index];
             let directory = &self.directory;
-            files.tile_offsets.push(files.length);
             let compressed = if attribute.is_var() {
                 let mut offsets = Vec::with_capacity(tile.len());
                 let mut data = Vec::new();
@@ -2210,8 +2298,8 @@ impl<'s> FragmentWriter<'s> {
                     data.extend_from_slice(&cell.attributes[index]);
                 }
                 files.position += data.len() as i64;
-                files.var_offsets.push(files.var_length);
-                files.var_sizes.push(data.len() as i64);
+                files.var_sizes.push(tile_size(data.len())?);
+                let mut var_size = 0;
                 if !data.is_empty() {
                     let var = zlib_deflate(&data, 15);
                     append(
@@ -2219,8 +2307,9 @@ impl<'s> FragmentWriter<'s> {
                         || directory.join(format!("{}_var.tdb", attribute.name)),
                         &var,
                     )?;
-                    files.var_length += var.len() as i64;
+                    var_size = var.len();
                 }
+                files.var_tile_sizes.push(tile_size(var_size)?);
                 zlib_deflate(&delta_encode(&offsets, 1), 15)
             } else {
                 let mut data = Vec::new();
@@ -2238,7 +2327,7 @@ impl<'s> FragmentWriter<'s> {
                 || directory.join(format!("{}.tdb", attribute.name)),
                 &compressed,
             )?;
-            files.length += compressed.len() as i64;
+            files.tile_sizes.push(tile_size(compressed.len())?);
         }
         let mut values = Vec::with_capacity(tile.len() * 2);
         for cell in &tile {
@@ -2246,14 +2335,15 @@ impl<'s> FragmentWriter<'s> {
             values.push(cell.column);
         }
         let compressed = zlib_deflate(&delta_encode(&values, 2), 15);
-        self.coordinates.tile_offsets.push(self.coordinates.length);
+        self.coordinates
+            .tile_sizes
+            .push(tile_size(compressed.len())?);
         let directory = &self.directory;
         append(
             &mut self.coordinates.file,
             || directory.join("__coords.tdb"),
             &compressed,
         )?;
-        self.coordinates.length += compressed.len() as i64;
         self.tiles += 1;
         self.last_tile_cells = tile.len() as i64;
         // The tile's allocation is kept for the next one.
@@ -2269,8 +2359,9 @@ impl<'s> FragmentWriter<'s> {
         if self.tiles == 0 {
             return Ok(false);
         }
-        let put = |out: &mut Vec<u8>, value: i64| out.extend_from_slice(&value.to_le_bytes());
-        let mut book_keeping = Vec::new();
+        let put = |out: &mut Gzip, value: i64| out.extend_from_slice(&value.to_le_bytes());
+        // Deflated as it is made: as long as the run, it was the run's peak held whole.
+        let mut book_keeping = Gzip::new();
         // The domain.
         book_keeping.extend_from_slice(&32u64.to_le_bytes());
         for _ in 0..2 {
@@ -2282,21 +2373,37 @@ impl<'s> FragmentWriter<'s> {
         book_keeping.extend_from_slice(&std::mem::take(&mut self.mbrs));
         put(&mut book_keeping, self.tiles);
         book_keeping.extend_from_slice(&std::mem::take(&mut self.bounds));
-        let list = |out: &mut Vec<u8>, values: &[i64]| {
-            put(out, values.len() as i64);
-            for value in values {
-                put(out, *value);
+        // Offsets are the sizes summed from zero.
+        let offsets = |out: &mut Gzip, sizes: &[u32]| {
+            put(out, sizes.len() as i64);
+            let mut offset = 0i64;
+            for size in sizes {
+                put(out, offset);
+                offset += i64::from(*size);
             }
         };
-        for files in self.files.iter().chain(std::iter::once(&self.coordinates)) {
-            list(&mut book_keeping, &files.tile_offsets);
+        let list = |out: &mut Gzip, sizes: &[u32]| {
+            put(out, sizes.len() as i64);
+            for size in sizes {
+                put(out, i64::from(*size));
+            }
+        };
+        for files in self
+            .files
+            .iter_mut()
+            .chain(std::iter::once(&mut self.coordinates))
+        {
+            offsets(&mut book_keeping, &std::mem::take(&mut files.tile_sizes));
         }
         // A fixed-length attribute has an empty list in both sections, not no list.
-        for files in &self.files {
-            list(&mut book_keeping, &files.var_offsets);
+        for files in &mut self.files {
+            offsets(
+                &mut book_keeping,
+                &std::mem::take(&mut files.var_tile_sizes),
+            );
         }
-        for files in &self.files {
-            list(&mut book_keeping, &files.var_sizes);
+        for files in &mut self.files {
+            list(&mut book_keeping, &std::mem::take(&mut files.var_sizes));
         }
         // `last_tile_cell_num_`, with a full last tile recorded as itself.
         put(&mut book_keeping, self.last_tile_cells);
@@ -2326,8 +2433,7 @@ impl<'s> FragmentWriter<'s> {
         }
         flush(&mut self.coordinates.file)?;
         // windowBits 15 + 16 is the gzip wrapper with a zero time and the OS byte of the build.
-        let mut gzipped = zlib_deflate(&book_keeping, 15 + 16);
-        drop(book_keeping);
+        let mut gzipped = book_keeping.finish();
         gzipped[9] = 3;
         let write = |name: &str, bytes: &[u8]| {
             std::fs::write(self.directory.join(name), bytes)
