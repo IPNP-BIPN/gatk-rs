@@ -8119,9 +8119,15 @@ fn variant_context_type_name(kind: gatk_tools::remove_nearby_indels::VariantType
 /// The attributes are SORTED, because the only place they are read is a message that prints them
 /// through a `TreeMap`, and the filters are the applied ones: a record that passed carries an empty
 /// list here whether its column said `PASS` or `.`.
+///
+/// `genotypes` reads the calls, which is decoding them; without it they are left empty, which is
+/// what the checks do with a record whose calls they never look at (`hasGenotypes` does not
+/// decode). `full` fills what only a message prints, the attributes, type and quality.
 fn validation_record(
     vc: &htsjdk_vcf::variant::VariantContext,
-) -> gatk_tools::validate_variants::Record {
+    genotypes: bool,
+    full: bool,
+) -> Option<gatk_tools::validate_variants::Record> {
     let integers = |key: &str| -> Vec<i32> {
         vc.attributes
             .iter()
@@ -8134,14 +8140,31 @@ fn validation_record(
             })
             .unwrap_or_default()
     };
-    let mut attributes: Vec<(String, String)> = vc
-        .attributes
-        .iter()
-        .map(|(key, value)| (key.clone(), value.format().unwrap_or_default()))
-        .collect();
-    attributes.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut attributes: Vec<(String, String)> = Vec::new();
+    if full {
+        attributes = vc
+            .attributes
+            .iter()
+            .map(|(key, value)| (key.clone(), java_to_string(value)))
+            .collect();
+        attributes.sort_by(|left, right| left.0.cmp(&right.0));
+    }
+    let values = |key: &str| {
+        vc.attributes
+            .iter()
+            .find(|(name, _)| name == key)
+            .map_or(0, |(_, value)| match value {
+                htsjdk_vcf::variant::Value::List(items) => items.len(),
+                _ => 1,
+            })
+    };
+    let calls: &[htsjdk_vcf::variant::Genotype] = if genotypes {
+        vc.genotypes.try_get().ok()?
+    } else {
+        &[]
+    };
 
-    gatk_tools::validate_variants::Record {
+    Some(gatk_tools::validate_variants::Record {
         contig: vc.contig.clone(),
         start: vc.start as i32,
         reference: vc
@@ -8156,8 +8179,9 @@ fn validation_record(
         filters: vc.filters.clone().unwrap_or_default(),
         allele_counts: integers("AC"),
         allele_number: integers("AN").first().copied(),
-        genotypes: vc
-            .genotypes
+        allele_count_values: values("AC"),
+        allele_frequency_values: values("AF"),
+        genotypes: calls
             .iter()
             .map(|genotype| {
                 genotype
@@ -8178,9 +8202,31 @@ fn validation_record(
         } else {
             None
         },
-        variant_type: variant_context_type_name(gatk_tools::remove_nearby_indels::variant_type(vc))
-            .to_string(),
+        variant_type: if full {
+            variant_context_type_name(gatk_tools::remove_nearby_indels::variant_type(vc))
+                .to_string()
+        } else {
+            String::new()
+        },
         attributes,
+    })
+}
+
+/// An attribute as `Object.toString` prints it in `toStringWithoutGenotypes`: a list is
+/// `AbstractCollection.toString`'s `[a, b]` and a flag is `true`.
+fn java_to_string(value: &htsjdk_vcf::variant::Value) -> String {
+    use htsjdk_vcf::variant::Value;
+    match value {
+        Value::Bool(flag) => flag.to_string(),
+        Value::List(items) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(java_to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        other => other.format().unwrap_or_default(),
     }
 }
 
@@ -8272,7 +8318,9 @@ fn validate_variants_streamed(parser: &Parser) -> Option<Option<String>> {
         &start.text,
         start.intervals.as_deref(),
         || {
-            Ok(crate::vcf_stream::Records::new(
+            // Deferred: a sample column is parsed only when a check reads it, as the reference's
+            // lazy genotypes are, and a column that does not parse then restarts the run whole.
+            Ok(crate::vcf_stream::Records::deferring(
                 crate::vcf_stream::Body::Stream(lines),
                 &file,
                 header_lines,
@@ -8379,10 +8427,27 @@ where
     for vc in records {
         let vc = vc?;
         let vc = vc.borrow();
-        let record = validation_record(vc);
+        // The calls only where a check reads them: ALLELES, or CHR_COUNTS on a record that
+        // declares AC or AN. The message fields only when a check fails, and the failing check is
+        // then made again on the whole record, for its message.
+        let genotypes = types.contains(&validate::ValidationType::Alleles)
+            || (types.contains(&validate::ValidationType::ChrCounts)
+                && vc
+                    .attributes
+                    .iter()
+                    .any(|(key, _)| key == "AC" || key == "AN"));
+        let unreadable = || {
+            Thrown::non_user(
+                "htsjdk.tribble.TribbleException",
+                "a sample column the reader could not parse",
+            )
+        };
+        let record = validation_record(vc, genotypes, false).ok_or_else(unreadable)?;
+        let full = || validation_record(vc, genotypes, true).ok_or_else(unreadable);
 
         if validate_gvcf {
             if let Err(error) = order.check(&record) {
+                let error = order.check(&full()?).err().unwrap_or(error);
                 if let Some(thrown) = refuse(error) {
                     return Err(thrown);
                 }
@@ -8464,6 +8529,10 @@ where
         if let Err(error) =
             validate::validate_record(&record, input, &types, observed.as_deref(), &arguments)
         {
+            let error =
+                validate::validate_record(&full()?, input, &types, observed.as_deref(), &arguments)
+                    .err()
+                    .unwrap_or(error);
             if let Some(thrown) = refuse(error) {
                 return Err(thrown);
             }
