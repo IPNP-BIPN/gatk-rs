@@ -43,8 +43,8 @@ use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 
 use crate::covariates::{
-    CovariateError, PerReadCovariateMatrix, ReadGroupCovariate, StandardCovariateList,
-    BASE_QUALITY_COVARIATE_DEFAULT_INDEX, NUM_REQUIRED_COVARITES,
+    ContextScratch, CovariateError, ReadGroupCovariate, StandardCovariateList,
+    NUM_REQUIRED_COVARITES,
 };
 use crate::math_utils::{fast_round, qual_to_prob};
 use crate::qual_quantizer::{bound_qual, QuantizationInfo, MAX_SAM_QUAL_SCORE, MIN_USABLE_Q_SCORE};
@@ -273,7 +273,10 @@ pub struct BqsrReadTransformer<'a> {
     allow_missing_read_groups: bool,
     /// The terms of each read group's estimates, by its key.
     estimates: std::collections::HashMap<i32, Estimates>,
-    matrix: PerReadCovariateMatrix,
+    /// The context and the cycle keys of the read being recalibrated, which are the special
+    /// covariates' substitution keys in their order, and the context's buffers.
+    special_keys: [Vec<i32>; 2],
+    context_scratch: ContextScratch,
 }
 
 /// One read group's terms of the estimate, computed when first needed: the posterior by reported
@@ -358,13 +361,18 @@ impl<'a> BqsrReadTransformer<'a> {
             quantized_quals: quantization_info.quantized_quals.clone(),
             allow_missing_read_groups: arguments.allow_missing_read_groups,
             estimates: Default::default(),
-            matrix: PerReadCovariateMatrix::new(0, covariates.size()),
+            special_keys: Default::default(),
+            context_scratch: ContextScratch::default(),
         })
     }
 
     /// `apply(read)`: the read with every usable base quality replaced.
     pub fn apply(&mut self, original: &BamRecord) -> Result<BamRecord, BqsrError> {
-        let mut read = original.clone();
+        self.apply_owned(original.clone())
+    }
+
+    /// [`Self::apply`] on a read the caller gives up, which is then not copied.
+    pub fn apply_owned(&mut self, mut read: BamRecord) -> Result<BamRecord, BqsrError> {
         if self.use_original_base_qualities {
             // `ReadUtils.resetOriginalBaseQualities`, which puts the OQ tag back into the qualities
             // and leaves the read alone when there is no OQ.
@@ -382,13 +390,24 @@ impl<'a> BqsrReadTransformer<'a> {
             set_tag(&mut read, b"OQ", &fastq);
         }
 
-        let mut matrix = std::mem::replace(
-            &mut self.matrix,
-            PerReadCovariateMatrix::new(0, self.total_covariate_count),
-        );
-        matrix.reset(read.read_bases.len());
+        // `populateCovariateMatrix` without the indel keys, of which only the substitution keys
+        // are read here: refused where it refuses, the read group first, then the context, then
+        // the cycle. The quality key is the base's quality, read where it is used.
+        let group = read_group::resolve(&read, self.header)
+            .ok_or(BqsrError::Covariate(CovariateError::NoReadGroupInHeader))?;
+        let [context_keys, cycle_keys] = &mut self.special_keys;
         self.covariates
-            .populate_per_read_covariate_matrix(&read, self.header, &mut matrix, false)
+            .context
+            .substitution_keys(
+                &read,
+                Some(self.header),
+                &mut self.context_scratch,
+                context_keys,
+            )
+            .map_err(BqsrError::Covariate)?;
+        self.covariates
+            .cycle
+            .substitution_keys(&read, cycle_keys)
             .map_err(BqsrError::Covariate)?;
 
         // The reference clears the indel qualities here. They are tags, and this port drops them
@@ -396,9 +415,7 @@ impl<'a> BqsrReadTransformer<'a> {
         clear_tag(&mut read, b"BI");
         clear_tag(&mut read, b"BD");
 
-        let identifier = read_group::resolve(&read, self.header)
-            .map(ReadGroupCovariate::read_group_identifier)
-            .ok_or(BqsrError::Covariate(CovariateError::NoReadGroupInHeader))?;
+        let identifier = ReadGroupCovariate::read_group_identifier(group);
         let rg_key = self.covariates.read_group.key_from_value(&identifier);
 
         let mut recalibrated = std::mem::take(&mut read.base_qualities);
@@ -449,8 +466,9 @@ impl<'a> BqsrReadTransformer<'a> {
             if (recalibrated[offset] as i32) < self.preserve_q_less_than {
                 continue;
             }
-            let keys = matrix.covariates_at_offset(offset, EventType::BaseSubstitution);
-            let reported = keys[BASE_QUALITY_COVARIATE_DEFAULT_INDEX];
+            // The matrix's bounds: a quality past the read's bases has no keys.
+            assert!(offset < read.read_bases.len(), "index out of bounds");
+            let reported = recalibrated[offset] as i32;
             let quality_slot = usize::try_from(reported)
                 .ok()
                 .filter(|quality| *quality < quality_dimension);
@@ -485,7 +503,7 @@ impl<'a> BqsrReadTransformer<'a> {
             for j in NUM_REQUIRED_COVARITES..self.total_covariate_count {
                 // A key of -1 is skipped and its datum stays absent, which is why the first bases
                 // of a read, which have no context, are recalibrated from fewer covariates.
-                let key = keys[j];
+                let key = self.special_keys[j - NUM_REQUIRED_COVARITES][offset];
                 if key < 0 {
                     continue;
                 }
@@ -515,8 +533,6 @@ impl<'a> BqsrReadTransformer<'a> {
                 Some(mapping) => mapping[quantized as usize],
             };
         }
-        self.matrix = matrix;
-
         read.base_qualities = recalibrated;
         Ok(read)
     }
