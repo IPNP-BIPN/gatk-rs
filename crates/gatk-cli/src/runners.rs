@@ -2332,6 +2332,7 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
         &filter,
         level,
         deflater,
+        flag(parser, "create-output-bam-md5"),
     )
     // The failure follows the CLASS rather than being assumed: the transformer throws a
     // `GATKException`, which leaves exit 3 and is printed as a stack trace rather than as

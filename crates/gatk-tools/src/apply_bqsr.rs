@@ -144,7 +144,8 @@ pub fn apply_bqsr_with(
 /// traversal hands them over and written as they are recalibrated, so neither the reads nor the
 /// output are held. A refusal, the traversal's or the transformer's, comes at the read that causes
 /// it, as in the reference's own loop, and leaves `output` as it was: see
-/// [`crate::sam_output::write_bam_file`]. The inner error is the file's.
+/// [`crate::sam_output::write_bam_file`]. The inner error is the file's; the digest is made only
+/// when `digest` asks for it.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_bqsr_to(
     output: &std::path::Path,
@@ -155,6 +156,7 @@ pub fn apply_bqsr_to(
     filter: &dyn Fn(&BamRecord) -> bool,
     level: u32,
     deflater: htsjdk_bgzf::Deflater,
+    digest: bool,
 ) -> Result<Result<crate::sam_output::Written, std::io::Error>, ApplyBqsrError> {
     // The report and the transformer are refused here, before a read is read, as the reference's
     // constructor refuses them.
@@ -171,13 +173,14 @@ pub fn apply_bqsr_to(
         .map_err(ApplyBqsrError::Reads)?;
     let out_header = header_for_sam_writer(source.header(), TOOL_NAME, options);
     let write = |recalibrated: &mut dyn Iterator<Item = Result<BamRecord, ReadsError>>| {
-        crate::sam_output::write_bam_file(
+        crate::sam_output::write_bam_file_with(
             output,
             &out_header,
             recalibrated,
             options.create_output_bam_index,
             level,
             deflater,
+            digest,
         )
     };
     // The writer takes reads errors only; a transformer refusal is kept here and stops it.
@@ -187,7 +190,7 @@ pub fn apply_bqsr_to(
     let mut transformer = transformer;
     let mut recalibrated = records.map(|record| {
         let record = record?;
-        transformer.apply(&record).map_err(|error| {
+        transformer.apply_owned(record).map_err(|error| {
             refused = Some(error);
             ReadsError::Malformed(String::new())
         })

@@ -184,9 +184,9 @@ fn write_indexed<W: std::io::Write>(
     let probe = BamWriter::with_compression(Vec::new(), header, 0, deflater)
         .and_then(BamWriter::finish)
         .map_err(io)?;
-    let header_length = htsjdk_bgzf::decompress_all(&probe)
-        .map_err(|e| ReadsError::Io(format!("{e:?}")))?
-        .len() as u64;
+    let header_bytes =
+        htsjdk_bgzf::decompress_all(&probe).map_err(|e| ReadsError::Io(format!("{e:?}")))?;
+    let header_length = header_bytes.len() as u64;
 
     let blocks = std::rc::Rc::new(std::cell::RefCell::new(std::collections::VecDeque::new()));
     let spy = BlockSpy {
@@ -196,7 +196,11 @@ fn write_indexed<W: std::io::Write>(
         uncompressed: 0,
         blocks: blocks.clone(),
     };
-    let mut writer = BamWriter::with_compression(spy, header, level, deflater).map_err(io)?;
+    // `BamWriter`'s own stream, fed the bytes it would write: the header's, then each record's
+    // encoding, which is then made once rather than once for the writer and once for its length.
+    // BGZF cuts blocks from the byte stream alone, so the blocks are the writer's.
+    let mut writer = htsjdk_bgzf::BgzfWriter::with_deflater(spy, level, deflater);
+    std::io::Write::write_all(&mut writer, &header_bytes).map_err(io)?;
     let lengths: Vec<i32> = header.sequences.iter().map(|s| s.length).collect();
     let mut pending = Pointers {
         indexer: htsjdk_bam::index::BamIndexer::new(lengths.clone()),
@@ -207,17 +211,24 @@ fn write_indexed<W: std::io::Write>(
     let mut encoded = Vec::new();
     for record in records {
         let record = record?;
-        writer
-            .write(&record)
-            .map_err(|e| ReadsError::Malformed(format!("{e:?}")))?;
-        // `BamWriter::write` encoded it already; its length is all that is wanted here.
-        encoded.clear();
-        let _ = record.encode_into(&mut encoded);
         // `BAMRecordCodec.warnIfReferenceIsTooLargeForBinField`: bin 0 past the bin field's span.
         let too_large = record.reference_index >= 0
             && lengths
                 .get(record.reference_index as usize)
                 .is_some_and(|length| *length > htsjdk_bam::bin::BIN_GENOMIC_SPAN);
+        // `BamWriter::write`'s encoding and its refusal.
+        encoded.clear();
+        if too_large {
+            record.encode_with_bin_into(0, &mut encoded)
+        } else {
+            record.encode_into(&mut encoded)
+        }
+        .map_err(|e| {
+            ReadsError::Malformed(format!("{:?}", htsjdk_bam::writer::WriteError::Encode(e)))
+        })?;
+        std::io::Write::write_all(&mut writer, &encoded).map_err(|e| {
+            ReadsError::Malformed(format!("{:?}", htsjdk_bam::writer::WriteError::Io(e)))
+        })?;
         let bin = if too_large || record.alignment_start == htsjdk_bam::bin::NO_ALIGNMENT_START {
             0
         } else {
@@ -237,7 +248,7 @@ fn write_indexed<W: std::io::Write>(
         });
         pending.resolve(false);
     }
-    let spy = writer.finish().map_err(io)?;
+    let spy = writer.into_inner().map_err(io)?;
     pending.resolve(true);
     debug_assert!(pending.pending.is_empty());
     Ok((spy.inner, Some(pending.indexer.finish())))
@@ -368,6 +379,7 @@ impl Pointers {
 /// taken as they were written rather than read back.
 pub struct Written {
     pub index: Option<Vec<u8>>,
+    /// Empty when [`write_bam_file_with`] was not asked for it.
     pub md5: String,
 }
 
@@ -381,6 +393,19 @@ pub fn write_bam_file(
     create_index: bool,
     level: u32,
     deflater: htsjdk_bgzf::Deflater,
+) -> Result<Result<Written, std::io::Error>, ReadsError> {
+    write_bam_file_with(path, header, records, create_index, level, deflater, true)
+}
+
+/// [`write_bam_file`], hashing the bytes only when `digest` asks.
+pub fn write_bam_file_with(
+    path: &std::path::Path,
+    header: &SamHeader,
+    records: impl IntoIterator<Item = Result<BamRecord, ReadsError>>,
+    create_index: bool,
+    level: u32,
+    deflater: htsjdk_bgzf::Deflater,
+    digest: bool,
 ) -> Result<Result<Written, std::io::Error>, ReadsError> {
     // A device, a pipe or a directory is written, or refused, where it is: there is nothing to
     // rename over it.
@@ -396,7 +421,7 @@ pub fn write_bam_file(
     };
     let out = Md5Writer {
         inner: std::io::BufWriter::with_capacity(1 << 20, file),
-        md5: <md5::Md5 as md5::Digest>::new(),
+        md5: digest.then(<md5::Md5 as md5::Digest>::new),
     };
     let written = write_stream(out, header, records, create_index, level, deflater);
     let (out, index) = match written {
@@ -408,10 +433,15 @@ pub fn write_bam_file(
             return Err(error);
         }
     };
-    let md5 = format!(
-        "{:032x}",
-        u128::from_be_bytes(md5::Digest::finalize(out.md5).into())
-    );
+    let md5 = out
+        .md5
+        .map(|md5| {
+            format!(
+                "{:032x}",
+                u128::from_be_bytes(md5::Digest::finalize(md5).into())
+            )
+        })
+        .unwrap_or_default();
     let finished = out
         .inner
         .into_inner()
@@ -441,16 +471,18 @@ fn scratch_beside(path: &std::path::Path) -> std::path::PathBuf {
     path.with_file_name(format!(".{name}.{}.partial", std::process::id()))
 }
 
-/// The bytes on their way to the file, hashed as they pass.
+/// The bytes on their way to the file, hashed as they pass when asked.
 struct Md5Writer<W> {
     inner: W,
-    md5: md5::Md5,
+    md5: Option<md5::Md5>,
 }
 
 impl<W: std::io::Write> std::io::Write for Md5Writer<W> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         let written = self.inner.write(bytes)?;
-        md5::Digest::update(&mut self.md5, &bytes[..written]);
+        if let Some(md5) = &mut self.md5 {
+            md5::Digest::update(md5, &bytes[..written]);
+        }
         Ok(written)
     }
 

@@ -231,6 +231,7 @@ fn every_output_file_is_byte_identical() {
             &filter,
             htsjdk_bgzf::DEFAULT_COMPRESSION_LEVEL,
             htsjdk_bgzf::Deflater::Jdk,
+            true,
         )
         .unwrap_or_else(|error| panic!("{label}: {}", error.message()))
         .expect("the streamed BAM is written");
@@ -314,6 +315,7 @@ fn a_read_group_the_table_does_not_name_aborts_the_run() {
         &filter,
         htsjdk_bgzf::DEFAULT_COMPRESSION_LEVEL,
         htsjdk_bgzf::Deflater::Jdk,
+        false,
     ) else {
         panic!("the streamed run was not refused");
     };
