@@ -58,8 +58,6 @@ use std::collections::BTreeMap;
 pub const MIN_SAMPLES_TO_USE_INPUTS: usize = 10;
 /// `HomoSapiensConstants.SNP_HETEROZYGOSITY`, which is both defaults.
 pub const DEFAULT_PRIOR: f64 = 1e-3;
-/// `GATKVariantContextUtils.SUM_GL_THRESH_NOCALL`.
-const SUM_GL_THRESH_NOCALL: f64 = -0.1;
 
 /// `HomoSapiensConstants.DEFAULT_PLOIDY`.
 pub const DEFAULT_PLOIDY: usize = 2;
@@ -363,10 +361,13 @@ pub struct Posteriors {
     pub genotypes: Vec<CalledGenotype>,
 }
 
+/// A `CalledGenotype` allele index that stands for `Allele.NO_CALL`.
+pub const NO_CALL: usize = usize::MAX;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CalledGenotype {
     pub sample: String,
-    /// Allele indices into the record's alleles; empty for a no-call (`./.`).
+    /// Allele indices into the record's alleles, [`NO_CALL`] for a no-call's (`./.`).
     pub alleles: Vec<usize>,
     pub gq: Option<i32>,
     pub posteriors: Option<Vec<i32>>,
@@ -512,8 +513,10 @@ pub fn calculate_posterior_probs(
                         .any(|index| record.alleles[*index].is_non_ref())
                     {
                         vec![0; DEFAULT_PLOIDY]
-                    } else if best == 0 && gq > SUM_GL_THRESH_NOCALL {
-                        Vec::new()
+                    } else if best == 0
+                        && gq > crate::reference_confidence_merger::SUM_GL_THRESH_NOCALL
+                    {
+                        vec![NO_CALL; DEFAULT_PLOIDY]
                     } else {
                         alleles
                     },
@@ -560,7 +563,13 @@ pub fn called_alleles(
     called
         .alleles
         .iter()
-        .filter_map(|index| alleles.get(*index).cloned())
+        // `NO_CALL` is past every record's alleles.
+        .map(|index| {
+            alleles
+                .get(*index)
+                .cloned()
+                .unwrap_or_else(htsjdk_vcf::allele::Allele::no_call)
+        })
         .collect()
 }
 
