@@ -33,6 +33,8 @@ jmath.workspace = true
 # GenomicsDBImport's tiles are C zlib's deflate, which the flate2 in this workspace is not.
 libz-sys = "1"
 md-5.workspace = true
+# The GenomicsDB query writes VCF text, mostly integers, as fast as it can.
+itoa = "1"
 # NVScoreVariants refuses weights whose hash is not the one pinned.
 sha2.workspace = true
 # FilterVcf's JAVASCRIPT_FILE, which Picard runs in Nashorn: a pure-Rust ECMAScript engine with

@@ -1177,6 +1177,7 @@ dependencies = [
  "htsjdk-metrics",
  "htsjdk-tribble",
  "htsjdk-vcf",
+ "itoa",
  "jmath",
  "libz-sys",
  "md-5",

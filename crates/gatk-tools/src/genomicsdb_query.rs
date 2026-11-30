@@ -1998,6 +1998,8 @@ struct Operator<'a> {
     format_slots: Vec<usize>,
     dp_info_slot: Option<usize>,
     allele_slots: Vec<usize>,
+    /// Each call's allele table, kept from one record to the next for its capacity.
+    luts: Vec<Lut>,
 }
 
 impl<'a> Operator<'a> {
@@ -2065,6 +2067,7 @@ impl<'a> Operator<'a> {
             format_slots,
             dp_info_slot,
             allele_slots,
+            luts: Vec::new(),
         }
     }
 
@@ -2201,7 +2204,12 @@ impl<'a> Operator<'a> {
             }
         }
         let mut merged_alts: Vec<String> = Vec::new();
-        let mut luts = vec![Lut::default(); calls.len()];
+        let mut luts = std::mem::take(&mut self.luts);
+        luts.resize_with(calls.len(), Lut::default);
+        for lut in &mut luts {
+            lut.to_merged.clear();
+            lut.to_input.clear();
+        }
         let mut input_non_ref: Vec<Option<usize>> = vec![None; calls.len()];
         let mut non_ref_exists = false;
         for (index, call) in calls.iter().enumerate().filter(|(_, call)| call.valid) {
@@ -2243,7 +2251,11 @@ impl<'a> Operator<'a> {
 
         // GA4GHOperator::operate: GT and the allele-dependent fields in the merged order.
         let width = config.slots.len();
-        let mut remapped: Vec<Option<Option<Data>>> = vec![None; calls.len() * width];
+        let mut remapped: Vec<Option<Option<Data>>> = if remapping {
+            vec![None; calls.len() * width]
+        } else {
+            Vec::new()
+        };
         let mut ploidy = vec![0usize; calls.len()];
         if remapping {
             if let Some(slot) = config.gt_slot {
@@ -2283,9 +2295,9 @@ impl<'a> Operator<'a> {
         }
         // A field is overlaid only when remapping and allele dependent or GT.
         let value = |index: usize, slot: usize| -> Option<&Data> {
-            match &remapped[index * width + slot] {
-                Some(data) => data.as_ref(),
-                None => calls[index].fields[slot].as_ref(),
+            match remapped.get(index * width + slot) {
+                Some(Some(data)) => data.as_ref(),
+                _ => calls[index].fields[slot].as_ref(),
             }
         };
         let mut rows: Vec<Option<&Data>> = Vec::with_capacity(calls.len());
@@ -2332,16 +2344,20 @@ impl<'a> Operator<'a> {
         out.push('\t');
         if merged_alts.is_empty() {
             out.push('.');
-        } else {
-            out.push_str(&merged_alts.join(","));
+        }
+        for (i, alt) in merged_alts.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(alt);
         }
         out.push_str("\t.\t.\t");
 
         // INFO.
-        let mut info: Vec<(String, InfoValue)> = Vec::new();
+        let mut info: Vec<(&str, InfoValue)> = Vec::new();
         if end > begin {
             info.push((
-                "END".to_string(),
+                "END",
                 InfoValue::Ints(vec![end - self.contig.offset + 1]),
             ));
         }
@@ -2396,7 +2412,7 @@ impl<'a> Operator<'a> {
                 _ => None,
             };
             if let Some(value) = value {
-                info.push((field.vcf_name.clone(), value));
+                info.push((&field.vcf_name, value));
             }
         }
         for (bin_slot, count_slot, parent) in &self.histograms {
@@ -2476,30 +2492,24 @@ impl<'a> Operator<'a> {
                     if bin_float {
                         text.push_str(&format!("{:.3}", *bin as f32 as f64));
                     } else {
-                        text.push_str(&format!("{}", *bin as i64));
+                        push_integer(*bin as i64, &mut text);
                     }
                     text.push(parent_field.delimiter(1) as char);
                     text.push_str(&count.text());
                 }
             }
-            info.push((parent_field.vcf_name.clone(), InfoValue::Text(text)));
+            info.push((&parent_field.vcf_name, InfoValue::Text(text)));
         }
 
         // FORMAT.
-        let mut format: Vec<(String, FormatValue)> = Vec::new();
+        let mut format: Vec<(&str, FormatValue)> = Vec::new();
         let samples = calls.len();
         let mut gq_zero: Vec<usize> = Vec::new();
         let mut pl_zero: Vec<usize> = Vec::new();
         let mut min_dp: Option<Vec<i32>> = None;
         let mut dp_format: Option<Vec<i32>> = None;
         let mut dp_info: Option<Vec<i32>> = None;
-        let slots: Vec<usize> = self
-            .format_slots
-            .iter()
-            .copied()
-            .chain(self.dp_info_slot)
-            .collect();
-        for slot in slots {
+        for slot in self.format_slots.iter().copied().chain(self.dp_info_slot) {
             let field = config.field(slot);
             if field.len() == Len::G && too_many_alts {
                 continue;
@@ -2557,7 +2567,7 @@ impl<'a> Operator<'a> {
                 (_, column) => column,
             };
             if insert {
-                let key = field.vcf_name.clone();
+                let key = field.vcf_name.as_str();
                 if known == Known::Gt {
                     format.insert(0, (key, column));
                 } else {
@@ -2598,10 +2608,10 @@ impl<'a> Operator<'a> {
                 }
             }
             if any_format {
-                format.push(("DP".to_string(), FormatValue::Ints(format_values)));
+                format.push(("DP", FormatValue::Ints(format_values)));
             }
             if sum > 0 && !reference_block_only {
-                info.push(("DP".to_string(), InfoValue::Ints(vec![sum])));
+                info.push(("DP", InfoValue::Ints(vec![sum])));
             }
         }
 
@@ -2622,13 +2632,12 @@ impl<'a> Operator<'a> {
         }
         if !format.is_empty() {
             out.push('\t');
-            out.push_str(
-                &format
-                    .iter()
-                    .map(|(key, _)| key.as_str())
-                    .collect::<Vec<_>>()
-                    .join(":"),
-            );
+            for (index, (key, _)) in format.iter().enumerate() {
+                if index > 0 {
+                    out.push(':');
+                }
+                out.push_str(key);
+            }
             for sample in 0..samples {
                 out.push('\t');
                 for (index, (_, column)) in format.iter().enumerate() {
@@ -2655,6 +2664,7 @@ impl<'a> Operator<'a> {
         }
         out.push('\n');
         let _ = line_start;
+        self.luts = luts;
         Ok(())
     }
 
@@ -3056,21 +3066,7 @@ fn push_ints(values: &[i32], out: &mut String) {
 
 /// `value` in decimal, as `to_string` writes it, with no allocation.
 fn push_integer(value: i64, out: &mut String) {
-    let mut digits = [0u8; 20];
-    let mut at = digits.len();
-    let mut rest = value.unsigned_abs();
-    loop {
-        at -= 1;
-        digits[at] = b'0' + (rest % 10) as u8;
-        rest /= 10;
-        if rest == 0 {
-            break;
-        }
-    }
-    if value < 0 {
-        out.push('-');
-    }
-    out.push_str(std::str::from_utf8(&digits[at..]).expect("ASCII digits"));
+    out.push_str(itoa::Buffer::new().format(value));
 }
 
 fn push_ints64(values: &[i64], out: &mut String) {
