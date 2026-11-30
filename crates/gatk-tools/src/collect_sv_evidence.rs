@@ -8,6 +8,13 @@
 //! positions, one locus of discordant pairs and the per-site and per-interval counts, never the
 //! reads. The functions over a slice of reads are those collectors run over the slice.
 
+use crate::block_compressed_interval_stream::{IntervalStreamWriter, SvFeaturesHeader};
+use crate::feature_output_stream::{BlockCompressedFeatures, BlockError};
+use htsjdk_bam::header::SequenceRecord;
+use htsjdk_tribble::tabix::{TabixFormat, ZERO_BASED};
+use std::collections::HashMap;
+use std::io::Write;
+
 /// One read, reduced to what the four writers read off it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Read {
@@ -669,6 +676,333 @@ pub fn encoding(kind: &str, filename: &str) -> Option<Encoding> {
         .then_some(Encoding::Text { block_compressed })
 }
 
+/// One evidence record as its two codecs see it: the text codec's line and tabix span, the BCI
+/// codec's binary record. Starts and ends here are the feature's own one-based `getStart()` and
+/// `getEnd()`; the text codecs print the start less one.
+pub trait Evidence {
+    /// The feature class's `getSimpleName()`, the BCI header's class name.
+    const CLASS: &'static str;
+    /// The text codec's `getTabixFormat()`.
+    const TABIX: TabixFormat;
+    fn contig(&self) -> &str;
+    fn start(&self) -> i32;
+    fn end(&self) -> i32;
+    /// The text codec's `encode`, without the newline.
+    fn line(&self, sample: &str) -> String;
+    /// The BCI codec's `encode`, given the dictionary index of each contig it names.
+    fn bci(
+        &self,
+        out: &mut Vec<u8>,
+        contig: &dyn Fn(&str) -> Result<i32, String>,
+    ) -> Result<(), String>;
+    /// The line the text codec's `makeSink` writes first, if any.
+    fn header(_sample: &str) -> Option<String> {
+        None
+    }
+}
+
+/// `getTabixFormat()` of the pair, split-read and site-depth codecs: one position, column 2.
+const POINT_TABIX: TabixFormat = TabixFormat::new(ZERO_BASED, 1, 2, 2, b'#', 0);
+/// `DepthEvidenceCodec.getTabixFormat()`: start and end, after a header line.
+const DEPTH_TABIX: TabixFormat = TabixFormat::new(ZERO_BASED, 1, 2, 3, b'#', 1);
+
+fn int(out: &mut Vec<u8>, value: i32) {
+    out.extend(value.to_be_bytes());
+}
+
+impl Evidence for DiscordantPair {
+    const CLASS: &'static str = "DiscordantPairEvidence";
+    const TABIX: TabixFormat = POINT_TABIX;
+    fn contig(&self) -> &str {
+        &self.contig
+    }
+    fn start(&self) -> i32 {
+        self.position + 1
+    }
+    fn end(&self) -> i32 {
+        self.position + 1
+    }
+    fn line(&self, sample: &str) -> String {
+        let strand = |plus| if plus { "+" } else { "-" };
+        format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{sample}",
+            self.contig,
+            self.position,
+            strand(self.strand),
+            self.mate_contig,
+            self.mate_position,
+            strand(self.mate_strand)
+        )
+    }
+    fn bci(
+        &self,
+        out: &mut Vec<u8>,
+        contig: &dyn Fn(&str) -> Result<i32, String>,
+    ) -> Result<(), String> {
+        int(out, 0);
+        int(out, contig(&self.contig)?);
+        int(out, self.position + 1);
+        out.push(self.strand as u8);
+        int(out, contig(&self.mate_contig)?);
+        int(out, self.mate_position + 1);
+        out.push(self.mate_strand as u8);
+        Ok(())
+    }
+}
+
+impl Evidence for SplitRead {
+    const CLASS: &'static str = "SplitReadEvidence";
+    const TABIX: TabixFormat = POINT_TABIX;
+    fn contig(&self) -> &str {
+        &self.contig
+    }
+    fn start(&self) -> i32 {
+        self.position + 1
+    }
+    fn end(&self) -> i32 {
+        self.position + 1
+    }
+    fn line(&self, sample: &str) -> String {
+        format!(
+            "{}\t{}\t{}\t{}\t{sample}",
+            self.contig,
+            self.position,
+            self.side.name(),
+            self.count
+        )
+    }
+    fn bci(
+        &self,
+        out: &mut Vec<u8>,
+        contig: &dyn Fn(&str) -> Result<i32, String>,
+    ) -> Result<(), String> {
+        int(out, 0);
+        int(out, contig(&self.contig)?);
+        int(out, self.position + 1);
+        int(out, self.count);
+        // `getStrand()` is true for "right".
+        out.push((self.side == Side::Right) as u8);
+        Ok(())
+    }
+}
+
+impl Evidence for SiteDepth {
+    const CLASS: &'static str = "SiteDepth";
+    const TABIX: TabixFormat = POINT_TABIX;
+    fn contig(&self) -> &str {
+        &self.contig
+    }
+    fn start(&self) -> i32 {
+        self.position + 1
+    }
+    fn end(&self) -> i32 {
+        self.position + 1
+    }
+    // The SAMPLE sits between the position and the four counts.
+    fn line(&self, sample: &str) -> String {
+        let [a, c, g, t] = self.counts;
+        format!(
+            "{}\t{}\t{sample}\t{a}\t{c}\t{g}\t{t}",
+            self.contig, self.position
+        )
+    }
+    fn bci(
+        &self,
+        out: &mut Vec<u8>,
+        contig: &dyn Fn(&str) -> Result<i32, String>,
+    ) -> Result<(), String> {
+        int(out, contig(&self.contig)?);
+        int(out, self.position + 1);
+        int(out, 0);
+        for count in self.counts {
+            int(out, count);
+        }
+        Ok(())
+    }
+}
+
+impl Evidence for DepthEvidence {
+    const CLASS: &'static str = "DepthEvidence";
+    const TABIX: TabixFormat = DEPTH_TABIX;
+    fn contig(&self) -> &str {
+        &self.contig
+    }
+    fn start(&self) -> i32 {
+        self.start + 1
+    }
+    fn end(&self) -> i32 {
+        self.end
+    }
+    fn line(&self, _sample: &str) -> String {
+        format!(
+            "{}\t{}\t{}\t{}",
+            self.contig, self.start, self.end, self.count
+        )
+    }
+    fn bci(
+        &self,
+        out: &mut Vec<u8>,
+        contig: &dyn Fn(&str) -> Result<i32, String>,
+    ) -> Result<(), String> {
+        int(out, contig(&self.contig)?);
+        int(out, self.start + 1);
+        int(out, self.end);
+        int(out, 1);
+        int(out, self.count);
+        Ok(())
+    }
+    /// The one evidence file of the four whose text has a header: a column line naming the sample.
+    fn header(sample: &str) -> Option<String> {
+        Some(format!("#Chr\tStart\tEnd\t{sample}"))
+    }
+}
+
+/// Why an evidence writer stopped.
+#[derive(Debug)]
+pub enum SinkError {
+    /// The block-compressed text's deflater or index.
+    Block(BlockError),
+    /// The BCI writer's `UserException`, e.g. a contig the dictionary lacks.
+    User(String),
+}
+
+impl From<std::io::Error> for SinkError {
+    fn from(error: std::io::Error) -> Self {
+        SinkError::Block(BlockError::Deflate(error))
+    }
+}
+
+enum SinkKind<W: Write> {
+    Text(W),
+    BlockCompressed(BlockCompressedFeatures<W>),
+    Bci {
+        writer: IntervalStreamWriter<W>,
+        contigs: HashMap<String, i32>,
+        record: Vec<u8>,
+    },
+}
+
+/// One of the four writers `onTraversalStart` builds, with the codec its name selected, fed one
+/// record at a time. A `.bci` and a block-compressed name both write at `level`.
+pub struct EvidenceSink<W: Write> {
+    kind: SinkKind<W>,
+    sample: String,
+}
+
+impl<W: Write> EvidenceSink<W> {
+    /// `makeSink` for `E`, over the tool's dictionary and the one sample.
+    pub fn new<E: Evidence>(
+        out: W,
+        encoding: Encoding,
+        sample: &str,
+        dictionary: &[SequenceRecord],
+        level: u32,
+        deflater: htsjdk_bgzf::Deflater,
+    ) -> std::io::Result<Self> {
+        let kind = match encoding {
+            Encoding::Text {
+                block_compressed: false,
+            } => {
+                let mut out = out;
+                if let Some(header) = E::header(sample) {
+                    writeln!(out, "{header}")?;
+                }
+                SinkKind::Text(out)
+            }
+            Encoding::Text {
+                block_compressed: true,
+            } => {
+                let mut out =
+                    BlockCompressedFeatures::new(out, E::TABIX, dictionary, level, deflater);
+                if let Some(header) = E::header(sample) {
+                    out.write_header(&header)?;
+                }
+                SinkKind::BlockCompressed(out)
+            }
+            Encoding::Bci => {
+                let samples = [sample.to_string()];
+                let header = SvFeaturesHeader {
+                    class_name: E::CLASS,
+                    version: "1.0",
+                    samples: &samples,
+                    dictionary,
+                };
+                SinkKind::Bci {
+                    writer: IntervalStreamWriter::new(out, &header, level, deflater)?,
+                    contigs: dictionary
+                        .iter()
+                        .enumerate()
+                        .map(|(index, sequence)| (sequence.name.clone(), index as i32))
+                        .collect(),
+                    record: Vec::new(),
+                }
+            }
+        };
+        Ok(Self {
+            kind,
+            sample: sample.to_string(),
+        })
+    }
+
+    pub fn write<E: Evidence>(&mut self, evidence: &E) -> Result<(), SinkError> {
+        match &mut self.kind {
+            SinkKind::Text(out) => writeln!(out, "{}", evidence.line(&self.sample))?,
+            SinkKind::BlockCompressed(out) => out
+                .write(
+                    evidence.contig(),
+                    evidence.start(),
+                    evidence.end(),
+                    &evidence.line(&self.sample),
+                )
+                .map_err(SinkError::Block)?,
+            SinkKind::Bci {
+                writer,
+                contigs,
+                record,
+            } => {
+                let index = |name: &str| {
+                    contigs.get(name).copied().ok_or_else(|| {
+                        format!(
+                            "can't find contig name {name}.  Please check your dictionaries for \
+                             completeness and consistency."
+                        )
+                    })
+                };
+                record.clear();
+                evidence.bci(record, &index).map_err(SinkError::User)?;
+                writer.write(
+                    index(evidence.contig()).map_err(SinkError::User)?,
+                    evidence.start(),
+                    evidence.end(),
+                    record,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `close`: the stream, and the `.tbi` bytes of a block-compressed one.
+    pub fn finish(
+        self,
+        index_level: u32,
+        deflater: htsjdk_bgzf::Deflater,
+    ) -> Result<(W, Option<Vec<u8>>), SinkError> {
+        match self.kind {
+            SinkKind::Text(mut out) => {
+                out.flush()?;
+                Ok((out, None))
+            }
+            SinkKind::BlockCompressed(out) => {
+                let (out, index) = out
+                    .finish(index_level, deflater)
+                    .map_err(SinkError::Block)?;
+                Ok((out, Some(index)))
+            }
+            SinkKind::Bci { writer, .. } => Ok((writer.finish()?, None)),
+        }
+    }
+}
+
 /// The message when the interval file holds nothing.
 pub fn empty_intervals_message(filename: &str) -> String {
     format!("{filename} contains no intervals.")
@@ -753,5 +1087,98 @@ mod tests {
         let outside = read("c", 10, &[('M', 20)]);
         let depths = site_depths(&[inside, outside], &[site], 0, 0);
         assert_eq!(depths[0].counts, [1, 0, 0, 0]);
+    }
+
+    #[test]
+    fn each_evidence_encodes_one_based_records_for_the_bci_codec() {
+        let index = |name: &str| match name {
+            "a" => Ok(0),
+            "b" => Ok(1),
+            other => Err(other.to_string()),
+        };
+        let mut out = Vec::new();
+        let pair = DiscordantPair {
+            contig: "a".into(),
+            position: 9,
+            strand: true,
+            mate_contig: "b".into(),
+            mate_position: 19,
+            mate_strand: false,
+        };
+        pair.bci(&mut out, &index).unwrap();
+        assert_eq!(
+            out,
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 1, 0, 0, 0, 1, 0, 0, 0, 20, 0]
+        );
+        out.clear();
+        let split = SplitRead {
+            contig: "b".into(),
+            position: 4,
+            side: Side::Right,
+            count: 3,
+        };
+        split.bci(&mut out, &index).unwrap();
+        assert_eq!(out, [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 5, 0, 0, 0, 3, 1]);
+        out.clear();
+        let site = SiteDepth {
+            contig: "a".into(),
+            position: 0,
+            counts: [1, 2, 3, 4],
+        };
+        site.bci(&mut out, &index).unwrap();
+        let ints: Vec<i32> = out
+            .chunks(4)
+            .map(|word| i32::from_be_bytes(word.try_into().unwrap()))
+            .collect();
+        assert_eq!(ints, [0, 1, 0, 1, 2, 3, 4]);
+        out.clear();
+        let depth = DepthEvidence {
+            contig: "b".into(),
+            start: 100,
+            end: 200,
+            count: 7,
+        };
+        depth.bci(&mut out, &index).unwrap();
+        let ints: Vec<i32> = out
+            .chunks(4)
+            .map(|word| i32::from_be_bytes(word.try_into().unwrap()))
+            .collect();
+        assert_eq!(ints, [1, 101, 200, 1, 7]);
+        assert_eq!((depth.start(), depth.end(), site.start()), (101, 200, 1));
+        assert!(SplitRead {
+            contig: "z".into(),
+            ..split
+        }
+        .bci(&mut out, &index)
+        .is_err());
+    }
+
+    #[test]
+    fn a_block_compressed_depth_sink_writes_its_header_unindexed() {
+        let dictionary = [SequenceRecord::new("b", 1000)];
+        let mut sink = EvidenceSink::new::<DepthEvidence>(
+            Vec::new(),
+            Encoding::Text {
+                block_compressed: true,
+            },
+            "s",
+            &dictionary,
+            4,
+            htsjdk_bgzf::Deflater::Jdk,
+        )
+        .unwrap();
+        let depth = DepthEvidence {
+            contig: "b".into(),
+            start: 100,
+            end: 200,
+            count: 7,
+        };
+        sink.write(&depth).unwrap();
+        let (data, index) = sink.finish(5, htsjdk_bgzf::Deflater::Jdk).unwrap();
+        assert_eq!(
+            htsjdk_bgzf::read::decompress_all(&data).unwrap(),
+            b"#Chr\tStart\tEnd\ts\nb\t100\t200\t7\n"
+        );
+        assert!(index.is_some());
     }
 }
