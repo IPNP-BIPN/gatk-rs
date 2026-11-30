@@ -1203,7 +1203,8 @@ pub struct Cell {
     row: i64,
     column: i64,
     end: i64,
-    attributes: Rc<Vec<Vec<u8>>>,
+    /// Shared where every plain line has the same bytes.
+    attributes: Rc<Vec<Rc<[u8]>>>,
 }
 
 /// A plain reference block line, `CHROM POS . REF <NON_REF> . . END=n GT:DP:GQ:MIN_DP:PL
@@ -1217,7 +1218,7 @@ pub struct PlainCells {
 }
 
 enum PlainSlot {
-    Bytes(Vec<u8>),
+    Bytes(Rc<[u8]>),
     Ref,
     /// DP, GQ, PL and MIN_DP: the attribute, and the line's value of it.
     Format(usize, PlainValue),
@@ -1301,7 +1302,7 @@ impl PlainCells {
         for slot in &self.slots {
             attributes.push(match slot {
                 PlainSlot::Bytes(bytes) => bytes.clone(),
-                PlainSlot::Ref => reference.as_bytes().to_vec(),
+                PlainSlot::Ref => Rc::from(reference.as_bytes()),
                 PlainSlot::Format(at, value) => {
                     let attribute = &schema.attributes[*at];
                     let Source::Format { vcf_name } = &attribute.source else {
@@ -1323,7 +1324,7 @@ impl PlainCells {
                         }
                     }
                     .ok()?;
-                    cell_bytes(vcf_name, encoded, *line_type, number, attribute).ok()?
+                    Rc::from(cell_bytes(vcf_name, encoded, *line_type, number, attribute).ok()?)
                 }
             });
         }
@@ -1380,7 +1381,8 @@ impl Schema {
                             "A",
                             &["<NON_REF>".to_string()],
                         )
-                        .ok()?,
+                        .ok()?
+                        .into(),
                     ),
                 },
                 // END, ALT, ID, QUAL, FILTER and the INFO a plain line lacks are the same for
@@ -1393,7 +1395,8 @@ impl Schema {
                         "A",
                         &["<NON_REF>".to_string()],
                     )
-                    .ok()?,
+                    .ok()?
+                    .into(),
                 ),
             });
         }
@@ -1475,13 +1478,13 @@ impl Schema {
 
         let mut attributes = Vec::with_capacity(self.attributes.len());
         for attribute in &self.attributes {
-            attributes.push(self.attribute_bytes(
+            attributes.push(Rc::from(self.attribute_bytes(
                 attribute,
                 vc,
                 genotype,
                 &reference,
                 &alternates,
-            )?);
+            )?));
         }
         Ok(Cell {
             row,
@@ -2030,37 +2033,62 @@ impl Loader<'_> {
 /// output differs from the library the reference links.
 fn zlib_deflate(data: &[u8], window_bits: i32) -> Vec<u8> {
     use libz_sys::*;
-    use std::mem::MaybeUninit;
 
-    let mut stream = MaybeUninit::<z_stream>::zeroed();
-    // SAFETY: a zeroed z_stream with null allocators is what `deflateInit2_` documents as the
-    // start state, every pointer passed outlives the calls, and the bound leaves room for the
-    // whole of the output so `deflate` finishes in one call.
-    unsafe {
-        let status = deflateInit2_(
-            stream.as_mut_ptr(),
-            Z_DEFAULT_COMPRESSION,
-            Z_DEFLATED,
-            window_bits,
-            8,
-            Z_DEFAULT_STRATEGY,
-            zlibVersion(),
-            std::mem::size_of::<z_stream>() as i32,
-        );
-        assert_eq!(status, Z_OK, "deflateInit2_ takes these constant arguments");
-        let stream = stream.assume_init_mut();
-        let bound = deflateBound(stream, data.len() as uLong) as usize + 64;
-        let mut out = vec![0u8; bound];
-        stream.next_in = data.as_ptr() as *mut Bytef;
-        stream.avail_in = data.len() as uInt;
-        stream.next_out = out.as_mut_ptr();
-        stream.avail_out = bound as uInt;
-        let status = deflate(stream, Z_FINISH);
-        assert_eq!(status, Z_STREAM_END, "the output buffer holds the bound");
-        out.truncate(stream.total_out as usize);
-        deflateEnd(stream);
-        out
+    /// One stream per thread and window, reset between tiles: `deflateReset` leaves it as
+    /// `deflateInit2_` does, without its few hundred kilobytes allocated and freed per tile.
+    struct Stream(Box<std::mem::MaybeUninit<z_stream>>);
+    impl Drop for Stream {
+        fn drop(&mut self) {
+            // SAFETY: the stream was initialised by `deflateInit2_` and is ended once.
+            unsafe { deflateEnd(self.0.as_mut_ptr()) };
+        }
     }
+    thread_local! {
+        static STREAMS: std::cell::RefCell<Vec<(i32, Stream)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    STREAMS.with(|streams| {
+        let mut streams = streams.borrow_mut();
+        let at = match streams.iter().position(|(bits, _)| *bits == window_bits) {
+            Some(at) => at,
+            None => {
+                // SAFETY: a zeroed z_stream with null allocators is what `deflateInit2_`
+                // documents as the start state; it is boxed so that it never moves.
+                let mut stream = Box::new(std::mem::MaybeUninit::<z_stream>::zeroed());
+                let status = unsafe {
+                    deflateInit2_(
+                        stream.as_mut_ptr(),
+                        Z_DEFAULT_COMPRESSION,
+                        Z_DEFLATED,
+                        window_bits,
+                        8,
+                        Z_DEFAULT_STRATEGY,
+                        zlibVersion(),
+                        std::mem::size_of::<z_stream>() as i32,
+                    )
+                };
+                assert_eq!(status, Z_OK, "deflateInit2_ takes these constant arguments");
+                streams.push((window_bits, Stream(stream)));
+                streams.len() - 1
+            }
+        };
+        // SAFETY: `deflateInit2_` initialised it.
+        let stream = unsafe { streams[at].1 .0.assume_init_mut() };
+        // SAFETY: every pointer passed outlives the calls, and the bound leaves room for the
+        // whole of the output so `deflate` finishes in one call.
+        unsafe {
+            assert_eq!(deflateReset(stream), Z_OK, "an initialised stream resets");
+            let bound = deflateBound(stream, data.len() as uLong) as usize + 64;
+            let mut out = vec![0u8; bound];
+            stream.next_in = data.as_ptr() as *mut Bytef;
+            stream.avail_in = data.len() as uInt;
+            stream.next_out = out.as_mut_ptr();
+            stream.avail_out = bound as uInt;
+            let status = deflate(stream, Z_FINISH);
+            assert_eq!(status, Z_STREAM_END, "the output buffer holds the bound");
+            out.truncate(stream.total_out as usize);
+            out
+        }
+    })
 }
 
 /// The delta filter TileDB applies before gzip to a tile of offsets (`stride` 1) or of coordinates
