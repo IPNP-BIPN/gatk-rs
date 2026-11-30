@@ -6,7 +6,8 @@
 //! driver. The driver only ever sees the frames sent back to it.
 //!
 //! * Locally (`local`, `local[N]`, `local[*]`) the stages run on N threads in this process, and a
-//!   shuffle is a buffer per (target, source) pair.
+//!   shuffle is a buffer per (target, source) pair, held as zstd blocks of a MiB as Spark keeps
+//!   its shuffle files compressed.
 //! * Under `spark-submit` the driver runs as a child of `GatkRsBridge`, a small JVM program that is
 //!   the Spark driver. For each stage it runs one Spark task per partition, which starts this
 //!   binary again in task mode and pipes the partition through it; the frames are shuffled by
@@ -32,6 +33,76 @@ const TASK_ENV: &str = "GATK_RS_SPARK_TASK";
 const BRIDGE_ENV: &str = "GATK_RS_SPARK_BRIDGE";
 /// The size a task's frames for one target are sent in.
 const CHUNK: usize = 4 << 20;
+/// The size a local task's frames for one target are compressed in.
+const BLOCK: usize = 1 << 20;
+
+thread_local! {
+    /// A thread's zstd contexts, made once: a context a call is a large allocation a block.
+    static ZSTD: std::cell::RefCell<(zstd::bulk::Compressor<'static>, zstd::bulk::Decompressor<'static>)> =
+        std::cell::RefCell::new((
+            zstd::bulk::Compressor::new(1).expect("a zstd context"),
+            zstd::bulk::Decompressor::new().expect("a zstd context"),
+        ));
+}
+
+/// Compresses `raw`, a run of frames, onto `sealed` as one block, and empties it.
+fn seal(raw: &mut Vec<u8>, sealed: &mut Vec<u8>) {
+    if raw.is_empty() {
+        return;
+    }
+    let start = sealed.len();
+    sealed.resize(start + 8 + zstd::zstd_safe::compress_bound(raw.len()), 0);
+    let length = ZSTD
+        .with_borrow_mut(|(compressor, _)| {
+            compressor.compress_to_buffer(raw, &mut sealed[start + 8..])
+        })
+        .expect("zstd compresses a buffer");
+    sealed[start..start + 4].copy_from_slice(&(raw.len() as u32).to_le_bytes());
+    sealed[start + 4..start + 8].copy_from_slice(&(length as u32).to_le_bytes());
+    sealed.truncate(start + 8 + length);
+    raw.clear();
+}
+
+/// The bytes [`seal`]ed blocks hold once decompressed.
+fn unsealed_length(sealed: &[u8]) -> usize {
+    let (mut at, mut total) = (0, 0);
+    while at < sealed.len() {
+        total += u32::from_le_bytes(sealed[at..at + 4].try_into().unwrap()) as usize;
+        at += 8 + u32::from_le_bytes(sealed[at + 4..at + 8].try_into().unwrap()) as usize;
+    }
+    total
+}
+
+/// Decompresses [`seal`]ed blocks onto `out`.
+fn unseal_onto(sealed: &[u8], out: &mut Vec<u8>) {
+    let mut at = 0;
+    while at < sealed.len() {
+        let raw = u32::from_le_bytes(sealed[at..at + 4].try_into().unwrap()) as usize;
+        let length = u32::from_le_bytes(sealed[at + 4..at + 8].try_into().unwrap()) as usize;
+        let start = out.len();
+        out.resize(start + raw, 0);
+        ZSTD.with_borrow_mut(|(_, decompressor)| {
+            decompressor.decompress_to_buffer(&sealed[at + 8..at + 8 + length], &mut out[start..])
+        })
+        .expect("a block this process sealed decompresses");
+        at += 8 + length;
+    }
+}
+
+/// A part's sources decompressed into `scratch`, which a worker keeps from task to task so it
+/// holds one partition's buffer rather than allocating one a task; each source's range in it.
+fn unseal_into(sources: &[Vec<u8>], scratch: &mut Vec<u8>) -> Vec<std::ops::Range<usize>> {
+    scratch.clear();
+    scratch.reserve(sources.iter().map(|sealed| unsealed_length(sealed)).sum());
+    sources
+        .iter()
+        .map(|sealed| {
+            let start = scratch.len();
+            unseal_onto(sealed, scratch);
+            start..scratch.len()
+        })
+        .collect()
+}
 
 /// A stage's body: `(stage, blob, partition, inputs, emit)`. Each input (two for a zip, else one)
 /// is one buffer per source partition, in source order, each a run of frames ([`frames`]).
@@ -285,6 +356,7 @@ impl Cluster<'_> {
             }
             _ => Vec::new(),
         };
+        let started = std::time::Instant::now();
         let output = match &mut self.scheduler {
             Scheduler::Local(threads) => {
                 local_stage(self.tasks, *threads, name, blob, input, partitions)?
@@ -305,6 +377,22 @@ impl Cluster<'_> {
         }
         for id in consumed {
             self.release(Dataset::Remote { id, partitions: 0 });
+        }
+        if std::env::var_os("GATK_RS_SPARK_TRACE").is_some() {
+            let rss = std::process::Command::new("ps")
+                .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+                .output()
+                .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+                .unwrap_or_default();
+            let held: usize = match &output.data {
+                Some(Dataset::Local(data)) => data.iter().flatten().map(Vec::len).sum(),
+                _ => 0,
+            };
+            let collected: usize = collected.iter().map(|(_, frame)| frame.len()).sum();
+            eprintln!(
+                "spark stage {name}: {:.2} s, RSS {rss} KiB, output {held} B sealed, {collected} B to the driver",
+                started.elapsed().as_secs_f64()
+            );
         }
         Ok(Output {
             data: output.data,
@@ -330,6 +418,11 @@ struct TaskOutput {
     driver: Vec<u8>,
 }
 
+/// A worker's buffers for a task's output, raw and sealed, one of each a target.
+type Pool = (Vec<Vec<u8>>, Vec<Vec<u8>>);
+
+/// Runs one task. With a `pool` of buffers (kept by a worker from task to task), each target's
+/// frames are [`seal`]ed blocks; without one, as they are.
 fn run_task(
     tasks: &Tasks,
     name: &str,
@@ -337,9 +430,19 @@ fn run_task(
     partition: usize,
     input: &[Vec<&[u8]>],
     partitions: usize,
+    mut pool: Option<&mut Pool>,
 ) -> TaskOutput {
+    let sealed = pool.is_some();
+    let (mut targets, mut blocks) = pool
+        .as_mut()
+        .map(|pool| std::mem::take(&mut **pool))
+        .unwrap_or_default();
+    for buffers in [&mut targets, &mut blocks] {
+        buffers.resize_with(partitions, Vec::new);
+        buffers.iter_mut().for_each(Vec::clear);
+    }
     let mut output = TaskOutput {
-        targets: vec![Vec::new(); partitions],
+        targets,
         driver: Vec::new(),
     };
     let mut frame = Vec::new();
@@ -350,9 +453,24 @@ fn run_task(
             frame.extend_from_slice(bytes);
             push_frame(&mut output.driver, &frame);
         } else {
-            push_frame(&mut output.targets[target as usize], bytes);
+            let raw = &mut output.targets[target as usize];
+            push_frame(raw, bytes);
+            if sealed && raw.len() >= BLOCK {
+                seal(raw, &mut blocks[target as usize]);
+            }
         }
     });
+    if sealed {
+        for (raw, sealed) in output.targets.iter_mut().zip(&mut blocks) {
+            seal(raw, sealed);
+        }
+        // Held until the stage reads them, so at their size; the worker keeps the buffers.
+        let exact = blocks.iter().map(|sealed| sealed.to_vec()).collect();
+        let raws = std::mem::replace(&mut output.targets, exact);
+        if let Some(pool) = pool {
+            *pool = (raws, blocks);
+        }
+    }
     if let Err(error) = result {
         // What the task sent before failing goes nowhere: the stage fails.
         output.targets.iter_mut().for_each(Vec::clear);
@@ -395,9 +513,10 @@ fn local_stage(
             descriptors
                 .into_iter()
                 .map(|descriptor| {
-                    let mut buffer = Vec::new();
+                    let (mut buffer, mut sealed) = (Vec::new(), Vec::new());
                     push_frame(&mut buffer, &descriptor);
-                    Mutex::new(Some(vec![buffer]))
+                    seal(&mut buffer, &mut sealed);
+                    Mutex::new(Some(vec![sealed]))
                 })
                 .collect(),
         )],
@@ -413,32 +532,46 @@ fn local_stage(
     let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..threads.min(count).max(1) {
-            scope.spawn(|| loop {
-                let partition = next.fetch_add(1, Ordering::Relaxed);
-                if partition >= count {
-                    break;
+            scope.spawn(|| {
+                let mut scratch = vec![Vec::new(); parts.len()];
+                let mut pool = Pool::default();
+                loop {
+                    let partition = next.fetch_add(1, Ordering::Relaxed);
+                    if partition >= count {
+                        break;
+                    }
+                    // Each source's blocks, decompressed for this task into the worker's own buffers.
+                    let ranges: Vec<Vec<std::ops::Range<usize>>> = parts
+                        .iter()
+                        .zip(&mut scratch)
+                        .map(|(part, scratch)| match part {
+                            Part::Kept(data) => unseal_into(&data[partition], scratch),
+                            Part::Taken(data) => {
+                                let sealed =
+                                    data[partition].lock().unwrap().take().unwrap_or_default();
+                                unseal_into(&sealed, scratch)
+                            }
+                        })
+                        .collect();
+                    let borrowed: Vec<Vec<&[u8]>> = ranges
+                        .iter()
+                        .zip(&scratch)
+                        .map(|(ranges, scratch)| {
+                            ranges.iter().map(|range| &scratch[range.clone()]).collect()
+                        })
+                        .collect();
+                    let output = run_task(
+                        tasks,
+                        name,
+                        blob,
+                        partition,
+                        &borrowed,
+                        partitions,
+                        Some(&mut pool),
+                    );
+                    drop(borrowed);
+                    *results[partition].lock().unwrap() = Some(output);
                 }
-                let owned: Vec<Vec<Vec<u8>>> = parts
-                    .iter()
-                    .map(|part| match part {
-                        Part::Kept(_) => Vec::new(),
-                        Part::Taken(data) => {
-                            data[partition].lock().unwrap().take().unwrap_or_default()
-                        }
-                    })
-                    .collect();
-                let borrowed: Vec<Vec<&[u8]>> = parts
-                    .iter()
-                    .zip(&owned)
-                    .map(|(part, owned)| match part {
-                        Part::Kept(data) => data[partition].iter().map(Vec::as_slice).collect(),
-                        Part::Taken(_) => owned.iter().map(Vec::as_slice).collect(),
-                    })
-                    .collect();
-                let output = run_task(tasks, name, blob, partition, &borrowed, partitions);
-                drop(borrowed);
-                drop(owned);
-                *results[partition].lock().unwrap() = Some(output);
             });
         }
     });
@@ -599,7 +732,7 @@ fn serve_task(tasks: &Tasks) -> std::io::Result<()> {
         .iter()
         .map(|sources| sources.iter().map(Vec::as_slice).collect())
         .collect();
-    let output = run_task(tasks, &name, &blob, partition, &borrowed, partitions);
+    let output = run_task(tasks, &name, &blob, partition, &borrowed, partitions, None);
     drop(borrowed);
     drop(inputs);
     let mut stdout = BufWriter::with_capacity(1 << 20, std::io::stdout().lock());
@@ -651,7 +784,7 @@ mod tests {
                 _ => {
                     let seen: Vec<u8> = input_frames(&input[0]).flatten().copied().collect();
                     emit(TO_DRIVER, &seen);
-                    if partition == 1 {
+                    if stage == "gather" && partition == 1 {
                         return Err(Thrown::user("odd"));
                     }
                 }
@@ -671,10 +804,10 @@ mod tests {
             let failed = cluster.stage("gather", &[], Input::Consume(spread.data.unwrap()), 0);
             answers.push(failed.err().unwrap().message);
             let spread = cluster
-                .stage("spread", &[], Input::Tasks(vec![vec![]; 2]), 1)
+                .stage("spread", &[], Input::Tasks(vec![vec![]; 3]), 2)
                 .unwrap();
             let gathered = cluster
-                .stage("gather", &[], Input::Consume(spread.data.unwrap()), 0)
+                .stage("collect", &[], Input::Consume(spread.data.unwrap()), 0)
                 .unwrap();
             answers.push(Some(format!("{:?}", gathered.collected)));
         }
@@ -683,6 +816,6 @@ mod tests {
         assert!(answers[1]
             .as_ref()
             .unwrap()
-            .starts_with("[(0, [0, 0, 0, 1, 0, 2"));
+            .starts_with("[(0, [0, 0, 0, 2, 0, 4, 0, 6, 0, 8, 1, 0"));
     }
 }

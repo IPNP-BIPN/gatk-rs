@@ -89,26 +89,30 @@ fn name_grouped(header: &SamHeader) -> bool {
     header.attributes.get("SO") == Some("queryname") || header.attributes.get("GO") == Some("query")
 }
 
-/// A partition with a same-name fix-up ([`same_name_fix`]) applied: its head dropped, the next
-/// partition's taken in.
-fn fixed_partition(fix: &[u8], partition: usize, frames: &[&[u8]]) -> Vec<BamRecord> {
-    let mut records: Vec<BamRecord> = input_frames(frames).map(decode).collect();
-    let count = u32_at(fix, 0) as usize;
-    let mut at = 4;
+/// A partition's frames with a same-name fix-up ([`same_name_fix`]) applied: its head dropped,
+/// the next partition's taken in.
+fn fixed_frames<'a>(
+    fix: &'a [u8],
+    partition: usize,
+    frames: &'a [&'a [u8]],
+) -> impl Iterator<Item = &'a [u8]> + 'a {
     let mut skip = 0;
     let mut appended: &[u8] = &[];
-    for index in 0..count {
-        let drop = u32_at(fix, at) as usize;
-        let length = u32_at(fix, at + 4) as usize;
-        if index == partition {
-            skip = drop;
-            appended = &fix[at + 8..at + 8 + length];
+    if !fix.is_empty() {
+        let mut at = 4;
+        for index in 0..u32_at(fix, 0) as usize {
+            let drop = u32_at(fix, at) as usize;
+            let length = u32_at(fix, at + 4) as usize;
+            if index == partition {
+                skip = drop;
+                appended = &fix[at + 8..at + 8 + length];
+            }
+            at += 8 + length;
         }
-        at += 8 + length;
     }
-    records.drain(..skip.min(records.len()));
-    records.extend(unpack(appended));
-    records
+    input_frames(frames)
+        .skip(skip)
+        .chain(spark_exec::frames(appended))
 }
 
 /// The RDD ids the samplers are seeded with, as GATK 4.7.0.0 counts them. Measured; see the module
@@ -155,130 +159,162 @@ fn split_descriptor(
     out
 }
 
-impl Job<'_> {
-    /// `getReads()` over one partition: Disq's records, under the merged dictionary, filtered.
-    fn split_reads(&self, descriptor: &[u8]) -> Result<(usize, Vec<BamRecord>), Thrown> {
-        let (partition, mut records) = self.unfiltered_reads(descriptor)?;
-        let filter = read_filter(self.parser, self.filters, self.header)?;
-        records.retain(|record| filter(record));
-        Ok((partition, records))
-    }
+/// Records as a stage reads them, one at a time.
+type Stream<'a> = Box<dyn Iterator<Item = Result<BamRecord, Thrown>> + 'a>;
 
-    /// [`Self::split_reads`] before the filter: `getParallelReads`.
-    fn unfiltered_reads(&self, descriptor: &[u8]) -> Result<(usize, Vec<BamRecord>), Thrown> {
+/// Runs `consume` over `stream` up to its first error, which is then the answer.
+fn drain<T>(
+    stream: Stream,
+    consume: impl FnOnce(&mut dyn Iterator<Item = BamRecord>) -> T,
+) -> Result<T, Thrown> {
+    let mut failure = None;
+    let mut records = stream.map_while(|record| match record {
+        Ok(record) => Some(record),
+        Err(error) => {
+            failure = Some(error);
+            None
+        }
+    });
+    let out = consume(&mut records);
+    drop(records);
+    failure.map_or(Ok(out), Err)
+}
+
+fn decoded<'a>(frames: impl Iterator<Item = &'a [u8]> + 'a) -> Stream<'a> {
+    Box::new(frames.map(|frame| Ok(decode(frame))))
+}
+
+/// The descriptor a task over Disq's partitions was handed.
+fn descriptor_of<'a>(input: &'a [Vec<&'a [u8]>]) -> &'a [u8] {
+    input[0]
+        .first()
+        .and_then(|buffer| spark_exec::frames(buffer).next())
+        .unwrap_or(&[])
+}
+
+/// Frames as one blob, the form [`unpack`] reads.
+fn concat(frames: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for frame in frames {
+        out.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        out.extend_from_slice(frame);
+    }
+    out
+}
+
+impl Job<'_> {
+    /// `getParallelReads` over one of Disq's partitions, under the merged dictionary.
+    fn unfiltered_reads<'s>(&'s self, descriptor: &[u8]) -> (usize, Stream<'s>) {
         let input = u32_at(descriptor, 0) as usize;
         let partition = u32_at(descriptor, 4) as usize;
         if descriptor.len() < 24 {
-            return Ok((partition, Vec::new()));
+            return (partition, Box::new(std::iter::empty()));
         }
         let chunk = gatk_engine::reads::Chunk {
             start: u64_at(descriptor, 8),
             end: u64_at(descriptor, 16),
         };
-        let reads = DisqReads {
-            source: &self.sources[input],
-            chunks: vec![Some(chunk)],
-            intervals: &[],
-        };
-        let mut records = gatk_tools::read_metadata::ReadPartitions::reads(&reads, 0)
-            .map_err(traversal_failure)?;
-        if self.translate {
-            let own = &self.own_headers[input];
-            let index = |old: i32| match usize::try_from(old) {
-                Ok(at) => own
-                    .sequences
-                    .get(at)
-                    .and_then(|sequence| {
-                        self.header
-                            .sequences
-                            .iter()
-                            .position(|merged| merged.name == sequence.name)
-                    })
-                    .map_or(old, |at| at as i32),
-                Err(_) => old,
+        let source = &self.sources[input];
+        let records: Stream<'s> = if source.traverses_unmapped() {
+            // The general reader, whole; not reached without intervals.
+            let reads = DisqReads {
+                source,
+                chunks: vec![Some(chunk)],
+                intervals: &[],
             };
-            for record in &mut records {
+            match gatk_tools::read_metadata::ReadPartitions::reads(&reads, 0) {
+                Ok(records) => Box::new(records.into_iter().map(Ok)),
+                Err(error) => Box::new(std::iter::once(Err(traversal_failure(error)))),
+            }
+        } else {
+            Box::new(
+                source
+                    .read_chunk_iter(&chunk)
+                    .map(|record| record.map_err(traversal_failure)),
+            )
+        };
+        if !self.translate {
+            return (partition, records);
+        }
+        let table: Vec<Option<i32>> = self.own_headers[input]
+            .sequences
+            .iter()
+            .map(|sequence| {
+                self.header
+                    .sequences
+                    .iter()
+                    .position(|merged| merged.name == sequence.name)
+                    .map(|at| at as i32)
+            })
+            .collect();
+        let index = move |old: i32| {
+            usize::try_from(old)
+                .ok()
+                .and_then(|at| table.get(at).copied().flatten())
+                .unwrap_or(old)
+        };
+        let translated = records.map(move |record| {
+            record.map(|mut record| {
                 record.reference_index = index(record.reference_index);
                 record.mate_reference_index = index(record.mate_reference_index);
-            }
-        }
-        Ok((partition, records))
+                record
+            })
+        });
+        (partition, Box::new(translated))
+    }
+
+    /// The tool's read filter over `records`.
+    fn filtered<'s>(&'s self, records: Stream<'s>) -> Result<Stream<'s>, Thrown> {
+        let filter = read_filter(self.parser, self.filters, self.header)?;
+        Ok(Box::new(records.filter(move |record| {
+            record.as_ref().map_or(true, |record| filter(record))
+        })))
+    }
+
+    /// A partition of `getReads`: Disq's, or, when `fix` is the read stage's same-name fix-up
+    /// (some input is grouped by name), that stage's partition fixed up; filtered.
+    fn reads_of<'s>(
+        &'s self,
+        fix: &'s [u8],
+        partition: usize,
+        input: &'s [Vec<&'s [u8]>],
+    ) -> Result<(usize, Stream<'s>), Thrown> {
+        let (index, records) = if fix.is_empty() {
+            self.unfiltered_reads(descriptor_of(input))
+        } else {
+            (partition, decoded(fixed_frames(fix, partition, &input[0])))
+        };
+        Ok((index, self.filtered(records)?))
     }
 
     /// A partition of `sortedReadsForMarking`: the sorted partition with its first name group
     /// moved to the partition before, and the next partition's taken in. Input already grouped by
     /// name has the same fix-up from `getParallelReads`, before the filter.
-    fn marking_partition(
-        &self,
-        fix: &[u8],
+    fn marking_partition<'s>(
+        &'s self,
+        fix: &'s [u8],
         partition: usize,
-        sorted: &[&[u8]],
-    ) -> Result<Vec<BamRecord>, Thrown> {
-        let mut records = fixed_partition(fix, partition, sorted);
+        sorted: &'s [&'s [u8]],
+    ) -> Result<Stream<'s>, Thrown> {
+        let records = decoded(fixed_frames(fix, partition, sorted));
         if self.grouped {
-            let filter = read_filter(self.parser, self.filters, self.header)?;
-            records.retain(|record| filter(record));
+            self.filtered(records)
+        } else {
+            Ok(records)
         }
-        Ok(records)
     }
 
-    /// A partition of `getReads`: Disq's, or, when `fix` is the read stage's same-name fix-up
-    /// (some input is grouped by name), that stage's partition fixed up and filtered.
-    fn reads_of(
-        &self,
-        fix: &[u8],
-        partition: usize,
-        input: &[Vec<&[u8]>],
-    ) -> Result<(usize, Vec<BamRecord>), Thrown> {
-        if fix.is_empty() {
-            let descriptor = input[0]
-                .first()
-                .and_then(|b| spark_exec::frames(b).next())
-                .unwrap_or(&[]);
-            return self.split_reads(descriptor);
+    /// Whether `runTool` drops a marked read.
+    fn removed(&self, record: &BamRecord) -> bool {
+        if self.remove_all {
+            gatk_engine::read::is_duplicate(record)
+        } else {
+            self.remove_sequencing
+                && matches!(
+                    record.tags.get(htsjdk_bam::tag::Tag::new(b"DT")),
+                    Some(htsjdk_bam::tag::TagValue::Str(kind)) if kind == "SQ"
+                )
         }
-        let mut records = fixed_partition(fix, partition, &input[0]);
-        let filter = read_filter(self.parser, self.filters, self.header)?;
-        records.retain(|record| filter(record));
-        Ok((partition, records))
-    }
-
-    /// `MarkDuplicatesSpark.mark`'s zip over one partition: its reads marked by the names the
-    /// grouping sent it, the metrics they add, and those `runTool` keeps.
-    fn marked(
-        &self,
-        partition: usize,
-        records: Vec<BamRecord>,
-        names: &[&[u8]],
-        metrics: &mut md::Metrics,
-    ) -> Result<Vec<BamRecord>, Thrown> {
-        let names = input_frames(names).map(|frame| {
-            (
-                String::from_utf8_lossy(&frame[4..]).into_owned(),
-                i32::from_le_bytes(frame[..4].try_into().unwrap()),
-            )
-        });
-        let mut answers =
-            md::Answers::of_partition(names, self.settings).map_err(|f| self.failure(f))?;
-        let _ = partition;
-        let mut kept = Vec::with_capacity(records.len());
-        for mut record in records {
-            let optical = answers.mark(0, &mut record);
-            metrics.add(&record, optical, self.header);
-            let removed = if self.remove_all {
-                gatk_engine::read::is_duplicate(&record)
-            } else {
-                self.remove_sequencing
-                    && matches!(
-                        record.tags.get(htsjdk_bam::tag::Tag::new(b"DT")),
-                        Some(htsjdk_bam::tag::TagValue::Str(kind)) if kind == "SQ"
-                    )
-            };
-            if !removed {
-                kept.push(record);
-            }
-        }
-        Ok(kept)
     }
 
     fn failure(&self, failure: md::TaskFailure) -> Thrown {
@@ -302,18 +338,12 @@ impl Job<'_> {
         input: &[Vec<&[u8]>],
         emit: &mut dyn FnMut(i32, &[u8]),
     ) -> Result<(), Thrown> {
-        let descriptor = || {
-            input[0]
-                .first()
-                .and_then(|b| spark_exec::frames(b).next())
-                .unwrap_or(&[])
-        };
         match stage {
-            // The sketch of the queryname sort over one of Disq's partitions.
+            // The sketch of the queryname sort over one partition of `getReads`.
             "qn.sketch" => {
                 let layout = layout_of(blob);
                 let (index, records) = self.reads_of(&blob[16..], partition, input)?;
-                let sketch = layout.sketch(index, records.into_iter());
+                let sketch = drain(records, |records| layout.sketch(index, records))?;
                 emit(TO_DRIVER, &pack_sketch(&sketch));
             }
             // The resample of an imbalanced partition: the layout, the total, the partitions.
@@ -326,17 +356,21 @@ impl Job<'_> {
                     .map(|c| u32_at(c, 0) as usize)
                     .collect();
                 let fix = &blob[28 + 4 * count..];
-                let (index, records) = if stage == "qn.resample" && fix.is_empty() {
-                    self.split_reads(descriptor())?
-                } else if !imbalanced.contains(&partition) {
+                // Over a dataset every partition runs; over Disq's, only the imbalanced ones.
+                if (stage == "coord.resample" || !fix.is_empty())
+                    && !imbalanced.contains(&partition)
+                {
                     return Ok(());
-                } else if stage == "qn.resample" {
+                }
+                let (index, records) = if stage == "qn.resample" {
                     self.reads_of(fix, partition, input)?
                 } else {
-                    (partition, input_frames(&input[0]).map(decode).collect())
+                    (partition, decoded(input_frames(&input[0])))
                 };
                 if imbalanced.contains(&index) {
-                    let sample = layout.resample(&imbalanced, index, total, records.into_iter());
+                    let sample = drain(records, |records| {
+                        layout.resample(&imbalanced, index, total, records)
+                    })?;
                     emit(TO_DRIVER, &pack(&sample));
                 }
             }
@@ -345,70 +379,94 @@ impl Job<'_> {
                 let length = u32_at(blob, 0) as usize;
                 let bounds = unpack(&blob[4..4 + length]);
                 let (_, records) = self.reads_of(&blob[4 + length..], partition, input)?;
-                for record in &records {
-                    let target =
-                        sampler::partition_of(&bounds, record, htsjdk_bam::query_name::compare);
-                    emit(target as i32, &encode(record));
-                }
+                drain(records, |records| {
+                    for record in records {
+                        let target = sampler::partition_of(
+                            &bounds,
+                            &record,
+                            htsjdk_bam::query_name::compare,
+                        );
+                        emit(target as i32, &encode(&record));
+                    }
+                })?;
             }
             // Input grouped by name: Disq's partitions, and the first name group of each.
             "read" => {
-                let (index, records) = self.unfiltered_reads(descriptor())?;
-                let first = records
-                    .iter()
-                    .take_while(|record| record.read_name == records[0].read_name)
-                    .count();
-                emit(TO_DRIVER, &pack(&records[..first]));
-                for record in &records {
-                    emit(index as i32, &encode(record));
-                }
+                let (index, records) = self.unfiltered_reads(descriptor_of(input));
+                let mut first = Vec::new();
+                let mut name: Option<String> = None;
+                let mut open = true;
+                drain(records, |records| {
+                    for record in records {
+                        let encoded = encode(&record);
+                        if open {
+                            match &name {
+                                Some(name) if *name != record.read_name => open = false,
+                                _ => {
+                                    name.get_or_insert_with(|| record.read_name.clone());
+                                    first.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
+                                    first.extend_from_slice(&encoded);
+                                }
+                            }
+                        }
+                        emit(index as i32, &encoded);
+                    }
+                })?;
+                emit(TO_DRIVER, &first);
             }
             // The shuffle's reduce side, sorted stably, and the first name group of the partition.
             "qn.sort" => {
-                let mut records: Vec<BamRecord> = input_frames(&input[0]).map(decode).collect();
-                records.sort_by(htsjdk_bam::query_name::compare);
-                let first = records
+                let mut frames: Vec<&[u8]> = input_frames(&input[0]).collect();
+                frames.sort_by(|a, b| raw::query_name(a, b));
+                let first = frames
                     .iter()
-                    .take_while(|record| record.read_name == records[0].read_name)
+                    .take_while(|frame| raw::name(frame) == raw::name(frames[0]))
                     .count();
-                emit(TO_DRIVER, &pack(&records[..first]));
-                for record in &records {
-                    emit(partition as i32, &encode(record));
+                emit(TO_DRIVER, &concat(&frames[..first]));
+                for frame in &frames {
+                    emit(partition as i32, frame);
                 }
             }
             // `transformToDuplicateNames`'s keying: each entry to the partition of its key, each
             // name answered here to the partition it came from, through the same shuffle.
             "md.key" => {
                 let reducers = u32_at(blob, 0) as usize;
-                let records = self.marking_partition(&blob[4..], partition, &input[0])?;
+                let fix = &blob[4..];
                 let libraries = md::library_index(self.header);
-                let summaries: Vec<md::Summary> = records
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, record)| !gatk_engine::read::is_unmapped(record))
-                    .map(|(ordinal, record)| {
-                        md::summarize(
-                            record,
-                            ordinal as u64,
-                            self.header,
-                            self.settings,
-                            &libraries,
-                        )
-                    })
-                    .collect();
+                let records = self.marking_partition(fix, partition, &input[0])?;
+                let summaries: Vec<md::Summary> = drain(records, |records| {
+                    records
+                        .enumerate()
+                        .filter(|(_, record)| !gatk_engine::read::is_unmapped(record))
+                        .map(|(ordinal, record)| {
+                            md::summarize(
+                                &record,
+                                ordinal as u64,
+                                self.header,
+                                self.settings,
+                                &libraries,
+                            )
+                        })
+                        .collect()
+                })?;
+                // Only a refusal renders reads: the partition is read again for the ones it names.
                 let mut render = |_: usize, ordinals: &[u64]| -> Vec<String> {
                     ordinals
                         .iter()
                         .map(|at| {
-                            gatk_engine::assembly_region::render_read(
-                                &records[*at as usize],
-                                self.header,
-                            )
+                            self.marking_partition(fix, partition, &input[0])
+                                .ok()
+                                .and_then(|mut records| records.nth(*at as usize))
+                                .and_then(Result::ok)
+                                .map_or_else(String::new, |record| {
+                                    gatk_engine::assembly_region::render_read(&record, self.header)
+                                })
                         })
                         .collect()
                 };
                 let (entries, names) =
                     md::keyed(partition, &summaries, &mut render).map_err(|f| self.failure(f))?;
+                drop(summaries);
                 let mut frame = Vec::new();
                 for entry in &entries {
                     frame.clear();
@@ -434,45 +492,146 @@ impl Job<'_> {
                     emit(from as i32, &name_frame(from, &name, value)[5..]);
                 }
             }
-            // The zip: the reads marked, the metrics, the coordinate sketch, and the reads kept.
+            // `MarkDuplicatesSpark.mark`'s zip: the reads marked by the names the grouping sent,
+            // the metrics, the coordinate sketch, and the reads `runTool` keeps.
             "md.zip" => {
                 let layout = layout_of(&blob[..16]);
                 let records = self.marking_partition(&blob[16..], partition, &input[0])?;
+                let names = input_frames(&input[1]).map(|frame| {
+                    (
+                        String::from_utf8_lossy(&frame[4..]).into_owned(),
+                        i32::from_le_bytes(frame[..4].try_into().unwrap()),
+                    )
+                });
+                let mut answers =
+                    md::Answers::of_partition(names, self.settings).map_err(|f| self.failure(f))?;
                 let mut metrics = md::Metrics::default();
-                let kept = self.marked(partition, records, &input[1], &mut metrics)?;
+                let sketch = drain(records, |records| {
+                    let kept = records.filter_map(|mut record| {
+                        let optical = answers.mark(0, &mut record);
+                        metrics.add(&record, optical, self.header);
+                        if self.removed(&record) {
+                            return None;
+                        }
+                        emit(partition as i32, &encode(&record));
+                        Some(record)
+                    });
+                    layout.sketch(partition, kept)
+                })?;
                 let metrics = metrics.encode();
                 let mut frame = (metrics.len() as u32).to_le_bytes().to_vec();
                 frame.extend(metrics);
-                let sketch = layout.sketch(partition, kept.iter());
-                frame.extend(pack_sketch(&Sketch {
-                    count: sketch.count,
-                    sample: sketch.sample.into_iter().cloned().collect(),
-                }));
+                frame.extend(pack_sketch(&sketch));
                 emit(TO_DRIVER, &frame);
-                for record in &kept {
-                    emit(partition as i32, &encode(record));
-                }
             }
             // Each read to the partition of the coordinate order its key falls in.
             "coord.shuffle" => {
-                let bounds = unpack(blob);
+                let bounds: Vec<&[u8]> = spark_exec::frames(blob).collect();
                 for frame in input_frames(&input[0]) {
-                    let record = decode(frame);
                     let target =
-                        sampler::partition_of(&bounds, &record, htsjdk_bam::coordinate::compare);
+                        sampler::partition_of(&bounds, &frame, |a, b| raw::coordinate(a, b));
                     emit(target as i32, frame);
                 }
             }
             // Disq's writer over one partition, sorted stably.
             "write" => {
-                let mut records: Vec<BamRecord> = input_frames(&input[0]).map(decode).collect();
-                records.sort_by(htsjdk_bam::coordinate::compare);
-                let report = write_part(self, partition, &records)?;
+                let mut frames: Vec<&[u8]> = input_frames(&input[0]).collect();
+                frames.sort_by(|a, b| raw::coordinate(a, b));
+                let report = write_part(self, partition, &frames)?;
                 emit(TO_DRIVER, &report);
             }
             _ => unreachable!("no stage {stage}"),
         }
         Ok(())
+    }
+}
+
+/// The two sorts' comparators over records as their frames hold them, `BAMRecord`'s fixed fields
+/// read in place, so a partition is sorted without being decoded.
+mod raw {
+    use std::cmp::Ordering;
+
+    fn int(frame: &[u8], at: usize) -> i32 {
+        i32::from_le_bytes(frame[at..at + 4].try_into().unwrap())
+    }
+
+    fn flags(frame: &[u8]) -> u16 {
+        u16::from_le_bytes([frame[18], frame[19]])
+    }
+
+    /// The read name, without its NUL.
+    pub(super) fn name(frame: &[u8]) -> &[u8] {
+        let length = frame[12] as usize;
+        &frame[36..36 + length.saturating_sub(1)]
+    }
+
+    /// `query_name::compare`; the `HI` tag, the last tie-break, is read by decoding the two.
+    pub(super) fn query_name(a: &[u8], b: &[u8]) -> Ordering {
+        const PAIRED: u16 = 0x1;
+        const REVERSE: u16 = 0x10;
+        const FIRST: u16 = 0x40;
+        const SECOND: u16 = 0x80;
+        const SECONDARY: u16 = 0x100;
+        const SUPPLEMENTARY: u16 = 0x800;
+        let order = name(a).cmp(name(b));
+        if order != Ordering::Equal {
+            return order;
+        }
+        let (fa, fb) = (flags(a), flags(b));
+        let has = |flags: u16, bit: u16| flags & bit != 0;
+        if has(fa, PAIRED) || has(fb, PAIRED) {
+            if !has(fa, PAIRED) {
+                return Ordering::Greater;
+            }
+            if !has(fb, PAIRED) {
+                return Ordering::Less;
+            }
+            if has(fa, FIRST) && has(fb, SECOND) {
+                return Ordering::Less;
+            }
+            if has(fa, SECOND) && has(fb, FIRST) {
+                return Ordering::Greater;
+            }
+        }
+        for (bit, set_first) in [(REVERSE, false), (SECONDARY, false), (SUPPLEMENTARY, false)] {
+            if has(fa, bit) != has(fb, bit) {
+                return if has(fa, bit) == set_first {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                };
+            }
+        }
+        htsjdk_bam::query_name::compare(&super::decode(a), &super::decode(b))
+    }
+
+    /// `coordinate::compare`.
+    pub(super) fn coordinate(a: &[u8], b: &[u8]) -> Ordering {
+        let (ra, rb) = (int(a, 4), int(b, 4));
+        let file = match (ra == -1, rb == -1) {
+            (true, true) => Ordering::Equal,
+            (true, false) => return Ordering::Greater,
+            (false, true) => return Ordering::Less,
+            (false, false) => ra.cmp(&rb).then_with(|| int(a, 8).cmp(&int(b, 8))),
+        };
+        if file != Ordering::Equal {
+            return file;
+        }
+        let (fa, fb) = (flags(a), flags(b));
+        if (fa & 0x10 != 0) != (fb & 0x10 != 0) {
+            return if fa & 0x10 != 0 {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            };
+        }
+        name(a)
+            .cmp(name(b))
+            .then_with(|| fa.cmp(&fb))
+            .then_with(|| a[13].cmp(&b[13]))
+            .then_with(|| int(a, 24).cmp(&int(b, 24)))
+            .then_with(|| int(a, 28).cmp(&int(b, 28)))
+            .then_with(|| int(a, 32).cmp(&int(b, 32)))
     }
 }
 
@@ -520,7 +679,7 @@ fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
 /// One part: a whole BAM for `--sharded-output`, SAM lines for a `.sam`, else the part's BGZF
 /// blocks with no header and no terminator. Reports its record count and, for a BAM part, the
 /// offsets the `.sbi` keeps, relative to the part.
-fn write_part(job: &Job, partition: usize, records: &[BamRecord]) -> Result<Vec<u8>, Thrown> {
+fn write_part(job: &Job, partition: usize, frames: &[&[u8]]) -> Result<Vec<u8>, Thrown> {
     use std::io::Write;
     let output = job.output;
     let failed = |error: String| {
@@ -528,13 +687,14 @@ fn write_part(job: &Job, partition: usize, records: &[BamRecord]) -> Result<Vec<
     };
     let (level, deflater) = output_compression(job.parser);
     let (header, _) = disq_header(&sorted_header(job.header));
-    let mut report = (records.len() as u64).to_le_bytes().to_vec();
+    let mut report = (frames.len() as u64).to_le_bytes().to_vec();
+    let records = || frames.iter().map(|frame| decode(frame));
     if flag(job.parser, "sharded-output") {
         let mut writer =
             htsjdk_bam::writer::BamWriter::with_compression(Vec::new(), &header, level, deflater)
                 .map_err(|e| failed(e.to_string()))?;
-        for record in records {
-            writer.write(record).map_err(|e| failed(e.to_string()))?;
+        for record in records() {
+            writer.write(&record).map_err(|e| failed(e.to_string()))?;
         }
         let bytes = writer.finish().map_err(|e| failed(e.to_string()))?;
         let path = std::path::Path::new(output).join(format!("part-r-{partition:05}.bam"));
@@ -552,9 +712,9 @@ fn write_part(job: &Job, partition: usize, records: &[BamRecord]) -> Result<Vec<
                 .map_or("*", |sequence| sequence.name.as_str())
         };
         let mut text = Vec::new();
-        for record in records {
+        for record in records() {
             let line = htsjdk_bam::text::write_alignment(
-                record,
+                &record,
                 name_of(record.reference_index),
                 name_of(record.mate_reference_index),
             )
@@ -567,19 +727,13 @@ fn write_part(job: &Job, partition: usize, records: &[BamRecord]) -> Result<Vec<
     }
     let granularity = number_or(job.parser, "splitting-index-granularity", 4096).max(1) as u64;
     let mut stream = htsjdk_bgzf::BgzfWriter::with_deflater(Vec::new(), level, deflater);
-    let mut encoded = Vec::new();
-    for (index, record) in records.iter().enumerate() {
+    // A frame is the record as `encode` wrote it, which is what the writer would write again.
+    for (index, frame) in frames.iter().enumerate() {
         if (index as u64).is_multiple_of(granularity) {
             let pointer = stream.file_pointer().map_err(|e| failed(e.to_string()))?;
             report.extend_from_slice(&pointer.to_le_bytes());
         }
-        encoded.clear();
-        record
-            .encode_into(&mut encoded)
-            .map_err(|e| failed(format!("{e:?}")))?;
-        stream
-            .write_all(&encoded)
-            .map_err(|e| failed(e.to_string()))?;
+        stream.write_all(frame).map_err(|e| failed(e.to_string()))?;
     }
     let bytes = stream
         .into_inner_without_terminator()
@@ -1038,4 +1192,66 @@ fn sketched_bounds(
         layout.bounds(sketches, resampled, compare),
         !imbalanced.is_empty(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use htsjdk_bam::tag::{Tag, TagValue};
+
+    /// The in-place comparators against the decoded ones, on every pair of a few hundred records
+    /// that differ in each field the two orders read, unmapped and `HI`-tagged ones among them.
+    #[test]
+    fn raw_comparators_are_the_decoded_ones() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let names = ["a", "ab", "b", "a:1", "a:10"];
+        let bits = [0x1u16, 0x10, 0x20, 0x40, 0x80, 0x100, 0x400, 0x800];
+        let records: Vec<BamRecord> = (0..400)
+            .map(|_| {
+                let mut record = BamRecord {
+                    read_name: names[next(5) as usize].to_string(),
+                    reference_index: next(3) as i32 - 1,
+                    alignment_start: next(3) as i32,
+                    mapping_quality: [0, 60, 255][next(3) as usize],
+                    mate_reference_index: next(3) as i32 - 1,
+                    mate_alignment_start: next(3) as i32,
+                    inferred_insert_size: next(3) as i32 - 1,
+                    ..Default::default()
+                };
+                for bit in bits {
+                    if next(2) == 1 {
+                        record.flags |= bit;
+                    }
+                }
+                if next(3) == 0 {
+                    record
+                        .tags
+                        .insert(Tag::new(b"HI"), TagValue::Int(next(3) as i64));
+                }
+                record
+            })
+            .collect();
+        let frames: Vec<Vec<u8>> = records.iter().map(encode).collect();
+        for (a, fa) in records.iter().zip(&frames) {
+            for (b, fb) in records.iter().zip(&frames) {
+                assert_eq!(
+                    raw::query_name(fa, fb),
+                    htsjdk_bam::query_name::compare(a, b),
+                    "{a:?} {b:?}"
+                );
+                assert_eq!(
+                    raw::coordinate(fa, fb),
+                    htsjdk_bam::coordinate::compare(a, b),
+                    "{a:?} {b:?}"
+                );
+            }
+            assert_eq!(raw::name(fa), a.read_name.as_bytes());
+        }
+    }
 }

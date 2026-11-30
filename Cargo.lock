@@ -1115,6 +1115,7 @@ dependencies = [
  "sha2",
  "ureq",
  "zip",
+ "zstd",
 ]
 
 [[package]]
