@@ -11,7 +11,7 @@ python3 tools/speed/bench.py --compare first.json second.json
 ```
 
 The port binary must be linux/amd64, because it runs inside the pinned container: CI builds one,
-and a Mac builds one in `rust:1.97.1-bookworm` with `--target-dir target-linux`. On Apple
+and a Mac builds one in `rust:1.98.0-bookworm` with `--target-dir target-linux`. On Apple
 silicon both sides run under Rosetta, so local ratios are a smoke test; the numbers that are
 published come from the `Speed` workflow on real x86-64.
 
@@ -19,6 +19,7 @@ published come from the `Speed` workflow on real x86-64.
 |---|---|
 | `bench.py` | picks the rows, runs the timer per tool, summarises, merges shards, compares runs |
 | `timer.py` | runs inside the container: alternates the two sides, reads CPU and peak RSS from `wait4`, samples the process group's summed RSS |
+| `fmc_scale.py` | FilterMutectCalls on 67,000 real calls (`data/fmc-chr20.vcf.gz` tiled by `tile_vcf.py`), both sides native; the `Speed` workflow runs it on x86-64 and arm64 |
 | `Steady.java` | the reference's steady state: one JVM, the same command line `n` times |
 
 ## What a number means
