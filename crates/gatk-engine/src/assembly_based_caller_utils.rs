@@ -117,12 +117,8 @@ pub fn finalize_region(
             || !(arguments.override_softclip_fragment_check
                 || read_utils::has_well_defined_fragment_size(&original))
         {
-            changed(hard_clip_soft_clipped_bases_cow(
-                &original,
-                clip_header,
-                0,
-            )?)
-            .unwrap_or(original)
+            changed(hard_clip_soft_clipped_bases_cow(&original, clip_header, 0)?)
+                .unwrap_or(original)
         } else {
             revert_soft_clipped_bases_keeping_span(
                 original,

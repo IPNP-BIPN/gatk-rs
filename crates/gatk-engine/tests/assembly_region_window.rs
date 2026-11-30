@@ -5,6 +5,7 @@
 //! that log, so everything a tool can see has to come out the same: every evaluator call with its
 //! pileup, every active region with its reads in order, and the generator as the regions are drawn.
 
+use gatk_engine::assembly_region::RegionError;
 use gatk_engine::assembly_region_iterator::AssemblyRegionArgs;
 use gatk_engine::assembly_region_walker::{
     traverse_with_pileups, Downsampler, WalkerError, WalkerReads,
@@ -143,7 +144,7 @@ fn walk(
             &|active| active,
         )?;
         for region in regions.into_iter().flatten() {
-            let region = region.expect("a region");
+            let region = region?;
             let names: Vec<&str> = if region.is_active {
                 region
                     .region
@@ -206,5 +207,10 @@ fn a_strict_window_refuses_reads_out_of_order() {
         walk(Some(50), true, moved.clone(), &intervals),
         Err(WalkerError::Unsorted)
     );
-    assert!(walk(None, true, moved, &intervals).is_ok());
+    // The whole walk is the one that answers: here with the refusal of `AssemblyRegion.add`, which
+    // the reference raises too.
+    assert!(matches!(
+        walk(None, true, moved, &intervals),
+        Err(WalkerError::Region(RegionError::ReadOutOfOrder { .. }))
+    ));
 }
