@@ -192,6 +192,45 @@ pub fn interval_alignment_contexts<T: Located>(
 /// with the context it carries, and neither the loci nor the contexts are held past their turn.
 /// `EmittedLocus::context` counts the contexts drawn from `contexts`. The first error `f` answers
 /// stops the walk.
+/// A context's span, borrowed, for the comparisons below.
+struct Span<'s> {
+    contig: &'s str,
+    start: i32,
+    end: i32,
+}
+
+impl Located for Span<'_> {
+    fn contig(&self) -> &str {
+        self.contig
+    }
+    fn start(&self) -> i32 {
+        self.start
+    }
+    fn stop(&self) -> i32 {
+        self.end
+    }
+}
+
+/// Position of the current context for comparison purposes: an exhausted iterator's context sits
+/// at the current locus, so it compares equal to it.
+fn context_position<'s, C: Located>(
+    context: &'s Option<(usize, C)>,
+    locus: &'s SimpleInterval,
+) -> Span<'s> {
+    match context {
+        Some((_, context)) => Span {
+            contig: context.contig(),
+            start: context.start(),
+            end: context.stop(),
+        },
+        None => Span {
+            contig: &locus.contig,
+            start: locus.start,
+            end: locus.end,
+        },
+    }
+}
+
 pub fn for_each_interval_context<C: Located, E>(
     contexts: impl Iterator<Item = C>,
     intervals: &[SimpleInterval],
@@ -206,20 +245,6 @@ pub fn for_each_interval_context<C: Located, E>(
         })
     });
     let mut contexts = contexts.enumerate();
-
-    // Position of the current context for comparison purposes: an exhausted iterator's context sits
-    // at the current locus, so it compares equal to it.
-    let context_position =
-        |context: &Option<(usize, C)>, locus: &SimpleInterval| -> SimpleInterval {
-            match context {
-                Some((_, context)) => SimpleInterval {
-                    contig: context.contig().to_string(),
-                    start: context.start(),
-                    end: context.stop(),
-                },
-                None => locus.clone(),
-            }
-        };
 
     // `currentInterval` and `currentAlignmentContext`. The context is `Some` when it is one of the
     // wrapped iterator's, and `None` when it is a manufactured empty one at the locus.
@@ -248,7 +273,7 @@ pub fn for_each_interval_context<C: Located, E>(
 
     while let Some(locus) = current_locus.take() {
         let position = context_position(&current_context, &locus);
-        let overlaps = locus.overlaps(&position.contig, position.start, position.end);
+        let overlaps = locus.overlaps(position.contig, position.start, position.end);
 
         if overlaps {
             let context = current_context.as_ref();
