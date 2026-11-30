@@ -37,7 +37,8 @@ use crate::assembly_result_set::{
     AssemblyResult, AssemblyResultSet, AssemblyStatus, ResultSetError,
 };
 use crate::cigar_utils::calculate_cigar;
-use crate::clipping::{hard_clip_soft_clipped_bases, ClipError};
+use crate::clipping::{hard_clip_soft_clipped_bases_cow, ClipError};
+use std::borrow::Cow;
 use crate::graph_dot;
 use crate::haplotype::Haplotype;
 use crate::haplotype_alignment::HaplotypeCigarError;
@@ -488,12 +489,18 @@ impl ReadThreadingAssembler {
         reads
             .iter()
             .map(|read| {
-                let clipped = hard_clip_soft_clipped_bases(read, Some(header), 0)
-                    .map_err(AssemblerError::Clip)?;
+                // Only the bases and qualities are kept: a read with no soft clip is not copied.
+                let (bases, qualities) =
+                    match hard_clip_soft_clipped_bases_cow(read, Some(header), 0)
+                        .map_err(AssemblerError::Clip)?
+                    {
+                        Cow::Borrowed(read) => (read.read_bases.clone(), read.base_qualities.clone()),
+                        Cow::Owned(clipped) => (clipped.read_bases, clipped.base_qualities),
+                    };
                 Ok(SampleRead {
                     sample: sample_name(read, header).unwrap_or_else(|| NULL_SAMPLE.to_string()),
-                    bases: clipped.read_bases,
-                    qualities: clipped.base_qualities,
+                    bases,
+                    qualities,
                 })
             })
             .collect()
