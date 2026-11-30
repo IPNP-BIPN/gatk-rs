@@ -180,8 +180,8 @@ pub fn interval_alignment_contexts<T: Located>(
         contexts.iter(),
         intervals,
         header,
-        |locus, _: Option<&&T>| -> Result<(), ()> {
-            out.push(locus);
+        |locus: &EmittedLocus, _: Option<&&T>| -> Result<(), ()> {
+            out.push(locus.clone());
             Ok(())
         },
     );
@@ -189,6 +189,7 @@ pub fn interval_alignment_contexts<T: Located>(
 }
 
 /// A span, borrowed, for the comparisons below.
+#[derive(Clone, Copy)]
 pub(crate) struct Span<'s> {
     pub(crate) contig: &'s str,
     pub(crate) start: i32,
@@ -209,22 +210,31 @@ impl Located for Span<'_> {
 
 /// Position of the current context for comparison purposes: an exhausted iterator's context sits
 /// at the current locus, so it compares equal to it.
-fn context_position<'s, C: Located>(
-    context: &'s Option<(usize, C)>,
-    locus: &'s SimpleInterval,
-) -> Span<'s> {
+fn context_position<'s, C: Located>(context: &'s Option<(usize, C)>, locus: &Span<'s>) -> Span<'s> {
     match context {
         Some((_, context)) => Span {
             contig: context.contig(),
             start: context.start(),
             end: context.stop(),
         },
-        None => Span {
-            contig: &locus.contig,
-            start: locus.start,
-            end: locus.end,
-        },
+        None => *locus,
     }
+}
+
+/// The locus handed to `f`, rewritten in place: its contig is copied only when it changes.
+fn emitted<'e>(
+    scratch: &'e mut EmittedLocus,
+    locus: &Span<'_>,
+    context: Option<usize>,
+) -> &'e EmittedLocus {
+    if scratch.interval.contig != locus.contig {
+        scratch.interval.contig.clear();
+        scratch.interval.contig.push_str(locus.contig);
+    }
+    scratch.interval.start = locus.start;
+    scratch.interval.end = locus.end;
+    scratch.context = context;
+    scratch
 }
 
 /// `IntervalAlignmentContextIterator` as the iterator it is upstream: each locus is handed to `f`
@@ -235,15 +245,24 @@ pub fn for_each_interval_context<C: Located, E>(
     contexts: impl Iterator<Item = C>,
     intervals: &[SimpleInterval],
     header: &SamHeader,
-    mut f: impl FnMut(EmittedLocus, Option<&C>) -> Result<(), E>,
+    mut f: impl FnMut(&EmittedLocus, Option<&C>) -> Result<(), E>,
 ) -> Result<(), E> {
     // `IntervalLocusIterator`: `interval_loci`, one base at a time.
     let mut loci = intervals.iter().flat_map(|interval| {
-        (interval.start..=interval.end).map(move |position| {
-            SimpleInterval::new(&interval.contig, position, position)
-                .expect("a shard of a valid interval is a valid interval")
+        (interval.start..=interval.end).map(move |position| Span {
+            contig: &interval.contig,
+            start: position,
+            end: position,
         })
     });
+    let mut scratch = EmittedLocus {
+        interval: SimpleInterval {
+            contig: String::new(),
+            start: 0,
+            end: 0,
+        },
+        context: None,
+    };
     let mut contexts = contexts.enumerate();
 
     // `currentInterval` and `currentAlignmentContext`. The context is `Some` when it is one of the
@@ -252,7 +271,7 @@ pub fn for_each_interval_context<C: Located, E>(
     let mut current_context = contexts.next();
 
     // `advanceAlignmentContextToCurrentInterval`.
-    let catch_up = |current_locus: &Option<SimpleInterval>,
+    let catch_up = |current_locus: &Option<Span<'_>>,
                     current_context: &mut Option<(usize, C)>,
                     contexts: &mut dyn Iterator<Item = (usize, C)>| {
         let Some(locus) = current_locus else {
@@ -273,27 +292,20 @@ pub fn for_each_interval_context<C: Located, E>(
 
     while let Some(locus) = current_locus.take() {
         let position = context_position(&current_context, &locus);
-        let overlaps = locus.overlaps(position.contig, position.start, position.end);
+        let overlaps = locus.contig == position.contig
+            && locus.start <= position.end
+            && position.start <= locus.end;
 
         if overlaps {
             let context = current_context.as_ref();
             f(
-                EmittedLocus {
-                    interval: locus,
-                    context: context.map(|(index, _)| *index),
-                },
+                emitted(&mut scratch, &locus, context.map(|(index, _)| *index)),
                 context.map(|(_, context)| context),
             )?;
             current_locus = loci.next();
             catch_up(&current_locus, &mut current_context, &mut contexts);
         } else {
-            f(
-                EmittedLocus {
-                    interval: locus,
-                    context: None,
-                },
-                None,
-            )?;
+            f(emitted(&mut scratch, &locus, None), None)?;
             current_locus = loci.next();
             if let Some(next) = &current_locus {
                 let position = context_position(&current_context, next);

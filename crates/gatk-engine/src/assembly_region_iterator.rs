@@ -343,8 +343,8 @@ pub fn unfilled_regions<C: Located>(
         contexts,
         &shard.intervals,
         header,
-        |locus: EmittedLocus, context: Option<&C>| {
-            cutter.add(&locus, || is_active(&locus, context))
+        |locus: &EmittedLocus, context: Option<&C>| {
+            cutter.add(locus, || is_active(locus, context))
         },
     )?;
     cutter.finish()
