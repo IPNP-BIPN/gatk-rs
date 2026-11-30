@@ -237,7 +237,14 @@ fn reference_confidence_context(
     let ref_base = ref_bases[ref_offset];
     let result = ref_vs_any(ploidy, pileup, position, ref_base, arguments, &mut *memo)?;
 
-    let ref_allele = Allele::create(&[ref_base], true).map_err(|e| runtime(e.to_string()))?;
+    let ref_allele = match &memo.ref_alleles[usize::from(ref_base)] {
+        Some(allele) => allele.clone(),
+        None => {
+            let allele = Allele::create(&[ref_base], true).map_err(|e| runtime(e.to_string()))?;
+            memo.ref_alleles[usize::from(ref_base)] = Some(allele.clone());
+            allele
+        }
+    };
     let non_ref = memo.non_ref.clone();
     let mut vc = VariantContext::new(
         contig,
@@ -251,11 +258,11 @@ fn reference_confidence_context(
 
     // `doIndelRefConfCalc`: the SNP likelihoods capped by the hom-ref one, against the indel
     // likelihoods of the informative reads, and the less confident of the two.
-    let capped: Vec<f64> = result
-        .likelihoods
-        .iter()
-        .map(|&l| l.min(result.likelihoods[0]))
-        .collect();
+    let mut capped = result.likelihoods;
+    let hom_ref = capped[0];
+    for l in &mut capped {
+        *l = l.min(hom_ref);
+    }
     let informative = reads_with_no_plausible_indels(
         pileup,
         ref_offset,
@@ -263,17 +270,18 @@ fn reference_confidence_context(
         arguments.indel_informative_depth_indel_size,
         &mut memo.informative,
     );
-    let indel = memo.indel[informative.min(MAX_N_INDEL_INFORMATIVE_READS)]
+    let (indel, indel_gq) = memo.indel[informative.min(MAX_N_INDEL_INFORMATIVE_READS)]
         .get_or_insert_with(|| {
-            indel_likelihoods(ploidy, informative.min(MAX_N_INDEL_INFORMATIVE_READS))
-        })
-        .clone();
-    let worst = if gq_log10_from_likelihoods(0, &indel) > gq_log10_from_likelihoods(0, &capped) {
-        indel
+            let indel = indel_likelihoods(ploidy, informative.min(MAX_N_INDEL_INFORMATIVE_READS));
+            let gq = gq_log10_from_likelihoods(0, &indel);
+            (indel, gq)
+        });
+    let worst = if *indel_gq > gq_log10_from_likelihoods(0, &capped) {
+        &indel[..]
     } else {
-        capped
+        &capped[..]
     };
-    let pls = gls_to_pls(&worst);
+    let pls = gls_to_pls(worst);
     genotype.gq = Some(calculate_gq_from_pls(&pls)?);
     genotype.pl = Some(pls);
     vc.genotypes = GenotypesContext::new(vec![genotype]);
@@ -340,8 +348,10 @@ fn somatic_reference_confidence_context(
 struct Memo {
     informative: FxHashMap<usize, Vec<bool>>,
     terms: RefVsAnyTerms,
-    indel: Vec<Option<Vec<f64>>>,
+    // Per informative read count, `getIndelPLs` and its GQ.
+    indel: Vec<Option<(Vec<f64>, f64)>>,
     non_ref: Allele,
+    ref_alleles: Vec<Option<Allele>>,
 }
 
 impl Memo {
@@ -351,6 +361,7 @@ impl Memo {
             terms: RefVsAnyTerms::new(ploidy),
             indel: vec![None; MAX_N_INDEL_INFORMATIVE_READS + 1],
             non_ref: Allele::from_str("<NON_REF>", false).expect("a symbolic allele"),
+            ref_alleles: vec![None; 256],
         }
     }
 }
