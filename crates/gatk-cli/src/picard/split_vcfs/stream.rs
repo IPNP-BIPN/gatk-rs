@@ -147,7 +147,7 @@ struct Lines {
 
 enum Source {
     Plain(File),
-    Block(BgzfReader<File>),
+    Block(Box<BgzfReader<File>>),
 }
 
 impl Lines {
@@ -163,7 +163,7 @@ impl Lines {
                 Source::Block({
                     let mut reader = BgzfReader::new(file);
                     reader.set_read_through(true);
-                    reader
+                    Box::new(reader)
                 })
             } else {
                 Source::Plain(file)
