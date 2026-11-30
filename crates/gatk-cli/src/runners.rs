@@ -27162,6 +27162,9 @@ pub fn local_assembler(parser: &Parser) -> Outcome {
     Ok(None)
 }
 
+/// The Spark tools' schedulers: threads here, or Spark itself through the bridge.
+#[path = "spark_exec.rs"]
+mod spark_exec;
 /// `VariantRecalibrator`, whose runner is long enough to live in a file of its own.
 /// The Spark tools (X.1), whose startup is `GATKSparkTool`'s rather than a walker's.
 #[path = "runners_spark.rs"]
