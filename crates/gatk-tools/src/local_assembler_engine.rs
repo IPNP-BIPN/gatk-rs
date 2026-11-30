@@ -22,9 +22,16 @@
 //! the list hash of the contigs', and a contig's hash is its identity hash. The order of the GFA's
 //! `O` lines, the order of the FASTA's records under `--no-scaffolding`, and which orientation a
 //! traversal found from both of its ends is kept in, are therefore the JVM's and change from one
-//! machine to the next. The transit map is an identity-keyed `HashMap` too; this port walks it in
-//! insertion order. Scaffolds are sorted by contig id before they are written, so the default
-//! FASTA is fully determined.
+//! machine to the next. The transit map is an identity-keyed `HashMap` too, and that one decides
+//! *which* traversals exist, not just their order: `traverseAllPaths` walks it twice, seeding a
+//! traversal from each transit whose count is still positive, and each walk resets the counts of
+//! the transits it passes (`resetCount`, `clearTransitPairs`), so on a graph with cycles an earlier
+//! seed consumes later ones. This port walks the map in insertion order. GATK run with that order
+//! (its own bytecode, the map swapped for a `LinkedHashMap`) gives this port's GFA and FASTA byte
+//! for byte; stock GATK gives other traversals on cyclic regions, and different ones again under
+//! `-XX:hashCode=3`, so no port can match it there without emulating HotSpot's identity-hash
+//! stream. Scaffolds are sorted by contig id before they are written, so for a given traversal
+//! set the default FASTA is fully determined.
 
 use std::collections::{HashMap, HashSet};
 
