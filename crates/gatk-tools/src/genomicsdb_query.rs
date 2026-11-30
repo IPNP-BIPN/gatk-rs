@@ -1173,8 +1173,13 @@ impl<'a> Cells<'a> {
         )
     }
 
-    /// The next cell, its fields decoded when `decode` says so of its column and END.
-    fn next(&mut self, decode: &dyn Fn(i64, i64) -> bool) -> Result<Option<Cell>, Reason> {
+    /// The next cell, its fields decoded when `decode` says so of its column and END, into one of
+    /// `spare`'s field lists when there is one, whose buffers it reuses.
+    fn next(
+        &mut self,
+        decode: &dyn Fn(i64, i64) -> bool,
+        spare: &mut Vec<Vec<Option<Data>>>,
+    ) -> Result<Option<Cell>, Reason> {
         let Some(coordinates) = &mut self.coordinates else {
             return Ok(None);
         };
@@ -1255,12 +1260,18 @@ impl<'a> Cells<'a> {
         }
         let mut fields = Vec::new();
         if decode(column, end) {
-            fields.reserve_exact(config.slots.len());
+            fields = spare.pop().unwrap_or_default();
+            fields.resize_with(config.slots.len(), || None);
             for (slot_index, slot) in config.slots.iter().enumerate() {
                 if slot.known == Known::End {
-                    fields.push(None);
+                    fields[slot_index] = None;
                 } else {
-                    fields.push(field_data(slot, &config.fields[slot.vid], raw(slot_index))?);
+                    field_data_into(
+                        slot,
+                        &config.fields[slot.vid],
+                        raw(slot_index),
+                        &mut fields[slot_index],
+                    )?;
                 }
             }
         }
@@ -1356,6 +1367,56 @@ fn parse_multi(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
 
 /// `VariantFieldBase::copy_data_from_tile` for one attribute of one cell: `None` when every
 /// element is TileDB's null or there is none.
+/// [`field_data`] into `into`, into the buffer it already holds when that is of the same kind.
+fn field_data_into(
+    slot: &Slot,
+    field: &VidField,
+    bytes: &[u8],
+    into: &mut Option<Data>,
+) -> Result<(), Reason> {
+    if slot.known != Known::Alt && !field.two_dimensional() && field.parent.is_none() {
+        let chunks = bytes.as_chunks::<4>().0;
+        match (field.elem(), &mut *into) {
+            (Elem::Int, Some(Data::Int(values))) => {
+                if chunks
+                    .iter()
+                    .all(|chunk| i32::from_le_bytes(*chunk) == NULL_INT32)
+                {
+                    *into = None;
+                } else {
+                    values.clear();
+                    values.extend(chunks.iter().map(|chunk| i32::from_le_bytes(*chunk)));
+                }
+                return Ok(());
+            }
+            (Elem::Float, Some(Data::Float(values))) => {
+                if chunks
+                    .iter()
+                    .all(|chunk| u32::from_le_bytes(*chunk) == NULL_FLOAT32)
+                {
+                    *into = None;
+                } else {
+                    values.clear();
+                    values.extend(chunks.iter().map(|chunk| u32::from_le_bytes(*chunk)));
+                }
+                return Ok(());
+            }
+            (Elem::Char, Some(Data::Str(values))) => {
+                if bytes.iter().all(|value| *value == NULL_CHAR) {
+                    *into = None;
+                } else {
+                    values.clear();
+                    values.extend_from_slice(bytes);
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    *into = field_data(slot, field, bytes)?;
+    Ok(())
+}
+
 fn field_data(slot: &Slot, field: &VidField, bytes: &[u8]) -> Result<Option<Data>, Reason> {
     if slot.known == Known::Alt {
         let text = String::from_utf8_lossy(bytes);
@@ -1662,8 +1723,10 @@ fn scan(
     let mut ahead: std::collections::VecDeque<Cell> = std::collections::VecDeque::new();
     let mut seen = vec![false; rows];
     let mut unseen = rows;
+    // The field lists of calls a later cell replaced, for the next cells to decode into.
+    let mut spare: Vec<Vec<Option<Data>>> = Vec::new();
     while unseen > 0 {
-        let Some(cell) = cells.next(&first_pass)? else {
+        let Some(cell) = cells.next(&first_pass, &mut spare)? else {
             break;
         };
         let cell = checked(cell)?;
@@ -1692,28 +1755,29 @@ fn scan(
     while ahead.front().is_some_and(|cell| cell.column < begin + 1) {
         ahead.pop_front();
     }
-    let mut next_cell =
-        |ahead: &mut std::collections::VecDeque<Cell>| -> Result<Option<Cell>, Reason> {
-            if let Some(cell) = ahead.pop_front() {
+    let mut next_cell = |ahead: &mut std::collections::VecDeque<Cell>,
+                         spare: &mut Vec<Vec<Option<Data>>>|
+     -> Result<Option<Cell>, Reason> {
+        if let Some(cell) = ahead.pop_front() {
+            return Ok(Some(cell));
+        }
+        loop {
+            let Some(cell) = cells.next(&main_pass, spare)? else {
+                return Ok(None);
+            };
+            let cell = checked(cell)?;
+            if cell.column > begin {
                 return Ok(Some(cell));
             }
-            loop {
-                let Some(cell) = cells.next(&main_pass)? else {
-                    return Ok(None);
-                };
-                let cell = checked(cell)?;
-                if cell.column > begin {
-                    return Ok(Some(cell));
-                }
-            }
-        };
+        }
+    };
     if current < 0 {
-        if let Some(cell) = next_cell(&mut ahead)? {
+        if let Some(cell) = next_cell(&mut ahead, &mut spare)? {
             current = cell.column;
             ahead.push_front(cell);
         }
     }
-    while let Some(cell) = next_cell(&mut ahead)? {
+    while let Some(cell) = next_cell(&mut ahead, &mut spare)? {
         if cell.column > cell.end {
             continue;
         }
@@ -1746,6 +1810,10 @@ fn scan(
             if call.deletion_or_mnv {
                 deletions -= 1;
             }
+        }
+        let fields = std::mem::take(&mut call.fields);
+        if !fields.is_empty() {
+            spare.push(fields);
         }
         *call = Call::default();
         fill_row(config, call, cell);
