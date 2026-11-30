@@ -35,6 +35,19 @@ to any `validation/**` branch starts it.
   - **The port, chained:** each step reads the port's own output of the step before.
   - **The port, step-level:** each step after HaplotypeCaller reads GATK's output of the step
     before. This separates a difference made by a step from a difference it inherited.
+  - **The port with GKL's kernels emulated** (`port-avx2`, `port-avx512`), when the tree carries
+    `tools/gkl-pairhmm`: HaplotypeCaller with `--pair-hmm-implementation AVX_LOGLESS_CACHING` and
+    `GATK_RS_GKL_PAIRHMM=avx2|avx512`, compared with GATK at FASTEST_AVAILABLE.
+- **GKL's kernels, pair by pair.** On the same trees, each x86-64 job runs GKL's own AVX2 and, on
+  an AVX-512 host, AVX-512 kernels through their JNI entry points (`tools/gkl-pairhmm/oracle.sh`),
+  single and double precision, and checks the port's emulation against them.
+- **glibc's log10.** Each job hashes glibc's `log10f` over every positive normal float and `log10`
+  over 2^26 sampled doubles, on the runner and inside the Broad image, and compares the hashes
+  with the port's libm (`tools/gkl-pairhmm/logchk.c`). glibc 2.41 and later ship a correctly
+  rounded `log10f`, so the result is recorded per host (the hosts table's "glibc log10" column),
+  not gated.
+- **Memory.** Every port step runs under `tools/validation/rss_guard.py` (12 GiB, `MEM_LIMIT_GIB`),
+  which kills the process tree and fails the step; GATK runs in a container with `--memory 12g`.
 - **Hosts.** Four x86-64 jobs and one arm64 job. Each job records its CPU model and flags, glibc,
   Java and GKL's own log lines in `host.json`, and is classed as `x86-avx512`, `x86-avx2` or
   `arm64`. GitHub's x86 fleet mixes AMD EPYC 7763 (no AVX-512) with Intel Xeon (AVX-512), and no
@@ -58,7 +71,8 @@ to any `validation/**` branch starts it.
 ## Results
 
 No run on real x86-64 runners has completed yet. This section takes the numbers from the
-workflow's `validation-report` artefact once the run is in.
+workflow's `validation-report` artefact once the runs are in: `validation/x86-run-1` (the port at
+main, without GKL emulation) and `validation/x86-run-2` (with `perf/gkl-pairhmm` merged).
 
 The pipeline itself was checked locally, natively on Apple silicon: GATK 4.7.0.0 on Java 17 and the
 port at `def4ccf6` (main at `dfed1779`), built with Rust 1.98.0. The stages produced:
