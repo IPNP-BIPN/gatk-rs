@@ -602,7 +602,10 @@ fn is_active(
         let elements: Vec<crate::collect_f1r2_counts::Element> = tumor_pileup
             .iter()
             .map(|pe| {
-                crate::collect_f1r2_counts::Element::from_pileup(pe, sample_name(pe.read, header))
+                crate::collect_f1r2_counts::Element::from_pileup(
+                    pe,
+                    gatk_engine::read_group::attribute(pe.read, header, "SM"),
+                )
             })
             .collect();
         collector.process(&elements, kmer.as_deref());
