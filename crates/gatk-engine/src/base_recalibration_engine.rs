@@ -1096,16 +1096,22 @@ fn errors(count: Count) -> u32 {
 /// into directly, as before. The table's `Rc<RefCell>` tree, walked key by key and checked at
 /// every level for every base, was half the counting pass.
 ///
-/// The cells are one array per event over every key inside the table's dimensions, made zeroed on
-/// first use, so only the pages a run touches are ever resident; any other key is the table's to
-/// refuse. They are moved into the table before any count could pass `u32::MAX`.
+/// The cells are one array per event over the keys inside the table's dimensions; any other key is
+/// the table's to refuse. They are moved into the table before any count could pass `u32::MAX`. A
+/// covariate's key is the outermost index, read group and quality the inner ones, and an array
+/// holds only the rows up to the highest key counted, in room reserved for all of them: reads use
+/// the low context and cycle keys only (a quarter of 1024 and a third of 1002 at 151 bases), so
+/// the pages of the others are never written nor read by a flush (six counting threads held
+/// 130 MB more, and 300 MB at the flush, with every key's cells made).
 struct Tally {
     /// Whether this tally counts at all: only without BAQ.
     counting: bool,
     dimensions: Vec<usize>,
     /// Cells per event: every dimension but the event's, multiplied.
     width: usize,
-    /// One array per event, empty until counted into.
+    /// Cells per key of the outermost dimension: the read group and quality dimensions.
+    row: usize,
+    /// One array per event, its rows up to the highest key counted into.
     cells: Vec<Vec<Count>>,
     /// Increments since the last flush, which bounds every cell's count.
     pending: u64,
@@ -1119,6 +1125,11 @@ impl Tally {
             counting,
             dimensions: dimensions.to_vec(),
             width: dimensions[..dimensions.len() - 1].iter().product(),
+            row: match dimensions {
+                [_, qualities, _] => *qualities,
+                [groups, qualities, _, _] => groups * qualities,
+                _ => 1,
+            },
             cells: vec![Vec::new(); dimensions.last().copied().unwrap_or(0)],
             pending: 0,
         }
@@ -1152,37 +1163,46 @@ impl Tally {
                 inside(event, d2)?,
             ),
             (&[read_group, quality, middle, event], &[d0, d1, d2, d3]) => (
-                (inside(read_group, d0)? * d1 + inside(quality, d1)?) * d2 + inside(middle, d2)?,
+                (inside(middle, d2)? * d0 + inside(read_group, d0)?) * d1 + inside(quality, d1)?,
                 inside(event, d3)?,
             ),
             _ => return None,
         };
         let cells = &mut self.cells[event];
-        if cells.is_empty() {
-            // Zeroed memory, whose pages the system maps only once they are written.
-            *cells = vec![0; self.width];
+        if at >= cells.len() {
+            return Some(Tally::grow(cells, at, self.row, self.width));
         }
         Some(&mut cells[at])
+    }
+
+    /// `cells` made long enough for `at`'s row, `at` being inside the table's `width`.
+    #[cold]
+    #[inline(never)]
+    fn grow(cells: &mut Vec<Count>, at: usize, row: usize, width: usize) -> &mut Count {
+        if cells.capacity() == 0 {
+            // Address space only: a page is mapped once a row on it is.
+            cells.reserve_exact(width);
+        }
+        cells.resize((at / row + 1) * row, 0);
+        &mut cells[at]
     }
 
     /// Every counted cell into `table`, placed where the table has none and added where it has one
     /// (exact, the errors being whole: see [`RecalDatum::absorb`]); the tally is empty after.
     fn flush_into(&mut self, table: &mut crate::recalibration_tables::NestedIntegerArray) {
-        let dimensions = &self.dimensions;
+        let (groups, qualities) = (self.dimensions[0], self.dimensions[1]);
+        let four = self.dimensions.len() == 4;
         for (event, cells) in self.cells.iter_mut().enumerate() {
             for (at, &count) in cells.iter().enumerate() {
                 if observations(count) == 0 {
                     continue;
                 }
-                // The keys back from the place, the last of them first.
-                let mut keys = Vec::with_capacity(dimensions.len());
-                let mut rest = at;
-                for &width in dimensions[1..dimensions.len() - 1].iter().rev() {
-                    keys.push((rest % width) as i32);
-                    rest /= width;
+                // The keys back from the place `cell` made of them.
+                let (rest, quality) = ((at / qualities), (at % qualities) as i32);
+                let mut keys = vec![(rest % groups) as i32, quality];
+                if four {
+                    keys.push((rest / groups) as i32);
                 }
-                keys.push(rest as i32);
-                keys.reverse();
                 keys.push(event as i32);
                 let datum = RecalDatum::from_scaled_counts(
                     i64::from(observations(count)),
