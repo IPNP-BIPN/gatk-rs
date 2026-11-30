@@ -18015,7 +18015,10 @@ pub fn genotype_gvcfs(parser: &Parser) -> Outcome {
         && arguments(parser, "force-output-intervals").is_empty()
         && arguments(parser, "intervals").is_empty()
         && arguments(parser, "exclude-intervals").is_empty()
-        && argument(parser, "dbsnp").is_none();
+        && argument(parser, "dbsnp").is_none()
+        // A GenomicsDB workspace has no lines to stream, and its query is the run's cost.
+        && argument(parser, "variant")
+            .is_some_and(|input| genomicsdb_query_runner::genomicsdb_path(&input).is_none());
     if streamable {
         let random = gatk_random().clone();
         if let Ok(outcome) = genotype_gvcfs_run(parser, true) {

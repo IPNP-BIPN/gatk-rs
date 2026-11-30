@@ -530,7 +530,10 @@ impl Merger<'_> {
             && vc.alleles.len() == 2
             && vc.alleles[1] == non_ref()
             && vc.attributes.iter().all(|(key, value)| {
-                let text = value_to_string(value);
+                let text = match value {
+                    Value::Str(text) => std::borrow::Cow::Borrowed(text.as_str()),
+                    other => std::borrow::Cow::Owned(value_to_string(other)),
+                };
                 !self.is_reducible_raw_key(key)
                     && !text.contains(',')
                     && parse_numeric(self.header, key, &text).is_some()
@@ -1470,5 +1473,99 @@ fn combine_raw_data(
             Ok(vec![("AS_QUALapprox".to_string(), Value::Str(text))])
         }
         _ => Ok(Vec::new()),
+    }
+}
+
+#[cfg(test)]
+mod inert_reference_block_tests {
+    use super::*;
+
+    const HEADER: &str = "##fileformat=VCFv4.2\n\
+        ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n\
+        ##INFO=<ID=DP,Number=1,Type=Integer,Description=\"Depth\">\n\
+        ##INFO=<ID=BaseQRankSum,Number=1,Type=Float,Description=\"BQ\">\n\
+        ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
+        ##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"DP\">\n\
+        ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"GQ\">\n\
+        ##FORMAT=<ID=MIN_DP,Number=1,Type=Integer,Description=\"MIN_DP\">\n\
+        ##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"PL\">\n\
+        ##contig=<ID=chr1,length=1000>\n\
+        #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n";
+
+    /// Whenever the fast path answers `true`, the merge it skips keeps the reference alone, with
+    /// no note and no refusal, and no genotype carries an alternate: re-genotyping gives nothing.
+    #[test]
+    fn an_inert_block_merges_to_the_reference_alone() {
+        let lines = [
+            ("A\t<NON_REF>\t.\t.\tEND=20", "0/0:5:15:4:0,15,150", true),
+            ("A\t<NON_REF>\t.\t.\t.", "0/0:5:15:4:0,15,150", true),
+            (
+                "A\t<NON_REF>\t.\t.\tEND=20;DP=7",
+                "0/0:5:15:4:0,15,150",
+                true,
+            ),
+            ("A\t<NON_REF>\t.\t.\tEND=20", "0/0:5:15:4:.", true),
+            ("A\t<NON_REF>\t.\t.\tEND=20", "0/1:5:15:4:0,15,150", true),
+            ("A\t<NON_REF>\t.\t.\tEND=20", "0:5:15:4:0,15", true),
+            ("A\t<NON_REF>\t.\t.\tEND=20", "0/0:5:15:x:0,15,150", false),
+            (
+                "A\t<NON_REF>\t.\t.\tEND=20;BaseQRankSum=abc",
+                "0/0:5:15:4:0,15,150",
+                false,
+            ),
+            (
+                "A\t<NON_REF>\t.\t.\tEND=20;DP=3,4",
+                "0/0:5:15:4:0,15,150",
+                false,
+            ),
+            (
+                "A\tG,<NON_REF>\t.\t.\t.",
+                "0/1:5:15:4:0,15,150,1,2,3",
+                false,
+            ),
+        ];
+        for (site, sample, expected) in lines {
+            let text = format!("{HEADER}chr1\t10\t.\t{site}\tGT:DP:GQ:MIN_DP:PL\t{sample}\n");
+            let Ok(file) = htsjdk_vcf::reader::read_vcf(&text) else {
+                continue;
+            };
+            let vc = &file.records[0];
+            let merger = Merger {
+                header: &file.header,
+                annotations: Vec::new(),
+                somatic: false,
+                drop_somatic_filtering_annotations: false,
+                call_genotypes: false,
+            };
+            let inert = merger.is_inert_reference_block(vc, "chr1", 10);
+            assert_eq!(inert, expected, "{site} {sample}");
+            if !inert {
+                continue;
+            }
+            let mut notes = MergeNotes::default();
+            let merged = merger
+                .merge(
+                    std::slice::from_ref(vc),
+                    "chr1",
+                    10,
+                    Some(b'A'),
+                    true,
+                    &mut notes,
+                )
+                .unwrap_or_else(|error| panic!("{site} {sample}: {}", error.message()))
+                .expect("a reference base was given");
+            assert_eq!(notes, MergeNotes::default(), "{site} {sample}");
+            assert_eq!(merged.alleles.len(), 1, "{site} {sample}");
+            assert!(!merged.is_variant(), "{site} {sample}");
+            for genotype in merged.genotypes.iter() {
+                assert!(
+                    genotype
+                        .alleles
+                        .iter()
+                        .all(|allele| allele.is_reference() || allele.is_no_call()),
+                    "{site} {sample}: {genotype:?}"
+                );
+            }
+        }
     }
 }
