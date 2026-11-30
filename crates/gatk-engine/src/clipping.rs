@@ -177,6 +177,21 @@ impl ClippingOp {
         }
     }
 
+    /// [`ClippingOp::apply`] to a read the caller hands over: a hard clip cuts it in place.
+    pub fn apply_owned(
+        &self,
+        algorithm: ClippingRepresentation,
+        record: BamRecord,
+        header: Option<&SamHeader>,
+    ) -> Result<BamRecord, ClipError> {
+        match algorithm {
+            ClippingRepresentation::HardclipBases => {
+                hard_clip_bases_owned(record, self.start, self.stop, header)
+            }
+            _ => self.apply(algorithm, &record, header),
+        }
+    }
+
     /// `overwriteFromStartToStop`, which stops at the array's end rather than failing.
     fn overwrite(&self, values: &mut [u8], new_value: u8) {
         let start = self.start as usize;
@@ -314,6 +329,76 @@ pub fn hard_clip_bases(
     Ok(clipped)
 }
 
+/// [`hard_clip_bases`] of a read the caller hands over: cut in place, its name and tags kept
+/// rather than copied.
+pub fn hard_clip_bases_owned(
+    mut record: BamRecord,
+    start: i32,
+    stop: i32,
+    header: Option<&SamHeader>,
+) -> Result<BamRecord, ClipError> {
+    let original_length = record.read_bases.len();
+    let new_length = original_length as i32 - (stop - start + 1);
+    if new_length == 0 {
+        return Ok(empty_read(&record));
+    }
+    let unmapped = read::is_unmapped(&record);
+    let new_cigar = if unmapped {
+        Cigar::default()
+    } else {
+        clip_cigar(&record.cigar, start, stop + 1, Op::H)?
+    };
+    let copy_start = if start == 0 { (stop + 1) as usize } else { 0 };
+    let new_length = new_length as usize;
+    let new_start = (start == 0 && !unmapped)
+        .then(|| read_utils::start(&record) + alignment_start_shift(&record.cigar, stop + 1));
+    hard_clip_attributes(
+        &mut record,
+        header,
+        copy_start,
+        new_length,
+        original_length,
+    );
+    let end = copy_start + new_length;
+    if record.read_bases.len() < end || record.base_qualities.len() < end {
+        return Err(ClipError::IndexOutOfBounds);
+    }
+    // The indel qualities are read before the bases are cut, as the copy reads them from the
+    // original; `hard_clip_attributes` touches neither tag.
+    let insertion = htsjdk_bam::Tag::new(&read_utils::BQSR_BASE_INSERTION_QUALITIES);
+    let deletion = htsjdk_bam::Tag::new(&read_utils::BQSR_BASE_DELETION_QUALITIES);
+    let indel = (record.tags.get(insertion).is_some() || record.tags.get(deletion).is_some())
+        .then(|| {
+            [
+                (insertion, read_utils::base_insertion_qualities(&record)),
+                (deletion, read_utils::base_deletion_qualities(&record)),
+            ]
+        });
+    record.read_bases.truncate(end);
+    record.read_bases.drain(..copy_start);
+    record.base_qualities.truncate(end);
+    record.base_qualities.drain(..copy_start);
+    if let Some(indel) = indel {
+        for (tag, quals) in indel {
+            if quals.len() < end {
+                return Err(ClipError::IndexOutOfBounds);
+            }
+            let text: String = quals[copy_start..end]
+                .iter()
+                .map(|&q| (q + 33) as char)
+                .collect();
+            record
+                .tags
+                .insert(tag, htsjdk_bam::tag::TagValue::Str(text));
+        }
+    }
+    record.cigar = new_cigar;
+    if let Some(new_start) = new_start {
+        record.alignment_start = new_start;
+    }
+    Ok(record)
+}
+
 /// `ClippingOp.applyRevertSoftClippedBases`.
 pub fn revert_softclipped_bases(
     record: &BamRecord,
@@ -415,50 +500,148 @@ impl<'a> ReadClipper<'a> {
         ref_stop: i32,
         algorithm: ClippingRepresentation,
     ) -> Result<BamRecord, ClipError> {
-        if self.read.read_bases.is_empty() {
-            return Ok(self.read.clone());
-        }
-        if algorithm == ClippingRepresentation::SoftclipBases && read::is_unmapped(self.read) {
-            return Err(ClipError::CannotSoftClip);
-        }
-        let (start, stop) = if ref_start < 0 {
-            if ref_stop < 0 {
-                return Err(ClipError::BadCoordinates);
+        match reference_clip_op(self.read, ref_start, ref_stop, algorithm)? {
+            None => Ok(self.read.clone()),
+            Some(op) => {
+                self.add_op(op);
+                self.clip_read(algorithm)
             }
-            let (index, operator) = read_utils::read_index_for_read(self.read, ref_stop);
-            // A reference coordinate inside a deletion returns the position *after* it, and the
-            // stop here is inclusive, so it is decremented: the deletion is left unclipped rather
-            // than one base too much being taken.
-            let stop = index
-                - if operator.is_some_and(|op| op.consumes_read_bases()) {
-                    0
-                } else {
-                    1
-                };
-            (0, stop)
-        } else {
-            if ref_stop >= 0 {
-                return Err(ClipError::BadCoordinates);
-            }
-            let (index, _) = read_utils::read_index_for_read(self.read, ref_start);
-            (index, self.read.read_bases.len() as i32 - 1)
-        };
+        }
+    }
+}
 
-        if start == read_utils::READ_INDEX_NOT_FOUND || stop == read_utils::READ_INDEX_NOT_FOUND {
-            return Ok(self.read.clone());
-        }
-        if start < 0 || stop > self.read.read_bases.len() as i32 - 1 {
+/// The op `clipByReferenceCoordinates` adds for a read, or `None` where it hands the read back
+/// unchanged.
+fn reference_clip_op(
+    read: &BamRecord,
+    ref_start: i32,
+    ref_stop: i32,
+    algorithm: ClippingRepresentation,
+) -> Result<Option<ClippingOp>, ClipError> {
+    if read.read_bases.is_empty() {
+        return Ok(None);
+    }
+    if algorithm == ClippingRepresentation::SoftclipBases && read::is_unmapped(read) {
+        return Err(ClipError::CannotSoftClip);
+    }
+    let (start, stop) = if ref_start < 0 {
+        if ref_stop < 0 {
             return Err(ClipError::BadCoordinates);
         }
-        if start > stop {
+        let (index, operator) = read_utils::read_index_for_read(read, ref_stop);
+        // A reference coordinate inside a deletion returns the position *after* it, and the
+        // stop here is inclusive, so it is decremented: the deletion is left unclipped rather
+        // than one base too much being taken.
+        let stop = index
+            - if operator.is_some_and(|op| op.consumes_read_bases()) {
+                0
+            } else {
+                1
+            };
+        (0, stop)
+    } else {
+        if ref_stop >= 0 {
             return Err(ClipError::BadCoordinates);
         }
-        if start > 0 && stop < self.read.read_bases.len() as i32 - 1 {
-            // Clipping the middle of a read is refused, whatever the representation.
-            return Err(ClipError::BadCoordinates);
+        let (index, _) = read_utils::read_index_for_read(read, ref_start);
+        (index, read.read_bases.len() as i32 - 1)
+    };
+
+    if start == read_utils::READ_INDEX_NOT_FOUND || stop == read_utils::READ_INDEX_NOT_FOUND {
+        return Ok(None);
+    }
+    if start < 0 || stop > read.read_bases.len() as i32 - 1 {
+        return Err(ClipError::BadCoordinates);
+    }
+    if start > stop {
+        return Err(ClipError::BadCoordinates);
+    }
+    if start > 0 && stop < read.read_bases.len() as i32 - 1 {
+        // Clipping the middle of a read is refused, whatever the representation.
+        return Err(ClipError::BadCoordinates);
+    }
+    Ok(Some(ClippingOp { start, stop }))
+}
+
+/// `clipByReferenceCoordinates` of a read the caller hands over, as [`ReadClipper::clip_read`]
+/// applies its one op: in place for a hard clip.
+fn clip_by_reference_coordinates_owned(
+    read: BamRecord,
+    header: Option<&SamHeader>,
+    ref_start: i32,
+    ref_stop: i32,
+    algorithm: ClippingRepresentation,
+) -> Result<BamRecord, ClipError> {
+    let Some(op) = reference_clip_op(&read, ref_start, ref_stop, algorithm)? else {
+        return Ok(read);
+    };
+    let read_length = read.read_bases.len() as i32;
+    let clipped = if op.start < read_length {
+        ClippingOp {
+            start: op.start,
+            stop: op.stop.min(read_length - 1),
         }
-        self.add_op(ClippingOp { start, stop });
-        self.clip_read(algorithm)
+        .apply_owned(algorithm, read, header)?
+    } else {
+        read
+    };
+    if clipped.read_bases.is_empty() {
+        return Ok(empty_read(&clipped));
+    }
+    Ok(clipped)
+}
+
+/// [`hard_clip_to_region`] of a read the caller hands over.
+pub fn hard_clip_to_region_owned(
+    read: BamRecord,
+    header: Option<&SamHeader>,
+    ref_start: i32,
+    ref_stop: i32,
+) -> Result<BamRecord, ClipError> {
+    let alignment_start = read_utils::start(&read);
+    let alignment_stop = read_utils::end(&read);
+    if alignment_start > ref_stop || alignment_stop < ref_start {
+        return Ok(empty_read(&read));
+    }
+    let hard = ClippingRepresentation::HardclipBases;
+    if alignment_start < ref_start && alignment_stop > ref_stop {
+        // `hardClipBothEndsByReferenceCoordinates(read, refStart - 1, refStop + 1)`.
+        let (left, right) = (ref_start - 1, ref_stop + 1);
+        if read.read_bases.is_empty() || left == right {
+            return Ok(empty_read(&read));
+        }
+        // A right-tail clip moves neither the start nor the read group, so an empty read of what
+        // it leaves is the empty read of the original.
+        let left_tail = clip_by_reference_coordinates_owned(read, header, right, -1, hard)?;
+        if left > read_utils::end(&left_tail) {
+            return Ok(empty_read(&left_tail));
+        }
+        clip_by_reference_coordinates_owned(left_tail, header, -1, left, hard)
+    } else if alignment_start < ref_start {
+        clip_by_reference_coordinates_owned(read, header, -1, ref_start - 1, hard)
+    } else if alignment_stop > ref_stop {
+        clip_by_reference_coordinates_owned(read, header, ref_stop + 1, -1, hard)
+    } else {
+        Ok(read)
+    }
+}
+
+/// [`hard_clip_adaptor_sequence`] of a read the caller hands over.
+pub fn hard_clip_adaptor_sequence_owned(
+    read: BamRecord,
+    header: Option<&SamHeader>,
+) -> Result<BamRecord, ClipError> {
+    let Some(boundary) = read_utils::adaptor_boundary(&read) else {
+        return Ok(read);
+    };
+    if !read_utils::is_inside_read(&read, boundary) {
+        return Ok(read);
+    }
+    let hard = ClippingRepresentation::HardclipBases;
+    if read::is_reverse_strand(&read) {
+        clip_by_reference_coordinates_owned(read, header, -1, boundary, hard)
+    } else {
+        clip_by_reference_coordinates_owned(read, header, boundary, -1, hard)
     }
 }
 
