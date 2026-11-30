@@ -1,0 +1,198 @@
+# What the port's output is against GATK 4.7.0.0 where most users run GATK: x86-64, in the Broad's
+# own image, with the default `--pair-hmm-implementation FASTEST_AVAILABLE`, which loads Intel GKL's
+# AVX PairHMM. The port carries only the Java LOGLESS_CACHING kernel and takes Math.log10 from
+# FDLIBM, so its output equals arm64 GATK and may differ from x86 GATK in last digits. This measures
+# by how much, on a real input: HaplotypeCaller -ERC GVCF, GenotypeGVCFs, VQSR (INDEL, SNP) and
+# ApplyVQSR on NA12878 chr20:10-14 Mb (tools/validation/fetch-data.sh says where it comes from).
+#
+# A measurement, never a gate: nothing here fails because the port differs. It fails only when it
+# did not measure what it says, e.g. a FASTEST_AVAILABLE run on x86 that did not load GKL's AVX kernel.
+#
+# GKL 0.9.1's AVX-512 and AVX2 kernels give different bits, so x86 GATK depends on the CPU. Hosted
+# runners are a mix of CPUs; the x86 job runs four times and each copy records its CPU, so the
+# report has a column per CPU class the run happened to get (tools/validation/host.py).
+#
+# It runs on a push to a `validation/**` branch (and by hand once merged), never on a pull request.
+name: x86 validation
+
+on:
+  push:
+    branches: ["validation/**"]
+  workflow_dispatch:
+
+# `contents: write` only to read the assets of the draft release `validation-data-v1`, which is a
+# data store: a draft's assets are invisible to a read-only token.
+permissions:
+  contents: write
+
+env:
+  # broadinstitute/gatk:4.7.0.0, by digest as ci.yml pins it: Ubuntu 22.04, glibc 2.35, Java 17.
+  BROAD_IMAGE: broadinstitute/gatk@sha256:7da5cf586e1c463f0c72908f9ac7dec8c29e37912c82d6e7b3c250f27fcb3891
+  GATK_SHA256: d093d2693b1626361a413ca59d6d4a0bf968717f280a8fd9ce060b25eb2ed1db
+
+jobs:
+  run:
+    name: ${{ matrix.job }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { job: x86-1, runner: ubuntu-24.04 }
+          - { job: x86-2, runner: ubuntu-24.04 }
+          - { job: x86-3, runner: ubuntu-22.04 }
+          - { job: x86-4, runner: ubuntu-22.04 }
+          - { job: arm64, runner: ubuntu-24.04-arm }
+    env:
+      DATA: ${{ github.workspace }}/vdata
+      OUT: ${{ github.workspace }}/out/${{ matrix.job }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          # Pinned; must match rust-toolchain.toml.
+          toolchain: "1.98.0"
+
+      - name: Build the port
+        run: cargo build --release --locked -p gatk-cli
+
+      - name: Fetch the inputs
+        run: tools/validation/fetch-data.sh "$DATA"
+
+      - name: GATK 4.7.0.0, x86-64, the Broad's image
+        if: runner.arch == 'X64'
+        run: |
+          docker pull -q "$BROAD_IMAGE"
+          docker run --rm "$BROAD_IMAGE" sh -c 'getconf GNU_LIBC_VERSION; java -version 2>&1 | head -1' | tee gatk-env.txt
+          echo "GATK=docker run --rm -v $GITHUB_WORKSPACE:$GITHUB_WORKSPACE -w $GITHUB_WORKSPACE $BROAD_IMAGE gatk --java-options -Xmx6g" >> "$GITHUB_ENV"
+
+      - name: GATK 4.7.0.0, arm64, the release zip on Temurin 17
+        if: runner.arch == 'ARM64'
+        run: |
+          curl -fsSL -o /tmp/gatk.zip https://github.com/broadinstitute/gatk/releases/download/4.7.0.0/gatk-4.7.0.0.zip
+          echo "$GATK_SHA256  /tmp/gatk.zip" | sha256sum -c -
+          unzip -q /tmp/gatk.zip -d /tmp
+          docker pull -q eclipse-temurin:17-jdk
+          docker run --rm eclipse-temurin:17-jdk sh -c 'getconf GNU_LIBC_VERSION; java -version 2>&1 | head -1' | tee gatk-env.txt
+          echo "GATK=docker run --rm -v /tmp/gatk-4.7.0.0:/gatk:ro -v $GITHUB_WORKSPACE:$GITHUB_WORKSPACE -w $GITHUB_WORKSPACE eclipse-temurin:17-jdk java -Xmx6g -jar /gatk/gatk-package-4.7.0.0-local.jar" >> "$GITHUB_ENV"
+
+      - name: Record the host
+        run: |
+          lscpu | grep -E '^(Architecture|Model name|Flags)' | cut -c1-600; nproc; getconf GNU_LIBC_VERSION
+
+      - name: GATK, FASTEST_AVAILABLE (the default)
+        run: tools/validation/pipeline.sh "$OUT/gatk-fastest" "$GATK"
+
+      - name: GATK, LOGLESS_CACHING
+        if: runner.arch == 'X64'
+        run: HC_ARGS="--pair-hmm-implementation LOGLESS_CACHING" tools/validation/pipeline.sh "$OUT/gatk-logless" "$GATK"
+
+      - name: The port, chained
+        run: tools/validation/pipeline.sh "$OUT/port" "$PWD/target/release/gatk"
+
+      - name: The port, each step on GATK's input
+        run: |
+          tools/validation/pipeline.sh "$OUT/port-on-gatk-fastest" "$PWD/target/release/gatk" "$OUT/gatk-fastest"
+          if [ -d "$OUT/gatk-logless" ]; then
+            tools/validation/pipeline.sh "$OUT/port-on-gatk-logless" "$PWD/target/release/gatk" "$OUT/gatk-logless"
+          fi
+
+      # The port's emulation of GKL's AVX PairHMM (perf/gkl-pairhmm), once the tree has it: both
+      # variants end to end, as columns beside the Java kernel's.
+      - name: The port with GKL's kernel emulated
+        if: hashFiles('tools/gkl-pairhmm/oracle.sh') != ''
+        run: |
+          for v in avx2 avx512; do  # software, so both run on every host
+            GATK_RS_GKL_PAIRHMM=$v HC_ARGS="--pair-hmm-implementation AVX_LOGLESS_CACHING" \
+              tools/validation/pipeline.sh "$OUT/port-$v" "$PWD/target/release/gatk"
+          done
+
+      # GKL's kernels against the port's emulation of them, pair by pair, through GKL's real JNI
+      # entry points (tools/gkl-pairhmm/oracle.sh); arm64 checks the committed digests only.
+      - name: GKL PairHMM kernels against the port
+        if: hashFiles('tools/gkl-pairhmm/oracle.sh') != ''
+        shell: bash
+        run: |
+          V=$RUNNER_TEMP/v.txt; G=$OUT/gkl; mkdir -p "$G"
+          GKL_VECTORS_OUT=$V cargo test --release -p gatk-engine --test gkl_pairhmm -- --ignored write_vectors
+          if [ "$(uname -m)" != x86_64 ]; then
+            cargo test --release -p gatk-engine --test gkl_pairhmm
+            exit 0
+          fi
+          jar=$(ls /tmp/gatk-4.7.0.0/gatk-package-4.7.0.0-local.jar 2>/dev/null || true)
+          if [ -z "$jar" ]; then
+            docker create --name jar "$BROAD_IMAGE" >/dev/null
+            docker cp jar:/gatk/gatk-package-4.7.0.0-local.jar "$RUNNER_TEMP/" && docker rm jar >/dev/null
+            jar=$RUNNER_TEMP/gatk-package-4.7.0.0-local.jar
+          fi
+          kernels=avx
+          if grep -m1 '^flags' /proc/cpuinfo | grep -w avx512f | grep -w avx512dq | grep -w avx512bw | grep -qw avx512vl; then
+            kernels="avx avx512"
+          fi
+          sh tools/gkl-pairhmm/oracle.sh "$jar" "$V" "$G" $kernels
+          status=0
+          for k in $kernels; do
+            v=avx2; [ $k = avx512 ] && v=avx512
+            digests=; [ $k = avx512 ] && digests=$G/avx512.digests
+            env ${digests:+GKL_DIGESTS_OUT=$digests} GKL_VECTORS_IN=$V GKL_ORACLE_OUT=$G/$k.out GKL_VARIANT=$v \
+              cargo test --release -p gatk-engine --test gkl_pairhmm -- --ignored --nocapture against_oracle \
+              2>&1 | tee "$G/$k.port.txt" || status=1
+            GKL_USE_DOUBLE=1 GKL_VECTORS_IN=$V GKL_ORACLE_OUT=$G/$k.double.out GKL_VARIANT=$v \
+              cargo test --release -p gatk-engine --test gkl_pairhmm -- --ignored --nocapture against_oracle \
+              2>&1 | tee "$G/$k.double.port.txt" || status=1
+          done
+          exit $status
+
+      - name: Describe the host, and check that it measured what it says
+        run: |
+          python3 tools/validation/host.py "$OUT" "$(git rev-parse HEAD)"
+          python3 - "$OUT/host.json" gatk-env.txt <<'EOF'
+          import json, sys
+          h = json.load(open(sys.argv[1]))
+          h["gatk_glibc"], h["java"] = open(sys.argv[2]).read().splitlines()[:2]
+          json.dump(h, open(sys.argv[1], "w"), indent=1)
+          if h["class"] in ("x86-avx512", "x86-avx2"):
+              assert "AVX-accelerated native PairHMM" in h["pairhmm"] and "not supported" not in h["pairhmm"], \
+                  "FASTEST_AVAILABLE on an AVX2 host did not load GKL's AVX PairHMM: " + h["pairhmm"]
+          print(json.dumps(h, indent=1))
+          EOF
+
+      - uses: actions/upload-artifact@v7
+        if: always() && hashFiles('tools/gkl-pairhmm/oracle.sh') != ''
+        with:
+          name: gkl-pairhmm-oracle-${{ matrix.job }}
+          path: out/${{ matrix.job }}/gkl
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: validation-${{ matrix.job }}
+          path: out/${{ matrix.job }}
+
+  report:
+    name: The divergence matrix
+    needs: run
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v7
+        with:
+          path: root
+          pattern: validation-*
+
+      - name: Compare every pair
+        run: |
+          for d in root/validation-*; do mv "$d" "root/${d#root/validation-}"; done
+          python3 tools/validation/test_vcfdiff.py
+          python3 tools/validation/matrix.py root --out report.md
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: validation-report
+          path: report.*
