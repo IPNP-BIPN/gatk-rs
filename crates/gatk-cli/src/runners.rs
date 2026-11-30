@@ -2180,22 +2180,44 @@ impl OnTheFlyIndex {
 ///
 /// The gather compares dictionaries, sample lists and record positions, and copies lines: nothing
 /// it decides needs an allele parsed, so the file is read as text and the header kept whole.
-fn gather_shard(name: &str) -> Result<(gatk_tools::gather_vcfs::Shard, Vec<String>, bool), Thrown> {
-    let bytes = std::fs::read(name)
-        .map_err(|_| Thrown::user(gatk_tools::read_walker_refusal::cannot_read(name, false)))?;
-    let compressed = gatk_tools::read_walker_refusal::is_block_compressed(&bytes);
-    let text = if compressed {
-        htsjdk_bgzf::read::decompress_all(&bytes)
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .ok_or_else(|| {
-                Thrown::non_user(
-                    gatk_tools::read_walker_refusal::SAM_FORMAT,
-                    format!("{name} is not a block compressed file"),
-                )
-            })?
+///
+/// `leading` reads a block compressed shard only as far as its first record: a block copy looks
+/// at no more, as `getHeader` and the validation's first records do, so the rest is never inflated.
+fn gather_shard(
+    name: &str,
+    leading: bool,
+) -> Result<(gatk_tools::gather_vcfs::Shard, Vec<String>, bool), Thrown> {
+    let unreadable = || Thrown::user(gatk_tools::read_walker_refusal::cannot_read(name, false));
+    let not_bgzf = || {
+        Thrown::non_user(
+            gatk_tools::read_walker_refusal::SAM_FORMAT,
+            format!("{name} is not a block compressed file"),
+        )
+    };
+    let (text, compressed) = if leading {
+        let file = std::fs::File::open(name).map_err(|_| unreadable())?;
+        let mut reader = htsjdk_bgzf::BgzfReader::new(std::io::BufReader::new(file));
+        let mut text = Vec::new();
+        while let Some(block) = reader.next_block().map_err(|_| not_bgzf())? {
+            text.extend_from_slice(&block.data);
+            if let Some(end) = first_record_end(&text) {
+                text.truncate(end);
+                break;
+            }
+        }
+        (String::from_utf8(text).map_err(|_| not_bgzf())?, true)
     } else {
-        String::from_utf8_lossy(&bytes).into_owned()
+        let bytes = std::fs::read(name).map_err(|_| unreadable())?;
+        let compressed = gatk_tools::read_walker_refusal::is_block_compressed(&bytes);
+        let text = if compressed {
+            htsjdk_bgzf::read::decompress_all(&bytes)
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .ok_or_else(not_bgzf)?
+        } else {
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        (text, compressed)
     };
 
     let mut header = Vec::new();
@@ -2230,7 +2252,13 @@ fn gather_shard(name: &str) -> Result<(gatk_tools::gather_vcfs::Shard, Vec<Strin
     }
     Ok((
         gatk_tools::gather_vcfs::Shard {
-            name: name.to_string(),
+            // `Path.toUri()`, which is how the reference names a file in its messages.
+            name: format!(
+                "file://{}",
+                std::path::absolute(name)
+                    .unwrap_or_else(|_| name.into())
+                    .display()
+            ),
             dictionary,
             samples,
             records,
@@ -2238,6 +2266,115 @@ fn gather_shard(name: &str) -> Result<(gatk_tools::gather_vcfs::Shard, Vec<Strin
         header,
         compressed,
     ))
+}
+
+/// The length of `text` through the end of its first record line, once that line has ended: the
+/// first line that is neither a header line nor empty.
+fn first_record_end(text: &[u8]) -> Option<usize> {
+    let mut start = 0;
+    while start < text.len() {
+        let end = start + text[start..].iter().position(|&byte| byte == b'\n')?;
+        if end > start && text[start] != b'#' {
+            return Some(end + 1);
+        }
+        start = end + 1;
+    }
+    None
+}
+
+/// `GatherVcfsCloud.gatherWithBlockCopying`: the first file's blocks copied whole, every later
+/// file's from its first record on, and one terminator block at the end.
+///
+/// A later file is inflated a block at a time until a block holds a byte that starts a line and
+/// is neither `#` nor a line break; that block's bytes from there are written as new blocks and
+/// everything after it is copied as it is on disk, its terminator left out. A file that scans
+/// to an empty block without finding one is copied from there, with the reference's warning.
+fn gather_blocks(inputs: &[String], output: &str) -> Result<(), Thrown> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    let io = |error: std::io::Error| {
+        Thrown::non_user(
+            "htsjdk.samtools.util.RuntimeIOException",
+            format!("{error}"),
+        )
+    };
+    let uri = |path: &str| {
+        let absolute = std::path::absolute(path).unwrap_or_else(|_| path.into());
+        format!("file://{}", absolute.display())
+    };
+    let mut out = std::io::BufWriter::new(std::fs::File::create(output).map_err(io)?);
+    for (index, input) in inputs.iter().enumerate() {
+        let mut file = std::fs::File::open(input).map_err(io)?;
+        let length = file.metadata().map_err(io)?.len();
+        let tail_length = length.min(htsjdk_bgzf::MAX_COMPRESSED_BLOCK_SIZE as u64);
+        file.seek(SeekFrom::Start(length - tail_length))
+            .map_err(io)?;
+        let mut tail = vec![0; tail_length as usize];
+        file.read_exact(&mut tail).map_err(io)?;
+        let termination = htsjdk_bgzf::check_termination(&tail);
+        if termination == htsjdk_bgzf::FileTermination::Defective {
+            return Err(Thrown {
+                failure: Failure::User,
+                exception: "org.broadinstitute.hellbender.exceptions.UserException$MalformedFile",
+                // `MalformedFile(String)` puts its own words in front.
+                message: Some(format!(
+                    "Unknown file is malformed: {} does not have a valid GZIP block at the end \
+                     of the file.",
+                    uri(input)
+                )),
+            });
+        }
+        file.seek(SeekFrom::Start(0)).map_err(io)?;
+
+        let mut position = 0;
+        if index > 0 {
+            let mut reader = htsjdk_bgzf::BgzfReader::new(std::io::BufReader::new(&file));
+            let mut last_newline = true;
+            let mut found = false;
+            while let Some(block) = reader.next_block().map_err(|error| {
+                Thrown::non_user(
+                    gatk_tools::read_walker_refusal::SAM_FORMAT,
+                    format!("{error}"),
+                )
+            })? {
+                position = block.block_address + block.block_compressed_size as u64;
+                if block.data.is_empty() {
+                    break;
+                }
+                let first = block.data.iter().enumerate().position(|(_, &byte)| {
+                    let newline = byte == b'\n' || byte == b'\r';
+                    let starts = last_newline && !newline && byte != b'#';
+                    last_newline = newline;
+                    starts
+                });
+                if let Some(first) = first {
+                    let mut blocks = htsjdk_bgzf::BgzfWriter::new(&mut out);
+                    blocks.write_all(&block.data[first..]).map_err(io)?;
+                    blocks.into_inner_without_terminator().map_err(io)?;
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                eprintln!(
+                    "WARN  GatherVcfsCloud - Scanned the entire file {} and found no variants",
+                    uri(input)
+                );
+            }
+        }
+        let terminator = match termination {
+            htsjdk_bgzf::FileTermination::HasTerminatorBlock => {
+                htsjdk_bgzf::EMPTY_GZIP_BLOCK.len() as u64
+            }
+            _ => 0,
+        };
+        // `transferByStream` copies nothing for a count below zero.
+        let count = length.saturating_sub(terminator).saturating_sub(position);
+        file.seek(SeekFrom::Start(position)).map_err(io)?;
+        std::io::copy(&mut (&file).take(count), &mut out).map_err(io)?;
+    }
+    out.write_all(&htsjdk_bgzf::EMPTY_GZIP_BLOCK).map_err(io)?;
+    out.flush().map_err(io)
 }
 
 /// `GatherVcfsCloud.doWork`: the shards' records, in order, under the first shard's header.
@@ -2259,22 +2396,41 @@ pub fn gather_vcfs_cloud(parser: &Parser) -> Outcome {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
 
-    let mut shards = Vec::new();
-    let mut lines = Vec::new();
-    let mut all_compressed = true;
-    for input in &inputs {
-        let (shard, header, compressed) = gather_shard(input)?;
-        all_compressed &= compressed;
-        lines.push((header, input.clone()));
-        shards.push(shard);
-    }
-
     let output_is_block_compressed = output.ends_with(".gz") || output.ends_with(".bgz");
     let gather_type = match scalar(parser, "gather-type").as_deref() {
         Some("BLOCK") => GatherType::Block,
         Some("CONVENTIONAL") => GatherType::Conventional,
         _ => GatherType::Automatic,
     };
+    let starts_block_compressed = |path: &String| {
+        let mut magic = Vec::new();
+        std::fs::File::open(path)
+            .and_then(|file| {
+                std::io::Read::read_to_end(&mut std::io::Read::take(file, 4), &mut magic)
+            })
+            .is_ok()
+            && gatk_tools::read_walker_refusal::is_block_compressed(&magic)
+    };
+    let inputs_are_block_compressed = inputs.iter().all(starts_block_compressed);
+    let leading = inputs_are_block_compressed
+        && output_is_block_compressed
+        && Arguments {
+            gather_type,
+            output_is_block_compressed,
+            inputs_are_block_compressed,
+            ..Arguments::default()
+        }
+        .copies_blocks();
+
+    let mut shards = Vec::new();
+    let mut lines = Vec::new();
+    let mut all_compressed = true;
+    for input in &inputs {
+        let (shard, header, compressed) = gather_shard(input, leading)?;
+        all_compressed &= compressed;
+        lines.push((header, input.clone()));
+        shards.push(shard);
+    }
     let arguments_for_gather = Arguments {
         gather_type,
         ignore_safety_checks: flag(parser, "ignore-safety-checks"),
@@ -2287,7 +2443,13 @@ pub fn gather_vcfs_cloud(parser: &Parser) -> Outcome {
         gatk_tools::gather_vcfs::gather(&shards, &arguments_for_gather).map_err(|error| {
             let class = error.java_class();
             Thrown {
-                failure: Failure::User,
+                // The order checks are `IllegalArgumentException`/`IllegalStateException`, which
+                // are not user exceptions.
+                failure: if class.starts_with("org.broadinstitute.hellbender.exceptions.User") {
+                    Failure::User
+                } else {
+                    Failure::Other
+                },
                 exception: class,
                 // `UserException$BadInput`'s constructor puts `Bad input: ` in front of whatever
                 // it is handed, and the port's message is what it was handed.
@@ -2300,15 +2462,16 @@ pub fn gather_vcfs_cloud(parser: &Parser) -> Outcome {
         })?;
 
     // `AUTOMATIC` resolves to BLOCK when everything in sight is block compressed, and BLOCK copies
-    // bytes rather than records.
-    let effective_block = gather_type == GatherType::Block
-        || (gather_type == GatherType::Automatic && all_compressed && output_is_block_compressed);
-    if effective_block {
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            "Block gathering copies the inputs' compressed blocks, which this port does not carry \
-             yet. This message is the port's own and not GATK's.",
-        ));
+    // bytes rather than records, with no index.
+    if arguments_for_gather.copies_blocks() {
+        if flag(parser, "create-output-variant-index") {
+            eprintln!(
+                "WARN  GatherVcfsCloud - Index creation not currently supported when gathering \
+                 block compressed VCFs."
+            );
+        }
+        gather_blocks(&inputs, &output)?;
+        return Ok(None);
     }
 
     // The dictionary with its LENGTHS, which the writer's index carries as properties where the
@@ -25744,4 +25907,49 @@ pub fn structural_variant_discoverer(parser: &Parser) -> Outcome {
         )
     })?;
     Ok(None)
+}
+
+#[cfg(test)]
+mod gather_blocks_tests {
+    use super::*;
+
+    /// Shards whose header ends mid-block, in a block of its own, and never (a header-only shard)
+    /// gather to the first shard whole and every later one from its first record.
+    #[test]
+    fn a_block_gather_is_the_shards_text_concatenated() {
+        let dir = std::env::temp_dir().join(format!("gatk-rs-gatherblocks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let header = format!(
+            "##fileformat=VCFv4.2\n##x={}\n#CHROM\tPOS\n",
+            "y".repeat(70_000)
+        );
+        let write = |name: &str, parts: &[&str]| {
+            let mut writer = htsjdk_bgzf::BgzfWriter::new(Vec::new());
+            for part in parts {
+                std::io::Write::write_all(&mut writer, part.as_bytes()).unwrap();
+                std::io::Write::flush(&mut writer).unwrap();
+            }
+            let path = dir.join(name).display().to_string();
+            std::fs::write(&path, writer.into_inner().unwrap()).unwrap();
+            path
+        };
+        let shards = [
+            write("a.vcf.gz", &[&header, "chr1\t1\n"]),
+            write("b.vcf.gz", &[&format!("{header}chr1\t2\nchr1\t3\n")]),
+            write("c.vcf.gz", &[&header]),
+            write("d.vcf.gz", &[&header, "chr1\t4\n"]),
+        ];
+        let output = dir.join("out.vcf.gz").display().to_string();
+        gather_blocks(&shards, &output).unwrap();
+        let bytes = std::fs::read(&output).unwrap();
+        assert!(bytes.ends_with(&htsjdk_bgzf::EMPTY_GZIP_BLOCK));
+        let text = htsjdk_bgzf::read::decompress_all(&bytes).unwrap();
+        assert_eq!(
+            String::from_utf8(text).unwrap(),
+            format!("{header}chr1\t1\nchr1\t2\nchr1\t3\nchr1\t4\n")
+        );
+        assert_eq!(first_record_end(b"#a\n\nchr1\t1\nchr1"), Some(11));
+        assert_eq!(first_record_end(b"#a\nchr1\t1"), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
