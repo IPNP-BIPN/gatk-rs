@@ -26,7 +26,6 @@ use crate::clipping::{
     revert_soft_clipped_bases, ClipError, ClippingRepresentation,
 };
 use crate::read;
-use crate::read_pileup::sample_name;
 use crate::read_utils::{self, READ_INDEX_NOT_FOUND};
 
 /// `HaplotypeCallerEngine.MIN_TAIL_QUALITY_WITH_ERROR_CORRECTION`.
@@ -241,11 +240,11 @@ pub fn clean_overlapping_read_pairs_with_indels(
 ) -> Result<(), FinalizeError> {
     let mut by_sample: Vec<Vec<usize>> = vec![Vec::new(); samples.len()];
     for (index, read) in reads.iter().enumerate() {
-        let sample = sample_name(read, header);
+        let sample = crate::read_group::attribute(read, header, "SM");
         let slot = samples
             .iter()
-            .position(|s| Some(s) == sample.as_ref())
-            .ok_or(FinalizeError::UnknownSample(sample))?;
+            .position(|s| Some(s.as_str()) == sample)
+            .ok_or_else(|| FinalizeError::UnknownSample(sample.map(str::to_string)))?;
         by_sample[slot].push(index);
     }
     for indices in by_sample {

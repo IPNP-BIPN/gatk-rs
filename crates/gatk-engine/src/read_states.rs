@@ -31,7 +31,6 @@
 use crate::alignment_state::{AlignmentStateMachine, MalformedRead};
 use crate::downsampling::{LevelingDownsampler, ReservoirDownsampler, SlotSource};
 use crate::java_random::JavaRandom;
-use crate::read_pileup::sample_name;
 use crate::well19937c::Well19937c;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
@@ -299,8 +298,8 @@ impl<'a> ReadStateManager<'a> {
             let index = self
                 .samples
                 .iter()
-                .position(|s| *s == sample)
-                .ok_or_else(|| ReadStateError::UndeclaredSample(sample.clone()))?;
+                .position(|s| s.as_deref() == sample)
+                .ok_or_else(|| ReadStateError::UndeclaredSample(sample.map(str::to_string)))?;
             match &mut reservoirs[index] {
                 Some(downsampler) => {
                     let mut slots = SlotSource::Random(random);
@@ -349,10 +348,10 @@ impl<'a> ReadStateManager<'a> {
 /// Two nulls collapse into one bucket here, as upstream: a read with no read group at all, and a
 /// read whose read group declares no `SM`. The reference reaches the second through
 /// `ReadUtils.getSampleName` only when `getReadGroup()` is non-null, and both end at the same key.
-pub fn sample_of(read: &BamRecord, header: &SamHeader) -> Option<String> {
+pub fn sample_of<'h>(read: &BamRecord, header: &'h SamHeader) -> Option<&'h str> {
     let has_group = read.tags.get(htsjdk_bam::tag::Tag::new(b"RG")).is_some();
     if !has_group {
         return None;
     }
-    sample_name(read, header)
+    crate::read_group::attribute(read, header, "SM")
 }
