@@ -1028,6 +1028,7 @@ fn resource_near(
     } else {
         Box::new(file)
     };
+    let spans = traversal_spans(traversal);
     let mut text = String::new();
     let mut line = Vec::new();
     loop {
@@ -1040,7 +1041,7 @@ fn resource_near(
         if compressed {
             std::str::from_utf8(&line).ok()?;
         }
-        if line.first() == Some(&b'#') || near_traversal(&line, traversal) {
+        if line.first() == Some(&b'#') || near_traversal(&line, &spans) {
             text.push_str(&String::from_utf8_lossy(&line));
         }
     }
@@ -1049,9 +1050,38 @@ fn resource_near(
         .map(|file| file.records)
 }
 
-/// Whether a VCF data line can overlap an interval, from its text: its end is its start plus its
+/// Each contig's traversal, widened by [`RESOURCE_MARGIN`], sorted and merged: a line is then one
+/// binary search however many intervals `-L` gives.
+type Spans = std::collections::HashMap<Vec<u8>, Vec<(i64, i64)>>;
+
+fn traversal_spans(traversal: &[gatk_engine::interval::SimpleInterval]) -> Spans {
+    let mut spans = Spans::new();
+    for interval in traversal {
+        spans
+            .entry(interval.contig.as_bytes().to_vec())
+            .or_default()
+            .push((
+                i64::from(interval.start) - RESOURCE_MARGIN,
+                i64::from(interval.end) + RESOURCE_MARGIN,
+            ));
+    }
+    for contig in spans.values_mut() {
+        contig.sort_unstable();
+        let mut merged: Vec<(i64, i64)> = Vec::with_capacity(contig.len());
+        for &(start, end) in contig.iter() {
+            match merged.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => merged.push((start, end)),
+            }
+        }
+        *contig = merged;
+    }
+    spans
+}
+
+/// Whether a VCF data line can overlap the traversal, from its text: its end is its start plus its
 /// reference length, unless an `END` or a symbolic allele says otherwise, which keeps the line.
-fn near_traversal(line: &[u8], traversal: &[gatk_engine::interval::SimpleInterval]) -> bool {
+fn near_traversal(line: &[u8], spans: &Spans) -> bool {
     let mut fields = line.split(|byte| *byte == b'\t');
     let (Some(contig), Some(position), _, Some(reference), Some(alternate)) = (
         fields.next(),
@@ -1074,11 +1104,13 @@ fn near_traversal(line: &[u8], traversal: &[gatk_engine::interval::SimpleInterva
     } else {
         start + reference.len() as i64 - 1
     };
-    traversal.iter().any(|interval| {
-        interval.contig.as_bytes() == contig
-            && start <= i64::from(interval.end) + RESOURCE_MARGIN
-            && end >= i64::from(interval.start) - RESOURCE_MARGIN
-    })
+    let Some(contig) = spans.get(contig) else {
+        return false;
+    };
+    let at = contig.partition_point(|&(_, span_end)| span_end < start);
+    contig
+        .get(at)
+        .is_some_and(|&(span_start, _)| span_start <= end)
 }
 
 /// A feature input the engine queries, read whole: a path that is not there is refused as
@@ -1154,14 +1186,19 @@ fn permutect_datasets(
 mod tests {
     #[test]
     fn a_resource_line_is_kept_when_it_can_reach_the_traversal() {
-        let traversal =
-            [gatk_engine::interval::SimpleInterval::new("chr20", 10_000, 20_000).unwrap()];
-        let near = |line: &str| super::near_traversal(line.as_bytes(), &traversal);
+        // Two intervals 1500 apart merge, with the margin, into 9000..=26500.
+        let spans = super::traversal_spans(&[
+            gatk_engine::interval::SimpleInterval::new("chr20", 21_500, 25_500).unwrap(),
+            gatk_engine::interval::SimpleInterval::new("chr20", 10_000, 20_000).unwrap(),
+        ]);
+        assert_eq!(spans[b"chr20".as_slice()], [(9_000, 26_500)]);
+        let near = |line: &str| super::near_traversal(line.as_bytes(), &spans);
         assert!(near("chr20\t15000\t.\tA\tC\t.\t.\tAF=0.1"));
         assert!(near("chr20\t9000\t.\tA\tC\t.\t.\tAF=0.1"));
         assert!(near("chr20\t8990\t.\tACGTACGTACGT\tA\t.\t.\tAF=0.1"));
         assert!(!near("chr20\t8990\t.\tA\tC\t.\t.\tAF=0.1"));
-        assert!(!near("chr20\t21001\t.\tA\tC\t.\t.\tAF=0.1"));
+        assert!(near("chr20\t21001\t.\tA\tC\t.\t.\tAF=0.1"));
+        assert!(!near("chr20\t26501\t.\tA\tC\t.\t.\tAF=0.1"));
         assert!(!near("chr21\t15000\t.\tA\tC\t.\t.\tAF=0.1"));
         // Its end is not its reference's: kept wherever it starts before the traversal.
         assert!(near("chr20\t100\t.\tA\t<DEL>\t.\t.\t."));
