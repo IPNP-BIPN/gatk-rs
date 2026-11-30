@@ -352,8 +352,11 @@ pub fn default_filters(tool: &str) -> Option<&'static [&'static str]> {
         | "SvDiscoverFromLocalAssemblyContigAlignmentsSpark"
         | "CpxVariantReInterpreterSpark" => Some(&["MappedReadFilter"]),
         // `PileupSpark.getDefaultReadFilters`: Pileup's five, with the wellformed filter LAST.
-        // `GATKSparkTool`'s, then `CollectAllelicCounts.DEFAULT_ADDITIONAL_READ_FILTERS`.
-        "CollectAllelicCountsSpark" => Some(&[
+        // `GATKSparkTool`'s, then `CollectAllelicCounts.DEFAULT_ADDITIONAL_READ_FILTERS`. The
+        // walker's own is `LocusWalker`'s wellformed and mapped, then the same four, the second
+        // mapped collapsing into the first: the same list. Without it a chr20 run counted the
+        // duplicates and the reads under mapping quality thirty that GATK drops.
+        "CollectAllelicCounts" | "CollectAllelicCountsSpark" => Some(&[
             "WellformedReadFilter",
             "MappedReadFilter",
             "NonZeroReferenceLengthAlignmentReadFilter",
