@@ -771,6 +771,79 @@ fn raw_sample_value_the_reader_loses(line: &str, strings: &[String]) -> Option<S
         .map(|(key, _)| key.to_string())
 }
 
+/// A reader of `path` from the first record tabix's linear index at `index` says can overlap
+/// `contig:start`; `None` when there is no index or it does not say, and the read starts at the
+/// header. The records before the interval that it still reads are filtered as any others.
+///
+/// shortcut: a hand parse of the `.tbi` and a seek of the BGZF file under a fresh reader, since
+/// the htsjdk-rs pin has neither a tabix reader nor a BGZF seek; htsjdk-rs #327 (perf/sprint-io)
+/// has both, and the pin bump replaces this.
+fn seek_to(
+    path: &str,
+    index: &str,
+    contig: &str,
+    start: i32,
+) -> Option<crate::vcf_stream::LineReader> {
+    use std::io::{Read, Seek};
+    let mut bytes = Vec::new();
+    htsjdk_bgzf::read::BgzfReader::new(std::fs::File::open(index).ok()?)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let mut at = 0usize;
+    let mut take = |n: usize| -> Option<&[u8]> {
+        let slice = bytes.get(at..at + n)?;
+        at += n;
+        Some(slice)
+    };
+    let int = |slice: &[u8]| i32::from_le_bytes(slice.try_into().expect("four bytes"));
+    if take(4)? != b"TBI\x01" {
+        return None;
+    }
+    let references = int(take(4)?);
+    // format, col_seq, col_beg, col_end, meta, skip
+    take(24)?;
+    let names_length = usize::try_from(int(take(4)?)).ok()?;
+    let names: Vec<&str> = std::str::from_utf8(take(names_length)?)
+        .ok()?
+        .split('\0')
+        .filter(|name| !name.is_empty())
+        .collect();
+    let wanted = names.iter().position(|name| *name == contig)?;
+    let names = names.len();
+    if usize::try_from(references).ok()? != names {
+        return None;
+    }
+    for reference in 0..names {
+        let bins = int(take(4)?);
+        for _ in 0..bins {
+            take(4)?;
+            let chunks = usize::try_from(int(take(4)?)).ok()?;
+            take(chunks * 16)?;
+        }
+        let windows = usize::try_from(int(take(4)?)).ok()?;
+        let offsets = take(windows * 8)?;
+        if reference != wanted {
+            continue;
+        }
+        let window = (usize::try_from(start.max(1) - 1).ok()? >> 14).min(windows.checked_sub(1)?);
+        // An empty window may hold 0: the last earlier one that is not.
+        let offset = (0..=window)
+            .rev()
+            .map(|w| u64::from_le_bytes(offsets[w * 8..w * 8 + 8].try_into().expect("eight")))
+            .find(|offset| *offset != 0)?;
+        let mut file = std::fs::File::open(path).ok()?;
+        file.seek(std::io::SeekFrom::Start(offset >> 16)).ok()?;
+        let mut reader = std::io::BufReader::new(htsjdk_bgzf::read::BgzfReader::new(file));
+        std::io::copy(
+            &mut (&mut reader).take(offset & 0xffff),
+            &mut std::io::sink(),
+        )
+        .ok()?;
+        return Some(crate::vcf_stream::LineReader::new(Box::new(reader), true));
+    }
+    None
+}
+
 /// `reader.query(contig, start, end)` through the `NoMnpIterator`, then the conversion: the
 /// sample's cells in the interval, read from its file a record at a time. A refusal is set in
 /// `failure` and ends the cells with an `Err` the loader passes back.
@@ -798,8 +871,21 @@ fn sample_cells<'a>(
     }
     let (_, mut reader) = open_feature_stream(&sample.path)?;
     let (_, header_lines) = reader.read_header().map_err(|_| unreadable(&sample.path))?;
+    // The reference's index query starts at the interval: so does this, when the index says
+    // where, and reads from the header on otherwise.
+    let index = sample
+        .index
+        .clone()
+        .unwrap_or_else(|| format!("{}.tbi", sample.path));
+    if let Some(seeked) = seek_to(&sample.path, &index, &interval.contig, interval.start) {
+        reader = seeked;
+    }
     let lost: std::rc::Rc<std::cell::RefCell<Option<String>>> = Default::default();
     let skip_lost = lost.clone();
+    // Set once a line is past the interval: a sorted file has nothing for it after that.
+    let past: std::rc::Rc<std::cell::Cell<bool>> = Default::default();
+    let skip_past = past.clone();
+    let mut seen_contig = false;
     let (contig, end) = (interval.contig.as_str(), i64::from(interval.end));
     let records = crate::vcf_stream::Records::new(
         crate::vcf_stream::Body::Stream(reader),
@@ -807,14 +893,20 @@ fn sample_cells<'a>(
         header_lines,
     )
     .skipping(move |line| {
-        if let Some(key) = raw_sample_value_the_reader_loses(line, strings) {
-            skip_lost.borrow_mut().get_or_insert(key);
-        }
         let mut fields = line.split('\t');
         let on_contig = fields.next() == Some(contig);
         let position = fields.next().and_then(|text| text.parse::<i64>().ok());
+        seen_contig |= on_contig;
+        if (seen_contig && !on_contig) || (on_contig && position.is_some_and(|at| at > end)) {
+            // Handed on undecoded-as-skipped, for the cells to end at.
+            skip_past.set(true);
+            return false;
+        }
+        if let Some(key) = raw_sample_value_the_reader_loses(line, strings) {
+            skip_lost.borrow_mut().get_or_insert(key);
+        }
         // A line whose position does not parse is decoded, and refused there.
-        !on_contig || position.is_some_and(|position| position > end)
+        !on_contig
     });
     let refuse = move |thrown: Thrown| {
         *failure.borrow_mut() = Some(thrown);
@@ -835,6 +927,10 @@ fn sample_cells<'a>(
         }
         loop {
             let next = records.next();
+            if past.get() {
+                done = true;
+                return None;
+            }
             if let Some(key) = lost.borrow_mut().take() {
                 done = true;
                 return refuse(lost_refusal(key));
@@ -873,4 +969,89 @@ fn sample_cells<'a>(
             return Some(cell);
         }
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// From any start, the seeked read is a tail of the file's record lines that holds every
+    /// record reaching that start or past it, blocks that span windows included.
+    #[test]
+    fn a_seek_through_the_index_keeps_every_record_from_the_start() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("gatk-cli-import-seek-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        let path = dir.join("s.g.vcf.gz").display().to_string();
+        let mut text = String::from(
+            "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=400000>\n\
+             ##contig=<ID=chr2,length=400000>\n\
+             ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+        );
+        // Blocks of every length up to some that span several 16 kb windows.
+        let mut records: Vec<(String, i64, i64)> = Vec::new();
+        for contig in ["chr1", "chr2"] {
+            let mut position = 1;
+            let mut step = 1;
+            while position < 300_000 {
+                let end = position + (step * 37) % 50_000;
+                records.push((contig.to_string(), position, end));
+                position = end + 1;
+                step += 1;
+            }
+        }
+        for (contig, start, end) in &records {
+            text.push_str(&format!(
+                "{contig}\t{start}\t.\tA\t<NON_REF>\t.\t.\tEND={end}\n"
+            ));
+        }
+        let mut writer =
+            htsjdk_bgzf::BgzfWriter::new(std::fs::File::create(&path).expect("a file"));
+        writer.write_all(text.as_bytes()).expect("written");
+        writer.finish().expect("finished");
+        drop(writer);
+        let indexed = crate::run(&[
+            "IndexFeatureFile".to_string(),
+            "-I".to_string(),
+            path.clone(),
+        ]);
+        assert_eq!(indexed.status, 0, "{}", indexed.stderr);
+        let lines: Vec<String> = records
+            .iter()
+            .map(|(contig, start, end)| {
+                format!("{contig}\t{start}\t.\tA\t<NON_REF>\t.\t.\tEND={end}")
+            })
+            .collect();
+        let mut seeked_somewhere = false;
+        for contig in ["chr1", "chr2"] {
+            for start in [
+                1, 2, 16_384, 16_385, 40_000, 99_999, 250_000, 299_999, 350_000,
+            ] {
+                let Some(mut reader) = seek_to(&path, &format!("{path}.tbi"), contig, start) else {
+                    continue;
+                };
+                let mut tail = Vec::new();
+                let mut line = String::new();
+                while reader.next_line(&mut line).expect("a line") {
+                    tail.push(line.clone());
+                }
+                assert!(lines.ends_with(&tail), "{contig}:{start} is not a tail");
+                seeked_somewhere |= tail.len() < lines.len();
+                let first_needed = records
+                    .iter()
+                    .position(|(c, _, end)| c == contig && *end >= i64::from(start));
+                if let Some(first) = first_needed {
+                    assert!(
+                        lines.len() - tail.len() <= first,
+                        "{contig}:{start} starts too late"
+                    );
+                }
+            }
+        }
+        assert!(seeked_somewhere);
+        assert!(seek_to(&path, &format!("{path}.tbi"), "chrX", 1).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
