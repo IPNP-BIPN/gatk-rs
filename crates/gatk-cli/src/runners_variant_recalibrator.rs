@@ -385,7 +385,11 @@ fn add_streamed_sites(path: &str, sites: &mut Sites) -> Option<()> {
 /// A record elsewhere is never queried, so it is never decoded, as with Java's indexed query.
 /// Anything the stream cannot read goes through [`read_feature_vcf`], whose refusal is the
 /// reference's.
-fn read_feature_vcf_at(path: &str, sites: &Sites) -> Result<AtSites, Thrown> {
+///
+/// A resource's INFO is never read (its labels come from its alleles, filters and genotypes, and
+/// its END is already its `stop`), so with `keep_info` false each record drops its attributes once
+/// decoded: dbSNP's at the driving sites were most of the run's memory.
+fn read_feature_vcf_at(path: &str, sites: &Sites, keep_info: bool) -> Result<AtSites, Thrown> {
     use std::io::{BufRead, BufReader};
     let filtered = (|| -> Option<String> {
         gatk_tools::feature_codec::codec_for(path)?;
@@ -424,15 +428,30 @@ fn read_feature_vcf_at(path: &str, sites: &Sites) -> Result<AtSites, Thrown> {
         // Bytes that are not UTF-8 return None: `open_feature_input` decides what they mean.
         Some(text)
     })();
-    let file = match filtered {
-        Some(text) => htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
+    let Some(text) = filtered else {
+        return Ok(AtSites::new(read_feature_vcf(path)?.records));
+    };
+    let refused = |text: &str| match htsjdk_vcf::reader::read_vcf(text) {
+        Err(failure) => Thrown {
             failure: Failure::User,
             exception: "htsjdk.tribble.TribbleException",
             message: Some(failure.error.message()),
-        })?,
-        None => read_feature_vcf(path)?,
+        },
+        Ok(_) => Thrown::non_user(PORT_FAILURE, "a record the whole read accepts was refused"),
     };
-    Ok(AtSites::new(file.records))
+    // The records one at a time, as `read_vcf` decodes them; any refusal is the whole read's.
+    let (header, body) = text.split_at(crate::vcf_stream::header_end(&text).unwrap_or(text.len()));
+    let file = htsjdk_vcf::reader::read_vcf(header).map_err(|_| refused(&text))?;
+    let mut records = Vec::new();
+    let body = crate::vcf_stream::Body::Text(body.lines());
+    for record in crate::vcf_stream::Records::new(body, &file, header.lines().count()) {
+        let mut record = record.map_err(|_| refused(&text))?;
+        if !keep_info {
+            record.attributes = Vec::new();
+        }
+        records.push(record);
+    }
+    Ok(AtSites::new(records))
 }
 
 fn read_feature_vcf(path: &str) -> Result<htsjdk_vcf::reader::VcfFile, Thrown> {
@@ -694,12 +713,12 @@ fn recalibrate(parser: &Parser, stream: bool) -> Outcome {
         resource_files.push((
             path.clone(),
             attributes.clone(),
-            read_feature_vcf_at(path, &sites)?,
+            read_feature_vcf_at(path, &sites, false)?,
         ));
     }
     let mut aggregates = Vec::new();
     for path in arguments(parser, "aggregate") {
-        aggregates.push((path.clone(), read_feature_vcf_at(&path, &sites)?));
+        aggregates.push((path.clone(), read_feature_vcf_at(&path, &sites, true)?));
     }
     // The end of `onStartup`: a `--variant-output-filtering` mode with no `-L` is refused.
     // shortcut: the recal records are not passed through the filter itself; wire `keep` into
@@ -1115,7 +1134,8 @@ fn train_and_write(
             .map_or(i64::MAX, |index| index as i64)
     };
     let data = &manager.data;
-    active.sort_by_key(|i| {
+    // Stable, as `sort_by_key` is, with each key made once rather than at every comparison.
+    active.sort_by_cached_key(|i| {
         let (contig, start, end) = data[*i].loc.clone().unwrap_or_default();
         (contig_index(&contig), start, end)
     });
