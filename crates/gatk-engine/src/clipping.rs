@@ -352,13 +352,7 @@ pub fn hard_clip_bases_owned(
     let new_length = new_length as usize;
     let new_start = (start == 0 && !unmapped)
         .then(|| read_utils::start(&record) + alignment_start_shift(&record.cigar, stop + 1));
-    hard_clip_attributes(
-        &mut record,
-        header,
-        copy_start,
-        new_length,
-        original_length,
-    );
+    hard_clip_attributes(&mut record, header, copy_start, new_length, original_length);
     let end = copy_start + new_length;
     if record.read_bases.len() < end || record.base_qualities.len() < end {
         return Err(ClipError::IndexOutOfBounds);
@@ -367,13 +361,12 @@ pub fn hard_clip_bases_owned(
     // original; `hard_clip_attributes` touches neither tag.
     let insertion = htsjdk_bam::Tag::new(&read_utils::BQSR_BASE_INSERTION_QUALITIES);
     let deletion = htsjdk_bam::Tag::new(&read_utils::BQSR_BASE_DELETION_QUALITIES);
-    let indel = (record.tags.contains(insertion) || record.tags.contains(deletion))
-        .then(|| {
-            [
-                (insertion, read_utils::base_insertion_qualities(&record)),
-                (deletion, read_utils::base_deletion_qualities(&record)),
-            ]
-        });
+    let indel = (record.tags.contains(insertion) || record.tags.contains(deletion)).then(|| {
+        [
+            (insertion, read_utils::base_insertion_qualities(&record)),
+            (deletion, read_utils::base_deletion_qualities(&record)),
+        ]
+    });
     record.read_bases.truncate(end);
     record.read_bases.drain(..copy_start);
     record.base_qualities.truncate(end);

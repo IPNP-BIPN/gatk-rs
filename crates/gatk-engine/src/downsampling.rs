@@ -274,7 +274,8 @@ pub fn mutect_downsample_refs<'a>(
                     out: &mut Vec<&'a htsjdk_bam::record::BamRecord>,
                     random: &mut JavaRandom| {
         if !reject {
-            let mut batch: Vec<&'a htsjdk_bam::record::BamRecord> = if pending.len() <= max_coverage {
+            let mut batch: Vec<&'a htsjdk_bam::record::BamRecord> = if pending.len() <= max_coverage
+            {
                 pending.clone()
             } else {
                 let mut reservoir: ReservoirDownsampler<'a, htsjdk_bam::record::BamRecord> =
