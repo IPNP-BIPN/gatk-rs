@@ -2411,23 +2411,29 @@ pub fn gather_vcfs_cloud(parser: &Parser) -> Outcome {
             .is_ok()
             && gatk_tools::read_walker_refusal::is_block_compressed(&magic)
     };
-    let inputs_are_block_compressed = inputs.iter().all(starts_block_compressed);
-    let leading = inputs_are_block_compressed
-        && output_is_block_compressed
-        && Arguments {
-            gather_type,
-            output_is_block_compressed,
-            inputs_are_block_compressed,
-            ..Arguments::default()
-        }
-        .copies_blocks();
+    // `canBlockCopy` goes by NAME: `areAllBlockCompressed` takes a `.bcf` or any of
+    // `IOUtil.BLOCK_COMPRESSED_EXTENSIONS`, for the inputs and the output alike.
+    let named_block_compressed = |path: &str| {
+        let lower = path.to_ascii_lowercase();
+        path.ends_with(".bcf")
+            || [".gz", ".gzip", ".bgz", ".bgzf"]
+                .iter()
+                .any(|extension| lower.ends_with(extension))
+    };
+    let block_arguments = Arguments {
+        gather_type,
+        output_is_block_compressed: named_block_compressed(&output),
+        inputs_are_block_compressed: inputs.iter().all(|input| named_block_compressed(input)),
+        ..Arguments::default()
+    };
+    // Only shards that are BGZF are read just to their first record; any other is read whole,
+    // and refused as it was.
+    let leading = block_arguments.copies_blocks() && inputs.iter().all(starts_block_compressed);
 
     let mut shards = Vec::new();
     let mut lines = Vec::new();
-    let mut all_compressed = true;
     for input in &inputs {
-        let (shard, header, compressed) = gather_shard(input, leading)?;
-        all_compressed &= compressed;
+        let (shard, header, _) = gather_shard(input, leading)?;
         lines.push((header, input.clone()));
         shards.push(shard);
     }
@@ -2435,8 +2441,7 @@ pub fn gather_vcfs_cloud(parser: &Parser) -> Outcome {
         gather_type,
         ignore_safety_checks: flag(parser, "ignore-safety-checks"),
         disable_contig_ordering_check: flag(parser, "disable-contig-ordering-check"),
-        output_is_block_compressed,
-        inputs_are_block_compressed: all_compressed,
+        ..block_arguments
     };
 
     let written =
