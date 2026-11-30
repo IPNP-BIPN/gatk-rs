@@ -458,13 +458,14 @@ impl<'h, R: std::borrow::Borrow<[BamRecord]>> RegionFiller<'h, R> {
         let header = self.header;
         let reads: &[BamRecord] = self.reads.borrow();
         let padded = region.padded_span().clone();
-        for read in &self.previous_region_reads {
+        // Moved, not copied again: the list is rebuilt from this region below.
+        for read in std::mem::take(&mut self.previous_region_reads) {
             if padded.overlaps(
-                contig_of(read, header),
-                read_utils::start(read),
-                read_utils::end(read),
+                contig_of(&read, header),
+                read_utils::start(&read),
+                read_utils::end(&read),
             ) {
-                region.add(read.clone(), header)?;
+                region.add(read, header)?;
             }
         }
         while self.cache_index < reads.len() {
