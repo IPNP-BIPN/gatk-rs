@@ -216,9 +216,9 @@ impl ActiveRegionEvaluator {
         // `splitContextBySampleName`: the one sample takes the whole pileup, as is; its genotype
         // is read back only for its likelihoods, which are the PLs over -10.
         let (prob, first_gls) = if self.samples.len() == 1 {
-            let likelihoods =
+            let mut first_gls =
                 self.ref_vs_any_likelihoods(&context.pileup, ref_base, &mut soft_clips);
-            let first_gls = gls_from_pls(&gls_to_pls(&likelihoods));
+            pls_as_gls_in_place(&mut first_gls);
             let prob = self
                 .calculator
                 .calculate_single_sample_biallelic_non_ref_posterior(&first_gls, true);
@@ -349,6 +349,18 @@ fn gls_from_pls(pls: &[i32]) -> Vec<f64> {
     pls.iter().map(|&pl| f64::from(pl) / -10.0).collect()
 }
 
+/// `gls_from_pls(&gls_to_pls(likelihoods))`, written over the likelihoods.
+fn pls_as_gls_in_place(likelihoods: &mut [f64]) {
+    let adjust = likelihoods
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+    for value in likelihoods {
+        let pl = ((-10.0 * (*value - adjust)) + 0.5).floor() as i32;
+        *value = f64::from(pl) / -10.0;
+    }
+}
+
 /// `ReferenceConfidenceModel.isAltBeforeAssembly`.
 fn is_alt_before_assembly(element: &PileupElement<'_>, ref_base: u8) -> bool {
     element.base() != ref_base
@@ -378,4 +390,27 @@ pub fn count_high_quality_soft_clips(read: &BamRecord, threshold: u8) -> i32 {
         }
     }
     count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_in_place_gls_are_the_rounded_pls_read_back() {
+        let cases: [&[f64]; 5] = [
+            &[0.0, -1.25, -7.5],
+            &[-3.3, -0.04, -12.0],
+            &[-0.05, -0.05],
+            &[-1e300, -2.0, -4.0, -8.0],
+            &[f64::NEG_INFINITY, -1.0, -2.0],
+        ];
+        for case in cases {
+            let mut got = case.to_vec();
+            pls_as_gls_in_place(&mut got);
+            let expected = gls_from_pls(&gls_to_pls(case));
+            let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&got), bits(&expected), "{case:?}");
+        }
+    }
 }
