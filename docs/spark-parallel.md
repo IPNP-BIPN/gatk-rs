@@ -74,9 +74,11 @@ name), the queryname `sortByKey` and its fix-up, `transformToDuplicateNames`' `g
 back, the metrics fold, and the coordinate `sortByKey` written a partition at a time. Both sorts use
 Spark 3.5.0's `RangePartitioner` (`gatk_tools::spark_sampler`): the sketch, the resample of an
 imbalanced partition, `determineBounds`. Their seeds are RDD ids, counted as GATK 4.7.0.0 builds them
-(`rdd_ids`): 14 before the queryname sort for one input, 5 more for each `-I` past the first, 8 more
-for each other file, 4 for each file grouped by name; the coordinate sort's follows. Measured with
-`--spark-verbosity INFO` on 1 to 8 inputs, a path given twice included.
+(`rdd_ids`): 14 before the queryname sort for one input, 5 more for each `-I` past the first (its
+header read), 8 more for each other file (its 7 read RDDs and a union), 4 for each file grouped by
+name (its own fix-up); the coordinate sort's follows. Each count is a call site in the lineage
+`--conf spark.logLineage=true` prints, and the formula holds on 1 to 8 inputs, a path given twice
+included.
 
 A stage is a function of its partition and its inputs, so any scheduler gives the same partitions:
 
@@ -101,7 +103,8 @@ system. `gs://` and `hdfs://` are not supported yet. Only the standalone master 
 
 | Compared with GATK at `local[1]` | Rows | Same |
 | --- | --- | --- |
-| Port at `local[1..4]` and `local[*]`: default, `--sharded-output`, `-M` or not, both removal flags, `SAM` out, input grouped by name, 2 to 4 inputs, mixed sort orders, resampled sorts | 20 | 20 |
+| Port at `local[1..4]` and `local[*]`: default, `--sharded-output`, `-M` or not, both removal flags, `SAM` out, input grouped by name, 2 to 4 inputs, mixed sort orders, both sorts resampled by gaps, by Bernoulli and whole, everything spilled (`spark.driver.memory=301m`) | 23 | 23 |
+| Four inputs with a name of more than two primaries | 1 | the same `SparkException` |
 | Port on a standalone master and two workers (2 cores each), tasks on both executors | 5 | 5 |
 | The same with one task's process killed once mid-output (`GATK_RS_SPARK_FAIL_ONCE`, `spark.task.maxFailures=2`), in a map, a groupBy, the zip and the write | 4 | 4 |
 

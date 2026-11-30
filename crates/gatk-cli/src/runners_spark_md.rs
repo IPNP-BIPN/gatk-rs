@@ -140,11 +140,20 @@ impl Frames for Fixed<'_> {
     }
 }
 
-/// The RDD ids the samplers are seeded with, as GATK 4.7.0.0 counts them. Measured; see the module
-/// comment. Before the queryname sort: 14 for one input, five more for each `-I` past the first
-/// (its header is read through Disq, even when the path was given before), eight more for each
-/// other file, and four for each file grouped by name (its own same-name fix-up). The coordinate
-/// sort's follows from the RDDs built between the two.
+/// The RDD ids the samplers are seeded with, as GATK 4.7.0.0 builds them (`spark.logLineage`
+/// prints each RDD's id and call site). A sort's sketch is `rdd.map(_._1)` of the pair RDD
+/// `SparkUtils.java:161` makes, one id past it. Before the queryname pair:
+/// - 5 for each `-I` (its header read through Disq), a path given twice included;
+/// - 7 for each distinct file (`PathSplitSource` to `ReadsSparkSource.java:96`), and one
+///   `UnionRDD` for each past the first (`GATKSparkTool.java:337`);
+/// - 4 for each file whose own header is grouped by name (`SparkUtils.java:188` to 244);
+/// - the filter at `GATKSparkTool.java:306`.
+///
+/// From the queryname sketch to the coordinate one: 26 (the sort's own 3 past the sketch, the
+/// fix-up's 4, the marking's 17 from `MarkDuplicatesSparkUtils.java:122` to
+/// `ReadsSparkSink.java:98`, the pair), 3 more for a resample's sampled RDDs, 3 fewer without
+/// the metrics' fold (`MarkDuplicatesSparkUtils.java:497` to 519) and one more for a removal's
+/// filter. Grouped input skips the queryname sort: 17 from where its sketch would be.
 fn rdd_ids(job: &Job, queryname_resampled: bool) -> (i32, i32) {
     let given = arguments(job.parser, "input").len() as i32;
     let files = job.sources.len() as i32;
