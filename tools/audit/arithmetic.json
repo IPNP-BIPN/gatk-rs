@@ -22,6 +22,9 @@
   "crates/gatk-engine/tests/pair_hmm_port.rs": {
    "assert_eq!(initial_condition(), 2f64.powi(1020));": "exact: 2^1020, the power of two the reference uses"
   },
+  "crates/gatk-engine/tests/strand_artifact_mstep.rs": {
+   "\"two-maxima\" => (boxed(f64::sin), 0.01, 20.0, 1.0, 0.01, 0.01, 100),": "test: an objective function for the optimiser under test"
+  },
   "crates/gatk-tools/src/sv_contig_alignments.rs": {
    "return 2f64.powi(971);": "exact: Math.ulp(Double.MAX_VALUE) is 2^971, a power of two"
   },

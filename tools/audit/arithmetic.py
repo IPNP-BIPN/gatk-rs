@@ -119,6 +119,9 @@ FORBIDDEN_BUILD_SCRIPT = {
 TRANSCENDENTAL = re.compile(
     r"\.(exp|exp2|exp_m1|ln|ln_1p|log|log2|log10|powf|powi|cbrt|sin|cos|tan|asin|acos|atan|atan2"
     r"|sinh|cosh|tanh|asinh|acosh|atanh|hypot)\("
+    # The path form, `f64::ln(x)` or `.map(f64::exp)`, is the same call.
+    r"|\bf(32|64)::(exp|exp2|exp_m1|ln|ln_1p|log|log2|log10|powf|powi|cbrt|sin|cos|tan|asin|acos"
+    r"|atan|atan2|sinh|cosh|tanh|asinh|acosh|atanh|hypot)\b"
 )
 
 
@@ -299,6 +302,7 @@ def self_test() -> int:
         ("{simd-test}", None),
         ("{simd}", None),
         ("crates/planted/src/lib.rs", "pub fn f(x: f64) -> f64 { x.exp() }\n"),
+        ("crates/planted/src/lib.rs", "pub fn f(x: &[f64]) -> Vec<f64> { x.iter().copied().map(f64::ln).collect() }\n"),
         ("crates/planted/build.rs", 'fn main() { cc::Build::new().flag("-ffast-math"); }\n'),
         (".cargo/config.toml", '[build]\nrustflags = ["-C", "target-cpu=native"]\n'),
         ("Cargo.toml", "\n[profile.release]\nlto = true\n"),
