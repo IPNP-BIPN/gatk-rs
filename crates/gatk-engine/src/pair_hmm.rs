@@ -22,7 +22,7 @@ pub fn initial_condition() -> f64 {
 /// transcribed decimal is a different double from `Math.log10(Math.pow(2, 1020))`, and the
 /// difference lands in the seventh digit of every likelihood.
 pub fn initial_condition_log10() -> f64 {
-    jmath::math::log10(initial_condition())
+    crate::natural_log_utils::strict_math_log10(initial_condition())
 }
 /// `TRISTATE_CORRECTION`: a mismatch may be any of the three other bases, so the error probability
 /// is divided by three.
@@ -262,7 +262,7 @@ pub fn read_likelihood_given_haplotype_log10(
     for j in 1..width {
         total += previous_m[j] + previous_x[j];
     }
-    jmath::math::log10(total) - initial_condition_log10()
+    crate::natural_log_utils::strict_math_log10(total) - initial_condition_log10()
 }
 
 /// One read's bases and its four quality arrays, all of the same length, as
@@ -481,7 +481,7 @@ fn sweep<'a, const N: usize>(
         for cell in &row[1..] {
             total += cell.m[lane] + cell.x[lane];
         }
-        jmath::math::log10(total) - initial_condition_log10()
+        crate::natural_log_utils::strict_math_log10(total) - initial_condition_log10()
     };
 
     for chunk in order.chunks(N) {
