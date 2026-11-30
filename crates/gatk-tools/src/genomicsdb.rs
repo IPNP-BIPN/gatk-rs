@@ -1206,7 +1206,200 @@ pub struct Cell {
     attributes: Rc<Vec<Vec<u8>>>,
 }
 
+/// A plain reference block line, `CHROM POS . REF <NON_REF> . . END=n GT:DP:GQ:MIN_DP:PL
+/// 0/0:dp:gq:min_dp:a,b,c` with one sample, as HaplotypeCaller writes nearly every line: its cell
+/// made from the line's text, attribute by attribute as [`Schema::cell`] makes it of the decoded
+/// record, without decoding it.
+pub struct PlainCells {
+    slots: Vec<PlainSlot>,
+    /// A record with a plain line's alleles, for the value counts the encoders check.
+    template: VariantContext,
+}
+
+enum PlainSlot {
+    Bytes(Vec<u8>),
+    Ref,
+    /// DP, GQ, PL and MIN_DP: the attribute, and the line's value of it.
+    Format(usize, PlainValue),
+}
+
+#[derive(Clone, Copy)]
+enum PlainValue {
+    Dp,
+    Gq,
+    MinDp,
+    Pl,
+}
+
+impl Cell {
+    /// The cell's first column, its start on the contig past `contig_offset`.
+    pub fn column(&self) -> i64 {
+        self.column
+    }
+
+    /// The cell's last column.
+    pub fn end(&self) -> i64 {
+        self.end
+    }
+}
+
+impl PlainCells {
+    /// The cell of `line`, a record on `contig`; `None` for a line that is not plain, or one whose
+    /// cell the decoded record's path must make (and refuse).
+    pub fn cell(
+        &self,
+        schema: &Schema,
+        line: &str,
+        contig: &str,
+        row: i64,
+        contig_offset: i64,
+    ) -> Option<Cell> {
+        // One to nine digits, as the plain grammar of a GenotypeGVCFs input has them.
+        let number = |text: &str| {
+            ((1..=9).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| text.parse::<i64>().ok())
+                .flatten()
+        };
+        let mut fields = line.split('\t');
+        let [chrom, pos, id, reference, alternate, qual, filter, info, format, sample] =
+            std::array::from_fn(|_| fields.next().unwrap_or(""));
+        if fields.next().is_some()
+            || chrom != contig
+            || id != "."
+            || reference.is_empty()
+            || !reference.bytes().all(|base| b"ACGTN".contains(&base))
+            || alternate != "<NON_REF>"
+            || qual != "."
+            || filter != "."
+            || format != "GT:DP:GQ:MIN_DP:PL"
+        {
+            return None;
+        }
+        let start = number(pos)?;
+        let end = number(info.strip_prefix("END=")?)?;
+        let mut values = sample.strip_prefix("0/0:")?.split(':');
+        let [dp, gq, min_dp, pl] = std::array::from_fn(|_| values.next().unwrap_or(""));
+        let mut likelihoods = pl.split(',');
+        let pl: [&str; 3] = std::array::from_fn(|_| likelihoods.next().unwrap_or(""));
+        if values.next().is_some() || likelihoods.next().is_some() {
+            return None;
+        }
+        let dp = number(dp)? as i32;
+        let gq = number(gq)? as i32;
+        number(min_dp)?;
+        let pl = [
+            number(pl[0])? as i32,
+            number(pl[1])? as i32,
+            number(pl[2])? as i32,
+        ];
+        let column = contig_offset + start - 1;
+        let end = contig_offset + end - 1;
+        if end < column {
+            return None;
+        }
+        let mut attributes = Vec::with_capacity(self.slots.len());
+        for slot in &self.slots {
+            attributes.push(match slot {
+                PlainSlot::Bytes(bytes) => bytes.clone(),
+                PlainSlot::Ref => reference.as_bytes().to_vec(),
+                PlainSlot::Format(at, value) => {
+                    let attribute = &schema.attributes[*at];
+                    let Source::Format { vcf_name } = &attribute.source else {
+                        return None;
+                    };
+                    let (line_type, number) = schema.format.get(vcf_name)?;
+                    let encoded = match value {
+                        PlainValue::Dp => {
+                            encode_int_accessor(vcf_name, &[dp], number, &self.template)
+                        }
+                        PlainValue::Gq => {
+                            encode_int_accessor(vcf_name, &[gq], number, &self.template)
+                        }
+                        PlainValue::Pl => {
+                            encode_int_accessor(vcf_name, &pl, number, &self.template)
+                        }
+                        PlainValue::MinDp => {
+                            encode_extended(vcf_name, min_dp, *line_type, number, &self.template)
+                        }
+                    }
+                    .ok()?;
+                    cell_bytes(vcf_name, encoded, *line_type, number, attribute).ok()?
+                }
+            });
+        }
+        Some(Cell {
+            row,
+            column,
+            end,
+            attributes: Rc::new(attributes),
+        })
+    }
+}
+
 impl Schema {
+    /// How a plain reference block line's cell is made, or `None` when such a record would be
+    /// refused or carries an attribute this does not make (an INFO END besides the cell's own).
+    pub fn plain_cells(&self) -> Option<PlainCells> {
+        use htsjdk_vcf::allele::Allele;
+        let reference = Allele::from_str("A", true).ok()?;
+        let alleles = vec![
+            reference.clone(),
+            Allele::from_str("<NON_REF>", false).ok()?,
+        ];
+        let mut template = VariantContext::new("plain", 1, alleles);
+        template
+            .attributes
+            .push(("END".to_string(), Value::Str("1".to_string())));
+        let mut genotype = Genotype::new("plain", vec![reference.clone(), reference]);
+        genotype.dp = Some(1);
+        genotype.gq = Some(1);
+        genotype.pl = Some(vec![0, 1, 2]);
+        genotype
+            .extended
+            .push(("MIN_DP".to_string(), Value::Str("1".to_string())));
+        template.genotypes =
+            htsjdk_vcf::genotypes_context::GenotypesContext::new(vec![genotype.clone()]);
+        // Every check the decoded record's path makes of a plain record, none of which looks at
+        // its values, passes.
+        self.cell(&template, 0, 0).ok()?;
+        let mut slots = Vec::with_capacity(self.attributes.len());
+        for (at, attribute) in self.attributes.iter().enumerate() {
+            slots.push(match &attribute.source {
+                Source::Ref => PlainSlot::Ref,
+                Source::Info { vcf_name, .. } if vcf_name == "END" => return None,
+                Source::Format { vcf_name } => match vcf_name.as_str() {
+                    "DP" => PlainSlot::Format(at, PlainValue::Dp),
+                    "GQ" => PlainSlot::Format(at, PlainValue::Gq),
+                    "PL" => PlainSlot::Format(at, PlainValue::Pl),
+                    "MIN_DP" => PlainSlot::Format(at, PlainValue::MinDp),
+                    _ => PlainSlot::Bytes(
+                        self.attribute_bytes(
+                            attribute,
+                            &template,
+                            Some(&genotype),
+                            "A",
+                            &["<NON_REF>".to_string()],
+                        )
+                        .ok()?,
+                    ),
+                },
+                // END, ALT, ID, QUAL, FILTER and the INFO a plain line lacks are the same for
+                // every plain line.
+                _ => PlainSlot::Bytes(
+                    self.attribute_bytes(
+                        attribute,
+                        &template,
+                        Some(&genotype),
+                        "A",
+                        &["<NON_REF>".to_string()],
+                    )
+                    .ok()?,
+                ),
+            });
+        }
+        Some(PlainCells { slots, template })
+    }
+
     /// `VCF2Binary::convert_VCF_to_binary_for_callset` for the single sample of a stream.
     pub fn cell(&self, vc: &VariantContext, row: i64, contig_offset: i64) -> Result<Cell, Reason> {
         // What `VCFEncoder` refuses before anything is written.
@@ -2121,6 +2314,175 @@ impl<'s> FragmentWriter<'s> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cohort GVCF's header as HaplotypeCaller writes it with the allele-specific annotations.
+    fn gvcf_header() -> String {
+        let mut text =
+            String::from("##fileformat=VCFv4.2\n##FILTER=<ID=LowQual,Description=\"d\">\n");
+        for (id, number, kind) in [
+            ("AD", "R", "Integer"),
+            ("DP", "1", "Integer"),
+            ("GQ", "1", "Integer"),
+            ("GT", "1", "String"),
+            ("MIN_DP", "1", "Integer"),
+            ("PGT", "1", "String"),
+            ("PID", "1", "String"),
+            ("PL", "G", "Integer"),
+            ("PS", "1", "Integer"),
+            ("SB", "4", "Integer"),
+        ] {
+            text.push_str(&format!(
+                "##FORMAT=<ID={id},Number={number},Type={kind},Description=\"d\">\n"
+            ));
+        }
+        for (id, number, kind) in [
+            ("AS_InbreedingCoeff", "A", "Float"),
+            ("AS_QD", "A", "Float"),
+            ("AS_RAW_BaseQRankSum", "1", "String"),
+            ("AS_RAW_MQ", "1", "String"),
+            ("AS_RAW_MQRankSum", "1", "String"),
+            ("AS_RAW_ReadPosRankSum", "1", "String"),
+            ("AS_SB_TABLE", "1", "String"),
+            ("BaseQRankSum", "1", "Float"),
+            ("DP", "1", "Integer"),
+            ("END", "1", "Integer"),
+            ("ExcessHet", "1", "Float"),
+            ("InbreedingCoeff", "1", "Float"),
+            ("MLEAC", "A", "Integer"),
+            ("MLEAF", "A", "Float"),
+            ("MQRankSum", "1", "Float"),
+            ("RAW_MQandDP", "2", "Integer"),
+            ("ReadPosRankSum", "1", "Float"),
+        ] {
+            text.push_str(&format!(
+                "##INFO=<ID={id},Number={number},Type={kind},Description=\"d\">\n"
+            ));
+        }
+        text.push_str("##contig=<ID=chr20,length=64444167>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n");
+        text
+    }
+
+    /// A plain line's cell made from its text is the decoded record's cell; a line the plain path
+    /// leaves goes to the decoder. Each case is a one-character change to a plain line.
+    #[test]
+    fn a_plain_lines_cell_is_its_decoded_records_cell() {
+        let header = gvcf_header();
+        let file = htsjdk_vcf::reader::read_vcf(&header).expect("the header");
+        let vid = vid_map(&file.header.lines).expect("a vid map");
+        let schema = Schema::new(&vid, &file.header.lines).expect("a schema");
+        let plain = schema.plain_cells().expect("plain lines have cells");
+        let line = "chr20\t60013\t.\tC\t<NON_REF>\t.\t.\tEND=60051\tGT:DP:GQ:MIN_DP:PL\t0/0:5:12:4:0,12,129";
+        let mut lines = vec![line.to_string()];
+        for (at, _) in line.char_indices() {
+            for replacement in [
+                "",
+                "0",
+                "1",
+                "9",
+                ".",
+                ",",
+                ":",
+                "\t",
+                "a",
+                "N",
+                "-",
+                "|",
+                "999999999",
+            ] {
+                lines.push(format!("{}{replacement}{}", &line[..at], &line[at + 1..]));
+            }
+        }
+        let mut taken = 0;
+        for line in &lines {
+            let Some(fast) = plain.cell(&schema, line, "chr20", 3, 1000) else {
+                continue;
+            };
+            taken += 1;
+            let decoded = htsjdk_vcf::reader::read_vcf(&format!("{header}{line}\n"))
+                .unwrap_or_else(|failure| panic!("{line}: {}", failure.error.message()));
+            let slow = schema
+                .cell(&decoded.records[0], 3, 1000)
+                .unwrap_or_else(|reason| panic!("{line}: {reason}"));
+            assert_eq!(
+                (fast.row, fast.column, fast.end, &*fast.attributes),
+                (slow.row, slow.column, slow.end, &*slow.attributes),
+                "{line}"
+            );
+        }
+        assert!(taken > 40, "{taken}");
+    }
+
+    /// Every plain line of a real GVCF (`GATK_RS_GVCF`, block compressed) has its decoded
+    /// record's cell.
+    #[test]
+    #[ignore]
+    fn every_plain_line_of_a_gvcf_has_its_decoded_records_cell() {
+        use std::io::BufRead;
+        let path = std::env::var("GATK_RS_GVCF").expect("GATK_RS_GVCF");
+        let file = std::fs::File::open(path).expect("the GVCF");
+        let reader = std::io::BufReader::new(htsjdk_bgzf::read::BgzfReader::new(file));
+        let mut header = String::new();
+        let mut lines = reader.lines();
+        for line in lines.by_ref() {
+            let line = line.expect("a line");
+            header.push_str(&line);
+            header.push('\n');
+            if line.starts_with("#CHROM") {
+                break;
+            }
+        }
+        let file = htsjdk_vcf::reader::read_vcf(&header).expect("the header");
+        let vid = vid_map(&file.header.lines).expect("a vid map");
+        let schema = Schema::new(&vid, &file.header.lines).expect("a schema");
+        let plain = schema.plain_cells().expect("plain lines have cells");
+        let header_record = &file.header;
+        let info_types = htsjdk_vcf::record_parse::InfoTypes::new(header_record);
+        let samples = std::sync::Arc::<[String]>::from(header_record.samples.clone());
+        let (mut taken, mut all) = (0, 0);
+        for (number, line) in lines.enumerate() {
+            let line = line.expect("a line");
+            all += 1;
+            let contig = line.split('\t').next().unwrap_or("");
+            let Some(fast) = plain.cell(&schema, &line, contig, 0, 0) else {
+                continue;
+            };
+            taken += 1;
+            let decoded = htsjdk_vcf::record_parse::decode_line_with(
+                &line,
+                header_record,
+                &info_types,
+                number,
+                file.codec_version,
+            )
+            .expect("a record")
+            .expect("a record line");
+            let mut vc = decoded.variant;
+            let block = decoded.genotype_block.expect("genotypes");
+            let context = htsjdk_vcf::genotype_parse::GenotypeContext {
+                line: &line,
+                header: header_record,
+                version: file.codec_version,
+                contig: &vc.contig,
+                pos: vc.start,
+                line_number: number,
+            };
+            let genotypes =
+                htsjdk_vcf::genotype_parse::parse_genotypes(&block, &vc.alleles, &context)
+                    .expect("genotypes");
+            vc.genotypes = htsjdk_vcf::genotypes_context::GenotypesContext::lazy(
+                genotypes,
+                block,
+                samples.clone(),
+            );
+            let slow = schema.cell(&vc, 0, 0).expect("a cell");
+            assert_eq!(
+                (fast.column, fast.end, &*fast.attributes),
+                (slow.column, slow.end, &*slow.attributes),
+                "{line}"
+            );
+        }
+        eprintln!("{taken} plain lines of {all}");
+    }
 
     #[test]
     fn a_tuple_field_keeps_each_row_the_same_length() {

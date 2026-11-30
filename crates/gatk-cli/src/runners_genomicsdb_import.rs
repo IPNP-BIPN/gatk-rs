@@ -921,12 +921,26 @@ fn sample_cells<'a>(
     };
     let mut records = records;
     let mut done = false;
+    // A plain reference block line in the interval becomes its cell without being decoded.
+    let plain = schema.plain_cells();
+    let interval_start = i64::from(interval.start);
+    let mut take = move |line: &str| -> Option<gdb::Cell> {
+        let cell = plain
+            .as_ref()?
+            .cell(schema, line, contig, row, contig_offset)?;
+        // What the decoded record's interval test lets through, read off the cell.
+        let (start, stop) = (
+            cell.column() - contig_offset + 1,
+            cell.end() - contig_offset + 1,
+        );
+        (start <= end && stop >= interval_start).then_some(cell)
+    };
     Ok(Box::new(std::iter::from_fn(move || {
         if done {
             return None;
         }
         loop {
-            let next = records.next();
+            let next = records.next_with(&mut take);
             if past.get() {
                 done = true;
                 return None;
@@ -938,6 +952,11 @@ fn sample_cells<'a>(
             let Some(record) = next else {
                 done = true;
                 return None;
+            };
+            let record = match record {
+                Ok(crate::vcf_stream::Taken::Line(cell)) => return Some(Ok(cell)),
+                Ok(crate::vcf_stream::Taken::Record(record)) => Ok(record),
+                Err(error) => Err(error),
             };
             let Ok(mut record) = record else {
                 done = true;

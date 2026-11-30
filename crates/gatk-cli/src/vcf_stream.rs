@@ -143,10 +143,21 @@ impl<'a> Records<'a> {
     }
 }
 
-impl Iterator for Records<'_> {
-    type Item = Result<VariantContext, Failure>;
+/// A record, or what [`Records::next_with`]'s `take` made of a record line instead of decoding it.
+// Boxing the record would allocate once per record for the variant that is nearly always it.
+#[allow(clippy::large_enum_variant)]
+pub enum Taken<T> {
+    Line(T),
+    Record(VariantContext),
+}
 
-    fn next(&mut self) -> Option<Self::Item> {
+impl Records<'_> {
+    /// The next record, unless `take` makes something of its line first (after `skip` has passed
+    /// it), in which case the line is counted as a record and never decoded.
+    pub fn next_with<T>(
+        &mut self,
+        take: &mut dyn FnMut(&str) -> Option<T>,
+    ) -> Option<Result<Taken<T>, Failure>> {
         loop {
             match &mut self.body {
                 Body::Text(lines) => {
@@ -165,6 +176,12 @@ impl Iterator for Records<'_> {
             {
                 self.line_number += 1;
                 continue;
+            }
+            if !self.line.starts_with('#') {
+                if let Some(taken) = take(&self.line) {
+                    self.line_number += 1;
+                    return Some(Ok(Taken::Line(taken)));
+                }
             }
             let line = self.line.as_str();
             let decoded = match decode_line_with(
@@ -201,8 +218,21 @@ impl Iterator for Records<'_> {
                     Err(error) => return Some(Err(Failure::Record(error))),
                 }
             }
-            return Some(Ok(variant));
+            return Some(Ok(Taken::Record(variant)));
         }
+    }
+}
+
+impl Iterator for Records<'_> {
+    type Item = Result<VariantContext, Failure>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_with(&mut |_| None::<()>).map(|taken| {
+            taken.map(|taken| match taken {
+                Taken::Record(variant) => variant,
+                Taken::Line(()) => unreachable!("nothing is taken"),
+            })
+        })
     }
 }
 
