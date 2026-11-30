@@ -141,6 +141,8 @@ fn file(text: &str, label: &str) -> Vec<Record> {
                     })
                     .unwrap_or_default(),
                 allele_number: value("AN").and_then(|text| text.parse().ok()),
+                allele_count_values: value("AC").map_or(0, |text| text.split(',').count()),
+                allele_frequency_values: value("AF").map_or(0, |text| text.split(',').count()),
                 genotypes,
                 qual: field[5].parse().ok(),
                 variant_type: variant_type(field[3], field[4]),

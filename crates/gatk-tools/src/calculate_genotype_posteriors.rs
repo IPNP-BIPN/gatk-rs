@@ -280,6 +280,16 @@ pub fn parse_posteriors_into_prob_space(genotype: &Genotype) -> Option<Vec<f64>>
 /// The alleles are keyed by their remapped selves; this fixture never needs a remapping, since
 /// every resource shares the input's reference allele, and the padding path is not ported.
 pub fn add_allele_counts(counts: &mut BTreeMap<Allele, i32>, record: &Record, use_ac: bool) {
+    add_remapped_allele_counts(counts, record, &record.alleles, use_ac);
+}
+
+/// [`add_allele_counts`], each count kept under the allele at its index in `remapped`.
+fn add_remapped_allele_counts(
+    counts: &mut BTreeMap<Allele, i32>,
+    record: &Record,
+    remapped: &[Allele],
+    use_ac: bool,
+) {
     let allele_counts: Vec<i32> = if record.attributes.contains_key("MLEAC") && !use_ac {
         record.attribute_ints("MLEAC").expect("an MLEAC")
     } else if record.attributes.contains_key("AC") {
@@ -303,7 +313,7 @@ pub fn add_allele_counts(counts: &mut BTreeMap<Allele, i32>, record: &Record, us
         } else {
             allele_counts[index - 1]
         };
-        *counts.entry(allele.clone()).or_insert(0) += count;
+        *counts.entry(remapped[index].clone()).or_insert(0) += count;
     }
 }
 
@@ -331,6 +341,93 @@ pub fn calculate_posterior_probs(
     num_ref_samples_from_missing_resources: i32,
     options: &Options,
 ) -> Posteriors {
+    try_calculate_posterior_probs(
+        record,
+        resources,
+        num_ref_samples_from_missing_resources,
+        options,
+    )
+    .unwrap_or_else(|refusal| panic!("{}", refusal.message("")))
+}
+
+/// Two reference alleles of one length that differ, which `determineReferenceAllele` refuses
+/// with an `IllegalStateException`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InconsistentReferences {
+    pub start: i32,
+    pub first: String,
+    pub second: String,
+}
+
+impl InconsistentReferences {
+    /// The message, for a record on `contig`.
+    pub fn message(&self, contig: &str) -> String {
+        format!(
+            "The provided variant file(s) have inconsistent references for the same position(s) \
+             at {contig}:{}, {}* vs. {}*",
+            self.start, self.first, self.second
+        )
+    }
+}
+
+/// `GATKVariantContextUtils.determineReferenceAllele` over the resources and the record, at the
+/// record's start: the longest reference among those starting there.
+fn common_reference(
+    record: &Record,
+    resources: &[Record],
+) -> Result<Allele, InconsistentReferences> {
+    let mut common: Option<&Allele> = None;
+    for candidate in resources.iter().chain(std::iter::once(record)) {
+        if candidate.start != record.start {
+            continue;
+        }
+        let mine = candidate.reference();
+        common = Some(match common {
+            None => mine,
+            Some(other) if other.bases.len() < mine.bases.len() => mine,
+            Some(other) if mine.bases.len() < other.bases.len() => other,
+            Some(other) if other != mine => {
+                return Err(InconsistentReferences {
+                    start: candidate.start,
+                    first: other.bases.clone(),
+                    second: mine.bases.clone(),
+                })
+            }
+            Some(other) => other,
+        });
+    }
+    Ok(common.expect("the record starts where it starts").clone())
+}
+
+/// `ReferenceConfidenceVariantContextMerger.remapAlleles`: the common reference first, and each
+/// alternate that is called bases extended by the reference's extra trailing bases.
+fn remap_alleles(record: &Record, reference: &Allele) -> Vec<Allele> {
+    let extra = reference.bases.len() - record.reference().bases.len();
+    std::iter::once(reference.clone())
+        .chain(record.alternates().into_iter().map(|allele| {
+            if extra == 0 || allele.is_symbolic() || allele.bases == "." {
+                allele.clone()
+            } else {
+                Allele {
+                    bases: format!(
+                        "{}{}",
+                        allele.bases,
+                        &reference.bases[reference.bases.len() - extra..]
+                    ),
+                    is_ref: false,
+                }
+            }
+        }))
+        .collect()
+}
+
+/// [`calculate_posterior_probs`], with the refusal of resources whose references disagree.
+pub fn try_calculate_posterior_probs(
+    record: &Record,
+    resources: &[Record],
+    num_ref_samples_from_missing_resources: i32,
+    options: &Options,
+) -> Result<Posteriors, InconsistentReferences> {
     let use_discovered_ac_for_missing = !options.ignore_input_samples_for_missing_resources
         && (record.genotypes.len() >= MIN_SAMPLES_TO_USE_INPUTS
             || num_ref_samples_from_missing_resources != 0);
@@ -342,24 +439,37 @@ pub fn calculate_posterior_probs(
         0
     };
 
+    // Every allele is counted under the longest reference among the record and the resources at
+    // its start, so a deletion's padding does not make two spellings of one allele.
+    let common_ref = common_reference(record, resources)?;
     for resource in resources {
         if resource.start == record.start {
-            add_allele_counts(&mut total_allele_counts, resource, !options.use_mleac);
+            let remapped = remap_alleles(resource, &common_ref);
+            add_remapped_allele_counts(
+                &mut total_allele_counts,
+                resource,
+                &remapped,
+                !options.use_mleac,
+            );
         }
     }
+    let alleles = remap_alleles(record, &common_ref);
     if (options.use_input_samples_allele_counts && !resources.is_empty())
         || (resources.is_empty() && use_discovered_ac_for_missing)
     {
-        add_allele_counts(&mut total_allele_counts, record, !options.use_mleac);
+        add_remapped_allele_counts(
+            &mut total_allele_counts,
+            record,
+            &alleles,
+            !options.use_mleac,
+        );
     }
 
-    let common_ref = record.reference().clone();
     *total_allele_counts.entry(common_ref.clone()).or_insert(0) +=
         reference_allele_count_for_missing;
 
     // The pseudocount is chosen by LENGTH, not by the site's type.
-    let mut allele_counts: Vec<f64> = record
-        .alleles
+    let mut allele_counts: Vec<f64> = alleles
         .iter()
         .map(|allele| {
             let observed = f64::from(*total_allele_counts.get(allele).unwrap_or(&0));
@@ -381,7 +491,7 @@ pub fn calculate_posterior_probs(
     if let Some(non_ref_index) = record.alleles.iter().position(Allele::is_non_ref) {
         let resource_only: i32 = total_allele_counts
             .iter()
-            .filter(|(allele, _)| !record.alleles.contains(allele))
+            .filter(|(allele, _)| !alleles.contains(allele))
             .map(|(_, count)| *count)
             .sum();
         allele_counts[non_ref_index] = options
@@ -441,14 +551,14 @@ pub fn calculate_posterior_probs(
     // A hom-ref block keeps its counts and gains no prior.
     let is_hom_ref_block =
         record.alternates().len() == 1 && record.alleles.iter().any(Allele::is_non_ref);
-    Posteriors {
+    Ok(Posteriors {
         prior: if is_hom_ref_block {
             None
         } else {
             Some(gls_to_pls(&prior))
         },
         genotypes: called,
-    }
+    })
 }
 
 /// `MathUtils.maxElementIndex`, which keeps the FIRST maximum.
@@ -558,5 +668,54 @@ pub fn record_from_vc(vc: &htsjdk_vcf::variant::VariantContext) -> Record {
                     }),
             })
             .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(start: i32, alleles: &[&str]) -> Record {
+        Record {
+            id: ".".to_string(),
+            start,
+            alleles: alleles
+                .iter()
+                .enumerate()
+                .map(|(index, bases)| Allele {
+                    bases: bases.to_string(),
+                    is_ref: index == 0,
+                })
+                .collect(),
+            attributes: BTreeMap::new(),
+            genotypes: Vec::new(),
+        }
+    }
+
+    /// The longest reference among the records starting with this one wins, and the record's
+    /// called alternates take the extra trailing bases; a symbolic one is left as it is.
+    #[test]
+    fn alleles_are_remapped_to_the_longest_reference() {
+        let call = record(100, &["A", "G", "<NON_REF>"]);
+        let resources = [record(100, &["ATT", "A"]), record(99, &["CATTT", "C"])];
+        let reference = common_reference(&call, &resources).expect("consistent");
+        assert_eq!(reference.bases, "ATT");
+        let remapped: Vec<String> = remap_alleles(&call, &reference)
+            .into_iter()
+            .map(|allele| allele.bases)
+            .collect();
+        assert_eq!(remapped, ["ATT", "GTT", "<NON_REF>"]);
+    }
+
+    /// Two references of one length that differ are refused, naming both.
+    #[test]
+    fn references_that_disagree_are_refused() {
+        let call = record(100, &["A", "G"]);
+        let refusal = common_reference(&call, &[record(100, &["C", "T"])]).unwrap_err();
+        assert_eq!(
+            refusal.message("chr20"),
+            "The provided variant file(s) have inconsistent references for the same position(s) \
+             at chr20:100, C* vs. A*"
+        );
     }
 }

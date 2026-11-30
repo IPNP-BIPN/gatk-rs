@@ -58,7 +58,7 @@ fn streamed(parser: &Parser, input: &str, output: &str, dictionary: &[Sequence])
     let file = htsjdk_vcf::reader::read_vcf(&text).ok()?;
     let header = updated_header(&file.header, dictionary);
     let mut out = VcfStream::create(parser, output, &header, flag(parser, "CREATE_INDEX"), None)?;
-    for record in Records::new(Body::Stream(lines), &file, header_lines) {
+    for record in Records::deferring(Body::Stream(lines), &file, header_lines) {
         out.write(&record.ok()?)?;
     }
     out.finish(parser)
