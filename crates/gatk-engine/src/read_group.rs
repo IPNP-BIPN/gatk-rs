@@ -13,7 +13,12 @@ use htsjdk_bam::record::BamRecord;
 pub fn resolve<'a>(record: &BamRecord, header: &'a SamHeader) -> Option<&'a ReadGroup> {
     // Read where the tags lie, without decoding the read's whole list for one of them.
     let tag = htsjdk_bam::tag::Tag::new(b"RG");
-    let find = |id: &str| header.read_groups.iter().find(|group| group.id == id);
+    // The last byte first: a run's group names share a long prefix and differ in the lane.
+    let find = |id: &str| {
+        header.read_groups.iter().find(|group| {
+            group.id.as_bytes().last() == id.as_bytes().last() && group.id == id
+        })
+    };
     match record.tags.with_str(tag, |id| id.map(find)) {
         Some(group) => group,
         // An `RG` that is not a string is looked up as the empty name.
