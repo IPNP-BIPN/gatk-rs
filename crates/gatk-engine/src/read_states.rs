@@ -163,7 +163,10 @@ impl<'a> PerSampleReadStateManager<'a> {
             match self.states[index].machine.step_forward_on_genome() {
                 Ok(None) => {}
                 Ok(Some(_)) => {
-                    self.states.swap(kept, index);
+                    // Nothing has been dropped yet at almost every base: no swap to make.
+                    if kept != index {
+                        self.states.swap(kept, index);
+                    }
                     kept += 1;
                 }
                 Err(error) => return Err(ReadStateError::Malformed(error)),
