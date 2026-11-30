@@ -304,7 +304,7 @@ pub fn hard_clip_bases(
     // writes them, and a region's clip then has to keep them aligned with the bases.
     let insertion = htsjdk_bam::Tag::new(&read_utils::BQSR_BASE_INSERTION_QUALITIES);
     let deletion = htsjdk_bam::Tag::new(&read_utils::BQSR_BASE_DELETION_QUALITIES);
-    if record.tags.get(insertion).is_some() || record.tags.get(deletion).is_some() {
+    if record.tags.contains(insertion) || record.tags.contains(deletion) {
         for (tag, quals) in [
             (insertion, read_utils::base_insertion_qualities(record)),
             (deletion, read_utils::base_deletion_qualities(record)),
@@ -367,7 +367,7 @@ pub fn hard_clip_bases_owned(
     // original; `hard_clip_attributes` touches neither tag.
     let insertion = htsjdk_bam::Tag::new(&read_utils::BQSR_BASE_INSERTION_QUALITIES);
     let deletion = htsjdk_bam::Tag::new(&read_utils::BQSR_BASE_DELETION_QUALITIES);
-    let indel = (record.tags.get(insertion).is_some() || record.tags.get(deletion).is_some())
+    let indel = (record.tags.contains(insertion) || record.tags.contains(deletion))
         .then(|| {
             [
                 (insertion, read_utils::base_insertion_qualities(&record)),
