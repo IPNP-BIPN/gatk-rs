@@ -295,18 +295,20 @@ impl PairCollector {
     }
 }
 
-/// The order the discordant-pair file is written in, within one locus: the read's strand with `+`
-/// first, the mate's contig by its dictionary index, the mate's position, the mate's strand with
-/// `+` first. Measured on a chr20 BAM whose mates sit on three other contigs; equal records are
-/// all kept.
-pub fn same_locus_order(
+/// `DiscordantReadComparator`, which sorts the pairs gathered at one start before they are
+/// written: contig by its dictionary index, start, the read's strand with `+` first, the mate's
+/// contig by its dictionary index, the mate's start, the mate's strand with `+` first. A contig the
+/// dictionary lacks is index -1, `None` here, and sorts first. Equal records are all kept.
+pub fn pair_order(
     a: &DiscordantPair,
     b: &DiscordantPair,
-    mate_index: &dyn Fn(&str) -> Option<usize>,
+    index: &dyn Fn(&str) -> Option<usize>,
 ) -> std::cmp::Ordering {
-    b.strand
-        .cmp(&a.strand)
-        .then_with(|| mate_index(&a.mate_contig).cmp(&mate_index(&b.mate_contig)))
+    index(&a.contig)
+        .cmp(&index(&b.contig))
+        .then_with(|| a.position.cmp(&b.position))
+        .then_with(|| b.strand.cmp(&a.strand))
+        .then_with(|| index(&a.mate_contig).cmp(&index(&b.mate_contig)))
         .then_with(|| a.mate_position.cmp(&b.mate_position))
         .then_with(|| b.mate_strand.cmp(&a.mate_strand))
 }

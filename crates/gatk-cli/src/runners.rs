@@ -7230,9 +7230,11 @@ fn sv_read(
     };
     gatk_tools::collect_sv_evidence::Read {
         name: record.read_name.clone(),
+        // `getReportableDiscordantReadPair` compares `getSequenceIndex`, which is -1 for a contig
+        // the tool's dictionary lacks: shifted by one, so that -1 is 0 and still sorts first.
         contig_index: contig_of(record.reference_index)
-            .and_then(|name| contig_index.get(name.as_str()).copied())
-            .unwrap_or(usize::MAX),
+            .and_then(|name| contig_index.get(name.as_str()).map(|index| index + 1))
+            .unwrap_or(0),
         contig: contig_of(record.reference_index).unwrap_or_default(),
         start: record.alignment_start,
         mapping_quality: i32::from(record.mapping_quality),
@@ -7246,7 +7248,7 @@ fn sv_read(
         properly_paired: record.flags & 0x2 != 0,
         mate_unmapped: record.flags & 0x8 != 0,
         mate_contig_index: contig_of(record.mate_reference_index)
-            .and_then(|name| contig_index.get(name.as_str()).copied()),
+            .map(|name| contig_index.get(name.as_str()).map_or(0, |index| index + 1)),
         mate_contig: contig_of(record.mate_reference_index),
         mate_start: Some(record.mate_alignment_start),
         reverse_strand: record.flags & 0x10 != 0,
@@ -7409,9 +7411,7 @@ pub fn collect_sv_evidence(parser: &Parser) -> Outcome {
     let write_locus = |locus: &mut Vec<evidence::DiscordantPair>,
                        out: &mut std::io::BufWriter<std::fs::File>|
      -> std::io::Result<()> {
-        locus.sort_by(|a, b| {
-            evidence::same_locus_order(a, b, &|name| contig_index.get(name).copied())
-        });
+        locus.sort_by(|a, b| evidence::pair_order(a, b, &|name| contig_index.get(name).copied()));
         for pair in locus.drain(..) {
             writeln!(
                 out,
@@ -7452,9 +7452,11 @@ pub fn collect_sv_evidence(parser: &Parser) -> Outcome {
         let read = sv_read(&record, &header, &contig_index);
         if let Some(out) = pair_out.as_mut() {
             if let Some(pair) = pairs.apply(&read) {
-                if locus.last().is_some_and(|last| {
-                    (&last.contig, last.position) != (&pair.contig, pair.position)
-                }) {
+                // `reportDiscordantReadPair` flushes when the START changes, whatever the contig.
+                if locus
+                    .last()
+                    .is_some_and(|last| last.position != pair.position)
+                {
                     write_locus(&mut locus, out)
                         .map_err(|error| evidence_failure(&pair_file, error))?;
                 }
@@ -9808,6 +9810,13 @@ pub fn calibrate_dragstr_model(parser: &Parser) -> Outcome {
         let mut order: Vec<usize> = (0..in_interval.len()).collect();
         order.sort_by_key(|&index| in_interval[index].start);
         let mut cases: Vec<Option<cdm::SiteCase>> = vec![None; in_interval.len()];
+        // Each interval is a query, so an input without an index is refused at the first one,
+        // sorted or not, as `ReadsPathDataSource.query` refuses it (measured on an unsorted BAM).
+        if !source.has_index() {
+            return Err(Thrown::user(
+                "Cannot query reads data source by interval unless all files are indexed",
+            ));
+        }
         let records = gatk_tools::read_walker::traverse_iter(
             &source,
             std::slice::from_ref(interval),
