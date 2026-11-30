@@ -17,6 +17,7 @@
 //! indel ends in zero bytes.
 
 use gatk_engine::fx_hash::FxHashMap;
+use std::borrow::Cow;
 
 use gatk_engine::genotype_likelihood_calculator::gls_to_pls;
 use gatk_engine::interval::SimpleInterval;
@@ -592,6 +593,21 @@ fn cigar_modified_offset(element: &PileupElement<'_>) -> usize {
 /// `Nucleotide`'s one-bit-per-base mask: the four bases, the IUPAC codes as their unions, and
 /// zero for anything else.
 fn nucleotide_mask(base: u8) -> u8 {
+    NUCLEOTIDE_MASKS[usize::from(base)]
+}
+
+/// [`nucleotide_mask`] of every byte, built once at compile time.
+const NUCLEOTIDE_MASKS: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = nucleotide_mask_of(i as u8);
+        i += 1;
+    }
+    table
+};
+
+const fn nucleotide_mask_of(base: u8) -> u8 {
     match base.to_ascii_uppercase() {
         b'A' => 0b0001,
         b'C' => 0b0010,
@@ -620,10 +636,13 @@ fn is_mismatch(read_base: u8, ref_base: u8) -> bool {
 /// `AlignmentUtils.getBasesAndBaseQualitiesAlignedOneToOne`: the read untouched when it has no
 /// indel; otherwise an array as long as its reference bases and soft clips, deletions as gaps of
 /// quality zero, insertions and soft clips skipped.
-fn aligned_one_to_one(read: &BamRecord) -> (Vec<u8>, Vec<u8>) {
+fn aligned_one_to_one(read: &BamRecord) -> (Cow<'_, [u8]>, Cow<'_, [u8]>) {
     let elements = &read.cigar.elements;
     if !elements.iter().any(|e| matches!(e.op, Op::I | Op::D)) {
-        return (read.read_bases.clone(), read.base_qualities.clone());
+        return (
+            Cow::Borrowed(&read.read_bases),
+            Cow::Borrowed(&read.base_qualities),
+        );
     }
     let length: usize = elements
         .iter()
@@ -652,7 +671,7 @@ fn aligned_one_to_one(read: &BamRecord) -> (Vec<u8>, Vec<u8>) {
             }
         }
     }
-    (bases, quals)
+    (Cow::Owned(bases), Cow::Owned(quals))
 }
 
 /// `readHasNoPlausibleIdealsOfSize`'s bitset, computed at `read_start` against the reference from
