@@ -25,7 +25,7 @@ use gatk_engine::locus_iterator::{self, LocusIteratorOptions};
 use gatk_engine::pair_hmm::approximate_log10_sum_log10;
 use gatk_engine::pileup::PileupElement;
 use gatk_engine::qual_quantizer::qual_to_prob_log10;
-use gatk_engine::read_states::{DownsamplingInfo, ReadStateManager};
+use gatk_engine::read_states::{DownsamplingInfo, ReadStateError, ReadStateManager};
 use gatk_engine::read_utils;
 use htsjdk_bam::cigar::Op;
 use htsjdk_bam::header::SamHeader;
@@ -128,13 +128,8 @@ pub fn calculate_ref_confidence(
         states,
         &|_| true,
     );
-    let mut advance = || {
-        contexts
-            .next()
-            .transpose()
-            .map_err(|e| runtime(format!("{e:?}")))
-    };
-    let mut next = advance()?;
+    let failed = |e: ReadStateError| runtime(format!("{e:?}"));
+    let mut next = contexts.next().transpose().map_err(failed)?;
 
     let global_ref_offset = span.start - padded_start;
     let mut memo = Memo::new(ploidy, informative);
@@ -154,7 +149,10 @@ pub fn calculate_ref_confidence(
             .as_ref()
             .is_some_and(|context| context.contig != span.contig || context.position < position)
         {
-            next = advance()?;
+            if let Some(done) = next.take() {
+                contexts.recycle(done);
+            }
+            next = contexts.next().transpose().map_err(failed)?;
         }
         let pileup = next
             .as_ref()
