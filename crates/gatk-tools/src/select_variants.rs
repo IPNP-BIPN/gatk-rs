@@ -58,7 +58,7 @@
 use gatk_engine::genotype_index::GenotypeIndexError;
 use gatk_engine::java_hash::compare_strings;
 use gatk_engine::java_regex::{self, PatternSyntaxError};
-use gatk_engine::jexl::{create_expression, JexlError, Value as JexlValue};
+use gatk_engine::jexl::{create_expression, Expression, JexlError, Value as JexlValue};
 use gatk_engine::subset_alleles::{subset_alleles, AssignmentMethod, Genotype};
 use gatk_engine::variant_context_utils::{trim_alleles, Allele, Variant};
 
@@ -1163,6 +1163,22 @@ pub fn keeps_after_subset(
     Ok(arguments.apply_jexl_filters_first || passes_jexl_filters(filter_record, arguments)?)
 }
 
+/// `create_expression(text)`, compiled once per text rather than once per record: the expressions
+/// are the command line's, and a text compiles to the same tree every time.
+fn compiled(text: &str) -> Option<std::rc::Rc<Expression>> {
+    thread_local! {
+        static COMPILED: std::cell::RefCell<std::collections::HashMap<String, Option<std::rc::Rc<Expression>>>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    COMPILED.with(|compiled| {
+        compiled
+            .borrow_mut()
+            .entry(text.to_string())
+            .or_insert_with(|| create_expression(text).ok().map(std::rc::Rc::new))
+            .clone()
+    })
+}
+
 /// `passesJexlFilters`: the expressions are OR-ed, and `--invert-select` inverts EACH of them
 /// before the or, which is not the complement of the whole.
 fn passes_jexl_filters(
@@ -1173,7 +1189,7 @@ fn passes_jexl_filters(
         return Ok(true);
     }
     for (index, text) in arguments.select_expressions.iter().enumerate() {
-        let expression = create_expression(text).map_err(|_| SelectError::Unparseable {
+        let expression = compiled(text).ok_or_else(|| SelectError::Unparseable {
             index,
             text: text.clone(),
         })?;
@@ -1204,7 +1220,7 @@ fn passes_jexl_filters(
         }
     }
     for (index, text) in arguments.select_genotype_expressions.iter().enumerate() {
-        let expression = create_expression(text).map_err(|_| SelectError::Unparseable {
+        let expression = compiled(text).ok_or_else(|| SelectError::Unparseable {
             index,
             text: text.clone(),
         })?;

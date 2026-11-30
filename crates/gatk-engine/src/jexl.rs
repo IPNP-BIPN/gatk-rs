@@ -702,6 +702,25 @@ pub fn create_expression(text: &str) -> Result<Expression, JexlError> {
 pub type Context = HashMap<String, Value>;
 
 impl Expression {
+    /// Every name the expression looks up, in no particular order. Evaluation reads the context
+    /// through these alone, so a context holding only them answers as the whole one does.
+    pub fn identifiers(&self) -> Vec<&str> {
+        fn walk<'a>(node: &'a Node, names: &mut Vec<&'a str>) {
+            match node {
+                Node::Literal(_) => {}
+                Node::Identifier(name) => names.push(name),
+                Node::Not(inner) | Node::Negate(inner) | Node::Empty(inner) => walk(inner, names),
+                Node::And(left, right) | Node::Or(left, right) | Node::Binary(_, left, right) => {
+                    walk(left, names);
+                    walk(right, names);
+                }
+            }
+        }
+        let mut names = Vec::new();
+        walk(&self.root, &mut names);
+        names
+    }
+
     /// `Expression.evaluate`.
     pub fn evaluate(&self, context: &Context) -> Result<Value, JexlError> {
         evaluate(&self.root, context)
@@ -913,5 +932,32 @@ fn is_floating_point_number(value: &Value) -> bool {
         Value::Float(_) | Value::Double(_) => true,
         Value::Str(s) => s.contains('.') || s.contains('e') || s.contains('E'),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every name an expression looks up, through each kind of node, and a context of those
+    /// alone answers what the whole one answers.
+    #[test]
+    fn identifiers_are_what_evaluation_reads() {
+        let expression =
+            create_expression("!(QD < 2.0) && (FS > -MQ || empty(NM)) || DP == \"x\"").unwrap();
+        let mut names = expression.identifiers();
+        names.sort_unstable();
+        assert_eq!(names, ["DP", "FS", "MQ", "NM", "QD"]);
+        let whole: Context = [("QD", 3.0), ("FS", 1.0), ("MQ", 40.0), ("AF", 0.5)]
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), Value::Double(value)))
+            .chain([("NM".to_string(), Value::Str(String::new()))])
+            .collect();
+        let mut kept = whole.clone();
+        kept.retain(|key, _| names.contains(&key.as_str()));
+        assert_eq!(
+            format!("{:?}", expression.evaluate(&whole)),
+            format!("{:?}", expression.evaluate(&kept))
+        );
     }
 }
