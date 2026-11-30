@@ -128,7 +128,11 @@ fn gatk_exception(message: String) -> EngineError {
 
 /// `allele.equals(Allele.NON_REF_ALLELE)`: the symbolic `<NON_REF>`.
 fn is_non_ref(allele: &Allele) -> bool {
-    allele.is_symbolic() && allele.display_string() == "<NON_REF>"
+    // Compared as bases with one made once, not as a string made for every site.
+    static NON_REF: std::sync::OnceLock<Allele> = std::sync::OnceLock::new();
+    let non_ref =
+        NON_REF.get_or_init(|| Allele::from_str("<NON_REF>", false).expect("a symbolic allele"));
+    allele.is_symbolic() && allele.equals_ignore_ref(non_ref)
 }
 
 /// `vc.getAttributeAsInt(END, default)`, the default left to the caller (`None` is "absent").
