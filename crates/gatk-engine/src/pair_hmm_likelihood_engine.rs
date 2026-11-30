@@ -351,8 +351,8 @@ impl PairHmmLikelihoodEngine {
             } else {
                 None
             };
-            // Otherwise one haplotype at a time against every read: the same bits as one pair at
-            // a time.
+            // Otherwise on the CPU: GKL's kernel takes every haplotype at once, the Java kernel one
+            // at a time; either gives the same bits as one pair at a time.
             if let (None, Some(native)) = (&device, self.arguments.native_pair_hmm) {
                 let views: Vec<&[u8]> = haplotype_bases.iter().map(Vec::as_slice).collect();
                 let mut flat = vec![0.0; views.len() * hmm_reads.len()];
