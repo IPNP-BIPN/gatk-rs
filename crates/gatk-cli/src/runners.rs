@@ -13174,6 +13174,139 @@ pub(crate) enum RecalibrationReads<'a> {
     Chosen(&'a [BamRecord]),
 }
 
+/// One `--known-sites` file's loci, streamed: a bgzipped one (`Mills.vcf.gz`, dbSNP, the
+/// best-practices form) is inflated as it is read rather than held whole (#1453).
+///
+/// The codec is chosen by the file's NAME, which is what `FeatureManager` does. Neither is read as
+/// an interval argument: these are features, so they are not checked against the reference's
+/// dictionary and a site on a contig the reference does not carry is simply a site no read is at.
+fn read_known_sites(
+    path: &str,
+    known_sites: &mut Vec<gatk_engine::interval::SimpleInterval>,
+) -> Result<(), Thrown> {
+    use std::io::BufRead;
+    let cannot_read = || Thrown::user(gatk_tools::read_walker_refusal::cannot_read(path, false));
+    let refused = |error: &htsjdk_vcf::reader::ReadError| Thrown::user(format!("{error:?}"));
+    let mut file = std::io::BufReader::new(std::fs::File::open(path).map_err(|_| cannot_read())?);
+    let mut input: Box<dyn BufRead> = if gatk_tools::read_walker_refusal::is_block_compressed(
+        file.fill_buf().map_err(|_| cannot_read())?,
+    ) {
+        // GATK refuses a block-compressed feature file with no index; the wording is the
+        // reference's.
+        if !std::path::Path::new(&format!("{path}.tbi")).exists() {
+            return Err(Thrown::user(format!(
+                "An index is required but was not found for file {}. Support for \
+                     unindexed block-compressed files has been temporarily disabled. Try running \
+                     IndexFeatureFile on the input.",
+                java_absolute_path(path)
+            )));
+        }
+        Box::new(std::io::BufReader::new(flate2::read::MultiGzDecoder::new(
+            file,
+        )))
+    } else {
+        Box::new(file)
+    };
+    // One line as `str::lines` yields it: a non-UTF-8 byte fails the read, which is the refusal the
+    // whole-file read gave.
+    let mut next_line = |line: &mut String| -> Result<bool, Thrown> {
+        line.clear();
+        if input.read_line(line).map_err(|_| cannot_read())? == 0 {
+            return Ok(false);
+        }
+        if line.ends_with('\n') {
+            line.pop();
+            if line.ends_with('\r') {
+                line.pop();
+            }
+        }
+        Ok(true)
+    };
+    let mut line = String::new();
+
+    if path.ends_with(".bed") || path.ends_with(".bed.gz") {
+        while next_line(&mut line)? {
+            // `BEDCodec` with `StartOffset.ONE`: the file is half-open and zero-based and the
+            // locus it decodes to is neither.
+            if let Ok(Some(feature)) =
+                htsjdk_tribble::bed::decode(&line, htsjdk_tribble::bed::StartOffset::One)
+            {
+                known_sites.push(gatk_engine::interval::SimpleInterval {
+                    contig: feature.contig,
+                    start: feature.start,
+                    end: feature.end,
+                });
+            }
+        }
+        return Ok(());
+    }
+
+    let mut push = |record: &htsjdk_vcf::variant::VariantContext| {
+        known_sites.push(gatk_engine::interval::SimpleInterval {
+            contig: record.contig.clone(),
+            start: record.start as i32,
+            end: record.stop as i32,
+        })
+    };
+    // The header is every line up to `#CHROM`, which is where the VCF reader starts the body: a
+    // record's INFO is decoded against the declarations above it, and a reader given an empty
+    // header answers nothing at all.
+    let mut head = String::new();
+    let mut header_lines = 0;
+    while next_line(&mut line)? {
+        header_lines += 1;
+        head.push_str(&line);
+        head.push('\n');
+        if line.starts_with("#CHROM") {
+            break;
+        }
+    }
+    let file = htsjdk_vcf::reader::read_vcf(&head).map_err(|failure| refused(&failure.error))?;
+    if !file.header.samples.is_empty() {
+        // shortcut: a known-sites file with genotype columns is read whole, so `read_vcf` refuses a
+        // bad genotype as it would; stream it too if one that large ever turns up.
+        while next_line(&mut line)? {
+            head.push_str(&line);
+            head.push('\n');
+        }
+        let file =
+            htsjdk_vcf::reader::read_vcf(&head).map_err(|failure| refused(&failure.error))?;
+        file.records.iter().for_each(&mut push);
+        return Ok(());
+    }
+    // With no `#CHROM` line the header read above was the whole file.
+    file.records.iter().for_each(&mut push);
+
+    // The body, decoded as `read_vcf` decodes it, against the same header and line counter. A file
+    // that is not UTF-8 anywhere is refused as unreadable even after a bad record, because the
+    // whole-file read refused it before decoding anything.
+    let mut line_number = header_lines;
+    let mut failed = None;
+    while next_line(&mut line)? {
+        if failed.is_some() {
+            continue;
+        }
+        match htsjdk_vcf::record_parse::decode_line(
+            &line,
+            &file.header,
+            line_number,
+            file.codec_version,
+        ) {
+            Ok(Some(decoded)) => {
+                line_number += 1;
+                push(&decoded.variant);
+            }
+            // A `#` line: no record, no refusal, and no increment of the counter.
+            Ok(None) => {}
+            Err(error) => failed = Some(htsjdk_vcf::reader::ReadError::Record(error)),
+        }
+    }
+    match failed {
+        Some(error) => Err(refused(&error)),
+        None => Ok(()),
+    }
+}
+
 pub(crate) fn recalibration_table_over(
     parser: &Parser,
     header: &SamHeader,
@@ -13195,40 +13328,7 @@ pub(crate) fn recalibration_table_over(
     }
     let mut known_sites = Vec::new();
     for path in &sites_paths {
-        let text = std::fs::read_to_string(path)
-            .map_err(|_| Thrown::user(gatk_tools::read_walker_refusal::cannot_read(path, false)))?;
-        // The codec is chosen by the file's NAME, which is what `FeatureManager` does. Neither is
-        // read as an interval argument: these are features, so they are not checked against the
-        // reference's dictionary and a site on a contig the reference does not carry is simply a
-        // site no read is at.
-        if path.ends_with(".bed") {
-            for line in text.lines() {
-                // `BEDCodec` with `StartOffset.ONE`: the file is half-open and zero-based and the
-                // locus it decodes to is neither.
-                if let Ok(Some(feature)) =
-                    htsjdk_tribble::bed::decode(line, htsjdk_tribble::bed::StartOffset::One)
-                {
-                    known_sites.push(gatk_engine::interval::SimpleInterval {
-                        contig: feature.contig,
-                        start: feature.start,
-                        end: feature.end,
-                    });
-                }
-            }
-        } else {
-            // The whole file through the VCF reader, header included: a record's INFO is decoded
-            // against the declarations above it, and a reader given an empty header answers
-            // nothing at all, which is a run with no known sites and no way to tell.
-            let file = htsjdk_vcf::reader::read_vcf(&text)
-                .map_err(|failure| Thrown::user(format!("{:?}", failure.error)))?;
-            for record in &file.records {
-                known_sites.push(gatk_engine::interval::SimpleInterval {
-                    contig: record.contig.clone(),
-                    start: record.start as i32,
-                    end: record.stop as i32,
-                });
-            }
-        }
+        read_known_sites(path, &mut known_sites)?;
     }
 
     // The contig each READ is on, whole: the counting pass compares a read's bases against the
