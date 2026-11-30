@@ -23,7 +23,7 @@ without a test having failed.
 | 3 | `measured.json` frozen from a CI run of the final tree (`tools/coverage/`, `tools/fuzz/`) | **red** | #1478 (draft); the guard #1654; #1531 (draft); #1502, #1549, #1550 | the freeze itself, which comes last |
 | 4 | SAM and CRAM in every tool that reads or writes reads | **red**: CRAM is still a port limitation in Picard-origin and Spark tools ([known-limits.md](known-limits.md)) | merged: #1481, #1485; open: #1503, #1519, #1520, #1521, #1540, and #1551 (BCF) | nothing |
 | 5 | Milestone X closed | **amber**: the four boxes of `main`'s ROADMAP are ticked (Spark, ML inference, CRAM, GKL-exact deflate). Python and R have no box there and are tracked only by #806 and #807, both open | Spark: #1513, #1641, #1656; ML: #1510; R: #1504; gCNV: #1494 (draft), with #1466 and #1505 merged | closing the 7 issues (#12, #115, #545, #547, #549, #806, #807); the oracle's JDK (#115) |
-| 6 | Milestone GPU closed | **red**: #1508 is merged, and on `main`'s ROADMAP the eligibility rule, PairHMM, NVScoreVariants' convolutions and two of the three GPU.3 boxes are ticked. Half-ticked: determinism on two architectures (one observed, Apple M4 Max), BGZF (deflate open), the read filters, and every suite twice in CI (the `gpu` job has not run green on GitHub). Unticked: the assembly graph, the CRAM codecs. #33, #76, #77, #78 and #1021 are open | #1523 (a CUDA backend; its own text says the CUDA path was never run on a card), #1626 (delete the PairHMM kernel) | a second architecture in `docs/gpu/devices.md`, from a run; deflate, the assembly graph and the CRAM codecs; a green `gpu` job |
+| 6 | Milestone GPU closed | **red**: #1508 is merged, and on `main`'s ROADMAP the eligibility rule, PairHMM, NVScoreVariants' convolutions and two of the three GPU.3 boxes are ticked. Half-ticked: determinism on two architectures (one observed, Apple M4 Max), BGZF (deflate open), the read filters, and every suite twice in CI (the `gpu` job has not run green on GitHub). Unticked: the assembly graph, the CRAM codecs. #33, #76, #77, #78 and #1021 are open | #1523 (a CUDA backend; its own text says the CUDA path was never run on a card). #1677 (draft, stacked on #1523) writes the four device kernels once in Rust (`crates/gatk-gpu-kernels`), holds them to the CPU path on the host with no device, and compiles them with Rust-CUDA to a versioned `kernels.ptx` (reproducible on arm64, by its own account) that #1523's host loads: a second architecture prepared, not run, since no NVIDIA device has run it. #1626 (delete the PairHMM kernel) | the run on an NVIDIA device, which is what puts a second architecture in `docs/gpu/devices.md`. With no carrier at all: a measured bound for deflate, the assembly graph, the CRAM codecs, a green `gpu` job on GitHub, and the decision on #1626 |
 | 7 | #1454: the held-out arguments back in the arrays | **red**: the issue is open and VALIDATION.md on `main` counts 575 held-out arguments over 118 tools (596 over 119 on 2026-11-24) | merged: #1462, #1469, #1470, #1471; open: #1468, #1516, #1517, #1518, #1627, #1628, #1645, #1663 and the lot #1648; drafts: #1506, #1594; a written reason for the rest: #1529 | nothing |
 | 8 | The fuzzer on every tool | **red**: VALIDATION.md on `main` reads "not measured" for 18 gatk-rs tools and for all 104 picard-rs tools | #1476 (draft); the report reading picard-rs's measurements: #1531 (draft); picard-rs #481 is merged | nothing |
 | 9 | t=3 on the critical path | **amber**: the arrays are merged (#1464, #1501) | none open | VALIDATION.md on `main` still shows t=2 for all 312 tools: carry t into `measured.json` |
@@ -55,7 +55,7 @@ All of it is written and all of it is in draft PRs: gatk-rs #1511, picard-rs #48
 |---|---|---|---|
 | R1 | Release workflow: `v*` tag → draft release, Linux x86-64, Linux arm64, macOS arm64, sha256 + SHA256SUMS + install notes, pinned 1.98.0, `dist` profile, Linux against glibc 2.17 (gated with `objdump -T`, run on CentOS 7), no `target-cpu=native`, smoke-tested on `qemu64` | gatk-rs #1511; picard-rs #483 | **amber**: dry run on the PR |
 | R2 | One version per workspace (`[workspace.package] version`) | gatk-rs #1511, picard-rs #483, htsjdk-rs #289 | **amber** |
-| R3 | LICENSE, NOTICE and THIRD-PARTY-NOTICES cover GATK (Apache-2.0), Picard and htsjdk (MIT) and every ported third party; each archive carries the licence of every linked crate | gatk-rs #1511, picard-rs #483, htsjdk-rs #289 | **amber**: GitHub does not recognise gatk-rs's LICENSE (F below) |
+| R3 | LICENSE, NOTICE and THIRD-PARTY-NOTICES cover GATK (Apache-2.0), Picard and htsjdk (MIT) and every ported third party; each archive carries the licence of every linked crate | gatk-rs #1511, picard-rs #483, htsjdk-rs #289 | **amber**: GitHub does not recognise gatk-rs's LICENSE (F below). Owed once #1677 lands: THIRD-PARTY-NOTICES lists Rust-CUDA's `cuda_std` (MIT OR Apache-2.0), whose code is inside the versioned PTX |
 | R4 | README (install, usage, what is identical in content and how it is proven), CHANGELOG, [known-limits.md](known-limits.md) | gatk-rs #1511, picard-rs #483 | **amber**: three parts of known-limits.md are owed (below) |
 | R5 | crates.io | none | **later**: htsjdk-rs, picard-rs, bwa-mem4 and fgkl are git dependencies pinned by revision, which binaries accept and crates.io does not |
 
@@ -112,8 +112,11 @@ Not verified on 2026-11-30:
 - **GPU: does "measured, does not pay" close a target?** Inflate and the read filters are settled
   that way and stay half-ticked; deflate, the assembly graph and the CRAM codecs have no kernel.
 - **GPU: #1626.** It deletes the PairHMM kernel, a ticked ROADMAP box. If it is wanted it goes
-  before #1523, which touches the same files.
+  before #1523 and #1677, which touch the same files.
 - **GPU: an NVIDIA run.** It needs GitHub's Team plan (a T4 runner) or a machine.
+- **GPU: the image that builds the PTX.** #1677 compiles `kernels.ptx` in an image under the
+  NVIDIA Deep Learning Container License, which pulling it accepts, and its `ptx` CI job pulls
+  it: merging #1677 makes that a standing dependency.
 
 ## Cutting the release (once every blocker is green)
 
