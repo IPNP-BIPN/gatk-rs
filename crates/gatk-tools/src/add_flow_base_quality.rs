@@ -274,7 +274,7 @@ pub fn convert_error_prob_to_phred(error_prob: &[f64], max_quality_score: i32) -
             } else {
                 std::cmp::min(
                     max_quality_score,
-                    (-10.0 * jmath::math::log10(*probability)) as i32,
+                    (-10.0 * gatk_engine::natural_log_utils::java_math_log10(*probability)) as i32,
                 ) as u8
             }
         })

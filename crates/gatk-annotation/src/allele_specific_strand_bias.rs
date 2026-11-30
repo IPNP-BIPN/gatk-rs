@@ -411,9 +411,9 @@ pub fn combine_raw_data(
 /// The `Math.abs` is there because an error rate of exactly one gives a log of `-0.0`, and `-10 *
 /// -0.0` is `0.0` while `-10 * 0.0` is `-0.0`, which would print with a sign.
 pub fn phred_scale_error_rate(error_rate: f64) -> f64 {
-    let log10 = jmath::math::log10(error_rate);
+    let log10 = gatk_engine::natural_log_utils::java_math_log10(error_rate);
     // `MIN_LOG10_SCALED_QUAL = Math.log10(Double.MIN_VALUE)`, about -323.3.
-    let min_log10 = jmath::math::log10(f64::from_bits(1));
+    let min_log10 = gatk_engine::natural_log_utils::java_math_log10(f64::from_bits(1));
     (-10.0 * gatk_engine::math_utils::java_max(log10, min_log10)).abs()
 }
 

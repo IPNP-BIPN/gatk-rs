@@ -323,7 +323,7 @@ fn gq_log10_from_likelihoods(chosen: usize, likelihoods: &[f64]) -> f64 {
             .map(|value| java_math_pow(10.0, *value))
             .sum();
         let normalised = java_math_pow(10.0, likelihoods[chosen]) / total;
-        jmath::math::log10(1.0 - normalised)
+        crate::natural_log_utils::java_math_log10(1.0 - normalised)
     } else {
         -quality
     }

@@ -21,11 +21,11 @@ fn render(value: f64) -> String {
 /// `ReadThreadingAssemblerArgumentCollection.DEFAULT_PRUNING_LOG_ODDS_THRESHOLD` and the seeding
 /// one: `MathUtils.log10ToLog(1.0)` and `log10ToLog(4.0)`, a factor of the natural logarithm of ten.
 fn lod() -> f64 {
-    jmath::math::log(10.0)
+    gatk_engine::natural_log_utils::java_math_log(10.0)
 }
 
 fn seed() -> f64 {
-    4.0 * jmath::math::log(10.0)
+    4.0 * gatk_engine::natural_log_utils::java_math_log(10.0)
 }
 
 struct Case {
@@ -260,9 +260,11 @@ fn render_case(c: &Case) -> Vec<String> {
 
 #[test]
 fn the_ratio_and_every_chain_decision_match_the_reference_bit_for_bit() {
+    // The suite's dump run on arm64 Java 17 (GATK 4.7.0.0 jar): `Math` is fdlibm there, as in the
+    // port on every target (htsjdk-rs decision 0052). The x86-64 golden beside it is unchanged.
     let golden = corpus::read_golden(
         &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/data/adaptive_chain_pruner.txt.gz"),
+            .join("tests/data/adaptive_chain_pruner.aarch64.txt.gz"),
     );
     let expected: Vec<&str> = golden.lines().filter(|l| !l.starts_with('#')).collect();
     let mut actual = llr_lines();

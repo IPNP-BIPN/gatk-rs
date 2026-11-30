@@ -258,7 +258,8 @@ impl GnarlyEngine {
         } else {
             SNP_HETEROZYGOSITY
         };
-        let floor = DEFAULT_STANDARD_CONFIDENCE_FOR_CALLING - 10.0 * jmath::math::log10(prior);
+        let floor = DEFAULT_STANDARD_CONFIDENCE_FOR_CALLING
+            - 10.0 * gatk_engine::natural_log_utils::java_math_log10(prior);
         if qual_approx < floor {
             if self.keep_all_sites {
                 let mut kept = finalize_raw_mq(variant)?;
@@ -301,7 +302,8 @@ impl GnarlyEngine {
                 "QD",
                 Value::Double(qual_approx / depth as f64),
             );
-            builder.log10_p_error = qual_approx / -10.0 - jmath::math::log10(prior);
+            builder.log10_p_error =
+                qual_approx / -10.0 - gatk_engine::natural_log_utils::java_math_log10(prior);
         }
         if !self.keep_all_sites {
             remove(&mut builder, "QUALapprox");

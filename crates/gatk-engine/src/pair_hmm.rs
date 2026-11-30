@@ -80,7 +80,9 @@ pub fn jacobian_log(difference: f64) -> f64 {
 /// rounded.
 fn jacobian_entry(index: i32) -> f64 {
     let quantised = f64::from(-index) * JACOBIAN_TABLE_STEP;
-    jmath::math::log10(1.0 + java_math_pow(std::hint::black_box(10f64), quantised))
+    crate::natural_log_utils::java_math_log10(
+        1.0 + java_math_pow(std::hint::black_box(10f64), quantised),
+    )
 }
 
 /// `MathUtils.approximateLog10SumLog10`.

@@ -73,13 +73,13 @@ const REL_ERR: f64 = 1.0 - 10e-7;
 /// `MathUtils.LOG10_E`, which is `Math.log10(Math.E)`.
 ///
 /// The constant is computed, not taken from Rust's own `std::f64::consts::LOG10_E`: the reference
-/// calls `Math.log10` on the double nearest e, and `jmath::math::log10` is jmath's correctly
-/// rounded port of `Math.log10`, so this is the same call on the same argument. A literal rounded
-/// from the true log10(e) need not be the same double. It is a function rather than a Rust
-/// `const` because a `const` must be computable at compile time and the jmath function is not
-/// declared that way.
+/// calls `Math.log10` on the double nearest e, and `java_math_log10` is the fdlibm
+/// `Math.log10` (htsjdk-rs decision 0052), so this is the same call on the same argument. A
+/// literal rounded from the true log10(e) need not be the same double. It is a function rather than
+/// a Rust `const` because a `const` must be computable at compile time and the fdlibm function is
+/// not declared that way.
 fn log10_e() -> f64 {
-    jmath::math::log10(std::f64::consts::E)
+    crate::natural_log_utils::java_math_log10(std::f64::consts::E)
 }
 
 /// `MathUtils.logToLog10`: a natural logarithm converted to base ten by one multiplication.
@@ -160,7 +160,7 @@ pub fn log10_sum_log10(values: &[f64]) -> f64 {
     // on `sum != 1.0`. A sum still exactly 1.0 skips the logarithm and adds `0.0`.
     max_value
         + if sum != 1.0 {
-            jmath::math::log10(sum)
+            crate::natural_log_utils::java_math_log10(sum)
         } else {
             0.0
         }

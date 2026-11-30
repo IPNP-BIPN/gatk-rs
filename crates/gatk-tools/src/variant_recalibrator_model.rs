@@ -15,8 +15,8 @@
 //!   factorisation rounds differently;
 //! * **a stream's `sum()` is compensated**: `DoubleStream.sum` is Kahan summation, where
 //!   `MathUtils.sum` is a plain loop, and the mixture uses both;
-//! * **`Math.pow` is the host's**, as everywhere in this port ([`gatk_engine::math_utils::pow10`]
-//!   says why); `Math.log` and `Math.log10` are correctly rounded and are `jmath`'s.
+//! * `Math.pow`, `Math.log` and `Math.log10` are fdlibm on every target, as on arm64 Java
+//!   ([`gatk_engine::math_utils::java_math_pow`], `jmath::math`; htsjdk-rs decision 0052).
 //!
 //! What this cannot promise is the last bit of a number the model report prints at `%.16E`: the
 //! host `pow` is measured at 99.94% of `Math.pow`, and the E step takes it millions of times. The
@@ -88,11 +88,11 @@ fn pow(x: f64, y: f64) -> f64 {
 }
 
 fn log10(x: f64) -> f64 {
-    jmath::math::log10(x)
+    gatk_engine::natural_log_utils::java_math_log10(x)
 }
 
 fn ln(x: f64) -> f64 {
-    jmath::math::log(x)
+    gatk_engine::natural_log_utils::java_math_log(x)
 }
 
 /// `Gamma.digamma`, which answers NaN where the port's own refuses a non-terminating input.

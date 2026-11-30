@@ -52,8 +52,11 @@ pub fn homozygous_log_ratio(count: AllelicCount, base_error_rate: f64) -> Result
     let beta_one_minus_error = regularized_beta(1.0 - base_error_rate, r + 1.0, n - r + 1.0)?;
     let beta_homozygous = beta_error + beta_all - beta_one_minus_error;
     let beta_heterozygous = beta_one_minus_error - beta_error;
-    // `Math.log`, which is correctly rounded; `f64::ln` is the host's and is not promised to be.
-    Ok(jmath::math::log(beta_homozygous) - jmath::math::log(beta_heterozygous))
+    // `Math.log`: jmath's fdlibm (htsjdk-rs decision 0052), not the host's `f64::ln`.
+    Ok(
+        gatk_engine::natural_log_utils::java_math_log(beta_homozygous)
+            - gatk_engine::natural_log_utils::java_math_log(beta_heterozygous),
+    )
 }
 
 /// `filterByHeterozygosity`'s predicate, which is STRICTLY below the threshold.

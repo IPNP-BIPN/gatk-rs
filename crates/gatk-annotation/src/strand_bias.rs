@@ -228,9 +228,10 @@ pub fn p_value_for_contingency_table(table: [[i32; 2]; 2]) -> f64 {
 
 /// `QualityUtils.phredScaleErrorRate`, with the floor `MIN_LOG10_SCALED_QUAL` applies.
 fn phred_scale_error_rate(error_rate: f64) -> f64 {
-    let log10 = jmath::math::log10(error_rate);
-    let floor = jmath::math::log10(f64::MIN_POSITIVE * f64::EPSILON / 2.0); // log10(Double.MIN_VALUE)
-                                                                            // `abs` is in the reference, "for edge base with errorRateLog10 = 0 producing -0.0 doubles".
+    let log10 = gatk_engine::natural_log_utils::java_math_log10(error_rate);
+    let floor =
+        gatk_engine::natural_log_utils::java_math_log10(f64::MIN_POSITIVE * f64::EPSILON / 2.0); // log10(Double.MIN_VALUE)
+                                                                                                 // `abs` is in the reference, "for edge base with errorRateLog10 = 0 producing -0.0 doubles".
     (-10.0 * log10.max(floor)).abs()
 }
 
@@ -243,8 +244,10 @@ pub fn calculate_sor(table: [[i32; 2]; 2]) -> f64 {
     let ratio = (t00 / t01) * (t11 / t10) + (t01 / t00) * (t10 / t11);
     let ref_ratio = t00.min(t01) / t00.max(t01);
     let alt_ratio = t10.min(t11) / t10.max(t11);
-    // `Math.log`, which is the JDK's and is correctly rounded, not commons-math3's.
-    jmath::math::log(ratio) + jmath::math::log(ref_ratio) - jmath::math::log(alt_ratio)
+    // `Math.log`, the JDK's (fdlibm, htsjdk-rs decision 0052), not commons-math3's.
+    gatk_engine::natural_log_utils::java_math_log(ratio)
+        + gatk_engine::natural_log_utils::java_math_log(ref_ratio)
+        - gatk_engine::natural_log_utils::java_math_log(alt_ratio)
 }
 
 /// `String.format("%.3f", value)`, half-up on the decimal expansion.

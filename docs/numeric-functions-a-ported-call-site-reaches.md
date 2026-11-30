@@ -10,111 +10,34 @@ exact by transcribing GPL2 source — with a rule:
 The rule was written down and the list was not. This is the list, produced by walking the call
 sites rather than the library: what a ported path actually reaches, and what is known about each.
 
-## Reached through `jmath`
+## The rule since 2026-11-30: `Math.*` is fdlibm on every target
 
-Counts are occurrences in `crates/*/src` on 2026-11-25, comments included.
+The project's decision (htsjdk-rs decision 0052): every Java `Math.log`, `log10`, `exp`, `pow`,
+`log1p` and `expm1` a ported call site reaches is computed with fdlibm, i.e. `StrictMath`, on
+every target, with no `cfg`. On aarch64 Java 17 these six `Math` functions are `StrictMath` bit for
+bit (0 of 1,000,000 random inputs per function, and every jmath corpus point); on x86-64 HotSpot's
+`log`/`log10` (correctly rounded) and `exp`/`pow` (`dexp`/`dpow`) are not. So the port's output is
+hardware-independent and equal to arm64 GATK's, and may differ from x86-64 GATK's in the last
+digits. Goldens frozen from x86-64 Java that move because of it compare against an arm64 Java
+reference kept beside them (`tests/data/*.aarch64.*`), and the x86-64 golden stays unchanged.
 
-| function | occurrences | status |
+| Java | port | notes |
 |---|---|---|
-| `math::log` | 52 | **exact**. Correctly rounded in the reference, so rounding the true result suffices (decision 0006) |
-| `math::log10` | 96 | **exact**, for the same reason |
-| `math::log1p`, `math::expm1` | 6, 3 | **exact on every host**. `Math.log1p` and `Math.expm1` delegate to `StrictMath` and have no intrinsic, so FDLIBM is the reference everywhere (htsjdk-rs decision 0051, IPNP-BIPN/htsjdk-rs#301) |
-| `math::sqrt` | 2 | **exact**. IEEE 754 mandates the rounding, so every implementation already agrees |
-| `math::round`, `fast_math::round` | 4 | **exact**, oracle-backed |
-| `strict_math::exp` | 1, in `NaturalLogUtils` | **exact** against `StrictMath.exp`; the call site's own reference is `Math.exp`, which is **1 ulp** away (decision 0025) |
-| `gamma::*` | 1 | **exact**, oracle-backed (`gamma-erf-normal`) |
-| `normal::*` | 1 | **exact**, oracle-backed |
-| `percentile::*` | 1 | **exact**, oracle-backed |
-| `saddle_point::hypergeometric_log_probability` | 1 | **exact**, oracle-backed |
+| `Math.log`, `Math.log10` | `jmath::math::log`, `log10` | fdlibm from the htsjdk-rs pin that carries decision 0052; until then the pinned jmath's are correctly rounded, and the local patch is what the measurements used |
+| `Math.log10` in the k-best scores and the PairHMM | `natural_log_utils::strict_math_log10` | fdlibm `e_log10.c`, already fdlibm at the current pin |
+| `Math.exp` | `natural_log_utils::java_math_exp` = `jmath::strict_math::exp` | every former host-`exp` site (beta-binomial, `log10OneMinusPow10`, the FilterMutectCalls posteriors and clustering EM, LROM's E-step) goes through it or through `NaturalLogUtils`, which uses the same function |
+| `Math.pow` | `math_utils::java_math_pow` = `jmath::strict_math::pow`, and `pow10` | every `powi` that stood for a `Math.pow` (AlleleFrequencyQC, SeriesStats, CallCopyRatioSegments, FamilyLikelihoods, MannWhitneyU, VariantEval) goes through it too |
+| `Math.log1p`, `Math.expm1` | `jmath::math::log1p`, `expm1` | fdlibm on every JVM already (decision 0051) |
+| `Math.sqrt` | `f64::sqrt` | correctly rounded by IEEE 754 |
 
-## Reached through the host libm
+Host transcendentals that remain in `crates/*/src`, none of them a `Math` call: `2f64.powi(1020)`
+(`LoglessPairHMM.INITIAL_CONDITION`, a power of two, exact; fdlibm's `pow(2, k)` is the same double
+for every `k` in -1023..=1023), `2f64.powi(971)` (`Math.ulp(Double.MAX_VALUE)`), gatk-barclay's
+hex-float parse, a unit test in `allele_pseudo_depth.rs`, and `glibc_libm` / NVScoreVariants,
+whose references are Python, not Java.
 
-These are the ones the rule exists for. Since 2026-11-25 there are exactly two ways a ported call
-site reaches the host libm, and both are named functions, so `git grep java_math_` lists every
-such site but two, named below the table:
-
-| named function | the Java it stands for | sites | status |
-|---|---|---|---|
-| `gatk_engine::natural_log_utils::java_math_exp` | `Math.exp` | 10 | **exact on aarch64**, where it is `strict_math::exp` (0 of 2,000,000 differ, below). **On x86-64 it is the host `exp`**, ~1 ulp from the HotSpot `dexp` stub on 0.0289% of the corpus; the stub is GPL2 and cannot be transcribed (decision 0014), and fdlibm was measured to be the worse stand-in on three suites (below) |
-| `gatk_engine::math_utils::java_math_pow` | `Math.pow` | 28, plus `pow10`'s 34 | **the host `pow` on every target**. On x86-64 `Math.pow` is the `dpow` stub (99.9378% agreement on the corpus); fdlibm is 1 ulp from it at worst (decision 0027) and was **measured to be worse here**: switching `pow10` broke a passing byte-identity claim. On aarch64 `Math.pow` *is* fdlibm (0 of 4,000,000 pairs differ, decision 0051), but the goldens are x86-64 Java's and the host is the closer stand-in for them there too, so the helper does not switch |
-
-What goes through them, by Java method:
-
-- `java_math_exp`: `MathUtils.normalDistribution` (activity profile), `NaturalLogUtils.normalizeFromLogToLinearSpace` for LROM's E-step, FilterMutectCalls' posteriors and the clustering EM (measured, below), `NaturalLogUtils.logSumExp` in ModelSegments, `MathUtils.log1mexp` in DRAGstr, `SomaticClusteringModel`'s printed weights, `GCBiasCorrector`'s decay weights, `PairHMMLikelihoodCalculationEngine`'s PCR indel model.
-- `java_math_pow`: `MathUtils.pow10` and every `Math.pow(10.0, x)` it stands for (QualityUtils, BAQ, the genotype likelihood tables, the GQ of `GenotypeLikelihoods.getGQLog10FromLikelihoods` in subsetting, posteriors and GVCF merging, `log10sumLog10`, `normalizeFromLog10`), `AllelePseudoDepth.calculateWeights` (twice, by `weightDecay`), the PairHMM's `log10OneMinusPow10` and Jacobian table, `FisherExactTest`, `AddFlowSNVQuality`, `FlowBasedRead`, `CallCopyRatioSegments`' `Math.pow(2, x)`, DRAGstr's `gpMin` and `MathUtils.doubles`, and VQSR's model.
-
-Why the helpers keep x86-64 bit for bit: `java_math_pow` is `#[inline(always)]`, so each call site
-is the same IR as the `powf` it replaced, and whatever LLVM did with a constant-base `pow` there it
-still does; the sites that used `black_box` still do. This is an argument, and CI's x86-64 suites
-are what check it: every local run of this change was on aarch64.
-
-Two `Math.exp` sites keep the host `exp` on every target, each saying why at the site:
-
-- `beta_binomial.rs`, `BetaBinomialDistribution.probability`. With fdlibm on aarch64 the
-  `somatic-validation-power` cumulative row `(11, 1, 20, 11)` lands one ulp from the x86-64
-  golden; with the host `exp` it matches.
-- `allele_frequency_calculator.rs`, `log1mexp_with_host_exp`, for `MathUtils.log10OneMinusPow10`.
-  A no-variant posterior of about 1e-19 passes `exp(a)` through `log1p` unchanged, so the `exp`
-  reaches the output as it is. fdlibm's answer is two ulp from the x86-64 golden's and the host's
-  is identical, on aarch64 as well.
-
-Both were measured on 2026-11-25. They are the same finding as the three measurements below: against
-x86-64 goldens, the host `exp` is the closer stand-in even where aarch64 Java would itself be
-fdlibm.
-
-### `StrictMath` standing in for `Math`
-
-The other direction of the same rule: these call `jmath::strict_math` where the Java calls `Math`
-(or, for NVScoreVariants, Python's `**`). Each is bounded at one ulp by decisions 0025 and 0027
-and named at its site:
-
-| call site | Java | what holds it |
-|---|---|---|
-| `gatk-engine/src/natural_log_utils.rs`: `log_sum_exp`, `normalize_from_log_to_linear_space`, `log1mexp` | `Math.exp` | the `strict_math::exp` row above; three of its callers were moved to the host `exp` by measurement (below) |
-| `gatk-tools/src/mark_duplicates_spark.rs`: `DuplicationMetrics.f`, `calculateRoiHistogram` | `Math.exp` | the `markduplicatesspark` suites |
-| `gatk-tools/src/sv_breakpoints.rs`: `getAccurateKmerCoverage` | `Math.exp`, `Math.pow` | the result is narrowed to `float`, and the two forms agree at all 34,310 points measured |
-| `gatk-tools/src/nv_score_variants/encode.rs`: the phred table | Python `10.0 ** x` | `StrictMath.pow` gives the same floats for all 256 qualities, pinned by its test |
-
-`java_random.rs` calls `strict_math::log` and `sqrt` because `java.util.Random.nextGaussian` itself
-calls `StrictMath`: exact.
-
-### Host calls that remain and are exact
-
-`arithmetic.json` still counts these, because the audit counts every host transcendental. Each is
-exact against what its Java computes, measured on `gatk-rs-oracle:4.7.0.0` (`-Xbatch` and `-Xint`,
-2026-11-25):
-
-| call site | Java | why it is exact |
-|---|---|---|
-| `allele_frequency_qc.rs:33,39`, `call_copy_ratio_segments.rs:153`, `series_stats.rs:182` | `Math.pow(x, 2.)` or `x * x` | `powi(2)` is `x * x`; `Math.pow(x, 2.0) == x * x` on 2,000,000 of 2,000,000 inputs |
-| `family_priors.rs:318` | `Math.pow(deNovoPrior, mvCount)`, `mvCount` 1 or 2 | `Math.pow(x, 1.0) == x` and `Math.pow(x, 2.0) == x * x` on 2,000,000 inputs each |
-| `mann_whitney.rs:167` | `Math.pow(count, 3)` | integer counts, exactly representable: equal on every count 0 to 200,000 |
-| `variant_eval_engine.rs:664,814` | `Math.pow(10.0, -6)`, `Math.pow(10, n)` | equal to `powi`'s repeated multiplication (and `1 / 10^n` for negative `n`) for every `n` in -22..=22 |
-| `pair_hmm.rs:19`, `sv_contig_alignments.rs:799` | `Math.pow(2, 1020)`, `Math.pow(2, 971)` | a power of two is exact: `Math.pow(2, k)` equals `2^k` for every `k` in -1022..=1023 |
-| `gatk-barclay/src/lib.rs:576` | `Float.parseFloat` of a hex literal, not a `Math` call | scaling by `2^exponent` is exact while the exponent is in the normal range; outside it the parse is a different question from this list's |
-| `allele_pseudo_depth.rs:470` | none | a unit test, not a call site |
-
-Nothing else in `crates/*/src` calls a host transcendental outside a comment.
-
-### `java_math_exp`: exact on aarch64, host libm on x86-64 (2026-11-23)
-
-Java's `Math.exp` is not one function. On x86-64 HotSpot replaces it with its `dexp` stub; on
-aarch64 there is no such stub, so it is fdlibm, bit for bit `StrictMath.exp`. The rows above go
-through `natural_log_utils::java_math_exp`, which picks at compile time (`target_arch`, never a
-runtime CPU feature):
-
-| target | `java_math_exp` is | inputs differing from that target's Java 17 `Math.exp`, of 2,000,000 x <= 0 |
-|---|---|---:|
-| aarch64 | `jmath::strict_math::exp` | **0** (glibc's `exp` there: 192,457) |
-| x86-64 | the host libm's `exp`, unchanged | 4,860 (glibc, FMA variant; 4,494 without FMA; 2026-11-20 sweep, other inputs) |
-
-Exact on x86-64 would need a transcription of the HotSpot stub, which decision 0014 withdrew for
-licence reasons. The measurements below are all x86-64 ones and still hold there. The x86-64
-goldens are x86-64 Java's output, so on aarch64 two suites differ from them exactly where x86-64
-and aarch64 Java do, and their tests name those rows rather than skip: `activity_profile.rs` (the
-kernels at sigma 17 for sizes 25 and 50, and the band-pass profile built on one) and
-`mutect_engine_arithmetic.rs` (the posterior at `100.0,-1.0`). Re-running both dumps on arm64 Java
-17 and pointing the tests at that output passes every row.
+The measurements below were made under the earlier rule, against x86-64 goldens, and are kept as
+the record of why the host libm was chosen then. They no longer decide anything.
 
 ### The activity profile's `exp`, measured (2026-08-19)
 

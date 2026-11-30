@@ -534,7 +534,8 @@ pub fn summary(
             let kept = emitted[period][repeats];
             let actual = if all > 0 {
                 std::f64::consts::LOG2_E
-                    * (jmath::math::log(all as f64) - jmath::math::log(kept as f64))
+                    * (gatk_engine::natural_log_utils::java_math_log(all as f64)
+                        - gatk_engine::natural_log_utils::java_math_log(kept as f64))
             } else {
                 0.0
             };

@@ -381,7 +381,8 @@ pub fn convert_error_prob_to_phred(error_prob: &[f64], max_quality_score: i32) -
                 max_quality_score as u8
             } else {
                 // `Math.round(double)` is floor(x + 0.5), not a half-even rounding.
-                ((-10.0 * jmath::math::log10(*probability)) + 0.5).floor() as i64 as u8
+                ((-10.0 * gatk_engine::natural_log_utils::java_math_log10(*probability)) + 0.5)
+                    .floor() as i64 as u8
             }
         })
         .collect()

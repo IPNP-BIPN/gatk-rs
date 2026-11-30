@@ -99,7 +99,8 @@ pub fn error_prob_to_qual(error_rate: f64) -> Option<u8> {
     // **widened to a double** before the narrowing, so the cast that reaches the bound is
     // double-to-int, which SATURATES. Going straight from the long would be a long-to-int
     // narrowing, which wraps, and an error rate of zero would come back as 1 instead of 93.
-    let rounded = jmath::math::round(-10.0 * jmath::math::log10(error_rate)) as f64;
+    let rounded =
+        jmath::math::round(-10.0 * crate::natural_log_utils::java_math_log10(error_rate)) as f64;
     Some(bound_qual(rounded as i32, MAX_SAM_QUAL_SCORE))
 }
 
@@ -217,7 +218,7 @@ impl QualInterval {
 
 /// `Math.log10`, kept named so the deferred intrinsic has one call site here as elsewhere.
 fn log10(x: f64) -> f64 {
-    jmath::math::log10(x)
+    crate::natural_log_utils::java_math_log10(x)
 }
 
 /// `QualQuantizer`: the histogram, the levels, and the map it produced.
