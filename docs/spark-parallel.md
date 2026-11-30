@@ -112,6 +112,24 @@ Same means the records and their order, the header without `@PG`, the metrics wi
 the `.sbi` offsets by record ordinal, the `.bai` by region, and for sharded output the part names
 and each part's records.
 
+chr20 of HG00118 (962 MB, 97 partitions) at `local[4]`, records and metrics the same in every row
+(macOS arm64, a shared machine at load 10 to 30; RSS counts pages freed back to the allocator, so the
+footprint is given beside it):
+
+| Run | Wall | CPU user+sys | Peak RSS | Footprint | Instructions |
+| --- | --- | --- | --- | --- | --- |
+| GATK `-Xmx16g` | 207 s | 868 s | 16.9 GB | 16.9 GB | 8.31e12 |
+| GATK `-Xmx8g` | 182 s | 860 s | 8.77 GB | 8.75 GB | 9.38e12 |
+| GATK `-Xmx4g` | 201 s | 1002 s | 4.77 GB | 4.76 GB | 10.37e12 |
+| GATK `-Xmx2g` | 206 s | 1107 s | 2.63 GB | 2.61 GB | 11.75e12 |
+| GATK `-Xmx1g` | `OutOfMemoryError` after 32 s | | | | |
+| Port | 50 s | 171 s | 2.83 GB | 2.13 GB | 2.03e12 |
+| GATK `-Xmx16g --num-reducers 1` | 599 s | 886 s | 16.5 GB | 16.5 GB | 10.47e12 |
+| Port `--num-reducers 1` | 157 s | 187 s | 15.9 GB | 10.0 GB | 2.23e12 |
+
+With `--num-reducers 1` the port holds `md.key`'s summaries and `md.groups`' entries for the one
+partition whole, where Spark spills its `groupByKey`.
+
 ## `CreateReadCountPanelOfNormals`
 
 **Mode.** `RowMatrix.computeSVD(k, true, 1e-9)` chooses on `n` samples: LocalARPACK when `k < n / 3`,
