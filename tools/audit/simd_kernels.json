@@ -7,7 +7,7 @@
     },
     "crates/gatk-engine/src/pairhmm_gkl/mod.rs": {
       "class": "lane-wise",
-      "what": "GKL's native AVX PairHMM (VectorLoglessPairHMM), eight reads per pass against one haplotype: each lane does the single pair's operations in GKL's order, unfused for avx2 and fused exactly where GKL's AVX-512 kernel fuses, no operation across lanes; an avx2+fma target_feature wrapper on x86-64, the portable body otherwise",
+      "what": "GKL's native AVX PairHMM (VectorLoglessPairHMM), 16 reads per pass (a 4-lane tail) against one haplotype, sorted by length: each lane does the single pair's operations in GKL's order, unfused for the avx2 variant and fused exactly where GKL's AVX-512 kernel fuses, no operation across lanes; avx512f and avx2+fma target_feature wrappers on x86-64, the portable body otherwise",
       "test": "crates/gatk-engine/tests/gkl_pairhmm.rs"
     }
   }

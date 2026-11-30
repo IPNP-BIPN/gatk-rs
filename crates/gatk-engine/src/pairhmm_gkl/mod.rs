@@ -322,7 +322,8 @@ fn full_prob<T: Real, const N: usize, const FUSED: bool>(
     }
 }
 
-/// Lanes per pass: 8 f32 or 4 f64 fill two NEON or one AVX2 register; the 512-bit body doubles them.
+/// Reads per pass: 16 f32 lanes are four NEON, two AVX2 or one AVX-512 register (f64 twice that).
+/// More spill on NEON; fewer leave the Y recurrence's latency exposed.
 const LANES: usize = 16;
 
 // Inlined so the x86 wrapper's target features reach the lane loop.
@@ -353,7 +354,8 @@ fn pass<T: Real, const FUSED: bool>(
     }
 }
 
-/// [`pass`] in each instruction set the host has, the same source in each.
+/// [`pass`] in the widest instruction set the host has (AVX-512F, AVX2+FMA, else the baseline),
+/// the same source in each. The instruction set is not the [`Variant`]: either runs in any.
 fn dispatch<T: Real>(
     variant: Variant,
     tables: &Tables<T>,
@@ -371,6 +373,25 @@ fn dispatch<T: Real>(
             o: &mut [T],
         ) {
             pass::<T, FUSED>(t, h, r, o)
+        }
+        // avx512f implies avx2 and the fused multiply-add: sixteen f32 lanes in one register.
+        #[target_feature(enable = "avx512f")]
+        unsafe fn avx512<T: Real, const FUSED: bool>(
+            t: &Tables<T>,
+            h: &[u8],
+            r: &[&HmmRead<'_>],
+            o: &mut [T],
+        ) {
+            pass::<T, FUSED>(t, h, r, o)
+        }
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            // SAFETY: the feature was detected on this host.
+            return unsafe {
+                match variant {
+                    Variant::Avx2 => avx512::<T, false>(tables, haplotype, reads, out),
+                    Variant::Avx512 => avx512::<T, true>(tables, haplotype, reads, out),
+                }
+            };
         }
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
