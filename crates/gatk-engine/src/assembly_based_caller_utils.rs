@@ -21,8 +21,8 @@ use htsjdk_bam::tag::{Tag, TagValue};
 
 use crate::assembly_region::{AssemblyRegion, RegionError};
 use crate::clipping::{
-    changed, clip_low_qual_ends, clip_low_qual_ends_cow, hard_clip_adaptor_sequence_cow,
-    hard_clip_soft_clipped_bases, hard_clip_soft_clipped_bases_cow, hard_clip_to_region_cow,
+    changed, clip_low_qual_ends, clip_low_qual_ends_cow, hard_clip_adaptor_sequence_owned,
+    hard_clip_soft_clipped_bases, hard_clip_soft_clipped_bases_cow, hard_clip_to_region_owned,
     revert_soft_clipped_bases_owned, ClipError, ClippingRepresentation,
 };
 use crate::read;
@@ -181,14 +181,11 @@ fn hard_clip_and_possibly_keep(
     if read_utils::start(&read) > read_utils::end(&read) || read::is_unmapped(&read) {
         return Ok(None);
     }
-    let adaptor_clipped =
-        changed(hard_clip_adaptor_sequence_cow(&read, Some(header))?).unwrap_or(read);
+    let adaptor_clipped = hard_clip_adaptor_sequence_owned(read, Some(header))?;
     if adaptor_clipped.read_bases.is_empty() || adaptor_clipped.cigar.read_length() == 0 {
         return Ok(None);
     }
     let padded = region.padded_span();
-    let clipped =
-        hard_clip_to_region_cow(&adaptor_clipped, Some(header), padded.start, padded.end)?;
     let contig = header
         .sequences
         .get(adaptor_clipped.reference_index as usize)
@@ -199,11 +196,13 @@ fn hard_clip_and_possibly_keep(
         read_utils::start(&adaptor_clipped),
         read_utils::end(&adaptor_clipped),
     );
+    let clipped =
+        hard_clip_to_region_owned(adaptor_clipped, Some(header), padded.start, padded.end)?;
     if read_utils::start(&clipped) <= read_utils::end(&clipped)
         && !clipped.read_bases.is_empty()
         && overlaps
     {
-        Ok(Some(changed(clipped).unwrap_or(adaptor_clipped)))
+        Ok(Some(clipped))
     } else {
         Ok(None)
     }
