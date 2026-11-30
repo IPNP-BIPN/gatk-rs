@@ -14,6 +14,7 @@
 //! returned as a reason rather than guessed at, and the runner refuses with it.
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType};
@@ -1627,37 +1628,37 @@ fn cell_bytes(
 // ---------------------------------------------------------------------------------------------
 
 /// `VCF2TileDBLoader::produce_cells_in_column_major_order` over the rows of a batch, then
-/// `LoaderArrayWriter::operate` and `finish`: the cells in the order TileDB is handed them.
+/// `LoaderArrayWriter::operate` and `finish`: each cell handed to `write` in the order TileDB is
+/// handed them, as soon as it is final.
 ///
-/// A row's cells come in stream order. `rows` is indexed by nothing: each cell knows its row.
-pub fn load(
-    rows: Vec<Vec<Cell>>,
+/// Each of `rows` is a row's cells in stream order, read one at a time; each cell knows its row.
+pub fn load<'r>(
+    mut rows: Vec<Box<dyn Iterator<Item = Result<Cell, Reason>> + 'r>>,
     row_count: usize,
     partition_begin: i64,
-) -> Result<Vec<Cell>, Reason> {
+    write: &mut dyn FnMut(Cell) -> Result<(), Reason>,
+) -> Result<(), Reason> {
+    use std::cmp::Reverse;
     let mut loader = Loader {
         partition_begin,
         crossed: false,
         last_end: vec![-1; row_count],
         copies: vec![None; row_count],
         pending: BTreeMap::new(),
-        written: Vec::new(),
+        write,
     };
-    let mut next: Vec<usize> = vec![0; rows.len()];
-    let mut previous: Option<(i64, i64)> = None;
-    loop {
-        let mut best: Option<(i64, i64, usize)> = None;
-        for (index, row) in rows.iter().enumerate() {
-            if let Some(cell) = row.get(next[index]) {
-                let key = (cell.column, cell.row, index);
-                if best.is_none_or(|candidate| key < candidate) {
-                    best = Some(key);
-                }
-            }
+    // Each row's next cell, and the least of them on top.
+    let mut next: Vec<Option<Cell>> = Vec::with_capacity(rows.len());
+    let mut heads = std::collections::BinaryHeap::new();
+    for (index, row) in rows.iter_mut().enumerate() {
+        let cell = row.next().transpose()?;
+        if let Some(cell) = &cell {
+            heads.push(Reverse((cell.column, cell.row, index)));
         }
-        let Some((column, row, index)) = best else {
-            break;
-        };
+        next.push(cell);
+    }
+    let mut previous: Option<(i64, i64)> = None;
+    while let Some(Reverse((column, row, index))) = heads.pop() {
         if let Some(last) = previous {
             if (column, row) <= last {
                 return Err(format!(
@@ -1668,12 +1669,14 @@ pub fn load(
             }
         }
         previous = Some((column, row));
-        let cell = rows[index][next[index]].clone();
-        next[index] += 1;
+        let cell = next[index].take().expect("a head is a held cell");
+        next[index] = rows[index].next().transpose()?;
+        if let Some(following) = &next[index] {
+            heads.push(Reverse((following.column, following.row, index)));
+        }
         loader.operate(cell)?;
     }
-    loader.finish()?;
-    Ok(loader.written)
+    loader.finish()
 }
 
 struct Pending {
@@ -1682,17 +1685,17 @@ struct Pending {
     cell: Cell,
 }
 
-struct Loader {
+struct Loader<'w> {
     partition_begin: i64,
     crossed: bool,
     last_end: Vec<i64>,
     copies: Vec<Option<Cell>>,
     /// `m_cell_wrapper_pq`, by column then row.
     pending: BTreeMap<(i64, i64), Pending>,
-    written: Vec<Cell>,
+    write: &'w mut dyn FnMut(Cell) -> Result<(), Reason>,
 }
 
-impl Loader {
+impl Loader<'_> {
     /// `handle_intervals_spanning_partition_begin`, whose copies stand until the first cell past
     /// the partition's begin.
     fn handle_spanning(&mut self, cell: Option<&Cell>) -> Result<(), Reason> {
@@ -1742,7 +1745,7 @@ impl Loader {
         // Everything less than (row+1, begin-1) goes to disk.
         while let Some((&key, _)) = self.pending.first_key_value() {
             if key < (begin - 1, row + 1) {
-                self.write_top();
+                self.write_top()?;
             } else {
                 break;
             }
@@ -1767,7 +1770,7 @@ impl Loader {
                 let mut copy = pending.cell;
                 copy.column = truncated;
                 copy.end = pending.other_end;
-                self.written.push(copy);
+                (self.write)(copy)?;
             }
         }
         let end = cell.end;
@@ -1792,7 +1795,7 @@ impl Loader {
     }
 
     /// `write_top_element_to_disk`.
-    fn write_top(&mut self) {
+    fn write_top(&mut self) -> Result<(), Reason> {
         let ((column, row), pending) = self
             .pending
             .pop_first()
@@ -1800,7 +1803,7 @@ impl Loader {
         let mut cell = pending.cell;
         cell.column = column;
         cell.end = pending.other_end;
-        self.written.push(cell.clone());
+        (self.write)(cell.clone())?;
         if pending.other_end > column {
             self.pending.insert(
                 (pending.other_end, row),
@@ -1810,6 +1813,7 @@ impl Loader {
                 },
             );
         }
+        Ok(())
     }
 
     fn finish(&mut self) -> Result<(), Reason> {
@@ -1817,7 +1821,7 @@ impl Loader {
             self.handle_spanning(None)?;
         }
         while !self.pending.is_empty() {
-            self.write_top();
+            self.write_top()?;
         }
         Ok(())
     }
@@ -1879,130 +1883,239 @@ fn delta_encode(values: &[i64], stride: usize) -> Vec<u8> {
     out
 }
 
-/// `WriteState` and `BookKeeping` for one fragment: each file in it, by name. An empty list when
-/// no cell reached it, since TileDB then leaves no fragment behind.
-pub fn fragment_files(schema: &Schema, cells: &[Cell]) -> Vec<(String, Vec<u8>)> {
-    if cells.is_empty() {
-        return Vec::new();
-    }
-    let mut files = Vec::new();
-    let tiles: Vec<&[Cell]> = cells.chunks(CELLS_PER_TILE).collect();
+/// `WriteState` and `BookKeeping` for one fragment, written to `directory` a tile at a time as
+/// the cells come: only the tile being filled and the book-keeping are held. Nothing is created
+/// when no cell comes, since TileDB then leaves no fragment behind.
+pub struct FragmentWriter<'s> {
+    schema: &'s Schema,
+    directory: PathBuf,
+    tile: Vec<Cell>,
+    tiles: i64,
+    /// Each tile's MBR and its first and last coordinates.
+    mbrs: Vec<u8>,
+    bounds: Vec<u8>,
+    /// Per attribute: its files once opened, how long each is, and where its var data stands.
+    files: Vec<AttributeFiles>,
+    coordinates: AttributeFiles,
+    last_tile_cells: i64,
+}
 
-    let mut book_keeping = Vec::new();
-    let put_i64 = |out: &mut Vec<u8>, value: i64| out.extend_from_slice(&value.to_le_bytes());
-    // The domain.
-    book_keeping.extend_from_slice(&32u64.to_le_bytes());
-    for _ in 0..2 {
-        put_i64(&mut book_keeping, 0);
-        put_i64(&mut book_keeping, i64::MAX - 1);
+#[derive(Default)]
+struct AttributeFiles {
+    file: Option<std::io::BufWriter<std::fs::File>>,
+    var_file: Option<std::io::BufWriter<std::fs::File>>,
+    length: i64,
+    var_length: i64,
+    position: i64,
+    tile_offsets: Vec<i64>,
+    var_offsets: Vec<i64>,
+    var_sizes: Vec<i64>,
+}
+
+fn append(
+    file: &mut Option<std::io::BufWriter<std::fs::File>>,
+    path: impl FnOnce() -> PathBuf,
+    bytes: &[u8],
+) -> Result<(), Reason> {
+    use std::io::Write;
+    if file.is_none() {
+        let path = path();
+        let opened = std::fs::File::create(&path)
+            .map_err(|error| format!("Creating {} failed ({error}).", path.display()))?;
+        *file = Some(std::io::BufWriter::with_capacity(64 << 10, opened));
     }
-    // The MBRs, then the bounding coordinates.
-    put_i64(&mut book_keeping, tiles.len() as i64);
-    for tile in &tiles {
+    file.as_mut()
+        .expect("just opened")
+        .write_all(bytes)
+        .map_err(|error| format!("Writing the fragment failed ({error})."))
+}
+
+impl<'s> FragmentWriter<'s> {
+    pub fn new(schema: &'s Schema, directory: PathBuf) -> FragmentWriter<'s> {
+        FragmentWriter {
+            schema,
+            directory,
+            tile: Vec::with_capacity(CELLS_PER_TILE),
+            tiles: 0,
+            mbrs: Vec::new(),
+            bounds: Vec::new(),
+            files: (0..schema.attributes.len())
+                .map(|_| AttributeFiles::default())
+                .collect(),
+            coordinates: AttributeFiles::default(),
+            last_tile_cells: 0,
+        }
+    }
+
+    pub fn push(&mut self, cell: Cell) -> Result<(), Reason> {
+        self.tile.push(cell);
+        if self.tile.len() == CELLS_PER_TILE {
+            self.write_tile()?;
+        }
+        Ok(())
+    }
+
+    fn write_tile(&mut self) -> Result<(), Reason> {
+        if self.tile.is_empty() {
+            return Ok(());
+        }
+        if self.tiles == 0 {
+            std::fs::create_dir_all(&self.directory)
+                .map_err(|error| format!("Creating the fragment failed ({error})."))?;
+        }
+        let tile = std::mem::take(&mut self.tile);
+        let put = |out: &mut Vec<u8>, value: i64| out.extend_from_slice(&value.to_le_bytes());
         let rows = tile.iter().map(|cell| cell.row);
         let columns = tile.iter().map(|cell| cell.column);
-        put_i64(&mut book_keeping, rows.clone().min().unwrap_or(0));
-        put_i64(&mut book_keeping, rows.max().unwrap_or(0));
-        put_i64(&mut book_keeping, columns.clone().min().unwrap_or(0));
-        put_i64(&mut book_keeping, columns.max().unwrap_or(0));
-    }
-    put_i64(&mut book_keeping, tiles.len() as i64);
-    for tile in &tiles {
-        let first = &tile[0];
-        let last = &tile[tile.len() - 1];
-        put_i64(&mut book_keeping, first.row);
-        put_i64(&mut book_keeping, first.column);
-        put_i64(&mut book_keeping, last.row);
-        put_i64(&mut book_keeping, last.column);
-    }
+        put(&mut self.mbrs, rows.clone().min().unwrap_or(0));
+        put(&mut self.mbrs, rows.max().unwrap_or(0));
+        put(&mut self.mbrs, columns.clone().min().unwrap_or(0));
+        put(&mut self.mbrs, columns.max().unwrap_or(0));
+        let (first, last) = (&tile[0], &tile[tile.len() - 1]);
+        put(&mut self.bounds, first.row);
+        put(&mut self.bounds, first.column);
+        put(&mut self.bounds, last.row);
+        put(&mut self.bounds, last.column);
 
-    let mut tile_offsets_section = Vec::new();
-    let mut var_offsets_section = Vec::new();
-    let mut var_sizes_section = Vec::new();
-
-    for (index, attribute) in schema.attributes.iter().enumerate() {
-        let mut file = Vec::new();
-        let mut var_file = Vec::new();
-        let mut tile_offsets = Vec::with_capacity(tiles.len());
-        let mut var_offsets = Vec::with_capacity(tiles.len());
-        let mut var_sizes = Vec::with_capacity(tiles.len());
-        let mut position = 0i64;
-        for tile in &tiles {
-            tile_offsets.push(file.len() as i64);
-            if attribute.is_var() {
+        for (index, attribute) in self.schema.attributes.iter().enumerate() {
+            let files = &mut self.files[index];
+            let directory = &self.directory;
+            files.tile_offsets.push(files.length);
+            let compressed = if attribute.is_var() {
                 let mut offsets = Vec::with_capacity(tile.len());
                 let mut data = Vec::new();
-                for cell in tile.iter() {
-                    offsets.push(position + data.len() as i64);
+                for cell in &tile {
+                    offsets.push(files.position + data.len() as i64);
                     data.extend_from_slice(&cell.attributes[index]);
                 }
-                position += data.len() as i64;
-                file.extend(zlib_deflate(&delta_encode(&offsets, 1), 15));
-                var_offsets.push(var_file.len() as i64);
-                var_sizes.push(data.len() as i64);
+                files.position += data.len() as i64;
+                files.var_offsets.push(files.var_length);
+                files.var_sizes.push(data.len() as i64);
                 if !data.is_empty() {
-                    var_file.extend(zlib_deflate(&data, 15));
+                    let var = zlib_deflate(&data, 15);
+                    append(
+                        &mut files.var_file,
+                        || directory.join(format!("{}_var.tdb", attribute.name)),
+                        &var,
+                    )?;
+                    files.var_length += var.len() as i64;
                 }
+                zlib_deflate(&delta_encode(&offsets, 1), 15)
             } else {
                 let mut data = Vec::new();
-                for cell in tile.iter() {
+                for cell in &tile {
                     if matches!(attribute.source, Source::End) {
                         data.extend_from_slice(&cell.end.to_le_bytes());
                     } else {
                         data.extend_from_slice(&cell.attributes[index]);
                     }
                 }
-                file.extend(zlib_deflate(&data, 15));
-            }
+                zlib_deflate(&data, 15)
+            };
+            append(
+                &mut files.file,
+                || directory.join(format!("{}.tdb", attribute.name)),
+                &compressed,
+            )?;
+            files.length += compressed.len() as i64;
         }
-        put_i64(&mut tile_offsets_section, tile_offsets.len() as i64);
-        for offset in &tile_offsets {
-            put_i64(&mut tile_offsets_section, *offset);
-        }
-        files.push((format!("{}.tdb", attribute.name), file));
-        // A fixed-length attribute has an empty list in both sections, not no list.
-        put_i64(&mut var_offsets_section, var_offsets.len() as i64);
-        for offset in &var_offsets {
-            put_i64(&mut var_offsets_section, *offset);
-        }
-        put_i64(&mut var_sizes_section, var_sizes.len() as i64);
-        for size in &var_sizes {
-            put_i64(&mut var_sizes_section, *size);
-        }
-        if attribute.is_var() {
-            files.push((format!("{}_var.tdb", attribute.name), var_file));
-        }
-    }
-
-    let mut coordinates = Vec::new();
-    let mut coordinate_offsets = Vec::with_capacity(tiles.len());
-    for tile in &tiles {
-        coordinate_offsets.push(coordinates.len() as i64);
         let mut values = Vec::with_capacity(tile.len() * 2);
-        for cell in tile.iter() {
+        for cell in &tile {
             values.push(cell.row);
             values.push(cell.column);
         }
-        coordinates.extend(zlib_deflate(&delta_encode(&values, 2), 15));
+        let compressed = zlib_deflate(&delta_encode(&values, 2), 15);
+        self.coordinates.tile_offsets.push(self.coordinates.length);
+        let directory = &self.directory;
+        append(
+            &mut self.coordinates.file,
+            || directory.join("__coords.tdb"),
+            &compressed,
+        )?;
+        self.coordinates.length += compressed.len() as i64;
+        self.tiles += 1;
+        self.last_tile_cells = tile.len() as i64;
+        // The tile's allocation is kept for the next one.
+        self.tile = tile;
+        self.tile.clear();
+        Ok(())
     }
-    put_i64(&mut tile_offsets_section, coordinate_offsets.len() as i64);
-    for offset in &coordinate_offsets {
-        put_i64(&mut tile_offsets_section, *offset);
+
+    /// The last tile and the book-keeping; whether a fragment was written.
+    pub fn finish(mut self) -> Result<bool, Reason> {
+        use std::io::Write;
+        self.write_tile()?;
+        if self.tiles == 0 {
+            return Ok(false);
+        }
+        let put = |out: &mut Vec<u8>, value: i64| out.extend_from_slice(&value.to_le_bytes());
+        let mut book_keeping = Vec::new();
+        // The domain.
+        book_keeping.extend_from_slice(&32u64.to_le_bytes());
+        for _ in 0..2 {
+            put(&mut book_keeping, 0);
+            put(&mut book_keeping, i64::MAX - 1);
+        }
+        // The MBRs, then the bounding coordinates.
+        put(&mut book_keeping, self.tiles);
+        book_keeping.extend_from_slice(&std::mem::take(&mut self.mbrs));
+        put(&mut book_keeping, self.tiles);
+        book_keeping.extend_from_slice(&std::mem::take(&mut self.bounds));
+        let list = |out: &mut Vec<u8>, values: &[i64]| {
+            put(out, values.len() as i64);
+            for value in values {
+                put(out, *value);
+            }
+        };
+        for files in self.files.iter().chain(std::iter::once(&self.coordinates)) {
+            list(&mut book_keeping, &files.tile_offsets);
+        }
+        // A fixed-length attribute has an empty list in both sections, not no list.
+        for files in &self.files {
+            list(&mut book_keeping, &files.var_offsets);
+        }
+        for files in &self.files {
+            list(&mut book_keeping, &files.var_sizes);
+        }
+        // `last_tile_cell_num_`, with a full last tile recorded as itself.
+        put(&mut book_keeping, self.last_tile_cells);
+        let flush = |file: &mut Option<std::io::BufWriter<std::fs::File>>| {
+            file.as_mut().map_or(Ok(()), |file| {
+                file.flush()
+                    .map_err(|error| format!("Writing the fragment failed ({error})."))
+            })
+        };
+        for (index, attribute) in self.schema.attributes.iter().enumerate() {
+            let files = &mut self.files[index];
+            // A file no tile wrote to is there, empty.
+            append(
+                &mut files.file,
+                || self.directory.join(format!("{}.tdb", attribute.name)),
+                &[],
+            )?;
+            flush(&mut files.file)?;
+            if attribute.is_var() {
+                append(
+                    &mut files.var_file,
+                    || self.directory.join(format!("{}_var.tdb", attribute.name)),
+                    &[],
+                )?;
+                flush(&mut files.var_file)?;
+            }
+        }
+        flush(&mut self.coordinates.file)?;
+        // windowBits 15 + 16 is the gzip wrapper with a zero time and the OS byte of the build.
+        let mut gzipped = zlib_deflate(&book_keeping, 15 + 16);
+        drop(book_keeping);
+        gzipped[9] = 3;
+        let write = |name: &str, bytes: &[u8]| {
+            std::fs::write(self.directory.join(name), bytes)
+                .map_err(|error| format!("Writing the fragment failed ({error})."))
+        };
+        write("__book_keeping.tdb.gz", &gzipped)?;
+        write("__tiledb_fragment.tdb", &[])?;
+        Ok(true)
     }
-    files.push(("__coords.tdb".to_string(), coordinates));
-
-    book_keeping.extend_from_slice(&tile_offsets_section);
-    book_keeping.extend_from_slice(&var_offsets_section);
-    book_keeping.extend_from_slice(&var_sizes_section);
-    // `last_tile_cell_num_`, with a full last tile recorded as itself.
-    put_i64(&mut book_keeping, tiles[tiles.len() - 1].len() as i64);
-
-    // windowBits 15 + 16 is the gzip wrapper with a zero time and the OS byte of the build.
-    let mut gzipped = zlib_deflate(&book_keeping, 15 + 16);
-    gzipped[9] = 3;
-    files.push(("__book_keeping.tdb.gz".to_string(), gzipped));
-    files.push(("__tiledb_fragment.tdb".to_string(), Vec::new()));
-    files
 }
 
 #[cfg(test)]

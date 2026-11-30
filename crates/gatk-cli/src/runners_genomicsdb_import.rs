@@ -53,8 +53,8 @@ fn check_uri(path: &str) -> Result<(), Thrown> {
     Ok(())
 }
 
-/// The bytes of a feature file, decompressed, and the parsed header of its header lines alone,
-/// which is all `getHeaderFromPath` reads.
+/// A feature file's header lines, read as far as they go and no further, and their parse, which
+/// is all `getHeaderFromPath` reads.
 fn read_header(path: &str) -> Result<(String, htsjdk_vcf::reader::VcfFile), Thrown> {
     if !Path::new(path).exists() {
         let absolute = java_absolute_path(path);
@@ -65,9 +65,17 @@ fn read_header(path: &str) -> Result<(String, htsjdk_vcf::reader::VcfFile), Thro
             ),
         ));
     }
-    let (_, text) = open_feature_input(path)?;
-    let header_end = header_length(&text);
-    let file = htsjdk_vcf::reader::read_vcf(&text[..header_end]).map_err(|failure| Thrown {
+    let (_, mut reader) = open_feature_stream(path)?;
+    // Up to the `#CHROM` line, or up to the first record without one.
+    let (mut text, mut line) = (String::new(), String::new());
+    while reader.next_line(&mut line).map_err(|_| unreadable(path))? && line.starts_with('#') {
+        text.push_str(&line);
+        text.push('\n');
+        if line.starts_with("#CHROM") {
+            break;
+        }
+    }
+    let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
         failure: Failure::User,
         exception: "htsjdk.tribble.TribbleException",
         message: Some(failure.error.message()),
@@ -75,19 +83,9 @@ fn read_header(path: &str) -> Result<(String, htsjdk_vcf::reader::VcfFile), Thro
     Ok((text, file))
 }
 
-/// Where the header ends: the byte after the `#CHROM` line, or the whole text without one.
-fn header_length(text: &str) -> usize {
-    let mut position = 0;
-    for line in text.split_inclusive('\n') {
-        position += line.len();
-        if line.starts_with("#CHROM") {
-            return position;
-        }
-        if !line.starts_with('#') {
-            return position - line.len();
-        }
-    }
-    position
+/// An input that stops being readable part way.
+fn unreadable(path: &str) -> Thrown {
+    limitation(&format!("{path} could not be read to its end."))
 }
 
 /// `SampleNameMap(Path, boolean)`.
@@ -607,6 +605,7 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
                 gdb::row_bounds_json(0, row_bound).as_bytes(),
             )?;
 
+            let failure = std::cell::RefCell::new(None);
             let mut rows = Vec::with_capacity(upper - lower);
             for (row, sample) in samples.iter().enumerate().take(upper).skip(lower) {
                 rows.push(sample_cells(
@@ -616,29 +615,28 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
                     interval,
                     row as i64,
                     contig.offset,
+                    &failure,
                 )?);
             }
-            let cells =
-                gdb::load(rows, samples.len(), begin).map_err(|reason| limitation(&reason))?;
-            let files = gdb::fragment_files(&schema, &cells);
-            if !files.is_empty() {
-                let stamp = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|elapsed| elapsed.as_millis())
-                    .unwrap_or(0)
-                    .max(last_stamp + 1);
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_millis())
+                .unwrap_or(0)
+                .max(last_stamp + 1);
+            let fragment = array.join(format!(
+                "__{}{}_{stamp}",
+                uuid_like(&mut counter),
+                140_000_000_000_000u64 + u64::from(std::process::id())
+            ));
+            // The fragment is written a tile at a time as the loader hands its cells over.
+            let mut writer = gdb::FragmentWriter::new(&schema, fragment);
+            let loaded = gdb::load(rows, samples.len(), begin, &mut |cell| writer.push(cell));
+            if let Some(thrown) = failure.borrow_mut().take() {
+                return Err(thrown);
+            }
+            loaded.map_err(|reason| limitation(&reason))?;
+            if writer.finish().map_err(|reason| limitation(&reason))? {
                 last_stamp = stamp;
-                let fragment = array.join(format!(
-                    "__{}{}_{stamp}",
-                    uuid_like(&mut counter),
-                    140_000_000_000_000u64 + u64::from(std::process::id())
-                ));
-                std::fs::create_dir_all(&fragment).map_err(|error| {
-                    limitation(&format!("Creating the fragment failed ({error})."))
-                })?;
-                for (name, bytes) in files {
-                    write_file(&fragment.join(name), &bytes)?;
-                }
             }
         }
         lower = upper;
@@ -714,27 +712,15 @@ fn assert_index_exists(sample: &Sample) -> Result<(), Thrown> {
 }
 
 /// The text of each input, already held open for every batch that needs it.
-fn open_samples(samples: &[Sample]) -> Result<Vec<htsjdk_vcf::reader::VcfFile>, Thrown> {
+/// Each sample's header, and the String and Character FORMAT keys it declares.
+fn open_samples(
+    samples: &[Sample],
+) -> Result<Vec<(htsjdk_vcf::reader::VcfFile, Vec<String>)>, Thrown> {
     samples
         .iter()
         .map(|sample| {
-            let (text, _) = read_header(&sample.path)?;
-            if let Some(key) = raw_sample_value_the_reader_loses(&text) {
-                return Err(limitation(&format!(
-                    "{} has a value of {key} that reaches the workspace as the raw text of its \
-                     sample column, which this port's reader does not keep.",
-                    sample.path
-                )));
-            }
-            let mut file = htsjdk_vcf::reader::read_vcf(&text).map_err(|_| {
-                limitation(&format!(
-                    "{} has a record this port's reader refuses, and the reference only refuses \
-                     it, in its own words, if an interval reaches it.",
-                    sample.path
-                ))
-            })?;
-            restore_written_ft(&mut file);
-            Ok(file)
+            let (text, file) = read_header(&sample.path)?;
+            Ok((file, string_keys(&text)))
         })
         .collect()
 }
@@ -742,62 +728,67 @@ fn open_samples(samples: &[Sample]) -> Result<Vec<htsjdk_vcf::reader::VcfFile>, 
 /// The stream is the sample column as written (`VCFEncoder` copies a lazy genotype block), while
 /// the reader holds `FT=PASS` as no filter and sorts two names or more. So the one genotype gets
 /// back the `FT` its text carries, read before anything decodes the block and drops the text.
-fn restore_written_ft(file: &mut htsjdk_vcf::reader::VcfFile) {
-    for record in &mut file.records {
-        let written = record.genotypes.unparsed().and_then(|block| {
-            let mut columns = block.split('\t');
-            let (format, sample) = (columns.next()?, columns.next()?);
-            format
-                .split(':')
-                .zip(sample.split(':'))
-                .find(|(key, value)| *key == "FT" && *value != ".")
-                .map(|(_, value)| value.to_string())
-        });
-        if let (Some(written), Some(genotype)) = (written, record.genotypes.first_mut()) {
-            genotype.filters = Some(written);
-        }
+fn restore_written_ft(record: &mut htsjdk_vcf::variant::VariantContext) {
+    let written = record.genotypes.unparsed().and_then(|block| {
+        let mut columns = block.split('\t');
+        let (format, sample) = (columns.next()?, columns.next()?);
+        format
+            .split(':')
+            .zip(sample.split(':'))
+            .find(|(key, value)| *key == "FT" && *value != ".")
+            .map(|(_, value)| value.to_string())
+    });
+    if let (Some(written), Some(genotype)) = (written, record.genotypes.first_mut()) {
+        genotype.filters = Some(written);
     }
+}
+
+/// The String and Character FORMAT keys of a header.
+fn string_keys(header: &str) -> Vec<String> {
+    header
+        .lines()
+        .filter_map(|line| line.strip_prefix("##FORMAT=<ID="))
+        .filter(|rest| rest.contains("Type=String") || rest.contains("Type=Character"))
+        .filter_map(|rest| rest.split(',').next())
+        .map(str::to_string)
+        .collect()
 }
 
 /// The FORMAT key of a value the parsed genotype cannot give back. The stream's sample column is the
 /// raw text, so a `.` in a String field arrives as a `.`, where the parsed genotype has nothing, and
 /// `AD` or `PL` with a `.` inside the list arrives as that list, where the parsed genotype has none.
-fn raw_sample_value_the_reader_loses(text: &str) -> Option<String> {
-    let mut strings: Vec<&str> = Vec::new();
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("##FORMAT=<ID=") {
-            if line.contains("Type=String") || line.contains("Type=Character") {
-                strings.extend(rest.split(',').next());
-            }
-        } else if !line.starts_with('#') {
-            let mut columns = line.split('\t').skip(8);
-            let (Some(format), Some(sample)) = (columns.next(), columns.next()) else {
-                continue;
-            };
-            for (key, value) in format.split(':').zip(sample.split(':')) {
-                let lost = match key {
-                    "GT" => false,
-                    "AD" | "PL" => value != "." && value.split(',').any(|item| item == "."),
-                    _ => value == "." && (key == "FT" || strings.contains(&key)),
-                };
-                if lost {
-                    return Some(key.to_string());
-                }
-            }
-        }
-    }
-    None
+fn raw_sample_value_the_reader_loses(line: &str, strings: &[String]) -> Option<String> {
+    let mut columns = line.split('\t').skip(8);
+    let (format, sample) = (columns.next()?, columns.next()?);
+    format
+        .split(':')
+        .zip(sample.split(':'))
+        .find(|(key, value)| match *key {
+            "GT" => false,
+            "AD" | "PL" => *value != "." && value.split(',').any(|item| item == "."),
+            _ => *value == "." && (*key == "FT" || strings.iter().any(|string| string == key)),
+        })
+        .map(|(key, _)| key.to_string())
 }
 
-/// `reader.query(contig, start, end)` through the `NoMnpIterator`, then the conversion.
-fn sample_cells(
-    schema: &gdb::Schema,
-    file: &htsjdk_vcf::reader::VcfFile,
-    sample: &Sample,
-    interval: &gatk_engine::interval::SimpleInterval,
+/// `reader.query(contig, start, end)` through the `NoMnpIterator`, then the conversion: the
+/// sample's cells in the interval, read from its file a record at a time. A refusal is set in
+/// `failure` and ends the cells with an `Err` the loader passes back.
+///
+/// A record line on another contig or past the interval is never decoded, as the reference's
+/// index query never reads it; every line is checked for a value the reader loses, as the
+/// whole read did before anything was written.
+#[allow(clippy::too_many_arguments)]
+fn sample_cells<'a>(
+    schema: &'a gdb::Schema,
+    opened: &'a (htsjdk_vcf::reader::VcfFile, Vec<String>),
+    sample: &'a Sample,
+    interval: &'a gatk_engine::interval::SimpleInterval,
     row: i64,
     contig_offset: i64,
-) -> Result<Vec<gdb::Cell>, Thrown> {
+    failure: &'a std::cell::RefCell<Option<Thrown>>,
+) -> Result<Box<dyn Iterator<Item = Result<gdb::Cell, String>> + 'a>, Thrown> {
+    let (file, strings) = opened;
     if file.header.samples.len() != 1 {
         return Err(limitation(&format!(
             "{} does not hold exactly one sample, and a sample map's stream of it is one this \
@@ -805,28 +796,81 @@ fn sample_cells(
             sample.path
         )));
     }
-    let mut cells = Vec::new();
-    for record in &file.records {
-        if record.contig != interval.contig
-            || record.start > i64::from(interval.end)
-            || record.stop < i64::from(interval.start)
-        {
-            continue;
+    let (_, mut reader) = open_feature_stream(&sample.path)?;
+    let (_, header_lines) = reader.read_header().map_err(|_| unreadable(&sample.path))?;
+    let lost: std::rc::Rc<std::cell::RefCell<Option<String>>> = Default::default();
+    let skip_lost = lost.clone();
+    let (contig, end) = (interval.contig.as_str(), i64::from(interval.end));
+    let records = crate::vcf_stream::Records::new(
+        crate::vcf_stream::Body::Stream(reader),
+        file,
+        header_lines,
+    )
+    .skipping(move |line| {
+        if let Some(key) = raw_sample_value_the_reader_loses(line, strings) {
+            skip_lost.borrow_mut().get_or_insert(key);
         }
-        if gatk_tools::reference_confidence_merger::is_unmixed_mnp_ignoring_non_ref(record) {
-            return Err(Thrown::user(format!(
-                "Bad input: GenomicsDBImport does not support GVCFs with MNPs. MNP found at \
-                 {}:{:2} in VCF {}",
-                record.contig,
-                record.start,
-                java_absolute_path(&sample.path)
-            )));
+        let mut fields = line.split('\t');
+        let on_contig = fields.next() == Some(contig);
+        let position = fields.next().and_then(|text| text.parse::<i64>().ok());
+        // A line whose position does not parse is decoded, and refused there.
+        !on_contig || position.is_some_and(|position| position > end)
+    });
+    let refuse = move |thrown: Thrown| {
+        *failure.borrow_mut() = Some(thrown);
+        Some(Err("refused".to_string()))
+    };
+    let lost_refusal = move |key: String| {
+        limitation(&format!(
+            "{} has a value of {key} that reaches the workspace as the raw text of its sample \
+             column, which this port's reader does not keep.",
+            sample.path
+        ))
+    };
+    let mut records = records;
+    let mut done = false;
+    Ok(Box::new(std::iter::from_fn(move || {
+        if done {
+            return None;
         }
-        cells.push(
-            schema
-                .cell(record, row, contig_offset)
-                .map_err(|reason| limitation(&reason))?,
-        );
-    }
-    Ok(cells)
+        loop {
+            let next = records.next();
+            if let Some(key) = lost.borrow_mut().take() {
+                done = true;
+                return refuse(lost_refusal(key));
+            }
+            let Some(record) = next else {
+                done = true;
+                return None;
+            };
+            let Ok(mut record) = record else {
+                done = true;
+                return refuse(limitation(&format!(
+                    "{} has a record this port's reader refuses, and the reference only refuses \
+                     it, in its own words, if an interval reaches it.",
+                    sample.path
+                )));
+            };
+            if record.contig != interval.contig
+                || record.start > end
+                || record.stop < i64::from(interval.start)
+            {
+                continue;
+            }
+            restore_written_ft(&mut record);
+            if gatk_tools::reference_confidence_merger::is_unmixed_mnp_ignoring_non_ref(&record) {
+                done = true;
+                return refuse(Thrown::user(format!(
+                    "Bad input: GenomicsDBImport does not support GVCFs with MNPs. MNP found at \
+                     {}:{:2} in VCF {}",
+                    record.contig,
+                    record.start,
+                    java_absolute_path(&sample.path)
+                )));
+            }
+            let cell = schema.cell(&record, row, contig_offset);
+            done = cell.is_err();
+            return Some(cell);
+        }
+    })))
 }
