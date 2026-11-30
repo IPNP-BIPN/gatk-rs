@@ -376,40 +376,51 @@ fn vc_depth(vc: &VariantContext) -> Result<i64, MergeError> {
 /// record is an inert reference block: END its only attribute and an integer, the depth the
 /// samples' integer MIN_DPs, every PL non-empty over a ploidy of one or two.
 pub fn is_plain_reference_block(line: &str, samples: usize) -> bool {
-    let number =
-        |text: &str| (1..=9).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit());
-    let mut fields = line.split('\t');
+    // One pass over the bytes: a stream's every line comes through here.
+    let number = |text: &[u8]| (1..=9).contains(&text.len()) && text.iter().all(u8::is_ascii_digit);
+    let mut fields = line.as_bytes().split(|byte| *byte == b'\t');
     let [chrom, pos, id, reference, alternate, qual, filter, info, format] =
-        std::array::from_fn(|_| fields.next().unwrap_or(""));
+        std::array::from_fn(|_| fields.next().unwrap_or(b""));
     // Where PL is among each sample's five values.
     let pl_at = match format {
-        "GT:DP:GQ:MIN_DP:PL" => 4,
-        "GT:GQ:MIN_DP:PL:DP" => 3,
+        b"GT:DP:GQ:MIN_DP:PL" => 4,
+        b"GT:GQ:MIN_DP:PL:DP" => 3,
         _ => return false,
     };
     let site = !chrom.is_empty()
-        && !chrom.starts_with('#')
+        && chrom[0] != b'#'
         && number(pos)
-        && id == "."
+        && id == b"."
         && !reference.is_empty()
-        && reference.bytes().all(|base| b"ACGTN".contains(&base))
-        && alternate == "<NON_REF>"
-        && qual == "."
-        && filter == "."
-        && (info == "." || info.strip_prefix("END=").is_some_and(number));
-    let sample = |column: &str| {
-        let mut values = column.split(':');
-        let five: [&str; 5] = std::array::from_fn(|_| values.next().unwrap_or(""));
-        let ploidy = match five[0] {
-            "0" => 1,
-            "0/0" => 2,
-            _ => return false,
+        && reference.iter().all(|base| b"ACGTN".contains(base))
+        && alternate == b"<NON_REF>"
+        && qual == b"."
+        && filter == b"."
+        && (info == b"." || info.strip_prefix(b"END=").is_some_and(number));
+    let sample = |column: &[u8]| {
+        let (ploidy, rest) = if let Some(rest) = column.strip_prefix(b"0:") {
+            (1, rest)
+        } else if let Some(rest) = column.strip_prefix(b"0/0:") {
+            (2, rest)
+        } else {
+            return false;
         };
-        let pl = five[pl_at].split(',');
-        values.next().is_none()
-            && pl.clone().count() == ploidy + 1
-            && pl.into_iter().all(number)
-            && (1..5).filter(|at| *at != pl_at).all(|at| number(five[at]))
+        // The four values after GT: the last runs to the column's end, so a fifth `:` fails it.
+        let mut values = rest.splitn(4, |byte| *byte == b':');
+        (1..5).all(|at| {
+            let Some(value) = values.next() else {
+                return false;
+            };
+            if at == pl_at {
+                let mut count = 0;
+                value.split(|byte| *byte == b',').all(|item| {
+                    count += 1;
+                    number(item)
+                }) && count == ploidy + 1
+            } else {
+                number(value)
+            }
+        })
     };
     site && samples >= 1
         && (0..samples).all(|_| fields.next().is_some_and(sample))
@@ -1566,6 +1577,96 @@ mod inert_reference_block_tests {
         ##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"PL\">\n\
         ##contig=<ID=chr1,length=1000>\n\
         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n";
+
+    /// The grammar as first written, field by field over `str` splits: the one pass must answer
+    /// as it does.
+    fn is_plain_reference_block_by_split(line: &str, samples: usize) -> bool {
+        let number =
+            |text: &str| (1..=9).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit());
+        let mut fields = line.split('\t');
+        let [chrom, pos, id, reference, alternate, qual, filter, info, format] =
+            std::array::from_fn(|_| fields.next().unwrap_or(""));
+        // Where PL is among each sample's five values.
+        let pl_at = match format {
+            "GT:DP:GQ:MIN_DP:PL" => 4,
+            "GT:GQ:MIN_DP:PL:DP" => 3,
+            _ => return false,
+        };
+        let site = !chrom.is_empty()
+            && !chrom.starts_with('#')
+            && number(pos)
+            && id == "."
+            && !reference.is_empty()
+            && reference.bytes().all(|base| b"ACGTN".contains(&base))
+            && alternate == "<NON_REF>"
+            && qual == "."
+            && filter == "."
+            && (info == "." || info.strip_prefix("END=").is_some_and(number));
+        let sample = |column: &str| {
+            let mut values = column.split(':');
+            let five: [&str; 5] = std::array::from_fn(|_| values.next().unwrap_or(""));
+            let ploidy = match five[0] {
+                "0" => 1,
+                "0/0" => 2,
+                _ => return false,
+            };
+            let pl = five[pl_at].split(',');
+            values.next().is_none()
+                && pl.clone().count() == ploidy + 1
+                && pl.into_iter().all(number)
+                && (1..5).filter(|at| *at != pl_at).all(|at| number(five[at]))
+        };
+        site && samples >= 1
+            && (0..samples).all(|_| fields.next().is_some_and(sample))
+            && fields.next().is_none()
+    }
+
+    /// The one-pass grammar answers as the split one does on every line changed from a plain one.
+    #[test]
+    fn the_one_pass_grammar_answers_as_the_split_one() {
+        let lines = [
+            "chr1\t10\t.\tA\t<NON_REF>\t.\t.\tEND=20\tGT:DP:GQ:MIN_DP:PL\t0/0:5:15:4:0,15,150\t0/0:7:21:6:0,21,210",
+            "chr1\t10\t.\tA\t<NON_REF>\t.\t.\t.\tGT:GQ:MIN_DP:PL:DP\t0/0:15:4:0,15,150:5\t0:21:6:0,21:7",
+        ];
+        let replacements = [
+            "",
+            "0",
+            "1",
+            ".",
+            ",",
+            ":",
+            "/",
+            "\t",
+            "a",
+            "N",
+            "#",
+            "-",
+            "%",
+            "9999999999",
+            "0/0:",
+        ];
+        let mut checked = 0;
+        for line in lines {
+            let mut variants = vec![line.to_string()];
+            for (at, _) in line.char_indices() {
+                for replacement in replacements {
+                    variants.push(format!("{}{replacement}{}", &line[..at], &line[at + 1..]));
+                    variants.push(format!("{}{replacement}{}", &line[..at], &line[at..]));
+                }
+            }
+            for variant in &variants {
+                for samples in 1..=3 {
+                    assert_eq!(
+                        is_plain_reference_block(variant, samples),
+                        is_plain_reference_block_by_split(variant, samples),
+                        "{variant} over {samples}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 10_000, "{checked}");
+    }
 
     fn merger(header: &VcfHeader) -> Merger<'_> {
         Merger {
