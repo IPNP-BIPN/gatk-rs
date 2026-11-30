@@ -242,9 +242,10 @@ fn count_here<R: std::borrow::Borrow<BamRecord>>(
 
 /// The counting pass on `workers` threads, with the same tables as [`count_here`].
 ///
-/// This thread decodes and hands batches of reads round robin to the workers; each worker counts
-/// its reads into tables of its own, and their counts are added together at the end. That is
-/// exact, so the split cannot show: the tables are indexed by key, so arrival order is nothing,
+/// This thread decodes and queues batches of reads, which the workers take as they are free;
+/// each counts its reads into tables of its own, and their counts are added together at the end.
+/// That is exact, so the split cannot show: the tables are indexed by key, so arrival order is
+/// nothing,
 /// and without BAQ every increment is a whole error or none, whose sums do not round (the caller
 /// keeps BAQ on one thread; `RecalDatum::absorb` says why). GATK counts on one thread and so
 /// fails at the first read that fails; so does this: every failure carries its read's position,
@@ -266,19 +267,31 @@ fn count_on_threads<R: std::borrow::Borrow<BamRecord> + Send>(
     let mut engine = BaseRecalibrationEngine::new(arguments.clone(), header)
         .map_err(BaseRecalibratorError::Engine)?;
 
+    // One queue all the workers take from, so a batch waits only when every worker is busy: a lane
+    // per worker filled round robin stalled the traversal on whichever lane was full.
+    let (to_workers, batches) = mpsc::sync_channel::<Vec<Item<R>>>(2 * workers);
+    let batches = std::sync::Mutex::new(batches);
     let (counted, here) = std::thread::scope(|scope| {
+        let batches = &batches;
         let lanes: Vec<_> = (0..workers)
             .map(|_| {
-                let (to_worker, batches) = mpsc::sync_channel::<Vec<Item<R>>>(2);
-                let worker = scope.spawn(move || {
+                scope.spawn(move || {
                     // Built from the arguments and header the engine above was built from, so it
                     // cannot fail where that one did not.
                     let mut engine = BaseRecalibrationEngine::new(arguments.clone(), header)
                         .expect("the engine above was built from the same arguments");
                     let mut failed = None;
                     let mut overlapping = Vec::new();
-                    for items in batches {
-                        // After a failure the lane is drained, not closed, so the traversal never
+                    // A worker holds the queue only while it waits for a batch.
+                    let next = || {
+                        batches
+                            .lock()
+                            .expect("a counting thread panicked")
+                            .recv()
+                            .ok()
+                    };
+                    while let Some(items) = next() {
+                        // After a failure the queue is still drained, so the traversal never
                         // blocks on it.
                         if failed.is_some() {
                             continue;
@@ -298,8 +311,7 @@ fn count_on_threads<R: std::borrow::Borrow<BamRecord> + Send>(
                         }
                     }
                     (engine.counted(), failed)
-                });
-                (to_worker, worker)
+                })
             })
             .collect();
 
@@ -307,7 +319,6 @@ fn count_on_threads<R: std::borrow::Borrow<BamRecord> + Send>(
         // its position.
         let mut here = None;
         let mut items = Vec::with_capacity(batch);
-        let mut lane = 0;
         for (position, record) in records.by_ref().enumerate() {
             let record = match record {
                 Ok(record) => record,
@@ -325,22 +336,17 @@ fn count_on_threads<R: std::borrow::Borrow<BamRecord> + Send>(
             };
             items.push((position, record, bases));
             if items.len() == batch {
-                // A send fails only if the worker panicked, which the join below reports.
-                let _ = lanes[lane]
-                    .0
-                    .send(std::mem::replace(&mut items, Vec::with_capacity(batch)));
-                lane = (lane + 1) % workers;
+                // A send fails only if every worker panicked, which the join below reports.
+                let _ = to_workers.send(std::mem::replace(&mut items, Vec::with_capacity(batch)));
             }
         }
         if !items.is_empty() {
-            let _ = lanes[lane].0.send(items);
+            let _ = to_workers.send(items);
         }
+        drop(to_workers);
         let counted: Vec<_> = lanes
             .into_iter()
-            .map(|(to_worker, worker)| {
-                drop(to_worker);
-                worker.join().expect("a counting thread panicked")
-            })
+            .map(|worker| worker.join().expect("a counting thread panicked"))
             .collect();
         (counted, here)
     });
