@@ -42,7 +42,7 @@ use gatk_engine::assembly_region::AssemblyRegion;
 use gatk_engine::assembly_region_iterator::{group_intervals_by_contig, AssemblyRegionArgs};
 use gatk_engine::assembly_region_trimmer::{AssemblyRegionTrimmer, TrimmerArguments};
 use gatk_engine::assembly_region_walker::traverse_with_pileups;
-use gatk_engine::downsampling::mutect_downsample;
+use gatk_engine::downsampling::{indices_in, mutect_downsample_refs};
 use gatk_engine::event_map::{build_event_maps_for_haplotypes, event_start_positions, Event};
 use gatk_engine::fragment::Fragment;
 use gatk_engine::haplotype::Haplotype;
@@ -304,13 +304,14 @@ fn call_variants_with(
             &arguments.region,
             header,
             &mut |reads| {
-                mutect_downsample(
+                let kept = mutect_downsample_refs(
                     reads,
                     arguments.region.max_reads_per_alignment_start,
                     arguments.max_suspicious_reads_per_alignment_start,
                     arguments.downsampling_stride,
                     random,
-                )
+                );
+                indices_in(reads, &kept)
             },
             &mut |locus, context| {
                 // A locus a usable given record overlaps is active, and nothing else is counted.

@@ -262,7 +262,8 @@ pub fn traverse_with_pileups<'h>(
     samples: &[Option<String>],
     args: &AssemblyRegionArgs,
     header: &'h SamHeader,
-    downsample: &mut dyn FnMut(&[BamRecord]) -> Vec<BamRecord>,
+    // The reads of the shard the downsampler keeps, as their indices, in the order it hands them out.
+    downsample: &mut dyn FnMut(&[BamRecord]) -> Vec<usize>,
     is_active: &mut dyn FnMut(&SimpleInterval, Option<&AlignmentContext<'_>>) -> ActivityAnswer,
 ) -> Result<Vec<RegionFiller<'h, Vec<BamRecord>>>, WalkerError> {
     let shards = make_read_shards(intervals, args.assembly_region_padding, header)
@@ -286,7 +287,16 @@ pub fn traverse_with_pileups<'h>(
                 })
                 .cloned()
                 .collect();
-            downsample(&queried)
+            let kept = downsample(&queried);
+            // The kept reads are moved out of the query, not copied.
+            if kept.iter().copied().eq(0..queried.len()) {
+                queried
+            } else {
+                let mut slots: Vec<Option<BamRecord>> = queried.into_iter().map(Some).collect();
+                kept.iter()
+                    .map(|&i| slots[i].take().expect("a downsampler keeps a read once"))
+                    .collect()
+            }
         };
 
         let states = ReadStateManager::new(samples.to_vec(), DownsamplingInfo::NONE)?;

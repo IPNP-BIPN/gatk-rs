@@ -24,7 +24,7 @@ use gatk_engine::allele_frequency_calculator::{AlleleFrequencyCalculator, Priors
 use gatk_engine::assembly_region_iterator::{group_intervals_by_contig, AssemblyRegionArgs};
 use gatk_engine::assembly_region_trimmer::{AssemblyRegionTrimmer, TrimmerArguments};
 use gatk_engine::assembly_region_walker::{needs_downsampler, traverse_with_pileups};
-use gatk_engine::downsampling::positional_downsample_with;
+use gatk_engine::downsampling::{indices_in, positional_downsample_refs};
 use gatk_engine::interval::SimpleInterval;
 use gatk_engine::java_random::JavaRandom;
 use gatk_engine::pair_hmm_likelihood_engine::LikelihoodEngineArguments;
@@ -511,14 +511,15 @@ fn call_variants_into(
             &mut |reads| {
                 // `createDownsampler()`: a `PositionalDownsampler` only above zero.
                 if needs_downsampler(&arguments.region) {
-                    positional_downsample_with(
+                    let kept = positional_downsample_refs(
                         reads,
                         arguments.region.max_reads_per_alignment_start as usize,
                         random,
                         arguments.non_random_downsampling,
-                    )
+                    );
+                    indices_in(reads, &kept)
                 } else {
-                    reads.to_vec()
+                    (0..reads.len()).collect()
                 }
             },
             &mut |locus, context| {
