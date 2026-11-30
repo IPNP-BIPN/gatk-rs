@@ -21,9 +21,9 @@ use htsjdk_bam::tag::{Tag, TagValue};
 
 use crate::assembly_region::{AssemblyRegion, RegionError};
 use crate::clipping::{
-    changed, clip_low_qual_ends, clip_low_qual_ends_cow, hard_clip_adaptor_sequence_owned,
-    hard_clip_soft_clipped_bases, hard_clip_soft_clipped_bases_cow, hard_clip_to_region_owned,
-    revert_soft_clipped_bases_owned, ClipError, ClippingRepresentation,
+    changed, clip_low_qual_ends_cow, hard_clip_adaptor_sequence_owned,
+    hard_clip_soft_clipped_bases_cow, hard_clip_to_region_owned, revert_soft_clipped_bases_owned,
+    ClipError, ClippingRepresentation,
 };
 use crate::read;
 use crate::read_utils::{self, READ_INDEX_NOT_FOUND};
@@ -97,11 +97,18 @@ pub fn finalize_region(
     // Each read is moved through the clips, and a clip that leaves it as it was hands it on
     // instead of a copy; the region's reads are replaced below anyway.
     for original in region.take_reads() {
-        let hard = if arguments.track_hardclipped_reads {
-            Some(original.clone())
-        } else {
-            None
-        };
+        // The tracked copy, made from the original before it moves on: one copy at most, and its
+        // error raised after the main clips', where the reference raises it.
+        let hard = arguments.track_hardclipped_reads.then(|| {
+            let soft = hard_clip_soft_clipped_bases_cow(&original, Some(header), 0)?;
+            let low = clip_low_qual_ends_cow(
+                &soft,
+                Some(header),
+                min_tail_quality,
+                ClippingRepresentation::HardclipBases,
+            )?;
+            Ok::<_, ClipError>(changed(low).unwrap_or_else(|| soft.into_owned()))
+        });
         let unclipped = if arguments.dont_use_soft_clipped_bases
             || !(arguments.override_softclip_fragment_check
                 || read_utils::has_well_defined_fragment_size(&original))
@@ -129,14 +136,8 @@ pub fn finalize_region(
         if let Some(kept) = hard_clip_and_possibly_keep(region, read, header)? {
             reads_to_use.push(kept);
         }
-        if let Some(original) = hard {
-            let hard = clip_low_qual_ends(
-                &hard_clip_soft_clipped_bases(&original, Some(header), 0)?,
-                Some(header),
-                min_tail_quality,
-                ClippingRepresentation::HardclipBases,
-            )?;
-            if let Some(kept) = hard_clip_and_possibly_keep(region, hard, header)? {
+        if let Some(hard) = hard {
+            if let Some(kept) = hard_clip_and_possibly_keep(region, hard?, header)? {
                 hard_clipped_reads_to_use.push(kept);
             }
         }
