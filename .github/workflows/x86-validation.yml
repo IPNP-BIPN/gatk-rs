@@ -125,14 +125,22 @@ jobs:
         run: |
           V=$RUNNER_TEMP/v.txt; G=$OUT/gkl; mkdir -p "$G"
           GKL_VECTORS_OUT=$V cargo test --release -p gatk-engine --test gkl_pairhmm -- --ignored --exact write_vectors
-          # The committed digests, on every host: an AVX-512 host runs the avx512f body, an AVX2 one
-          # the avx2+fma body, arm64 the portable one. The x86 cfg block is linted here too.
+          # The committed digests, on every host. On x86 each body the host can run is forced in turn
+          # with GATK_RS_GKL_PAIRHMM_ISA (avx512f, avx2+fma, SSE2 baseline), and each log is named
+          # after it; arm64 runs its portable body. The x86 cfg block is linted here too.
           status=0
-          cargo test --release -p gatk-engine --test gkl_pairhmm 2>&1 | tee "$G/digests.txt" || status=1
           if [ "$(uname -m)" != x86_64 ]; then
+            cargo test --release -p gatk-engine --test gkl_pairhmm 2>&1 | tee "$G/digests.txt" || status=1
             exit $status
           fi
+          isas="avx2 baseline"
+          grep -m1 '^flags' /proc/cpuinfo | grep -qw avx512f && isas="avx512f $isas"
+          echo "$isas" > "$G/isas.txt"
           cargo clippy --release -p gatk-engine --all-targets -- -D warnings 2>&1 | tee "$G/clippy.txt" || status=1
+          for isa in $isas; do
+            GATK_RS_GKL_PAIRHMM_ISA=$isa cargo test --release -p gatk-engine --test gkl_pairhmm \
+              2>&1 | tee "$G/digests.$isa.txt" || status=1
+          done
           jar=$(ls /tmp/gatk-4.7.0.0/gatk-package-4.7.0.0-local.jar 2>/dev/null || true)
           if [ -z "$jar" ]; then
             docker create --name jar "$BROAD_IMAGE" >/dev/null
@@ -144,15 +152,20 @@ jobs:
             kernels="avx avx512"
           fi
           sh tools/gkl-pairhmm/oracle.sh "$jar" "$V" "$G" $kernels
-          for k in $kernels; do
-            v=avx2; [ $k = avx512 ] && v=avx512
-            digests=; [ $k = avx512 ] && digests=$G/avx512.digests
-            env ${digests:+GKL_DIGESTS_OUT=$digests} GKL_VECTORS_IN=$V GKL_ORACLE_OUT=$G/$k.out GKL_VARIANT=$v \
-              cargo test --release -p gatk-engine --test gkl_pairhmm -- --ignored --nocapture --exact against_oracle \
-              2>&1 | tee "$G/$k.port.txt" || status=1
-            GKL_USE_DOUBLE=1 GKL_VECTORS_IN=$V GKL_ORACLE_OUT=$G/$k.double.out GKL_VARIANT=$v \
-              cargo test --release -p gatk-engine --test gkl_pairhmm -- --ignored --nocapture --exact against_oracle \
-              2>&1 | tee "$G/$k.double.port.txt" || status=1
+          for isa in $isas; do
+            for k in $kernels; do
+              v=avx2; [ $k = avx512 ] && v=avx512
+              # The port's avx512 digests, written once, from the body an AVX-512 host runs by default.
+              digests=; [ $k = avx512 ] && [ $isa = avx512f ] && digests=$G/avx512.digests
+              env ${digests:+GKL_DIGESTS_OUT=$digests} GATK_RS_GKL_PAIRHMM_ISA=$isa GKL_VECTORS_IN=$V \
+                GKL_ORACLE_OUT=$G/$k.out GKL_VARIANT=$v \
+                cargo test --release -p gatk-engine --test gkl_pairhmm -- --ignored --nocapture --exact against_oracle \
+                2>&1 | tee "$G/$k.$isa.port.txt" || status=1
+              GKL_USE_DOUBLE=1 GATK_RS_GKL_PAIRHMM_ISA=$isa GKL_VECTORS_IN=$V GKL_ORACLE_OUT=$G/$k.double.out \
+                GKL_VARIANT=$v \
+                cargo test --release -p gatk-engine --test gkl_pairhmm -- --ignored --nocapture --exact against_oracle \
+                2>&1 | tee "$G/$k.double.$isa.port.txt" || status=1
+            done
           done
           exit $status
 
