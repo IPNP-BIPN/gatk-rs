@@ -386,7 +386,7 @@ pub fn unfilled_regions<C: Located>(
         Ok(())
     };
 
-    let mut evaluate = |locus: EmittedLocus, context: Option<&C>| -> Result<(), RegionError> {
+    let mut evaluate = |locus: &EmittedLocus, context: Option<&C>| -> Result<(), RegionError> {
         // Ordering matters: the profile is popped before the pileup is added, and the force flag
         // is "this locus does not continue the profile".
         if !profile.is_empty() {
@@ -394,7 +394,7 @@ pub fn unfilled_regions<C: Located>(
             push_popped(&mut profile, &mut pending, force)?;
         }
 
-        let (prob, hq_soft_clips) = is_active(&locus, context);
+        let (prob, hq_soft_clips) = is_active(locus, context);
         profile.add_state(locus.interval.start, prob, hq_soft_clips);
 
         // A pending region becomes ready only once the loci have advanced past the end of its
