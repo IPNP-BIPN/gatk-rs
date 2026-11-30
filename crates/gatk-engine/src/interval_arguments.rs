@@ -473,7 +473,7 @@ pub fn intervals_without_merging(
     padding: i32,
 ) -> Result<Vec<SimpleInterval>, IntervalArgumentError> {
     let mut all = Vec::new();
-    for query in include.iter().filter(|query| query.as_str() != UNMAPPED) {
+    for query in include.iter().filter(|query| !is_unmapped_string(query)) {
         for interval in resolve_query(query, header)? {
             if padding > 0 {
                 all.extend(
