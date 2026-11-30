@@ -354,14 +354,20 @@ impl PairHmmLikelihoodEngine {
             // Otherwise one haplotype at a time against every read: the same bits as one pair at
             // a time.
             if let (None, Some(native)) = (&device, self.arguments.native_pair_hmm) {
-                for (a, haplotype) in haplotype_bases.iter().enumerate() {
-                    crate::pairhmm_gkl::reads_likelihoods_given_haplotype_log10(
-                        native.variant,
-                        native.use_double,
-                        haplotype,
-                        &hmm_reads,
-                        &mut sample_values[a][..hmm_reads.len()],
-                    );
+                let views: Vec<&[u8]> = haplotype_bases.iter().map(Vec::as_slice).collect();
+                let mut flat = vec![0.0; views.len() * hmm_reads.len()];
+                crate::pairhmm_gkl::reads_likelihoods_given_haplotypes_log10(
+                    native.variant,
+                    native.use_double,
+                    &views,
+                    &hmm_reads,
+                    &mut flat,
+                );
+                for (values, answers) in sample_values
+                    .iter_mut()
+                    .zip(flat.chunks(hmm_reads.len().max(1)))
+                {
+                    values[..hmm_reads.len()].copy_from_slice(answers);
                 }
             } else if device.is_none() {
                 for (a, haplotype) in haplotype_bases.iter().enumerate() {

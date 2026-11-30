@@ -20,7 +20,8 @@
 
 use gatk_engine::pair_hmm::HmmRead;
 use gatk_engine::pairhmm_gkl::{
-    full_prob_pair, glibc_log10, glibc_log10f, reads_likelihoods_given_haplotype_log10, Variant,
+    full_prob_pair, glibc_log10, glibc_log10f, reads_likelihoods_given_haplotype_log10,
+    reads_likelihoods_given_haplotypes_log10, Variant,
 };
 use std::fmt::Write as _;
 
@@ -269,15 +270,17 @@ fn port_lines(variant: Variant, use_double: bool, batch: &Batch) -> Vec<(String,
             gap_continuation: &r.c,
         })
         .collect();
-    let per_hap: Vec<Vec<f64>> = batch
-        .haps
-        .iter()
-        .map(|h| {
-            let mut out = vec![0.0; reads.len()];
-            reads_likelihoods_given_haplotype_log10(variant, use_double, h, &reads, &mut out);
-            out
-        })
-        .collect();
+    // Every haplotype at once, resuming from shared prefixes, held to one haplotype at a time.
+    let haps: Vec<&[u8]> = batch.haps.iter().map(Vec::as_slice).collect();
+    let mut all = vec![0.0; haps.len() * reads.len()];
+    reads_likelihoods_given_haplotypes_log10(variant, use_double, &haps, &reads, &mut all);
+    let per_hap: Vec<&[f64]> = all.chunks(reads.len().max(1)).collect();
+    for (h, shared) in haps.iter().zip(&per_hap) {
+        let mut out = vec![0.0; reads.len()];
+        reads_likelihoods_given_haplotype_log10(variant, use_double, h, &reads, &mut out);
+        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(shared), bits(&out), "prefix sharing moved a bit");
+    }
     let mut lines = Vec::new();
     for (r, read) in reads.iter().enumerate() {
         for (a, hap) in batch.haps.iter().enumerate() {

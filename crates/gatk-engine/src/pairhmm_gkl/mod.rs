@@ -257,90 +257,212 @@ fn rows<T: Real, const N: usize>(tables: &Tables<T>, reads: &[&HmmRead<'_>]) -> 
     out
 }
 
-/// `compute_full_prob` for up to `N` reads (one per lane) against one haplotype. Each lane does
-/// its own pair's operations in GKL's order, so lanes never mix and the vector width cannot
-/// move a bit. `FUSED` picks the AVX-512 build. Every cell is twice GKL's ([`flush`]).
+/// The order the haplotypes are swept in, and what each one reuses.
+///
+/// A cell at column `j` depends on the haplotype's first `j` bytes and, through the initial
+/// condition, its length, so two haplotypes of one length that share their first `c` bytes have
+/// the same cells in columns `0..=c`, bit for bit. Sorted by length and bytes, each haplotype
+/// resumes at column `start` (its common prefix with the one before it, or 0) from the snapshot
+/// of that column the closest earlier haplotype computing it took. The Java kernel does the same.
+struct Plan {
+    order: Vec<usize>,
+    /// Per position in `order`.
+    start: Vec<usize>,
+    /// Per position in `order`, the later positions whose snapshot it takes, by column.
+    saves: Vec<Vec<usize>>,
+    /// Each haplotype's bases as GKL's codes.
+    codes: Vec<Vec<u8>>,
+}
+
+impl Plan {
+    fn new(haplotypes: &[&[u8]]) -> Plan {
+        let mut order: Vec<usize> = (0..haplotypes.len()).collect();
+        order.sort_by_key(|&a| (haplotypes[a].len(), haplotypes[a]));
+        let mut start = vec![0usize; order.len()];
+        for k in 1..order.len() {
+            let (before, here) = (haplotypes[order[k - 1]], haplotypes[order[k]]);
+            if before.len() == here.len() {
+                start[k] = before.iter().zip(here).take_while(|(x, y)| x == y).count();
+            }
+        }
+        // The closest earlier position starting at or before this one's start computed (or was
+        // given) that column, and every position in between starts later, so shares it.
+        let mut saves = vec![Vec::new(); order.len()];
+        for k in 1..order.len() {
+            if start[k] > 0 {
+                let source = (0..k)
+                    .rev()
+                    .find(|&l| start[l] <= start[k])
+                    .expect("position 0 starts at 0");
+                saves[source].push(k);
+            }
+        }
+        for later in &mut saves {
+            later.sort_by_key(|&k| start[k]);
+        }
+        let codes = haplotypes
+            .iter()
+            .map(|h| h.iter().map(|&b| code(b)).collect())
+            .collect();
+        Plan {
+            order,
+            start,
+            saves,
+            codes,
+        }
+    }
+}
+
+/// A haplotype's cells at one column, every row, and each lane's last-row sums of M and X up to
+/// it: what a later haplotype sharing the prefix up to that column resumes from.
+struct Snapshot<T, const N: usize> {
+    cells: Vec<Cell<T, N>>,
+    sum_m: [T; N],
+    sum_x: [T; N],
+}
+
+/// One row's cells right of `cur[0]`, from the row above. Each lane does its own pair's
+/// operations in GKL's order, so lanes never mix and the vector width cannot move a bit. `FUSED`
+/// picks the AVX-512 build. Every cell is twice GKL's ([`flush`]).
+#[inline(always)]
+fn row_cells<T: Real, const N: usize, const FUSED: bool>(
+    row: &Row<T, N>,
+    hap: &[u8],
+    prev: &[Cell<T, N>],
+    cur: &mut [Cell<T, N>],
+) {
+    let zero = [T::ZERO; N];
+    // The left and diagonal cells are carried in registers, off the store-to-load path.
+    let (mut diag, mut left) = (prev[0], cur[0]);
+    for ((slot, &up), &code) in cur[1..].iter_mut().zip(&prev[1..]).zip(hap) {
+        let dist = &row.dist[code as usize];
+        let mut cell = Cell {
+            m: zero,
+            x: zero,
+            y: zero,
+        };
+        // One index across every lane array keeps the body a plain lane-wise loop.
+        #[allow(clippy::needless_range_loop)]
+        for l in 0..N {
+            // `a·b + c`, rounded once or twice, then flushed as x86 would.
+            let fused = |a: T, b: T, c: T| flush(a.fused(b, c));
+            let mul = |a: T, b: T| flush(a * b);
+            if FUSED {
+                let t = mul(diag.m[l], row.mm[l]);
+                let t = fused(diag.x[l], row.gapm[l], t);
+                let t = fused(diag.y[l], row.gapm[l], t);
+                cell.m[l] = mul(t, dist[l]);
+                let t = mul(up.m[l], row.mx[l]);
+                cell.x[l] = fused(up.x[l], row.xx[l], t);
+                let t = mul(left.m[l], row.my[l]);
+                cell.y[l] = fused(left.y[l], row.yy[l], t);
+            } else {
+                let t = mul(diag.m[l], row.mm[l]) + mul(diag.x[l], row.gapm[l]);
+                let t = t + mul(diag.y[l], row.gapm[l]);
+                cell.m[l] = mul(t, dist[l]);
+                cell.x[l] = mul(up.m[l], row.mx[l]) + mul(up.x[l], row.xx[l]);
+                cell.y[l] = mul(left.m[l], row.my[l]) + mul(left.y[l], row.yy[l]);
+            }
+        }
+        *slot = cell;
+        (diag, left) = (up, cell);
+    }
+}
+
+/// `compute_full_prob` for up to `N` reads (one per lane) against every haplotype of `plan`, into
+/// `out[a * reads.len() + lane]`. The rows are built once; each haplotype resumes from its shared
+/// prefix ([`Plan`]), and its last-row sums are GKL's left folds, split at the snapshot.
 #[inline(always)]
 fn full_prob<T: Real, const N: usize, const FUSED: bool>(
     tables: &Tables<T>,
-    haplotype: &[u8],
+    plan: &Plan,
     reads: &[&HmmRead<'_>],
     out: &mut [T],
 ) {
-    let width = haplotype.len();
-    let hap: Vec<u8> = haplotype.iter().map(|&b| code(b)).collect();
     let rows = rows::<T, N>(tables, reads);
     let zero = [T::ZERO; N];
-    let initial_y = tables.initial / T::from_len(width) * T::TWO;
-    let mut prev = vec![
-        Cell {
-            m: zero,
-            x: zero,
+    let empty = Cell {
+        m: zero,
+        x: zero,
+        y: zero,
+    };
+    let snapshot = |cells: usize| Snapshot {
+        cells: vec![empty; cells],
+        sum_m: zero,
+        sum_x: zero,
+    };
+    // Only a position that resumes needs one.
+    let mut snapshots: Vec<Snapshot<T, N>> = plan
+        .start
+        .iter()
+        .map(|&start| snapshot(if start > 0 { rows.len() + 1 } else { 0 }))
+        .collect();
+    let widest = plan.codes.iter().map(Vec::len).max().unwrap_or(0) + 1;
+    let (mut prev_cells, mut cur_cells) = (vec![empty; widest], vec![empty; widest]);
+    for (k, &a) in plan.order.iter().enumerate() {
+        let hap = &plan.codes[a][..];
+        let width = hap.len();
+        let (start, saves) = (plan.start[k], &plan.saves[k]);
+        let restore = std::mem::replace(&mut snapshots[k], snapshot(0));
+        // A later haplotype resuming at this one's own start takes the snapshot this one was given.
+        for &later in saves {
+            if plan.start[later] == start {
+                let to = &mut snapshots[later];
+                to.cells.copy_from_slice(&restore.cells);
+                (to.sum_m, to.sum_x) = (restore.sum_m, restore.sum_x);
+            }
+        }
+        let initial_y = tables.initial / T::from_len(width) * T::TWO;
+        let (mut prev, mut cur) = (&mut prev_cells[..=width], &mut cur_cells[..=width]);
+        prev.fill(Cell {
             y: [initial_y; N],
-        };
-        width + 1
-    ];
-    let mut cur = vec![
-        Cell {
-            m: zero,
-            x: zero,
-            y: zero,
-        };
-        width + 1
-    ];
-    for (k, row) in rows.iter().enumerate() {
-        cur[0] = Cell {
-            m: zero,
-            x: zero,
-            y: zero,
-        };
-        // The left and diagonal cells are carried in registers, off the store-to-load path.
-        let (mut diag, mut left) = (prev[0], cur[0]);
-        for ((slot, &up), &code) in cur[1..].iter_mut().zip(&prev[1..]).zip(&hap) {
-            let dist = &row.dist[code as usize];
-            let mut cell = Cell {
-                m: zero,
-                x: zero,
-                y: zero,
+            ..empty
+        });
+        for (i, row) in rows.iter().enumerate() {
+            cur[start] = if start == 0 {
+                empty
+            } else {
+                restore.cells[i + 1]
             };
-            // One index across every lane array keeps the body a plain lane-wise loop.
-            #[allow(clippy::needless_range_loop)]
-            for l in 0..N {
-                // `a·b + c`, rounded once or twice, then flushed as x86 would.
-                let fused = |a: T, b: T, c: T| flush(a.fused(b, c));
-                let mul = |a: T, b: T| flush(a * b);
-                if FUSED {
-                    let t = mul(diag.m[l], row.mm[l]);
-                    let t = fused(diag.x[l], row.gapm[l], t);
-                    let t = fused(diag.y[l], row.gapm[l], t);
-                    cell.m[l] = mul(t, dist[l]);
-                    let t = mul(up.m[l], row.mx[l]);
-                    cell.x[l] = fused(up.x[l], row.xx[l], t);
-                    let t = mul(left.m[l], row.my[l]);
-                    cell.y[l] = fused(left.y[l], row.yy[l], t);
+            row_cells::<T, N, FUSED>(row, &hap[start..], &prev[start..], &mut cur[start..]);
+            for &later in saves {
+                let column = plan.start[later];
+                if column > start {
+                    snapshots[later].cells[i + 1] = cur[column];
+                }
+            }
+            for (lane, read) in reads.iter().enumerate() {
+                if read.bases.len() != i + 1 {
+                    continue;
+                }
+                let (mut sum_m, mut sum_x) = if start == 0 {
+                    (T::ZERO, T::ZERO)
                 } else {
-                    let t = mul(diag.m[l], row.mm[l]) + mul(diag.x[l], row.gapm[l]);
-                    let t = t + mul(diag.y[l], row.gapm[l]);
-                    cell.m[l] = mul(t, dist[l]);
-                    cell.x[l] = mul(up.m[l], row.mx[l]) + mul(up.x[l], row.xx[l]);
-                    cell.y[l] = mul(left.m[l], row.my[l]) + mul(left.y[l], row.yy[l]);
+                    (restore.sum_m[lane], restore.sum_x[lane])
+                };
+                let mut next = start + 1;
+                let mut add = |cells: &[Cell<T, N>]| {
+                    for cell in cells {
+                        sum_m = sum_m + cell.m[lane];
+                        sum_x = sum_x + cell.x[lane];
+                    }
+                    (sum_m, sum_x)
+                };
+                for &later in saves {
+                    let column = plan.start[later];
+                    if column > start {
+                        let to = &mut snapshots[later];
+                        (to.sum_m[lane], to.sum_x[lane]) = add(&cur[next..=column]);
+                        next = column + 1;
+                    }
                 }
-            }
-            *slot = cell;
-            (diag, left) = (up, cell);
-        }
-        for (lane, read) in reads.iter().enumerate() {
-            if read.bases.len() == k + 1 {
-                let (mut sum_m, mut sum_x) = (T::ZERO, T::ZERO);
-                for cell in &cur[1..] {
-                    sum_m = sum_m + cell.m[lane];
-                    sum_x = sum_x + cell.x[lane];
-                }
+                let (sum_m, sum_x) = add(&cur[next..]);
                 // Halving the doubled sum is exact: it is 0 or at least `2·MIN_POSITIVE`.
-                out[lane] = (sum_m + sum_x) * T::HALF;
+                out[a * reads.len() + lane] = (sum_m + sum_x) * T::HALF;
             }
+            std::mem::swap(&mut prev, &mut cur);
         }
-        std::mem::swap(&mut prev, &mut cur);
+        snapshots[k] = restore;
     }
 }
 
@@ -352,7 +474,7 @@ const LANES: usize = 16;
 #[inline(always)]
 fn pass<T: Real, const FUSED: bool>(
     tables: &Tables<T>,
-    haplotype: &[u8],
+    plan: &Plan,
     reads: &[&HmmRead<'_>],
     out: &mut [T],
 ) {
@@ -360,19 +482,31 @@ fn pass<T: Real, const FUSED: bool>(
     let mut order: Vec<usize> = (0..reads.len()).collect();
     order.sort_by_key(|&r| std::cmp::Reverse(reads[r].bases.len()));
     let sorted: Vec<&HmmRead<'_>> = order.iter().map(|&r| reads[r]).collect();
-    let mut values = vec![T::ZERO; reads.len()];
     // Full passes, then the rest four lanes at a time: the f64 fallback is often one read.
     let full = reads.len() / LANES * LANES;
-    let (wide, narrow) = sorted.split_at(full);
-    let (wide_out, narrow_out) = values.split_at_mut(full);
-    for (group, values) in wide.chunks(LANES).zip(wide_out.chunks_mut(LANES)) {
-        full_prob::<T, LANES, FUSED>(tables, haplotype, group, values);
-    }
-    for (group, values) in narrow.chunks(4).zip(narrow_out.chunks_mut(4)) {
-        full_prob::<T, 4, FUSED>(tables, haplotype, group, values);
-    }
-    for (&r, value) in order.iter().zip(values) {
-        out[r] = value;
+    let haplotypes = plan.codes.len();
+    let mut values = Vec::new();
+    for (first, group) in (0..full)
+        .step_by(LANES)
+        .map(|r| (r, &sorted[r..r + LANES]))
+        .chain(
+            (full..reads.len())
+                .step_by(4)
+                .map(|r| (r, &sorted[r..reads.len().min(r + 4)])),
+        )
+    {
+        values.clear();
+        values.resize(haplotypes * group.len(), T::ZERO);
+        if group.len() == LANES {
+            full_prob::<T, LANES, FUSED>(tables, plan, group, &mut values);
+        } else {
+            full_prob::<T, 4, FUSED>(tables, plan, group, &mut values);
+        }
+        for (a, values) in values.chunks(group.len()).enumerate() {
+            for (lane, &value) in values.iter().enumerate() {
+                out[a * reads.len() + order[first + lane]] = value;
+            }
+        }
     }
 }
 
@@ -404,7 +538,7 @@ fn widest_isa() -> u8 {
 fn dispatch<T: Real>(
     variant: Variant,
     tables: &Tables<T>,
-    haplotype: &[u8],
+    plan: &Plan,
     reads: &[&HmmRead<'_>],
     out: &mut [T],
 ) {
@@ -413,7 +547,7 @@ fn dispatch<T: Real>(
         #[target_feature(enable = "avx2,fma")]
         unsafe fn avx2<T: Real, const FUSED: bool>(
             t: &Tables<T>,
-            h: &[u8],
+            h: &Plan,
             r: &[&HmmRead<'_>],
             o: &mut [T],
         ) {
@@ -423,7 +557,7 @@ fn dispatch<T: Real>(
         #[target_feature(enable = "avx512f")]
         unsafe fn avx512<T: Real, const FUSED: bool>(
             t: &Tables<T>,
-            h: &[u8],
+            h: &Plan,
             r: &[&HmmRead<'_>],
             o: &mut [T],
         ) {
@@ -434,8 +568,8 @@ fn dispatch<T: Real>(
             // SAFETY: the feature was detected on this host.
             return unsafe {
                 match variant {
-                    Variant::Avx2 => avx512::<T, false>(tables, haplotype, reads, out),
-                    Variant::Avx512 => avx512::<T, true>(tables, haplotype, reads, out),
+                    Variant::Avx2 => avx512::<T, false>(tables, plan, reads, out),
+                    Variant::Avx512 => avx512::<T, true>(tables, plan, reads, out),
                 }
             };
         }
@@ -446,15 +580,15 @@ fn dispatch<T: Real>(
             // SAFETY: both features were detected on this host.
             return unsafe {
                 match variant {
-                    Variant::Avx2 => avx2::<T, false>(tables, haplotype, reads, out),
-                    Variant::Avx512 => avx2::<T, true>(tables, haplotype, reads, out),
+                    Variant::Avx2 => avx2::<T, false>(tables, plan, reads, out),
+                    Variant::Avx512 => avx2::<T, true>(tables, plan, reads, out),
                 }
             };
         }
     }
     match variant {
-        Variant::Avx2 => pass::<T, false>(tables, haplotype, reads, out),
-        Variant::Avx512 => pass::<T, true>(tables, haplotype, reads, out),
+        Variant::Avx2 => pass::<T, false>(tables, plan, reads, out),
+        Variant::Avx512 => pass::<T, true>(tables, plan, reads, out),
     }
 }
 
@@ -467,24 +601,60 @@ pub fn reads_likelihoods_given_haplotype_log10(
     reads: &[HmmRead<'_>],
     out: &mut [f64],
 ) {
+    reads_likelihoods_given_haplotypes_log10(variant, use_double, &[haplotype], reads, out);
+}
+
+/// [`reads_likelihoods_given_haplotype_log10`] for every haplotype, into
+/// `out[a * reads.len() + r]`, the same bits, haplotypes sharing a prefix sharing its cells.
+///
+/// # Panics
+///
+/// Unless `out` holds one answer per read and haplotype.
+pub fn reads_likelihoods_given_haplotypes_log10(
+    variant: Variant,
+    use_double: bool,
+    haplotypes: &[&[u8]],
+    reads: &[HmmRead<'_>],
+    out: &mut [f64],
+) {
+    assert_eq!(
+        out.len(),
+        haplotypes.len() * reads.len(),
+        "one answer per read and haplotype"
+    );
     let all: Vec<&HmmRead<'_>> = reads.iter().collect();
-    let mut single = vec![0.0f32; reads.len()];
-    if !use_double {
-        dispatch(variant, &F32, haplotype, &all, &mut single);
-    }
-    let fallback: Vec<usize> = (0..reads.len())
-        .filter(|&r| use_double || single[r] < MIN_ACCEPTED)
-        .collect();
-    let mut double = vec![0.0f64; fallback.len()];
-    let again: Vec<&HmmRead<'_>> = fallback.iter().map(|&r| &reads[r]).collect();
-    dispatch(variant, &F64, haplotype, &again, &mut double);
-    for (r, value) in single.iter().enumerate() {
-        if !use_double && *value >= MIN_ACCEPTED {
-            out[r] = (glibc::log10f(*value) - LOG10_INITIAL_F32) as f64;
+    if use_double {
+        let mut double = vec![0.0f64; out.len()];
+        dispatch(variant, &F64, &Plan::new(haplotypes), &all, &mut double);
+        for (o, value) in out.iter_mut().zip(double) {
+            *o = log10_or_minus_infinity(value) - LOG10_INITIAL_F64;
         }
+        return;
     }
-    for (&r, value) in fallback.iter().zip(&double) {
-        out[r] = log10_or_minus_infinity(*value) - LOG10_INITIAL_F64;
+    let mut single = vec![0.0f32; out.len()];
+    dispatch(variant, &F32, &Plan::new(haplotypes), &all, &mut single);
+    // The f64 fallback, per haplotype: what GKL does pair by pair.
+    for ((haplotype, single), out) in haplotypes
+        .iter()
+        .zip(single.chunks(reads.len().max(1)))
+        .zip(out.chunks_mut(reads.len().max(1)))
+    {
+        let fallback: Vec<usize> = (0..reads.len())
+            .filter(|&r| single[r] < MIN_ACCEPTED)
+            .collect();
+        let again: Vec<&HmmRead<'_>> = fallback.iter().map(|&r| &reads[r]).collect();
+        let mut double = vec![0.0f64; fallback.len()];
+        if !again.is_empty() {
+            dispatch(variant, &F64, &Plan::new(&[haplotype]), &again, &mut double);
+        }
+        for (r, value) in single.iter().enumerate() {
+            if *value >= MIN_ACCEPTED {
+                out[r] = (glibc::log10f(*value) - LOG10_INITIAL_F32) as f64;
+            }
+        }
+        for (&r, value) in fallback.iter().zip(&double) {
+            out[r] = log10_or_minus_infinity(*value) - LOG10_INITIAL_F64;
+        }
     }
 }
 
@@ -500,18 +670,19 @@ pub fn full_prob_pair(
 ) -> (f32, f64) {
     let (mut single, mut double) = ([0.0f32], [0.0f64]);
     let reads = [read];
+    let plan = Plan::new(&[haplotype]);
     match (scalar, variant) {
         (true, Variant::Avx2) => {
-            full_prob::<f32, 1, false>(&F32, haplotype, &reads, &mut single);
-            full_prob::<f64, 1, false>(&F64, haplotype, &reads, &mut double);
+            full_prob::<f32, 1, false>(&F32, &plan, &reads, &mut single);
+            full_prob::<f64, 1, false>(&F64, &plan, &reads, &mut double);
         }
         (true, Variant::Avx512) => {
-            full_prob::<f32, 1, true>(&F32, haplotype, &reads, &mut single);
-            full_prob::<f64, 1, true>(&F64, haplotype, &reads, &mut double);
+            full_prob::<f32, 1, true>(&F32, &plan, &reads, &mut single);
+            full_prob::<f64, 1, true>(&F64, &plan, &reads, &mut double);
         }
         (false, _) => {
-            dispatch(variant, &F32, haplotype, &reads, &mut single);
-            dispatch(variant, &F64, haplotype, &reads, &mut double);
+            dispatch(variant, &F32, &plan, &reads, &mut single);
+            dispatch(variant, &F64, &plan, &reads, &mut double);
         }
     }
     (single[0], double[0])
@@ -528,7 +699,7 @@ fn log10_or_minus_infinity(value: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{flush, Real};
+    use super::*;
 
     /// 2^e, exactly, for a normal exponent.
     fn pow2(e: i32) -> f64 {
@@ -573,5 +744,34 @@ mod tests {
             product(f64::from_bits(0x7fb0_0000_0000_0000), 1.0).to_bits(),
             0x7fb0_0000_0000_0000
         );
+    }
+
+    /// A resume from a position that is not the one before, a duplicate, and a shorter haplotype
+    /// that shares nothing; the answers are the one-haplotype ones.
+    #[test]
+    fn haplotypes_resume_from_their_shared_prefix() {
+        let haplotypes: [&[u8]; 5] = [b"ACGTTA", b"ACGATA", b"ACTTTA", b"ACGTTA", b"AC"];
+        let plan = Plan::new(&haplotypes);
+        assert_eq!(plan.order, [4, 1, 0, 3, 2]);
+        assert_eq!(plan.start, [0, 0, 3, 6, 2]);
+        assert_eq!(plan.saves, [vec![], vec![4, 2], vec![3], vec![], vec![]]);
+        let q = [30u8, 20, 40, 35, 25, 30];
+        let read = |bases: &'static [u8]| HmmRead {
+            bases,
+            quals: &q[..bases.len()],
+            insertion_quals: &[45; 6][..bases.len()],
+            deletion_quals: &[45; 6][..bases.len()],
+            gap_continuation: &[10; 6][..bases.len()],
+        };
+        let reads = [read(b"ACGTT"), read(b"CTTTA"), read(b"GAT")];
+        for variant in [Variant::Avx2, Variant::Avx512] {
+            let mut all = vec![0.0; haplotypes.len() * reads.len()];
+            reads_likelihoods_given_haplotypes_log10(variant, false, &haplotypes, &reads, &mut all);
+            for (h, shared) in haplotypes.iter().zip(all.chunks(reads.len())) {
+                let mut one = vec![0.0; reads.len()];
+                reads_likelihoods_given_haplotype_log10(variant, false, h, &reads, &mut one);
+                assert_eq!(shared, one);
+            }
+        }
     }
 }
