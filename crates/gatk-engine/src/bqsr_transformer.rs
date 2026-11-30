@@ -539,7 +539,7 @@ impl<'a> BqsrReadTransformer<'a> {
 }
 
 fn has_tag(read: &BamRecord, name: &[u8; 2]) -> bool {
-    read.tags.iter().any(|(tag, _)| tag.name() == *name)
+    read.tags.contains(htsjdk_bam::tag::Tag::new(name))
 }
 
 fn read_group_attribute(read: &BamRecord) -> Option<String> {
@@ -570,8 +570,13 @@ fn set_tag(read: &mut BamRecord, name: &[u8; 2], value: &str) {
     );
 }
 
+/// Only a tag the read holds: removing one decodes the list, and a read with its list made is
+/// written with every tag encoded again.
 fn clear_tag(read: &mut BamRecord, name: &[u8; 2]) {
-    read.tags.remove(htsjdk_bam::tag::Tag::new(name));
+    let tag = htsjdk_bam::tag::Tag::new(name);
+    if read.tags.contains(tag) {
+        read.tags.remove(tag);
+    }
 }
 
 /// `QualityUtils.MAX_SAM_QUAL_SCORE`, re-exported so a reader of this module sees the ceiling the
