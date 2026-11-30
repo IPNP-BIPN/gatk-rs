@@ -23114,7 +23114,8 @@ fn donor_header(donor: &str) -> Result<SamHeader, Thrown> {
 
 /// `SVCluster`: SV records grouped by the canonical linkage and each group written as one record.
 ///
-/// Which records group is [`gatk_tools::sv_cluster`], what a group is written as
+/// Which records group is [`gatk_tools::sv_cluster`], streamed by
+/// [`gatk_tools::sv_cluster_engine`], what a group is written as
 /// [`gatk_tools::sv_collapser`], and both conversions [`gatk_tools::sv_call_record`]. The runner is
 /// `SVClusterWalker` around them:
 ///
@@ -23125,37 +23126,26 @@ fn donor_header(donor: &str) -> Result<SamHeader, Thrown> {
 ///   alleles, or no-calls under `--default-no-call`;
 /// * **`--fast-mode` keeps only the carriers' genotypes** of a record that is not a CNV;
 /// * **`--flag-field-logic` is declared and never read**: the factory builds the collapser with `OR`;
-/// * **the output is sorted by contig and start**, stably, and each record renamed
-///   `<prefix><8 hex digits>` in the order it was built when `--variant-prefix` is given.
+/// * **the output is sorted by contig and start**, stably, so two records at one start keep the
+///   order the engine closed their clusters in, and each record is renamed
+///   `<prefix><8 hex digits>` in that order when `--variant-prefix` is given.
 ///
 /// `DEFRAGMENT_CNV` is another linkage and another collapser configuration, and is the port's
-/// limitation here. A failure inside `apply` is the walker's `GATKException`; a collapse is placed
-/// at the end of its contig rather than at the record that completed it, which only a refused
-/// collapse can observe.
+/// limitation here. A failure inside `apply` is the walker's `GATKException`, a collapse included:
+/// a cluster is collapsed inside `apply` of the record that closed it, and at the end only by the
+/// final flush.
 pub fn sv_cluster(parser: &Parser) -> Outcome {
-    let mut walker = SvClusterWalker::start(parser, "SVCluster", Vec::new())?;
-    let linkage = sv_cluster_linkage(parser);
-    let records = walker.records.clone();
-    let mut members: Vec<gatk_tools::sv_collapser::Member> = Vec::new();
-    let mut current: Option<String> = None;
-    for (input, record) in &records {
-        walker.input.clone_from(input);
-        let member = match walker.member(record) {
-            Ok(member) => member,
-            Err(error) => return walker.refuse(error),
-        };
-        if current.as_deref() != Some(member.call.contig_a.as_str()) {
-            if let Err(error) = walker.cluster_and_build(&mut members, &linkage) {
-                return walker.refuse(error);
-            }
-            current = Some(member.call.contig_a.clone());
-        }
-        members.push(member);
-    }
-    if let Some(failure) = walker.failure.take() {
-        return walker.refuse(failure);
-    }
-    if let Err(error) = walker.cluster_and_build(&mut members, &linkage) {
+    SvClusterWalker::streamed_or_whole(parser, sv_cluster_run)
+}
+
+fn sv_cluster_run(parser: &Parser, stream: bool) -> Outcome {
+    let mut walker = SvClusterWalker::start(parser, "SVCluster", Vec::new(), stream)?;
+    let mut engine = walker.engine(sv_cluster_linkage(parser));
+    let traversed = walker.traverse(|walker, record| {
+        let member = walker.member(&record)?;
+        walker.add_and_build(&mut engine, member, &record)
+    });
+    if let Err(error) = traversed.and_then(|()| walker.build_all(engine.flush())) {
         return walker.refuse(error);
     }
     walker.finish()?;
@@ -23177,9 +23167,13 @@ pub fn sv_cluster(parser: &Parser) -> Outcome {
 ///   and `STRAT` `default`;
 /// * **a matched record carries `STRAT` into its cluster**, whose representative writes it.
 ///
-/// Each stratum's engine flushes at a new contig of its own, and the engines are flushed at the end
-/// in the `HashMap` order the strata already have.
+/// Each stratum's engine closes its clusters as `SVCluster`'s does, at a new contig of its own
+/// included, and the engines are flushed at the end in the `HashMap` order the strata already have.
 pub fn grouped_sv_cluster(parser: &Parser) -> Outcome {
+    SvClusterWalker::streamed_or_whole(parser, grouped_sv_cluster_run)
+}
+
+fn grouped_sv_cluster_run(parser: &Parser, stream: bool) -> Outcome {
     use gatk_tools::grouped_sv_cluster as grouped;
     use htsjdk_vcf::variant::Value;
 
@@ -23192,7 +23186,7 @@ pub fn grouped_sv_cluster(parser: &Parser) -> Outcome {
         description: "Stratum ID".to_string(),
         extra: Vec::new(),
     };
-    let mut walker = SvClusterWalker::start(parser, "GroupedSVCluster", vec![strat_line])?;
+    let mut walker = SvClusterWalker::start(parser, "GroupedSVCluster", vec![strat_line], stream)?;
     let config = argument(parser, "stratify-config").ok_or_else(|| {
         Thrown::command_line(
             "Argument stratify-config was missing: Argument 'stratify-config' is required",
@@ -23223,30 +23217,22 @@ pub fn grouped_sv_cluster(parser: &Parser) -> Outcome {
         return walker.refuse(illegal_state(error.message()));
     }
     let enable_cnv = flag(parser, "enable-cnv");
-    let mut buckets: Vec<(
-        String,
-        Option<String>,
-        Vec<gatk_tools::sv_collapser::Member>,
-    )> = engine
+    let mut buckets: Vec<(String, gatk_tools::sv_cluster_engine::Engine<_>)> = engine
         .strata
         .iter()
-        .map(|stratum| (stratum.name.clone(), None, Vec::new()))
+        .map(|stratum| {
+            let parameters = engines.get(&stratum.name).expect("a validated group");
+            let linkage = grouped::linkage_for(parameters, enable_cnv);
+            (stratum.name.clone(), walker.engine(linkage))
+        })
         .collect();
-    let linkage_of = |name: &str| {
-        grouped::linkage_for(engines.get(name).expect("a validated group"), enable_cnv)
-    };
 
-    let records = walker.records.clone();
-    for (input, record) in &records {
-        walker.input.clone_from(input);
-        let mut member = match walker.member(record) {
-            Ok(member) => member,
-            Err(error) => return walker.refuse(error),
-        };
-        let matches = match engine.matches(&member.call.stratify_record(), thresholds) {
-            Ok(matches) => matches,
-            Err(_) => return walker.refuse(walker.wrapped(record, true)),
-        };
+    let traversed = walker.traverse(|walker, record| {
+        let record = &record;
+        let mut member = walker.member(record)?;
+        let matches = engine
+            .matches(&member.call.stratify_record(), thresholds)
+            .map_err(|_| walker.wrapped(record, true))?;
         let set = |member: &mut gatk_tools::sv_collapser::Member, key: &str, value: Value| {
             member.call.attributes.retain(|(name, _)| name != key);
             member.call.attributes.push((key.to_string(), value));
@@ -23266,15 +23252,12 @@ pub fn grouped_sv_cluster(parser: &Parser) -> Outcome {
                         gatk_tools::sv_stratify::DEFAULT_STRATUM.to_string(),
                     )]),
                 );
-                let built = walker.build(
+                walker.build(
                     member.call,
                     member.alleles,
                     member.genotypes,
                     &member.filters,
-                );
-                if let Err(error) = built {
-                    return walker.refuse(error);
-                }
+                )
             }
             1 => {
                 let name = matches[0].name.clone();
@@ -23285,22 +23268,15 @@ pub fn grouped_sv_cluster(parser: &Parser) -> Outcome {
                 );
                 let bucket = buckets
                     .iter_mut()
-                    .find(|(stratum, _, _)| *stratum == name)
+                    .find(|(stratum, _)| *stratum == name)
                     .expect("a bucket per stratum");
-                if bucket.1.as_deref() != Some(member.call.contig_a.as_str()) {
-                    let flushed = walker.cluster_and_build(&mut bucket.2, &linkage_of(&name));
-                    if let Err(error) = flushed {
-                        return walker.refuse(error);
-                    }
-                    bucket.1 = Some(member.call.contig_a.clone());
-                }
-                bucket.2.push(member);
+                walker.add_and_build(&mut bucket.1, member, record)
             }
-            _ => return walker.refuse(walker.wrapped(record, true)),
+            _ => Err(walker.wrapped(record, true)),
         }
-    }
-    if let Some(failure) = walker.failure.take() {
-        return walker.refuse(failure);
+    });
+    if let Err(error) = traversed {
+        return walker.refuse(error);
     }
     // `onTraversalSuccess` flushes `clusterEngineMap.values()`: a HashMap filled in the clustering
     // configuration's order, not the stratification engine's, and the IDs are handed out in it.
@@ -23315,11 +23291,10 @@ pub fn grouped_sv_cluster(parser: &Parser) -> Outcome {
         .collect();
     let order = gatk_engine::java_hash::hash_map_order(&hashed).expect("a hashable stratum set");
     for flushed in order {
-        let Some((name, _, members)) = buckets.iter_mut().find(|(name, _, _)| *name == flushed)
-        else {
+        let Some((_, engine)) = buckets.iter_mut().find(|(name, _)| *name == flushed) else {
             continue;
         };
-        if let Err(error) = walker.cluster_and_build(members, &linkage_of(name)) {
+        if let Err(error) = walker.build_all(engine.flush()) {
             return walker.refuse(error);
         }
     }
@@ -23424,10 +23399,11 @@ struct SvClusterWalker<'p> {
     parser: &'p Parser,
     /// The name of the input the record in `apply` came from.
     input: String,
-    /// The merged records, each with its input's name.
-    records: Vec<(String, htsjdk_vcf::variant::VariantContext)>,
-    /// The merge's refusal, after the records it handed out.
-    failure: Option<Thrown>,
+    /// The driving variants, until [`Self::traverse`] walks them.
+    driving: Option<multi_variant::DrivingVariants>,
+    /// Each input's records left in its file, when they are read as the traversal needs them.
+    readers: Option<Vec<(crate::vcf_stream::LineReader, usize)>>,
+    intervals: Option<Vec<gatk_engine::interval::SimpleInterval>>,
     output: String,
     algorithm: gatk_tools::sv_cluster::Algorithm,
     breakpoints: gatk_tools::sv_collapser::BreakpointSummary,
@@ -23443,15 +23419,40 @@ struct SvClusterWalker<'p> {
     ploidies: PloidyTable,
     header: htsjdk_vcf::header::VcfHeader,
     has_cn_format: bool,
-    built: Vec<htsjdk_vcf::variant::VariantContext>,
+    /// The header the records are encoded under: `--sites-only-vcf-output` drops its samples.
+    written: htsjdk_vcf::header::VcfHeader,
+    /// Each record built, as its contig's index, its start, and its line, or the record itself
+    /// when it cannot be encoded, so that the refusal waits for its place in the sorted write.
+    built: Vec<(
+        usize,
+        i64,
+        Result<String, htsjdk_vcf::variant::VariantContext>,
+    )>,
+    /// Records built and not yet encoded, encoded a batch at a time under one encoder.
+    pending: Vec<htsjdk_vcf::variant::VariantContext>,
 }
 
+/// What a streamed traversal answers when it stops: the run starts again with its inputs read
+/// whole, so whatever stopped it is refused in the reference's order and its output rewritten.
+const SV_CLUSTER_RESTART: &str = "gatk_rs::SvClusterRestart";
+
 impl<'p> SvClusterWalker<'p> {
+    /// `run` with the driving variants read as the traversal needs them, and again with them read
+    /// whole if that run refuses anything at all: the whole read is the one whose refusals are the
+    /// reference's, and a refused run is rare enough to read twice.
+    fn streamed_or_whole(parser: &Parser, run: fn(&Parser, bool) -> Outcome) -> Outcome {
+        match run(parser, true) {
+            Err(_) => run(parser, false),
+            done => done,
+        }
+    }
+
     /// The walker's startup and `onTraversalStart`, with `extra` header lines the subclass adds.
     fn start(
         parser: &'p Parser,
         tool: &str,
         extra: Vec<htsjdk_vcf::header::HeaderLine>,
+        stream: bool,
     ) -> Result<Self, Thrown> {
         use gatk_tools::sv_collapser as collapser;
         use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType};
@@ -23463,11 +23464,22 @@ impl<'p> SvClusterWalker<'p> {
                 "Argument variant was missing: Argument 'variant' is required",
             ));
         }
-        let driving = multi_variant::open(
-            inputs,
-            !flag(parser, "disable-sequence-dictionary-validation"),
-        )?;
+        let cross_validate = !flag(parser, "disable-sequence-dictionary-validation");
+        let restart = || Thrown::non_user(SV_CLUSTER_RESTART, "the streamed traversal stopped");
+        let (driving, readers) = if stream {
+            let (driving, readers) =
+                multi_variant::open_streamed(inputs, cross_validate).ok_or_else(restart)?;
+            (driving, Some(readers))
+        } else {
+            (multi_variant::open(inputs, cross_validate)?, None)
+        };
         let VariantWalkerStart { intervals, .. } = driving.startup(parser)?;
+        // Only a traversal with no `-L` is streamed.
+        if readers.is_some()
+            && gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref()).is_some()
+        {
+            return Err(restart());
+        }
         let output = argument(parser, "output").ok_or_else(|| {
             Thrown::command_line("Argument output was missing: Argument 'output' is required")
         })?;
@@ -23602,21 +23614,14 @@ impl<'p> SvClusterWalker<'p> {
         let has_cn_format = header.lines.iter().any(|line| {
             matches!(line, HeaderLine::Compound { key, id, .. } if key == "FORMAT" && id == "CN")
         });
-        let (merged, failure) = driving.merged(intervals.as_deref())?;
-        let records = merged
-            .into_iter()
-            .map(|(input, record)| {
-                (
-                    driving.inputs[input].input.name().to_string(),
-                    record.clone(),
-                )
-            })
-            .collect();
+        let mut written = header.clone();
+        apply_sites_only(parser, &mut written, &mut []);
         Ok(SvClusterWalker {
             parser,
             input: String::new(),
-            records,
-            failure,
+            driving: Some(driving),
+            readers,
+            intervals,
             output,
             algorithm,
             breakpoints,
@@ -23632,8 +23637,40 @@ impl<'p> SvClusterWalker<'p> {
             ploidies,
             header,
             has_cn_format,
+            written,
             built: Vec::new(),
+            pending: Vec::new(),
         })
+    }
+
+    /// `MultiVariantWalker.traverse`: each record the merge hands out, given to `apply` with its
+    /// input's name in [`Self::input`], then the merge's own refusal if it stopped early.
+    fn traverse(
+        &mut self,
+        mut apply: impl FnMut(&mut Self, htsjdk_vcf::variant::VariantContext) -> Result<(), Thrown>,
+    ) -> Result<(), Thrown> {
+        let driving = self.driving.take().expect("one traversal");
+        let names: Vec<String> = driving
+            .inputs
+            .iter()
+            .map(|input| input.input.name().to_string())
+            .collect();
+        if let Some(readers) = self.readers.take() {
+            for item in driving.stream(readers) {
+                let (input, record) = item.map_err(|_| {
+                    Thrown::non_user(SV_CLUSTER_RESTART, "the streamed traversal stopped")
+                })?;
+                self.input.clone_from(&names[input]);
+                apply(self, record)?;
+            }
+            return Ok(());
+        }
+        let (order, failure) = driving.merged(self.intervals.as_deref())?;
+        for (input, record) in order {
+            self.input.clone_from(&names[input]);
+            apply(self, record.clone())?;
+        }
+        failure.map_or(Ok(()), Err)
     }
 
     /// The traversal's `GATKException` for a record `apply` failed on. `create` decodes the
@@ -23685,60 +23722,52 @@ impl<'p> SvClusterWalker<'p> {
         })
     }
 
-    /// One engine's items clustered and collapsed, each group built as it comes out.
-    ///
-    /// The engine flushes at a new contig; a collapse is placed there rather than at the record
-    /// that completed its cluster, which only a refused collapse can observe.
-    fn cluster_and_build(
+    /// The run's engine over `linkage`, the walker's algorithm and dictionary.
+    fn engine(
+        &self,
+        linkage: gatk_tools::sv_cluster::Linkage,
+    ) -> gatk_tools::sv_cluster_engine::Engine<gatk_tools::sv_cluster_engine::CanonicalLinkage>
+    {
+        use gatk_tools::sv_cluster_engine as engine;
+        let clustering = match self.algorithm {
+            gatk_tools::sv_cluster::Algorithm::SingleLinkage => {
+                engine::ClusteringType::SingleLinkage
+            }
+            gatk_tools::sv_cluster::Algorithm::MaxClique => engine::ClusteringType::MaxClique,
+        };
+        engine::Engine::new(
+            clustering,
+            engine::CanonicalLinkage {
+                dictionary: self.sequences.clone(),
+                linkage,
+            },
+        )
+    }
+
+    /// `applyRecord`'s `addAndFlush`, each cluster it closes collapsed and built there, so that a
+    /// refusal is the traversal's wrapped one at `record`.
+    fn add_and_build(
         &mut self,
-        members: &mut Vec<gatk_tools::sv_collapser::Member>,
-        linkage: &gatk_tools::sv_cluster::Linkage,
+        engine: &mut gatk_tools::sv_cluster_engine::Engine<
+            gatk_tools::sv_cluster_engine::CanonicalLinkage,
+        >,
+        member: gatk_tools::sv_collapser::Member,
+        record: &htsjdk_vcf::variant::VariantContext,
+    ) -> Result<(), Thrown> {
+        let groups = engine
+            .add_and_flush(member)
+            .map_err(|_| self.wrapped(record, true))?;
+        self.build_all(groups)
+            .map_err(|_| self.wrapped(record, true))
+    }
+
+    /// Each group collapsed and built, in the order the engine closed them.
+    fn build_all(
+        &mut self,
+        groups: Vec<Vec<gatk_tools::sv_collapser::Member>>,
     ) -> Result<(), Thrown> {
         use gatk_tools::sv_collapser as collapser;
-        let needs_carriers = linkage.depth.sample_overlap > 0.0
-            || linkage.mixed.sample_overlap > 0.0
-            || linkage.pesr.sample_overlap > 0.0;
-        let calls: Vec<gatk_tools::sv_cluster::CallRecord> = members
-            .iter()
-            .map(|member| {
-                let carriers = if needs_carriers {
-                    let has_alt = member
-                        .alleles
-                        .iter()
-                        .any(|a| !a.is_no_call() && !a.is_reference());
-                    member
-                        .genotypes
-                        .iter()
-                        .filter(|g| {
-                            collapser::is_carrier(member.call.sv_type, has_alt, g).unwrap_or(false)
-                        })
-                        .map(|g| g.sample_name.clone())
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                gatk_tools::sv_cluster::CallRecord {
-                    id: member.call.id.clone(),
-                    sv_type: member.call.sv_type,
-                    contig_a: member.call.contig_a.clone(),
-                    position_a: member.call.position_a,
-                    contig_b: member.call.contig_b.clone(),
-                    position_b: member.call.position_b,
-                    strand_a: member.call.strand_a,
-                    strand_b: member.call.strand_b,
-                    length: member.call.length,
-                    algorithms: member.call.algorithms.clone(),
-                    carriers,
-                    cpx_subtype: member.call.cpx_subtype.clone(),
-                    cpx_intervals: member.call.cpx_intervals.clone(),
-                }
-            })
-            .collect();
-        for cluster in gatk_tools::sv_cluster::cluster_indices(&calls, linkage, self.algorithm) {
-            let group: Vec<collapser::Member> = cluster
-                .iter()
-                .map(|index| members[*index].clone())
-                .collect();
+        for group in groups {
             let reference = &mut self.reference;
             let collapsed = collapser::collapse(
                 &group,
@@ -23760,7 +23789,6 @@ impl<'p> SvClusterWalker<'p> {
                 &collapsed.filters,
             )?;
         }
-        members.clear();
         Ok(())
     }
 
@@ -23812,39 +23840,76 @@ impl<'p> SvClusterWalker<'p> {
             call.attributes
                 .retain(|(key, _)| key != gatk_tools::sv_collapser::CLUSTER_MEMBER_IDS_KEY);
         }
-        self.built.push(gatk_tools::sv_call_record::to_variant(
+        self.pending.push(gatk_tools::sv_call_record::to_variant(
             &call, alleles, genotypes, filters,
         ));
+        if self.pending.len() >= 1024 {
+            self.encode_pending();
+        }
         Ok(())
+    }
+
+    /// The pending records encoded, each to its own line, in the order they were built.
+    fn encode_pending(&mut self) {
+        use htsjdk_vcf::encoder::{MissingFields, VcfEncoder};
+        let missing = if flag(self.parser, "lenient") {
+            MissingFields::Allow
+        } else {
+            MissingFields::Refuse
+        };
+        let encoder = VcfEncoder::new(&self.written).with_missing_fields(missing);
+        let mut pending = std::mem::take(&mut self.pending);
+        apply_sites_only(self.parser, &mut self.written.clone(), &mut pending);
+        for record in pending {
+            let contig = self
+                .sequences
+                .iter()
+                .position(|(name, _)| *name == record.contig)
+                .unwrap_or(usize::MAX);
+            let start = record.start;
+            let mut line = String::new();
+            let encoded = match encoder.encode_into(&record, &mut line) {
+                Ok(()) => {
+                    line.push('\n');
+                    Ok(line)
+                }
+                Err(_) => Err(record),
+            };
+            self.built.push((contig, start, encoded));
+        }
     }
 
     /// `closeTool` after a refusal: the writer was opened with its header, and the sorting buffer
     /// is never flushed into it.
     fn refuse(&self, error: Thrown) -> Outcome {
-        self.write(&[])?;
+        self.write(Vec::new())?;
         Err(error)
     }
 
-    fn write(&self, records: &[htsjdk_vcf::variant::VariantContext]) -> Result<(), Thrown> {
+    fn write(&self, mut records: Vec<htsjdk_vcf::variant::VariantContext>) -> Result<(), Thrown> {
         let mut header = self.header.clone();
-        let mut records = records.to_vec();
         apply_sites_only(self.parser, &mut header, &mut records);
         let out = write_vcf_honouring_lenient(self.parser, &header, &records)?;
         write_variant_output(self.parser, &self.output, &out)
     }
 
-    /// `onTraversalSuccess`: the sorting collection, by contig then start, stably.
+    /// `onTraversalSuccess`: the sorting collection, by contig then start, stably. The first
+    /// record in that order the writer refuses is the refusal, and nothing is written.
     fn finish(&mut self) -> Result<(), Thrown> {
-        let sequences = &self.sequences;
-        let index_of = |contig: &str| {
-            sequences
-                .iter()
-                .position(|(name, _)| name == contig)
-                .unwrap_or(usize::MAX)
-        };
+        self.encode_pending();
         let mut built = std::mem::take(&mut self.built);
-        built.sort_by_key(|record| (index_of(&record.contig), record.start));
-        self.write(&built)
+        built.sort_by_key(|(contig, start, _)| (*contig, *start));
+        let mut out = self.written.write();
+        for (_, _, line) in built {
+            match line {
+                Ok(line) => out.push_str(&line),
+                Err(record) => {
+                    write_vcf_honouring_lenient(self.parser, &self.written, &[record])?;
+                    unreachable!("a record the encoder refused once is refused again");
+                }
+            }
+        }
+        write_variant_output(self.parser, &self.output, &out)
     }
 }
 
