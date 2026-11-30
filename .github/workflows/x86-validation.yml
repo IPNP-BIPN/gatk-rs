@@ -30,6 +30,11 @@ env:
   BROAD_IMAGE: broadinstitute/gatk@sha256:7da5cf586e1c463f0c72908f9ac7dec8c29e37912c82d6e7b3c250f27fcb3891
   GATK_SHA256: d093d2693b1626361a413ca59d6d4a0bf968717f280a8fd9ce060b25eb2ed1db
 
+# A new push to a validation branch cancels the run it supersedes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   run:
     name: ${{ matrix.job }}
