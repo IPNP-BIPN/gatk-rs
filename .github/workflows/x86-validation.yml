@@ -125,10 +125,14 @@ jobs:
         run: |
           V=$RUNNER_TEMP/v.txt; G=$OUT/gkl; mkdir -p "$G"
           GKL_VECTORS_OUT=$V cargo test --release -p gatk-engine --test gkl_pairhmm -- --ignored --exact write_vectors
+          # The committed digests, on every host: an AVX-512 host runs the avx512f body, an AVX2 one
+          # the avx2+fma body, arm64 the portable one. The x86 cfg block is linted here too.
+          status=0
+          cargo test --release -p gatk-engine --test gkl_pairhmm 2>&1 | tee "$G/digests.txt" || status=1
           if [ "$(uname -m)" != x86_64 ]; then
-            cargo test --release -p gatk-engine --test gkl_pairhmm
-            exit 0
+            exit $status
           fi
+          cargo clippy --release -p gatk-engine --all-targets -- -D warnings 2>&1 | tee "$G/clippy.txt" || status=1
           jar=$(ls /tmp/gatk-4.7.0.0/gatk-package-4.7.0.0-local.jar 2>/dev/null || true)
           if [ -z "$jar" ]; then
             docker create --name jar "$BROAD_IMAGE" >/dev/null
@@ -140,7 +144,6 @@ jobs:
             kernels="avx avx512"
           fi
           sh tools/gkl-pairhmm/oracle.sh "$jar" "$V" "$G" $kernels
-          status=0
           for k in $kernels; do
             v=avx2; [ $k = avx512 ] && v=avx512
             digests=; [ $k = avx512 ] && digests=$G/avx512.digests
