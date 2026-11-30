@@ -8133,6 +8133,32 @@
       ]
     },
     {
+      "id": "multi-input-reads",
+      "status": "oracle-backed",
+      "title": "More than one --input on a read walker",
+      "harness": "tools/readfilter-conformance",
+      "tools": [
+        "ClipReads",
+        "CountReads"
+      ],
+      "why": "ReadsPathDataSource with several inputs: SamFileHeaderMerger's header (a fresh @HD with GO:none, read groups and programs sorted by id, a colliding id renamed .1, an identical one collapsed, a PP following its program's new id, every input's comments) and MergingSamRecordIterator's records (coordinate order across inputs, each input's unmapped reads last, a tie between equal records broken as its priority queue breaks it, and with a collision every record's RG and PG set again, an undeclared read group dropped so the wellformed filter drops the read). Both input orders, an interval, CountReads, and a program whose PP names no program refused.",
+      "compare": {
+        "mode": "lines"
+      },
+      "expect_rows": 9,
+      "expect_contains": [
+        "out\tab=",
+        "count\tab\t11"
+      ],
+      "cases": [
+        {
+          "dump": "MultiInputReadsDump",
+          "golden": "crates/gatk-tools/tests/data/multi_input_reads.txt.gz",
+          "why": "From GATK 4.7.0.0 locally."
+        }
+      ]
+    },
+    {
       "id": "mutect2-resources",
       "status": "oracle-backed",
       "title": "Mutect2's germline resource and panel of normals, end to end",
