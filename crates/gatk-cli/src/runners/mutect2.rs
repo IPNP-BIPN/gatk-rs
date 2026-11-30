@@ -652,13 +652,13 @@ pub fn mutect2(parser: &Parser) -> Outcome {
         filter_alleles: super::haplotype_caller::allele_filter_arguments(parser),
         default_af,
         germline_resource: match argument(parser, "germline-resource") {
-            Some(path) => resource_records(&path)?,
-            None => Vec::new(),
+            Some(path) => gatk_tools::mutect2::Resource::new(resource_records(&path)?),
+            None => Default::default(),
         },
         max_population_af: double_or(parser, "max-population-af", 0.01),
         panel_of_normals: match argument(parser, "panel-of-normals") {
-            Some(path) => resource_records(&path)?,
-            None => Vec::new(),
+            Some(path) => gatk_tools::mutect2::Resource::new(resource_records(&path)?),
+            None => Default::default(),
         },
         genotype_pon_sites: flag(parser, "genotype-pon-sites"),
         permutect: permutect_datasets(parser, &header, &normal_samples)?.map(std::sync::Mutex::new),
