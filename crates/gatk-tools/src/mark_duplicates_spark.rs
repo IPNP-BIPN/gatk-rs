@@ -874,118 +874,257 @@ pub fn query_name_order(a: &Summary, b: &Summary) -> std::cmp::Ordering {
     }
 }
 
-/// One key's records: `splitByType`, an empty fragment counting only for being there.
-#[derive(Default)]
-struct KeyGroup<'a> {
-    fragments: Vec<Scored<'a>>,
-    pairs: Vec<Scored<'a>>,
-    has_empty_fragment: bool,
+/// One record `transformToDuplicateNames` keys by its starts: a fragment, the placeholder a read
+/// whose mate maps leaves at its own start, or a pair. What the grouping reads off it travels with
+/// it, so it can be grouped in another partition, or another process, than the one that keyed it.
+#[derive(Debug, Clone)]
+pub struct Entry {
+    key: Key,
+    kind: EntryKind,
+    partition: u32,
+    name: String,
+    score: i16,
+    first_reverse: bool,
+    second_reverse: bool,
+    was_flipped: bool,
+    read_group: i32,
+    end: i32,
 }
 
-/// `transformToDuplicateNames`: for each partition, the names that are not duplicates, with what
-/// `mark` reads off each, over the summaries of its mapped reads, which must be grouped by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntryKind {
+    Fragment,
+    EmptyFragment,
+    Pair,
+}
+
+impl Entry {
+    fn of(key: Key, kind: EntryKind, scored: &Scored) -> Entry {
+        Entry {
+            key,
+            kind,
+            partition: scored.partition as u32,
+            name: scored.name.to_string(),
+            score: scored.score,
+            first_reverse: scored.first_reverse,
+            second_reverse: scored.second_reverse,
+            was_flipped: scored.was_flipped,
+            read_group: scored.read_group,
+            end: scored.end,
+        }
+    }
+
+    fn scored(&self) -> Scored<'_> {
+        Scored {
+            partition: self.partition as usize,
+            name: &self.name,
+            score: self.score,
+            first_reverse: self.first_reverse,
+            second_reverse: self.second_reverse,
+            was_flipped: self.was_flipped,
+            read_group: self.read_group,
+            location: Location::NONE,
+            end: self.end,
+        }
+    }
+
+    /// A hash of the key alone, so the entries of one key meet in one partition.
+    pub fn key_hash(&self) -> u64 {
+        let (a, b) = match self.key {
+            Key::Fragment(a) => (a, 0),
+            Key::Pair(a, b) => (a, b),
+        };
+        let mixed = (a as u64 ^ (b as u64).rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        mixed ^ (mixed >> 31)
+    }
+
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        let (tag, a, b) = match self.key {
+            Key::Fragment(a) => (0u8, a, 0),
+            Key::Pair(a, b) => (1u8, a, b),
+        };
+        out.push(tag);
+        out.extend_from_slice(&a.to_le_bytes());
+        out.extend_from_slice(&b.to_le_bytes());
+        out.push(self.kind as u8);
+        out.extend_from_slice(&self.partition.to_le_bytes());
+        out.extend_from_slice(&self.score.to_le_bytes());
+        out.push(
+            u8::from(self.first_reverse)
+                | u8::from(self.second_reverse) << 1
+                | u8::from(self.was_flipped) << 2,
+        );
+        out.extend_from_slice(&self.read_group.to_le_bytes());
+        out.extend_from_slice(&self.end.to_le_bytes());
+        out.extend_from_slice(self.name.as_bytes());
+    }
+
+    pub fn decode(bytes: &[u8]) -> Entry {
+        let i64_at = |at: usize| i64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+        let i32_at = |at: usize| i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        let key = if bytes[0] == 0 {
+            Key::Fragment(i64_at(1))
+        } else {
+            Key::Pair(i64_at(1), i64_at(9))
+        };
+        let kind = match bytes[17] {
+            0 => EntryKind::Fragment,
+            1 => EntryKind::EmptyFragment,
+            _ => EntryKind::Pair,
+        };
+        let flags = bytes[24];
+        Entry {
+            key,
+            kind,
+            partition: i32_at(18) as u32,
+            score: i16::from_le_bytes([bytes[22], bytes[23]]),
+            first_reverse: flags & 1 != 0,
+            second_reverse: flags & 2 != 0,
+            was_flipped: flags & 4 != 0,
+            read_group: i32_at(25),
+            end: i32_at(29),
+            name: String::from_utf8_lossy(&bytes[33..]).into_owned(),
+        }
+    }
+}
+
+/// The keying half of `transformToDuplicateNames` over one partition's mapped reads, which must be
+/// grouped by name: the entries to group by key, and the names answered without grouping.
 ///
-/// `render` prints a partition's reads by their ordinals, for the refusal of a name with more than
-/// two primaries.
-fn names_of_non_duplicates(
-    partitions: &[Vec<Summary>],
-    arguments: &MarkArguments,
-    optical: bool,
+/// `render` prints reads of the partition by their ordinals, for the refusal of a name with more
+/// than two primaries.
+pub fn keyed(
+    partition: usize,
+    reads: &[Summary],
     render: &mut dyn FnMut(usize, &[u64]) -> Vec<String>,
-) -> Result<Vec<HashMap<String, i32>>, TaskFailure> {
-    let mut groups: HashMap<Key, KeyGroup> = HashMap::new();
+) -> Result<(Vec<Entry>, Vec<(usize, String, i32)>), TaskFailure> {
+    let mut entries: Vec<Entry> = Vec::new();
     let mut names: Vec<(usize, String, i32)> = Vec::new();
-    for (partition, reads) in partitions.iter().enumerate() {
-        // `spanByKey`: neighbours by name, so a name that comes back later is another group.
-        for span in reads.chunk_by(|a, b| a.name == b.name) {
-            let mut had_non_primary = None;
-            let mut primaries: Vec<&Summary> = Vec::new();
-            for summary in span {
-                if summary.non_primary {
-                    had_non_primary = Some(summary);
-                    continue;
-                }
-                if let Some(failure) = &summary.failure {
-                    return Err((**failure).clone());
-                }
-                if summary.has_mapped_mate {
-                    let key = Key::Fragment(fragment_key(
-                        summary.unclipped_start,
-                        summary.reverse,
-                        summary.reference_index,
-                        summary.library,
-                    ));
-                    groups.entry(key).or_default().has_empty_fragment = true;
-                } else {
-                    let key = Key::Fragment(fragment_key(
-                        summary.start,
-                        summary.reverse,
-                        summary.reference_index,
-                        summary.library,
-                    ));
-                    groups.entry(key).or_default().fragments.push(Scored {
-                        partition,
-                        name: &summary.name,
-                        score: summary.fragment_score,
-                        first_reverse: summary.reverse,
-                        second_reverse: false,
-                        was_flipped: false,
-                        read_group: -1,
-                        location: Location::NONE,
-                        end: summary.end,
-                    });
-                }
-                primaries.push(summary);
-            }
-            if primaries.is_empty() {
-                if let Some(read) = had_non_primary {
-                    names.push((partition, read.name.to_string(), NO_OPTICAL_MARKER));
-                }
+    // `spanByKey`: neighbours by name, so a name that comes back later is another group.
+    for span in reads.chunk_by(|a, b| a.name == b.name) {
+        let mut had_non_primary = None;
+        let mut primaries: Vec<&Summary> = Vec::new();
+        for summary in span {
+            if summary.non_primary {
+                had_non_primary = Some(summary);
                 continue;
             }
-            if primaries.len() > 2 {
-                let ordinals: Vec<u64> = primaries.iter().map(|summary| summary.ordinal).collect();
-                return Err(early(format!(
-                    "MarkDuplicatesSpark only supports singleton fragments and pairs. We found the \
-                     following group with >2 primary reads: ( {} number of reads). \n{}.",
-                    primaries.len(),
-                    render(partition, &ordinals)
-                        .iter()
-                        .map(|read| format!("indexpair[{partition},{read}]"))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                )));
+            if let Some(failure) = &summary.failure {
+                return Err((**failure).clone());
             }
-            let mates: Vec<&Summary> = primaries
-                .iter()
-                .copied()
-                .filter(|summary| summary.has_mapped_mate)
-                .collect();
-            match mates[..] {
-                [read1, read2] => {
-                    let (key, scored) = new_pair(read1, read2, partition);
-                    groups.entry(key).or_default().pairs.push(scored);
-                }
-                [only] => names.push((partition, only.name.to_string(), NO_OPTICAL_MARKER)),
-                _ => {}
-            }
-        }
-    }
-
-    for group in groups.into_values() {
-        if !group.fragments.is_empty() && !group.has_empty_fragment {
-            if arguments.flow.end_location_significant {
-                handle_fragments_with_end(group.fragments, arguments, &mut names);
+            let (start, kind) = if summary.has_mapped_mate {
+                (summary.unclipped_start, EntryKind::EmptyFragment)
             } else {
-                names.push(handle_fragments(group.fragments, arguments));
-            }
+                (summary.start, EntryKind::Fragment)
+            };
+            let key = Key::Fragment(fragment_key(
+                start,
+                summary.reverse,
+                summary.reference_index,
+                summary.library,
+            ));
+            let scored = Scored {
+                partition,
+                name: &summary.name,
+                score: summary.fragment_score,
+                first_reverse: summary.reverse,
+                second_reverse: false,
+                was_flipped: false,
+                read_group: -1,
+                location: Location::NONE,
+                end: summary.end,
+            };
+            entries.push(Entry::of(key, kind, &scored));
+            primaries.push(summary);
         }
-        if !group.pairs.is_empty() {
-            handle_pairs(group.pairs, arguments, optical, &mut names);
+        if primaries.is_empty() {
+            if let Some(read) = had_non_primary {
+                names.push((partition, read.name.to_string(), NO_OPTICAL_MARKER));
+            }
+            continue;
+        }
+        if primaries.len() > 2 {
+            let ordinals: Vec<u64> = primaries.iter().map(|summary| summary.ordinal).collect();
+            return Err(early(format!(
+                "MarkDuplicatesSpark only supports singleton fragments and pairs. We found the \
+                 following group with >2 primary reads: ( {} number of reads). \n{}.",
+                primaries.len(),
+                render(partition, &ordinals)
+                    .iter()
+                    .map(|read| format!("indexpair[{partition},{read}]"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )));
+        }
+        let mates: Vec<&Summary> = primaries
+            .iter()
+            .copied()
+            .filter(|summary| summary.has_mapped_mate)
+            .collect();
+        match mates[..] {
+            [read1, read2] => {
+                let (key, scored) = new_pair(read1, read2, partition);
+                entries.push(Entry::of(key, EntryKind::Pair, &scored));
+            }
+            [only] => names.push((partition, only.name.to_string(), NO_OPTICAL_MARKER)),
+            _ => {}
         }
     }
+    Ok((entries, names))
+}
 
-    let mut answers: Vec<HashMap<String, i32>> = vec![HashMap::new(); partitions.len()];
+/// The grouping half: `groupByKey` over entries in the order they arrive, then `splitByType` and
+/// the handlers for each key, keys in the order they first arrived. Returns the names each
+/// answers, with the partition each came from.
+pub fn mark_groups(entries: &[Entry], arguments: &MarkArguments) -> Vec<(usize, String, i32)> {
+    let optical = arguments.tagging != Tagging::DontTag;
+    let mut order: Vec<Key> = Vec::new();
+    let mut groups: HashMap<Key, Vec<&Entry>> = HashMap::new();
+    for entry in entries {
+        groups
+            .entry(entry.key)
+            .or_insert_with(|| {
+                order.push(entry.key);
+                Vec::new()
+            })
+            .push(entry);
+    }
+    let mut names = Vec::new();
+    for key in order {
+        let group = &groups[&key];
+        let of = |kind: EntryKind| -> Vec<Scored> {
+            group
+                .iter()
+                .filter(|entry| entry.kind == kind)
+                .map(|entry| entry.scored())
+                .collect()
+        };
+        let fragments = of(EntryKind::Fragment);
+        let pairs = of(EntryKind::Pair);
+        let has_empty = group
+            .iter()
+            .any(|entry| entry.kind == EntryKind::EmptyFragment);
+        if !fragments.is_empty() && !has_empty {
+            if arguments.flow.end_location_significant {
+                handle_fragments_with_end(fragments, arguments, &mut names);
+            } else {
+                names.push(handle_fragments(fragments, arguments));
+            }
+        }
+        if !pairs.is_empty() {
+            handle_pairs(pairs, arguments, optical, &mut names);
+        }
+    }
+    names
+}
+
+/// The answers for `partitions` partitions from the names the grouping gave them, refusing a
+/// name answered twice in one partition.
+fn answers_by_partition(
+    partitions: usize,
+    names: Vec<(usize, String, i32)>,
+) -> Result<Vec<HashMap<String, i32>>, TaskFailure> {
+    let mut answers: Vec<HashMap<String, i32>> = vec![HashMap::new(); partitions];
     for (partition, name, value) in names {
         match answers[partition].entry(name) {
             std::collections::hash_map::Entry::Vacant(entry) => {
@@ -1006,6 +1145,24 @@ fn names_of_non_duplicates(
         }
     }
     Ok(answers)
+}
+
+/// `transformToDuplicateNames`: for each partition, the names that are not duplicates, with what
+/// `mark` reads off each, over the summaries of its mapped reads, which must be grouped by name.
+fn names_of_non_duplicates(
+    partitions: &[Vec<Summary>],
+    arguments: &MarkArguments,
+    render: &mut dyn FnMut(usize, &[u64]) -> Vec<String>,
+) -> Result<Vec<HashMap<String, i32>>, TaskFailure> {
+    let mut entries = Vec::new();
+    let mut names = Vec::new();
+    for (partition, reads) in partitions.iter().enumerate() {
+        let (keyed, answered) = keyed(partition, reads, render)?;
+        entries.extend(keyed);
+        names.extend(answered);
+    }
+    names.extend(mark_groups(&entries, arguments));
+    answers_by_partition(partitions.len(), names)
 }
 
 /// `handleFragments`: the best of them, once the names are parsed.
@@ -1179,15 +1336,26 @@ pub fn answers(
     arguments: &MarkArguments,
     render: &mut dyn FnMut(usize, &[u64]) -> Vec<String>,
 ) -> Result<Answers, TaskFailure> {
-    let optical = arguments.tagging != Tagging::DontTag;
     Ok(Answers {
-        names: names_of_non_duplicates(partitions, arguments, optical, render)?,
+        names: names_of_non_duplicates(partitions, arguments, render)?,
         tagging: arguments.tagging,
         mark_unmapped_mates: !arguments.dont_mark_unmapped_mates,
     })
 }
 
 impl Answers {
+    /// The answers of one partition alone, from the names the grouping gave it.
+    pub fn of_partition(
+        names: impl Iterator<Item = (String, i32)>,
+        arguments: &MarkArguments,
+    ) -> Result<Answers, TaskFailure> {
+        Ok(Answers {
+            names: answers_by_partition(1, names.map(|(name, value)| (0, name, value)).collect())?,
+            tagging: arguments.tagging,
+            mark_unmapped_mates: !arguments.dont_mark_unmapped_mates,
+        })
+    }
+
     /// Marks one read of `partition`, the reads of a partition in their order, and returns the
     /// optical count it carries for the metrics.
     ///
@@ -1447,6 +1615,75 @@ impl Metrics {
         if optical > -1 {
             row.read_pair_optical_duplicates += i64::from(optical);
         }
+    }
+
+    /// `foldByKey`'s sum, a partition's counts into these.
+    pub fn merge(&mut self, other: Metrics) {
+        for (library, row) in other.rows {
+            let into = self
+                .rows
+                .entry(library)
+                .or_insert_with(|| DuplicationMetrics {
+                    library: row.library.clone(),
+                    ..Default::default()
+                });
+            into.unpaired_reads_examined += row.unpaired_reads_examined;
+            into.read_pairs_examined += row.read_pairs_examined;
+            into.secondary_or_supplementary += row.secondary_or_supplementary;
+            into.unmapped_reads += row.unmapped_reads;
+            into.unpaired_read_duplicates += row.unpaired_read_duplicates;
+            into.read_pair_duplicates += row.read_pair_duplicates;
+            into.read_pair_optical_duplicates += row.read_pair_optical_duplicates;
+        }
+    }
+
+    /// The counts, for a partition to send them to the driver.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for row in self.rows.values() {
+            out.extend_from_slice(&(row.library.len() as u32).to_le_bytes());
+            out.extend_from_slice(row.library.as_bytes());
+            for count in [
+                row.unpaired_reads_examined,
+                row.read_pairs_examined,
+                row.secondary_or_supplementary,
+                row.unmapped_reads,
+                row.unpaired_read_duplicates,
+                row.read_pair_duplicates,
+                row.read_pair_optical_duplicates,
+            ] {
+                out.extend_from_slice(&count.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Metrics {
+        let mut metrics = Metrics::default();
+        let mut at = 0;
+        while at < bytes.len() {
+            let length = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+            let library = String::from_utf8_lossy(&bytes[at + 4..at + 4 + length]).into_owned();
+            at += 4 + length;
+            let mut counts = [0i64; 7];
+            for count in &mut counts {
+                *count = i64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+                at += 8;
+            }
+            let row = DuplicationMetrics {
+                library: library.clone(),
+                unpaired_reads_examined: counts[0],
+                read_pairs_examined: counts[1],
+                secondary_or_supplementary: counts[2],
+                unmapped_reads: counts[3],
+                unpaired_read_duplicates: counts[4],
+                read_pair_duplicates: counts[5],
+                read_pair_optical_duplicates: counts[6],
+                ..Default::default()
+            };
+            metrics.rows.insert(library, row);
+        }
+        metrics
     }
 
     /// The metrics file, under `headers`.

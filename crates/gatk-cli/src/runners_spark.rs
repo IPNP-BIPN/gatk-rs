@@ -19,6 +19,10 @@
 use super::*;
 use gatk_tools::{sv_breakpoints, sv_evidence};
 
+/// `MarkDuplicatesSpark` as a stage graph.
+#[path = "runners_spark_md.rs"]
+mod md_dag;
+
 /// [`reference_dictionary`] for a Spark tool, whose `ReferenceFileSparkSource` refuses a missing
 /// FASTA by the path as given rather than by its `file://` URI.
 fn spark_reference_dictionary(parser: &Parser) -> Result<Option<SamHeader>, Thrown> {
@@ -79,11 +83,11 @@ fn spark_master(parser: &Parser) -> Result<(), Thrown> {
     if local {
         return Ok(());
     }
-    let cluster = ["spark://", "mesos://", "k8s://", "local-cluster["]
-        .iter()
-        .any(|prefix| master.starts_with(prefix))
-        || master == "yarn";
-    if cluster {
+    if cluster_master(&master) {
+        // The driver the bridge started, or one of its tasks: Spark has the master.
+        if spark_exec::on_cluster() {
+            return Ok(());
+        }
         return Err(Thrown::non_user(
             PORT_LIMITATION,
             format!(
@@ -97,6 +101,25 @@ fn spark_master(parser: &Parser) -> Result<(), Thrown> {
         "org.apache.spark.SparkException",
         format!("Could not parse Master URL: '{master}'"),
     ))
+}
+
+/// A master Spark itself must reach, not one the port runs in this process.
+fn cluster_master(master: &str) -> bool {
+    ["spark://", "mesos://", "k8s://", "local-cluster["]
+        .iter()
+        .any(|prefix| master.starts_with(prefix))
+        || master == "yarn"
+}
+
+/// What MarkDuplicatesSpark runs on its stage graph, which runs on any master: BAM in, no
+/// intervals, no CRAM out.
+fn mark_duplicates_staged(parser: &Parser) -> bool {
+    !intervals_specified(parser)
+        && !argument(parser, "output")
+            .is_some_and(|output| output.to_ascii_lowercase().ends_with(".cram"))
+        && arguments(parser, "input")
+            .iter()
+            .all(|input| input.to_ascii_lowercase().ends_with(".bam"))
 }
 
 /// `SparkCommandLineArgumentCollection.getSparkProperties`, for its refusal.
@@ -4899,6 +4922,12 @@ pub fn collect_insert_size_metrics_spark(parser: &Parser) -> Outcome {
 pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
     use gatk_tools::mark_duplicates_spark as md;
     let tool = "MarkDuplicatesSpark";
+    // A cluster master: the same command line again, under spark-submit and the bridge.
+    let master = scalar(parser, "spark-master").unwrap_or_default();
+    if cluster_master(&master) && !spark_exec::on_cluster() && mark_duplicates_staged(parser) {
+        spark_properties(parser)?;
+        return Err(spark_exec::submit(&master, &arguments(parser, "conf")));
+    }
     // `initializeReads`: `concatMerge`. The inputs are a map's keys, so a path given twice is read
     // once, and the checks below still see two.
     let filters = resolve_read_filters(parser, tool)?;
@@ -5045,6 +5074,40 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
     // are grouped, when each input is one.
     let grouped = header.attributes.get("SO") == Some("queryname")
         || header.attributes.get("GO") == Some("query");
+    // The stage graph, which runs as Spark does on any master, for what it covers.
+    if mark_duplicates_staged(parser) {
+        let settings = settings?;
+        if header.read_groups.is_empty() {
+            return Err(Thrown::user(
+                "Bad input: Sam file header missing Read Group fields. MarkDuplicatesSpark \
+                 currently requires reads to be labeled with read group tags, please add read \
+                 groups tags to your reads",
+            ));
+        }
+        let metrics = argument(parser, "metrics-file").map(|path| {
+            let headers = vec![
+                crate::command_line::expanded(tool, parser),
+                format!("Started on: {}", java_display_now()),
+            ];
+            (path, headers)
+        });
+        let job = md_dag::Job {
+            parser,
+            header: &header,
+            own_headers: &own_headers,
+            sources: &sources,
+            filters: &filters,
+            translate: merged.merged_dictionaries,
+            settings: &settings,
+            grouped,
+            remove_all,
+            remove_sequencing,
+            output: &output,
+            metrics,
+        };
+        md_dag::run(&job)?;
+        return Ok(None);
+    }
     // The first pass: what the grouping reads off each mapped read. A refusal of the traversal
     // comes before the refusals of the arguments, as when the reads were gathered first.
     let libraries = md::library_index(&header);
