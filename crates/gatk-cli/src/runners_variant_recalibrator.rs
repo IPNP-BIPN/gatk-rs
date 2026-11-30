@@ -363,7 +363,12 @@ fn read_feature_vcf_at(path: &str, sites: &Sites) -> Result<AtSites, Thrown> {
         let mut file = BufReader::new(std::fs::File::open(path).ok()?);
         let mut stream: Box<dyn BufRead> =
             if gatk_tools::read_walker_refusal::is_block_compressed(file.fill_buf().ok()?) {
-                Box::new(BufReader::new(htsjdk_bgzf::read::BgzfReader::new(file)))
+                {
+                    // As GZIPInputStream, past empty blocks: the index covers what follows one.
+                    let mut reader = htsjdk_bgzf::read::BgzfReader::new(file);
+                    reader.set_read_through(true);
+                    Box::new(BufReader::new(reader))
+                }
             } else {
                 Box::new(file)
             };

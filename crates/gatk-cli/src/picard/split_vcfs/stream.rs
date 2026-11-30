@@ -159,7 +159,12 @@ impl Lines {
         let file = File::open(path).ok()?;
         Some(Lines {
             source: if compressed {
-                Source::Block(BgzfReader::new(file))
+                // Whole-file VCF reads go through GZIPInputStream, which reads past empty blocks.
+                Source::Block({
+                    let mut reader = BgzfReader::new(file);
+                    reader.set_read_through(true);
+                    reader
+                })
             } else {
                 Source::Plain(file)
             },
