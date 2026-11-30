@@ -24958,12 +24958,14 @@ fn grouped_sv_cluster_run(parser: &Parser, stream: bool) -> Outcome {
                         gatk_tools::sv_stratify::DEFAULT_STRATUM.to_string(),
                     )]),
                 );
-                walker.build(
-                    member.call,
-                    member.alleles,
-                    member.genotypes,
-                    &member.filters,
-                )
+                walker
+                    .build(
+                        member.call,
+                        member.alleles,
+                        member.genotypes,
+                        &member.filters,
+                    )
+                    .map_err(|_| walker.wrapped(record, true))
             }
             1 => {
                 let name = matches[0].name.clone();
@@ -25180,11 +25182,13 @@ impl<'p> SvClusterWalker<'p> {
             (multi_variant::open(inputs, cross_validate)?, None)
         };
         let VariantWalkerStart { intervals, .. } = driving.startup(parser)?;
-        // Only a traversal with no `-L` is streamed.
-        if readers.is_some()
-            && gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref()).is_some()
-        {
-            return Err(restart());
+        // Only a traversal with no `-L` is streamed. A whole read under `-L` asks each input for an
+        // index here, before the writer exists, as the data source's construction does.
+        if gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref()).is_some() {
+            if readers.is_some() {
+                return Err(restart());
+            }
+            driving.reached(intervals.as_deref())?;
         }
         let output = argument(parser, "output").ok_or_else(|| {
             Thrown::command_line("Argument output was missing: Argument 'output' is required")
