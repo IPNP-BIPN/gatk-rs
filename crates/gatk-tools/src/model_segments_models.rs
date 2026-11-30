@@ -615,7 +615,10 @@ impl HetConstants {
 
 /// `HetTerms::new`, remembering the last two pairs asked for in each slot (a segment): a slice
 /// sampler asks for every het of a segment at the current sample and the proposal, alternately.
-struct HetTermsCache(Vec<std::cell::Cell<[Option<([u64; 4], HetTerms)>; 2]>>);
+/// The two most recent `(key, terms)` of a slot, newer first.
+type HetTermsSlot = [Option<([u64; 4], HetTerms)>; 2];
+
+struct HetTermsCache(Vec<std::cell::Cell<HetTermsSlot>>);
 
 impl HetTermsCache {
     fn new(slots: usize) -> Self {
