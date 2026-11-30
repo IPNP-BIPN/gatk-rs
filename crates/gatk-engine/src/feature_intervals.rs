@@ -232,9 +232,9 @@ impl FeatureIntervals for RegisteredCodecs {
             }
             Claimed::Vcf
         };
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(_) => return Some(Err(IntervalArgumentError::IntervalFileMissing(name))),
+        let text = match read_feature_text(path, &name) {
+            Some(text) => text,
+            None => return Some(Err(IntervalArgumentError::IntervalFileMissing(name))),
         };
         Some(match claimed {
             Claimed::Bed => self.bed_intervals(&text, header, &name),
@@ -242,4 +242,21 @@ impl FeatureIntervals for RegisteredCodecs {
             Claimed::Vcf => self.vcf_intervals(&text, header, &name),
         })
     }
+}
+
+/// The decompressed text of a Feature file, as Tribble's reader opens it: through a
+/// `BlockCompressedInputStream` when the path carries one of `IOUtil.BLOCK_COMPRESSED_EXTENSIONS`,
+/// and as it is otherwise. `None` for a file that cannot be read, or one the extension calls
+/// block compressed and that is not BGZF.
+fn read_feature_text(path: &Path, name: &str) -> Option<String> {
+    let lower = name.to_ascii_lowercase();
+    let block_compressed = [".gz", ".gzip", ".bgz", ".bgzf"]
+        .iter()
+        .any(|extension| lower.ends_with(extension));
+    if !block_compressed {
+        return std::fs::read_to_string(path).ok();
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let inflated = htsjdk_bgzf::read::decompress_all(&bytes).ok()?;
+    String::from_utf8(inflated).ok()
 }
