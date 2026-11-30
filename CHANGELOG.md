@@ -17,9 +17,12 @@ The first release. Reference: **GATK 4.7.0.0** (`0cde69eed303`), with Picard 3.5
   x86-64, Linux arm64 and macOS arm64, each archive with its sha256 and the licence of every crate
   linked into it (`THIRD-PARTY-LICENSES.txt`).
 - All 312 tools of the reference's inventory are oracle-backed: CI re-derives each tool's goldens
-  from the pinned GATK container on real x86-64 and compares the port's output byte for byte
+  from the pinned GATK container on real x86-64 and compares the port's output with them in
+  content: the same records, headers and metrics, and the same VCF text once decompressed.
+  Compressed BGZF and BAM bytes may differ
   ([docs/VALIDATION.md](docs/VALIDATION.md), [docs/STATUS.md](docs/STATUS.md)).
-- What is not byte-identical, and why, is listed in [docs/known-limits.md](docs/known-limits.md).
+- What is not identical in content, and why, is listed in
+  [docs/known-limits.md](docs/known-limits.md).
 
 ### Not yet
 

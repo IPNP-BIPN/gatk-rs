@@ -1,8 +1,9 @@
 # Known limits
 
 What a release of gatk-rs does **not** claim, in one place. Everything else that
-[VALIDATION.md](VALIDATION.md) lists as oracle-backed is compared byte for byte against GATK
-4.7.0.0 in CI. A limit is one of four kinds:
+[VALIDATION.md](VALIDATION.md) lists as oracle-backed is compared in content against GATK
+4.7.0.0 in CI: the same records, headers and metrics, and the same VCF text once decompressed.
+Compressed BGZF and BAM bytes may differ. A limit is one of four kinds:
 
 1. **A port limitation**: the port refuses, by name, something it has not ported. It never answers
    with different bytes instead.
@@ -14,8 +15,8 @@ What a release of gatk-rs does **not** claim, in one place. Everything else that
    later htsjdk release fixes it, htsjdk-rs takes the fix and differs from the reference on purpose.
    gatk-rs does not carry these yet (section 4).
 
-Counts are as of 2026-11-24 (`origin/main` `43faae30`). Two of the sources below, PR #1477 and
-PR #1478, are not merged yet; their lists may still move.
+Counts are as of 2026-11-24 (`origin/main` `43faae30`). One of the sources below, PR #1478, is
+not merged yet; its list may still move. PR #1477 has merged since.
 
 ## 1. Port limitations
 
@@ -67,20 +68,22 @@ each with its reason. **189 invocations are excluded**, listed with their reason
 ## 3. Instabilities of the reference
 
 Where GATK has no single answer, the port matches the one the oracle gives on real x86-64 and
-says so; nothing here is a port bug.
+says so; nothing here is a port bug. LocalAssembler is the one exception: there the port keeps an
+order of its own instead of the oracle's.
 
 | what | why the reference is unstable | what the port claims | source |
 |---|---|---|---|
 | `Double.toString` / `DecimalFormat` above 2^53 | Java 17's pre-Schubfach converter is not shortest there (JDK-4511638) | 68 values differ, all above 2^53; 0 of 903,121 below it | #115 |
-| gCNV (DetermineGermlineContigPloidy, GermlineCNVCaller, PostprocessGermlineCNVCalls) | MKL, `-march` native and ifunc libm: as shipped there is no byte-identical target | byte-identical against a frozen environment with reference BLAS (`gcnv_frozen_env.sh`) | #545, #547, #549, #1505, [gcnv-reproducible-oracle.md](gcnv-reproducible-oracle.md) |
+| gCNV (DetermineGermlineContigPloidy, GermlineCNVCaller, PostprocessGermlineCNVCalls) | MKL, `-march` native and ifunc libm: as shipped there is no single output to match | identical in content against a frozen environment with reference BLAS (`gcnv_frozen_env.sh`) | #545, #547, #549, #1505, [gcnv-reproducible-oracle.md](gcnv-reproducible-oracle.md) |
 | `Math.exp` (FilterMutectCalls, ActivityProfile) | HotSpot's intrinsic differs by host; aarch64 Java has no exp stub and runs fdlibm | `java_math_exp`: 0 of 2,000,000 differ against arm64 `Math.exp` (glibc: 192,457); aarch64 Java itself differs from the x86-64 goldens on 3 ActivityProfile lines and 1 Mutect line | #1475, #1499, [numeric-functions-a-ported-call-site-reaches.md](numeric-functions-a-ported-call-site-reaches.md) |
-| NVScoreVariants after the dense layers | MKL SGEMM sums in an order set by thread count and batch size (4 threads vs 1: 2,047 of 2,840 values, up to 5 ulp) | the VCF and its `%.3f` scores are byte-identical; intermediate floats are not claimed | [nvscorevariants.md](nvscorevariants.md), #1510 |
+| NVScoreVariants after the dense layers | MKL SGEMM sums in an order set by thread count and batch size (4 threads vs 1: 2,047 of 2,840 values, up to 5 ulp) | the VCF text and its `%.3f` scores are identical; intermediate floats are not claimed | [nvscorevariants.md](nvscorevariants.md), #1510 |
 | CreateReadCountPanelOfNormals rank | the eigensample count is decided on rounding noise in Spark fold order (8, 6 and 7 on one fixture) | the rank is not claimed; see the doc | [a-rank-is-not-a-byte.md](a-rank-is-not-a-byte.md), #1270 |
 | HaplotypeCaller, RampedHaplotypeCaller, Mutect2 debug outputs | print `System.identityHashCode` | compared with those masked | #1477 |
 | TrainVariantAnnotationsModel, ScoreVariantAnnotations HDF5 | Java HDF5 stamps the clock (12 bytes) | compared with the stamp masked | #1477 |
 | AnalyzeSaturationMutagenesis `--write-rejected-reads` | races the async BAM writer (4 of 18 reference runs differ) | held at `false` | #1477 |
 | BwaMemIndexImageCreator | writes heap pointers under ASLR (9 bytes) | compared with them masked | #1477, [pointers-that-reach-the-output.md](pointers-that-reach-the-output.md) |
 | GenomicsDBImport | names fragments by UUID, thread and clock; writes a `Date` and an absolute path | 133 of 134 files identical | #1477 |
+| LocalAssembler traversals | the traversal set is hashed on its contigs' identity hashes and the transit map is keyed by identity, so the order of the GFA's `O` lines, the order of the FASTA's records under `--no-scaffolding` and the orientation kept for a traversal found from both ends are the JVM's | not the oracle's order: the port walks both in insertion order, which is GATK's with a `LinkedHashMap`. A divergence from stock GATK, accepted by the maintainer on 2026-11-30. The default FASTA is unaffected: its scaffolds are sorted by contig id | [local_assembler_engine.rs](../crates/gatk-tools/src/local_assembler_engine.rs) |
 
 ## 4. Deliberate divergences from htsjdk 5.0.0
 
