@@ -5159,20 +5159,27 @@ pub fn filter_intervals(parser: &Parser) -> Outcome {
     // With both kinds of input the intersection is taken TWICE, the annotated intervals first and
     // the first counts file second, so a bin either side is missing is gone before any filter runs.
     let requested = interval_arguments(parser, &dictionary)?.map(|parameters| parameters.intervals);
+    // Sets rather than scans: a chr20 run of 64,444 bins spent its time comparing contig names.
+    let requested: Option<std::collections::HashSet<(&str, i32, i32)>> =
+        requested.as_ref().map(|windows| {
+            windows
+                .iter()
+                .map(|window| (window.contig.as_str(), window.start, window.end))
+                .collect()
+        });
+    let first_counted: Option<std::collections::HashSet<&filtering::Interval>> = counts_tables
+        .first()
+        .map(|(_, file, _)| file.iter().collect());
     let kept: Vec<usize> = (0..intervals.len())
         .filter(|&index| {
             let interval = &intervals[index];
             let asked = requested.as_ref().is_none_or(|windows| {
-                windows.iter().any(|window| {
-                    window.contig == interval.contig
-                        && window.start == interval.start
-                        && window.end == interval.end
-                })
+                windows.contains(&(interval.contig.as_str(), interval.start, interval.end))
             });
             let counted = annotated.is_none()
-                || counts_tables
-                    .first()
-                    .is_none_or(|(_, file, _)| file.contains(interval));
+                || first_counted
+                    .as_ref()
+                    .is_none_or(|file| file.contains(interval));
             asked && counted
         })
         .collect();
@@ -5188,14 +5195,15 @@ pub fn filter_intervals(parser: &Parser) -> Outcome {
     // number, and a file that does not carry every intersected interval is refused at three.
     let mut counts: Vec<Vec<f64>> = Vec::new();
     for (path, file_intervals, values) in &counts_tables {
+        // The first row carrying each interval, as `position` finds it.
+        let mut row_of: std::collections::HashMap<&filtering::Interval, usize> =
+            std::collections::HashMap::with_capacity(file_intervals.len());
+        for (index, interval) in file_intervals.iter().enumerate() {
+            row_of.entry(interval).or_insert(index);
+        }
         let row: Vec<f64> = intervals
             .iter()
-            .filter_map(|interval| {
-                file_intervals
-                    .iter()
-                    .position(|candidate| candidate == interval)
-                    .map(|index| values[index])
-            })
+            .filter_map(|interval| row_of.get(interval).map(|index| values[*index]))
             .collect();
         if row.len() != intervals.len() {
             return Err(Thrown::non_user(
