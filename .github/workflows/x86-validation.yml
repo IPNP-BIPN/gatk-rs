@@ -210,7 +210,10 @@ jobs:
             'f32 flush mul 00000000 fma 00000000' \
             'f32 keep  mul 00800000 fma 00800000' \
             'f64 flush mul 0000000000000000 fma 0000000000000000' \
-            'f64 keep  mul 0010000000000000 fma 0010000000000000' > "$RUNNER_TEMP/ftz.expected"
+            'f64 keep  mul 0010000000000000 fma 0010000000000000' \
+            'f32 exact mul 00000000 fma 00000000' > "$RUNNER_TEMP/ftz.expected"
+          # ftzchk.c before perf/gkl-pairhmm d7fa6d5e prints only the first four lines.
+          if [ "$(wc -l < "$OUT/gkl/ftzchk.txt")" -eq 4 ]; then sed -i 5d "$RUNNER_TEMP/ftz.expected"; fi
           diff "$RUNNER_TEMP/ftz.expected" "$OUT/gkl/ftzchk.txt" \
             || { echo "::warning::FTZ products differ from the expected ones on $(grep -m1 'model name' /proc/cpuinfo)"; exit 1; }
 
