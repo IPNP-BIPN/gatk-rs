@@ -440,16 +440,41 @@ impl ReadThreadingGraph {
         let mut non_unique = FxHashSet::default();
         // One set for every sequence, cleared between them: it keeps its buckets.
         let mut seen = FxHashSet::default();
+        let mut seen_codes = FxHashSet::default();
         for (_, sequences) in &self.pending {
             for sequence in sequences {
                 // `determineNonUniqueKmers` starts at 0, not at `start`.
-                seen.clear();
-                if sequence.stop >= k {
-                    for i in 0..=sequence.stop - k {
-                        let kmer = &sequence.sequence[i..i + k];
-                        if !seen.insert(kmer) {
-                            non_unique.insert(kmer.to_vec());
+                if sequence.stop < k {
+                    continue;
+                }
+                let bases = &sequence.sequence[..sequence.stop];
+                // A k-mer of A, C, G and T alone is two bits a base, which tells k-mers apart as
+                // their bytes do; anything else is compared as bytes.
+                if (1..=31).contains(&k)
+                    && bases.iter().all(|b| matches!(b, b'A' | b'C' | b'G' | b'T'))
+                {
+                    seen_codes.clear();
+                    let mask = (1u64 << (2 * k)) - 1;
+                    let mut code = 0u64;
+                    for (i, base) in bases.iter().enumerate() {
+                        let bits = match base {
+                            b'A' => 0,
+                            b'C' => 1,
+                            b'G' => 2,
+                            _ => 3,
+                        };
+                        code = ((code << 2) | bits) & mask;
+                        if i + 1 >= k && !seen_codes.insert(code) {
+                            non_unique.insert(bases[i + 1 - k..=i].to_vec());
                         }
+                    }
+                    continue;
+                }
+                seen.clear();
+                for i in 0..=sequence.stop - k {
+                    let kmer = &sequence.sequence[i..i + k];
+                    if !seen.insert(kmer) {
+                        non_unique.insert(kmer.to_vec());
                     }
                 }
             }
@@ -1352,6 +1377,42 @@ mod tests {
             .count();
         assert_eq!(acgt, 2);
         assert!(graph.kmer_to_vertex().all(|(k, _)| k != b"ACGT"));
+    }
+
+    #[test]
+    fn the_two_bit_scan_finds_the_non_unique_kmers_the_bytes_do() {
+        // Low-entropy sequences, so k-mers repeat; one holds an N and takes the byte path.
+        let mut state = 7u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            b"AACGT"[(state >> 33) as usize % 5]
+        };
+        // Each sequence ends with a copy of its first 35 bases, so every k up to 35 repeats.
+        let mut sequences: Vec<Vec<u8>> = (0..40)
+            .map(|_| {
+                let mut sequence: Vec<u8> = (0..60).map(|_| next()).collect();
+                sequence.extend_from_within(..35);
+                sequence
+            })
+            .collect();
+        sequences[3][17] = b'N';
+        for k in [3, 10, 25, 31, 32] {
+            let mut graph = ReadThreadingGraph::new(k, 10, 1);
+            let mut expected = FxHashSet::default();
+            for sequence in &sequences {
+                graph.add_sequence(sequence, false).unwrap();
+                let mut seen = HashSet::new();
+                for kmer in sequence.windows(k) {
+                    if !seen.insert(kmer) {
+                        expected.insert(kmer.to_vec());
+                    }
+                }
+            }
+            assert!(!expected.is_empty());
+            assert_eq!(graph.determine_non_uniques(), expected, "k = {k}");
+        }
     }
 
     #[test]
