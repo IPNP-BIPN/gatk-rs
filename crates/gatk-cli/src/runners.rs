@@ -5977,8 +5977,12 @@ impl<'a> LeftAligner<'a> {
         // A record the alignment leaves where it is comes back from the bridge as it went in when
         // it has no genotypes (the decoder keeps one value per INFO key, so each finds its own),
         // so it is written as read, without the round trip. Only its alleles and place are needed
-        // for the decision and for the next record's bound.
-        if !arguments.split_multiallelics && original.genotypes.is_empty() {
+        // for the decision and for the next record's bound. `splitVariantContextToBiallelics`
+        // returns a record with one alternate or none as it is, so a split run takes it here too.
+        if (!arguments.split_multiallelics
+            || (original.alleles.len() <= 2 && !keep_original_counts))
+            && original.genotypes.is_empty()
+        {
             let place = gatk_engine::variant_context_utils::Variant {
                 contig: original.contig.clone(),
                 start: original.start as i32,
