@@ -97,8 +97,9 @@ ALLOWED_PROFILES = {"dist": {"inherits": "release", "lto": "fat", "codegen-units
 # One line each, by path and text, so a second call site is still a violation.
 FUSED_IN_REFERENCE = {
     ("crates/gatk-tools/src/create_read_count_panel_of_normals.rs", "a.mul_add(b, c)"),
-    # GKL's AVX-512 PairHMM kernel, which gcc compiled with vfmadd: `Real::fused`, used only by
-    # its variant, and the FMA target feature that lets it be one instruction.
+    # GKL's AVX-512 PairHMM kernel, which gcc compiled with vfmadd: `Real::fused`, used by that
+    # variant and by `ftz`'s exact x86 tininess test (a predicate, never a value the kernel
+    # keeps), and the FMA target feature that lets it be one instruction.
     ("crates/gatk-engine/src/pairhmm_gkl/mod.rs", "self.mul_add(b, c)"),
     ("crates/gatk-engine/src/pairhmm_gkl/mod.rs", '#[target_feature(enable = "avx2,fma")]'),
     ("crates/gatk-engine/src/pairhmm_gkl/mod.rs", '&& std::arch::is_x86_feature_detected!("fma")'),

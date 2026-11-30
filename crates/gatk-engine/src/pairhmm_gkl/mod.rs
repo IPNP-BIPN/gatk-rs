@@ -27,8 +27,9 @@
 //!   widest the host has), so one AVX-512 host can test all three.
 //! * **Flush-to-zero.** GKL's `initNative` sets MXCSR.FTZ and leaves DAZ off. So every product
 //!   that would be subnormal is zero. A sum of terms that are each zero or normal cannot be
-//!   subnormal, so only products and fused multiply-adds are flushed. The flush is the x86 one,
-//!   applied after rounding.
+//!   subnormal, so only products and fused multiply-adds are flushed. The flush is exactly
+//!   x86's, tininess after rounding: a product within half an ULP under `MIN_POSITIVE` that
+//!   rounds up to it is kept, one just below that is flushed ([`ftz`]).
 //!
 //! Tables:
 //!
@@ -102,18 +103,25 @@ trait Real:
     const ZERO: Self;
     const ONE: Self;
     const THREE: Self;
-    const MIN_POSITIVE: Self;
+    /// What [`ftz`] scales by: a power of two that lifts products near `MIN_POSITIVE` well clear
+    /// of the subnormals; `MIN_SCALED` and `TINY_SCALED` are `MIN_POSITIVE · SCALE` and
+    /// `MIN_POSITIVE · SCALE · 2^-(p+1)`, `p` the significand's bits.
+    const SCALE: Self;
+    const MIN_SCALED: Self;
+    const TINY_SCALED: Self;
     fn fused(self, b: Self, c: Self) -> Self;
     fn from_len(n: usize) -> Self;
 }
 
 macro_rules! real {
-    ($t:ty) => {
+    ($t:ty, $scale:expr, $min_scaled:expr, $tiny_scaled:expr) => {
         impl Real for $t {
             const ZERO: Self = 0.0;
             const ONE: Self = 1.0;
             const THREE: Self = 3.0;
-            const MIN_POSITIVE: Self = <$t>::MIN_POSITIVE;
+            const SCALE: Self = <$t>::from_bits($scale);
+            const MIN_SCALED: Self = <$t>::from_bits($min_scaled);
+            const TINY_SCALED: Self = <$t>::from_bits($tiny_scaled);
             #[inline(always)]
             fn fused(self, b: Self, c: Self) -> Self {
                 self.mul_add(b, c)
@@ -125,16 +133,28 @@ macro_rules! real {
         }
     };
 }
-real!(f32);
-real!(f64);
+// 2^100, 2^-26, 2^-51; and 2^600, 2^-422, 2^-476.
+real!(f32, 0x7180_0000, 0x3280_0000, 0x2600_0000);
+real!(
+    f64,
+    0x6570_0000_0000_0000,
+    0x2590_0000_0000_0000,
+    0x2230_0000_0000_0000
+);
 
-/// x86 FTZ on a non-negative value.
-// shortcut: an exact product just under MIN_POSITIVE that rounds up to it is kept here, where x86
-// (tininess after rounding, unbounded exponent) flushes a sliver of those; never seen, measure if
-// a pair ever lands exactly on MIN_POSITIVE.
+/// x86 FTZ on `v`, the rounded `a·b + c`; every operand is 0 or a non-negative normal, and `bs`
+/// is `b · SCALE`.
+///
+/// x86 flushes a result that, rounded with an unbounded exponent, is under `MIN_POSITIVE`
+/// (tininess after rounding). With `c` normal the result is not tiny, so it takes `c == 0` and
+/// `a·b < MIN_POSITIVE · (1 - 2^-(p+1))`. Scaled, `a·bs - MIN_SCALED` is exact wherever it is
+/// near `-TINY_SCALED`, and its rounding keeps its side of that threshold everywhere else, so
+/// the fused difference decides it exactly. This is not GKL's arithmetic, only a test of its
+/// result: the value is still `v`.
 #[inline(always)]
-fn ftz<T: Real>(v: T) -> T {
-    if v < T::MIN_POSITIVE {
+fn ftz<T: Real>(v: T, a: T, bs: T, c: T) -> T {
+    let tiny = (c == T::ZERO) & (a.fused(bs, T::ZERO - T::MIN_SCALED) < T::ZERO - T::TINY_SCALED);
+    if tiny {
         T::ZERO
     } else {
         v
@@ -200,6 +220,22 @@ struct Cell<T, const N: usize> {
     m: [T; N],
     x: [T; N],
     y: [T; N],
+}
+
+impl<T: Real, const N: usize> Row<T, N> {
+    /// Every factor times [`Real::SCALE`], for [`ftz`].
+    fn scaled(&self) -> Self {
+        let s = |v: [T; N]| v.map(|x| x * T::SCALE);
+        Row {
+            mm: s(self.mm),
+            gapm: s(self.gapm),
+            mx: s(self.mx),
+            xx: s(self.xx),
+            my: s(self.my),
+            yy: s(self.yy),
+            dist: self.dist.map(s),
+        }
+    }
 }
 
 fn rows<T: Real, const N: usize>(tables: &Tables<T>, reads: &[&HmmRead<'_>]) -> Vec<Row<T, N>> {
@@ -276,6 +312,7 @@ fn full_prob<T: Real, const N: usize, const FUSED: bool>(
         width + 1
     ];
     for (k, row) in rows.iter().enumerate() {
+        let scaled = row.scaled();
         cur[0] = Cell {
             m: zero,
             x: zero,
@@ -284,7 +321,7 @@ fn full_prob<T: Real, const N: usize, const FUSED: bool>(
         // The left and diagonal cells are carried in registers, off the store-to-load path.
         let (mut diag, mut left) = (prev[0], cur[0]);
         for ((slot, &up), &code) in cur[1..].iter_mut().zip(&prev[1..]).zip(&hap) {
-            let dist = &row.dist[code as usize];
+            let (dist, dist_s) = (&row.dist[code as usize], &scaled.dist[code as usize]);
             let mut cell = Cell {
                 m: zero,
                 x: zero,
@@ -293,18 +330,28 @@ fn full_prob<T: Real, const N: usize, const FUSED: bool>(
             // One index across every lane array keeps the body a plain lane-wise loop.
             #[allow(clippy::needless_range_loop)]
             for l in 0..N {
+                let z = T::ZERO;
+                // `a·b + c`, rounded once or twice, then flushed as x86 would.
+                let fused = |a: T, b: T, bs: T, c: T| ftz(a.fused(b, c), a, bs, c);
+                let mul = |a: T, b: T, bs: T| ftz(a * b, a, bs, z);
                 if FUSED {
-                    let t = ftz(diag.m[l] * row.mm[l]);
-                    let t = ftz(diag.x[l].fused(row.gapm[l], t));
-                    let t = ftz(diag.y[l].fused(row.gapm[l], t));
-                    cell.m[l] = ftz(t * dist[l]);
-                    cell.x[l] = ftz(up.x[l].fused(row.xx[l], ftz(up.m[l] * row.mx[l])));
-                    cell.y[l] = ftz(left.y[l].fused(row.yy[l], ftz(left.m[l] * row.my[l])));
+                    let t = mul(diag.m[l], row.mm[l], scaled.mm[l]);
+                    let t = fused(diag.x[l], row.gapm[l], scaled.gapm[l], t);
+                    let t = fused(diag.y[l], row.gapm[l], scaled.gapm[l], t);
+                    cell.m[l] = mul(t, dist[l], dist_s[l]);
+                    let t = mul(up.m[l], row.mx[l], scaled.mx[l]);
+                    cell.x[l] = fused(up.x[l], row.xx[l], scaled.xx[l], t);
+                    let t = mul(left.m[l], row.my[l], scaled.my[l]);
+                    cell.y[l] = fused(left.y[l], row.yy[l], scaled.yy[l], t);
                 } else {
-                    let t = ftz(diag.m[l] * row.mm[l]) + ftz(diag.x[l] * row.gapm[l]);
-                    cell.m[l] = ftz((t + ftz(diag.y[l] * row.gapm[l])) * dist[l]);
-                    cell.x[l] = ftz(up.m[l] * row.mx[l]) + ftz(up.x[l] * row.xx[l]);
-                    cell.y[l] = ftz(left.m[l] * row.my[l]) + ftz(left.y[l] * row.yy[l]);
+                    let t = mul(diag.m[l], row.mm[l], scaled.mm[l])
+                        + mul(diag.x[l], row.gapm[l], scaled.gapm[l]);
+                    let t = t + mul(diag.y[l], row.gapm[l], scaled.gapm[l]);
+                    cell.m[l] = mul(t, dist[l], dist_s[l]);
+                    cell.x[l] = mul(up.m[l], row.mx[l], scaled.mx[l])
+                        + mul(up.x[l], row.xx[l], scaled.xx[l]);
+                    cell.y[l] = mul(left.m[l], row.my[l], scaled.my[l])
+                        + mul(left.y[l], row.yy[l], scaled.yy[l]);
                 }
             }
             *slot = cell;
@@ -503,5 +550,49 @@ fn log10_or_minus_infinity(value: f64) -> f64 {
         glibc::log10(value)
     } else {
         f64::NEG_INFINITY
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ftz, Real};
+
+    /// 2^e, exactly, for a normal exponent.
+    fn pow2(e: i32) -> f64 {
+        f64::from_bits(((1023 + e) as u64) << 52)
+    }
+
+    /// `a·b` flushed as [`ftz`] does, with `b` scaled as the kernel scales it.
+    fn product<T: Real>(a: T, b: T) -> T {
+        ftz(a * b, a, b * T::SCALE, T::ZERO)
+    }
+
+    /// Products half an ULP either side of `MIN_POSITIVE`'s rounding boundary, the cases
+    /// `tools/gkl-pairhmm/ftzchk.c` runs under x86 FTZ: the first is flushed, the second rounds up
+    /// to `MIN_POSITIVE` and is kept. A plain `v < MIN_POSITIVE` keeps both.
+    #[test]
+    fn flush_matches_x86_at_the_boundary() {
+        let f = |a: f64, b: f64| product((a * pow2(-24)) as f32, (b * pow2(-23 - 126)) as f32);
+        assert_eq!(f(13_777_217.0, 10_215_233.0).to_bits(), 0);
+        assert_eq!(f(13_777_216.0, 10_215_234.0), f32::MIN_POSITIVE);
+        let d = |a: u64, b: u64| product(a as f64 * pow2(-53), b as f64 * pow2(-52) * pow2(-1022));
+        assert_eq!(d(9_007_199_254_740_991, 4_503_599_627_370_496).to_bits(), 0);
+        assert_eq!(
+            d(9_007_199_244_740_992, 4_503_599_632_370_496),
+            f64::MIN_POSITIVE
+        );
+        // Clear of the boundary, and a normal addend.
+        assert_eq!(product(0.5f32, f32::MIN_POSITIVE), 0.0);
+        assert_eq!(product(1.0f32, f32::MIN_POSITIVE), f32::MIN_POSITIVE);
+        assert_eq!(
+            ftz(
+                f32::MIN_POSITIVE,
+                0.25,
+                0.25 * f32::SCALE,
+                f32::MIN_POSITIVE
+            ),
+            f32::MIN_POSITIVE
+        );
+        assert_eq!(product(f32::MAX, 1.0), f32::MAX);
     }
 }
