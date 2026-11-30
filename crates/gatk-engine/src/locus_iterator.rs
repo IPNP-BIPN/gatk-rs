@@ -133,6 +133,8 @@ pub struct Contexts<'a, 'h> {
     failed: bool,
     /// The last contig a context was made on, its name shared with every pileup there.
     contig: Option<(i32, std::sync::Arc<str>)>,
+    /// A pileup's element list handed back by [`Self::recycle`], filled again for the next locus.
+    spare: Vec<PileupElement<'a>>,
 }
 
 impl<'a, 'h> Contexts<'a, 'h> {
@@ -154,7 +156,16 @@ impl<'a, 'h> Contexts<'a, 'h> {
             leveling: crate::well19937c::Well19937c::gatk(),
             failed: false,
             contig: None,
+            spare: Vec::new(),
         }
+    }
+
+    /// Hands a context's element list back to be filled for a later locus: a caller that drops each
+    /// context before taking the next saves an allocation per locus.
+    pub fn recycle(&mut self, context: AlignmentContext<'a>) {
+        let mut elements = context.pileup.elements;
+        elements.clear();
+        self.spare = elements;
     }
 
     fn step(&mut self) -> Result<Option<AlignmentContext<'a>>, ReadStateError> {
@@ -175,7 +186,9 @@ impl<'a, 'h> Contexts<'a, 'h> {
                 .map(|state| (state.read.reference_index, state.machine.genome_position()));
 
             let capacity = states.by_sample.iter().map(|s| s.states.len()).sum();
-            let mut elements: Vec<PileupElement<'a>> = Vec::with_capacity(capacity);
+            let mut elements = std::mem::take(&mut self.spare);
+            elements.clear();
+            elements.reserve(capacity);
             for per_sample in &states.by_sample {
                 for state in &per_sample.states {
                     let op = state.machine.cigar_operator();
@@ -209,7 +222,9 @@ impl<'a, 'h> Contexts<'a, 'h> {
             // offsets and location have been read.
             states.update_read_states()?;
 
-            if !elements.is_empty() {
+            if elements.is_empty() {
+                self.spare = elements;
+            } else {
                 let (reference_index, position) = location.expect("elements imply a location");
                 let contig = match &self.contig {
                     Some((index, name)) if *index == reference_index => name.clone(),
