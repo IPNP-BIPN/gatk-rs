@@ -42,6 +42,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Room for Rust-CUDA's image, which is 17 GiB unpacked
+        # A hosted runner promises 14 GB free. These are toolchains the image preinstalls and
+        # this job never uses; whichever exist are removed.
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
       - name: Compile the kernels again and compare
         run: tools/gpu/build_ptx.sh --check
 

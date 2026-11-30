@@ -49,7 +49,12 @@ workspace, and does not document loading its PTX through another binding. It sta
 
 **Not observed yet.** No NVIDIA device has run these kernels: the table above has no row for one,
 and gets one only from a run. What is established is the source's bits on the host, the PTX's
-reproducibility and its content.
+reproducibility, its content, and that its four entries take the parameters `cuda.rs` binds, in
+number, order and width.
+
+The PTX is `.version 8.7`, fixed when it is built, where NVRTC wrote whatever the machine's own
+toolkit did. A driver too old for that version refuses the module and the host falls back to the
+CPU path. Which driver is the oldest that loads it is not known until one is tried.
 
 `kernels.ptx` carries code of Rust-CUDA's `cuda_std` (MIT OR Apache-2.0) and is written by
 NVIDIA's libNVVM; the image it is built in is under the NVIDIA Deep Learning Container License.

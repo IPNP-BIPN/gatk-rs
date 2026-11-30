@@ -4,6 +4,11 @@
 # driver is needed to compile. The toolchain, the registry and the build tree live in named
 # volumes, so a second run is quick and nothing is written to the checkout but the PTX.
 #
+# The digest is what `:main` pointed at on 2026-11-30. Rust-CUDA tags no release, so a rebuild of
+# `:main` leaves this version untagged and its owner may delete it: if the pull fails, build the
+# image from Rust-CUDA's container/ubuntu24-cuda12/Dockerfile at the revision Cargo.toml names.
+# The image is 17 GiB unpacked.
+#
 #   tools/gpu/build_ptx.sh          build and write kernels.ptx
 #   tools/gpu/build_ptx.sh --check  compile the kernels again from nothing and fail if the
 #                                   versioned kernels.ptx is not, byte for byte, what comes out
