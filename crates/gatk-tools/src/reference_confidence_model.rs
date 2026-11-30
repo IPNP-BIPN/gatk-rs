@@ -395,7 +395,11 @@ impl InformativeCache {
         }
     }
 
-    fn get_or_insert_with(&mut self, read: &BamRecord, make: impl FnOnce() -> Vec<bool>) -> &Vec<bool> {
+    fn get_or_insert_with(
+        &mut self,
+        read: &BamRecord,
+        make: impl FnOnce() -> Vec<bool>,
+    ) -> &Vec<bool> {
         let address = read as *const BamRecord as usize;
         match self {
             InformativeCache::Slots { base, slots } => {
