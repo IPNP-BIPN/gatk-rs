@@ -296,6 +296,14 @@ fn a_block_compressed_feature_file_resolves_as_its_plain_form() {
             std::io::Write::write_all(&mut writer, contents.as_bytes()).unwrap();
             let compressed = format!("{name}{extension}");
             std::fs::write(dir.join(&compressed), writer.into_inner().unwrap()).unwrap();
+            // Without its index it is refused, as `FeatureDataSource` refuses it.
+            assert!(matches!(
+                resolve(&compressed),
+                Err(IntervalArgumentError::MissingIndex(message))
+                    if message.starts_with("An index is required but was not found for file ")
+            ));
+            // The index is only looked for, not read.
+            std::fs::write(dir.join(format!("{compressed}.tbi")), b"").unwrap();
             assert_eq!(
                 resolve(&compressed).expect("resolves"),
                 plain,
