@@ -349,7 +349,7 @@ impl<'a> ReadStateManager<'a> {
 /// read whose read group declares no `SM`. The reference reaches the second through
 /// `ReadUtils.getSampleName` only when `getReadGroup()` is non-null, and both end at the same key.
 pub fn sample_of<'h>(read: &BamRecord, header: &'h SamHeader) -> Option<&'h str> {
-    let has_group = read.tags.get(htsjdk_bam::tag::Tag::new(b"RG")).is_some();
+    let has_group = read.tags.contains(htsjdk_bam::tag::Tag::new(b"RG"));
     if !has_group {
         return None;
     }
