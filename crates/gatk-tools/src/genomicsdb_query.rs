@@ -1538,7 +1538,7 @@ fn alts_of(data: &Option<Data>) -> &[String] {
 }
 
 /// `gt_fill_row`: the call of `cell`'s row from that cell.
-fn fill_row(config: &QueryConfig, call: &mut Call, cell: &Cell) {
+fn fill_row(config: &QueryConfig, call: &mut Call, cell: Cell) {
     call.valid = true;
     let (begin, end) = if cell.column > cell.end {
         (cell.end, cell.column)
@@ -1547,7 +1547,7 @@ fn fill_row(config: &QueryConfig, call: &mut Call, cell: &Cell) {
     };
     call.begin = begin;
     call.end = end;
-    call.fields = cell.fields.clone();
+    call.fields = cell.fields;
     let reference = str_of(&call.fields[config.ref_slot]);
     let alts = alts_of(&call.fields[config.alt_slot]);
     let deletion = reference.len() > 1 && alts.iter().any(|alt| is_deletion(reference, alt));
@@ -1634,7 +1634,7 @@ fn scan(
             seen[cell.row] = true;
             unseen -= 1;
             if cell.column > cell.end || cell.column == begin {
-                fill_row(config, &mut calls[cell.row], &cell);
+                fill_row(config, &mut calls[cell.row], cell.clone());
             }
         }
         ahead.push_back(cell);
@@ -1708,7 +1708,7 @@ fn scan(
             }
         }
         *call = Call::default();
-        fill_row(config, call, &cell);
+        fill_row(config, call, cell);
         if call.deletion_or_mnv {
             deletions += 1;
         }
@@ -2229,21 +2229,21 @@ impl<'a> Operator<'a> {
         let too_many_alts = merged_alts.len() > self.options.max_diploid_alt_alleles as usize;
 
         // GA4GHOperator::operate: GT and the allele-dependent fields in the merged order.
-        let mut remapped: Vec<Vec<Option<Data>>> =
-            calls.iter().map(|call| call.fields.clone()).collect();
+        let width = config.slots.len();
+        let mut remapped: Vec<Option<Option<Data>>> = vec![None; calls.len() * width];
         let mut ploidy = vec![0usize; calls.len()];
         if remapping {
             if let Some(slot) = config.gt_slot {
                 let non_ref = non_ref_exists && config.field(slot).remap_missing_with_non_ref;
                 for (index, call) in calls.iter().enumerate().filter(|(_, call)| call.valid) {
                     if let Some(Data::Int(gt)) = &call.fields[slot] {
-                        remapped[index][slot] = Some(Data::Int(remap_gt(
+                        remapped[index * width + slot] = Some(Some(Data::Int(remap_gt(
                             gt,
                             &luts[index],
                             merged_alleles,
                             non_ref,
                             self.gt_phased(),
-                        )));
+                        ))));
                         ploidy[index] = config.field(slot).len().ploidy(gt.len());
                     }
                 }
@@ -2257,28 +2257,32 @@ impl<'a> Operator<'a> {
                     continue;
                 }
                 for (index, call) in calls.iter().enumerate().filter(|(_, call)| call.valid) {
-                    remapped[index][*slot] = self.remap_field(
+                    remapped[index * width + *slot] = Some(self.remap_field(
                         call.fields[*slot].as_ref(),
                         field,
                         &luts[index],
                         merged_alleles,
                         non_ref_exists,
                         ploidy[index],
-                    );
+                    ));
                 }
             }
         }
-        let source = |slot: usize| -> bool {
-            remapping
-                && (config.field(slot).len().allele_dependent() || Some(slot) == config.gt_slot)
+        // A field is overlaid only when remapping and allele dependent or GT.
+        let value = |index: usize, slot: usize| -> Option<&Data> {
+            match &remapped[index * width + slot] {
+                Some(data) => data.as_ref(),
+                None => calls[index].fields[slot].as_ref(),
+            }
         };
+        let mut rows: Vec<Option<&Data>> = Vec::with_capacity(calls.len());
 
         // The record.
         let line_start = out.len();
         out.push_str(&self.contig.name);
         out.push('\t');
         let position = begin - self.contig.offset + 1;
-        out.push_str(&position.to_string());
+        push_integer(position, out);
         out.push('\t');
         let mut ids = Vec::new();
         if let Some(slot) = config.id_slot {
@@ -2333,18 +2337,14 @@ impl<'a> Operator<'a> {
             if field.len() == Len::G && too_many_alts {
                 continue;
             }
-            let rows: Vec<Option<&Data>> = calls
-                .iter()
-                .enumerate()
-                .filter(|(_, call)| call.valid)
-                .map(|(index, call)| {
-                    if source(*slot) {
-                        remapped[index][*slot].as_ref()
-                    } else {
-                        call.fields[*slot].as_ref()
-                    }
-                })
-                .collect();
+            rows.clear();
+            rows.extend(
+                calls
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, call)| call.valid)
+                    .map(|(index, _)| value(index, *slot)),
+            );
             let value = match field.op {
                 Op::Sum | Op::Mean => sum_or_mean(&rows, field),
                 Op::Median => median(&rows),
@@ -2492,20 +2492,14 @@ impl<'a> Operator<'a> {
                 continue;
             }
             let known = config.slots[slot].known;
-            let values: Vec<Option<&Data>> = calls
-                .iter()
-                .enumerate()
-                .map(|(index, call)| {
-                    if !call.valid {
-                        None
-                    } else if source(slot) {
-                        remapped[index][slot].as_ref()
-                    } else {
-                        call.fields[slot].as_ref()
-                    }
-                })
-                .collect();
-            let Some(column) = collect_and_extend(&values, known == Known::Gt) else {
+            rows.clear();
+            rows.extend(
+                calls
+                    .iter()
+                    .enumerate()
+                    .map(|(index, call)| if call.valid { value(index, slot) } else { None }),
+            );
+            let Some(column) = collect_and_extend(&rows, known == Known::Gt) else {
                 continue;
             };
             let per_sample = column_length(&column) / samples.max(1);
@@ -3041,9 +3035,28 @@ fn push_ints(values: &[i32], out: &mut String) {
         if *value == INT32_MISSING {
             out.push('.');
         } else {
-            out.push_str(&value.to_string());
+            push_integer(*value as i64, out);
         }
     }
+}
+
+/// `value` in decimal, as `to_string` writes it, with no allocation.
+fn push_integer(value: i64, out: &mut String) {
+    let mut digits = [0u8; 20];
+    let mut at = digits.len();
+    let mut rest = value.unsigned_abs();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    if value < 0 {
+        out.push('-');
+    }
+    out.push_str(std::str::from_utf8(&digits[at..]).expect("ASCII digits"));
 }
 
 fn push_ints64(values: &[i64], out: &mut String) {
@@ -3057,7 +3070,7 @@ fn push_ints64(values: &[i64], out: &mut String) {
         if *value == INT64_MISSING {
             out.push('.');
         } else {
-            out.push_str(&value.to_string());
+            push_integer(*value, out);
         }
     }
 }
@@ -3112,7 +3125,7 @@ fn push_gt(values: &[i32], out: &mut String) {
         if value >> 1 == 0 {
             out.push('.');
         } else {
-            out.push_str(&((value >> 1) - 1).to_string());
+            push_integer(((value >> 1) - 1) as i64, out);
         }
         written += 1;
     }
@@ -3369,6 +3382,15 @@ fn unordered_order(codes: &[u64]) -> Result<Vec<usize>, Reason> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_integer_is_written_as_to_string_writes_it() {
+        for value in [0, 7, -7, 10, 1_234_567, i64::from(i32::MIN), i64::MIN, i64::MAX] {
+            let mut out = String::from("x");
+            push_integer(value, &mut out);
+            assert_eq!(out, format!("x{value}"));
+        }
+    }
 
     /// Tiles read a few bytes at a time, so that every tile is cut by a read, come back as the
     /// whole file inflated tile by tile would; the bytes past them are let go of and still
