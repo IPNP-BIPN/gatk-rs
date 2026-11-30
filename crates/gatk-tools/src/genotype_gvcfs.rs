@@ -315,7 +315,7 @@ impl AnnotationEngine {
     /// `finalizeAnnotations(vc, originalVC)`.
     pub fn finalize_annotations(
         &self,
-        vc: &VariantContext,
+        vc: VariantContext,
         original: &VariantContext,
         random: &mut JavaRandom,
     ) -> Result<VariantContext, EngineError> {
@@ -323,10 +323,10 @@ impl AnnotationEngine {
         let saved: Vec<(String, Value)> = self
             .raw_keys_to_keep
             .iter()
-            .filter_map(|key| attribute(vc, key).map(|value| ((*key).to_string(), value.clone())))
+            .filter_map(|key| attribute(&vc, key).map(|value| ((*key).to_string(), value.clone())))
             .collect();
         for entry in self.info_annotations().filter(|entry| entry.is_reducible()) {
-            for (key, value) in finalize_raw_data(entry, vc, original, random)? {
+            for (key, value) in finalize_raw_data(entry, &vc, original, random)? {
                 put(&mut attributes, &key, value);
             }
             if !self.keep_combined {
@@ -340,7 +340,7 @@ impl AnnotationEngine {
         for (key, value) in saved {
             put(&mut attributes, &key, value);
         }
-        let mut out = vc.clone();
+        let mut out = vc;
         out.attributes = attributes;
         Ok(out)
     }
@@ -355,7 +355,7 @@ impl AnnotationEngine {
     /// forced reference site carries no `AN`.
     pub fn annotate_context(
         &self,
-        vc: &VariantContext,
+        vc: VariantContext,
         hom_ref_site: bool,
         random: &mut JavaRandom,
     ) -> Result<VariantContext, EngineError> {
@@ -364,11 +364,11 @@ impl AnnotationEngine {
             if hom_ref_site && !annotation_should_be_skipped_for_hom_ref_sites(entry) {
                 continue;
             }
-            for (key, value) in annotate(entry, vc, random, &self.founder_ids)? {
+            for (key, value) in annotate(entry, &vc, random, &self.founder_ids)? {
                 put(&mut attributes, &key, value);
             }
         }
-        let mut out = vc.clone();
+        let mut out = vc;
         out.attributes = attributes;
         // `variantOverlapAnnotator.annotateOverlaps(features, annotateRsID(features, annotated))`,
         // over the `--dbsnp` records `getValues(dbSNP, start)` returns: those starting here.
@@ -918,11 +918,6 @@ impl Engine<'_> {
                 return Ok(None);
             };
             if is_properly_polymorphic(&regenotyped) || include_non_variants {
-                let with_genotyping =
-                    add_genotyping_annotations(&original.attributes, &regenotyped);
-                let with_annotations =
-                    self.annotations
-                        .finalize_annotations(&with_genotyping, original, random)?;
                 let relevant: Vec<usize> = regenotyped
                     .alleles
                     .iter()
@@ -934,6 +929,10 @@ impl Engine<'_> {
                             .unwrap_or(usize::MAX)
                     })
                     .collect();
+                let with_genotyping = add_genotyping_annotations(&original.attributes, regenotyped);
+                let with_annotations =
+                    self.annotations
+                        .finalize_annotations(with_genotyping, original, random)?;
                 let trimmed = crate::variant_trim::reverse_trim_alleles(&with_annotations)
                     .map_err(|message| EngineError::Runtime {
                         class: "java.lang.IllegalStateException".to_string(),
@@ -952,22 +951,22 @@ impl Engine<'_> {
         };
 
         if is_polymorphic_in_samples(&result) && attribute_int(&result, "DP", 0) > 0 {
-            let mut prepared = result.clone();
-            prepared.genotypes =
+            let genotypes =
                 GenotypesContext::new(assign_no_calls_annotation_excluded(&result.genotypes));
-            let annotated = self
-                .annotations
-                .annotate_context(&prepared, false, random)?;
+            let mut prepared = result;
+            prepared.genotypes = genotypes;
+            let annotated = self.annotations.annotate_context(prepared, false, random)?;
             let cleaned = cleanup_genotype_annotations(&annotated, false, self.arguments.keep_sb)?;
             let mut out = annotated;
             out.genotypes = GenotypesContext::new(cleaned);
             Ok(Some(out))
         } else if include_non_variants {
-            let mut preannotated = result.clone();
-            preannotated.genotypes =
+            let genotypes =
                 GenotypesContext::new(cleanup_genotype_annotations(&result, true, false)?);
+            let mut preannotated = result;
+            preannotated.genotypes = genotypes;
             Ok(Some(self.annotations.annotate_context(
-                &preannotated,
+                preannotated,
                 true,
                 random,
             )?))
@@ -982,21 +981,21 @@ impl Engine<'_> {
 /// how a forced monomorphic site comes out with `MLEAC=.;MLEAF=.`.
 fn add_genotyping_annotations(
     original: &[(String, Value)],
-    regenotyped: &VariantContext,
+    regenotyped: VariantContext,
 ) -> VariantContext {
     let mut attributes = original.to_vec();
     for key in [MLE_ALLELE_COUNT_KEY, MLE_ALLELE_FREQUENCY_KEY] {
-        let value = attribute(regenotyped, key)
+        let value = attribute(&regenotyped, key)
             .cloned()
             .unwrap_or(Value::Missing);
         put(&mut attributes, key, value);
     }
     for key in [NUMBER_OF_DISCOVERED_ALLELES_KEY, AS_QUAL_KEY] {
-        if let Some(value) = attribute(regenotyped, key) {
+        if let Some(value) = attribute(&regenotyped, key) {
             put(&mut attributes, key, value.clone());
         }
     }
-    let mut out = regenotyped.clone();
+    let mut out = regenotyped;
     out.attributes = attributes;
     out
 }
