@@ -862,7 +862,7 @@ impl Engine<'_> {
                 message: error.message(),
             })?
             .expect("a reference base was given");
-        self.regenotype(&merged, force_output, random)
+        self.regenotype(merged, force_output, random)
     }
 
     /// `subsetAlleleSpecificFormatFields`.
@@ -904,17 +904,17 @@ impl Engine<'_> {
     /// `regenotypeVC(originalVC, ref, features, includeNonVariants)`.
     fn regenotype(
         &mut self,
-        original: &VariantContext,
+        original: VariantContext,
         include_non_variants: bool,
         random: &mut JavaRandom,
     ) -> Result<Option<VariantContext>, EngineError> {
-        let result = if original.is_variant() && attribute_int(original, "DP", 0) > 0 {
+        let result = if original.is_variant() && attribute_int(&original, "DP", 0) > 0 {
             let engine = if include_non_variants {
                 &mut self.forced
             } else {
                 &mut self.genotyping
             };
-            let Some(regenotyped) = engine.calculate_genotypes(original)? else {
+            let Some(regenotyped) = engine.calculate_genotypes(&original)? else {
                 return Ok(None);
             };
             if is_properly_polymorphic(&regenotyped) || include_non_variants {
@@ -932,7 +932,7 @@ impl Engine<'_> {
                 let with_genotyping = add_genotyping_annotations(&original.attributes, regenotyped);
                 let with_annotations =
                     self.annotations
-                        .finalize_annotations(with_genotyping, original, random)?;
+                        .finalize_annotations(with_genotyping, &original, random)?;
                 let trimmed = crate::variant_trim::reverse_trim_alleles(&with_annotations)
                     .map_err(|message| EngineError::Runtime {
                         class: "java.lang.IllegalStateException".to_string(),
@@ -947,7 +947,7 @@ impl Engine<'_> {
                 return Ok(None);
             }
         } else {
-            original.clone()
+            original
         };
 
         if is_polymorphic_in_samples(&result) && attribute_int(&result, "DP", 0) > 0 {

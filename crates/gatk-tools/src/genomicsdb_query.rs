@@ -1166,6 +1166,25 @@ impl<'a> Cells<'a> {
         })
     }
 
+    /// Column `at`'s bytes of this cell into its window.
+    fn fetch(&mut self, at: usize) -> Result<(), Reason> {
+        let (start, end) = self.ranges[at];
+        let found = match &mut self.columns[at] {
+            Column::Fixed { bytes, .. } | Column::Var { bytes, .. } => {
+                bytes.range(start, end)?.is_some()
+            }
+        };
+        if found {
+            return Ok(());
+        }
+        Err(match &self.columns[at] {
+            Column::Fixed { .. } => self.short(at),
+            Column::Var { .. } => {
+                "an array's variable-length offsets run past its data.".to_string()
+            }
+        })
+    }
+
     fn short(&self, at: usize) -> Reason {
         format!(
             "attribute {} does not have a value for every cell.",
@@ -1222,19 +1241,30 @@ impl<'a> Cells<'a> {
             };
             self.ranges.push((start, end));
         }
-        for at in 0..self.ranges.len() {
-            let (start, end) = self.ranges[at];
-            let found = match &mut self.columns[at] {
-                Column::Fixed { bytes, .. } => bytes.range(start, end)?.is_some(),
-                Column::Var { bytes, .. } => bytes.range(start, end)?.is_some(),
-            };
-            if !found {
-                return Err(match &self.columns[at] {
-                    Column::Fixed { .. } => self.short(at),
-                    Column::Var { .. } => {
-                        "an array's variable-length offsets run past its data.".to_string()
-                    }
-                });
+        // END is the first attribute (the config refuses an array where it is not), and whether
+        // the other fields are read hangs on it. A cell that is not decoded is never looked at,
+        // so its bytes are not fetched, its offsets only kept in order; every attribute's length
+        // is still held to the cell count once the cells end.
+        self.fetch(0)?;
+        let end = {
+            let (Column::Fixed { bytes, .. } | Column::Var { bytes, .. }) = &self.columns[0];
+            let (start, _) = self.ranges[0];
+            let at = (start - bytes.base) as usize;
+            i64::from_le_bytes(
+                bytes
+                    .window
+                    .get(at..at + 8)
+                    .ok_or("an END value is short.")?
+                    .try_into()
+                    .expect("8 bytes"),
+            )
+        };
+        let decoding = decode(column, end);
+        for at in 1..self.ranges.len() {
+            if decoding {
+                self.fetch(at)?;
+            } else if self.ranges[at].1 < self.ranges[at].0 {
+                return Err("an array's variable-length offsets run past its data.".to_string());
             }
         }
         let (columns, ranges) = (&self.columns, &self.ranges);
@@ -1246,20 +1276,8 @@ impl<'a> Cells<'a> {
             &bytes.window[(start - bytes.base) as usize..(end - bytes.base) as usize]
         };
         let config = self.config;
-        let mut end = 0;
-        for (slot_index, slot) in config.slots.iter().enumerate() {
-            if slot.known == Known::End {
-                end = i64::from_le_bytes(
-                    raw(slot_index)
-                        .get(..8)
-                        .ok_or("an END value is short.")?
-                        .try_into()
-                        .expect("8 bytes"),
-                );
-            }
-        }
         let mut fields = Vec::new();
-        if decode(column, end) {
+        if decoding {
             fields = spare.pop().unwrap_or_default();
             fields.resize_with(config.slots.len(), || None);
             for (slot_index, slot) in config.slots.iter().enumerate() {
