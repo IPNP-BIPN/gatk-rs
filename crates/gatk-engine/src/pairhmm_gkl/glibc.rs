@@ -212,6 +212,10 @@ pub fn log10f(x: f32) -> f32 {
     const LOG10_2LO: f32 = f32::from_bits(0x3554_27db);
     const IVLN10: f32 = f32::from_bits(0x3ede_5bd9);
     const LOG10_2HI: f32 = f32::from_bits(0x3e9a_2080);
+    // `return x + x`: an overflowed or NaN result passes through.
+    if !x.is_finite() {
+        return x + x;
+    }
     let hx = x.to_bits() as i32;
     debug_assert!(
         (0x0080_0000..0x7f80_0000).contains(&hx),
@@ -280,6 +284,10 @@ pub fn log10(x: f64) -> f64 {
     const LOG10_2LO: f64 = f64::from_bits(0x3d59_fef3_11f1_2b36);
     const IVLN10: f64 = f64::from_bits(0x3fdb_cb7b_1526_e50e);
     const LOG10_2HI: f64 = f64::from_bits(0x3fd3_4413_509f_6000);
+    // `return x + x`: an overflowed or NaN result passes through.
+    if !x.is_finite() {
+        return x + x;
+    }
     let hx = x.to_bits() as i64;
     debug_assert!(
         (0x0010_0000_0000_0000..0x7ff0_0000_0000_0000).contains(&hx),

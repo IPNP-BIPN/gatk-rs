@@ -190,6 +190,29 @@ fn generated() -> Vec<Batch> {
             hap[..200].to_vec(),
         ],
     });
+    // Gap qualities near zero, where a cell can outgrow the initial constant: GKL overflows to inf
+    // or NaN, or passes 2^127 (2^1023) and stays finite where the doubled matrix would not.
+    let random = random_seq(&mut rng, 100);
+    for gap in [0, 1, 3] {
+        for c in [0, 5, 10] {
+            let mut reads = Vec::new();
+            for n in (1..=60).step_by(3) {
+                reads.push(constant(vec![b'A'; n], 40, gap, gap, c));
+                reads.push(constant(vec![b'N'; n], 40, gap, gap, c));
+                let mut tail = vec![b'A'; n.saturating_sub(3)];
+                tail.extend(&b"CCC"[..n.min(3)]);
+                reads.push(constant(tail, 40, gap, gap, c));
+            }
+            reads.push(constant(vec![b'A'; 250], 40, gap, gap, c));
+            let haps = vec![
+                vec![b'A'; 100],
+                random.clone(),
+                vec![b'A'; 300],
+                vec![b'A'; 20],
+            ];
+            batches.push(Batch { reads, haps });
+        }
+    }
     batches
 }
 

@@ -108,12 +108,21 @@ trait Real:
     const HALF: Self;
     /// `2 · MIN_POSITIVE`, what [`flush`] compares the doubled matrix with.
     const FLUSH: Self;
+    /// What [`ftz`] scales by: a power of two that lifts products near `MIN_POSITIVE` well clear
+    /// of the subnormals; `MIN_SCALED` and `TINY_SCALED` are `MIN_POSITIVE · SCALE` and
+    /// `MIN_POSITIVE · SCALE · 2^-(p+1)`, `p` the significand's bits.
+    const SCALE: Self;
+    const MIN_SCALED: Self;
+    const TINY_SCALED: Self;
+    /// x86's default NaN, the "real indefinite": the sign set, unlike arm64's.
+    const INDEFINITE: Self;
+    fn finite(self) -> bool;
     fn fused(self, b: Self, c: Self) -> Self;
     fn from_len(n: usize) -> Self;
 }
 
 macro_rules! real {
-    ($t:ty) => {
+    ($t:ty, $scale:expr, $min_scaled:expr, $tiny_scaled:expr) => {
         impl Real for $t {
             const ZERO: Self = 0.0;
             const ONE: Self = 1.0;
@@ -121,6 +130,14 @@ macro_rules! real {
             const TWO: Self = 2.0;
             const HALF: Self = 0.5;
             const FLUSH: Self = <$t>::MIN_POSITIVE * 2.0;
+            const SCALE: Self = <$t>::from_bits($scale);
+            const MIN_SCALED: Self = <$t>::from_bits($min_scaled);
+            const TINY_SCALED: Self = <$t>::from_bits($tiny_scaled);
+            const INDEFINITE: Self = -<$t>::NAN;
+            #[inline(always)]
+            fn finite(self) -> bool {
+                self.is_finite()
+            }
             #[inline(always)]
             fn fused(self, b: Self, c: Self) -> Self {
                 self.mul_add(b, c)
@@ -132,8 +149,14 @@ macro_rules! real {
         }
     };
 }
-real!(f32);
-real!(f64);
+// 2^100, 2^-26, 2^-51; and 2^600, 2^-422, 2^-476.
+real!(f32, 0x7180_0000, 0x3280_0000, 0x2600_0000);
+real!(
+    f64,
+    0x6570_0000_0000_0000,
+    0x2590_0000_0000_0000,
+    0x2230_0000_0000_0000
+);
 
 /// x86 FTZ on `v`, a rounded `a·b + c` of the doubled matrix; every operand is 0 or at least
 /// [`Real::FLUSH`].
@@ -143,11 +166,29 @@ real!(f64);
 /// `2·a·b` rounded, and wherever x86's answer is in doubt, near `MIN_POSITIVE`, `2·a·b` is normal:
 /// its rounding is the unbounded one, doubled. So `v < 2·MIN_POSITIVE` is x86's test exactly, and
 /// a kept `v` is twice x86's value. (At the matrix's own scale, a product that rounds to
-/// `MIN_POSITIVE` under gradual underflow may be either side.) Every cell is at most `initial`,
-/// so doubling cannot overflow.
+/// `MIN_POSITIVE` under gradual underflow may be either side.) Doubling can overflow where GKL
+/// does not, when low gap qualities let a cell pass 2^127 (2^1023); every such pair ends
+/// non-finite and is redone at GKL's own scale ([`exact_pair`]).
 #[inline(always)]
 fn flush<T: Real>(v: T) -> T {
     if v < T::FLUSH {
+        T::ZERO
+    } else {
+        v
+    }
+}
+
+/// x86 FTZ on `v`, the rounded `a·b + c` at GKL's own scale; every operand is 0 or a
+/// non-negative normal, and `bs` is `b · SCALE`. Only for [`exact_pair`]: [`flush`] is free.
+///
+/// With `c` normal the result is not tiny, so it takes `c == 0` and
+/// `a·b < MIN_POSITIVE · (1 - 2^-(p+1))`. Scaled, `a·bs - MIN_SCALED` is exact wherever it is
+/// near `-TINY_SCALED`, and its rounding keeps its side of that threshold everywhere else, so the
+/// fused difference decides it exactly; it is a test of `v`, not GKL's arithmetic.
+#[inline(always)]
+fn ftz<T: Real>(v: T, a: T, bs: T, c: T) -> T {
+    let tiny = (c == T::ZERO) & (a.fused(bs, T::ZERO - T::MIN_SCALED) < T::ZERO - T::TINY_SCALED);
+    if tiny {
         T::ZERO
     } else {
         v
@@ -213,6 +254,22 @@ struct Cell<T, const N: usize> {
     m: [T; N],
     x: [T; N],
     y: [T; N],
+}
+
+impl<T: Real, const N: usize> Row<T, N> {
+    /// Every factor times [`Real::SCALE`], for [`ftz`].
+    fn scaled(&self) -> Self {
+        let s = |v: [T; N]| v.map(|x| x * T::SCALE);
+        Row {
+            mm: s(self.mm),
+            gapm: s(self.gapm),
+            mx: s(self.mx),
+            xx: s(self.xx),
+            my: s(self.my),
+            yy: s(self.yy),
+            dist: self.dist.map(s),
+        }
+    }
 }
 
 fn rows<T: Real, const N: usize>(tables: &Tables<T>, reads: &[&HmmRead<'_>]) -> Vec<Row<T, N>> {
@@ -323,10 +380,12 @@ struct Snapshot<T, const N: usize> {
 
 /// One row's cells right of `cur[0]`, from the row above. Each lane does its own pair's
 /// operations in GKL's order, so lanes never mix and the vector width cannot move a bit. `FUSED`
-/// picks the AVX-512 build. Every cell is twice GKL's ([`flush`]).
+/// picks the AVX-512 build. Every cell is twice GKL's ([`flush`]); with `EXACT` it is GKL's,
+/// flushed by [`ftz`], `scaled` being `row.scaled()` (else unused).
 #[inline(always)]
-fn row_cells<T: Real, const N: usize, const FUSED: bool>(
+fn row_cells<T: Real, const N: usize, const FUSED: bool, const EXACT: bool>(
     row: &Row<T, N>,
+    scaled: &Row<T, N>,
     hap: &[u8],
     prev: &[Cell<T, N>],
     cur: &mut [Cell<T, N>],
@@ -335,7 +394,7 @@ fn row_cells<T: Real, const N: usize, const FUSED: bool>(
     // The left and diagonal cells are carried in registers, off the store-to-load path.
     let (mut diag, mut left) = (prev[0], cur[0]);
     for ((slot, &up), &code) in cur[1..].iter_mut().zip(&prev[1..]).zip(hap) {
-        let dist = &row.dist[code as usize];
+        let (dist, dist_s) = (&row.dist[code as usize], &scaled.dist[code as usize]);
         let mut cell = Cell {
             m: zero,
             x: zero,
@@ -345,23 +404,25 @@ fn row_cells<T: Real, const N: usize, const FUSED: bool>(
         #[allow(clippy::needless_range_loop)]
         for l in 0..N {
             // `a·b + c`, rounded once or twice, then flushed as x86 would.
-            let fused = |a: T, b: T, c: T| flush(a.fused(b, c));
-            let mul = |a: T, b: T| flush(a * b);
+            let x86 = |v: T, a: T, bs: T, c: T| if EXACT { ftz(v, a, bs, c) } else { flush(v) };
+            let fused = |a: T, b: T, bs: T, c: T| x86(a.fused(b, c), a, bs, c);
+            let mul = |a: T, b: T, bs: T| x86(a * b, a, bs, T::ZERO);
+            let s = scaled;
             if FUSED {
-                let t = mul(diag.m[l], row.mm[l]);
-                let t = fused(diag.x[l], row.gapm[l], t);
-                let t = fused(diag.y[l], row.gapm[l], t);
-                cell.m[l] = mul(t, dist[l]);
-                let t = mul(up.m[l], row.mx[l]);
-                cell.x[l] = fused(up.x[l], row.xx[l], t);
-                let t = mul(left.m[l], row.my[l]);
-                cell.y[l] = fused(left.y[l], row.yy[l], t);
+                let t = mul(diag.m[l], row.mm[l], s.mm[l]);
+                let t = fused(diag.x[l], row.gapm[l], s.gapm[l], t);
+                let t = fused(diag.y[l], row.gapm[l], s.gapm[l], t);
+                cell.m[l] = mul(t, dist[l], dist_s[l]);
+                let t = mul(up.m[l], row.mx[l], s.mx[l]);
+                cell.x[l] = fused(up.x[l], row.xx[l], s.xx[l], t);
+                let t = mul(left.m[l], row.my[l], s.my[l]);
+                cell.y[l] = fused(left.y[l], row.yy[l], s.yy[l], t);
             } else {
-                let t = mul(diag.m[l], row.mm[l]) + mul(diag.x[l], row.gapm[l]);
-                let t = t + mul(diag.y[l], row.gapm[l]);
-                cell.m[l] = mul(t, dist[l]);
-                cell.x[l] = mul(up.m[l], row.mx[l]) + mul(up.x[l], row.xx[l]);
-                cell.y[l] = mul(left.m[l], row.my[l]) + mul(left.y[l], row.yy[l]);
+                let t = mul(diag.m[l], row.mm[l], s.mm[l]) + mul(diag.x[l], row.gapm[l], s.gapm[l]);
+                let t = t + mul(diag.y[l], row.gapm[l], s.gapm[l]);
+                cell.m[l] = mul(t, dist[l], dist_s[l]);
+                cell.x[l] = mul(up.m[l], row.mx[l], s.mx[l]) + mul(up.x[l], row.xx[l], s.xx[l]);
+                cell.y[l] = mul(left.m[l], row.my[l], s.my[l]) + mul(left.y[l], row.yy[l], s.yy[l]);
             }
         }
         *slot = cell;
@@ -424,7 +485,13 @@ fn full_prob<T: Real, const N: usize, const FUSED: bool>(
             } else {
                 restore.cells[i + 1]
             };
-            row_cells::<T, N, FUSED>(row, &hap[start..], &prev[start..], &mut cur[start..]);
+            row_cells::<T, N, FUSED, false>(
+                row,
+                row,
+                &hap[start..],
+                &prev[start..],
+                &mut cur[start..],
+            );
             for &later in saves {
                 let column = plan.start[later];
                 if column > start {
@@ -458,11 +525,56 @@ fn full_prob<T: Real, const N: usize, const FUSED: bool>(
                 }
                 let (sum_m, sum_x) = add(&cur[next..]);
                 // Halving the doubled sum is exact: it is 0 or at least `2·MIN_POSITIVE`.
-                out[a * reads.len() + lane] = (sum_m + sum_x) * T::HALF;
+                let value = (sum_m + sum_x) * T::HALF;
+                out[a * reads.len() + lane] = if value.finite() {
+                    value
+                } else {
+                    exact_pair::<T, FUSED>(tables, hap, read)
+                };
             }
             std::mem::swap(&mut prev, &mut cur);
         }
         snapshots[k] = restore;
+    }
+}
+
+/// One pair at GKL's own scale, every product flushed by [`ftz`]: the answer for a pair whose
+/// doubled matrix ended non-finite. Its operations are GKL's, so this is GKL's answer, finite or not.
+#[cold]
+#[inline(never)]
+fn exact_pair<T: Real, const FUSED: bool>(tables: &Tables<T>, hap: &[u8], read: &HmmRead<'_>) -> T {
+    let rows = rows::<T, 1>(tables, &[read]);
+    let zero = Cell {
+        m: [T::ZERO],
+        x: [T::ZERO],
+        y: [T::ZERO],
+    };
+    let initial_y = tables.initial / T::from_len(hap.len());
+    let mut prev = vec![
+        Cell {
+            y: [initial_y],
+            ..zero
+        };
+        hap.len() + 1
+    ];
+    let mut cur = vec![zero; hap.len() + 1];
+    for row in &rows {
+        cur[0] = zero;
+        row_cells::<T, 1, FUSED, true>(row, &row.scaled(), hap, &prev, &mut cur);
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    let (mut sum_m, mut sum_x) = (T::ZERO, T::ZERO);
+    for cell in &prev[1..] {
+        sum_m = sum_m + cell.m[0];
+        sum_x = sum_x + cell.x[0];
+    }
+    let value = sum_m + sum_x;
+    // A NaN here was made by `0·inf`, which x86 answers with its indefinite; every later
+    // operation passes that one on.
+    if value >= T::ZERO {
+        value
+    } else {
+        T::INDEFINITE
     }
 }
 
@@ -648,7 +760,8 @@ pub fn reads_likelihoods_given_haplotypes_log10(
             dispatch(variant, &F64, &Plan::new(&[haplotype]), &again, &mut double);
         }
         for (r, value) in single.iter().enumerate() {
-            if *value >= MIN_ACCEPTED {
+            // GKL keeps any result that is not under the threshold, NaN included.
+            if value.is_nan() || *value >= MIN_ACCEPTED {
                 out[r] = (glibc::log10f(*value) - LOG10_INITIAL_F32) as f64;
             }
         }
@@ -688,9 +801,11 @@ pub fn full_prob_pair(
     (single[0], double[0])
 }
 
-/// glibc's `log10`, with its answers for zero (an f64 result flushed away entirely) and below.
+/// glibc's `log10`, with its answers for zero (an f64 result flushed away entirely) and NaN.
 fn log10_or_minus_infinity(value: f64) -> f64 {
-    if value > 0.0 {
+    if value.is_nan() {
+        value
+    } else if value > 0.0 {
         glibc::log10(value)
     } else {
         f64::NEG_INFINITY
