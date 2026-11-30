@@ -411,7 +411,8 @@ impl ReadThreadingAssembler {
         let reads = self.hard_clipped_reads(region, header)?;
 
         let mut result_set = AssemblyResultSet::new();
-        result_set.set_region_for_genotyping(region.clone());
+        // Only its spans are read before `trimTo` sets the region the reads are genotyped in.
+        result_set.set_region_for_genotyping(region.without_reads());
         result_set.set_full_reference_with_padding(full_reference_with_padding.to_vec());
         result_set.set_padded_reference_loc(ref_loc.clone());
         let active_region_extended_location = region.padded_span().clone();
