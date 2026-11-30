@@ -1898,21 +1898,6 @@ fn genotype_index(alleles: &[usize]) -> u128 {
         .sum()
 }
 
-/// Every genotype of `ploidy` over `alleles` alleles, in VCF order, as sorted allele lists.
-fn genotypes(alleles: usize, ploidy: usize) -> Vec<Vec<usize>> {
-    if ploidy == 0 {
-        return vec![Vec::new()];
-    }
-    let mut out = Vec::new();
-    for last in 0..alleles {
-        for mut prefix in genotypes(last + 1, ploidy - 1) {
-            prefix.push(last);
-            out.push(prefix);
-        }
-    }
-    out
-}
-
 /// `VariantFieldHandler::remap_vector_data`: an `A`, `R` or `G` vector in the merged allele
 /// order of `lut`, a merged allele the input lacks read from its `<NON_REF>` when `non_ref`.
 fn remap_vector(
@@ -1936,11 +1921,11 @@ fn remap_vector(
                 // The remap writes nothing: the resized copy of the input stays.
                 return resize(data, 1);
             }
-            genotypes(merged_alleles, ploidy)
-                .into_iter()
+            gatk_engine::genotype_index::canonical_genotypes(ploidy, merged_alleles)
+                .iter()
                 .map(|genotype| {
                     let mut input = Vec::with_capacity(ploidy);
-                    for allele in genotype {
+                    for &allele in genotype {
                         input.push(map(allele)?);
                     }
                     input.sort_unstable();
@@ -3765,13 +3750,19 @@ mod tests {
         assert!(unordered_order(&(0..200).collect::<Vec<u64>>()).is_err());
     }
 
+    /// The engine's canonical order, which the remap walks, is VCF order.
     #[test]
     fn genotypes_are_in_vcf_order() {
-        let order = genotypes(3, 2);
-        for (index, genotype) in order.iter().enumerate() {
-            assert_eq!(genotype_index(genotype), index as u128);
+        for (ploidy, alleles) in [(1, 3), (2, 3), (2, 5), (3, 4)] {
+            let order = gatk_engine::genotype_index::canonical_genotypes(ploidy, alleles);
+            for (index, genotype) in order.iter().enumerate() {
+                assert_eq!(genotype_index(genotype), index as u128);
+            }
         }
-        assert_eq!(order[3], vec![0, 2]);
+        assert_eq!(
+            gatk_engine::genotype_index::canonical_genotypes(2, 3)[3],
+            vec![0, 2]
+        );
     }
 
     /// The vid map GenomicsDBImport writes for a HaplotypeCaller GVCF with the AS annotations.

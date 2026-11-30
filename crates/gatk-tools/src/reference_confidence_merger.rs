@@ -38,7 +38,7 @@
 
 use gatk_annotation::catalogue::Entry;
 use gatk_engine::genotype_index::{
-    genotypes_in_canonical_order, index_of_first_genotype_with_allele, subsetted_pl_indices,
+    canonical_genotypes, index_of_first_genotype_with_allele, subsetted_pl_indices,
 };
 use htsjdk_vcf::allele::Allele;
 use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType, VcfHeader};
@@ -1333,9 +1333,9 @@ pub fn make_genotype_call(
             match likelihoods {
                 Some(gls) if informative => {
                     let best = max_element_index(&gls);
-                    let called: Vec<Allele> = genotypes_in_canonical_order(ploidy, targets.len())
-                        .into_iter()
-                        .nth(best)
+                    let called: Vec<Allele> = canonical_genotypes(ploidy, targets.len())
+                        .get(best)
+                        .cloned()
                         .unwrap_or_default()
                         .into_iter()
                         .map(|index| targets[index].clone())

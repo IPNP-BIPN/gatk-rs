@@ -119,6 +119,25 @@ pub fn genotypes_in_canonical_order(ploidy: usize, allele_count: usize) -> Vec<V
     out
 }
 
+/// [`genotypes_in_canonical_order`], built once per shape on each thread: a shape of up to
+/// 65,536 genotypes is kept, a larger one built for the caller alone.
+pub fn canonical_genotypes(ploidy: usize, allele_count: usize) -> std::rc::Rc<[Vec<usize>]> {
+    type Shapes = std::collections::HashMap<(usize, usize), std::rc::Rc<[Vec<usize>]>>;
+    thread_local! {
+        static SHAPES: std::cell::RefCell<Shapes> = std::cell::RefCell::default();
+    }
+    if !genotype_count(ploidy, allele_count).is_ok_and(|count| count <= 1 << 16) {
+        return genotypes_in_canonical_order(ploidy, allele_count).into();
+    }
+    SHAPES.with(|shapes| {
+        shapes
+            .borrow_mut()
+            .entry((ploidy, allele_count))
+            .or_insert_with(|| genotypes_in_canonical_order(ploidy, allele_count).into())
+            .clone()
+    })
+}
+
 /// The allele/count pairs of a genotype given as sorted allele indices, which is what
 /// `GenotypeAlleleCounts` stores.
 pub fn allele_counts_of(genotype: &[usize]) -> Vec<(usize, usize)> {
@@ -172,10 +191,7 @@ pub fn subsetted_pl_indices(
 ) -> Result<Vec<usize>, GenotypeIndexError> {
     let count = genotype_count(ploidy, kept.len())?;
     let mut out = vec![0; count];
-    for (new_index, genotype) in genotypes_in_canonical_order(ploidy, kept.len())
-        .into_iter()
-        .enumerate()
-    {
+    for (new_index, genotype) in canonical_genotypes(ploidy, kept.len()).iter().enumerate() {
         let mut old: Vec<usize> = genotype.iter().map(|allele| kept[*allele]).collect();
         out[new_index] = index_of_sorted_alleles(&mut old);
     }

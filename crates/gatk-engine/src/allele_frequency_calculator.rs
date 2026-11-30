@@ -190,7 +190,7 @@ fn is_usable(g: &Genotype) -> bool {
 /// `GenotypeUtils.makeApproximateDiploidLog10LikelihoodsFromGQ`: 0 for the hom-ref, GQ for every
 /// genotype holding the reference, twenty GQ for every other, and back from phred.
 fn approximate_diploid_likelihoods(gq: i32, allele_count: usize) -> Vec<f64> {
-    genotype_index::genotypes_in_canonical_order(2, allele_count)
+    genotype_index::canonical_genotypes(2, allele_count)
         .iter()
         .enumerate()
         .map(|(index, genotype)| {
@@ -231,7 +231,7 @@ struct Shape {
 impl Shape {
     fn new(ploidy: usize, allele_count: usize) -> Shape {
         let genotypes: Vec<Vec<(usize, usize)>> =
-            genotype_index::genotypes_in_canonical_order(ploidy, allele_count)
+            genotype_index::canonical_genotypes(ploidy, allele_count)
                 .iter()
                 .map(|g| genotype_index::allele_counts_of(g))
                 .collect();
