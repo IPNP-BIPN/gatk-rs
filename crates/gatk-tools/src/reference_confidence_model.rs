@@ -111,6 +111,7 @@ pub fn calculate_ref_confidence(
     // Sorted as references, not copies: the same stable sort with the same comparator.
     let mut reads = evidence;
     reads.sort_by(|a, b| read_utils::compare_read_coordinate(a, b));
+    let informative = InformativeCache::for_reads(&reads);
     let partition = vec![Some(sample.to_string())];
     let states = ReadStateManager::new(partition.clone(), DownsamplingInfo::NONE)
         .map_err(|e| runtime(format!("{e:?}")))?;
@@ -136,7 +137,7 @@ pub fn calculate_ref_confidence(
     let mut next = advance()?;
 
     let global_ref_offset = span.start - padded_start;
-    let mut memo = Memo::new(ploidy);
+    let mut memo = Memo::new(ploidy, informative);
     let mut results = Vec::with_capacity(span.end as usize - span.start as usize + 1);
     let empty: Vec<PileupElement<'_>> = Vec::new();
     for position in span.start..=span.end {
@@ -347,7 +348,7 @@ fn somatic_reference_confidence_context(
 /// constants `calcGenotypeLikelihoodsOfRefVsAny` recomputes per base, and `getIndelPLs` per read
 /// count, each computed once by the reference's own functions, so with the same bits.
 struct Memo {
-    informative: FxHashMap<usize, Vec<bool>>,
+    informative: InformativeCache,
     terms: RefVsAnyTerms,
     // Per informative read count, `getIndelPLs` and its GQ.
     indel: Vec<Option<(Vec<f64>, f64)>>,
@@ -356,13 +357,55 @@ struct Memo {
 }
 
 impl Memo {
-    fn new(ploidy: usize) -> Self {
+    fn new(ploidy: usize, informative: InformativeCache) -> Self {
         Memo {
-            informative: FxHashMap::default(),
+            informative,
             terms: RefVsAnyTerms::new(ploidy),
             indel: vec![None; MAX_N_INDEL_INFORMATIVE_READS + 1],
             non_ref: Allele::from_str("<NON_REF>", false).expect("a symbolic allele"),
             ref_alleles: vec![None; 256],
+        }
+    }
+}
+
+/// Each read's informative bases, made the first time the read is in a pileup: by the read's slot
+/// when the reads lie side by side in one array, as a region's evidence does, else by its address.
+enum InformativeCache {
+    Slots {
+        base: usize,
+        slots: Vec<Option<Vec<bool>>>,
+    },
+    Map(FxHashMap<usize, Vec<bool>>),
+}
+
+impl InformativeCache {
+    const SIZE: usize = std::mem::size_of::<BamRecord>();
+
+    fn for_reads(reads: &[&BamRecord]) -> Self {
+        let addresses = || reads.iter().map(|r| *r as *const BamRecord as usize);
+        let (Some(low), Some(high)) = (addresses().min(), addresses().max()) else {
+            return InformativeCache::Map(FxHashMap::default());
+        };
+        let span = (high - low) / Self::SIZE + 1;
+        if span <= 2 * reads.len() && addresses().all(|a| (a - low) % Self::SIZE == 0) {
+            InformativeCache::Slots {
+                base: low,
+                slots: vec![None; span],
+            }
+        } else {
+            InformativeCache::Map(FxHashMap::default())
+        }
+    }
+
+    fn get_or_insert_with(&mut self, read: &BamRecord, make: impl FnOnce() -> Vec<bool>) -> &Vec<bool> {
+        let address = read as *const BamRecord as usize;
+        match self {
+            InformativeCache::Slots { base, slots } => {
+                // A read that is not one of the slotted ones has no slot, and is a bug upstream.
+                let slot = (address - *base) / Self::SIZE;
+                slots[slot].get_or_insert_with(make)
+            }
+            InformativeCache::Map(map) => map.entry(address).or_insert_with(make),
         }
     }
 }
@@ -542,7 +585,7 @@ fn reads_with_no_plausible_indels(
     ref_offset: usize,
     ref_bases: &[u8],
     max_indel_size: usize,
-    cache: &mut FxHashMap<usize, Vec<bool>>,
+    cache: &mut InformativeCache,
 ) -> usize {
     let mut informative = 0usize;
     for element in pileup {
@@ -553,8 +596,7 @@ fn reads_with_no_plausible_indels(
             continue;
         }
         let offset = cigar_modified_offset(element);
-        let key = element.read as *const BamRecord as usize;
-        let bits = cache.entry(key).or_insert_with(|| {
+        let bits = cache.get_or_insert_with(element.read, || {
             informative_bases(element.read, offset, ref_bases, ref_offset, max_indel_size)
         });
         if bits.get(offset).copied().unwrap_or(false) {
