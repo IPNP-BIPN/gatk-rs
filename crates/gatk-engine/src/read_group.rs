@@ -11,13 +11,14 @@ use htsjdk_bam::record::BamRecord;
 
 /// The `@RG` line the read's `RG` attribute names, if the header declares it.
 pub fn resolve<'a>(record: &BamRecord, header: &'a SamHeader) -> Option<&'a ReadGroup> {
-    let id = record.tags.iter().find_map(|(tag, value)| {
-        (tag.name() == *b"RG").then_some(match value {
-            htsjdk_bam::tag::TagValue::Str(text) => text.as_str(),
-            _ => "",
-        })
-    })?;
-    header.read_groups.iter().find(|group| group.id == id)
+    // Read where the tags lie, without decoding the read's whole list for one of them.
+    let tag = htsjdk_bam::tag::Tag::new(b"RG");
+    let find = |id: &str| header.read_groups.iter().find(|group| group.id == id);
+    match record.tags.with_str(tag, |id| id.map(find)) {
+        Some(group) => group,
+        // An `RG` that is not a string is looked up as the empty name.
+        None => record.tags.contains(tag).then(|| find("")).flatten(),
+    }
 }
 
 /// One field of the resolved `@RG` line.
