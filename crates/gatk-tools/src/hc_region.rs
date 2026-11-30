@@ -1227,7 +1227,9 @@ fn reference_model_for_no_variation(
     let evidence: Vec<&BamRecord> = region
         .reads()
         .iter()
-        .filter(|read| sample_name(read, context.header).as_ref() == Some(sample))
+        .filter(|read| {
+            gatk_engine::read_group::attribute(read, context.header, "SM") == Some(sample.as_str())
+        })
         .collect();
     calculate_ref_confidence(
         ref_bases,
