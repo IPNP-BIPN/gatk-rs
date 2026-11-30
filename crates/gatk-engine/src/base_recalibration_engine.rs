@@ -613,10 +613,6 @@ impl BaseRecalibrationEngine {
     ) -> Result<(), EngineError> {
         let covariates = &self.covariates;
         // The key is the read's `RG` tag looked up in the header: each header group's key is kept.
-        let tag = read.tags.iter().find_map(|(tag, value)| match value {
-            htsjdk_bam::tag::TagValue::Str(text) if tag.name() == *b"RG" => Some(text.as_str()),
-            _ => None,
-        });
         if !scratch
             .read_groups
             .as_ref()
@@ -633,14 +629,17 @@ impl BaseRecalibrationEngine {
                 .collect();
             scratch.read_groups = Some((header as *const SamHeader, keys));
         }
+        // Read from the tag block, which decoding the read's whole tag list would not need.
         let known = scratch.read_groups.as_ref().and_then(|(_, keys)| {
-            let tag = tag?;
-            // `read_group::resolve`'s own search: the first group of that ID.
-            let index = header
-                .read_groups
-                .iter()
-                .position(|group| group.id == tag)?;
-            Some(keys[index])
+            read.tags.with_str(htsjdk_bam::tag::Tag::new(b"RG"), |tag| {
+                let tag = tag?;
+                // `read_group::resolve`'s own search: the first group of that ID.
+                let index = header
+                    .read_groups
+                    .iter()
+                    .position(|group| group.id == tag)?;
+                Some(keys[index])
+            })
         });
         let read_group = match known {
             Some(key) => key,
@@ -1234,12 +1233,12 @@ fn increment_datum(
 /// `RecalUtils.updatePlatformForRead` with neither `FORCE_PLATFORM` nor `DEFAULT_PLATFORM`, which no
 /// tool here declares.
 fn no_platform_refusal(read: &BamRecord, header: &SamHeader) -> Result<(), EngineError> {
-    let group = match read.tags.get(htsjdk_bam::tag::Tag::new(b"RG")) {
-        Some(htsjdk_bam::tag::TagValue::Str(name)) => {
-            header.read_groups.iter().find(|group| group.id == *name)
-        }
-        _ => None,
-    };
+    let group = read
+        .tags
+        .with_str(htsjdk_bam::tag::Tag::new(b"RG"), |name| {
+            let name = name?;
+            header.read_groups.iter().find(|group| group.id == name)
+        });
     if group.is_some_and(|group| group.attributes.get("PL").is_none()) {
         let name = &read.read_name;
         let contig = usize::try_from(read.reference_index)
