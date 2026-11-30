@@ -11,7 +11,8 @@ What a release of gatk-rs does **not** claim, in one place. Everything else that
 3. **An instability of the reference**: GATK itself gives different bytes from run to run or from
    host to host, so there is no single byte to match.
 4. **A deliberate divergence**: where GATK 4.7.0.0's htsjdk 5.0.0 loses or corrupts data and a
-   later htsjdk release fixes it, the port takes the fix and differs from the reference on purpose.
+   later htsjdk release fixes it, htsjdk-rs takes the fix and differs from the reference on purpose.
+   gatk-rs does not carry these yet (section 4).
 
 Counts are as of 2026-11-24 (`origin/main` `43faae30`). Two of the sources below, PR #1477 and
 PR #1478, are not merged yet; their lists may still move.
@@ -83,9 +84,14 @@ says so; nothing here is a port bug.
 
 ## 4. Deliberate divergences from htsjdk 5.0.0
 
-Taken from htsjdk 5.0.1, 5.0.2 and 6.0.0 because 5.0.0 loses data. Each one differs from GATK
-4.7.0.0 and Picard 3.5.0 only on inputs where the reference's output is wrong. The full table, with
-upstream issues, is htsjdk-rs `docs/htsjdk-upstream.md` (htsjdk-rs #293).
+htsjdk-rs takes these from htsjdk 5.0.1, 5.0.2 and 6.0.0 because 5.0.0 loses data. Each one
+differs from GATK 4.7.0.0 and Picard 3.5.0 only on inputs where the reference's output is wrong.
+The full table, with upstream issues, is htsjdk-rs `docs/htsjdk-upstream.md` (htsjdk-rs #293).
+
+**gatk-rs does not carry them yet.** Its htsjdk-rs pin (`ba13fcc`) predates every PR in the table,
+so on these inputs gatk-rs gives htsjdk 5.0.0's output, as GATK 4.7.0.0 does. The PR that would
+have moved the pin (gatk-rs #1527) was closed. Moving it is an open decision, listed in
+[reference-version.md](reference-version.md).
 
 | where | 5.0.0 | the port | source |
 |---|---|---|---|
@@ -98,8 +104,8 @@ upstream issues, is htsjdk-rs `docs/htsjdk-upstream.md` (htsjdk-rs #293).
 | Indexed BAM/CRAM, multi-interval query, references out of `@SQ` order | drops records | returns every record | htsjdk-rs #294; htsjdk #1877; gatk-rs #1527 |
 | Merged VCF headers, inputs' dictionaries differ | drops contigs | keeps every contig | htsjdk-rs #296; htsjdk #1878; gatk-rs #1527 |
 
-Already htsjdk 6.0.0's behaviour rather than 5.0.0's: an interior empty BGZF block does not end the
-file; ReferenceSource is keyed by contig name; `@RG DT` is copied as written. An empty interior SAM
+Already htsjdk 6.0.0's behaviour rather than 5.0.0's in htsjdk-rs main (not checked against
+gatk-rs's pin): an interior empty BGZF block does not end the file; ReferenceSource is keyed by contig name; `@RG DT` is copied as written. An empty interior SAM
 field is refused at every validation stringency (5.0.0 goes by stringency).
 
 ## Platforms
@@ -108,6 +114,8 @@ field is refused at every validation stringency (5.0.0 goes by stringency).
   difference between the two is a failure, except where the reference itself differs by
   architecture (the `Math.exp` row above).
 - The release binaries are built without `target-cpu=native` and are run on QEMU's baseline
-  `qemu64` CPU before they are packaged. Linux binaries need glibc 2.39 or later (Ubuntu 24.04,
-  the build host).
+  `qemu64` CPU before they are packaged. Linux binaries are linked against glibc 2.17
+  (`cargo zigbuild`), and the release workflow checks that with `objdump` and runs them in a
+  CentOS 7 container. They are not static musl builds, because some call sites still use the
+  platform's libm and musl's differs from glibc's.
 - The GPU path (Metal, `--features gatk-engine/gpu`) is not in the release binaries.
