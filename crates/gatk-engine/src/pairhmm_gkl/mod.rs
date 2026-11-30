@@ -37,8 +37,10 @@
 //! * Qualities are masked to 7 bits.
 //!
 //! Caveat, glibc: the tables and both logs are glibc 2.35's (the FMA ifunc variants of
-//! `log`/`logf`). A host with another glibc, or one without FMA, can give GATK other bits. That
-//! is most likely from glibc 2.41's correctly rounded `log10f`.
+//! `log`/`logf`). A host with another glibc, or one without FMA, can give GATK other bits. On
+//! glibc 2.43 `log10` is unchanged but `log10f` differs (2.41 made it correctly rounded), so
+//! there GATK's f32-path likelihoods can come out an ULP or so apart; `tools/gkl-pairhmm/logchk.c`
+//! tells a host's glibc apart from 2.35's.
 
 mod glibc;
 #[doc(hidden)]
@@ -277,9 +279,10 @@ fn full_prob<T: Real, const N: usize, const FUSED: bool>(
             x: zero,
             y: zero,
         };
-        for j in 1..=width {
-            let (diag, up, left) = (prev[j - 1], prev[j], cur[j - 1]);
-            let dist = &row.dist[hap[j - 1] as usize];
+        // The left and diagonal cells are carried in registers, off the store-to-load path.
+        let (mut diag, mut left) = (prev[0], cur[0]);
+        for ((slot, &up), &code) in cur[1..].iter_mut().zip(&prev[1..]).zip(&hap) {
+            let dist = &row.dist[code as usize];
             let mut cell = Cell {
                 m: zero,
                 x: zero,
@@ -302,7 +305,8 @@ fn full_prob<T: Real, const N: usize, const FUSED: bool>(
                     cell.y[l] = ftz(left.m[l] * row.my[l]) + ftz(left.y[l] * row.yy[l]);
                 }
             }
-            cur[j] = cell;
+            *slot = cell;
+            (diag, left) = (up, cell);
         }
         for (lane, read) in reads.iter().enumerate() {
             if read.bases.len() == k + 1 {
@@ -319,7 +323,7 @@ fn full_prob<T: Real, const N: usize, const FUSED: bool>(
 }
 
 /// Lanes per pass: 8 f32 or 4 f64 fill two NEON or one AVX2 register; the 512-bit body doubles them.
-const LANES: usize = 8;
+const LANES: usize = 16;
 
 // Inlined so the x86 wrapper's target features reach the lane loop.
 #[inline(always)]
@@ -329,8 +333,23 @@ fn pass<T: Real, const FUSED: bool>(
     reads: &[&HmmRead<'_>],
     out: &mut [T],
 ) {
-    for (group, values) in reads.chunks(LANES).zip(out.chunks_mut(LANES)) {
+    // Longest first, so a pass's lanes are about as long as each other and few rows are padding.
+    let mut order: Vec<usize> = (0..reads.len()).collect();
+    order.sort_by_key(|&r| std::cmp::Reverse(reads[r].bases.len()));
+    let sorted: Vec<&HmmRead<'_>> = order.iter().map(|&r| reads[r]).collect();
+    let mut values = vec![T::ZERO; reads.len()];
+    // Full passes, then the rest four lanes at a time: the f64 fallback is often one read.
+    let full = reads.len() / LANES * LANES;
+    let (wide, narrow) = sorted.split_at(full);
+    let (wide_out, narrow_out) = values.split_at_mut(full);
+    for (group, values) in wide.chunks(LANES).zip(wide_out.chunks_mut(LANES)) {
         full_prob::<T, LANES, FUSED>(tables, haplotype, group, values);
+    }
+    for (group, values) in narrow.chunks(4).zip(narrow_out.chunks_mut(4)) {
+        full_prob::<T, 4, FUSED>(tables, haplotype, group, values);
+    }
+    for (&r, value) in order.iter().zip(values) {
+        out[r] = value;
     }
 }
 
