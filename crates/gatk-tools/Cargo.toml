@@ -32,6 +32,8 @@ htsjdk-vcf.workspace = true
 jmath.workspace = true
 # GenomicsDBImport's tiles are C zlib's deflate, which the flate2 in this workspace is not.
 libz-sys = "1"
+# A GenomicsDB query inflates its tiles through libdeflate, faster than zlib.
+libdeflate-sys = "1"
 md-5.workspace = true
 # The GenomicsDB query writes VCF text, mostly integers, as fast as it can.
 itoa = "1"

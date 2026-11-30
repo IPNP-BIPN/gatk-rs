@@ -847,49 +847,61 @@ fn read_schema(path: &Path) -> Result<Vec<SchemaAttribute>, Reason> {
         .collect())
 }
 
-/// One zlib stream from the front of `data`: the inflated bytes and the bytes it used, or `None`
-/// when `data` ends before the stream does.
-fn inflate_one(data: &[u8]) -> Result<Option<(Vec<u8>, usize)>, Reason> {
-    use libz_sys::*;
-    use std::mem::MaybeUninit;
+/// libdeflate's decompressor, which inflates a whole zlib stream at once.
+struct Inflater(std::ptr::NonNull<libdeflate_sys::libdeflate_decompressor>);
 
-    let corrupt = || "an array tile is not a zlib stream.".to_string();
-    let mut stream = MaybeUninit::<z_stream>::zeroed();
-    // SAFETY: `inflateInit_` sets the allocators of a zeroed stream before it is assumed
-    // initialised; every pointer handed to zlib outlives the calls, and `out` has `avail_out`
-    // bytes of spare capacity at `next_out`.
-    unsafe {
-        if inflateInit_(
-            stream.as_mut_ptr(),
-            zlibVersion(),
-            std::mem::size_of::<z_stream>() as i32,
-        ) != Z_OK
-        {
-            return Err(corrupt());
-        }
-        let stream = stream.assume_init_mut();
-        stream.next_in = data.as_ptr() as *mut Bytef;
-        stream.avail_in = data.len() as uInt;
-        let mut out: Vec<u8> = Vec::with_capacity((data.len() * 4 + 64).min(1 << 20));
-        let result = loop {
-            if out.capacity() == out.len() {
-                out.reserve(out.capacity());
-            }
+impl Inflater {
+    fn new() -> Result<Inflater, Reason> {
+        // SAFETY: allocates a decompressor, or answers null.
+        let decompressor = unsafe { libdeflate_sys::libdeflate_alloc_decompressor() };
+        std::ptr::NonNull::new(decompressor)
+            .map(Inflater)
+            .ok_or_else(|| "a decompressor cannot be allocated.".to_string())
+    }
+
+    /// One zlib stream from the front of `data`, appended to `out`: the bytes it used, or `None`,
+    /// `out` as it was, when `data` does not hold the whole stream, which libdeflate cannot tell
+    /// from a stream that is not zlib.
+    fn inflate_one(&mut self, data: &[u8], out: &mut Vec<u8>) -> Result<Option<usize>, Reason> {
+        use libdeflate_sys::*;
+        const SUCCESS: libdeflate_result = libdeflate_result_LIBDEFLATE_SUCCESS;
+        const INSUFFICIENT_SPACE: libdeflate_result =
+            libdeflate_result_LIBDEFLATE_INSUFFICIENT_SPACE;
+        let mut room = (data.len() * 4).clamp(1 << 16, 1 << 20);
+        loop {
+            out.reserve(room);
             let spare = out.capacity() - out.len();
-            stream.next_out = out.as_mut_ptr().add(out.len());
-            stream.avail_out = spare as uInt;
-            let status = inflate(stream, Z_NO_FLUSH);
-            out.set_len(out.len() + spare - stream.avail_out as usize);
-            match status {
-                Z_STREAM_END => break Ok(Some(stream.total_in as usize)),
-                Z_OK => {}
-                Z_BUF_ERROR if stream.avail_in > 0 => {}
-                Z_BUF_ERROR => break Ok(None),
-                _ => break Err(corrupt()),
+            let (mut used, mut written) = (0usize, 0usize);
+            // SAFETY: `data` is readable for its length, and `out` has `spare` bytes of spare
+            // capacity after its length, of which libdeflate writes at most `spare`.
+            let result = unsafe {
+                libdeflate_zlib_decompress_ex(
+                    self.0.as_ptr(),
+                    data.as_ptr().cast(),
+                    data.len(),
+                    out.as_mut_ptr().add(out.len()).cast(),
+                    spare,
+                    &mut used,
+                    &mut written,
+                )
+            };
+            match result {
+                SUCCESS => {
+                    // SAFETY: libdeflate wrote `written` bytes there.
+                    unsafe { out.set_len(out.len() + written) };
+                    return Ok(Some(used));
+                }
+                INSUFFICIENT_SPACE => room = spare * 2,
+                _ => return Ok(None),
             }
-        };
-        inflateEnd(stream);
-        result.map(|used| used.map(|used| (out, used)))
+        }
+    }
+}
+
+impl Drop for Inflater {
+    fn drop(&mut self) {
+        // SAFETY: allocated by `libdeflate_alloc_decompressor`, freed once.
+        unsafe { libdeflate_sys::libdeflate_free_decompressor(self.0.as_ptr()) }
     }
 }
 
@@ -902,6 +914,7 @@ struct TileFile {
     file: Option<fs::File>,
     compressed: Vec<u8>,
     at: usize,
+    inflater: Inflater,
 }
 
 impl TileFile {
@@ -914,24 +927,38 @@ impl TileFile {
             file: Some(file),
             compressed: Vec::new(),
             at: 0,
+            inflater: Inflater::new()?,
         })
     }
 
+    #[cfg(test)]
     fn next_tile(&mut self) -> Result<Option<Vec<u8>>, Reason> {
+        let mut tile = Vec::new();
+        Ok(self.next_tile_into(&mut tile)?.then_some(tile))
+    }
+
+    /// The next tile appended to `out`, or `false` past the last.
+    fn next_tile_into(&mut self, out: &mut Vec<u8>) -> Result<bool, Reason> {
         use std::io::Read;
+        let corrupt = || "an array tile is not a zlib stream.".to_string();
         loop {
             if self.at < self.compressed.len() {
-                if let Some((tile, used)) = inflate_one(&self.compressed[self.at..])? {
+                let data = &self.compressed[self.at..];
+                if let Some(used) = self.inflater.inflate_one(data, out)? {
                     self.at += used;
-                    return Ok(Some(tile));
+                    return Ok(true);
+                }
+                // No tile GenomicsDBImport writes comes near this, compressed.
+                if data.len() >= 64 << 20 {
+                    return Err(corrupt());
                 }
             }
             let Some(file) = &mut self.file else {
                 // What is left is a tile cut short, which the whole read refused too.
                 return if self.at < self.compressed.len() {
-                    Err("an array tile is not a zlib stream.".to_string())
+                    Err(corrupt())
                 } else {
-                    Ok(None)
+                    Ok(false)
                 };
             };
             self.compressed.drain(..self.at);
@@ -998,16 +1025,9 @@ impl Bytes {
         if self.done {
             return Ok(false);
         }
-        match self.tiles.next_tile()? {
-            Some(tile) => {
-                self.window.extend_from_slice(&tile);
-                Ok(true)
-            }
-            None => {
-                self.done = true;
-                Ok(false)
-            }
-        }
+        let more = self.tiles.next_tile_into(&mut self.window)?;
+        self.done = !more;
+        Ok(more)
     }
 }
 
@@ -1017,6 +1037,7 @@ struct Ints {
     stride: usize,
     values: Vec<i64>,
     at: usize,
+    tile: Vec<u8>,
 }
 
 impl Ints {
@@ -1026,15 +1047,17 @@ impl Ints {
             stride,
             values: Vec::new(),
             at: 0,
+            tile: Vec::new(),
         })
     }
 
     fn next(&mut self) -> Result<Option<i64>, Reason> {
         while self.at == self.values.len() {
-            let Some(tile) = self.tiles.next_tile()? else {
+            self.tile.clear();
+            if !self.tiles.next_tile_into(&mut self.tile)? {
                 return Ok(None);
-            };
-            self.values = delta_decode(&tile, self.stride);
+            }
+            self.values = delta_decode(&self.tile, self.stride);
             self.at = 0;
         }
         self.at += 1;

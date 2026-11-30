@@ -1179,6 +1179,7 @@ dependencies = [
  "htsjdk-vcf",
  "itoa",
  "jmath",
+ "libdeflate-sys",
  "libz-sys",
  "md-5",
  "regex",
