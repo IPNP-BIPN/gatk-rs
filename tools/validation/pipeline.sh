@@ -13,12 +13,17 @@ OUT=$1; TOOL=$2; UP=${3:-$1}
 : "${DATA:?DATA must name the directory fetch-data.sh filled}"
 REGION=${REGION:-chr20:10000001-14000000}
 R=$DATA/chr20.fasta
+HERE=$(cd "$(dirname "$0")" && pwd)
+# Every step runs under rss_guard.py: a process tree past this many GiB is killed (exit 137), so a
+# blow-up fails the step instead of swapping the host. A docker-run GATK is bounded by --memory.
+MEM_LIMIT_GIB=${MEM_LIMIT_GIB:-12}
 mkdir -p "$OUT"
 TIMEFORMAT='real %R user %U sys %S'
 run() {
   local name=$1; shift
   echo "+ $name: $TOOL $*" >>"$OUT/commands.txt"
-  { time $TOOL "$@" >"$OUT/$name.log" 2>&1; } 2>>"$OUT/times.txt" || { tail -30 "$OUT/$name.log"; exit 1; }
+  { time python3 "$HERE/rss_guard.py" "$MEM_LIMIT_GIB" $TOOL "$@" >"$OUT/$name.log" 2>&1; } 2>>"$OUT/times.txt" \
+    || { tail -30 "$OUT/$name.log"; exit 1; }
   echo "  ($name)" >>"$OUT/times.txt"
 }
 

@@ -67,7 +67,7 @@ jobs:
         run: |
           docker pull -q "$BROAD_IMAGE"
           docker run --rm "$BROAD_IMAGE" sh -c 'getconf GNU_LIBC_VERSION; java -version 2>&1 | head -1' | tee gatk-env.txt
-          echo "GATK=docker run --rm -v $GITHUB_WORKSPACE:$GITHUB_WORKSPACE -w $GITHUB_WORKSPACE $BROAD_IMAGE gatk --java-options -Xmx6g" >> "$GITHUB_ENV"
+          echo "GATK=docker run --rm --memory 12g -v $GITHUB_WORKSPACE:$GITHUB_WORKSPACE -w $GITHUB_WORKSPACE $BROAD_IMAGE gatk --java-options -Xmx6g" >> "$GITHUB_ENV"
 
       - name: GATK 4.7.0.0, arm64, the release zip on Temurin 17
         if: runner.arch == 'ARM64'
@@ -77,7 +77,7 @@ jobs:
           unzip -q /tmp/gatk.zip -d /tmp
           docker pull -q eclipse-temurin:17-jdk
           docker run --rm eclipse-temurin:17-jdk sh -c 'getconf GNU_LIBC_VERSION; java -version 2>&1 | head -1' | tee gatk-env.txt
-          echo "GATK=docker run --rm -v /tmp/gatk-4.7.0.0:/gatk:ro -v $GITHUB_WORKSPACE:$GITHUB_WORKSPACE -w $GITHUB_WORKSPACE eclipse-temurin:17-jdk java -Xmx6g -jar /gatk/gatk-package-4.7.0.0-local.jar" >> "$GITHUB_ENV"
+          echo "GATK=docker run --rm --memory 12g -v /tmp/gatk-4.7.0.0:/gatk:ro -v $GITHUB_WORKSPACE:$GITHUB_WORKSPACE -w $GITHUB_WORKSPACE eclipse-temurin:17-jdk java -Xmx6g -jar /gatk/gatk-package-4.7.0.0-local.jar" >> "$GITHUB_ENV"
 
       - name: Record the host
         run: |
