@@ -24,6 +24,10 @@ build:
 outputs:
   - name: gatk-rs
     script: build.sh
+    build:
+      # bioconda's linter requires run_exports on every package.
+      run_exports:
+        - {{ pin_subpackage("gatk-rs", max_pin="x.x") }}
     requirements:
       build:
         - {{ compiler('c') }}
@@ -40,6 +44,9 @@ outputs:
 
   - name: gatk-rs-as-gatk
     script: link.sh
+    build:
+      run_exports:
+        - {{ pin_subpackage("gatk-rs-as-gatk", max_pin="x.x") }}
     requirements:
       run:
         - {{ pin_subpackage("gatk-rs", exact=True) }}

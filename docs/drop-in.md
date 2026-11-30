@@ -37,9 +37,8 @@ a registry your workspace can pull from.
   container. A task that goes over it is killed by the backend's OOM killer, with no
   `OutOfMemoryError` in the log.
 - **Threads.** Most tools have no thread argument in GATK and none in the port.
-  - `gatk` runs its parallel work on one Rayon pool, sized to the cores the process sees.
-  - Set `RAYON_NUM_THREADS` in the task's command to match its `cpu` attribute, because a
-    container's CPU quota does not shrink the core count the process sees.
+  - `gatk` runs its parallel work on one Rayon pool, which Rayon sizes itself.
+  - To match a task's `cpu` attribute exactly, set `RAYON_NUM_THREADS` in its command.
   - `--native-pair-hmm-threads` is accepted.
   - picard-rs tools use half the cores.
 - **Logs.** `gatk` writes its log lines when the tool exits, not as it runs. A task killed
@@ -103,7 +102,9 @@ The first two are bugs, reported for fixing; they are listed here until they are
   to the same Java kernel. `AVX_LOGLESS_CACHING` and the others are refused.
 - `--dragen-pd-pair-hmm-implementation` and `--likelihood-calculation-engine` beyond `PairHMM` and
   `FlowBased` are refused.
-- More than one `-I` is refused, so Mutect2 tumor-normal mode is not available; tumor-only is.
+- More than one `-I` is refused, so Mutect2 tumor-normal mode is not available. Tumor-only is not
+  refused, but on small regions it currently runs far longer than HaplotypeCaller does (reported,
+  not yet timed against GATK).
 - Mutect2: `--genotype-germline-sites-fraction` below 1, which draws from an unseeded generator.
 
 **Read walkers (PrintReads, ApplyBQSR, and others that share their start-up).** More than one
@@ -122,7 +123,7 @@ The first two are bugs, reported for fixing; they are listed here until they are
 **Annotation and evaluation.**
 - VariantAnnotator refuses pedigree and flow annotations, and more than one `--input`.
 - VariantEval refuses `--pedigree` and `--list`.
-- SelectVariants and VariantFiltration refuse a JEXL construct the port does not evaluate, by name.
+- VariantEval refuses a JEXL construct (`--select`) the port does not evaluate, by name.
 
 **Formats.**
 - BCF in VcfFormatConverter, FilterVcf and SplitVcfs.
