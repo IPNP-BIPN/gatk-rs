@@ -259,7 +259,18 @@ impl HomRefBlock {
             (None, None, None) => -1,
         };
         Ok(HomRefBlock {
-            starting: starting.clone(),
+            // What the block's record keeps of it: its INFO and genotypes are the block's own.
+            starting: VariantContext {
+                contig: starting.contig.clone(),
+                start: starting.start,
+                stop: starting.stop,
+                id: starting.id.clone(),
+                alleles: starting.alleles.clone(),
+                log10_p_error: starting.log10_p_error,
+                filters: starting.filters.clone(),
+                attributes: Vec::new(),
+                genotypes: GenotypesContext::default(),
+            },
             min_gq_bound: lower,
             max_gq_bound: upper,
             reference: starting.alleles[0].clone(),
@@ -372,13 +383,13 @@ impl HomRefBlock {
     }
 
     /// `GVCFBlock.toVariantContext(sampleName, floorBlocks)`.
-    fn to_variant_context(&self, sample_name: &str, floor_blocks: bool) -> VariantContext {
-        let mut vc = self.starting.clone();
+    fn into_variant_context(self, sample_name: &str, floor_blocks: bool) -> VariantContext {
+        let mut vc = self.starting;
         vc.attributes = vec![("END".to_string(), Value::Int(self.end))];
         vc.stop = self.end;
-        let mut genotype = Genotype::new(sample_name, vec![self.reference.clone(); self.ploidy]);
+        let mut genotype = Genotype::new(sample_name, vec![self.reference; self.ploidy]);
         if !floor_blocks {
-            genotype.pl = self.min_pls.clone();
+            genotype.pl = self.min_pls;
             genotype.gq = (self.min_gq != -1).then_some(self.min_gq);
             if let Some(min) = self.dps.iter().min() {
                 genotype
@@ -511,13 +522,12 @@ impl BlockCombiner {
                 .add(vc.start, end, g)?;
             Ok(None)
         } else {
-            let sample = self.sample_name.clone().unwrap_or_default();
-            let result = self
+            let block = self.create_new_block(vc, g)?;
+            let sample = self.sample_name.as_deref().unwrap_or_default();
+            Ok(self
                 .current_block
-                .as_ref()
-                .map(|block| block.to_variant_context(&sample, self.floor_blocks));
-            self.current_block = Some(self.create_new_block(vc, g)?);
-            Ok(result)
+                .replace(block)
+                .map(|block| block.into_variant_context(sample, self.floor_blocks)))
         }
     }
 
@@ -583,9 +593,9 @@ impl BlockCombiner {
 
     fn emit_current_block(&mut self) {
         if let Some(block) = self.current_block.take() {
-            let sample = self.sample_name.clone().unwrap_or_default();
-            self.to_output
-                .push(block.to_variant_context(&sample, self.floor_blocks));
+            let sample = self.sample_name.as_deref().unwrap_or_default();
+            let vc = block.into_variant_context(sample, self.floor_blocks);
+            self.to_output.push(vc);
         }
     }
 
@@ -628,36 +638,88 @@ impl BlockCombiner {
         Ok(())
     }
 
-    /// [`BlockCombiner::submit`] of the site's record. The common case, a site that extends the
-    /// current block, is merged from the site's values; anything else is the record submitted.
+    /// [`BlockCombiner::submit`] of the site's record, without building it unless it is written:
+    /// `submit`'s hom-ref path and `addHomRefSite`, from the site's values. Reblocking, a ploidy of
+    /// zero and a site whose alternate is not `<NON_REF>` take the record's own path.
     pub fn submit_site(&mut self, site: RefSite) -> Result<(), EngineError> {
-        let merges = self.reblocking.is_none()
-            && self.next_available_start == -1
-            && self.sample_name.is_some()
-            && site.ploidy > 0
-            && is_non_ref(&site.non_ref)
-            && self.current_block.as_ref().is_some_and(|block| {
-                // `isContiguous` and `add`'s position checks, for a one-base record.
-                block.starting.contig.as_str() == &*site.contig
-                    && site.position == block.end + 1
-                    && block.starting.start - 1 <= site.position
-            })
-            && self.can_merge_values(Some(site.gq), site.ploidy, Some(site.pl.len()));
-        if !merges {
+        if self.reblocking.is_some() || site.ploidy == 0 || !is_non_ref(&site.non_ref) {
             return self.submit(site.into_variant_context());
         }
-        self.current_block
-            .as_mut()
-            .expect("a block to merge into")
-            .add_values(
-                site.position,
-                site.position,
-                site.ploidy,
-                Some(site.gq),
-                Some(&site.pl),
-                None,
-                Some(site.ref_depth + site.non_ref_depth),
-            )
+        if self.sample_name.is_none() {
+            self.sample_name = Some(site.sample.to_string());
+        }
+        // `isContiguous`, for a record of one base.
+        if self.current_block.as_ref().is_some_and(|block| {
+            !(block.starting.contig.as_str() == &*site.contig
+                && site.position <= block.end + 1
+                && block.starting.start - 1 <= site.position)
+        }) {
+            self.emit_current_block();
+        }
+        if self.next_available_start != -1 {
+            if site.position <= self.next_available_start
+                && self.contig_of_next_available_start.as_deref() == Some(&*site.contig)
+            {
+                return Ok(());
+            }
+            self.next_available_start = -1;
+            self.contig_of_next_available_start = None;
+        }
+        let depth = site.ref_depth + site.non_ref_depth;
+        if self.can_merge_values(Some(site.gq), site.ploidy, Some(site.pl.len())) {
+            return self
+                .current_block
+                .as_mut()
+                .expect("a block to merge into")
+                .add_values(
+                    site.position,
+                    site.position,
+                    site.ploidy,
+                    Some(site.gq),
+                    Some(&site.pl),
+                    None,
+                    Some(depth),
+                );
+        }
+        // `createNewBlock`, then `HomRefBlock`'s constructor, for a genotype with a PL and no PP.
+        let gq = site.gq.min(MAX_GENOTYPE_QUAL);
+        let Some((lower, upper)) = self
+            .partitions
+            .iter()
+            .copied()
+            .find(|(lower, upper)| *lower <= gq && gq < *upper)
+        else {
+            return Err(gatk_exception(format!(
+                "GQ {gq} from {}:{} didn't fit into any partition",
+                site.contig, site.position
+            )));
+        };
+        let min_gq = calculate_gq_from_pls(&site.pl)?;
+        let block = HomRefBlock {
+            starting: VariantContext {
+                stop: site.position,
+                ..VariantContext::new(
+                    &site.contig,
+                    site.position,
+                    vec![site.ref_allele.clone(), site.non_ref],
+                )
+            },
+            min_gq_bound: lower,
+            max_gq_bound: upper,
+            reference: site.ref_allele,
+            dps: vec![depth.max(0)],
+            end: site.position,
+            ploidy: site.ploidy,
+            min_pls: Some(site.pl),
+            min_pps: None,
+            min_gq,
+        };
+        let sample = self.sample_name.as_deref().unwrap_or_default();
+        if let Some(done) = self.current_block.replace(block) {
+            let vc = done.into_variant_context(sample, self.floor_blocks);
+            self.to_output.push(vc);
+        }
+        Ok(())
     }
 
     /// `consumeFinalizedItems`.
@@ -997,6 +1059,30 @@ mod tests {
         sites.push(Some(site("1", 10, 2, 30, 2)));
         sites.push(Some(site("2", 11, 2, 30, 2)));
         sites.push(Some(site("2", 12, 2, 0, 0)));
+        // A long run with drawn GQs and depths, the odd gap, repeat and call among them.
+        let mut state = 12345u64;
+        let mut position = 20;
+        for _ in 0..400 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let draw = (state >> 33) as i32;
+            match draw % 23 {
+                0 => position += 3,
+                1 => position -= 1,
+                2 => {
+                    sites.push(None);
+                    continue;
+                }
+                _ => position += 1,
+            }
+            let gq = if draw % 5 == 0 {
+                draw % 100
+            } else {
+                25 + draw % 7
+            };
+            sites.push(Some(site("2", position, 2, gq, draw % 40 - 1)));
+        }
         let run = |light: bool| {
             let partitions = parse_partitions(&[10, 20, 60]).unwrap();
             let mut combiner = BlockCombiner::new(partitions, false, None);
