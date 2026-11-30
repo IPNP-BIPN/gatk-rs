@@ -1213,6 +1213,9 @@ fn reference_model_for_no_variation(
         // `usePileupDetection`, off by default, is what tracks the hard-clipped reads here.
         let mut arguments = finalize_arguments(context.assembly);
         arguments.track_hardclipped_reads = false;
+        // The reference model reads the span only when it leaves soft-clipped bases out, and these
+        // reads are never written.
+        arguments.record_softclip_span = !context.genotyping.ref_confidence.use_soft_clipped_bases;
         finalize_region(&mut region, &arguments, context.header, context.samples)
             .map_err(RegionAssemblyError::Finalize)?;
     }
@@ -1307,6 +1310,7 @@ fn finalize_arguments(arguments: &RegionAssemblyArguments) -> FinalizeArguments 
         soft_clip_low_quality_ends: arguments.soft_clip_low_quality_ends,
         override_softclip_fragment_check: arguments.override_softclip_fragment_check,
         track_hardclipped_reads: true,
+        record_softclip_span: true,
     }
 }
 

@@ -870,6 +870,7 @@ fn reference_model_for_no_variation(
             soft_clip_low_quality_ends: false,
             override_softclip_fragment_check: false,
             track_hardclipped_reads: false,
+            record_softclip_span: true,
         },
         context.header,
         context.samples,
