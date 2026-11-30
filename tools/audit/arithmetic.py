@@ -101,10 +101,7 @@ FUSED_IN_REFERENCE = {
     # its variant, and the FMA target feature that lets it be one instruction.
     ("crates/gatk-engine/src/pairhmm_gkl/mod.rs", "self.mul_add(b, c)"),
     ("crates/gatk-engine/src/pairhmm_gkl/mod.rs", '#[target_feature(enable = "avx2,fma")]'),
-    (
-        "crates/gatk-engine/src/pairhmm_gkl/mod.rs",
-        'if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")',
-    ),
+    ("crates/gatk-engine/src/pairhmm_gkl/mod.rs", '&& std::arch::is_x86_feature_detected!("fma")'),
 }
 
 # Whole files that transcribe a reference which itself fuses throughout: glibc 2.35's FMA `logf`

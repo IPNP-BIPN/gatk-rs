@@ -354,6 +354,29 @@ fn pass<T: Real, const FUSED: bool>(
     }
 }
 
+/// The widest x86 body `dispatch` may take: 2 AVX-512F, 1 AVX2+FMA, 0 the baseline. Set by
+/// `GATK_RS_GKL_PAIRHMM_ISA` (`avx512f`, `avx2`, `baseline`; unset is `avx512f`) so a test can
+/// hold each body to GKL on one host. It caps the instruction set, never the [`Variant`].
+///
+/// # Panics
+///
+/// On any other value.
+#[cfg(target_arch = "x86_64")]
+fn widest_isa() -> u8 {
+    static WIDEST: LazyLock<u8> =
+        LazyLock::new(
+            || match std::env::var("GATK_RS_GKL_PAIRHMM_ISA").ok().as_deref() {
+                None | Some("") | Some("avx512f") => 2,
+                Some("avx2") => 1,
+                Some("baseline") => 0,
+                Some(other) => {
+                    panic!("GATK_RS_GKL_PAIRHMM_ISA={other}: expected avx512f, avx2 or baseline")
+                }
+            },
+        );
+    *WIDEST
+}
+
 /// [`pass`] in the widest instruction set the host has (AVX-512F, AVX2+FMA, else the baseline),
 /// the same source in each. The instruction set is not the [`Variant`]: either runs in any.
 fn dispatch<T: Real>(
@@ -384,7 +407,8 @@ fn dispatch<T: Real>(
         ) {
             pass::<T, FUSED>(t, h, r, o)
         }
-        if std::arch::is_x86_feature_detected!("avx512f") {
+        let widest = widest_isa();
+        if widest >= 2 && std::arch::is_x86_feature_detected!("avx512f") {
             // SAFETY: the feature was detected on this host.
             return unsafe {
                 match variant {
@@ -393,7 +417,9 @@ fn dispatch<T: Real>(
                 }
             };
         }
-        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        if widest >= 1
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
         {
             // SAFETY: both features were detected on this host.
             return unsafe {
