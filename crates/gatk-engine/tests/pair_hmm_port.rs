@@ -293,7 +293,7 @@ fn transcription(
     for j in 1..m {
         total += matches[n - 1][j] + insertions[n - 1][j];
     }
-    jmath::math::log10(total) - initial_condition_log10()
+    gatk_engine::natural_log_utils::strict_math_log10(total) - initial_condition_log10()
 }
 
 /// The kernel gives the transcription's bits on seeded pairs that reach every quality, `N` on
