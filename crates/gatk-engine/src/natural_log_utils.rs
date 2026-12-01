@@ -68,6 +68,60 @@ pub fn java_math_exp(x: f64) -> f64 {
     x.exp()
 }
 
+/// `StrictMath.log10`, ported from `fdlibm/e_log10.c` (FDLIBM 5.3) on
+/// [`jmath::strict_math::log`], its `__ieee754_log`; the port's `Math.log10` where a call site
+/// must not depend on the machine.
+///
+/// Java's `Math.log10` is not one function: on aarch64 HotSpot has no intrinsic, so it is fdlibm,
+/// bit for bit this (0 of 2,000,000 inputs differ, interpreted, C2 and `-Xcomp`); on x86-64 it is
+/// the HotSpot stub, measured correctly rounded ([`jmath::math::log10`]). The two differ by an ulp
+/// on 166 of the integers 1..=5000, enough to reorder tied k-best haplotypes. The k-best scores
+/// take fdlibm on every target so the port's output is the same on every machine: GATK's on ARM,
+/// and possibly not x86-64 GATK's where two haplotypes tie at the k cutoff.
+///
+/// ```text
+/// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+///
+/// Developed at SunPro, a Sun Microsystems, Inc. business.
+/// Permission to use, copy, modify, and distribute this software
+/// is freely granted, provided that this notice is preserved.
+/// ```
+///
+/// `log10(10**N) = N` for N = 0..22; `x = 2**k * m` with `m` in [1, 2), so
+/// `log10(x) = k*log10_2_lo + ivln10*log(m) + k*log10_2_hi`, the constants as FDLIBM's bits.
+pub fn strict_math_log10(x: f64) -> f64 {
+    const TWO54: f64 = f64::from_bits(0x4350_0000_0000_0000);
+    const IVLN10: f64 = f64::from_bits(0x3FDB_CB7B_1526_E50E);
+    const LOG10_2HI: f64 = f64::from_bits(0x3FD3_4413_509F_6000);
+    const LOG10_2LO: f64 = f64::from_bits(0x3D59_FEF3_11F1_2B36);
+    let mut x = x;
+    let mut hx = (x.to_bits() >> 32) as i32;
+    let lx = x.to_bits() as u32;
+    let mut k: i32 = 0;
+    if hx < 0x0010_0000 {
+        if ((hx & 0x7fff_ffff) as u32 | lx) == 0 {
+            return f64::NEG_INFINITY;
+        }
+        if hx < 0 {
+            return f64::NAN;
+        }
+        // Subnormal: scale up.
+        k -= 54;
+        x *= TWO54;
+        hx = (x.to_bits() >> 32) as i32;
+    }
+    if hx >= 0x7ff0_0000 {
+        return x + x;
+    }
+    k += (hx >> 20) - 1023;
+    let i = ((k as u32) & 0x8000_0000) >> 31;
+    hx = (hx & 0x000f_ffff) | ((0x3ff - i as i32) << 20);
+    let y = f64::from(k + i as i32);
+    let x = f64::from_bits((u64::from(hx as u32) << 32) | (x.to_bits() & 0xffff_ffff));
+    let z = y * LOG10_2LO + IVLN10 * jmath::strict_math::log(x);
+    z + y * LOG10_2HI
+}
+
 /// `LOG_ONE_HALF`, which is `Math.log(0.5)` and not a literal.
 pub fn log_one_half() -> f64 {
     log(0.5)
