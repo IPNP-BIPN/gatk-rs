@@ -223,10 +223,8 @@ fn transform_ties(num_of_ranks: usize, num_of_ties: &[usize]) -> f64 {
     // `for &count in` copies each element out of the borrowed slice.
     for &count in num_of_ties {
         if count != num_of_ranks {
-            // `Math.pow(count, 3) - count`. The exponent is an integer and the result is exactly
-            // representable for every count a read pileup can produce, so the deferred `Math.pow`
-            // of decision 0007 is not reached in a way that could differ.
-            total += (count as f64).powi(3) - count as f64;
+            // `Math.pow(count, 3) - count`.
+            total += crate::math_utils::java_math_pow(count as f64, 3.0) - count as f64;
         }
     }
     total

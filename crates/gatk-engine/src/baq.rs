@@ -468,7 +468,7 @@ impl Baq {
             state[qstart + i as usize - 1] = max_k;
             // `-4.343 * log(1 - max) + .499` is `10*log10(1-max)` with the rounding folded in, and
             // the cast truncates rather than rounding.
-            let k = (-4.343 * jmath::math::log(1.0 - max) + 0.499) as i32;
+            let k = (-4.343 * crate::natural_log_utils::java_math_log(1.0 - max) + 0.499) as i32;
             q[qstart + i as usize - 1] = if k > 100 {
                 99
             } else if k < self.min_base_qual as i32 {

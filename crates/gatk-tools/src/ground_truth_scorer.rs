@@ -95,7 +95,7 @@ pub fn phred(rate: f64, count: u64, probability_threshold: f64) -> i64 {
         rate
     };
     if effective != 0.0 {
-        (-10.0 * jmath::math::log10(effective)).ceil() as i64
+        (-10.0 * gatk_engine::natural_log_utils::java_math_log10(effective)).ceil() as i64
     } else {
         0
     }
@@ -165,7 +165,8 @@ pub struct PercentileReport {
 
 impl PercentileReport {
     pub fn add_probability(&mut self, probability: f64) {
-        self.stats.add(-10.0 * jmath::math::log10(probability));
+        self.stats
+            .add(-10.0 * gatk_engine::natural_log_utils::java_math_log10(probability));
     }
 
     /// One row of the percentile table, in the column order above.
@@ -652,7 +653,7 @@ pub fn add_to_qual_report(
     for flow in 0..read_key.len() {
         let probability = precision_round(error_probabilities[flow], QUAL_VALUE_MAX / 10 + 1);
         let qual = crate::series_stats::java_double_to_int(
-            (-10.0 * jmath::math::log10(probability)).ceil(),
+            (-10.0 * gatk_engine::natural_log_utils::java_math_log10(probability)).ceil(),
         );
         let deviation = read_key[flow] - reference_key[flow];
         if qual >= 0 && (qual as usize) < QUALS {

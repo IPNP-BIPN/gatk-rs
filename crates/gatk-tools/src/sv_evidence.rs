@@ -837,7 +837,9 @@ impl<'a> KsWindowFinder<'a> {
 
 /// `IntHistogram.CDF.isDifferentByKSStatistic`, at `KS_SIGNIFICANCE`.
 fn is_different_by_ks(fractions: &[f32], n_counts: i64, sample: &[i64], m_counts: i64) -> bool {
-    let c_of_alpha = (-0.5 * jmath::math::log(f64::from(KS_SIGNIFICANCE) / 2.0)).sqrt();
+    let c_of_alpha = (-0.5
+        * gatk_engine::natural_log_utils::java_math_log(f64::from(KS_SIGNIFICANCE) / 2.0))
+    .sqrt();
     let significant = (c_of_alpha
         * ((n_counts + m_counts) as f64 / n_counts as f64 / m_counts as f64).sqrt())
         as f32;

@@ -197,7 +197,10 @@ fn every_likelihood_matches_the_golden() {
 fn the_initial_condition_is_a_power_of_two() {
     // `Math.pow(2, 1020)`, which is exact, and its log10.
     assert_eq!(initial_condition(), 2f64.powi(1020));
-    assert_eq!(initial_condition_log10(), initial_condition().log10());
+    assert_eq!(
+        initial_condition_log10(),
+        gatk_engine::natural_log_utils::java_math_log10(initial_condition())
+    );
     // It is subtracted back off, so the answer does not depend on it: doubling the haplotype's
     // length does not scale the likelihood, because the seed is spread over that length.
     let text = golden();
@@ -210,17 +213,26 @@ fn the_initial_condition_is_a_power_of_two() {
 fn the_match_to_match_term_is_the_cached_expression() {
     let probs = qual_to_trans_probs(45, 45, 10);
     // The two indel openings are the plain error probabilities of their own qualities.
-    assert_eq!(probs[MATCH_TO_INSERTION], 10f64.powf(-4.5));
-    assert_eq!(probs[MATCH_TO_DELETION], 10f64.powf(-4.5));
+    assert_eq!(
+        probs[MATCH_TO_INSERTION],
+        jmath::strict_math::pow(10.0, -4.5)
+    );
+    assert_eq!(
+        probs[MATCH_TO_DELETION],
+        jmath::strict_math::pow(10.0, -4.5)
+    );
     // The gap continuation is one probability read two ways.
-    assert_eq!(probs[INDEL_TO_MATCH], 1.0 - 10f64.powf(-1.0));
+    assert_eq!(
+        probs[INDEL_TO_MATCH],
+        1.0 - jmath::strict_math::pow(10.0, -1.0)
+    );
     // The match-to-match term is written as `exp(log1p(-min(1, 10^sum)))` and not as
     // `1 - 10^sum`. The two agree bit for bit at this quality, and the reference writes the first
     // because it does not agree everywhere: `log1p` is what keeps a sum near one from losing its
     // significant digits. The port carries the reference's spelling rather than the shorter one
     // it happens to equal here.
     let sum = approximate_log10_sum_log10(-4.5, -4.5);
-    let naive = 1.0 - 10f64.powf(sum);
+    let naive = 1.0 - jmath::strict_math::pow(10.0, sum);
     assert_eq!(probs[MATCH_TO_MATCH].to_bits(), naive.to_bits());
     // Where the difference shows: a quality of one on both sides puts the sum near zero, and
     // there the two spellings are different doubles.
@@ -228,13 +240,13 @@ fn the_match_to_match_term_is_the_cached_expression() {
     let small_sum = approximate_log10_sum_log10(-0.1, -0.1);
     assert_ne!(
         small[MATCH_TO_MATCH].to_bits(),
-        (1.0 - 10f64.powf(small_sum)).to_bits()
+        (1.0 - jmath::strict_math::pow(10.0, small_sum)).to_bits()
     );
     // A quality past the maximum takes the other branch, which IS the naive expression.
     let past = match_to_match_prob(255, 255);
     assert_eq!(
         past,
-        1.0 - 10f64.powf(approximate_log10_sum_log10(-25.5, -25.5))
+        1.0 - jmath::strict_math::pow(10.0, approximate_log10_sum_log10(-25.5, -25.5))
     );
 }
 
@@ -244,8 +256,8 @@ fn a_mismatch_is_divided_by_three() {
     assert_eq!(TRISTATE_CORRECTION, 3.0);
     let matched = prior(b'A', b'A', 30);
     let mismatched = prior(b'A', b'C', 30);
-    assert_eq!(matched, 1.0 - 10f64.powf(-3.0));
-    assert_eq!(mismatched, 10f64.powf(-3.0) / 3.0);
+    assert_eq!(matched, 1.0 - jmath::strict_math::pow(10.0, -3.0));
+    assert_eq!(mismatched, jmath::strict_math::pow(10.0, -3.0) / 3.0);
     // An `N` on either side is a match, whichever side it is on.
     assert_eq!(prior(b'N', b'C', 30), matched);
     assert_eq!(prior(b'A', b'N', 30), matched);
@@ -293,7 +305,7 @@ fn transcription(
     for j in 1..m {
         total += matches[n - 1][j] + insertions[n - 1][j];
     }
-    jmath::math::log10(total) - initial_condition_log10()
+    gatk_engine::natural_log_utils::strict_math_log10(total) - initial_condition_log10()
 }
 
 /// The kernel gives the transcription's bits on seeded pairs that reach every quality, `N` on

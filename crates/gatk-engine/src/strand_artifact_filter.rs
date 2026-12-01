@@ -426,9 +426,9 @@ pub fn strand_artifact_probability(
                 .log_probability(forward_alt_count + reverse_alt_count)?;
 
     // `Math.log`, and the artifact prior is halved between the two strands.
-    let forward_log_prior = jmath::math::log(strand_artifact_prior / 2.0);
-    let reverse_log_prior = jmath::math::log(strand_artifact_prior / 2.0);
-    let none_log_prior = jmath::math::log(1.0 - strand_artifact_prior);
+    let forward_log_prior = crate::natural_log_utils::java_math_log(strand_artifact_prior / 2.0);
+    let reverse_log_prior = crate::natural_log_utils::java_math_log(strand_artifact_prior / 2.0);
+    let none_log_prior = crate::natural_log_utils::java_math_log(1.0 - strand_artifact_prior);
 
     let log10_e = log10_e();
     let unnormalized = [
@@ -450,7 +450,7 @@ pub fn strand_artifact_probability(
 
 /// `MathUtils.LOG10_E`, which is `Math.log10(Math.E)`.
 fn log10_e() -> f64 {
-    jmath::math::log10(std::f64::consts::E)
+    crate::natural_log_utils::java_math_log10(std::f64::consts::E)
 }
 
 /// `MathUtils.normalizeLog10(array, false, true)`: subtract the log10 sum, then raise ten to it.

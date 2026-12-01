@@ -203,7 +203,8 @@ fn calculate_error_probability<T>(
         f64::from(allele_depths[0]) + 1.0,
     )?;
 
-    let log_odds = log_somatic_likelihood - jmath::math::log(likelihood_given_slippage_artifact);
+    let log_odds = log_somatic_likelihood
+        - crate::natural_log_utils::java_math_log(likelihood_given_slippage_artifact);
     // `posteriorProbabilityOfError(vc, logOdds, 0)`: alternate ZERO's indel length, always.
     let prior = model.log_prior_of_somatic_variant(indel_length(reference_length, alternates[0]));
     Ok(posterior_probability_of_error(log_odds, prior)?)

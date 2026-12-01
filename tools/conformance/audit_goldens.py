@@ -21,6 +21,26 @@ import compare as comparator  # noqa: E402
 REPO = Path(__file__).resolve().parents[2]
 DATA = "crates/*/tests/data"
 
+# The same dump as its x86-64 sibling (which a suite still regenerates), run on arm64 Java: the
+# port's Math.* is fdlibm on every target (htsjdk-rs decision 0052), which is arm64 Java's, and
+# the oracle image is amd64, so no suite can regenerate these.
+# shortcut: produced on a developer's arm64 JVM, not by CI; declare a suite once an arm64 oracle
+# job exists.
+ARM64_REFERENCES = {
+    "crates/gatk-annotation/tests/data/heterozygosity_and_mq.aarch64.txt.gz",
+    "crates/gatk-annotation/tests/data/strand_bias.aarch64.txt.gz",
+    "crates/gatk-engine/tests/data/activity_profile.aarch64.txt.gz",
+    "crates/gatk-engine/tests/data/adaptive_chain_pruner.aarch64.txt.gz",
+    "crates/gatk-engine/tests/data/allele_frequency_calculator.aarch64.txt.gz",
+    "crates/gatk-engine/tests/data/mutect_engine_arithmetic.aarch64.txt.gz",
+    "crates/gatk-engine/tests/data/qual_quantizer.aarch64.txt.gz",
+    "crates/gatk-engine/tests/data/read_threading_assembler.aarch64.txt.gz",
+    "crates/gatk-engine/tests/data/somatic_clustering_learn.aarch64.txt.gz",
+    "crates/gatk-engine/tests/data/somatic_clustering_model.aarch64.txt.gz",
+    "crates/gatk-engine/tests/data/somatic_validation_power.aarch64.txt.gz",
+    "crates/gatk-engine/tests/data/strand_artifact_estep.aarch64.txt.gz",
+}
+
 
 def committed_goldens():
     out = subprocess.run(
@@ -70,7 +90,12 @@ def main():
     ]
     committed = committed_goldens()
 
-    undeclared = [g for g in committed if g not in declared]
+    undeclared = [g for g in committed if g not in declared and g not in ARM64_REFERENCES]
+    for golden in sorted(ARM64_REFERENCES):
+        # An exemption that outlives its file, or its x86-64 sibling's suite, exempts nothing real.
+        if golden not in committed or golden.replace(".aarch64", "") not in declared:
+            print(f"FAIL arm64 reference without a committed file and a declared sibling: {golden}")
+            undeclared.append(golden)
     missing = sorted(g for g in declared if not (REPO / g).exists())
 
     for golden in undeclared:
@@ -97,7 +122,8 @@ def main():
     for suite in manifest["suites"]:
         by_status[suite["status"]] = by_status.get(suite["status"], 0) + len(suite["cases"])
     summary = " ".join(f"{status}={count}" for status, count in sorted(by_status.items()))
-    print(f"goldens committed={len(committed)} declared={len(declared)} ({summary})")
+    print(f"goldens committed={len(committed)} declared={len(declared)} "
+          f"arm64-references={len(ARM64_REFERENCES)} ({summary})")
 
     return 1 if (undeclared or missing or collapsed) else 0
 

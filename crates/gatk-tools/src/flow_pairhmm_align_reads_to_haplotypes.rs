@@ -224,10 +224,10 @@ fn within_one_ulp(x: f64, y: f64) -> bool {
     (order(x) - order(y)).abs() <= 1
 }
 
-/// `Math.log10`, correctly rounded as the JVM's is: the platform's can be an ulp away, which a
-/// sum of a read's flows carries into its likelihood.
+/// `Math.log10`, fdlibm as on arm64 Java (htsjdk-rs decision 0052): the platform's can be an ulp
+/// away, which a sum of a read's flows carries into its likelihood.
 fn log10(value: f64) -> f64 {
-    jmath::math::log10(value)
+    gatk_engine::natural_log_utils::java_math_log10(value)
 }
 
 /// `FlowBasedHaplotype`: the haplotype's key and the base each of its flows reads.
