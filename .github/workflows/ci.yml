@@ -628,9 +628,18 @@ jobs:
         with:
           path: /tmp/oracle-image.tar
           key: gatk-rs-oracle-${{ hashFiles('tools/oracle/**') }}
-          fail-on-cache-miss: true
 
-      - run: docker load -i /tmp/oracle-image.tar
+      - name: Load the oracle image
+        # The cache holds 10 GiB for the whole repository, and a pull request that changes
+        # tools/oracle keeps its own 881 MiB entry: when the queue is hours long that entry can be
+        # evicted between the job that built it and this one. The image is then rebuilt here, from
+        # the same pinned inputs, rather than failing the job.
+        run: |
+          if [ -f /tmp/oracle-image.tar ]; then
+            docker load -i /tmp/oracle-image.tar
+          else
+            docker build --platform linux/amd64 -t gatk-rs-oracle:4.7.0.0 tools/oracle
+          fi
 
       - name: Pull broadinstitute/gatk:4.7.0.0 for gcnv-frozen
         if: contains(matrix.suites, 'gcnv-frozen')
@@ -672,9 +681,18 @@ jobs:
         with:
           path: /tmp/oracle-image.tar
           key: gatk-rs-oracle-${{ hashFiles('tools/oracle/**') }}
-          fail-on-cache-miss: true
 
-      - run: docker load -i /tmp/oracle-image.tar
+      - name: Load the oracle image
+        # The cache holds 10 GiB for the whole repository, and a pull request that changes
+        # tools/oracle keeps its own 881 MiB entry: when the queue is hours long that entry can be
+        # evicted between the job that built it and this one. The image is then rebuilt here, from
+        # the same pinned inputs, rather than failing the job.
+        run: |
+          if [ -f /tmp/oracle-image.tar ]; then
+            docker load -i /tmp/oracle-image.tar
+          else
+            docker build --platform linux/amd64 -t gatk-rs-oracle:4.7.0.0 tools/oracle
+          fi
 
       - name: The Broad's image, where a tool under `$past_the_interpreter` runs its reference
         # The pinned image has neither python nor Rscript, so the arrays of the variant-annotation
@@ -914,9 +932,18 @@ jobs:
         with:
           path: /tmp/oracle-image.tar
           key: gatk-rs-oracle-${{ hashFiles('tools/oracle/**') }}
-          fail-on-cache-miss: true
 
-      - run: docker load -i /tmp/oracle-image.tar
+      - name: Load the oracle image
+        # The cache holds 10 GiB for the whole repository, and a pull request that changes
+        # tools/oracle keeps its own 881 MiB entry: when the queue is hours long that entry can be
+        # evicted between the job that built it and this one. The image is then rebuilt here, from
+        # the same pinned inputs, rather than failing the job.
+        run: |
+          if [ -f /tmp/oracle-image.tar ]; then
+            docker load -i /tmp/oracle-image.tar
+          else
+            docker build --platform linux/amd64 -t gatk-rs-oracle:4.7.0.0 tools/oracle
+          fi
 
       - name: nasm, which gkl-igzip needs to build
         run: |
@@ -993,9 +1020,18 @@ jobs:
         with:
           path: /tmp/oracle-image.tar
           key: gatk-rs-oracle-${{ hashFiles('tools/oracle/**') }}
-          fail-on-cache-miss: true
 
-      - run: docker load -i /tmp/oracle-image.tar
+      - name: Load the oracle image
+        # The cache holds 10 GiB for the whole repository, and a pull request that changes
+        # tools/oracle keeps its own 881 MiB entry: when the queue is hours long that entry can be
+        # evicted between the job that built it and this one. The image is then rebuilt here, from
+        # the same pinned inputs, rather than failing the job.
+        run: |
+          if [ -f /tmp/oracle-image.tar ]; then
+            docker load -i /tmp/oracle-image.tar
+          else
+            docker build --platform linux/amd64 -t gatk-rs-oracle:4.7.0.0 tools/oracle
+          fi
 
       - name: nasm, which gkl-igzip needs to build
         run: |
@@ -1086,9 +1122,18 @@ jobs:
         with:
           path: /tmp/oracle-image.tar
           key: gatk-rs-oracle-${{ hashFiles('tools/oracle/**') }}
-          fail-on-cache-miss: true
 
-      - run: docker load -i /tmp/oracle-image.tar
+      - name: Load the oracle image
+        # The cache holds 10 GiB for the whole repository, and a pull request that changes
+        # tools/oracle keeps its own 881 MiB entry: when the queue is hours long that entry can be
+        # evicted between the job that built it and this one. The image is then rebuilt here, from
+        # the same pinned inputs, rather than failing the job.
+        run: |
+          if [ -f /tmp/oracle-image.tar ]; then
+            docker load -i /tmp/oracle-image.tar
+          else
+            docker build --platform linux/amd64 -t gatk-rs-oracle:4.7.0.0 tools/oracle
+          fi
 
       - name: nasm, which is what makes GKL's igzip exact rather than merely valid
         # As in `argument-coverage`: without it a build cannot write a block-compressed file.

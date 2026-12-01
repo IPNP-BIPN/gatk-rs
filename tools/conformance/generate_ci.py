@@ -143,9 +143,18 @@ def oracle_jobs(manifest):
         with:
           path: {IMAGE_TAR}
           key: {CACHE_KEY}
-          fail-on-cache-miss: true
 
-      - run: docker load -i {IMAGE_TAR}
+      - name: Load the oracle image
+        # The cache holds 10 GiB for the whole repository, and a pull request that changes
+        # tools/oracle keeps its own 881 MiB entry: when the queue is hours long that entry can be
+        # evicted between the job that built it and this one. The image is then rebuilt here, from
+        # the same pinned inputs, rather than failing the job.
+        run: |
+          if [ -f {IMAGE_TAR} ]; then
+            docker load -i {IMAGE_TAR}
+          else
+            docker build --platform linux/amd64 -t gatk-rs-oracle:4.7.0.0 tools/oracle
+          fi
 {extra_pulls}
       - name: Regenerate and compare
         # Every rule that canonicalizes anything away is declared in tools/conformance/manifest.json
@@ -189,9 +198,18 @@ def oracle_jobs(manifest):
         with:
           path: {IMAGE_TAR}
           key: {CACHE_KEY}
-          fail-on-cache-miss: true
 
-      - run: docker load -i {IMAGE_TAR}
+      - name: Load the oracle image
+        # The cache holds 10 GiB for the whole repository, and a pull request that changes
+        # tools/oracle keeps its own 881 MiB entry: when the queue is hours long that entry can be
+        # evicted between the job that built it and this one. The image is then rebuilt here, from
+        # the same pinned inputs, rather than failing the job.
+        run: |
+          if [ -f {IMAGE_TAR} ]; then
+            docker load -i {IMAGE_TAR}
+          else
+            docker build --platform linux/amd64 -t gatk-rs-oracle:4.7.0.0 tools/oracle
+          fi
 
       - name: Run the probe
 {why_lines}
