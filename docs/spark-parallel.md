@@ -11,6 +11,16 @@ The only parallel path in the Spark tools is bwa-mem4's pool. It is reached by `
 and `PathSeqPipelineSpark`, and `bwa_threads` ties its `-t` to `RAYON_NUM_THREADS`. No gatk-rs crate
 uses rayon. `PileupSpark` reads the core count only for a task number in a stderr message.
 
+Outside BWA, HaplotypeCaller (and `HaplotypeCallerSpark`, `RampedHaplotypeCaller`) and Mutect2
+prepare assembly regions on `RAYON_NUM_THREADS` threads, the cores by default
+(`gatk_tools::in_order`). A region's trimming, assembly and likelihoods run on any thread, at most
+two regions per thread ahead of the one being genotyped; its genotyping, which draws from the run's
+generator and moves the genotyping engine's state, and every write run on the calling thread in
+region order. A run with a sink written from inside the preparation (`--debug-assembly-variants-out`,
+`--debug-genotyper-output`, `--alm-path`, `--debug-assembly-region-state`, `--pdhmm-results-file`,
+pileup detection's debug stdout, the graph outputs, an off ramp) stays on one thread. The rows of
+those four tools are run in full by the script below.
+
 `tools/coverage/thread_independence.py` runs every row of those six tools and four rows of each other
 Spark tool at 1 and 4 threads, and compares exit, stdout and each file's digest. The `spark-threads`
 CI job runs it in the container.
@@ -98,9 +108,11 @@ The port folds in order, which is the usual run. The `nine` panel's last value i
 first against a threshold of `1e-9`, so a rare order could move its count, though none has at
 `local[1]`.
 
-**The suite.** `create-read-count-panel-rank` is `golden-pending`, at `local[1]`, 19 rows. Seven have a
-count lower than `min(requested, surviving)`. It holds the count and the values above `1e-6` of the
-first to eleven digits, and not the bits, which a golden could not hold.
+**The suite.** `create-read-count-panel-rank` runs at `local[1]`, 19 rows. Seven have a count lower
+than `min(requested, surviving)`. It holds the values above `1e-6` of the first to eleven digits, and
+not the bits, which a golden could not hold. It held the count too, until a CI run moved
+`nine-no-filters` from 9 to 8; now the count is exact only where every value it counts is signal, and
+is the bounds `signal..min(requested, surviving)` where it counts noise.
 
 Against a local dump, not a golden, the port matches all 19 counts and, on the 15 rows where it takes
 the reference's path, those values. Its full bits on those 15 equal the usual run wherever that was
