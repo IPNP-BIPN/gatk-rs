@@ -147,7 +147,7 @@ struct Lines {
 
 enum Source {
     Plain(File),
-    Block(BgzfReader<File>),
+    Block(Box<BgzfReader<File>>),
 }
 
 impl Lines {
@@ -159,7 +159,9 @@ impl Lines {
         let file = File::open(path).ok()?;
         Some(Lines {
             source: if compressed {
-                Source::Block(BgzfReader::new(file))
+                // `fill` takes whole blocks, an empty one included, so it reads through as
+                // GZIPInputStream does.
+                Source::Block(Box::new(BgzfReader::new(file)))
             } else {
                 Source::Plain(file)
             },
