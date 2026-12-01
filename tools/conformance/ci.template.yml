@@ -11,6 +11,12 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# In a stack of pull requests every layer triggers this workflow, and the top layer holds the
+# changes of all of them. The jobs that cost hours (the oracle and everything that needs its image,
+# the device and environment reruns) carry the same `if` and run on the top layer only. `test` and
+# the repository checks run on every layer, which is what says which layer broke. Outside a stack
+# `stack` is null and everything runs. A layer becomes the top without a new run when the one above
+# it is closed or unstacked: push to it, or dispatch this workflow on its branch, before merging.
 jobs:
   guard:
     name: Repository invariants
@@ -136,6 +142,7 @@ jobs:
 
   determinism:
     name: "Determinism: the same suites in a different environment"
+    if: github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -208,6 +215,7 @@ jobs:
     # it runs the `test` job's suites, compared by the same assertions, with the PairHMM routed
     # through the Metal kernel. The tests refuse to pass if GATK_RS_GPU is set and the device path
     # did not run, so a runner without Metal fails here rather than falling back to the CPU.
+    if: github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
@@ -226,12 +234,16 @@ jobs:
           brew install autoconf automake libtool llvm
           echo "CC_aarch64_apple_darwin=$(brew --prefix llvm)/bin/clang" >> "$GITHUB_ENV"
 
-      - name: Record the device, its driver and the toolkit
+      - name: Each kernel's speedup beside its byte-equality, then the device, driver and toolkit
+        # gpu_speed exits non-zero if the device's bits are not the CPU path's.
         env:
           GATK_RS_GPU: "1"
         run: |
-          system_profiler SPDisplaysDataType
-          python3 tools/provenance/record.py --out provenance-gpu.json
+          set -o pipefail
+          cargo run --release -p gatk-engine --features gpu --example gpu_speed | tee gpu-speed.txt
+          { echo '### PairHMM on the device'; echo; echo '```'; cat gpu-speed.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          GATK_RS_GPU_DEVICE="$(sed -n 's/^device: \([^;]*\);.*/\1/p' gpu-speed.txt)" \
+            python3 tools/provenance/record.py --out provenance-gpu.json
 
       - name: Every suite on the CPU path, as this runner's own baseline
         # The same binaries, without GATK_RS_GPU. A suite this host cannot pass on its CPU (ISA-L's
@@ -270,7 +282,9 @@ jobs:
         if: always()
         with:
           name: provenance-gpu
-          path: provenance-gpu.json
+          path: |
+            provenance-gpu.json
+            gpu-speed.txt
 
 # {{ORACLE_JOBS}}
 
@@ -285,9 +299,18 @@ jobs:
         with:
           path: /tmp/oracle-image.tar
           key: gatk-rs-oracle-${{ hashFiles('tools/oracle/**') }}
-          fail-on-cache-miss: true
 
-      - run: docker load -i /tmp/oracle-image.tar
+      - name: Load the oracle image
+        # The cache holds 10 GiB for the whole repository, and a pull request that changes
+        # tools/oracle keeps its own 881 MiB entry: when the queue is hours long that entry can be
+        # evicted between the job that built it and this one. The image is then rebuilt here, from
+        # the same pinned inputs, rather than failing the job.
+        run: |
+          if [ -f /tmp/oracle-image.tar ]; then
+            docker load -i /tmp/oracle-image.tar
+          else
+            docker build --platform linux/amd64 -t gatk-rs-oracle:4.7.0.0 tools/oracle
+          fi
 
       - name: The Broad's image, where a tool under `$past_the_interpreter` runs its reference
         # The pinned image has neither python nor Rscript, so the arrays of the variant-annotation
@@ -527,9 +550,18 @@ jobs:
         with:
           path: /tmp/oracle-image.tar
           key: gatk-rs-oracle-${{ hashFiles('tools/oracle/**') }}
-          fail-on-cache-miss: true
 
-      - run: docker load -i /tmp/oracle-image.tar
+      - name: Load the oracle image
+        # The cache holds 10 GiB for the whole repository, and a pull request that changes
+        # tools/oracle keeps its own 881 MiB entry: when the queue is hours long that entry can be
+        # evicted between the job that built it and this one. The image is then rebuilt here, from
+        # the same pinned inputs, rather than failing the job.
+        run: |
+          if [ -f /tmp/oracle-image.tar ]; then
+            docker load -i /tmp/oracle-image.tar
+          else
+            docker build --platform linux/amd64 -t gatk-rs-oracle:4.7.0.0 tools/oracle
+          fi
 
       - name: nasm, which gkl-igzip needs to build
         run: |
@@ -564,7 +596,8 @@ jobs:
   argument-coverage-t3-merge:
     name: The t=3 measurement, merged
     needs: argument-coverage-t3
-    if: always()
+    # Nothing to merge on a layer where the shards were skipped.
+    if: always() && (github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -605,9 +638,18 @@ jobs:
         with:
           path: /tmp/oracle-image.tar
           key: gatk-rs-oracle-${{ hashFiles('tools/oracle/**') }}
-          fail-on-cache-miss: true
 
-      - run: docker load -i /tmp/oracle-image.tar
+      - name: Load the oracle image
+        # The cache holds 10 GiB for the whole repository, and a pull request that changes
+        # tools/oracle keeps its own 881 MiB entry: when the queue is hours long that entry can be
+        # evicted between the job that built it and this one. The image is then rebuilt here, from
+        # the same pinned inputs, rather than failing the job.
+        run: |
+          if [ -f /tmp/oracle-image.tar ]; then
+            docker load -i /tmp/oracle-image.tar
+          else
+            docker build --platform linux/amd64 -t gatk-rs-oracle:4.7.0.0 tools/oracle
+          fi
 
       - name: nasm, which gkl-igzip needs to build
         run: |
@@ -644,6 +686,7 @@ jobs:
     # AVX2, so this is where those measurements get checked: which CPU dispatch the reference took,
     # how far the port's layers are from it there, and whether the printed scores still agree. The
     # bit-level lines are printed and asserted nowhere. The printed scores are asserted.
+    if: github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -697,9 +740,18 @@ jobs:
         with:
           path: /tmp/oracle-image.tar
           key: gatk-rs-oracle-${{ hashFiles('tools/oracle/**') }}
-          fail-on-cache-miss: true
 
-      - run: docker load -i /tmp/oracle-image.tar
+      - name: Load the oracle image
+        # The cache holds 10 GiB for the whole repository, and a pull request that changes
+        # tools/oracle keeps its own 881 MiB entry: when the queue is hours long that entry can be
+        # evicted between the job that built it and this one. The image is then rebuilt here, from
+        # the same pinned inputs, rather than failing the job.
+        run: |
+          if [ -f /tmp/oracle-image.tar ]; then
+            docker load -i /tmp/oracle-image.tar
+          else
+            docker build --platform linux/amd64 -t gatk-rs-oracle:4.7.0.0 tools/oracle
+          fi
 
       - name: nasm, which is what makes GKL's igzip exact rather than merely valid
         # As in `argument-coverage`: without it a build cannot write a block-compressed file.
@@ -718,6 +770,7 @@ jobs:
 
   oracle-with-r:
     name: "Oracle with R: the plots around their images"
+    if: github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

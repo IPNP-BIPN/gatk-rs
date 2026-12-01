@@ -579,6 +579,11 @@ impl Arguments {
 /// The site's reference, as the stratifiers read it.
 pub trait ReferenceBases {
     fn bases(&mut self, contig: &str, start: i64, end: i64) -> Vec<u8>;
+
+    /// Whether the reference's dictionary names the contig.
+    fn has_contig(&mut self, _contig: &str) -> bool {
+        true
+    }
 }
 
 /// What a stratifier or an evaluator reads beside the records: the site's grouped records and
@@ -1845,11 +1850,13 @@ impl Evaluator {
                 if comp_good && eval_good {
                     *n_at_comp += 1;
                     let (eval, comp) = (eval.expect("eval"), comp.expect("comp"));
+                    // `comp.hasAllele(a, true)`: the reference flag is ignored, so an eval
+                    // reference that is a comp alternate still matches.
                     let discordant = eval.alleles.iter().any(|allele| {
-                        !comp.alleles.iter().any(|candidate| {
-                            candidate.display_string() == allele.display_string()
-                                && candidate.is_reference() == allele.is_reference()
-                        })
+                        !comp
+                            .alleles
+                            .iter()
+                            .any(|candidate| candidate.display_string() == allele.display_string())
                     });
                     if !discordant {
                         *n_concordant += 1;
@@ -2636,7 +2643,12 @@ pub struct Engine {
     by_filter: bool,
     per_sample: bool,
     sample_names_for_stratification: Vec<String>,
+    /// `--ancestral-alignments`: the bases of `[start, end]` on a contig, read raw.
+    pub ancestral: Option<Ancestral>,
 }
+
+/// A lookup into the `--ancestral-alignments` FASTA.
+pub type Ancestral = Box<dyn FnMut(&str, i64, i64) -> Result<Vec<u8>, EvalError>>;
 
 impl Engine {
     /// `validateAndInitialize`.
@@ -2791,6 +2803,7 @@ impl Engine {
             by_filter,
             per_sample,
             sample_names_for_stratification,
+            ancestral: None,
         })
     }
 
@@ -2890,6 +2903,17 @@ impl Engine {
             .map(|driving| driving.record.stop)
             .max()
             .unwrap_or(start);
+        // `CpG` and `TandemRepeat` ask `ReferenceContext.getBases(interval)` for every eval
+        // record, and `trimToContigLength` refuses a contig the reference does not have.
+        let reads_reference = self
+            .strats
+            .iter()
+            .any(|strat| matches!(strat.kind, StratKind::CpG | StratKind::TandemRepeat));
+        if any_eval && reads_reference && !reference.has_contig(&contig) {
+            return Err(EvalError::user(format!(
+                "Given reference file does not have data at the requested contig({contig})!"
+            )));
+        }
         let reference_start_bases = reference.bases(&contig, start, start + 1);
         let site = SiteContext {
             comps_here: comp_inputs.clone(),
@@ -2925,6 +2949,28 @@ impl Engine {
                     };
                 let present: Vec<&VariantContext> = by_sample.iter().flatten().collect();
                 for eval in &by_sample {
+                    // The bases are read before the null check, so a level with no eval here dies.
+                    let annotated = match (&mut self.ancestral, eval) {
+                        (None, _) => None,
+                        (Some(_), None) => {
+                            return Err(EvalError {
+                                class: "java.lang.NullPointerException".to_string(),
+                                message: "Cannot invoke \"htsjdk.variant.variantcontext.VariantContext.getContig()\" because \"eval\" is null".to_string(),
+                                user: false,
+                            })
+                        }
+                        (Some(lookup), Some(vc)) => {
+                            let bases = lookup(&vc.contig, vc.start, vc.stop)?;
+                            let value = Value::Str(String::from_utf8_lossy(&bases).into_owned());
+                            let mut vc = vc.clone();
+                            match vc.attributes.iter_mut().find(|(key, _)| key == "ANCESTRALALLELE") {
+                                Some(slot) => slot.1 = value,
+                                None => vc.attributes.push(("ANCESTRALALLELE".to_string(), value)),
+                            }
+                            Some(vc)
+                        }
+                    };
+                    let eval = &annotated.or_else(|| eval.clone());
                     if comp_count == 0 {
                         self.process_comp(
                             &site,
