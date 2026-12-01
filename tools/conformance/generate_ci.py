@@ -31,6 +31,13 @@ TEMPLATE = HERE / "ci.template.yml"
 WORKFLOW = REPO / ".github" / "workflows" / "ci.yml"
 MARKER = "# {{ORACLE_JOBS}}"
 
+# True outside a stack of pull requests and on its top layer: see the comment above `jobs:` in
+# ci.template.yml, which repeats this expression on the jobs it owns.
+TOP_OF_STACK = (
+    "github.event.pull_request.stack == null"
+    " || github.event.pull_request.stack.position == github.event.pull_request.stack.size"
+)
+
 CACHE_KEY = "gatk-rs-oracle-${{ hashFiles('tools/oracle/**') }}"
 IMAGE_TAR = "/tmp/oracle-image.tar"
 
@@ -59,6 +66,8 @@ def oracle_jobs(manifest):
     out.append(
         f"""  oracle-image:
     name: Build the pinned oracle image
+    # Every job that needs this image is skipped with it.
+    if: {TOP_OF_STACK}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -254,6 +263,7 @@ def gate_job(rendered):
         # and `success` on an empty result is how a green tick comes to mean less than it looks.
         env:
           RESULTS: ${{{{ toJSON(needs) }}}}
+          STACK: ${{{{ toJSON(github.event.pull_request.stack) }}}}
         run: |
           python3 - <<'PY'
           import json
@@ -268,6 +278,13 @@ def gate_job(rendered):
           for name in bad:
               print(f"{{name}}: {{results[name]['result']}}")
           print(f"{{len(results) - len(bad)}}/{{len(results)}} jobs green")
+          # A green layer below the top has not been through the oracle, and must not read as if.
+          stack = json.loads(os.environ["STACK"] or "null")
+          if stack and stack["position"] != stack["size"]:
+              print(
+                  f"::notice::Layer {{stack['position']}} of {{stack['size']}} in stack "
+                  f"{{stack['number']}}: the oracle jobs ran on the top layer, not on this one"
+              )
           sys.exit(1 if bad else 0)
           PY
 """

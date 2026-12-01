@@ -67,7 +67,7 @@ its four `-core`, `-filter`, `-format` and `-space` crates with `=`, so the one 
 The rust-version is 1.89, below the pinned toolchain. The crates are MIT OR Apache-2.0.
 `hdf5-pure-filter` always compiles a port of the HDF5 library's scale-offset filter, which The HDF
 Group licenses under the 3-clause BSD licence. That notice is reproduced in the repository's
-`NOTICE`, because the licence asks for it in binary redistributions. ZFP, the other BSD-licensed
+`THIRD-PARTY-NOTICES`, which every release archive carries, because the licence asks for it in binary redistributions. ZFP, the other BSD-licensed
 code in the crate, is behind a feature this build does not turn on.
 
 Upgrading hdf5-pure is now a change on the read path of four tools, so it goes through the arrays
