@@ -402,17 +402,19 @@ pub fn mutect2(parser: &Parser) -> Outcome {
         }
     }
 
-    let traversal: Vec<gatk_engine::interval::SimpleInterval> = if intervals.is_empty() {
-        header
-            .sequences
-            .iter()
-            .filter_map(|sequence| {
-                gatk_engine::interval::SimpleInterval::new(&sequence.name, 1, sequence.length)
-            })
-            .collect()
-    } else {
-        intervals
-    };
+    // `-L unmapped` alone leaves an EMPTY list of user intervals, not none.
+    let traversal: Vec<gatk_engine::interval::SimpleInterval> =
+        if intervals.is_empty() && !source.traverses_unmapped() {
+            header
+                .sequences
+                .iter()
+                .filter_map(|sequence| {
+                    gatk_engine::interval::SimpleInterval::new(&sequence.name, 1, sequence.length)
+                })
+                .collect()
+        } else {
+            intervals
+        };
 
     let mut bases_of: std::collections::HashMap<String, Vec<u8>> = Default::default();
     let mut contig_bases = |contig: &str| -> Result<Vec<u8>, String> {
@@ -1013,6 +1015,13 @@ fn permutect_datasets(
         engines,
         normal_samples: normal_samples.to_vec(),
         read_groups: header.read_groups.iter().map(|g| g.id.clone()).collect(),
-        contigs: header.sequences.iter().map(|s| s.name.clone()).collect(),
+        // `getBestAvailableSequenceDictionary()`: the master, then the reference, then the reads.
+        contigs: master_dictionary(parser)?
+            .or(reference_dictionary(parser)?)
+            .unwrap_or_else(|| header.clone())
+            .sequences
+            .into_iter()
+            .map(|s| s.name)
+            .collect(),
     }))
 }
