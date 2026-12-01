@@ -31,7 +31,6 @@
 use crate::alignment_state::{AlignmentStateMachine, MalformedRead};
 use crate::downsampling::{LevelingDownsampler, ReservoirDownsampler, SlotSource};
 use crate::java_random::JavaRandom;
-use crate::read_pileup::sample_name;
 use crate::well19937c::Well19937c;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
@@ -71,6 +70,10 @@ pub enum ReadStateError {
 pub struct ReadState<'a> {
     pub read: &'a BamRecord,
     pub machine: AlignmentStateMachine<'a>,
+    /// What `isBaseInsideAdaptor` reads of the read at every locus, which depends on the read
+    /// only: its adaptor boundary when that counts (`None` when it cannot be computed or the
+    /// fragment is longer than the adaptor size), and its strand.
+    pub adaptor: Option<(i32, bool)>,
 }
 
 /// `PerSampleReadStateManager`, with the leveling downsampler it levels a deep sample with.
@@ -154,16 +157,23 @@ impl<'a> PerSampleReadStateManager<'a> {
     /// Returns how many were removed. A malformed cigar surfaces here rather than at construction,
     /// because the first step happened before the state was ever added.
     pub fn update_read_states(&mut self) -> Result<usize, ReadStateError> {
-        let mut removed = 0;
-        let mut kept = Vec::with_capacity(self.states.len());
-        for mut state in std::mem::take(&mut self.states) {
-            match state.machine.step_forward_on_genome() {
-                Ok(None) => removed += 1,
-                Ok(Some(_)) => kept.push(state),
+        // Compacted in place, in order: the same survivors as a fresh `Vec`, without one per base.
+        let mut kept = 0;
+        for index in 0..self.states.len() {
+            match self.states[index].machine.step_forward_on_genome() {
+                Ok(None) => {}
+                Ok(Some(_)) => {
+                    // Nothing has been dropped yet at almost every base: no swap to make.
+                    if kept != index {
+                        self.states.swap(kept, index);
+                    }
+                    kept += 1;
+                }
                 Err(error) => return Err(ReadStateError::Malformed(error)),
             }
         }
-        self.states = kept;
+        let removed = self.states.len() - kept;
+        self.states.truncate(kept);
         Ok(removed)
     }
 
@@ -257,6 +267,11 @@ impl<'a> ReadStateManager<'a> {
             let first = self.first().expect("non-empty");
             (first.read.reference_index, first.machine.genome_position())
         };
+        // Nothing starts here, the case at almost every base: the loop below would admit nothing
+        // and draw nothing, so skip building its downsamplers and buckets.
+        if next.alignment_start != alignment_start || next.reference_index != contig_index {
+            return Ok(0);
+        }
 
         // `SamplePartitioner`: one downsampler per sample, and WHICH one is the whole of the
         // difference. Off, it is a `PassThroughDownsampler` and every read bucketed is handed back
@@ -286,8 +301,8 @@ impl<'a> ReadStateManager<'a> {
             let index = self
                 .samples
                 .iter()
-                .position(|s| *s == sample)
-                .ok_or_else(|| ReadStateError::UndeclaredSample(sample.clone()))?;
+                .position(|s| s.as_deref() == sample)
+                .ok_or_else(|| ReadStateError::UndeclaredSample(sample.map(str::to_string)))?;
             match &mut reservoirs[index] {
                 Some(downsampler) => {
                     let mut slots = SlotSource::Random(random);
@@ -316,7 +331,11 @@ impl<'a> ReadStateManager<'a> {
                     // Dropped in silence: a read that is all insertions and soft clips never
                     // reaches any pileup, and upstream calls that a todo rather than an error.
                     Ok(None) => continue,
-                    Ok(Some(_)) => states.push(ReadState { read, machine }),
+                    Ok(Some(_)) => states.push(ReadState {
+                        read,
+                        machine,
+                        adaptor: crate::locus_iterator::adaptor_of(read),
+                    }),
                     Err(error) => return Err(ReadStateError::Malformed(error)),
                 }
             }
@@ -332,10 +351,10 @@ impl<'a> ReadStateManager<'a> {
 /// Two nulls collapse into one bucket here, as upstream: a read with no read group at all, and a
 /// read whose read group declares no `SM`. The reference reaches the second through
 /// `ReadUtils.getSampleName` only when `getReadGroup()` is non-null, and both end at the same key.
-pub fn sample_of(read: &BamRecord, header: &SamHeader) -> Option<String> {
-    let has_group = read.tags.get(htsjdk_bam::tag::Tag::new(b"RG")).is_some();
+pub fn sample_of<'h>(read: &BamRecord, header: &'h SamHeader) -> Option<&'h str> {
+    let has_group = read.tags.contains(htsjdk_bam::tag::Tag::new(b"RG"));
     if !has_group {
         return None;
     }
-    sample_name(read, header)
+    crate::read_group::attribute(read, header, "SM")
 }

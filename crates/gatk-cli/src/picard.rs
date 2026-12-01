@@ -334,6 +334,127 @@ pub(crate) fn vcf_text(path: &str) -> Result<String, Thrown> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// [`vcf_text`] cut after the header and the first `records` record lines, read no further.
+///
+/// `VCFFileReader.iterator()` decodes one record ahead, so a tool that looks only at a file's
+/// first record has decoded its first two and never sees the rest. A record line is one that does
+/// not start with `#`; an empty one counts, as the codec's line counter does.
+pub(crate) fn vcf_prefix(path: &str, records: usize) -> Result<String, Thrown> {
+    let mut file = std::io::BufReader::new(
+        std::fs::File::open(path)
+            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))?,
+    );
+    let first = std::io::BufRead::fill_buf(&mut file)
+        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))?;
+    let mut reader = if first.starts_with(&[0x1f, 0x8b]) {
+        crate::vcf_stream::LineReader::new(
+            Box::new(std::io::BufReader::new(htsjdk_bgzf::read::BgzfReader::new(
+                file,
+            ))),
+            false,
+        )
+    } else {
+        crate::vcf_stream::LineReader::new(Box::new(file), false)
+    };
+    let (mut text, mut line, mut seen) = (String::new(), String::new(), 0);
+    while seen < records
+        && reader.next_line(&mut line).map_err(|error| {
+            // `decompress_all`'s own error, which the reader carries inside an `io::Error`.
+            let error = match error.get_ref() {
+                Some(inner) => format!("{inner:?}"),
+                None => format!("{error:?}"),
+            };
+            Thrown::non_user(
+                "htsjdk.tribble.TribbleException",
+                format!("{path}: {error}"),
+            )
+        })?
+    {
+        if !line.starts_with('#') {
+            seen += 1;
+        }
+        text.push_str(&line);
+        text.push('\n');
+    }
+    Ok(text)
+}
+
+/// The lines of the text [`vcf_text`] reads, read as they are needed; `None` when the file
+/// cannot be opened, which the whole-text path then refuses in its own words.
+///
+/// A file starting with the gzip magic is inflated by the reader `decompress_all` runs serially,
+/// which refuses the same files, and both are decoded lossily, line by line here, which is the
+/// same text because a newline is never part of a multi-byte sequence.
+pub(crate) fn vcf_lines(path: &str) -> Option<crate::vcf_stream::LineReader> {
+    use std::io::BufRead;
+    let mut file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let reader: Box<dyn BufRead> = if file.fill_buf().ok()?.starts_with(&[0x1f, 0x8b]) {
+        Box::new(std::io::BufReader::new(htsjdk_bgzf::read::BgzfReader::new(
+            file,
+        )))
+    } else {
+        Box::new(file)
+    };
+    Some(crate::vcf_stream::LineReader::new(reader, false))
+}
+
+/// [`write_vcf_with_dictionary`] fed one record at a time, for a Picard tool that need not hold
+/// its records.
+///
+/// The file, its index and the refusals are that path's: the header and the records as
+/// `write_vcf` encodes them, through the writer `write_variant_file` uses. Any refusal, here or
+/// in the writer, is `None` and leaves no output, and the caller then writes the whole text, which
+/// refuses in its own words.
+pub(crate) struct VcfStream<'a> {
+    writer: crate::runners::VariantStreamWriter,
+    encoder: htsjdk_vcf::encoder::VcfEncoder<'a>,
+}
+
+impl<'a> VcfStream<'a> {
+    pub(crate) fn create(
+        parser: &Parser,
+        output: &str,
+        header: &'a htsjdk_vcf::VcfHeader,
+        index: bool,
+        dictionary: Option<Vec<(String, i32)>>,
+    ) -> Option<Self> {
+        let text = header.write();
+        let block_compressed = output.ends_with(".gz") || output.ends_with(".bgz");
+        let has_dictionary = text
+            .lines()
+            .take_while(|line| line.starts_with("##"))
+            .any(|line| line.starts_with("##contig="));
+        if index && !block_compressed && !has_dictionary {
+            return None;
+        }
+        let writer =
+            crate::runners::VariantStreamWriter::create_as(parser, output, &text, index, false)
+                .ok()?
+                .picard(dictionary);
+        Some(VcfStream {
+            writer,
+            encoder: htsjdk_vcf::encoder::VcfEncoder::new(header),
+        })
+    }
+
+    pub(crate) fn write(&mut self, record: &htsjdk_vcf::variant::VariantContext) -> Option<()> {
+        self.writer.write(&self.encoder, record).ok()
+    }
+
+    /// A record already encoded by this stream's header, ending in its newline.
+    pub(crate) fn write_line(&mut self, line: &str) -> Option<()> {
+        self.writer.write_line(line).ok()
+    }
+
+    pub(crate) fn encoder(&self) -> &htsjdk_vcf::encoder::VcfEncoder<'a> {
+        &self.encoder
+    }
+
+    pub(crate) fn finish(self, parser: &Parser) -> Option<()> {
+        self.writer.finish(parser).ok()
+    }
+}
+
 /// `VCFHeader.setSequenceDictionary` on a header that has no contig lines: the dictionary's, in
 /// front of the column line, as `VCFContigHeaderLine(record, record.getAssembly())` renders them.
 pub(crate) fn with_contigs(text: &str, sequences: &[htsjdk_bam::header::SequenceRecord]) -> String {
@@ -597,5 +718,21 @@ mod tests {
         assert!(outcome
             .stderr
             .ends_with("NO_SUCH is not a recognized option\n"));
+    }
+
+    #[test]
+    fn a_prefix_stops_after_its_records_and_keeps_the_header() {
+        let path = std::env::temp_dir().join(format!("vcf_prefix_{}.vcf", std::process::id()));
+        std::fs::write(&path, "##fileformat=VCFv4.2\n#CHROM\n1\n\n#late\n3\n").unwrap();
+        let path = path.to_str().unwrap();
+        assert_eq!(
+            super::vcf_prefix(path, 2).unwrap(),
+            "##fileformat=VCFv4.2\n#CHROM\n1\n\n"
+        );
+        assert_eq!(
+            super::vcf_prefix(path, 9).unwrap(),
+            super::vcf_text(path).unwrap()
+        );
+        std::fs::remove_file(path).unwrap();
     }
 }
