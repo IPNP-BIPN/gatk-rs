@@ -1779,6 +1779,9 @@ struct BlockCursor<'a> {
     next_address: u64,
     block: Vec<u8>,
     offset: usize,
+    /// A record that crosses blocks, gathered here; kept between records so that it is
+    /// allocated once.
+    scratch: Vec<u8>,
 }
 
 impl<'a> BlockCursor<'a> {
@@ -1791,6 +1794,7 @@ impl<'a> BlockCursor<'a> {
             next_address: address,
             block: Vec::new(),
             offset: 0,
+            scratch: Vec::new(),
         };
         cursor.load_block(address)?;
         cursor.offset = vfp::block_offset(pointer) as usize;
@@ -1831,88 +1835,172 @@ impl<'a> BlockCursor<'a> {
         }
     }
 
-    /// Reads up to `n` bytes, crossing into following blocks as needed.
+    /// Appends up to `n` bytes to `out`, crossing into following blocks as needed, and answers
+    /// how many it appended.
     ///
-    /// A short result is the stream ending, and the caller decides what that means: the length
+    /// A short count is the stream ending, and the caller decides what that means: the length
     /// word ending short is the end of the records, and a record BODY ending short is
     /// `RuntimeEOFException`. Both need the count, which is why this returns what it read rather
     /// than `None`.
-    fn read_up_to(&mut self, n: usize) -> Result<Vec<u8>, ReadsError> {
-        let mut out = Vec::with_capacity(n.min(self.data.len() as usize));
-        while out.len() < n {
+    fn read_up_to(&mut self, n: usize, out: &mut Vec<u8>) -> Result<usize, ReadsError> {
+        let mut read = 0;
+        while read < n {
             if self.offset >= self.block.len() {
                 let next = self.next_address;
                 if !self.load_block(next)? {
-                    return Ok(out);
+                    return Ok(read);
                 }
                 // An empty block (the BGZF terminator) is not the end of the stream by itself.
                 if self.block.is_empty() && self.next_address >= self.data.len() {
-                    return Ok(out);
+                    return Ok(read);
                 }
                 continue;
             }
-            let take = (n - out.len()).min(self.block.len() - self.offset);
+            let take = (n - read).min(self.block.len() - self.offset);
             out.extend_from_slice(&self.block[self.offset..self.offset + take]);
             self.offset += take;
+            read += take;
         }
-        Ok(out)
+        Ok(read)
     }
 
     fn next_record(&mut self) -> Result<Option<BamRecord>, ReadsError> {
-        let size = self.read_up_to(4)?;
-        if size.len() < 4 {
+        // A record whole in the block at hand meets no boundary, so no read below can come up
+        // short on it: it is decoded where it lies rather than copied out first.
+        let at_hand = &self.block[self.offset.min(self.block.len())..];
+        if let Some(length) = at_hand.first_chunk::<4>() {
+            let block_size = i32::from_le_bytes(*length);
+            if block_size >= FIXED_BLOCK_SIZE as i32 && at_hand.len() >= 4 + block_size as usize {
+                let end = 4 + block_size as usize;
+                let decoded = decoded(&at_hand[..end]);
+                self.offset += end;
+                return decoded;
+            }
+        }
+        let mut bytes = std::mem::take(&mut self.scratch);
+        bytes.clear();
+        let record = match self.gather_record(&mut bytes) {
+            Ok(true) => decoded(&bytes),
+            Ok(false) => Ok(None),
+            Err(error) => Err(error),
+        };
+        self.scratch = bytes;
+        record
+    }
+
+    /// The record's length word and body into `bytes`, read as `BAMRecordCodec.decode` reads
+    /// them: false where the length itself ends short.
+    fn gather_record(&mut self, bytes: &mut Vec<u8>) -> Result<bool, ReadsError> {
+        if self.read_up_to(4, bytes)? < 4 {
             // `BAMRecordCodec.decode` catches the EOF on the LENGTH and answers null, which is
             // how a traversal ends rather than how it fails.
-            return Ok(None);
+            return Ok(false);
         }
-        let block_size = i32::from_le_bytes([size[0], size[1], size[2], size[3]]);
+        let block_size = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         // A length under the fixed block size, negative ones included, never reaches a read at
         // all: `BAMRecordCodec.decode` compares it first and raises `SAMFormatException`, which is
-        // what `BamRecord::decode` answers below with the bytes it was given.
-        let body = if (block_size as usize) < FIXED_BLOCK_SIZE || block_size < 0 {
-            self.read_up_to(block_size.max(0) as usize)?
-        } else {
-            // The body is read in TWO calls, and which one runs out decides the numbers the
-            // exception carries: the fixed block first, then the variable part after it. So a
-            // stream with a hundred bytes left and a length of a gigabyte reports the SECOND
-            // call, expecting the length less the fixed block and having received what was left
-            // after it.
-            let fixed = self.read_up_to(FIXED_BLOCK_SIZE)?;
-            if fixed.len() < FIXED_BLOCK_SIZE {
-                return Err(ReadsError::PrematureEof {
-                    expected: FIXED_BLOCK_SIZE as i64,
-                    received: fixed.len(),
-                    file: String::new(),
-                });
-            }
-            let rest_length = block_size as usize - FIXED_BLOCK_SIZE;
-            let rest = self.read_up_to(rest_length)?;
-            if rest.len() < rest_length {
-                // The EOF here is not caught: `BinaryCodec.readBytes` raises, and the file it
-                // names is filled in by the caller, which is the one that knows the path.
-                return Err(ReadsError::PrematureEof {
-                    expected: rest_length as i64,
-                    received: rest.len(),
-                    file: String::new(),
-                });
-            }
-            let mut body = fixed;
-            body.extend_from_slice(&rest);
-            body
-        };
-        let mut bytes = size;
-        bytes.extend_from_slice(&body);
-        match BamRecord::decode(&bytes) {
-            Ok(Some((record, _))) => Ok(Some(record)),
-            Ok(None) => Ok(None),
-            Err(e) => Err(ReadsError::Malformed(format!("{e:?}"))),
+        // what `BamRecord::decode` answers with the bytes it was given.
+        if (block_size as usize) < FIXED_BLOCK_SIZE || block_size < 0 {
+            self.read_up_to(block_size.max(0) as usize, bytes)?;
+            return Ok(true);
         }
+        // The body is read in TWO calls, and which one runs out decides the numbers the
+        // exception carries: the fixed block first, then the variable part after it. So a
+        // stream with a hundred bytes left and a length of a gigabyte reports the SECOND
+        // call, expecting the length less the fixed block and having received what was left
+        // after it.
+        let fixed = self.read_up_to(FIXED_BLOCK_SIZE, bytes)?;
+        if fixed < FIXED_BLOCK_SIZE {
+            return Err(ReadsError::PrematureEof {
+                expected: FIXED_BLOCK_SIZE as i64,
+                received: fixed,
+                file: String::new(),
+            });
+        }
+        let rest_length = block_size as usize - FIXED_BLOCK_SIZE;
+        let rest = self.read_up_to(rest_length, bytes)?;
+        if rest < rest_length {
+            // The EOF here is not caught: `BinaryCodec.readBytes` raises, and the file it
+            // names is filled in by the caller, which is the one that knows the path.
+            return Err(ReadsError::PrematureEof {
+                expected: rest_length as i64,
+                received: rest,
+                file: String::new(),
+            });
+        }
+        Ok(true)
+    }
+}
+
+/// `BAMRecordCodec.decode` on one record's bytes, its length word first.
+fn decoded(bytes: &[u8]) -> Result<Option<BamRecord>, ReadsError> {
+    match BamRecord::decode(bytes) {
+        Ok(Some((record, _))) => Ok(Some(record)),
+        Ok(None) => Ok(None),
+        Err(e) => Err(ReadsError::Malformed(format!("{e:?}"))),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Records cut across blocks at awkward places come back as they went in, whether a record
+    /// sits whole in its block (decoded in place) or crosses into the next (gathered); a body
+    /// cut short names the second read's numbers, as before either path existed.
+    #[test]
+    fn a_cursor_reads_records_whole_or_across_blocks_alike() {
+        use htsjdk_bgzf::BgzfWriter;
+        use std::io::Write as _;
+        let records: Vec<BamRecord> = (0..40)
+            .map(|i| BamRecord {
+                read_name: format!("read{i}"),
+                flags: 4,
+                read_bases: vec![b'A'; i * 7 % 90],
+                base_qualities: vec![30; i * 7 % 90],
+                ..BamRecord::default()
+            })
+            .collect();
+        let encoded: Vec<Vec<u8>> = records.iter().map(|r| r.encode().unwrap()).collect();
+        let stream = encoded.concat();
+        let path = std::env::temp_dir().join(format!("block-cursor-{}.bam", std::process::id()));
+        let read = |bytes: &[u8], cut: usize| {
+            let mut file = Vec::new();
+            for chunk in bytes.chunks(cut) {
+                let mut block = BgzfWriter::new(Vec::new());
+                block.write_all(chunk).unwrap();
+                file.extend(block.into_inner_without_terminator().unwrap());
+            }
+            file.extend(BgzfWriter::new(Vec::new()).into_inner().unwrap());
+            std::fs::write(&path, &file).unwrap();
+            let compressed = CompressedFile::open(&path).unwrap();
+            let mut cursor = BlockCursor::seek(&compressed, 0).unwrap();
+            let mut got = Vec::new();
+            let end = loop {
+                match cursor.next_record() {
+                    Ok(Some(record)) => got.push(record.encode().unwrap()),
+                    other => break other.map(|_| ()),
+                }
+            };
+            (got, end)
+        };
+        let last_rest = encoded.last().unwrap().len() - 4 - FIXED_BLOCK_SIZE;
+        for cut in [13, 36, 37, 64, 500, 1 << 16] {
+            assert_eq!(read(&stream, cut), (encoded.clone(), Ok(())), "cut {cut}");
+            let (got, end) = read(&stream[..stream.len() - 5], cut);
+            assert_eq!(got, encoded[..encoded.len() - 1], "cut {cut}, short");
+            assert_eq!(
+                end,
+                Err(ReadsError::PrematureEof {
+                    expected: last_rest as i64,
+                    received: last_rest - 5,
+                    file: String::new(),
+                }),
+                "cut {cut}, short"
+            );
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
 
     fn interval(reference_index: i32, start: i32, end: i32) -> QueryInterval {
         QueryInterval {
