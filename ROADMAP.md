@@ -376,8 +376,10 @@ copy, which is a worse position than reading the source rather than a better one
       learn Rust to check the port. `tools/audit/comment_density.py --check` is a ratchet, not a
       floor: it fails only when a file already on the list loses its explanations
 - [ ] the tranches, in the order a reader needs them: the engine's numeric primitives, then the
-      likelihood matrix, then the annotations, then the readers and writers. **3 of 122 files** in
-      this repository, 332 across the three
+      likelihood matrix, then the annotations, then the readers and writers. **13 of the 475 files
+      under `crates/*/src/`** in this repository are on `tools/audit/commented.txt`; htsjdk-rs has
+      159 and picard-rs 279, so 913 across the three (tests are out of scope: a fixture table
+      explains itself)
 
 ### G1.8 The argument layer
 
@@ -1377,17 +1379,14 @@ the CPU path that already exists, and no bit-identity claim may weaken to buy a 
 - [x] the provenance guard (decision 0014), running in all three repositories
 - [x] covering arrays generated **and run** per tool. **208 gatk-rs tools** are measured against
       both the reference and the port on every CI run at t=2 (`tools/coverage/measured.json`,
-      frozen from run 43572913214 on main, printed per tool in `docs/VALIDATION.md`), **204 of
+      frozen from run 43572913214 on main, printed per tool in `docs/VALIDATION.md`), **205 of
       them at 1.000**, including the Spark SV, PathSeq, gCNV and Python-backed tools (#1403), the
       17 Picard tools GATK bundles, which the `gatk` binary now dispatches (#1415), and
       `ConvertCountsToDepthFile`, whose array landed with the move to 4.7.0.0 and was never frozen
       until now. The 28 rows a `.idx` with a returning contig used to cost (htsjdk's
       `LinkedHashMap` keeps one entry at the first place, fixed in IPNP-BIPN/htsjdk-rs#280) are
-      gone, which takes five Picard VCF tools to 1.000. The 4 still below:
-      - `FilterVcf`, 9 of 20: the 11 others are `--JAVASCRIPT_FILE`, a Nashorn script the port
-        refuses as a port limitation at the point where Picard builds the filter. Two rows were
-        `--CREATE_INDEX=false`, which Picard 3.5.0 honours (b976447cf) and the port indexed
-        anyway until the writer took the flag
+      gone, which takes five Picard VCF tools to 1.000, and `FilterVcf` runs its `--JAVASCRIPT_FILE`
+      in Boa (`docs/filtervcf-javascript.md`). The 3 still below:
       - `SplitVcfs`, 22 of 26: 3 rows write an indexed `.vcf.gz` SNP output beside a text INDEL
         output, where htsjdk hands one tabix index to both writers, and 1 is a tabix out-of-order
         refusal Picard raises while streaming, which arrives after the port's SYMBOLIC refusal
