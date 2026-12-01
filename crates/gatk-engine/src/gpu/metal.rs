@@ -231,7 +231,9 @@ pub fn pair_hmm_log10(haplotypes: &[Vec<u8>], reads: &[ReadInputs]) -> Option<Ve
         Some(
             totals
                 .into_iter()
-                .map(|bits| jmath::math::log10(f64::from_bits(bits)) - offset)
+                .map(|bits| {
+                    crate::natural_log_utils::strict_math_log10(f64::from_bits(bits)) - offset
+                })
                 .collect(),
         )
     })
