@@ -6523,7 +6523,11 @@
         "ReadPosRankSumTest",
         "TandemRepeat",
         "ReferenceBases",
-        "PossibleDeNovo"
+        "PossibleDeNovo",
+        "RMSMappingQuality",
+        "AllelePseudoDepth",
+        "AssemblyComplexity",
+        "HmerIndelLength"
       ],
       "--annotation-group": [
         "null",
@@ -6538,9 +6542,18 @@
       "--enable-all-annotations": [
         "false"
       ],
-      "--allow-old-rms-mapping-quality-annotation-data": [],
-      "--assembly-complexity-reference-mode": [],
-      "--dirichlet-keep-prior-in-count": [],
+      "--allow-old-rms-mapping-quality-annotation-data": [
+        "<unset>",
+        "true"
+      ],
+      "--assembly-complexity-reference-mode": [
+        "<unset>",
+        "true"
+      ],
+      "--dirichlet-keep-prior-in-count": [
+        "<unset>",
+        "true"
+      ],
       "--pedigree": [
         "<unset>",
         "/work/fixtures/va_trio.ped"
@@ -6549,7 +6562,10 @@
         "<unset>",
         "s2"
       ],
-      "--flow-order-for-annotations": [],
+      "--flow-order-for-annotations": [
+        "<unset>",
+        "TGCA"
+      ],
       "--read-filter": [
         "null",
         "MappingQualityNotZeroReadFilter",
@@ -6566,7 +6582,11 @@
       "--read-filter-tag-op": [],
       "--keep-reverse-strand-only": [],
       "--dont-require-soft-clips-both-ends": [],
-      "--read-validation-stringency": [],
+      "--read-validation-stringency": [
+        "SILENT",
+        "LENIENT",
+        "STRICT"
+      ],
       "--sequence-dictionary": [],
       "--read-index": [],
       "--variant-output-filtering": [],
@@ -6606,18 +6626,22 @@
         "va_dbsnp.vcf; a comparison tagged DB, refused, and one tagged after a standard key were",
         "compared by hand. --dbsnp is va_dbsnp.vcf, which matches some sites and not others, or its",
         "copy with no index, refused at the first site annotated.",
-        "--allow-old-rms-mapping-quality-annotation-data, --assembly-complexity-reference-mode and",
-        "--dirichlet-keep-prior-in-count are held out: each is refused without its annotation, and",
-        "the port's parser does not yet tie an annotation's arguments to it.",
         "--pedigree is va_trio.ped, which makes va.vcf's three samples one trio, and PossibleDeNovo is",
-        "the annotation that reads it; --founder-id names a parent. --flow-order-for-annotations is held",
-        "out: the port carries no flow annotation for this tool. --read-filter-tag-op,",
+        "the annotation that reads it; --founder-id names a parent. --read-filter-tag-op,",
         "--keep-reverse-strand-only and --dont-require-soft-clips-both-ends belong to filters no row enables, and each is refused without it;",
-        "--read-validation-stringency, --sequence-dictionary and --read-index are held out, as for the",
+        "--sequence-dictionary and --read-index are held out, as for the",
         "other variant walkers that read BAMs. --variant-output-filtering is held out: every mode but",
         "ANYWHERE needs -L, and was compared by hand.",
         "--add-output-vcf-command-line and --create-output-variant-index are held at FALSE for the",
-        "reason every variant writer holds them, and --max-variants-per-shard at 0."
+        "reason every variant writer holds them, and --max-variants-per-shard at 0.",
+        "--annotation also names RMSMappingQuality, AllelePseudoDepth, AssemblyComplexity and",
+        "HmerIndelLength, the owners of --allow-old-rms-mapping-quality-annotation-data,",
+        "--dirichlet-keep-prior-in-count, --assembly-complexity-reference-mode and",
+        "--flow-order-for-annotations. Each of those four is <unset> or set, and constraints keep a set",
+        "one beside its owner: the plugin refuses an annotation's argument when its annotation is not",
+        "enabled. The old-RMS flag reaches only finalizeRawData, which this tool never calls, so a row",
+        "holding it measures that it is accepted. --read-validation-stringency is SILENT, LENIENT or",
+        "STRICT over va.bam."
       ]
     },
     "FuncotatorDataSourceDownloader": {
@@ -20790,6 +20814,526 @@
         "--output": "<unset>"
       },
       "why": "A run with neither output is one refusal, which the spark-walkers golden measures."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--allow-old-rms-mapping-quality-annotation-data": "true",
+        "--annotation": "Coverage"
+      },
+      "why": "--allow-old-rms-mapping-quality-annotation-data belongs to RMSMappingQuality, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--allow-old-rms-mapping-quality-annotation-data": "true",
+        "--annotation": "null"
+      },
+      "why": "--allow-old-rms-mapping-quality-annotation-data belongs to RMSMappingQuality, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--allow-old-rms-mapping-quality-annotation-data": "true",
+        "--annotation": "DepthPerAlleleBySample"
+      },
+      "why": "--allow-old-rms-mapping-quality-annotation-data belongs to RMSMappingQuality, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--allow-old-rms-mapping-quality-annotation-data": "true",
+        "--annotation": "AlleleFraction"
+      },
+      "why": "--allow-old-rms-mapping-quality-annotation-data belongs to RMSMappingQuality, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--allow-old-rms-mapping-quality-annotation-data": "true",
+        "--annotation": "StrandBiasBySample"
+      },
+      "why": "--allow-old-rms-mapping-quality-annotation-data belongs to RMSMappingQuality, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--allow-old-rms-mapping-quality-annotation-data": "true",
+        "--annotation": "FisherStrand"
+      },
+      "why": "--allow-old-rms-mapping-quality-annotation-data belongs to RMSMappingQuality, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--allow-old-rms-mapping-quality-annotation-data": "true",
+        "--annotation": "ReadPosRankSumTest"
+      },
+      "why": "--allow-old-rms-mapping-quality-annotation-data belongs to RMSMappingQuality, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--allow-old-rms-mapping-quality-annotation-data": "true",
+        "--annotation": "TandemRepeat"
+      },
+      "why": "--allow-old-rms-mapping-quality-annotation-data belongs to RMSMappingQuality, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--allow-old-rms-mapping-quality-annotation-data": "true",
+        "--annotation": "ReferenceBases"
+      },
+      "why": "--allow-old-rms-mapping-quality-annotation-data belongs to RMSMappingQuality, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--allow-old-rms-mapping-quality-annotation-data": "true",
+        "--annotation": "AllelePseudoDepth"
+      },
+      "why": "--allow-old-rms-mapping-quality-annotation-data belongs to RMSMappingQuality, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--allow-old-rms-mapping-quality-annotation-data": "true",
+        "--annotation": "AssemblyComplexity"
+      },
+      "why": "--allow-old-rms-mapping-quality-annotation-data belongs to RMSMappingQuality, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--allow-old-rms-mapping-quality-annotation-data": "true",
+        "--annotation": "HmerIndelLength"
+      },
+      "why": "--allow-old-rms-mapping-quality-annotation-data belongs to RMSMappingQuality, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--dirichlet-keep-prior-in-count": "true",
+        "--annotation": "Coverage"
+      },
+      "why": "--dirichlet-keep-prior-in-count belongs to AllelePseudoDepth, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--dirichlet-keep-prior-in-count": "true",
+        "--annotation": "null"
+      },
+      "why": "--dirichlet-keep-prior-in-count belongs to AllelePseudoDepth, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--dirichlet-keep-prior-in-count": "true",
+        "--annotation": "DepthPerAlleleBySample"
+      },
+      "why": "--dirichlet-keep-prior-in-count belongs to AllelePseudoDepth, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--dirichlet-keep-prior-in-count": "true",
+        "--annotation": "AlleleFraction"
+      },
+      "why": "--dirichlet-keep-prior-in-count belongs to AllelePseudoDepth, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--dirichlet-keep-prior-in-count": "true",
+        "--annotation": "StrandBiasBySample"
+      },
+      "why": "--dirichlet-keep-prior-in-count belongs to AllelePseudoDepth, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--dirichlet-keep-prior-in-count": "true",
+        "--annotation": "FisherStrand"
+      },
+      "why": "--dirichlet-keep-prior-in-count belongs to AllelePseudoDepth, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--dirichlet-keep-prior-in-count": "true",
+        "--annotation": "ReadPosRankSumTest"
+      },
+      "why": "--dirichlet-keep-prior-in-count belongs to AllelePseudoDepth, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--dirichlet-keep-prior-in-count": "true",
+        "--annotation": "TandemRepeat"
+      },
+      "why": "--dirichlet-keep-prior-in-count belongs to AllelePseudoDepth, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--dirichlet-keep-prior-in-count": "true",
+        "--annotation": "ReferenceBases"
+      },
+      "why": "--dirichlet-keep-prior-in-count belongs to AllelePseudoDepth, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--dirichlet-keep-prior-in-count": "true",
+        "--annotation": "RMSMappingQuality"
+      },
+      "why": "--dirichlet-keep-prior-in-count belongs to AllelePseudoDepth, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--dirichlet-keep-prior-in-count": "true",
+        "--annotation": "AssemblyComplexity"
+      },
+      "why": "--dirichlet-keep-prior-in-count belongs to AllelePseudoDepth, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--dirichlet-keep-prior-in-count": "true",
+        "--annotation": "HmerIndelLength"
+      },
+      "why": "--dirichlet-keep-prior-in-count belongs to AllelePseudoDepth, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--assembly-complexity-reference-mode": "true",
+        "--annotation": "Coverage"
+      },
+      "why": "--assembly-complexity-reference-mode belongs to AssemblyComplexity, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--assembly-complexity-reference-mode": "true",
+        "--annotation": "null"
+      },
+      "why": "--assembly-complexity-reference-mode belongs to AssemblyComplexity, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--assembly-complexity-reference-mode": "true",
+        "--annotation": "DepthPerAlleleBySample"
+      },
+      "why": "--assembly-complexity-reference-mode belongs to AssemblyComplexity, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--assembly-complexity-reference-mode": "true",
+        "--annotation": "AlleleFraction"
+      },
+      "why": "--assembly-complexity-reference-mode belongs to AssemblyComplexity, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--assembly-complexity-reference-mode": "true",
+        "--annotation": "StrandBiasBySample"
+      },
+      "why": "--assembly-complexity-reference-mode belongs to AssemblyComplexity, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--assembly-complexity-reference-mode": "true",
+        "--annotation": "FisherStrand"
+      },
+      "why": "--assembly-complexity-reference-mode belongs to AssemblyComplexity, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--assembly-complexity-reference-mode": "true",
+        "--annotation": "ReadPosRankSumTest"
+      },
+      "why": "--assembly-complexity-reference-mode belongs to AssemblyComplexity, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--assembly-complexity-reference-mode": "true",
+        "--annotation": "TandemRepeat"
+      },
+      "why": "--assembly-complexity-reference-mode belongs to AssemblyComplexity, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--assembly-complexity-reference-mode": "true",
+        "--annotation": "ReferenceBases"
+      },
+      "why": "--assembly-complexity-reference-mode belongs to AssemblyComplexity, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--assembly-complexity-reference-mode": "true",
+        "--annotation": "RMSMappingQuality"
+      },
+      "why": "--assembly-complexity-reference-mode belongs to AssemblyComplexity, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--assembly-complexity-reference-mode": "true",
+        "--annotation": "AllelePseudoDepth"
+      },
+      "why": "--assembly-complexity-reference-mode belongs to AssemblyComplexity, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--assembly-complexity-reference-mode": "true",
+        "--annotation": "HmerIndelLength"
+      },
+      "why": "--assembly-complexity-reference-mode belongs to AssemblyComplexity, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--flow-order-for-annotations": "TGCA",
+        "--annotation": "Coverage"
+      },
+      "why": "--flow-order-for-annotations belongs to HmerIndelLength, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--flow-order-for-annotations": "TGCA",
+        "--annotation": "null"
+      },
+      "why": "--flow-order-for-annotations belongs to HmerIndelLength, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--flow-order-for-annotations": "TGCA",
+        "--annotation": "DepthPerAlleleBySample"
+      },
+      "why": "--flow-order-for-annotations belongs to HmerIndelLength, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--flow-order-for-annotations": "TGCA",
+        "--annotation": "AlleleFraction"
+      },
+      "why": "--flow-order-for-annotations belongs to HmerIndelLength, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--flow-order-for-annotations": "TGCA",
+        "--annotation": "StrandBiasBySample"
+      },
+      "why": "--flow-order-for-annotations belongs to HmerIndelLength, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--flow-order-for-annotations": "TGCA",
+        "--annotation": "FisherStrand"
+      },
+      "why": "--flow-order-for-annotations belongs to HmerIndelLength, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--flow-order-for-annotations": "TGCA",
+        "--annotation": "ReadPosRankSumTest"
+      },
+      "why": "--flow-order-for-annotations belongs to HmerIndelLength, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--flow-order-for-annotations": "TGCA",
+        "--annotation": "TandemRepeat"
+      },
+      "why": "--flow-order-for-annotations belongs to HmerIndelLength, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--flow-order-for-annotations": "TGCA",
+        "--annotation": "ReferenceBases"
+      },
+      "why": "--flow-order-for-annotations belongs to HmerIndelLength, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--flow-order-for-annotations": "TGCA",
+        "--annotation": "RMSMappingQuality"
+      },
+      "why": "--flow-order-for-annotations belongs to HmerIndelLength, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--flow-order-for-annotations": "TGCA",
+        "--annotation": "AllelePseudoDepth"
+      },
+      "why": "--flow-order-for-annotations belongs to HmerIndelLength, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--flow-order-for-annotations": "TGCA",
+        "--annotation": "AssemblyComplexity"
+      },
+      "why": "--flow-order-for-annotations belongs to HmerIndelLength, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--allow-old-rms-mapping-quality-annotation-data": "true",
+        "--annotation": "PossibleDeNovo"
+      },
+      "why": "--allow-old-rms-mapping-quality-annotation-data belongs to RMSMappingQuality, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--dirichlet-keep-prior-in-count": "true",
+        "--annotation": "PossibleDeNovo"
+      },
+      "why": "--dirichlet-keep-prior-in-count belongs to AllelePseudoDepth, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--assembly-complexity-reference-mode": "true",
+        "--annotation": "PossibleDeNovo"
+      },
+      "why": "--assembly-complexity-reference-mode belongs to AssemblyComplexity, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--flow-order-for-annotations": "TGCA",
+        "--annotation": "PossibleDeNovo"
+      },
+      "why": "--flow-order-for-annotations belongs to HmerIndelLength, and the annotation plugin refuses it with any other annotation; the pair would measure that refusal."
     },
     {
       "tools": [

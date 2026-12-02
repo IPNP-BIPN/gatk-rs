@@ -16956,13 +16956,9 @@ pub fn variant_annotator(parser: &Parser) -> Outcome {
             format!("{what} This message is the port's own and not GATK's."),
         )
     };
+    // `validateAndResolvePlugins`, at parse time, before the tool starts.
     pedigree_refusal(parser, &resolved)?;
-    if argument(parser, "flow-order-for-annotations").is_some() {
-        return Err(limitation(
-            "--flow-order-for-annotations configures a flow annotation, which this port does not \
-             carry for VariantAnnotator yet.",
-        ));
-    }
+    let annotation_flow_order = flow_order_for_annotations(parser, &resolved)?;
     let reads_paths = arguments(parser, "input");
     if reads_paths.len() > 1 {
         return Err(limitation(
@@ -17177,10 +17173,19 @@ pub fn variant_annotator(parser: &Parser) -> Outcome {
         overlap_names: overlap_names.clone(),
         expressions,
         allele_concordance: flag(parser, "resource-allele-concordance"),
-        pseudo_depth: Default::default(),
-        assembly_complexity_reference_mode: false,
+        // The annotations' own arguments, which the plugin descriptor hands to their instances.
+        // `--allow-old-rms-mapping-quality-annotation-data` is RMSMappingQuality's and reaches
+        // only `finalizeRawData`, which this tool never calls.
+        pseudo_depth: std::cell::RefCell::new(
+            gatk_annotation::allele_pseudo_depth::AllelePseudoDepth::new(
+                double_or(parser, "dirichlet-prior-pseudo-count", 1.0),
+                flag(parser, "dirichlet-keep-prior-in-count"),
+                double_or(parser, "pseudo-count-weight-decay-rate", 1.0),
+            ),
+        ),
+        assembly_complexity_reference_mode: flag(parser, "assembly-complexity-reference-mode"),
         pedigree: pedigree_arguments(parser)?,
-        flow_order_for_annotations: None,
+        flow_order_for_annotations: annotation_flow_order,
     };
     let minimum_base_quality = number_or(parser, "min-base-quality-score", 10);
 
