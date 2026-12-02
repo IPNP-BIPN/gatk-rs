@@ -6149,7 +6149,11 @@
         "null",
         "ExcessHet"
       ],
-      "--population-callset": [],
+      "--population-callset": [
+        "<unset>",
+        "/work/fixtures/cg_dbsnp.vcf",
+        "/work/fixtures/no_such_callset.vcf"
+      ],
       "--pedigree": [
         "<unset>",
         "/work/fixtures/gg.ped"
@@ -6191,8 +6195,8 @@
         "gq-bands takes one value per row, so the default [20, 100] is only ever the row's absence: 60 and 10",
         "re-band, and 101 is refused as malformed after the output file exists. --annotations-to-keep EXTRA",
         "keeps an unrecognised key and AFA is refused as allele-length; --format-annotations-to-remove",
-        "removes SPARE or SB from the genotypes and the header. --population-callset is held out: the port",
-        "does not carry the population priors. --pedigree is gg.ped and --founder-id one sample, which reach",
+        "removes SPARE or SB from the genotypes and the header. --pedigree is gg.ped and --founder-id one",
+        "sample, which reach",
         "only the annotation descriptor's pedigree check, as for CombineGVCFs. --reference is held at",
         "cgv_ref.fasta, the one reference carrying both contigs. --sequence-dictionary, --input and --read-",
         "index are held out, as for CombineGVCFs. --add-output-vcf-command-line and --create-output-variant-",
@@ -6203,7 +6207,10 @@
         "a row without one refuses the whole command line before the tool runs. --annotation also asks for",
         "HmerIndelLength and --flow-order-for- annotations is absent or TGCA: a flow annotation is not one",
         "this tool computes, so it adds its header line and the order is only validated, refused when no flow",
-        "annotation is asked for."
+        "annotation is asked for.",
+        "--population-callset is absent, cg_dbsnp.vcf (over the same reference) or a file that does not",
+        "exist: only the HaplotypeCaller engine queries it, so here it is opened at startup, a missing file",
+        "refused, and no record read."
       ]
     },
     "GnarlyGenotyper": {
@@ -6254,7 +6261,11 @@
         "null",
         "/work/fixtures/cg_dbsnp.vcf"
       ],
-      "--population-callset": [],
+      "--population-callset": [
+        "<unset>",
+        "/work/fixtures/cg_dbsnp.vcf",
+        "/work/fixtures/no_such_callset.vcf"
+      ],
       "--sequence-dictionary": [],
       "--input": [],
       "--read-index": [],
@@ -6272,26 +6283,25 @@
         "WellformedReadFilter"
       ],
       "$why": [
-        "gn_sites.g.vcf is three reblocked samples in the shape GenomicsDB exports: a SNP over the",
-        "floor of 60, one under it, an indel between the floors, an indel with the allele-specific",
-        "raw keys, a triallelic SNP, a spanning deletion, a site with no QUALapprox, one with no",
-        "concrete alternate, one with DP=0, one with no RAW_GT_COUNT, a call on <NON_REF>, a",
-        "GenomicsDB no-call and a GQ-0, DP-0 reference call. gn_combined.g.vcf is the reference's",
-        "own ReblockGVCF and CombineGVCFs over rb_s, cg_a and cg_c, whose merged RAW_GT_COUNT the",
-        "engine refuses at its first site.",
-        "--only-output-calls-starting-in-intervals is held at false, since any other value needs -L,",
-        "and --variant-output-filtering is held out: the two are mutually exclusive, and every row",
-        "sets every argument.",
-        "--population-callset is held out: the port does not carry the population priors.",
-        "--reference is held at cgv_ref.fasta, the one reference carrying both contigs.",
-        "--sequence-dictionary, --input and --read-index are held out, as for CombineGVCFs.",
-        "--add-output-vcf-command-line and --create-output-variant-index are held at FALSE for the",
-        "reason every variant writer holds them: one writes the run's own time into the header and",
-        "the other writes the output file's last-modified time into an index.",
-        "--max-variants-per-shard is held at 0 and --disable-read-filter at WellformedReadFilter, for",
-        "the reasons CombineGVCFs gives.",
-        "gendb:///work/fixtures/cg_ws is cg_a, cg_b and cg_c imported by GenomicsDBImport and read",
-        "back through GenomicsDB's own query: the samples of cg_combined.g.vcf, merged the native way."
+        "gn_sites.g.vcf is three reblocked samples in the shape GenomicsDB exports: a SNP over the floor of",
+        "60, one under it, an indel between the floors, an indel with the allele-specific raw keys, a",
+        "triallelic SNP, a spanning deletion, a site with no QUALapprox, one with no concrete alternate, one",
+        "with DP=0, one with no RAW_GT_COUNT, a call on <NON_REF>, a GenomicsDB no-call and a GQ-0, DP-0",
+        "reference call. gn_combined.g.vcf is the reference's own ReblockGVCF and CombineGVCFs over rb_s,",
+        "cg_a and cg_c, whose merged RAW_GT_COUNT the engine refuses at its first site. --only-output-calls-",
+        "starting-in-intervals is held at false, since any other value needs -L, and --variant-output-",
+        "filtering is held out: the two are mutually exclusive, and every row sets every argument.",
+        "--population-callset is held out: the port does not carry the population priors. --reference is held",
+        "at cgv_ref.fasta, the one reference carrying both contigs. --sequence-dictionary, --input and",
+        "--read-index are held out, as for CombineGVCFs. --add-output-vcf-command-line and --create-output-",
+        "variant-index are held at FALSE for the reason every variant writer holds them: one writes the run's",
+        "own time into the header and the other writes the output file's last-modified time into an index.",
+        "--max-variants-per-shard is held at 0 and --disable-read-filter at WellformedReadFilter, for the",
+        "reasons CombineGVCFs gives. gendb:///work/fixtures/cg_ws is cg_a, cg_b and cg_c imported by",
+        "GenomicsDBImport and read back through GenomicsDB's own query: the samples of cg_combined.g.vcf,",
+        "merged the native way. --population-callset is absent, cg_dbsnp.vcf (over the same reference) or a",
+        "file that does not exist: only the HaplotypeCaller engine queries it, so here it is opened at",
+        "startup, a missing file refused, and no record read."
       ]
     },
     "VariantEval": {

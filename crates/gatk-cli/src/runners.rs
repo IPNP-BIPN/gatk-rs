@@ -15649,8 +15649,11 @@ pub fn reblock_gvcf(parser: &Parser) -> Outcome {
     // The flow annotations add their header lines and leave every reblocked record as it was: the
     // order is validated and never read.
     flow_order_for_annotations(parser, &resolved)?;
-    if argument(parser, "population-callset").is_some() {
-        return Err(limitation("--population-callset is not ported."));
+    // `--population-callset` is the genotyping arguments' `supportVariants`, which only the
+    // HaplotypeCaller engine queries: here `initializeFeatures` opens it, refusing what it cannot
+    // read, and nothing reads a record.
+    if let Some(path) = argument(parser, "population-callset") {
+        open_feature_input(&path)?;
     }
 
     let inputs = multi_variant::feature_inputs(parser);
@@ -16017,8 +16020,11 @@ pub fn gnarly_genotyper(parser: &Parser) -> Outcome {
             format!("{what} This message is the port's own and not GATK's."),
         )
     };
-    if argument(parser, "population-callset").is_some() {
-        return Err(limitation("--population-callset is not ported."));
+    // `--population-callset` is the genotyping arguments' `supportVariants`, which only the
+    // HaplotypeCaller engine queries: here `initializeFeatures` opens it, refusing what it cannot
+    // read, and nothing reads a record.
+    if let Some(path) = argument(parser, "population-callset") {
+        open_feature_input(&path)?;
     }
     let VariantWalkerStart {
         input,
