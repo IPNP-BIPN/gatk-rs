@@ -1407,7 +1407,11 @@ Folklore says a Rust port is faster than the JVM. The answerable version is narr
       whole-file reads are what is left
 - [~] **S.7** (#1453) speed and RAM at scale against GATK, at equal threads, on x86-64 and arm64:
       per tool, CPU time and peak RSS each at or below the reference's, with no trade of one for
-      the other and no byte moved
+      the other and no byte moved. The best-practices chain on chr20 of NA12878 at 30x, the data
+      pinned by sha256 (`tools/speed/scale.json`), both sides in the pinned container, wall clock,
+      CPU and peak RSS, and the output bytes compared at scale. The `Speed at scale` workflow
+      publishes it in `docs/speed/scale.md`, with the predictions written first. A run that is
+      killed (out of memory, timeout) is a result, recorded as such
 
 Milestone GPU is a different thing: a second implementation on other hardware. This one is about
 the CPU path that already exists, and no bit-identity claim may weaken to buy a speedup.
