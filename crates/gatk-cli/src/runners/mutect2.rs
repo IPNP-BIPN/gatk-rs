@@ -441,12 +441,21 @@ pub fn mutect2(parser: &Parser) -> Outcome {
     // The filters, then `makePostReadFilterTransformer`'s palindrome clipper.
     let filter = read_filter(parser, &filters, &header)?;
     let clip_itr = !flag(parser, "ignore-itr-artifacts");
+    let (shard_spans, in_a_shard) = shard_reach(
+        &traversal,
+        number_or(parser, "assembly-region-padding", 100),
+        &header,
+    );
     let mut reads = Vec::new();
-    for read in source
-        .iter_all()
-        .map_err(|error| Thrown::user(format!("{error:?}")))?
-    {
-        if !filter(&read) {
+    // A record at a time, and only the ones a shard reaches are held: with an index, the
+    // shards' query, in file order and each record once, as the stream filtered would give them.
+    let records = match &shard_spans {
+        Some(spans) if source.has_index() => source.query_iter(spans),
+        _ => source.records_all(),
+    };
+    for read in records.map_err(|error| Thrown::user(format!("{error:?}")))? {
+        let read = read.map_err(|error| Thrown::user(format!("{error:?}")))?;
+        if !in_a_shard(&read) || !filter(&read) {
             continue;
         }
         let read = if clip_itr {
@@ -962,6 +971,83 @@ pub fn mutect2(parser: &Parser) -> Outcome {
     Ok(Some("SUCCESS".to_string()))
 }
 
+/// Whether a read overlaps a shard's padded intervals, which is all `ReadShard`'s query hands the
+/// walker. A read none of them reaches is never seen, filtered or clipped by the reference, and
+/// holding it held the whole BAM, which `traverse_with_pileups` then scanned once per shard. A
+/// padding `validate()` will refuse keeps every read, as before.
+fn shard_reach(
+    traversal: &[gatk_engine::interval::SimpleInterval],
+    padding: i32,
+    header: &htsjdk_bam::header::SamHeader,
+) -> (
+    Option<Vec<gatk_engine::interval::SimpleInterval>>,
+    impl Fn(&htsjdk_bam::record::BamRecord) -> bool,
+) {
+    let shards = gatk_engine::assembly_region_walker::make_read_shards(traversal, padding, header);
+    let padded = shards.as_ref().map(|shards| {
+        shards
+            .iter()
+            .flat_map(|shard| shard.padded_intervals.iter().cloned())
+            .collect::<Vec<_>>()
+    });
+    // Each contig's padded spans, sorted and merged, so a read is one binary search.
+    let mut spans: std::collections::HashMap<String, Vec<(i32, i32)>> = Default::default();
+    for interval in shards
+        .iter()
+        .flatten()
+        .flat_map(|shard| &shard.padded_intervals)
+    {
+        spans
+            .entry(interval.contig.clone())
+            .or_default()
+            .push((interval.start, interval.end));
+    }
+    let by_index: Vec<Vec<(i32, i32)>> = header
+        .sequences
+        .iter()
+        .map(|sequence| merged_spans(spans.remove(&sequence.name).unwrap_or_default()))
+        .collect();
+    let every_read = shards.is_none();
+    let reach = move |read: &htsjdk_bam::record::BamRecord| {
+        if every_read {
+            return true;
+        }
+        let Some(contig) = usize::try_from(read.reference_index)
+            .ok()
+            .and_then(|index| by_index.get(index))
+        else {
+            return false;
+        };
+        reaches(
+            contig,
+            gatk_engine::read_utils::start(read),
+            gatk_engine::read_utils::end(read),
+        )
+    };
+    (padded, reach)
+}
+
+/// Closed spans sorted and merged where they overlap.
+fn merged_spans(mut spans: Vec<(i32, i32)>) -> Vec<(i32, i32)> {
+    spans.sort_unstable();
+    let mut merged: Vec<(i32, i32)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
+}
+
+/// Whether `start..=end` overlaps one of `merged_spans`' spans, as `SimpleInterval.overlaps`.
+fn reaches(spans: &[(i32, i32)], start: i32, end: i32) -> bool {
+    let at = spans.partition_point(|&(_, span_end)| span_end < start);
+    spans
+        .get(at)
+        .is_some_and(|&(span_start, _)| span_start <= end)
+}
+
 /// A feature input the engine queries, read whole: a path that is not there is refused as
 /// `GATKTool` refuses it, by its URI.
 fn resource_records(path: &str) -> Result<Vec<htsjdk_vcf::variant::VariantContext>, Thrown> {
@@ -1029,4 +1115,21 @@ fn permutect_datasets(
             .map(|s| s.name)
             .collect(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_read_reaches_a_shard_when_it_overlaps_a_merged_span() {
+        let spans = super::merged_spans(vec![(500, 600), (1, 100), (90, 200)]);
+        assert_eq!(spans, [(1, 200), (500, 600)]);
+        assert!(super::reaches(&spans, 150, 160));
+        assert!(super::reaches(&spans, 200, 300));
+        assert!(super::reaches(&spans, 300, 500));
+        assert!(!super::reaches(&spans, 201, 499));
+        assert!(!super::reaches(&spans, 601, 700));
+        // An unmapped read's start and end are 0, before every span.
+        assert!(!super::reaches(&spans, 0, 0));
+        assert!(!super::reaches(&[], 1, 10));
+    }
 }
