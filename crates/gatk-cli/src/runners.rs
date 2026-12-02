@@ -4579,6 +4579,7 @@ pub fn variant_filtration(parser: &Parser) -> Outcome {
                 .get(sample)
                 .copied()
                 .unwrap_or(false)
+                && record.genotypes[sample].is_called()
             {
                 // `noCallAlleles(getPloidy())`: as many no-calls as it had alleles, phasing kept.
                 let ploidy = record.genotypes[sample].alleles.len();
@@ -7154,6 +7155,8 @@ pub fn print_read_counts(parser: &Parser) -> Outcome {
         })
     };
 
+    // Neither codec hands the engine a dictionary, so only the reads are checked.
+    validate_tool_dictionaries(parser)?;
     let dictionary = master_dictionary(parser)?.map(|header| header.sequences);
     let intervals: Vec<counts::Interval> = arguments(parser, "intervals")
         .iter()
@@ -16437,6 +16440,16 @@ fn variant_eval_report(
         }));
     }
 
+    // `MultiVariantWalker.traverse` opens with `makeReadFilter`, and `getPluginDescriptors` here
+    // returns no read-filter plugin: any reads make that a null dereference.
+    if !arguments(parser, "input").is_empty() {
+        return Err(Thrown::non_user(
+            "java.lang.NullPointerException",
+            "Cannot invoke \"org.broadinstitute.hellbender.cmdline.GATKPlugin.\
+             GATKReadFilterPluginDescriptor.getMergedCountingReadFilter(htsjdk.samtools.\
+             SAMFileHeader)\" because \"readFilterPlugin\" is null",
+        ));
+    }
     // The records of every driving input inside the traversal, merged by position.
     let (order, failure) = opened.merged(intervals.as_deref())?;
     let ignore_outside = flag(parser, "ignore-variants-starting-outside-interval");
@@ -19964,6 +19977,96 @@ fn best_dictionary(parser: &Parser) -> Result<Vec<String>, Thrown> {
         .unwrap_or_default())
 }
 
+/// `validateSequenceDictionaries` for a `GATKTool` with no feature inputs: the reads opened for
+/// their dictionary, the master checked against the reads then the reference, then the reference
+/// against the reads. The argument turns all of it off.
+fn validate_tool_dictionaries(parser: &Parser) -> Result<(), Thrown> {
+    let master = master_dictionary(parser)?;
+    let reference = reference_dictionary(parser)?;
+    let inputs = arguments(parser, "input");
+    let reads: Vec<Vec<htsjdk_bam::header::SequenceRecord>> = inputs
+        .iter()
+        .map(|path| reads_dictionary(parser, path, inputs.len()))
+        .collect::<Result<_, _>>()?;
+    if flag(parser, "disable-sequence-dictionary-validation") {
+        return Ok(());
+    }
+    if let Some(master) = &master {
+        for dictionary in &reads {
+            validate_against_master(master, "reads", dictionary)?;
+        }
+        if let Some(reference) = &reference {
+            validate_against_master(master, "reference", &reference.sequences)?;
+        }
+    }
+    if let Some(reference) = &reference {
+        for dictionary in &reads {
+            gatk_tools::sequence_dictionary::validate(
+                "reference",
+                &reference.sequences,
+                "reads",
+                dictionary,
+                false,
+                false,
+            )
+            .map_err(|refusal| Thrown {
+                failure: Failure::User,
+                exception: refusal.java_class(),
+                message: Some(refusal.message()),
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// `AbstractConcordanceWalker.onStartup` for a walker whose truth and eval are plain strings, so
+/// the engine finds no features: `-L` resolved against the TRUTH file's dictionary, which
+/// `getBestAvailableSequenceDictionary` returns and is final, the engine's dictionaries checked,
+/// then the truth and the eval bounded by the intervals, which an unindexed file refuses.
+fn concordance_walker_startup(
+    parser: &Parser,
+    truth_path: &str,
+    eval_path: &str,
+    truth: &htsjdk_vcf::header::VcfHeader,
+) -> Result<Option<Vec<gatk_engine::interval::SimpleInterval>>, Thrown> {
+    let truth = SamHeader {
+        sequences: sequence_dictionary_of(truth)
+            .into_iter()
+            .map(|(name, length)| htsjdk_bam::header::SequenceRecord::new(&name, length))
+            .collect(),
+        ..SamHeader::default()
+    };
+    let intervals = interval_arguments(parser, &truth)?.map(|parameters| parameters.intervals);
+    validate_tool_dictionaries(parser)?;
+    if intervals.is_some() {
+        for path in [truth_path, eval_path] {
+            if !has_feature_index(path) {
+                return Err(Thrown::user(format!(
+                    "Input {path} must support random access to enable traversal by intervals. \
+                     If it's a file, please index it using the bundled tool IndexFeatureFile"
+                )));
+            }
+        }
+    }
+    Ok(intervals)
+}
+
+/// Whether a record's span reaches the traversal: everything when no interval was given.
+fn in_intervals(
+    intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
+    contig: &str,
+    start: i64,
+    stop: i64,
+) -> bool {
+    intervals.is_none_or(|windows| {
+        windows.iter().any(|window| {
+            window.contig == contig
+                && i64::from(window.start) <= stop
+                && start <= i64::from(window.end)
+        })
+    })
+}
+
 /// `MergeAnnotatedRegions`: overlapping regions of a segment file merged.
 ///
 /// The merge and the file format are [`gatk_tools::annotated_interval`], where a golden measures
@@ -19979,6 +20082,7 @@ pub fn merge_annotated_regions(parser: &Parser) -> Outcome {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
     let _ = resolve_read_filters(parser, "MergeAnnotatedRegions")?;
+    validate_tool_dictionaries(parser)?;
     let dictionary = best_dictionary(parser)?;
     let mut collection = annotated_intervals(&segments)?;
     gatk_tools::annotated_interval::check_sortable(&collection.records, &dictionary)
@@ -20032,6 +20136,7 @@ pub fn merge_annotated_regions_by_annotation(parser: &Parser) -> Outcome {
     let illegal = |message: String| Thrown::non_user("java.lang.IllegalArgumentException", message);
 
     let _ = resolve_read_filters(parser, "MergeAnnotatedRegionsByAnnotation")?;
+    validate_tool_dictionaries(parser)?;
     let dictionary = optional_best_dictionary(parser)?;
     let collection = annotated_intervals(&segments)?;
     let mut wanted: JavaHashMap<String, ()> =
@@ -20111,6 +20216,7 @@ pub fn tag_germline_events(parser: &Parser) -> Outcome {
         .unwrap_or(0.75);
 
     let _ = resolve_read_filters(parser, "TagGermlineEvents")?;
+    validate_tool_dictionaries(parser)?;
     let dictionary = best_dictionary(parser)?;
     let mut tumour = annotated_intervals(&tumour_path)?;
     let normal = annotated_intervals(&normal_path)?;
@@ -22132,14 +22238,9 @@ pub fn sv_concordance(parser: &Parser) -> Outcome {
     // so `FeatureManager` finds no features and neither is compared with anything here.
     let truth_dictionary = vcf_dictionary(&truth_text);
     let eval_dictionary = vcf_dictionary(&eval_text);
+    let intervals =
+        concordance_walker_startup(parser, &truth_path, &eval_path, &truth_file.header)?;
     let master = master_dictionary(parser)?;
-    let reference = reference_dictionary(parser)?;
-    if !flag(parser, "disable-sequence-dictionary-validation") {
-        if let (Some(master), Some(reference)) = (&master, &reference) {
-            validate_against_master(master, "reference", &reference.sequences)?;
-        }
-    }
-
     // `onTraversalStart`.
     let Some(dictionary) = master else {
         return Err(Thrown::user("Reference sequence dictionary required"));
@@ -22457,6 +22558,14 @@ pub fn sv_concordance(parser: &Parser) -> Outcome {
         .records
         .iter()
         .enumerate()
+        .filter(|(_, record)| {
+            in_intervals(
+                intervals.as_deref(),
+                &record.contig,
+                record.start,
+                record.stop,
+            )
+        })
         .map(|(index, record)| ConcordanceLocus {
             index,
             contig: record.contig.clone(),
@@ -22468,6 +22577,14 @@ pub fn sv_concordance(parser: &Parser) -> Outcome {
         .records
         .iter()
         .enumerate()
+        .filter(|(_, record)| {
+            in_intervals(
+                intervals.as_deref(),
+                &record.contig,
+                record.start,
+                record.stop,
+            )
+        })
         .map(|(index, record)| ConcordanceLocus {
             index,
             contig: record.contig.clone(),
@@ -22577,9 +22694,9 @@ pub fn sv_concordance(parser: &Parser) -> Outcome {
     for step in steps {
         let mut add = |index: usize, is_truth: bool| -> Result<(), Thrown> {
             let variant = if is_truth {
-                &truth_file.records[index]
+                &truth_file.records[truth[index].index]
             } else {
-                &eval_file.records[index]
+                &eval_file.records[eval[index].index]
             };
             let call = svr::create(variant, &sequences).map_err(refused)?;
             if is_truth {
@@ -24318,6 +24435,8 @@ pub fn reference_block_concordance(parser: &Parser) -> Outcome {
     };
     let truth_file = read_vcf(&truth_path)?;
     let eval_file = read_vcf(&eval_path)?;
+    let intervals =
+        concordance_walker_startup(parser, &truth_path, &eval_path, &truth_file.header)?;
     let dictionary: Vec<String> = sequence_dictionary_of(&truth_file.header)
         .into_iter()
         .map(|(name, _)| name)
@@ -24329,6 +24448,14 @@ pub fn reference_block_concordance(parser: &Parser) -> Outcome {
     let blocks = |file: &htsjdk_vcf::reader::VcfFile| -> Vec<(rbc::Block, bool)> {
         file.records
             .iter()
+            .filter(|record| {
+                in_intervals(
+                    intervals.as_deref(),
+                    &record.contig,
+                    record.start,
+                    record.stop,
+                )
+            })
             .filter_map(|record| {
                 let first = record.genotypes.first()?;
                 let hom_ref =
@@ -24664,6 +24791,8 @@ pub fn merge_mutect2_calls_with_mc3(parser: &Parser) -> Outcome {
     };
     let truth_file = read_vcf(&truth_path)?;
     let eval_file = read_vcf(&eval_path)?;
+    let intervals =
+        concordance_walker_startup(parser, &truth_path, &eval_path, &truth_file.header)?;
     let dictionary: Vec<String> = sequence_dictionary_of(&truth_file.header)
         .into_iter()
         .map(|(name, _)| name)
@@ -24739,6 +24868,14 @@ pub fn merge_mutect2_calls_with_mc3(parser: &Parser) -> Outcome {
         file.records
             .iter()
             .enumerate()
+            .filter(|(_, record)| {
+                in_intervals(
+                    intervals.as_deref(),
+                    &record.contig,
+                    record.start,
+                    record.stop,
+                )
+            })
             .map(|(index, record)| ConcordanceLocus {
                 index,
                 contig: record.contig.clone(),
@@ -24747,9 +24884,12 @@ pub fn merge_mutect2_calls_with_mc3(parser: &Parser) -> Outcome {
             })
             .collect()
     };
+    // The walk answers with positions in these lists, which `-L` has thinned out of the files.
+    let truth_loci = loci(&truth_file);
+    let eval_loci = loci(&eval_file);
     let steps = gatk_engine::concordance_walker::concordance(
-        &loci(&truth_file),
-        &loci(&eval_file),
+        &truth_loci,
+        &eval_loci,
         &dictionary,
         |truth, eval| {
             let truth = &truth_file.records[truth.index];
@@ -24773,8 +24913,12 @@ pub fn merge_mutect2_calls_with_mc3(parser: &Parser) -> Outcome {
     };
     let mut written: Vec<htsjdk_vcf::variant::VariantContext> = Vec::new();
     for step in steps {
-        let truth = step.truth.map(|index| &truth_file.records[index]);
-        let eval = step.eval.map(|index| &eval_file.records[index]);
+        let truth = step
+            .truth
+            .map(|index| &truth_file.records[truth_loci[index].index]);
+        let eval = step
+            .eval
+            .map(|index| &eval_file.records[eval_loci[index].index]);
         let int_attribute = |record: &htsjdk_vcf::variant::VariantContext, key: &str| {
             record
                 .attributes
