@@ -27,6 +27,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
@@ -196,7 +197,8 @@ public class PortLimitationDump {
                 "--metadata", bed, "-O", "{out}/out.txt");
         run("pileup-metadata-unindexed", "Pileup", "-R", fasta, "-I", piled, "-L", "chr1:99-106",
                 "--metadata", bed, "-O", "{out}/out.txt");
-        final String indexedVcf = indexed(text("pileup-metadata-indexed.vcf", Files.readString(Paths.get(vcf))));
+        final String indexedVcf = indexed(
+                text("pileup-metadata-indexed.vcf", Files.readString(Paths.get(vcf))), 1796090504928L);
         run("pileup-metadata-vcf", "Pileup", "-R", fasta, "-I", piled, "-L", "chr1:99-106",
                 "--metadata", indexedVcf, "-O", "{out}/out.txt");
         run("pileup-metadata-second-unindexed", "Pileup", "-R", fasta, "-I", piled, "-L",
@@ -206,7 +208,7 @@ public class PortLimitationDump {
                 + "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Depth\">\n"
                 + "##contig=<ID=chr1,length=10000>\n##contig=<ID=chr2,length=10000>\n"
                 + "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts1\ts2\n"
-                + "chr1\t101\t.\tT\tC,G\t12.5\tq10\t.\tGT:DP\t0/1:3\t1/2:4\n"));
+                + "chr1\t101\t.\tT\tC,G\t12.5\tq10\t.\tGT:DP\t0/1:3\t1/2:4\n"), 1796090505106L);
         run("pileup-metadata-genotyped", "Pileup", "-R", fasta, "-I", piled, "-L", "chr1:99-106",
                 "--metadata", genotyped, "--metadata", indexedVcf, "-O", "{out}/out.txt");
         // PileupSpark runs the same lookup inside its tasks.
@@ -321,8 +323,15 @@ public class PortLimitationDump {
                 text(name + ".counts.tsv", content), "-O", "{out}/out.rd.txt");
     }
 
-    /** A feature file indexed by GATK's IndexFeatureFile, its index recorded with the inputs. */
-    static String indexed(final String path) throws Exception {
+    /**
+     * A feature file indexed by GATK's IndexFeatureFile, its index recorded with the inputs.
+     *
+     * A Tribble index stores the modification time of the file it indexes, so the file is given
+     * one first: without it the index's bytes, an `input` row, are the clock's and no two runs of
+     * this dump agree. The two instants passed are those of the run the golden was frozen from.
+     */
+    static String indexed(final String path, final long modifiedMillis) throws Exception {
+        Files.setLastModifiedTime(Paths.get(path), FileTime.fromMillis(modifiedMillis));
         final PrintStream original = System.out;
         try {
             System.setOut(new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8));
