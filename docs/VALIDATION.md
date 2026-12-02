@@ -32,14 +32,14 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | AnnotateVcfWithBamDepth | gatk-rs | oracle-backed | 54 suite | 0 suite | 23/23 (100.0%) | 2 | 2536 probes (+5), 0/11 diverge | 0/1 | 6 | 0 | none | tests |
 | AnnotateVcfWithExpectedAlleleFraction | gatk-rs | oracle-backed | 30 suite | 0 suite | 23/23 (100.0%) | 2 | 2437 probes (+2), 0/13 diverge | 0/1 | 4 | 2 | none | tests, held-out |
 | ApplyBQSR | gatk-rs | oracle-backed | 36306 suite | 0 suite | 21/21 (100.0%) | 2 | 3129 probes (+8), 0/12 diverge | 4/9 | 6 | 0 | none | tests, t=3 |
-| ApplyBQSRSpark | gatk-rs | oracle-backed | 5 | 3 | 20/20 (100.0%) | 2 | 3053 probes (+7), 0/12 diverge | 0/2 (3 unextracted) | 6 | 1 | none | tests, held-out |
+| ApplyBQSRSpark | gatk-rs | oracle-backed | 8 | 3 | 20/20 (100.0%) | 2 | 3053 probes (+7), 0/12 diverge | 0/2 (3 unextracted) | 6 | 1 | none | tests, held-out |
 | ApplyVQSR | gatk-rs | oracle-backed | 395 suite | 0 suite | 25/25 (100.0%) | 2 | 2639 probes (+13), 0/17 diverge | 7/7 | 7 | 7 | none | held-out, t=3 |
-| BQSRPipelineSpark | gatk-rs | oracle-backed | 5 | 3 | 23/23 (100.0%) | 2 | 4152 probes (+0), 0/14 diverge | no invocation | 8 | 1 | none | held-out |
+| BQSRPipelineSpark | gatk-rs | oracle-backed | 8 | 3 | 23/23 (100.0%) | 2 | 4152 probes (+0), 0/14 diverge | no invocation | 8 | 1 | none | held-out |
 | BaitDesigner | picard-rs | oracle-backed | not vendored | not vendored | 18/18 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | fuzzer |
 | BamIndexStats | picard-rs | oracle-backed | not vendored | not vendored | 9/9 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | fuzzer |
 | BamToBfq | picard-rs | oracle-backed | not vendored | not vendored | 17/17 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | fuzzer |
 | BaseRecalibrator | gatk-rs | oracle-backed | 12 suite | 0 suite | 21/21 (100.0%) | 2 | 3799 probes (+2), 0/11 diverge | 0/1 (3 unextracted) | 8 | 0 | none | tests, t=3 |
-| BaseRecalibratorSpark | gatk-rs | oracle-backed | 6 | 1 | 22/22 (100.0%) | 2 | 3907 probes (+2), 0/13 diverge | no invocation | 8 | 1 | none | held-out |
+| BaseRecalibratorSpark | gatk-rs | oracle-backed | 9 | 1 | 22/22 (100.0%) | 2 | 3907 probes (+2), 0/13 diverge | no invocation | 8 | 1 | none | held-out |
 | BedToIntervalList | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | fuzzer |
 | BpmToNormalizationManifestCsv | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | fuzzer |
 | BuildBamIndex | gatk-rs | oracle-backed | 16 suite | 0 suite | 18/18 (100.0%) | 2 | 872 probes (+13), 0/7 diverge | no invocation | 7 | 0 | none | yes |
@@ -296,7 +296,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | SiteDepthtoBAF | gatk-rs | oracle-backed | 30 suite | 0 suite | 18/18 (100.0%) | 2 | 2083 probes (+0), 0/7 diverge | 4/4 | 5 | 9 | none | held-out |
 | SortGff | picard-rs | oracle-backed | not vendored | not vendored | 14/14 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | fuzzer |
 | SortSam | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | fuzzer |
-| SortSamSpark | gatk-rs | oracle-backed | 21 | 10 | 23/23 (100.0%) | 2 | 2178 probes (+11), 0/13 diverge | 5/13 (1 unextracted) | 5 | 1 | none | tests, held-out |
+| SortSamSpark | gatk-rs | oracle-backed | 35 | 18 | 23/23 (100.0%) | 2 | 2178 probes (+11), 0/13 diverge | 5/13 (1 unextracted) | 5 | 1 | none | tests, held-out |
 | SortVcf | gatk-rs | oracle-backed | 28 suite | 0 suite | 16/16 (100.0%) | 2 | 923 probes (+13), 0/7 diverge | no invocation | 6 | 0 | none | yes |
 | SplitCRAM | gatk-rs | oracle-backed | 31 suite | 0 suite | 11/11 (100.0%) | 2 | 983 probes (+2), 0/7 diverge | 1/1 | 2 | 0 | none | yes |
 | SplitIntervals | gatk-rs | oracle-backed | 78 suite | 0 suite | 25/25 (100.0%) | 2 | 1924 probes (+6), 0/12 diverge | 0/8 (1 unextracted) | 4 | 0 | none | tests |
