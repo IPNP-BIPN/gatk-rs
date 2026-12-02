@@ -259,7 +259,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | PrintDistantMates | gatk-rs | oracle-backed | 75 suite | 0 suite | 19/19 (100.0%) | 2 | 2221 probes (+0), 0/9 diverge | 4 | 0 | none | tests |
 | PrintFileDiagnostics | gatk-rs | oracle-backed | 9 suite | 0 suite | 6/6 (100.0%) | 2 | 968 probes (+0), 0/4 diverge | 2 | 0 | none | tests |
 | PrintReadCounts | gatk-rs | oracle-backed | 44 suite | 0 suite | 17/17 (100.0%) | 2 | 1940 probes (+0), 0/7 diverge | 2 | 4 | none | tests, held-out |
-| PrintReads | gatk-rs | oracle-backed | 36292 suite | 0 suite | 21/21 (100.0%) | 2 | 2140 probes (+25), 0/12 diverge | 6 | 0 | none | tests |
+| PrintReads | gatk-rs | oracle-backed | 36318 suite | 18 suite | 21/21 (100.0%) | 2 | 2140 probes (+25), 0/12 diverge | 6 | 0 | none | tests |
 | PrintReadsHeader | gatk-rs | oracle-backed | 19 suite | 0 suite | 19/19 (100.0%) | 2 | 1810 probes (+0), 0/6 diverge | 4 | 0 | none | tests |
 | PrintReadsSpark | gatk-rs | oracle-backed | 19 | 11 | 23/23 (100.0%) | 2 | 2169 probes (+8), 0/14 diverge | 6 | 1 | none | tests, held-out |
 | PrintSVEvidence | gatk-rs | oracle-backed | 27 suite | 0 suite | 17/17 (100.0%) | 2 | 2156 probes (+5), 0/9 diverge | 5 | 7 | none | tests, held-out |
@@ -1910,7 +1910,7 @@ sv.counts.tsv is the table the REFERENCE's own CollectReadCounts wrote, under th
 
 ### PrintReads
 
-Suites: `printreads`, `expanded-command-line`, `tool-argument-declarations`, `tool-argument-enums`.
+Suites: `printreads`, `expanded-command-line`, `tool-argument-declarations`, `tool-argument-enums`, `cram-output`.
 
 Inputs: `reads.bai`, `reads.bam`, `reads.vcf`, `reads2.bai`, `reads2.bam`, `unmapped.intervals`.
 

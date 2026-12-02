@@ -23,6 +23,7 @@ use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 
 mod funcotator;
+pub(crate) mod reads_output;
 pub use funcotator::{funcotate_segments, funcotator, funcotator_data_source_downloader};
 
 /// What a runner answers: what the tool returned, or what it threw.
@@ -2089,55 +2090,34 @@ fn print_reads_from(
         version: crate::TOOLKIT_VERSION,
     };
     let (level, deflater) = output_compression(parser);
-    let written = if output.ends_with(".sam") {
-        // `SAMFileWriterFactory.makeWriter` by extension: a `.sam` is the text, never indexed.
-        let records = gatk_tools::read_walker::traverse(&source, &options.intervals, &filter)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
-        let mut header = gatk_tools::print_reads::header_for_sam_writer(source.header(), &options);
-        // `SAMTextHeaderCodec.encode(.., false)`: the writer prints the current version.
-        header.attributes.set(
-            htsjdk_bam::header::VERSION_TAG,
-            htsjdk_bam::header::CURRENT_VERSION,
-        );
-        let text = htsjdk_bam::sam_file::write_sam(&header, &records)
-            .ok_or_else(|| Thrown::non_user(PORT_FAILURE, "records failed to encode as SAM"))?;
-        std::fs::write(output, &text).map_err(|error| {
-            Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
-        })?;
-        gatk_tools::sam_output::Written {
-            index: None,
-            md5: gatk_tools::gather_bam_files::md5_file(text.as_bytes()),
-        }
-    } else {
-        gatk_tools::print_reads::print_reads_to(
-            std::path::Path::new(output),
-            &source,
-            &options,
-            &filter,
-            level,
-            deflater,
-        )
-        .map_err(|error| Thrown::user(format!("{error:?}")))?
-        .map_err(|error| {
-            Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
-        })?
-    };
+    if output.ends_with(".sam") || output.ends_with(".cram") {
+        // Text and CRAM are re-encoded from the finished BAM by `createSAMWriter`'s rules.
+        let (bam, bai) =
+            gatk_tools::print_reads::print_reads_with(&source, &options, &filter, level, deflater)
+                .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        return write_bam(parser, output, &bam, bai);
+    }
+    // `createSAMWriter` reads `--output-cram-version` for a BAM too, before the file exists.
+    reads_output::cram_minor_version(parser)?;
+    let written = gatk_tools::print_reads::print_reads_to(
+        std::path::Path::new(&output),
+        &source,
+        &options,
+        &filter,
+        level,
+        deflater,
+    )
+    .map_err(|error| Thrown::user(format!("{error:?}")))?
+    .map_err(|error| {
+        Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
+    })?;
     if let Some(bai) = written.index {
-        let companion = bai_companion(output);
-        std::fs::write(&companion, bai).map_err(|error| {
-            Thrown::non_user(
-                PORT_FAILURE,
-                format!("could not write {}: {error}", companion.display()),
-            )
-        })?;
+        reads_output::write_file(&reads_output::bam_index_path(output), &bai)?;
     }
     if flag(parser, "create-output-bam-md5") {
         // The digest APPENDS where the index replaces: `out.bam` is checksummed by `out.bam.md5`,
         // and the file is the thirty-two hex characters and nothing else.
-        let digest = format!("{output}.md5");
-        std::fs::write(&digest, written.md5).map_err(|error| {
-            Thrown::non_user(PORT_FAILURE, format!("could not write {digest}: {error}"))
-        })?;
+        reads_output::write_file(&format!("{output}.md5"), written.md5.as_bytes())?;
     }
     // The tool returns nothing, so `handleResult` prints nothing.
     Ok(None)
@@ -2647,25 +2627,7 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
         },
     })?;
 
-    std::fs::write(&output, &bam).map_err(|error| {
-        Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
-    })?;
-    if let Some(bai) = bai {
-        let companion = bai_companion(&output);
-        std::fs::write(&companion, bai).map_err(|error| {
-            Thrown::non_user(
-                PORT_FAILURE,
-                format!("could not write {}: {error}", companion.display()),
-            )
-        })?;
-    }
-    if flag(parser, "create-output-bam-md5") {
-        let digest = format!("{output}.md5");
-        std::fs::write(&digest, gatk_tools::gather_bam_files::md5_file(&bam)).map_err(|error| {
-            Thrown::non_user(PORT_FAILURE, format!("could not write {digest}: {error}"))
-        })?;
-    }
-    Ok(None)
+    write_bam(parser, &output, &bam, bai)
 }
 
 /// `ApplyBQSRArgumentCollection` as the parser read it, which ApplyBQSR and ApplyBQSRSpark share.
@@ -11332,25 +11294,7 @@ pub fn print_distant_mates(parser: &Parser) -> Outcome {
         &source, &options, &filter, level, deflater,
     )
     .map_err(|error| Thrown::user(format!("{error:?}")))?;
-    std::fs::write(&output, &bytes)
-        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
-    if let Some(bai) = bai {
-        // The digest APPENDS to the output's name, where the index replaces a `.bam`.
-        let companion = bai_companion(&output);
-        std::fs::write(&companion, bai).map_err(|error| {
-            Thrown::non_user(
-                PORT_FAILURE,
-                format!("could not write {}: {error}", companion.display()),
-            )
-        })?;
-    }
-    if flag(parser, "create-output-bam-md5") {
-        let digest = format!("{output}.md5");
-        std::fs::write(&digest, gatk_tools::gather_bam_files::md5_file(&bytes)).map_err(
-            |error| Thrown::non_user(PORT_FAILURE, format!("could not write {digest}: {error}")),
-        )?;
-    }
-    Ok(None)
+    write_bam(parser, &output, &bytes, bai)
 }
 
 /// `CompareIntervalLists.doWork`: two interval lists, and whether they cover the same bases.
@@ -11464,24 +11408,7 @@ pub fn fix_misencoded_base_quality_reads(parser: &Parser) -> Outcome {
         }
     };
 
-    std::fs::write(&output, &bytes)
-        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
-    if let Some(bai) = bai {
-        let companion = bai_companion(&output);
-        std::fs::write(&companion, bai).map_err(|error| {
-            Thrown::non_user(
-                PORT_FAILURE,
-                format!("could not write {}: {error}", companion.display()),
-            )
-        })?;
-    }
-    if flag(parser, "create-output-bam-md5") {
-        let digest = format!("{output}.md5");
-        std::fs::write(&digest, gatk_tools::gather_bam_files::md5_file(&bytes)).map_err(
-            |error| Thrown::non_user(PORT_FAILURE, format!("could not write {digest}: {error}")),
-        )?;
-    }
-    Ok(None)
+    write_bam(parser, &output, &bytes, bai)
 }
 
 /// `UnmarkDuplicates.apply`, which clears one flag bit and writes the read back.
@@ -13180,7 +13107,8 @@ pub fn split_reads(parser: &Parser) -> Outcome {
             )
         })?;
         if let Some(index) = &file.index {
-            let companion = bai_companion(&path.to_string_lossy());
+            let companion =
+                std::path::PathBuf::from(reads_output::bam_index_path(&path.to_string_lossy()));
             std::fs::write(&companion, index).map_err(|error| {
                 Thrown::non_user(
                     PORT_FAILURE,
@@ -13867,68 +13795,15 @@ fn reads_traversal_error(error: gatk_engine::reads::ReadsError) -> Thrown {
     }
 }
 
-/// `BAMFileWriter.createBamIndex`: `out.bam` is indexed by `out.bai`, any other name gets `.bai`
-/// appended (`out.tmp.bai`).
-fn bai_companion(output: &str) -> std::path::PathBuf {
-    match output.strip_suffix(".bam") {
-        Some(stem) => format!("{stem}.bai").into(),
-        None => format!("{output}.bai").into(),
-    }
-}
-
-/// A BAM the port wrote, as the SAM text htsjdk's SAM writer prints for the same header and records.
-fn bam_as_sam(bytes: &[u8]) -> Result<Vec<u8>, Thrown> {
-    let failed = |what: String| Thrown::non_user(PORT_FAILURE, what);
-    let bam =
-        htsjdk_bgzf::read::decompress_all(bytes).map_err(|error| failed(format!("{error:?}")))?;
-    let reader =
-        htsjdk_bam::reader::BamReader::new(&bam).map_err(|error| failed(format!("{error:?}")))?;
-    let header = reader.header.text.clone();
-    let records = reader
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| failed(format!("{error:?}")))?;
-    htsjdk_bam::sam_file::write_sam(&header, &records)
-        .map(String::into_bytes)
-        .ok_or_else(|| failed("records failed to encode as SAM".to_string()))
-}
-
-/// A BAM and the two files that follow it, written the way every read walker here writes them.
+/// A finished BAM and the files that follow it, written the way every read walker here writes
+/// them: as SAM, BAM or CRAM by the output's name (see [`reads_output`]).
 fn write_bam(
     parser: &Parser,
     output: &str,
     bytes: &[u8],
     bai: Option<Vec<u8>>,
 ) -> Result<Option<String>, Thrown> {
-    // `SAMFileWriterFactory.makeWriter` picks the format by extension: a `.sam` is the text, and
-    // `makeSAMWriter` never indexes.
-    let sam;
-    let (bytes, bai) = if output.ends_with(".sam") {
-        sam = bam_as_sam(bytes)?;
-        (sam.as_slice(), None)
-    } else {
-        (bytes, bai)
-    };
-    std::fs::write(output, bytes)
-        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
-    // htsjdk's writer builds an index only for a `SO:coordinate` file, whatever
-    // `--create-output-bam-index` says: an unsorted or queryname BAM is written without one.
-    let bai = bai.filter(|_| is_coordinate_sorted(bytes));
-    if let Some(bai) = bai {
-        let companion = bai_companion(output);
-        std::fs::write(&companion, bai).map_err(|error| {
-            Thrown::non_user(
-                PORT_FAILURE,
-                format!("could not write {}: {error}", companion.display()),
-            )
-        })?;
-    }
-    if flag(parser, "create-output-bam-md5") {
-        let digest = format!("{output}.md5");
-        std::fs::write(&digest, gatk_tools::gather_bam_files::md5_file(bytes)).map_err(
-            |error| Thrown::non_user(PORT_FAILURE, format!("could not write {digest}: {error}")),
-        )?;
-    }
-    Ok(None)
+    reads_output::write_reads(parser, output, bytes, bai)
 }
 
 /// `GetPileupSummaries.apply`, which writes one row per biallelic SNP the population VCF carries.
