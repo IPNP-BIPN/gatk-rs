@@ -6970,6 +6970,24 @@
       ]
     },
     {
+      "id": "default-read-filters",
+      "status": "oracle-backed",
+      "title": "every GATKTool's default read filters, in the order getDefaultReadFilters() returns them",
+      "harness": "tools/argument-conformance",
+      "tools": [],
+      "compare": {
+        "mode": "lines"
+      },
+      "why": "A ported tool with no entry in plugin_ownership::default_filters resolves no default filters at all and keeps the reads GATK drops: ASEReadCounter counted duplicates and secondary alignments, CollectAllelicCounts reads under MQ30. The list includes what a tool inherits from its walker base class, and its order is the order the filters are applied in, which read-filter-catalogue (a sorted set over nine tools) does not measure.",
+      "cases": [
+        {
+          "dump": "DefaultReadFiltersDump",
+          "golden": "crates/gatk-tools/tests/data/default_read_filters.txt.gz",
+          "why": "Measured locally with the gatk-package-4.7.0.0-local.jar on OpenJDK 17 (arm64). The dump holds class names only and no arithmetic, so it does not depend on the architecture. 129 GATKTools; the Spark tools are no GATKTool and are not listed."
+        }
+      ]
+    },
+    {
       "id": "mutex-target-names",
       "status": "oracle-backed",
       "title": "the long name and the field name of a mutex target, which are not the same string",
