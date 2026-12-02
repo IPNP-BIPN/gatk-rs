@@ -82,7 +82,14 @@ pub fn header_block(
 /// `shard` is the raw file, already BGZF-compressed and carrying no header block and no terminator
 /// of its own. It is appended without being looked at, which is the whole point.
 pub fn convert_headerless_shard(shard: &[u8], header: &SamHeader) -> Result<Vec<u8>, ReadsError> {
-    let mut out = write_bam_header_block(header).map_err(|e| ReadsError::Io(e.to_string()))?;
+    // The JDK deflater at htsjdk's level, which the golden was written with; htsjdk-rs's default
+    // deflater is libdeflate since #327.
+    let mut out = htsjdk_bam::writer::write_bam_header_block_with(
+        header,
+        htsjdk_bgzf::DEFAULT_COMPRESSION_LEVEL,
+        htsjdk_bgzf::Deflater::Jdk,
+    )
+    .map_err(|e| ReadsError::Io(e.to_string()))?;
     out.extend_from_slice(shard);
     out.extend_from_slice(&EMPTY_GZIP_BLOCK);
     Ok(out)

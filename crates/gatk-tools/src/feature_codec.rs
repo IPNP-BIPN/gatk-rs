@@ -87,10 +87,10 @@ fn file_head(path: &str) -> Option<Vec<u8>> {
     let limit = VCF4_MAGIC_HEADER.len() as u64;
     let mut head = Vec::new();
     if compressed {
-        htsjdk_bgzf::read::BgzfReader::new(file)
-            .take(limit)
-            .read_to_end(&mut head)
-            .ok()?;
+        // Past empty blocks, as the GZIPInputStream `canDecodeFile` tries reads through members.
+        let mut reader = htsjdk_bgzf::read::BgzfReader::new(file);
+        reader.set_read_through(true);
+        reader.take(limit).read_to_end(&mut head).ok()?;
     } else {
         file.take(limit).read_to_end(&mut head).ok()?;
     }

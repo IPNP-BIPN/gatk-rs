@@ -453,62 +453,30 @@ fn malformed(error: impl std::fmt::Debug) -> ReadsError {
     ReadsError::Malformed(format!("{error:?}"))
 }
 
-/// Where up to `count` blocks from `address` end, walking only frames `BgzfReader::next_block`
-/// would accept: `address` itself where it cannot vouch for the first.
-fn frames(compressed: &CompressedFile, address: u64, count: usize) -> Result<u64, ReadsError> {
-    let mut end = address;
-    for _ in 0..count {
-        let Some(head) = compressed.get(end, 18)? else {
-            break;
-        };
-        if head[..4] != [0x1f, 0x8b, 8, 4] || u16::from_le_bytes([head[10], head[11]]) != 6 {
-            break;
-        }
-        let length = u64::from(u16::from_le_bytes([head[16], head[17]])) + 1;
-        if length < 18 || end + length > compressed.len() {
-            break;
-        }
-        end += length;
-    }
-    Ok(end)
-}
+/// Threads a stream inflates ahead of its reader on: inflating is a small share of a pass, so more
+/// would only idle.
+const STREAM_THREADS: usize = 4;
 
-/// How many blocks a stream inflates at once: at most 4 MiB either side of the inflate.
-const STREAM_BLOCKS: usize = 64;
-
-/// The blocks from an address on, inflated a batch at a time on rayon's workers, which is how the
-/// whole file was inflated when it was held. The bytes are the serial reader's: where a batch
-/// does not inflate, its blocks go through the serial reader one at a time, so a refusal comes
-/// after the bytes before it, as it did.
+/// The blocks from the start on, inflated ahead of the reader on threads of their own
+/// ([`BgzfReader::with_threads`]). The bytes and refusals are the serial reader's, in its order.
 struct Inflating<'a> {
-    file: &'a CompressedFile,
-    address: u64,
+    reader: BgzfReader<BufReader<At<'a>>>,
 }
 
-impl Inflating<'_> {
-    /// The next blocks' bytes appended to `out`; false at the end of the stream.
-    fn next_into(&mut self, out: &mut Vec<u8>) -> Result<bool, ReadsError> {
-        let end = frames(self.file, self.address, STREAM_BLOCKS)?;
-        if end > self.address {
-            let bytes = self
-                .file
-                .get(self.address, (end - self.address) as usize)?
-                .expect("frames inside the file");
-            if let Ok(inflated) = htsjdk_bgzf::read::decompress_all(&bytes) {
-                out.extend_from_slice(&inflated);
-                self.address = end;
-                return Ok(true);
-            }
+impl<'a> Inflating<'a> {
+    fn new(file: &'a CompressedFile) -> Inflating<'a> {
+        let threads =
+            std::thread::available_parallelism().map_or(1, |n| n.get().min(STREAM_THREADS));
+        Inflating {
+            reader: BgzfReader::with_threads(file.reader_at(0), threads),
         }
-        match self
-            .file
-            .blocks_from(self.address)
-            .next_block()
-            .map_err(malformed)?
-        {
+    }
+
+    /// The next block's bytes appended to `out`; false at the end of the stream.
+    fn next_into(&mut self, out: &mut Vec<u8>) -> Result<bool, ReadsError> {
+        match self.reader.next_block().map_err(malformed)? {
             Some(block) => {
                 out.extend_from_slice(&block.data);
-                self.address += block.block_compressed_size as u64;
                 Ok(true)
             }
             None => Ok(false),
@@ -1037,10 +1005,7 @@ const STREAM_KEPT: usize = 4 << 20;
 impl<'a> Stream<'a> {
     fn new(compressed: &'a CompressedFile, records_start: usize) -> Result<Stream<'a>, ReadsError> {
         let mut stream = Stream {
-            blocks: Inflating {
-                file: compressed,
-                address: 0,
-            },
+            blocks: Inflating::new(compressed),
             buffer: Vec::new(),
             at: 0,
             ended: false,
