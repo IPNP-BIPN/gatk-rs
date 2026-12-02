@@ -459,6 +459,7 @@ fn read_filter<'a>(
     let mut wellformed: Option<bool> = None;
     let mut agrees_with_header: Option<bool> = None;
     let mut parameterized: Vec<(gatk_readfilter::Parameterized, bool)> = Vec::new();
+    let mut with_header: Vec<Filter<'a>> = Vec::new();
     for filter in resolved {
         let name = filter.name.as_str();
         if name == "WellformedReadFilter" {
@@ -502,6 +503,20 @@ fn read_filter<'a>(
                 },
                 filter.negated,
             ));
+        } else if let Some(built) = parameterized_read_filter(parser, name)? {
+            parameterized.push((built, filter.negated));
+        } else if let Some(built) = header_read_filter(parser, name, header)? {
+            let negated = filter.negated;
+            with_header.push(Box::new(move |read: &BamRecord| built(read) != negated));
+        } else if name == "JexlExpressionReadTagValueFilter" {
+            // tools/reports/limits.json `jexl-read-filter`: a read lacking a tag the expression
+            // names throws mid-traversal in GATK, which an infallible filter cannot report.
+            return Err(Thrown::non_user(
+                PORT_LIMITATION,
+                format!(
+                    "{name} is a GATK read filter that this port does not carry yet: the expression's context is not built from a read. This message is the port's own and not GATK's."
+                ),
+            ));
         } else {
             return Err(Thrown::non_user(
                 PORT_LIMITATION,
@@ -533,6 +548,136 @@ fn read_filter<'a>(
         parameterized
             .iter()
             .all(|(filter, negated)| filter.decide(read).unwrap_or(false) != *negated)
+            && with_header.iter().all(|filter| filter(read))
+    }))
+}
+
+/// A parameterised filter from its command-line arguments, at the defaults its fields start
+/// with in 4.7.0.0 (`read-filter-arguments` golden).
+fn parameterized_read_filter(
+    parser: &Parser,
+    name: &str,
+) -> Result<Option<gatk_readfilter::Parameterized>, Thrown> {
+    use gatk_readfilter::{Parameterized as P, TagOperator};
+    let float = |long_name: &str| scalar(parser, long_name).and_then(|text| text.parse().ok());
+    let int = |long_name: &str| scalar(parser, long_name).and_then(|text| text.parse().ok());
+    Ok(Some(match name {
+        "FragmentLengthReadFilter" => P::FragmentLength {
+            min: number_or(parser, "min-fragment-length", 0),
+            max: number_or(parser, "max-fragment-length", 1_000_000),
+        },
+        "ReadNameReadFilter" => P::ReadName {
+            names: arguments(parser, "read-name"),
+        },
+        "ReadStrandFilter" => P::ReadStrand {
+            keep_reverse: flag(parser, "keep-reverse-strand-only"),
+        },
+        "AmbiguousBaseReadFilter" => P::AmbiguousBase {
+            max_bases: int("ambig-filter-bases"),
+            max_fraction: float("ambig-filter-frac").unwrap_or(0.05),
+        },
+        "SoftClippedReadFilter" => {
+            let ratio = float("max-soft-clipped-ratio");
+            let leading_trailing = float("max-soft-clipped-leading-trailing-ratio");
+            if ratio.is_none() && leading_trailing.is_none() {
+                return Err(Thrown::user(
+                    "Must provide one of the following arguments: max-soft-clipped-ratio,max-soft-clipped-leading-trailing-ratio",
+                ));
+            }
+            P::SoftClipped {
+                ratio,
+                leading_trailing,
+            }
+        }
+        "OverclippedReadFilter" => P::Overclipped {
+            min_aligned_bases: number_or(parser, "filter-too-short", 30),
+            dont_require_both_ends: flag(parser, "dont-require-soft-clips-both-ends"),
+        },
+        "ExcessiveEndClippedReadFilter" => P::ExcessiveEndClipped {
+            max_clipped_bases: number_or(parser, "max-clipped-bases", 1000),
+        },
+        "ReadGroupReadFilter" => P::ReadGroup {
+            keep: scalar(parser, "keep-read-group").unwrap_or_default(),
+        },
+        "NotOpticalDuplicateReadFilter" => P::NotOpticalDuplicate,
+        // The no-argument constructor is `this(true, true)`.
+        "MetricsReadFilter" => P::Metrics {
+            pf_read_only: true,
+            aligned_reads_only: true,
+        },
+        "ReadTagValueFilter" => P::ReadTagValue {
+            tag: scalar(parser, "read-filter-tag").unwrap_or_default(),
+            op: match scalar(parser, "read-filter-tag-op").as_deref() {
+                Some("LESS") => TagOperator::Less,
+                Some("LESS_OR_EQUAL") => TagOperator::LessOrEqual,
+                Some("GREATER") => TagOperator::Greater,
+                Some("GREATER_OR_EQUAL") => TagOperator::GreaterOrEqual,
+                Some("NOT_EQUAL") => TagOperator::NotEqual,
+                _ => TagOperator::Equal,
+            },
+            value: scalar(parser, "read-filter-tag-comp")
+                .and_then(|text| text.parse().ok())
+                .unwrap_or(0.0),
+        },
+        "HmerQualitySymetricReadFilter" => P::HmerQualitySymmetric,
+        "FlowBasedTPAttributeSymetricReadFilter" => P::FlowTpSymmetric,
+        "FlowBasedTPAttributeValidReadFilter" => P::FlowTpValid {
+            max_hmer: number_or(parser, "read-filter-max-hmer", 12),
+        },
+        _ => return Ok(None),
+    }))
+}
+
+/// A filter that reads the header: the read group's fields, the dictionary, or the flow order.
+fn header_read_filter<'a>(
+    parser: &Parser,
+    name: &str,
+    header: &'a SamHeader,
+) -> Result<Option<Filter<'a>>, Thrown> {
+    use gatk_readfilter::with_header as h;
+    let values = |long_name: &str| arguments(parser, long_name);
+    Ok(Some(match name {
+        "LibraryReadFilter" => {
+            let keep = values("library");
+            Box::new(move |read: &BamRecord| h::library(read, header, &keep))
+        }
+        "SampleReadFilter" => {
+            let keep = values("sample");
+            Box::new(move |read: &BamRecord| h::sample(read, header, &keep))
+        }
+        "PlatformReadFilter" => {
+            let names = values("platform-filter-name");
+            Box::new(move |read: &BamRecord| h::platform(read, header, &names))
+        }
+        "PlatformUnitReadFilter" => {
+            let lanes = values("black-listed-lanes");
+            Box::new(move |read: &BamRecord| h::platform_unit(read, header, &lanes))
+        }
+        "ReadGroupBlackListReadFilter" => {
+            let entries = values("read-group-black-list");
+            Box::new(move |read: &BamRecord| h::read_group_black_list(read, header, &entries))
+        }
+        "IntervalOverlapReadFilter" => {
+            let intervals = values("keep-intervals");
+            // `setHeader` loads them, so an interval that does not resolve refuses the run before
+            // a read is judged.
+            gatk_engine::interval::load_intervals(
+                &intervals,
+                header,
+                gatk_engine::interval::MergingRule::All,
+            )
+            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            Box::new(move |read: &BamRecord| {
+                h::interval_overlap(read, header, &intervals).unwrap_or(false)
+            })
+        }
+        "ReadGroupHasFlowOrderReadFilter" => {
+            Box::new(move |read: &BamRecord| h::read_group_has_flow_order(read, header))
+        }
+        "WellformedFlowBasedReadFilter" => Box::new(move |read: &BamRecord| {
+            h::wellformed_flow_based(read, header).unwrap_or(false)
+        }),
+        _ => return Ok(None),
     }))
 }
 

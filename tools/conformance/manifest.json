@@ -8154,6 +8154,31 @@
       ]
     },
     {
+      "id": "read-filter-arguments",
+      "status": "oracle-backed",
+      "title": "Every --read-filter and its arguments, through a tool's command line",
+      "harness": "tools/readfilter-conformance",
+      "tools": [
+        "CountReads"
+      ],
+      "why": "The read filters are measured one instance at a time by read-filters; this measures what reaches them from the command line. Every filter GATKReadFilterPluginDescriptor discovers, each argument it declares and its default, run through CountReads over ReadFilterDump's corpus with only its required arguments and then with each optional one alone, and every GATKTool that takes --read-filter. HaplotypeCaller refused OverclippedReadFilter because the shared builder carried six of the twenty filters that take arguments.",
+      "compare": {
+        "mode": "lines"
+      },
+      "expect_rows": 228,
+      "expect_contains": [
+        "case\tOverclippedReadFilter\t--read-filter\tOverclippedReadFilter\t--filter-too-short\t9\t",
+        "tool\tHaplotypeCaller"
+      ],
+      "cases": [
+        {
+          "dump": "ReadFilterArgumentsDump",
+          "golden": "crates/gatk-tools/tests/data/read_filter_arguments.txt.gz",
+          "why": "From GATK 4.7.0.0 locally."
+        }
+      ]
+    },
+    {
       "id": "mutect2-resources",
       "status": "oracle-backed",
       "title": "Mutect2's germline resource and panel of normals, end to end",
