@@ -883,10 +883,14 @@ jobs:
 
       - name: The committed measurement is the one this run produces
         # Same rule as a golden: the number in the tree has to be the number CI re-derives, or the
-        # dashboard is printing a claim nothing checks. A first run publishes the file as an
-        # artefact and this step reports the diff rather than failing, which is how the first
-        # measurement gets into the tree at all.
-        run: git --no-pager diff --stat tools/coverage/measured.json
+        # dashboard is printing a claim nothing checks. A tool measured LOWER than the committed
+        # file fails here, with its first differing rows; one measured higher passes and asks for
+        # a re-freeze. Reporting the diff alone let a stale `matched` stand on main.
+        run: |
+          git --no-pager diff --stat tools/coverage/measured.json
+          git show HEAD:tools/coverage/measured.json > /tmp/measured-committed.json
+          python3 tools/coverage/compare_measured.py /tmp/measured-committed.json \
+            tools/coverage/measured.json --corpus-dir /tmp/coverage-corpus
 
       - name: Record what the run was made of
         # This job holds both the image and the toolchain, so it is where a third party's run can
