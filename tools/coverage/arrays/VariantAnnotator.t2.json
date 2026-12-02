@@ -4,8 +4,8 @@
   "t": 2,
   "numeric_policy": "strict",
   "arguments_total": 94,
-  "arguments_in_array": 44,
-  "arguments_excluded": 50,
+  "arguments_in_array": 45,
+  "arguments_excluded": 49,
   "excluded": [
     {
       "argument": "--add-output-vcf-command-line",
@@ -123,13 +123,6 @@
       "argument": "--showHidden",
       "type": "Boolean",
       "reason": "excluded by the repository: changes the usage text only",
-      "held_at": null,
-      "source": "none"
-    },
-    {
-      "argument": "--variant-output-filtering",
-      "type": "Mode",
-      "reason": "excluded by the repository: no value is declared for this tool",
       "held_at": null,
       "source": "none"
     },
@@ -359,9 +352,9 @@
     }
   ],
   "rows": 133,
-  "tuples_total": 6430,
-  "tuples_covered": 6430,
-  "tuples_forbidden": 52,
+  "tuples_total": 6892,
+  "tuples_covered": 6892,
+  "tuples_forbidden": 54,
   "constraint_notes": [],
   "coverage": 1.0,
   "array": [
@@ -411,7 +404,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -457,7 +451,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -506,7 +501,8 @@
         "--sites-only-vcf-output": "false",
         "--tmp-dir": "fixture[1]",
         "--use-jdk-deflater": "false",
-        "--variant": "fixture[1]"
+        "--variant": "fixture[1]",
+        "--variant-output-filtering": "fixture[1]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -552,7 +548,8 @@
         "--sites-only-vcf-output=false",
         "--tmp-dir=/work/tmp2",
         "--use-jdk-deflater=false",
-        "--variant=/work/fixtures/va_noidx.vcf"
+        "--variant=/work/fixtures/va_noidx.vcf",
+        "--variant-output-filtering=ANYWHERE"
       ]
     },
     {
@@ -601,7 +598,8 @@
         "--sites-only-vcf-output": "false",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "false",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=false",
@@ -647,7 +645,8 @@
         "--sites-only-vcf-output=false",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=false",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -696,7 +695,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[1]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[1]"
+        "--variant": "fixture[1]",
+        "--variant-output-filtering": "fixture[3]"
       },
       "arguments": [
         "--add-output-sam-program-record=false",
@@ -742,7 +742,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp2",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va_noidx.vcf"
+        "--variant=/work/fixtures/va_noidx.vcf",
+        "--variant-output-filtering=CONTAINED"
       ]
     },
     {
@@ -791,7 +792,8 @@
         "--sites-only-vcf-output": "false",
         "--tmp-dir": "fixture[1]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[1]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -837,7 +839,8 @@
         "--sites-only-vcf-output=false",
         "--tmp-dir=/work/tmp2",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=ANYWHERE"
       ]
     },
     {
@@ -886,7 +889,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "false",
-        "--variant": "fixture[1]"
+        "--variant": "fixture[1]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -932,7 +936,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=false",
-        "--variant=/work/fixtures/va_noidx.vcf"
+        "--variant=/work/fixtures/va_noidx.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -981,7 +986,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[1]"
+        "--variant": "fixture[1]",
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -1027,7 +1033,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va_noidx.vcf"
+        "--variant=/work/fixtures/va_noidx.vcf",
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -1076,7 +1083,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[1]",
         "--use-jdk-deflater": "false",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[1]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -1122,7 +1130,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp2",
         "--use-jdk-deflater=false",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=ANYWHERE"
       ]
     },
     {
@@ -1171,7 +1180,8 @@
         "--sites-only-vcf-output": "false",
         "--tmp-dir": "fixture[1]",
         "--use-jdk-deflater": "false",
-        "--variant": "fixture[1]"
+        "--variant": "fixture[1]",
+        "--variant-output-filtering": "fixture[3]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -1217,7 +1227,8 @@
         "--sites-only-vcf-output=false",
         "--tmp-dir=/work/tmp2",
         "--use-jdk-deflater=false",
-        "--variant=/work/fixtures/va_noidx.vcf"
+        "--variant=/work/fixtures/va_noidx.vcf",
+        "--variant-output-filtering=CONTAINED"
       ]
     },
     {
@@ -1266,7 +1277,8 @@
         "--sites-only-vcf-output": "false",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -1312,7 +1324,8 @@
         "--sites-only-vcf-output=false",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -1361,7 +1374,8 @@
         "--sites-only-vcf-output": "false",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[1]"
+        "--variant": "fixture[1]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -1407,7 +1421,8 @@
         "--sites-only-vcf-output=false",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va_noidx.vcf"
+        "--variant=/work/fixtures/va_noidx.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -1456,7 +1471,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[1]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -1502,7 +1518,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp2",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -1551,7 +1568,8 @@
         "--sites-only-vcf-output": "false",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "false",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[3]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -1597,7 +1615,8 @@
         "--sites-only-vcf-output=false",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=false",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=CONTAINED"
       ]
     },
     {
@@ -1646,7 +1665,8 @@
         "--sites-only-vcf-output": "false",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[1]"
+        "--variant": "fixture[1]",
+        "--variant-output-filtering": "fixture[1]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -1692,7 +1712,8 @@
         "--sites-only-vcf-output=false",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va_noidx.vcf"
+        "--variant=/work/fixtures/va_noidx.vcf",
+        "--variant-output-filtering=ANYWHERE"
       ]
     },
     {
@@ -1741,7 +1762,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[1]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -1787,7 +1809,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=ANYWHERE"
       ]
     },
     {
@@ -1836,7 +1859,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "false",
-        "--variant": "fixture[1]"
+        "--variant": "fixture[1]",
+        "--variant-output-filtering": "fixture[1]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -1882,7 +1906,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=false",
-        "--variant=/work/fixtures/va_noidx.vcf"
+        "--variant=/work/fixtures/va_noidx.vcf",
+        "--variant-output-filtering=ANYWHERE"
       ]
     },
     {
@@ -1931,7 +1956,8 @@
         "--sites-only-vcf-output": "false",
         "--tmp-dir": "fixture[1]",
         "--use-jdk-deflater": "false",
-        "--variant": "fixture[1]"
+        "--variant": "fixture[1]",
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=false",
@@ -1977,7 +2003,8 @@
         "--sites-only-vcf-output=false",
         "--tmp-dir=/work/tmp2",
         "--use-jdk-deflater=false",
-        "--variant=/work/fixtures/va_noidx.vcf"
+        "--variant=/work/fixtures/va_noidx.vcf",
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -2026,7 +2053,8 @@
         "--sites-only-vcf-output": "false",
         "--tmp-dir": "fixture[1]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=false",
@@ -2072,7 +2100,8 @@
         "--sites-only-vcf-output=false",
         "--tmp-dir=/work/tmp2",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -2121,7 +2150,8 @@
         "--sites-only-vcf-output": "false",
         "--tmp-dir": "fixture[1]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[1]"
       },
       "arguments": [
         "--add-output-sam-program-record=false",
@@ -2167,7 +2197,8 @@
         "--sites-only-vcf-output=false",
         "--tmp-dir=/work/tmp2",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=ANYWHERE"
       ]
     },
     {
@@ -2216,7 +2247,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=false",
@@ -2262,7 +2294,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -2311,7 +2344,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[3]"
       },
       "arguments": [
         "--add-output-sam-program-record=false",
@@ -2357,7 +2391,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=CONTAINED"
       ]
     },
     {
@@ -2406,7 +2441,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[1]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[1]"
+        "--variant": "fixture[1]",
+        "--variant-output-filtering": "fixture[1]"
       },
       "arguments": [
         "--add-output-sam-program-record=false",
@@ -2452,7 +2488,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp2",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va_noidx.vcf"
+        "--variant=/work/fixtures/va_noidx.vcf",
+        "--variant-output-filtering=ANYWHERE"
       ]
     },
     {
@@ -2501,7 +2538,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "false",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=false",
@@ -2547,7 +2585,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=false",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -2596,7 +2635,8 @@
         "--sites-only-vcf-output": "false",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "false",
-        "--variant": "fixture[1]"
+        "--variant": "fixture[1]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=false",
@@ -2642,7 +2682,8 @@
         "--sites-only-vcf-output=false",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=false",
-        "--variant=/work/fixtures/va_noidx.vcf"
+        "--variant=/work/fixtures/va_noidx.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -2691,7 +2732,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[1]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[1]"
       },
       "arguments": [
         "--add-output-sam-program-record=false",
@@ -2737,7 +2779,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp2",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=ANYWHERE"
       ]
     },
     {
@@ -2786,7 +2829,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[1]",
         "--use-jdk-deflater": "false",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=false",
@@ -2832,7 +2876,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp2",
         "--use-jdk-deflater=false",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -2881,7 +2926,8 @@
         "--sites-only-vcf-output": "false",
         "--tmp-dir": "fixture[1]",
         "--use-jdk-deflater": "false",
-        "--variant": "fixture[1]"
+        "--variant": "fixture[1]",
+        "--variant-output-filtering": "fixture[3]"
       },
       "arguments": [
         "--add-output-sam-program-record=false",
@@ -2927,7 +2973,8 @@
         "--sites-only-vcf-output=false",
         "--tmp-dir=/work/tmp2",
         "--use-jdk-deflater=false",
-        "--variant=/work/fixtures/va_noidx.vcf"
+        "--variant=/work/fixtures/va_noidx.vcf",
+        "--variant-output-filtering=CONTAINED"
       ]
     },
     {
@@ -2976,7 +3023,8 @@
         "--sites-only-vcf-output": "false",
         "--tmp-dir": "fixture[1]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=false",
@@ -3022,7 +3070,8 @@
         "--sites-only-vcf-output=false",
         "--tmp-dir=/work/tmp2",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -3071,7 +3120,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -3117,7 +3167,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -3166,7 +3217,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=false",
@@ -3212,7 +3264,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -3261,7 +3314,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -3307,7 +3361,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -3356,7 +3411,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -3402,7 +3458,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -3451,7 +3508,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[3]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -3497,7 +3555,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=CONTAINED"
       ]
     },
     {
@@ -3546,7 +3605,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[1]"
+        "--variant": "fixture[1]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -3592,7 +3652,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va_noidx.vcf"
+        "--variant=/work/fixtures/va_noidx.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -3641,7 +3702,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[1]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -3687,7 +3749,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=ANYWHERE"
       ]
     },
     {
@@ -3736,7 +3799,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[1]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -3782,7 +3846,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=ANYWHERE"
       ]
     },
     {
@@ -3831,7 +3896,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[1]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -3877,7 +3943,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=ANYWHERE"
       ]
     },
     {
@@ -3926,7 +3993,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "false",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -3972,7 +4040,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=false",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -4021,7 +4090,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[3]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -4067,7 +4137,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=CONTAINED"
       ]
     },
     {
@@ -4116,7 +4187,8 @@
         "--sites-only-vcf-output": "false",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[1]"
+        "--variant": "fixture[1]",
+        "--variant-output-filtering": "fixture[3]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -4162,7 +4234,8 @@
         "--sites-only-vcf-output=false",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va_noidx.vcf"
+        "--variant=/work/fixtures/va_noidx.vcf",
+        "--variant-output-filtering=CONTAINED"
       ]
     },
     {
@@ -4211,7 +4284,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -4257,7 +4331,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -4306,7 +4381,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[1]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -4352,7 +4428,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=ANYWHERE"
       ]
     },
     {
@@ -4401,7 +4478,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -4447,7 +4525,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -4496,7 +4575,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "false",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -4542,7 +4622,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=false",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -4591,7 +4672,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[3]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -4637,7 +4719,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=CONTAINED"
       ]
     },
     {
@@ -4686,7 +4769,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[1]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[3]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -4732,7 +4816,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp2",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=CONTAINED"
       ]
     },
     {
@@ -4781,7 +4866,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -4827,7 +4913,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -4876,7 +4963,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[3]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -4922,7 +5010,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=CONTAINED"
       ]
     },
     {
@@ -4971,7 +5060,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[1]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -5017,7 +5107,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=ANYWHERE"
       ]
     },
     {
@@ -5066,7 +5157,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[1]"
+        "--variant": "fixture[1]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -5112,7 +5204,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va_noidx.vcf"
+        "--variant=/work/fixtures/va_noidx.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -5161,7 +5254,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -5207,7 +5301,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -5256,7 +5351,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -5302,7 +5398,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -5351,7 +5448,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[3]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -5397,7 +5495,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=CONTAINED"
       ]
     },
     {
@@ -5446,7 +5545,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -5492,7 +5592,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -5541,7 +5642,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -5587,7 +5689,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -5636,7 +5739,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[3]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -5682,7 +5786,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=CONTAINED"
       ]
     },
     {
@@ -5716,7 +5821,7 @@
         "--interval-merging-rule": "ALL",
         "--interval-padding": "fixture[0]",
         "--interval-set-rule": "UNION",
-        "--intervals": "fixture[0]",
+        "--intervals": "fixture[1]",
         "--inverted-read-filter": "fixture[0]",
         "--lenient": "true",
         "--min-base-quality-score": "fixture[0]",
@@ -5731,7 +5836,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -5762,7 +5868,7 @@
         "--interval-merging-rule=ALL",
         "--interval-padding=0",
         "--interval-set-rule=UNION",
-        "--intervals=null",
+        "--intervals=chr1:290-610",
         "--inverted-read-filter=null",
         "--lenient=true",
         "--min-base-quality-score=10",
@@ -5777,7 +5883,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -5826,7 +5933,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[1]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -5872,7 +5980,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=ANYWHERE"
       ]
     },
     {
@@ -5921,7 +6030,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[3]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -5967,7 +6077,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=CONTAINED"
       ]
     },
     {
@@ -6001,7 +6112,7 @@
         "--interval-merging-rule": "ALL",
         "--interval-padding": "fixture[0]",
         "--interval-set-rule": "UNION",
-        "--intervals": "fixture[0]",
+        "--intervals": "fixture[1]",
         "--inverted-read-filter": "fixture[0]",
         "--lenient": "true",
         "--min-base-quality-score": "fixture[0]",
@@ -6016,7 +6127,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -6047,7 +6159,7 @@
         "--interval-merging-rule=ALL",
         "--interval-padding=0",
         "--interval-set-rule=UNION",
-        "--intervals=null",
+        "--intervals=chr1:290-610",
         "--inverted-read-filter=null",
         "--lenient=true",
         "--min-base-quality-score=10",
@@ -6062,7 +6174,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -6096,7 +6209,7 @@
         "--interval-merging-rule": "ALL",
         "--interval-padding": "fixture[0]",
         "--interval-set-rule": "UNION",
-        "--intervals": "fixture[0]",
+        "--intervals": "fixture[1]",
         "--inverted-read-filter": "fixture[0]",
         "--lenient": "true",
         "--min-base-quality-score": "fixture[0]",
@@ -6111,7 +6224,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[3]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -6142,7 +6256,7 @@
         "--interval-merging-rule=ALL",
         "--interval-padding=0",
         "--interval-set-rule=UNION",
-        "--intervals=null",
+        "--intervals=chr1:290-610",
         "--inverted-read-filter=null",
         "--lenient=true",
         "--min-base-quality-score=10",
@@ -6157,7 +6271,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=CONTAINED"
       ]
     },
     {
@@ -6206,7 +6321,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -6252,7 +6368,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -6286,7 +6403,7 @@
         "--interval-merging-rule": "ALL",
         "--interval-padding": "fixture[0]",
         "--interval-set-rule": "UNION",
-        "--intervals": "fixture[0]",
+        "--intervals": "fixture[1]",
         "--inverted-read-filter": "fixture[0]",
         "--lenient": "true",
         "--min-base-quality-score": "fixture[0]",
@@ -6301,7 +6418,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -6332,7 +6450,7 @@
         "--interval-merging-rule=ALL",
         "--interval-padding=0",
         "--interval-set-rule=UNION",
-        "--intervals=null",
+        "--intervals=chr1:290-610",
         "--inverted-read-filter=null",
         "--lenient=true",
         "--min-base-quality-score=10",
@@ -6347,7 +6465,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -6381,7 +6500,7 @@
         "--interval-merging-rule": "ALL",
         "--interval-padding": "fixture[0]",
         "--interval-set-rule": "UNION",
-        "--intervals": "fixture[0]",
+        "--intervals": "fixture[1]",
         "--inverted-read-filter": "fixture[0]",
         "--lenient": "true",
         "--min-base-quality-score": "fixture[0]",
@@ -6396,7 +6515,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -6427,7 +6547,7 @@
         "--interval-merging-rule=ALL",
         "--interval-padding=0",
         "--interval-set-rule=UNION",
-        "--intervals=null",
+        "--intervals=chr1:290-610",
         "--inverted-read-filter=null",
         "--lenient=true",
         "--min-base-quality-score=10",
@@ -6442,7 +6562,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -6491,7 +6612,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -6537,7 +6659,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -6586,7 +6709,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -6632,7 +6756,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -6681,7 +6806,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -6727,7 +6853,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -6776,7 +6903,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -6822,7 +6950,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -6871,7 +7000,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -6917,7 +7047,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -6951,7 +7082,7 @@
         "--interval-merging-rule": "ALL",
         "--interval-padding": "fixture[0]",
         "--interval-set-rule": "UNION",
-        "--intervals": "fixture[0]",
+        "--intervals": "fixture[1]",
         "--inverted-read-filter": "fixture[0]",
         "--lenient": "true",
         "--min-base-quality-score": "fixture[0]",
@@ -6966,7 +7097,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[3]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -6997,7 +7129,7 @@
         "--interval-merging-rule=ALL",
         "--interval-padding=0",
         "--interval-set-rule=UNION",
-        "--intervals=null",
+        "--intervals=chr1:290-610",
         "--inverted-read-filter=null",
         "--lenient=true",
         "--min-base-quality-score=10",
@@ -7012,7 +7144,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=CONTAINED"
       ]
     },
     {
@@ -7061,7 +7194,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -7107,7 +7241,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -7156,7 +7291,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -7202,7 +7338,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -7251,7 +7388,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -7297,7 +7435,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -7346,7 +7485,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -7392,7 +7532,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -7426,7 +7567,7 @@
         "--interval-merging-rule": "ALL",
         "--interval-padding": "fixture[0]",
         "--interval-set-rule": "UNION",
-        "--intervals": "fixture[0]",
+        "--intervals": "fixture[1]",
         "--inverted-read-filter": "fixture[0]",
         "--lenient": "true",
         "--min-base-quality-score": "fixture[0]",
@@ -7441,7 +7582,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -7472,7 +7614,7 @@
         "--interval-merging-rule=ALL",
         "--interval-padding=0",
         "--interval-set-rule=UNION",
-        "--intervals=null",
+        "--intervals=chr1:290-610",
         "--inverted-read-filter=null",
         "--lenient=true",
         "--min-base-quality-score=10",
@@ -7487,7 +7629,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -7521,7 +7664,7 @@
         "--interval-merging-rule": "ALL",
         "--interval-padding": "fixture[0]",
         "--interval-set-rule": "UNION",
-        "--intervals": "fixture[0]",
+        "--intervals": "fixture[1]",
         "--inverted-read-filter": "fixture[0]",
         "--lenient": "true",
         "--min-base-quality-score": "fixture[0]",
@@ -7536,7 +7679,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[3]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -7567,7 +7711,7 @@
         "--interval-merging-rule=ALL",
         "--interval-padding=0",
         "--interval-set-rule=UNION",
-        "--intervals=null",
+        "--intervals=chr1:290-610",
         "--inverted-read-filter=null",
         "--lenient=true",
         "--min-base-quality-score=10",
@@ -7582,7 +7726,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=CONTAINED"
       ]
     },
     {
@@ -7631,7 +7776,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -7677,7 +7823,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -7726,7 +7873,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -7772,7 +7920,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -7821,7 +7970,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -7867,7 +8017,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -7916,7 +8067,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -7962,7 +8114,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -8011,7 +8164,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -8057,7 +8211,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -8106,7 +8261,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -8152,7 +8308,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -8201,7 +8358,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -8247,7 +8405,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -8296,7 +8455,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -8342,7 +8502,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -8391,7 +8552,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -8437,7 +8599,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -8486,7 +8649,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -8532,7 +8696,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -8581,7 +8746,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -8627,7 +8793,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -8676,7 +8843,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -8722,7 +8890,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -8771,7 +8940,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -8817,7 +8987,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -8851,7 +9022,7 @@
         "--interval-merging-rule": "ALL",
         "--interval-padding": "fixture[0]",
         "--interval-set-rule": "UNION",
-        "--intervals": "fixture[0]",
+        "--intervals": "fixture[1]",
         "--inverted-read-filter": "fixture[0]",
         "--lenient": "true",
         "--min-base-quality-score": "fixture[0]",
@@ -8866,7 +9037,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -8897,7 +9069,7 @@
         "--interval-merging-rule=ALL",
         "--interval-padding=0",
         "--interval-set-rule=UNION",
-        "--intervals=null",
+        "--intervals=chr1:290-610",
         "--inverted-read-filter=null",
         "--lenient=true",
         "--min-base-quality-score=10",
@@ -8912,7 +9084,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -8961,7 +9134,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -9007,7 +9181,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -9056,7 +9231,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -9102,7 +9278,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -9151,7 +9328,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -9197,7 +9375,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -9246,7 +9425,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -9292,7 +9472,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -9341,7 +9522,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -9387,7 +9569,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -9436,7 +9619,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -9482,7 +9666,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -9531,7 +9716,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -9577,7 +9763,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -9626,7 +9813,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -9672,7 +9860,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -9721,7 +9910,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -9767,7 +9957,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -9816,7 +10007,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -9862,7 +10054,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -9911,7 +10104,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[1]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -9957,7 +10151,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=ANYWHERE"
       ]
     },
     {
@@ -10006,7 +10201,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -10052,7 +10248,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -10101,7 +10298,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -10147,7 +10345,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -10196,7 +10395,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -10242,7 +10442,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -10291,7 +10492,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -10337,7 +10539,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -10386,7 +10589,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -10432,7 +10636,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -10481,7 +10686,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -10527,7 +10733,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -10576,7 +10783,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -10622,7 +10830,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -10671,7 +10880,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -10717,7 +10927,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -10766,7 +10977,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -10812,7 +11024,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -10861,7 +11074,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -10907,7 +11121,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -10941,7 +11156,7 @@
         "--interval-merging-rule": "ALL",
         "--interval-padding": "fixture[0]",
         "--interval-set-rule": "UNION",
-        "--intervals": "fixture[0]",
+        "--intervals": "fixture[1]",
         "--inverted-read-filter": "fixture[0]",
         "--lenient": "true",
         "--min-base-quality-score": "fixture[0]",
@@ -10956,7 +11171,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -10987,7 +11203,7 @@
         "--interval-merging-rule=ALL",
         "--interval-padding=0",
         "--interval-set-rule=UNION",
-        "--intervals=null",
+        "--intervals=chr1:290-610",
         "--inverted-read-filter=null",
         "--lenient=true",
         "--min-base-quality-score=10",
@@ -11002,7 +11218,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -11051,7 +11268,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -11097,7 +11315,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -11146,7 +11365,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -11192,7 +11412,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -11241,7 +11462,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -11287,7 +11509,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -11336,7 +11559,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -11382,7 +11606,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -11431,7 +11656,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -11477,7 +11703,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -11526,7 +11753,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -11572,7 +11800,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -11621,7 +11850,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -11667,7 +11897,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -11716,7 +11947,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -11762,7 +11994,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -11811,7 +12044,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -11857,7 +12091,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -11906,7 +12141,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -11952,7 +12188,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -11986,7 +12223,7 @@
         "--interval-merging-rule": "ALL",
         "--interval-padding": "fixture[0]",
         "--interval-set-rule": "UNION",
-        "--intervals": "fixture[0]",
+        "--intervals": "fixture[1]",
         "--inverted-read-filter": "fixture[0]",
         "--lenient": "true",
         "--min-base-quality-score": "fixture[0]",
@@ -12001,7 +12238,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -12032,7 +12270,7 @@
         "--interval-merging-rule=ALL",
         "--interval-padding=0",
         "--interval-set-rule=UNION",
-        "--intervals=null",
+        "--intervals=chr1:290-610",
         "--inverted-read-filter=null",
         "--lenient=true",
         "--min-base-quality-score=10",
@@ -12047,7 +12285,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -12096,7 +12335,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -12142,7 +12382,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -12191,7 +12432,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -12237,7 +12479,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -12286,7 +12529,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -12332,7 +12576,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -12381,7 +12626,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -12427,7 +12673,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -12476,7 +12723,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -12522,7 +12770,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -12571,7 +12820,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -12617,7 +12867,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -12666,7 +12917,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -12712,7 +12964,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -12761,7 +13014,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -12807,7 +13061,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -12856,7 +13111,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -12902,7 +13158,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -12951,7 +13208,8 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
-        "--variant": "fixture[0]"
+        "--variant": "fixture[0]",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -12997,7 +13255,8 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
-        "--variant=/work/fixtures/va.vcf"
+        "--variant=/work/fixtures/va.vcf",
+        "--variant-output-filtering=<unset>"
       ]
     }
   ]

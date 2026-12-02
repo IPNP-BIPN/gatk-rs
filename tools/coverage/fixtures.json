@@ -6412,7 +6412,12 @@
       "--input": [],
       "--read-index": [],
       "--sequence-dictionary": [],
-      "--variant-output-filtering": [],
+      "--variant-output-filtering": [
+        "<unset>",
+        "ANYWHERE",
+        "STARTS_IN",
+        "CONTAINED"
+      ],
       "--add-output-vcf-command-line": [
         "false"
       ],
@@ -6437,12 +6442,15 @@
         "held at false: a port limitation. --selectExps and --selectNames carry two paired values and no",
         "null, because a row pairing one with the other's absence measures one IllegalArgumentException on",
         "every such row. ve_strat_noidx.bed is refused at the first eval IntervalStratification queries, and",
-        "ve_cnv.bed is indexed because VariantSummary queries it for a CNV with no comp. --input, --read-",
-        "index, --sequence- dictionary and --variant-output-filtering are held out, as for CombineGVCFs, and",
+        "ve_cnv.bed is indexed because VariantSummary queries it for a CNV with no comp. --input,",
+        "--read-index and --sequence-dictionary are held out, as for CombineGVCFs, and",
         "the writer holds are the ones every variant tool keeps. --ancestral-alignments is absent,",
         "ve_ancestral.fasta (cgv_ref's chr1 with every third base swapped for its transition partner, and",
         "chr2 in lower case) or a file that does not exist: every eval then carries the bases it spans as",
-        "ANCESTRALALLELE, which CountVariants and TiTvVariantEvaluator read."
+        "ANCESTRALALLELE, which CountVariants and TiTvVariantEvaluator read.",
+        "--variant-output-filtering is absent, ANYWHERE, STARTS_IN or CONTAINED. VariantEval writes no VCF,",
+        "so a mode only decides whether a run with no -L or -XL is refused at the end of onStartup, which is",
+        "what its rows measure."
       ],
       "--pedigreeValidationType": [
         "STRICT",
@@ -6589,7 +6597,12 @@
       ],
       "--sequence-dictionary": [],
       "--read-index": [],
-      "--variant-output-filtering": [],
+      "--variant-output-filtering": [
+        "<unset>",
+        "ANYWHERE",
+        "STARTS_IN",
+        "CONTAINED"
+      ],
       "--add-output-vcf-command-line": [
         "false"
       ],
@@ -6630,8 +6643,7 @@
         "the annotation that reads it; --founder-id names a parent. --read-filter-tag-op,",
         "--keep-reverse-strand-only and --dont-require-soft-clips-both-ends belong to filters no row enables, and each is refused without it;",
         "--sequence-dictionary and --read-index are held out, as for the",
-        "other variant walkers that read BAMs. --variant-output-filtering is held out: every mode but",
-        "ANYWHERE needs -L, and was compared by hand.",
+        "other variant walkers that read BAMs.",
         "--add-output-vcf-command-line and --create-output-variant-index are held at FALSE for the",
         "reason every variant writer holds them, and --max-variants-per-shard at 0.",
         "--annotation also names RMSMappingQuality, AllelePseudoDepth, AssemblyComplexity and",
@@ -6641,7 +6653,10 @@
         "one beside its owner: the plugin refuses an annotation's argument when its annotation is not",
         "enabled. The old-RMS flag reaches only finalizeRawData, which this tool never calls, so a row",
         "holding it measures that it is accepted. --read-validation-stringency is SILENT, LENIENT or",
-        "STRICT over va.bam."
+        "STRICT over va.bam.",
+        "--variant-output-filtering is absent, ANYWHERE, STARTS_IN or CONTAINED; the deletions and",
+        "insertions that cross the -L windows' edges are what STARTS_IN and CONTAINED keep or drop. A mode",
+        "with no -L is the refusal GATKTool.onStartup ends with, which a constraint keeps off the rows."
       ]
     },
     "FuncotatorDataSourceDownloader": {
@@ -17462,7 +17477,9 @@
         "are the reference's own, made before the rows (run_array.build_gcnv). GATKTool's startup comes first, and -L there reads",
         "the shards' interval lists for its dictionary. --input-intervals-vcf and --clustered-breakpoints name a file that is",
         "not there, which the script refuses: the composer's joint-calling path is not ported. --reference, --input and the rest",
-        "of the standard arguments are held out: past the import nothing reads them."
+        "of the standard arguments are held out: past the import nothing reads them.",
+        "--variant-output-filtering is absent, ANYWHERE, STARTS_IN or CONTAINED: a mode with no -L is refused at the end of",
+        "onStartup."
       ],
       "$past_the_interpreter": "python",
       "$environment": "tools/python-tools/gcnv_frozen_env.sh",
@@ -17535,7 +17552,12 @@
       "--add-output-vcf-command-line": [
         "false"
       ],
-      "--variant-output-filtering": []
+      "--variant-output-filtering": [
+        "<unset>",
+        "ANYWHERE",
+        "STARTS_IN",
+        "CONTAINED"
+      ]
     },
     "TrainVariantAnnotationsModel": {
       "$why": [
@@ -17578,13 +17600,16 @@
     },
     "ScoreVariantAnnotations": {
       "$why": [
-        "The variants, resources, annotations and modes are ExtractVariantAnnotations': the same walker's onTraversalStart runs,",
-        "with the reserved snp label its refusal. The header goes to a writer nothing closes, and only then the backend. The",
-        "reference runs in the Broad's image, so past the import, and the port there too, through the pinned image's glibc",
-        "($past_the_interpreter); it/both and it/snp then hold scorers the reference trained before the rows",
-        "(run_array.train_scorers), and nothing holds none. PYTHON_SCRIPT runs it/score.py (MakeFixtures) on each side.",
-        "The command line is held off because it records the date. The two thresholds are not varied: their bounds refuse a null",
-        "where the parser reads one, so a row without them would stop before the pass. The dump covers their refusals."
+        "The variants, resources, annotations and modes are ExtractVariantAnnotations': the same walker's",
+        "onTraversalStart runs, with the reserved snp label its refusal. The header goes to a writer nothing",
+        "closes, and only then the backend. The reference runs in the Broad's image, so past the import, and",
+        "the port there too, through the pinned image's glibc ($past_the_interpreter); it/both and it/snp",
+        "then hold scorers the reference trained before the rows (run_array.train_scorers), and nothing holds",
+        "none. PYTHON_SCRIPT runs it/score.py (MakeFixtures) on each side. The command line is held off",
+        "because it records the date. --variant-output-filtering is absent, ANYWHERE, STARTS_IN or CONTAINED:",
+        "the writer drops a record outside -L, while the scores file keeps it. A mode with no -L is a",
+        "constraint's. The two thresholds are 0.5 or 0.99: a threshold with no calibration scores in the",
+        "model files is the refusal, and with them it decides which records are filtered as LOW_SCORE."
       ],
       "$past_the_interpreter": "python",
       "$output_on_failure": true,
@@ -17656,8 +17681,14 @@
         "%.4f",
         "%.2f"
       ],
-      "--snp-calibration-sensitivity-threshold": [],
-      "--indel-calibration-sensitivity-threshold": [],
+      "--snp-calibration-sensitivity-threshold": [
+        "0.5",
+        "0.99"
+      ],
+      "--indel-calibration-sensitivity-threshold": [
+        "0.5",
+        "0.99"
+      ],
       "--ignore-filter": [
         "null",
         "LowQual"
@@ -17683,7 +17714,12 @@
       "--read-index": [],
       "--reference": [],
       "--sequence-dictionary": [],
-      "--variant-output-filtering": []
+      "--variant-output-filtering": [
+        "<unset>",
+        "ANYWHERE",
+        "STARTS_IN",
+        "CONTAINED"
+      ]
     },
     "DetermineGermlineContigPloidy": {
       "$past_the_interpreter": "python",
@@ -21584,6 +21620,46 @@
         "--is-host-aligned": "false"
       },
       "why": "--ignore-alignment-contigs is refused without --is-host-aligned; the filter-ignored-unaligned run of the spark-walkers golden measures that refusal."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--variant-output-filtering": "STARTS_IN",
+        "--intervals": "null"
+      },
+      "why": "A filtering mode with no -L is the refusal GATKTool.onStartup ends with; the pair would measure that rather than the filter."
+    },
+    {
+      "tools": [
+        "VariantAnnotator"
+      ],
+      "forbid": {
+        "--variant-output-filtering": "CONTAINED",
+        "--intervals": "null"
+      },
+      "why": "A filtering mode with no -L is the refusal GATKTool.onStartup ends with; the pair would measure that rather than the filter."
+    },
+    {
+      "tools": [
+        "ScoreVariantAnnotations"
+      ],
+      "forbid": {
+        "--variant-output-filtering": "STARTS_IN",
+        "--intervals": "null"
+      },
+      "why": "A filtering mode with no -L is the refusal GATKTool.onStartup ends with; the pair would measure that rather than the filter."
+    },
+    {
+      "tools": [
+        "ScoreVariantAnnotations"
+      ],
+      "forbid": {
+        "--variant-output-filtering": "CONTAINED",
+        "--intervals": "null"
+      },
+      "why": "A filtering mode with no -L is the refusal GATKTool.onStartup ends with; the pair would measure that rather than the filter."
     }
   ],
   "exclude": {
