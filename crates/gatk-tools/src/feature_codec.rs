@@ -154,3 +154,24 @@ fn end_attribute(info: &str) -> Option<i32> {
         .find_map(|field| field.strip_prefix("END="))
         .and_then(|value| value.parse().ok())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `.vcf.gz` whose first BGZF block is empty: the GZIPInputStream `canDecodeFile` tries reads
+    /// through it to the magic line, where `BlockCompressedInputStream.read` answers the end.
+    #[test]
+    fn the_magic_line_is_found_past_a_leading_empty_block() {
+        use std::io::Write;
+        let mut writer = htsjdk_bgzf::BgzfWriter::new(Vec::new());
+        writer.write_all(b"##fileformat=VCFv4.2\n").unwrap();
+        let mut bytes = htsjdk_bgzf::EMPTY_GZIP_BLOCK.to_vec();
+        bytes.extend(writer.into_inner().unwrap());
+        let directory = tempfile::tempdir().unwrap();
+        // Named so that only the bytes can say it is a VCF.
+        let path = directory.path().join("sites.recal");
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(codec_for(path.to_str().unwrap()), Some(Codec::Vcf));
+    }
+}
