@@ -622,8 +622,8 @@ jobs:
             suites: "genomicsdb-query sv-evidence sv-partitions gcnv-frozen nvscorevariants"
           - group: oracle-backed
             index: "74/74"
-            slug: "vets-isolation-forest"
-            suites: "vets-isolation-forest"
+            slug: "vets-isolation-forest-port-limitations"
+            suites: "vets-isolation-forest port-limitations"
     steps:
       - uses: actions/checkout@v7
 
