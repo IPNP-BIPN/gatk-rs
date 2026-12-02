@@ -25,8 +25,9 @@
       },
       "allowed": {}
     },
-    "crates/gatk-engine/src/gpu/kernels.cu": {
-      "generated_from": "crates/gatk-engine/src/gpu/kernels.metal",
+    "crates/gatk-engine/src/gpu/kernels.ptx": {
+      "compiled_from": "crates/gatk-gpu-kernels/src/lib.rs",
+      "built_by": "tools/gpu/cuda-kernels/build.rs",
       "kernels": {
         "f64_ops": {
           "class": "integer",
