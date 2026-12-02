@@ -162,7 +162,12 @@ pub(super) fn write_reads(
         )?
         .into()
     } else if output.ends_with(".sam") {
-        let (header, records) = decode_bam(bam)?;
+        let (mut header, records) = decode_bam(bam)?;
+        // `SAMTextHeaderCodec.encode(.., false)`: the text writer prints the current version.
+        header.attributes.set(
+            htsjdk_bam::header::VERSION_TAG,
+            htsjdk_bam::header::CURRENT_VERSION,
+        );
         let text = htsjdk_bam::sam_file::write_sam(&header, &records).ok_or_else(|| {
             Thrown::non_user(PORT_FAILURE, format!("could not write {output} as SAM"))
         })?;
