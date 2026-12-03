@@ -1819,8 +1819,10 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
     // `HaplotypeCallerEngine.makeVCFWriter`, which never allows a key the header lacks.
     let text = write_vcf_strict_or_lenient(false, &vcf_header, &written)?;
     if spark {
-        // A task that fails writes nothing the job commits.
+        // A task that fails writes nothing the job commits; Disq's parts directory, which the
+        // Hadoop job created and `abortJob` emptied, stays.
         if let Some(failure) = failure {
+            let _ = std::fs::create_dir_all(format!("{output}.parts"));
             return Err(failure);
         }
         if output.ends_with(".bcf") || output.ends_with(".bcf.gz") {
