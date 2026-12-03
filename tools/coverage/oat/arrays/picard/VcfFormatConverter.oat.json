@@ -1,0 +1,50 @@
+{
+ "base": [
+  "--COMPRESSION_LEVEL=2",
+  "--CREATE_INDEX=true",
+  "--CREATE_MD5_FILE=true",
+  "--INPUT=/work/fixtures/picard/unsorted_indexed.vcf",
+  "--OUTPUT=/work/out/output.vcf",
+  "--REQUIRE_INDEX=true",
+  "--TMP_DIR=/work/tmp2",
+  "--USE_JDK_DEFLATER=false",
+  "--VALIDATION_STRINGENCY=STRICT",
+  "--REFERENCE_SEQUENCE=/work/fixtures/picard/ref.fasta"
+ ],
+ "definitions": 18,
+ "tool": "VcfFormatConverter",
+ "unverifiable": {
+  "--REFERENCE_SEQUENCE": "no value other than the base's",
+  "--arguments_file": "covered elsewhere: the barclay-arguments-file suite expands it",
+  "--help": "covered elsewhere: prints the usage, which the usage-text golden measures",
+  "--version": "covered elsewhere: prints the version, which the usage-text golden measures"
+ },
+ "rows": [
+  {"add": [], "against": 0, "argument": null, "class": "base", "remove": [], "row": 0, "value": null},
+  {"add": ["--INPUT=/work/fixtures/picard/variants.vcf"], "against": 0, "argument": "--INPUT", "class": "fixture", "remove": ["--INPUT"], "row": 1, "value": "/work/fixtures/picard/variants.vcf"},
+  {"add": ["--INPUT=/work/fixtures/picard/gather_1.vcf.gz"], "against": 0, "argument": "--INPUT", "class": "fixture", "remove": ["--INPUT"], "row": 2, "value": "/work/fixtures/picard/gather_1.vcf.gz"},
+  {"add": ["--INPUT=/work/fixtures/picard/vcf_no_contigs.vcf"], "against": 0, "argument": "--INPUT", "class": "fixture", "remove": ["--INPUT"], "row": 3, "value": "/work/fixtures/picard/vcf_no_contigs.vcf"},
+  {"add": ["--INPUT=/work/fixtures/picard/gather_1.vcf"], "against": 0, "argument": "--INPUT", "class": "fixture", "remove": ["--INPUT"], "row": 4, "value": "/work/fixtures/picard/gather_1.vcf"},
+  {"add": ["--OUTPUT=/work/out/output.vcf.gz"], "against": 0, "argument": "--OUTPUT", "class": "fixture", "remove": ["--OUTPUT"], "row": 5, "value": "/work/out/output.vcf.gz"},
+  {"add": ["--OUTPUT=/work/out/output.txt"], "against": 0, "argument": "--OUTPUT", "class": "fixture", "remove": ["--OUTPUT"], "row": 6, "value": "/work/out/output.txt"},
+  {"add": ["--REQUIRE_INDEX=false"], "against": 0, "argument": "--REQUIRE_INDEX", "class": "flag", "remove": ["--REQUIRE_INDEX"], "row": 7, "value": "false"},
+  {"add": ["--TMP_DIR=/work/tmp"], "against": 0, "argument": "--TMP_DIR", "class": "fixture", "remove": ["--TMP_DIR"], "row": 8, "value": "/work/tmp"},
+  {"add": ["--TMP_DIR=/work/tmp"], "against": 0, "argument": "--TMP_DIR", "class": "one-more", "remove": [], "row": 9, "value": "/work/tmp"},
+  {"add": ["--VERBOSITY=ERROR"], "against": 0, "argument": "--VERBOSITY", "class": "enum", "remove": ["--VERBOSITY"], "row": 10, "value": "ERROR"},
+  {"add": ["--VERBOSITY=WARNING"], "against": 0, "argument": "--VERBOSITY", "class": "enum", "remove": ["--VERBOSITY"], "row": 11, "value": "WARNING"},
+  {"add": ["--VERBOSITY=DEBUG"], "against": 0, "argument": "--VERBOSITY", "class": "enum", "remove": ["--VERBOSITY"], "row": 12, "value": "DEBUG"},
+  {"add": ["--QUIET=true"], "against": 0, "argument": "--QUIET", "class": "flag", "remove": ["--QUIET"], "row": 13, "value": "true"},
+  {"add": ["--VALIDATION_STRINGENCY=LENIENT"], "against": 0, "argument": "--VALIDATION_STRINGENCY", "class": "enum", "remove": ["--VALIDATION_STRINGENCY"], "row": 14, "value": "LENIENT"},
+  {"add": ["--VALIDATION_STRINGENCY=SILENT"], "against": 0, "argument": "--VALIDATION_STRINGENCY", "class": "enum", "remove": ["--VALIDATION_STRINGENCY"], "row": 15, "value": "SILENT"},
+  {"add": ["--COMPRESSION_LEVEL=5"], "against": 0, "argument": "--COMPRESSION_LEVEL", "class": "fixture", "remove": ["--COMPRESSION_LEVEL"], "row": 16, "value": "5"},
+  {"add": ["--COMPRESSION_LEVEL=4"], "against": 0, "argument": "--COMPRESSION_LEVEL", "class": "probe", "remove": ["--COMPRESSION_LEVEL"], "row": 17, "value": "4"},
+  {"add": ["--COMPRESSION_LEVEL=6"], "against": 0, "argument": "--COMPRESSION_LEVEL", "class": "probe", "remove": ["--COMPRESSION_LEVEL"], "row": 18, "value": "6"},
+  {"add": ["--MAX_RECORDS_IN_RAM=499999"], "against": 0, "argument": "--MAX_RECORDS_IN_RAM", "class": "probe", "remove": ["--MAX_RECORDS_IN_RAM"], "row": 19, "value": "499999"},
+  {"add": ["--MAX_RECORDS_IN_RAM=500001"], "against": 0, "argument": "--MAX_RECORDS_IN_RAM", "class": "probe", "remove": ["--MAX_RECORDS_IN_RAM"], "row": 20, "value": "500001"},
+  {"add": ["--CREATE_INDEX=false"], "against": 0, "argument": "--CREATE_INDEX", "class": "flag", "remove": ["--CREATE_INDEX"], "row": 21, "value": "false"},
+  {"add": ["--CREATE_MD5_FILE=false"], "against": 0, "argument": "--CREATE_MD5_FILE", "class": "flag", "remove": ["--CREATE_MD5_FILE"], "row": 22, "value": "false"},
+  {"add": ["--showHidden=true"], "against": 0, "argument": "--showHidden", "class": "flag", "remove": ["--showHidden"], "row": 23, "value": "true"},
+  {"add": ["--USE_JDK_DEFLATER=true"], "against": 0, "argument": "--USE_JDK_DEFLATER", "class": "flag", "remove": ["--USE_JDK_DEFLATER"], "row": 24, "value": "true"},
+  {"add": ["--USE_JDK_INFLATER=true"], "against": 0, "argument": "--USE_JDK_INFLATER", "class": "flag", "remove": ["--USE_JDK_INFLATER"], "row": 25, "value": "true"}
+ ]
+}

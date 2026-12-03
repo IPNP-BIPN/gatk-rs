@@ -1112,14 +1112,23 @@ def main(argv):
         "--fixtures-dir",
         help="a corpus MakeFixtures.java already built, to run against instead of building one",
     )
+    parser.add_argument(
+        "--array",
+        help="run this array file instead of the tool's t-wise one; a one-argument-at-a-time "
+        "sweep (oat.py) is expanded from its base first",
+    )
     options = parser.parse_args(argv)
     global FIXTURES_DIR
     FIXTURES_DIR = options.fixtures_dir
 
-    array_path = array_file(options.tool, options.t)
+    array_path = Path(options.array) if options.array else array_file(options.tool, options.t)
     if array_path is None:
         raise SystemExit(f"no array for {options.tool}; generate it with covering.py")
     array = json.loads(array_path.read_text())
+    if "base" in array:
+        import oat
+
+        array = oat.expanded(array)
     held = array.get("excluded", [])
 
     # `ignore_cleanup_errors` is not enough on its own and is kept for the rest: what a tool whose

@@ -1,0 +1,49 @@
+{
+ "base": [
+  "--CREATE_INDEX=true",
+  "--CREATE_MD5_FILE=false",
+  "--VALIDATION_STRINGENCY=LENIENT",
+  "--output=/work/out/quals2.txt",
+  "--reference=/work/fixtures/other.fasta",
+  "--round-down-quantized=false",
+  "--static-quantized-quals=30",
+  "--throw-on-diff=false",
+  "--tmp-dir=/work/tmp2",
+  "--use-jdk-deflater=false"
+ ],
+ "definitions": 22,
+ "tool": "CompareBaseQualities",
+ "unverifiable": {
+  "--arguments_file": "covered elsewhere: the barclay-arguments-file suite expands it",
+  "--gatk-config-file": "path with no fixture: a configuration file the corpus does not carry",
+  "--gcs-max-retries": "external service: needs a Google Cloud Storage bucket",
+  "--gcs-project-for-requester-pays": "external service: needs a Google Cloud Storage bucket",
+  "--help": "covered elsewhere: prints the usage, which the usage-text golden measures",
+  "--version": "covered elsewhere: prints the version, which the usage-text golden measures"
+ },
+ "rows": [
+  {"add": [], "against": 0, "argument": null, "class": "base", "remove": [], "row": 0, "value": null},
+  {"add": ["--output=/work/out/quals.txt"], "against": 0, "argument": "--output", "class": "fixture", "remove": ["--output"], "row": 1, "value": "/work/out/quals.txt"},
+  {"add": ["--throw-on-diff=true"], "against": 0, "argument": "--throw-on-diff", "class": "flag", "remove": ["--throw-on-diff"], "row": 2, "value": "true"},
+  {"add": ["--static-quantized-quals=10"], "against": 0, "argument": "--static-quantized-quals", "class": "fixture", "remove": ["--static-quantized-quals"], "row": 3, "value": "10"},
+  {"add": ["--static-quantized-quals=10"], "against": 0, "argument": "--static-quantized-quals", "class": "one-more", "remove": [], "row": 4, "value": "10"},
+  {"add": ["--round-down-quantized=true"], "against": 0, "argument": "--round-down-quantized", "class": "flag", "remove": ["--round-down-quantized"], "row": 5, "value": "true"},
+  {"add": ["--VALIDATION_STRINGENCY=STRICT"], "against": 0, "argument": "--VALIDATION_STRINGENCY", "class": "enum", "remove": ["--VALIDATION_STRINGENCY"], "row": 6, "value": "STRICT"},
+  {"add": ["--VALIDATION_STRINGENCY=SILENT"], "against": 0, "argument": "--VALIDATION_STRINGENCY", "class": "enum", "remove": ["--VALIDATION_STRINGENCY"], "row": 7, "value": "SILENT"},
+  {"add": ["--COMPRESSION_LEVEL=4"], "against": 0, "argument": "--COMPRESSION_LEVEL", "class": "probe", "remove": ["--COMPRESSION_LEVEL"], "row": 8, "value": "4"},
+  {"add": ["--COMPRESSION_LEVEL=6"], "against": 0, "argument": "--COMPRESSION_LEVEL", "class": "probe", "remove": ["--COMPRESSION_LEVEL"], "row": 9, "value": "6"},
+  {"add": ["--MAX_RECORDS_IN_RAM=499999"], "against": 0, "argument": "--MAX_RECORDS_IN_RAM", "class": "probe", "remove": ["--MAX_RECORDS_IN_RAM"], "row": 10, "value": "499999"},
+  {"add": ["--MAX_RECORDS_IN_RAM=500001"], "against": 0, "argument": "--MAX_RECORDS_IN_RAM", "class": "probe", "remove": ["--MAX_RECORDS_IN_RAM"], "row": 11, "value": "500001"},
+  {"add": ["--CREATE_INDEX=false"], "against": 0, "argument": "--CREATE_INDEX", "class": "flag", "remove": ["--CREATE_INDEX"], "row": 12, "value": "false"},
+  {"add": ["--CREATE_MD5_FILE=true"], "against": 0, "argument": "--CREATE_MD5_FILE", "class": "flag", "remove": ["--CREATE_MD5_FILE"], "row": 13, "value": "true"},
+  {"add": ["--reference=/work/fixtures/reference.fasta"], "against": 0, "argument": "--reference", "class": "fixture", "remove": ["--reference"], "row": 14, "value": "/work/fixtures/reference.fasta"},
+  {"add": ["--tmp-dir=/work/tmp"], "against": 0, "argument": "--tmp-dir", "class": "fixture", "remove": ["--tmp-dir"], "row": 15, "value": "/work/tmp"},
+  {"add": ["--showHidden=true"], "against": 0, "argument": "--showHidden", "class": "flag", "remove": ["--showHidden"], "row": 16, "value": "true"},
+  {"add": ["--verbosity=ERROR"], "against": 0, "argument": "--verbosity", "class": "enum", "remove": ["--verbosity"], "row": 17, "value": "ERROR"},
+  {"add": ["--verbosity=WARNING"], "against": 0, "argument": "--verbosity", "class": "enum", "remove": ["--verbosity"], "row": 18, "value": "WARNING"},
+  {"add": ["--verbosity=DEBUG"], "against": 0, "argument": "--verbosity", "class": "enum", "remove": ["--verbosity"], "row": 19, "value": "DEBUG"},
+  {"add": ["--QUIET=true"], "against": 0, "argument": "--QUIET", "class": "flag", "remove": ["--QUIET"], "row": 20, "value": "true"},
+  {"add": ["--use-jdk-deflater=true"], "against": 0, "argument": "--use-jdk-deflater", "class": "flag", "remove": ["--use-jdk-deflater"], "row": 21, "value": "true"},
+  {"add": ["--use-jdk-inflater=true"], "against": 0, "argument": "--use-jdk-inflater", "class": "flag", "remove": ["--use-jdk-inflater"], "row": 22, "value": "true"}
+ ]
+}
