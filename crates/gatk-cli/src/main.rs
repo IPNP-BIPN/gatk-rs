@@ -7,6 +7,7 @@ use std::io::Write;
 
 // mimalloc: on chr20 MarkDuplicatesSpark at local[4], 17% fewer instructions and 16% less peak RSS
 // than the system allocator.
+#[cfg(feature = "mimalloc")]
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 

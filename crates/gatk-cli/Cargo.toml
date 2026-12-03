@@ -11,6 +11,12 @@ repository.workspace = true
 name = "gatk"
 path = "src/main.rs"
 
+[features]
+# mimalloc as the global allocator (see main.rs); on by default, `--no-default-features` builds
+# the binary with the system allocator to measure against it.
+default = ["mimalloc"]
+mimalloc = ["dep:mimalloc"]
+
 [dependencies]
 jmath.workspace = true
 gatk-annotation = { path = "../gatk-annotation" }
@@ -38,7 +44,7 @@ sha2.workspace = true
 # The local shuffle's blocks, compressed as Spark compresses its shuffle files.
 zstd = "0.13"
 # The binary's allocator (see main.rs).
-mimalloc = { version = "0.1.52", default-features = false }
+mimalloc = { version = "0.1.52", default-features = false, optional = true }
 # HtsgetReader's client: the server is always asked over TLS, and its certificate is checked against
 # the machine's own roots, as the JDK checks it against its own.
 ureq = { version = "2", default-features = false, features = ["tls", "native-certs"] }
