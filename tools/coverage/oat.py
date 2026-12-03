@@ -501,15 +501,19 @@ def run(options):
     bases = json.loads(BASES.read_text())["bases"]
     jobs = []
     for tool in options.tool:
-        oat = json.loads(array_path(tool, bases[tool].get("picard", False)).read_text())
+        picard = bases[tool].get("picard", False)
+        oat = json.loads(array_path(tool, picard).read_text())
+        # Picard's UpdateVcfSequenceDictionary and GATK's UpdateVCFSequenceDictionary differ only
+        # by case, one file on a case-insensitive disk; measure reads the tool from the corpus.
+        stem = f"picard.{tool}" if picard else tool
         rows = oat["rows"]
         if options.rows:
-            wanted = {int(r) for r in options.rows.split(",")}
+            wanted = {int(r) for r in options.rows.split(",")} & set(range(len(rows)))
             wanted |= {rows[r]["against"] for r in wanted} | {0}
             rows = [r for r in rows if r["row"] in wanted]
         for k in range(options.split):
             part = [r for i, r in enumerate(rows) if i % options.split == k]
-            name = f"{tool}.{k}" if options.split > 1 else tool
+            name = f"{stem}.{k}" if options.split > 1 else stem
             path = out / "split" / f"{name}.oat.json"
             path.write_text(json.dumps({**oat, "rows": part}))
             jobs.append((tool, name, path))
@@ -519,6 +523,8 @@ def run(options):
     sys.path.insert(0, str(RUNNER.parent))
     import run_array
 
+    for tool in options.tool:
+        run_array.check_platform(tool)
     fixtures = Path(options.fixtures_dir)
     if any(run_array.past_the_interpreter(t) == "python" for t in options.tool):
         run_array.train_scorers(fixtures)
