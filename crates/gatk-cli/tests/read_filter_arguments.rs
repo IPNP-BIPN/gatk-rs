@@ -171,6 +171,24 @@ fn every_tool_that_takes_read_filters_parses_every_filters_arguments() {
     assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
 }
 
+/// The inverted cases GATK does not count: a filter that reads the header, inverted, never gets
+/// one. `ReadFilterNegate` does not override `setHeader`, so `fromList`'s `f.setHeader(samHeader)`
+/// reaches the wrapper and not the filter, and the oracle exits 3 with a `NullPointerException`
+/// at the first read that consults it ("Cannot invoke ... because \"header\" is null"). The port
+/// hands every filter the header and counts, and its filters cannot throw mid-traversal: an open
+/// divergence, measured and left to a decision, not asserted here.
+const INVERTED_WITHOUT_A_HEADER: &[&str] = &[
+    "AlignmentAgreesWithHeaderReadFilter",
+    "IntervalOverlapReadFilter --keep-intervals chr1:1-1000",
+    "LibraryReadFilter --library lib1",
+    "PlatformReadFilter --platform-filter-name ILLUMINA",
+    "PlatformUnitReadFilter --black-listed-lanes unit-rg1",
+    "ReadGroupBlackListReadFilter --read-group-black-list RG:rg1",
+    "ReadGroupHasFlowOrderReadFilter",
+    "SampleReadFilter --sample sample1",
+    "WellformedFlowBasedReadFilter",
+];
+
 /// `--inverted-read-filter` takes the filter's own arguments as `--read-filter` does.
 ///
 /// `GATKReadFilterPluginDescriptor.isDependentArgumentAllowed` asks
@@ -181,7 +199,11 @@ fn every_tool_that_takes_read_filters_parses_every_filters_arguments() {
 ///
 /// The answer comes from the golden itself: `ReadFilterNegate` is `!test`, and no record of the
 /// corpus throws, so with a filter inverted CountReads counts what the tool's own default filter
-/// keeps (the golden's `AllowAllReadsReadFilter` case) less what the same case kept.
+/// keeps (the golden's `AllowAllReadsReadFilter` case) less what the same case kept. All sixty
+/// cases were also run inverted on the 4.7.0.0 oracle (`gatk-rs-oracle-arm64:4.7.0.0`) and count
+/// exactly that.
+///
+/// Except the cases of [`INVERTED_WITHOUT_A_HEADER`], where the oracle exits 3 instead.
 #[test]
 fn every_inverted_filter_counts_what_its_case_drops() {
     let text = golden();
@@ -201,7 +223,10 @@ fn every_inverted_filter_counts_what_its_case_drops() {
         let Ok(kept) = answer.parse::<u64>() else {
             continue;
         };
-        if NOT_PORTED.contains(&filter.as_str()) || defaults.contains(&filter.as_str()) {
+        if NOT_PORTED.contains(&filter.as_str())
+            || defaults.contains(&filter.as_str())
+            || INVERTED_WITHOUT_A_HEADER.contains(&args[1..].join(" ").as_str())
+        {
             continue;
         }
         assert_eq!(args[0], "--read-filter", "{filter}");
@@ -219,7 +244,7 @@ fn every_inverted_filter_counts_what_its_case_drops() {
         }
         checked += 1;
     }
-    assert!(checked > 60, "only {checked} cases checked");
+    assert!(checked >= 60, "only {checked} cases checked");
     assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
 }
 
