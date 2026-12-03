@@ -16,9 +16,11 @@
 //!  * **the order of the inputs**, which decides who keeps an id;
 //!  * **the refusal** of a program whose `PP` names no program;
 //!  * **PrintReads and ApplyBQSR** over the same merge, each through its own writer;
-//!  * **and a `--read-index` that belongs to another BAM**, through HaplotypeCaller: the chr2 shard
+//!  * **a `--read-index` that belongs to another BAM**, through HaplotypeCaller: the chr2 shard
 //!    seeks into the first record's qualities, and htsjdk's `BinaryCodec` refuses the length it
-//!    reads there as `RuntimeEOFException`, not as a user error.
+//!    reads there as `RuntimeEOFException`, not as a user error;
+//!  * **and CollectAllelicCounts' one sample**: the merged read groups name two, which
+//!    `MetadataUtils.readSampleName` refuses.
 
 use gatk_corpus as corpus;
 
@@ -38,6 +40,36 @@ fn section(text: &str, kind: &str, name: &str) -> String {
         text.lines()
             .find_map(|line| line.strip_prefix(&format!("{kind}\t{name}=")))
             .unwrap_or_else(|| panic!("the golden carries {kind}/{name}")),
+    )
+}
+
+/// The files the dump ran its foreign-index case on, byte for byte, into `dir`.
+fn write_dump_files(text: &str, dir: &std::path::Path) {
+    for name in [
+        "own.bam",
+        "other.bai",
+        "reference.fasta",
+        "reference.fasta.fai",
+        "reference.dict",
+    ] {
+        let encoded = text
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("file\t{name}=")))
+            .unwrap_or_else(|| panic!("the golden carries {name}"));
+        std::fs::write(dir.join(name), corpus::decode_base64(encoded)).expect("a file");
+    }
+}
+
+/// The reference's refusal of a case, its class and its message with the directory put back.
+fn refusal(text: &str, case: &str, dir: &std::path::Path) -> String {
+    let refusal = text
+        .lines()
+        .find_map(|line| line.strip_prefix(&format!("error\t{case}\t")))
+        .unwrap_or_else(|| panic!("the reference's refusal of {case}"));
+    let (class, message) = refusal.split_once(':').expect("a class and a message");
+    format!(
+        "{class}: {}",
+        message.replace("<dir>", &dir.to_string_lossy())
     )
 }
 
@@ -140,6 +172,24 @@ fn several_inputs_merge_as_the_reference_merges_them() {
             .replace(&shown, "<dir>");
         assert_eq!(sam, section(&text, "out", case), "{case}");
     }
+    // CollectAllelicCounts' `onTraversalStart` wants one sample; the merged read groups name two.
+    write_dump_files(&text, &dir);
+    let outcome = gatk_cli::run(&[
+        "CollectAllelicCounts".to_string(),
+        "--input".to_string(),
+        a.clone(),
+        "--input".to_string(),
+        b.clone(),
+        "-R".to_string(),
+        dir.join("reference.fasta").to_string_lossy().to_string(),
+        "-L".to_string(),
+        "chr1:100-200".to_string(),
+        "-O".to_string(),
+        dir.join("out-allelic-ab.tsv").to_string_lossy().to_string(),
+    ]);
+    assert_eq!(outcome.status, 3, "allelic-ab: {}", outcome.stderr);
+    let expected = refusal(&text, "allelic-ab", &dir);
+    assert!(outcome.stderr.contains(&expected), "{}", outcome.stderr);
     for (case, extra) in [("ab", &[][..]), ("ab-interval", &interval[..])] {
         let mut args = vec!["CountReads".to_string()];
         for input in [&a, &b] {
@@ -169,19 +219,7 @@ fn another_bams_index_is_read_through_as_htsjdk_reads_it() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     // The dump's own bytes: where the other BAM's chunks land depends on them.
-    for name in [
-        "own.bam",
-        "other.bai",
-        "reference.fasta",
-        "reference.fasta.fai",
-        "reference.dict",
-    ] {
-        let encoded = text
-            .lines()
-            .find_map(|line| line.strip_prefix(&format!("file\t{name}=")))
-            .unwrap_or_else(|| panic!("the golden carries {name}"));
-        std::fs::write(dir.join(name), corpus::decode_base64(encoded)).expect("a file");
-    }
+    write_dump_files(&text, &dir);
     let path = |name: &str| dir.join(name).to_string_lossy().to_string();
     let outcome = gatk_cli::run(&[
         "HaplotypeCaller".to_string(),
@@ -194,17 +232,8 @@ fn another_bams_index_is_read_through_as_htsjdk_reads_it() {
         "-O".to_string(),
         path("foreign.vcf"),
     ]);
-    let refusal = text
-        .lines()
-        .find_map(|line| line.strip_prefix("error\thc-foreign-index\t"))
-        .expect("the reference's refusal");
-    let (class, message) = refusal.split_once(':').expect("a class and a message");
-    let message = message.replace("<dir>", &dir.to_string_lossy());
     // A non-user exception: its class printed, and status 3 rather than a user error's 2.
     assert_eq!(outcome.status, 3, "{}", outcome.stderr);
-    assert!(
-        outcome.stderr.contains(&format!("{class}: {message}")),
-        "{}",
-        outcome.stderr
-    );
+    let expected = refusal(&text, "hc-foreign-index", &dir);
+    assert!(outcome.stderr.contains(&expected), "{}", outcome.stderr);
 }

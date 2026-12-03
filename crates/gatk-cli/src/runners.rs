@@ -6284,13 +6284,9 @@ pub fn collect_allelic_counts(parser: &Parser) -> Outcome {
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
 
-    // `ReadUtils.getSamplesFromHeader(...)`: the SM of the first read group, which is the column
-    // name the table carries.
-    let sample = header
-        .read_groups
-        .iter()
-        .find_map(|group| group.attributes.get("SM").map(str::to_string))
-        .unwrap_or_default();
+    // `onTraversalStart`'s `MetadataUtils.fromHeader`: the one sample the read groups name, or a
+    // refusal, which more than one --input with different samples reaches.
+    let sample = sample_name(&header)?;
 
     let filter = read_filter(parser, &filters, &header)?;
     let options = gatk_tools::locus_walker::Options {

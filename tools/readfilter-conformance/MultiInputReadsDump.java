@@ -22,7 +22,8 @@
  * their header, so the other's chunks land in this one's record block, and the chr2 shard's seek
  * lands inside this one's first record, in its qualities, whose four bytes read as a length of 296
  * with fewer left in the file. htsjdk's BinaryCodec refuses that read with RuntimeEOFException. The
- * files it ran on are printed whole, so the port reads the same bytes.
+ * files it ran on are printed whole, so the port reads the same bytes. CollectAllelicCounts over
+ * the two inputs, whose merged read groups name two samples, is refused by MetadataUtils.
  *
  * Output:
  *
@@ -39,6 +40,7 @@
 import org.broadinstitute.hellbender.tools.ClipReads;
 import org.broadinstitute.hellbender.tools.CountReads;
 import org.broadinstitute.hellbender.tools.PrintReads;
+import org.broadinstitute.hellbender.tools.copynumber.CollectAllelicCounts;
 import org.broadinstitute.hellbender.tools.walkers.bqsr.ApplyBQSR;
 import org.broadinstitute.hellbender.tools.walkers.haplotypecaller.HaplotypeCaller;
 
@@ -116,6 +118,7 @@ public class MultiInputReadsDump {
         write(dir, "bqsr-ab", new ApplyBQSR(), List.of(bamA, bamB), List.of("--bqsr-recal-file", recal.toString()));
 
         foreignIndex(dir);
+        allelic(dir, "allelic-ab", List.of(bamA, bamB));
     }
 
     /**
@@ -166,6 +169,22 @@ public class MultiInputReadsDump {
             System.out.printf("out\t%s=%s%n", "hc-foreign-index", "no refusal");
         } catch (final Exception | AssertionError e) {
             error(dir, "hc-foreign-index", e);
+        }
+    }
+
+    /**
+     * CollectAllelicCounts over the two merged inputs, against foreignIndex's reference: its
+     * onTraversalStart asks MetadataUtils for THE sample, and the merged read groups name two.
+     */
+    static void allelic(final Path dir, final String label, final List<Path> bams) {
+        final List<String> argv = inputs(bams);
+        argv.addAll(List.of("-R", dir.resolve("reference.fasta").toString(), "-L", "chr1:100-200",
+                "-O", dir.resolve("out-" + label + ".tsv").toString()));
+        try {
+            new CollectAllelicCounts().instanceMain(argv.toArray(new String[0]));
+            System.out.printf("out\t%s=%s%n", label, "no refusal");
+        } catch (final Exception | AssertionError e) {
+            error(dir, label, e);
         }
     }
 
