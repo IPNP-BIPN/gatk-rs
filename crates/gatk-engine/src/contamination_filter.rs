@@ -98,6 +98,8 @@ pub enum ContaminationError {
 }
 
 impl ContaminationError {
+    /// The Java exception class the reference would throw, which the runner prints in front of
+    /// the message: neither refusal is a `UserException`, so both end the run as a bug would.
     pub fn class(&self) -> &'static str {
         match self {
             ContaminationError::IndexOutOfRange { .. } => {
@@ -107,6 +109,8 @@ impl ContaminationError {
         }
     }
 
+    /// The exception's message. The index form is the JVM's own wording for an array read past
+    /// its end, since the reference never catches it.
     pub fn message(&self) -> String {
         match self {
             ContaminationError::IndexOutOfRange { index, length } => {
@@ -117,6 +121,8 @@ impl ContaminationError {
     }
 }
 
+/// Lets `?` hand a `logSumExp` failure up as this filter's own error, as the Java exception
+/// propagates out of `calculateErrorProbabilityForAlleles` unchanged.
 impl From<NonFiniteSum> for ContaminationError {
     fn from(error: NonFiniteSum) -> Self {
         ContaminationError::NonFiniteSum(error)

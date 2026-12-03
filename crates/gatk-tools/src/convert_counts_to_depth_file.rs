@@ -140,6 +140,8 @@ fn decode(line: &str) -> Result<SimpleCount, Refused> {
             fields.pop();
         }
     }
+    // `split[index]`: a missing field is the JVM's own array exception, which the codec's
+    // `catch (NumberFormatException e)` does not catch, so it is not a `UserException`.
     let field = |index: usize| {
         fields.get(index).copied().ok_or_else(|| Refused {
             java_class: "java.lang.ArrayIndexOutOfBoundsException",
@@ -147,6 +149,8 @@ fn decode(line: &str) -> Result<SimpleCount, Refused> {
             user: false,
         })
     };
+    // `Integer.parseInt(split[index])`, whose `NumberFormatException` the codec turns into
+    // `MalformedFile`, quoting the whole line rather than the field.
     let number = |index: usize| -> Result<i32, Refused> {
         field(index)?.parse().map_err(|_| Refused {
             java_class: "org.broadinstitute.hellbender.exceptions.UserException$MalformedFile",
@@ -156,6 +160,8 @@ fn decode(line: &str) -> Result<SimpleCount, Refused> {
             user: true,
         })
     };
+    // `new SimpleInterval(split[0], start, end)` validates before the count is parsed, so an
+    // invalid interval is refused even when the count would not parse.
     let contig = field(0)?;
     let (start, end) = (number(1)?, number(2)?);
     if start <= 0 || end < start {
@@ -180,6 +186,9 @@ fn decode(line: &str) -> Result<SimpleCount, Refused> {
 pub fn read_counts(text: &str) -> Result<Counts, HeaderError> {
     let mut lines = text.lines();
     let mut sam = String::new();
+    // `readActualHeader`'s loop: every leading `@` line is the SAM header; the first other line
+    // must be the column header, and there must have been at least one `@` line before it.
+    // `by_ref()` borrows the iterator, so the record loop below resumes after the column header.
     for line in lines.by_ref() {
         if line.starts_with('@') {
             sam.push_str(line);
@@ -208,6 +217,7 @@ pub fn read_counts(text: &str) -> Result<Counts, HeaderError> {
     };
     let mut records = Vec::new();
     for line in lines {
+        // `decode` returns null for a comment or a repeated column header, which Tribble skips.
         if line.starts_with('@') || line.starts_with(COLUMN_HEADER) {
             continue;
         }
@@ -243,6 +253,7 @@ pub enum OutputError {
     WrongOutputType { uri: String },
 }
 
+/// Both are `UserException`s, so the run ends at status two with the decorated message.
 impl OutputError {
     /// The exception class the reference throws.
     pub fn java_class(&self) -> &'static str {

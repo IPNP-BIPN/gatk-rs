@@ -111,6 +111,8 @@ pub enum FinalizeError {
     IndexOutOfBounds,
 }
 
+/// Lets `?` hand a clipping refusal up as this function's error, as the reference's exception
+/// leaves `ReadClipper` and `finalizeRegion` alike.
 impl From<ClipError> for FinalizeError {
     fn from(e: ClipError) -> Self {
         FinalizeError::Clip(e)
@@ -143,11 +145,13 @@ pub fn finalize_region(
     if region.is_finalized() {
         return Ok(());
     }
+    // `minTailQualityToUse`: error correction raises the tail threshold to the engine's constant.
     let min_tail_quality = if arguments.error_correct_reads {
         MIN_TAIL_QUALITY_WITH_ERROR_CORRECTION
     } else {
         arguments.min_tail_quality
     };
+    // `softClipLowQualEnds` or `hardClipLowQualEnds`: the same clip, kept as soft or hard.
     let tail = if arguments.soft_clip_low_quality_ends {
         ClippingRepresentation::SoftclipBases
     } else {
@@ -170,6 +174,10 @@ pub fn finalize_region(
             )?;
             Ok::<_, ClipError>(changed(low).unwrap_or_else(|| soft.into_owned()))
         });
+        // `readTemp`, the Java's ternary: soft clips are hard clipped away unless they may be
+        // used and the fragment size is trusted (or the check is overridden), in which case they
+        // are reverted to aligned bases. `changed(..).unwrap_or(original)` keeps the read itself
+        // when the clip left it as it was.
         let unclipped = if arguments.dont_use_soft_clipped_bases
             || !(arguments.override_softclip_fragment_check
                 || read_utils::has_well_defined_fragment_size(&original))
@@ -194,6 +202,8 @@ pub fn finalize_region(
             tail,
         )?)
         .unwrap_or(unclipped);
+        // `HardClipAndPossiblyAddToCollection(region, readsToUse, ..)`: `None` is a read that is
+        // unmapped or has nothing left in the padded span, which the reference does not add.
         if let Some(kept) = hard_clip_and_possibly_keep(region, read, header)? {
             reads_to_use.push(kept);
         }
@@ -203,6 +213,8 @@ pub fn finalize_region(
             }
         }
     }
+    // `ReadCoordinateComparator`; `sort_by` is stable, as Java's `List.sort` is, so reads that
+    // compare equal keep the region's order.
     reads_to_use.sort_by(read_utils::compare_read_coordinate);
     hard_clipped_reads_to_use.sort_by(read_utils::compare_read_coordinate);
     if arguments.correct_overlapping_base_qualities {

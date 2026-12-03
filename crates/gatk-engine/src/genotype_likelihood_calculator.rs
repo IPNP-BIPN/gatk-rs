@@ -167,7 +167,10 @@ pub fn compute_log10_genotype_likelihoods(
 /// followed by the same `pow`. The tuple `(matrix, scale)` is the Java's `Pair` of the two.
 fn rescaled_non_log_likelihoods(by_allele_and_read: &[Vec<f64>]) -> (Vec<Vec<f64>>, f64) {
     let read_count = by_allele_and_read.first().map_or(0, Vec::len);
+    // `perReadMaxima`, each starting at negative infinity so the first allele's value always wins.
     let mut maxima = vec![f64::NEG_INFINITY; read_count];
+    // Allele outer, read inner, as the Java's two loops. `f64::max` agrees with `FastMath.max` on
+    // every value but NaN, which `FastMath.max` returns and `f64::max` passes over.
     for row in by_allele_and_read {
         for (r, value) in row.iter().enumerate() {
             maxima[r] = maxima[r].max(*value);
@@ -184,6 +187,7 @@ fn rescaled_non_log_likelihoods(by_allele_and_read: &[Vec<f64>]) -> (Vec<Vec<f64
                 .collect()
         })
         .collect();
+    // `MathUtils.sum(perReadMaxima, 0, readCount)`: from zero, in read order.
     let scale_factor = maxima.iter().fold(0.0, |a, b| a + b);
     (rescaled, scale_factor)
 }
@@ -199,6 +203,7 @@ fn rescaled_non_log_likelihoods(by_allele_and_read: &[Vec<f64>]) -> (Vec<Vec<f64
 /// infinity. `jmath::math::round` returns an `i64`, as `Math.round` returns a `long`, and `as i32`
 /// keeps its low 32 bits, as Java's `(int)` does; after the cap the value always fits anyway.
 pub fn gls_to_pls(log10_likelihoods: &[f64]) -> Vec<i32> {
+    // `maxPL(GLs)`: the most likely genotype's value, which becomes PL 0.
     let adjust = log10_likelihoods
         .iter()
         .copied()
