@@ -120,7 +120,12 @@ fn a_repeated_name_keeps_its_last_expression() {
     assert!(run
         .header
         .contains(&"##FILTER=<ID=lowgq,Description=\"GQ < 4\">".to_string()));
-    assert!(!run.header.iter().any(|line| line.contains("GQ < 10")));
+    // `##GATKCommandLine` echoes every argument given, the overridden expression included.
+    assert!(!run
+        .header
+        .iter()
+        .filter(|line| !line.starts_with("##GATKCommandLine="))
+        .any(|line| line.contains("GQ < 10")));
     assert_eq!(
         run.records,
         [
