@@ -644,10 +644,11 @@ pub fn quantile(histogram: &[i64], prop: f64) -> usize {
 /// `DepthOfCoverageStats.value2bin`: the first bin whose left endpoint is above `value`, and the
 /// LAST endpoint's index rather than one past it when none is.
 pub fn value_to_bin(endpoints: &[i32], value: i32) -> usize {
-    // `binLeftEndpoints[index] > value`, strictly. For a value equal to endpoint `i` the answer
-    // is `i + 1`, the bin that starts at that endpoint, so [`percent_above`] counts the depths at
-    // or above it. A value between two endpoints answers the bin holding it, whose lower depths
-    // count as above too: the histogram's granularity.
+    // `binLeftEndpoints[index] > value`, strictly. For a value equal to endpoint `i`, not the
+    // last, the answer is `i + 1`, the bin that starts at that endpoint, so [`percent_above`]
+    // counts the depths at or above it. A value between two endpoints answers the bin holding
+    // it, whose lower depths count as above too: the histogram's granularity. A value at or past
+    // the last endpoint takes the fallback, that endpoint's own index.
     endpoints
         .iter()
         .position(|end| *end > value)
