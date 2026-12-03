@@ -485,20 +485,23 @@ impl<'a, 'r> Walker<'a, 'r> {
             reference_base
         };
 
-        let mut stopped: Vec<Sourced> = Vec::new();
+        // The stopped records, last first; one that leaves the overlapping list is moved out of it
+        // rather than copied.
+        let mut records: Vec<VariantContext> = Vec::new();
         let mut index = self.overlapping.len();
         while index > 0 {
             index -= 1;
             let vc = &self.overlapping[index].record;
             if vc.start <= position || vc.contig != contig {
-                stopped.push(self.overlapping[index].clone());
                 let names = samples_of(vc);
                 let covered = !group.is_empty()
                     && !force
                     && names.iter().all(|name| new_samples.contains(name));
                 if vc.stop == position || covered {
                     self.samples.retain(|sample| !names.contains(sample));
-                    self.overlapping.remove(index);
+                    records.push(self.overlapping.remove(index).record);
+                } else {
+                    records.push(vc.clone());
                 }
             }
         }
@@ -507,9 +510,8 @@ impl<'a, 'r> Walker<'a, 'r> {
             None => true,
             Some(previous) => self.is_after(contig, position, previous)?,
         };
-        if !stopped.is_empty() && after {
-            let closing_contig = stopped[0].record.contig.clone();
-            let records: Vec<VariantContext> = stopped.iter().map(|s| s.record.clone()).collect();
+        if !records.is_empty() && after {
+            let closing_contig = records[0].contig.clone();
             let merged = if records.iter().any(|vc| vc.alleles.len() > 2) {
                 self.merger
                     .merge(

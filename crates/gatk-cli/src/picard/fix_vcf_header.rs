@@ -63,7 +63,7 @@ fn streamed(parser: &Parser, input: &str, output: &str, check_first_n_records: i
     let (text, header_lines) = lines.read_header().ok()?;
     let file = htsjdk_vcf::reader::read_vcf(&text).ok()?;
     let mut out = VcfStream::create(parser, output, &header, true, None)?;
-    for record in Records::new(Body::Stream(lines), &file, header_lines) {
+    for record in Records::deferring(Body::Stream(lines), &file, header_lines) {
         out.write(&record.ok()?)?;
     }
     out.finish(parser)

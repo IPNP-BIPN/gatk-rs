@@ -156,14 +156,31 @@ pub fn feature_of_line(line: &str, codec: Codec) -> Option<Feature> {
 }
 
 fn end_attribute(info: &str) -> Option<i32> {
-    info.split(';')
-        .find_map(|field| field.strip_prefix("END="))
-        .and_then(|value| value.parse().ok())
+    // The first field that is `END=`, found without splitting every field of a long INFO.
+    let mut from = 0;
+    let field = loop {
+        let at = from + info[from..].find("END=")?;
+        if at == 0 || info.as_bytes()[at - 1] == b';' {
+            break &info[at + 4..];
+        }
+        from = at + 4;
+    };
+    field.split(';').next()?.parse().ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn end_is_the_first_field_named_end() {
+        assert_eq!(end_attribute("END=10"), Some(10));
+        assert_eq!(end_attribute("AC=1;END=20;DP=3"), Some(20));
+        assert_eq!(end_attribute("XEND=5;END=7"), Some(7));
+        assert_eq!(end_attribute("XEND=5"), None);
+        assert_eq!(end_attribute("END=x;END=7"), None);
+        assert_eq!(end_attribute("."), None);
+    }
 
     /// A `.vcf.gz` whose first BGZF block is empty: the GZIPInputStream `canDecodeFile` tries reads
     /// through it to the magic line, where `BlockCompressedInputStream.read` answers the end.

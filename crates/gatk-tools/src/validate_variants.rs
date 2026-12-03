@@ -49,6 +49,17 @@ impl ValidationType {
             _ => None,
         }
     }
+
+    /// The constant's name, which a strict refusal prints.
+    pub fn name(self) -> &'static str {
+        match self {
+            ValidationType::All => "ALL",
+            ValidationType::Ref => "REF",
+            ValidationType::Ids => "IDS",
+            ValidationType::Alleles => "ALLELES",
+            ValidationType::ChrCounts => "CHR_COUNTS",
+        }
+    }
 }
 
 /// `CONCRETE_TYPES`, in the enum's own order, which is what an exclusion is subtracted from.
@@ -83,6 +94,9 @@ pub struct Record {
     pub allele_counts: Vec<i32>,
     /// The `AN` entry, where the record has one.
     pub allele_number: Option<i32>,
+    /// How many values `AC` and `AF` carry, zero where the record has none.
+    pub allele_count_values: usize,
+    pub allele_frequency_values: usize,
     /// One call per sample, as allele indices.
     pub genotypes: Vec<Vec<Option<usize>>>,
     /// The QUAL column, which the GVCF messages print as `%.2f`.
@@ -99,7 +113,11 @@ pub enum ValidationError {
     /// `REF` asked for with no reference, before any record is read.
     MissingReference,
     /// One of the strict checks, which names the input file and the type that was asked for.
-    Strict { input: String, detail: String },
+    Strict {
+        input: String,
+        kind: &'static str,
+        detail: String,
+    },
     /// A GVCF record without `<NON_REF>`.
     MissingNonRef { record: String },
     /// A GVCF record behind one already traversed.
@@ -116,9 +134,11 @@ impl ValidationError {
                  specified with the -R command line argument."
                     .to_string()
             }
-            ValidationError::Strict { input, detail } => {
-                format!("Input {input} fails strict validation of type ALL: {detail}")
-            }
+            ValidationError::Strict {
+                input,
+                kind,
+                detail,
+            } => format!("Input {input} fails strict validation of type {kind}: {detail}"),
             ValidationError::MissingNonRef { record } => format!(
                 "In a GVCF all records must contain a <NON_REF> allele. Offending record: {record}"
             ),
@@ -217,12 +237,15 @@ pub fn validate_record(
         });
     }
 
-    let strict = |detail: String| ValidationError::Strict {
-        input: input.to_string(),
-        detail,
-    };
-
+    // `ALL` on its own is applied as one type, `extraStrictValidation`, and named so; any
+    // exclusion applies the concrete types one by one, each named for itself.
+    let applied_as_all = arguments.types_to_exclude.is_empty() && !arguments.validate_gvcf;
     for kind in types {
+        let strict = |detail: String| ValidationError::Strict {
+            input: input.to_string(),
+            kind: if applied_as_all { "ALL" } else { kind.name() },
+            detail,
+        };
         match kind {
             ValidationType::Ref => {
                 if let Some(observed) = reference_base {
@@ -262,6 +285,21 @@ pub fn validate_record(
                 }
             }
             ValidationType::ChrCounts => {
+                // `validateAttributeIsExpectedSize`, on AC and AF, before the genotypes are asked
+                // about: one value per alternate, or one where there is none.
+                let expected = record.alternates.len().max(1);
+                for (key, size) in [
+                    ("AC", record.allele_count_values),
+                    ("AF", record.allele_frequency_values),
+                ] {
+                    if size != 0 && size != expected {
+                        return Err(strict(format!(
+                            "the {key} tag has the incorrect number of records at position {}:{}, \
+                             {size} vs. {expected}",
+                            record.contig, record.start
+                        )));
+                    }
+                }
                 if record.genotypes.is_empty() {
                     continue;
                 }
@@ -272,22 +310,22 @@ pub fn validate_record(
                     .flatten()
                     .copied()
                     .collect();
+                if let Some(declared) = record.allele_number {
+                    let counted = called.len() as i32;
+                    if declared != counted {
+                        return Err(strict(format!(
+                            "the Allele Number (AN) tag is incorrect for the record at position \
+                             {}:{}, {declared} vs. {counted}",
+                            record.contig, record.start
+                        )));
+                    }
+                }
                 for (index, declared) in record.allele_counts.iter().enumerate() {
                     let counted =
                         called.iter().filter(|allele| **allele == index + 1).count() as i32;
                     if *declared != counted {
                         return Err(strict(format!(
                             "the Allele Count (AC) tag is incorrect for the record at position \
-                             {}:{}, {declared} vs. {counted}",
-                            record.contig, record.start
-                        )));
-                    }
-                }
-                if let Some(declared) = record.allele_number {
-                    let counted = called.len() as i32;
-                    if declared != counted {
-                        return Err(strict(format!(
-                            "the Allele Number (AN) tag is incorrect for the record at position \
                              {}:{}, {declared} vs. {counted}",
                             record.contig, record.start
                         )));
@@ -363,4 +401,66 @@ fn rendered(record: &Record) -> String {
         record.variant_type,
         record.filters.join(",")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(alternates: &[&str], ac: &[i32], an: Option<i32>) -> Record {
+        Record {
+            contig: "chr20".to_string(),
+            start: 100,
+            reference: "A".to_string(),
+            alternates: alternates.iter().map(|alt| alt.to_string()).collect(),
+            filters: Vec::new(),
+            allele_counts: ac.to_vec(),
+            allele_number: an,
+            allele_count_values: ac.len(),
+            allele_frequency_values: 0,
+            genotypes: vec![vec![Some(0), Some(1)]],
+            qual: None,
+            variant_type: String::new(),
+            attributes: Vec::new(),
+        }
+    }
+
+    fn refusal(record: &Record, excluded: Vec<ValidationType>) -> String {
+        let arguments = Arguments {
+            types_to_exclude: excluded,
+            has_reference: true,
+            ..Arguments::default()
+        };
+        let types = types_to_apply(&arguments).unwrap();
+        validate_record(record, "in.vcf", &types, None, &arguments)
+            .unwrap_err()
+            .message()
+    }
+
+    /// htsjdk 5.0.0's order: the AC value count, then AN, then each AC; and the type is `ALL`
+    /// only when nothing is excluded.
+    #[test]
+    fn chromosome_counts_are_checked_in_htsjdks_order() {
+        assert_eq!(
+            refusal(&record(&["T", "<NON_REF>"], &[5], Some(9)), vec![]),
+            "Input in.vcf fails strict validation of type ALL: the AC tag has the incorrect \
+             number of records at position chr20:100, 1 vs. 2"
+        );
+        assert_eq!(
+            refusal(
+                &record(&["T"], &[5], Some(9)),
+                vec![ValidationType::Alleles]
+            ),
+            "Input in.vcf fails strict validation of type CHR_COUNTS: the Allele Number (AN) tag \
+             is incorrect for the record at position chr20:100, 9 vs. 2"
+        );
+        assert_eq!(
+            refusal(
+                &record(&["T"], &[5], Some(2)),
+                vec![ValidationType::Alleles]
+            ),
+            "Input in.vcf fails strict validation of type CHR_COUNTS: the Allele Count (AC) tag \
+             is incorrect for the record at position chr20:100, 5 vs. 1"
+        );
+    }
 }

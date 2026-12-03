@@ -334,17 +334,39 @@ impl DrivingVariants {
     ) -> impl Iterator<
         Item = Result<(usize, VariantContext), engine::MergeStop<crate::vcf_stream::Failure>>,
     > + 'a {
+        self.stream_with(readers, false)
+    }
+
+    /// [`stream`](Self::stream) for a tool that never reads the genotypes: they are copied through
+    /// unparsed ([`Records::deferring`](crate::vcf_stream::Records::deferring)).
+    pub fn stream_deferring<'a>(
+        &'a self,
+        readers: Vec<(crate::vcf_stream::LineReader, usize)>,
+    ) -> impl Iterator<
+        Item = Result<(usize, VariantContext), engine::MergeStop<crate::vcf_stream::Failure>>,
+    > + 'a {
+        self.stream_with(readers, true)
+    }
+
+    fn stream_with<'a>(
+        &'a self,
+        readers: Vec<(crate::vcf_stream::LineReader, usize)>,
+        deferring: bool,
+    ) -> impl Iterator<
+        Item = Result<(usize, VariantContext), engine::MergeStop<crate::vcf_stream::Failure>>,
+    > + 'a {
         let contigs = self.merged.contigs();
         let inputs: Vec<_> = readers
             .into_iter()
             .zip(&self.inputs)
             .map(|((lines, header_lines), driving)| {
                 let contigs = contigs.clone();
-                crate::vcf_stream::Records::new(
-                    crate::vcf_stream::Body::Stream(lines),
-                    &driving.file,
-                    header_lines,
-                )
+                let body = crate::vcf_stream::Body::Stream(lines);
+                if deferring {
+                    crate::vcf_stream::Records::deferring(body, &driving.file, header_lines)
+                } else {
+                    crate::vcf_stream::Records::new(body, &driving.file, header_lines)
+                }
                 .map(move |record| {
                     record.map(|record| {
                         (
