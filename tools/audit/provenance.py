@@ -62,6 +62,9 @@ ALLOWED = {
     "bwa/bwt.c": "BWA bwt.c, MIT",
     "bwa/bwa.c": "BWA bwa.c, MIT",
     "bwa/kseq.h": "kseq.h, MIT",
+    # GATK's `gatk` launcher script, at the root of the same repository as
+    # org.broadinstitute.hellbender, so under the same licence. Cited as repository/file, as BWA's are.
+    "gatk/gatk": "GATK launcher script, Apache 2.0",
 }
 
 # Anything matching these is GPL2 and must not be transcribed. Listed explicitly rather than

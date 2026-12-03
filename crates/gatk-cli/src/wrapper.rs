@@ -6,7 +6,8 @@
 //! script stands, takes the same options out the same way. None of them means anything without a
 //! JVM or a Spark cluster, so each is dropped with one line on stderr saying so.
 //!
-//! Ported from the `gatk` script of GATK 4.7.0.0 (`main`, `getSplitArgs`, `getValueForArgument`).
+//! Ported from `gatk/gatk`, the launcher script at the root of GATK 4.7.0.0 (`main`,
+//! `getSplitArgs`, `getValueForArgument`).
 
 /// The launcher's options that take a value, in the order the script removes them.
 const WITH_VALUE: [&str; 4] = [
