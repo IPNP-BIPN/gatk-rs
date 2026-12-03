@@ -9119,18 +9119,14 @@ pub fn collect_f1r2_counts(parser: &Parser) -> Outcome {
             .entry(group.id.as_str())
             .or_insert_with(|| group.attributes.get("SM"));
     }
-    let sample_name = |read: &BamRecord| -> Option<String> {
+    let sample_name = |read: &BamRecord| {
         let id = read.tags.iter().find_map(|(tag, value)| {
             (tag.name() == *b"RG").then_some(match value {
                 htsjdk_bam::tag::TagValue::Str(text) => text.as_str(),
                 _ => "",
             })
         })?;
-        sample_of_group
-            .get(id)
-            .copied()
-            .flatten()
-            .map(str::to_string)
+        sample_of_group.get(id).copied().flatten()
     };
     let mut collector = f1r2::Collector::new(args, &samples);
     let archive = |collector: &f1r2::Collector, histograms: bool| -> Result<(), Thrown> {
