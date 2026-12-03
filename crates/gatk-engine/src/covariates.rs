@@ -210,6 +210,17 @@ impl PerReadCovariateMatrix {
         }
     }
 
+    /// The matrix [`PerReadCovariateMatrix::new`] makes for another read, in this one's allocation.
+    pub fn reset(&mut self, read_length: usize) {
+        self.covariates.clear();
+        self.covariates.resize(
+            EventType::VALUES.len() * read_length * self.number_of_covariates,
+            0,
+        );
+        self.read_length = read_length;
+        self.current_covariate_index = 0;
+    }
+
     pub fn set_covariate_index(&mut self, index: usize) {
         self.current_covariate_index = index;
     }
@@ -217,8 +228,8 @@ impl PerReadCovariateMatrix {
     /// `addCovariate(mismatch, insertion, deletion, readOffset)`.
     ///
     /// The reference performs **no bounds check**, "for performance reasons", and its own comment
-    /// says an offset past the end is an `ArrayIndexOutOfBoundsException`. Indexing a `Vec` in Rust
-    /// panics for the same reason, so the shape of the failure is the same.
+    /// says an offset past the end is an `ArrayIndexOutOfBoundsException`. An offset past the end
+    /// panics here for the same reason, so the shape of the failure is the same.
     pub fn add_covariate(
         &mut self,
         mismatch: i32,

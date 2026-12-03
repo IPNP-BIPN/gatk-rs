@@ -424,3 +424,56 @@ mod tests {
         assert!(write_records(&header, &[], false).unwrap().1.is_none());
     }
 }
+
+#[cfg(test)]
+mod indexed_writer_tests {
+    use super::*;
+
+    /// The `.bai` and the BAM are `BamWriter::with_index`'s byte for byte, over record counts that
+    /// put the last record's end at every place in a block, an unmapped tail included.
+    #[test]
+    fn the_index_is_the_one_the_indexing_writer_builds() {
+        let mut text = String::from("@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:1000000\n");
+        for index in 0..900 {
+            let length = 40 + (index * 37) % 211;
+            let bases: String = (0..length)
+                .map(|i| ['A', 'C', 'G', 'T'][(i + index) % 4])
+                .collect();
+            let qualities: String = (0..length)
+                .map(|i| (b'#' + (i % 40) as u8) as char)
+                .collect();
+            if index < 880 {
+                text.push_str(&format!(
+                    "r{index}\t0\tchr1\t{}\t60\t{length}M\t*\t0\t0\t{bases}\t{qualities}\n",
+                    1 + index * 97
+                ));
+            } else {
+                text.push_str(&format!(
+                    "u{index}\t4\t*\t0\t0\t*\t*\t0\t0\t{bases}\t{qualities}\n"
+                ));
+            }
+        }
+        let (header, records) = htsjdk_bam::sam_file::read_sam(&text).unwrap();
+        for count in (0..=records.len()).step_by(7).chain([1, 2, records.len()]) {
+            let mut expected =
+                BamWriter::with_compression(Vec::new(), &header, 5, htsjdk_bgzf::Deflater::Jdk)
+                    .unwrap()
+                    .with_index();
+            for record in &records[..count] {
+                expected.write(record).unwrap();
+            }
+            let (expected_bam, expected_bai) = expected.finish_with_index().unwrap();
+            let (bam, bai) = write_stream(
+                Vec::new(),
+                &header,
+                records[..count].iter().cloned().map(Ok),
+                true,
+                5,
+                htsjdk_bgzf::Deflater::Jdk,
+            )
+            .unwrap();
+            assert_eq!(bam, expected_bam, "{count} records");
+            assert_eq!(bai.unwrap(), expected_bai, "{count} records");
+        }
+    }
+}
