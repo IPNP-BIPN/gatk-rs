@@ -600,6 +600,17 @@ fn read_index(
     is_binary: bool,
     is_compressed: bool,
 ) -> Result<Option<std::path::PathBuf>, Thrown> {
+    read_index_at(parser, inputs, 0, is_binary, is_compressed)
+}
+
+/// [`read_index`] for the `at`th input, whose index is the `at`th `--read-index`.
+fn read_index_at(
+    parser: &Parser,
+    inputs: usize,
+    at: usize,
+    is_binary: bool,
+    is_compressed: bool,
+) -> Result<Option<std::path::PathBuf>, Thrown> {
     let indices = arguments(parser, "read-index");
     if indices.is_empty() {
         return Ok(None);
@@ -619,7 +630,7 @@ fn read_index(
     }
     // A compressed text stream takes a reader that never asks for one, so the index is accepted
     // and dropped rather than used.
-    Ok(is_binary.then(|| std::path::PathBuf::from(&indices[0])))
+    Ok(is_binary.then(|| std::path::PathBuf::from(&indices[at])))
 }
 
 /// `--reference`: the reference dictionary, read off the `.dict` beside the FASTA.
@@ -991,43 +1002,24 @@ type IntervalTransform<'a> = dyn FnMut(
     ) -> Result<Vec<gatk_engine::interval::SimpleInterval>, Thrown>
     + 'a;
 
-fn read_walker_startup_with(
+/// What one `--input` opens to, as `initializeReads` reads it: the source (none when its parse
+/// refusal waits for the traversal), the index found for it, and that deferred refusal.
+type OpenedReads = (
+    Option<ReadsDataSource>,
+    Option<std::path::PathBuf>,
+    Option<gatk_tools::read_walker_refusal::Refusal>,
+);
+
+/// [`read_walker_startup_with`]'s `initializeReads` for the `at`th of `count` inputs.
+fn open_walker_input(
     parser: &Parser,
-    tool: &str,
-    transform: &mut IntervalTransform,
-) -> Result<ReadWalkerStart, Thrown> {
-    let resolved_filters = resolve_read_filters(parser, tool)?;
-    // `--input` is a COLLECTION on a read walker, not a scalar: the reference takes more than one
-    // BAM and merges their headers. This port reads one, which is what every case of the golden
-    // hands it, and refuses the rest rather than silently counting the first.
-    let inputs = arguments(parser, "input");
-    if inputs.len() > 1 {
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            "More than one --input is a GATK feature that this port does not carry yet. This message is the port's own and not GATK's.",
-        ));
-    }
-    let input = inputs.into_iter().next().ok_or_else(|| {
-        Thrown::command_line("Argument input was missing: Argument 'input' is required")
-    })?;
-    let path = std::path::Path::new(&input);
-    let intervals_given = !arguments(parser, "intervals").is_empty();
-
-    // `GATKTool.onStartup` fixes the order, and the order is most of what a covering-array row
-    // over this tool measures:
-    //
-    //   loadMasterSequenceDictionary, initializeReads, initializeIntervals,
-    //   validateSequenceDictionaries, then the traversal -- which sets its bounds before it reads
-    //   a record.
-    //
-    // So a file that is not a BAM is refused LAST, by the record parse, and everything the
-    // arguments decide is refused before it. A port that asked the reader first answered a later
-    // question first (#69).
-    let master = master_dictionary(parser)?;
-    // `initializeReference` comes before `initializeReads`, and its dictionary outranks the reads'
-    // in `getBestAvailableSequenceDictionary`.
-    let reference = reference_dictionary(parser)?;
-
+    input: &str,
+    at: usize,
+    count: usize,
+    intervals_given: bool,
+    master_is_none: bool,
+) -> Result<OpenedReads, Thrown> {
+    let path = std::path::Path::new(input);
     // `initializeReads`: the file itself, which is a refusal only when it cannot be read at all.
     // Only the start of the stream decides a refusal, so only the start is kept: the file's own
     // bytes, or for BGZF the inflated ones.
@@ -1064,14 +1056,14 @@ fn read_walker_startup_with(
         (Some(_), true) => gatk_engine::reads::inflated_start(path).ok(),
     };
     let reader_refusal = gatk_tools::read_walker_refusal::refusal(
-        &input,
+        input,
         path.exists(),
         path.is_dir(),
         decompressed.as_deref(),
         compressed,
         // The empty-dictionary refusal belongs to the INTERVAL step, and the dictionary it asks
         // for is the best available one, so a `--sequence-dictionary` supplies it.
-        intervals_given && master.is_none(),
+        intervals_given && master_is_none,
     );
     if let Some(refusal) = &reader_refusal {
         if !matches!(
@@ -1101,7 +1093,7 @@ fn read_walker_startup_with(
     let is_binary = decompressed
         .as_deref()
         .is_some_and(|bytes| bytes.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC));
-    let named_index = read_index(parser, 1, is_binary, compressed)?;
+    let named_index = read_index_at(parser, count, at, is_binary, compressed)?;
     // Only a BAM has an index at all: the compressed and plain text branches build a reader that
     // has none, so `indicesAvailable` is false there whatever the command line named.
     let index = if is_binary {
@@ -1150,6 +1142,129 @@ fn read_walker_startup_with(
             Some(source.with_header(transcoded.header))
         }
         (source, _) => source,
+    };
+    Ok((source, index, deferred_parse_refusal))
+}
+
+/// More than one `--input`: each opened as [`open_walker_input`] opens one, then one source over
+/// all of them, the header `SamFileHeaderMerger` makes of theirs and the records
+/// `MergingSamRecordIterator` merges. The index is there only when every input has one, which is
+/// when `ReadsPathDataSource.indicesAvailable` is true.
+fn merged_reads(
+    parser: &Parser,
+    inputs: &[String],
+    intervals_given: bool,
+    master_is_none: bool,
+) -> Result<OpenedReads, Thrown> {
+    let mut sources = Vec::new();
+    let mut all_indexed = true;
+    let mut index = None;
+    let mut deferred = None;
+    for (at, input) in inputs.iter().enumerate() {
+        let (source, found, refusal) = open_walker_input(
+            parser,
+            input,
+            at,
+            inputs.len(),
+            intervals_given,
+            master_is_none,
+        )?;
+        all_indexed &= found.is_some();
+        index = index.or(found);
+        deferred = deferred.or(refusal);
+        sources.extend(source);
+    }
+    if deferred.is_some() {
+        // A parse refusal waits for the traversal, and with it there is nothing to merge.
+        return Ok((None, index.filter(|_| all_indexed), deferred));
+    }
+    let headers: Vec<SamHeader> = sources
+        .iter()
+        .map(|source| source.header().clone())
+        .collect();
+    let merged = gatk_tools::sam_file_header_merger::merge_for_walker(&headers)
+        .map_err(|message| Thrown::non_user("htsjdk.samtools.SAMException", message))?;
+    let order = merged
+        .merged
+        .header
+        .attributes
+        .get("SO")
+        .unwrap_or("unsorted");
+    let limitation = |what: &str| {
+        Thrown::non_user(
+            PORT_LIMITATION,
+            format!(
+                "More than one --input {what} is a GATK feature that this port does not carry \
+                 yet. This message is the port's own and not GATK's."
+            ),
+        )
+    };
+    if merged.merged.merged_dictionaries {
+        return Err(limitation("with different sequence dictionaries"));
+    }
+    // An `unsorted` merge orders records by `System.identityHashCode`, which no run repeats.
+    if order != "coordinate" && order != "queryname" {
+        return Err(limitation(
+            "that are not all coordinate or all queryname sorted",
+        ));
+    }
+    let tables = gatk_engine::reads::MergeTables {
+        read_group_collisions: merged.read_group_collisions,
+        program_collisions: merged.program_collisions,
+        inputs: merged
+            .read_groups
+            .into_iter()
+            .zip(merged.programs)
+            .map(
+                |(read_groups, programs)| gatk_engine::reads::InputTranslation {
+                    read_groups,
+                    programs,
+                },
+            )
+            .collect(),
+        queryname: order == "queryname",
+    };
+    let mut sources = sources.into_iter();
+    let first = sources.next().expect("more than one input");
+    let source = ReadsDataSource::merged(first, sources.collect(), merged.merged.header, tables);
+    Ok((Some(source), index.filter(|_| all_indexed), None))
+}
+
+fn read_walker_startup_with(
+    parser: &Parser,
+    tool: &str,
+    transform: &mut IntervalTransform,
+) -> Result<ReadWalkerStart, Thrown> {
+    let resolved_filters = resolve_read_filters(parser, tool)?;
+    // `--input` is a COLLECTION on a read walker, not a scalar: more than one is merged, header and
+    // records, as `ReadsPathDataSource` merges them.
+    let inputs = arguments(parser, "input");
+    if inputs.is_empty() {
+        return Err(Thrown::command_line(
+            "Argument input was missing: Argument 'input' is required",
+        ));
+    }
+    let intervals_given = !arguments(parser, "intervals").is_empty();
+
+    // `GATKTool.onStartup` fixes the order, and the order is most of what a covering-array row
+    // over this tool measures:
+    //
+    //   loadMasterSequenceDictionary, initializeReads, initializeIntervals,
+    //   validateSequenceDictionaries, then the traversal -- which sets its bounds before it reads
+    //   a record.
+    //
+    // So a file that is not a BAM is refused LAST, by the record parse, and everything the
+    // arguments decide is refused before it. A port that asked the reader first answered a later
+    // question first (#69).
+    let master = master_dictionary(parser)?;
+    // `initializeReference` comes before `initializeReads`, and its dictionary outranks the reads'
+    // in `getBestAvailableSequenceDictionary`.
+    let reference = reference_dictionary(parser)?;
+
+    let (source, index, deferred_parse_refusal) = if inputs.len() == 1 {
+        open_walker_input(parser, &inputs[0], 0, 1, intervals_given, master.is_none())?
+    } else {
+        merged_reads(parser, &inputs, intervals_given, master.is_none())?
     };
     let header = source
         .as_ref()
