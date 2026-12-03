@@ -313,3 +313,42 @@ fn a_block_compressed_feature_file_resolves_as_its_plain_form() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// A bgzipped VCF (`-L sites.vcf.gz`) gives the intervals the same VCF gives uncompressed.
+///
+/// From #1564, whose reader this lot does not keep: #1657's reads the file by its extension and,
+/// as `FeatureDataSource` does, refuses it without the `.tbi` beside it, which is only looked for.
+#[test]
+fn a_bgzipped_vcf_resolves_as_the_plain_one() {
+    use std::io::Write;
+
+    let header = header();
+    let dir = std::env::temp_dir().join(format!("gatk-rs-intervalvcfgz-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let plain = dir.join("h.vcf");
+    let gz = dir.join("h.vcf.gz");
+    std::fs::write(&plain, VCF_BODY).unwrap();
+    let mut writer = htsjdk_bgzf::BgzfWriter::new(std::fs::File::create(&gz).unwrap());
+    writer.write_all(VCF_BODY.as_bytes()).unwrap();
+    writer.finish().unwrap();
+    std::fs::write(dir.join("h.vcf.gz.tbi"), b"").unwrap();
+
+    let resolve = |path: &std::path::Path| {
+        interval_args::parse_interval_arguments(
+            &path.display().to_string(),
+            &header,
+            &gatk_engine::feature_intervals::RegisteredCodecs,
+        )
+        .map(|intervals| {
+            intervals
+                .iter()
+                .map(genome_loc_to_string)
+                .collect::<Vec<_>>()
+        })
+        .map_err(|error| class_of(&error))
+    };
+    let (expected, ours) = (resolve(&plain), resolve(&gz));
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(expected.is_ok(), "{expected:?}");
+    assert_eq!(ours, expected);
+}
