@@ -9,6 +9,10 @@ The baseline names four tools whose steady ratio reaches 1. Two are targets; two
 
 ## 1. `jmath`'s correctly rounded logarithm (`ModelSegments`, `VariantRecalibrator`)
 
+A record of the S.5 change. The function it sped up is gone: at the htsjdk-rs pin `e8001d7`
+(htsjdk-rs #331, decision 0052) `jmath::math::log` is fdlibm's, and gatk-rs's `Math.log` call
+sites go through `natural_log_utils::java_math_log`, the same fdlibm.
+
 **Ratio.** `ModelSegments` 18.4 steady, 4.83 cold (the only tool slower than the reference even
 with the JVM's start-up charged to it); `VariantRecalibrator` 4.63 steady.
 
