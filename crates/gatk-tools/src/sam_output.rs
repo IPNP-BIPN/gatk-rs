@@ -318,7 +318,7 @@ pub fn indexes(header: &SamHeader) -> bool {
 }
 
 /// A name in `path`'s directory that no other writer uses.
-fn scratch_beside(path: &std::path::Path) -> std::path::PathBuf {
+pub fn scratch_beside(path: &std::path::Path) -> std::path::PathBuf {
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
