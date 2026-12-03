@@ -14720,7 +14720,9 @@ pub fn clip_reads(parser: &Parser) -> Outcome {
     };
     if !(output.ends_with(".sam") || output.ends_with(".cram")) {
         // A BAM is written as the reads come; SAM text and CRAM below still go through the bytes.
-        // `createSAMWriter` reads `--output-cram-version` for a BAM too, before the file exists.
+        // `onTraversalStart` parses the cycles before `createSAMWriter` reads
+        // `--output-cram-version`, which it does for a BAM too, before the file exists.
+        arguments_for_clip.cycles().map_err(clip_failure)?;
         reads_output::cram_minor_version(parser)?;
         let run = gatk_tools::clip_reads::clip_reads_to(
             std::path::Path::new(&output),
