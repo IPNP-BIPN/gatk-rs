@@ -14022,11 +14022,19 @@ pub fn unmark_duplicates(parser: &Parser) -> Outcome {
 
 /// `RevertBaseQualityScores`, which is `UnmarkDuplicates`' plumbing with an abort in the middle.
 ///
-/// The refusal is the tool's own `UserException` and it happens PART WAY: the reference writes as
-/// it goes, so a run that hits a read with no `OQ` leaves whatever had been flushed behind and
-/// exits non-zero. This port writes nothing in that case, and the difference is the one thing here
-/// that is not the reference's: a partial BAM is not an answer a covering array can compare, and
-/// the row is the refusal either way.
+/// The refusal is the tool's own `UserException` and it happens PART WAY. The reference writes as
+/// it goes, and `GATKTool.doWork` runs `closeTool` on the way out of a failed traversal too, which
+/// closes the writer: the run exits at two and leaves the header and every read before the refused
+/// one, with the index and the `.md5` the arguments asked for, whatever the output's format.
+///
+/// - A BAM output is written as the reads come, so this port leaves the same reads and the `.bai`
+///   (`revert_base_quality_scores_to`). It writes the `.md5` only when the run succeeds, where the
+///   reference also writes the `.md5` of the partial file.
+/// - A `.sam` or `.cram` output is built whole before it is written, so this port writes nothing
+///   on a refusal, where the reference leaves the partial SAM with its `.md5`, or the partial CRAM
+///   with its `.bai` and `.md5`.
+///
+/// The exit status and the message are the reference's in all three cases.
 pub fn revert_base_quality_scores(parser: &Parser) -> Outcome {
     let ReadWalkerStart {
         source,
