@@ -5,9 +5,11 @@ usage: third_party.py <root-package> <target-triple>
 
 MIT, BSD and Apache-2.0 all ask that a binary distribution carry the licence text, so each
 non-workspace crate the root reaches through normal (linked) dependencies contributes its LICENSE,
-COPYING and NOTICE files, including those of the C library a `-sys` crate bundles one level down.
+COPYING and NOTICE files, including those of the C library a `-sys` crate bundles one level down,
+or, for a crate of a git dependency that has none, those at the root of the repository it is in.
 """
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -16,9 +18,17 @@ NAMES = ("LICENSE", "LICENCE", "COPYING", "NOTICE")
 
 
 def licence_files(root):
-    for path in sorted(root.glob("*")) + sorted(root.glob("*/*")):
-        if path.is_file() and path.name.upper().startswith(NAMES):
-            yield path
+    found = [path for path in sorted(root.glob("*")) + sorted(root.glob("*/*"))
+             if path.is_file() and path.name.upper().startswith(NAMES)]
+    if found:
+        return found
+    # A git dependency's crates (htsjdk-rs, bwa-mem4, fgkl) share the LICENSE and NOTICE at the
+    # root of the repository's checkout, which cargo marks with `.cargo-ok`.
+    for parent in root.parents:
+        if (parent / ".cargo-ok").exists():
+            return [path for path in sorted(parent.glob("*"))
+                    if path.is_file() and path.name.upper().startswith(NAMES)]
+    return []
 
 
 def main(root_name, target):
@@ -46,7 +56,7 @@ def main(root_name, target):
             print(p["repository"])
         crate_dir = pathlib.Path(p["manifest_path"]).parent
         for f in licence_files(crate_dir):
-            print(f"\n--- {f.relative_to(crate_dir)}\n")
+            print(f"\n--- {os.path.relpath(f, crate_dir)}\n")
             print(f.read_text(errors="replace").rstrip())
         print()
 
