@@ -480,7 +480,8 @@ def self_test():
         planted_path = Path(tmp) / committed.name
         planted_path.write_text(json.dumps(array))
         problems = verify_committed([planted_path], fixtures)
-    assert len(problems) == 1 and " row 0 fires " in problems[0], problems
+    planted_text = " ".join(f"{name}={value}" for name, value in clause.items())
+    assert any(f" row 0 fires {planted_text}:" in p for p in problems), problems
     print("covering: self-test passed")
     return 0
 

@@ -103,10 +103,10 @@ def main():
     step("the usage catalogue is generated, not written",
          ["python3", "tools/declarations/generate_usage.py", "--check"])
 
-    # Generated from the declarations, fixtures.json and oat/bases.json, which other changes move.
     step("No committed row fires a clause",
          "python3 tools/coverage/covering.py --self-test && python3 tools/coverage/covering.py "
          "--verify-committed --fixtures tools/coverage/fixtures.json", shell=True)
+    # Generated from the declarations, fixtures.json and oat/bases.json, which other changes move.
     step("The one-argument-at-a-time sweep catches what it should",
          ["python3", "tools/coverage/oat.py", "--self-test"])
     step("The one-argument-at-a-time sweeps are generated, not written",
