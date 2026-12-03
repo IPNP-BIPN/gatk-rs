@@ -22033,6 +22033,26 @@
     },
     {
       "tools": [
+        "CollectReadCounts"
+      ],
+      "forbid": {
+        "--output": "/work/out/counts.tsv",
+        "--reference": "/work/fixtures/other.fasta"
+      },
+      "why": "Implied by the clauses above: counts.tsv forbids HDF5 and other.fasta forbids TSV, so no --format is left. Undeclared, covering.py fills such a row with --format HDF5 anyway (row 19 of the array before this clause), and its bytes carry the reference's HDF5 timestamps."
+    },
+    {
+      "tools": [
+        "CollectReadCounts"
+      ],
+      "forbid": {
+        "--output": "/work/out/counts.tsv",
+        "--max-variants-per-shard": "-1"
+      },
+      "why": "Implied by the clauses above: counts.tsv forbids HDF5 and --max-variants-per-shard -1 forbids TSV, so no --format is left. Undeclared, covering.py fills such a row with --format HDF5 anyway (row 14 of the array before this clause)."
+    },
+    {
+      "tools": [
         "RevertSamSpark"
       ],
       "forbid": {
