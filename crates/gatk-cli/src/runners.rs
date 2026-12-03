@@ -14659,9 +14659,16 @@ pub fn get_pileup_summaries(parser: &Parser) -> Outcome {
     })?;
 
     // `read_vcf` takes the file's TEXT and not its path: the reader is the thing being compared,
-    // so the filesystem stays out of it and the runner does the reading.
-    let text = std::fs::read_to_string(&variants)
-        .map_err(|error| Thrown::user(format!("{variants}: {error}")))?;
+    // so the filesystem stays out of it and the runner does the reading. A `.vcf.gz`, which the
+    // Broad contamination workflow passes, is inflated first.
+    let mut bytes =
+        std::fs::read(&variants).map_err(|error| Thrown::user(format!("{variants}: {error}")))?;
+    if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
+        bytes = htsjdk_bgzf::read::decompress_all(&bytes)
+            .map_err(|error| Thrown::user(format!("{variants}: {error}")))?;
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|_| Thrown::user(format!("{variants}: stream did not contain valid UTF-8")))?;
     let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
         failure: Failure::User,
         exception: failure.error.class(),

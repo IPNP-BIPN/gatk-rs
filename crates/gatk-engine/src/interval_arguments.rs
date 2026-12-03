@@ -159,6 +159,9 @@ fn file_argument_class(error: &crate::interval_args::IntervalArgumentError) -> &
         }
         File::FeatureCodecRefused(_) => "htsjdk.tribble.TribbleException",
         File::FeatureSourceFailed(_) => "org.broadinstitute.hellbender.exceptions.GATKException",
+        File::MissingIndex(_) => {
+            "org.broadinstitute.hellbender.exceptions.UserException$MissingIndex"
+        }
         _ => "org.broadinstitute.hellbender.exceptions.UserException$MalformedGenomeLoc",
     }
 }
@@ -180,6 +183,7 @@ fn file_argument_message(error: &crate::interval_args::IntervalArgumentError) ->
             "Badly formed genome unclippedLoc: Parameters to GenomeLocParser are incorrect:{detail}"
         ),
         File::IntervalFileEmpty => "It contains no intervals.".to_string(),
+        File::MissingIndex(message) => message.clone(),
         File::LegacySemicolonSyntax(query) => format!(
             "Argument -L {query} has a bad value: The legacy -L \"interval1;interval2\" syntax is \
              no longer supported. Please use one -L argument for each interval or an interval file \
