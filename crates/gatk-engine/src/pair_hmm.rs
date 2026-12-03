@@ -101,6 +101,23 @@ pub fn approximate_log10_sum_log10(a: f64, b: f64) -> f64 {
     }
 }
 
+/// `MathUtils.approximateLog10SumLog10(double[])`: the largest value (the first of equal ones), then
+/// each other finite one's table correction added to the running sum in turn.
+pub fn approximate_log10_sum_log10_values(values: &[f64]) -> f64 {
+    let max_index = crate::math_utils::max_element_index(values, 0, values.len());
+    let mut sum = values[max_index];
+    for (i, &value) in values.iter().enumerate() {
+        if i == max_index || value == f64::NEG_INFINITY {
+            continue;
+        }
+        let difference = sum - value;
+        if difference < JACOBIAN_MAX_TOLERANCE {
+            sum += jacobian_log(difference);
+        }
+    }
+    sum
+}
+
 /// `PairHMMModel.matchToMatchProb`, which is one minus the probability that EITHER an insertion or
 /// a deletion opened.
 ///
@@ -119,11 +136,21 @@ pub fn match_to_match_prob(insertion_qual: i32, deletion_qual: i32) -> f64 {
     if max_qual as usize > MAX_QUAL {
         return 1.0 - java_math_pow(10.0, log10_sum);
     }
-    // `Math.log1p(-Math.min(1, Math.pow(10, log10Sum))) * INV_LN10`, then `Math.pow(10, that)`.
-    // `INV_LN10` is `1.0 / Math.log(10)`, which is one ulp below `LOG10_E`.
+    java_math_pow(
+        10.0,
+        match_to_match_prob_log10(insertion_qual, deletion_qual),
+    )
+}
+
+/// `PairHMMModel.matchToMatchProbLog10`: `Math.log1p(-Math.min(1, Math.pow(10, log10Sum))) *
+/// INV_LN10`, cached or not. `INV_LN10` is `1.0 / Math.log(10)`, which is one ulp below `LOG10_E`.
+pub fn match_to_match_prob_log10(insertion_qual: i32, deletion_qual: i32) -> f64 {
+    let log10_sum = approximate_log10_sum_log10(
+        -0.1 * f64::from(insertion_qual.min(deletion_qual)),
+        -0.1 * f64::from(insertion_qual.max(deletion_qual)),
+    );
     let inv_ln10 = 1.0 / std::f64::consts::LN_10;
-    let log10 = jmath::math::log1p(-java_math_pow(10.0, log10_sum).min(1.0)) * inv_ln10;
-    java_math_pow(10.0, log10)
+    jmath::math::log1p(-java_math_pow(10.0, log10_sum).min(1.0)) * inv_ln10
 }
 
 /// `PairHMMModel.qualToTransProbs` for one base.
@@ -265,6 +292,94 @@ pub fn read_likelihood_given_haplotype_log10(
         total += previous_m[j] + previous_x[j];
     }
     crate::natural_log_utils::strict_math_log10(total) - initial_condition_log10()
+}
+
+/// `Log10PairHMM(doExactLog10)`, `EXACT` (`true`) and `ORIGINAL` (`false`): the same recursion in
+/// log10 space, each sum of terms `MathUtils.log10SumLog10` or, for `ORIGINAL`,
+/// `approximateLog10SumLog10`, both over an array.
+///
+/// The engine always passes `recacheReadValues` with the haplotype start at zero, so a pair writes
+/// every cell it reads but the borders: negative infinity, but for the deletion row zero, which is
+/// `log10(1 / haplotype length)` whichever haplotype of that length last set it. One pair at a
+/// time, two rows at a time, gives the reference's bits.
+pub fn log10_read_likelihood_given_haplotype_log10(
+    haplotype: &[u8],
+    read: &HmmRead,
+    exact: bool,
+) -> f64 {
+    let sum = |values: &[f64]| {
+        if exact {
+            crate::math_utils::log10_sum_log10(values)
+        } else {
+            approximate_log10_sum_log10_values(values)
+        }
+    };
+    let log10_3 = crate::natural_log_utils::java_math_log10(3.0);
+    let width = haplotype.len() + 1;
+    let mut previous_m = vec![f64::NEG_INFINITY; width];
+    let mut previous_x = vec![f64::NEG_INFINITY; width];
+    let mut previous_y =
+        vec![crate::natural_log_utils::java_math_log10(1.0 / haplotype.len() as f64); width];
+    let mut current_m = vec![f64::NEG_INFINITY; width];
+    let mut current_x = vec![f64::NEG_INFINITY; width];
+    let mut current_y = vec![f64::NEG_INFINITY; width];
+    for i in 0..read.bases.len() {
+        // `qualToTransProbsLog10` and `initializeLog10Priors` for this read base.
+        let (insertion, deletion, gap) = (
+            read.insertion_quals[i],
+            read.deletion_quals[i],
+            read.gap_continuation[i],
+        );
+        let match_to_match = match_to_match_prob_log10(i32::from(insertion), i32::from(deletion));
+        let match_to_insertion = f64::from(insertion) * -0.1;
+        let match_to_deletion = f64::from(deletion) * -0.1;
+        let indel_to_match = crate::qual_quantizer::qual_to_prob_log10(gap);
+        let gap_to_gap = f64::from(gap) * -0.1;
+        let quality = read.quals[i];
+        let matched = crate::qual_quantizer::qual_to_prob_log10(quality);
+        let mismatched = f64::from(quality) * -0.1 - log10_3;
+        let read_base = read.bases[i];
+        current_m[0] = f64::NEG_INFINITY;
+        current_x[0] = f64::NEG_INFINITY;
+        current_y[0] = f64::NEG_INFINITY;
+        for j in 1..width {
+            let haplotype_base = haplotype[j - 1];
+            let prior =
+                if read_base == haplotype_base || read_base == b'N' || haplotype_base == b'N' {
+                    matched
+                } else {
+                    mismatched
+                };
+            // `updateCell`.
+            current_m[j] = prior
+                + sum(&[
+                    previous_m[j - 1] + match_to_match,
+                    previous_x[j - 1] + indel_to_match,
+                    previous_y[j - 1] + indel_to_match,
+                ]);
+            current_x[j] = sum(&[
+                previous_m[j] + match_to_insertion,
+                previous_x[j] + gap_to_gap,
+            ]);
+            current_y[j] = sum(&[
+                current_m[j - 1] + match_to_deletion,
+                current_y[j - 1] + gap_to_gap,
+            ]);
+        }
+        std::mem::swap(&mut previous_m, &mut current_m);
+        std::mem::swap(&mut previous_x, &mut current_x);
+        std::mem::swap(&mut previous_y, &mut current_y);
+    }
+    // `finalLog10LikelihoodCalculation`, over the read's last row.
+    let mut total = f64::NEG_INFINITY;
+    for j in 1..width {
+        total = if j == 1 {
+            sum(&[previous_m[1], previous_x[1]])
+        } else {
+            sum(&[total, previous_m[j], previous_x[j]])
+        };
+    }
+    total
 }
 
 /// One read's bases and its four quality arrays, all of the same length, as

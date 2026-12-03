@@ -35,7 +35,10 @@ use crate::clipping::{hard_clip_soft_clipped_bases, ClipError};
 use crate::dragstr::{dragstr_impute, DragstrError, DragstrParams};
 use crate::gpu;
 use crate::haplotype::Haplotype;
-use crate::pair_hmm::{fast_round, reads_likelihoods_given_haplotype_log10, HmmRead};
+use crate::pair_hmm::{
+    fast_round, log10_read_likelihood_given_haplotype_log10,
+    reads_likelihoods_given_haplotype_log10, HmmRead,
+};
 use crate::read_utils::{base_deletion_qualities, base_insertion_qualities};
 use crate::tsv_table::java_double_to_string;
 
@@ -127,6 +130,9 @@ pub struct LikelihoodEngineArguments {
     /// `AVX_LOGLESS_CACHING(_OMP)`: GKL's native kernel ([`crate::pairhmm_gkl`]) instead of the
     /// Java one.
     pub native_pair_hmm: Option<crate::pairhmm_gkl::Native>,
+    /// `EXACT` (`Some(true)`) or `ORIGINAL` (`Some(false)`): `Log10PairHMM(doExactLog10)` instead
+    /// of `LoglessPairHMM`.
+    pub log10_pair_hmm: Option<bool>,
 }
 
 impl Default for LikelihoodEngineArguments {
@@ -145,6 +151,7 @@ impl Default for LikelihoodEngineArguments {
             dragstr_params: None,
             results_file: None,
             native_pair_hmm: None,
+            log10_pair_hmm: None,
         }
     }
 }
@@ -336,7 +343,7 @@ impl PairHmmLikelihoodEngine {
                 .collect();
             // Milestone GPU: the same likelihoods from the device, for every read up to the first
             // the imputation refuses.
-            let device = if gpu::requested() {
+            let device = if gpu::requested() && self.arguments.log10_pair_hmm.is_none() {
                 let inputs: Vec<_> = hmm_reads
                     .iter()
                     .map(|read| gpu::ReadInputs {
@@ -371,11 +378,19 @@ impl PairHmmLikelihoodEngine {
                 }
             } else if device.is_none() {
                 for (a, haplotype) in haplotype_bases.iter().enumerate() {
-                    reads_likelihoods_given_haplotype_log10(
-                        haplotype,
-                        &hmm_reads,
-                        &mut sample_values[a][..hmm_reads.len()],
-                    );
+                    let values = &mut sample_values[a][..hmm_reads.len()];
+                    match self.arguments.log10_pair_hmm {
+                        Some(exact) => {
+                            for (value, read) in values.iter_mut().zip(&hmm_reads) {
+                                *value = log10_read_likelihood_given_haplotype_log10(
+                                    haplotype, read, exact,
+                                );
+                            }
+                        }
+                        None => {
+                            reads_likelihoods_given_haplotype_log10(haplotype, &hmm_reads, values)
+                        }
+                    }
                 }
             }
             // The checks and the results file in the reference's order: read by read.

@@ -805,6 +805,9 @@ pub struct EngineSettings {
     pub dynamic_disqualification: bool,
     pub read_disqualification_scale: f64,
     pub expected_error_rate_per_base: f64,
+    /// `EXACT` (`Some(true)`) or `ORIGINAL` (`Some(false)`): `Log10PairHMM(doExactLog10)` instead
+    /// of `LoglessPairHMM`.
+    pub log10_pair_hmm: Option<bool>,
 }
 
 /// One read as the engine takes it: already trimmed to the haplotypes.
@@ -930,14 +933,27 @@ pub fn compute_likelihoods(
         }
         let gcp = vec![settings.gap_continuation_penalty; length];
         for (h, haplotype) in haplotypes.iter().enumerate() {
-            let value = gatk_engine::pair_hmm::read_likelihood_given_haplotype_log10(
-                haplotype,
-                &read.bases,
-                &quals,
-                &ins,
-                &del,
-                &gcp,
-            );
+            let value = match settings.log10_pair_hmm {
+                Some(exact) => gatk_engine::pair_hmm::log10_read_likelihood_given_haplotype_log10(
+                    haplotype,
+                    &gatk_engine::pair_hmm::HmmRead {
+                        bases: &read.bases,
+                        quals: &quals,
+                        insertion_quals: &ins,
+                        deletion_quals: &del,
+                        gap_continuation: &gcp,
+                    },
+                    exact,
+                ),
+                None => gatk_engine::pair_hmm::read_likelihood_given_haplotype_log10(
+                    haplotype,
+                    &read.bases,
+                    &quals,
+                    &ins,
+                    &del,
+                    &gcp,
+                ),
+            };
             matrix[h].push(value);
         }
         hmm_quals.push(quals);
