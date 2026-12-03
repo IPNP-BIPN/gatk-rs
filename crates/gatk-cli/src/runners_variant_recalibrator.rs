@@ -1206,10 +1206,10 @@ fn train_and_write(
             .map_or(i64::MAX, |index| index as i64)
     };
     let data = &manager.data;
-    // Stable, as `sort_by_key` is, with each key made once rather than at every comparison.
-    active.sort_by_cached_key(|i| {
-        let (contig, start, end) = data[*i].loc.clone().unwrap_or_default();
-        (contig_index(&contig), start, end)
+    // Stable as well, and each key computed once rather than per comparison.
+    active.sort_by_cached_key(|i| match &data[*i].loc {
+        Some((contig, start, end)) => (contig_index(contig), *start, *end),
+        None => (contig_index(""), 0, 0),
     });
     manager.active = active;
     let recal = recal_file(parser, manager, contigs)?;
@@ -1570,5 +1570,55 @@ mod tests {
         assert_eq!(at("chr1", 5, 5), ["5T"]);
         assert!(at("chr1", 6, 6).is_empty());
         assert!(at("chr3", 10, 10).is_empty());
+    }
+
+    /// The index answers what a scan over the whole file answers, in the same order: records
+    /// sharing a start, a start on two contigs, a deletion spanning later starts, a start nothing
+    /// has. (#1554's test, against this index.)
+    #[test]
+    fn the_index_finds_what_the_scan_finds() {
+        let text = "##fileformat=VCFv4.2\n\
+            ##contig=<ID=chr1,length=1000>\n##contig=<ID=chr2,length=1000>\n\
+            #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+            chr1\t10\t.\tA\tG\t.\t.\t.\nchr1\t10\t.\tA\tT\t.\t.\t.\n\
+            chr1\t12\t.\tACGT\tA\t.\t.\t.\nchr1\t13\t.\tC\tG\t.\t.\t.\n\
+            chr2\t10\t.\tA\tC\t.\t.\t.\n";
+        let records = htsjdk_vcf::reader::read_vcf(text).expect("the vcf").records;
+        let mut trains = Trains::default();
+        for record in &records {
+            trains.push(record);
+        }
+        let trains = trains.sorted();
+        // An entry, as what the lookup reads of it.
+        let key = |t: &Train| {
+            (
+                t.start,
+                t.stop,
+                t.reference.clone(),
+                t.alternates.clone(),
+                t.class,
+                t.usable,
+                t.polymorphic,
+            )
+        };
+        for contig in ["chr1", "chr2", "chr3"] {
+            for start in 8..16 {
+                for stop in start..start + 4 {
+                    let ours: Vec<_> = trains.at(contig, start, stop).map(key).collect();
+                    let scanned: Vec<_> = records
+                        .iter()
+                        .filter(|record| {
+                            record.contig == contig
+                                && record.start == start
+                                && record.start <= stop
+                                && record.stop >= start
+                        })
+                        .map(|record| key(&Train::new(record)))
+                        .collect();
+                    assert_eq!(ours, scanned, "{contig}:{start}-{stop}");
+                }
+            }
+        }
+        assert_eq!(trains.at("chr1", 10, 10).count(), 2);
     }
 }
