@@ -112,13 +112,18 @@ pub struct EngineArguments {
     pub use_original_base_qualities: bool,
 }
 
+/// The field initialisers of `RecalibrationArgumentCollection`, the defaults a run without the
+/// flags gets.
 impl Default for EngineArguments {
     fn default() -> Self {
         EngineArguments {
             covariates: RecalibrationArguments::default(),
             enable_baq: false,
             compute_indel_bqsr_tables: false,
+            // `PRESERVE_QSCORES_LESS_THAN = QualityUtils.MIN_USABLE_Q_SCORE`.
             preserve_qscores_less_than: MIN_USABLE_Q_SCORE,
+            // `byte defaultBaseQualities = -1`: `setDefaultBaseQualities` returns the read
+            // untouched while it is negative.
             default_base_qualities: -1,
             use_original_base_qualities: false,
         }
@@ -158,7 +163,9 @@ impl EngineError {
             EngineError::UnsupportedCigarOperator(op) => {
                 format!("Unsupported cigar operator: {op}")
             }
+            // The message is built where the read is at hand, in `no_platform_refusal`.
             EngineError::NoPlatform(message) => message.clone(),
+            // A wrapped refusal keeps its own message, as the exception would propagate as is.
             EngineError::Covariate(error) => error.message(),
             EngineError::Nested(error) => error.message(),
             EngineError::Datum(error) => error.message(),
@@ -200,13 +207,16 @@ pub fn round_to_n_decimal_places(value: f64, places: i32) -> Result<f64, EngineE
 /// reaches infinity, so this answers infinity where `Math.ulp` answers a finite power of two. No
 /// count or quality rounded here comes near it.
 fn ulp(x: f64) -> f64 {
+    // `Math.ulp` answers NaN for NaN and positive infinity for either infinity.
     if x.is_nan() {
         return f64::NAN;
     }
     if x.is_infinite() {
         return f64::INFINITY;
     }
+    // The gap is the same on both sides of zero: `Math.ulp(-x) == Math.ulp(x)`.
     let x = x.abs();
+    // Zero's neighbour is the smallest subnormal, `Double.MIN_VALUE`, bit pattern 1.
     if x == 0.0 {
         return f64::from_bits(1);
     }
@@ -230,6 +240,8 @@ pub fn calculate_is_snp_or_indel(
     is_ins: &mut [i32],
     is_del: &mut [i32],
 ) -> Result<i32, EngineError> {
+    // `readPos` walks the read's bases and `refPos` the reference context's; each operator moves
+    // the one, both or neither it consumes, as the reference's `switch` does.
     let mut read_pos = 0usize;
     let mut ref_pos = 0usize;
     let mut events = 0;
@@ -256,6 +268,8 @@ pub fn calculate_is_snp_or_indel(
                     ref_pos += 1;
                 }
             }
+            // A deletion consumes no read base: the base next to it takes the mark, the one after
+            // it on a reverse read and the one before it on a forward read.
             Op::D => {
                 let index = if reverse {
                     read_pos as i64
@@ -265,6 +279,7 @@ pub fn calculate_is_snp_or_indel(
                 update_indel(is_del, index);
                 ref_pos += length;
             }
+            // A skipped region, an intron say, is not an event: only the reference moves.
             Op::N => ref_pos += length,
             Op::I => {
                 // Forward marks before advancing, reverse marks after: the aligned base left of
@@ -279,6 +294,7 @@ pub fn calculate_is_snp_or_indel(
             }
             // The reference context does not carry the soft-clipped bases.
             Op::S => read_pos += length,
+            // Neither consumes a base on either side: `case H: case P: break;`.
             Op::H | Op::P => {}
         }
     }
@@ -350,11 +366,14 @@ pub fn calculate_fractional_error_array(
 /// The errors are summed as integers and every slot gets one division of that sum by the block
 /// length, `((double) totalErrors) / ((double)(i - Math.max(0, blockStartIndex - 1) + 1))`.
 fn store_errors_in_block(i: i64, block_start: i64, error_array: &[i32], fractional: &mut [f64]) {
+    // `Math.max(0, blockStartIndex - 1)`: the block reaches one base back, but not before the read.
     let from = (block_start - 1).max(0);
+    // Summed as `int`, as the reference's `totalErrors` is, and converted once below.
     let mut total = 0;
     for j in from..=i {
         total += error_array[j as usize];
     }
+    // Inclusive at both ends: `from..=i` is the reference's `jjj <= i`.
     let denominator = (i - from + 1) as f64;
     for j in from..=i {
         fractional[j as usize] = total as f64 / denominator;
@@ -367,6 +386,7 @@ fn store_errors_in_block(i: i64, block_start: i64, error_array: &[i32], fraction
 /// `getReadIndexForReferenceCoordinate`, whose **deletion case steps back one base**, and a start
 /// past the read's length collapses the whole range to the end.
 pub fn calculate_known_sites(record: &BamRecord, known_sites: &[SimpleInterval]) -> Vec<bool> {
+    // The sites as their spans alone: the contig is the read's, already matched by the caller.
     let spans: Vec<(i32, i32)> = known_sites
         .iter()
         .map(|site| (site.start, site.end))
@@ -377,10 +397,15 @@ pub fn calculate_known_sites(record: &BamRecord, known_sites: &[SimpleInterval])
 }
 
 /// [`calculate_known_sites`] over the sites' `(start, end)` on the read's contig, into `covered`.
+///
+/// `covered` is a buffer the caller keeps between reads: it is cleared and filled to the read's
+/// length, so its old contents never leak into this read's answer.
 fn known_sites_into(record: &BamRecord, known_sites: &[(i32, i32)], covered: &mut Vec<bool>) {
     let read_length = record.read_bases.len();
+    // `new boolean[readLength]`: every base starts not covered.
     covered.clear();
     covered.resize(read_length, false);
+    // No site: nothing to mark, and the soft start and end need not be worked out.
     if known_sites.is_empty() {
         return;
     }
@@ -388,20 +413,25 @@ fn known_sites_into(record: &BamRecord, known_sites: &[(i32, i32)], covered: &mu
     let soft_end = crate::read_utils::soft_end(record);
 
     for &(site_start, site_end) in known_sites {
+        // The reference's comment: "knownSite is outside clipping window for the read, ignore".
         if site_end < soft_start || site_start > soft_end {
             continue;
         }
+        // `getReadIndexForReferenceCoordinate` answers the offset and the operator there;
+        // `READ_INDEX_NOT_FOUND` (-1) for the start means the site begins before the read.
         let (start_index, start_op) = crate::read_utils::read_index_for_read(record, site_start);
         let mut feature_start = if start_index == -1 { 0 } else { start_index };
         if start_op == Some(Op::D) {
             feature_start -= 1;
         }
+        // For the end, not found means the site runs past the read: mark to the read's end.
         let (end_index, _) = crate::read_utils::read_index_for_read(record, site_end);
         let mut feature_end = if end_index == -1 {
             read_length as i32
         } else {
             end_index
         };
+        // `featureStartOnRead = featureEndOnRead = readLength`: an empty range, nothing marked.
         if feature_start > read_length as i32 {
             feature_start = read_length as i32;
             feature_end = read_length as i32;
@@ -429,6 +459,7 @@ pub fn calculate_skip_array(
     known_sites: &[SimpleInterval],
     preserve_qscores_less_than: i32,
 ) -> Vec<bool> {
+    // As in `calculate_known_sites`: the spans, then the buffer form into a fresh list.
     let spans: Vec<(i32, i32)> = known_sites
         .iter()
         .map(|site| (site.start, site.end))
@@ -445,8 +476,11 @@ fn skip_into(
     preserve_qscores_less_than: i32,
     skip: &mut Vec<bool>,
 ) {
+    // The known-site marks first, in `skip` itself; each is then widened in place to the whole
+    // skip test, which reads the mark once and never again.
     known_sites_into(record, known_sites, skip);
     for (i, known) in skip.iter_mut().enumerate() {
+        // `!BaseUtils.isRegularBase(read.getBase(i))`: anything but A, C, G or T in either case.
         let base = record.read_bases[i];
         let regular = matches!(base.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T');
         let quality = record.base_qualities.get(i).copied().unwrap_or(0) as i32;
@@ -458,15 +492,26 @@ fn skip_into(
 /// `contig_length` is the whole contig's, which is what spans are clamped to. A whole contig is the
 /// window that starts at zero and holds it all.
 #[derive(Debug, Clone, Copy)]
+///
+/// A caller that walks the reads of one region loads only that region's bases and hands the
+/// window in; [`BaseRecalibrationEngine::process_read`] hands in the whole contig. Either way the
+/// engine reads the same bases, because [`ReferenceWindow::slice`] refuses any range the window
+/// does not hold rather than reading past it.
 pub struct ReferenceWindow<'a> {
+    /// The bases held, the contig's from `start` on.
     pub bases: &'a [u8],
+    /// The zero-based contig position of `bases[0]`.
     pub start: usize,
+    /// The whole contig's length, the bound the read's span and the BAQ window are checked
+    /// against, as they are against the whole contig's bases.
     pub contig_length: usize,
 }
 
 impl<'a> ReferenceWindow<'a> {
     /// The contig's bases `[from, to)`, zero-based, which the window must hold.
     fn slice(&self, from: usize, to: usize) -> &'a [u8] {
+        // A range outside the window is a caller's bug (a window too small for the read), never
+        // input: it stops the program rather than read the wrong bases.
         assert!(
             from >= self.start && to <= self.start + self.bases.len(),
             "bases {from}..{to} asked of a window holding {}..{}",
@@ -490,6 +535,7 @@ pub struct BaseRecalibrationEngine {
     baq: std::cell::OnceCell<Baq>,
     /// What the counting pass has counted and not yet moved into `tables`: see [`Tally`].
     tally: Vec<Tally>,
+    /// The per-read buffers, kept so each read reuses the last one's allocations.
     scratch: Scratch,
     /// `finalized`.
     finalized: bool,
@@ -515,6 +561,8 @@ impl BaseRecalibrationEngine {
         let covariates = StandardCovariateList::from_header(&arguments.covariates, header)
             .map_err(EngineError::Covariate)?;
         let tables = RecalibrationTables::new(&covariates).map_err(EngineError::Nested)?;
+        // One tally per table, in the tables' order; each counts only when BAQ is off (see
+        // [`Tally`] for why the errors must then be whole).
         let tally = tables
             .all_tables
             .iter()
@@ -551,6 +599,7 @@ impl BaseRecalibrationEngine {
         contig_bases: &[u8],
         known_sites: &[SimpleInterval],
     ) -> Result<(), EngineError> {
+        // The whole contig is the window that starts at its first base and holds every one.
         let whole = ReferenceWindow {
             bases: contig_bases,
             start: 0,
@@ -568,6 +617,7 @@ impl BaseRecalibrationEngine {
         reference: &ReferenceWindow<'_>,
         known_sites: &[SimpleInterval],
     ) -> Result<(), EngineError> {
+        // The sites' spans, which is all the counting pass reads of them.
         let spans: Vec<(i32, i32)> = known_sites
             .iter()
             .map(|site| (site.start, site.end))
@@ -584,7 +634,9 @@ impl BaseRecalibrationEngine {
         reference: &ReferenceWindow<'_>,
         known_sites: &[(i32, i32)],
     ) -> Result<(), EngineError> {
+        // `transform.apply(originalRead)`: borrowed when the transform would change nothing.
         let read = self.transform(original, header)?;
+        // `&*` reborrows the transformed read as a plain reference, whichever form it took.
         let read = &*read;
         if read.read_bases.is_empty() {
             // The whole read was inside the adaptor.
@@ -594,7 +646,10 @@ impl BaseRecalibrationEngine {
 
         let length = read.read_bases.len();
         // Buffers kept from read to read: the counting pass made a dozen vectors a read.
+        // Taken out of `self` for the read, so the buffers and the engine's tables can be
+        // borrowed at once; every way out below puts it back before returning.
         let mut scratch = std::mem::take(&mut self.scratch);
+        // `new int[readLength]` three times: each mark array cleared to the read's length.
         for marks in [
             &mut scratch.is_snp,
             &mut scratch.is_insertion,
@@ -603,6 +658,7 @@ impl BaseRecalibrationEngine {
             marks.clear();
             marks.resize(length, 0);
         }
+        // The three mark arrays borrowed by name, for `calculateIsSNPOrIndel` to fill.
         let Scratch {
             is_snp,
             is_insertion,
@@ -612,9 +668,11 @@ impl BaseRecalibrationEngine {
         // `queryAndPrefetch(read.getContig(), read.getStart(), read.getEnd())`: the read's own span.
         let span_start = crate::read_utils::start(read).max(1) as usize - 1;
         let span_end = (crate::read_utils::end(read) as usize).min(reference.contig_length);
+        // `a..b` is half open, so one-based start and end become `start - 1..end`.
         let reference_bases = reference.slice(span_start, span_end);
         let n_errors =
             calculate_is_snp_or_indel(read, reference_bases, is_snp, is_insertion, is_deletion);
+        // A refusal still returns the buffers to the engine before it propagates.
         let n_errors = match n_errors {
             Ok(n_errors) => n_errors,
             Err(error) => {
@@ -642,7 +700,11 @@ impl BaseRecalibrationEngine {
             }
         };
 
+        // The counting, as a closure called at once, so that every `?` in it lands in `counted`
+        // and the buffers go back to the engine on success and failure alike.
         let counted = (|| {
+            // Substitutions only, which is every run without the hidden indel flag: the lighter
+            // path that builds no covariate matrix.
             if !self.arguments.compute_indel_bqsr_tables {
                 return self.count_substitutions(
                     read,
@@ -659,6 +721,8 @@ impl BaseRecalibrationEngine {
                 skip,
                 ..
             } = &mut scratch;
+            // The reference's path whole: the matrix of every covariate at every offset and
+            // event, the skip array, the three error arrays, then `updateRecalTablesForRead`.
             let mut matrix = PerReadCovariateMatrix::new(length, self.covariates.size());
             self.covariates
                 .populate_per_read_covariate_matrix(read, header, &mut matrix, true)
@@ -669,6 +733,7 @@ impl BaseRecalibrationEngine {
                 self.arguments.preserve_qscores_less_than,
                 skip,
             );
+            // A flat BAQ array leaves the marks as they are, so they are read directly.
             let errors = match &baq_array {
                 None => Errors::Marks([is_snp, is_insertion, is_deletion].map(|marks| &marks[..])),
                 Some(baq_array) => Errors::Fractions([
@@ -679,6 +744,8 @@ impl BaseRecalibrationEngine {
             };
             self.update_tables(read, &matrix, skip, &errors)
         })();
+        // The buffers back first, then the counting's own refusal, if any; a refused read is
+        // not counted as processed, as the exception leaves `processRead` before the `++`.
         self.scratch = scratch;
         counted?;
         self.num_reads_processed += 1;
@@ -699,6 +766,8 @@ impl BaseRecalibrationEngine {
     ) -> Result<(), EngineError> {
         let covariates = &self.covariates;
         // The key is the read's `RG` tag looked up in the header: each header group's key is kept.
+        // Worked out again only when the header is another one; a run has one header, so this is
+        // once per run. The test is by address: the same header object, not an equal one.
         if !scratch
             .read_groups
             .as_ref()
@@ -727,6 +796,8 @@ impl BaseRecalibrationEngine {
                 Some(keys[index])
             })
         });
+        // The cached key when the read's group is in the header, else the covariate's own path,
+        // which raises the reference's error for that read.
         let read_group = match known {
             Some(key) => key,
             // No group of that ID, or no `RG` string: the covariate's own refusal.
@@ -735,6 +806,8 @@ impl BaseRecalibrationEngine {
                 .key_for_read(read, header)
                 .map_err(EngineError::Covariate)?,
         };
+        // The context and cycle keys of every offset, substitution event only: the two arrays
+        // the matrix's substitution column would hold, written into kept buffers.
         covariates
             .context
             .substitution_keys(
@@ -754,6 +827,7 @@ impl BaseRecalibrationEngine {
             self.arguments.preserve_qscores_less_than,
             &mut scratch.skip,
         );
+        // With BAQ, the fractional substitution errors; without, the marks are read directly.
         let fractions = match baq_array {
             None => None,
             Some(baq_array) => Some(calculate_fractional_error_array(
@@ -762,16 +836,22 @@ impl BaseRecalibrationEngine {
             )?),
         };
         let substitution = EventType::BaseSubstitution.ordinal() as i32;
+        // The four standard tables by name: read group (counted only by the collapse at
+        // finalize), quality score, context, cycle. A slice pattern borrows each separately.
         let [_, quality_table, context_table, cycle_table] = &mut self.tables.all_tables[..] else {
             unreachable!("the standard covariates make four tables");
         };
         let [_, quality_tally, context_tally, cycle_tally] = &mut self.tally[..] else {
             unreachable!("one tally a table");
         };
+        // `updateRecalTablesForRead` for the substitution event: each base not skipped
+        // increments the quality score table, then the context and cycle tables where the
+        // covariate gave a key (a negative one is none), in that order.
         for offset in 0..read.read_bases.len() {
             if scratch.skip[offset] {
                 continue;
             }
+            // `recalInfo.getQual(BASE_SUBSTITUTION, offset)`: the base's own quality.
             let qual = read.base_qualities[offset];
             // The quality covariate's key, which is the quality itself.
             let base_quality = qual as i32;
@@ -779,6 +859,8 @@ impl BaseRecalibrationEngine {
                 None => scratch.is_snp[offset] as f64,
                 Some(fractions) => fractions[offset],
             };
+            // `incrementDatum3keys(qualityScoreTable, qual, isError, readGroup, baseQuality,
+            // eventIndex)`: every base not skipped counts here.
             increment(
                 quality_tally,
                 quality_table,
@@ -786,6 +868,8 @@ impl BaseRecalibrationEngine {
                 is_error,
                 &[read_group, base_quality, substitution],
             )?;
+            // `incrementDatum4keys` with the covariate's key third, for the context table and then
+            // the cycle table, the order of `covariates`; `specialCovariate >= 0` guards each.
             let context = scratch.context[offset];
             if context >= 0 {
                 increment(
@@ -840,6 +924,7 @@ impl BaseRecalibrationEngine {
         {
             return None;
         }
+        // The model built on the first read that needs it, then kept for every later one.
         let baq = self.baq.get_or_init(Baq::default);
         let window = crate::baq::reference_window_for_read(read, "", baq.band_width())?;
         if window.end as usize > reference.contig_length {
@@ -848,6 +933,8 @@ impl BaseRecalibrationEngine {
         let from = window.start.max(1) as usize - 1;
         let to = window.end as usize;
         let offset = window.start - crate::read_utils::start(read);
+        // `.ok()` turns an error into `None`, and each `?` returns `None` from this function if
+        // there is nothing: the first for an error, the second for a read the model skips.
         let result = baq
             .calc_baq_from_hmm(read, reference.slice(from, to), offset)
             .ok()??;
@@ -855,6 +942,13 @@ impl BaseRecalibrationEngine {
     }
 
     /// `makeReadTransform()`: four transforms in this order.
+    ///
+    /// The reference chains five: `consolidateCigar`, `setDefaultBaseQualities`,
+    /// `resetOriginalBaseQualities`, `hardClipAdaptorSequence`, `hardClipSoftClippedBases`. This
+    /// applies four; `resetOriginalBaseQualities` is missing.
+    ///
+    /// A step that fails here leaves the read as it was. For the cigar step the reference would
+    /// throw instead, for example `"cigar is completely soft-clipped"` (CigarBuilder.java:129).
     fn transform<'r>(
         &self,
         read: &'r BamRecord,
@@ -894,6 +988,7 @@ impl BaseRecalibrationEngine {
         // Both clips hand back a copy of the read when they have nothing to cut, which is most
         // reads: no soft clip and an adaptor boundary outside the read (or none). Such a read is
         // returned as it is rather than copied twice.
+        // `is_none_or`: true when there is no boundary, or when the closure accepts it.
         let adaptor_outside = crate::read_utils::adaptor_boundary(&out)
             .is_none_or(|boundary| !crate::read_utils::is_inside_read(&out, boundary));
         let soft_clipped = out
@@ -913,11 +1008,13 @@ impl BaseRecalibrationEngine {
     /// consolidates to itself, no default qualities are filled in, no soft clip and no adaptor
     /// boundary inside the read. The same tests in the same order, on the read itself.
     fn untouched(&self, read: &BamRecord) -> bool {
+        // `setDefaultBaseQualities` fills in qualities shorter than the bases when asked to.
         if self.arguments.default_base_qualities >= 0
             && read.base_qualities.len() < read.read_bases.len()
         {
             return false;
         }
+        // Any soft clip is hard clipped by `hardClipSoftClippedBases`.
         if read
             .cigar
             .elements
@@ -926,6 +1023,8 @@ impl BaseRecalibrationEngine {
         {
             return false;
         }
+        // `consolidateCigar`: the cigar rebuilt through `CigarBuilder`, which changes the read
+        // only when the rebuilt cigar differs.
         let mut builder = crate::cigar_builder::CigarBuilder::new(false);
         for element in &read.cigar.elements {
             if builder.add(*element).is_err() {
@@ -938,6 +1037,7 @@ impl BaseRecalibrationEngine {
         if builder.make(true).is_ok_and(|cigar| cigar != read.cigar) {
             return false;
         }
+        // `hardClipAdaptorSequence` cuts only at a boundary inside the read.
         crate::read_utils::adaptor_boundary(read)
             .is_none_or(|boundary| !crate::read_utils::is_inside_read(read, boundary))
     }
@@ -985,6 +1085,7 @@ impl BaseRecalibrationEngine {
                     EventType::BaseInsertion => insertion_quals[offset],
                     EventType::BaseDeletion => deletion_quals[offset],
                 };
+                // `snpErrors[offset]` and its siblings, by event.
                 let is_error = errors.at(event, offset);
                 let read_group = keys[READ_GROUP_COVARIATE_DEFAULT_INDEX];
                 let base_quality = keys[BASE_QUALITY_COVARIATE_DEFAULT_INDEX];
@@ -1021,7 +1122,10 @@ impl BaseRecalibrationEngine {
     /// `Rc`): every table's cells with their keys, and the reads it processed. Not a reference
     /// method; it is how a counting thread hands its share to [`BaseRecalibrationEngine::absorb`].
     pub fn counted(&mut self) -> Counted {
+        // The tallies first, so the tables hold every count.
         self.flush();
+        // Every leaf of every table, with its keys and a copy of its datum, the table's index
+        // first so `absorb` puts it back in the same table.
         let cells = self
             .tables
             .all_tables
@@ -1047,6 +1151,8 @@ impl BaseRecalibrationEngine {
     pub fn absorb(&mut self, counted: Counted) -> Result<(), EngineError> {
         for (table, keys, datum) in counted.cells {
             let nested = &mut self.tables.all_tables[table];
+            // `get` refuses only a key outside the table's dimensions, which a cell from an
+            // engine built on the same covariates cannot have.
             match nested.get(&keys).map_err(EngineError::Nested)? {
                 Some(existing) => existing.borrow_mut().absorb(&datum),
                 None => nested
@@ -1063,6 +1169,7 @@ impl BaseRecalibrationEngine {
     /// The reference refuses a second call with `Utils.validate(!finalized, ...)`; this does not,
     /// and a second call would combine the quality score table into the read group table again.
     pub fn finalize_data(&mut self) -> Result<(), EngineError> {
+        // Counts still in the tallies are moved into the tables before anything reads them.
         self.flush();
         collapse_quality_score_table_to_read_group_table(&mut self.tables)?;
         round_table_values(&mut self.tables)?;
@@ -1072,10 +1179,12 @@ impl BaseRecalibrationEngine {
 
     /// Moves the [`Tally`]'s cells into `tables`, which hold every count once this has run.
     fn flush(&mut self) {
+        // Tally `i` is table `i`'s, as `new` built them.
         for (tally, table) in self.tally.iter_mut().zip(&mut self.tables.all_tables) {
             tally.flush_into(table);
         }
     }
+
     /// Whether [`BaseRecalibrationEngine::finalize_data`] has run: the reference's private
     /// `finalized`, which it reads through `getFinalRecalibrationTables`.
     pub fn is_finalized(&self) -> bool {
@@ -1086,19 +1195,26 @@ impl BaseRecalibrationEngine {
 /// One engine's counts, by table index and keys, as [`BaseRecalibrationEngine::counted`] gives them.
 #[derive(Debug, Clone)]
 pub struct Counted {
+    /// Each cell: its table's index, its keys, its datum.
     cells: Vec<(usize, Vec<i32>, RecalDatum)>,
+    /// `numReadsProcessed` of the engine that counted them.
     reads: u64,
 }
 
 /// The per-read buffers the counting pass keeps between reads.
 #[derive(Default)]
 struct Scratch {
+    /// `isSNP`, `isInsertion`, `isDeletion`: a 1 at each offset with that event, else 0.
     is_snp: Vec<i32>,
     is_insertion: Vec<i32>,
     is_deletion: Vec<i32>,
+    /// `skip`: the bases not counted.
     skip: Vec<bool>,
+    /// The context covariate's substitution key at each offset, negative for none.
     context: Vec<i32>,
+    /// The context covariate's own working buffers.
     context_buffers: crate::covariates::ContextScratch,
+    /// The cycle covariate's substitution key at each offset, negative for none.
     cycle: Vec<i32>,
     /// A header and the read group key of each of its `@RG` lines, in its order.
     read_groups: Option<(*const SamHeader, Vec<i32>)>,
@@ -1107,11 +1223,14 @@ struct Scratch {
 /// A read's errors by event: the marks themselves when the BAQ array is flat, which is what
 /// `calculateFractionalErrorArray` makes of them then, or the fractions it computes.
 enum Errors<'a> {
+    /// The three mark arrays, by event ordinal, each mark 0 or 1.
     Marks([&'a [i32]; 3]),
+    /// `calculateFractionalErrorArray` of each, by event ordinal.
     Fractions([Vec<f64>; 3]),
 }
 
 impl Errors<'_> {
+    /// The error at `offset` for `event`: a mark widened to `0.0` or `1.0`, or the fraction.
     fn at(&self, event: EventType, offset: usize) -> f64 {
         match self {
             Errors::Marks(marks) => marks[event.ordinal()][offset] as f64,
@@ -1131,9 +1250,12 @@ fn increment(
     is_error: f64,
     keys: &[i32],
 ) -> Result<(), EngineError> {
+    // The common case inline: a cell of the tally, one addition. Everything else, the rare
+    // cases, is in the out-of-line function below so this stays small enough to inline.
     match tally.counted_cell(qual, keys) {
         Some(count) => {
             count_into(count, is_error);
+            // Every cell's count is at most `pending`, so this bounds them all at once.
             tally.pending += 1;
             Ok(())
         }
@@ -1149,6 +1271,8 @@ fn count_into(count: &mut Count, is_error: f64) {
         is_error == 0.0 || is_error == 1.0,
         "a fractional error counted without BAQ"
     );
+    // One observation in the low half, and one error in the high half when it is one; the
+    // `pending` bound keeps the low half from carrying into the high.
     *count += 1 | (u64::from(is_error == 1.0) << 32);
 }
 
@@ -1163,6 +1287,8 @@ fn increment_elsewhere(
     is_error: f64,
     keys: &[i32],
 ) -> Result<(), EngineError> {
+    // The tally is full: empty it into the table and count this base afresh. The flushed counts
+    // are exact (whole errors), so splitting a cell's count across two flushes changes nothing.
     if tally.counting && tally.pending == u64::from(u32::MAX) {
         tally.flush_into(table);
         if let Some(count) = tally.counted_cell(qual, keys) {
@@ -1171,6 +1297,7 @@ fn increment_elsewhere(
             return Ok(());
         }
     }
+    // Not the tally's to count: the table itself, with its own refusals.
     increment_datum(table, qual, is_error, keys)
 }
 
@@ -1180,6 +1307,7 @@ type Count = u64;
 
 /// The bases a [`Count`] holds.
 fn observations(count: Count) -> u32 {
+    // `as u32` keeps the low 32 bits.
     count as u32
 }
 
@@ -1207,6 +1335,8 @@ fn errors(count: Count) -> u32 {
 struct Tally {
     /// Whether this tally counts at all: only without BAQ.
     counting: bool,
+    /// The table's dimensions, outermost first: read group, quality, then the covariate (for the
+    /// four-key tables), then the event.
     dimensions: Vec<usize>,
     /// Cells per event: every dimension but the event's, multiplied.
     width: usize,
@@ -1222,6 +1352,8 @@ impl Tally {
     fn new(dimensions: &[usize], counting: bool) -> Tally {
         // The read group table, of two dimensions, is never counted into.
         let counting = counting && dimensions.len() >= 3;
+        // `width` is every cell of one event; `row` is one outermost key's cells, the unit an
+        // array grows by. No cell array exists until a base is counted into it.
         Tally {
             counting,
             dimensions: dimensions.to_vec(),
@@ -1242,6 +1374,7 @@ impl Tally {
     /// where a count could pass `u32::MAX`, and for a key outside its dimension.
     #[inline(always)]
     fn counted_cell(&mut self, qual: u8, keys: &[i32]) -> Option<&mut Count> {
+        // `(qual as i8) < 0` is a quality above 127, which `RecalDatum`'s byte refuses.
         if !self.counting
             || (qual as i8) < 0
             || keys.get(1) != Some(&(qual as i32))
@@ -1258,6 +1391,8 @@ impl Tally {
         // A negative key is a huge one as a `u32`, so one comparison checks both ends.
         let inside =
             |key: i32, width: usize| ((key as u32 as usize) < width).then_some(key as usize);
+        // The flat index: quality fastest, then read group, then the covariate key. Putting the
+        // covariate outermost is what lets an array stop at the highest covariate key counted.
         let (at, event) = match (keys, &self.dimensions[..]) {
             (&[read_group, quality, event], &[d0, d1, d2]) => (
                 inside(read_group, d0)? * d1 + inside(quality, d1)?,
@@ -1269,6 +1404,7 @@ impl Tally {
             ),
             _ => return None,
         };
+        // Past the rows made so far: grow to this row, out of line as it is rare.
         let cells = &mut self.cells[event];
         if at >= cells.len() {
             return Some(Tally::grow(cells, at, self.row, self.width));
@@ -1284,6 +1420,7 @@ impl Tally {
             // Address space only: a page is mapped once a row on it is.
             cells.reserve_exact(width);
         }
+        // Whole rows up to and including `at`'s, the new ones zero.
         cells.resize((at / row + 1) * row, 0);
         &mut cells[at]
     }
@@ -1293,8 +1430,11 @@ impl Tally {
     fn flush_into(&mut self, table: &mut crate::recalibration_tables::NestedIntegerArray) {
         let (groups, qualities) = (self.dimensions[0], self.dimensions[1]);
         let four = self.dimensions.len() == 4;
+        // Cells in index order. The tables are keyed, so the order cells are placed in does not
+        // show in them.
         for (event, cells) in self.cells.iter_mut().enumerate() {
             for (at, &count) in cells.iter().enumerate() {
+                // A cell no base reached: the table gets no datum for it, as without the tally.
                 if observations(count) == 0 {
                     continue;
                 }
@@ -1305,6 +1445,8 @@ impl Tally {
                     keys.push((rest / groups) as i32);
                 }
                 keys.push(event as i32);
+                // `numObservations` the bases, `numMismatches` the errors times `MULTIPLIER`, and
+                // the reported quality the cell's quality key, which is every base's quality.
                 let datum = RecalDatum::from_scaled_counts(
                     i64::from(observations(count)),
                     f64::from(errors(count)) * crate::recal_datum::MULTIPLIER,
@@ -1318,6 +1460,7 @@ impl Tally {
                         .expect("a key inside the table"),
                 }
             }
+            // The array freed, not cleared: its memory goes back until a base needs it again.
             *cells = Vec::new();
         }
         self.pending = 0;
@@ -1337,6 +1480,7 @@ fn increment_datum(
     is_error: f64,
     keys: &[i32],
 ) -> Result<(), EngineError> {
+    // A key the table refuses ends the counting with the getter's error, as its exception would.
     let existing = match keys.len() {
         3 => table.get3_keys(keys[0], keys[1], keys[2]),
         4 => table.get4_keys(keys[0], keys[1], keys[2], keys[3]),
@@ -1345,7 +1489,9 @@ fn increment_datum(
     .map_err(EngineError::Nested)?;
 
     match existing {
+        // `existingDatum.increment(1L, isError)`: one more observation, `isError` more errors.
         Some(datum) => datum.borrow_mut().increment(1, is_error),
+        // `table.put(createDatumObject(qual, isError), keys)`.
         None => {
             let datum: SharedDatum = Rc::new(RefCell::new(
                 RecalDatum::new(1, is_error, qual as i8).map_err(EngineError::Datum)?,
@@ -1363,6 +1509,8 @@ fn increment_datum(
 /// reference reads `readGroup.getPlatform()` from the record `getSAMReadGroupRecord` returned,
 /// which for a read with no `RG` tag is null (ReadUtils.java:229-231).
 fn no_platform_refusal(read: &BamRecord, header: &SamHeader) -> Result<(), EngineError> {
+    // `getSAMReadGroupRecord`: the read's `RG` string, looked up by ID; `None` for no tag, a
+    // tag that is not a string, or an ID the header lacks.
     let group = read
         .tags
         .with_str(htsjdk_bam::tag::Tag::new(b"RG"), |name| {
@@ -1371,6 +1519,9 @@ fn no_platform_refusal(read: &BamRecord, header: &SamHeader) -> Result<(), Engin
         });
     // `is_some_and(..)` is true only when there is a group and the lambda accepts it.
     if group.is_some_and(|group| group.attributes.get("PL").is_none()) {
+        // `UserException.MalformedRead(read, message)`: `"Read %s is malformed: %s"`, the read
+        // printed by `commonToString` as `name contig:start-end`. That form is the mapped one;
+        // BQSR's `MAPPED` filter keeps unmapped reads, printed `name UNMAPPED`, from reaching here.
         let name = &read.read_name;
         let contig = usize::try_from(read.reference_index)
             .ok()
@@ -1414,7 +1565,9 @@ pub fn collapse_quality_score_table_to_read_group_table(
                     .put(Rc::new(RefCell::new(copy)), &[read_group, event])
                     .map_err(EngineError::Nested)?;
             }
+            // `rgDatum.combine(qualDatum)`: the counts summed, the reported quality re-estimated.
             Some(datum) => {
+                // A copy, so the read of `qual_datum` ends before `datum` is borrowed to write.
                 let other = qual_datum.borrow().clone();
                 datum
                     .borrow_mut()
@@ -1463,16 +1616,21 @@ mod tests {
     #[test]
     fn the_indel_mark_is_clamped_away_at_the_ends() {
         let mut is_del = vec![0i32; 4];
+        // -1 is a forward read's `1D3M`, the deletion before the first base: no mark, no panic.
         update_indel(&mut is_del, -1);
         assert_eq!(is_del, vec![0, 0, 0, 0]);
+        // 4 is a reverse read's `3M1D` on a read of four: one past the end, dropped too.
         update_indel(&mut is_del, 4);
         assert_eq!(is_del, vec![0, 0, 0, 0]);
+        // The last base itself is inside and takes the mark.
         update_indel(&mut is_del, 3);
         assert_eq!(is_del, vec![0, 0, 0, 1]);
     }
 
     #[test]
     fn a_flat_baq_array_leaves_the_marks_alone() {
+        // Every base is `NO_BAQ_UNCERTAINTY`, so no block opens and each fraction is its mark as a
+        // double: the default run, BAQ off, sees exactly its 0/1 errors.
         let errors = vec![0, 1, 0, 0];
         let flat = flat_baq_array(4);
         assert_eq!(
@@ -1495,6 +1653,7 @@ mod tests {
 
     #[test]
     fn the_lengths_must_agree() {
+        // Checked before anything is allocated, with the reference's `GATKException` text.
         assert_eq!(
             calculate_fractional_error_array(&[0; 3], &[64; 4])
                 .unwrap_err()
@@ -1505,8 +1664,11 @@ mod tests {
 
     #[test]
     fn rounding_adds_the_ulp_before_it_rounds() {
+        // `1.005 * 100` is just under 100.5; the ulp added first lifts it over: 1.01, not 1.0.
         assert_eq!(round_to_n_decimal_places(1.005, 2).unwrap(), 1.01);
+        // Zero's ulp is `Double.MIN_VALUE`, far too small to move it off 0 once rounded.
         assert_eq!(round_to_n_decimal_places(0.0, 2).unwrap(), 0.0);
+        // `Utils.validateArg(n > 0, ..)`: zero places is refused with the reference's message.
         assert_eq!(
             round_to_n_decimal_places(1.0, 0).unwrap_err().message(),
             "must round to at least one decimal place"
