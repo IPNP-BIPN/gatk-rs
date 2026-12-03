@@ -370,6 +370,10 @@ pub fn call_variants_to(
         assembly_state.as_ref(),
         sink,
     );
+    // Failing as the engine is built: `leave_startup_files` has left what the reference leaves.
+    if matches!(&outcome, Err(error) if error.at_startup) {
+        return outcome;
+    }
     if let (Some(path), Some(state)) = (&arguments.assembly_state_output, assembly_state) {
         std::fs::write(path, state.into_inner().expect("a sink"))
             .map_err(|e| HaplotypeCallerError::closing(e.to_string()))?;
@@ -473,7 +477,22 @@ fn call_variants_into(
         &arguments.assembler,
         arguments.assembly.min_base_quality_score,
     )
-    .map_err(|e| HaplotypeCallerError::new("IllegalArgumentException", format!("{e:?}")))?;
+    .map_err(|e| match e {
+        // The constructor's exception, as the engine starts: after the allele-likelihood writer
+        // has created its file, before the VCF writer exists.
+        gatk_engine::read_threading_assembler::AssemblerError::Thrown(message) => {
+            let (class, rest) = message.split_once(": ").expect("class: message");
+            leave_startup_files(arguments);
+            if let Some((path, _)) = &arguments.alm {
+                let _ = std::fs::write(path, "");
+            }
+            HaplotypeCallerError {
+                at_startup: true,
+                ..HaplotypeCallerError::new(class, rest.to_string())
+            }
+        }
+        e => HaplotypeCallerError::new("IllegalArgumentException", format!("{e:?}")),
+    })?;
     // `--haplotype-debug-histogram-output`: kept as the assembler runs, printed as the engine shuts
     // down, after a failure too.
     if arguments.haplotype_histogram_output.is_some() {
@@ -652,10 +671,20 @@ fn call_variants_into(
                             .flatten(),
                     ),
                     Err(error) => {
-                        failure.get_or_insert(HaplotypeCallerError::new(
-                            "IllegalStateException",
-                            format!("{error:?}"),
-                        ));
+                        failure.get_or_insert(match error {
+                            // `isActive`'s genotyper (two samples or more) throws as it is:
+                            // `assumingHW`'s snp-het, the `Dirichlet`'s negative pseudocount.
+                            crate::genotyping_engine::EngineError::Runtime { class, message } => {
+                                HaplotypeCallerError::new(
+                                    &crate::hc_region::qualified_class(&class),
+                                    message,
+                                )
+                            }
+                            other => HaplotypeCallerError::new(
+                                "IllegalStateException",
+                                format!("{other:?}"),
+                            ),
+                        });
                         (0.0, None)
                     }
                 }

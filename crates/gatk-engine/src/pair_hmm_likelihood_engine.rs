@@ -76,7 +76,10 @@ use crate::clipping::{hard_clip_soft_clipped_bases_cow, ClipError};
 use crate::dragstr::{dragstr_impute, DragstrError, DragstrParams};
 use crate::gpu;
 use crate::haplotype::Haplotype;
-use crate::pair_hmm::{fast_round, reads_likelihoods_given_haplotypes_log10, HmmRead};
+use crate::pair_hmm::{
+    fast_round, log10_read_likelihood_given_haplotype_log10,
+    reads_likelihoods_given_haplotypes_log10, HmmRead,
+};
 use crate::read_utils::{base_deletion_qualities, base_insertion_qualities};
 use crate::tsv_table::java_double_to_string;
 
@@ -169,6 +172,9 @@ pub struct LikelihoodEngineArguments {
     /// `AVX_LOGLESS_CACHING(_OMP)`: GKL's native kernel ([`crate::pairhmm_gkl`]) instead of the
     /// Java one.
     pub native_pair_hmm: Option<crate::pairhmm_gkl::Native>,
+    /// `EXACT` (`Some(true)`) or `ORIGINAL` (`Some(false)`): `Log10PairHMM(doExactLog10)` instead
+    /// of `LoglessPairHMM`.
+    pub log10_pair_hmm: Option<bool>,
 }
 
 impl Default for LikelihoodEngineArguments {
@@ -187,6 +193,7 @@ impl Default for LikelihoodEngineArguments {
             dragstr_params: None,
             results_file: None,
             native_pair_hmm: None,
+            log10_pair_hmm: None,
         }
     }
 }
@@ -407,7 +414,7 @@ impl PairHmmLikelihoodEngine {
                 .collect();
             // Milestone GPU: the same likelihoods from the device, for every read up to the first
             // the imputation refuses.
-            let device = if gpu::requested() {
+            let device = if gpu::requested() && self.arguments.log10_pair_hmm.is_none() {
                 let inputs: Vec<_> = hmm_reads
                     .iter()
                     .map(|read| gpu::ReadInputs {
@@ -422,21 +429,39 @@ impl PairHmmLikelihoodEngine {
             } else {
                 None
             };
-            // Otherwise on the CPU, every haplotype at once on either kernel: GKL's when
-            // `--pair-hmm-implementation` names it, the Java one's otherwise. Both give the same bits
-            // as one pair at a time.
+            // Otherwise on the CPU, every haplotype at once: `Log10PairHMM` for `EXACT` and
+            // `ORIGINAL`, GKL's kernel when `--pair-hmm-implementation` names it, the Java
+            // `LoglessPairHMM` otherwise. Each gives the same bits as one pair at a time.
             if device.is_none() && !hmm_reads.is_empty() {
                 let views: Vec<&[u8]> = haplotype_bases.iter().map(Vec::as_slice).collect();
                 let mut flat = vec![0.0; views.len() * hmm_reads.len()];
-                match self.arguments.native_pair_hmm {
-                    Some(native) => crate::pairhmm_gkl::reads_likelihoods_given_haplotypes_log10(
-                        native.variant,
-                        native.use_double,
-                        &views,
-                        &hmm_reads,
-                        &mut flat,
-                    ),
-                    None => reads_likelihoods_given_haplotypes_log10(&views, &hmm_reads, &mut flat),
+                match (
+                    self.arguments.log10_pair_hmm,
+                    self.arguments.native_pair_hmm,
+                ) {
+                    // `Log10PairHMM` has no batch form: one pair at a time, haplotype-major as the
+                    // batch kernels fill `flat`.
+                    (Some(exact), _) => {
+                        for (values, haplotype) in flat.chunks_mut(hmm_reads.len()).zip(&views) {
+                            for (value, read) in values.iter_mut().zip(&hmm_reads) {
+                                *value = log10_read_likelihood_given_haplotype_log10(
+                                    haplotype, read, exact,
+                                );
+                            }
+                        }
+                    }
+                    (None, Some(native)) => {
+                        crate::pairhmm_gkl::reads_likelihoods_given_haplotypes_log10(
+                            native.variant,
+                            native.use_double,
+                            &views,
+                            &hmm_reads,
+                            &mut flat,
+                        )
+                    }
+                    (None, None) => {
+                        reads_likelihoods_given_haplotypes_log10(&views, &hmm_reads, &mut flat)
+                    }
                 }
                 for (values, answers) in sample_values.iter_mut().zip(flat.chunks(hmm_reads.len()))
                 {

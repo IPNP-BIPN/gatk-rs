@@ -1,0 +1,215 @@
+//! The callers' argument values GATK 4.7.0.0 accepts at parse time and refuses later, each with the
+//! status and the first line of the exception the reference throws, and the PairHMM choices the
+//! port once refused.
+//!
+//! Inputs are `HcDragenEndToEndDump`'s contig and reads (`hc_dragen_end_to_end.txt.gz`); every
+//! expected line and status below came from `gatk-rs-oracle-arm64:4.7.0.0` over the same files.
+//!
+//! # What this suite is for
+//!
+//!  * **a refusal thrown as the engine is built leaves no VCF, and one thrown while calling does;**
+//!  * **the class and message are GATK's own, not the port's;**
+//!  * **and EXACT, ORIGINAL and an unused `--dragen-pd-pair-hmm-implementation` run.**
+
+use gatk_corpus as corpus;
+
+fn golden() -> String {
+    corpus::read_golden(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../gatk-tools/tests/data/hc_dragen_end_to_end.txt.gz"),
+    )
+}
+
+fn unescape(text: &str) -> String {
+    text.replace("\\t", "\t").replace("\\n", "\n")
+}
+
+fn section(text: &str, kind: &str, name: &str) -> String {
+    unescape(
+        text.lines()
+            .find_map(|line| line.strip_prefix(&format!("{kind}\t{name}=")))
+            .unwrap_or_else(|| panic!("the golden carries {kind}/{name}")),
+    )
+}
+
+fn scratch(test: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("gatk-cli-hc-argument-refusals-{test}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    dir
+}
+
+/// `writeReference`: each contig in lines of sixty, with the index and dictionary.
+fn write_reference(dir: &std::path::Path, contigs: &[(&str, String)]) -> String {
+    let mut fasta = String::new();
+    let mut fai = String::new();
+    let mut dict = String::from("@HD\tVN:1.6\n");
+    for (name, bases) in contigs {
+        fasta.push_str(&format!(">{name}\n"));
+        let offset = fasta.len();
+        for line in bases.as_bytes().chunks(60) {
+            fasta.push_str(std::str::from_utf8(line).expect("ASCII"));
+            fasta.push('\n');
+        }
+        fai.push_str(&format!("{name}\t{}\t{offset}\t60\t61\n", bases.len()));
+        dict.push_str(&format!("@SQ\tSN:{name}\tLN:{}\n", bases.len()));
+    }
+    std::fs::write(dir.join("reference.fasta"), fasta).expect("the reference");
+    std::fs::write(dir.join("reference.fasta.fai"), fai).expect("the index");
+    std::fs::write(dir.join("reference.dict"), dict).expect("the dictionary");
+    dir.join("reference.fasta").to_string_lossy().to_string()
+}
+
+/// The BAM and its index, written from the golden's SAM text.
+fn write_bam(dir: &std::path::Path, sam: &str) -> String {
+    let (header, records) = htsjdk_bam::sam_file::read_sam(sam).expect("the SAM text");
+    let mut writer = htsjdk_bam::writer::BamWriter::new(Vec::new(), &header)
+        .expect("a writer")
+        .with_index();
+    for record in &records {
+        writer.write(record).expect("a record");
+    }
+    let (bam, bai) = writer.finish_with_index().expect("the BAM");
+    std::fs::write(dir.join("input.bam"), bam).expect("the BAM file");
+    std::fs::write(dir.join("input.bai"), bai).expect("the index file");
+    dir.join("input.bam").to_string_lossy().to_string()
+}
+
+/// A run's VCF records, its header lines but the command line dropped.
+fn records(path: &std::path::Path) -> String {
+    std::fs::read_to_string(path)
+        .expect("the output")
+        .lines()
+        .filter(|line| !line.starts_with("##GATKCommandLine") && !line.starts_with("##source"))
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
+
+/// One run of `tool` over the fixture, into `out-<case>.vcf`.
+fn run(
+    dir: &std::path::Path,
+    files: &(String, String),
+    tool: &str,
+    case: &str,
+    extra: &[&str],
+) -> (gatk_cli::Outcome, std::path::PathBuf) {
+    let output = dir.join(format!("out-{case}.vcf"));
+    let mut args: Vec<String> = [
+        tool,
+        "-I",
+        &files.1,
+        "-O",
+        &output.to_string_lossy(),
+        "-R",
+        &files.0,
+    ]
+    .iter()
+    .map(|arg| arg.to_string())
+    .collect();
+    args.extend(extra.iter().map(|arg| arg.to_string()));
+    (gatk_cli::run(&args), output)
+}
+
+#[test]
+fn each_late_refusal_is_the_references_exception() {
+    let text = golden();
+    let dir = scratch("refusals");
+    let files = (
+        write_reference(&dir, &[("chr1", section(&text, "fasta", "chr1"))]),
+        write_bam(&dir, &section(&text, "sam", "input")),
+    );
+    // (tool, case, arguments, first line, whether the VCF was opened before the throw)
+    let refusals: [(&str, &str, &[&str], &str, bool); 6] = [
+        (
+            "HaplotypeCaller",
+            "heterozygosity",
+            &["--heterozygosity", "-0.099"],
+            "java.lang.IllegalArgumentException: snp-het in log10 scale must be 0 or a negative",
+            true,
+        ),
+        (
+            "HaplotypeCaller",
+            "indel-heterozygosity",
+            &["--indel-heterozygosity", "-0.099875"],
+            "java.lang.IllegalArgumentException: Dirichlet parameters may not be negative",
+            true,
+        ),
+        (
+            "HaplotypeCaller",
+            "num-pruning-samples",
+            &["--num-pruning-samples", "0"],
+            "java.lang.IllegalArgumentException: singleSampleCapacity must be > 0 but found: 0",
+            true,
+        ),
+        (
+            "HaplotypeCaller",
+            "adaptive-pruning-initial-error-rate",
+            &[
+                "--adaptive-pruning",
+                "--adaptive-pruning-initial-error-rate",
+                "-0.099",
+            ],
+            "java.lang.IllegalArgumentException: Must have positive error probability",
+            false,
+        ),
+        (
+            "HaplotypeCaller",
+            "max-mnp-distance",
+            &["--max-mnp-distance", "-1"],
+            "java.lang.IllegalArgumentException: maxMnpDistance may not be negative.",
+            true,
+        ),
+        (
+            "Mutect2",
+            // Mutect2 prunes adaptively unless told not to.
+            "mutect2-adaptive-pruning-initial-error-rate",
+            &["--adaptive-pruning-initial-error-rate", "-0.099"],
+            "java.lang.IllegalArgumentException: Must have positive error probability",
+            false,
+        ),
+    ];
+    for (tool, case, extra, first_line, writes_vcf) in refusals {
+        let (outcome, output) = run(&dir, &files, tool, case, extra);
+        assert_eq!(outcome.status, 3, "{case}: {}", outcome.stderr);
+        assert!(
+            outcome.stderr.lines().any(|line| line == first_line),
+            "{case}: {}",
+            outcome.stderr
+        );
+        assert_eq!(output.exists(), writes_vcf, "{case}");
+    }
+}
+
+#[test]
+fn the_pair_hmm_choices_once_refused_run() {
+    let text = golden();
+    let dir = scratch("pair-hmm");
+    let files = (
+        write_reference(&dir, &[("chr1", section(&text, "fasta", "chr1"))]),
+        write_bam(&dir, &section(&text, "sam", "input")),
+    );
+    let (outcome, plain) = run(&dir, &files, "HaplotypeCaller", "default", &[]);
+    assert_eq!(outcome.status, 0, "{}", outcome.stderr);
+    // On these reads the reference's Log10PairHMM calls what its LoglessPairHMM calls.
+    for implementation in ["EXACT", "ORIGINAL"] {
+        let (outcome, output) = run(
+            &dir,
+            &files,
+            "HaplotypeCaller",
+            implementation,
+            &["--pair-hmm-implementation", implementation],
+        );
+        assert_eq!(outcome.status, 0, "{implementation}: {}", outcome.stderr);
+        assert_eq!(records(&output), records(&plain), "{implementation}");
+    }
+    // Without --use-pdhmm the PD engine is never built: the choice changes nothing.
+    let (outcome, unused) = run(
+        &dir,
+        &files,
+        "HaplotypeCaller",
+        "unused-pd-implementation",
+        &["--dragen-pd-pair-hmm-implementation", "AVX_LOGLESS_CACHING"],
+    );
+    assert_eq!(outcome.status, 0, "{}", outcome.stderr);
+    assert_eq!(records(&unused), records(&plain));
+}

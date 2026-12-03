@@ -347,7 +347,7 @@ pub fn prepare_region(
         );
         let events = set
             .variation_events(context.genotyping.max_mnp_distance)
-            .map_err(|e| calling(format!("{e:?}")))?;
+            .map_err(|e| calling(result_set_message(e)))?;
         let padded = region.padded_span().clone();
         let padded_bases = &context.contig_bases[padded.start as usize - 1..padded.end as usize];
         let trimmed = context
@@ -411,7 +411,7 @@ pub fn prepare_region(
         {
             for event in untrimmed
                 .variation_events(context.genotyping.max_mnp_distance)
-                .map_err(|e| calling(format!("{e:?}")))?
+                .map_err(|e| calling(result_set_message(e)))?
             {
                 queue.lock().expect("a sink").add_event(&event);
             }
@@ -457,7 +457,7 @@ pub fn prepare_region(
         }
         let mut events = untrimmed
             .variation_events(context.genotyping.max_mnp_distance)
-            .map_err(|e| calling(format!("{e:?}")))?;
+            .map_err(|e| calling(result_set_message(e)))?;
         // `goodAndBadPileupEvents`: the bad ones leave the trimmer's events, the good ones join.
         if let Some((detection, loci)) = context.pileup {
             let (good, bad) = crate::pileup_based_alleles::good_and_bad_pileup_events(
@@ -1183,7 +1183,7 @@ fn finish_region(
         given,
         bamout_tags.as_mut(),
     )
-    .map_err(|e| calling(format!("{e:?}")))?;
+    .map_err(engine_failure)?;
     // `writeReadsAlignedToHaplotypes`, with the called haplotypes and the read tags genotyping
     // left.
     if let (Some(writer), Some(tags)) = (context.bamout, &bamout_tags) {
@@ -1341,6 +1341,15 @@ fn engine_failure(error: crate::genotyping_engine::EngineError) -> RegionAssembl
             RegionAssemblyError::Calling(format!("{}: {message}", qualified_class(&class)))
         }
         other => RegionAssemblyError::Calling(format!("{other:?}")),
+    }
+}
+
+/// A refusal of the result set: the event maps' exception as `class: message`, which the caller
+/// recognises, anything else as it was.
+pub(crate) fn result_set_message(error: ResultSetError) -> String {
+    match error {
+        ResultSetError::Event(e) => format!("{}: {}", qualified_class(e.class()), e.message()),
+        other => format!("{other:?}"),
     }
 }
 

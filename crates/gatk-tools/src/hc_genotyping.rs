@@ -1084,8 +1084,8 @@ fn genotypes_for_event(
                     event.offset,
                     event.api,
                 )
-                .map_err(|message| EngineError::Runtime {
-                    class: "GATKException".to_string(),
+                .map_err(|(class, message)| EngineError::Runtime {
+                    class: class.to_string(),
                     message,
                 })?,
         };

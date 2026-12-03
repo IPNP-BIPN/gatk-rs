@@ -29,7 +29,12 @@ fn golden() -> String {
 
 /// One case's LoglessPairHMM answer, as the bits the golden holds.
 fn bits(text: &str, label: &str) -> u64 {
-    let prefix = format!("likelihood\t{label}\tLoglessPairHMM=");
+    bits_of(text, label, "LoglessPairHMM")
+}
+
+/// One case's answer from one implementation, as the bits the golden holds.
+fn bits_of(text: &str, label: &str, implementation: &str) -> u64 {
+    let prefix = format!("likelihood\t{label}\t{implementation}=");
     let row = text
         .lines()
         .find(|line| line.starts_with(&prefix))
@@ -189,6 +194,69 @@ fn every_likelihood_matches_the_golden() {
             "{}: {ours} against the golden's own",
             pair.label
         );
+    }
+}
+
+/// `Log10PairHMM(doExactLog10)` over one pair of the fixture.
+fn log10_likelihood(pair: &Pair, exact: bool) -> f64 {
+    let read = pair.read.as_bytes();
+    let quals = vec![pair.base; read.len()];
+    let insertions = vec![pair.insertion; read.len()];
+    let deletions = vec![pair.deletion; read.len()];
+    let gaps = vec![pair.gap; read.len()];
+    gatk_engine::pair_hmm::log10_read_likelihood_given_haplotype_log10(
+        pair.haplotype.as_bytes(),
+        &gatk_engine::pair_hmm::HmmRead {
+            bases: read,
+            quals: &quals,
+            insertion_quals: &insertions,
+            deletion_quals: &deletions,
+            gap_continuation: &gaps,
+        },
+        exact,
+    )
+}
+
+/// `--pair-hmm-implementation EXACT`: the golden's `Log10PairHMM` is `new Log10PairHMM(true)`, every
+/// one of the twelve as bits.
+#[test]
+fn every_exact_log10_likelihood_matches_the_golden() {
+    let text = golden();
+    for pair in &PAIRS {
+        let ours = log10_likelihood(pair, true);
+        assert_eq!(
+            ours.to_bits(),
+            bits_of(&text, pair.label, "Log10PairHMM"),
+            "{}: {ours} against the golden's own",
+            pair.label
+        );
+    }
+}
+
+/// `--pair-hmm-implementation ORIGINAL`, `new Log10PairHMM(false)`, whose sums are
+/// `approximateLog10SumLog10` over arrays. The bits are the reference's: `PairHmmDump` with
+/// `new Log10PairHMM(false)` added beside the other two, run in `gatk-rs-oracle-arm64:4.7.0.0`,
+/// where its `Log10PairHMM(true)` rows equal this golden's.
+#[test]
+fn every_original_log10_likelihood_matches_the_reference() {
+    const ORIGINAL: [(&str, u64); 12] = [
+        ("identical", 0xbff21647c9a45648),
+        ("one-mismatch", 0xc0126d643b9571c4),
+        ("short-read", 0xbfe8d8590a6a7786),
+        ("deletion", 0xbfea7b42bbd048dd),
+        ("insertion", 0xc02064b23e60aaac),
+        ("low-base-quality", 0xc01a41dd34bf7763),
+        ("high-base-quality", 0xc01d807ce10185f1),
+        ("at-the-quality-threshold", 0xc00bd444f9bf84d8),
+        ("below-the-quality-threshold", 0xc00b305bce25a9b5),
+        ("cheap-gaps", 0xbff8693d193262c9),
+        ("long", 0xbffe1a75bdb97b3c),
+        ("homopolymer", 0xbfe4de808115509b),
+    ];
+    for (pair, (label, bits)) in PAIRS.iter().zip(ORIGINAL) {
+        assert_eq!(pair.label, label);
+        let ours = log10_likelihood(pair, false);
+        assert_eq!(ours.to_bits(), bits, "{label}: {ours}");
     }
 }
 

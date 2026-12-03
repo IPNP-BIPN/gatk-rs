@@ -391,3 +391,24 @@ fn non_ref_takes_the_indel_pseudocount_against_a_nine_base_reference() {
     assert!(!result.passes_threshold(0, -0.0));
     assert!(!result.passes_threshold(1, -0.0));
 }
+
+/// `--indel-heterozygosity` below zero makes the indel pseudocount negative, and the first
+/// iteration's `new Dirichlet(posteriorPseudocounts)` refuses it: GATK 4.7.0.0's
+/// `IllegalArgumentException`.
+#[test]
+fn a_negative_indel_pseudocount_is_the_dirichlets_refusal() {
+    let calculator = AlleleFrequencyCalculator::make_calculator(&Priors {
+        indel_heterozygosity: -0.099875,
+        ..Priors::default()
+    });
+    let error = calculator
+        .calculate(
+            "chr1",
+            100,
+            &[a(), at()],
+            &[pl("s", vec![a(), a()], &[0, 30, 300])],
+        )
+        .expect_err("refused");
+    assert_eq!(error.java_class(), "java.lang.IllegalArgumentException");
+    assert_eq!(error.message(), "Dirichlet parameters may not be negative");
+}

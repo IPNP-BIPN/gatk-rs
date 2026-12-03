@@ -418,7 +418,8 @@ fn is_regular_base(base: u8) -> bool {
 /// compounded and an insertion and a deletion there combined.
 ///
 /// `Err` is the `GATKException` for a cigar operator the walk does not take, or the
-/// `IllegalArgumentException` two events that cannot share a start raise.
+/// `IllegalArgumentException` a negative `max_mnp_distance` or two events that cannot share a
+/// start raise.
 pub fn event_map(
     haplotype: &[u8],
     cigar: &[CigarElement],
@@ -426,6 +427,13 @@ pub fn event_map(
     reference_start: i32,
     max_mnp_distance: i32,
 ) -> Result<std::collections::BTreeMap<i32, Event>, (String, String)> {
+    // `buildEventMapsForHaplotypes`' `ParamUtils.isPositiveOrZero`, before the first haplotype.
+    if max_mnp_distance < 0 {
+        return Err((
+            "java.lang.IllegalArgumentException".to_string(),
+            "maxMnpDistance may not be negative.".to_string(),
+        ));
+    }
     let mut proposed: Vec<Event> = Vec::new();
     let mut ref_pos: usize = 0;
     let mut alignment_pos: usize = 0;
@@ -805,6 +813,9 @@ pub struct EngineSettings {
     pub dynamic_disqualification: bool,
     pub read_disqualification_scale: f64,
     pub expected_error_rate_per_base: f64,
+    /// `EXACT` (`Some(true)`) or `ORIGINAL` (`Some(false)`): `Log10PairHMM(doExactLog10)` instead
+    /// of `LoglessPairHMM`.
+    pub log10_pair_hmm: Option<bool>,
 }
 
 /// One read as the engine takes it: already trimmed to the haplotypes.
@@ -933,7 +944,8 @@ pub fn compute_likelihoods(
         hmm_indels.push((ins, del, gcp));
     }
     // Every read against one haplotype at a time, several reads side by side: the batched
-    // recursion gives each read the bits the one-read recursion gives it.
+    // recursion gives each read the bits the one-read recursion gives it. `Log10PairHMM`, for
+    // `EXACT` and `ORIGINAL`, has no batch form and scores one read at a time.
     let views: Vec<gatk_engine::pair_hmm::HmmRead<'_>> = reads
         .iter()
         .zip(&hmm_quals)
@@ -952,9 +964,18 @@ pub fn compute_likelihoods(
         .iter()
         .map(|haplotype| {
             let mut row = vec![0.0; views.len()];
-            gatk_engine::pair_hmm::reads_likelihoods_given_haplotype_log10(
-                haplotype, &views, &mut row,
-            );
+            match settings.log10_pair_hmm {
+                Some(exact) => {
+                    for (value, read) in row.iter_mut().zip(&views) {
+                        *value = gatk_engine::pair_hmm::log10_read_likelihood_given_haplotype_log10(
+                            haplotype, read, exact,
+                        );
+                    }
+                }
+                None => gatk_engine::pair_hmm::reads_likelihoods_given_haplotype_log10(
+                    haplotype, &views, &mut row,
+                ),
+            }
             row
         })
         .collect();

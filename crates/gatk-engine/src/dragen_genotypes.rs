@@ -84,6 +84,10 @@ const PHRED_SCALED_ADJUSTMENT_FOR_BQ_SCORE: f64 = 2.5;
 /// `DRAGENMappingQualityReadTransformer.EXTENDED_MAPPING_QUALITY_READ_TAG`.
 pub const EXTENDED_MAPPING_QUALITY_READ_TAG: [u8; 2] = *b"XQ";
 
+/// A reference exception: its fully qualified class and its message.
+pub type Thrown = (&'static str, String);
+const GATK_EXCEPTION: &str = "org.broadinstitute.hellbender.exceptions.GATKException";
+
 /// `mQTableX` and `mQTableY` of `DRAGENMappingQualityReadTransformer`: the knots of the map.
 const MQ_TABLE_X: [i32; 6] = [0, 30, 60, 100, 200, 256];
 const MQ_TABLE_Y: [i32; 6] = [0, 30, 40, 45, 50, 50];
@@ -299,7 +303,8 @@ impl DragenGenotypesModel {
     /// `calculateLikelihoods` for one sample: its log10 genotype likelihoods, in canonical order.
     ///
     /// `variant_calling_subset_start` is the start of the interval `setVariantCallingSubsetUsed`
-    /// recorded, `api` the indel prior from [`indel_prior`].
+    /// recorded, `api` the indel prior from [`indel_prior`]. A failure is the reference exception's
+    /// fully qualified class and its message.
     #[allow(clippy::too_many_arguments)]
     pub fn sample_log10_likelihoods(
         &self,
@@ -310,7 +315,7 @@ impl DragenGenotypesModel {
         padded_reference: &[u8],
         offset_for_ref_into_event: i32,
         api: f64,
-    ) -> Result<Vec<f64>, String> {
+    ) -> Result<Vec<f64>, Thrown> {
         let variant_offset = variant_calling_subset_start + self.allele_padding;
         let mut forward = Vec::new();
         let mut reverse = Vec::new();
@@ -411,8 +416,8 @@ fn bqd_likelihoods(
     reverse: &[DragenRead],
     padded_reference: &[u8],
     offset_for_ref_into_event: i32,
-) -> Result<Vec<f64>, String> {
-    let count = genotype_count(ploidy, alleles.len()).map_err(|e| e.message())?;
+) -> Result<Vec<f64>, Thrown> {
+    let count = genotype_count(ploidy, alleles.len()).map_err(|e| (e.java_class(), e.message()))?;
     let mut output = vec![f64::NEG_INFINITY; count];
     let ref_length = java_length(&alleles[0]);
     for gt in 0..alleles.len() {
@@ -552,8 +557,8 @@ fn frd_likelihoods(
     snp_apriori_het: f64,
     indel_apriori_het: f64,
     max_effective_depth: i32,
-) -> Result<Vec<f64>, String> {
-    let count = genotype_count(ploidy, alleles.len()).map_err(|e| e.message())?;
+) -> Result<Vec<f64>, Thrown> {
+    let count = genotype_count(ploidy, alleles.len()).map_err(|e| (e.java_class(), e.message()))?;
     let mut output = vec![f64::NEG_INFINITY; count];
     let ref_length = java_length(&alleles[0]);
     let depth = likelihoods.first().map_or(0, Vec::len) as i32;
@@ -617,9 +622,13 @@ fn frd_likelihoods(
                         .get(closest)
                         .copied()
                         .ok_or_else(|| {
-                            format!(
-                                "Index {closest} out of bounds for length {}",
-                                ploidy_model_likelihoods.len()
+                            // `ploidyModelGenotypeLikelihoods[indexForGT]` past a diploid's genotypes.
+                            (
+                                "java.lang.ArrayIndexOutOfBoundsException",
+                                format!(
+                                    "Index {closest} out of bounds for length {}",
+                                    ploidy_model_likelihoods.len()
+                                ),
                             )
                         })?
                         - -log10_one_half;
@@ -654,10 +663,15 @@ fn frd_likelihoods(
 fn critical_values(
     reads: &mut [DragenRead],
     log10_mapq_prior_adjustment: f64,
-) -> Result<Vec<f64>, String> {
+) -> Result<Vec<f64>, Thrown> {
     let mut thresholds = Vec::with_capacity(reads.len());
     for container in reads.iter_mut() {
-        let value = container.phred_mapping_quality.clone()? * -0.1 + log10_mapq_prior_adjustment;
+        let value = container
+            .phred_mapping_quality
+            .clone()
+            .map_err(|message| (GATK_EXCEPTION, message))?
+            * -0.1
+            + log10_mapq_prior_adjustment;
         container.phred_pf = value;
         thresholds.push(value);
     }

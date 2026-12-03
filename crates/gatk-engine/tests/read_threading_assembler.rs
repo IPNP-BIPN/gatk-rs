@@ -159,7 +159,35 @@ fn reference_haplotype(
     h
 }
 
+/// The case's constructor arguments.
+fn settings(case: &Case) -> AssemblerSettings {
+    AssemblerSettings {
+        max_allowed_paths: case.int("maxPaths") as usize,
+        kmer_sizes: case
+            .setting("kmers")
+            .split(',')
+            .map(|k| k.parse().unwrap())
+            .collect(),
+        dont_increase_kmer_sizes_for_cycles: case.flag("dontIncrease"),
+        allow_non_unique_kmers_in_ref: case.flag("allowNonUnique"),
+        num_pruning_samples: case.int("pruningSamples"),
+        prune_factor: case.int("pruneFactor"),
+        use_adaptive_pruning: case.flag("adaptive"),
+        initial_error_rate_for_pruning: case.bits("initialErrorRate"),
+        pruning_log_odds_threshold: case.bits("pruningLogOdds"),
+        pruning_seeding_log_odds_threshold: case.bits("seedingLogOdds"),
+        max_unpruned_variants: case.int("maxUnprunedVariants"),
+        enable_legacy_graph_cycle_detection: case.flag("legacyCycles"),
+        min_matching_bases_to_dangling_end_recovery: case.int("minMatching"),
+        use_linked_debruijn_graphs: false,
+    }
+}
+
 fn run(case: &Case) -> Vec<String> {
+    run_with(case, &settings(case))
+}
+
+fn run_with(case: &Case, settings: &AssemblerSettings) -> Vec<String> {
     let label = &case.label;
     let header = header(case.contig.len());
     let active = SimpleInterval::new(CONTIG, case.active_start, case.active_end).unwrap();
@@ -178,28 +206,7 @@ fn run(case: &Case) -> Vec<String> {
     let full_ref = &contig[ref_loc.start as usize - 1..ref_loc.end as usize];
     let ref_bases = &contig[padded.start as usize - 1..padded.end as usize];
 
-    let kmer_sizes = case
-        .setting("kmers")
-        .split(',')
-        .map(|k| k.parse().unwrap())
-        .collect();
-    let settings = AssemblerSettings {
-        max_allowed_paths: case.int("maxPaths") as usize,
-        kmer_sizes,
-        dont_increase_kmer_sizes_for_cycles: case.flag("dontIncrease"),
-        allow_non_unique_kmers_in_ref: case.flag("allowNonUnique"),
-        num_pruning_samples: case.int("pruningSamples") as usize,
-        prune_factor: case.int("pruneFactor"),
-        use_adaptive_pruning: case.flag("adaptive"),
-        initial_error_rate_for_pruning: case.bits("initialErrorRate"),
-        pruning_log_odds_threshold: case.bits("pruningLogOdds"),
-        pruning_seeding_log_odds_threshold: case.bits("seedingLogOdds"),
-        max_unpruned_variants: case.int("maxUnprunedVariants"),
-        enable_legacy_graph_cycle_detection: case.flag("legacyCycles"),
-        min_matching_bases_to_dangling_end_recovery: case.int("minMatching"),
-        use_linked_debruijn_graphs: false,
-    };
-    let mut assembler = ReadThreadingAssembler::new(&settings).unwrap();
+    let mut assembler = ReadThreadingAssembler::new(settings).unwrap();
     assembler.set_recover_dangling_branches(case.flag("recoverDangling"));
     assembler.set_recover_all_dangling_branches(case.flag("recoverAll"));
     assembler.set_min_dangling_branch_length(case.int("minDanglingLength"));
@@ -287,4 +294,64 @@ fn every_case_matches_the_reference() {
         }
     }
     assert!(compared >= 364, "{compared} rows compared");
+}
+
+/// `--adaptive-pruning-initial-error-rate` not above zero: `AdaptiveChainPruner`'s
+/// `ParamUtils.isPositive`, as the assembler is built, a NaN refused too. Without adaptive pruning
+/// the chain pruner is the low-weight one and the rate is never looked at.
+#[test]
+fn adaptive_pruning_refuses_an_error_rate_that_is_not_positive() {
+    let golden =
+        corpus::read_golden(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(GOLDEN));
+    let case = &cases(&golden)[0];
+    for rate in [-0.099, 0.0, f64::NAN] {
+        let refused = AssemblerSettings {
+            use_adaptive_pruning: true,
+            initial_error_rate_for_pruning: rate,
+            ..settings(case)
+        };
+        assert_eq!(
+            ReadThreadingAssembler::new(&refused).unwrap_err(),
+            AssemblerError::Thrown(
+                "java.lang.IllegalArgumentException: Must have positive error probability"
+                    .to_string()
+            ),
+            "{rate}"
+        );
+    }
+    let unused = AssemblerSettings {
+        use_adaptive_pruning: false,
+        initial_error_rate_for_pruning: -0.099,
+        ..settings(case)
+    };
+    assert!(ReadThreadingAssembler::new(&unused).is_ok());
+}
+
+/// `--num-pruning-samples` below one: `MultiSampleEdge`'s `singleSampleCapacity > 0`, thrown as
+/// `buildGraphIfNecessary` makes the graph's first edge, by `assemble` and `runLocalAssembly`
+/// alike.
+#[test]
+fn no_pruning_samples_is_refused_as_the_first_edge_is_made() {
+    let golden =
+        corpus::read_golden(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(GOLDEN));
+    let case = &cases(&golden)[0];
+    for samples in [0, -1] {
+        let out = run_with(
+            case,
+            &AssemblerSettings {
+                num_pruning_samples: samples,
+                ..settings(case)
+            },
+        );
+        let thrown = AssemblerError::Thrown(format!(
+            "java.lang.IllegalArgumentException: singleSampleCapacity must be > 0 but found: {samples}"
+        ));
+        assert_eq!(
+            out,
+            vec![
+                render_error(&case.label, "assemble", &thrown),
+                render_error(&case.label, "run", &thrown),
+            ]
+        );
+    }
 }

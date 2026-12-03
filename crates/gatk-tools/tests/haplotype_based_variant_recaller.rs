@@ -590,3 +590,22 @@ fn the_reads_are_trimmed_before_the_line_is_built() {
         60
     );
 }
+
+/// `--max-mnp-distance` below zero: `EventMap.buildEventMapsForHaplotypes`'
+/// `ParamUtils.isPositiveOrZero`, thrown before the first haplotype, as GATK 4.7.0.0 does.
+#[test]
+fn a_negative_mnp_distance_is_the_references_refusal() {
+    assert_eq!(
+        gatk_tools::haplotype_based_variant_recaller::event_map(
+            b"ACGT",
+            &parse_cigar("4M"),
+            b"ACGT",
+            1,
+            -1
+        ),
+        Err((
+            "java.lang.IllegalArgumentException".to_string(),
+            "maxMnpDistance may not be negative.".to_string()
+        ))
+    );
+}

@@ -183,13 +183,25 @@ fn approximate_diploid_likelihoods(gq: i32, allele_count: usize) -> Vec<f64> {
         .collect()
 }
 
-/// `Dirichlet.log10MeanWeights`.
-fn log10_mean_weights(alpha: &[f64]) -> Vec<f64> {
+/// `new Dirichlet(alpha).log10MeanWeights()`. The constructor refuses a parameter that is not
+/// `>= 0` (a NaN too), then one that is not finite: a negative `--indel-heterozygosity` makes the
+/// `<NON_REF>` pseudocount negative.
+fn log10_mean_weights(alpha: &[f64]) -> Result<Vec<f64>, AfCalcError> {
+    if !alpha.iter().all(|&x| x >= 0.0) {
+        return Err(AfCalcError::IllegalArgument(
+            "Dirichlet parameters may not be negative".to_string(),
+        ));
+    }
+    if !alpha.iter().all(|x| x.is_finite()) {
+        return Err(AfCalcError::IllegalArgument(
+            "Dirichlet parameters must be finite".to_string(),
+        ));
+    }
     let sum: f64 = alpha.iter().sum();
-    alpha
+    Ok(alpha
         .iter()
         .map(|x| crate::natural_log_utils::java_math_log10(x / sum))
-        .collect()
+        .collect())
 }
 
 fn is_span_del(allele: &Allele) -> bool {
@@ -444,7 +456,7 @@ impl AlleleFrequencyCalculator {
                 .zip(&allele_counts)
                 .map(|(p, c)| p + c)
                 .collect();
-            log10_allele_frequencies = log10_mean_weights(&posterior_pseudocounts);
+            log10_allele_frequencies = log10_mean_weights(&posterior_pseudocounts)?;
         }
 
         let span_del_index = alleles.iter().position(is_span_del);

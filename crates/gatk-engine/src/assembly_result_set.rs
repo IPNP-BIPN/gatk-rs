@@ -27,7 +27,7 @@
 //! A long Java line quoted here is broken at a token boundary to fit the file's width.
 
 use crate::assembly_region::AssemblyRegion;
-use crate::event_map::{build_event_maps_for_haplotypes, Event};
+use crate::event_map::{build_event_maps_for_haplotypes, Event, EventError};
 use crate::haplotype::Haplotype;
 use crate::interval::SimpleInterval;
 use crate::seq_graph::SeqGraph;
@@ -75,8 +75,10 @@ pub struct AssemblyResult {
 pub enum ResultSetError {
     /// `IllegalStateException`: no reference haplotype to trim, or none left after trimming.
     IllegalState(&'static str),
-    /// A haplotype the trim or the event maps refuse, carried as the refusal's text.
+    /// A haplotype the trim refuses.
     Haplotype(String),
+    /// `buildEventMapsForHaplotypes`' exception, thrown as it is.
+    Event(EventError),
     /// `Utils.nonNull(h.getGenomeLocation(), "haplotype genomeLocation cannot be null")`.
     NoGenomeLocation,
     /// `IllegalStateException("the assembly-result-set already have a reference haplotype that is
@@ -314,7 +316,7 @@ impl AssemblyResultSet {
             &ref_loc,
             max_mnp_distance,
         )
-        .map_err(|e| ResultSetError::Haplotype(e.message()))?;
+        .map_err(ResultSetError::Event)?;
         let mut events: Vec<Event> = Vec::new();
         for haplotype in &self.haplotypes {
             for event in haplotype.event_map().expect("just built").events() {

@@ -27,7 +27,8 @@ fn unclipped_span(read: &BamRecord) -> (i32, i32) {
 ///
 /// Per VCF record in each interval: the haplotype group that centres it best, the reads that
 /// contain it hard clipped to the group's span, the PairHMM likelihood of each read against each
-/// haplotype (the Java `LOGLESS_CACHING` kernel; the native ones are not ported), the reads the
+/// haplotype (the Java `LOGLESS_CACHING` kernel, or `Log10PairHMM` for `EXACT` and `ORIGINAL`;
+/// GKL's native ones are not wired here), the reads the
 /// engine disqualifies taken away, the haplotypes' events merged at each start the span holds,
 /// the likelihoods marginalized onto the merged alleles, and one block per start that is the
 /// record's own.
@@ -46,13 +47,17 @@ pub fn haplotype_based_variant_recaller(parser: &Parser) -> Outcome {
         scalar(parser, "likelihood-calculation-engine").unwrap_or_else(|| "PairHMM".to_string());
     let threshold = number_or(parser, "base-quality-score-threshold", 18);
     if engine == "PairHMM" {
+        // FASTEST_AVAILABLE, the default, stays on the Java kernel, as for HaplotypeCaller.
         match scalar(parser, "pair-hmm-implementation").as_deref() {
-            Some("LOGLESS_CACHING") => {}
-            _ => {
+            None
+            | Some("LOGLESS_CACHING")
+            | Some("FASTEST_AVAILABLE")
+            | Some("EXACT")
+            | Some("ORIGINAL") => {}
+            Some(other) => {
                 return Err(Thrown::non_user(
                     PORT_LIMITATION,
-                    "only the LOGLESS_CACHING PairHMM is ported. This message is the port's own and not GATK's."
-                        .to_string(),
+                    format!("the {other} PairHMM is not ported for HaplotypeBasedVariantRecaller; LOGLESS_CACHING, EXACT and ORIGINAL are. This message is the port's own and not GATK's."),
                 ))
             }
         }
@@ -125,6 +130,7 @@ pub fn haplotype_based_variant_recaller(parser: &Parser) -> Outcome {
             "expected-mismatch-rate-for-read-disqualification",
             0.02,
         ),
+        log10_pair_hmm: super::haplotype_caller::log10_pair_hmm(parser),
     };
     let max_mnp_distance = number_or(parser, "max-mnp-distance", 0);
     let emit_spanning_dels = !flag(parser, "disable-spanning-event-genotyping");

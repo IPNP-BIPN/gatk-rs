@@ -179,6 +179,8 @@ pub struct Mutect2Error {
     pub message: String,
     /// The calls made before the failure, which the reference's writer still writes as it closes.
     pub calls_before: Vec<VariantContext>,
+    /// Raised in `Mutect2Engine`'s constructor, before the VCF writer exists: nothing is written.
+    pub at_startup: bool,
 }
 
 fn failure(class: &str, message: impl Into<String>) -> Mutect2Error {
@@ -186,6 +188,7 @@ fn failure(class: &str, message: impl Into<String>) -> Mutect2Error {
         class: class.to_string(),
         message: message.into(),
         calls_before: Vec::new(),
+        at_startup: false,
     }
 }
 
@@ -264,7 +267,13 @@ fn call_variants_with(
         &arguments.assembler,
         arguments.assembly.min_base_quality_score,
     )
-    .map_err(|e| failure("IllegalArgumentException", format!("{e:?}")))?;
+    .map_err(|e| match e {
+        gatk_engine::read_threading_assembler::AssemblerError::Thrown(message) => Mutect2Error {
+            at_startup: true,
+            ..calling(message)
+        },
+        e => failure("IllegalArgumentException", format!("{e:?}")),
+    })?;
     // `createLikelihoodCalculationEngine`.
     let likelihood_engine = crate::flow_likelihood_engine::ReadLikelihoodEngine::create(
         &arguments.likelihoods,
@@ -1105,14 +1114,14 @@ fn prepare_region(
     if let Some(queue) = context.assembly_variants {
         for event in untrimmed
             .variation_events(arguments.max_mnp_distance)
-            .map_err(|e| calling(format!("{e:?}")))?
+            .map_err(|e| calling(crate::hc_region::result_set_message(e)))?
         {
             queue.lock().expect("a sink").add_event(&event);
         }
     }
     let mut events = untrimmed
         .variation_events(arguments.max_mnp_distance)
-        .map_err(|e| calling(format!("{e:?}")))?;
+        .map_err(|e| calling(crate::hc_region::result_set_message(e)))?;
     // `goodAndBadPileupEvents`: the good events join the trimmer's, the bad ones are not taken
     // out of them.
     let (good_pileup_events, _) = crate::pileup_based_alleles::good_and_bad_pileup_events(

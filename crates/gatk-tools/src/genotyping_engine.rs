@@ -227,6 +227,10 @@ pub struct GenotypePriors {
     het: [f64; 4],
     hom: [f64; 4],
     diff: [f64; 4],
+    /// `assumingHW`'s refusal of a log10 SNP het that is not 0 or negative (`log10` of a negative
+    /// `--heterozygosity` is NaN). The reference builds its calculator for every call, so the
+    /// refusal is raised as the engine is asked to genotype, not here.
+    snp_het_refused: bool,
 }
 
 const PRIOR_REF: usize = 0;
@@ -250,18 +254,27 @@ impl GenotypePriors {
         for i in 0..4 {
             diff[i] = hom[i] - het[i];
         }
-        GenotypePriors { het, hom, diff }
+        GenotypePriors {
+            het,
+            hom,
+            diff,
+            snp_het_refused: false,
+        }
     }
 
     /// `assumingHW(log10SnpHet, log10IndelHet)`: a hom is twice the het, and anything that is
-    /// neither a SNP nor an indel takes the larger of the two.
+    /// neither a SNP nor an indel takes the larger of the two. It checks the SNP het twice and
+    /// the indel het never, as the reference does.
     pub fn assuming_hw(log10_snp_het: f64, log10_indel_het: f64) -> Self {
         let other = gatk_engine::math_utils::java_max(log10_snp_het, log10_indel_het);
-        GenotypePriors::new(
-            (log10_snp_het, log10_snp_het * 2.0),
-            (log10_indel_het, log10_indel_het * 2.0),
-            (other, other * 2.0),
-        )
+        GenotypePriors {
+            snp_het_refused: log10_snp_het.is_nan() || log10_snp_het > 0.0,
+            ..GenotypePriors::new(
+                (log10_snp_het, log10_snp_het * 2.0),
+                (log10_indel_het, log10_indel_het * 2.0),
+                (other, other * 2.0),
+            )
+        }
     }
 
     /// `givenHetToHomRatio(log10SnpHet, log10IndelHet, log10OtherHet, hetHomRatio)`: each hom is
@@ -1030,6 +1043,13 @@ impl GenotypingEngine {
         vc: &VariantContext,
         forced: &[Allele],
     ) -> Result<Option<VariantContext>, EngineError> {
+        // `GenotypePriorCalculator.assumingHW`, which the caller builds just before this call.
+        if self.genotype_priors.is_some_and(|p| p.snp_het_refused) {
+            return Err(EngineError::Runtime {
+                class: "java.lang.IllegalArgumentException".to_string(),
+                message: "snp-het in log10 scale must be 0 or a negative".to_string(),
+            });
+        }
         if Self::cannot_be_genotyped(vc) || vc.genotypes.is_empty() {
             return Ok(None);
         }

@@ -876,9 +876,8 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
     let pipeline = tool == "ReadsPipelineSpark";
     let spark = pipeline || tool == "HaplotypeCallerSpark";
     refuse_unported(parser, tool)?;
-    // The kernels this port carries: the Java LOGLESS_CACHING PairHMM behind the PairHMM engine.
-    // FASTEST_AVAILABLE resolves to it wherever GKL's native kernel does not load, which is the
-    // reference container; a kernel named outright is refused.
+    // The likelihood engines this port carries; every PairHMM kernel is ported, see
+    // `log10_pair_hmm` and `native_pair_hmm`.
     match scalar(parser, "likelihood-calculation-engine").as_deref() {
         None | Some("PairHMM") | Some("FlowBased") | Some("FlowBasedHMM") => {}
         Some(other) => {
@@ -887,28 +886,17 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
             )))
         }
     }
-    // AVX_LOGLESS_CACHING(_OMP) is GKL's native kernel, which `native_pair_hmm` hands the engine;
-    // FASTEST_AVAILABLE stays on the Java kernel.
-    match scalar(parser, "pair-hmm-implementation").as_deref() {
-        None
-        | Some("LOGLESS_CACHING")
-        | Some("FASTEST_AVAILABLE")
-        | Some("AVX_LOGLESS_CACHING")
-        | Some("AVX_LOGLESS_CACHING_OMP") => {}
-        Some(other) => {
-            return Err(limitation(&format!(
-                "the {other} PairHMM is not ported; only LOGLESS_CACHING and AVX_LOGLESS_CACHING(_OMP) are."
-            )))
-        }
-    }
-    // FASTEST_AVAILABLE falls back to the Java kernel where GKL's native PDHMM does not load.
+    // The PDPairHMM is built only with `--use-pdhmm` (`HaplotypeCallerEngine.initialize`), its
+    // kernel never otherwise. FASTEST_AVAILABLE falls back to the Java kernel where GKL's native
+    // PDHMM does not load.
     match scalar(parser, "dragen-pd-pair-hmm-implementation").as_deref() {
         None | Some("LOGLESS_CACHING") | Some("FASTEST_AVAILABLE") => {}
-        Some(other) => {
+        Some(other) if flag(parser, "use-pdhmm") => {
             return Err(limitation(&format!(
                 "the {other} PDPairHMM is not ported; only LOGLESS_CACHING is."
             )))
         }
+        Some(_) => {}
     }
     let output_mode =
         scalar(parser, "output-mode").unwrap_or_else(|| "EMIT_VARIANTS_ONLY".to_string());
@@ -1345,6 +1333,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
             },
             results_file: argument(parser, "pair-hmm-results-file").map(std::path::PathBuf::from),
             native_pair_hmm: native_pair_hmm(parser),
+            log10_pair_hmm: log10_pair_hmm(parser),
         },
         genotyping: HcGenotypingArguments {
             contamination: contamination.clone(),
@@ -2137,7 +2126,7 @@ pub(super) fn assembler_arguments(parser: &Parser, adaptive: bool) -> AssemblerA
                 "dont-increase-kmer-sizes-for-cycles",
             ),
             allow_non_unique_kmers_in_ref: flag(parser, "allow-non-unique-kmers-in-ref"),
-            num_pruning_samples: number_or(parser, "num-pruning-samples", 1).max(0) as usize,
+            num_pruning_samples: number_or(parser, "num-pruning-samples", 1),
             prune_factor: number_or(parser, "min-pruning", 2),
             use_adaptive_pruning: adaptive,
             initial_error_rate_for_pruning: double_or(
@@ -2240,6 +2229,17 @@ pub(crate) fn dragstr_params(
         gatk_engine::dragstr::parse(&text, &path)
             .map_err(|error| Thrown::user(format!("{error:?}")))?,
     ))
+}
+
+/// `EXACT` and `ORIGINAL`: `Log10PairHMM(doExactLog10)`. AVX_LOGLESS_CACHING(_OMP) is GKL's
+/// native kernel, which [`native_pair_hmm`] hands the engine; LOGLESS_CACHING and
+/// FASTEST_AVAILABLE stay on the Java `LoglessPairHMM`.
+pub(super) fn log10_pair_hmm(parser: &Parser) -> Option<bool> {
+    match scalar(parser, "pair-hmm-implementation").as_deref() {
+        Some("EXACT") => Some(true),
+        Some("ORIGINAL") => Some(false),
+        _ => None,
+    }
 }
 
 /// `VectorLoglessPairHMM`, which `--pair-hmm-implementation AVX_LOGLESS_CACHING(_OMP)` names.

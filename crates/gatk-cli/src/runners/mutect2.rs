@@ -345,29 +345,6 @@ pub fn mutect2(parser: &Parser) -> Outcome {
             )))
         }
     }
-    // AVX_LOGLESS_CACHING(_OMP) is GKL's native kernel, which `native_pair_hmm` hands the engine;
-    // FASTEST_AVAILABLE stays on the Java kernel.
-    match scalar(parser, "pair-hmm-implementation").as_deref() {
-        None
-        | Some("LOGLESS_CACHING")
-        | Some("FASTEST_AVAILABLE")
-        | Some("AVX_LOGLESS_CACHING")
-        | Some("AVX_LOGLESS_CACHING_OMP") => {}
-        Some(other) => {
-            return Err(limitation(&format!(
-                "the {other} PairHMM is not ported; only LOGLESS_CACHING and AVX_LOGLESS_CACHING(_OMP) are."
-            )))
-        }
-    }
-    // FASTEST_AVAILABLE falls back to the Java kernel where GKL's native PDHMM does not load.
-    match scalar(parser, "dragen-pd-pair-hmm-implementation").as_deref() {
-        None | Some("LOGLESS_CACHING") | Some("FASTEST_AVAILABLE") => {}
-        Some(other) => {
-            return Err(limitation(&format!(
-                "the {other} PDPairHMM is not ported; only LOGLESS_CACHING is."
-            )))
-        }
-    }
     let resolved = catalogue::resolve(
         &catalogue::AnnotationArguments {
             annotations: arguments(parser, "annotation"),
@@ -627,6 +604,7 @@ pub fn mutect2(parser: &Parser) -> Outcome {
             dragstr_params: pair_hmm_dragstr.clone(),
             results_file: argument(parser, "pair-hmm-results-file").map(std::path::PathBuf::from),
             native_pair_hmm: native_pair_hmm(parser),
+            log10_pair_hmm: super::haplotype_caller::log10_pair_hmm(parser),
         },
         normal_samples: normal_samples.clone(),
         initial_log_odds: if emit_reference_confidence {
@@ -752,6 +730,15 @@ pub fn mutect2(parser: &Parser) -> Outcome {
         &mut random,
         assembly_variants.as_ref().map(|(_, queue)| queue),
     );
+    // The engine's constructor failing, before any writer: nothing is written.
+    if let Err(error) = &called {
+        if error.at_startup {
+            return Err(Thrown::non_user(
+                java_class_name(&error.class),
+                error.message.clone(),
+            ));
+        }
+    }
     // `--debug-assembly-variants-out`: an empty header, the queue, indexed on the fly.
     if let Some((path, queue)) = &assembly_variants {
         let empty = htsjdk_vcf::header::VcfHeader {
