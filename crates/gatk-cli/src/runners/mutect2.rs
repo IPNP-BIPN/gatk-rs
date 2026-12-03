@@ -605,6 +605,7 @@ pub fn mutect2(parser: &Parser) -> Outcome {
             results_file: argument(parser, "pair-hmm-results-file").map(std::path::PathBuf::from),
             native_pair_hmm: native_pair_hmm(parser),
             log10_pair_hmm: super::haplotype_caller::log10_pair_hmm(parser),
+            native_pd_pair_hmm: None,
         },
         normal_samples: normal_samples.clone(),
         initial_log_odds: if emit_reference_confidence {

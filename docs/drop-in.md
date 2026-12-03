@@ -100,8 +100,10 @@ The first two are bugs, reported for fixing; they are listed here until they are
   argument this port does not carry yet").
 - `--pair-hmm-implementation` takes only `LOGLESS_CACHING` and `FASTEST_AVAILABLE`, which resolve
   to the same Java kernel. `AVX_LOGLESS_CACHING` and the others are refused.
-- `--dragen-pd-pair-hmm-implementation` and `--likelihood-calculation-engine` beyond `PairHMM` and
-  `FlowBased` are refused.
+- `--likelihood-calculation-engine` beyond `PairHMM` and `FlowBased` is refused.
+- `--use-pdhmm --dragen-pd-pair-hmm-implementation AVX_LOGLESS_CACHING` runs a port of GKL 0.9.1's
+  native PDHMM: its AVX-512 kernel by default, AVX2 with `GATK_RS_GKL_PAIRHMM=avx2`, or the one
+  `--native-dragen-pd-pair-avx-level` names. `FASTEST_AVAILABLE` stays on the Java kernel.
 - More than one `-I` is refused, so Mutect2 tumor-normal mode is not available. Tumor-only is not
   refused, but on small regions it currently runs far longer than HaplotypeCaller does (reported,
   not yet timed against GATK).

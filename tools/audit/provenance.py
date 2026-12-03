@@ -65,6 +65,10 @@ ALLOWED = {
     # GATK's `gatk` launcher script, at the root of the same repository as
     # org.broadinstitute.hellbender, so under the same licence. Cited as repository/file, as BWA's are.
     "gatk/gatk": "GATK launcher script, Apache 2.0",
+    # Intel GKL 0.9.1's PDHMM sources, the src/main/native/pdhmm directory GATK 4.7.0.0's
+    # libgkl_pdhmm.so is built from. MIT, verified from the header every file in it carries
+    # ("Copyright (c) 2023-2024 Intel Corporation"). The rest of GKL is unclassified.
+    "GKL/pdhmm": "Intel GKL pdhmm, MIT",
 }
 
 # Anything matching these is GPL2 and must not be transcribed. Listed explicitly rather than

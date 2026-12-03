@@ -41,6 +41,11 @@ to any `validation/**` branch starts it.
 - **GKL's kernels, pair by pair.** On the same trees, each x86-64 job runs GKL's own AVX2 and, on
   an AVX-512 host, AVX-512 kernels through their JNI entry points (`tools/gkl-pairhmm/oracle.sh`),
   single and double precision, and checks the port's emulation against them.
+- **GKL's PDHMM, call by call.** Where the tree carries `tools/gkl-pdhmm`, each x86-64 job runs
+  GKL's PDHMM kernels (scalar, AVX2 and, on an AVX-512 host, AVX-512), with and without MXCSR.FTZ,
+  through their JNI entry points inside the Broad image (`tools/gkl-pdhmm/oracle.sh`), and checks
+  `crates/gatk-engine/tests/gkl_pdhmm.rs` against them. An AVX-512 host writes GKL's own avx512
+  digests (`out/<job>/gkl/pdhmm/avx512*.digests`), which replace the port-blessed ones.
 - **glibc's log10.** Each job hashes glibc's `log10f` over every positive normal float and `log10`
   over 2^26 sampled doubles, on the runner and inside the Broad image, and compares the hashes
   with the port's libm (`tools/gkl-pairhmm/logchk.c`). glibc 2.41 and later ship a correctly

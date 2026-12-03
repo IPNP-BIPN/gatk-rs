@@ -5,7 +5,9 @@
 //! Szabolcs Nagy's `logf`/`log` (ARM optimized-routines, MIT OR Apache-2.0). The `log`/`logf` here
 //! are the `-mfma` builds the ifunc picks on any host with FMA and AVX2, so every `mul_add` below
 //! is a `vfmadd` in that build and every plain `*`/`+` is a separate rounding.
-//! Only what GKL reaches is ported: positive normal inputs, which `log10` maps onto [0.5, 2).
+//! Only what GKL reaches is ported: `log` and `logf` of [0.5, 2), where `log10` and `log10f` take
+//! a positive normal input; `log10` also takes zero, a negative and a subnormal input as
+//! `e_log10.c` does, which the PDHMM's sums reach.
 
 // glibc 2.35 __logf_data (FMA build reads tab, ln2, poly).
 const LOGF_TAB: [(u64, u64); 16] = [
@@ -279,21 +281,33 @@ fn log(x: f64) -> f64 {
     r3.mul_add(s, lo) + hi
 }
 
-/// `log10` for a positive normal `x`.
+/// `log10`, `__ieee754_log10` (`e_log10.c`; the wrapper only sets `errno`): zero gives negative
+/// infinity, a negative number NaN, and a subnormal is scaled by 2^54 first.
 pub fn log10(x: f64) -> f64 {
     const LOG10_2LO: f64 = f64::from_bits(0x3d59_fef3_11f1_2b36);
     const IVLN10: f64 = f64::from_bits(0x3fdb_cb7b_1526_e50e);
     const LOG10_2HI: f64 = f64::from_bits(0x3fd3_4413_509f_6000);
+    const TWO54: f64 = f64::from_bits(0x4350_0000_0000_0000);
+    let mut x = x;
+    let mut hx = x.to_bits() as i64;
+    let mut k = 0;
+    if hx < 0x0010_0000_0000_0000 {
+        if hx & 0x7fff_ffff_ffff_ffff == 0 {
+            return -TWO54 / x.abs();
+        }
+        // `(x - x) / (x - x)`: a NaN, whose payload Java cannot see.
+        if hx < 0 {
+            return f64::NAN;
+        }
+        k -= 54;
+        x *= TWO54;
+        hx = x.to_bits() as i64;
+    }
     // `return x + x`: an overflowed or NaN result passes through.
-    if !x.is_finite() {
+    if hx >= 0x7ff0_0000_0000_0000 {
         return x + x;
     }
-    let hx = x.to_bits() as i64;
-    debug_assert!(
-        (0x0010_0000_0000_0000..0x7ff0_0000_0000_0000).contains(&hx),
-        "log10({x}) is outside what GKL reaches"
-    );
-    let k = (hx >> 52) - 1023;
+    let k = k + (hx >> 52) - 1023;
     let i = ((k as u64) >> 63) as i64;
     let m = f64::from_bits(((hx & 0x000f_ffff_ffff_ffff) | ((0x3ff - i) << 52)) as u64);
     let y = (k + i) as f64;

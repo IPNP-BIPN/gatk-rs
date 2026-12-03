@@ -169,6 +169,37 @@ jobs:
           done
           exit $status
 
+      # GKL's PDHMM kernels (libgkl_pdhmm.so, for --use-pdhmm with AVX_LOGLESS_CACHING) against the
+      # port's emulation, call by call, through GKL's real JNI entry points; arm64 checks the
+      # committed digests only. The oracle runs in the Broad image, so GKL builds its tables with
+      # GATK's glibc. An AVX-512 host also writes GKL's own avx512 digests, which are to replace
+      # the port-blessed ones in tests/data.
+      - name: GKL PDHMM kernels against the port
+        if: ${{ !cancelled() && hashFiles('tools/gkl-pdhmm/oracle.sh') != '' }}
+        shell: bash
+        run: |
+          V=$RUNNER_TEMP/pd.txt; G=$OUT/gkl/pdhmm; mkdir -p "$G"; status=0
+          cargo test --release -p gatk-engine --test gkl_pdhmm 2>&1 | tee "$G/digests.txt" || status=1
+          [ "$(uname -m)" = x86_64 ] || exit "$status"
+          GKL_VECTORS_OUT=$V cargo test --release -p gatk-engine --test gkl_pdhmm -- --ignored --exact write_vectors
+          kernels="scalar avx2"
+          if grep -m1 '^flags' /proc/cpuinfo | grep -w avx512f | grep -w avx512dq | grep -w avx512bw | grep -qw avx512vl; then
+            kernels="$kernels avx512"
+          fi
+          docker run --rm --memory 12g -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -v "$RUNNER_TEMP:$RUNNER_TEMP" \
+            -w "$GITHUB_WORKSPACE" --entrypoint /bin/sh "$BROAD_IMAGE" \
+            tools/gkl-pdhmm/oracle.sh /gatk/gatk-package-4.7.0.0-local.jar "$V" "$G" $kernels || status=1
+          for k in $kernels; do
+            for ftz in "" 1; do
+              o=$k${ftz:+.ftz}; d=; [ "$k" = avx512 ] && d=$G/avx512${ftz:+_ftz}.digests
+              # Unquoted so that an empty setting is no argument.
+              env ${ftz:+GKL_FTZ=1} ${d:+"GKL_DIGESTS_OUT=$d"} GKL_KERNEL="$k" GKL_ORACLE_OUT="$G/$o.out" \
+                cargo test --release -p gatk-engine --test gkl_pdhmm -- --ignored --nocapture --exact against_oracle \
+                2>&1 | tee "$G/$o.port.txt" || status=1
+            done
+          done
+          exit $status
+
       # glibc's log10f and log10, hashed over every positive normal float and 2^26 sampled doubles,
       # against the libm the port's GKL emulation uses. Recorded, not gated: glibc 2.41 and later
       # ship a correctly rounded log10f, which can move GKL's final log10 between runner images.
