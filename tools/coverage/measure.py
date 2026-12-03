@@ -58,7 +58,7 @@ COMMENT = [
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tool", action="append")
-    parser.add_argument("--port", help="the linux/amd64 port binary")
+    parser.add_argument("--port", help="the port's linux binary, of the oracle image's architecture")
     parser.add_argument("--fragment", help="write this run's tools here instead of measured.json")
     parser.add_argument("--merge", nargs="+", help="fragments to fold into measured.json")
     parser.add_argument("--t", type=int, default=2)
@@ -88,6 +88,8 @@ def main(argv):
     sys.path.insert(0, str(RUNNER.parent))
     import run_array
 
+    for tool in options.tool:
+        run_array.check_platform(tool)
     fixtures = run_array.build_fixtures(Path(shared.name))
     # Before the tools run side by side, so that no two of them train into the corpus at once.
     if any(run_array.past_the_interpreter(tool) == "python" for tool in options.tool):

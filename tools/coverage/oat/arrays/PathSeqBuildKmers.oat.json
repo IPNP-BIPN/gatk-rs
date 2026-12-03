@@ -1,0 +1,47 @@
+{
+ "base": [
+  "--kmer-mask=",
+  "--kmer-size=31",
+  "--kmer-spacing=1",
+  "--output=/work/out/kmers.hss",
+  "--reference=/work/fixtures/pathseq_kmers.fasta",
+  "--tmp-dir=/work/tmp",
+  "--use-jdk-deflater=true"
+ ],
+ "definitions": 18,
+ "tool": "PathSeqBuildKmers",
+ "unverifiable": {
+  "--arguments_file": "covered elsewhere: the barclay-arguments-file suite expands it",
+  "--gatk-config-file": "path with no fixture: a configuration file the corpus does not carry",
+  "--gcs-max-retries": "external service: needs a Google Cloud Storage bucket",
+  "--gcs-project-for-requester-pays": "external service: needs a Google Cloud Storage bucket",
+  "--help": "covered elsewhere: prints the usage, which the usage-text golden measures",
+  "--version": "covered elsewhere: prints the version, which the usage-text golden measures"
+ },
+ "rows": [
+  {"add": [], "against": 0, "argument": null, "class": "base", "remove": [], "row": 0, "value": null},
+  {"add": ["--output=/work/out/kmers"], "against": 0, "argument": "--output", "class": "fixture", "remove": ["--output"], "row": 1, "value": "/work/out/kmers"},
+  {"add": ["--reference=/work/fixtures/pathseq.fasta"], "against": 0, "argument": "--reference", "class": "fixture", "remove": ["--reference"], "row": 2, "value": "/work/fixtures/pathseq.fasta"},
+  {"add": ["--bloom-false-positive-probability=0.1"], "against": 0, "argument": "--bloom-false-positive-probability", "class": "interior", "expect": "fixtures.json gives this tool no value for it", "remove": ["--bloom-false-positive-probability"], "row": 3, "value": "0.1"},
+  {"add": ["--bloom-false-positive-probability=-1.0"], "against": 0, "argument": "--bloom-false-positive-probability", "class": "outside", "expect": "outside the declared bounds", "remove": ["--bloom-false-positive-probability"], "row": 4, "value": "-1.0"},
+  {"add": ["--bloom-false-positive-probability=1.0"], "against": 0, "argument": "--bloom-false-positive-probability", "class": "bound", "expect": "fixtures.json gives this tool no value for it", "remove": ["--bloom-false-positive-probability"], "row": 5, "value": "1.0"},
+  {"add": ["--bloom-false-positive-probability=2.0"], "against": 0, "argument": "--bloom-false-positive-probability", "class": "outside", "expect": "outside the declared bounds", "remove": ["--bloom-false-positive-probability"], "row": 6, "value": "2.0"},
+  {"add": ["--kmer-size=11"], "against": 0, "argument": "--kmer-size", "class": "fixture", "remove": ["--kmer-size"], "row": 7, "value": "11"},
+  {"add": ["--kmer-size=30"], "against": 0, "argument": "--kmer-size", "class": "interior", "remove": ["--kmer-size"], "row": 8, "value": "30"},
+  {"add": ["--kmer-size=1"], "against": 0, "argument": "--kmer-size", "class": "bound", "remove": ["--kmer-size"], "row": 9, "value": "1"},
+  {"add": ["--kmer-size=0"], "against": 0, "argument": "--kmer-size", "class": "outside", "expect": "outside the declared bounds", "remove": ["--kmer-size"], "row": 10, "value": "0"},
+  {"add": ["--kmer-size=32"], "against": 0, "argument": "--kmer-size", "class": "outside", "expect": "outside the declared bounds", "remove": ["--kmer-size"], "row": 11, "value": "32"},
+  {"add": ["--kmer-mask=5,6"], "against": 0, "argument": "--kmer-mask", "class": "fixture", "remove": ["--kmer-mask"], "row": 12, "value": "5,6"},
+  {"add": ["--kmer-spacing=3"], "against": 0, "argument": "--kmer-spacing", "class": "fixture", "remove": ["--kmer-spacing"], "row": 13, "value": "3"},
+  {"add": ["--kmer-spacing=2"], "against": 0, "argument": "--kmer-spacing", "class": "interior", "remove": ["--kmer-spacing"], "row": 14, "value": "2"},
+  {"add": ["--kmer-spacing=0"], "against": 0, "argument": "--kmer-spacing", "class": "outside", "expect": "outside the declared bounds", "remove": ["--kmer-spacing"], "row": 15, "value": "0"},
+  {"add": ["--tmp-dir=/work/tmp2"], "against": 0, "argument": "--tmp-dir", "class": "fixture", "remove": ["--tmp-dir"], "row": 16, "value": "/work/tmp2"},
+  {"add": ["--showHidden=true"], "against": 0, "argument": "--showHidden", "class": "flag", "remove": ["--showHidden"], "row": 17, "value": "true"},
+  {"add": ["--verbosity=ERROR"], "against": 0, "argument": "--verbosity", "class": "enum", "remove": ["--verbosity"], "row": 18, "value": "ERROR"},
+  {"add": ["--verbosity=WARNING"], "against": 0, "argument": "--verbosity", "class": "enum", "remove": ["--verbosity"], "row": 19, "value": "WARNING"},
+  {"add": ["--verbosity=DEBUG"], "against": 0, "argument": "--verbosity", "class": "enum", "remove": ["--verbosity"], "row": 20, "value": "DEBUG"},
+  {"add": ["--QUIET=true"], "against": 0, "argument": "--QUIET", "class": "flag", "remove": ["--QUIET"], "row": 21, "value": "true"},
+  {"add": ["--use-jdk-deflater=false"], "against": 0, "argument": "--use-jdk-deflater", "class": "flag", "remove": ["--use-jdk-deflater"], "row": 22, "value": "false"},
+  {"add": ["--use-jdk-inflater=true"], "against": 0, "argument": "--use-jdk-inflater", "class": "flag", "remove": ["--use-jdk-inflater"], "row": 23, "value": "true"}
+ ]
+}

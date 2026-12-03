@@ -33,7 +33,7 @@ def run_side(work, command):
     ) + "chmod -R a+rwX /work/out\n")
     port = ["-v", f"{work / 'bin'}:/work/port-binary:ro"] if (work / "bin").exists() else []
     subprocess.run(
-        ["docker", "run", "--rm", "--platform", run_array.PLATFORM,
+        [*run_array.DOCKER_RUN,
          "-v", f"{work / 'in'}:/work/in:ro", "-v", f"{work / 'cases'}:/work/cases:ro",
          "-v", f"{out}:/work/out", *port, "-w", "/work", run_array.IMAGE, "sh /work/out/run.sh"],
         check=True, capture_output=True,

@@ -1,0 +1,46 @@
+{
+ "base": [
+  "--annotated-intervals=null",
+  "--count-panel-of-normals=null",
+  "--denoised-copy-ratios=/work/out/denoised.tsv",
+  "--input=/work/fixtures/pon_s8.counts.tsv",
+  "--number-of-eigensamples=2",
+  "--standardized-copy-ratios=/work/out/standardized.tsv",
+  "--tmp-dir=/work/tmp2",
+  "--use-jdk-deflater=true"
+ ],
+ "definitions": 18,
+ "tool": "DenoiseReadCounts",
+ "unverifiable": {
+  "--arguments_file": "covered elsewhere: the barclay-arguments-file suite expands it",
+  "--gatk-config-file": "path with no fixture: a configuration file the corpus does not carry",
+  "--gcs-max-retries": "external service: needs a Google Cloud Storage bucket",
+  "--gcs-project-for-requester-pays": "external service: needs a Google Cloud Storage bucket",
+  "--help": "covered elsewhere: prints the usage, which the usage-text golden measures",
+  "--version": "covered elsewhere: prints the version, which the usage-text golden measures"
+ },
+ "rows": [
+  {"add": [], "against": 0, "argument": null, "class": "base", "remove": [], "row": 0, "value": null},
+  {"add": ["--input=/work/fixtures/counts.tsv"], "against": 0, "argument": "--input", "class": "fixture", "remove": ["--input"], "row": 1, "value": "/work/fixtures/counts.tsv"},
+  {"add": ["--input=/work/fixtures/counts.hdf5"], "against": 0, "argument": "--input", "class": "fixture", "remove": ["--input"], "row": 2, "value": "/work/fixtures/counts.hdf5"},
+  {"add": ["--input=/work/fixtures/pon_s8.counts.hdf5"], "against": 0, "argument": "--input", "class": "fixture", "remove": ["--input"], "row": 3, "value": "/work/fixtures/pon_s8.counts.hdf5"},
+  {"add": ["--count-panel-of-normals=/work/fixtures/pon.hdf5"], "against": 0, "argument": "--count-panel-of-normals", "class": "fixture", "remove": ["--count-panel-of-normals"], "row": 4, "value": "/work/fixtures/pon.hdf5"},
+  {"add": ["--count-panel-of-normals=/work/fixtures/pon_gc.hdf5"], "against": 0, "argument": "--count-panel-of-normals", "class": "fixture", "remove": ["--count-panel-of-normals"], "row": 5, "value": "/work/fixtures/pon_gc.hdf5"},
+  {"add": ["--count-panel-of-normals=/work/fixtures/pon_one.hdf5"], "against": 0, "argument": "--count-panel-of-normals", "class": "fixture", "remove": ["--count-panel-of-normals"], "row": 6, "value": "/work/fixtures/pon_one.hdf5"},
+  {"add": ["--annotated-intervals=/work/fixtures/pon_annotated.tsv"], "against": 0, "argument": "--annotated-intervals", "class": "fixture", "expect": "fixtures.json constraint: Without a panel, --annotated-intervals turns on a GC-bias correction this port refuses as its own limitation; with one the reference ignores it, which is what the array measures.", "remove": ["--annotated-intervals"], "row": 7, "value": "/work/fixtures/pon_annotated.tsv"},
+  {"add": ["--standardized-copy-ratios=/work/out/standardized2.tsv"], "against": 0, "argument": "--standardized-copy-ratios", "class": "fixture", "remove": ["--standardized-copy-ratios"], "row": 8, "value": "/work/out/standardized2.tsv"},
+  {"add": ["--denoised-copy-ratios=/work/out/denoised2.tsv"], "against": 0, "argument": "--denoised-copy-ratios", "class": "fixture", "remove": ["--denoised-copy-ratios"], "row": 9, "value": "/work/out/denoised2.tsv"},
+  {"add": ["--number-of-eigensamples=<unset>"], "against": 0, "argument": "--number-of-eigensamples", "class": "fixture", "remove": ["--number-of-eigensamples"], "row": 10, "value": "<unset>"},
+  {"add": ["--number-of-eigensamples=0"], "against": 0, "argument": "--number-of-eigensamples", "class": "fixture", "remove": ["--number-of-eigensamples"], "row": 11, "value": "0"},
+  {"add": ["--number-of-eigensamples=20"], "against": 0, "argument": "--number-of-eigensamples", "class": "fixture", "remove": ["--number-of-eigensamples"], "row": 12, "value": "20"},
+  {"add": ["--number-of-eigensamples=-1"], "against": 0, "argument": "--number-of-eigensamples", "class": "outside", "expect": "outside the declared bounds", "remove": ["--number-of-eigensamples"], "row": 13, "value": "-1"},
+  {"add": ["--tmp-dir=/work/tmp"], "against": 0, "argument": "--tmp-dir", "class": "fixture", "remove": ["--tmp-dir"], "row": 14, "value": "/work/tmp"},
+  {"add": ["--showHidden=true"], "against": 0, "argument": "--showHidden", "class": "flag", "remove": ["--showHidden"], "row": 15, "value": "true"},
+  {"add": ["--verbosity=ERROR"], "against": 0, "argument": "--verbosity", "class": "enum", "remove": ["--verbosity"], "row": 16, "value": "ERROR"},
+  {"add": ["--verbosity=WARNING"], "against": 0, "argument": "--verbosity", "class": "enum", "remove": ["--verbosity"], "row": 17, "value": "WARNING"},
+  {"add": ["--verbosity=DEBUG"], "against": 0, "argument": "--verbosity", "class": "enum", "remove": ["--verbosity"], "row": 18, "value": "DEBUG"},
+  {"add": ["--QUIET=true"], "against": 0, "argument": "--QUIET", "class": "flag", "remove": ["--QUIET"], "row": 19, "value": "true"},
+  {"add": ["--use-jdk-deflater=false"], "against": 0, "argument": "--use-jdk-deflater", "class": "flag", "remove": ["--use-jdk-deflater"], "row": 20, "value": "false"},
+  {"add": ["--use-jdk-inflater=true"], "against": 0, "argument": "--use-jdk-inflater", "class": "flag", "remove": ["--use-jdk-inflater"], "row": 21, "value": "true"}
+ ]
+}

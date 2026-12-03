@@ -1,0 +1,50 @@
+{
+ "base": [
+  "--cloud-prefetch-buffer=0",
+  "--disable-contig-ordering-check=true",
+  "--gather-type=CONVENTIONAL",
+  "--ignore-safety-checks=true",
+  "--input=/work/fixtures/indexed.vcf",
+  "--output=/work/out/gathered.vcf",
+  "--progress-logger-frequency=1000",
+  "--tmp-dir=/work/tmp",
+  "--use-jdk-deflater=false",
+  "--create-output-variant-index=false"
+ ],
+ "definitions": 20,
+ "tool": "GatherVcfsCloud",
+ "unverifiable": {
+  "--arguments_file": "covered elsewhere: the barclay-arguments-file suite expands it",
+  "--gatk-config-file": "path with no fixture: a configuration file the corpus does not carry",
+  "--gcs-max-retries": "external service: needs a Google Cloud Storage bucket",
+  "--gcs-project-for-requester-pays": "external service: needs a Google Cloud Storage bucket",
+  "--help": "covered elsewhere: prints the usage, which the usage-text golden measures",
+  "--version": "covered elsewhere: prints the version, which the usage-text golden measures"
+ },
+ "rows": [
+  {"add": [], "against": 0, "argument": null, "class": "base", "remove": [], "row": 0, "value": null},
+  {"add": ["--input=/work/fixtures/reads.vcf"], "against": 0, "argument": "--input", "class": "fixture", "remove": ["--input"], "row": 1, "value": "/work/fixtures/reads.vcf"},
+  {"add": ["--input=/work/fixtures/reads.vcf"], "against": 0, "argument": "--input", "class": "one-more", "remove": [], "row": 2, "value": "/work/fixtures/reads.vcf"},
+  {"add": ["--output=/work/out/gathered.vcf.gz"], "against": 0, "argument": "--output", "class": "fixture", "remove": ["--output"], "row": 3, "value": "/work/out/gathered.vcf.gz"},
+  {"add": ["--cloud-prefetch-buffer=40"], "against": 0, "argument": "--cloud-prefetch-buffer", "class": "fixture", "remove": ["--cloud-prefetch-buffer"], "row": 4, "value": "40"},
+  {"add": ["--cloud-prefetch-buffer=2"], "against": 0, "argument": "--cloud-prefetch-buffer", "class": "default", "remove": ["--cloud-prefetch-buffer"], "row": 5, "value": "2"},
+  {"add": ["--cloud-prefetch-buffer=1"], "against": 0, "argument": "--cloud-prefetch-buffer", "class": "probe", "remove": ["--cloud-prefetch-buffer"], "row": 6, "value": "1"},
+  {"add": ["--cloud-prefetch-buffer=3"], "against": 0, "argument": "--cloud-prefetch-buffer", "class": "probe", "remove": ["--cloud-prefetch-buffer"], "row": 7, "value": "3"},
+  {"add": ["--create-output-variant-index=true"], "against": 0, "argument": "--create-output-variant-index", "class": "flag", "remove": ["--create-output-variant-index"], "row": 8, "value": "true"},
+  {"add": ["--gather-type=BLOCK"], "against": 0, "argument": "--gather-type", "class": "enum", "remove": ["--gather-type"], "row": 9, "value": "BLOCK"},
+  {"add": ["--gather-type=AUTOMATIC"], "against": 0, "argument": "--gather-type", "class": "enum", "remove": ["--gather-type"], "row": 10, "value": "AUTOMATIC"},
+  {"add": ["--progress-logger-frequency=10000"], "against": 0, "argument": "--progress-logger-frequency", "class": "fixture", "remove": ["--progress-logger-frequency"], "row": 11, "value": "10000"},
+  {"add": ["--progress-logger-frequency=9999"], "against": 0, "argument": "--progress-logger-frequency", "class": "probe", "remove": ["--progress-logger-frequency"], "row": 12, "value": "9999"},
+  {"add": ["--progress-logger-frequency=10001"], "against": 0, "argument": "--progress-logger-frequency", "class": "probe", "remove": ["--progress-logger-frequency"], "row": 13, "value": "10001"},
+  {"add": ["--ignore-safety-checks=false"], "against": 0, "argument": "--ignore-safety-checks", "class": "flag", "remove": ["--ignore-safety-checks"], "row": 14, "value": "false"},
+  {"add": ["--disable-contig-ordering-check=false"], "against": 0, "argument": "--disable-contig-ordering-check", "class": "flag", "remove": ["--disable-contig-ordering-check"], "row": 15, "value": "false"},
+  {"add": ["--tmp-dir=/work/tmp2"], "against": 0, "argument": "--tmp-dir", "class": "fixture", "remove": ["--tmp-dir"], "row": 16, "value": "/work/tmp2"},
+  {"add": ["--showHidden=true"], "against": 0, "argument": "--showHidden", "class": "flag", "remove": ["--showHidden"], "row": 17, "value": "true"},
+  {"add": ["--verbosity=ERROR"], "against": 0, "argument": "--verbosity", "class": "enum", "remove": ["--verbosity"], "row": 18, "value": "ERROR"},
+  {"add": ["--verbosity=WARNING"], "against": 0, "argument": "--verbosity", "class": "enum", "remove": ["--verbosity"], "row": 19, "value": "WARNING"},
+  {"add": ["--verbosity=DEBUG"], "against": 0, "argument": "--verbosity", "class": "enum", "remove": ["--verbosity"], "row": 20, "value": "DEBUG"},
+  {"add": ["--QUIET=true"], "against": 0, "argument": "--QUIET", "class": "flag", "remove": ["--QUIET"], "row": 21, "value": "true"},
+  {"add": ["--use-jdk-deflater=true"], "against": 0, "argument": "--use-jdk-deflater", "class": "flag", "remove": ["--use-jdk-deflater"], "row": 22, "value": "true"},
+  {"add": ["--use-jdk-inflater=true"], "against": 0, "argument": "--use-jdk-inflater", "class": "flag", "remove": ["--use-jdk-inflater"], "row": 23, "value": "true"}
+ ]
+}
