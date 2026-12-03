@@ -55,8 +55,13 @@ AVX2-only run of [gcnv-reproducible-oracle.md](gcnv-reproducible-oracle.md), and
 Postprocess files byte for byte. All three CPUs are x86-64 with or without AVX-512; an AMD runner has
 not been seen yet.
 
-Not ported: `--clustered-breakpoints` (the joint-calling path) and `--reference`, which the port
-refuses in its own words after the segmentation, where GATK would use them.
+`--reference` gives each segment its REF base, upper-cased with IUPAC codes as `N`, and a segment
+on a contig the reference's dictionary lacks (or past its end) is refused as GATK refuses it, the
+intervals VCF written and the segments VCF left empty. The end-to-end test replays every sample
+with a reference it writes, against the digests of GATK's own run (`tests/data/gcnv_postprocess_reference.txt`).
+
+Not ported: `--clustered-breakpoints` (the joint-calling path), which the port refuses in its own
+words after the segmentation, where GATK would use it.
 
 ## Reproducing
 

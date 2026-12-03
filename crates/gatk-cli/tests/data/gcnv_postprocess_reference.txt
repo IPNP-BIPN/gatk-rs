@@ -1,0 +1,13 @@
+# PostprocessGermlineCNVCalls --reference, GATK 4.7.0.0 in broadinstitute/gatk:4.7.0.0 (linux/amd64,
+# emulated) under tools/python-tools/gcnv_frozen_env.sh, on the shards of the gcnv-frozen dump
+# (crates/gatk-tools/tests/data/gcnv_frozen.txt.gz), with measure_postprocess.sh's arguments and
+# --reference ref.fasta: chr1 2000000, chr2 1500000, chrX 1200000, base p of contig c (0, 1, 2)
+# being "ACGTacgtRYn"[(p + p / 10000 + 3c) % 11], 60 per line, with its .fai and a .dict of @HD
+# VN:1.6 and the three @SQ (write_reference in gcnv_postprocess_end_to_end.rs). The same run
+# without --reference gave the dump's own post-s0 digests. Columns: file, path, bytes, sha256.
+file	post-ref-s0/post.segments.vcf	3870	903823640c5bf46fcba0bd61a66171eca7dea69727a994197397bca08668b36a
+file	post-ref-s1/post.segments.vcf	3846	b6ce7108dfece579a99d0a57b1a8a12212a67a94ead738119604e6ea578279d2
+file	post-ref-s2/post.segments.vcf	3660	5d726da61419a3c6fedf55f39b92bf6f36cd2f522d8af9e5b7ff6d847c9fecb4
+file	post-ref-s3/post.segments.vcf	3257	2c0877fe35b5d431e0b60c40fd2969761c7ba3956850c59545260860fd0f9038
+file	post-ref-s4/post.segments.vcf	3863	de7a8d59f67aeb8a266cf5c95db32c2e5dfca482f8cd2e450dfb201f56ef41bc
+file	post-ref-s5/post.segments.vcf	3545	a6b29f260e74b98569ffea67ed316dbf6f8f5ece9def9422cd85ca0c37cb3819

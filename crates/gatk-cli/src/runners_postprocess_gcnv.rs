@@ -7,9 +7,9 @@
 //!   reference runs it, then its segments table read back and composed
 //!   (`GermlineCNVSegmentVariantComposer`).
 //!
-//! Not ported, each refused in the port's words once the script has run: the composer's
-//! `--clustered-breakpoints` (each segment matched against the joint call set and filtered), and a
-//! `--reference`, whose only use is the REF base of each segment.
+//! A `--reference` gives each segment its REF base. Not ported, refused in the port's words once
+//! the script has run: the composer's `--clustered-breakpoints` (each segment matched against the
+//! joint call set and filtered).
 
 use super::*;
 use gatk_tools::model_segments_models::Span;
@@ -460,6 +460,38 @@ fn segment(parser: &Parser, start: &Start) -> Result<Vec<Segment>, Thrown> {
     Ok(segments)
 }
 
+/// `ReferenceUtils.getRefBaseAtPosition` through `CachingIndexedFastaSequenceFile.getSubsequenceAt`:
+/// the base upper-cased and IUPAC codes flattened to `N`, or what that throws, which looks the
+/// contig up in the reference's `.dict` (`known`) first.
+fn ref_base(
+    source: &mut gatk_engine::reference::ReferenceFileSource,
+    known: &[SequenceRecord],
+    contig: &str,
+    start: i64,
+) -> Result<Allele, Thrown> {
+    let Some(sequence) = known.iter().find(|sequence| sequence.name == contig) else {
+        return Err(Thrown::user(format!(
+            "Contig {contig} not present in the sequence dictionary {}\n",
+            gatk_tools::sequence_dictionary::pretty_print(known)
+        )));
+    };
+    if start > i64::from(sequence.length) {
+        return Err(Thrown::non_user(
+            "htsjdk.samtools.SAMException",
+            format!(
+                "Query asks for data past end of contig. Query contig {contig} start:{start} \
+                 stop:{start} contigLength:{}",
+                sequence.length
+            ),
+        ));
+    }
+    let base = source
+        .query(contig, start as i32, start as i32)
+        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+    Allele::create(&base, true)
+        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))
+}
+
 /// `generateSegmentsVCFFileFromAllShards`.
 fn segments_vcf(parser: &Parser, start: &Start) -> Result<String, Thrown> {
     let segments = segment(parser, start)?;
@@ -468,11 +500,18 @@ fn segments_vcf(parser: &Parser, start: &Start) -> Result<String, Thrown> {
             "Composing segments against --clustered-breakpoints",
         ));
     }
-    if argument(parser, "reference").is_some() {
-        return Err(port_limit(
-            "Reading each segment's REF base from --reference",
-        ));
-    }
+    // `ReferenceUtils.createReferenceReader`: the composer asks it for each segment's first base
+    // instead of writing `N`, against the reference's own `.dict`.
+    let mut fasta = match argument(parser, "reference") {
+        Some(path) => Some((
+            gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&path))
+                .map_err(|error| Thrown::user(format!("{error:?}")))?,
+            reference_dictionary(parser)?
+                .map(|header| header.sequences)
+                .unwrap_or_default(),
+        )),
+        None => None,
+    };
 
     let mut header = VcfHeader::new();
     header.samples = vec![start.sample.clone()];
@@ -517,7 +556,22 @@ fn segments_vcf(parser: &Parser, start: &Start) -> Result<String, Thrown> {
         } else {
             start.autosomal_ref
         };
-        let refa = ref_allele();
+        let refa = match fasta.as_mut() {
+            None => ref_allele(),
+            Some((source, known)) => {
+                match ref_base(source, known, &segment.contig, segment.start) {
+                    Ok(allele) => allele,
+                    Err(error) => {
+                        // The writer is open with its header and the records before this one, in a
+                        // buffered stream nothing closes: GATK leaves an empty file.
+                        // shortcut: holds while those fit in the 128 KiB buffer and the output
+                        // is not sharded (--max-variants-per-shard); upgrade past either.
+                        write_file(&require(parser, "output-genotyped-segments"), b"")?;
+                        return Err(error);
+                    }
+                }
+            }
+        };
         let mut alleles = vec![refa.clone()];
         if call > reference {
             alleles.push(super::joint_germline_cnv::dup_allele());
