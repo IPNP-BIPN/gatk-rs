@@ -550,15 +550,24 @@ fn queried_reads<'a>(
     use gatk_engine::assembly_region_walker::{overlaps_shard, ReadStream, WalkerReads};
     WalkerReads {
         query: Box::new(move |shard| -> ReadStream<'a> {
+            // A record that does not decode is htsjdk's exception, not a user error: kept with
+            // its class, as a read `prepare` refuses is.
+            let unreadable = move |error: gatk_engine::reads::ReadsError| {
+                let message = format!("{error:?}");
+                refused
+                    .borrow_mut()
+                    .get_or_insert(reads_traversal_error(error));
+                message
+            };
             let records = match source.query_iter(&shard.padded_intervals) {
                 Ok(records) => records,
-                Err(error) => return Box::new(std::iter::once(Err(format!("{error:?}")))),
+                Err(error) => return Box::new(std::iter::once(Err(unreadable(error)))),
             };
             let shard = shard.clone();
             Box::new(
                 records
                     .map(move |read| {
-                        let read = read.map_err(|error| format!("{error:?}"))?;
+                        let read = read.map_err(unreadable)?;
                         prepare(read).map_err(|thrown| {
                             let message = thrown.message.clone().unwrap_or_default();
                             refused.borrow_mut().get_or_insert(thrown);
@@ -1420,12 +1429,28 @@ fn open_walker_input(
 /// all of them, the header `SamFileHeaderMerger` makes of theirs and the records
 /// `MergingSamRecordIterator` merges. The index is there only when every input has one, which is
 /// when `ReadsPathDataSource.indicesAvailable` is true.
+///
+/// `never_traverses_unsorted`: the tool's `onTraversalStart` refuses an `unsorted` merged header
+/// before a record is read, so such a merge is handed over with its header and never traversed.
 fn merged_reads(
     parser: &Parser,
     inputs: &[String],
     intervals_given: bool,
     master_is_none: bool,
+    never_traverses_unsorted: bool,
 ) -> Result<OpenedReads, Thrown> {
+    // `makeSamReaderFactory`, before any input is opened: `hasCramInput` asks the names alone, so
+    // a `.cram` among them refuses even when an earlier input would not open.
+    if argument(parser, "reference").is_none()
+        && inputs
+            .iter()
+            .any(|input| input.to_lowercase().ends_with(".cram"))
+    {
+        return Err(Thrown::user(
+            "A reference file is required when using CRAM files.  A reference is specified with \
+             the -R command line argument.",
+        ));
+    }
     let mut sources = Vec::new();
     let mut all_indexed = true;
     let mut index = None;
@@ -1473,7 +1498,7 @@ fn merged_reads(
         return Err(limitation("with different sequence dictionaries"));
     }
     // An `unsorted` merge orders records by `System.identityHashCode`, which no run repeats.
-    if order != "coordinate" && order != "queryname" {
+    if order != "coordinate" && order != "queryname" && !never_traverses_unsorted {
         return Err(limitation(
             "that are not all coordinate or all queryname sorted",
         ));
@@ -1534,7 +1559,18 @@ fn read_walker_startup_with(
     let (source, index, deferred_parse_refusal) = if inputs.len() == 1 {
         open_walker_input(parser, &inputs[0], 0, 1, intervals_given, master.is_none())?
     } else {
-        merged_reads(parser, &inputs, intervals_given, master.is_none())?
+        // Each `onTraversalStart` here refuses an `unsorted` header, or any second input.
+        let never_traverses_unsorted = matches!(
+            tool,
+            "PostProcessReadsForRSEM" | "TransferReadTags" | "SplitReads"
+        );
+        merged_reads(
+            parser,
+            &inputs,
+            intervals_given,
+            master.is_none(),
+            never_traverses_unsorted,
+        )?
     };
     let header = source
         .as_ref()
@@ -2518,18 +2554,23 @@ pub fn print_reads(parser: &Parser) -> Outcome {
     let resolved_filters = resolve_read_filters(parser, "PrintReads")?;
 
     let inputs = arguments(parser, "input");
-    if inputs.len() > 1 {
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            "More than one --input is a GATK feature that this port does not carry yet. This message is the port's own and not GATK's.",
-        ));
-    }
-    let input = inputs.into_iter().next().ok_or_else(|| {
+    let input = inputs.first().cloned().ok_or_else(|| {
         Thrown::command_line("Argument input was missing: Argument 'input' is required")
     })?;
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
+    // More than one: `ReadsPathDataSource`'s merged header and records, the read walkers' startup.
+    if inputs.len() > 1 {
+        let start = read_walker_startup(parser, "PrintReads")?;
+        return print_reads_write(
+            parser,
+            &start.filters,
+            &output,
+            start.source,
+            start.intervals,
+        );
+    }
     let path = std::path::Path::new(&input);
 
     // The start of the file decides what it is; for BGZF, the start of the inflated stream.
@@ -2645,6 +2686,18 @@ fn print_reads_from(
         ));
     }
     source.set_traverse_unmapped(traverse_unmapped);
+    print_reads_write(parser, resolved_filters, output, source, intervals)
+}
+
+/// `PrintReads` once its traversal is bounded: the filters, then the reads written out.
+fn print_reads_write(
+    parser: &Parser,
+    resolved_filters: &[gatk_tools::filter_resolution::ResolvedFilter],
+    output: &str,
+    source: ReadsDataSource,
+    intervals: Vec<gatk_engine::interval::SimpleInterval>,
+) -> Outcome {
+    let header = source.header().clone();
     let filter = read_filter(parser, resolved_filters, &header)?;
 
     let command_line = crate::command_line::expanded("PrintReads", parser);
@@ -3266,13 +3319,7 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
     let resolved_filters = resolve_read_filters(parser, "ApplyBQSR")?;
 
     let inputs = arguments(parser, "input");
-    if inputs.len() > 1 {
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            "More than one --input is a GATK feature that this port does not carry yet. This message is the port's own and not GATK's.",
-        ));
-    }
-    let input = inputs.into_iter().next().ok_or_else(|| {
+    let input = inputs.first().cloned().ok_or_else(|| {
         Thrown::command_line("Argument input was missing: Argument 'input' is required")
     })?;
     let output = argument(parser, "output").ok_or_else(|| {
@@ -3284,6 +3331,20 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
         )
     })?;
     let recal_text = read_recalibration_table(&recal)?;
+    // More than one: `ReadsPathDataSource`'s merged header and records, the read walkers' startup.
+    if inputs.len() > 1 {
+        let start = read_walker_startup(parser, "ApplyBQSR")?;
+        let filter = read_filter(parser, &start.filters, &start.header)?;
+        return apply_bqsr_write(
+            parser,
+            &filter,
+            &output,
+            &recal_text,
+            start.source,
+            start.intervals,
+            None,
+        );
+    }
 
     let path = std::path::Path::new(&input);
     // The start of the file decides what it is; for BGZF, once the whole file is known to inflate.
@@ -3380,7 +3441,28 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
     }
     source.set_traverse_unmapped(traverse_unmapped);
     let filter = read_filter(parser, &resolved_filters, &header)?;
+    apply_bqsr_write(
+        parser,
+        &filter,
+        &output,
+        &recal_text,
+        source,
+        intervals,
+        undecoded,
+    )
+}
 
+/// `ApplyBQSR` once its traversal is bounded and its filter built: every read recalibrated and
+/// written out. `undecoded` is a CRAM's refusal, which waits for the traversal.
+fn apply_bqsr_write(
+    parser: &Parser,
+    filter: &Filter<'_>,
+    output: &str,
+    recal_text: &str,
+    source: ReadsDataSource,
+    intervals: Vec<gatk_engine::interval::SimpleInterval>,
+    undecoded: Option<Thrown>,
+) -> Outcome {
     let bqsr = apply_bqsr_arguments(parser);
 
     let command_line = crate::command_line::expanded("ApplyBQSR", parser);
@@ -3415,26 +3497,20 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
     if output.ends_with(".sam") || output.ends_with(".cram") {
         // Text and CRAM are re-encoded from the finished BAM by `createSAMWriter`'s rules.
         let (bam, bai) = gatk_tools::apply_bqsr::apply_bqsr_with(
-            &source,
-            &recal_text,
-            &bqsr,
-            &options,
-            &filter,
-            level,
-            deflater,
+            &source, recal_text, &bqsr, &options, filter, level, deflater,
         )
         .map_err(thrown)?;
-        return write_bam(parser, &output, &bam, bai);
+        return write_bam(parser, output, &bam, bai);
     }
     // `createSAMWriter` reads `--output-cram-version` for a BAM too, before the file exists.
     reads_output::cram_minor_version(parser)?;
     let written = gatk_tools::apply_bqsr::apply_bqsr_to(
-        std::path::Path::new(&output),
+        std::path::Path::new(output),
         &source,
-        &recal_text,
+        recal_text,
         &bqsr,
         &options,
-        &filter,
+        filter,
         level,
         deflater,
         flag(parser, "create-output-bam-md5"),
@@ -3443,7 +3519,7 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
     .map_err(|error| {
         Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
     })?;
-    write_bam_companions(parser, &output, written)
+    write_bam_companions(parser, output, written)
 }
 
 /// `ApplyBQSRArgumentCollection` as the parser read it, which ApplyBQSR and ApplyBQSRSpark share.
@@ -6234,13 +6310,9 @@ pub fn collect_allelic_counts(parser: &Parser) -> Outcome {
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
 
-    // `ReadUtils.getSamplesFromHeader(...)`: the SM of the first read group, which is the column
-    // name the table carries.
-    let sample = header
-        .read_groups
-        .iter()
-        .find_map(|group| group.attributes.get("SM").map(str::to_string))
-        .unwrap_or_default();
+    // `onTraversalStart`'s `MetadataUtils.fromHeader`: the one sample the read groups name, or a
+    // refusal, which more than one --input with different samples reaches.
+    let sample = sample_name(&header)?;
 
     let filter = read_filter(parser, &filters, &header)?;
     let options = gatk_tools::locus_walker::Options {
@@ -15884,6 +15956,13 @@ pub fn split_reads(parser: &Parser) -> Outcome {
     let directory = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
+    // `onTraversalStart`, once the inputs are merged. Its `assertDirectoryIsWritable` before this
+    // is not ported.
+    if arguments(parser, "input").len() != 1 {
+        return Err(Thrown::user(
+            "This tool only accepts a single SAM/BAM/CRAM as input",
+        ));
+    }
     let input = arguments(parser, "input")
         .into_iter()
         .next()
@@ -20144,8 +20223,9 @@ pub(crate) fn overlap_map(
 /// * **a feature input with no index is refused at its first query**, which is the first record
 ///   annotated: the expressions' resources first, then `--dbsnp`, then every `--comparison`.
 ///
-/// More than one `--input`, a pedigree and the flow annotations' arguments are the port's
-/// limitations, and so is any annotation the engine does not carry.
+/// More than one `--input` is merged as the read walkers merge it. A pedigree and the flow
+/// annotations' arguments are the port's limitations, and so is any annotation the engine does not
+/// carry.
 pub fn variant_annotator(parser: &Parser) -> Outcome {
     use gatk_annotation::catalogue;
     use gatk_tools::genotyping_engine::EngineError;
@@ -20180,12 +20260,6 @@ pub fn variant_annotator(parser: &Parser) -> Outcome {
     pedigree_refusal(parser, &resolved)?;
     let annotation_flow_order = flow_order_for_annotations(parser, &resolved)?;
     let reads_paths = arguments(parser, "input");
-    if reads_paths.len() > 1 {
-        return Err(limitation(
-            "more than one --input is merged by coordinate, which is not ported for \
-             VariantAnnotator.",
-        ));
-    }
 
     let VariantWalkerStart {
         input,
@@ -20263,6 +20337,16 @@ pub fn variant_annotator(parser: &Parser) -> Outcome {
         None => None,
     };
     let reads = match reads_paths.first() {
+        // `ReadsPathDataSource` over all of them, queried by interval only when every one has an
+        // index. The interval step's dictionary is the driving variants', not the reads'.
+        Some(_) if reads_paths.len() > 1 => {
+            let (source, index, deferred) =
+                merged_reads(parser, &reads_paths, false, false, false)?;
+            if let Some(refusal) = deferred {
+                return Err(Thrown::non_user(refusal.exception(), refusal.message()));
+            }
+            source.map(|source| (source, index.is_some()))
+        }
         Some(path) => {
             let path = std::path::Path::new(path);
             let source = open_reads(
