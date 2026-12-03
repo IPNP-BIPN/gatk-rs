@@ -1055,6 +1055,14 @@ jobs:
             exit 1
           }
 
+      - name: No committed row fires a clause
+        # A row the clauses forbid is a run the tool refuses before it measures anything, and
+        # --verify only sees the rows the generator writes now. The self-test plants such a row,
+        # in a generated array and in a committed one, and asserts each check catches it.
+        run: |
+          python3 tools/coverage/covering.py --self-test
+          python3 tools/coverage/covering.py --verify-committed --fixtures tools/coverage/fixtures.json
+
       - name: The generator is deterministic
         # The arrays are meant to be regenerated and diffed. Two runs that disagree would make
         # every diff meaningless, and IPOG has enough tie-breaks for that to happen by accident.

@@ -9,7 +9,13 @@ sizing of the whole programme and for why the two value policies exist.
 python3 tools/coverage/covering.py --tool HaplotypeCaller --t 2 --verify
 python3 tools/coverage/covering.py --tool HaplotypeCaller --t 3 --json hc-t3.json
 python3 tools/coverage/covering.py --all --t 2
+python3 tools/coverage/covering.py --verify-committed --fixtures tools/coverage/fixtures.json
 ```
+
+No generated row fires a clause: a value goes into a row only if the row can still be completed
+without firing one, and a tuple no such row can hold (the clauses together forbid it) is counted
+as forbidden and named in the array's `constraint_notes`. `--verify` fails on a row that fires a
+clause, and `--verify-committed` checks the committed arrays' rows the same way.
 
 | file | what it does |
 |---|---|
