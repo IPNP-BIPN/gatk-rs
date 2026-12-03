@@ -503,6 +503,19 @@ def run(options):
             path.write_text(json.dumps({**oat, "rows": part}))
             jobs.append((tool, name, path))
 
+    # What measure.py does before tools run side by side: the shared corpus's trained scorers and
+    # gCNV calls, and the port's R image, made once rather than by two runs racing into them.
+    sys.path.insert(0, str(RUNNER.parent))
+    import run_array
+
+    fixtures = Path(options.fixtures_dir)
+    if any(run_array.past_the_interpreter(t) == "python" for t in options.tool):
+        run_array.train_scorers(fixtures)
+    if any(run_array.uses_gcnv(t) for t in options.tool):
+        run_array.build_gcnv(fixtures)
+    if any(run_array.past_the_interpreter(t) == "Rscript" for t in options.tool):
+        run_array.build_port_with_r()
+
     def one(job):
         tool, name, path = job
         started = time.time()
