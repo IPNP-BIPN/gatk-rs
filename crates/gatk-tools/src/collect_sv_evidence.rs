@@ -488,9 +488,9 @@ pub const UNPAIRED_MATE_MESSAGE: &str = "Cannot get mate information for an unpa
 
 /// True when the discordant writer would ask this read for a mate it does not have.
 ///
-/// `isProperlyPaired()` is false on an unpaired read, so the outer test lets it through to
-/// `getMateContig()`, whose `mateIsUnmapped()` refuses an unpaired read with
-/// [`UNPAIRED_MATE_MESSAGE`].
+/// The outer test lets an unpaired read through (its `isPaired()` is false), and so does
+/// `!isProperlyPaired()`, false too on an unpaired read. It then reaches `getMateContig()`, whose
+/// `mateIsUnmapped()` refuses it with [`UNPAIRED_MATE_MESSAGE`].
 pub fn crashes_on_an_unpaired_read(read: &Read) -> bool {
     passes_default_filters(read) && contributes_to_pair_evidence(read) && !read.paired
 }
