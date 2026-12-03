@@ -163,7 +163,7 @@ The cost column is `port / reference` wall clock, cold / steady, from the latest
 | `AnnotateIntervals` | cnv-segmentation | oracle-backed | annotate-intervals | 1 | t=2, 19/19 rows (100%) | 0.003 / 0.067 |
 | `AnnotateVcfWithBamDepth` | variant-walker | oracle-backed | annotate-vcf-with-bam-depth | 1 | t=2, 23/23 rows (100%) | 0.002 / 0.055 |
 | `AnnotateVcfWithExpectedAlleleFraction` | variant-walker | oracle-backed | annotate-vcf-with-expected-allele-fraction | 1 | t=2, 23/23 rows (100%) | 0.002 / 0.054 |
-| `ApplyBQSR` | record-transform | oracle-backed | apply-bqsr, tool-argument-declarations, tool-argument-enums | 3 | t=2, 21/21 rows (100%) | 0.003 / 0.071 |
+| `ApplyBQSR` | record-transform | oracle-backed | apply-bqsr, multi-input-reads, tool-argument-declarations, tool-argument-enums | 4 | t=2, 21/21 rows (100%) | 0.003 / 0.071 |
 | `ApplyBQSRSpark` | record-transform | oracle-backed | spark-walkers | 1 | t=2, 20/20 rows (100%) | not measured |
 | `ApplyVQSR` | variant-transform | oracle-backed | apply-vqsr-allele-specific, apply-vqsr-site-filtering, apply-vqsr-tranches, apply-vqsr-two-modes, multi-variant-walker | 5 | t=2, 25/25 rows (100%) | 0.002 / 0.058 |
 | `BQSRPipelineSpark` | record-transform | oracle-backed | spark-walkers | 1 | t=2, 23/23 rows (100%) | not measured |
@@ -184,7 +184,7 @@ The cost column is `port / reference` wall clock, cold / steady, from the latest
 | `CheckPileup` | reporting-walker | oracle-backed | check-pileup | 1 | t=2, 21/21 rows (100%) | 0.002 / 0.049 |
 | `CheckReferenceCompatibility` | reference-utility | oracle-backed | check-reference-compatibility | 1 | t=2, 20/20 rows (100%) | 0.003 / 0.068 |
 | `ClipReads` | record-transform | oracle-backed | clip-reads, multi-input-reads | 2 | t=2, 24/24 rows (100%) | 0.003 / 0.043 |
-| `CollectAllelicCounts` | locus-walker | oracle-backed | collect-allelic-counts | 1 | t=2, 19/19 rows (100%) | 0.007 / 0.170 |
+| `CollectAllelicCounts` | locus-walker | oracle-backed | collect-allelic-counts, multi-input-reads | 2 | t=2, 19/19 rows (100%) | 0.007 / 0.170 |
 | `CollectAllelicCountsSpark` | unclassified | oracle-backed | spark-walkers | 1 | t=2, 19/19 rows (100%) | not measured |
 | `CollectBaseDistributionByCycleSpark` | reporting-walker | oracle-backed | spark-walkers | 1 | t=2, 21/21 rows (100%) | not measured |
 | `CollectF1R2Counts` | unclassified | oracle-backed | collect-f1r2-counts | 1 | t=2, 17/17 rows (100%) | 0.027 / 0.518 |
@@ -262,7 +262,7 @@ The cost column is `port / reference` wall clock, cold / steady, from the latest
 | `GroupedSVCluster` | sv-caller | oracle-backed | grouped-sv-cluster, multi-variant-walker | 2 | t=2, 23/23 rows (100%) | 0.002 / 0.054 |
 | `GtfToBed` | assembly-caller | oracle-backed | gtf-to-bed | 1 | t=2, 20/20 rows (100%) | 0.002 / 0.054 |
 | `HaplotypeBasedVariantRecaller` | assembly-caller | oracle-backed | haplotype-based-variant-recaller | 1 | t=2, 48/48 rows (100%) | 0.054 / 0.968 |
-| `HaplotypeCaller` | assembly-caller | oracle-backed | callers-all-annotations, hc-allele-filtering, hc-allele-graphs, hc-alleles, hc-bamout, hc-contamination, hc-debug-outputs, hc-disable-optimizations, hc-dragen-end-to-end, hc-end-to-end, hc-error-correction, hc-flow, hc-gvcf-end-to-end, hc-linked-graph, hc-pdhmm, hc-pedigree, hc-pileup, hc-ploidy, hc-resources | 19 | t=2, 50/50 rows (100%) | 0.025 / 0.315 |
+| `HaplotypeCaller` | assembly-caller | oracle-backed | callers-all-annotations, hc-allele-filtering, hc-allele-graphs, hc-alleles, hc-bamout, hc-contamination, hc-debug-outputs, hc-disable-optimizations, hc-dragen-end-to-end, hc-end-to-end, hc-error-correction, hc-flow, hc-gvcf-end-to-end, hc-linked-graph, hc-pdhmm, hc-pedigree, hc-pileup, hc-ploidy, hc-resources, multi-input-reads | 20 | t=2, 50/50 rows (100%) | 0.025 / 0.315 |
 | `HaplotypeCallerSpark` | assembly-caller | oracle-backed | spark-walkers | 1 | t=2, 49/49 rows (100%) | not measured |
 | `HtsgetReader` | unclassified | oracle-backed | htsget-reader | 1 | t=2, 12/12 rows (100%) | not measured |
 | `IndexFeatureFile` | unclassified | oracle-backed | index-feature-file, tool-argument-declarations, tool-argument-enums | 3 | t=2, 8/8 rows (100%) | 0.002 / 0.063 |
@@ -301,7 +301,7 @@ The cost column is `port / reference` wall clock, cold / steady, from the latest
 | `PrintDistantMates` | record-transform | oracle-backed | print-distant-mates | 1 | t=2, 19/19 rows (100%) | 0.003 / 0.044 |
 | `PrintFileDiagnostics` | unclassified | oracle-backed | print-file-diagnostics | 1 | t=2, 6/6 rows (100%) | 0.002 / 0.064 |
 | `PrintReadCounts` | sv-caller | oracle-backed | print-read-counts | 1 | t=2, 17/17 rows (100%) | 0.002 / 0.055 |
-| `PrintReads` | record-transform | oracle-backed | cram-output, expanded-command-line, printreads, tool-argument-declarations, tool-argument-enums | 5 | t=2, 21/21 rows (100%) | 0.003 / 0.044 |
+| `PrintReads` | record-transform | oracle-backed | cram-output, expanded-command-line, multi-input-reads, printreads, tool-argument-declarations, tool-argument-enums | 6 | t=2, 21/21 rows (100%) | 0.003 / 0.044 |
 | `PrintReadsHeader` | record-transform | oracle-backed | print-reads-header | 1 | t=2, 19/19 rows (100%) | 0.003 / 0.063 |
 | `PrintReadsSpark` | record-transform | oracle-backed | spark-walkers | 1 | t=2, 23/23 rows (100%) | not measured |
 | `PrintSVEvidence` | sv-caller | oracle-backed | print-sv-evidence | 1 | t=2, 17/17 rows (100%) | 0.002 / 0.051 |

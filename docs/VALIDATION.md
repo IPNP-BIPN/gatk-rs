@@ -31,7 +31,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | AnnotateIntervals | gatk-rs | oracle-backed | 8 suite | 0 suite | 19/19 (100.0%) | 2 | 2269 probes (+54), 0/11 diverge | 5/9 | 4 | 0 | 0 | none | tests |
 | AnnotateVcfWithBamDepth | gatk-rs | oracle-backed | 54 suite | 0 suite | 23/23 (100.0%) | 2 | 2536 probes (+5), 0/11 diverge | 0/1 | 9 | 0 | 0 | none | tests |
 | AnnotateVcfWithExpectedAlleleFraction | gatk-rs | oracle-backed | 30 suite | 0 suite | 23/23 (100.0%) | 2 | 2437 probes (+2), 0/13 diverge | 0/1 | 6 | 0 | 0 | none | tests |
-| ApplyBQSR | gatk-rs | oracle-backed | 36306 suite | 0 suite | 21/21 (100.0%) | 2 | 3129 probes (+8), 0/12 diverge | 4/9 | 9 | 0 | 0 | none | tests, t=3 |
+| ApplyBQSR | gatk-rs | oracle-backed | 36329 suite | 5 suite | 21/21 (100.0%) | 2 | 3129 probes (+8), 0/12 diverge | 4/9 | 9 | 0 | 0 | none | tests, t=3 |
 | ApplyBQSRSpark | gatk-rs | oracle-backed | 8 | 3 | 20/20 (100.0%) | 2 | 3053 probes (+7), 0/12 diverge | 0/2 (3 unextracted) | 6 | 0 | 0 | none | tests |
 | ApplyVQSR | gatk-rs | oracle-backed | 395 suite | 0 suite | 25/25 (100.0%) | 2 | 2639 probes (+13), 0/17 diverge | 7/7 | 9 | 0 | 0 | none | t=3 |
 | BQSRPipelineSpark | gatk-rs | oracle-backed | 8 | 3 | 23/23 (100.0%) | 2 | 4152 probes (+0), 0/14 diverge | no invocation | 8 | 0 | 0 | none | yes |
@@ -64,10 +64,10 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | CheckReferenceCompatibility | gatk-rs | oracle-backed | 25 suite | 0 suite | 20/20 (100.0%) | 2 | 2066 probes (+18), 0/10 diverge | 16/16 (1 unextracted) | 7 | 0 | 0 | none | tests |
 | CheckTerminatorBlock | gatk-rs | oracle-backed | 27 suite | 0 suite | 12/12 (100.0%) | 2 | 852 probes (+7), 0/6 diverge | no invocation | 5 | 0 | 0 | none | yes |
 | CleanSam | picard-rs | oracle-backed | not vendored | not vendored | 9/9 (100.0%) | 2 | not measured | not measured | 0 | 0 | 0 | none | fuzzer |
-| ClipReads | gatk-rs | oracle-backed | 179 suite | 0 suite | 24/24 (100.0%) | 2 | 2512 probes (+2), 0/13 diverge | 15/17 | 5 | 0 | 0 | none | tests |
+| ClipReads | gatk-rs | oracle-backed | 193 suite | 5 suite | 24/24 (100.0%) | 2 | 2512 probes (+2), 0/13 diverge | 15/17 | 5 | 0 | 0 | none | tests |
 | ClusterCrosscheckMetrics | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | not measured | 0 | 0 | 0 | none | fuzzer |
 | CollectAlignmentSummaryMetrics | picard-rs | oracle-backed | not vendored | not vendored | 20/20 (100.0%) | 2 | not measured | not measured | 0 | 0 | 0 | none | fuzzer |
-| CollectAllelicCounts | gatk-rs | oracle-backed | 6 suite | 0 suite | 19/19 (100.0%) | 2 | 2991 probes (+5), 0/12 diverge | no invocation | 6 | 0 | 0 | none | yes |
+| CollectAllelicCounts | gatk-rs | oracle-backed | 29 suite | 5 suite | 19/19 (100.0%) | 2 | 2991 probes (+5), 0/12 diverge | no invocation | 6 | 0 | 0 | none | yes |
 | CollectAllelicCountsSpark | gatk-rs | oracle-backed | 72 | 11 | 19/19 (100.0%) | 2 | 3227 probes (+2), 0/11 diverge | no invocation | 6 | 0 | 0 | none | yes |
 | CollectArraysVariantCallingMetrics | picard-rs | oracle-backed | not vendored | not vendored | 11/11 (100.0%) | 2 | not measured | not measured | 0 | 0 | 0 | none | fuzzer |
 | CollectBaseDistributionByCycle | picard-rs | oracle-backed | not vendored | not vendored | 12/12 (100.0%) | 2 | not measured | not measured | 0 | 0 | 0 | none | fuzzer |
@@ -123,7 +123,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | CountBasesInReference | gatk-rs | oracle-backed | 191 suite | 0 suite | 19/19 (100.0%) | 2 | 2047 probes (+0), 0/6 diverge | no invocation | 4 | 0 | 0 | none | yes |
 | CountBasesSpark | gatk-rs | oracle-backed | 6 | 0 | 19/19 (100.0%) | 2 | 1990 probes (+4), 0/11 diverge | 5/7 | 5 | 0 | 0 | none | tests |
 | CountFalsePositives | gatk-rs | oracle-backed | 14 suite | 0 suite | 24/24 (100.0%) | 2 | 2274 probes (+30), 0/7 diverge | 2/2 | 4 | 0 | 0 | none | yes |
-| CountReads | gatk-rs | oracle-backed | 36655 suite | 6 suite | 21/21 (100.0%) | 2 | 2111 probes (+25), 0/12 diverge | 38/38 | 5 | 0 | 0 | none | yes |
+| CountReads | gatk-rs | oracle-backed | 36669 suite | 11 suite | 21/21 (100.0%) | 2 | 2111 probes (+25), 0/12 diverge | 38/38 | 5 | 0 | 0 | none | yes |
 | CountReadsSpark | gatk-rs | oracle-backed | 9 | 1 | 19/19 (100.0%) | 2 | 2018 probes (+4), 0/11 diverge | 15/19 | 5 | 0 | 0 | none | tests |
 | CountVariants | gatk-rs | oracle-backed | 36417 suite | 12 suite | 23/23 (100.0%) | 2 | 2357 probes (+4), 0/10 diverge | 8/10 | 9 | 0 | 0 | none | tests |
 | CountVariantsSpark | gatk-rs | oracle-backed | 7 | 0 | 19/19 (100.0%) | 2 | 1683 probes (+8), 0/11 diverge | 15/28 | 7 | 0 | 0 | none | tests |
@@ -199,7 +199,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | GtcToVcf | picard-rs | oracle-backed | not vendored | not vendored | 18/18 (100.0%) | 2 | not measured | not measured | 0 | 0 | 0 | none | fuzzer |
 | GtfToBed | gatk-rs | oracle-backed | 9 suite | 0 suite | 20/20 (100.0%) | 2 | 2185 probes (+4), 0/10 diverge | 1/2 (1 unextracted) | 5 | 0 | 0 | none | tests |
 | HaplotypeBasedVariantRecaller | gatk-rs | oracle-backed | 7 suite | 0 suite | 48/48 (100.0%) | 2 | 4120 probes (+0), 0/12 diverge | 0/1 | 9 | 0 | 0 | none | tests |
-| HaplotypeCaller | gatk-rs | oracle-backed | 587 suite | 50 suite | 50/50 (100.0%) | 2 | 15597 probes (+2), 0/36 diverge | 9/49 (39 excluded, 16 unextracted) | 14 | 0 | 0 | none; limit [identity-hashes](#identity-hashes) | tests, t=3 |
+| HaplotypeCaller | gatk-rs | oracle-backed | 610 suite | 55 suite | 50/50 (100.0%) | 2 | 15597 probes (+2), 0/36 diverge | 9/49 (39 excluded, 16 unextracted) | 14 | 0 | 0 | none; limit [identity-hashes](#identity-hashes) | tests, t=3 |
 | HaplotypeCallerSpark | gatk-rs | oracle-backed | 64 | 15 | 49/49 (100.0%) | 2 | 12487 probes (+10), 0/25 diverge | 2/2 (2 excluded, 4 unextracted) | 14 | 12 | 0 | none | tests, held-out |
 | HtsgetReader | gatk-rs | oracle-backed | 865 | 41 | 12/12 (100.0%) | 2 | 1090 probes (+5), 0/8 diverge | no invocation | 0 | 0 | 0 | none | yes |
 | IdentifyContaminant | picard-rs | oracle-backed | not vendored | not vendored | 13/13 (100.0%) | 2 | not measured | not measured | 0 | 0 | 0 | none | fuzzer |
@@ -259,7 +259,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | PrintDistantMates | gatk-rs | oracle-backed | 75 suite | 0 suite | 19/19 (100.0%) | 2 | 2227 probes (+0), 0/9 diverge | no invocation | 4 | 0 | 0 | none | yes |
 | PrintFileDiagnostics | gatk-rs | oracle-backed | 9 suite | 0 suite | 6/6 (100.0%) | 2 | 968 probes (+0), 0/4 diverge | no invocation | 2 | 0 | 0 | none | yes |
 | PrintReadCounts | gatk-rs | oracle-backed | 44 suite | 0 suite | 17/17 (100.0%) | 2 | 1941 probes (+0), 0/7 diverge | 0/3 | 4 | 0 | 0 | none | tests |
-| PrintReads | gatk-rs | oracle-backed | 36318 suite | 18 suite | 21/21 (100.0%) | 2 | 2146 probes (+25), 0/12 diverge | 7/147 (4 unextracted) | 6 | 0 | 0 | none | tests |
+| PrintReads | gatk-rs | oracle-backed | 36341 suite | 23 suite | 21/21 (100.0%) | 2 | 2146 probes (+25), 0/12 diverge | 7/147 (4 unextracted) | 6 | 0 | 0 | none | tests |
 | PrintReadsHeader | gatk-rs | oracle-backed | 19 suite | 0 suite | 19/19 (100.0%) | 2 | 1811 probes (+0), 0/6 diverge | 1/1 | 4 | 0 | 0 | none | yes |
 | PrintReadsSpark | gatk-rs | oracle-backed | 19 | 11 | 23/23 (100.0%) | 2 | 2171 probes (+8), 0/14 diverge | 13/69 (3 unextracted) | 6 | 0 | 0 | none | tests |
 | PrintSVEvidence | gatk-rs | oracle-backed | 27 suite | 0 suite | 17/17 (100.0%) | 2 | 2157 probes (+5), 0/9 diverge | 0/8 | 7 | 0 | 0 | none | tests |
@@ -520,7 +520,7 @@ The other half of the chain: --mixing-fractions takes the table CalculateMixingF
 
 ### ApplyBQSR
 
-Suites: `apply-bqsr`, `tool-argument-declarations`, `tool-argument-enums`.
+Suites: `apply-bqsr`, `tool-argument-declarations`, `tool-argument-enums`, `multi-input-reads`.
 
 Inputs: `reads.bai`, `reads.bam`, `reads.cram`, `reads.cram.bai`, `reads.sam`, `reads2.bai`, `reads2.bam`, `recal.table`, `recal2.table`.
 
@@ -746,7 +746,7 @@ Held out: none.
 
 ### CollectAllelicCounts
 
-Suites: `collect-allelic-counts`.
+Suites: `collect-allelic-counts`, `multi-input-reads`.
 
 Inputs: `reads.bai`, `reads.bam`, `reads2.bai`, `reads2.bam`, `sq_tags.bai`, `sq_tags.bam`.
 
@@ -1534,7 +1534,7 @@ hbvr_haps.bam holds four groups of HC_ haplotypes over mutect_ref.fasta (substit
 
 ### HaplotypeCaller
 
-Suites: `hc-end-to-end`, `hc-gvcf-end-to-end`, `hc-dragen-end-to-end`, `hc-disable-optimizations`, `callers-all-annotations`, `hc-pedigree`, `hc-linked-graph`, `hc-flow`, `hc-allele-filtering`, `hc-pileup`, `hc-pdhmm`, `hc-alleles`, `hc-bamout`, `hc-debug-outputs`, `hc-error-correction`, `hc-resources`, `hc-ploidy`, `hc-contamination`, `hc-allele-graphs`.
+Suites: `hc-end-to-end`, `hc-gvcf-end-to-end`, `hc-dragen-end-to-end`, `hc-disable-optimizations`, `callers-all-annotations`, `hc-pedigree`, `hc-linked-graph`, `hc-flow`, `hc-allele-filtering`, `hc-pileup`, `hc-pdhmm`, `hc-alleles`, `hc-bamout`, `hc-debug-outputs`, `hc-error-correction`, `hc-resources`, `hc-ploidy`, `hc-contamination`, `multi-input-reads`, `hc-allele-graphs`.
 
 Inputs: `callers.ped`, `contamination.txt`, `dragstr.txt`, `flow_calls.bam`, `given_alleles.vcf`, `mutect_ref.dict`, `mutect_ref.fasta`, `mutect_t.bai`, `mutect_t.bam`, `mutect_tn.bam`, `other.dict`, `ploidy_haploid.bed`, `ploidy_mixed.bed`, `resources.vcf`.
 
@@ -1930,7 +1930,7 @@ sv.counts.tsv is the table the REFERENCE's own CollectReadCounts wrote, under th
 
 ### PrintReads
 
-Suites: `printreads`, `expanded-command-line`, `tool-argument-declarations`, `tool-argument-enums`, `cram-output`.
+Suites: `printreads`, `expanded-command-line`, `tool-argument-declarations`, `tool-argument-enums`, `cram-output`, `multi-input-reads`.
 
 Inputs: `reads.bai`, `reads.bam`, `reads.vcf`, `reads2.bai`, `reads2.bam`, `unmapped.intervals`.
 
