@@ -38,7 +38,7 @@
 
 use gatk_annotation::catalogue::Entry;
 use gatk_engine::genotype_index::{
-    genotypes_in_canonical_order, index_of_first_genotype_with_allele, subsetted_pl_indices,
+    canonical_genotypes, index_of_first_genotype_with_allele, subsetted_pl_indices,
 };
 use htsjdk_vcf::allele::Allele;
 use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType, VcfHeader};
@@ -361,6 +361,72 @@ fn vc_depth(vc: &VariantContext) -> Result<i64, MergeError> {
     Ok(depth)
 }
 
+/// A reference block line in its plainest form, as HaplotypeCaller writes nearly every line of
+/// a GVCF and a GenomicsDB query nearly every record of a workspace:
+/// `CHROM POS . REF <NON_REF> . . END=n FORMAT`, FORMAT `GT:DP:GQ:MIN_DP:PL` (the GVCF's) or
+/// `GT:GQ:MIN_DP:PL:DP` (the query's), then for each of `samples` samples a GT of `0` or `0/0`
+/// and the other four values in FORMAT's order, PL one more number than the GT has alleles, and
+/// nothing after. INFO may be `.` (a query's one-base block). Every number is one to nine digits
+/// and every REF base one of `ACGTN`.
+///
+/// Such a line decodes without a refusal (no field the codec checks can fail: a position and END
+/// that parse, `.` ID, QUAL and FILTER, two distinct alleles, a GT of reference alleles, integer
+/// DP, GQ, PL that fit an `int`), and, under a merger whose
+/// [`plain_reference_blocks_are_inert`](Merger::plain_reference_blocks_are_inert) holds, the
+/// record is an inert reference block: END its only attribute and an integer, the depth the
+/// samples' integer MIN_DPs, every PL non-empty over a ploidy of one or two.
+pub fn is_plain_reference_block(line: &str, samples: usize) -> bool {
+    // One pass over the bytes: a stream's every line comes through here.
+    let number = |text: &[u8]| (1..=9).contains(&text.len()) && text.iter().all(u8::is_ascii_digit);
+    let mut fields = line.as_bytes().split(|byte| *byte == b'\t');
+    let [chrom, pos, id, reference, alternate, qual, filter, info, format] =
+        std::array::from_fn(|_| fields.next().unwrap_or(b""));
+    // Where PL is among each sample's five values.
+    let pl_at = match format {
+        b"GT:DP:GQ:MIN_DP:PL" => 4,
+        b"GT:GQ:MIN_DP:PL:DP" => 3,
+        _ => return false,
+    };
+    let site = !chrom.is_empty()
+        && chrom[0] != b'#'
+        && number(pos)
+        && id == b"."
+        && !reference.is_empty()
+        && reference.iter().all(|base| b"ACGTN".contains(base))
+        && alternate == b"<NON_REF>"
+        && qual == b"."
+        && filter == b"."
+        && (info == b"." || info.strip_prefix(b"END=").is_some_and(number));
+    let sample = |column: &[u8]| {
+        let (ploidy, rest) = if let Some(rest) = column.strip_prefix(b"0:") {
+            (1, rest)
+        } else if let Some(rest) = column.strip_prefix(b"0/0:") {
+            (2, rest)
+        } else {
+            return false;
+        };
+        // The four values after GT: the last runs to the column's end, so a fifth `:` fails it.
+        let mut values = rest.splitn(4, |byte| *byte == b':');
+        (1..5).all(|at| {
+            let Some(value) = values.next() else {
+                return false;
+            };
+            if at == pl_at {
+                let mut count = 0;
+                value.split(|byte| *byte == b',').all(|item| {
+                    count += 1;
+                    number(item)
+                }) && count == ploidy + 1
+            } else {
+                number(value)
+            }
+        })
+    };
+    site && samples >= 1
+        && (0..samples).all(|_| fields.next().is_some_and(sample))
+        && fields.next().is_none()
+}
+
 /// `Object.toString()` of a decoded attribute: a string is itself, a list is `[a, b]`.
 pub fn value_to_string(value: &Value) -> String {
     match value {
@@ -514,6 +580,59 @@ pub struct MergeNotes {
 
 impl Merger<'_> {
     /// `annotatorEngine.isRequestedReducibleRawKey(key)`.
+    /// Whether [`merge`](Self::merge) of `vc` alone at its own start, `<NON_REF>` removed, is a
+    /// record with the reference as its only allele, made without a refusal or a note.
+    ///
+    /// A GVCF's reference block, which is nearly every record of one: its merge keeps the
+    /// reference alone, and `bestMatchToOriginalGT` against that list calls every genotype
+    /// reference or no-call, so the re-genotyping that follows writes nothing. What could refuse
+    /// on the way is checked here as `merge` would meet it: the record's depth, each INFO value
+    /// as the one number the median reads, and each likelihood list's first entry. Anything else
+    /// -- a raw annotation, a list value, a somatic merge -- answers `false` and takes the merge.
+    pub fn is_inert_reference_block(&self, vc: &VariantContext, contig: &str, start: i64) -> bool {
+        !self.somatic
+            && vc.contig == contig
+            && vc.start == start
+            && vc.alleles.len() == 2
+            && vc.alleles[1] == non_ref()
+            && vc.attributes.iter().all(|(key, value)| {
+                let text = match value {
+                    Value::Str(text) => std::borrow::Cow::Borrowed(text.as_str()),
+                    other => std::borrow::Cow::Owned(value_to_string(other)),
+                };
+                !self.is_reducible_raw_key(key)
+                    && !text.contains(',')
+                    && parse_numeric(self.header, key, &text).is_some()
+            })
+            && vc_depth(vc).is_ok()
+            && vc.genotypes.iter().all(|genotype| {
+                genotype
+                    .pl
+                    .as_ref()
+                    .is_none_or(|pl| !pl.is_empty() && genotype.ploidy() >= 1)
+            })
+    }
+
+    /// Whether every [`is_plain_reference_block`] line is an inert reference block once
+    /// `decoding` (the header its lines are decoded against) has decoded it: a germline merge,
+    /// with END and MIN_DP integers in both headers, as HaplotypeCaller declares them.
+    pub fn plain_reference_blocks_are_inert(&self, decoding: &VcfHeader) -> bool {
+        let integer = |header: &VcfHeader, kind: &str, id: &str| {
+            header.lines.iter().any(|line| {
+                matches!(line, HeaderLine::Compound { key, id: line_id, line_type: LineType::Integer, .. }
+                    if key == kind && line_id == id)
+            }) && !header.lines.iter().any(|line| {
+                matches!(line, HeaderLine::Compound { key, id: line_id, line_type, .. }
+                    if key == kind && line_id == id && *line_type != LineType::Integer)
+            })
+        };
+        !self.somatic
+            && !self.is_reducible_raw_key("END")
+            && [self.header, decoding]
+                .iter()
+                .all(|header| integer(header, "INFO", "END") && integer(header, "FORMAT", "MIN_DP"))
+    }
+
     fn is_reducible_raw_key(&self, key: &str) -> bool {
         self.annotations.iter().any(|entry| {
             entry.kind == gatk_annotation::catalogue::Kind::Info
@@ -1214,9 +1333,9 @@ pub fn make_genotype_call(
             match likelihoods {
                 Some(gls) if informative => {
                     let best = max_element_index(&gls);
-                    let called: Vec<Allele> = genotypes_in_canonical_order(ploidy, targets.len())
-                        .into_iter()
-                        .nth(best)
+                    let called: Vec<Allele> = canonical_genotypes(ploidy, targets.len())
+                        .get(best)
+                        .cloned()
                         .unwrap_or_default()
                         .into_iter()
                         .map(|index| targets[index].clone())
@@ -1440,5 +1559,358 @@ fn combine_raw_data(
             Ok(vec![("AS_QUALapprox".to_string(), Value::Str(text))])
         }
         _ => Ok(Vec::new()),
+    }
+}
+
+#[cfg(test)]
+mod inert_reference_block_tests {
+    use super::*;
+
+    const HEADER: &str = "##fileformat=VCFv4.2\n\
+        ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n\
+        ##INFO=<ID=DP,Number=1,Type=Integer,Description=\"Depth\">\n\
+        ##INFO=<ID=BaseQRankSum,Number=1,Type=Float,Description=\"BQ\">\n\
+        ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
+        ##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"DP\">\n\
+        ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"GQ\">\n\
+        ##FORMAT=<ID=MIN_DP,Number=1,Type=Integer,Description=\"MIN_DP\">\n\
+        ##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"PL\">\n\
+        ##contig=<ID=chr1,length=1000>\n\
+        #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n";
+
+    /// The grammar as first written, field by field over `str` splits: the one pass must answer
+    /// as it does.
+    fn is_plain_reference_block_by_split(line: &str, samples: usize) -> bool {
+        let number =
+            |text: &str| (1..=9).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit());
+        let mut fields = line.split('\t');
+        let [chrom, pos, id, reference, alternate, qual, filter, info, format] =
+            std::array::from_fn(|_| fields.next().unwrap_or(""));
+        // Where PL is among each sample's five values.
+        let pl_at = match format {
+            "GT:DP:GQ:MIN_DP:PL" => 4,
+            "GT:GQ:MIN_DP:PL:DP" => 3,
+            _ => return false,
+        };
+        let site = !chrom.is_empty()
+            && !chrom.starts_with('#')
+            && number(pos)
+            && id == "."
+            && !reference.is_empty()
+            && reference.bytes().all(|base| b"ACGTN".contains(&base))
+            && alternate == "<NON_REF>"
+            && qual == "."
+            && filter == "."
+            && (info == "." || info.strip_prefix("END=").is_some_and(number));
+        let sample = |column: &str| {
+            let mut values = column.split(':');
+            let five: [&str; 5] = std::array::from_fn(|_| values.next().unwrap_or(""));
+            let ploidy = match five[0] {
+                "0" => 1,
+                "0/0" => 2,
+                _ => return false,
+            };
+            let pl = five[pl_at].split(',');
+            values.next().is_none()
+                && pl.clone().count() == ploidy + 1
+                && pl.into_iter().all(number)
+                && (1..5).filter(|at| *at != pl_at).all(|at| number(five[at]))
+        };
+        site && samples >= 1
+            && (0..samples).all(|_| fields.next().is_some_and(sample))
+            && fields.next().is_none()
+    }
+
+    /// The one-pass grammar answers as the split one does on every line changed from a plain one.
+    #[test]
+    fn the_one_pass_grammar_answers_as_the_split_one() {
+        let lines = [
+            "chr1\t10\t.\tA\t<NON_REF>\t.\t.\tEND=20\tGT:DP:GQ:MIN_DP:PL\t0/0:5:15:4:0,15,150\t0/0:7:21:6:0,21,210",
+            "chr1\t10\t.\tA\t<NON_REF>\t.\t.\t.\tGT:GQ:MIN_DP:PL:DP\t0/0:15:4:0,15,150:5\t0:21:6:0,21:7",
+        ];
+        let replacements = [
+            "",
+            "0",
+            "1",
+            ".",
+            ",",
+            ":",
+            "/",
+            "\t",
+            "a",
+            "N",
+            "#",
+            "-",
+            "%",
+            "9999999999",
+            "0/0:",
+        ];
+        let mut checked = 0;
+        for line in lines {
+            let mut variants = vec![line.to_string()];
+            for (at, _) in line.char_indices() {
+                for replacement in replacements {
+                    variants.push(format!("{}{replacement}{}", &line[..at], &line[at + 1..]));
+                    variants.push(format!("{}{replacement}{}", &line[..at], &line[at..]));
+                }
+            }
+            for variant in &variants {
+                for samples in 1..=3 {
+                    assert_eq!(
+                        is_plain_reference_block(variant, samples),
+                        is_plain_reference_block_by_split(variant, samples),
+                        "{variant} over {samples}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 10_000, "{checked}");
+    }
+
+    fn merger(header: &VcfHeader) -> Merger<'_> {
+        Merger {
+            header,
+            annotations: Vec::new(),
+            somatic: false,
+            drop_somatic_filtering_annotations: false,
+            call_genotypes: false,
+        }
+    }
+
+    /// A line the plain grammar takes decodes and is inert; a line it refuses goes to the decoder.
+    /// Each case is a one-character change to a plain line, two samples wide.
+    #[test]
+    fn a_plain_reference_block_line_is_inert() {
+        let header = HEADER.replace("\tS1\n", "\tS1\tS2\n");
+        let plain = "chr1\t10\t.\tA\t<NON_REF>\t.\t.\tEND=20\tGT:DP:GQ:MIN_DP:PL\t\
+                     0/0:5:15:4:0,15,150\t0/0:7:21:6:0,21,210";
+        let file = htsjdk_vcf::reader::read_vcf(&header).expect("the header");
+        assert!(merger(&file.header).plain_reference_blocks_are_inert(&file.header));
+        let mut taken = 0;
+        // The query's order, a haploid sample and a one-base block among the lines changed.
+        let query = "chr1\t10\t.\tA\t<NON_REF>\t.\t.\t.\tGT:GQ:MIN_DP:PL:DP\t\
+                     0/0:15:4:0,15,150:5\t0:21:6:0,21:7";
+        let mut variants = vec![plain.to_string(), query.to_string()];
+        for (at, _) in query.char_indices() {
+            for replacement in [
+                "",
+                "0",
+                "1",
+                ".",
+                ",",
+                ":",
+                "\t",
+                "a",
+                "N",
+                "-",
+                "%",
+                "9999999999",
+            ] {
+                variants.push(format!("{}{replacement}{}", &query[..at], &query[at + 1..]));
+            }
+        }
+        for (at, _) in plain.char_indices() {
+            for replacement in [
+                "",
+                "0",
+                "1",
+                ".",
+                ",",
+                ":",
+                "\t",
+                "a",
+                "N",
+                "-",
+                "%",
+                "9999999999",
+            ] {
+                variants.push(format!("{}{replacement}{}", &plain[..at], &plain[at + 1..]));
+            }
+        }
+        for line in variants {
+            if !is_plain_reference_block(&line, 2) {
+                continue;
+            }
+            taken += 1;
+            let decoded = htsjdk_vcf::reader::read_vcf(&format!("{header}{line}\n"))
+                .unwrap_or_else(|failure| panic!("{line}: {}", failure.error.message()));
+            let vc = &decoded.records[0];
+            assert!(
+                merger(&decoded.header).is_inert_reference_block(vc, &vc.contig, vc.start),
+                "{line}"
+            );
+        }
+        assert!(taken > 20, "{taken}");
+        // Not plain: a header that types MIN_DP otherwise (a Float END is repaired to the
+        // standard line as the header is read), and a somatic merge.
+        let float = header.replace(
+            "ID=MIN_DP,Number=1,Type=Integer",
+            "ID=MIN_DP,Number=1,Type=Float",
+        );
+        assert_ne!(float, header);
+        let file = htsjdk_vcf::reader::read_vcf(&float).expect("the header");
+        assert!(!merger(&file.header).plain_reference_blocks_are_inert(&file.header));
+        let file = htsjdk_vcf::reader::read_vcf(&header).expect("the header");
+        let somatic = Merger {
+            somatic: true,
+            ..merger(&file.header)
+        };
+        assert!(!somatic.plain_reference_blocks_are_inert(&file.header));
+    }
+
+    /// Every line of `lines` the plain grammar takes decodes against `header_text` and is inert;
+    /// the counts of plain lines and of all lines.
+    fn assert_plain_lines_are_inert(
+        header_text: &str,
+        lines: impl Iterator<Item = String>,
+    ) -> (usize, usize) {
+        let file = htsjdk_vcf::reader::read_vcf(header_text).expect("the header");
+        let header = &file.header;
+        let merger = merger(header);
+        assert!(merger.plain_reference_blocks_are_inert(header));
+        let info_types = htsjdk_vcf::record_parse::InfoTypes::new(header);
+        let samples = std::sync::Arc::<[String]>::from(header.samples.clone());
+        let (mut plain, mut all) = (0, 0);
+        for (number, line) in lines.enumerate() {
+            all += 1;
+            if !is_plain_reference_block(&line, header.samples.len()) {
+                continue;
+            }
+            plain += 1;
+            let decoded = htsjdk_vcf::record_parse::decode_line_with(
+                &line,
+                header,
+                &info_types,
+                number,
+                file.codec_version,
+            )
+            .unwrap_or_else(|error| panic!("{line}: {}", error.message()))
+            .expect("a record");
+            let mut vc = decoded.variant;
+            let block = decoded.genotype_block.expect("genotypes");
+            let context = htsjdk_vcf::genotype_parse::GenotypeContext {
+                line: &line,
+                header,
+                version: file.codec_version,
+                contig: &vc.contig,
+                pos: vc.start,
+                line_number: number,
+            };
+            let genotypes =
+                htsjdk_vcf::genotype_parse::parse_genotypes(&block, &vc.alleles, &context)
+                    .unwrap_or_else(|error| panic!("{line}: {}", error.message()));
+            vc.genotypes = htsjdk_vcf::genotypes_context::GenotypesContext::lazy(
+                genotypes,
+                block,
+                samples.clone(),
+            );
+            assert!(
+                merger.is_inert_reference_block(&vc, &vc.contig, vc.start),
+                "{line}"
+            );
+        }
+        (plain, all)
+    }
+
+    /// Every line of a real GVCF the plain grammar takes decodes and is inert. `GATK_RS_GVCF`
+    /// names it (block compressed); chr20 at 30x has 9,966,867 such lines.
+    #[test]
+    #[ignore]
+    fn every_plain_line_of_a_gvcf_is_inert() {
+        use std::io::BufRead;
+        let path = std::env::var("GATK_RS_GVCF").expect("GATK_RS_GVCF");
+        let file = std::fs::File::open(path).expect("the GVCF");
+        let reader = std::io::BufReader::new(htsjdk_bgzf::read::BgzfReader::new(file));
+        let mut header_text = String::new();
+        let mut lines = reader.lines();
+        for line in lines.by_ref() {
+            let line = line.expect("a line");
+            header_text.push_str(&line);
+            header_text.push('\n');
+            if line.starts_with("#CHROM") {
+                break;
+            }
+        }
+        let (plain, all) =
+            assert_plain_lines_are_inert(&header_text, lines.map(|line| line.expect("a line")));
+        eprintln!("{plain} plain lines of {all}");
+    }
+
+    /// Whenever the fast path answers `true`, the merge it skips keeps the reference alone, with
+    /// no note and no refusal, and no genotype carries an alternate: re-genotyping gives nothing.
+    #[test]
+    fn an_inert_block_merges_to_the_reference_alone() {
+        let lines = [
+            ("A\t<NON_REF>\t.\t.\tEND=20", "0/0:5:15:4:0,15,150", true),
+            ("A\t<NON_REF>\t.\t.\t.", "0/0:5:15:4:0,15,150", true),
+            (
+                "A\t<NON_REF>\t.\t.\tEND=20;DP=7",
+                "0/0:5:15:4:0,15,150",
+                true,
+            ),
+            ("A\t<NON_REF>\t.\t.\tEND=20", "0/0:5:15:4:.", true),
+            ("A\t<NON_REF>\t.\t.\tEND=20", "0/1:5:15:4:0,15,150", true),
+            ("A\t<NON_REF>\t.\t.\tEND=20", "0:5:15:4:0,15", true),
+            ("A\t<NON_REF>\t.\t.\tEND=20", "0/0:5:15:x:0,15,150", false),
+            (
+                "A\t<NON_REF>\t.\t.\tEND=20;BaseQRankSum=abc",
+                "0/0:5:15:4:0,15,150",
+                false,
+            ),
+            (
+                "A\t<NON_REF>\t.\t.\tEND=20;DP=3,4",
+                "0/0:5:15:4:0,15,150",
+                false,
+            ),
+            (
+                "A\tG,<NON_REF>\t.\t.\t.",
+                "0/1:5:15:4:0,15,150,1,2,3",
+                false,
+            ),
+        ];
+        for (site, sample, expected) in lines {
+            let text = format!("{HEADER}chr1\t10\t.\t{site}\tGT:DP:GQ:MIN_DP:PL\t{sample}\n");
+            let Ok(file) = htsjdk_vcf::reader::read_vcf(&text) else {
+                continue;
+            };
+            let vc = &file.records[0];
+            let merger = Merger {
+                header: &file.header,
+                annotations: Vec::new(),
+                somatic: false,
+                drop_somatic_filtering_annotations: false,
+                call_genotypes: false,
+            };
+            let inert = merger.is_inert_reference_block(vc, "chr1", 10);
+            assert_eq!(inert, expected, "{site} {sample}");
+            if !inert {
+                continue;
+            }
+            let mut notes = MergeNotes::default();
+            let merged = merger
+                .merge(
+                    std::slice::from_ref(vc),
+                    "chr1",
+                    10,
+                    Some(b'A'),
+                    true,
+                    &mut notes,
+                )
+                .unwrap_or_else(|error| panic!("{site} {sample}: {}", error.message()))
+                .expect("a reference base was given");
+            assert_eq!(notes, MergeNotes::default(), "{site} {sample}");
+            assert_eq!(merged.alleles.len(), 1, "{site} {sample}");
+            assert!(!merged.is_variant(), "{site} {sample}");
+            for genotype in merged.genotypes.iter() {
+                assert!(
+                    genotype
+                        .alleles
+                        .iter()
+                        .all(|allele| allele.is_reference() || allele.is_no_call()),
+                    "{site} {sample}: {genotype:?}"
+                );
+            }
+        }
     }
 }

@@ -9883,6 +9883,8 @@ pub fn filter_mutect_calls(parser: &Parser) -> Outcome {
     };
 
     drop(records);
+    // Its borrow of `file` ends here, before the records move out of it.
+    drop(streamed);
     let filtered = |mut out: htsjdk_vcf::variant::VariantContext,
                     applied: &gatk_engine::apply_filters::AppliedRecord|
      -> htsjdk_vcf::variant::VariantContext {
@@ -18437,6 +18439,73 @@ fn gatk_random() -> std::sync::MutexGuard<'static, gatk_engine::java_random::Jav
 /// `--input-is-somatic` are the port's limitations, and so is any annotation the engine would have
 /// to compute from reads it is never given.
 pub fn genotype_gvcfs(parser: &Parser) -> Outcome {
+    // A run that walks record by record over a whole file reads, calls and writes one record at a
+    // time. Any refusal of that attempt, which has written nothing, sends the run to the whole
+    // file, which refuses in its own order; the generator goes back to where it was.
+    // A file's `-L` and `--dbsnp` take the whole read; a workspace's query reads its intervals
+    // itself, and is streamed with both.
+    let streamable = !flag(parser, "include-non-variant-sites")
+        && arguments(parser, "force-output-intervals").is_empty()
+        && arguments(parser, "exclude-intervals").is_empty()
+        && (genomicsdb_input(parser)
+            || (arguments(parser, "intervals").is_empty() && argument(parser, "dbsnp").is_none()));
+    if streamable {
+        let random = gatk_random().clone();
+        if let Ok(outcome) = genotype_gvcfs_run(parser, true) {
+            return Ok(outcome);
+        }
+        *gatk_random() = random;
+    }
+    genotype_gvcfs_run(parser, false)
+}
+
+/// Whether `-V` is a GenomicsDB workspace.
+fn genomicsdb_input(parser: &Parser) -> bool {
+    argument(parser, "variant")
+        .is_some_and(|input| genomicsdb_query_runner::genomicsdb_path(&input).is_some())
+}
+
+/// The `--dbsnp` records, read a record at a time with their INFO dropped as they come. Anything
+/// that read cannot take goes through the whole read, whose refusal is the reference's.
+fn read_dbsnp(path: &str) -> Result<gatk_tools::genotype_gvcfs::Dbsnp, Thrown> {
+    use gatk_tools::genotype_gvcfs::Dbsnp;
+    let streamed = (|| -> Option<Dbsnp> {
+        let (_, mut reader) = open_feature_stream(path).ok()?;
+        let (header, lines) = reader.read_header().ok()?;
+        let file = htsjdk_vcf::reader::read_vcf(&header).ok()?;
+        let mut dbsnp = Dbsnp::new(Vec::new());
+        let body = crate::vcf_stream::Body::Stream(reader);
+        for record in crate::vcf_stream::Records::new(body, &file, lines) {
+            let mut record = record.ok()?;
+            record.attributes = Vec::new();
+            dbsnp.push(record);
+        }
+        Some(dbsnp)
+    })();
+    if let Some(dbsnp) = streamed {
+        return Ok(dbsnp);
+    }
+    let (_, text) = open_feature_input(path)?;
+    let file = htsjdk_vcf::reader::read_vcf(&text)
+        .map_err(|failure| Thrown::user(format!("{:?}", failure.error)))?;
+    Ok(Dbsnp::new(file.records))
+}
+
+/// The `--dbsnp` records as a cursor the sites move forward, reading the file as they go.
+fn dbsnp_cursor(path: &str) -> Result<gatk_tools::genotype_gvcfs::Dbsnp, Thrown> {
+    let stopped = || Thrown::non_user(PORT_FAILURE, "the streamed --dbsnp read stopped");
+    let (_, mut reader) = open_feature_stream(path).map_err(|_| stopped())?;
+    let (header, lines) = reader.read_header().map_err(|_| stopped())?;
+    let file = htsjdk_vcf::reader::read_vcf(&header).map_err(|_| stopped())?;
+    // The records borrow the header for as long as the cursor reads: one header per run.
+    let file: &'static htsjdk_vcf::reader::VcfFile = Box::leak(Box::new(file));
+    let records =
+        crate::vcf_stream::Records::new(crate::vcf_stream::Body::Stream(reader), file, lines)
+            .map(|record| record.map_err(|failure| format!("{failure:?}")));
+    Ok(gatk_tools::genotype_gvcfs::Dbsnp::cursor(Box::new(records)))
+}
+
+fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
     use gatk_annotation::catalogue;
     use gatk_tools::genotype_gvcfs as ggvcfs;
     use gatk_tools::genotyping_engine as genotyping;
@@ -18465,12 +18534,26 @@ pub fn genotype_gvcfs(parser: &Parser) -> Outcome {
     // annotation GenotypeGVCFs computes, so past the refusal it changes nothing.
     pedigree_refusal(parser, &resolved)?;
     flow_order_for_annotations(parser, &resolved)?;
+    let stopped = || Thrown::non_user(PORT_FAILURE, "the streamed run stopped");
+    let (start, stream, decide) = if streamed && genomicsdb_input(parser) {
+        // `variant_walker_startup_streamed`'s order, with the workspace's query streamed.
+        let _ = resolve_read_filters(parser, "GenotypeGVCFs")?;
+        let input = argument(parser, "variant").expect("a GenomicsDB input");
+        let (start, stream, decide) =
+            genomicsdb_query_runner::genomicsdb_startup_streamed(parser, "GenotypeGVCFs", input)?;
+        (start, Some(stream), Some(decide))
+    } else if streamed {
+        let (start, stream) = variant_walker_startup_streamed(parser, "GenotypeGVCFs")?;
+        (start, Some(stream.ok_or_else(stopped)?), None)
+    } else {
+        (variant_walker_startup(parser, "GenotypeGVCFs")?, None, None)
+    };
     let VariantWalkerStart {
         input,
         text,
         intervals,
         ..
-    } = variant_walker_startup(parser, "GenotypeGVCFs")?;
+    } = start;
     // The end of `onStartup`, before `onTraversalStart`'s own refusals.
     let keep = variant_output_filter(parser, intervals.as_deref())?;
     let output = argument(parser, "output").ok_or_else(|| {
@@ -18488,12 +18571,8 @@ pub fn genotype_gvcfs(parser: &Parser) -> Outcome {
     // which is where an input with no index is refused.
     let dbsnp = argument(parser, "dbsnp");
     let dbsnp_records = match &dbsnp {
-        Some(path) => {
-            let (_, text) = open_feature_input(path)?;
-            let file = htsjdk_vcf::reader::read_vcf(&text)
-                .map_err(|failure| Thrown::user(format!("{:?}", failure.error)))?;
-            Some(file.records)
-        }
+        Some(path) if streamed => Some(dbsnp_cursor(path)?),
+        Some(path) => Some(read_dbsnp(path)?),
         None => None,
     };
     // `--population-callset` is a feature input GenotypeGVCFs declares and never queries: the
@@ -18724,12 +18803,99 @@ pub fn genotype_gvcfs(parser: &Parser) -> Outcome {
     };
     let mut reference_base = |contig: &str, position: i64| -> u8 {
         reference
-            .query(contig, position as i32, position as i32)
+            .query_windowed(contig, position as i32, position as i32)
             .ok()
             .and_then(|bases| bases.first().copied())
             .unwrap_or(b'N')
     };
     let mut random = gatk_random();
+    if let Some((lines, header_lines)) = stream {
+        // `walk` record by record, then the writer's filters, with nothing held between records.
+        // Two things stay the whole read's: a `--dbsnp` with no index, refused once a record is
+        // written, and a traversal of more than one interval on a contig, which the workspace
+        // query reads interval by interval. A query of one span per contig hands back only
+        // records inside it, which the traversal keeps as they come.
+        if dbsnp
+            .as_deref()
+            .is_some_and(|path| !has_feature_index(path))
+        {
+            return Err(stopped());
+        }
+        if let Some(list) = &traversal {
+            let mut contigs: Vec<&str> = list.iter().map(|span| span.contig.as_str()).collect();
+            let spans = contigs.len();
+            contigs.sort_unstable();
+            contigs.dedup();
+            if contigs.len() != spans {
+                return Err(stopped());
+            }
+        }
+        let starts_in_intervals = |record: &htsjdk_vcf::variant::VariantContext| {
+            !starts_in
+                || intervals.as_ref().is_some_and(|list| {
+                    list.iter().any(|interval| {
+                        interval.contig == record.contig
+                            && i64::from(interval.start) <= record.start
+                            && record.start <= i64::from(interval.end)
+                    })
+                })
+        };
+        let sites_only = flag(parser, "sites-only-vcf-output");
+        if sites_only {
+            header.samples.clear();
+        }
+        let missing = if flag(parser, "lenient") {
+            htsjdk_vcf::encoder::MissingFields::Allow
+        } else {
+            htsjdk_vcf::encoder::MissingFields::Refuse
+        };
+        let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&header).with_missing_fields(missing);
+        let mut writer = VariantStreamWriter::create(parser, &output, &header.write())?;
+        // A plain reference block line is an inert block, which calls nothing: it is not decoded,
+        // and a workspace query does not write it at all.
+        let samples = file.header.samples.len();
+        let inert = engine.merger.plain_reference_blocks_are_inert(&file.header);
+        if let Some(decide) = decide {
+            let _ = decide.send(inert.then_some(samples));
+        }
+        let records = crate::vcf_stream::Records::new(
+            crate::vcf_stream::Body::Stream(lines),
+            &file,
+            header_lines,
+        );
+        let records = if inert {
+            records.skipping(move |line| {
+                gatk_tools::reference_confidence_merger::is_plain_reference_block(line, samples)
+            })
+        } else {
+            records
+        };
+        for record in records {
+            let record = record.map_err(|_| stopped())?;
+            let base = reference_base(&record.contig, record.start);
+            let called = engine
+                .call_region(
+                    &record.contig,
+                    record.start,
+                    std::slice::from_ref(&record),
+                    base,
+                    false,
+                    &mut random,
+                )
+                .map_err(|_| stopped())?;
+            let Some(mut vc) = called else { continue };
+            if ggvcfs::is_spanning_deletion_only(&vc) || !keep(&vc) || !starts_in_intervals(&vc) {
+                continue;
+            }
+            if sites_only {
+                vc.genotypes = Vec::new().into();
+            }
+            writer.write(&encoder, &vc)?;
+        }
+        drop(random);
+        writer.finish(parser)?;
+        return Ok(None);
+    }
     let called = ggvcfs::walk(
         &mut engine,
         &records,

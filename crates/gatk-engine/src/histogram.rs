@@ -452,6 +452,44 @@ fn format_fixed(value: f64, places: usize) -> String {
     if value.is_infinite() {
         return if value > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
     }
+    format_fixed_exact(value, places).unwrap_or_else(|| format_fixed_text(value, places))
+}
+
+/// [`format_fixed`]'s digits in integers: the magnitude is `mantissa * 2^shift` exactly, so
+/// `floor(|value| * 10^(places + 1))` is a shift of `mantissa * 10^(places + 1)`, whose last digit
+/// is the first dropped one. `None` when that does not fit in a `u128`, which a bin value never
+/// is; the 30-digit text, which this skips, was most of an AS GenotypeGVCFs site's formatting.
+fn format_fixed_exact(value: f64, places: usize) -> Option<String> {
+    let bits = value.abs().to_bits();
+    let (exponent, fraction) = ((bits >> 52) as i32, bits & ((1 << 52) - 1));
+    let (mantissa, shift) = if exponent == 0 {
+        (fraction, -1074)
+    } else {
+        (fraction | (1 << 52), exponent - 1075)
+    };
+    let scaled = u128::from(mantissa).checked_mul(10u128.checked_pow(places as u32 + 1)?)?;
+    let digits = if shift >= 0 {
+        if scaled.leading_zeros() as i32 <= shift {
+            return None;
+        }
+        scaled << shift
+    } else if shift > -128 {
+        scaled >> -shift
+    } else {
+        0
+    };
+    // Half-up on the first dropped digit; a carry through nines is the integer's own.
+    let kept = digits / 10 + u128::from(digits % 10 >= 5);
+    let sign = if value.is_sign_negative() { "-" } else { "" };
+    if places == 0 {
+        return Some(format!("{sign}{kept}"));
+    }
+    let unit = 10u128.pow(places as u32);
+    Some(format!("{sign}{}.{:0places$}", kept / unit, kept % unit))
+}
+
+/// [`format_fixed`] from the magnitude's first 30 fraction digits as text.
+fn format_fixed_text(value: f64, places: usize) -> String {
     // `{:.*}` takes its precision from the argument list: the magnitude with 30 fraction digits.
     let text = format!("{:.*}", 30, value.abs());
     // `split_once` cuts at the first point into the two halves, and `expect` stops the program
@@ -497,6 +535,39 @@ fn format_fixed(value: f64, places: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integer_fixed_digits_are_the_thirty_digit_texts() {
+        let mut values: Vec<f64> = vec![-38.15, 0.05, 0.0, -0.0, 9.96, 0.09996, 1e-300, 5e-324];
+        for k in -200_000i64..200_000 {
+            values.push(k as f64 * 0.1);
+            values.push(k as f64 * 0.01);
+            values.push(k as f64 * 0.05);
+        }
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..200_000 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            // Magnitudes from 1e-20 to 1e12, bits otherwise arbitrary.
+            let value = f64::from_bits(state >> 1);
+            let exponent = (state % 32) as i32 - 20;
+            values.push(value.fract() * 10f64.powi(exponent));
+        }
+        for value in values {
+            for places in 0..=5 {
+                if let Some(fast) = format_fixed_exact(value, places) {
+                    assert_eq!(
+                        fast,
+                        format_fixed_text(value, places),
+                        "{value:e} at {places}"
+                    );
+                }
+            }
+        }
+        assert_eq!(format_fixed(-38.15, 1), "-38.1");
+        assert_eq!(format_fixed(0.09996, 1), "0.1");
+    }
 
     #[test]
     fn an_empty_histogram_has_no_median_and_prints_as_nan() {
