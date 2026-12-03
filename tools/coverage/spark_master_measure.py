@@ -151,7 +151,7 @@ def run(tool, arguments, fixtures, out_dir):
     )
     result = subprocess.run(
         [
-            "docker", "run", "--rm", "--platform", run_array.PLATFORM,
+            *run_array.DOCKER_RUN,
             "-v", f"{fixtures}:/work/fixtures:ro",
             "-v", f"{out_dir}:/work/out",
             "-w", "/work", run_array.IMAGE, command,

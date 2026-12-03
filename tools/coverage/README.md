@@ -236,11 +236,13 @@ eight tools under `$past_the_interpreter` run in the Broad's image, which exists
 alone, so they refuse any other platform; they run on the default image with an amd64 binary
 (`build_port_linux.sh amd64`, cross-compiled), emulated on an arm64 host.
 
-An arm64 reference is not CI's in three places, all GKL or HDF5 failing to load on aarch64: it
-compresses with the JDK's deflater where x86-64 uses GKL's, so a BAM, `.vcf.gz` or index differs in
-its bytes and not its content (the port writes GKL's bytes on either); it falls back to the Java
-PairHMM; and it cannot read or write HDF5. A row of such a tool that differs on arm64 is re-run on
-the default image before it is called a divergence.
+A local reference is not CI's everywhere. On arm64 GKL and GATK's HDF5 library do not load: the
+reference compresses with the JDK's deflater where x86-64 uses GKL's, so a BAM or `.vcf.gz` differs
+in its bytes and not its content (the port writes GKL's bytes on either), and it can neither read
+nor write HDF5. Those rows are re-run on the default image, which under emulation loads GKL's
+deflater and HDF5. Neither local image loads GKL's PairHMM or Smith-Waterman: both log the fall
+back to the Java implementations, which a CI runner does not take. A row of a tool that aligns or
+scores haplotypes (HaplotypeCaller, Mutect2, ...) is only CI's to judge.
 
 ## t=3 on the critical path
 

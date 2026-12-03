@@ -94,7 +94,7 @@ def in_container(binary, tool, cli, threads, work, fixtures):
     )
     result = subprocess.run(
         [
-            "docker", "run", "--rm", "--platform", run_array.PLATFORM,
+            *run_array.DOCKER_RUN,
             "-e", f"RAYON_NUM_THREADS={threads}",
             "-v", f"{fixtures}:/work/fixtures:ro",
             "-v", f"{out}:/work/out",
@@ -183,7 +183,7 @@ def main(argv):
         if not (options.host and options.fixtures):
             subprocess.run(
                 [
-                    "docker", "run", "--rm", "--platform", run_array.PLATFORM,
+                    *run_array.DOCKER_RUN,
                     "-v", f"{work}:/scratch", run_array.IMAGE, "rm -rf /scratch/*",
                 ],
                 capture_output=True,

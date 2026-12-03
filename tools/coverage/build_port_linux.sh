@@ -42,8 +42,9 @@ docker run --rm --platform "linux/$host" --memory 24g \
   -w /src "rust:$toolchain-bookworm" \
   sh -c "$setup && cargo build --locked --profile dist -p gatk-cli --target $triple"
 
-# The binary has to start in the oracle image it is for, on that image's glibc.
-image=${GATK_RS_ORACLE_IMAGE:-gatk-rs-oracle$([ "$arch" = amd64 ] || echo "-$arch"):4.7.0.0}
+# The binary has to start in the oracle image of its architecture, on that image's glibc. Named by
+# the architecture alone: GATK_RS_ORACLE_IMAGE may be exported for the other one.
+image=gatk-rs-oracle$([ "$arch" = amd64 ] || echo "-$arch"):4.7.0.0
 docker run --rm --platform "linux/$arch" --memory 2g -v "$target/$triple/dist":/port:ro "$image" \
   "/port/gatk --version" >&2
 echo "$target/$triple/dist/gatk"
