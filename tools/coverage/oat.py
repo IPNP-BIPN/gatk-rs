@@ -412,8 +412,10 @@ def choose_bases(corpus_dir):
 
     The rule: among the rows the reference ACCEPTED and the port matched, the one whose reference
     answer is longest (the most output for an argument to change), ties to the lower row; a tool
-    whose accepted rows all answered nothing takes the first of those. The row's arguments are
-    rebuilt from the committed t=2 array and must equal the corpus's, or the tool gets no base.
+    whose accepted rows all answered nothing takes the first of those. A row reading a GenomicsDB
+    workspace (`gendb://`) comes last, since GenomicsDB's native library loads on x86-64 alone and
+    such a base could not be checked anywhere else. The row's arguments are rebuilt from the
+    committed t=2 array and must equal the corpus's, or the tool gets no base.
     """
     sys.path.insert(0, str(RUNNER.parent))
     import run_array
@@ -431,7 +433,8 @@ def choose_bases(corpus_dir):
             no_base[tool] = ("the reference accepted rows but the port matched none" if accepted
                              else "the reference refused every row of its t=2 array")
             continue
-        row = max(good, key=lambda r: (len(rows[r]["reference"].strip()), -r))
+        row = max(good, key=lambda r: ("gendb://" not in rows[r]["arguments"],
+                                       len(rows[r]["reference"].strip()), -r))
         if run_array.array_file(tool, 2) is None:
             no_base[tool] = "no t=2 array"
             continue
