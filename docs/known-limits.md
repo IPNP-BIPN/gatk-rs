@@ -113,7 +113,7 @@ are in that record's "Divergences to adopt with htsjdk 6" table.
 | where | htsjdk 5.0.0 | htsjdk-rs at `e8001d7` | source |
 |---|---|---|---|
 | A BGZF file with an empty block that is not the last | `BlockCompressedInputStream.read` returns -1 to a call that starts at one, so what is lost depends on where the reader's calls start | `BamReader::with_empty_blocks` reads a BAM as 5.0.0 does (`bam-empty-block`, 28 cases); a `BamReader` built with `new`, `decompress_all` and `BgzfReader` (VCF.gz, tabix) read on to the end, as 6.0.0 does. No source file of gatk-rs calls `with_empty_blocks` | htsjdk-upstream.md, row 24abe9ee (⚑); htsjdk-rs #324 |
-| One CRAM `ReferenceSource` for every input | `GATKTool.initializeReads` gives every input one `SamReaderFactory.referenceSequence(fa)`, so one source, whose cache is keyed by sequence index: a second CRAM whose `@SQ` order differs is handed another contig's bases and fails its reference MD5 check | `FastaReference::region_bases_by_index` keeps 5.0.0's index-keyed cache, so one source passed to two readers fails as 5.0.0 does (`cram-shared-reference`). gatk-rs opens one source per CRAM input (`transcode_cram`, `runners_reads_input.rs`) and reads both. Two inputs holding the same contigs in different orders are refused before that by GATK's header merge (`Cannot merge sequence dictionaries`); whether dictionaries that merge but index a contig differently reach the failure is not measured | htsjdk-upstream.md, row #1875 (⚑) and last section |
+| One CRAM `ReferenceSource` for every input | `GATKTool.initializeReads` builds one factory (`makeSamReaderFactory`, `referenceSequence(fa)`) for every input, so one source, whose cache is keyed by sequence index: a second CRAM whose `@SQ` order differs is handed another contig's bases and fails its reference MD5 check | `FastaReference::region_bases_by_index` keeps 5.0.0's index-keyed cache, so one source passed to two readers fails as 5.0.0 does (`cram-shared-reference`). gatk-rs opens one source per CRAM input (`transcode_cram`, `runners_reads_input.rs`) and reads both. Two inputs holding the same contigs in different orders are refused before that by GATK's header merge (`Cannot merge sequence dictionaries`); whether dictionaries that merge but index a contig differently reach the failure is not measured | htsjdk-upstream.md, row #1875 (⚑) and last section |
 | The compressor of a CRAM `B` array tag's block | GZIP | rANS Nx16. The decoded contents are identical; only the compressed bytes differ | htsjdk-upstream.md, last section |
 
 **SAM text input** is parsed by gatk-rs at `STRICT` (htsjdk-rs `text_parse::parse_line`, in
@@ -122,12 +122,15 @@ are in that record's "Divergences to adopt with htsjdk 6" table.
 `@SQ` lines lack, and, by htsjdk-rs's CHANGELOG and code, an out-of-range `B` array element and a
 `B:F` array. So a three-read SAM whose second read is on `chrX`, absent from `@SQ`, is refused by gatk-rs
 (CountReads: `Error parsing text SAM file. Not enough fields`, line 1; PrintReads:
-`Malformed("PrematureEnd")`), where GATK 4.7.0.0 reads it and its read filters drop that read
-(CountReads answers 2, PrintReads writes the other two; `gatk-rs-oracle-arm64:4.7.0.0`). At
-`0e6af7d` gatk-rs read the file, kept the read and counted 3. An empty field or an inconsistent
-record is refused at `STRICT` at both pins, and read by GATK at `SILENT`. The text `sam_text` keeps
-is lost on the way through the scratch BAM, so it never reaches a SAM output. Open: parsing at the
-stringency GATK reads with.
+`Malformed("PrematureEnd")`), where GATK 4.7.0.0 reads it and its default read filters drop that
+read: CountReads answers 2, and 3 with `--disable-tool-default-read-filters`; PrintReads writes the
+other two (`gatk-rs-oracle-arm64:4.7.0.0`; at `--read-validation-stringency STRICT` GATK refuses
+with `RNAME 'chrX' not found in any SQ record`, line 5). At `0e6af7d` gatk-rs read the file, kept
+the read and counted 3. No SAM file under GATK's `src/test/resources` (77) nor the covering arrays'
+generated SAM fixtures (7) is read differently by the two pins. An empty QNAME, CIGAR, SEQ or QUAL
+and an inconsistent record are refused at `STRICT` at both pins, and kept at `SILENT` by 5.0.0, by
+htsjdk-rs's record. The text `sam_text` keeps is lost on the way through the scratch BAM, so it
+never reaches a SAM output. Open: parsing at the stringency GATK reads with.
 
 The pin also carries htsjdk-rs #327, whose default deflater is libdeflate: compressed bytes may
 differ from GATK's, decompressed content may not (`Cargo.toml`). That is the content rule at the top
