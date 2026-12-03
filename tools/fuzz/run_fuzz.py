@@ -71,14 +71,14 @@ def fuzz(tool, workdir, iterations, timeout):
     harness = workdir / "fuzz"
     command = (
         "mkdir -p /work/tmp /work/tmp2 /work/out /tmp/fz && cp /harness/FuzzDriver.java /tmp/fz/ "
-        '&& javac -cp "$ORACLE_CP:$JACOCO_AGENT:$JACOCO_ANALYSIS" -d /tmp/fz /tmp/fz/FuzzDriver.java '
+        f'&& javac {run_array.LAUNCHER_MEMORY} -cp "$ORACLE_CP:$JACOCO_AGENT:$JACOCO_ANALYSIS" -d /tmp/fz /tmp/fz/FuzzDriver.java '
         f"&& java {run_array.JAVA_OPENS} -javaagent:$JACOCO_AGENT=output=none,includes={INCLUDES} "
         '-cp "/tmp/fz:$ORACLE_CP:$JACOCO_AGENT:$JACOCO_ANALYSIS" '
         f"FuzzDriver {tool} /work/fuzz/seed.txt {iterations} /work/fuzz/corpus.txt {RNG_SEED} {timeout}"
     )
     result = subprocess.run(
         [
-            "docker", "run", "--rm", "--platform", run_array.PLATFORM,
+            *run_array.DOCKER_RUN,
             "-v", f"{REPO}/tools/fuzz:/harness:ro",
             "-v", f"{run_array.fixtures_of(workdir)}:/work/fixtures:ro",
             "-v", f"{workdir / 'out'}:/work/out",
@@ -230,7 +230,7 @@ def main(argv):
     parser.add_argument("--t", type=int, default=2)
     parser.add_argument("--iterations", type=int, default=60)
     parser.add_argument("--timeout", type=int, default=120, help="seconds per in-process case")
-    parser.add_argument("--port", help="the port binary (linux/amd64); omit to fuzz the reference alone")
+    parser.add_argument("--port", help="the port's linux binary, of the oracle image's architecture; omit to fuzz the reference alone")
     parser.add_argument("--fixtures-dir", help="a corpus MakeFixtures.java already built")
     parser.add_argument("--merge", metavar="DIR", help="merge per-tool findings into measured.json")
     parser.add_argument("--shard", metavar="K/N",

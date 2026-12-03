@@ -34,8 +34,22 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 ARRAYS = REPO / "tools" / "coverage" / "arrays"
-IMAGE = "gatk-rs-oracle:4.7.0.0"
-PLATFORM = "linux/amd64"
+# CI's image and platform unless the environment names others: a host that is not x86-64 runs the
+# arrays natively on an image of its own architecture, with a port binary built for it by
+# `build_port_linux.sh`. The tools under `$past_the_interpreter` cannot, see `check_platform`, and
+# the corpus is always built on CI's: MakeFixtures writes HDF5, whose library loads on x86-64 alone.
+CI_IMAGE, CI_PLATFORM = "gatk-rs-oracle:4.7.0.0", "linux/amd64"
+IMAGE = os.environ.get("GATK_RS_ORACLE_IMAGE", CI_IMAGE)
+PLATFORM = os.environ.get("GATK_RS_ORACLE_PLATFORM", CI_PLATFORM)
+# Every container is capped, and every JVM in it. Unpinned, a JVM takes a quarter of the memory it
+# sees, 27 GiB on a 108 GiB docker VM. The heap is the usage-text suite's pin (commit 7b91a33f), near
+# a 16 GB CI runner's own default: under it EstimateLibraryComplexity's MAX_RECORDS_IN_RAM default,
+# which follows `Runtime.maxMemory()`, is the golden's 4559413. No array row prints a heap-derived value.
+JAVA_MEMORY = os.environ.get("GATK_RS_JAVA_MEMORY", "-Xmx4g -XX:+UseG1GC")
+# The same flags for a JDK launcher (javac, keytool), which hands `-J` ones to its JVM.
+LAUNCHER_MEMORY = " ".join(f"-J{flag}" for flag in JAVA_MEMORY.split())
+DOCKER_MEMORY = os.environ.get("GATK_RS_DOCKER_MEMORY", "12g")
+DOCKER_RUN = ["docker", "run", "--rm", "--platform", PLATFORM, "--memory", DOCKER_MEMORY]
 
 # The `Add-Opens` of the GATK jar's own manifest. `java -jar` applies them and `java -cp` does not,
 # so a reference run off the classpath is a JVM the shipped launcher never starts. What they grant
@@ -70,7 +84,7 @@ ADD_OPENS = (
 # configuration as a golden. Without -Dsamjdk.use_libdeflate=false, htsjdk 5.0.0 compresses with
 # libdeflate and every BGZF output (BAM, BAI, VCF.GZ, TBI) differs from the JDK deflater's bytes.
 JAVA_PROPS = json.loads((REPO / "tools" / "conformance" / "manifest.json").read_text())["default_java_props"]
-JAVA_OPENS = " ".join([*(f"--add-opens={module}=ALL-UNNAMED" for module in ADD_OPENS), *JAVA_PROPS])
+JAVA_OPENS = " ".join([*(f"--add-opens={module}=ALL-UNNAMED" for module in ADD_OPENS), *JAVA_PROPS, JAVA_MEMORY])
 
 # The Broad's own image of the release, which has the `python` and the `Rscript` the pinned one
 # deliberately lacks. A tool under `$past_the_interpreter` runs its REFERENCE there, so the array
@@ -115,15 +129,15 @@ def build_fixtures(workdir):
     fixtures = workdir / "fixtures"
     fixtures.mkdir(parents=True, exist_ok=True)
     command = (
-        'cp /harness/MakeFixtures.java . && javac -cp "$ORACLE_CP" -d . MakeFixtures.java '
-        '&& java -Dsamjdk.try_use_intel_deflater=false -cp ".:$ORACLE_CP" MakeFixtures /out'
+        f'cp /harness/MakeFixtures.java . && javac {LAUNCHER_MEMORY} -cp "$ORACLE_CP" -d . MakeFixtures.java '
+        f'&& java {JAVA_MEMORY} -Dsamjdk.try_use_intel_deflater=false -cp ".:$ORACLE_CP" MakeFixtures /out'
     )
     result = subprocess.run(
         [
-            "docker", "run", "--rm", "--platform", PLATFORM,
+            "docker", "run", "--rm", "--platform", CI_PLATFORM, "--memory", DOCKER_MEMORY,
             "-v", f"{REPO}/tools/coverage:/harness:ro",
             "-v", f"{fixtures}:/out",
-            "-w", "/work", IMAGE, command,
+            "-w", "/work", CI_IMAGE, command,
         ],
         capture_output=True,
         text=True,
@@ -149,14 +163,14 @@ def train_scorers(fixtures):
     if (fixtures / "it" / "both.snp.scorer.pkl").read_bytes() != b"no pickle\n":
         return
     train = " && ".join(
-        f'java -cp "$ORACLE_CP" org.broadinstitute.hellbender.Main TrainVariantAnnotationsModel '
+        f'java {JAVA_MEMORY} -cp "$ORACLE_CP" org.broadinstitute.hellbender.Main TrainVariantAnnotationsModel '
         f"--annotations-hdf5 /work/fixtures/it/extract.annot.hdf5 --mode {mode} --output /work/fixtures/{prefix}"
         for prefix, modes in SCORERS.items()
         for mode in modes
     )
     result = subprocess.run(
         [
-            "docker", "run", "--rm", "--platform", PLATFORM,
+            *DOCKER_RUN,
             "-v", f"{fixtures}:/work/fixtures",
             "-e", f"ORACLE_CP={BROAD['classpath']}", "-e", f"NPY_DISABLE_CPU_FEATURES={NUMPY_WITHOUT_AVX512}",
             "-w", "/work", "--entrypoint", "sh", BROAD["image"], "-c",
@@ -186,7 +200,7 @@ def build_gcnv(fixtures):
         "--max-advi-iter-first-epoch 50 --max-advi-iter-subsequent-epochs 20 --num-thermal-advi-iters 20 "
         "--min-training-epochs 1 --max-training-epochs 2 --max-calling-iters 2 --output /work/fixtures/gcnv"
     )
-    gatk = 'java -cp "$ORACLE_CP" org.broadinstitute.hellbender.Main'
+    gatk = f'java {JAVA_MEMORY} -cp "$ORACLE_CP" org.broadinstitute.hellbender.Main'
     command = (
         "mkdir -p /work/fixtures/gcnv && python3 /harness/make_gcnv_fixture.py /work/fixtures/gcnv 4 10"
         f" && {gatk} DetermineGermlineContigPloidy {inputs} --contig-ploidy-priors /work/fixtures/gcnv/priors.tsv"
@@ -196,7 +210,7 @@ def build_gcnv(fixtures):
     )
     result = subprocess.run(
         [
-            "docker", "run", "--rm", "--platform", PLATFORM,
+            *DOCKER_RUN,
             "-v", f"{fixtures}:/work/fixtures",
             "-v", f"{REPO}/tools/python-tools:/harness:ro",
             *frozen_environment("tools/python-tools/gcnv_frozen_env.sh", fixtures),
@@ -351,7 +365,7 @@ def run_oracle(tool, row_args, workdir, positional=(), tagged=(), lists=()):
         ]
     result = subprocess.run(
         [
-            "docker", "run", "--rm", "--platform", PLATFORM,
+            *DOCKER_RUN,
             "-v", f"{fixtures_of(workdir)}:/work/fixtures:ro",
             "-v", f"{out_dir}:/work/out",
             *frozen_environment(environment(tool), fixtures_of(workdir)),
@@ -684,6 +698,20 @@ def past_the_interpreter(tool):
     return json.loads(path.read_text()).get("per_tool", {}).get(tool, {}).get("$past_the_interpreter")
 
 
+def check_platform(tool):
+    """Refuse a tool under `$past_the_interpreter` on a platform the Broad's image does not have.
+
+    That image is published for linux/amd64 alone, a python tool's port runs inside it through the
+    pinned image's x86-64 loader, and PORT_WITH_R is built on the amd64 oracle: those tools run on
+    the default image and platform, with an amd64 port binary, or not at all.
+    """
+    if past_the_interpreter(tool) and PLATFORM != BROAD["platform"]:
+        raise SystemExit(
+            f"{tool} runs past the interpreter in the Broad's image, which is {BROAD['platform']} only; "
+            f"run it without GATK_RS_ORACLE_IMAGE and GATK_RS_ORACLE_PLATFORM, on an amd64 port binary"
+        )
+
+
 def build_port_with_r():
     """PORT_WITH_R, from tools/coverage/port-with-r; docker's cache makes a second build free."""
     result = subprocess.run(
@@ -732,20 +760,20 @@ def start_htsget(files, workdir):
     prepare = (
         "openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 2 -subj /CN=htsget "
         "-addext subjectAltName=DNS:htsget -addext basicConstraints=critical,CA:FALSE "
-        "&& keytool -importcert -noprompt -alias htsget -file cert.pem -keystore trust.p12 "
+        f"&& keytool {LAUNCHER_MEMORY} -importcert -noprompt -alias htsget -file cert.pem -keystore trust.p12 "
         f"-storetype PKCS12 -storepass changeit && {' && '.join(copies)} && chmod -R a+rX /work/htsget"
     )
     network = f"{workdir.name}-htsget"
     SERVER = ["--network", network, "-v", f"{served}:/work/htsget:ro", "-e", "SSL_CERT_FILE=/work/htsget/cert.pem"]
     steps = [
-        ["docker", "run", "--rm", "--platform", PLATFORM, "-v", f"{fixtures_of(workdir)}:/work/fixtures:ro",
+        [*DOCKER_RUN, "-v", f"{fixtures_of(workdir)}:/work/fixtures:ro",
          "-v", f"{served}:/work/htsget", "-w", "/work/htsget", IMAGE, prepare],
         ["docker", "network", "create", network],
-        ["docker", "run", "-d", "--name", network, "--network", network, "--network-alias", "htsget",
+        ["docker", "run", "-d", "--memory", DOCKER_MEMORY, "--name", network, "--network", network, "--network-alias", "htsget",
          "--platform", HTSGET["platform"], "-v", f"{served}:/work/htsget:ro", "-w", "/work/htsget",
          HTSGET["image"], "htsget-axum", "--config", "config.toml"],
         # Up once its ticket server answers over TLS.
-        ["docker", "run", "--rm", "--platform", PLATFORM, "--network", network, "-v", f"{served}:/work/htsget:ro",
+        [*DOCKER_RUN, "--network", network, "-v", f"{served}:/work/htsget:ro",
          IMAGE, "curl -sf --retry 30 --retry-delay 1 --retry-all-errors --cacert /work/htsget/cert.pem "
          "-o /dev/null https://htsget:8080/reads/service-info"],
     ]
@@ -776,7 +804,7 @@ def port_glibc(workdir):
         glibc.mkdir(exist_ok=True)
         libraries = " ".join(f"/usr/lib/x86_64-linux-gnu/{name}" for name in ("libc.so.6", "libm.so.6", "libgcc_s.so.1"))
         result = subprocess.run(
-            ["docker", "run", "--rm", "--platform", PLATFORM, "-v", f"{glibc}:/out", IMAGE,
+            [*DOCKER_RUN, "-v", f"{glibc}:/out", IMAGE,
              f"cp -L /lib64/ld-linux-x86-64.so.2 {libraries} /out/ && chmod -R a+rX /out"],
             capture_output=True,
             text=True,
@@ -984,9 +1012,8 @@ def run_port(binary, tool, row_args, workdir, positional=(), tagged=(), lists=()
     port. Running both sides at the same paths, over the same mounted files, is what makes the
     digests comparable at all.
 
-    The binary therefore has to be a linux/amd64 one, which is what CI builds. A laptop that
-    cannot produce one runs this without `--port` and gets the corpus, which is the half that does
-    not need a port.
+    The binary therefore has to be a linux one of the image's architecture: amd64 on CI, and
+    either one from `build_port_linux.sh`.
     """
     out_dir = workdir / "port"
     out_dir.mkdir(exist_ok=True)
@@ -1007,7 +1034,7 @@ def run_port(binary, tool, row_args, workdir, positional=(), tagged=(), lists=()
         image = [BROAD["image"], "-c", command]
     result = subprocess.run(
         [
-            "docker", "run", "--rm", "--platform", PLATFORM,
+            *DOCKER_RUN,
             "-v", f"{fixtures_of(workdir)}:/work/fixtures:ro",
             "-v", f"{out_dir}:/work/out",
             "-v", f"{binary.parent}:/work/port-binary:ro",
@@ -1122,7 +1149,7 @@ def empty_output_in_container(workdir):
             continue
         subprocess.run(
             [
-                "docker", "run", "--rm", "--platform", PLATFORM,
+                *DOCKER_RUN,
                 "-v", f"{directory}:/work/out",
                 "-w", "/work", IMAGE, "rm -rf /work/out/*",
             ],
@@ -1237,6 +1264,7 @@ def run_rows(options, array, held, workdir):
     lists = list_arguments(options.tool)
     outputs = set()
     if True:  # keeps the body's indentation while it lives in its own function
+        check_platform(options.tool)
         if FIXTURES_DIR is None:
             build_fixtures(workdir)
         if past_the_interpreter(options.tool) == "python":

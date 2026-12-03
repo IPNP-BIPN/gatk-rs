@@ -216,6 +216,32 @@ looks covered. So a value is used only when it traces to the inventory (`enum_me
 reason**. The exclusion list is part of the coverage claim: a tool at "t=2 covered" with half its
 arguments excluded is covered over half a tool.
 
+## Off CI: the image, the platform and the memory
+
+Both sides of a row run inside the oracle image, so the port binary is a linux one of the image's
+architecture. CI runs `gatk-rs-oracle:4.7.0.0` on linux/amd64; an arm64 host runs the arrays
+natively on an arm64 build of the same Dockerfile, with a binary from `build_port_linux.sh`:
+
+```sh
+tools/coverage/build_port_linux.sh arm64 ../.my-tree-linux-arm64-target   # prints the binary's path
+GATK_RS_ORACLE_IMAGE=gatk-rs-oracle-arm64:4.7.0.0 GATK_RS_ORACLE_PLATFORM=linux/arm64 \
+  python3 tools/coverage/run_array.py --tool CountReads --port <binary> --corpus /tmp/CountReads.t2.txt
+```
+
+Every container gets `--memory` (`GATK_RS_DOCKER_MEMORY`, 12g) and every JVM in it a heap
+(`GATK_RS_JAVA_MEMORY`, `-Xmx4g -XX:+UseG1GC`, the usage-text suite's pin): unpinned, a JVM takes a
+quarter of what the docker VM has. The corpus is always built on CI's image, emulated on an arm64
+host (two minutes), because MakeFixtures writes HDF5 and GATK's HDF5 library is x86-64 only. The
+eight tools under `$past_the_interpreter` run in the Broad's image, which exists for linux/amd64
+alone, so they refuse any other platform; they run on the default image with an amd64 binary
+(`build_port_linux.sh amd64`, cross-compiled), emulated on an arm64 host.
+
+An arm64 reference is not CI's in three places, all GKL or HDF5 failing to load on aarch64: it
+compresses with the JDK's deflater where x86-64 uses GKL's, so a BAM, `.vcf.gz` or index differs in
+its bytes and not its content (the port writes GKL's bytes on either); it falls back to the Java
+PairHMM; and it cannot read or write HDF5. A row of such a tool that differs on arm64 is re-run on
+the default image before it is called a divergence.
+
 ## t=3 on the critical path
 
 The best-practices chain (MarkDuplicatesSpark, BaseRecalibrator, ApplyBQSR, HaplotypeCaller,
