@@ -3334,9 +3334,10 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
     // More than one: `ReadsPathDataSource`'s merged header and records, the read walkers' startup.
     if inputs.len() > 1 {
         let start = read_walker_startup(parser, "ApplyBQSR")?;
+        let filter = read_filter(parser, &start.filters, &start.header)?;
         return apply_bqsr_write(
             parser,
-            &start.filters,
+            &filter,
             &output,
             &recal_text,
             start.source,
@@ -3439,9 +3440,10 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
         ));
     }
     source.set_traverse_unmapped(traverse_unmapped);
+    let filter = read_filter(parser, &resolved_filters, &header)?;
     apply_bqsr_write(
         parser,
-        &resolved_filters,
+        &filter,
         &output,
         &recal_text,
         source,
@@ -3450,20 +3452,17 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
     )
 }
 
-/// `ApplyBQSR` once its traversal is bounded: the filters, then every read recalibrated and
+/// `ApplyBQSR` once its traversal is bounded and its filter built: every read recalibrated and
 /// written out. `undecoded` is a CRAM's refusal, which waits for the traversal.
 fn apply_bqsr_write(
     parser: &Parser,
-    resolved_filters: &[gatk_tools::filter_resolution::ResolvedFilter],
+    filter: &Filter<'_>,
     output: &str,
     recal_text: &str,
     source: ReadsDataSource,
     intervals: Vec<gatk_engine::interval::SimpleInterval>,
     undecoded: Option<Thrown>,
 ) -> Outcome {
-    let header = source.header().clone();
-    let filter = read_filter(parser, resolved_filters, &header)?;
-
     let bqsr = apply_bqsr_arguments(parser);
 
     let command_line = crate::command_line::expanded("ApplyBQSR", parser);
@@ -3498,7 +3497,7 @@ fn apply_bqsr_write(
     if output.ends_with(".sam") || output.ends_with(".cram") {
         // Text and CRAM are re-encoded from the finished BAM by `createSAMWriter`'s rules.
         let (bam, bai) = gatk_tools::apply_bqsr::apply_bqsr_with(
-            &source, recal_text, &bqsr, &options, &filter, level, deflater,
+            &source, recal_text, &bqsr, &options, filter, level, deflater,
         )
         .map_err(thrown)?;
         return write_bam(parser, output, &bam, bai);
@@ -3511,7 +3510,7 @@ fn apply_bqsr_write(
         recal_text,
         &bqsr,
         &options,
-        &filter,
+        filter,
         level,
         deflater,
         flag(parser, "create-output-bam-md5"),
