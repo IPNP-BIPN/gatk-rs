@@ -485,8 +485,10 @@ const SNP: usize = 2;
 const INDEL: usize = 3;
 
 /// `torch.log`, which is MKL's `vsLn` at `VML_HA`. Its source is not public and its table is not
-/// reproduced: this is the correctly rounded log of the double, rounded to a float, and the
-/// distance from the reference is what `docs/nvscorevariants.md` measures.
+/// reproduced: this is the log of the double, rounded to a float, and the distance from the
+/// reference is what `docs/nvscorevariants.md` measures. `jmath::math::log` is fdlibm since htsjdk-rs
+/// decision 0052 and was correctly rounded before; the two give the same float for every positive
+/// finite `f32`, all 2,139,095,039 of them.
 fn log(value: f32) -> f32 {
     if value.is_nan() {
         return value;

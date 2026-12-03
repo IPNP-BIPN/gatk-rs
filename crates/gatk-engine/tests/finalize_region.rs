@@ -42,6 +42,7 @@ fn record(f: &[&str]) -> BamRecord {
         read_bases: f[8].as_bytes().to_vec(),
         base_qualities: f[9].bytes().map(|b| b - 33).collect(),
         tags,
+        sam_text: None,
     }
 }
 

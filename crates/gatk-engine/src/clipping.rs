@@ -344,6 +344,7 @@ pub fn hard_clip_bases(
         read_bases: Vec::new(),
         base_qualities: Vec::new(),
         tags: record.tags.clone(),
+        sam_text: record.sam_text.clone(),
     };
     hard_clip_attributes(
         &mut clipped,

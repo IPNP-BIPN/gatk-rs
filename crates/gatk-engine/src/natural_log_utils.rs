@@ -52,8 +52,8 @@ pub fn java_math_exp(x: f64) -> f64 {
 }
 
 /// Java's `Math.log`: fdlibm (`jmath::strict_math::log`) on every target, aarch64 Java's
-/// `Math.log` bit for bit (htsjdk-rs decision 0052). Not `jmath::math::log` while the htsjdk-rs pin
-/// still answers that one correctly rounded, which is x86-64 Java's intrinsic.
+/// `Math.log` bit for bit (htsjdk-rs decision 0052). The pinned `jmath::math::log` is now this same
+/// function; before decision 0052 it answered correctly rounded, which is x86-64 Java's intrinsic.
 #[inline]
 pub fn java_math_log(x: f64) -> f64 {
     log(x)
@@ -66,57 +66,18 @@ pub fn java_math_log10(x: f64) -> f64 {
     strict_math_log10(x)
 }
 
-/// `StrictMath.log10`, ported from `fdlibm/e_log10.c` (FDLIBM 5.3) on
-/// [`jmath::strict_math::log`], its `__ieee754_log`; the port's `Math.log10` where a call site
-/// must not depend on the machine.
+/// `StrictMath.log10`, FDLIBM 5.3's `e_log10.c`, which the pinned jmath carries as
+/// [`jmath::strict_math::log10`] (and as `jmath::math::log10`, decision 0052); the port's
+/// `Math.log10` where a call site must not depend on the machine.
 ///
 /// Java's `Math.log10` is not one function: on aarch64 HotSpot has no intrinsic, so it is fdlibm,
 /// bit for bit this (0 of 2,000,000 inputs differ, interpreted, C2 and `-Xcomp`); on x86-64 it is
 /// the HotSpot stub, correctly rounded. The two differ by an ulp on 166 of the integers 1..=5000,
-/// enough to reorder tied k-best haplotypes. From htsjdk-rs decision 0052 on, `jmath::math::log10`
-/// is this same function; this copy stays until the htsjdk-rs pin carries it.
-///
-/// ```text
-/// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
-///
-/// Developed at SunPro, a Sun Microsystems, Inc. business.
-/// Permission to use, copy, modify, and distribute this software
-/// is freely granted, provided that this notice is preserved.
-/// ```
-///
-/// `log10(10**N) = N` for N = 0..22; `x = 2**k * m` with `m` in [1, 2), so
-/// `log10(x) = k*log10_2_lo + ivln10*log(m) + k*log10_2_hi`, the constants as FDLIBM's bits.
+/// enough to reorder tied k-best haplotypes. The local transcription this replaced was the same
+/// operations in the same order, so every caller gets the same bits.
+#[inline]
 pub fn strict_math_log10(x: f64) -> f64 {
-    const TWO54: f64 = f64::from_bits(0x4350_0000_0000_0000);
-    const IVLN10: f64 = f64::from_bits(0x3FDB_CB7B_1526_E50E);
-    const LOG10_2HI: f64 = f64::from_bits(0x3FD3_4413_509F_6000);
-    const LOG10_2LO: f64 = f64::from_bits(0x3D59_FEF3_11F1_2B36);
-    let mut x = x;
-    let mut hx = (x.to_bits() >> 32) as i32;
-    let lx = x.to_bits() as u32;
-    let mut k: i32 = 0;
-    if hx < 0x0010_0000 {
-        if ((hx & 0x7fff_ffff) as u32 | lx) == 0 {
-            return f64::NEG_INFINITY;
-        }
-        if hx < 0 {
-            return f64::NAN;
-        }
-        // Subnormal: scale up.
-        k -= 54;
-        x *= TWO54;
-        hx = (x.to_bits() >> 32) as i32;
-    }
-    if hx >= 0x7ff0_0000 {
-        return x + x;
-    }
-    k += (hx >> 20) - 1023;
-    let i = ((k as u32) & 0x8000_0000) >> 31;
-    hx = (hx & 0x000f_ffff) | ((0x3ff - i as i32) << 20);
-    let y = f64::from(k + i as i32);
-    let x = f64::from_bits((u64::from(hx as u32) << 32) | (x.to_bits() & 0xffff_ffff));
-    let z = y * LOG10_2LO + IVLN10 * jmath::strict_math::log(x);
-    z + y * LOG10_2HI
+    jmath::strict_math::log10(x)
 }
 
 /// `LOG_ONE_HALF`, which is `Math.log(0.5)` and not a literal.
