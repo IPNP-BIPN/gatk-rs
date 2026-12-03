@@ -21828,13 +21828,7 @@ fn update_vcf_sequence_dictionary_streamed(
     for line in default_tool_vcf_header_lines(parser, "UpdateVCFSequenceDictionary") {
         header.lines.push(line);
     }
-    for (index, record) in dictionary.iter().enumerate() {
-        header.lines.push(htsjdk_vcf::header::HeaderLine::contig(
-            &record.name,
-            i64::from(record.length),
-            index as i32,
-        ));
-    }
+    header.lines.extend(contig_lines(&dictionary));
     let keep = match variant_output_filter(parser, None) {
         Ok(keep) => keep,
         Err(thrown) => return Err(settle(&mut records, thrown)),
