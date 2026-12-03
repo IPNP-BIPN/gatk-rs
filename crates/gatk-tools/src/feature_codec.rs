@@ -165,3 +165,23 @@ fn end_attribute(info: &str) -> Option<i32> {
         .find_map(|field| field.strip_prefix("END="))
         .and_then(|value| value.parse().ok())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    /// `canDecodeFile` tries a plain `GZIPInputStream` as well as BGZF, and `BEDCodec` reads the
+    /// name past a block-compressed extension without its case.
+    #[test]
+    fn a_gzip_stream_with_the_magic_line_is_a_vcf_and_a_bed_is_one_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("calls.recal");
+        let file = std::fs::File::create(&path).unwrap();
+        let mut gzip = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+        gzip.write_all(b"##fileformat=VCFv4.2\n").unwrap();
+        gzip.finish().unwrap();
+        assert_eq!(codec_for(path.to_str().unwrap()), Some(Codec::Vcf));
+        assert_eq!(codec_for("/no/such/notes.BED.gzip"), Some(Codec::Bed));
+    }
+}
