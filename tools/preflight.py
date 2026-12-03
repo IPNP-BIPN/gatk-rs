@@ -99,6 +99,12 @@ def main():
     step("the usage catalogue is generated, not written",
          ["python3", "tools/declarations/generate_usage.py", "--check"])
 
+    # Generated from the declarations, fixtures.json and oat/bases.json, which other changes move.
+    step("The one-argument-at-a-time sweep catches what it should",
+         ["python3", "tools/coverage/oat.py", "--self-test"])
+    step("The one-argument-at-a-time sweeps are generated, not written",
+         ["python3", "tools/coverage/oat.py", "--verify"])
+
     # Every covering array starts by compiling MakeFixtures.java, so a corpus that does not compile
     # fails all of them at once. Two PRs each added a reverseComplement and main stopped compiling
     # it with nothing local noticing. The class file is checked because a docker run can exit 0

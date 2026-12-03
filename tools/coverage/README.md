@@ -258,3 +258,42 @@ A t=3 array is regenerated whenever its tool's fixtures change:
 python3 tools/coverage/covering.py --tool HaplotypeCaller --t 3 \
   --fixtures tools/coverage/fixtures.json --verify --json tools/coverage/arrays/HaplotypeCaller.t3.json
 ```
+
+## Every argument, one at a time
+
+A covering array varies the arguments that have a domain and holds the rest, and a row that matched
+says nothing about whether an argument did anything. `oat.py` asks the narrower, complete question:
+every definition in the reference's own dump of a tool's parser (`tool_declarations.txt.gz`, hidden,
+advanced and plugin-owned included), alone, on top of one BASE command line the reference accepts.
+
+* **The base** (`oat/bases.json`) is a row of the tool's t=2 array that CI's reference accepted and
+  the port matched, the one with the longest reference answer, with both command-line echoes off
+  (`--add-output-sam-program-record`, `--add-output-vcf-command-line`), since an echo makes every
+  row's output differ from the base's. It is chosen once from a CI corpus with `--bases-from` and
+  committed, so generation needs no corpus. Five tools have no accepted row and no base.
+* **The rows** (`oat/arrays/[picard/]<Tool>.oat.json`): per definition, one row per value other than
+  the base's: fixture values, then the declaration's own through `domains.domain_of(..., "perturb")`
+  (the other boolean, every enum constant, bounds, one step inside and one outside, or a "probe" one
+  step either side of an unbounded default), and for a collection the base gives, one more element.
+  A read filter's argument also runs with its filter on (`with-owner`), measured against the
+  filter on by itself (`owner-alone`). Each row is a delta on the base; `run_array.py --array`
+  expands it. An argument with no value is listed under `unverifiable` with its reason.
+* **Refusals**: a row that GATK's own rules should refuse (a mutex partner in the base, a value
+  outside the bounds, a `constraints` clause) is still run and marked `expect`; the mark is a
+  prediction reported against what happened.
+* **The measure** (`--measure`) reports per argument: rows, rows the reference accepted, rows the
+  port matched, and `effect`: `witnessed` when an accepted row's reference answer differs from its
+  base's (a metrics file's command-line header masked), `none witnessed` when it never does, which
+  is the weaker claim. Every mismatch is listed with its command line and both answers.
+
+```sh
+python3 tools/coverage/oat.py --verify        # the committed sweeps are what the generator writes
+python3 tools/coverage/oat.py --summary       # definitions, rows, unverifiable by class
+GATK_RS_ORACLE_IMAGE=gatk-rs-oracle-arm64:4.7.0.0 GATK_RS_ORACLE_PLATFORM=linux/arm64 \
+  python3 tools/coverage/oat.py --run --tool PrintReads --jobs 4 --split 2 \
+  --port <linux binary> --fixtures-dir <corpus>/fixtures --out /tmp/oat
+python3 tools/coverage/oat.py --measure /tmp/oat --fragment /tmp/oat/fragment.json
+```
+
+The sweep is regenerated (`python3 tools/coverage/oat.py`) whenever `fixtures.json` or the
+declarations change; preflight checks it. CI runs it only by hand, `.github/workflows/arguments.yml`.
