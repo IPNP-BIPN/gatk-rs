@@ -1,0 +1,165 @@
+name: Every argument, one at a time
+
+# The one-argument-at-a-time sweep (tools/coverage/oat.py): every argument GATK's parser declares for
+# a tool (hidden, advanced and plugin-owned included), alone, on top of a base command line the
+# reference accepts, both sides in the pinned container on x86-64. Per argument it says whether the
+# port answered as GATK did and whether GATK's answer differed from the base's at all.
+#
+# Hand-written, apart from ci.yml, because it is about 25,000 rows on each side: it runs by hand
+# only, sharded by tool, and it never commits. What it measured is the artefact
+# `candidate-arguments`; the shards' corpora, row by row, are `arguments-shard-<k>`.
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: arguments-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  oracle-image:
+    name: The pinned oracle image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - id: cache
+        uses: actions/cache@v6
+        with:
+          path: /tmp/oracle-image.tar
+          key: gatk-rs-oracle-${{ hashFiles('tools/oracle/**') }}
+
+      - name: Build the oracle image
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          docker build --platform linux/amd64 -t gatk-rs-oracle:4.7.0.0 tools/oracle
+          docker save gatk-rs-oracle:4.7.0.0 -o /tmp/oracle-image.tar
+
+  port:
+    name: The port binary, built once for every shard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: nasm, which is what makes GKL's igzip exact rather than merely valid
+        run: |
+          sudo apt-get update -qq || echo "apt refresh incomplete; the install below is the gate"
+          sudo apt-get install -o Acquire::Retries=5 -y -qq nasm
+          nasm -v
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          # Pinned; must match rust-toolchain.toml.
+          toolchain: "1.98.0"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build the port binary
+        # `dist`, the shipped binary's profile, as the covering arrays run.
+        run: cargo build --profile dist -p gatk-cli
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: arguments-port
+          path: target/dist/gatk
+          retention-days: 3
+
+  sweep:
+    name: "Every argument, one at a time (shard ${{ matrix.shard }}/16)"
+    needs: [oracle-image, port]
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      # One shard's failure must not cancel the others: the run is for learning which rows differ.
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/cache/restore@v6
+        with:
+          path: /tmp/oracle-image.tar
+          key: gatk-rs-oracle-${{ hashFiles('tools/oracle/**') }}
+
+      - name: Load the oracle image
+        run: |
+          if [ -f /tmp/oracle-image.tar ]; then
+            docker load -i /tmp/oracle-image.tar
+          else
+            docker build --platform linux/amd64 -t gatk-rs-oracle:4.7.0.0 tools/oracle
+          fi
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: arguments-port
+          path: /tmp/port
+
+      - name: h5py, which reads an HDF5 output back as its tree of datasets
+        run: |
+          chmod +x /tmp/port/gatk
+          sudo apt-get update -qq || echo "apt refresh incomplete; the install below is the gate"
+          sudo apt-get install -o Acquire::Retries=5 -y -qq python3-h5py
+
+      - name: This shard's tools, balanced by row count
+        run: python3 tools/coverage/oat.py --shard ${{ matrix.shard }}/16 | tee /tmp/tools.txt
+
+      - name: The Broad's image, where a tool under `$past_the_interpreter` runs its reference
+        run: |
+          if python3 -c "import json, sys; f = json.load(open('tools/coverage/fixtures.json'))['per_tool']; sys.exit(0 if any('\$past_the_interpreter' in f.get(t, {}) for t in open('/tmp/tools.txt').read().split()) else 1)"; then
+            sudo rm -rf /usr/local/lib/android
+            docker pull "$(python3 -c 'import json; print(json.load(open("tools/conformance/manifest.json"))["oracle_with_r"]["image"])')"
+          fi
+
+      - name: The corpus, once for the shard
+        run: python3 -c "import sys; from pathlib import Path; sys.path.insert(0, 'tools/coverage'); import run_array; run_array.build_fixtures(Path('/tmp/oat'))"
+
+      - name: Run the shard's sweeps against both sides
+        # Four tools side by side, as the covering arrays run; a tool whose run fails keeps its log
+        # and the rows it reached, and the others are measured all the same.
+        run: |
+          python3 tools/coverage/oat.py --run $(sed 's/^/--tool /' /tmp/tools.txt) --jobs 4 \
+            --port /tmp/port/gatk --fixtures-dir /tmp/oat/fixtures --out /tmp/oat/run \
+            || echo "a tool's run failed; its log under logs/ says why"
+          mv /tmp/oat/run/timings.json /tmp/oat/run/timings-${{ matrix.shard }}.json
+          python3 tools/coverage/oat.py --measure /tmp/oat/run \
+            --fragment /tmp/oat/run/fragment-${{ matrix.shard }}.json
+
+      - name: Publish the shard's corpus and fragment
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: arguments-shard-${{ matrix.shard }}
+          path: |
+            /tmp/oat/run/*.oat.txt
+            /tmp/oat/run/*.json
+            /tmp/oat/run/logs/
+          if-no-files-found: ignore
+
+  merge:
+    name: Every argument, measured
+    needs: sweep
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: arguments-shard-*
+          path: /tmp/shards
+          merge-multiple: true
+
+      - name: One fragment over every shard's corpus
+        run: |
+          python3 tools/coverage/oat.py --measure /tmp/shards --fragment /tmp/arguments.json \
+            | tee /tmp/arguments.txt
+          { echo '### Every argument, one at a time'; echo; echo '```'; cat /tmp/arguments.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish what the run measured
+        uses: actions/upload-artifact@v7
+        with:
+          name: candidate-arguments
+          path: |
+            /tmp/arguments.json
+            /tmp/arguments.txt
