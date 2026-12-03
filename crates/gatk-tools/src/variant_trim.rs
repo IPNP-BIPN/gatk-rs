@@ -29,6 +29,23 @@ fn is_span_del(allele: &Allele) -> bool {
 
 /// `GATKVariantContextUtils.reverseTrimAlleles`: the bases every allele shares at its end, cut.
 /// Genotypes hold alleles by value, so each is replaced by the allele at its index.
+///
+/// The Java is one line, `return trimAlleles(inputVC, false, true);`, and the work happens in
+/// the three-argument `trimAlleles`, which builds each new allele and then remaps the genotypes:
+///
+/// ```java
+/// if (a.isSymbolic() || a.equals(Allele.SPAN_DEL)) {
+///     alleles.add(a);
+///     originalToTrimmedAlleleMap.put(a, a);
+/// } else {
+///     // get bases for current allele and create a new one with trimmed bases
+///     final byte[] newBases = Arrays.copyOfRange(a.getBases(), fwdTrimEnd+1, a.length()-revTrim);
+///     final Allele trimmedAllele = Allele.create(newBases, a.isReference());
+/// ```
+///
+/// The engine's `trim_alleles` computes the cut on a copy of the record without genotypes; this
+/// function then applies it to the htsjdk record. When the engine returns the alleles and stop
+/// unchanged, the input is returned as it was, as Java returns `inputVC`.
 pub fn reverse_trim_alleles(vc: VariantContext) -> Result<VariantContext, String> {
     let engine = EngineVariant {
         contig: vc.contig.clone(),

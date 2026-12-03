@@ -517,6 +517,7 @@ impl HomRefBlock {
                 ploidy, self.ploidy
             )));
         }
+        // `getGQ()` is -1 when the genotype has none.
         let gq = gq.unwrap_or(-1);
         if !self.within_bounds(gq.min(MAX_GENOTYPE_QUAL)) {
             return Err(illegal_argument(format!(
@@ -524,6 +525,9 @@ impl HomRefBlock {
                 self.min_gq_bound, self.max_gq_bound
             )));
         }
+        // `if (minPLs == null) minPLs = genotype.getPL()`, which may still be null; otherwise the
+        // element-wise minimum, a record without a PL leaving it alone. `zip` walks the two
+        // lists side by side, and `*slot = ..` writes into the block's own list.
         match (&mut self.min_pls, pl) {
             (None, pls) => self.min_pls = pls.map(<[i32]>::to_vec),
             (Some(min), Some(pls)) => {
@@ -573,11 +577,43 @@ impl HomRefBlock {
         Ok(())
     }
 
-    /// `GVCFBlock.toVariantContext(sampleName, floorBlocks)`.
+    /// `GVCFBlock.toVariantContext(sampleName, floorBlocks)` with
+    /// `HomRefBlock.createHomRefGenotype`.
+    ///
+    /// ```java
+    /// final VariantContextBuilder vcb = new VariantContextBuilder(getStartingVC());
+    /// vcb.attributes(new LinkedHashMap<>(2)); // clear the attributes
+    /// vcb.stop(getEnd());
+    /// vcb.attribute(VCFConstants.END_KEY, getEnd());
+    /// ```
+    ///
+    /// and the genotype, built from nothing (`gb.noAD().noPL().noAttributes()`):
+    ///
+    /// ```java
+    /// if (!floorBlocks) {
+    ///     if (minPLs != null) {
+    ///         gb.PL(minPLs);
+    ///     }
+    ///     gb.GQ(getMinGQ());
+    ///     if (!DPs.isEmpty()) {
+    ///         gb.attribute(GATKVCFConstants.MIN_DP_FORMAT_KEY, getMinDP());
+    ///     }
+    /// }
+    /// else {
+    ///     gb.GQ(getGQLowerBound());
+    /// }
+    /// if (!DPs.isEmpty()) {
+    ///     gb.DP(getMedianDP());
+    /// }
+    /// ```
+    ///
+    /// `gb.GQ(-1)` is a genotype without `GQ` (htsjdk's `hasGQ()` is `getGQ() != -1`), which is
+    /// the `then_some` below: `Some(min_gq)` when the condition holds, `None` otherwise.
     fn into_variant_context(self, sample_name: &str, floor_blocks: bool) -> VariantContext {
         let mut vc = self.starting;
         vc.attributes = vec![("END".to_string(), Value::Int(self.end))];
         vc.stop = self.end;
+        // `vec![x; n]` is `n` copies of `x`, `Collections.nCopies(getPloidy(), getRef())`.
         let mut genotype = Genotype::new(sample_name, vec![self.reference; self.ploidy]);
         if !floor_blocks {
             genotype.pl = self.min_pls;

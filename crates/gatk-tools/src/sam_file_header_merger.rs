@@ -117,7 +117,15 @@ pub fn header_to_string(header: &SamHeader) -> String {
 /// two faults: a dictionary-order refusal comes before a duplicate `@PG` id, which comes before a
 /// duplicate `@RG` id.
 pub fn merge(headers: &[SamHeader]) -> Result<Merged, String> {
-    // `GATKSparkTool`'s `identifySortOrder`.
+    // `GATKSparkTool.identifySortOrder` (GATKSparkTool.java:596), not the `ReadsPathDataSource`
+    // method of the same name, which keeps a sort order all the inputs agree on (that one is
+    // `merge_for_walker`'s). Here any second input gives `unsorted`: `if (headers.size() > 1){`.
+    // `[only]` is a slice pattern that matches a list of exactly one element and names it.
+    //
+    // The Java reads the single input's order through `getSortOrder()`, which answers `unsorted`
+    // for no `SO` (as `unwrap_or` does). A non-conforming `SO` is already `unknown` by then,
+    // because `SAMFileHeader.setAttribute` maps it while the header is parsed; this copies the
+    // value it is given through unchanged, so it depends on the reader having done the same.
     let order = match headers {
         [only] => only.attributes.get("SO").unwrap_or("unsorted"),
         _ => "unsorted",
@@ -377,6 +385,8 @@ fn entries<'a>(
 
 type Records = Vec<(String, Attributes)>;
 
+/// `mergeReadGroups`: one `mergeHeaderRecords` over every input's read groups, with a fresh
+/// taken-set and the counter at zero, then sorted by id.
 fn merged_read_groups(headers: &[SamHeader]) -> Result<(Records, Translations), String> {
     let groups = entries(headers, "RG", |header| {
         header
@@ -397,6 +407,14 @@ fn merged_read_groups(headers: &[SamHeader]) -> Result<(Records, Translations), 
 
 /// `mergeProgramGroups`: the roots first, then whatever follows a program just merged in its own
 /// file, its `PP` following the id that program took.
+///
+/// **How**: level by level. Each round merges `current` with `mergeHeaderRecords`, applies the
+/// growing per-input translation table to `current` (ids) and to `left` (ids and `PP`s), then
+/// moves into the next `current` every program in `left` whose `PP` names, in the same input, a
+/// program just merged. Unlike read groups, the taken-set and the counter run on across rounds,
+/// so a program in a later round can be renamed against an id an earlier round took. Programs
+/// whose `PP` names nothing reachable are left over and refused together, with the reference's
+/// message (including its space before the newline).
 fn merged_programs(headers: &[SamHeader]) -> Result<(Records, Translations), String> {
     let programs = entries(headers, "PG", |header| {
         header
@@ -487,6 +505,17 @@ fn translate_ids(
 
 /// `mergeHeaderRecords`: records of one id and one set of attributes collapse, and an id already
 /// taken is remapped, which is a collision.
+///
+/// **How**: the Java bins records in `idToRecord`, a `LinkedHashMap` of id to a `LinkedHashMap`
+/// of record to the inputs holding it: by id in first-seen order, then by record equality in
+/// first-seen order. `by_id` is the same two-level binning as lists searched linearly, which
+/// keeps both first-seen orders without a hash. Then every bin, in that order, takes the id if
+/// it is free and otherwise the first free `id.<base36 counter>`, and every input that held it
+/// records old id to new id.
+///
+/// **Why the counter moves on a free id too**: the Java writes `++recordCounter` in the free
+/// branch and `recordCounter++` in the colliding one, so the suffix is the number of records
+/// merged before it, not a per-id ordinal (module note).
 fn merge_records(
     entries: &[Entry],
     taken: &mut HashSet<String>,

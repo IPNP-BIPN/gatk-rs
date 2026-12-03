@@ -27,6 +27,14 @@
 //! it holds is the recalibration ARGUMENT COLLECTION and not the command line, so every shard of
 //! one scattered run carries the same one and gathering two shards in either order gives the same
 //! bytes.
+//!
+//! # Reading this file without reading Rust
+//!
+//! - `&[&str]` is a borrowed list of borrowed strings: the report texts, which the caller owns.
+//! - `Result<T, E>` is "a value or an error"; `?` after a call returns its error to the caller at
+//!   once, as an uncaught exception would leave the Java method.
+//! - `Option<T>` is "a value or nothing" (`Some(x)` or `None`), Java's nullable reference with
+//!   the null check enforced by the compiler.
 
 use gatk_engine::qual_quantizer::{QualQuantizer, QuantizationInfo, MIN_USABLE_Q_SCORE};
 use gatk_engine::recal_utils::output_report_with_arguments;
