@@ -174,10 +174,23 @@ impl Thrown {
 /// What the reference throws when its FASTA refuses. The two refusals GATK words itself are its
 /// own exceptions; the others keep the text every caller printed before they had a word of their
 /// own.
+///
+/// One conversion rather than a `map_err` at each call site: the reference is opened and queried
+/// from dozens of runners, and a refusal worded in one place cannot drift between tools that
+/// reach the same `CachingIndexedFastaSequenceFile`.
 impl From<gatk_engine::reference::ReferenceError> for Thrown {
     fn from(error: gatk_engine::reference::ReferenceError) -> Self {
         use gatk_engine::reference::ReferenceError;
         let (exception, message) = match error {
+            // `BaseUtils.convertIUPACtoN`, over the window a cache miss reads:
+            //
+            // ```java
+            // throw new UserException.BadInput("We encountered a non-standard non-IUPAC base in the provided input sequence: '" + bases[i] + "'");
+            // ```
+            //
+            // `bases[i]` is a Java `byte`, so the string concatenation prints it as a SIGNED
+            // decimal: 0xE9 is `'-23'`, which is why the variant carries an `i8` and not the
+            // character. `BadInput` prefixes its own `Bad input: `.
             ReferenceError::BadBase(byte) => (
                 "org.broadinstitute.hellbender.exceptions.UserException$BadInput",
                 format!(
@@ -185,11 +198,17 @@ impl From<gatk_engine::reference::ReferenceError> for Thrown {
                      input sequence: '{byte}'"
                 ),
             ),
+            // htsjdk's `sanityCheckDictionaryAgainstIndex` throws a `SAMException`, which the
+            // `CachingIndexedFastaSequenceFile` constructor's `catch (final Exception e)` rethrows
+            // as `CouldNotReadInputFile(fasta, e)`: the `Path` overload, whose text is
+            // `file.toAbsolutePath().toUri()` and then the cause's message.
             // shortcut: `toUri` percent-encodes, this does not; a path with a space differs.
             ReferenceError::BadDictionary { fasta, message } => (
                 "org.broadinstitute.hellbender.exceptions.UserException$CouldNotReadInputFile",
                 format!("Couldn't read file file://{fasta}. Error was: {message}"),
             ),
+            // An unreadable file, an unknown contig or a bad span: their text is the port's, as
+            // the call sites printed it before this conversion existed.
             other => return Thrown::user(format!("{other:?}")),
         };
         Thrown {

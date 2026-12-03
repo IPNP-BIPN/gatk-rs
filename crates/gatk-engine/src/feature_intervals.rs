@@ -247,6 +247,9 @@ impl RegisteredCodecs {
             // A file whose magic matched and whose header the codec refuses. The engine never
             // gets a reader, so this is a GATKException rather than the codec's own exception:
             // a malformed header and a malformed record in the same file are two classes.
+            // The codec's own complaint is dropped: `getFeatureReader` hands it to the
+            // `GATKException` as its cause, which only the stack trace under the report's first
+            // line would show, and the port prints no frames.
             Err(_) => {
                 return Err(IntervalArgumentError::FeatureSourceFailed(format!(
                     "Error initializing feature reader for path {path_hint}"
@@ -315,6 +318,8 @@ impl FeatureIntervals for RegisteredCodecs {
         let name = path.to_string_lossy().to_string();
         // Read once: the VCF codec's claim, the reader's choice and the text all come from these
         // bytes, so the three cannot see two different files.
+        // A read that fails is kept as the error rather than refused here: the VCF codec's
+        // `canDecode` swallows it, and a codec that claims the path by name reports it below.
         let bytes = std::fs::read(path);
         let claimed = if bed::can_decode(&name) {
             Claimed::Bed
@@ -336,26 +341,45 @@ impl FeatureIntervals for RegisteredCodecs {
         };
         // The reader is chosen by the NAME and reads the header before anything else is checked:
         // bytes it cannot read are `FeatureDataSource`'s `GATKException`, ahead of the index check.
+        // Only the VCF codec refuses gzip bytes under a plain name, because its header must start
+        // with `#`; BED and interval-list lines are read as text whatever they hold, so those two
+        // take the codec-neutral answer.
         let inflates = if matches!(claimed, Claimed::Vcf) {
             crate::feature_file::vcf_inflates(&name, &bytes)
         } else {
             crate::feature_file::inflates(&name, &bytes)
         };
+        // `getFeatureReader` catches the header read's `TribbleException` and throws
+        // `GATKException("Error initializing feature reader for path " + getFeaturePath())`, the
+        // path as given. That ends `FeatureDataSource`'s constructor before `hasIndex` is set, so
+        // an unreadable compressed file is never reported as an unindexed one.
         let Ok(inflates) = inflates else {
             return Some(Err(IntervalArgumentError::FeatureSourceFailed(format!(
                 "Error initializing feature reader for path {name}"
             ))));
         };
+        // `featureInput.toString()`: `IntervalUtils.featureFileToIntervals` builds the source with
+        // `new FeatureDataSource<>(featureFile)`, which passes `name != null ? name : featurePath`,
+        // so the input carries a name, its own path, and prints as that name, a `:`, then
+        // `makeIntoAbsolutePath()`.
         let absolute = if path.is_absolute() {
             name.clone()
         } else {
             // `toAbsolutePath`, which keeps the argument's `.` and `..` as they were.
+            // shortcut: a working directory that cannot be read puts the path under `/`, where the
+            // JVM read `user.dir` once at startup; upgrade if a run ever meets one.
             let cwd = std::env::current_dir().unwrap_or_default();
             format!("{}/{name}", cwd.display())
         };
         // Only then is an index asked for: the tabix reader's `.tbi`, or Tribble's `.idx` or
         // `.idx.gz`. The input is named `path:absolute path`, as `FeatureInput.toString` names an
         // input whose name is its own path.
+        //
+        // The reference's constructor: `if (!hasIndex &&
+        // IOUtil.hasBlockCompressedExtension(featureInput.getFeaturePath()))`, which it explains
+        // as a guard against an htsjdk bug that can leave an unindexed block-compressed file
+        // half-parsed (gatk#4224). The test is on the name, so a `.gz` path with no index is
+        // refused whatever its bytes hold, once the reader has read its header.
         if let Some(message) =
             crate::feature_file::missing_index(&name, &format!("{name}:{absolute}"))
         {
