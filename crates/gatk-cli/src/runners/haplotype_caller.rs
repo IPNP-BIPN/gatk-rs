@@ -1951,17 +1951,25 @@ impl<'a> StreamedVcf<'a> {
     }
 
     /// A region's calls.
-    fn take(&mut self, calls: Vec<htsjdk_vcf::variant::VariantContext>) {
+    fn take(&mut self, calls: Vec<gatk_tools::reference_confidence_model::RefRecord>) {
+        use gatk_tools::reference_confidence_model::RefRecord;
         if self.combining.is_some() {
             return;
         }
         let ready = match &mut self.combiner {
             Err(_) => return,
-            Ok(None) => calls,
+            Ok(None) => calls
+                .into_iter()
+                .map(RefRecord::into_variant_context)
+                .collect(),
             Ok(Some(combiner)) => {
                 let mut ready = Vec::new();
-                for vc in calls {
-                    if let Err(error) = combiner.submit(vc) {
+                for record in calls {
+                    let submitted = match record {
+                        RefRecord::Site(site) => combiner.submit_site(site),
+                        RefRecord::Call(vc) => combiner.submit(vc),
+                    };
+                    if let Err(error) = submitted {
                         self.combining = Some(Thrown::non_user(PORT_FAILURE, format!("{error:?}")));
                         return;
                     }

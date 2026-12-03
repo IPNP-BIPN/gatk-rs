@@ -433,3 +433,95 @@ fn reads_side_by_side_give_each_reads_own_bits() {
         Kernel::best()
     );
 }
+
+/// Many reads against many haplotypes that share prefixes (substitutions, indels, duplicates, as
+/// an assembly gives), each haplotype resuming from the columns an earlier one computed: every
+/// answer is still the single pair's bits, on every kernel the host can run.
+#[test]
+fn haplotypes_sharing_prefixes_give_each_pairs_own_bits() {
+    use gatk_engine::pair_hmm::{reads_likelihoods_given_haplotypes_log10_with, HmmRead, Kernel};
+    let mut state = 0x1638_u64;
+    let mut next = move |bound: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % bound
+    };
+    let bases = b"ACGTN";
+    for _ in 0..120 {
+        let base: Vec<u8> = (0..1 + next(200))
+            .map(|_| bases[next(4) as usize])
+            .collect();
+        let mut haplotypes = vec![base.clone()];
+        for _ in 0..next(12) {
+            let mut h = haplotypes[next(haplotypes.len() as u64) as usize].clone();
+            match next(4) {
+                0 => {
+                    let at = next(h.len() as u64) as usize;
+                    h[at] = bases[next(5) as usize];
+                }
+                1 => {
+                    let at = next(h.len() as u64 + 1) as usize;
+                    h.insert(at, bases[next(4) as usize]);
+                }
+                2 if h.len() > 1 => {
+                    h.remove(next(h.len() as u64) as usize);
+                }
+                _ => {}
+            }
+            haplotypes.push(h);
+        }
+        let reads: Vec<[Vec<u8>; 5]> = (0..next(13))
+            .map(|_| {
+                let length = next(120) as usize;
+                let start = next(base.len() as u64) as usize;
+                let read = (0..length)
+                    .map(|k| match base.get(start + k) {
+                        Some(&b) if next(10) < 9 => b,
+                        _ => bases[next(5) as usize],
+                    })
+                    .collect();
+                let mut quals = || -> Vec<u8> { (0..length).map(|_| 2 + next(50) as u8).collect() };
+                [read, quals(), quals(), quals(), quals()]
+            })
+            .collect();
+        let views: Vec<HmmRead<'_>> = reads
+            .iter()
+            .map(|[bases, quals, insertion, deletion, gap]| HmmRead {
+                bases,
+                quals,
+                insertion_quals: insertion,
+                deletion_quals: deletion,
+                gap_continuation: gap,
+            })
+            .collect();
+        let haplotype_views: Vec<&[u8]> = haplotypes.iter().map(Vec::as_slice).collect();
+        for &kernel in Kernel::available() {
+            let mut out = vec![0.0; haplotypes.len() * views.len()];
+            reads_likelihoods_given_haplotypes_log10_with(
+                kernel,
+                &haplotype_views,
+                &views,
+                &mut out,
+            );
+            for (a, haplotype) in haplotypes.iter().enumerate() {
+                for (r, read) in views.iter().enumerate() {
+                    let alone = read_likelihood_given_haplotype_log10(
+                        haplotype,
+                        read.bases,
+                        read.quals,
+                        read.insertion_quals,
+                        read.deletion_quals,
+                        read.gap_continuation,
+                    );
+                    assert_eq!(
+                        out[a * views.len() + r].to_bits(),
+                        alone.to_bits(),
+                        "{kernel:?} {haplotype:?} {:?}",
+                        read.bases
+                    );
+                }
+            }
+        }
+    }
+}

@@ -13,15 +13,19 @@ use htsjdk_bam::record::BamRecord;
 pub fn resolve<'a>(record: &BamRecord, header: &'a SamHeader) -> Option<&'a ReadGroup> {
     // Looked up in the tags as read, which decoding the whole list would undo: a record written
     // back with its list made has every tag encoded again.
-    let rg = htsjdk_bam::tag::Tag::new(b"RG");
-    if !record.tags.contains(rg) {
-        return None;
+    let tag = htsjdk_bam::tag::Tag::new(b"RG");
+    // The last byte first: a run's group names share a long prefix and differ in the lane.
+    let find = |id: &str| {
+        header
+            .read_groups
+            .iter()
+            .find(|group| group.id.as_bytes().last() == id.as_bytes().last() && group.id == id)
+    };
+    match record.tags.with_str(tag, |id| id.map(find)) {
+        Some(group) => group,
+        // An `RG` that is not a string is looked up as the empty name.
+        None => record.tags.contains(tag).then(|| find("")).flatten(),
     }
-    // A value that is not a string is the empty identifier.
-    record.tags.with_str(rg, |id| {
-        let id = id.unwrap_or("");
-        header.read_groups.iter().find(|group| group.id == id)
-    })
 }
 
 /// One field of the resolved `@RG` line.

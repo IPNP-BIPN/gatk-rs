@@ -7,7 +7,7 @@
 
 use gatk_engine::assembly_region_iterator::AssemblyRegionArgs;
 use gatk_engine::assembly_region_walker::{traverse_with_pileups, Downsampler, WalkerReads};
-use gatk_engine::downsampling::positional_downsample_with;
+use gatk_engine::downsampling::{indices_in, positional_downsample_refs};
 use gatk_engine::interval::SimpleInterval;
 use gatk_engine::java_random::JavaRandom;
 use htsjdk_bam::header::{ReadGroup, SamHeader, SequenceRecord};
@@ -90,7 +90,7 @@ fn run(window: Option<i32>, intervals: &[SimpleInterval]) -> Vec<String> {
             != (next.reference_index, next.alignment_start)
     };
     let run = |reads: &[BamRecord], random: &mut JavaRandom| {
-        positional_downsample_with(reads, 3, random, false)
+        indices_in(reads, &positional_downsample_refs(reads, 3, random, false))
     };
     let mut random = JavaRandom::new(42);
     let mut seen = Vec::new();

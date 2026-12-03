@@ -52,6 +52,16 @@ pub fn is_base_inside_adaptor(read: &BamRecord, position: i32) -> bool {
     }
 }
 
+/// [`is_base_inside_adaptor`]'s two guards and boundary, once per read: the boundary and the
+/// strand, or `None` when no base of the read is inside an adaptor.
+pub fn adaptor_of(read: &BamRecord) -> Option<(i32, bool)> {
+    let boundary = read_utils::adaptor_boundary(read)?;
+    if read.inferred_insert_size > DEFAULT_ADAPTOR_SIZE {
+        return None;
+    }
+    Some((boundary, crate::read::is_reverse_strand(read)))
+}
+
 /// `AlignmentContext`: a locus and its pileup.
 pub struct AlignmentContext<'a> {
     pub contig: String,
@@ -121,6 +131,12 @@ pub struct Contexts<'a, 'h> {
     random: crate::java_random::JavaRandom,
     leveling: crate::well19937c::Well19937c,
     failed: bool,
+    /// The last contig a context was made on, its name shared with every pileup there.
+    contig: Option<(i32, std::sync::Arc<str>)>,
+    /// A pileup's element list handed back by [`Self::recycle`], filled again for the next locus.
+    spare: Vec<PileupElement<'a>>,
+    /// The contig name of a context handed back, given to the next context on that contig.
+    spare_contig: String,
 }
 
 impl<'a, 'h> Contexts<'a, 'h> {
@@ -141,7 +157,19 @@ impl<'a, 'h> Contexts<'a, 'h> {
             random: crate::java_random::JavaRandom::gatk(),
             leveling: crate::well19937c::Well19937c::gatk(),
             failed: false,
+            contig: None,
+            spare: Vec::new(),
+            spare_contig: String::new(),
         }
+    }
+
+    /// Hands a context's element list back to be filled for a later locus: a caller that drops each
+    /// context before taking the next saves an allocation per locus.
+    pub fn recycle(&mut self, context: AlignmentContext<'a>) {
+        let mut elements = context.pileup.elements;
+        elements.clear();
+        self.spare = elements;
+        self.spare_contig = context.contig;
     }
 
     fn step(&mut self) -> Result<Option<AlignmentContext<'a>>, ReadStateError> {
@@ -162,7 +190,9 @@ impl<'a, 'h> Contexts<'a, 'h> {
                 .map(|state| (state.read.reference_index, state.machine.genome_position()));
 
             let capacity = states.by_sample.iter().map(|s| s.states.len()).sum();
-            let mut elements: Vec<PileupElement<'a>> = Vec::with_capacity(capacity);
+            let mut elements = std::mem::take(&mut self.spare);
+            elements.clear();
+            elements.reserve(capacity);
             for per_sample in &states.by_sample {
                 for state in &per_sample.states {
                     let op = state.machine.cigar_operator();
@@ -171,7 +201,14 @@ impl<'a, 'h> Contexts<'a, 'h> {
                         continue;
                     }
                     let position = location.map(|(_, p)| p).unwrap_or(0);
-                    if is_base_inside_adaptor(state.read, position) {
+                    let inside = state.adaptor.is_some_and(|(boundary, reverse)| {
+                        if reverse {
+                            position <= boundary
+                        } else {
+                            position >= boundary
+                        }
+                    });
+                    if inside {
                         continue;
                     }
                     // Second exclusion: a D is dropped only for a read the adaptor test let
@@ -189,16 +226,30 @@ impl<'a, 'h> Contexts<'a, 'h> {
             // offsets and location have been read.
             states.update_read_states()?;
 
-            if !elements.is_empty() {
+            if elements.is_empty() {
+                self.spare = elements;
+            } else {
                 let (reference_index, position) = location.expect("elements imply a location");
-                let contig = header
-                    .sequences
-                    .get(reference_index as usize)
-                    .map(|s| s.name.clone())
-                    .unwrap_or_default();
-                let pileup = ReadPileup::new(&contig, position, elements);
+                let contig = match &self.contig {
+                    Some((index, name)) if *index == reference_index => name.clone(),
+                    _ => {
+                        let name: std::sync::Arc<str> = header
+                            .sequences
+                            .get(reference_index as usize)
+                            .map_or("", |s| s.name.as_str())
+                            .into();
+                        self.contig = Some((reference_index, name.clone()));
+                        name
+                    }
+                };
+                let pileup = ReadPileup::shared(contig.clone(), position, elements);
+                let name = if *self.spare_contig == *contig {
+                    std::mem::take(&mut self.spare_contig)
+                } else {
+                    contig.to_string()
+                };
                 return Ok(Some(AlignmentContext {
-                    contig,
+                    contig: name,
                     position,
                     pileup,
                 }));

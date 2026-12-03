@@ -159,14 +159,27 @@ pub fn positional_downsample_with(
     random: &mut JavaRandom,
     non_random: bool,
 ) -> Vec<htsjdk_bam::record::BamRecord> {
+    positional_downsample_refs(reads, target, random, non_random)
+        .into_iter()
+        .cloned()
+        .collect()
+}
+
+/// [`positional_downsample_with`], handing back the reads it keeps instead of copies of them.
+pub fn positional_downsample_refs<'a>(
+    reads: &'a [htsjdk_bam::record::BamRecord],
+    target: usize,
+    random: &mut JavaRandom,
+    non_random: bool,
+) -> Vec<&'a htsjdk_bam::record::BamRecord> {
     let mut out = Vec::with_capacity(reads.len());
-    let mut reservoir: ReservoirDownsampler<'_, htsjdk_bam::record::BamRecord> =
+    let mut reservoir: ReservoirDownsampler<'a, htsjdk_bam::record::BamRecord> =
         ReservoirDownsampler::new(target);
     let mut previous: Option<(i32, i32)> = None;
-    let drain = |reservoir: &mut ReservoirDownsampler<'_, htsjdk_bam::record::BamRecord>,
-                 out: &mut Vec<htsjdk_bam::record::BamRecord>| {
+    let drain = |reservoir: &mut ReservoirDownsampler<'a, htsjdk_bam::record::BamRecord>,
+                 out: &mut Vec<&'a htsjdk_bam::record::BamRecord>| {
         reservoir.signal_end_of_input();
-        out.extend(reservoir.consume_finalized_items().into_iter().cloned());
+        out.extend(reservoir.consume_finalized_items());
         reservoir.reset_stats();
     };
     for read in reads {
@@ -175,7 +188,7 @@ pub fn positional_downsample_with(
             drain(&mut reservoir, &mut out);
         }
         if read.reference_index < 0 || read.alignment_start <= 0 {
-            out.push(read.clone());
+            out.push(read);
         } else {
             let mut slots = if non_random {
                 SlotSource::NonRandom
@@ -188,6 +201,19 @@ pub fn positional_downsample_with(
     }
     drain(&mut reservoir, &mut out);
     out
+}
+
+/// Where each of `kept`, which are elements of `reads`, sits in `reads`.
+pub fn indices_in<T>(reads: &[T], kept: &[&T]) -> Vec<usize> {
+    let base = reads.as_ptr() as usize;
+    let size = std::mem::size_of::<T>().max(1);
+    kept.iter()
+        .map(|read| {
+            let index = (*read as *const T as usize - base) / size;
+            debug_assert!(std::ptr::eq(&reads[index], *read));
+            index
+        })
+        .collect()
 }
 
 /// `MutectDownsampler` over a coordinate-sorted stream, run to exhaustion.
@@ -206,6 +232,26 @@ pub fn mutect_downsample(
     stride: i32,
     random: &mut JavaRandom,
 ) -> Vec<htsjdk_bam::record::BamRecord> {
+    mutect_downsample_refs(
+        reads,
+        max_reads_per_alignment_start,
+        max_suspicious_reads_per_alignment_start,
+        stride,
+        random,
+    )
+    .into_iter()
+    .cloned()
+    .collect()
+}
+
+/// [`mutect_downsample`], handing back the reads it keeps instead of copies of them.
+pub fn mutect_downsample_refs<'a>(
+    reads: &'a [htsjdk_bam::record::BamRecord],
+    max_reads_per_alignment_start: i32,
+    max_suspicious_reads_per_alignment_start: i32,
+    stride: i32,
+    random: &mut JavaRandom,
+) -> Vec<&'a htsjdk_bam::record::BamRecord> {
     const SUSPICIOUS_MAPPING_QUALITY: u8 = 50;
     let stride = stride.max(1);
     let max_coverage = if max_reads_per_alignment_start <= 0 {
@@ -218,20 +264,21 @@ pub fn mutect_downsample(
     } else {
         (stride * max_suspicious_reads_per_alignment_start) as usize
     };
-    let mut out: Vec<htsjdk_bam::record::BamRecord> = Vec::with_capacity(reads.len());
-    let mut pending: Vec<&htsjdk_bam::record::BamRecord> = Vec::new();
+    let mut out: Vec<&'a htsjdk_bam::record::BamRecord> = Vec::with_capacity(reads.len());
+    let mut pending: Vec<&'a htsjdk_bam::record::BamRecord> = Vec::new();
     let mut first: Option<(i32, i32)> = None;
     let mut reject = false;
     let mut suspicious = 0usize;
-    let finalize = |pending: &mut Vec<&htsjdk_bam::record::BamRecord>,
+    let finalize = |pending: &mut Vec<&'a htsjdk_bam::record::BamRecord>,
                     reject: bool,
-                    out: &mut Vec<htsjdk_bam::record::BamRecord>,
+                    out: &mut Vec<&'a htsjdk_bam::record::BamRecord>,
                     random: &mut JavaRandom| {
         if !reject {
-            let mut batch: Vec<htsjdk_bam::record::BamRecord> = if pending.len() <= max_coverage {
-                pending.iter().map(|r| (*r).clone()).collect()
+            let mut batch: Vec<&'a htsjdk_bam::record::BamRecord> = if pending.len() <= max_coverage
+            {
+                pending.clone()
             } else {
-                let mut reservoir: ReservoirDownsampler<'_, htsjdk_bam::record::BamRecord> =
+                let mut reservoir: ReservoirDownsampler<'a, htsjdk_bam::record::BamRecord> =
                     ReservoirDownsampler::new(max_coverage);
                 for read in pending
                     .iter()
@@ -240,11 +287,7 @@ pub fn mutect_downsample(
                     reservoir.submit(read, &read.read_name, &mut SlotSource::Random(random));
                 }
                 reservoir.signal_end_of_input();
-                reservoir
-                    .consume_finalized_items()
-                    .into_iter()
-                    .cloned()
-                    .collect()
+                reservoir.consume_finalized_items()
             };
             batch.sort_by_key(|r| r.alignment_start);
             out.extend(batch);
@@ -253,7 +296,7 @@ pub fn mutect_downsample(
     };
     for read in reads {
         if read.reference_index < 0 || read.alignment_start <= 0 {
-            out.push(read.clone());
+            out.push(read);
             continue;
         }
         match first {

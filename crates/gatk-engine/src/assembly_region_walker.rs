@@ -315,8 +315,9 @@ pub fn overlaps_shard(record: &BamRecord, shard: &ReadShard, header: &SamHeader)
 pub struct Downsampler<'d> {
     /// Whether `next` starts a new batch after `previous`, in a batch that began with `first`.
     pub new_batch: &'d dyn Fn(&BamRecord, &BamRecord, &BamRecord) -> bool,
-    /// The downsampler over one batch, drawing from the generator it is handed.
-    pub run: &'d dyn Fn(&[BamRecord], &mut JavaRandom) -> Vec<BamRecord>,
+    /// The downsampler over one batch, drawing from the generator it is handed: the batch's reads
+    /// it keeps, as their indices in the batch, in the order it hands them out.
+    pub run: &'d dyn Fn(&[BamRecord], &mut JavaRandom) -> Vec<usize>,
 }
 
 /// A stream through a [`Downsampler`], a batch at a time.
@@ -362,10 +363,10 @@ struct PileLog {
 }
 
 impl PileLog {
-    fn keys(reads: &[BamRecord]) -> Vec<PileKey> {
+    fn keys<'b>(reads: impl IntoIterator<Item = &'b BamRecord>) -> Vec<PileKey> {
         let mut seen: HashMap<PileKey, u32> = HashMap::new();
         reads
-            .iter()
+            .into_iter()
             .map(|read| {
                 let key = (
                     (read.reference_index, read.alignment_start),
@@ -380,12 +381,15 @@ impl PileLog {
             .collect()
     }
 
-    fn add(&mut self, batch: &[BamRecord], out: &[BamRecord]) {
+    fn add(&mut self, batch: &[BamRecord], kept: &[usize]) {
         let id = self.batches;
         self.batches += 1;
         let input = Self::keys(batch);
         let mut rank: HashMap<&PileKey, u32> = HashMap::new();
-        for (place, key) in Self::keys(out).iter().enumerate() {
+        for (place, key) in Self::keys(kept.iter().map(|&i| &batch[i]))
+            .iter()
+            .enumerate()
+        {
             let at = input
                 .iter()
                 .find(|k| *k == key)
@@ -491,13 +495,21 @@ impl<R: std::borrow::BorrowMut<JavaRandom>> Iterator for Downsampled<'_, R> {
                     .expect("just peeked"),
             );
         }
-        let out = (self.downsampler.run)(&batch, self.random.borrow_mut());
+        let kept = (self.downsampler.run)(&batch, self.random.borrow_mut());
         if let Some(log) = &self.log {
-            if out.len() != batch.len() {
-                log.borrow_mut().add(&batch, &out);
+            if kept.len() != batch.len() {
+                log.borrow_mut().add(&batch, &kept);
             }
         }
-        self.out = out.into();
+        // The kept reads are moved out of the batch, not copied.
+        self.out = if kept.iter().copied().eq(0..batch.len()) {
+            batch.into()
+        } else {
+            let mut slots: Vec<Option<BamRecord>> = batch.into_iter().map(Some).collect();
+            kept.iter()
+                .map(|&i| slots[i].take().expect("a downsampler keeps a read once"))
+                .collect()
+        };
         self.next()
     }
 }
@@ -699,7 +711,7 @@ fn walk_loci(
         .skip_while(|context| bounds.is_some_and(|(first, _)| context.position < first))
         .take_while(|context| bounds.is_none_or(|(_, last)| context.position <= last));
         let walked = for_each_interval_context(contexts, loci, header, |locus, context| {
-            cutter.add(&locus, || is_active(&locus.interval, context))
+            cutter.add(locus, || is_active(&locus.interval, context))
         });
         if let Some(error) = failure {
             return Err(error.into());

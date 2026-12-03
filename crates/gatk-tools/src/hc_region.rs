@@ -31,7 +31,7 @@ use htsjdk_bam::record::BamRecord;
 use htsjdk_vcf::variant::VariantContext;
 
 use crate::ramp_files::{OnRamp, OnRampType};
-use crate::reference_confidence_model::calculate_ref_confidence;
+use crate::reference_confidence_model::{calculate_ref_confidence_records, RefRecord};
 
 use crate::genotyping_engine::GenotypingEngine;
 use crate::hc_genotyping::{
@@ -175,13 +175,18 @@ pub fn call_region(
     engine: &mut GenotypingEngine,
     annotator: Option<CallAnnotator<'_>>,
 ) -> Result<Vec<VariantContext>, RegionAssemblyError> {
-    genotype_region(prepare_region(region, context)?, context, engine, annotator)
+    Ok(
+        genotype_region(prepare_region(region, context)?, context, engine, annotator)?
+            .into_iter()
+            .map(RefRecord::into_variant_context)
+            .collect(),
+    )
 }
 
 /// What `callRegion` has once the likelihoods are in hand: the calls already, when it stopped
 /// before genotyping, or what genotyping reads.
 pub enum Prepared {
-    Done(Vec<VariantContext>),
+    Done(Vec<RefRecord>),
     Genotype(Box<ToGenotype>),
 }
 
@@ -826,6 +831,15 @@ pub fn prepare_region(
                     other => calling(format!("{other:?}")),
                 })?
         }
+        // Without stepwise filtering nothing scores the reads again, so the likelihoods keep them.
+        (_, None) => first_engine
+            .compute_read_likelihoods_owned(
+                &haplotypes,
+                context.header,
+                context.samples,
+                std::mem::take(&mut reads),
+            )
+            .map_err(calling)?,
         _ => first_engine
             .compute_read_likelihoods(&haplotypes, context.header, context.samples, &reads)
             .map_err(calling)?,
@@ -1046,7 +1060,7 @@ pub fn genotype_region(
     context: &CallRegionContext<'_>,
     engine: &mut GenotypingEngine,
     annotator: Option<CallAnnotator<'_>>,
-) -> Result<Vec<VariantContext>, RegionAssemblyError> {
+) -> Result<Vec<RefRecord>, RegionAssemblyError> {
     let mut g = match prepared {
         Prepared::Done(calls) => return Ok(calls),
         Prepared::Genotype(g) => g,
@@ -1129,7 +1143,7 @@ fn finish_region(
     suspicious: &std::collections::BTreeSet<i32>,
     pre_filtering: Option<(&AlleleLikelihoods<BamRecord, Haplotype>, &[Haplotype])>,
     given: &[gatk_engine::event_map::Event],
-) -> Result<Vec<VariantContext>, RegionAssemblyError> {
+) -> Result<Vec<RefRecord>, RegionAssemblyError> {
     let calling = |e: String| RegionAssemblyError::Calling(e);
     // `genotype()`'s `filterNonPassingReads`, in the ramped engine: after the likelihoods.
     use gatk_engine::genotyper_debug as debugger;
@@ -1189,7 +1203,7 @@ fn finish_region(
             .map_err(calling)?;
     }
     if !context.genotyping.emit_reference_confidence {
-        return Ok(calls);
+        return Ok(calls.into_iter().map(RefRecord::Call).collect());
     }
 
     // `containsCalls`: a genotype with any allele called.
@@ -1228,7 +1242,7 @@ fn finish_region(
         ));
     }
     result.extend(
-        calculate_ref_confidence(
+        calculate_ref_confidence_records(
             &reference_haplotype.bases(),
             genotyping_region.span(),
             genotyping_region.padded_span().start,
@@ -1260,7 +1274,7 @@ fn reference_model_for_no_variation(
     mut region: AssemblyRegion,
     needs_to_be_finalized: bool,
     context: &CallRegionContext<'_>,
-) -> Result<Vec<VariantContext>, RegionAssemblyError> {
+) -> Result<Vec<RefRecord>, RegionAssemblyError> {
     if !context.genotyping.emit_reference_confidence {
         return Ok(Vec::new());
     }
@@ -1268,6 +1282,9 @@ fn reference_model_for_no_variation(
         // `usePileupDetection`, off by default, is what tracks the hard-clipped reads here.
         let mut arguments = finalize_arguments(context.assembly);
         arguments.track_hardclipped_reads = false;
+        // The reference model reads the span only when it leaves soft-clipped bases out, and these
+        // reads are never written.
+        arguments.record_softclip_span = !context.genotyping.ref_confidence.use_soft_clipped_bases;
         finalize_region(&mut region, &arguments, context.header, context.samples)
             .map_err(RegionAssemblyError::Finalize)?;
     }
@@ -1291,9 +1308,11 @@ fn reference_model_for_no_variation(
     let evidence: Vec<&BamRecord> = region
         .reads()
         .iter()
-        .filter(|read| sample_name(read, context.header).as_ref() == Some(sample))
+        .filter(|read| {
+            gatk_engine::read_group::attribute(read, context.header, "SM") == Some(sample.as_str())
+        })
         .collect();
-    calculate_ref_confidence(
+    calculate_ref_confidence_records(
         ref_bases,
         region.span(),
         padded.start,
@@ -1360,6 +1379,7 @@ fn finalize_arguments(arguments: &RegionAssemblyArguments) -> FinalizeArguments 
         soft_clip_low_quality_ends: arguments.soft_clip_low_quality_ends,
         override_softclip_fragment_check: arguments.override_softclip_fragment_check,
         track_hardclipped_reads: true,
+        record_softclip_span: true,
     }
 }
 

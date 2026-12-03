@@ -36,15 +36,25 @@ pub use crate::base_utils::simple_base_to_base_index;
 
 /// `ReadPileup`: a locus and the elements at it, in the order they were assembled.
 pub struct ReadPileup<'a> {
-    pub contig: String,
+    /// Shared: a traversal hands out a pileup per locus, and copying the name was a cost of each.
+    pub contig: std::sync::Arc<str>,
     pub start: i32,
     pub elements: Vec<PileupElement<'a>>,
 }
 
 impl<'a> ReadPileup<'a> {
     pub fn new(contig: &str, start: i32, elements: Vec<PileupElement<'a>>) -> Self {
+        Self::shared(contig.into(), start, elements)
+    }
+
+    /// [`Self::new`] with a contig name already shared.
+    pub fn shared(
+        contig: std::sync::Arc<str>,
+        start: i32,
+        elements: Vec<PileupElement<'a>>,
+    ) -> Self {
         ReadPileup {
-            contig: contig.to_string(),
+            contig,
             start,
             elements,
         }

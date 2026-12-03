@@ -32,7 +32,9 @@
 //! k-mer of a sequence is never its threading start. Both are the reference's behaviour.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashSet};
+
+use crate::fx_hash::{FxHashMap, FxHashSet};
 
 mod dangling_ends;
 pub mod junction_trees;
@@ -98,14 +100,27 @@ pub struct Edge {
     pub multiplicity: i32,
     current_single_sample: i32,
     /// `PriorityQueue<Integer>`, a min-heap: the smallest is what `poll` drops and `peek` reads.
-    single_sample: BinaryHeap<Reverse<i32>>,
+    single_sample: Kept,
     capacity: usize,
+}
+
+/// The kept per-sample counts. With one pruning sample, HaplotypeCaller's default, the queue never
+/// holds more than one count after a flush, the largest so far, so that is all that is kept.
+#[derive(Debug, Clone)]
+enum Kept {
+    One(i32),
+    Heap(BinaryHeap<Reverse<i32>>),
 }
 
 impl Edge {
     fn new(source: usize, target: usize, is_ref: bool, multiplicity: i32, capacity: usize) -> Edge {
-        let mut single_sample = BinaryHeap::with_capacity(capacity + 1);
-        single_sample.push(Reverse(multiplicity));
+        let single_sample = if capacity == 1 {
+            Kept::One(multiplicity)
+        } else {
+            let mut heap = BinaryHeap::with_capacity(capacity + 1);
+            heap.push(Reverse(multiplicity));
+            Kept::Heap(heap)
+        };
         Edge {
             source,
             target,
@@ -126,16 +141,25 @@ impl Edge {
     /// `flushSingleSampleMultiplicity`: the current sample's count joins the queue, which keeps
     /// only the largest `capacity` of them.
     fn flush_single_sample_multiplicity(&mut self) {
-        self.single_sample.push(Reverse(self.current_single_sample));
-        if self.single_sample.len() == self.capacity + 1 {
-            self.single_sample.pop();
+        match &mut self.single_sample {
+            // Pushed to a queue of one, then the smaller of the two polled.
+            Kept::One(kept) => *kept = (*kept).max(self.current_single_sample),
+            Kept::Heap(heap) => {
+                heap.push(Reverse(self.current_single_sample));
+                if heap.len() == self.capacity + 1 {
+                    heap.pop();
+                }
+            }
         }
         self.current_single_sample = 0;
     }
 
     /// `getPruningMultiplicity()`: `singleSampleMultiplicities.peek()`, the smallest kept.
     pub fn pruning_multiplicity(&self) -> i32 {
-        self.single_sample.peek().map(|value| value.0).unwrap_or(0)
+        match &self.single_sample {
+            Kept::One(kept) => *kept,
+            Kept::Heap(heap) => heap.peek().map(|value| value.0).unwrap_or(0),
+        }
     }
 }
 
@@ -167,9 +191,10 @@ pub struct ReadThreadingGraph {
     pending: Vec<(String, Vec<SequenceForKmers>)>,
     /// `kmerToVertexMap`, a `LinkedHashMap`: the entries in insertion order (`None` once removed),
     /// and an index into them.
-    kmer_entries: Vec<Option<(Vec<u8>, usize)>>,
-    kmer_index: HashMap<Vec<u8>, usize>,
-    non_unique: HashSet<Vec<u8>>,
+    /// The vertex of each tracked k-mer, whose sequence is the k-mer.
+    kmer_entries: Vec<Option<usize>>,
+    kmer_index: FxHashMap<Vec<u8>, usize>,
+    non_unique: FxHashSet<Vec<u8>>,
     reference_path: Option<Vec<usize>>,
     ref_source: Option<Vec<u8>>,
     start_only_at_existing_vertex: bool,
@@ -205,8 +230,8 @@ impl ReadThreadingGraph {
             incoming: Vec::new(),
             pending: Vec::new(),
             kmer_entries: Vec::new(),
-            kmer_index: HashMap::new(),
-            non_unique: HashSet::new(),
+            kmer_index: FxHashMap::default(),
+            non_unique: FxHashSet::default(),
             reference_path: None,
             ref_source: None,
             start_only_at_existing_vertex: false,
@@ -295,12 +320,15 @@ impl ReadThreadingGraph {
     }
 
     /// `kmerToVertexMap`, in its order.
-    pub fn kmer_to_vertex(&self) -> impl Iterator<Item = &(Vec<u8>, usize)> + '_ {
-        self.kmer_entries.iter().flatten()
+    pub fn kmer_to_vertex(&self) -> impl Iterator<Item = (&[u8], usize)> + '_ {
+        self.kmer_entries
+            .iter()
+            .flatten()
+            .map(|&vertex| (self.vertices[vertex].sequence.as_slice(), vertex))
     }
 
     /// `getNonUniqueKmers()`.
-    pub fn non_unique_kmers(&self) -> &HashSet<Vec<u8>> {
+    pub fn non_unique_kmers(&self) -> &FxHashSet<Vec<u8>> {
         &self.non_unique
     }
 
@@ -400,26 +428,53 @@ impl ReadThreadingGraph {
             }
         }
         self.already_built = true;
-        for (_, vertex) in self.kmer_entries.iter().flatten() {
+        for vertex in self.kmer_entries.iter().flatten() {
             self.vertices[*vertex].additional_info.push('+');
         }
         Ok(())
     }
 
     /// `determineNonUniques`: every k-mer seen twice within any one pending sequence.
-    fn determine_non_uniques(&self) -> HashSet<Vec<u8>> {
+    fn determine_non_uniques(&self) -> FxHashSet<Vec<u8>> {
         let k = self.kmer_size;
-        let mut non_unique = HashSet::new();
+        let mut non_unique = FxHashSet::default();
+        // One set for every sequence, cleared between them: it keeps its buckets.
+        let mut seen = FxHashSet::default();
+        let mut seen_codes = FxHashSet::default();
         for (_, sequences) in &self.pending {
             for sequence in sequences {
                 // `determineNonUniqueKmers` starts at 0, not at `start`.
-                let mut seen = HashSet::new();
-                if sequence.stop >= k {
-                    for i in 0..=sequence.stop - k {
-                        let kmer = &sequence.sequence[i..i + k];
-                        if !seen.insert(kmer) {
-                            non_unique.insert(kmer.to_vec());
+                if sequence.stop < k {
+                    continue;
+                }
+                let bases = &sequence.sequence[..sequence.stop];
+                // A k-mer of A, C, G and T alone is two bits a base, which tells k-mers apart as
+                // their bytes do; anything else is compared as bytes.
+                if (1..=31).contains(&k)
+                    && bases.iter().all(|b| matches!(b, b'A' | b'C' | b'G' | b'T'))
+                {
+                    seen_codes.clear();
+                    let mask = (1u64 << (2 * k)) - 1;
+                    let mut code = 0u64;
+                    for (i, base) in bases.iter().enumerate() {
+                        let bits = match base {
+                            b'A' => 0,
+                            b'C' => 1,
+                            b'G' => 2,
+                            _ => 3,
+                        };
+                        code = ((code << 2) | bits) & mask;
+                        if i + 1 >= k && !seen_codes.insert(code) {
+                            non_unique.insert(bases[i + 1 - k..=i].to_vec());
                         }
+                    }
+                    continue;
+                }
+                seen.clear();
+                for i in 0..=sequence.stop - k {
+                    let kmer = &sequence.sequence[i..i + k];
+                    if !seen.insert(kmer) {
+                        non_unique.insert(kmer.to_vec());
                     }
                 }
             }
@@ -512,8 +567,9 @@ impl ReadThreadingGraph {
         if offset == -1 {
             return;
         }
-        let incoming = self.incoming[vertex].clone();
-        for edge in incoming {
+        // By index: the recursion changes multiplicities, never the incoming lists.
+        for index in 0..self.incoming[vertex].len() {
+            let edge = self.incoming[vertex][index];
             let previous = self.edges[edge].source;
             let suffix = self.vertices[previous].suffix();
             if suffix == original[offset as usize]
@@ -540,8 +596,7 @@ impl ReadThreadingGraph {
         }
         self.kmer_index
             .get(kmer)
-            .and_then(|&entry| self.kmer_entries[entry].as_ref())
-            .map(|(_, vertex)| *vertex)
+            .and_then(|&entry| self.kmer_entries[entry])
     }
 
     /// `createVertex`: a new vertex, tracked unless its k-mer is non-unique or already tracked.
@@ -557,7 +612,7 @@ impl ReadThreadingGraph {
         if !self.non_unique.contains(kmer) && !self.kmer_index.contains_key(kmer) {
             self.kmer_index
                 .insert(kmer.to_vec(), self.kmer_entries.len());
-            self.kmer_entries.push(Some((kmer.to_vec(), vertex)));
+            self.kmer_entries.push(Some(vertex));
         }
         vertex
     }
@@ -1322,6 +1377,42 @@ mod tests {
             .count();
         assert_eq!(acgt, 2);
         assert!(graph.kmer_to_vertex().all(|(k, _)| k != b"ACGT"));
+    }
+
+    #[test]
+    fn the_two_bit_scan_finds_the_non_unique_kmers_the_bytes_do() {
+        // Low-entropy sequences, so k-mers repeat; one holds an N and takes the byte path.
+        let mut state = 7u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            b"AACGT"[(state >> 33) as usize % 5]
+        };
+        // Each sequence ends with a copy of its first 35 bases, so every k up to 35 repeats.
+        let mut sequences: Vec<Vec<u8>> = (0..40)
+            .map(|_| {
+                let mut sequence: Vec<u8> = (0..60).map(|_| next()).collect();
+                sequence.extend_from_within(..35);
+                sequence
+            })
+            .collect();
+        sequences[3][17] = b'N';
+        for k in [3, 10, 25, 31, 32] {
+            let mut graph = ReadThreadingGraph::new(k, 10, 1);
+            let mut expected = FxHashSet::default();
+            for sequence in &sequences {
+                graph.add_sequence(sequence, false).unwrap();
+                let mut seen = HashSet::new();
+                for kmer in sequence.windows(k) {
+                    if !seen.insert(kmer) {
+                        expected.insert(kmer.to_vec());
+                    }
+                }
+            }
+            assert!(!expected.is_empty());
+            assert_eq!(graph.determine_non_uniques(), expected, "k = {k}");
+        }
     }
 
     #[test]

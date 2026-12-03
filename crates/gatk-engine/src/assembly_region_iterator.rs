@@ -45,7 +45,7 @@ use crate::activity_profile::ActivityProfile;
 use crate::assembly_region::{AssemblyRegion, RegionError};
 use crate::interval::SimpleInterval;
 use crate::interval_args::with_flanks;
-use crate::locus_shards::{for_each_interval_context, is_after, EmittedLocus};
+use crate::locus_shards::{for_each_interval_context, is_after, EmittedLocus, Span};
 use crate::read_utils;
 use crate::variant_source::Located;
 use htsjdk_bam::header::SamHeader;
@@ -343,9 +343,7 @@ pub fn unfilled_regions<C: Located>(
         contexts,
         &shard.intervals,
         header,
-        |locus: EmittedLocus, context: Option<&C>| {
-            cutter.add(&locus, || is_active(&locus, context))
-        },
+        |locus: &EmittedLocus, context: Option<&C>| cutter.add(locus, || is_active(locus, context)),
     )?;
     cutter.finish()
 }
@@ -485,19 +483,20 @@ impl<'h, I: Iterator<Item = BamRecord>> RegionFiller<'h, I> {
     fn fill(&mut self, mut region: AssemblyRegion) -> Result<TraversedRegion, RegionError> {
         let header = self.header;
         let padded = region.padded_span().clone();
-        for read in &self.previous_region_reads {
+        // Moved, not copied again: the list is rebuilt from this region below.
+        for read in std::mem::take(&mut self.previous_region_reads) {
             if padded.overlaps(
-                &contig_of(read, header),
-                read_utils::start(read),
-                read_utils::end(read),
+                contig_of(&read, header),
+                read_utils::start(&read),
+                read_utils::end(&read),
             ) {
-                region.add(read.clone(), header)?;
+                region.add(read, header)?;
             }
         }
         while let Some(read) = self.reads.peek() {
             // `IntervalUtils.isAfter(read, paddedSpan, dict)` on the read, whose end matters: a
             // read is left in the cache only when its **start** is past the region's end.
-            let read_interval = SimpleInterval {
+            let read_interval = Span {
                 contig: contig_of(read, header),
                 start: read_utils::start(read),
                 end: read_utils::end(read),
@@ -506,11 +505,7 @@ impl<'h, I: Iterator<Item = BamRecord>> RegionFiller<'h, I> {
                 break;
             }
             let read = self.reads.next().expect("just peeked");
-            if padded.overlaps(
-                &read_interval.contig,
-                read_interval.start,
-                read_interval.end,
-            ) {
+            if padded.overlaps(read_interval.contig, read_interval.start, read_interval.end) {
                 region.add(read, header)?;
             }
         }
@@ -525,7 +520,7 @@ impl<'h, I: Iterator<Item = BamRecord>> RegionFiller<'h, I> {
                     .iter()
                     .filter(|read| {
                         next.overlaps(
-                            &contig_of(read, header),
+                            contig_of(read, header),
                             read_utils::start(read),
                             read_utils::end(read),
                         )
@@ -554,10 +549,9 @@ impl<I: Iterator<Item = BamRecord>> Iterator for RegionFiller<'_, I> {
     }
 }
 
-fn contig_of(record: &BamRecord, header: &SamHeader) -> String {
+fn contig_of<'h>(record: &BamRecord, header: &'h SamHeader) -> &'h str {
     usize::try_from(record.reference_index)
         .ok()
         .and_then(|index| header.sequences.get(index))
-        .map(|sequence| sequence.name.clone())
-        .unwrap_or_else(|| "null".to_string())
+        .map_or("null", |sequence| sequence.name.as_str())
 }
