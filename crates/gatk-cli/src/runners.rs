@@ -17494,7 +17494,13 @@ pub fn genotype_gvcfs(parser: &Parser) -> Outcome {
         &mut random,
     );
     drop(random);
-    let mut written = called.map_err(|failure| {
+    // A failure mid-traversal: the writer `closeTool` closes still holds the header and every
+    // record emitted before it.
+    let (mut written, failure) = match called {
+        Ok(written) => (written, None),
+        Err(mut failure) => (std::mem::take(&mut failure.calls_before), Some(failure)),
+    };
+    let failure = failure.map(|failure| {
         let thrown = match &failure.error {
             genotyping::EngineError::Limitation(what) => limitation(what),
             genotyping::EngineError::Runtime { class, message } => {
@@ -17524,7 +17530,7 @@ pub fn genotype_gvcfs(parser: &Parser) -> Outcome {
             }
             None => thrown,
         }
-    })?;
+    });
     // Every record the walk returns went through `annotateContext`, whose overlap annotator
     // queries `--dbsnp` there; with no index that first query is the refusal.
     if let Some(path) = &dbsnp {
@@ -17549,7 +17555,7 @@ pub fn genotype_gvcfs(parser: &Parser) -> Outcome {
     apply_sites_only(parser, &mut header, &mut written);
     let text = write_vcf_honouring_lenient(parser, &header, &written)?;
     write_variant_output(parser, &output, &text)?;
-    Ok(None)
+    failure.map_or(Ok(None), Err)
 }
 
 /// The reference as the walker reads it, which is the engine's source queried base by base.
