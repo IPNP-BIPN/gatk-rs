@@ -1435,6 +1435,18 @@ fn merged_reads(
     intervals_given: bool,
     master_is_none: bool,
 ) -> Result<OpenedReads, Thrown> {
+    // `makeSamReaderFactory`, before any input is opened: `hasCramInput` asks the names alone, so
+    // a `.cram` among them refuses even when an earlier input would not open.
+    if argument(parser, "reference").is_none()
+        && inputs
+            .iter()
+            .any(|input| input.to_lowercase().ends_with(".cram"))
+    {
+        return Err(Thrown::user(
+            "A reference file is required when using CRAM files.  A reference is specified with \
+             the -R command line argument.",
+        ));
+    }
     let mut sources = Vec::new();
     let mut all_indexed = true;
     let mut index = None;

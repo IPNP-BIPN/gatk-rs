@@ -8184,11 +8184,11 @@
         "HaplotypeCaller",
         "PrintReads"
       ],
-      "why": "ReadsPathDataSource with several inputs: SamFileHeaderMerger's header (a fresh @HD with GO:none, read groups and programs sorted by id, a colliding id renamed .1, an identical one collapsed, a PP following its program's new id, every input's comments) and MergingSamRecordIterator's records (coordinate order across inputs, each input's unmapped reads last, a tie between equal records broken as its priority queue breaks it, and with a collision every record's RG and PG set again, an undeclared read group dropped so the wellformed filter drops the read). Both input orders, an interval, CountReads, and a program whose PP names no program refused. PrintReads and ApplyBQSR over the same two inputs, through their own writers. And HaplotypeCaller over a BAM given another BAM's index with the same header: the chr2 shard seeks into the first record's qualities, and htsjdk's BinaryCodec refuses the length it reads there with RuntimeEOFException, counting what it asked for and what was left. CollectAllelicCounts over the two inputs, whose merged read groups name two samples, refused by MetadataUtils.readSampleName.",
+      "why": "ReadsPathDataSource with several inputs: SamFileHeaderMerger's header (a fresh @HD with GO:none, read groups and programs sorted by id, a colliding id renamed .1, an identical one collapsed, a PP following its program's new id, every input's comments) and MergingSamRecordIterator's records (coordinate order across inputs, each input's unmapped reads last, a tie between equal records broken as its priority queue breaks it, and with a collision every record's RG and PG set again, an undeclared read group dropped so the wellformed filter drops the read). Both input orders, an interval, CountReads, and a program whose PP names no program refused. PrintReads and ApplyBQSR over the same two inputs, through their own writers. And HaplotypeCaller over a BAM given another BAM's index with the same header: the chr2 shard seeks into the first record's qualities, and htsjdk's BinaryCodec refuses the length it reads there with RuntimeEOFException, counting what it asked for and what was left. CollectAllelicCounts over the two inputs, whose merged read groups name two samples, refused by MetadataUtils.readSampleName. And a .cram among several inputs with no reference, refused by makeSamReaderFactory before any input is opened.",
       "compare": {
         "mode": "lines"
       },
-      "expect_rows": 22,
+      "expect_rows": 23,
       "expect_contains": [
         "out\tab=",
         "count\tab\t11",

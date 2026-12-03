@@ -19,8 +19,10 @@
 //!  * **a `--read-index` that belongs to another BAM**, through HaplotypeCaller: the chr2 shard
 //!    seeks into the first record's qualities, and htsjdk's `BinaryCodec` refuses the length it
 //!    reads there as `RuntimeEOFException`, not as a user error;
-//!  * **and CollectAllelicCounts' one sample**: the merged read groups name two, which
-//!    `MetadataUtils.readSampleName` refuses.
+//!  * **CollectAllelicCounts' one sample**: the merged read groups name two, which
+//!    `MetadataUtils.readSampleName` refuses;
+//!  * **and a `.cram` among the inputs with no reference**, refused by its name before any input
+//!    is opened.
 
 use gatk_corpus as corpus;
 
@@ -190,6 +192,28 @@ fn several_inputs_merge_as_the_reference_merges_them() {
     assert_eq!(outcome.status, 3, "allelic-ab: {}", outcome.stderr);
     let expected = refusal(&text, "allelic-ab", &dir);
     assert!(outcome.stderr.contains(&expected), "{}", outcome.stderr);
+    // A `.cram` among the inputs and no reference: refused by the names, before any is opened.
+    let absent = dir.join("absent.cram").to_string_lossy().to_string();
+    let output = dir.join("out-print-cram-no-reference.bam");
+    let outcome = gatk_cli::run(&[
+        "PrintReads".to_string(),
+        "--input".to_string(),
+        a.clone(),
+        "--input".to_string(),
+        absent,
+        "--output".to_string(),
+        output.to_string_lossy().to_string(),
+    ]);
+    let expected = refusal(&text, "print-cram-no-reference", &dir);
+    let (_, message) = expected.split_once(": ").expect("a class and a message");
+    assert_eq!(outcome.status, 2, "{}", outcome.stderr);
+    assert!(
+        outcome
+            .stderr
+            .contains(&format!("A USER ERROR has occurred: {message}")),
+        "{}",
+        outcome.stderr
+    );
     for (case, extra) in [("ab", &[][..]), ("ab-interval", &interval[..])] {
         let mut args = vec!["CountReads".to_string()];
         for input in [&a, &b] {

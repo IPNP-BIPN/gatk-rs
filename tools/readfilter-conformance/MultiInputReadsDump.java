@@ -23,7 +23,8 @@
  * lands inside this one's first record, in its qualities, whose four bytes read as a length of 296
  * with fewer left in the file. htsjdk's BinaryCodec refuses that read with RuntimeEOFException. The
  * files it ran on are printed whole, so the port reads the same bytes. CollectAllelicCounts over
- * the two inputs, whose merged read groups name two samples, is refused by MetadataUtils.
+ * the two inputs, whose merged read groups name two samples, is refused by MetadataUtils. And a
+ * .cram among several inputs with no reference is refused before any of them is opened.
  *
  * Output:
  *
@@ -119,6 +120,9 @@ public class MultiInputReadsDump {
 
         foreignIndex(dir);
         allelic(dir, "allelic-ab", List.of(bamA, bamB));
+        // A .cram among the inputs and no reference: makeSamReaderFactory refuses by the names
+        // alone, before any input is opened, so a CRAM that is not there is not what is refused.
+        write(dir, "print-cram-no-reference", new PrintReads(), List.of(bamA, dir.resolve("absent.cram")), List.of());
     }
 
     /**
