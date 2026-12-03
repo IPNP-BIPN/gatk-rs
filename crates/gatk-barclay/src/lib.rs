@@ -1206,8 +1206,8 @@ fn collect(class: &ClassDecl, into: &mut Vec<Definition>) -> Result<(), Error> {
 ///  * the **predecessor class**, whose `getSimpleName()` is what the error names — not the argument
 ///    that would have selected it, which is the surprising half;
 ///  * `isDependentArgumentAllowed`, which every descriptor in GATK answers by looking at the
-///    argument that names plugins. It is modelled here as that argument's long name, so the
-///    predicate is "the selector's values contain the predecessor's simple name".
+///    arguments that name plugins. It is modelled here as those arguments' long names, so the
+///    predicate is "one selector's values contain the predecessor's simple name".
 ///
 /// The discovery half — `ClassFinder` scanning a package for implementations and instantiating
 /// them — is not modelled. It decides *which* definitions exist, not what any of them means, and
@@ -1216,8 +1216,10 @@ fn collect(class: &ClassDecl, into: &mut Vec<Definition>) -> Result<(), Error> {
 pub struct PluginControl {
     /// The plugin class's simple name.
     pub predecessor: &'static str,
-    /// The long name of the argument that names plugins for this descriptor.
-    pub selector: &'static str,
+    /// The long names of the arguments that name plugins for this descriptor. The read-filter
+    /// descriptor has two: `getAllUserEnabledReadFilterNames()` is `--read-filter`'s names and
+    /// then `--inverted-read-filter`'s.
+    pub selectors: &'static [&'static str],
     /// The groups the plugin belongs to, which `GATKAnnotationPluginDescriptor` also accepts it
     /// through: a group the tool enables by default (among the default plugins) or one the
     /// command line names with `group_selector`. Empty for a read filter.
@@ -1784,7 +1786,11 @@ impl Parser {
             Some(Value::List(values)) => values.iter().any(|value| wanted(&value.to_java_string())),
             _ => false,
         };
-        if named(control.selector, &|name| name == control.predecessor) {
+        if control
+            .selectors
+            .iter()
+            .any(|selector| named(selector, &|name| name == control.predecessor))
+        {
             return true;
         }
         // `GATKAnnotationPluginDescriptor`: or through a group, the tool's default groups or the
