@@ -149,6 +149,35 @@ impl Thrown {
     }
 }
 
+/// What the reference throws when its FASTA refuses. The two refusals GATK words itself are its
+/// own exceptions; the others keep the text every caller printed before they had a word of their
+/// own.
+impl From<gatk_engine::reference::ReferenceError> for Thrown {
+    fn from(error: gatk_engine::reference::ReferenceError) -> Self {
+        use gatk_engine::reference::ReferenceError;
+        let (exception, message) = match error {
+            ReferenceError::BadBase(byte) => (
+                "org.broadinstitute.hellbender.exceptions.UserException$BadInput",
+                format!(
+                    "Bad input: We encountered a non-standard non-IUPAC base in the provided \
+                     input sequence: '{byte}'"
+                ),
+            ),
+            // shortcut: `toUri` percent-encodes, this does not; a path with a space differs.
+            ReferenceError::BadDictionary { fasta, message } => (
+                "org.broadinstitute.hellbender.exceptions.UserException$CouldNotReadInputFile",
+                format!("Couldn't read file file://{fasta}. Error was: {message}"),
+            ),
+            other => return Thrown::user(format!("{other:?}")),
+        };
+        Thrown {
+            failure: Failure::User,
+            exception,
+            message: Some(message),
+        }
+    }
+}
+
 /// `mainEntry`'s catch blocks, in the order they are written.
 pub fn exit_status(failure: Failure) -> i32 {
     match failure {

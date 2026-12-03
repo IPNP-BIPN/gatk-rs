@@ -649,6 +649,8 @@ fn reference_dictionary(parser: &Parser) -> Result<Option<SamHeader>, Thrown> {
     let dictionary = dictionary_path(&path);
     let text = std::fs::read_to_string(&dictionary)
         .map_err(|_| Thrown::user(gatk_tools::read_walker_refusal::cannot_read(&path, false)))?;
+    // The constructor's last step: the `.dict` against the `.fai`.
+    gatk_engine::reference::check_dictionary_against_index(std::path::Path::new(&path))?;
     Ok(Some(htsjdk_bam::reader::parse_header_text(&text)))
 }
 
@@ -2767,7 +2769,7 @@ pub fn count_bases_in_reference(parser: &Parser) -> Outcome {
     })?;
     let mut source =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(Thrown::from)?;
 
     // `getBestAvailableSequenceDictionary` prefers a `--sequence-dictionary` over the reference's
     // own, and the intervals resolve against THAT. A run naming both therefore resolves `-L`
@@ -2816,6 +2818,10 @@ fn reference_traversal_error(error: gatk_tools::reference_walker::TraversalError
         ) => Thrown::user(format!(
             "Given reference file does not have data at the requested contig({contig})!"
         )),
+        gatk_tools::reference_walker::TraversalError::Reference(
+            error @ (gatk_engine::reference::ReferenceError::BadBase(_)
+            | gatk_engine::reference::ReferenceError::BadDictionary { .. }),
+        ) => Thrown::from(error),
         other => Thrown::user(format!("{other:?}")),
     }
 }
@@ -2963,7 +2969,7 @@ pub fn preprocess_intervals(parser: &Parser) -> Outcome {
     })?;
     let mut source =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(Thrown::from)?;
 
     validate_copy_number_intervals(parser)?;
 
@@ -3008,8 +3014,8 @@ pub fn preprocess_intervals(parser: &Parser) -> Outcome {
     let mut contigs: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
     for sequence in &best.sequences {
         let bases = source
-            .query(&sequence.name, 1, sequence.length)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .query_unchecked(&sequence.name, 1, sequence.length)
+            .map_err(Thrown::from)?;
         contigs.insert(sequence.name.clone(), bases);
     }
 
@@ -3085,7 +3091,7 @@ pub fn pileup(parser: &Parser) -> Outcome {
     let mut reference = match argument(parser, "reference") {
         Some(path) => Some(
             gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&path))
-                .map_err(|error| Thrown::user(format!("{error:?}")))?,
+                .map_err(Thrown::from)?,
         ),
         None => None,
     };
@@ -3094,8 +3100,8 @@ pub fn pileup(parser: &Parser) -> Outcome {
     if let Some(source) = reference.as_mut() {
         for (name, length) in source.sequences().to_vec() {
             let contig = source
-                .query(&name, 1, length as i32)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?;
+                .query_unchecked(&name, 1, length as i32)
+                .map_err(Thrown::from)?;
             bases.insert(name, contig);
         }
     }
@@ -3213,7 +3219,7 @@ pub fn check_pileup(parser: &Parser) -> Outcome {
     })?;
     let mut reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(Thrown::from)?;
 
     // The locus walker checks each interval's contig against the REFERENCE's dictionary, which is
     // the same check `Pileup` makes and for the same reason: a master dictionary declaring a
@@ -3344,7 +3350,7 @@ pub fn fasta_reference_maker(parser: &Parser) -> Outcome {
     })?;
     let mut source =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(Thrown::from)?;
 
     let master = master_dictionary(parser)?;
     let own = gatk_tools::reference_walker::dictionary(&source);
@@ -3400,24 +3406,7 @@ fn write_outputs(
 /// `ReferenceSequenceFileFactory.getDefaultDictionaryForReferenceSequence`: the FASTA's extension
 /// replaced by `.dict`, and a name with no extension of that kind simply gains one.
 fn dictionary_path(output: &str) -> String {
-    // `FileExtensions.FASTA`, so `x.fasta.gz` reads `x.dict` and not `x.fasta.dict`.
-    for extension in [
-        ".fasta",
-        ".fa",
-        ".fna",
-        ".fas",
-        ".txt",
-        ".fasta.gz",
-        ".fa.gz",
-        ".fna.gz",
-        ".fas.gz",
-        ".txt.gz",
-    ] {
-        if let Some(stem) = output.strip_suffix(extension) {
-            return format!("{stem}.dict");
-        }
-    }
-    format!("{output}.dict")
+    gatk_engine::reference::dictionary_path(output)
 }
 
 pub(crate) fn write_file(path: &str, bytes: &[u8]) -> Result<(), Thrown> {
@@ -4841,7 +4830,7 @@ pub fn collect_allelic_counts(parser: &Parser) -> Outcome {
     })?;
     let mut reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(Thrown::from)?;
 
     // `ReadUtils.getSamplesFromHeader(...)`: the SM of the first read group, which is the column
     // name the table carries.
@@ -4915,7 +4904,7 @@ fn allelic_counts_table(
                         gatk_tools::sequence_dictionary::pretty_print(&reference_sequences)
                     ))
                 }
-                other => Thrown::user(format!("{other:?}")),
+                other => Thrown::from(other),
             })?;
         let Some(base) = bases.first().copied() else {
             continue;
@@ -5285,7 +5274,7 @@ pub fn left_align_and_trim_variants(parser: &Parser) -> Outcome {
     })?;
     let mut reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(Thrown::from)?;
 
     let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
         failure: Failure::User,
@@ -5510,7 +5499,7 @@ pub fn left_align_and_trim_variants(parser: &Parser) -> Outcome {
                     // compares these bases against the record's alleles.
                     bases.extend(
                         reference
-                            .query(&piece.contig, 1, length)
+                            .query_unchecked(&piece.contig, 1, length)
                             .map_err(|error| match error {
                                 gatk_engine::reference::ReferenceError::UnknownContig(contig) => {
                                     Thrown::user(format!(
@@ -5521,7 +5510,7 @@ pub fn left_align_and_trim_variants(parser: &Parser) -> Outcome {
                                         )
                                     ))
                                 }
-                                other => Thrown::user(format!("{other:?}")),
+                                other => Thrown::from(other),
                             })?,
                     );
                 }
@@ -6171,7 +6160,7 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
         if let Some(path) = argument(parser, "reference") {
             let mut reference =
                 gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&path))
-                    .map_err(|error| Thrown::user(format!("{error:?}")))?;
+                    .map_err(Thrown::from)?;
             let sequences = gatk_tools::reference_walker::dictionary(&reference).sequences;
             for interval in &intervals {
                 if let Err(gatk_engine::reference::ReferenceError::UnknownContig(contig)) =
@@ -7817,7 +7806,7 @@ pub fn validate_variants(parser: &Parser) -> Outcome {
     let mut reference = match &reference_path {
         Some(path) => Some(
             gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(path))
-                .map_err(|error| Thrown::user(format!("{error:?}")))?,
+                .map_err(Thrown::from)?,
         ),
         None => None,
     };
@@ -7927,7 +7916,7 @@ pub fn validate_variants(parser: &Parser) -> Outcome {
                                 )
                             ))
                         }
-                        other => Thrown::user(format!("{other:?}")),
+                        other => Thrown::from(other),
                     })?;
                 Some(String::from_utf8_lossy(&bases).into_owned())
             }
@@ -8025,7 +8014,7 @@ pub fn get_normal_artifact_data(parser: &Parser) -> Outcome {
     })?;
     let mut reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(Thrown::from)?;
     let normal_samples = arguments(parser, "normal-sample");
     let error_probability = scalar(parser, "error-prob")
         .and_then(|text| text.parse().ok())
@@ -8080,7 +8069,7 @@ pub fn get_normal_artifact_data(parser: &Parser) -> Outcome {
                         gatk_tools::sequence_dictionary::pretty_print(&reference_sequences)
                     ))
                 }
-                other => Thrown::user(format!("{other:?}")),
+                other => Thrown::from(other),
             })?;
         let Some(base) = bases.first().copied() else {
             continue;
@@ -8127,7 +8116,7 @@ pub fn collect_f1r2_counts(parser: &Parser) -> Outcome {
     })?;
     let mut reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(Thrown::from)?;
     let args = f1r2::Args {
         min_median_map_qual: number_or(parser, "f1r2-median-mq", 50),
         min_base_quality: number_or(parser, "f1r2-min-bq", 20),
@@ -8223,7 +8212,7 @@ pub fn collect_f1r2_counts(parser: &Parser) -> Outcome {
         } else {
             let bases = reference
                 .query(&one.context.contig, start, end)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?;
+                .map_err(Thrown::from)?;
             Some(String::from_utf8_lossy(&bases).to_ascii_uppercase())
         };
         collector.process(&elements, kmer.as_deref());
@@ -9282,7 +9271,7 @@ pub fn compose_str_table_file(parser: &Parser) -> Outcome {
     let _ = resolve_read_filters(parser, "ComposeSTRTableFile")?;
     let mut reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(Thrown::from)?;
     // `getBestAvailableSequenceDictionary`: the master one, else the reference's own `.dict`.
     let dictionary = match master_dictionary(parser)? {
         Some(master) => master,
@@ -9293,8 +9282,8 @@ pub fn compose_str_table_file(parser: &Parser) -> Outcome {
     let mut contigs: Vec<(String, Vec<u8>)> = Vec::new();
     for sequence in &dictionary.sequences {
         let bases = reference
-            .query(&sequence.name, 1, sequence.length)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .query_unchecked(&sequence.name, 1, sequence.length)
+            .map_err(Thrown::from)?;
         contigs.push((sequence.name.clone(), bases));
     }
     // `sortAndMergeIntervals(..., IntervalMergingRule.ALL)`: overlapping and adjacent intervals
@@ -10522,7 +10511,7 @@ pub fn cram_issue_8768_detector(parser: &Parser) -> Outcome {
 
     let mut reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(Thrown::from)?;
     let mut contig_bases: std::collections::HashMap<i32, Vec<u8>> =
         std::collections::HashMap::new();
 
@@ -10574,7 +10563,7 @@ pub fn cram_issue_8768_detector(parser: &Parser) -> Outcome {
                 .iter()
                 .find(|(contig, _)| contig == &name)
                 .map_or(0, |(_, length)| *length as i32);
-            let fetched = reference.query(&name, 1, length).map_err(|_| {
+            let fetched = reference.query_unchecked(&name, 1, length).map_err(|_| {
                 Thrown::non_user(
                     "java.lang.IllegalArgumentException",
                     format!("Failure getting reference bases for sequence {name}"),
@@ -10748,7 +10737,7 @@ pub fn fasta_alternate_reference_maker(parser: &Parser) -> Outcome {
 
     let mut source =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(Thrown::from)?;
 
     let master = master_dictionary(parser)?;
     let own = gatk_tools::reference_walker::dictionary(&source);
@@ -11888,7 +11877,7 @@ pub fn flow_feature_mapper(parser: &Parser) -> Outcome {
     let mut reference = match argument(parser, "reference") {
         Some(path) => Some(
             gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&path))
-                .map_err(|error| Thrown::user(format!("{error:?}")))?,
+                .map_err(Thrown::from)?,
         ),
         None => None,
     };
@@ -11905,7 +11894,7 @@ pub fn flow_feature_mapper(parser: &Parser) -> Outcome {
         let bases = match reference.as_mut() {
             Some(reference) => reference
                 .query(&contig, read.alignment_start, end)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?,
+                .map_err(Thrown::from)?,
             None => Vec::new(),
         };
         entries.push(mapper::ReadWithReference {
@@ -12581,7 +12570,7 @@ fn ground_truth_scorer_traverse(
     let mut reference = match argument(parser, "reference") {
         Some(path) => Some(
             gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&path))
-                .map_err(|error| Thrown::user(format!("{error:?}")))?,
+                .map_err(Thrown::from)?,
         ),
         None => None,
     };
@@ -12655,7 +12644,7 @@ fn ground_truth_scorer_traverse(
         let window = match reference.as_mut() {
             Some(reference) => reference
                 .query(&contig, window_start, window_end)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?,
+                .map_err(Thrown::from)?,
             None => Vec::new(),
         };
 
@@ -12892,7 +12881,7 @@ pub fn left_align_indels(parser: &Parser) -> Outcome {
     })?;
     let mut reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(Thrown::from)?;
 
     let filter = read_filter(parser, &filters, &header)?;
     let command_line = crate::command_line::expanded("LeftAlignIndels", parser);
@@ -12992,7 +12981,7 @@ pub fn read_anonymizer(parser: &Parser) -> Outcome {
     })?;
     let mut reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(Thrown::from)?;
 
     let filter = read_filter(parser, &filters, &header)?;
     let command_line = crate::command_line::expanded("ReadAnonymizer", parser);
@@ -13285,7 +13274,7 @@ pub fn split_n_cigar_reads(parser: &Parser) -> Outcome {
     })?;
     let mut reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(Thrown::from)?;
 
     let filter = read_filter(parser, &filters, &header)?;
     let command_line = crate::command_line::expanded("SplitNCigarReads", parser);
@@ -13375,7 +13364,7 @@ pub fn methylation_type_caller(parser: &Parser) -> Outcome {
     })?;
     let mut reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(Thrown::from)?;
 
     let mut default_lines = Vec::new();
     if flag(parser, "add-output-vcf-command-line") {
@@ -13636,7 +13625,7 @@ pub(crate) fn recalibration_table_over(
     })?;
     let mut reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(Thrown::from)?;
     let dictionary = gatk_tools::reference_walker::dictionary(&reference);
 
     let sites_paths = arguments(parser, "known-sites");
@@ -13671,11 +13660,13 @@ pub(crate) fn recalibration_table_over(
                         gatk_engine::reads::ReadsError::ContigNotInDictionary(wanted.to_string()),
                     )
                 })?;
-            reference.query(wanted, 1, length).map_err(|error| {
-                gatk_tools::base_recalibrator::BaseRecalibratorError::Reads(
-                    gatk_engine::reads::ReadsError::Malformed(format!("{error:?}")),
-                )
-            })
+            reference
+                .query_unchecked(wanted, 1, length)
+                .map_err(|error| {
+                    gatk_tools::base_recalibrator::BaseRecalibratorError::Reads(
+                        gatk_engine::reads::ReadsError::Malformed(format!("{error:?}")),
+                    )
+                })
         };
 
     let arguments_for_engine = gatk_engine::base_recalibration_engine::EngineArguments {
@@ -13759,7 +13750,7 @@ pub fn gtf_to_bed(parser: &Parser) -> Outcome {
         {
             let mut reference =
                 gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&path))
-                    .map_err(|error| Thrown::user(format!("{error:?}")))?;
+                    .map_err(Thrown::from)?;
             let theirs = gatk_tools::reference_walker::dictionary(&reference);
             validate_against_master(&master, "reference", &theirs.sequences)?;
             let _ = &mut reference;
@@ -14139,7 +14130,7 @@ pub fn annotate_intervals(parser: &Parser) -> Outcome {
     })?;
     let mut source =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(Thrown::from)?;
 
     // ONE dictionary here, unlike `PreprocessIntervals`: `getBestAvailableSequenceDictionary`
     // answers both questions, so a `--sequence-dictionary` resolves the intervals AND is written
@@ -14179,7 +14170,7 @@ pub fn annotate_intervals(parser: &Parser) -> Outcome {
     for interval in &intervals {
         let bases = source
             .query(&interval.contig, interval.start, interval.end)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(Thrown::from)?;
         text.push_str(&gatk_tools::annotate_intervals::row(
             &interval.contig,
             interval.start,
@@ -14226,7 +14217,7 @@ pub fn callable_loci(parser: &Parser) -> Outcome {
     })?;
     let mut reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(Thrown::from)?;
     let known = gatk_tools::reference_walker::dictionary(&reference);
 
     // `onTraversalStart`'s own check, on the DISTINCT samples in read-group order.
@@ -14254,8 +14245,8 @@ pub fn callable_loci(parser: &Parser) -> Outcome {
     let mut bases: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
     for (name, length) in reference.sequences().to_vec() {
         let contig = reference
-            .query(&name, 1, length as i32)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .query_unchecked(&name, 1, length as i32)
+            .map_err(Thrown::from)?;
         bases.insert(name, contig);
     }
     // `getTraversalIntervals()`: the user's intervals, or every interval of the reference.
@@ -14383,7 +14374,7 @@ pub fn shift_fasta(parser: &Parser) -> Outcome {
     missing_fai_refusal(&reference_path)?;
     let mut reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(Thrown::from)?;
     let theirs = gatk_tools::reference_walker::dictionary(&reference);
     // `initializeIntervals` runs BEFORE `validateSequenceDictionaries`, so an interval that the best
     // available dictionary does not carry is refused before the two dictionaries are compared at
@@ -14447,6 +14438,9 @@ fn shift_error(error: gatk_tools::shift_fasta::ShiftError) -> Thrown {
         // four empty files.
         gatk_tools::shift_fasta::ShiftError::Writer(_) => {
             Thrown::non_user(error.java_class(), error.message())
+        }
+        gatk_tools::shift_fasta::ShiftError::Reference(reference) => {
+            Thrown::from(reference.clone())
         }
         // The tool's own two, whose banner the handler prints at two.
         _ => Thrown {
@@ -15299,7 +15293,7 @@ pub fn combine_gvcfs(parser: &Parser) -> Outcome {
 
     let mut reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(Thrown::from)?;
     let contigs: Vec<String> = match master_dictionary(parser)? {
         Some(master) => master
             .sequences
@@ -15529,7 +15523,7 @@ pub fn reblock_gvcf(parser: &Parser) -> Outcome {
     let keep = variant_output_filter(parser, intervals.as_deref())?;
     let mut reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(Thrown::from)?;
 
     // `MultiVariantDataSource.getMergedHeader`.
     let merged_lines: Vec<HeaderLine> = driving.header_lines();
@@ -16301,7 +16295,7 @@ fn variant_eval_report(
     )?;
     let mut reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(Thrown::from)?;
 
     // `getTraversalIntervals`: the user's, or every contig of the reference.
     let traversal: Vec<(String, i64, i64)> = match &intervals {
@@ -16859,7 +16853,7 @@ pub fn variant_annotator(parser: &Parser) -> Outcome {
     let mut reference = match argument(parser, "reference") {
         Some(path) => Some(
             gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&path))
-                .map_err(|error| Thrown::user(format!("{error:?}")))?,
+                .map_err(Thrown::from)?,
         ),
         None => None,
     };
@@ -17081,7 +17075,7 @@ pub fn variant_annotator(parser: &Parser) -> Outcome {
             let end = (vc.stop + 100).min(length.max(1));
             let bases = reference
                 .query(&vc.contig, start as i32, end as i32)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?;
+                .map_err(Thrown::from)?;
             window = Some((start, bases));
         }
 
@@ -17323,7 +17317,7 @@ pub fn genotype_gvcfs(parser: &Parser) -> Outcome {
 
     let mut reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(Thrown::from)?;
 
     // `setupVCFWriter`.
     let input_header = VcfHeader {
@@ -18257,7 +18251,7 @@ fn rebuild_contig_lines(
         Some(path) => {
             let source =
                 gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(path))
-                    .map_err(|error| Thrown::user(format!("{error:?}")))?;
+                    .map_err(Thrown::from)?;
             gatk_tools::reference_walker::dictionary(&source)
                 .sequences
                 .iter()
@@ -21340,7 +21334,7 @@ pub fn ase_read_counter(parser: &Parser) -> Outcome {
     let mut reference = match argument(parser, "reference") {
         Some(path) => Some(
             gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&path))
-                .map_err(|error| Thrown::user(format!("{error:?}")))?,
+                .map_err(Thrown::from)?,
         ),
         None => None,
     };
@@ -23532,7 +23526,7 @@ impl<'p> SvClusterWalker<'p> {
         let reference = gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(
             &reference_path,
         ))
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        .map_err(Thrown::from)?;
         let sequences: Vec<(String, i32)> = dictionary
             .sequences
             .iter()
@@ -25496,12 +25490,12 @@ pub fn analyze_saturation_mutagenesis(parser: &Parser) -> Outcome {
     let coordinate_sorted = header.attributes.get("SO") == Some("coordinate");
     let mut reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(Thrown::from)?;
     let contigs = reference.sequences().len();
     let bases = match reference.sequences().first().cloned() {
         Some((name, length)) if contigs == 1 => reference
             .query(&name, 1, length as i32)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?,
+            .map_err(Thrown::from)?,
         _ => Vec::new(),
     };
     let mut run = asm::Run::start(settings, coordinate_sorted, contigs, &bases).map_err(thrown)?;
@@ -26288,7 +26282,7 @@ pub fn structural_variant_discoverer(parser: &Parser) -> Outcome {
     // `ReferenceContext.getBases(window)`: trimmed to the contig, then queried.
     let mut reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(Thrown::from)?;
     let mut bases = |window: &Interval| -> Result<Vec<u8>, SvError> {
         let length = reference
             .sequence_length(&window.contig)

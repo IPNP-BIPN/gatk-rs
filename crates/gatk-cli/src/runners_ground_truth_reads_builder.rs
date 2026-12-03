@@ -268,7 +268,7 @@ pub fn ground_truth_reads_builder(parser: &Parser) -> Outcome {
     let output = required("output-csv")?;
     let open = |path: &str| {
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))
+            .map_err(Thrown::from)
     };
     let mut maternal_reference = open(&required("maternal-ref")?)?;
     let mut paternal_reference = open(&required("paternal-ref")?)?;
@@ -349,20 +349,17 @@ fn ground_truth_reads_builder_traverse(
     let mut reference = match argument(parser, "reference") {
         Some(path) => Some(
             gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&path))
-                .map_err(|error| Thrown::user(format!("{error:?}")))?,
+                .map_err(Thrown::from)?,
         ),
         None => None,
     };
     let reads = gatk_tools::read_walker::traverse(source, intervals, filter)
         .map_err(reads_traversal_error)?;
-    let query = |source: &mut gatk_engine::reference::ReferenceFileSource,
-                 contig: &str,
-                 start: i32,
-                 end: i32| {
-        source
-            .query(contig, start, end)
-            .map_err(|error| Thrown::user(format!("{error:?}")))
-    };
+    let query =
+        |source: &mut gatk_engine::reference::ReferenceFileSource,
+         contig: &str,
+         start: i32,
+         end: i32| { source.query(contig, start, end).map_err(Thrown::from) };
     let mut count = 0i32;
     for read in &reads {
         if max_output_reads != 0 && count >= max_output_reads {

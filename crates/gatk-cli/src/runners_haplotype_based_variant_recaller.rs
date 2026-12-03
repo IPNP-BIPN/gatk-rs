@@ -66,7 +66,7 @@ pub fn haplotype_based_variant_recaller(parser: &Parser) -> Outcome {
     };
     let mut reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(Thrown::from)?;
     let output = scalar(parser, "matrix-file-csv").unwrap_or_default();
     write_file(&output, b"")?;
     let alleles_path = scalar(parser, "alleles-file-vcf").unwrap_or_default();
@@ -200,7 +200,7 @@ pub fn haplotype_based_variant_recaller(parser: &Parser) -> Outcome {
             };
             let ref_bases = reference
                 .query(&span.contig, span.start, span.end)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?;
+                .map_err(Thrown::from)?;
 
             // The reads that contain the variant, filtered, then clipped to the span.
             let candidates = source

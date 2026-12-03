@@ -707,7 +707,7 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
     let mut reference = match argument(parser, "reference") {
         Some(path) => Some(
             gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&path))
-                .map_err(|error| Thrown::user(format!("{error:?}")))?,
+                .map_err(Thrown::from)?,
         ),
         None => None,
     };
@@ -755,8 +755,8 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
     if let Some(source) = reference.as_mut() {
         for (name, length) in source.sequences().to_vec() {
             let contig = source
-                .query(&name, 1, length as i32)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?;
+                .query_unchecked(&name, 1, length as i32)
+                .map_err(Thrown::from)?;
             bases.insert(name, contig);
         }
     }
@@ -2909,12 +2909,12 @@ pub fn find_bad_genomic_kmers_spark(parser: &Parser) -> Outcome {
     let reference_path = argument(parser, "reference").expect("the dictionary came from it");
     let mut reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(Thrown::from)?;
     let mut chunks = Vec::new();
     for sequence in &dictionary.sequences {
         let bases = reference
-            .query(&sequence.name, 1, sequence.length)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .query_unchecked(&sequence.name, 1, sequence.length)
+            .map_err(Thrown::from)?;
         kmers::chunk_contig(&bases, k, &mut chunks);
     }
     if k < 0 {
@@ -3048,7 +3048,7 @@ pub fn collect_allelic_counts_spark(parser: &Parser) -> Outcome {
     })?;
     let mut reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(Thrown::from)?;
 
     let filter = read_filter(parser, &filters, &header)?;
     let records = gatk_tools::read_walker::traverse(&source, &intervals, &filter)

@@ -137,7 +137,7 @@ pub(super) fn genomicsdb_startup(
         });
     let mut source =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(Thrown::from)?;
     let mut bases = ReferenceBases(&mut source);
     let mut records = String::new();
     let mut query = |array, begin, end, records: &mut String| {

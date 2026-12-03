@@ -654,7 +654,7 @@ pub fn joint_germline_cnv_segmentation(parser: &Parser) -> Outcome {
     };
     let reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(Thrown::from)?;
     let sequences: Vec<(String, i32)> = dictionary
         .sequences
         .iter()

@@ -1053,7 +1053,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
     })?;
     let mut reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(Thrown::from)?;
 
     // `getAllIntervalsForReference` over the reads' dictionary when no `-L` was given.
     let has_user_intervals = !intervals.is_empty() || source.traverses_unmapped();
@@ -1450,7 +1450,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
             .map(|(_, length)| *length as i32)
             .ok_or_else(|| format!("contig {contig} is not in the reference"))?;
         reference
-            .query(contig, 1, length)
+            .query_unchecked(contig, 1, length)
             .map_err(|error| format!("{error:?}"))
     };
     let mut random = gatk_random();
