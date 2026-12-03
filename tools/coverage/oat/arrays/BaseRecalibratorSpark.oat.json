@@ -97,7 +97,7 @@
   {"add": ["--default-base-qualities=0"], "against": 0, "argument": "--default-base-qualities", "class": "probe", "remove": ["--default-base-qualities"], "row": 28, "value": "0"},
   {"add": ["--reference=/work/fixtures/other.fasta"], "against": 0, "argument": "--reference", "class": "fixture", "remove": ["--reference"], "row": 29, "value": "/work/fixtures/other.fasta"},
   {"add": ["--input=/work/fixtures/groups.bam"], "against": 0, "argument": "--input", "class": "fixture", "remove": ["--input"], "row": 30, "value": "/work/fixtures/groups.bam"},
-  {"add": ["--input=/work/fixtures/groups.bam"], "against": 0, "argument": "--input", "class": "one-more", "remove": [], "row": 31, "value": "/work/fixtures/groups.bam"},
+  {"add": ["--input=/work/fixtures/groups.bam", "--read-index=/work/fixtures/groups.bai"], "against": 0, "argument": "--input", "class": "one-more", "remove": [], "row": 31, "value": "/work/fixtures/groups.bam"},
   {"add": ["--read-validation-stringency=LENIENT"], "against": 0, "argument": "--read-validation-stringency", "class": "enum", "remove": ["--read-validation-stringency"], "row": 32, "value": "LENIENT"},
   {"add": ["--read-validation-stringency=SILENT"], "against": 0, "argument": "--read-validation-stringency", "class": "enum", "remove": ["--read-validation-stringency"], "row": 33, "value": "SILENT"},
   {"add": ["--read-index=/work/fixtures/groups.bai"], "against": 0, "argument": "--read-index", "class": "fixture", "remove": ["--read-index"], "row": 34, "value": "/work/fixtures/groups.bai"},

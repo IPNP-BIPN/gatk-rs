@@ -70,7 +70,7 @@
   {"add": ["--pf-reads-only=false"], "against": 0, "argument": "--pf-reads-only", "class": "flag", "remove": ["--pf-reads-only"], "row": 3, "value": "false"},
   {"add": ["--reference=/work/fixtures/other.fasta"], "against": 0, "argument": "--reference", "class": "fixture", "remove": ["--reference"], "row": 4, "value": "/work/fixtures/other.fasta"},
   {"add": ["--input=/work/fixtures/reads2.bam"], "against": 0, "argument": "--input", "class": "fixture", "remove": ["--input"], "row": 5, "value": "/work/fixtures/reads2.bam"},
-  {"add": ["--input=/work/fixtures/reads2.bam"], "against": 0, "argument": "--input", "class": "one-more", "remove": [], "row": 6, "value": "/work/fixtures/reads2.bam"},
+  {"add": ["--input=/work/fixtures/reads2.bam", "--read-index=/work/fixtures/reads2.bai"], "against": 0, "argument": "--input", "class": "one-more", "remove": [], "row": 6, "value": "/work/fixtures/reads2.bam"},
   {"add": ["--read-validation-stringency=STRICT"], "against": 0, "argument": "--read-validation-stringency", "class": "enum", "remove": ["--read-validation-stringency"], "row": 7, "value": "STRICT"},
   {"add": ["--read-validation-stringency=SILENT"], "against": 0, "argument": "--read-validation-stringency", "class": "enum", "remove": ["--read-validation-stringency"], "row": 8, "value": "SILENT"},
   {"add": ["--read-index=/work/fixtures/reads.bai"], "against": 0, "argument": "--read-index", "class": "fixture", "remove": ["--read-index"], "row": 9, "value": "/work/fixtures/reads.bai"},

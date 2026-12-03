@@ -193,7 +193,7 @@
   {"add": ["--interval-exclusion-padding=1"], "against": 0, "argument": "--interval-exclusion-padding", "class": "probe", "remove": ["--interval-exclusion-padding"], "row": 96, "value": "1"},
   {"add": ["--interval-merging-rule=OVERLAPPING_ONLY"], "against": 0, "argument": "--interval-merging-rule", "class": "enum", "remove": ["--interval-merging-rule"], "row": 97, "value": "OVERLAPPING_ONLY"},
   {"add": ["--input=/work/fixtures/mutect_tn.bam"], "against": 0, "argument": "--input", "class": "fixture", "remove": ["--input"], "row": 98, "value": "/work/fixtures/mutect_tn.bam"},
-  {"add": ["--input=/work/fixtures/mutect_tn.bam"], "against": 0, "argument": "--input", "class": "one-more", "remove": [], "row": 99, "value": "/work/fixtures/mutect_tn.bam"},
+  {"add": ["--input=/work/fixtures/mutect_tn.bam", "--read-index=/work/fixtures/mutect_tn.bai"], "against": 0, "argument": "--input", "class": "one-more", "remove": [], "row": 99, "value": "/work/fixtures/mutect_tn.bam"},
   {"add": ["--read-validation-stringency=LENIENT"], "against": 0, "argument": "--read-validation-stringency", "class": "enum", "remove": ["--read-validation-stringency"], "row": 100, "value": "LENIENT"},
   {"add": ["--read-validation-stringency=SILENT"], "against": 0, "argument": "--read-validation-stringency", "class": "enum", "remove": ["--read-validation-stringency"], "row": 101, "value": "SILENT"},
   {"add": ["--read-index=/work/fixtures/mutect_tn.bai"], "against": 0, "argument": "--read-index", "class": "fixture", "remove": ["--read-index"], "row": 102, "value": "/work/fixtures/mutect_tn.bai"},

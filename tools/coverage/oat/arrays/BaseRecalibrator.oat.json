@@ -108,7 +108,7 @@
   {"add": ["--interval-exclusion-padding=1"], "against": 0, "argument": "--interval-exclusion-padding", "class": "probe", "remove": ["--interval-exclusion-padding"], "row": 40, "value": "1"},
   {"add": ["--interval-merging-rule=OVERLAPPING_ONLY"], "against": 0, "argument": "--interval-merging-rule", "class": "enum", "remove": ["--interval-merging-rule"], "row": 41, "value": "OVERLAPPING_ONLY"},
   {"add": ["--input=/work/fixtures/groups.bam"], "against": 0, "argument": "--input", "class": "fixture", "remove": ["--input"], "row": 42, "value": "/work/fixtures/groups.bam"},
-  {"add": ["--input=/work/fixtures/groups.bam"], "against": 0, "argument": "--input", "class": "one-more", "remove": [], "row": 43, "value": "/work/fixtures/groups.bam"},
+  {"add": ["--input=/work/fixtures/groups.bam", "--read-index=/work/fixtures/groups.bai"], "against": 0, "argument": "--input", "class": "one-more", "remove": [], "row": 43, "value": "/work/fixtures/groups.bam"},
   {"add": ["--read-validation-stringency=LENIENT"], "against": 0, "argument": "--read-validation-stringency", "class": "enum", "remove": ["--read-validation-stringency"], "row": 44, "value": "LENIENT"},
   {"add": ["--read-validation-stringency=SILENT"], "against": 0, "argument": "--read-validation-stringency", "class": "enum", "remove": ["--read-validation-stringency"], "row": 45, "value": "SILENT"},
   {"add": ["--read-index=/work/fixtures/groups.bai"], "against": 0, "argument": "--read-index", "class": "fixture", "remove": ["--read-index"], "row": 46, "value": "/work/fixtures/groups.bai"},

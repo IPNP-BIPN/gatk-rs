@@ -101,7 +101,7 @@
   {"add": ["--interval-exclusion-padding=1"], "against": 0, "argument": "--interval-exclusion-padding", "class": "probe", "remove": ["--interval-exclusion-padding"], "row": 31, "value": "1"},
   {"add": ["--interval-merging-rule=ALL"], "against": 0, "argument": "--interval-merging-rule", "class": "enum", "remove": ["--interval-merging-rule"], "row": 32, "value": "ALL"},
   {"add": ["--input=/work/fixtures/reads2.bam"], "against": 0, "argument": "--input", "class": "fixture", "remove": ["--input"], "row": 33, "value": "/work/fixtures/reads2.bam"},
-  {"add": ["--input=/work/fixtures/reads2.bam"], "against": 0, "argument": "--input", "class": "one-more", "remove": [], "row": 34, "value": "/work/fixtures/reads2.bam"},
+  {"add": ["--input=/work/fixtures/reads2.bam", "--read-index=/work/fixtures/reads2.bai"], "against": 0, "argument": "--input", "class": "one-more", "remove": [], "row": 34, "value": "/work/fixtures/reads2.bam"},
   {"add": ["--read-validation-stringency=LENIENT"], "against": 0, "argument": "--read-validation-stringency", "class": "enum", "remove": ["--read-validation-stringency"], "row": 35, "value": "LENIENT"},
   {"add": ["--read-validation-stringency=SILENT"], "against": 0, "argument": "--read-validation-stringency", "class": "enum", "remove": ["--read-validation-stringency"], "row": 36, "value": "SILENT"},
   {"add": ["--read-index=/work/fixtures/reads2.bai"], "against": 0, "argument": "--read-index", "class": "fixture", "remove": ["--read-index"], "row": 37, "value": "/work/fixtures/reads2.bai"},

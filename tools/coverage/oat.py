@@ -220,6 +220,11 @@ def generate(tool, base, decls, enums, owners, raw_fixtures):
     for pair in base:
         given[name_of(pair)].append(pair.partition("=")[2])
     filters_on = set(given.get("--read-filter", []))
+    indexed = any(v != UNSET for v in given.get("--read-index", []))
+    # The indices the corpus is known to hold: every --read-index value fixtures.json names.
+    indices = set(raw_fixtures.get("values", {}).get("--read-index", []))
+    for entry in raw_fixtures.get("per_tool", {}).values():
+        indices.update(entry.get("--read-index", []))
 
     rows = [{"row": 0, "argument": None, "class": "base", "value": None, "remove": [], "add": [],
              "against": 0}]
@@ -283,7 +288,13 @@ def generate(tool, base, decls, enums, owners, raw_fixtures):
         if defn["collection"] and current and name not in whole:
             more = next((v for c, v in chosen if v not in current and v != UNSET), None)
             if more is not None:
-                add_row(defn, "one-more", more, [], [f"{name}={more}"])
+                add = [f"{name}={more}"]
+                # GATK pairs each --read-index with an --input by position: one more input
+                # without its own index would be refused on the count, whatever the input.
+                index = f"{more.rsplit('.', 1)[0]}.bai"
+                if name == "--input" and indexed and index in indices:
+                    add.append(f"--read-index={index}")
+                add_row(defn, "one-more", more, [], add)
         if owner and owner not in filters_on:
             # Alone, a filter's argument can only be refused or ignored; with its filter on it can
             # act, and its effect is measured against the filter on by itself.
@@ -654,6 +665,14 @@ def self_test():
     header = "x\n## htsjdk.samtools.metrics.StringHeader\n# T --a 1\n## htsjdk.samtools.metrics.StringHeader\n# Started on: s\n"
     assert effect_view(header) == effect_view(header.replace("--a 1", "--a 2"))
     assert "Started on: s" in effect_view(header)
+    # One more --input brings its own index when the base pairs inputs with indices.
+    inputs = dict(bounded, name="--input", collection=True, type="GATKPath", default="[]",
+                  min="-Infinity")
+    raw = {"values": {"--input": ["/f/a.bam", "/f/b.bam"], "--read-index": ["/f/a.bai", "/f/b.bai"]},
+           "per_tool": {}}
+    oat = generate("T", ["--input=/f/a.bam", "--read-index=/f/a.bai"], [inputs], {}, {}, raw)
+    more = [r for r in oat["rows"] if r["class"] == "one-more"]
+    assert [r["add"] for r in more] == [["--input=/f/b.bam", "--read-index=/f/b.bai"]], oat["rows"]
 
     # Effect is against each row's own `against`, and falls back to the base when that was refused.
     sweep = {"definitions": 3, "unverifiable": {}, "rows": [

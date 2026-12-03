@@ -72,7 +72,7 @@
   {"add": ["--variantShardSize=10001"], "against": 0, "argument": "--variantShardSize", "class": "probe", "remove": ["--variantShardSize"], "row": 5, "value": "10001"},
   {"add": ["--shuffle=true"], "against": 0, "argument": "--shuffle", "class": "flag", "remove": ["--shuffle"], "row": 6, "value": "true"},
   {"add": ["--input=/work/fixtures/reads.bam"], "against": 0, "argument": "--input", "class": "fixture", "remove": ["--input"], "row": 7, "value": "/work/fixtures/reads.bam"},
-  {"add": ["--input=/work/fixtures/reads.bam"], "against": 0, "argument": "--input", "class": "one-more", "remove": [], "row": 8, "value": "/work/fixtures/reads.bam"},
+  {"add": ["--input=/work/fixtures/reads.bam", "--read-index=/work/fixtures/reads.bai"], "against": 0, "argument": "--input", "class": "one-more", "remove": [], "row": 8, "value": "/work/fixtures/reads.bam"},
   {"add": ["--read-validation-stringency=LENIENT"], "against": 0, "argument": "--read-validation-stringency", "class": "enum", "remove": ["--read-validation-stringency"], "row": 9, "value": "LENIENT"},
   {"add": ["--read-validation-stringency=SILENT"], "against": 0, "argument": "--read-validation-stringency", "class": "enum", "remove": ["--read-validation-stringency"], "row": 10, "value": "SILENT"},
   {"add": ["--read-index=/work/fixtures/reads.bai"], "against": 0, "argument": "--read-index", "class": "fixture", "remove": ["--read-index"], "row": 11, "value": "/work/fixtures/reads.bai"},

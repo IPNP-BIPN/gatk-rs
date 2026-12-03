@@ -73,7 +73,7 @@
   {"add": ["--output=<unset>"], "against": 0, "argument": "--output", "class": "fixture", "expect": "fixtures.json constraint: The tool refuses one output without the other, which the golden measures.", "remove": ["--output"], "row": 4, "value": "<unset>"},
   {"add": ["--output2=<unset>"], "against": 0, "argument": "--output2", "class": "fixture", "expect": "fixtures.json constraint: The tool refuses one output without the other, which the golden measures.", "remove": ["--output2"], "row": 5, "value": "<unset>"},
   {"add": ["--input=/work/fixtures/dup_marks.bam"], "against": 0, "argument": "--input", "class": "fixture", "remove": ["--input"], "row": 6, "value": "/work/fixtures/dup_marks.bam"},
-  {"add": ["--input=/work/fixtures/dup_marks.bam"], "against": 0, "argument": "--input", "class": "one-more", "remove": [], "row": 7, "value": "/work/fixtures/dup_marks.bam"},
+  {"add": ["--input=/work/fixtures/dup_marks.bam", "--read-index=/work/fixtures/dup_marks.bai"], "against": 0, "argument": "--input", "class": "one-more", "remove": [], "row": 7, "value": "/work/fixtures/dup_marks.bam"},
   {"add": ["--read-validation-stringency=STRICT"], "against": 0, "argument": "--read-validation-stringency", "class": "enum", "remove": ["--read-validation-stringency"], "row": 8, "value": "STRICT"},
   {"add": ["--read-validation-stringency=SILENT"], "against": 0, "argument": "--read-validation-stringency", "class": "enum", "remove": ["--read-validation-stringency"], "row": 9, "value": "SILENT"},
   {"add": ["--read-index=/work/fixtures/dup_a.bai"], "against": 0, "argument": "--read-index", "class": "fixture", "remove": ["--read-index"], "row": 10, "value": "/work/fixtures/dup_a.bai"},
