@@ -112,8 +112,10 @@ def render(rows, sites, picard, witnessed, fragment, sweep_name):
         f"`crates/`: {mapped} mapped to a tool and an argument, {tool_only} to a tool alone, "
         f"{len(sites) - mapped - tool_only} to neither (a helper several tools share, or a "
         f"message built elsewhere). {refused} definitions are named by a mapped site; that "
-        "overlaps the classes above. The mapping reads the code, it does not run it: see "
-        "[Port refusals](#port-refusals).",
+        "overlaps the classes above, and understates: a refusal reached through a shared helper, "
+        "such as an unported read filter named by `--read-filter` (and with it that filter's "
+        "own arguments), is mapped to its tools and to no argument. The mapping reads the code, "
+        "it does not run it: see [Port refusals](#port-refusals).",
         "",
         f"**Not visible from here.** {len(picard)} Picard tools are ported by picard-rs, with "
         f"{picard_args:,} arguments in the inventory. Their arrays, corpora and declarations live "

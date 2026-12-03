@@ -56,7 +56,7 @@ PICARD_DISPATCH = REPO / "crates" / "gatk-cli" / "src" / "picard.rs"
 CLASSES = {
     "varied-t3": "varied in a t=3 array (and its t=2 array)",
     "varied-t2": "varied in a t=2 array",
-    "held-default": "held at its default: never on a command line",
+    "held-default": "held at its default (or at a fixture value that is no value): never on a command line",
     "held-fixture": "held at one fixture value: on every row, never varied",
     "held-out": "held out for this tool by fixtures.json",
     "no-domain": "no domain: nothing to vary it over",
@@ -66,6 +66,8 @@ CLASSES = {
     "not-declared": "in an array, but not among the parser's declarations",
 }
 UNSET = "<unset>"
+# Fixture values that mean "not on the command line" (run_array.ABSENT, and the arrays' <unset>).
+ABSENT = {"None", "null", "[]", "", UNSET}
 
 
 def declarations():
@@ -143,6 +145,9 @@ def classify_tool(tool, decls, t2, t3, raw_fixtures):
             e = excluded[name]
             if e["source"] == "default":
                 cls, detail = "held-default", f"default {e['held_at']}"
+            elif e["source"] == "fixture" and str(e["held_at"]) in ABSENT:
+                # run_array.row_arguments drops such a value: the row never carries the argument.
+                cls, detail = "held-default", f"its one fixture value is {e['held_at']}, never given"
             elif e["source"] == "fixture":
                 cls, detail = "held-fixture", f"held at {e['held_at']}"
             elif name in exclude:
@@ -308,11 +313,12 @@ def summary(rows, sites, picard):
 def self_test():
     """Classification and site attribution, on hand-made inputs."""
     decls = {name: {"hidden": name == "--h", "advanced": False, "plugin": None, "type": "int"}
-             for name in ("--a", "--b", "--c", "--d", "--e", "--f", "--g", "--h", "--i")}
+             for name in ("--a", "--b", "--c", "--d", "--e", "--f", "--g", "--h", "--i", "--j")}
     t2 = {"array": [{"arguments": ["--a=1", "--b=x", "--z=1"]}, {"arguments": ["--a=2", "--b=x"]}],
           "excluded": [
               {"argument": "--c", "source": "default", "held_at": "0", "reason": "only one value available (default)"},
               {"argument": "--d", "source": "fixture", "held_at": "/f", "reason": "only one value available (fixture)"},
+              {"argument": "--j", "source": "fixture", "held_at": "<unset>", "reason": "only one value available (fixture)"},
               {"argument": "--e", "source": "none", "held_at": None, "reason": "excluded by the repository: no value is declared for this tool"},
               {"argument": "--f", "source": "none", "held_at": None, "reason": "excluded by the repository: log"},
               {"argument": "--g", "source": "none", "held_at": None, "reason": "free-form string with no default: a fixture must supply the values"},
@@ -324,6 +330,7 @@ def self_test():
     assert got["--a"] == ("varied-t2", "2 values"), got
     assert got["--b"][0] == "varied-t3", got
     assert got["--c"] == ("held-default", "default 0") and got["--d"][0] == "held-fixture", got
+    assert got["--j"][0] == "held-default", "a fixture of <unset> is never on a command line"
     assert got["--e"] == ("held-out", "The --e argument is held out because of x."), got
     assert got["--f"] == ("global-exclude", "--f: log"), got
     assert got["--g"] == ("no-domain", "free-form string with no default"), got
