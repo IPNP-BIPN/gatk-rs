@@ -38,9 +38,7 @@
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 
-use crate::base_utils::{
-    base_index_to_simple_base, simple_base_to_base_index, simple_reverse_complement,
-};
+use crate::base_utils::{base_index_to_simple_base, simple_base_to_base_index, simple_complement};
 use crate::clipping::{clip_low_qual_ends, ClipError, ClippingRepresentation};
 use crate::read;
 use crate::read_group;
@@ -342,6 +340,17 @@ impl ReadGroupCovariate {
         self.key_for_read_group(value)
     }
 
+    /// The key [`ReadGroupCovariate::record_values`] writes at every position, and its refusal.
+    pub fn key_for_read(
+        &self,
+        record: &BamRecord,
+        header: &SamHeader,
+    ) -> Result<i32, CovariateError> {
+        let group =
+            read_group::resolve(record, header).ok_or(CovariateError::NoReadGroupInHeader)?;
+        Ok(self.key_for_read_group(&ReadGroupCovariate::read_group_identifier(group)))
+    }
+
     pub fn maximum_key_value(&self) -> i32 {
         self.lookup.len() as i32 - 1
     }
@@ -389,6 +398,13 @@ impl QualityScoreCovariate {
     pub fn maximum_key_value(&self) -> i32 {
         MAX_SAM_QUAL_SCORE
     }
+}
+
+/// The buffers [`ContextCovariate::substitution_keys`] keeps from read to read.
+#[derive(Debug, Default)]
+pub struct ContextScratch {
+    bases: Vec<u8>,
+    contexts: Vec<i32>,
 }
 
 /// `ContextCovariate`: the read's own preceding bases, not the reference's.
@@ -494,6 +510,19 @@ impl ContextCovariate {
         record: &BamRecord,
         header: Option<&SamHeader>,
     ) -> Result<Vec<u8>, CovariateError> {
+        let mut out = Vec::new();
+        self.stranded_clipped_into(record, header, &mut out)?;
+        Ok(out)
+    }
+
+    /// [`ContextCovariate::stranded_clipped_bytes`] into `out`, which it empties first.
+    fn stranded_clipped_into(
+        &self,
+        record: &BamRecord,
+        header: Option<&SamHeader>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), CovariateError> {
+        out.clear();
         // Neither end at or below the tail threshold, compared as Java's signed bytes: the clip
         // has nothing to cut and would hand back a copy of the whole read, of which only the
         // bases are wanted.
@@ -519,10 +548,42 @@ impl ContextCovariate {
             )
         };
         if read::is_reverse_strand(record) {
-            Ok(simple_reverse_complement(&bases))
+            out.extend(bases.iter().rev().map(|&base| simple_complement(base)));
         } else {
-            Ok(bases.into_owned())
+            out.extend_from_slice(&bases);
         }
+        Ok(())
+    }
+
+    /// The mismatch keys [`ContextCovariate::record_values`] writes, by read offset, into `keys`
+    /// (zero where it writes none), and its refusal: a counting pass without the indel tables reads
+    /// no other key.
+    pub fn substitution_keys(
+        &self,
+        record: &BamRecord,
+        header: Option<&SamHeader>,
+        scratch: &mut ContextScratch,
+        keys: &mut Vec<i32>,
+    ) -> Result<(), CovariateError> {
+        let ContextScratch {
+            bases: stranded_clipped_bases,
+            contexts: context_at_each_cycle,
+        } = scratch;
+        self.stranded_clipped_into(record, header, stranded_clipped_bases)?;
+        read_context_into(
+            stranded_clipped_bases,
+            self.mismatches_context_size,
+            self.mismatches_key_mask,
+            context_at_each_cycle,
+        );
+        keys.clear();
+        keys.resize(record.read_bases.len(), 0);
+        let negative_strand = read::is_reverse_strand(record);
+        let length = stranded_clipped_bases.len();
+        for (i, context_key) in context_at_each_cycle.iter().enumerate() {
+            keys[stranded_offset(negative_strand, i, length)] = *context_key;
+        }
+        Ok(())
     }
 
     /// `formatKey`: `None` for -1, which the reference spells as a Java null and never writes to a
@@ -630,8 +691,15 @@ pub fn context_from_key(key: i32) -> Result<String, CovariateError> {
 /// while the bases are ACGT, filling the key from the high bits down. It is not a restart from the
 /// N: it is the same key, assembled from the other end.
 pub fn read_context_at_each_position(bases: &[u8], context_size: i32, mask: i32) -> Vec<i32> {
+    let mut keys = Vec::with_capacity(bases.len());
+    read_context_into(bases, context_size, mask, &mut keys);
+    keys
+}
+
+/// [`read_context_at_each_position`] into `keys`, which it empties first.
+fn read_context_into(bases: &[u8], context_size: i32, mask: i32, keys: &mut Vec<i32>) {
+    keys.clear();
     let read_length = bases.len() as i32;
-    let mut keys: Vec<i32> = Vec::with_capacity(bases.len());
 
     // The first contextSize-1 bases have nothing in front of them.
     let mut i = 1;
@@ -641,7 +709,7 @@ pub fn read_context_at_each_position(bases: &[u8], context_size: i32, mask: i32)
     }
 
     if read_length < context_size {
-        return keys;
+        return;
     }
 
     let new_base_offset = 2 * (context_size - 1) + LENGTH_BITS;
@@ -684,8 +752,6 @@ pub fn read_context_at_each_position(bases: &[u8], context_size: i32, mask: i32)
             keys.push(-1);
         }
     }
-
-    keys
 }
 
 /// `CycleCovariate`: the position in the read, signed, with the sign in the low bit of the key.
@@ -728,6 +794,25 @@ impl CycleCovariate {
         key_from_cycle(cycle, self.maximum_cycle_value)
     }
 
+    /// The substitution keys [`CycleCovariate::record_values`] writes, by read offset, into
+    /// `keys`, and its refusal at the same base: a counting pass without the indel tables reads no
+    /// other key, and an indel key is refused only where the substitution key at the same base is.
+    pub fn substitution_keys(
+        &self,
+        record: &BamRecord,
+        keys: &mut Vec<i32>,
+    ) -> Result<(), CovariateError> {
+        keys.clear();
+        let (first, increment) = first_cycle_and_increment(record);
+        for i in 0..record.read_bases.len() as i32 {
+            keys.push(key_from_cycle(
+                first + i * increment,
+                self.maximum_cycle_value,
+            )?);
+        }
+        Ok(())
+    }
+
     pub fn maximum_key_value(&self) -> i32 {
         (self.maximum_cycle_value << 1) + 1
     }
@@ -745,16 +830,8 @@ pub fn cycle_key(
     indel: bool,
     max_cycle: i32,
 ) -> Result<i32, CovariateError> {
-    let is_neg_strand = read::is_reverse_strand(record);
-    let is_second_in_pair = read::is_paired(record) && read::is_second_of_pair(record);
     let read_length = record.read_bases.len() as i32;
-
-    let read_order_factor = if is_second_in_pair { -1 } else { 1 };
-    let (mut cycle, increment) = if is_neg_strand {
-        (read_length * read_order_factor, -read_order_factor)
-    } else {
-        (read_order_factor, read_order_factor)
-    };
+    let (mut cycle, increment) = first_cycle_and_increment(record);
 
     cycle += base_number * increment;
 
@@ -766,6 +843,21 @@ pub fn cycle_key(
         Ok(-1)
     } else {
         key_from_cycle(cycle, max_cycle)
+    }
+}
+
+/// The cycle of a read's base 0 and how it steps from base to base, which [`cycle_key`] starts
+/// from.
+fn first_cycle_and_increment(record: &BamRecord) -> (i32, i32) {
+    let is_neg_strand = read::is_reverse_strand(record);
+    let is_second_in_pair = read::is_paired(record) && read::is_second_of_pair(record);
+    let read_length = record.read_bases.len() as i32;
+
+    let read_order_factor = if is_second_in_pair { -1 } else { 1 };
+    if is_neg_strand {
+        (read_length * read_order_factor, -read_order_factor)
+    } else {
+        (read_order_factor, read_order_factor)
     }
 }
 
