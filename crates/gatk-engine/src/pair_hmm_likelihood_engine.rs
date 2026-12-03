@@ -133,6 +133,9 @@ pub struct LikelihoodEngineArguments {
     /// `EXACT` (`Some(true)`) or `ORIGINAL` (`Some(false)`): `Log10PairHMM(doExactLog10)` instead
     /// of `LoglessPairHMM`.
     pub log10_pair_hmm: Option<bool>,
+    /// `--dragen-pd-pair-hmm-implementation AVX_LOGLESS_CACHING`: GKL's native PDHMM
+    /// ([`crate::pairhmm_gkl::pdhmm`]) instead of the Java `LoglessPDPairHMM`.
+    pub native_pd_pair_hmm: Option<crate::pairhmm_gkl::pdhmm::NativePd>,
 }
 
 impl Default for LikelihoodEngineArguments {
@@ -152,6 +155,7 @@ impl Default for LikelihoodEngineArguments {
             results_file: None,
             native_pair_hmm: None,
             log10_pair_hmm: None,
+            native_pd_pair_hmm: None,
         }
     }
 }
@@ -582,6 +586,38 @@ impl PairHmmLikelihoodEngine {
             let processed = self.modify_read_qualities(sample_reads)?;
             Self::print_processed(&processed, sample_reads, Some(overlap_range));
             let mut sample_values = vec![vec![0.0; processed.len()]; haplotypes.len()];
+            // `VectorLoglessPairPDHMM`: every read imputed, then every pair scored in one native
+            // call, read-major, before the overlap check rules pairs out.
+            let native = match self.arguments.native_pd_pair_hmm {
+                Some(native) if !processed.is_empty() => {
+                    let imputed = processed
+                        .iter()
+                        .map(|read| self.impute(read))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let hmm_reads: Vec<HmmRead<'_>> = processed
+                        .iter()
+                        .zip(&imputed)
+                        .map(|(read, (insertion, deletion, gap))| HmmRead {
+                            bases: &read.bases,
+                            quals: &read.qualities,
+                            insertion_quals: insertion,
+                            deletion_quals: deletion,
+                            gap_continuation: gap,
+                        })
+                        .collect();
+                    let pd_haplotypes: Vec<(&[u8], &[u8])> = haplotype_bases
+                        .iter()
+                        .zip(&pd)
+                        .map(|(bases, pd)| (bases.as_slice(), pd.alternate_bases.as_slice()))
+                        .collect();
+                    Some(
+                        native
+                            .compute(&pd_haplotypes, &hmm_reads)
+                            .map_err(|failure| LikelihoodEngineError::Thrown(failure.gatk()))?,
+                    )
+                }
+                _ => None,
+            };
             for (r, read) in processed.iter().enumerate() {
                 let (insertion, deletion, gap_continuation) = self.impute(read)?;
                 // `UNCLIPPED_ORIGINAL_SPAN_ATTR`: the original read's unclipped span.
@@ -593,9 +629,13 @@ impl PairHmmLikelihoodEngine {
                 for (a, haplotype) in haplotype_bases.iter().enumerate() {
                     let extent = &pd[a].determined_extent;
                     let margin = overlap_range + 1;
-                    let likelihood = if overlap_range < 0
-                        || (extent.start <= span.1 + margin && span.0 - margin <= extent.end)
+                    let likelihood = if overlap_range >= 0
+                        && !(extent.start <= span.1 + margin && span.0 - margin <= extent.end)
                     {
+                        f64::NEG_INFINITY
+                    } else if let Some(native) = &native {
+                        native[r * haplotypes.len() + a]
+                    } else {
                         crate::pd_pair_hmm::pd_read_likelihood_given_haplotype_log10(
                             haplotype,
                             &pd[a].alternate_bases,
@@ -606,8 +646,6 @@ impl PairHmmLikelihoodEngine {
                             &gap_continuation,
                         )
                         .map_err(LikelihoodEngineError::Thrown)?
-                    } else {
-                        f64::NEG_INFINITY
                     };
                     sample_values[a][r] = likelihood;
                     if let Some(text) = results.as_deref_mut() {

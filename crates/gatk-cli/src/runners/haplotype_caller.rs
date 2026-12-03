@@ -880,18 +880,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
             )))
         }
     }
-    // The PDPairHMM is built only with `--use-pdhmm` (`HaplotypeCallerEngine.initialize`), its
-    // kernel never otherwise. FASTEST_AVAILABLE falls back to the Java kernel where GKL's native
-    // PDHMM does not load.
-    match scalar(parser, "dragen-pd-pair-hmm-implementation").as_deref() {
-        None | Some("LOGLESS_CACHING") | Some("FASTEST_AVAILABLE") => {}
-        Some(other) if flag(parser, "use-pdhmm") => {
-            return Err(limitation(&format!(
-                "the {other} PDPairHMM is not ported; only LOGLESS_CACHING is."
-            )))
-        }
-        Some(_) => {}
-    }
+    let native_pd_pair_hmm = native_pd_pair_hmm(parser)?;
     let output_mode =
         scalar(parser, "output-mode").unwrap_or_else(|| "EMIT_VARIANTS_ONLY".to_string());
     let assignment_method = SubsetMethod::from_name(
@@ -1328,6 +1317,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
             results_file: argument(parser, "pair-hmm-results-file").map(std::path::PathBuf::from),
             native_pair_hmm: native_pair_hmm(parser),
             log10_pair_hmm: log10_pair_hmm(parser),
+            native_pd_pair_hmm,
         },
         genotyping: HcGenotypingArguments {
             contamination: contamination.clone(),
@@ -2044,6 +2034,55 @@ pub(super) fn log10_pair_hmm(parser: &Parser) -> Option<bool> {
         Some("ORIGINAL") => Some(false),
         _ => None,
     }
+}
+
+/// The PDPairHMM, which `--use-pdhmm` builds with the engine (`HaplotypeCallerEngine.initialize`)
+/// and nothing else does: `VectorLoglessPairPDHMM` for `--dragen-pd-pair-hmm-implementation
+/// AVX_LOGLESS_CACHING`, else the Java `LoglessPDPairHMM` (`None`), FASTEST_AVAILABLE included, as
+/// the PairHMM's. `getPDPairHMMArgs` refuses a memory limit under 1 MB first, whatever the
+/// implementation; then GKL's `initNative` refuses an AVX level the host lacks.
+/// `--native-dragen-pd-pair-hmm-threads` and `--native-dragen-pd-pair-open-mp-settings` move no bit.
+fn native_pd_pair_hmm(
+    parser: &Parser,
+) -> Result<Option<gatk_engine::pairhmm_gkl::pdhmm::NativePd>, Thrown> {
+    use gatk_engine::pairhmm_gkl::pdhmm;
+    if !flag(parser, "use-pdhmm") {
+        return Ok(None);
+    }
+    let memory_limit_mb = number_or(parser, "native-dragen-pd-pair-memory-limit", 1024);
+    if memory_limit_mb <= 0 {
+        // `PDHMMNativeArguments.setMaxMemoryInMB`, before GKL's own check could see it.
+        return Err(Thrown::non_user(
+            "java.lang.IllegalArgumentException",
+            "maxMemoryInMB must be a positive integer.".to_string(),
+        ));
+    }
+    if scalar(parser, "dragen-pd-pair-hmm-implementation").as_deref() != Some("AVX_LOGLESS_CACHING")
+    {
+        return Ok(None);
+    }
+    let kernel = pdhmm::kernel(scalar(parser, "native-dragen-pd-pair-avx-level").as_deref())
+        .ok_or_else(|| {
+            Thrown::non_user(
+                "java.lang.IllegalStateException",
+                "Requested AVX level is not available on this system.".to_string(),
+            )
+        })?;
+    // GKL's PairHMM `initNative` sets MXCSR.FTZ on the thread that builds the engine and runs the
+    // PDHMM. On the x86 host GKL's PDHMM stands for, every PairHMM but a Java one is GKL's, so
+    // FASTEST_AVAILABLE sets it too; the flow-based engines build no PairHMM.
+    let ftz = matches!(
+        scalar(parser, "likelihood-calculation-engine").as_deref(),
+        None | Some("PairHMM")
+    ) && !matches!(
+        scalar(parser, "pair-hmm-implementation").as_deref(),
+        Some("LOGLESS_CACHING" | "EXACT" | "ORIGINAL")
+    );
+    Ok(Some(pdhmm::NativePd {
+        kernel,
+        memory_limit_mb,
+        ftz,
+    }))
 }
 
 /// `VectorLoglessPairHMM`, which `--pair-hmm-implementation AVX_LOGLESS_CACHING(_OMP)` names.

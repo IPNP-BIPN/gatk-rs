@@ -3,13 +3,14 @@
 //! port once refused.
 //!
 //! Inputs are `HcDragenEndToEndDump`'s contig and reads (`hc_dragen_end_to_end.txt.gz`); every
-//! expected line and status below came from `gatk-rs-oracle-arm64:4.7.0.0` over the same files.
+//! expected line and status below came from `gatk-rs-oracle-arm64:4.7.0.0` over the same files,
+//! and GKL's PDHMM's records from x86 GATK, `broadinstitute/gatk:4.7.0.0` under Rosetta.
 //!
 //! # What this suite is for
 //!
 //!  * **a refusal thrown as the engine is built leaves no VCF, and one thrown while calling does;**
 //!  * **the class and message are GATK's own, not the port's;**
-//!  * **and EXACT, ORIGINAL and an unused `--dragen-pd-pair-hmm-implementation` run.**
+//!  * **and EXACT, ORIGINAL and `--dragen-pd-pair-hmm-implementation AVX_LOGLESS_CACHING` run.**
 
 use gatk_corpus as corpus;
 
@@ -119,7 +120,7 @@ fn each_late_refusal_is_the_references_exception() {
         write_bam(&dir, &section(&text, "sam", "input")),
     );
     // (tool, case, arguments, first line, whether the VCF was opened before the throw)
-    let refusals: [(&str, &str, &[&str], &str, bool); 6] = [
+    let refusals: [(&str, &str, &[&str], &str, bool); 7] = [
         (
             "HaplotypeCaller",
             "heterozygosity",
@@ -158,6 +159,14 @@ fn each_late_refusal_is_the_references_exception() {
             &["--max-mnp-distance", "-1"],
             "java.lang.IllegalArgumentException: maxMnpDistance may not be negative.",
             true,
+        ),
+        (
+            "HaplotypeCaller",
+            // `getPDPairHMMArgs`, whatever the PDPairHMM; without --use-pdhmm it is never read.
+            "pd-memory-limit",
+            &["--use-pdhmm", "--native-dragen-pd-pair-memory-limit", "0"],
+            "java.lang.IllegalArgumentException: maxMemoryInMB must be a positive integer.",
+            false,
         ),
         (
             "Mutect2",
@@ -212,4 +221,38 @@ fn the_pair_hmm_choices_once_refused_run() {
     );
     assert_eq!(outcome.status, 0, "{}", outcome.stderr);
     assert_eq!(records(&unused), records(&plain));
+    // With it, AVX_LOGLESS_CACHING runs GKL's PDHMM. On these reads x86 GATK (the Broad image
+    // under Rosetta) calls with its AVX2 and SCALAR kernels what its Java LoglessPDPairHMM calls.
+    let pd = |case: &str, extra: &[&str]| {
+        let base = [
+            "--pair-hmm-implementation",
+            "LOGLESS_CACHING",
+            "--use-pdhmm",
+        ];
+        let (outcome, output) = run(
+            &dir,
+            &files,
+            "HaplotypeCaller",
+            case,
+            &[&base, extra].concat(),
+        );
+        assert_eq!(outcome.status, 0, "{case}: {}", outcome.stderr);
+        records(&output)
+    };
+    let java = pd(
+        "pd-java",
+        &["--dragen-pd-pair-hmm-implementation", "LOGLESS_CACHING"],
+    );
+    for level in ["AVX2", "SCALAR"] {
+        let native = pd(
+            &format!("pd-{level}"),
+            &[
+                "--dragen-pd-pair-hmm-implementation",
+                "AVX_LOGLESS_CACHING",
+                "--native-dragen-pd-pair-avx-level",
+                level,
+            ],
+        );
+        assert_eq!(native, java, "{level}");
+    }
 }

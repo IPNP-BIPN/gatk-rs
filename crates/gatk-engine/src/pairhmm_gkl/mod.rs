@@ -47,6 +47,7 @@
 //! tells a host's glibc apart from 2.35's.
 
 mod glibc;
+pub mod pdhmm;
 #[doc(hidden)]
 pub use glibc::{log10 as glibc_log10, log10f as glibc_log10f};
 
