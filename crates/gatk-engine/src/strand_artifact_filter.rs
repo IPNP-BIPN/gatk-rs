@@ -677,8 +677,9 @@ mod tests {
         );
     }
 
-    /// htsjdk-rs#314: jmath refused binomialCoefficient from n = 62 to 66, the range its log
-    /// takes through the exact coefficient; a strand that deep is answered now.
+    /// A strand table deeper than sixty-one reads on a strand is answered: `binomialCoefficient`
+    /// is exact past `n = 61` in Commons Math, and chr20 at 30x has strand depths of 62 to 66.
+    /// jmath refused n = 62 to 66 until htsjdk-rs#314.
     #[test]
     fn a_strand_deeper_than_sixty_one_reads_is_answered() {
         for depth in 62..=70 {
