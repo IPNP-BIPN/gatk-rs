@@ -1930,7 +1930,7 @@ pub(super) fn assembler_arguments(parser: &Parser, adaptive: bool) -> AssemblerA
                 "dont-increase-kmer-sizes-for-cycles",
             ),
             allow_non_unique_kmers_in_ref: flag(parser, "allow-non-unique-kmers-in-ref"),
-            num_pruning_samples: number_or(parser, "num-pruning-samples", 1).max(0) as usize,
+            num_pruning_samples: number_or(parser, "num-pruning-samples", 1),
             prune_factor: number_or(parser, "min-pruning", 2),
             use_adaptive_pruning: adaptive,
             initial_error_rate_for_pruning: double_or(

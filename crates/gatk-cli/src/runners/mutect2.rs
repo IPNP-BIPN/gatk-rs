@@ -711,6 +711,15 @@ pub fn mutect2(parser: &Parser) -> Outcome {
         &mut random,
         assembly_variants.as_ref().map(|(_, queue)| queue),
     );
+    // The engine's constructor failing, before any writer: nothing is written.
+    if let Err(error) = &called {
+        if error.at_startup {
+            return Err(Thrown::non_user(
+                java_class_name(&error.class),
+                error.message.clone(),
+            ));
+        }
+    }
     // `--debug-assembly-variants-out`: an empty header, the queue, indexed on the fly.
     if let Some((path, queue)) = &assembly_variants {
         let empty = htsjdk_vcf::header::VcfHeader {

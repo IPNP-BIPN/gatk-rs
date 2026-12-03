@@ -418,7 +418,8 @@ fn is_regular_base(base: u8) -> bool {
 /// compounded and an insertion and a deletion there combined.
 ///
 /// `Err` is the `GATKException` for a cigar operator the walk does not take, or the
-/// `IllegalArgumentException` two events that cannot share a start raise.
+/// `IllegalArgumentException` a negative `max_mnp_distance` or two events that cannot share a
+/// start raise.
 pub fn event_map(
     haplotype: &[u8],
     cigar: &[CigarElement],
@@ -426,6 +427,13 @@ pub fn event_map(
     reference_start: i32,
     max_mnp_distance: i32,
 ) -> Result<std::collections::BTreeMap<i32, Event>, (String, String)> {
+    // `buildEventMapsForHaplotypes`' `ParamUtils.isPositiveOrZero`, before the first haplotype.
+    if max_mnp_distance < 0 {
+        return Err((
+            "java.lang.IllegalArgumentException".to_string(),
+            "maxMnpDistance may not be negative.".to_string(),
+        ));
+    }
     let mut proposed: Vec<Event> = Vec::new();
     let mut ref_pos: usize = 0;
     let mut alignment_pos: usize = 0;

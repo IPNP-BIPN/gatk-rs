@@ -127,7 +127,7 @@ pub struct ReadThreadingAssembler {
     kmer_sizes: Vec<usize>,
     dont_increase_kmer_sizes_for_cycles: bool,
     allow_non_unique_kmers_in_ref: bool,
-    num_pruning_samples: usize,
+    num_pruning_samples: i32,
     num_best_haplotypes_per_graph: usize,
     prune_before_cycle_counting: bool,
     remove_paths_not_connected_to_ref: bool,
@@ -191,7 +191,7 @@ pub struct AssemblerSettings {
     pub kmer_sizes: Vec<usize>,
     pub dont_increase_kmer_sizes_for_cycles: bool,
     pub allow_non_unique_kmers_in_ref: bool,
-    pub num_pruning_samples: usize,
+    pub num_pruning_samples: i32,
     pub prune_factor: i32,
     pub use_adaptive_pruning: bool,
     pub initial_error_rate_for_pruning: f64,
@@ -216,6 +216,14 @@ impl ReadThreadingAssembler {
         let mut kmer_sizes = settings.kmer_sizes.clone();
         kmer_sizes.sort_unstable();
         let chain_pruner = if settings.use_adaptive_pruning {
+            // `AdaptiveChainPruner`'s `ParamUtils.isPositive`, which a NaN fails too.
+            let rate = settings.initial_error_rate_for_pruning;
+            if rate.is_nan() || rate <= 0.0 {
+                return Err(AssemblerError::Thrown(
+                    "java.lang.IllegalArgumentException: Must have positive error probability"
+                        .to_string(),
+                ));
+            }
             ChainPruner::Adaptive(AdaptivePruning {
                 initial_error_probability: settings.initial_error_rate_for_pruning,
                 log_odds_threshold: settings.pruning_log_odds_threshold,
@@ -341,6 +349,21 @@ impl ReadThreadingAssembler {
                 java_io_message(&path.display().to_string(), &e)
             ))
         })
+    }
+
+    /// `MultiSampleEdge`'s `singleSampleCapacity > 0`, which the reference checks as
+    /// `buildGraphIfNecessary` creates the graph's first edge; nothing outside the graph happens
+    /// between that edge and the end of the build.
+    /// shortcut: a build that creates no edge passes here, where a later edge would still fail in
+    /// the reference; check edge creation itself if such a graph ever goes further.
+    fn check_pruning_samples(&self, graph: &ReadThreadingGraph) -> Result<(), AssemblerError> {
+        if self.num_pruning_samples <= 0 && graph.edge_count() > 0 {
+            return Err(AssemblerError::Thrown(format!(
+                "java.lang.IllegalArgumentException: singleSampleCapacity must be > 0 but found: {}",
+                self.num_pruning_samples
+            )));
+        }
+        Ok(())
     }
 
     /// `new DotFilePrinter(refHaplotype.getGenomeLocation(), kmerSize)`.
@@ -647,7 +670,7 @@ impl ReadThreadingAssembler {
         let mut graph = ReadThreadingGraph::new(
             kmer_size,
             self.min_base_quality_to_use_in_assembly,
-            self.num_pruning_samples,
+            self.num_pruning_samples.max(0) as usize,
         );
         graph.set_min_matching_bases_to_dangling_end_recovery(
             self.min_matching_bases_to_dangling_end_recovery,
@@ -658,6 +681,7 @@ impl ReadThreadingAssembler {
             graph.add_read(&read.sample, &read.bases, &read.qualities)?;
         }
         graph.build_graph_if_necessary()?;
+        self.check_pruning_samples(&graph)?;
         let mut dot = self.dot_file_printer(ref_haplotype, kmer_size);
         dot.save_read_threading(&graph, "raw_readthreading_graph")?;
 
@@ -807,7 +831,7 @@ impl ReadThreadingAssembler {
         let mut graph = ReadThreadingGraph::new_linked(
             kmer_size,
             self.min_base_quality_to_use_in_assembly,
-            self.num_pruning_samples,
+            self.num_pruning_samples.max(0) as usize,
         );
         graph.set_min_matching_bases_to_dangling_end_recovery(
             self.min_matching_bases_to_dangling_end_recovery,
@@ -818,6 +842,7 @@ impl ReadThreadingAssembler {
             graph.add_read(&read.sample, &read.bases, &read.qualities)?;
         }
         graph.build_graph_if_necessary()?;
+        self.check_pruning_samples(&graph)?;
         let mut dot = self.dot_file_printer(ref_haplotype, kmer_size);
         dot.save_read_threading(&graph, "raw_readthreading_graph")?;
         if self.prune_before_cycle_counting {
