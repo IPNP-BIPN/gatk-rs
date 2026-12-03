@@ -14,7 +14,11 @@
 //!    its tags in tag order, a renamed id followed, and an id its input's header lacks dropped (so
 //!    the wellformed filter drops the read);
 //!  * **the order of the inputs**, which decides who keeps an id;
-//!  * **and the refusal** of a program whose `PP` names no program.
+//!  * **the refusal** of a program whose `PP` names no program;
+//!  * **PrintReads and ApplyBQSR** over the same merge, each through its own writer;
+//!  * **and a `--read-index` that belongs to another BAM**, through HaplotypeCaller: the chr2 shard
+//!    seeks into the first record's qualities, and htsjdk's `BinaryCodec` refuses the length it
+//!    reads there as `RuntimeEOFException`, not as a user error.
 
 use gatk_corpus as corpus;
 
@@ -107,6 +111,35 @@ fn several_inputs_merge_as_the_reference_merges_them() {
             .replace(&shown, "<dir>");
         assert_eq!(sam, section(&text, "out", case), "{case}");
     }
+    // The tools that write reads of their own, over the same merge.
+    let recal = dir.join("recal.table");
+    std::fs::write(&recal, section(&text, "recal", "recal.table")).expect("the table");
+    let recal = recal.to_string_lossy().to_string();
+    let bqsr = ["--bqsr-recal-file", recal.as_str()];
+    for (case, tool, extra) in [
+        ("print-ab", "PrintReads", &[][..]),
+        ("print-ab-interval", "PrintReads", &interval[..]),
+        ("bqsr-ab", "ApplyBQSR", &bqsr[..]),
+    ] {
+        let output = dir.join(format!("out-{case}.bam"));
+        let mut args = vec![tool.to_string()];
+        for input in [&a, &b] {
+            args.extend(["--input".to_string(), input.to_string()]);
+        }
+        args.extend(["--output".to_string(), output.to_string_lossy().to_string()]);
+        args.extend(extra.iter().map(|arg| arg.to_string()));
+        let outcome = gatk_cli::run(&args);
+        assert_eq!(outcome.status, 0, "{case}: {}", outcome.stderr);
+        let bytes = std::fs::read(&output).expect("the output");
+        let raw = htsjdk_bgzf::read::decompress_all(&bytes).expect("a BGZF file");
+        let mut reader = htsjdk_bam::reader::BamReader::new(&raw).expect("a BAM");
+        let header = reader.header.text.clone();
+        let records: Vec<_> = reader.by_ref().map(|r| r.expect("a record")).collect();
+        let sam = htsjdk_bam::sam_file::write_sam(&header, &records)
+            .expect("SAM text")
+            .replace(&shown, "<dir>");
+        assert_eq!(sam, section(&text, "out", case), "{case}");
+    }
     for (case, extra) in [("ab", &[][..]), ("ab-interval", &interval[..])] {
         let mut args = vec!["CountReads".to_string()];
         for input in [&a, &b] {
@@ -125,4 +158,53 @@ fn several_inputs_merge_as_the_reference_merges_them() {
             outcome.stdout
         );
     }
+}
+
+/// The reference reads a BAM through the index it is given, even another BAM's, and the record
+/// length it finds where that index points is refused by `BinaryCodec`, class and counts kept.
+#[test]
+fn another_bams_index_is_read_through_as_htsjdk_reads_it() {
+    let text = golden();
+    let dir = std::env::temp_dir().join("gatk-cli-foreign-read-index");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    // The dump's own bytes: where the other BAM's chunks land depends on them.
+    for name in [
+        "own.bam",
+        "other.bai",
+        "reference.fasta",
+        "reference.fasta.fai",
+        "reference.dict",
+    ] {
+        let encoded = text
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("file\t{name}=")))
+            .unwrap_or_else(|| panic!("the golden carries {name}"));
+        std::fs::write(dir.join(name), corpus::decode_base64(encoded)).expect("a file");
+    }
+    let path = |name: &str| dir.join(name).to_string_lossy().to_string();
+    let outcome = gatk_cli::run(&[
+        "HaplotypeCaller".to_string(),
+        "-I".to_string(),
+        path("own.bam"),
+        "--read-index".to_string(),
+        path("other.bai"),
+        "-R".to_string(),
+        path("reference.fasta"),
+        "-O".to_string(),
+        path("foreign.vcf"),
+    ]);
+    let refusal = text
+        .lines()
+        .find_map(|line| line.strip_prefix("error\thc-foreign-index\t"))
+        .expect("the reference's refusal");
+    let (class, message) = refusal.split_once(':').expect("a class and a message");
+    let message = message.replace("<dir>", &dir.to_string_lossy());
+    // A non-user exception: its class printed, and status 3 rather than a user error's 2.
+    assert_eq!(outcome.status, 3, "{}", outcome.stderr);
+    assert!(
+        outcome.stderr.contains(&format!("{class}: {message}")),
+        "{}",
+        outcome.stderr
+    );
 }

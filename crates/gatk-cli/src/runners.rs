@@ -550,15 +550,24 @@ fn queried_reads<'a>(
     use gatk_engine::assembly_region_walker::{overlaps_shard, ReadStream, WalkerReads};
     WalkerReads {
         query: Box::new(move |shard| -> ReadStream<'a> {
+            // A record that does not decode is htsjdk's exception, not a user error: kept with
+            // its class, as a read `prepare` refuses is.
+            let unreadable = move |error: gatk_engine::reads::ReadsError| {
+                let message = format!("{error:?}");
+                refused
+                    .borrow_mut()
+                    .get_or_insert(reads_traversal_error(error));
+                message
+            };
             let records = match source.query_iter(&shard.padded_intervals) {
                 Ok(records) => records,
-                Err(error) => return Box::new(std::iter::once(Err(format!("{error:?}")))),
+                Err(error) => return Box::new(std::iter::once(Err(unreadable(error)))),
             };
             let shard = shard.clone();
             Box::new(
                 records
                     .map(move |read| {
-                        let read = read.map_err(|error| format!("{error:?}"))?;
+                        let read = read.map_err(unreadable)?;
                         prepare(read).map_err(|thrown| {
                             let message = thrown.message.clone().unwrap_or_default();
                             refused.borrow_mut().get_or_insert(thrown);
@@ -2518,18 +2527,23 @@ pub fn print_reads(parser: &Parser) -> Outcome {
     let resolved_filters = resolve_read_filters(parser, "PrintReads")?;
 
     let inputs = arguments(parser, "input");
-    if inputs.len() > 1 {
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            "More than one --input is a GATK feature that this port does not carry yet. This message is the port's own and not GATK's.",
-        ));
-    }
-    let input = inputs.into_iter().next().ok_or_else(|| {
+    let input = inputs.first().cloned().ok_or_else(|| {
         Thrown::command_line("Argument input was missing: Argument 'input' is required")
     })?;
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
+    // More than one: `ReadsPathDataSource`'s merged header and records, the read walkers' startup.
+    if inputs.len() > 1 {
+        let start = read_walker_startup(parser, "PrintReads")?;
+        return print_reads_write(
+            parser,
+            &start.filters,
+            &output,
+            start.source,
+            start.intervals,
+        );
+    }
     let path = std::path::Path::new(&input);
 
     // The start of the file decides what it is; for BGZF, the start of the inflated stream.
@@ -2645,6 +2659,18 @@ fn print_reads_from(
         ));
     }
     source.set_traverse_unmapped(traverse_unmapped);
+    print_reads_write(parser, resolved_filters, output, source, intervals)
+}
+
+/// `PrintReads` once its traversal is bounded: the filters, then the reads written out.
+fn print_reads_write(
+    parser: &Parser,
+    resolved_filters: &[gatk_tools::filter_resolution::ResolvedFilter],
+    output: &str,
+    source: ReadsDataSource,
+    intervals: Vec<gatk_engine::interval::SimpleInterval>,
+) -> Outcome {
+    let header = source.header().clone();
     let filter = read_filter(parser, resolved_filters, &header)?;
 
     let command_line = crate::command_line::expanded("PrintReads", parser);
@@ -3266,13 +3292,7 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
     let resolved_filters = resolve_read_filters(parser, "ApplyBQSR")?;
 
     let inputs = arguments(parser, "input");
-    if inputs.len() > 1 {
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            "More than one --input is a GATK feature that this port does not carry yet. This message is the port's own and not GATK's.",
-        ));
-    }
-    let input = inputs.into_iter().next().ok_or_else(|| {
+    let input = inputs.first().cloned().ok_or_else(|| {
         Thrown::command_line("Argument input was missing: Argument 'input' is required")
     })?;
     let output = argument(parser, "output").ok_or_else(|| {
@@ -3284,6 +3304,19 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
         )
     })?;
     let recal_text = read_recalibration_table(&recal)?;
+    // More than one: `ReadsPathDataSource`'s merged header and records, the read walkers' startup.
+    if inputs.len() > 1 {
+        let start = read_walker_startup(parser, "ApplyBQSR")?;
+        return apply_bqsr_write(
+            parser,
+            &start.filters,
+            &output,
+            &recal_text,
+            start.source,
+            start.intervals,
+            None,
+        );
+    }
 
     let path = std::path::Path::new(&input);
     // The start of the file decides what it is; for BGZF, once the whole file is known to inflate.
@@ -3379,7 +3412,30 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
         ));
     }
     source.set_traverse_unmapped(traverse_unmapped);
-    let filter = read_filter(parser, &resolved_filters, &header)?;
+    apply_bqsr_write(
+        parser,
+        &resolved_filters,
+        &output,
+        &recal_text,
+        source,
+        intervals,
+        undecoded,
+    )
+}
+
+/// `ApplyBQSR` once its traversal is bounded: the filters, then every read recalibrated and
+/// written out. `undecoded` is a CRAM's refusal, which waits for the traversal.
+fn apply_bqsr_write(
+    parser: &Parser,
+    resolved_filters: &[gatk_tools::filter_resolution::ResolvedFilter],
+    output: &str,
+    recal_text: &str,
+    source: ReadsDataSource,
+    intervals: Vec<gatk_engine::interval::SimpleInterval>,
+    undecoded: Option<Thrown>,
+) -> Outcome {
+    let header = source.header().clone();
+    let filter = read_filter(parser, resolved_filters, &header)?;
 
     let bqsr = apply_bqsr_arguments(parser);
 
@@ -3415,23 +3471,17 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
     if output.ends_with(".sam") || output.ends_with(".cram") {
         // Text and CRAM are re-encoded from the finished BAM by `createSAMWriter`'s rules.
         let (bam, bai) = gatk_tools::apply_bqsr::apply_bqsr_with(
-            &source,
-            &recal_text,
-            &bqsr,
-            &options,
-            &filter,
-            level,
-            deflater,
+            &source, recal_text, &bqsr, &options, &filter, level, deflater,
         )
         .map_err(thrown)?;
-        return write_bam(parser, &output, &bam, bai);
+        return write_bam(parser, output, &bam, bai);
     }
     // `createSAMWriter` reads `--output-cram-version` for a BAM too, before the file exists.
     reads_output::cram_minor_version(parser)?;
     let written = gatk_tools::apply_bqsr::apply_bqsr_to(
-        std::path::Path::new(&output),
+        std::path::Path::new(output),
         &source,
-        &recal_text,
+        recal_text,
         &bqsr,
         &options,
         &filter,
@@ -3443,7 +3493,7 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
     .map_err(|error| {
         Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
     })?;
-    write_bam_companions(parser, &output, written)
+    write_bam_companions(parser, output, written)
 }
 
 /// `ApplyBQSRArgumentCollection` as the parser read it, which ApplyBQSR and ApplyBQSRSpark share.

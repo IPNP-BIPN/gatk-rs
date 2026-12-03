@@ -15,13 +15,22 @@
  * priority queue gives them, and each input ends with an unplaced unmapped read.
  *
  * Cases: both orders of the inputs, an interval, and a program whose PP names no program, which the
- * merger refuses.
+ * merger refuses. PrintReads and ApplyBQSR take the same two inputs: their own writers over the
+ * merged header and records (ApplyBQSR's table, ApplyBqsrDump's, names the merged read groups).
+ *
+ * And one --read-index that belongs to ANOTHER BAM, through HaplotypeCaller: the two BAMs share
+ * their header, so the other's chunks land in this one's record block, and the chr2 shard's seek
+ * lands inside this one's first record, in its qualities, whose four bytes read as a length of 296
+ * with fewer left in the file. htsjdk's BinaryCodec refuses that read with RuntimeEOFException. The
+ * files it ran on are printed whole, so the port reads the same bytes.
  *
  * Output:
  *
  *     sam\t<name>=<an input's SAM text, escaped>
  *     out\t<label>=<the output's SAM text, the dump's directory as <dir>, escaped>
  *     count\t<label>\t<CountReads' answer>
+ *     recal\t<name>=<the recalibration table ApplyBQSR reads, escaped>
+ *     file\t<name>=<a file the foreign-index case reads, base64>
  *     error\t<label>\t<exception class>:<message, the dump's directory as <dir>>
  *
  * Usage: MultiInputReadsDump
@@ -29,6 +38,9 @@
 
 import org.broadinstitute.hellbender.tools.ClipReads;
 import org.broadinstitute.hellbender.tools.CountReads;
+import org.broadinstitute.hellbender.tools.PrintReads;
+import org.broadinstitute.hellbender.tools.walkers.bqsr.ApplyBQSR;
+import org.broadinstitute.hellbender.tools.walkers.haplotypecaller.HaplotypeCaller;
 
 import htsjdk.samtools.SAMFileWriter;
 import htsjdk.samtools.SAMFileWriterFactory;
@@ -40,7 +52,9 @@ import java.io.ByteArrayOutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
+import java.util.Random;
 
 public class MultiInputReadsDump {
 
@@ -92,6 +106,84 @@ public class MultiInputReadsDump {
         clip(dir, "orphan", List.of(bamA, bamOrphan), List.of());
         count(dir, "ab", List.of(bamA, bamB), List.of());
         count(dir, "ab-interval", List.of(bamA, bamB), List.of("-L", "chr1:150-420"));
+
+        // PrintReads and ApplyBQSR over the same merge, written by their own writers.
+        write(dir, "print-ab", new PrintReads(), List.of(bamA, bamB), List.of());
+        write(dir, "print-ab-interval", new PrintReads(), List.of(bamA, bamB), List.of("-L", "chr1:150-420"));
+        final Path recal = dir.resolve("recal.table");
+        ApplyBqsrDump.writeRecalTable(recal, List.of("rg1", "rg1.1", "rg2"));
+        System.out.printf("recal\t%s=%s%n", "recal.table", ReferenceQueryDump.escape(Files.readString(recal)));
+        write(dir, "bqsr-ab", new ApplyBQSR(), List.of(bamA, bamB), List.of("--bqsr-recal-file", recal.toString()));
+
+        foreignIndex(dir);
+    }
+
+    /**
+     * HaplotypeCaller over one BAM with the index of another that has the same header: the chr1
+     * shard reads this BAM's only chr1 read from the other's chunk, which starts where both
+     * BAMs' records do, and the chr2 shard seeks to where the other's chr2 read starts, which here
+     * is inside the first record's qualities.
+     */
+    static void foreignIndex(final Path dir) throws Exception {
+        final String header = "@HD\tVN:1.6\tSO:coordinate\n"
+                + "@SQ\tSN:chr1\tLN:1000\n"
+                + "@SQ\tSN:chr2\tLN:1000\n"
+                + "@RG\tID:rg1\tSM:s1\n";
+        // Qualities 30 30 40 1 0 0 then 30s: bytes 65..68 of the record block are 40 1 0 0, 296.
+        final String quals = "??I\"!!" + "?".repeat(34);
+        final String bases = "ACGTACGTAC".repeat(4);
+        final String own = header
+                + "x1\t0\tchr1\t100\t60\t40M\t*\t0\t0\t" + bases + "\t" + quals + "\tRG:Z:rg1\n";
+        final String other = header
+                + "y1\t0\tchr1\t100\t60\t10M\t*\t0\t0\tACGTACGTAC\tIIIIIIIIII\tRG:Z:rg1\n"
+                + "y2\t0\tchr2\t100\t60\t10M\t*\t0\t0\tACGTACGTAC\tIIIIIIIIII\tRG:Z:rg1\n";
+        final Path ownBam = bam(dir, "own", own);
+        bam(dir, "other", other);
+        final Random random = new Random(20261203L);
+        final StringBuilder fasta = new StringBuilder();
+        for (final String contig : List.of("chr1", "chr2")) {
+            fasta.append(">").append(contig).append("\n");
+            for (int line = 0; line < 1000 / 50; line++) {
+                for (int i = 0; i < 50; i++) {
+                    fasta.append("ACGT".charAt(random.nextInt(4)));
+                }
+                fasta.append("\n");
+            }
+        }
+        final Path reference = dir.resolve("reference.fasta");
+        Files.writeString(reference, fasta.toString());
+        htsjdk.samtools.reference.FastaSequenceIndexCreator.create(reference, true);
+        Files.writeString(dir.resolve("reference.dict"),
+                "@HD\tVN:1.6\n" + header.substring(header.indexOf("@SQ"), header.indexOf("@RG")));
+        for (final String name : List.of("own.bam", "other.bai", "reference.fasta", "reference.fasta.fai", "reference.dict")) {
+            System.out.printf("file\t%s=%s%n", name, Base64.getEncoder().encodeToString(Files.readAllBytes(dir.resolve(name))));
+        }
+        final List<String> argv = new ArrayList<>(List.of(
+                "-I", ownBam.toString(), "--read-index", dir.resolve("other.bai").toString(),
+                "-R", reference.toString(), "-O", dir.resolve("foreign.vcf").toString()));
+        try {
+            new HaplotypeCaller().instanceMain(argv.toArray(new String[0]));
+            System.out.printf("out\t%s=%s%n", "hc-foreign-index", "no refusal");
+        } catch (final Exception | AssertionError e) {
+            error(dir, "hc-foreign-index", e);
+        }
+    }
+
+    /** A tool that writes reads, over the inputs, and its output as SAM text. */
+    static void write(final Path dir, final String label,
+                      final org.broadinstitute.hellbender.cmdline.CommandLineProgram tool,
+                      final List<Path> bams, final List<String> extra) throws Exception {
+        final Path out = dir.resolve("out-" + label + ".bam");
+        final List<String> argv = inputs(bams);
+        argv.addAll(List.of("-O", out.toString()));
+        argv.addAll(extra);
+        try {
+            tool.instanceMain(argv.toArray(new String[0]));
+        } catch (final Exception | AssertionError e) {
+            error(dir, label, e);
+            return;
+        }
+        printSam(dir, label, out);
     }
 
     static Path bam(final Path dir, final String name, final String sam) throws Exception {
@@ -139,6 +231,11 @@ public class MultiInputReadsDump {
             error(dir, label, e);
             return;
         }
+        printSam(dir, label, out);
+    }
+
+    /** An output BAM as SAM text, the dump's directory as <dir>. */
+    static void printSam(final Path dir, final String label, final Path out) throws Exception {
         final ByteArrayOutputStream text = new ByteArrayOutputStream();
         try (SamReader reader = SamReaderFactory.makeDefault().open(out);
              SAMFileWriter writer = new SAMFileWriterFactory().makeSAMWriter(reader.getFileHeader(), true, text)) {
