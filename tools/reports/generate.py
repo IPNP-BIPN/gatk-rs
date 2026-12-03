@@ -97,6 +97,11 @@ def quarantined(suite):
 
 
 def gather():
+    """Read the inventory, the manifests, the coverage and fuzz measurements and the fixtures.
+
+    Returns the inventory, a per-tool record (its port, suites, record and file counts,
+    quarantined rules, argument coverage and fuzz result) and the per-tool fixtures.
+    """
     inventory = json.loads(INVENTORY.read_text())
     manifest = json.loads(MANIFEST.read_text())
     measured_file = json.loads(MEASURED.read_text())
@@ -205,6 +210,10 @@ def coverage_text(value, stronger=None):
 
 
 def fuzz_text(value):
+    """Return a tool's fuzzer result as the report's text.
+
+    That is the probes reached, how many the fuzzer added, and how many kept cases diverged.
+    """
     if not value:
         return "not measured"
     gained = value["probes_total"] - value["probes_from_seeds"]
@@ -322,7 +331,9 @@ def render(inventory, tools, fixtures, limits):
             why = " ".join(entry.get("$why", []))
             why = re.sub(r"\s+", " ", why).strip()
             block = [f"### {name}", ""]
-            block.append("Suites: " + (", ".join(f"`{i}`" for i, _ in tool["suites"]) or "none") + ".")
+            block.append(
+                "Suites: " + (", ".join(f"`{i}`" for i, _ in tool["suites"]) or "none") + "."
+            )
             block.append("")
             block.append("Inputs: " + (", ".join(f"`{i}`" for i in inputs) or "none") + ".")
             block.append("")
@@ -350,6 +361,10 @@ def render(inventory, tools, fixtures, limits):
 
 
 def main(argv):
+    """Write docs/VALIDATION.md, or with `--check` report whether it is stale.
+
+    Returns the exit status: 1 when `--check` finds the committed file stale, else 0.
+    """
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args(argv)

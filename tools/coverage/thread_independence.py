@@ -137,6 +137,11 @@ def on_host(binary, tool, cli, threads, work, fixtures):
 
 
 def main(argv):
+    """Run each Spark tool's rows at one thread and at `--threads`, and report any difference.
+
+    Parallel tools run every row, the others a sample of `--rows`, and BwaSpark also runs the
+    larger input. Returns 1 when any run differs between the two thread counts, else 0.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", required=True)
     parser.add_argument("--threads", type=int, default=4, help="the N compared with one thread")
