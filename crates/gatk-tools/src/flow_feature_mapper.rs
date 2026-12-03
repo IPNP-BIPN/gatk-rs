@@ -855,9 +855,9 @@ pub fn compute_likelihood_local(
         if prob.abs() <= f64::from_bits(1) {
             prob = LOWEST_PROB;
         }
-        // `Math.log10`, whose HotSpot intrinsic is correctly rounded (htsjdk-rs decision 0006);
-        // the platform's is not, and the score is printed to its last digit by GroundTruthScorer.
-        result += jmath::math::log10(prob);
+        // `Math.log10`, fdlibm as on arm64 Java (htsjdk-rs decision 0052), not the platform's: the
+        // score is printed to its last digit by GroundTruthScorer.
+        result += gatk_engine::natural_log_utils::java_math_log10(prob);
     }
     Ok(result)
 }

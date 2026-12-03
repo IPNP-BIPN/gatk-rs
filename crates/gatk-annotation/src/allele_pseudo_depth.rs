@@ -97,9 +97,9 @@
 use std::collections::HashMap;
 
 use gatk_engine::math_utils::java_math_pow;
+use gatk_engine::natural_log_utils::java_math_log as log;
 use gatk_engine::natural_log_utils::NonFiniteSum;
 use gatk_engine::somatic_likelihoods::{allele_fractions_posterior, sum};
-use jmath::math::log;
 
 use crate::decimal_format::{DEPTH_FORMAT, FRACTION_FORMAT};
 

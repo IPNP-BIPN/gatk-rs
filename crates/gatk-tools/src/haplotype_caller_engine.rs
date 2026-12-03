@@ -191,8 +191,10 @@ impl ActiveRegionEvaluator {
             .set_use_posteriors_to_calculate_qual(use_posteriors_to_calculate_qual);
         self.engine
             .set_genotype_priors(crate::genotyping_engine::GenotypePriors::assuming_hw(
-                jmath::math::log10(self.arguments.snp_heterozygosity),
-                jmath::math::log10(self.arguments.indel_heterozygosity),
+                gatk_engine::natural_log_utils::java_math_log10(self.arguments.snp_heterozygosity),
+                gatk_engine::natural_log_utils::java_math_log10(
+                    self.arguments.indel_heterozygosity,
+                ),
             ));
     }
 
@@ -285,10 +287,12 @@ impl ActiveRegionEvaluator {
         soft_clips: &mut RunningAverage,
     ) -> Vec<f64> {
         let count = self.ploidy + 1;
-        let log10_ploidy = jmath::math::log10(self.ploidy as f64);
-        let log10_one_third = -jmath::math::log10(3.0);
+        let log10_ploidy = gatk_engine::natural_log_utils::java_math_log10(self.ploidy as f64);
+        let log10_one_third = -gatk_engine::natural_log_utils::java_math_log10(3.0);
         // `log10(i)` and `log10(j)` per element in the reference; the same values, computed once.
-        let log10_counts: Vec<f64> = (0..count).map(|k| jmath::math::log10(k as f64)).collect();
+        let log10_counts: Vec<f64> = (0..count)
+            .map(|k| gatk_engine::natural_log_utils::java_math_log10(k as f64))
+            .collect();
         let mut likelihoods = vec![0.0; count];
         let mut read_count = 0usize;
         for element in &pileup.elements {

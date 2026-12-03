@@ -19,8 +19,8 @@
 //! runs of the same tool on the same data agree only because the generator is seeded.
 //!
 //! The draw is reproduced, not refused. `nextGaussian` goes through `StrictMath.log`, which is
-//! FDLIBM and differs from the correctly rounded `Math.log` on 186 of the jmath corpus's 44,996
-//! points; with `jmath::strict_math::log` (htsjdk-rs decision 0044) it is exact, and
+//! FDLIBM (as `Math.log` is on arm64, htsjdk-rs decision 0052; x86-64's differs on 186 of the jmath
+//! corpus's 44,996 points); with `jmath::strict_math::log` (htsjdk-rs decision 0044) it is exact, and
 //! [`gatk_engine::java_random::JavaRandom::next_gaussian`] is the polar method on top of it. What
 //! the caller owns is the generator: `Utils.getRandomGenerator()` is one static stream per JVM, so
 //! the value a site gets depends on how many Gaussians every earlier site drew. [`qual_by_depth`]

@@ -196,7 +196,7 @@ fn normalize_log10(values: &[f64]) -> Vec<f64> {
         .sum();
     values
         .iter()
-        .map(|value| value - maximum - jmath::math::log10(total))
+        .map(|value| value - maximum - gatk_engine::natural_log_utils::java_math_log10(total))
         .collect()
 }
 
@@ -248,7 +248,7 @@ fn log10_sum_log10(values: &[f64]) -> f64 {
         .iter()
         .map(|value| java_math_pow(10.0, value - maximum))
         .sum();
-    maximum + jmath::math::log10(total)
+    maximum + gatk_engine::natural_log_utils::java_math_log10(total)
 }
 
 /// `MathUtils.scaleLogSpaceArrayForNumericalStability`: the maximum becomes zero.
@@ -315,14 +315,15 @@ pub fn configuration_likelihoods(
                     + child_likelihoods[child_index];
                 // The consistent case is not 1.0.
                 let coefficient = if violations > 0 {
-                    de_novo_prior.powi(violations)
+                    java_math_pow(de_novo_prior, f64::from(violations))
                 } else {
                     1.0 - 10.0 * de_novo_prior - de_novo_prior * de_novo_prior
                 };
                 let index =
                     likelihood_matrix_index(*mother_genotype, *father_genotype, *child_genotype)
                         .expect("a called combination");
-                matrix[index] = jmath::math::log10(coefficient) + joint;
+                matrix[index] =
+                    gatk_engine::natural_log_utils::java_math_log10(coefficient) + joint;
             }
         }
     }
@@ -467,7 +468,7 @@ fn phred_scale_joint(value: f64) -> i32 {
     if value == NO_JOINT_VALUE {
         return -1;
     }
-    let phred = -10.0 * jmath::math::log10(1.0 - value);
+    let phred = -10.0 * gatk_engine::natural_log_utils::java_math_log10(1.0 - value);
     if phred < f64::from(i8::MAX) {
         phred as i32
     } else {

@@ -591,7 +591,7 @@ fn segment_log_likelihood(
     let terms: Vec<f64> = segment
         .iter()
         .map(|site| {
-            jmath::math::log(plain_sum(&genotype_likelihoods(
+            crate::natural_log_utils::java_math_log(plain_sum(&genotype_likelihoods(
                 site,
                 contamination,
                 error_rate,

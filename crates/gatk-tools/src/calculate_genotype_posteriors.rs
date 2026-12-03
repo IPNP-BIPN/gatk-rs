@@ -239,7 +239,7 @@ pub fn gq_log10_from_likelihoods(chosen: usize, likelihoods: &[f64]) -> f64 {
             .map(|value| java_math_pow(10.0, value - maximum))
             .sum();
         let chosen_probability = java_math_pow(10.0, likelihoods[chosen] - maximum) / total;
-        jmath::math::log10(1.0 - chosen_probability)
+        gatk_engine::natural_log_utils::java_math_log10(1.0 - chosen_probability)
     } else {
         -qual
     }

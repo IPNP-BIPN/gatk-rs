@@ -279,11 +279,9 @@ fn strict_log10_is_fdlibm_bit_for_bit() {
 }
 
 #[test]
-fn strict_log10_is_not_the_correctly_rounded_log10() {
-    // fdlibm is 1 ulp from the correctly rounded value at 11: the reason the k-best scores name it.
+fn strict_log10_is_fdlibm_not_the_correctly_rounded_log10() {
+    // At 11 fdlibm (arm64 Java's `Math.log10`, 3ff0a98b6050c56e) is an ulp below the correctly
+    // rounded value (x86-64 Java's, ...6f): the reason the k-best scores name it.
     use gatk_engine::natural_log_utils::strict_math_log10;
-    assert_ne!(
-        strict_math_log10(11.0).to_bits(),
-        jmath::math::log10(11.0).to_bits()
-    );
+    assert_eq!(strict_math_log10(11.0).to_bits(), 0x3ff0_a98b_6050_c56e);
 }

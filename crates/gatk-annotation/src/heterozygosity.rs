@@ -67,7 +67,7 @@ pub const INBREEDING_COEFFICIENT_KEY: &str = "InbreedingCoeff";
 const MIN_NEEDED_VALUE: f64 = 1.0E-16;
 /// `ExcessHet.PHRED_SCALED_MIN_P_VALUE`, which is `-10 * Math.log10(1e-16)`.
 pub fn phred_scaled_min_p_value() -> f64 {
-    -10.0 * jmath::math::log10(MIN_NEEDED_VALUE)
+    -10.0 * gatk_engine::natural_log_utils::java_math_log10(MIN_NEEDED_VALUE)
 }
 /// `InbreedingCoeff.MIN_SAMPLES`.
 const MIN_SAMPLES: usize = 10;
@@ -362,7 +362,10 @@ pub fn calculate_eh(counts: GenotypeCounts, sample_count: usize) -> Option<(usiz
     // "We add 0. to prevent -0.0000 from being output": a p-value of exactly one gives a log of
     // -0.0, which times -10 is 0.0 already, but a log of +0.0 times -10 is -0.0 and would print
     // with a sign.
-    Some((sample_count, -10.0 * jmath::math::log10(pval) + 0.))
+    Some((
+        sample_count,
+        -10.0 * gatk_engine::natural_log_utils::java_math_log10(pval) + 0.,
+    ))
 }
 
 /// `String.format("%.4f", calculateEH(counts, sampleCount).getRight())`.
@@ -491,7 +494,7 @@ pub struct HeterozygosityCounts {
 
 /// `GenotypeUtils.PLOIDY_2_HOM_VAR_SCALE_FACTOR`, which is `round(30 / -10 / log10(0.5))`.
 fn ploidy_2_hom_var_scale_factor() -> i32 {
-    jmath::math::round(30.0 / -10.0 / jmath::math::log10(0.5)) as i32
+    jmath::math::round(30.0 / -10.0 / gatk_engine::natural_log_utils::java_math_log10(0.5)) as i32
 }
 
 /// `GenotypeUtils.makeApproximateDiploidLog10LikelihoodsFromGQ`.

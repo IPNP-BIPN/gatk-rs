@@ -1,47 +1,60 @@
 {
- "crates/gatk-annotation/src/allele_pseudo_depth.rs": 2,
- "crates/gatk-annotation/src/allele_specific_strand_bias.rs": 1,
- "crates/gatk-annotation/src/heterozygosity.rs": 1,
- "crates/gatk-barclay/src/lib.rs": 1,
- "crates/gatk-engine/src/allele_frequency_calculator.rs": 1,
- "crates/gatk-engine/src/allele_likelihoods.rs": 1,
- "crates/gatk-engine/src/beta_binomial.rs": 1,
- "crates/gatk-engine/src/contamination_filter.rs": 1,
- "crates/gatk-engine/src/copy_number_mcmc.rs": 2,
- "crates/gatk-engine/src/fisher_exact.rs": 1,
- "crates/gatk-engine/src/germline_filter.rs": 3,
- "crates/gatk-engine/src/histogram.rs": 1,
- "crates/gatk-engine/src/java_random.rs": 1,
- "crates/gatk-engine/src/mann_whitney.rs": 1,
- "crates/gatk-engine/src/math_utils.rs": 2,
- "crates/gatk-engine/src/natural_log_utils.rs": 6,
- "crates/gatk-engine/src/pair_hmm.rs": 4,
- "crates/gatk-engine/src/recal_datum.rs": 3,
- "crates/gatk-engine/src/singular_value_decomposition.rs": 1,
- "crates/gatk-engine/src/strand_artifact_filter.rs": 1,
- "crates/gatk-engine/src/well19937c.rs": 1,
- "crates/gatk-engine/tests/kernel_segmentation.rs": 1,
- "crates/gatk-engine/tests/mutect_engine_construction.rs": 1,
- "crates/gatk-engine/tests/natural_log_utils.rs": 1,
- "crates/gatk-engine/tests/pair_hmm_port.rs": 10,
- "crates/gatk-engine/tests/somatic_validation_power.rs": 1,
- "crates/gatk-engine/tests/variant_getters.rs": 1,
- "crates/gatk-tools/src/add_flow_snv_quality.rs": 1,
- "crates/gatk-tools/src/allele_frequency_qc.rs": 2,
- "crates/gatk-tools/src/calibrate_dragstr_model.rs": 1,
- "crates/gatk-tools/src/call_copy_ratio_segments.rs": 1,
- "crates/gatk-tools/src/denoise_read_counts.rs": 1,
- "crates/gatk-tools/src/family_priors.rs": 1,
- "crates/gatk-tools/src/series_stats.rs": 1,
- "crates/gatk-tools/src/split_intervals.rs": 2,
- "crates/gatk-tools/src/sv_contig_alignments.rs": 1,
- "crates/gatk-tools/src/variant_eval_engine.rs": 2,
- "crates/gatk-tools/tests/add_flow_snv_quality.rs": 1,
- "crates/gatk-tools/tests/allele_frequency_qc.rs": 2,
- "crates/gatk-tools/tests/calculate_genotype_posteriors.rs": 1,
- "crates/gatk-tools/tests/calibrate_dragstr_model.rs": 3,
- "crates/gatk-tools/tests/create_read_count_panel_of_normals.rs": 1,
- "crates/gatk-tools/tests/family_priors.rs": 2,
- "crates/gatk-tools/tests/ground_truth_scorer.rs": 2,
- "crates/gatk-tools/tests/series_stats.rs": 1
+ "$comment": "Every host transcendental line in crates/, with its class and reason (tools/audit/arithmetic.py). Math.* is fdlibm through jmath (htsjdk-rs decision 0052); nothing here stands for one.",
+ "sites": {
+  "crates/gatk-annotation/src/allele_pseudo_depth.rs": {
+   "assert_eq!(*squared, plain.powf(2.0));": "exact: pow(x, 2) is x*x in fdlibm and in every libm, so the host's answer is the reference's"
+  },
+  "crates/gatk-barclay/src/lib.rs": {
+   "Some((value * 2.0f64.powi(exponent)) as f32)": "parse: barclay's hex-float literal, Float.parseDouble's scaling by an exact power of two"
+  },
+  "crates/gatk-engine/src/pair_hmm.rs": {
+   "2f64.powi(1020)": "exact: Math.pow(2, 1020) is a power of two, exact in every libm"
+  },
+  "crates/gatk-engine/tests/kernel_segmentation.rs": {
+   "move |x: f64, y: f64| (-(x - y) * (x - y) / (2.0 * variance)).exp()": "test: a tolerance check or a test input, not an expected value compared bit for bit"
+  },
+  "crates/gatk-engine/tests/mutect_engine_construction.rs": {
+   "assert!((snp - default_log_snv_prior() - (1.0f64 / 3.0).ln()).abs() < 1.0e-15);": "test: a tolerance check or a test input, not an expected value compared bit for bit"
+  },
+  "crates/gatk-engine/tests/natural_log_utils.rs": {
+   "sum += (value - max).exp();": "test: a tolerance check or a test input, not an expected value compared bit for bit"
+  },
+  "crates/gatk-engine/tests/pair_hmm_port.rs": {
+   "assert_eq!(initial_condition(), 2f64.powi(1020));": "exact: 2^1020, the power of two the reference uses"
+  },
+  "crates/gatk-engine/tests/strand_artifact_mstep.rs": {
+   "\"two-maxima\" => (boxed(f64::sin), 0.01, 20.0, 1.0, 0.01, 0.01, 100),": "test: an objective function for the optimiser under test"
+  },
+  "crates/gatk-tools/src/sv_contig_alignments.rs": {
+   "return 2f64.powi(971);": "exact: Math.ulp(Double.MAX_VALUE) is 2^971, a power of two"
+  },
+  "crates/gatk-tools/tests/add_flow_snv_quality.rs": {
+   "let probability = 10f64.powf(-0.35);": "test: a tolerance check or a test input, not an expected value compared bit for bit"
+  },
+  "crates/gatk-tools/tests/allele_frequency_qc.rs": {
+   "assert!((with - without - 0.001_f64.powi(2) / 0.01_f64.powi(2)).abs() < 1e-6);": "test: a tolerance check or a test input, not an expected value compared bit for bit"
+  },
+  "crates/gatk-tools/tests/calculate_genotype_posteriors.rs": {
+   "let total: f64 = prior.iter().map(|value| 10f64.powf(*value)).sum();": "test: a tolerance check or a test input, not an expected value compared bit for bit"
+  },
+  "crates/gatk-tools/tests/calibrate_dragstr_model.rs": {
+   "assert!((10f64.powf(LOG10_ONE_HALF) - 0.5).abs() < 1e-15);": "test: a tolerance check or a test input, not an expected value compared bit for bit",
+   "let correct = 10f64.powf(precomputed.log10_p_correct[i][period][repeats]);": "test: a tolerance check or a test input, not an expected value compared bit for bit",
+   "let error = 10f64.powf(precomputed.log10_p_error[i][period][repeats]);": "test: a tolerance check or a test input, not an expected value compared bit for bit"
+  },
+  "crates/gatk-tools/tests/create_read_count_panel_of_normals.rs": {
+   "assert!((safe_log2(0.0) - (EPSILON.ln() / std::f64::consts::LN_2)).abs() < 1e-12);": "test: a tolerance check or a test input, not an expected value compared bit for bit"
+  },
+  "crates/gatk-tools/tests/family_priors.rs": {
+   "assert!(default.log10() < 0.0);": "test: a tolerance check or a test input, not an expected value compared bit for bit",
+   "let exact = (1.0f64 / 3.0).log10();": "test: a tolerance check or a test input, not an expected value compared bit for bit"
+  },
+  "crates/gatk-tools/tests/ground_truth_scorer.rs": {
+   "assert!((row[2] - (-10.0 * 0.012f64.log10())).abs() < 1e-12);": "test: a tolerance check or a test input, not an expected value compared bit for bit",
+   "let expected = (-10.0 * 0.003f64.log10()).ceil() as i64;": "test: a tolerance check or a test input, not an expected value compared bit for bit"
+  },
+  "crates/gatk-tools/tests/series_stats.rs": {
+   ".map(|value| (value - mean).powi(2))": "test: a tolerance check or a test input, not an expected value compared bit for bit"
+  }
+ }
 }

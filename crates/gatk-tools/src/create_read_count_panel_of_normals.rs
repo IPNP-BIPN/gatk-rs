@@ -459,9 +459,9 @@ const INV_LOG_2: f64 = 1.0 / std::f64::consts::LN_2;
 /// a value just above the floor is not nudged and a value at the floor exactly is not floored.
 pub fn safe_log2(x: f64) -> f64 {
     if x < EPSILON {
-        jmath::math::log(EPSILON) * INV_LOG_2
+        gatk_engine::natural_log_utils::java_math_log(EPSILON) * INV_LOG_2
     } else {
-        jmath::math::log(x) * INV_LOG_2
+        gatk_engine::natural_log_utils::java_math_log(x) * INV_LOG_2
     }
 }
 

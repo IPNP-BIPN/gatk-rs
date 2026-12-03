@@ -39,10 +39,10 @@ fn log1mexp(a: f64) -> f64 {
     if a == 0.0 {
         return f64::NEG_INFINITY;
     }
-    if a < jmath::math::log(0.5) {
+    if a < gatk_engine::natural_log_utils::java_math_log(0.5) {
         jmath::math::log1p(-java_math_exp(a))
     } else {
-        jmath::math::log(-jmath::math::expm1(a))
+        gatk_engine::natural_log_utils::java_math_log(-jmath::math::expm1(a))
     }
 }
 
@@ -152,7 +152,7 @@ pub fn precompute(parameters: &HyperParameters) -> Precomputed {
 /// tolerance it applies is read from the API values rather than the GP ones.
 pub fn min_gp_index(parameters: &HyperParameters, period: usize) -> usize {
     let gp_min = (-10.0
-        * jmath::math::log10(
+        * gatk_engine::natural_log_utils::java_math_log10(
             1.0 - java_math_pow(
                 0.5,
                 (1.0 / (parameters.max_repeat_length * period) as f64) / 2.0,
@@ -263,9 +263,10 @@ pub fn estimate_interval(
     let mut max_gp_index = 0usize;
     let mut max_log10_prob = f64::NEG_INFINITY;
     let period_index = period - 1;
-    let log10_het_over_hom_var = jmath::math::log10(parameters.het_to_hom_ratio);
-    let max_log10_p_het =
-        log10_het_over_hom_var - jmath::math::log10(1.0 + parameters.het_to_hom_ratio);
+    let log10_het_over_hom_var =
+        gatk_engine::natural_log_utils::java_math_log10(parameters.het_to_hom_ratio);
+    let max_log10_p_het = log10_het_over_hom_var
+        - gatk_engine::natural_log_utils::java_math_log10(1.0 + parameters.het_to_hom_ratio);
     for i in 0..parameters.phred_api_values.len() {
         let log10_api = -0.1 * parameters.phred_api_values[i];
         let log10_p_het = log10_api.min(max_log10_p_het);
@@ -550,7 +551,7 @@ pub fn java_doubles(start: f64, limit: f64, step: f64) -> Result<Vec<f64>, Strin
     }
     let tolerance = java_math_pow(
         10.0,
-        (0f64.min(jmath::math::log10(step.abs()) - 3.0)).floor(),
+        (0f64.min(gatk_engine::natural_log_utils::java_math_log10(step.abs()) - 3.0)).floor(),
     );
     let diff = limit - start;
     if diff.abs() < tolerance {

@@ -48,7 +48,7 @@ use crate::java_format::format_decimals;
 use crate::java_hash::hash_map_order;
 use crate::math_utils::normalize_sum_to_one;
 use crate::mutect_engine::{log_one_third, posterior_probability_of_error};
-use crate::natural_log_utils::{java_math_exp, normalize_from_log_to_linear_space_host_exp};
+use crate::natural_log_utils::{java_math_exp, normalize_from_log_to_linear_space};
 use crate::natural_log_utils::{log_sum_exp, NonFiniteSum};
 
 /// `MAX_INDEL_SIZE_IN_PRIOR_MAP`.
@@ -202,7 +202,7 @@ impl SomaticClusteringModel {
             // `log1p(0.01)` and `log(0.01)`: weights of 1.01 and 0.01, which do not sum to one.
             log_cluster_weights: vec![
                 jmath::math::log1p(INITIAL_HIGH_AF_WEIGHT),
-                jmath::math::log(INITIAL_HIGH_AF_WEIGHT),
+                crate::natural_log_utils::java_math_log(INITIAL_HIGH_AF_WEIGHT),
             ],
             data: Vec::new(),
             obvious_artifact_count: 0,
@@ -401,11 +401,9 @@ impl SomaticClusteringModel {
 
     /// `backgroundProbGivenSomatic(totalCount, altCount)`, the first cluster's normalised share.
     fn background_prob_given_somatic(&self, total_count: i32, alt_count: i32) -> f64 {
-        normalize_from_log_to_linear_space_host_exp(
-            &self.cluster_log_likelihoods(total_count, alt_count),
-        )
-        .map(|probabilities| probabilities[0])
-        .unwrap_or(f64::NAN)
+        normalize_from_log_to_linear_space(&self.cluster_log_likelihoods(total_count, alt_count))
+            .map(|probabilities| probabilities[0])
+            .unwrap_or(f64::NAN)
     }
 
     /// `learnAndClearAccumulatedData()`.
@@ -564,7 +562,8 @@ impl SomaticClusteringModel {
             let fraction_of_background_to_split =
                 MAX_FRACTION_OF_BACKGROUND_TO_SPLIT_OFF.min(biggest_mass / total_mass);
             let new_cluster_log_weight =
-                jmath::math::log(fraction_of_background_to_split) + self.log_cluster_weights[0];
+                crate::natural_log_utils::java_math_log(fraction_of_background_to_split)
+                    + self.log_cluster_weights[0];
             // `log1p`, not `log(1 - x)`: the background keeps MORE weight than it had.
             let new_background_weight =
                 jmath::math::log1p(fraction_of_background_to_split) + self.log_cluster_weights[0];
@@ -594,7 +593,7 @@ impl SomaticClusteringModel {
             let effective_somatic_count = crate::somatic_likelihoods::sum(&somatic_probs);
             let num_parameters = 2.0 * self.clusters.len() as f64;
             let current_bic = weighted_log_likelihood
-                - num_parameters * jmath::math::log(effective_somatic_count);
+                - num_parameters * crate::natural_log_utils::java_math_log(effective_somatic_count);
             if current_bic < previous_bic {
                 self.clusters.pop();
                 self.log_cluster_weights = old_log_cluster_weights;
@@ -631,7 +630,7 @@ impl SomaticClusteringModel {
             }
             let cluster_log_likelihoods =
                 self.cluster_log_likelihoods(datum.total_count(), datum.alt_count());
-            let if_somatic = normalize_from_log_to_linear_space_host_exp(&cluster_log_likelihoods)
+            let if_somatic = normalize_from_log_to_linear_space(&cluster_log_likelihoods)
                 .unwrap_or_else(|_| vec![f64::NAN; cluster_log_likelihoods.len()]);
             let scaled: Vec<f64> = if_somatic
                 .iter()
@@ -648,7 +647,7 @@ impl SomaticClusteringModel {
         self.log_cluster_weights = normalize_sum_to_one(&total_cluster_responsibilities)
             .expect("the pseudocount keeps the sum positive")
             .iter()
-            .map(|value| jmath::math::log(*value))
+            .map(|value| crate::natural_log_utils::java_math_log(*value))
             .collect();
         let technical_artifact_count = self.obvious_artifact_count as f64
             + double_stream_sum(
@@ -661,7 +660,7 @@ impl SomaticClusteringModel {
         let variant_count = double_stream_sum(&Self::hash_map_values(&counts));
 
         if update_somatic_priors {
-            self.log_variant_vs_artifact_prior = jmath::math::log(
+            self.log_variant_vs_artifact_prior = crate::natural_log_utils::java_math_log(
                 (variant_count + REGULARIZING_PSEUDOCOUNT)
                     / (variant_count + technical_artifact_count + REGULARIZING_PSEUDOCOUNT * 2.0),
             );
@@ -674,7 +673,7 @@ impl SomaticClusteringModel {
                         .unwrap_or(0.0)
                         / callable_sites;
                     let floor = if length == 0 { 1.0e-8 } else { 1.0e-9 };
-                    let prior = jmath::math::log(empirical_ratio.max(floor));
+                    let prior = crate::natural_log_utils::java_math_log(empirical_ratio.max(floor));
                     if let Some(entry) = self
                         .log_variant_priors
                         .iter_mut()
