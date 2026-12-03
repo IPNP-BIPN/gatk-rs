@@ -411,8 +411,12 @@ def shard(spec):
 
 def read_corpus(path):
     """run_array.py's corpus: row -> {arguments, reference, port}, unescaped."""
+    return parse_corpus(Path(path).read_text(newline=""))
+
+
+def parse_corpus(text):
+    """`read_corpus` on the corpus's text, which witness.py reads out of CI's zipped artefact."""
     rows = collections.defaultdict(dict)
-    text = Path(path).read_text(newline="")
     lines = text.split("\n")
     tool = lines[0].split()[1] if lines and lines[0].startswith("# ") else None
     for line in lines[1:]:
