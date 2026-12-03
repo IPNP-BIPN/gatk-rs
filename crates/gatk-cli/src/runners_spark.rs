@@ -347,6 +347,38 @@ fn spark_startup_without_reads(parser: &Parser, tool: &str) -> Result<(), Thrown
     Ok(())
 }
 
+/// `VariantsSparkSource`'s variants: the header through `VCFHeaderReader`, which goes by the BYTES,
+/// and the records through Disq's Hadoop codec for the NAME (`.gz`, `.bgz`). A file the two read
+/// differently fails inside the first task; one they agree on is read as [`open_feature_input`]
+/// reads it.
+fn open_disq_variants(input: &str) -> Result<(gatk_tools::feature_codec::Codec, String), Thrown> {
+    use std::io::Read;
+    let mut head = Vec::new();
+    let _ = std::fs::File::open(input).and_then(|file| file.take(2).read_to_end(&mut head));
+    let compressed = head == [0x1f, 0x8b];
+    let hadoop = input.ends_with(".gz") || input.ends_with(".bgz");
+    if !head.is_empty() && !crate::bcf::is_bcf(input) && compressed != hadoop {
+        // shortcut: the executor's message names the lost task and its host, which no two runs
+        // share; the executor's log line is what the covering array compares, and it is exact.
+        eprintln!("ERROR Executor - Exception in task 0.0 in stage 0.0 (TID 0)");
+        let cause = if hadoop {
+            "java.io.IOException: not a gzip file"
+        } else {
+            "htsjdk.tribble.TribbleException: the records are the compressed bytes, read as lines; \
+             the executor's own message is not reproduced"
+        };
+        return Err(Thrown::non_user(
+            "org.apache.spark.SparkException",
+            format!(
+                "Job aborted due to stage failure: Task 0 in stage 0.0 failed 1 times: {cause}"
+            ),
+        ));
+    }
+    // shortcut: a `.gzip` or `.bgzf` name, or plain gzip beside a `.tbi`, is refused here by the
+    // Tribble reader's rule where Disq reads it; upgrade if such an input turns up.
+    open_feature_input(input)
+}
+
 /// `getUnfilteredReads` with intervals is a Disq traversal, which needs the index beside the BAM.
 /// Without one the reference fails inside the first executor task.
 fn no_spark_index(input: &str) -> Thrown {
@@ -420,7 +452,7 @@ fn spark_traversal_source(
 /// as the `IllegalArgumentException` itself rather than a GATK error.
 pub fn count_variants_spark(parser: &Parser) -> Outcome {
     let (variant, intervals) = variant_spark_startup(parser, false)?;
-    let (codec, text) = open_feature_input(&variant)?;
+    let (codec, text) = open_disq_variants(&variant)?;
     let features: Vec<Locus> = gatk_tools::feature_codec::features(&text, codec)
         .into_iter()
         .map(|(feature, _)| Locus {
@@ -470,7 +502,7 @@ fn variant_spark_startup(
     // interval cannot be resolved at all.
     let driving = match argument(parser, "variant") {
         Some(variant) if variant_walker && intervals_specified(parser) => {
-            let (_, text) = open_feature_input(&variant)?;
+            let (_, text) = open_disq_variants(&variant)?;
             let dictionary = vcf_dictionary(&text);
             dictionary
                 .sequences
@@ -528,7 +560,7 @@ pub fn print_variants_spark(parser: &Parser) -> Outcome {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
     // Block compressed or not, as `CountVariantsSpark` opens it.
-    let (_, text) = open_feature_input(&variant)?;
+    let (_, text) = open_disq_variants(&variant)?;
     let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
         failure: Failure::User,
         exception: failure.error.class(),
@@ -2255,7 +2287,7 @@ pub fn cpx_variant_re_interpreter_spark(parser: &Parser) -> Outcome {
             format!("File {complex_vcf} does not exist"),
         ));
     }
-    let (_, text) = open_feature_input(&complex_vcf)?;
+    let (_, text) = open_disq_variants(&complex_vcf)?;
     let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
         failure: Failure::User,
         exception: failure.error.class(),

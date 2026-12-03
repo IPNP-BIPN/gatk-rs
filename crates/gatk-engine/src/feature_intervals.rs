@@ -238,7 +238,11 @@ impl RegisteredCodecs {
             // A file whose magic matched and whose header the codec refuses. The engine never
             // gets a reader, so this is a GATKException rather than the codec's own exception:
             // a malformed header and a malformed record in the same file are two classes.
-            Err(error) => return Err(IntervalArgumentError::FeatureSourceFailed(error.0)),
+            Err(_) => {
+                return Err(IntervalArgumentError::FeatureSourceFailed(format!(
+                    "Error initializing feature reader for path {path_hint}"
+                )))
+            }
         };
         // The version the file declared, which the codec's text transformer needs: the percent
         // escapes are read back only from 4.3 onwards.
@@ -269,8 +273,6 @@ impl RegisteredCodecs {
                 // A record the codec cannot decode is a TribbleException, which
                 // `featureFileToIntervals` does not catch, so it leaves the engine as itself.
                 Err(error) => {
-                    // Marks the parameter as used; this message does not name the file.
-                    let _ = path_hint;
                     return Err(IntervalArgumentError::FeatureCodecRefused(format!(
                         "{error:?}"
                     )));
@@ -296,6 +298,9 @@ impl FeatureIntervals for RegisteredCodecs {
         // given (`to_string_lossy` replaces any bytes that are not UTF-8). The suffix tests read
         // the same on both forms unless URI escaping changes the end of the name.
         let name = path.to_string_lossy().to_string();
+        // Read once: the VCF codec's claim, the reader's choice and the text all come from these
+        // bytes, so the three cannot see two different files.
+        let bytes = std::fs::read(path);
         let claimed = if bed::can_decode(&name) {
             Claimed::Bed
         } else if interval_list::can_decode(&name) {
@@ -304,32 +309,57 @@ impl FeatureIntervals for RegisteredCodecs {
             // The VCF codec reads the file to answer, and a path it cannot open answers `false`
             // through a caught IOException rather than raising, so an unreadable file is simply
             // not a Feature file and falls through to the branch that reports it.
-            let Ok(bytes) = std::fs::read(path) else {
-                return None;
-            };
-            if !vcf::can_decode(&bytes) {
-                return None;
+            match &bytes {
+                Ok(bytes) if vcf::can_decode(bytes) => Claimed::Vcf,
+                _ => return None,
             }
-            Claimed::Vcf
         };
-        // `FeatureDataSource` refuses a block compressed file with no tabix index beside it.
-        if has_block_compressed_extension(&name) && !Path::new(&format!("{name}.tbi")).exists() {
-            let absolute = if path.is_absolute() {
-                name.clone()
-            } else {
-                // `toAbsolutePath`, which keeps the argument's `.` and `..` as they were.
-                let cwd = std::env::current_dir().unwrap_or_default();
-                format!("{}/{name}", cwd.display())
-            };
-            return Some(Err(IntervalArgumentError::MissingIndex(format!(
-                "An index is required but was not found for file {name}:{absolute}. Support for \
-                 unindexed block-compressed files has been temporarily disabled. Try running \
-                 IndexFeatureFile on the input."
+        // A BED or interval list is claimed by its name alone, so one that cannot be read is
+        // only found unreadable here, as the file branch's own refusal.
+        let Ok(bytes) = bytes else {
+            return Some(Err(IntervalArgumentError::IntervalFileMissing(name)));
+        };
+        // The reader is chosen by the NAME and reads the header before anything else is checked:
+        // bytes it cannot read are `FeatureDataSource`'s `GATKException`, ahead of the index check.
+        let inflates = if matches!(claimed, Claimed::Vcf) {
+            crate::feature_file::vcf_inflates(&name, &bytes)
+        } else {
+            crate::feature_file::inflates(&name, &bytes)
+        };
+        let Ok(inflates) = inflates else {
+            return Some(Err(IntervalArgumentError::FeatureSourceFailed(format!(
+                "Error initializing feature reader for path {name}"
             ))));
+        };
+        let absolute = if path.is_absolute() {
+            name.clone()
+        } else {
+            // `toAbsolutePath`, which keeps the argument's `.` and `..` as they were.
+            let cwd = std::env::current_dir().unwrap_or_default();
+            format!("{}/{name}", cwd.display())
+        };
+        // Only then is an index asked for: the tabix reader's `.tbi`, or Tribble's `.idx` or
+        // `.idx.gz`. The input is named `path:absolute path`, as `FeatureInput.toString` names an
+        // input whose name is its own path.
+        if let Some(message) =
+            crate::feature_file::missing_index(&name, &format!("{name}:{absolute}"))
+        {
+            return Some(Err(IntervalArgumentError::MissingIndex(message)));
         }
-        let text = match read_feature_text(path, &name) {
-            Some(text) => text,
-            None => return Some(Err(IntervalArgumentError::IntervalFileMissing(name))),
+        let text = if inflates {
+            // shortcut: only BGZF is inflated here; a plain gzip file under a block compressed
+            // name with a Tribble `.idx` beside it reads as missing, upgrade if one turns up.
+            match htsjdk_bgzf::read::decompress_all(&bytes)
+                .ok()
+                .and_then(|inflated| String::from_utf8(inflated).ok())
+            {
+                Some(text) => text,
+                None => return Some(Err(IntervalArgumentError::IntervalFileMissing(name))),
+            }
+        } else {
+            // A plain name is read as it is, whatever its bytes: BGZF under a `.bed` name is lines
+            // of binary, whose first contig is the gzip header up to its first tab.
+            String::from_utf8_lossy(&bytes).into_owned()
         };
         Some(match claimed {
             Claimed::Bed => self.bed_intervals(&text, header, &name),
@@ -337,25 +367,4 @@ impl FeatureIntervals for RegisteredCodecs {
             Claimed::Vcf => self.vcf_intervals(&text, header, &name),
         })
     }
-}
-
-/// The decompressed text of a Feature file, as Tribble's reader opens it: through a
-/// `BlockCompressedInputStream` when the path carries one of `IOUtil.BLOCK_COMPRESSED_EXTENSIONS`,
-/// and as it is otherwise. `None` for a file that cannot be read, or one the extension calls
-/// block compressed and that is not BGZF.
-fn read_feature_text(path: &Path, name: &str) -> Option<String> {
-    if !has_block_compressed_extension(name) {
-        return std::fs::read_to_string(path).ok();
-    }
-    let bytes = std::fs::read(path).ok()?;
-    let inflated = htsjdk_bgzf::read::decompress_all(&bytes).ok()?;
-    String::from_utf8(inflated).ok()
-}
-
-/// `IOUtil.hasBlockCompressedExtension`.
-fn has_block_compressed_extension(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    [".gz", ".gzip", ".bgz", ".bgzf"]
-        .iter()
-        .any(|extension| lower.ends_with(extension))
 }

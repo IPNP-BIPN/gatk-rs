@@ -110,7 +110,7 @@ pub enum IntervalArgumentError {
     /// `GATKException`: the engine could not build a Feature reader for the file at all, which is
     /// what a header the codec refuses produces. It is neither a `UserException` nor the codec's
     /// own exception, so a malformed VCF **header** and a malformed VCF **record** in the same
-    /// file surface as two different classes.
+    /// file surface as two different classes. The whole message, which names the path as given.
     FeatureSourceFailed(String),
     /// `UserException.MissingIndex`: a block compressed Feature file with no index, whole message.
     MissingIndex(String),

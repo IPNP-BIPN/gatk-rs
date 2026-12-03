@@ -23,6 +23,7 @@ mod bcf;
 pub mod by_locus;
 pub mod command_line;
 pub mod definitions;
+mod feature_reader;
 pub mod picard;
 pub mod runners;
 pub mod variant_bridge;

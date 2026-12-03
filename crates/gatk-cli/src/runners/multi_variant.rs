@@ -76,6 +76,14 @@ pub fn feature_inputs(parser: &Parser) -> Vec<FeatureInput> {
         .unwrap_or_default()
 }
 
+/// `FeatureInput.toString()`: `tag:absolute path`, or the absolute path when there is no tag.
+fn feature_input_string(input: &FeatureInput) -> String {
+    match &input.tag {
+        Some(tag) => format!("{tag}:{}", input.absolute),
+        None => input.absolute.clone(),
+    }
+}
+
 /// `initializeDrivingVariants` and the data source's constructor: the inputs checked for
 /// repeats, opened, their dictionaries cross-checked unless `cross_validate` is off, and merged.
 pub fn open(inputs: Vec<FeatureInput>, cross_validate: bool) -> Result<DrivingVariants, Thrown> {
@@ -93,6 +101,7 @@ pub fn open_unchecked(
     for input in inputs {
         let path = input.raw.clone();
         let (codec, text) = super::open_feature_input(&path)?;
+        super::feature_input_indexed(&path, &feature_input_string(&input))?;
         let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
             failure: Failure::User,
             exception: "htsjdk.tribble.TribbleException",
@@ -122,7 +131,9 @@ pub fn open_streamed(
     for input in inputs {
         let path = input.raw.clone();
         let (codec, mut reader) = super::open_feature_stream(&path).ok()?;
-        if codec != gatk_tools::feature_codec::Codec::Vcf {
+        if codec != gatk_tools::feature_codec::Codec::Vcf
+            || super::feature_input_indexed(&path, &feature_input_string(&input)).is_err()
+        {
             return None;
         }
         let (text, lines) = reader.read_header().ok()?;

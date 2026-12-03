@@ -160,7 +160,8 @@ struct PlainLines {
 }
 
 impl PlainLines {
-    /// `None` for a gzipped file, which [`vcf_text`] inflates whole.
+    /// `None` for a gzipped file or a block-compressed name, which [`vcf_text`] inflates whole or
+    /// refuses.
     fn open(path: &str) -> Result<Option<Self>, Thrown> {
         use std::io::BufRead;
         let failed =
@@ -171,6 +172,7 @@ impl PlainLines {
             .fill_buf()
             .map_err(failed)?
             .starts_with(&[0x1f, 0x8b])
+            || gatk_engine::feature_file::has_block_compressed_extension(path)
         {
             return Ok(None);
         }

@@ -771,6 +771,9 @@ impl Report {
     pub fn parse(text: &str) -> Result<Report, ReportReadError> {
         let mut lines = text.lines();
         let header = lines.next().ok_or(ReportReadError::Empty)?;
+        // `BufferedReader.readLine` also ends a line at a lone `\r`, which `str::lines` does not:
+        // a gzipped table read as it is can carry one before its first `\n`.
+        let header = header.split('\r').next().unwrap_or(header);
         // The reference's `GATKReportVersion.fromHeader`, which matches the whole prefix and then
         // the version string. v0.1 and v0.2 are known and refused; anything else is unknown, and
         // both come out of the same message here because only v1.1 is accepted.

@@ -379,7 +379,8 @@ pub(crate) fn assert_writable(path: &str) -> Result<(), Thrown> {
     Ok(())
 }
 
-/// A VCF's whole text, block-compressed or not, as `VCFFileReader` reads it.
+/// A VCF's whole text as `VCFFileReader` reads it: inflated when its NAME is block compressed
+/// (`gatk_engine::feature_file`), and refused when the bytes do not fit the reader that chose.
 pub(crate) fn vcf_text(path: &str) -> Result<String, Thrown> {
     if crate::bcf::is_bcf(path) {
         return crate::bcf::read_as_text(path);
@@ -387,16 +388,37 @@ pub(crate) fn vcf_text(path: &str) -> Result<String, Thrown> {
     crate::bcf::note_vcf(path);
     let bytes = std::fs::read(path)
         .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))?;
-    if bytes.starts_with(&[0x1f, 0x8b]) {
-        let inflated = htsjdk_bgzf::read::decompress_all(&bytes).map_err(|error| {
-            Thrown::non_user(
-                "htsjdk.tribble.TribbleException",
-                format!("{path}: {error:?}"),
-            )
-        })?;
-        return Ok(String::from_utf8_lossy(&inflated).into_owned());
+    match crate::feature_reader::bytes(path, true, bytes) {
+        Ok((text, _)) => Ok(String::from_utf8_lossy(&text).into_owned()),
+        Err(refused) => Err(vcf_refusal(path, refused)),
     }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// What [`vcf_text`] says of a file its reader cannot read.
+fn vcf_refusal(path: &str, refused: crate::feature_reader::Refused) -> Thrown {
+    match refused {
+        crate::feature_reader::Refused::Header(why) => {
+            crate::feature_reader::malformed_header(path, why)
+        }
+        crate::feature_reader::Refused::Inflate => Thrown::non_user(
+            "htsjdk.tribble.TribbleException",
+            format!("{path}: the block compressed stream stopped inflating"),
+        ),
+    }
+}
+
+/// The lines of `path` as [`vcf_text`] reads them, read as they are needed.
+fn vcf_reader(path: &str) -> Result<crate::vcf_stream::LineReader, Thrown> {
+    let file = std::io::BufReader::new(
+        std::fs::File::open(path)
+            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))?,
+    );
+    match crate::feature_reader::lines(path, true, file)
+        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))?
+    {
+        Ok((reader, _)) => Ok(crate::vcf_stream::LineReader::new(reader, false)),
+        Err(refused) => Err(vcf_refusal(path, refused)),
+    }
 }
 
 /// [`vcf_text`] cut after the header and the first `records` record lines, read no further.
@@ -405,22 +427,7 @@ pub(crate) fn vcf_text(path: &str) -> Result<String, Thrown> {
 /// first record has decoded its first two and never sees the rest. A record line is one that does
 /// not start with `#`; an empty one counts, as the codec's line counter does.
 pub(crate) fn vcf_prefix(path: &str, records: usize) -> Result<String, Thrown> {
-    let mut file = std::io::BufReader::new(
-        std::fs::File::open(path)
-            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))?,
-    );
-    let first = std::io::BufRead::fill_buf(&mut file)
-        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))?;
-    let mut reader = if first.starts_with(&[0x1f, 0x8b]) {
-        crate::vcf_stream::LineReader::new(
-            Box::new(std::io::BufReader::new(htsjdk_bgzf::read::BgzfReader::new(
-                file,
-            ))),
-            false,
-        )
-    } else {
-        crate::vcf_stream::LineReader::new(Box::new(file), false)
-    };
+    let mut reader = vcf_reader(path)?;
     let (mut text, mut line, mut seen) = (String::new(), String::new(), 0);
     while seen < records
         && reader.next_line(&mut line).map_err(|error| {
@@ -445,22 +452,12 @@ pub(crate) fn vcf_prefix(path: &str, records: usize) -> Result<String, Thrown> {
 }
 
 /// The lines of the text [`vcf_text`] reads, read as they are needed; `None` when the file
-/// cannot be opened, which the whole-text path then refuses in its own words.
+/// cannot be opened or read, which the whole-text path then refuses in its own words.
 ///
-/// A file starting with the gzip magic is inflated by the reader `decompress_all` runs serially,
-/// which refuses the same files, and both are decoded lossily, line by line here, which is the
-/// same text because a newline is never part of a multi-byte sequence.
+/// Both are decoded lossily, line by line here, which is the same text because a newline is never
+/// part of a multi-byte sequence.
 pub(crate) fn vcf_lines(path: &str) -> Option<crate::vcf_stream::LineReader> {
-    use std::io::BufRead;
-    let mut file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
-    let reader: Box<dyn BufRead> = if file.fill_buf().ok()?.starts_with(&[0x1f, 0x8b]) {
-        Box::new(std::io::BufReader::new(htsjdk_bgzf::read::BgzfReader::new(
-            file,
-        )))
-    } else {
-        Box::new(file)
-    };
-    Some(crate::vcf_stream::LineReader::new(reader, false))
+    vcf_reader(path).ok()
 }
 
 /// [`write_vcf_with_dictionary`] fed one record at a time, for a Picard tool that need not hold
