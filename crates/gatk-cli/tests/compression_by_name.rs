@@ -335,6 +335,114 @@ fn concordance_opens_its_truth_by_its_name() {
 }
 
 #[test]
+fn evaluate_info_field_concordance_opens_its_truth_as_concordance_does() {
+    let dir = scratch("evaluate-info-field-concordance");
+    let eval = put(&dir, "eval.vcf", VCF.as_bytes());
+    let summary = dir.join("summary.txt").to_string_lossy().to_string();
+    let concordance = |truth: &str| {
+        run(&[
+            "EvaluateInfoFieldConcordance",
+            "--truth",
+            truth,
+            "--evaluation",
+            &eval,
+            "--summary",
+            &summary,
+            "--eval-info-key",
+            "DP",
+            "--truth-info-key",
+            "DP",
+        ])
+    };
+    // mi_eifc, mi_eifc_plain, mi_eifc_bgzf.
+    let path = put(&dir, "gzip.vcf.gz", &gzip(VCF.as_bytes()));
+    refused(
+        &concordance(&path),
+        Failure::User,
+        &missing_index(&format!("truth:{path}")),
+    );
+    let path = put(&dir, "plain.vcf.gz", VCF.as_bytes());
+    refused(
+        &concordance(&path),
+        Failure::Other,
+        &format!(
+            "java.lang.IllegalArgumentException: Truth variants file {path} does not exist or is \
+             not readable."
+        ),
+    );
+    let path = put(&dir, "bgzf.vcf", &bgzf(VCF.as_bytes()));
+    refused(&concordance(&path), Failure::Other, &not_initialized(&path));
+}
+
+/// `FeatureManager` opens every `FeatureInput` argument at startup, whatever the tool does with
+/// it, so an unindexed block compressed one is refused by its `FeatureInput` name: the tag and the
+/// path, or the path alone.
+#[test]
+fn every_feature_input_is_opened_at_startup() {
+    let dir = scratch("feature-inputs");
+    let variants = put(&dir, "variants.vcf", VCF.as_bytes());
+    let resource = put(&dir, "resource.vcf.gz", &gzip(VCF.as_bytes()));
+    let out = |name: &str| dir.join(name).to_string_lossy().to_string();
+    // mi_cgp.
+    let posteriors = run(&[
+        "CalculateGenotypePosteriors",
+        "-V",
+        &variants,
+        "--supporting-callsets",
+        &resource,
+        "-O",
+        &out("posteriors.vcf"),
+    ]);
+    refused(&posteriors, Failure::User, &missing_index(&resource));
+    // mi_fvt.
+    let tranches = run(&[
+        "FilterVariantTranches",
+        "-V",
+        &variants,
+        "--resource",
+        &resource,
+        "--info-key",
+        "CNN_1D",
+        "-O",
+        &out("filtered.vcf"),
+    ]);
+    refused(&tranches, Failure::User, &missing_index(&resource));
+    // mi_vr_res.
+    let recalibrated = run(&[
+        "VariantRecalibrator",
+        "-V",
+        &variants,
+        "--resource:truth,known=false,training=true,truth=true,prior=12",
+        &resource,
+        "-an",
+        "DP",
+        "-mode",
+        "SNP",
+        "-O",
+        &out("x.recal"),
+        "--tranches-file",
+        &out("x.tranches"),
+    ]);
+    refused(
+        &recalibrated,
+        Failure::User,
+        &missing_index(&format!("truth:{resource}")),
+    );
+}
+
+/// A `.tbi` beside a block compressed name in upper case makes it queryable by `-L`, as it makes
+/// it tabix (cv_up_tbi_L).
+#[test]
+fn an_upper_case_block_compressed_name_with_its_tabix_index_is_queried() {
+    let dir = scratch("upper-case-tabix");
+    let path = put(&dir, "IFF.VCF.GZ", &bgzf(VCF.as_bytes()));
+    tabix_beside(&dir, &path, VCF.as_bytes());
+    let counted = run(&["CountVariants", "-V", &path, "-L", "chr1:1-1000"]);
+    assert_eq!(counted.status, 0, "{}", counted.stderr);
+    assert_eq!(last_line(&counted.stdout), "2");
+}
+
+#[test]
 fn index_feature_file_chooses_tabix_by_the_name() {
     let dir = scratch("index-feature-file");
     // iff_bgz, iff_upper: any block compressed extension, in any case, is a tabix index.

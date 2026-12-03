@@ -375,7 +375,7 @@ pub(super) fn labelled_walker_start(
             .map(|(key, _)| key.clone())
             .collect();
         labels.extend(own.iter().cloned());
-        let indexed = std::path::Path::new(&index_feature_file::default_output(&path)).is_file();
+        let indexed = gatk_engine::feature_file::has_index(&path);
         loaded.push(Resource {
             unindexed: (!indexed).then_some(path),
             labels: own,

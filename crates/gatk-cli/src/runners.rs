@@ -1839,12 +1839,13 @@ fn vcf_dictionary(text: &str) -> SamHeader {
 /// `SamFiles.findIndex`'s rule: a feature file's index is never named by replacing its extension.
 /// `IndexUtils.createSequenceDictionaryFromFeatureIndex`: the Tribble index's contig names, each
 /// at `UNKNOWN_SEQUENCE_LENGTH`, which is zero. `None` without an index or with an empty one.
+///
+/// `IndexUtils.loadTribbleIndex` looks for `Tribble.indexFile`, the name with `.idx` appended,
+/// whatever the name ends in.
+/// shortcut: `loadIndex` then tries the `.tbi` of a tabix-indexed file, which is not read here;
+/// port it when a header-less block-compressed input with a `.tbi` turns up.
 fn index_dictionary(path: &str) -> Option<SamHeader> {
-    let index = index_feature_file::default_output(path);
-    if !index.ends_with(".idx") {
-        return None;
-    }
-    let bytes = std::fs::read(&index).ok()?;
+    let bytes = std::fs::read(format!("{path}.idx")).ok()?;
     let parsed = htsjdk_tribble::index::TribbleIndex::read(&bytes).ok()?;
     let names = parsed.sequence_names();
     if names.is_empty() {
@@ -1862,7 +1863,7 @@ fn index_dictionary(path: &str) -> Option<SamHeader> {
 fn has_feature_index(path: &str) -> bool {
     // `isQueryableByInterval`: a GenomicsDB workspace is queried without an index.
     genomicsdb_query_runner::genomicsdb_path(path).is_some()
-        || std::path::Path::new(&index_feature_file::default_output(path)).is_file()
+        || gatk_engine::feature_file::has_index(path)
 }
 
 /// `CountVariants.doWork`, with the input read, the intervals resolved and the count written.
@@ -2034,6 +2035,47 @@ pub(crate) fn feature_input_indexed(input: &str, feature_input: &str) -> Result<
         Some(message) => Err(Thrown::user(message)),
         None => Ok(()),
     }
+}
+
+/// `GATKTool.initializeFeatures`: `FeatureManager` opens every `FeatureInput` argument the
+/// command line gave, whatever the tool later does with it. Each reader reads its header, then
+/// `FeatureDataSource` asks for an index, naming the input `tag:path` or the bare absolute path.
+///
+/// Only those two refusals are made here. A file that is missing, or that no codec claims, is left
+/// to the runner that reads it, as is a GenomicsDB workspace.
+/// shortcut: this runs before the runner, so a bad reference, reads input or tool-specific argument
+/// on the same command line is refused after it rather than before; move it into the walkers'
+/// startups if a row ever combines the two.
+pub(crate) fn feature_manager_refusal(parser: &Parser, tool: &str) -> Option<Thrown> {
+    let declarations = gatk_tools::tool_declarations::declarations(tool)?;
+    let feature_arguments = declarations
+        .iter()
+        .filter(|declaration| declaration.type_name == "FeatureInput");
+    for declaration in feature_arguments {
+        for (path, tag) in tagged_values(parser, declaration.long_name) {
+            let Some(codec) = gatk_tools::feature_codec::codec_for(&path) else {
+                continue;
+            };
+            let Ok(file) = std::fs::File::open(&path) else {
+                continue;
+            };
+            let vcf = codec == gatk_tools::feature_codec::Codec::Vcf;
+            if let Ok(Err(_)) =
+                crate::feature_reader::lines(&path, vcf, std::io::BufReader::new(file))
+            {
+                return Some(crate::feature_reader::not_initialized(&path));
+            }
+            let absolute = java_absolute_path(&path);
+            let feature_input = match tag {
+                Some(tag) => format!("{tag}:{absolute}"),
+                None => absolute,
+            };
+            if let Err(refusal) = feature_input_indexed(&path, &feature_input) {
+                return Some(refusal);
+            }
+        }
+    }
+    None
 }
 
 /// [`variant_walker_startup`] that reads the driving file's header and leaves its records in the
@@ -5284,19 +5326,23 @@ pub fn evaluate_info_field_concordance(parser: &Parser) -> Outcome {
         )
     })?;
 
-    let read = |path: &str| -> Result<htsjdk_vcf::reader::VcfFile, Thrown> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|error| Thrown::user(format!("{path}: {error}")))?;
-        htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
+    let read = |path: &str| -> Result<(String, htsjdk_vcf::reader::VcfFile), Thrown> {
+        let bytes =
+            std::fs::read(path).map_err(|error| Thrown::user(format!("{path}: {error}")))?;
+        let text = if crate::bcf::is_bcf(path) {
+            crate::bcf::read_as_text(path)?
+        } else {
+            feature_text_of(path, true, bytes)?
+        };
+        let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
             failure: Failure::User,
             exception: failure.error.class(),
             message: Some(failure.error.message()),
-        })
+        })?;
+        Ok((text, file))
     };
-    let eval_text = std::fs::read_to_string(&eval_path)
-        .map_err(|error| Thrown::user(format!("{eval_path}: {error}")))?;
-    let eval_file = read(&eval_path)?;
-    let truth_file = read(&truth_path)?;
+    let ((_, truth_file), (eval_text, eval_file)) =
+        concordance_inputs(&truth_path, &eval_path, read)?;
 
     // `onTraversalStart`'s two checks, which read the HEADERS and not the records: a key no header
     // declares is refused before the walk.
