@@ -654,13 +654,13 @@ pub fn mutect2(parser: &Parser) -> Outcome {
         filter_alleles: super::haplotype_caller::allele_filter_arguments(parser),
         default_af,
         germline_resource: match argument(parser, "germline-resource") {
-            Some(path) => resource_records(&path)?,
-            None => Vec::new(),
+            Some(path) => resource(&path, &traversal)?,
+            None => Default::default(),
         },
         max_population_af: double_or(parser, "max-population-af", 0.01),
         panel_of_normals: match argument(parser, "panel-of-normals") {
-            Some(path) => resource_records(&path)?,
-            None => Vec::new(),
+            Some(path) => resource(&path, &traversal)?,
+            None => Default::default(),
         },
         genotype_pon_sites: flag(parser, "genotype-pon-sites"),
         permutect: permutect_datasets(parser, &header, &normal_samples)?.map(std::sync::Mutex::new),
@@ -987,6 +987,131 @@ pub fn mutect2(parser: &Parser) -> Outcome {
     Ok(Some("SUCCESS".to_string()))
 }
 
+/// `--germline-resource` or `--panel-of-normals`: the records that can overlap the traversal,
+/// each kept only for what Mutect2 asks of it ([`gatk_tools::mutect2::slim`]). A chromosome of
+/// gnomAD is five million records, and `FeatureDataSource` decodes only the ones its index
+/// finds near a query.
+fn resource(
+    path: &str,
+    traversal: &[gatk_engine::interval::SimpleInterval],
+) -> Result<gatk_tools::mutect2::Resource, Thrown> {
+    Ok(gatk_tools::mutect2::Resource::new(
+        match resource_near(path, traversal) {
+            Some(records) => records,
+            None => resource_records(path)?,
+        },
+    ))
+}
+
+/// How far from an interval a resource record is still decoded. The queries are all inside the
+/// traversal (`isActive` at each locus, genotyping at each call), so this is slack, not a window.
+const RESOURCE_MARGIN: i64 = 1000;
+
+/// The resource's header and the data lines that can overlap the traversal, streamed and decoded
+/// once. `None` for a file this does not read this way, or one with a line that would refuse:
+/// [`resource_records`] then reads it whole and refuses in its words.
+fn resource_near(
+    path: &str,
+    traversal: &[gatk_engine::interval::SimpleInterval],
+) -> Option<Vec<htsjdk_vcf::variant::VariantContext>> {
+    use std::io::BufRead;
+    if gatk_tools::feature_codec::codec_for(path)? != gatk_tools::feature_codec::Codec::Vcf {
+        return None;
+    }
+    let mut file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let compressed = gatk_tools::read_walker_refusal::is_block_compressed(file.fill_buf().ok()?);
+    let mut lines: Box<dyn BufRead> = if compressed {
+        Box::new(std::io::BufReader::new(htsjdk_bgzf::read::BgzfReader::new(
+            file,
+        )))
+    } else {
+        Box::new(file)
+    };
+    let spans = traversal_spans(traversal);
+    let mut text = String::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if lines.read_until(b'\n', &mut line).ok()? == 0 {
+            break;
+        }
+        // As `feature_variants` reads them: a block compressed file is UTF-8 or refused, a plain
+        // one is read lossily.
+        if compressed {
+            std::str::from_utf8(&line).ok()?;
+        }
+        if line.first() == Some(&b'#') || near_traversal(&line, &spans) {
+            text.push_str(&String::from_utf8_lossy(&line));
+        }
+    }
+    htsjdk_vcf::reader::read_vcf(&text)
+        .ok()
+        .map(|file| file.records)
+}
+
+/// Each contig's traversal, widened by [`RESOURCE_MARGIN`], sorted and merged: a line is then one
+/// binary search however many intervals `-L` gives.
+type Spans = std::collections::HashMap<Vec<u8>, Vec<(i64, i64)>>;
+
+fn traversal_spans(traversal: &[gatk_engine::interval::SimpleInterval]) -> Spans {
+    let mut spans = Spans::new();
+    for interval in traversal {
+        spans
+            .entry(interval.contig.as_bytes().to_vec())
+            .or_default()
+            .push((
+                i64::from(interval.start) - RESOURCE_MARGIN,
+                i64::from(interval.end) + RESOURCE_MARGIN,
+            ));
+    }
+    for contig in spans.values_mut() {
+        contig.sort_unstable();
+        let mut merged: Vec<(i64, i64)> = Vec::with_capacity(contig.len());
+        for &(start, end) in contig.iter() {
+            match merged.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => merged.push((start, end)),
+            }
+        }
+        *contig = merged;
+    }
+    spans
+}
+
+/// Whether a VCF data line can overlap the traversal, from its text: its end is its start plus its
+/// reference length, unless an `END` or a symbolic allele says otherwise, which keeps the line.
+fn near_traversal(line: &[u8], spans: &Spans) -> bool {
+    let mut fields = line.split(|byte| *byte == b'\t');
+    let (Some(contig), Some(position), _, Some(reference), Some(alternate)) = (
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+    ) else {
+        return true;
+    };
+    let Some(start) = std::str::from_utf8(position)
+        .ok()
+        .and_then(|text| text.parse::<i64>().ok())
+    else {
+        return true;
+    };
+    let info = fields.nth(2).unwrap_or_default();
+    let end = if alternate.contains(&b'<') || info.windows(4).any(|window| window == b"END=") {
+        i64::MAX
+    } else {
+        start + reference.len() as i64 - 1
+    };
+    let Some(contig) = spans.get(contig) else {
+        return false;
+    };
+    let at = contig.partition_point(|&(_, span_end)| span_end < start);
+    contig
+        .get(at)
+        .is_some_and(|&(span_start, _)| span_start <= end)
+}
+
 /// A feature input the engine queries, read whole: a path that is not there is refused as
 /// `GATKTool` refuses it, by its URI.
 fn resource_records(path: &str) -> Result<Vec<htsjdk_vcf::variant::VariantContext>, Thrown> {
@@ -1054,4 +1179,30 @@ fn permutect_datasets(
             .map(|s| s.name)
             .collect(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_resource_line_is_kept_when_it_can_reach_the_traversal() {
+        // Two intervals 1500 apart merge, with the margin, into 9000..=26500.
+        let spans = super::traversal_spans(&[
+            gatk_engine::interval::SimpleInterval::new("chr20", 21_500, 25_500).unwrap(),
+            gatk_engine::interval::SimpleInterval::new("chr20", 10_000, 20_000).unwrap(),
+        ]);
+        assert_eq!(spans[b"chr20".as_slice()], [(9_000, 26_500)]);
+        let near = |line: &str| super::near_traversal(line.as_bytes(), &spans);
+        assert!(near("chr20\t15000\t.\tA\tC\t.\t.\tAF=0.1"));
+        assert!(near("chr20\t9000\t.\tA\tC\t.\t.\tAF=0.1"));
+        assert!(near("chr20\t8990\t.\tACGTACGTACGT\tA\t.\t.\tAF=0.1"));
+        assert!(!near("chr20\t8990\t.\tA\tC\t.\t.\tAF=0.1"));
+        assert!(near("chr20\t21001\t.\tA\tC\t.\t.\tAF=0.1"));
+        assert!(!near("chr20\t26501\t.\tA\tC\t.\t.\tAF=0.1"));
+        assert!(!near("chr21\t15000\t.\tA\tC\t.\t.\tAF=0.1"));
+        // Its end is not its reference's: kept wherever it starts before the traversal.
+        assert!(near("chr20\t100\t.\tA\t<DEL>\t.\t.\t."));
+        assert!(near("chr20\t100\t.\tA\tC\t.\t.\tEND=50000"));
+        // A line this cannot read is left to the decoder, which refuses it.
+        assert!(near("chr20\tnot-a-position\t.\tA\tC\t.\t.\t."));
+    }
 }

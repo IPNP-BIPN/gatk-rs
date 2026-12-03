@@ -133,12 +133,12 @@ pub struct Mutect2Arguments {
     pub default_af: f64,
     /// `--germline-resource`, read whole: `POPAF` from its `AF`, and in tumour-only calling the
     /// loci of its common alleles left inactive.
-    pub germline_resource: Vec<VariantContext>,
+    pub germline_resource: Resource,
     /// `--max-population-af`: the `AF` from which a germline allele makes its locus inactive.
     pub max_population_af: f64,
     /// `--panel-of-normals`, read whole: its loci left inactive, a call starting on one flagged
     /// `PON`.
-    pub panel_of_normals: Vec<VariantContext>,
+    pub panel_of_normals: Resource,
     /// `--genotype-pon-sites`: the panel's loci are not left inactive.
     pub genotype_pon_sites: bool,
     /// `--f1r2-tar-gz`'s collector arguments: the tumour pileup of every locus `isActive` examines
@@ -658,8 +658,7 @@ fn is_active(
         // inactive if it is an indel and the likeliest tumour allele is one, or if it is a
         // substitution and the likeliest tumour base is the germline REFERENCE's first base, which
         // is what the reference compares.
-        for germline in overlapping(
-            &arguments.germline_resource,
+        for germline in arguments.germline_resource.overlapping(
             &context.contig,
             context.position,
             context.position,
@@ -694,14 +693,11 @@ fn is_active(
         }
     }
     if !arguments.genotype_pon_sites
-        && overlapping(
-            &arguments.panel_of_normals,
-            &context.contig,
-            context.position,
-            context.position,
-        )
-        .next()
-        .is_some()
+        && arguments
+            .panel_of_normals
+            .overlapping(&context.contig, context.position, context.position)
+            .next()
+            .is_some()
     {
         return Ok(0.0);
     }
@@ -711,16 +707,69 @@ fn is_active(
     Ok(1.0)
 }
 
-/// `FeatureContext.getValues(input, interval)`: the records overlapping `start..=end`.
-fn overlapping<'r>(
-    records: &'r [VariantContext],
-    contig: &'r str,
-    start: i32,
-    end: i32,
-) -> impl Iterator<Item = &'r VariantContext> {
-    records.iter().filter(move |vc| {
-        vc.contig == contig && vc.start <= i64::from(end) && vc.stop >= i64::from(start)
-    })
+/// A feature input read whole, searched by locus rather than scanned.
+#[derive(Debug, Default)]
+pub struct Resource {
+    records: Vec<VariantContext>,
+    /// Each contig's records as (start, place in the file), sorted by start, and its longest span.
+    by_contig: std::collections::HashMap<String, (Vec<(i64, usize)>, i64)>,
+}
+
+/// A resource record as Mutect2 reads it: its locus, its alleles and its `AF`, and nothing else
+/// (no ID, filters, other INFO or genotypes), which holds a chromosome of gnomAD in a fraction of
+/// the memory.
+pub fn slim(mut vc: VariantContext) -> VariantContext {
+    vc.id = String::new();
+    vc.filters = None;
+    vc.attributes.retain(|(key, _)| key == "AF");
+    vc.attributes.shrink_to_fit();
+    vc.genotypes = Default::default();
+    vc
+}
+
+impl Resource {
+    pub fn new(records: Vec<VariantContext>) -> Self {
+        let records: Vec<VariantContext> = records.into_iter().map(slim).collect();
+        let mut by_contig: std::collections::HashMap<String, (Vec<(i64, usize)>, i64)> =
+            std::collections::HashMap::new();
+        for (at, vc) in records.iter().enumerate() {
+            let (starts, longest) = by_contig.entry(vc.contig.clone()).or_default();
+            starts.push((vc.start, at));
+            *longest = (*longest).max(vc.stop - vc.start);
+        }
+        for (starts, _) in by_contig.values_mut() {
+            starts.sort_unstable();
+        }
+        Resource { records, by_contig }
+    }
+
+    /// `FeatureContext.getValues(input, interval)`: the records overlapping `start..=end`, in the
+    /// file's order.
+    fn overlapping(
+        &self,
+        contig: &str,
+        start: i32,
+        end: i32,
+    ) -> std::vec::IntoIter<&VariantContext> {
+        let Some((starts, longest)) = self.by_contig.get(contig) else {
+            return Vec::new().into_iter();
+        };
+        let (start, end) = (i64::from(start), i64::from(end));
+        // A record ending at `start` or later begins no earlier than `start - longest`.
+        let first = starts.partition_point(|&(s, _)| s < start - longest);
+        let mut found: Vec<usize> = starts[first..]
+            .iter()
+            .take_while(|&&(s, _)| s <= end)
+            .map(|&(_, at)| at)
+            .filter(|&at| self.records[at].stop >= start)
+            .collect();
+        found.sort_unstable();
+        found
+            .into_iter()
+            .map(|at| &self.records[at])
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
 }
 
 /// `Mutect2Engine.getAttributeAsDoubleList(vc, key, default)`: each value of the attribute, `.`
@@ -1565,14 +1614,13 @@ fn call_mutations(
         let log10 = |x: f64| x * jmath::math::log10(std::f64::consts::E);
         let doubles =
             |values: Vec<f64>| Value::List(values.into_iter().map(Value::Double).collect());
-        // `getNegativeLogPopulationAFAnnotation`, from the germline records overlapping the start.
-        let germline: Vec<&VariantContext> = overlapping(
-            &arguments.germline_resource,
-            &merged.contig,
-            merged.start,
-            merged.start,
-        )
-        .collect();
+        // `getNegativeLogPopulationAFAnnotation`, from `featureContext.getValues(germline, loc)`:
+        // the region's records that START at the call, not every one overlapping it.
+        let germline: Vec<&VariantContext> = arguments
+            .germline_resource
+            .overlapping(&merged.contig, merged.start, merged.start)
+            .filter(|vc| vc.start == i64::from(merged.start))
+            .collect();
         let frequencies =
             germline_alt_allele_frequencies(&emitted_alleles, &germline, arguments.default_af)?;
         vc.attributes.push((
@@ -1613,14 +1661,11 @@ fn call_mutations(
                 ),
             ));
         }
-        if overlapping(
-            &arguments.panel_of_normals,
-            &merged.contig,
-            merged.start,
-            merged.start,
-        )
-        .next()
-        .is_some()
+        // `featureContext.getValues(pon, mergedVC.getStart())`: a panel record STARTING there.
+        if arguments
+            .panel_of_normals
+            .overlapping(&merged.contig, merged.start, merged.start)
+            .any(|vc| vc.start == i64::from(merged.start))
         {
             vc.attributes.push(("PON".to_string(), Value::Bool(true)));
         }
