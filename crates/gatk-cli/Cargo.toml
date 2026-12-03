@@ -35,6 +35,10 @@ htsjdk-vcf.workspace = true
 # FuncotatorDataSourceDownloader's --validate-integrity.
 sha2.workspace = true
 
+# The local shuffle's blocks, compressed as Spark compresses its shuffle files.
+zstd = "0.13"
+# The binary's allocator (see main.rs).
+mimalloc = { version = "0.1.52", default-features = false }
 # HtsgetReader's client: the server is always asked over TLS, and its certificate is checked against
 # the machine's own roots, as the JDK checks it against its own.
 ureq = { version = "2", default-features = false, features = ["tls", "native-certs"] }

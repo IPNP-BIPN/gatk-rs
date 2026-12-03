@@ -65,6 +65,71 @@ arrays carry them as rows. This is a sample, not a proof for the other 24 tools.
 
 The exception is the panel.
 
+## `MarkDuplicatesSpark` on Spark's own terms
+
+`MarkDuplicatesSpark` runs as a stage graph (`runners_spark_md.rs`) over `spark_exec.rs`, for BAM input
+without `-L`/`-XL` and output other than CRAM; the other configurations take the earlier path. The
+graph is Spark's: Disq's partitions (each input's own same-name fix-up when its header is grouped by
+name), the queryname `sortByKey` and its fix-up, `transformToDuplicateNames`' `groupByKey`, the zip
+back, the metrics fold, and the coordinate `sortByKey` written a partition at a time. Both sorts use
+Spark 3.5.0's `RangePartitioner` (`gatk_tools::spark_sampler`): the sketch, the resample of an
+imbalanced partition, `determineBounds`. Their seeds are RDD ids, counted as GATK 4.7.0.0 builds them
+(`rdd_ids`): 14 before the queryname sort for one input, 5 more for each `-I` past the first (its
+header read), 8 more for each other file (its 7 read RDDs and a union), 4 for each file grouped by
+name (its own fix-up); the coordinate sort's follows. Each count is a call site in the lineage
+`--conf spark.logLineage=true` prints, and the formula holds on 1 to 8 inputs, a path given twice
+included.
+
+A stage is a function of its partition and its inputs, so any scheduler gives the same partitions:
+
+- `local[N]`: N threads in this process. A task's output is kept as zstd blocks, in memory up to
+  what Spark's unified memory would hold (0.6 of `spark.driver.memory` past 300 MiB, so 434 MiB at
+  Spark's default 1g; `--conf spark.driver.memory=` raises it), and past that in spill files under
+  `--tmp-dir`. A task reads its input a block at a time, and its two sorts take at most its share of
+  that memory a run, merging the runs from a spill file past one. `GATK_RS_SPARK_TRACE=1` prints each
+  stage's time, the process's resident size and what it holds.
+- A cluster master (`spark://`, `yarn`, `k8s://`, `mesos://`, `local-cluster[`): the binary runs
+  `spark-submit --deploy-mode client --class org.gatkrs.spark.Bridge` with the tool's `--conf`
+  properties, on `tools/spark-bridge` (one Java class, a jar under 10 KB). The bridge starts the same
+  binary as the driver, which asks it for one stage at a time over a loopback socket; Spark runs each
+  task by piping its partition through the binary (shipped with `addFile`), and shuffles what it emits
+  with `partitionBy`. A reduce task puts its input back in source order. spark-submit is
+  `$SPARK_SUBMIT`, else `$SPARK_HOME/bin/spark-submit`; the jar is `$GATK_RS_SPARK_BRIDGE_JAR`, else
+  `gatk-rs-spark-bridge.jar` beside the binary.
+
+Paths are read on every executor as the driver gives them, from the driver's directory: a shared file
+system. `gs://` and `hdfs://` are not supported yet. Only the standalone master was run; `yarn`,
+`k8s://` and `mesos://` are submitted the same way and are untested.
+
+| Compared with GATK at `local[1]` | Rows | Same |
+| --- | --- | --- |
+| Port at `local[1..4]` and `local[*]`: default, `--sharded-output`, `-M` or not, both removal flags, `SAM` out, input grouped by name, 2 to 4 inputs, mixed sort orders, both sorts resampled by gaps, by Bernoulli and whole, everything spilled (`spark.driver.memory=301m`) | 23 | 23 |
+| Four inputs with a name of more than two primaries | 1 | the same `SparkException` |
+| Port on a standalone master and two workers (2 cores each), tasks on both executors | 5 | 5 |
+| The same with one task's process killed once mid-output (`GATK_RS_SPARK_FAIL_ONCE`, `spark.task.maxFailures=2`), in a map, a groupBy, the zip and the write | 4 | 4 |
+
+Same means the records and their order, the header without `@PG`, the metrics without their clock,
+the `.sbi` offsets by record ordinal, the `.bai` by region, and for sharded output the part names
+and each part's records.
+
+chr20 of HG00118 (962 MB, 97 partitions) at `local[4]`, records and metrics the same in every row
+(macOS arm64, a shared machine at load 10 to 30; RSS counts pages freed back to the allocator, so the
+footprint is given beside it):
+
+| Run | Wall | CPU user+sys | Peak RSS | Footprint | Instructions |
+| --- | --- | --- | --- | --- | --- |
+| GATK `-Xmx16g` | 207 s | 868 s | 16.9 GB | 16.9 GB | 8.31e12 |
+| GATK `-Xmx8g` | 182 s | 860 s | 8.77 GB | 8.75 GB | 9.38e12 |
+| GATK `-Xmx4g` | 201 s | 1002 s | 4.77 GB | 4.76 GB | 10.37e12 |
+| GATK `-Xmx2g` | 206 s | 1107 s | 2.63 GB | 2.61 GB | 11.75e12 |
+| GATK `-Xmx1g` | `OutOfMemoryError` after 32 s | | | | |
+| Port | 50 s | 171 s | 2.83 GB | 2.13 GB | 2.03e12 |
+| GATK `-Xmx16g --num-reducers 1` | 599 s | 886 s | 16.5 GB | 16.5 GB | 10.47e12 |
+| Port `--num-reducers 1` | 157 s | 187 s | 15.9 GB | 10.0 GB | 2.23e12 |
+
+With `--num-reducers 1` the port holds `md.key`'s summaries and `md.groups`' entries for the one
+partition whole, where Spark spills its `groupByKey`.
+
 ## `CreateReadCountPanelOfNormals`
 
 **Mode.** `RowMatrix.computeSVD(k, true, 1e-9)` chooses on `n` samples: LocalARPACK when `k < n / 3`,
@@ -120,7 +185,7 @@ measured; the one run that differed was a dump that caught the rare 12-of-5 orde
 
 ## The gaps left in `runners_spark.rs`
 
-13 `PORT_LIMITATION` refusals: cluster masters, CRAM input, `PileupSpark --metadata`, an evidence
+13 `PORT_LIMITATION` refusals: cluster masters (outside `MarkDuplicatesSpark`'s stage graph), CRAM input, `PileupSpark --metadata`, an evidence
 limit and an input larger than one partition in the SV tools, `ParallelCopyGCSDirectoryIntoHDFSSpark`,
 a short `TableFeature` row, an invalid read attribute, an unknown read group in an output map, Disq's
 CRAM writer, R for `--chart` and for `--produce-plot`, and `range_bounds` past
