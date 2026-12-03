@@ -552,7 +552,10 @@ mod tests {
             // Magnitudes from 1e-20 to 1e12, bits otherwise arbitrary.
             let value = f64::from_bits(state >> 1);
             let exponent = (state % 32) as i32 - 20;
-            values.push(value.fract() * 10f64.powi(exponent));
+            // The power of ten parsed from its literal, which is the correctly rounded value and
+            // needs no host transcendental (tools/audit/arithmetic.py).
+            let scale: f64 = format!("1e{exponent}").parse().expect("a float literal");
+            values.push(value.fract() * scale);
         }
         for value in values {
             for places in 0..=5 {

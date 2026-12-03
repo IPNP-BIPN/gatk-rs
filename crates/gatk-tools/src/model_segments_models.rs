@@ -598,7 +598,7 @@ impl HetTerms {
 }
 
 /// The terms of `hetLogLikelihood` that depend only on the het's two counts:
-/// `Math.log(a + r + 1)` and the binomial coefficient's log.
+/// `Math.log` of `a + r + 1`, and the binomial coefficient's log.
 #[derive(Debug, Clone, Copy)]
 struct HetConstants {
     log_depth_plus_one: f64,
