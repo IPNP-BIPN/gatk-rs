@@ -44,9 +44,12 @@
 //!
 //! All 64 contexts are present whether or not they were seen, and every histogram is prefilled with
 //! the bins from one to `--f1r2-max-depth`. The reference histograms come out in the `HashMap`
-//! order of their 64 context strings, which is reproducible; the alt histograms are keyed by a pair
-//! holding an enum, whose `hashCode` is an identity hash, so THEIR order is not reproducible from
-//! one JVM to the next and [`alt_histograms`] hands them back sorted by label instead.
+//! order of their 64 context strings, which is reproducible, and the alt histograms' contexts come
+//! in that same order (`DepthOneHistograms` is a map of the same size over the same strings).
+//! Within a context the six are keyed by `ImmutablePair<Nucleotide, ReadOrientation>`, whose
+//! `hashCode` XORs two enum identity hashes: that order changes with the command line (four
+//! measured runs of the arm64 oracle, Mutect2 and CollectF1R2Counts, gave four), so
+//! [`alt_histograms`] puts them in their insertion order, as a `LinkedHashMap` would.
 
 use gatk_engine::java_hash::{hash_map_order, string_hash_code};
 use htsjdk_metrics::file::Histogram;
@@ -433,12 +436,12 @@ impl Collector {
             .collect()
     }
 
-    /// The alt histograms, SORTED BY LABEL rather than in the reference's own order, which is an
-    /// identity hash order and is not reproducible.
+    /// The alt histograms: the contexts in the reference's own order, which is
+    /// [`ref_context_order`], and each context's six in the order they are put into its map.
     pub fn alt_histograms(&self, sample: &str) -> Vec<Histogram> {
         let counts = self.alt_counts.get(sample);
         let mut histograms: Vec<Histogram> = Vec::new();
-        for context in all_kmers() {
+        for context in ref_context_order() {
             let middle = context.as_bytes()[REF_CONTEXT_PADDING];
             for alt in *BASES {
                 if alt == middle {
@@ -455,7 +458,6 @@ impl Collector {
                 }
             }
         }
-        histograms.sort_by(|left, right| left.value_label.cmp(&right.value_label));
         histograms
     }
 }
