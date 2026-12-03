@@ -88,6 +88,8 @@ impl Allele {
         self.bases.len()
     }
 
+    /// Whether the allele has no bases, which only a trimmed allele can reach. Rust's convention
+    /// pairs `is_empty` with `len`, and clippy asks for it.
     pub fn is_empty(&self) -> bool {
         self.bases.is_empty()
     }
@@ -288,6 +290,7 @@ pub fn left_align_and_trim_reporting(
             .collect();
         // The calls keep their alleles, so each index follows its allele to its new place. The
         // likelihoods and depths are carried as they were, which is what `GenotypeBuilder` does.
+        // `moved[old index] = new index`, the inverse of `order`.
         let mut moved = vec![0; order.len()];
         for (to, &from) in order.iter().enumerate() {
             moved[from] = to;
@@ -318,6 +321,9 @@ pub fn left_align_and_trim_reporting(
 /// `Allele.hashCode` is `Arrays.hashCode(bases) * 31 + Boolean.hashCode(isRef)`. A bucket deep
 /// enough to treeify, which distinct alleles of one record do not reach, keeps the record's order.
 fn java_allele_order(alleles: &[Allele]) -> Vec<usize> {
+    // Each allele as its index and its `hashCode`: the table is ordered by index, so the answer
+    // is a permutation of the record's own order. `1231` and `1237` are `Boolean.hashCode` of
+    // `true` and `false`; `wrapping_*` is Java's `int` arithmetic, which overflows silently.
     let keyed: Vec<(usize, i32)> = alleles
         .iter()
         .enumerate()
@@ -328,8 +334,12 @@ fn java_allele_order(alleles: &[Allele]) -> Vec<usize> {
             (index, hash)
         })
         .collect();
+    // The error is a treeified bucket, which the note above rules out; the record's order is
+    // what such a bucket would keep.
     let mut order =
         crate::java_hash::hash_map_order(&keyed).unwrap_or_else(|_| (0..alleles.len()).collect());
+    // `VariantContext.makeAlleles`: the reference allele is moved to the front
+    // (`alleleList.add(0, a)`), the others keep the map's order.
     if let Some(at) = order.iter().position(|&index| alleles[index].is_reference) {
         let reference = order.remove(at);
         order.insert(0, reference);
@@ -619,6 +629,8 @@ pub enum SplitError {
     GenotypeIndex(crate::genotype_index::GenotypeIndexError),
 }
 
+/// A split refuses only by passing on what the code underneath refused, so its message is that
+/// code's.
 impl SplitError {
     /// The message of the refusal underneath, unchanged.
     pub fn message(&self) -> String {
@@ -696,6 +708,7 @@ pub enum VariantType {
     Symbolic,
 }
 
+/// `VariantContext.Type`'s constants as the reference prints them.
 impl VariantType {
     /// The enum constant's own name, which is what a Java `printf` of it writes.
     pub fn name(&self) -> &'static str {
@@ -734,6 +747,7 @@ pub enum PileupAlleleError {
     NegativeMinimumBaseQualityRatio,
 }
 
+/// The class and the message of each refusal, as the reference's exception carries them.
 impl PileupAlleleError {
     /// The exception class the reference throws for this refusal.
     pub fn java_class(&self) -> &'static str {
