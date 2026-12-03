@@ -520,6 +520,65 @@ def effect_view(outcome):
     return METRICS_COMMAND_LINE.sub(r"\1# <command line>", outcome)
 
 
+def judge(oat, ran):
+    """One tool's verdicts from its sweep and the rows that ran (row -> arguments, reference, port)."""
+    meta = {r["row"]: r for r in oat["rows"]}
+    refused = {r: d["reference"].startswith("EXIT=") for r, d in ran.items()}
+
+    def observable(r):
+        return r in ran and not refused[r] and effect_view(ran[r]["reference"]).strip() != ""
+
+    arguments, mismatches = {}, []
+    for r, d in sorted(ran.items()):
+        m = meta[r]
+        entry = arguments.setdefault(m["argument"] or "(base)", collections.Counter())
+        entry["rows"] += 1
+        entry["accepted"] += 0 if refused[r] else 1
+        entry["matched"] += 1 if d.get("port") == d["reference"] else 0
+        if "expect" in m:
+            entry["expected_refusals"] += 1
+            entry["refused_as_expected"] += 1 if refused[r] else 0
+        against = m["against"]
+        if not observable(against) and against != 0:
+            against = 0  # the owner alone was refused: the filter's argument against the base
+        if not refused[r] and observable(against) and m["argument"]:
+            entry["effect"] += effect_view(d["reference"]) != effect_view(ran[against]["reference"])
+            entry["comparable"] += 1
+        if d.get("port") != d["reference"]:
+            ours, theirs = d.get("port", "").split("\n"), d["reference"].split("\n")
+            first = next((i for i, (a, b) in enumerate(zip(theirs, ours)) if a != b),
+                         min(len(ours), len(theirs)))
+            mismatches.append({
+                "row": r, "argument": m["argument"], "class": m["class"], "value": m["value"],
+                "arguments": d["arguments"], "reference": d["reference"][:2000],
+                "port": d.get("port", "")[:2000],
+                "first_difference": [(theirs + [""])[first][:300], (ours + [""])[first][:300]],
+            })
+    verdicts = {}
+    for key, c in arguments.items():
+        verdicts[key] = {
+            "rows": c["rows"], "accepted": c["accepted"], "matched": c["matched"],
+            "expected_refusals": c["expected_refusals"],
+            "refused_as_expected": c["refused_as_expected"],
+            "effect": ("base" if key == "(base)" else
+                       "witnessed" if c["effect"] else
+                       "none witnessed" if c["comparable"] else
+                       "no accepted row" if not c["accepted"] else "unobservable"),
+        }
+    return {
+        "definitions": oat["definitions"],
+        "rows_generated": len(oat["rows"]),
+        "rows_run": len(ran),
+        "accepted": sum(1 for r in ran if not refused[r]),
+        "matched": sum(1 for d in ran.values() if d.get("port") == d["reference"]),
+        "base": {"ran": 0 in ran, "accepted": 0 in ran and not refused[0],
+                 "observable": observable(0)},
+        "unverifiable": oat["unverifiable"],
+        "arguments": verdicts,
+        "mismatches": mismatches,
+    }
+
+
 def measure(directory, fragment):
     """Aggregate every corpus under `directory` into a fragment, per tool and per argument."""
     bases = json.loads(BASES.read_text())["bases"]
@@ -530,57 +589,7 @@ def measure(directory, fragment):
     tools = {}
     for tool, ran in sorted(by_tool.items()):
         oat = json.loads(array_path(tool, bases[tool].get("picard", False)).read_text())
-        meta = {r["row"]: r for r in oat["rows"]}
-        refused = {r: d["reference"].startswith("EXIT=") for r, d in ran.items()}
-
-        def observable(r):
-            return r in ran and not refused[r] and effect_view(ran[r]["reference"]).strip() != ""
-
-        arguments, mismatches = {}, []
-        for r, d in sorted(ran.items()):
-            m = meta[r]
-            key = m["argument"] or "(base)"
-            entry = arguments.setdefault(key, collections.Counter())
-            entry["rows"] += 1
-            entry["accepted"] += 0 if refused[r] else 1
-            entry["matched"] += 1 if d.get("port") == d["reference"] else 0
-            if "expect" in m:
-                entry["expected_refusals"] += 1
-                entry["refused_as_expected"] += 1 if refused[r] else 0
-            against = m["against"]
-            if not observable(against) and against != 0:
-                against = 0  # the owner alone was refused: the filter's argument against the base
-            if not refused[r] and observable(against) and m["argument"]:
-                differs = effect_view(d["reference"]) != effect_view(ran[against]["reference"])
-                entry["effect"] += 1 if differs else 0
-                entry["comparable"] += 1
-            if d.get("port") != d["reference"]:
-                mismatches.append({
-                    "row": r, "argument": m["argument"], "class": m["class"], "value": m["value"],
-                    "arguments": d["arguments"], "reference": d["reference"][:2000],
-                    "port": d.get("port", "")[:2000],
-                })
-        verdicts = {}
-        for key, c in arguments.items():
-            verdicts[key] = {
-                "rows": c["rows"], "accepted": c["accepted"], "matched": c["matched"],
-                "expected_refusals": c["expected_refusals"],
-                "refused_as_expected": c["refused_as_expected"],
-                "effect": ("witnessed" if c["effect"] else
-                           "none witnessed" if c["comparable"] else
-                           "no accepted row" if not c["accepted"] else "unobservable"),
-            }
-        tools[tool] = {
-            "definitions": oat["definitions"],
-            "rows_generated": len(oat["rows"]),
-            "rows_run": len(ran),
-            "accepted": sum(1 for r in ran if not refused[r]),
-            "matched": sum(1 for d in ran.values() if d.get("port") == d["reference"]),
-            "base": {"accepted": 0 in ran and not refused[0], "observable": observable(0)},
-            "unverifiable": oat["unverifiable"],
-            "arguments": verdicts,
-            "mismatches": mismatches,
-        }
+        tools[tool] = judge(oat, ran)
     Path(fragment).write_text(json.dumps({"oat": tools}, indent=1, sort_keys=True) + "\n")
     for tool, t in tools.items():
         args = [v for k, v in t["arguments"].items() if k != "(base)"]
@@ -622,6 +631,29 @@ def self_test():
     header = "x\n## htsjdk.samtools.metrics.StringHeader\n# T --a 1\n## htsjdk.samtools.metrics.StringHeader\n# Started on: s\n"
     assert effect_view(header) == effect_view(header.replace("--a 1", "--a 2"))
     assert "Started on: s" in effect_view(header)
+
+    # Effect is against each row's own `against`, and falls back to the base when that was refused.
+    sweep = {"definitions": 3, "unverifiable": {}, "rows": [
+        {"row": 0, "argument": None, "class": "base", "value": None, "against": 0},
+        {"row": 1, "argument": "--inert", "class": "flag", "value": "true", "against": 0},
+        {"row": 2, "argument": "--read-filter", "class": "owner-alone", "value": "F", "against": 0},
+        {"row": 3, "argument": "--f-arg", "class": "with-owner", "value": "1", "against": 2},
+        {"row": 4, "argument": "--g-arg", "class": "probe", "value": "2", "against": 0,
+         "expect": "mutually exclusive with --x"},
+    ]}
+    ran = {0: {"reference": header, "port": header, "arguments": ""},
+           1: {"reference": header.replace("--a 1", "--inert"),
+               "port": header.replace("--a 1", "--inert"), "arguments": ""},
+           2: {"reference": "EXIT=2 refused", "port": "EXIT=2 refused", "arguments": ""},
+           3: {"reference": "other", "port": "else", "arguments": ""},
+           4: {"reference": "EXIT=1 mutex", "port": "EXIT=1 mutex", "arguments": ""}}
+    verdict = judge(sweep, ran)
+    assert verdict["arguments"]["--inert"]["effect"] == "none witnessed", verdict
+    assert verdict["arguments"]["--f-arg"]["effect"] == "witnessed", verdict
+    assert verdict["arguments"]["--read-filter"]["effect"] == "no accepted row", verdict
+    assert verdict["arguments"]["--g-arg"]["refused_as_expected"] == 1, verdict
+    assert [m["row"] for m in verdict["mismatches"]] == [3], verdict
+    assert verdict["mismatches"][0]["first_difference"] == ["other", "else"], verdict
     print("oat self-test: ok")
     return 0
 

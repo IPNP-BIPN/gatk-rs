@@ -118,7 +118,9 @@ jobs:
         # Four tools side by side, as the covering arrays run; a tool whose run fails keeps its log
         # and the rows it reached, and the others are measured all the same.
         run: |
-          python3 tools/coverage/oat.py --run $(sed 's/^/--tool /' /tmp/tools.txt) --jobs 4 \
+          tools=()
+          while read -r tool; do tools+=(--tool "$tool"); done < /tmp/tools.txt
+          python3 tools/coverage/oat.py --run "${tools[@]}" --jobs 4 \
             --port /tmp/port/gatk --fixtures-dir /tmp/oat/fixtures --out /tmp/oat/run \
             || echo "a tool's run failed; its log under logs/ says why"
           mv /tmp/oat/run/timings.json /tmp/oat/run/timings-${{ matrix.shard }}.json
