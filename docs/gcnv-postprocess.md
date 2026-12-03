@@ -58,7 +58,8 @@ not been seen yet.
 `--reference` gives each segment its REF base, upper-cased with IUPAC codes as `N`, and a segment
 on a contig the reference's dictionary lacks (or past its end) is refused as GATK refuses it, the
 intervals VCF written and the segments VCF left empty. The end-to-end test replays every sample
-with a reference it writes, against the digests of GATK's own run (`tests/data/gcnv_postprocess_reference.txt`).
+with a reference it writes, against the digests of GATK's own run
+(`crates/gatk-cli/tests/data/gcnv_postprocess_reference.txt`).
 
 Not ported: `--clustered-breakpoints` (the joint-calling path), which the port refuses in its own
 words after the segmentation, where GATK would use it.
@@ -86,4 +87,5 @@ GATK_RS_GCNV_DUMP=<gcnv_dump.sh output> \
 ```
 
 The last one segments with `gatk_tools::gcnv_segments` and hands the result to the CLI through a
-stand-in `python`, so it checks the library and the CLI's Java together.
+stand-in `python`, so it checks the library and the CLI's Java together. Its `--reference` half compares
+against digests made on the committed dump's shards, so a dump whose shards differ fails there.
