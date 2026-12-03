@@ -44,10 +44,9 @@ fn cases(text: &str) -> Vec<(String, Vec<String>, String)> {
         .collect()
 }
 
-#[test]
-fn every_filter_and_argument_counts_what_gatk_counts() {
-    let text = golden();
-    let dir = std::env::temp_dir().join("gatk-cli-read-filter-arguments");
+/// The golden's corpus BAM, written to a scratch directory of the test's own.
+fn corpus_bam(text: &str, scratch: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(scratch);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     let bam = dir.join("corpus.bam");
@@ -56,6 +55,30 @@ fn every_filter_and_argument_counts_what_gatk_counts() {
         .find_map(|line| line.strip_prefix("bam\t"))
         .expect("the corpus");
     std::fs::write(&bam, corpus::decode_base64(encoded)).expect("the corpus BAM");
+    bam
+}
+
+/// `Tool returned:` and then the count, or the failure.
+fn count_reads(argv: &[String]) -> String {
+    let outcome = gatk_cli::run(argv);
+    if outcome.status == 0 {
+        outcome
+            .stdout
+            .trim()
+            .lines()
+            .last()
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    } else {
+        format!("ERROR exit {}: {}", outcome.status, outcome.stderr.trim())
+    }
+}
+
+#[test]
+fn every_filter_and_argument_counts_what_gatk_counts() {
+    let text = golden();
+    let bam = corpus_bam(&text, "gatk-cli-read-filter-arguments");
 
     let cases = cases(&text);
     let filters: std::collections::BTreeSet<&str> =
@@ -146,4 +169,118 @@ fn every_tool_that_takes_read_filters_parses_every_filters_arguments() {
     }
     assert!(checked > 50, "only {checked} tools checked");
     assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// The inverted cases GATK does not count: a filter that reads the header, inverted, never gets
+/// one. `ReadFilterNegate` does not override `setHeader`, so `fromList`'s `f.setHeader(samHeader)`
+/// reaches the wrapper and not the filter, and the oracle exits 3 with a `NullPointerException`
+/// at the first read that consults it ("Cannot invoke ... because \"header\" is null"). The port
+/// hands every filter the header and counts, and its filters cannot throw mid-traversal: an open
+/// divergence, measured and left to a decision, not asserted here.
+const INVERTED_WITHOUT_A_HEADER: &[&str] = &[
+    "AlignmentAgreesWithHeaderReadFilter",
+    "IntervalOverlapReadFilter --keep-intervals chr1:1-1000",
+    "LibraryReadFilter --library lib1",
+    "PlatformReadFilter --platform-filter-name ILLUMINA",
+    "PlatformUnitReadFilter --black-listed-lanes unit-rg1",
+    "ReadGroupBlackListReadFilter --read-group-black-list RG:rg1",
+    "ReadGroupHasFlowOrderReadFilter",
+    "SampleReadFilter --sample sample1",
+    "WellformedFlowBasedReadFilter",
+];
+
+/// `--inverted-read-filter` takes the filter's own arguments as `--read-filter` does.
+///
+/// `GATKReadFilterPluginDescriptor.isDependentArgumentAllowed` asks
+/// `getAllUserEnabledReadFilterNames()`, which is `--read-filter`'s names and then
+/// `--inverted-read-filter`'s. The port asked `--read-filter` alone and refused
+/// `--inverted-read-filter ReadStrandFilter --keep-reverse-strand-only true` with "only valid
+/// when the argument ReadStrandFilter is specified", where 4.7.0.0 runs it.
+///
+/// The answer comes from the golden itself: `ReadFilterNegate` is `!test`, and no record of the
+/// corpus throws, so with a filter inverted CountReads counts what the tool's own default filter
+/// keeps (the golden's `AllowAllReadsReadFilter` case) less what the same case kept. All sixty
+/// cases were also run inverted on the 4.7.0.0 oracle (`gatk-rs-oracle-arm64:4.7.0.0`) and count
+/// exactly that.
+///
+/// Except the cases of [`INVERTED_WITHOUT_A_HEADER`], where the oracle exits 3 instead.
+#[test]
+fn every_inverted_filter_counts_what_its_case_drops() {
+    let text = golden();
+    let bam = corpus_bam(&text, "gatk-cli-read-filter-arguments-inverted");
+    let cases = cases(&text);
+    let total: u64 = cases
+        .iter()
+        .find(|(filter, ..)| filter == "AllowAllReadsReadFilter")
+        .and_then(|(.., answer)| answer.parse().ok())
+        .expect("the count every read the tool's defaults keep");
+    // Inverting one of the tool's defaults is refused ("exist as tool default filters and were
+    // inverted"), which `filter-resolution` measures.
+    let defaults = gatk_tools::plugin_ownership::default_filters("CountReads").unwrap_or(&[]);
+    let mut checked = 0;
+    let mut wrong = Vec::new();
+    for (filter, args, answer) in &cases {
+        let Ok(kept) = answer.parse::<u64>() else {
+            continue;
+        };
+        if NOT_PORTED.contains(&filter.as_str())
+            || defaults.contains(&filter.as_str())
+            || INVERTED_WITHOUT_A_HEADER.contains(&args[1..].join(" ").as_str())
+        {
+            continue;
+        }
+        assert_eq!(args[0], "--read-filter", "{filter}");
+        let mut argv = vec![
+            "CountReads".to_string(),
+            "--input".to_string(),
+            bam.to_string_lossy().to_string(),
+            "--inverted-read-filter".to_string(),
+        ];
+        argv.extend(args[1..].iter().cloned());
+        let port = count_reads(&argv);
+        let gatk = (total - kept).to_string();
+        if port != gatk {
+            wrong.push(format!("{}: GATK {gatk}, port {port}", argv[3..].join(" ")));
+        }
+        checked += 1;
+    }
+    assert!(checked >= 60, "only {checked} cases checked");
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// A filter named only by `--inverted-read-filter` is selected, so its arguments' defaults reach
+/// `getCommandLine()` and the `@PG` `CL` of every BAM written. Measured on the 4.7.0.0 oracle
+/// (`gatk-rs-oracle-arm64:4.7.0.0`, the `@PG` of PrintReads' output): the line ends with
+/// `--ambig-filter-frac 0.05`, which the port left off.
+#[test]
+fn an_inverted_filters_defaults_reach_the_command_line() {
+    let args: Vec<String> = [
+        "--input",
+        "/work/fixtures/reads.bam",
+        "--output",
+        "/work/out/out.bam",
+        "--inverted-read-filter",
+        "AmbiguousBaseReadFilter",
+    ]
+    .iter()
+    .map(|arg| arg.to_string())
+    .collect();
+    let parser = gatk_cli::parse_for("PrintReads", &args).expect("GATK parses it");
+    assert_eq!(
+        gatk_cli::command_line::expanded("PrintReads", &parser),
+        "PrintReads --output /work/out/out.bam --input /work/fixtures/reads.bam \
+         --inverted-read-filter AmbiguousBaseReadFilter --interval-set-rule UNION \
+         --interval-padding 0 --interval-exclusion-padding 0 --interval-merging-rule ALL \
+         --read-validation-stringency SILENT --seconds-between-progress-updates 10.0 \
+         --disable-sequence-dictionary-validation false --create-output-bam-index true \
+         --create-output-bam-md5 false --output-cram-version 3.1 \
+         --create-output-variant-index true --create-output-variant-md5 false \
+         --max-variants-per-shard 0 --lenient false --add-output-sam-program-record true \
+         --add-output-vcf-command-line true --cloud-prefetch-buffer 40 \
+         --cloud-index-prefetch-buffer -1 --disable-bam-index-caching false \
+         --sites-only-vcf-output false --help false --version false --showHidden false \
+         --verbosity INFO --QUIET false --use-jdk-deflater false --use-jdk-inflater false \
+         --gcs-max-retries 20 --gcs-project-for-requester-pays  \
+         --disable-tool-default-read-filters false --ambig-filter-frac 0.05"
+    );
 }

@@ -235,7 +235,7 @@ pub fn definition(declaration: &Declaration) -> Option<Definition> {
         if let Some(owner) = plugin_ownership::annotation_owner(declaration.long_name) {
             built.controlled_by = Some(PluginControl {
                 predecessor: owner,
-                selector: plugin_ownership::ANNOTATION_SELECTOR,
+                selectors: &[plugin_ownership::ANNOTATION_SELECTOR],
                 groups: gatk_annotation::catalogue::entry(owner).map_or(&[], |entry| entry.groups),
                 group_selector: Some(plugin_ownership::ANNOTATION_GROUP_SELECTOR),
             });
@@ -244,7 +244,7 @@ pub fn definition(declaration: &Declaration) -> Option<Definition> {
         if let Some(owner) = plugin_ownership::owner(declaration.long_name) {
             built.controlled_by = Some(PluginControl {
                 predecessor: owner,
-                selector: plugin_ownership::SELECTOR,
+                selectors: plugin_ownership::SELECTORS,
                 groups: &[],
                 group_selector: None,
             });

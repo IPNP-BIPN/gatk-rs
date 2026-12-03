@@ -25,6 +25,12 @@
 /// the tool handed the descriptor an instance of it as a default.
 pub const SELECTOR: &str = "read-filter";
 
+/// Every argument that selects a read filter. `GATKReadFilterPluginDescriptor` asks
+/// `getAllUserEnabledReadFilterNames()`, which is `--read-filter`'s names and then
+/// `--inverted-read-filter`'s, so `--inverted-read-filter ReadStrandFilter
+/// --keep-reverse-strand-only true` is accepted where the port refused the argument.
+pub const SELECTORS: &[&str] = &[SELECTOR, "inverted-read-filter"];
+
 /// The arguments that name annotations and annotation groups.
 pub const ANNOTATION_SELECTOR: &str = "annotation";
 pub const ANNOTATION_GROUP_SELECTOR: &str = "annotation-group";

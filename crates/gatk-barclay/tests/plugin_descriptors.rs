@@ -81,7 +81,7 @@ fn definitions() -> Vec<Definition> {
     );
     ambiguous.controlled_by = Some(PluginControl {
         predecessor: "AmbiguousBaseReadFilter",
-        selector: SELECTOR,
+        selectors: &[SELECTOR],
         groups: &[],
         group_selector: None,
     });
@@ -102,7 +102,7 @@ fn definitions() -> Vec<Definition> {
     );
     mapping_quality.controlled_by = Some(PluginControl {
         predecessor: "MappingQualityReadFilter",
-        selector: SELECTOR,
+        selectors: &[SELECTOR],
         groups: &[],
         group_selector: None,
     });
@@ -313,7 +313,7 @@ fn a_default_or_a_group_counts_as_selected() {
         let control = if label.starts_with("annotation-") {
             PluginControl {
                 predecessor: plugin,
-                selector: "annotation",
+                selectors: &["annotation"],
                 // `Coverage implements StandardAnnotation, StandardMutectAnnotation`.
                 groups: if plugin == "Coverage" {
                     &["StandardAnnotation", "StandardMutectAnnotation"]
@@ -325,7 +325,7 @@ fn a_default_or_a_group_counts_as_selected() {
         } else {
             PluginControl {
                 predecessor: plugin,
-                selector: SELECTOR,
+                selectors: &[SELECTOR],
                 groups: &[],
                 group_selector: None,
             }
