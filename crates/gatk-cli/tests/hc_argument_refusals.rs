@@ -256,3 +256,39 @@ fn the_pair_hmm_choices_once_refused_run() {
         assert_eq!(native, java, "{level}");
     }
 }
+
+/// GKL's `initNative` on an AVX2 host (`GATK_RS_GKL_PAIRHMM=avx2`, set before the variant is read,
+/// so in a process of its own) refuses the AVX512 level, as x86 GATK under Rosetta did on these
+/// files; DRAGEN 3.7.8 mode turns the PDHMM on as `--use-pdhmm` does. The Java PDPairHMM, which
+/// this would reach if the native one were not wired, reads no AVX level.
+#[test]
+fn an_avx_level_the_host_lacks_is_gkls_refusal() {
+    let text = golden();
+    let dir = scratch("pd-avx-level");
+    let files = (
+        write_reference(&dir, &[("chr1", section(&text, "fasta", "chr1"))]),
+        write_bam(&dir, &section(&text, "sam", "input")),
+    );
+    for (case, mode) in [
+        ("pd", "--use-pdhmm"),
+        ("dragen-378", "--dragen-378-concordance-mode"),
+    ] {
+        let output = dir.join(format!("out-{case}.vcf"));
+        let ran = std::process::Command::new(env!("CARGO_BIN_EXE_gatk"))
+            .env("GATK_RS_GKL_PAIRHMM", "avx2")
+            .args(["HaplotypeCaller", "-I", &files.1, "-R", &files.0, mode])
+            .args(["--dragen-pd-pair-hmm-implementation", "AVX_LOGLESS_CACHING"])
+            .args(["--native-dragen-pd-pair-avx-level", "AVX512", "-O"])
+            .arg(&output)
+            .output()
+            .expect("the gatk binary");
+        let stderr = String::from_utf8_lossy(&ran.stderr);
+        assert_eq!(ran.status.code(), Some(3), "{case}: {stderr}");
+        assert!(
+            stderr.lines().any(|line| line
+                == "java.lang.IllegalStateException: Requested AVX level is not available on this system."),
+            "{case}: {stderr}"
+        );
+        assert!(!output.exists(), "{case}");
+    }
+}
