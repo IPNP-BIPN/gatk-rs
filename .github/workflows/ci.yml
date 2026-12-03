@@ -570,60 +570,60 @@ jobs:
             suites: "calculate-contamination tool-argument-declarations usage-text bwa-index-image tool-argument-enums"
           - group: oracle-backed
             index: "61/74"
-            slug: "tool-argument-value-classes-plugin-argument-ownership-read-filter-catalogue-mutex-target-names-count-reads-plumbing"
-            suites: "tool-argument-value-classes plugin-argument-ownership read-filter-catalogue mutex-target-names count-reads-plumbing"
+            slug: "tool-argument-value-classes-plugin-argument-ownership-read-filter-catalogue-default-read-filters-mutex-target-names"
+            suites: "tool-argument-value-classes plugin-argument-ownership read-filter-catalogue default-read-filters mutex-target-names"
           - group: oracle-backed
             index: "62/74"
-            slug: "cram-output-read-walker-refusals-smith-waterman-read-threading-graph-chain-pruner"
-            suites: "cram-output read-walker-refusals smith-waterman read-threading-graph chain-pruner"
+            slug: "count-reads-plumbing-cram-output-read-walker-refusals-smith-waterman-read-threading-graph"
+            suites: "count-reads-plumbing cram-output read-walker-refusals smith-waterman read-threading-graph"
           - group: oracle-backed
             index: "63/74"
-            slug: "adaptive-chain-pruner-seq-graph-kbest-haplotype-dangling-ends-pair-hmm-likelihood-engine"
-            suites: "adaptive-chain-pruner seq-graph kbest-haplotype dangling-ends pair-hmm-likelihood-engine"
+            slug: "chain-pruner-adaptive-chain-pruner-seq-graph-kbest-haplotype-dangling-ends"
+            suites: "chain-pruner adaptive-chain-pruner seq-graph kbest-haplotype dangling-ends"
           - group: oracle-backed
             index: "64/74"
-            slug: "read-threading-assembler-event-map-assembly-region-trimmer-finalize-region-assembly-complexity"
-            suites: "read-threading-assembler event-map assembly-region-trimmer finalize-region assembly-complexity"
+            slug: "pair-hmm-likelihood-engine-read-threading-assembler-event-map-assembly-region-trimmer-finalize-region"
+            suites: "pair-hmm-likelihood-engine read-threading-assembler event-map assembly-region-trimmer finalize-region"
           - group: oracle-backed
             index: "65/74"
-            slug: "allele-mapping-dragstr-likelihoods-hc-is-active-hc-genotyping-dragen-genotypes"
-            suites: "allele-mapping dragstr-likelihoods hc-is-active hc-genotyping dragen-genotypes"
+            slug: "assembly-complexity-allele-mapping-dragstr-likelihoods-hc-is-active-hc-genotyping"
+            suites: "assembly-complexity allele-mapping dragstr-likelihoods hc-is-active hc-genotyping"
           - group: oracle-backed
             index: "66/74"
-            slug: "hc-annotated-calls-hc-phasing-hc-region-assembly-hc-call-region-hc-end-to-end"
-            suites: "hc-annotated-calls hc-phasing hc-region-assembly hc-call-region hc-end-to-end"
+            slug: "dragen-genotypes-hc-annotated-calls-hc-phasing-hc-region-assembly-hc-call-region"
+            suites: "dragen-genotypes hc-annotated-calls hc-phasing hc-region-assembly hc-call-region"
           - group: oracle-backed
             index: "67/74"
-            slug: "hc-gvcf-end-to-end-hc-dragen-end-to-end-hc-disable-optimizations-callers-all-annotations-mutect2-gvcf"
-            suites: "hc-gvcf-end-to-end hc-dragen-end-to-end hc-disable-optimizations callers-all-annotations mutect2-gvcf"
+            slug: "hc-end-to-end-hc-gvcf-end-to-end-hc-dragen-end-to-end-hc-disable-optimizations-callers-all-annotations"
+            suites: "hc-end-to-end hc-gvcf-end-to-end hc-dragen-end-to-end hc-disable-optimizations callers-all-annotations"
           - group: oracle-backed
             index: "68/74"
-            slug: "mutect2-mitochondria-hc-pedigree-hc-linked-graph-hc-flow-hc-allele-filtering"
-            suites: "mutect2-mitochondria hc-pedigree hc-linked-graph hc-flow hc-allele-filtering"
+            slug: "mutect2-gvcf-mutect2-mitochondria-hc-pedigree-hc-linked-graph-hc-flow"
+            suites: "mutect2-gvcf mutect2-mitochondria hc-pedigree hc-linked-graph hc-flow"
           - group: oracle-backed
             index: "69/74"
-            slug: "mutect2-end-to-end-ramps-end-to-end-hc-pileup-hc-pdhmm-hc-alleles"
-            suites: "mutect2-end-to-end ramps-end-to-end hc-pileup hc-pdhmm hc-alleles"
+            slug: "hc-allele-filtering-mutect2-end-to-end-ramps-end-to-end-hc-pileup-hc-pdhmm"
+            suites: "hc-allele-filtering mutect2-end-to-end ramps-end-to-end hc-pileup hc-pdhmm"
           - group: oracle-backed
             index: "70/74"
-            slug: "hc-bamout-hc-debug-outputs-hc-error-correction-hc-resources-hc-ploidy"
-            suites: "hc-bamout hc-debug-outputs hc-error-correction hc-resources hc-ploidy"
+            slug: "hc-alleles-hc-bamout-hc-debug-outputs-hc-error-correction-hc-resources"
+            suites: "hc-alleles hc-bamout hc-debug-outputs hc-error-correction hc-resources"
           - group: oracle-backed
             index: "71/74"
-            slug: "hc-contamination-mutect2-resources-mutect2-f1r2-mutect2-permutect-hc-allele-graphs"
-            suites: "hc-contamination mutect2-resources mutect2-f1r2 mutect2-permutect hc-allele-graphs"
+            slug: "hc-ploidy-hc-contamination-multi-input-reads-read-filter-arguments-mutect2-resources"
+            suites: "hc-ploidy hc-contamination multi-input-reads read-filter-arguments mutect2-resources"
           - group: oracle-backed
             index: "72/74"
-            slug: "mutect2-dragstr-spark-walkers-htsget-reader-interpreter-tools-genomicsdb-import"
-            suites: "mutect2-dragstr spark-walkers htsget-reader interpreter-tools genomicsdb-import"
+            slug: "mutect2-f1r2-mutect2-permutect-hc-allele-graphs-mutect2-dragstr-spark-walkers"
+            suites: "mutect2-f1r2 mutect2-permutect hc-allele-graphs mutect2-dragstr spark-walkers"
           - group: oracle-backed
             index: "73/74"
-            slug: "genomicsdb-query-sv-evidence-sv-partitions-gcnv-frozen-nvscorevariants"
-            suites: "genomicsdb-query sv-evidence sv-partitions gcnv-frozen nvscorevariants"
+            slug: "htsget-reader-interpreter-tools-genomicsdb-import-genomicsdb-query-sv-evidence"
+            suites: "htsget-reader interpreter-tools genomicsdb-import genomicsdb-query sv-evidence"
           - group: oracle-backed
             index: "74/74"
-            slug: "vets-isolation-forest-port-limitations"
-            suites: "vets-isolation-forest port-limitations"
+            slug: "sv-partitions-gcnv-frozen-nvscorevariants-vets-isolation-forest-port-limitations"
+            suites: "sv-partitions gcnv-frozen nvscorevariants vets-isolation-forest port-limitations"
     steps:
       - uses: actions/checkout@v7
 
