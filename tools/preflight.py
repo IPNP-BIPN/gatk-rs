@@ -104,6 +104,11 @@ def main():
          ["python3", "tools/coverage/oat.py", "--self-test"])
     step("The one-argument-at-a-time sweeps are generated, not written",
          ["python3", "tools/coverage/oat.py", "--verify"])
+    step("The argument classes and the witness count what they should",
+         "python3 tools/coverage/argument_classes.py --self-test "
+         "&& python3 tools/coverage/witness.py --self-test", shell=True)
+    step("docs/ARGUMENTS.md is generated, not written",
+         ["python3", "tools/reports/arguments.py", "--check"])
 
     # Every covering array starts by compiling MakeFixtures.java, so a corpus that does not compile
     # fails all of them at once. Two PRs each added a reverseComplement and main stopped compiling

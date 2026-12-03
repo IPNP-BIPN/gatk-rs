@@ -907,6 +907,11 @@ jobs:
         # here, so a freeze that does not regenerate it fails.
         run: python3 tools/reports/generate.py --check
 
+      - name: docs/ARGUMENTS.md is generated, not written
+        # Per argument: its class in the arrays, what CI's corpora witnessed of it (frozen in
+        # tools/coverage/witnessed.json) and the sweep's verdict, from committed files only.
+        run: python3 tools/reports/arguments.py --check
+
   coverage:
     name: Covering arrays cover what they claim
     runs-on: ubuntu-latest
