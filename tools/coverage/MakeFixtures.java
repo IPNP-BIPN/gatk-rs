@@ -131,6 +131,30 @@ public class MakeFixtures {
         return text.toString();
     }
 
+    /**
+     * `vcf` rewritten as htsjdk's own `BCF2Writer` writes it (BCF 2.1, uncompressed), with the
+     * `.idx` its on-the-fly indexer writes beside it when `index` says so: a BCF input is then the
+     * bytes the reference writes, and the one REQUIRE_INDEX or an interval query looks for.
+     */
+    static void writeBcf(Path vcf, Path bcf, boolean index) throws Exception {
+        try (htsjdk.variant.vcf.VCFFileReader in = new htsjdk.variant.vcf.VCFFileReader(vcf, false)) {
+            htsjdk.variant.variantcontext.writer.VariantContextWriterBuilder builder =
+                    new htsjdk.variant.variantcontext.writer.VariantContextWriterBuilder()
+                            .setOutputPath(bcf)
+                            .setReferenceDictionary(in.getFileHeader().getSequenceDictionary())
+                            .clearOptions();
+            if (index) {
+                builder.setOption(htsjdk.variant.variantcontext.writer.Options.INDEX_ON_THE_FLY);
+            }
+            try (htsjdk.variant.variantcontext.writer.VariantContextWriter out = builder.build()) {
+                out.writeHeader(in.getFileHeader());
+                for (htsjdk.variant.variantcontext.VariantContext vc : in) {
+                    out.add(vc);
+                }
+            }
+        }
+    }
+
     static String vcf() {
         final StringBuilder text = new StringBuilder("##fileformat=VCFv4.2\n");
         text.append("##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n");
@@ -3454,6 +3478,30 @@ public class MakeFixtures {
                         indexed, new htsjdk.variant.vcf.VCFCodec(),
                         htsjdk.tribble.index.IndexFactory.IndexBalanceApproach.FOR_SEEK_TIME)
                 .write(dir.resolve("indexed.vcf.idx"));
+        // RevertSamSpark's `--output-map`: one output per read group of reads.bam and reads2.bam.
+        Files.writeString(dir.resolve("revert_map.tsv"), "READ_GROUP_ID\tOUTPUT\n"
+                + "rg1\t/work/out/mapped_rg1.bam\nrg2\t/work/out/mapped_rg2.bam\n",
+                StandardCharsets.UTF_8);
+        // ValidateVariants' `--dbsnp`: rs100 as `indexed.vcf` names it, rs800 under another ID, so
+        // the record at 800 fails the ID check, and a `.` at 1500, which is an ID like any other.
+        // `vv_filtered.vcf` is `indexed.vcf` with the record at 800 filtered and called 0/0, so it also
+        // fails the allele check, which `--do-not-validate-filtered-records` skips with the rest.
+        Files.writeString(dir.resolve("vv_dbsnp.vcf"), "##fileformat=VCFv4.2\n"
+                + "##contig=<ID=chr1,length=100000>\n"
+                + "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+                + "chr1\t100\trs100\tA\tC\t.\t.\t.\n"
+                + "chr1\t800\trs9800\tA\tC\t.\t.\t.\n"
+                + "chr1\t1500\t.\tA\tC\t.\t.\t.\n",
+                StandardCharsets.UTF_8);
+        new org.broadinstitute.hellbender.tools.IndexFeatureFile()
+                .instanceMain(new String[] {"-I", dir.resolve("vv_dbsnp.vcf").toString()});
+        final Path filtered = dir.resolve("vv_filtered.vcf");
+        Files.writeString(filtered, vcf()
+                        .replace("##contig", "##FILTER=<ID=LowQual,Description=\"Low quality\">\n##contig")
+                        .replace("rs800\tA\tC\t100\tPASS\t.\tGT\t0/1", "rs800\tA\tC\t100\tLowQual\t.\tGT\t0/0"),
+                StandardCharsets.UTF_8);
+        new org.broadinstitute.hellbender.tools.IndexFeatureFile()
+                .instanceMain(new String[] {"-I", filtered.toString()});
         // A reference, with the .fai and .dict beside it that GATK requires: the writer names all
         // three, so the naming is htsjdk's rather than this harness's.
         try (final htsjdk.samtools.reference.FastaReferenceWriter reference =
@@ -3482,6 +3530,17 @@ public class MakeFixtures {
             }
             other.startSequence("chrOther").appendBases(bases.toString());
         }
+        // A RefSeq gene list over `reference.fasta` for DepthOfCoverage's per-gene tables. GENEA has
+        // three exons inside chr1:101-200 and an intron the exclusion chr1:150-160 cuts into, GENED
+        // starts inside that window and runs past it, GENEB is half outside chr1:50000-50010, and
+        // GENEC lies where no row traverses. No two of them end at the same traversed locus,
+        // because the reference closes genes in a hash order when they do.
+        Files.writeString(dir.resolve("doc_genes.refseq"),
+                "0\tNM_000001\tchr1\t+\t100\t190\t100\t190\t3\t100,129,169,\t120,150,190,\t0\tGENEA\tcmpl\tcmpl\t0,0,0,\n"
+                + "0\tNM_000004\tchr1\t-\t180\t260\t180\t260\t2\t180,239,\t195,260,\t0\tGENED\tcmpl\tcmpl\t0,0,\n"
+                + "0\tNM_000003\tchr1\t+\t3000\t3100\t3000\t3100\t1\t3000,\t3100,\t0\tGENEC\tcmpl\tcmpl\t0,\n"
+                + "0\tNM_000002\tchr1\t+\t49990\t50005\t49990\t50005\t2\t49990,49999,\t49995,50005,\t0\tGENEB\tcmpl\tcmpl\t0,0,\n",
+                StandardCharsets.UTF_8);
         // The same bases as `other.fasta` under a different contig name. `CompareReferences` keys
         // its table by the sequence's MD5 and not by its name, so this reference and that one land
         // on ONE row carrying two names, which is the DIFFER_IN_SEQUENCE_NAMES answer. Without it
@@ -3498,6 +3557,24 @@ public class MakeFixtures {
                 bases.append("ACGT".charAt(i % 4));
             }
             renamed.startSequence("chrRenamed").appendBases(bases.toString());
+        }
+        // `reference.fasta`'s chr1 with three bases changed, one an ambiguity code: the same name
+        // and length under another MD5, which is the DIFFER_IN_SEQUENCE pair that
+        // `CompareReferences --base-comparison FIND_SNPS_ONLY` compares base by base.
+        try (final htsjdk.samtools.reference.FastaReferenceWriter snp =
+                     new htsjdk.samtools.reference.FastaReferenceWriterBuilder()
+                             .setFastaFile(dir.resolve("snp.fasta"))
+                             .setMakeFaiOutput(true)
+                             .setMakeDictOutput(true)
+                             .build()) {
+            final StringBuilder bases = new StringBuilder();
+            for (int i = 0; i < 100000; i++) {
+                bases.append("ACGT".charAt(i % 4));
+            }
+            bases.setCharAt(9, 'T');
+            bases.setCharAt(500, 'N');
+            bases.setCharAt(99999, 'R');
+            snp.startSequence("chr1").appendBases(bases.toString());
         }
         // The reads again, under `reference.fasta`'s own dictionary: the one input in this corpus
         // whose `@SQ` line carries an M5, which is the only way a command line reaches
@@ -3601,6 +3678,10 @@ public class MakeFixtures {
         Files.writeString(population, populationVcf(), StandardCharsets.UTF_8);
         new org.broadinstitute.hellbender.tools.IndexFeatureFile()
                 .instanceMain(new String[] {"-I", population.toString()});
+        // Both as BCF with their .idx, so a walker reads BCF2Codec's records and writes them back:
+        // one with a site per record and no INFO, one whose INFO carries floats.
+        writeBcf(dir.resolve("indexed.vcf"), dir.resolve("indexed.bcf"), true);
+        writeBcf(population, dir.resolve("population.bcf"), true);
         // The same population VCF with its frequencies moved, indexed like the rest: a feature
         // input is queried by interval, so an unindexed one is refused before the traversal.
         final Path shifted = dir.resolve("shifted.vcf");
@@ -9354,6 +9435,10 @@ public class MakeFixtures {
                 }
             }
         }
+        // The BCF side of the VCF tools: variants.bcf beside its own .idx, and filter.bcf, whose
+        // INFO holds two float keys and whose genotypes FilterVcf rewrites, with no index at all.
+        writeBcf(new File(dir, "variants.vcf").toPath(), new File(dir, "variants.bcf").toPath(), true);
+        writeBcf(new File(dir, "filter.vcf").toPath(), new File(dir, "filter.bcf").toPath(), false);
     }
 
     /**

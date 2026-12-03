@@ -458,6 +458,10 @@ fn read_feature_vcf_at(
 ) -> Result<(), Thrown> {
     use std::io::{BufRead, BufReader};
     let filtered = (|| -> Option<String> {
+        // A BCF is binary: `open_feature_input` reads it through its codec.
+        if crate::bcf::is_bcf(path) {
+            return None;
+        }
         gatk_tools::feature_codec::codec_for(path)?;
         let mut file = BufReader::new(std::fs::File::open(path).ok()?);
         let mut stream: Box<dyn BufRead> =

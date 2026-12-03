@@ -291,6 +291,19 @@ pub fn filter_owned(mut record: VariantContext, thresholds: &Thresholds) -> Vari
     record
 }
 
+/// A site's filters in the order `FilterApplyingVariantIterator.next` adds them to its `HashSet`:
+/// the variant filters in `doWork`'s order, then `AllGtsFiltered`. The text sorts them, and a
+/// `.bcf` writes them in that set's order, which within a bucket is this one.
+pub fn in_insertion_order(filters: &mut [String]) {
+    // The `JAVASCRIPT_FILE` filter, under its script's name, is `doWork`'s fourth: after LowQD.
+    const ADDED: [&str; 3] = [ALLELE_BALANCE, STRAND_BIAS, LOW_QD];
+    filters.sort_by_key(|name| match ADDED.iter().position(|added| added == name) {
+        Some(at) => at,
+        None if name == ALL_GTS_FILTERED => ADDED.len() + 1,
+        None => ADDED.len(),
+    });
+}
+
 /// `doWork()`: the whole run, to a `.vcf` or `.bcf` output.
 pub fn filter(input: &str, thresholds: &Thresholds) -> Result<String, FilterError> {
     filter_to(input, thresholds, true, None)
@@ -538,4 +551,21 @@ fn filter_whole(
         records.push(filtered);
     }
     write_vcf(&header, &records).map_err(encode_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_script_filter_is_added_after_low_qd_and_before_all_gts_filtered() {
+        let mut filters: Vec<String> = [ALL_GTS_FILTERED, "myScript", LOW_QD, ALLELE_BALANCE]
+            .map(String::from)
+            .to_vec();
+        in_insertion_order(&mut filters);
+        assert_eq!(
+            filters,
+            [ALLELE_BALANCE, LOW_QD, "myScript", ALL_GTS_FILTERED].map(String::from)
+        );
+    }
 }

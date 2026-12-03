@@ -1,7 +1,8 @@
 //! `DepthOfCoverage`: how deep the reads lie over a reference.
 //!
 //! The tool writes a family of files rather than one, and which of them appear is decided by four
-//! `omit` arguments rather than by the data. The partition is the SAMPLE, so read groups collapse
+//! `omit` arguments rather than by the data. The partition is the SAMPLE unless `--partition-type`
+//! says otherwise, so by default read groups collapse
 //! into one column each.
 //!
 //! Reading the BAM and the intervals is not ported. Which bases are counted, how they are counted
@@ -20,7 +21,8 @@ pub struct Read {
 }
 
 impl Read {
-    /// The last reference position the read covers. Only `M` cigars are ported.
+    /// The last reference position the read covers, for an all-`M` read. The runner counts off the
+    /// engine's pileup instead, which reads the cigar.
     pub fn end(&self) -> i32 {
         self.start + self.bases.len() as i32 - 1
     }
@@ -47,8 +49,9 @@ pub fn base_counts(quality: i32, minimum: i32, maximum: i32) -> bool {
     quality >= minimum && quality <= maximum
 }
 
-/// The five columns `--print-base-counts` breaks a depth into, in the order it writes them.
-pub const BASE_COUNT_ORDER: &[u8] = b"ACGTN";
+/// The columns `--print-base-counts` breaks a depth into, in the order it writes them:
+/// `BaseUtils.BASES_EXTENDED`, whose `D` is written only under `--include-deletions`.
+pub const BASE_COUNT_ORDER: &[u8] = b"ACGTND";
 
 /// One locus of the per-base table.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,8 +60,8 @@ pub struct Locus {
     pub position: i32,
     /// One entry per sample, in the order the samples are listed.
     pub depths: Vec<i32>,
-    /// One `A: C: G: T: N:` breakdown per sample, when `--print-base-counts` was given.
-    pub base_counts: Vec<[i32; 5]>,
+    /// One `A: C: G: T: N: D:` breakdown per sample.
+    pub base_counts: Vec<[i32; 6]>,
 }
 
 impl Locus {
@@ -92,7 +95,7 @@ pub fn per_locus(
     (start..=end)
         .map(|position| {
             let mut depths = vec![0; samples.len()];
-            let mut counts = vec![[0; 5]; samples.len()];
+            let mut counts = vec![[0; 6]; samples.len()];
             for read in reads {
                 if read.contig != contig {
                     continue;
@@ -107,12 +110,7 @@ pub fn per_locus(
                     continue;
                 }
                 depths[index] += 1;
-                let at = BASE_COUNT_ORDER
-                    .iter()
-                    .position(|expected| *expected == base.to_ascii_uppercase())
-                    // Anything that is not one of the four bases is counted as N.
-                    .unwrap_or(4);
-                counts[index][at] += 1;
+                counts[index][base_index(base)] += 1;
             }
             Locus {
                 contig: contig.to_string(),
@@ -122,6 +120,135 @@ pub fn per_locus(
             }
         })
         .collect()
+}
+
+/// Where `CoverageUtils.updateCounts` counts a read base: anything that is not one of the four
+/// bases is counted as N.
+fn base_index(base: u8) -> usize {
+    BASE_COUNT_ORDER[..4]
+        .iter()
+        .position(|expected| *expected == base.to_ascii_uppercase())
+        .unwrap_or(4)
+}
+
+/// `DoCOutputType.Partition`, in its declaration order, which is the order an `EnumSet` of them
+/// iterates in and so the order of the partitions' columns.
+pub const PARTITIONS: [&str; 8] = [
+    "readgroup",
+    "sample",
+    "library",
+    "platform",
+    "center",
+    "sample_by_platform",
+    "sample_by_center",
+    "sample_by_platform_by_center",
+];
+
+/// `CoverageUtils.getTypeID`: the column a read group counts into under one partition. A field
+/// the group lacks is Java's `null`: the word, inside a concatenation, and `None` on its own.
+pub fn type_id(
+    partition: &str,
+    id: &str,
+    field: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let get = |key: &str| field(key).unwrap_or_else(|| "null".to_string());
+    Some(match partition {
+        "readgroup" => format!("{}_rg_{id}", get("SM")),
+        "library" => return field("LB"),
+        "platform" => return field("PL"),
+        "center" => return field("CN"),
+        "sample_by_platform" => format!("{}_pl_{}", get("SM"), get("PL")),
+        "sample_by_center" => format!("{}_cn_{}", get("SM"), get("CN")),
+        "sample_by_platform_by_center" => {
+            format!("{}_pl_{}_cn_{}", get("SM"), get("PL"), get("CN"))
+        }
+        _ => return field("SM"),
+    })
+}
+
+/// `makeGlobalIdentifierMap` for one partition: the distinct ids, sorted by `String::compareTo`.
+///
+/// A `null` id is first in its `HashSet`, so with any other id beside it the sort hands it to
+/// `compareTo` as the argument and throws; alone it is never compared, and its column is named
+/// `null`.
+pub fn sorted_ids(mut ids: Vec<Option<String>>) -> Result<Vec<String>, &'static str> {
+    ids.sort();
+    ids.dedup();
+    if ids.len() > 1 && ids[0].is_none() {
+        return Err("Cannot read field \"value\" because \"anotherString\" is null");
+    }
+    Ok(ids
+        .into_iter()
+        .map(|id| id.unwrap_or_else(|| "null".to_string()))
+        .collect())
+}
+
+/// One pileup element as the counter reads it: the columns its read group counts into, one per
+/// partition, its base, quality and whether it is a deletion.
+pub struct Element {
+    pub columns: Vec<usize>,
+    pub base: u8,
+    pub quality: i32,
+    pub deletion: bool,
+}
+
+/// `CoverageUtils.getBaseCountsByPartition` over one locus's pileup, into `width` columns.
+///
+/// A deletion is in the pileup only under `--include-deletions`, and then it counts whatever its
+/// quality, into `D` and into the depth.
+pub fn count_pileup(
+    contig: &str,
+    position: i32,
+    width: usize,
+    elements: impl IntoIterator<Item = Element>,
+    minimum_base_quality: i32,
+    maximum_base_quality: i32,
+) -> Locus {
+    let mut depths = vec![0; width];
+    let mut counts = vec![[0; 6]; width];
+    for element in elements {
+        if !element.deletion
+            && !base_counts(element.quality, minimum_base_quality, maximum_base_quality)
+        {
+            continue;
+        }
+        let at = if element.deletion {
+            5
+        } else {
+            base_index(element.base)
+        };
+        for column in element.columns {
+            depths[column] += 1;
+            counts[column][at] += 1;
+        }
+    }
+    Locus {
+        contig: contig.to_string(),
+        position,
+        depths,
+        base_counts: counts,
+    }
+}
+
+/// The header of the per-locus table over partitions, each with its sorted identifiers.
+pub fn per_locus_header_for(
+    partitions: &[(&str, Vec<String>)],
+    print_base_counts: bool,
+    separator: char,
+) -> String {
+    let mut out = format!("Locus{separator}Total_Depth");
+    for (partition, _) in partitions {
+        out.push_str(&format!("{separator}Average_Depth_{partition}"));
+    }
+    for (_, ids) in partitions {
+        for id in ids {
+            out.push_str(&format!("{separator}Depth_for_{id}"));
+            if print_base_counts {
+                out.push_str(&format!("{separator}{id}_base_counts"));
+            }
+        }
+    }
+    out
 }
 
 /// The header of the per-locus table, whose sample columns depend on `--print-base-counts`.
@@ -138,23 +265,51 @@ pub fn per_locus_header(samples: &[String], print_base_counts: bool) -> String {
 
 /// One row of the per-locus table, rendered as the writer renders it.
 pub fn per_locus_row(locus: &Locus, print_base_counts: bool) -> String {
-    let mut out = format!(
-        "{}:{},{},{:.2}",
-        locus.contig,
-        locus.position,
-        locus.total_depth(),
-        locus.average_depth()
-    );
+    per_locus_row_for(locus, &[locus.depths.len()], print_base_counts, false, ',')
+}
+
+/// `writePerLocusDepthSummary` over partitions of these widths, whose columns `locus` holds one
+/// after the other. The total is the first partition's, and every partition's average divides it.
+pub fn per_locus_row_for(
+    locus: &Locus,
+    widths: &[usize],
+    print_base_counts: bool,
+    deletions: bool,
+    separator: char,
+) -> String {
+    let total: i32 = locus.depths[..widths.first().copied().unwrap_or(0)]
+        .iter()
+        .sum();
+    let mut out = format!("{}:{}{separator}{total}", locus.contig, locus.position);
+    for width in widths {
+        // `DOUBLE_FORMAT_2PLACES`, HALF_UP.
+        let average = if *width == 0 {
+            0.0
+        } else {
+            f64::from(total) / *width as f64
+        };
+        out.push_str(&format!(
+            "{separator}{}",
+            gatk_engine::java_format::format_decimals(average, 2)
+        ));
+    }
     for (index, depth) in locus.depths.iter().enumerate() {
-        out.push_str(&format!(",{depth}"));
+        out.push_str(&format!("{separator}{depth}"));
         if print_base_counts {
             let counts = locus.base_counts[index];
+            // `getBaseCountsString`: a space after every pair but the sixth, so without the `D`
+            // the field ends with one.
             let mut text = String::new();
             for (at, base) in BASE_COUNT_ORDER.iter().enumerate() {
-                // Each pair is followed by a space, so the field ends with one.
-                text.push_str(&format!("{}:{} ", *base as char, counts[at]));
+                if at == 5 && !deletions {
+                    continue;
+                }
+                text.push_str(&format!("{}:{}", *base as char, counts[at]));
+                if at < 5 {
+                    text.push(' ');
+                }
             }
-            out.push_str(&format!(",{text}"));
+            out.push_str(&format!("{separator}{text}"));
         }
     }
     out
@@ -252,4 +407,327 @@ pub fn check_base_quality(argument: &str, value: i64) -> Result<(), CoverageErro
         });
     }
     Ok(())
+}
+
+/// `CoverageUtils.calculateCoverageHistogramBinEndpoints`: `bins + 1` left endpoints from `start`
+/// to `stop`, spaced on a log scale and pushed apart wherever two would land on one integer.
+/// The caller has refused `bins > stop - start` and `start < 1` already.
+pub fn bin_endpoints(start: i32, stop: i32, bins: i32) -> Vec<i32> {
+    let mut ends = vec![0; bins as usize + 1];
+    ends[0] = start;
+    let scale = jmath::math::log10(f64::from(stop - start)) / f64::from(bins);
+    for b in 1..bins as usize {
+        let mut left =
+            start + gatk_engine::math_utils::pow10((b as f64 - 1.0) * scale).floor() as i32;
+        while left <= ends[b - 1] {
+            left += 1;
+        }
+        ends[b] = left;
+    }
+    ends[bins as usize] = stop;
+    ends
+}
+
+/// `DepthOfCoverageStats` over one gene or one interval, every column of every partition at once:
+/// a partition's own figures are the sums over its columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stats {
+    /// Per column, `endpoints.len() + 1` bins: bin `b` counts the loci whose depth is below
+    /// `endpoints[b]` and at or above every earlier endpoint.
+    pub histograms: Vec<Vec<i64>>,
+    pub totals: Vec<i64>,
+    pub loci: i64,
+}
+
+impl Stats {
+    pub fn new(width: usize, endpoints: &[i32]) -> Stats {
+        Stats {
+            histograms: vec![vec![0; endpoints.len() + 1]; width],
+            totals: vec![0; width],
+            loci: 0,
+        }
+    }
+
+    /// `update`: one locus, whose depth per column is the per-base table's.
+    pub fn update(&mut self, depths: &[i32], endpoints: &[i32]) {
+        for (column, depth) in depths.iter().enumerate() {
+            self.totals[column] += i64::from(*depth);
+            let bin = endpoints
+                .iter()
+                .position(|end| depth < end)
+                .unwrap_or(endpoints.len());
+            self.histograms[column][bin] += 1;
+        }
+        self.loci += 1;
+    }
+}
+
+/// `CoverageUtils.getQuantile`: the bin in which the cumulative count first reaches `prop` of
+/// the total, and bin zero for an empty histogram.
+pub fn quantile(histogram: &[i64], prop: f64) -> usize {
+    let total: i64 = histogram.iter().sum();
+    let (mut counts, mut bin) = (0i64, -1i64);
+    while (counts as f64) < prop * total as f64 {
+        counts += histogram[(bin + 1) as usize];
+        bin += 1;
+    }
+    bin.max(0) as usize
+}
+
+/// `DepthOfCoverageStats.value2bin`: the first bin whose left endpoint is above `value`, and the
+/// LAST endpoint's index rather than one past it when none is.
+pub fn value_to_bin(endpoints: &[i32], value: i32) -> usize {
+    endpoints
+        .iter()
+        .position(|end| *end > value)
+        .unwrap_or(endpoints.len() - 1)
+}
+
+/// `CoverageUtils.getPctBasesAbove`, which is `NaN` over no loci.
+pub fn percent_above(histogram: &[i64], bin: usize) -> f64 {
+    let below: i64 = histogram[..bin.min(histogram.len())].iter().sum();
+    let above: i64 = histogram[bin.min(histogram.len())..].iter().sum();
+    100.0 * above as f64 / (above + below) as f64
+}
+
+/// `CoverageOutputWriter.formatBin`.
+fn format_bin(endpoints: &[i32], bin: usize) -> String {
+    match endpoints.get(bin) {
+        Some(end) => end.to_string(),
+        None => format!(">{}", endpoints[endpoints.len() - 1]),
+    }
+}
+
+/// `getIntervalSummaryHeader`: `title` is `Target` for the interval summary and `Gene` for the
+/// gene summary.
+pub fn summary_header(title: &str, samples: &[String], thresholds: &[i32], sep: char) -> String {
+    let mut out = format!("{title}{sep}total_coverage{sep}average_coverage");
+    for sample in samples {
+        for suffix in [
+            "_total_cvg",
+            "_mean_cvg",
+            "_granular_Q1",
+            "_granular_median",
+            "_granular_Q3",
+        ] {
+            out.push_str(&format!("{sep}{sample}{suffix}"));
+        }
+        for threshold in thresholds {
+            out.push_str(&format!("{sep}{sample}_%_above_{threshold}"));
+        }
+    }
+    out
+}
+
+/// `printIntervalSummaryLine` over the columns `columns` of `stats`, one partition's.
+pub fn summary_line(
+    name: &str,
+    stats: &Stats,
+    columns: std::ops::Range<usize>,
+    endpoints: &[i32],
+    thresholds: &[i32],
+    sep: char,
+) -> String {
+    use gatk_engine::java_format::format_decimals;
+    let loci = stats.loci as f64;
+    let total: i64 = stats.totals[columns.clone()].iter().sum();
+    let mut out = format!(
+        "{name}{sep}{total}{sep}{}",
+        format_decimals(total as f64 / loci, 2)
+    );
+    for column in columns {
+        let histogram = &stats.histograms[column];
+        out.push_str(&format!(
+            "{sep}{}{sep}{}{sep}{}{sep}{}{sep}{}",
+            stats.totals[column],
+            format_decimals(stats.totals[column] as f64 / loci, 2),
+            format_bin(endpoints, quantile(histogram, 0.25)),
+            format_bin(endpoints, quantile(histogram, 0.5)),
+            format_bin(endpoints, quantile(histogram, 0.75)),
+        ));
+        for threshold in thresholds {
+            let above = percent_above(histogram, value_to_bin(endpoints, *threshold));
+            out.push_str(&format!("{sep}{}", format_decimals(above, 1)));
+        }
+    }
+    out
+}
+
+/// `CoverageUtils.updateTargetTable`: row `n - 1` of a bin counts the targets whose median is in
+/// that bin or above for at least `n` of the partition's samples.
+pub fn update_target_table(table: &mut [Vec<i64>], stats: &Stats, columns: std::ops::Range<usize>) {
+    let mut at_least = vec![0usize; table.first().map_or(0, Vec::len)];
+    for column in columns {
+        for count in at_least
+            .iter_mut()
+            .take(quantile(&stats.histograms[column], 0.5) + 1)
+        {
+            *count += 1;
+        }
+    }
+    for (bin, count) in at_least.into_iter().enumerate() {
+        for samples in 1..=count {
+            table[samples - 1][bin] += 1;
+        }
+    }
+}
+
+/// `printIntervalTable`, the `_interval_statistics` and `_gene_statistics` files.
+pub fn target_table(table: &[Vec<i64>], endpoints: &[i32], sep: char) -> String {
+    let mut out = format!("Number_of_sources{sep}depth>=0");
+    for end in &endpoints[..table[0].len() - 1] {
+        out.push_str(&format!("{sep}depth>={end}"));
+    }
+    out.push('\n');
+    for (row, counts) in table.iter().enumerate() {
+        out.push_str(&format!("At_least_{}_samples", row + 1));
+        for count in counts {
+            out.push_str(&format!("{sep}{count}"));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// A span `LocusWalkerByInterval` tracks: a `-L` interval, or a RefSeq gene with its exons.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Span {
+    pub name: String,
+    pub contig: String,
+    pub start: i32,
+    pub end: i32,
+    /// One-based closed exons; a locus counts toward a gene only inside one, and toward an interval
+    /// (which has none) anywhere inside it.
+    pub exons: Vec<(i32, i32)>,
+}
+
+impl Span {
+    /// `RefSeqFeature.contains`, or `SimpleInterval.contains` when there are no exons.
+    fn counts(&self, position: i32) -> bool {
+        if self.exons.is_empty() {
+            return (self.start..=self.end).contains(&position);
+        }
+        self.exons
+            .iter()
+            .any(|(start, end)| (*start..=*end).contains(&position))
+    }
+}
+
+/// `LocusWalkerByInterval.traverse` with `DepthOfCoverage`'s hooks: each span opens at the first
+/// traversed locus inside it and closes at the first one past it, or at the end, and only a span
+/// some traversed locus reaches is returned. The order is the order they close in.
+///
+/// The loci must come in traversal order, a contig at a time and ascending within it.
+///
+/// shortcut: spans closing at the same locus come out in start order, where the reference's
+/// `HashSet` gives an identity-hash order of its own; a fixture keeps them apart.
+pub fn track(
+    loci: impl IntoIterator<Item = Locus>,
+    spans: &[Span],
+    width: usize,
+    endpoints: &[i32],
+) -> Vec<(usize, Stats)> {
+    let mut by_contig: std::collections::HashMap<&str, Vec<usize>> = Default::default();
+    for (at, span) in spans.iter().enumerate() {
+        by_contig.entry(&span.contig).or_default().push(at);
+    }
+    for list in by_contig.values_mut() {
+        list.sort_by_key(|at| spans[*at].start);
+    }
+    let mut closed = Vec::new();
+    let mut open: Vec<(usize, Stats)> = Vec::new();
+    let (mut contig, mut cursor): (Option<String>, usize) = (None, 0);
+    let empty = Vec::new();
+    for locus in loci {
+        if contig.as_deref() != Some(locus.contig.as_str()) {
+            closed.append(&mut open);
+            contig = Some(locus.contig.clone());
+            cursor = 0;
+        }
+        let list = by_contig.get(locus.contig.as_str()).unwrap_or(&empty);
+        let (passed, kept): (Vec<_>, Vec<_>) = open
+            .drain(..)
+            .partition(|(at, _)| spans[*at].end < locus.position);
+        closed.extend(passed);
+        open = kept;
+        while cursor < list.len() && spans[list[cursor]].start <= locus.position {
+            if spans[list[cursor]].end >= locus.position {
+                open.push((list[cursor], Stats::new(width, endpoints)));
+            }
+            cursor += 1;
+        }
+        for (at, stats) in &mut open {
+            if spans[*at].counts(locus.position) {
+                stats.update(&locus.depths, endpoints);
+            }
+        }
+    }
+    closed.append(&mut open);
+    closed
+}
+
+/// `RefSeqCodec.decode` over a whole file: the genes in file order, one-based and closed, with
+/// a transcript of zero coding length dropped as the codec drops it.
+pub fn read_refseq(text: &str) -> Result<Vec<Span>, String> {
+    let mut genes = Vec::new();
+    for line in text.lines() {
+        if line.starts_with('#') {
+            continue;
+        }
+        // `String.split` drops trailing empty fields.
+        let mut fields: Vec<&str> = line.split('\t').collect();
+        while fields.last() == Some(&"") {
+            fields.pop();
+        }
+        if fields.len() < 16 {
+            return Err(format!(
+                "RefSeq (decode) : Unable to parse line -> {line}, we expected at least 16 \
+                 columns, we saw {}",
+                fields.len()
+            ));
+        }
+        let number = |text: &str| -> Result<i32, String> {
+            text.parse()
+                .map_err(|_| format!("For input string: \"{text}\""))
+        };
+        if fields[3] != "+" && fields[3] != "-" {
+            return Err(format!(
+                "Expected strand symbol (+/-), found: {} for line={line}",
+                fields[3]
+            ));
+        }
+        if number(fields[6])? + 1 > number(fields[7])? {
+            continue;
+        }
+        let split = |text: &str| -> Vec<String> {
+            let mut parts: Vec<String> = text.split(',').map(str::to_string).collect();
+            while parts.last().is_some_and(String::is_empty) {
+                parts.pop();
+            }
+            parts
+        };
+        let (starts, ends, frames) = (split(fields[9]), split(fields[10]), split(fields[15]));
+        if starts.len() != ends.len() {
+            return Err(format!(
+                "Data format error: numbers of exon start and stop positions differ for line={line}"
+            ));
+        }
+        if starts.len() != frames.len() {
+            return Err(format!(
+                "Data format error: numbers of exons and exon frameshifts differ for line={line}"
+            ));
+        }
+        let mut exons = Vec::new();
+        for (start, end) in starts.iter().zip(&ends) {
+            exons.push((number(start)? + 1, number(end)?));
+        }
+        genes.push(Span {
+            name: fields[12].to_string(),
+            contig: fields[2].to_string(),
+            start: number(fields[4])? + 1,
+            end: number(fields[5])?,
+            exons,
+        });
+    }
+    Ok(genes)
 }

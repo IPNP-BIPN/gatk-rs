@@ -382,6 +382,40 @@ fn tag_string<'a>(read: &'a BamRecord, name: &[u8; 2]) -> Option<&'a str> {
         .map(|(_, value)| tag_text(value))
 }
 
+fn tag_value<'a>(read: &'a BamRecord, name: &[u8; 2]) -> Option<&'a htsjdk_bam::tag::TagValue> {
+    read.tags
+        .iter()
+        .find(|(tag, _)| tag.name() == *name)
+        .map(|(_, value)| value)
+}
+
+/// `getAttributeAsInteger`: `None` when absent, `Some(None)` where the reference throws
+/// `ReadAttributeTypeMismatch`. An `Integer` is itself; anything else is
+/// `Integer.parseInt(value.toString())`, which a `Long` overflows, a `Float`'s point refuses and an
+/// array's identity string never parses. A BAM's integer tags decode to `Integer` except an `I`
+/// above `Integer.MAX_VALUE`, which is a `Long`.
+fn attribute_as_integer(read: &BamRecord, name: &[u8; 2]) -> Option<Option<i32>> {
+    use htsjdk_bam::tag::TagValue;
+    Some(match tag_value(read, name)? {
+        TagValue::Int(value) => i32::try_from(*value).ok(),
+        TagValue::Char(c) => (*c as char).to_string().parse().ok(),
+        TagValue::Str(text) => text.parse().ok(),
+        _ => None,
+    })
+}
+
+/// `getAttributeAsFloat`: a `Float` is itself, anything else `Float.parseFloat(value.toString())`.
+fn attribute_as_float(read: &BamRecord, name: &[u8; 2]) -> Option<Option<f32>> {
+    use htsjdk_bam::tag::TagValue;
+    Some(match tag_value(read, name)? {
+        TagValue::Float(value) => Some(*value),
+        TagValue::Int(value) => value.to_string().parse().ok(),
+        TagValue::Char(c) => (*c as char).to_string().parse().ok(),
+        TagValue::Str(text) => text.parse().ok(),
+        _ => None,
+    })
+}
+
 fn tag_text(value: &htsjdk_bam::tag::TagValue) -> &str {
     match value {
         htsjdk_bam::tag::TagValue::Str(text) => text,
@@ -658,9 +692,9 @@ impl Parameterized {
             }
             Parameterized::NotOpticalDuplicate => {
                 // `MarkDuplicatesSparkUtils.OPTICAL_DUPLICATE_TOTAL_ATTRIBUTE_NAME` is "OD".
-                match tag_string(read, b"OD") {
+                match attribute_as_integer(read, b"OD") {
                     None => Some(true),
-                    Some(text) => text.parse::<i32>().ok().map(|count| count == 0),
+                    Some(count) => count.map(|count| count == 0),
                 }
             }
             Parameterized::Metrics {
@@ -674,15 +708,10 @@ impl Parameterized {
             ),
             Parameterized::ReadTagValue { tag, op, value } => {
                 let name = tag.as_bytes();
-                match tag_string(read, &[name[0], name[1]]) {
+                match attribute_as_float(read, &[name[0], name[1]]) {
                     // `hasAttribute` first: an absent tag is filtered out, not an error.
                     None => Some(false),
-                    // `getAttributeAsFloat` parses the text of a non-float attribute and throws
-                    // `ReadAttributeTypeMismatch` when that fails.
-                    Some(text) => text
-                        .parse::<f32>()
-                        .ok()
-                        .map(|tag_value| op.apply(tag_value, *value)),
+                    Some(tag_value) => tag_value.map(|tag_value| op.apply(tag_value, *value)),
                 }
             }
             Parameterized::HmerQualitySymmetric => {
