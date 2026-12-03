@@ -176,11 +176,11 @@ fn a_late_read_refusal_beats_an_earlier_one() {
     assert!(ours(&no_contigs_only).starts_with("picard.PicardException:"));
 }
 
-/// The script filter goes through the record-at-a-time run: a rejection joins the site filters,
-/// and a record the script refuses beats an earlier record the encoder refuses, as it did when
-/// every record was scripted before any was written.
+/// A run with a script reads the whole file first: a rejection joins the site filters, and a record
+/// the script refuses beats an earlier record the encoder refuses, every record being scripted
+/// before any is written.
 #[test]
-fn the_script_filter_runs_through_the_stream() {
+fn the_script_filter_scripts_every_record_before_writing() {
     use gatk_tools::filter_vcf::{filter_to, FilterError, ScriptFilter};
     use gatk_tools::javascript_variant_filter::JavascriptVariantFilter;
     let script = |source: &str| ScriptFilter {

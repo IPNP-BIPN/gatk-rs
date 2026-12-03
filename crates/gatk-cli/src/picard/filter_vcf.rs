@@ -116,7 +116,7 @@ fn streamed(
 ) -> Result<i32, Thrown> {
     let mut sink = StreamedVcf::create(output, create_index)?;
     let mut write_error = None;
-    let result = filter_stream(&mut lines, thresholds, true, None, |text| {
+    let result = filter_stream(&mut lines, thresholds, true, |text| {
         sink.write(text).map_err(|error| {
             write_error = Some(error);
             FilterError::Vcf(String::new(), String::new())

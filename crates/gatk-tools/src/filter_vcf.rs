@@ -41,7 +41,7 @@ use htsjdk_vcf::genotype_type::compare_sample_names;
 use htsjdk_vcf::genotypes_context::GenotypesContext;
 use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType, VcfHeader};
 use htsjdk_vcf::reader::{read_vcf, ReadError, VcfFile};
-use htsjdk_vcf::record_parse::decode_line;
+use htsjdk_vcf::record_parse::{decode_line_with, InfoTypes};
 use htsjdk_vcf::variant::{Genotype, Value, VariantContext};
 use htsjdk_vcf::vcf_file::write_vcf;
 
@@ -312,13 +312,16 @@ pub fn filter_to(
     vcf_or_bcf_output: bool,
     script: Option<&mut ScriptFilter>,
 ) -> Result<String, FilterError> {
-    let mut script = script;
+    // A script runs only once the whole file has been read, so a read refusal anywhere comes
+    // before anything it prints.
+    if script.is_some() {
+        return filter_whole(input, thresholds, vcf_or_bcf_output, script);
+    }
     let mut out = String::new();
     filter_stream(
         input.lines().map(str::to_string),
         thresholds,
         vcf_or_bcf_output,
-        script.as_deref_mut(),
         |text| {
             out.push_str(text);
             Ok(())
@@ -331,15 +334,12 @@ pub fn filter_to(
 /// the output in order. What was emitted is the output only if this returns `Ok`.
 ///
 /// The refusals come in the order the whole-file read gives them: a record the reader refuses,
-/// anywhere in the file, before a missing dictionary, the script's header binding, a record the
-/// script refuses, or a record the encoder refuses. So after any of those the rest is still
-/// decoded, and only a read refusal can replace it; after an encoder refusal the script still
-/// runs, and a later script refusal replaces it.
+/// anywhere in the file, before a missing dictionary or a record the encoder refuses. So after
+/// either of those the rest is still decoded, and only a read refusal can replace it.
 pub fn filter_stream<E>(
     lines: impl Iterator<Item = String>,
     thresholds: &Thresholds,
     vcf_or_bcf_output: bool,
-    mut script: Option<&mut ScriptFilter>,
     mut emit: E,
 ) -> Result<(), FilterError>
 where
@@ -368,7 +368,7 @@ where
             &header_text,
             thresholds,
             vcf_or_bcf_output,
-            script,
+            None,
         )?);
     }
     let file = read_vcf(&header_text).map_err(|failure| read_error(&failure.error))?;
@@ -379,21 +379,11 @@ where
     } = file;
     let mut refusal = (vcf_or_bcf_output && !has_dictionary(&read_header))
         .then_some(FilterError::NoSequenceDictionary);
-    let header = output_header(&read_header, script.as_deref());
+    let header = output_header(&read_header, None);
     let encoder = VcfEncoder::new(&header);
-    if refusal.is_none() {
-        if let Some(script) = script.as_deref_mut() {
-            refusal = script
-                .script
-                .bind_header(&header)
-                .err()
-                .map(FilterError::Script);
-        }
-    }
     if refusal.is_none() {
         emit(&header.write())?;
     }
-    let mut encode_refusal = None;
 
     // `read_vcf_with`'s eager loop, one line at a time.
     let samples: Arc<[String]> = Arc::from(read_header.samples.clone());
@@ -402,13 +392,16 @@ where
         .windows(2)
         .all(|pair| compare_sample_names(&pair[0], &pair[1]) != std::cmp::Ordering::Greater);
     let mut line_number = header_text.lines().count();
+    // `decode_line` builds this map for every line; built once, as the reader's own loop does.
+    let info_types = InfoTypes::new(&read_header);
     let mut out = String::new();
     for line in lines {
-        let decoded = match decode_line(&line, &read_header, line_number, codec_version) {
-            Ok(Some(decoded)) => decoded,
-            Ok(None) => continue,
-            Err(error) => return Err(read_error(&ReadError::Record(error))),
-        };
+        let decoded =
+            match decode_line_with(&line, &read_header, &info_types, line_number, codec_version) {
+                Ok(Some(decoded)) => decoded,
+                Ok(None) => continue,
+                Err(error) => return Err(read_error(&ReadError::Record(error))),
+            };
         line_number += 1;
         let mut variant = decoded.variant;
         if let Some(block) = decoded.genotype_block {
@@ -430,53 +423,16 @@ where
         if refusal.is_some() {
             continue;
         }
-        let rejected = match script_verdict(script.as_deref_mut(), &variant) {
-            Ok(rejected) => rejected,
-            Err(error) => {
-                refusal = Some(error);
-                continue;
-            }
-        };
-        if encode_refusal.is_some() {
-            continue;
-        }
         out.clear();
-        let filtered = with_verdict(filter_owned(variant, thresholds), rejected);
-        match encoder.encode_into(&filtered, &mut out) {
+        match encoder.encode_into(&filter_owned(variant, thresholds), &mut out) {
             Ok(()) => {
                 out.push('\n');
                 emit(&out)?;
             }
-            Err(error) => encode_refusal = Some(encode_error(error)),
+            Err(error) => refusal = Some(encode_error(error)),
         }
     }
-    refusal.or(encode_refusal).map_or(Ok(()), Err)
-}
-
-/// The script's verdict on the record as it was read: the filter it sets when it rejects it.
-fn script_verdict(
-    script: Option<&mut ScriptFilter>,
-    record: &VariantContext,
-) -> Result<Option<String>, FilterError> {
-    let Some(script) = script else {
-        return Ok(None);
-    };
-    let accepted = script.script.accept(record).map_err(|error| {
-        FilterError::Script(format!("{error} at {}:{}", record.contig, record.start))
-    })?;
-    Ok((!accepted).then(|| script.name.clone()))
-}
-
-/// A script's rejection joins the site filters.
-fn with_verdict(mut filtered: VariantContext, rejected: Option<String>) -> VariantContext {
-    if let Some(name) = rejected {
-        let filters = filtered.filters.get_or_insert_with(Vec::new);
-        if !filters.contains(&name) {
-            filters.push(name);
-            filters.sort();
-        }
-    }
-    filtered
+    refusal.map_or(Ok(()), Err)
 }
 
 fn read_error(error: &ReadError) -> FilterError {
@@ -541,7 +497,7 @@ fn encode_error(error: EncodeError) -> FilterError {
     }
 }
 
-/// The whole-file run, for a text with no column line.
+/// The whole-file run, for a text with no column line or a run with a script.
 fn filter_whole(
     input: &str,
     thresholds: &Thresholds,
@@ -553,7 +509,7 @@ fn filter_whole(
         return Err(FilterError::NoSequenceDictionary);
     }
     let header = output_header(&file.header, script.as_deref());
-    if let Some(script) = script.as_deref_mut() {
+    if let Some(script) = script.as_mut() {
         script
             .script
             .bind_header(&header)
@@ -561,8 +517,25 @@ fn filter_whole(
     }
     let mut records: Vec<VariantContext> = Vec::with_capacity(file.records.len());
     for record in file.records {
-        let rejected = script_verdict(script.as_deref_mut(), &record)?;
-        records.push(with_verdict(filter_owned(record, thresholds), rejected));
+        // The script sees the record as it was read, and a rejection joins the site filters.
+        let rejected = match script.as_mut() {
+            Some(script) => {
+                let accepted = script.script.accept(&record).map_err(|error| {
+                    FilterError::Script(format!("{error} at {}:{}", record.contig, record.start))
+                })?;
+                (!accepted).then(|| script.name.clone())
+            }
+            None => None,
+        };
+        let mut filtered = filter_owned(record, thresholds);
+        if let Some(name) = rejected {
+            let filters = filtered.filters.get_or_insert_with(Vec::new);
+            if !filters.contains(&name) {
+                filters.push(name);
+                filters.sort();
+            }
+        }
+        records.push(filtered);
     }
     write_vcf(&header, &records).map_err(encode_error)
 }
