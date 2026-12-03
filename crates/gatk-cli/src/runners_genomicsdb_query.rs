@@ -5,11 +5,38 @@
 //! startup around it, in `GATKTool.onStartup`'s order (the reference, then the reader, then the
 //! dictionaries and `-L`), and the queries `FeatureDataSource` makes: one per traversal interval
 //! over each array it overlaps, or every array in `ChrArrayFolderComparator` order without `-L`.
+//!
+//! # Reading this file without reading Rust
+//!
+//! - `Option<T>` is a value or nothing; `?` after one returns nothing from the function when
+//!   there is no value, and after a `Result` it returns the error, Java's `throws`;
+//! - `let Some(x) = y else { return ...; };` unwraps the value or takes the early exit;
+//! - `|what: String| ...` is a closure, Java's lambda; one declared `let mut` may change what
+//!   it captured (here, the reference reader it reads bases through);
+//! - `x.max(0) as u32` clamps at zero and then converts; `as` never fails, so the clamp is what
+//!   keeps a negative count from wrapping to a huge unsigned one.
 use super::*;
 use gatk_tools::genomicsdb_query::{ExportOptions, Workspace};
 
 /// `IOUtils.getGenomicsDBPath`: what follows `gendb://`, or `scheme://...` for `gendb.scheme://`,
 /// and `None` for an input that is not a GenomicsDB URI.
+///
+/// ```java
+/// Pattern.compile("^" + GENOMIC_DB_URI_SCHEME + "(\\.?)(.*)(://)(.*)");
+/// ```
+///
+/// ```java
+/// if (!matcher.group(1).isEmpty()) { // path has a period after gendb, so it is a URI
+///     if (!matcher.group(2).isEmpty()) { //path has a scheme, so it is valid URI for GenomicsDB
+///         genomicsdbPath = matcher.group(2) + matcher.group(3) + matcher.group(4);
+///     }
+/// } else if (matcher.group(2).isEmpty()) {
+///     genomicsdbPath = matcher.group(4);
+/// }
+/// ```
+///
+/// So `gendb.://x` (a dot and no scheme) and `gendbx://x` (no dot and a scheme) are both not
+/// GenomicsDB paths; the tests below pin each case.
 pub(super) fn genomicsdb_path(input: &str) -> Option<String> {
     // ^gendb(\.?)(.*)(://)(.*), whose greedy second group ends at the LAST `://`.
     let rest = input.strip_prefix("gendb")?;
@@ -26,13 +53,24 @@ pub(super) fn genomicsdb_path(input: &str) -> Option<String> {
     }
 }
 
-/// `getGenomicsDBOptions` as each of the three tools overrides it.
+/// `getGenomicsDBOptions` as each of the three tools overrides it, and the check the
+/// `GenomicsDBOptions` constructor makes on the result.
+///
+/// ```java
+/// genomicsdbArgs.maxDiploidAltAllelesThatCanBeGenotyped - 1 < genotypeCalcArgs.maxAlternateAlleles
+/// ```
+///
+/// `SelectVariants` calls `new GenomicsDBOptions(referenceArguments.getReferencePath(),
+/// genomicsdbArgs)`, which passes a fresh `GenotypeCalculationArgumentCollection`, so its check
+/// and its genotype count use the defaults, `DEFAULT_MAX_ALTERNATE_ALLELES = 6` and
+/// `DEFAULT_MAX_GENOTYPE_COUNT = 1024`, whatever the command line says.
 fn export_options(parser: &Parser, tool: &str) -> Result<ExportOptions, Thrown> {
     let max_alternate_alleles = number_or(parser, "max-alternate-alleles", 6);
     let max_genotype_count = number_or(parser, "max-genotype-count", 1024);
     let (produce_gt, max_diploid) = match tool {
         // `genomicsdbArgs.maxDiploidAltAllelesThatCanBeGenotyped = maxAlternateAlleles + 1`.
         "GnarlyGenotyper" => (true, max_alternate_alleles + 1),
+        // `genomicsdbArgs.callGenotypes = true;` before the options are built.
         "GenotypeGVCFs" => (
             true,
             number_or(parser, "genomicsdb-max-alternate-alleles", 50),
@@ -304,6 +342,7 @@ fn query_all(
 }
 
 fn genomicsdb_open(parser: &Parser, tool: &str, input: String) -> Result<Opened, Thrown> {
+    // The caller only routes a `gendb` input here, so the URI parses; `expect` panics otherwise.
     let path = genomicsdb_path(&input).expect("a GenomicsDB URI");
     if path.contains("://") {
         return Err(limitation(format!(
@@ -313,7 +352,11 @@ fn genomicsdb_open(parser: &Parser, tool: &str, input: String) -> Result<Opened,
     }
     // `initializeReference` runs before `initializeFeatures` opens the reader.
     let _ = reference_dictionary(parser)?;
+    // `getGenomicsDBOptions()` is an argument of `addToFeatureSources`, so its `BadInput` comes
+    // before the reader is opened and before the reference check inside it.
     let options = export_options(parser, tool)?;
+    // `throw new UserException.MissingReference("You must provide a reference if you want to load
+    // from GenomicsDB");` (`FeatureDataSource.getFeatureReader`).
     let Some(reference) = argument(parser, "reference") else {
         return Err(Thrown {
             failure: Failure::User,
@@ -325,7 +368,8 @@ fn genomicsdb_open(parser: &Parser, tool: &str, input: String) -> Result<Opened,
     };
     let directory = java_absolute_path(&path);
     if !std::path::Path::new(&directory).exists() {
-        // The `FeatureInput` is named, its path made an absolute `gendb://` URI.
+        // The `FeatureInput` is named, its path made an absolute `gendb://` URI:
+        // `throw new UserException("GenomicsDB workspace " + path + " does not exist");`
         return Err(Thrown::user(format!(
             "GenomicsDB workspace drivingVariantFile:gendb://{directory} does not exist"
         )));
@@ -342,7 +386,10 @@ fn genomicsdb_open(parser: &Parser, tool: &str, input: String) -> Result<Opened,
         dictionary,
     )?;
 
-    // `transformTraversalIntervals`: `--merge-input-intervals` spans each contig's intervals.
+    // `transformTraversalIntervals`: `--merge-input-intervals` spans each contig's intervals,
+    // `IntervalUtils.getSpanningIntervals`. Only `GenotypeGVCFs` and `GnarlyGenotyper` declare the
+    // flag. The spans are kept in first-seen contig order, which for traversal intervals already
+    // sorted by the dictionary is the order the reference sorts them back into.
     let traversal: Option<Vec<gatk_engine::interval::SimpleInterval>> =
         start.intervals.as_ref().map(|list| {
             if !flag(parser, "merge-input-intervals") {
