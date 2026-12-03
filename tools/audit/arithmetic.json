@@ -7,6 +7,9 @@
   "crates/gatk-barclay/src/lib.rs": {
    "Some((value * 2.0f64.powi(exponent)) as f32)": "parse: barclay's hex-float literal, Float.parseDouble's scaling by an exact power of two"
   },
+  "crates/gatk-engine/src/histogram.rs": {
+   "values.push(value.fract() * 10f64.powi(exponent));": "test: a test input, a magnitude for format_fixed_exact to be checked against format_fixed_text, not an expected value"
+  },
   "crates/gatk-engine/src/pair_hmm.rs": {
    "2f64.powi(1020)": "exact: Math.pow(2, 1020) is a power of two, exact in every libm"
   },

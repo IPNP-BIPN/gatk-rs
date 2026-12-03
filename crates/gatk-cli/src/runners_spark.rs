@@ -761,8 +761,9 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
 
     // A locus at a time over the shards, which are disjoint and in order, so their loci are each
     // shard's in turn. A run with no read, or with one longer than a shard, and any failure, drops
-    // its scratch file and takes the whole-list path below, which refuses as it always did.
-    if gatk_tools::locus_walker::streams(&options) {
+    // its scratch file and takes the whole-list path below, which refuses as it always did. So does
+    // a run with `--metadata`, whose features and index refusal only that path has.
+    if metadata.is_empty() && gatk_tools::locus_walker::streams(&options) {
         let scratch = format!("{output}.part-00000.partial");
         let reads = gatk_tools::read_walker::traverse_iter(
             &source,
@@ -4135,10 +4136,16 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
     let attributes = arguments(parser, "attributes-to-clear");
     let restore = !flag(parser, "dont-restore-original-qualities");
     let keep_duplicates = flag(parser, "remove-duplicate-information");
-    // One output and no read group lookup: each read is reverted and written as it is read.
+    let illegal = |name: &String| {
+        let bytes = name.as_bytes();
+        !(bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1].is_ascii_alphanumeric())
+    };
+    // One output and no read group lookup: each read is reverted and written as it is read. An
+    // illegal attribute takes the whole path, which fails the way the reference's task does.
     if let [(None, file)] = files.as_slice() {
         let bam_or_sam = file.ends_with(".bam") || file.ends_with(".sam");
-        if !sanitize && bam_or_sam && streams_spark_output(parser, file) {
+        let legal = !attributes.iter().any(illegal);
+        if !sanitize && legal && bam_or_sam && streams_spark_output(parser, file) {
             let out = revert_out_header(&driver, &sort_order, &driver.read_groups, keep_alignment);
             let revert = |mut record: BamRecord| {
                 revert_record(
@@ -4168,10 +4175,6 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
     // `assertAttributeNameIsLegal` runs inside the task that writes the first output, so without
     // `--sanitize` the failure is Hadoop's "Job aborted." and leaves that output's empty `.parts`
     // directory. With `--sanitize` an earlier task fails, whose message names the executor's host.
-    let illegal = |name: &String| {
-        let bytes = name.as_bytes();
-        !(bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1].is_ascii_alphanumeric())
-    };
     if !sanitize && !records.is_empty() && attributes.iter().any(illegal) {
         if let Some((_, first)) = files.first() {
             std::fs::create_dir_all(format!("{first}.parts"))
