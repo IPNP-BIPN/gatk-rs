@@ -2489,7 +2489,31 @@ pub fn pathseq_score_spark(parser: &Parser) -> Outcome {
     let tool = "PathSeqScoreSpark";
     resolve_read_filters(parser, tool)?;
     spark_context(parser)?;
-    if !arguments(parser, "input").is_empty() {
+    // `initializeToolInputs` runs before `runTool`: the reference, `--input` for its dictionary,
+    // and the intervals against the best of the two, which none at all cannot resolve.
+    let reference = reference_dictionary(parser)?;
+    let reads = match arguments(parser, "input").first() {
+        Some(input) => Some(spark_reads_header(parser, input)?.header().clone()),
+        None => None,
+    };
+    match reference.as_ref().or(reads.as_ref()) {
+        Some(best) => {
+            interval_arguments(parser, best)?;
+        }
+        None if intervals_specified(parser) => {
+            return Err(Thrown::user(
+                "We require at least one input source that has a sequence dictionary (reference \
+                 or reads) when intervals are specified",
+            ))
+        }
+        None => {}
+    }
+    if !flag(parser, "disable-sequence-dictionary-validation") {
+        if let (Some(reference), Some(reads)) = (&reference, &reads) {
+            validate_reference_against_reads(reference, reads)?;
+        }
+    }
+    if reads.is_some() {
         return Err(bad_input(
             "Please use --paired-input or --unpaired-input instead of --input".to_string(),
         ));
@@ -3246,7 +3270,9 @@ pub fn collect_allelic_counts_spark(parser: &Parser) -> Outcome {
                     options,
                     &|_| true,
                 )
-                .map_err(|error| Thrown::user(format!("{error:?}")))?,
+                // A malformed read (a leading deletion, once WellformedReadFilter is disabled)
+                // fails the task that piles it up, so Spark reports the task, not a user error.
+                .map_err(|error| pathseq_task_failure(format!("{error:?}")))?,
             );
         }
     }
@@ -6213,8 +6239,7 @@ pub fn apply_bqsr_spark(parser: &Parser) -> Outcome {
         .map_err(|error| Thrown::user(format!("{error:?}")))?;
     // The report is opened in `runTool`, after the reads are defined and before any is read.
     let recal = argument(parser, "bqsr-recal-file").unwrap_or_default();
-    let recal_text = std::fs::read_to_string(&recal)
-        .map_err(|_| Thrown::user(gatk_tools::read_walker_refusal::cannot_read(&recal, false)))?;
+    let recal_text = read_recalibration_table(&recal)?;
     let recalibrated = recalibrated(
         &header,
         &recal_text,

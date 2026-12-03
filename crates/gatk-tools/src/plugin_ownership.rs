@@ -549,6 +549,9 @@ pub fn default_filters(tool: &str) -> Option<&'static [&'static str]> {
             "NotDuplicateReadFilter",
             "MappingQualityReadFilter",
         ]),
+        // `ASEReadCounter.getDefaultReadFilters` builds its eight from an empty list: no
+        // wellformed filter, and duplicates never reach the pileup.
+        "ASEReadCounter" => Some(&crate::ase_read_counter::DEFAULT_READ_FILTERS),
         // `FilterAlignmentArtifacts.getDefaultReadFilters` is `Mutect2Engine.makeStandardMutect2ReadFilters`.
         "Mutect2" | "GetNormalArtifactData" | "CollectF1R2Counts" | "FilterAlignmentArtifacts" => {
             Some(&crate::get_normal_artifact_data::STANDARD_MUTECT2_READ_FILTERS)
@@ -584,17 +587,6 @@ pub fn default_filters(tool: &str) -> Option<&'static [&'static str]> {
         "StructuralVariantDiscoverer" => {
             Some(&["MappedReadFilter", "NotSecondaryAlignmentReadFilter"])
         }
-        // `ASEReadCounter.getDefaultReadFilters` does not call super: eight filters, no wellformed one.
-        "ASEReadCounter" => Some(&[
-            "ValidAlignmentStartReadFilter",
-            "ValidAlignmentEndReadFilter",
-            "HasReadGroupReadFilter",
-            "MatchingBasesAndQualsReadFilter",
-            "SeqIsStoredReadFilter",
-            "NotDuplicateReadFilter",
-            "NotSecondaryAlignmentReadFilter",
-            "MappedReadFilter",
-        ]),
         // `CollectSVEvidence.getDefaultReadFilters`: the walker's, then mapped and not duplicate.
         "CollectSVEvidence" => Some(&[
             "WellformedReadFilter",

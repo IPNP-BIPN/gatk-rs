@@ -801,6 +801,12 @@ const PIPELINE_HONOURED: &[&str] = &[
     "single-end-reads-end-position-significant",
     "static-quantized-quals",
     "use-original-qualities",
+    // `--output-bam` goes through `write_spark_reads`, which writes the `.sbi` as PrintReadsSpark
+    // does; `--use-nio` moves only the input's split points, and the reads are collected and
+    // sorted whole before anything is written.
+    "create-output-bam-splitting-index",
+    "splitting-index-granularity",
+    "use-nio",
 ];
 
 fn refuse_unported(parser: &Parser, tool: &str) -> Result<(), Thrown> {
@@ -1633,15 +1639,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
             ],
         });
     }
-    for (index, sequence) in header.sequences.iter().enumerate() {
-        lines.push(HeaderLine::Contig {
-            index: index as i32,
-            fields: vec![
-                ("ID".to_string(), sequence.name.clone()),
-                ("length".to_string(), sequence.length.to_string()),
-            ],
-        });
-    }
+    lines.extend(contig_lines(&header.sequences));
     let mut unique: Vec<HeaderLine> = Vec::with_capacity(lines.len());
     for line in lines {
         if !unique.contains(&line) {

@@ -1080,7 +1080,12 @@ pub fn genotype_region(
         &g.trimmed,
         g.ramp_flanks,
         &g.suspicious,
-        g.pre_filtering.as_ref().map(|(l, h)| (l, h.as_slice())),
+        // The ramped engine hands `assignGenotypeLikelihoods` its filtered `readLikelihoods` as the
+        // pre-filtering matrix too, so its annotations see the kept haplotypes and no filtered count.
+        g.pre_filtering
+            .as_ref()
+            .filter(|_| !context.genotyping.ramped_engine)
+            .map(|(l, h)| (l, h.as_slice())),
         &g.given,
     )
 }

@@ -670,8 +670,8 @@ impl EngineLinkage for CnvLinkage {
 
 /// `CanonicalSVLinkage` over collapser members.
 ///
-/// The carriers a sample overlap is a fraction of are read off the genotypes only when one of the
-/// three sets asks for an overlap; `JointGermlineCNVSegmentation` asks for none.
+/// The sample overlap is tested on the members themselves, so the records the linkage reads carry
+/// no carriers; `JointGermlineCNVSegmentation` asks for no overlap at all.
 #[derive(Debug, Clone)]
 pub struct CanonicalLinkage {
     pub dictionary: Vec<(String, i32)>,
@@ -683,20 +683,6 @@ impl EngineLinkage for CanonicalLinkage {
     type Key = (CallRecord, i32);
 
     fn key(&self, member: &Member) -> (CallRecord, i32) {
-        let needs_carriers = self.linkage.depth.sample_overlap > 0.0
-            || self.linkage.mixed.sample_overlap > 0.0
-            || self.linkage.pesr.sample_overlap > 0.0;
-        let carriers = if needs_carriers {
-            let alt = has_alt(member);
-            member
-                .genotypes
-                .iter()
-                .filter(|g| is_carrier(member.call.sv_type, alt, g).unwrap_or(false))
-                .map(|g| g.sample_name.clone())
-                .collect()
-        } else {
-            Vec::new()
-        };
         let record = CallRecord {
             id: member.call.id.clone(),
             sv_type: member.call.sv_type,
@@ -708,7 +694,7 @@ impl EngineLinkage for CanonicalLinkage {
             strand_b: member.call.strand_b,
             length: member.call.length,
             algorithms: member.call.algorithms.clone(),
-            carriers,
+            carriers: Vec::new(),
             cpx_subtype: member.call.cpx_subtype.clone(),
             cpx_intervals: member.call.cpx_intervals.clone(),
         };
@@ -718,12 +704,30 @@ impl EngineLinkage for CanonicalLinkage {
 
     fn are_clusterable(
         &self,
-        _: &Member,
-        a: &(CallRecord, i32),
-        _: &Member,
-        b: &(CallRecord, i32),
+        a: &Member,
+        (record_a, _): &(CallRecord, i32),
+        b: &Member,
+        (record_b, _): &(CallRecord, i32),
     ) -> Result<bool, EngineError> {
-        Ok(self.linkage.are_clusterable(&a.0, &b.0))
+        // `computeSampleOverlap` compares copy states when either side is a CNV, which carrier
+        // sets cannot express: the records are linked with no sample overlap, and the overlap is
+        // then tested on the members.
+        let mut without_samples = self.linkage;
+        for parameters in [
+            &mut without_samples.depth,
+            &mut without_samples.mixed,
+            &mut without_samples.pesr,
+        ] {
+            parameters.sample_overlap = 0.0;
+        }
+        if !without_samples.are_clusterable(record_a, record_b) {
+            return Ok(false);
+        }
+        let threshold = self
+            .linkage
+            .parameters_for(record_a, record_b)
+            .map_or(0.0, |parameters| parameters.sample_overlap);
+        has_sample_overlap(a, b, threshold)
     }
 
     fn max_clusterable_start(

@@ -148,7 +148,7 @@ impl IntervalArgumentError {
 fn file_argument_class(error: &crate::interval_args::IntervalArgumentError) -> &'static str {
     use crate::interval_args::IntervalArgumentError as File;
     match error {
-        File::IntervalFileEmpty | File::FeatureFileMalformed(_) => {
+        File::IntervalFileEmpty(_) | File::FeatureFileMalformed(_) => {
             "org.broadinstitute.hellbender.exceptions.UserException$MalformedFile"
         }
         File::IntervalFileMissing(_) | File::FileIsNeitherFeaturesNorIntervals(_) => {
@@ -182,7 +182,19 @@ fn file_argument_message(error: &crate::interval_args::IntervalArgumentError) ->
         File::MalformedGenomeLoc(detail) => format!(
             "Badly formed genome unclippedLoc: Parameters to GenomeLocParser are incorrect:{detail}"
         ),
-        File::IntervalFileEmpty => "It contains no intervals.".to_string(),
+        // `MalformedFile(Path, message)`, which names the file by `Path.toUri`.
+        File::IntervalFileEmpty(path) => {
+            let absolute = std::path::Path::new(path);
+            let absolute = if absolute.is_absolute() {
+                absolute.to_path_buf()
+            } else {
+                std::env::current_dir().unwrap_or_default().join(absolute)
+            };
+            format!(
+                "File file://{} is malformed: It contains no intervals.",
+                absolute.display()
+            )
+        }
         File::MissingIndex(message) => message.clone(),
         File::LegacySemicolonSyntax(query) => format!(
             "Argument -L {query} has a bad value: The legacy -L \"interval1;interval2\" syntax is \
@@ -421,7 +433,16 @@ pub fn traversal_parameters(
     exclusion_padding: i32,
 ) -> Result<TraversalParameters, IntervalArgumentError> {
     let include_set = if include.is_empty() {
-        // No `-L` at all: the include set is the whole reference.
+        // No `-L` at all: the include set is the whole reference, each contig through
+        // `createOverEntireContig`, which refuses the unknown length an index's dictionary has.
+        if let Some(sequence) = header.sequences.iter().find(|s| s.length == 0) {
+            return Err(IntervalArgumentError::File(
+                crate::interval_args::IntervalArgumentError::MalformedGenomeLoc(format!(
+                    "The stop position 0 is less than start 1 in contig {}",
+                    sequence.name
+                )),
+            ));
+        }
         whole_reference(header)
     } else {
         load_with(include, header, set_rule, merging_rule, padding)?

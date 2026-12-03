@@ -2562,7 +2562,7 @@ public class MakeFixtures {
      *  - short: a proper pair whose TLEN is shorter than the reads; unm, dup, qc: reads rejected as
      *    unmapped; half: a pair whose second read is unmapped; orph: a paired read with no mate;
      *    sec: a secondary alignment, which the tool's stream drops.
-     * `asm_coord.bam` holds the same records coordinate-sorted, which paired mode refuses.
+     * `asm_coord.bam` holds the same records coordinate-sorted and indexed, which paired mode refuses.
      */
     static final String AMPLICON =
             "GCTAGCCGACTTATGGCTAAAGACCTGGTTCGCAAGTTCGAAACCCAGGGTATCTACCCAGAGCACTGGATGAACCGTGCAGTCC"
@@ -2699,7 +2699,7 @@ public class MakeFixtures {
         }
         final SAMFileHeader coordinate = header.clone();
         coordinate.setSortOrder(SAMFileHeader.SortOrder.coordinate);
-        try (final SAMFileWriter writer = new SAMFileWriterFactory()
+        try (final SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(true)
                 .makeBAMWriter(coordinate, false, dir.resolve("asm_coord.bam").toFile())) {
             records.forEach(writer::addAlignment);
         }
@@ -3334,6 +3334,7 @@ public class MakeFixtures {
         aseBam(dir.resolve("ase.bam"));
         moleculeGroups(dir.resolve("molecules.bam"), false);
         moleculeGroups(dir.resolve("molecules_backwards.bam"), true);
+        coordinateCopy(dir.resolve("molecules.bam"), dir.resolve("molecules_coord.bam"));
         requalified(dir.resolve("requal.bam"));
         // The indel VCF, INDEXED: a variant walker refuses `-L` over an input with no random
         // access, so an unindexed one would answer a refusal on every interval row.
@@ -4401,9 +4402,37 @@ public class MakeFixtures {
                 {"tumor_normal", "reference.fasta"}, {"hbvr_haps", "mutect_ref.fasta"}}) {
             samAndCram(dir, bam[0], bam[1]);
         }
+        featureWalkerIndexes(dir);
         System.out.println("wrote " + dir);
         // GenomicsDBImport leaves threads behind that instanceMain, unlike main, does not exit past.
         System.exit(0);
+    }
+
+    /**
+     * Indexes beside the inputs of the feature walkers whose arrays vary `-L` and `-XL`: GATK
+     * refuses a bounded traversal over a feature file with no random access, so without one every
+     * interval row measured that refusal. Each tool keeps an unindexed value as well, so the
+     * refusal is still a row. Last, because `sv_truth.vcf` is written twice.
+     */
+    static void featureWalkerIndexes(final Path dir) throws Exception {
+        for (final String name : new String[] {"mito.vcf", "mc3.vcf", "m2.vcf", "rbc_truth.g.vcf",
+                "rbc_eval.g.vcf", "sv_eval.vcf", "sv_truth.vcf", "sv_calls.vcf",
+                "sv_cluster_input.vcf"}) {
+            htsjdk.tribble.index.IndexFactory.createDynamicIndex(
+                            dir.resolve(name), new htsjdk.variant.vcf.VCFCodec(),
+                            htsjdk.tribble.index.IndexFactory.IndexBalanceApproach.FOR_SEEK_TIME)
+                    .write(dir.resolve(name + ".idx"));
+        }
+        // The text feature formats, through IndexFeatureFile, which picks each file's codec. The
+        // other file of each kind (unfuncotated.vcf, counts.tsv, summed_missing.vcf...) stays
+        // unindexed, so the refusal is still a row.
+        for (final String name : new String[] {"vqsr_input.vcf", "summed.vcf", "depth.rd.txt",
+                "depth2.rd.txt", "depth3.rd.txt", "sv.counts.tsv", "funcotated.vcf", "cnn.vcf",
+                "funco_segments.seg", "tumour.seg", "normal.seg", "annotation.gtf", "depth.sd.txt",
+                "depth2.sd.txt", "baf_sites.vcf"}) {
+            new org.broadinstitute.hellbender.tools.IndexFeatureFile().instanceMain(
+                    new String[] {"-I", dir.resolve(name).toString()});
+        }
     }
 
     /**
@@ -6754,6 +6783,7 @@ public class MakeFixtures {
         }
         bwaReadBam(dir.resolve("bwa_reads.bam"), pairs, SAMFileHeader.SortOrder.queryname, true, null);
         bwaReadBam(dir.resolve("bwa_reads_unsorted.bam"), pairs, SAMFileHeader.SortOrder.unsorted, true, null);
+        coordinateCopy(dir.resolve("bwa_reads.bam"), dir.resolve("bwa_reads_coord.bam"));
         bwaReadBam(dir.resolve("bwa_reads_no_group.bam"), pairs, SAMFileHeader.SortOrder.queryname, false, null);
         bwaReadBam(dir.resolve("bwa_reads_dictionary.bam"), pairs, SAMFileHeader.SortOrder.queryname, true,
                 new String[] {"bwa1", String.valueOf(first.length()), "bwa2", String.valueOf(second.length())});
@@ -6865,6 +6895,21 @@ public class MakeFixtures {
                 "-R", microbes.toString(), "--tax-dump", dir.resolve("ps_taxa.tar.gz").toString(),
                 "-O", dir.resolve("ps_taxa.db").toString(), "--genbank-catalog", dir.resolve("ps_taxa.catalog").toString(),
                 "--min-non-virus-contig-length", "0"});
+    }
+
+    /**
+     * `out` holds `in`'s records coordinate-sorted, with the `.bai` beside it: the indexed copy a
+     * `--read-index` row needs where the tool's own input is unsorted or queryname-sorted.
+     */
+    static void coordinateCopy(final Path in, final Path out) throws Exception {
+        try (final htsjdk.samtools.SamReader reader = htsjdk.samtools.SamReaderFactory.makeDefault().open(in)) {
+            final SAMFileHeader header = reader.getFileHeader().clone();
+            header.setSortOrder(SAMFileHeader.SortOrder.coordinate);
+            try (final SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(true)
+                    .makeBAMWriter(header, false, out.toFile())) {
+                reader.forEach(writer::addAlignment);
+            }
+        }
     }
 
     static void bwaReadBam(final Path bam, final List<String[]> pairs, final SAMFileHeader.SortOrder order,

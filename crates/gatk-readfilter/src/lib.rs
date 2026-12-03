@@ -1403,6 +1403,14 @@ mod tests {
             htsjdk_bam::tag::TagValue::Str("high".to_string()),
         );
         assert_eq!(filter.decide(&with_text), None);
+
+        // An integer tag such as `NM:i:0` is read as its number, not refused.
+        let mut with_int = mapped_read();
+        with_int.tags.insert(
+            htsjdk_bam::Tag::new(b"TV"),
+            htsjdk_bam::tag::TagValue::Int(0),
+        );
+        assert_eq!(filter.decide(&with_int), Some(true));
     }
 
     /// A read with no `RG` throws rather than being filtered out.
