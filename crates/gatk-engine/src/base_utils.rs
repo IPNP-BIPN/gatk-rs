@@ -18,8 +18,20 @@
 //! - `b'A'` is the byte value of the character `A`, Java's `(byte) 'A'`.
 //! - `match` is Java's `switch` without fall-through. `b'A' | b'a'` is two case labels sharing one
 //!   arm, and `_` (or a bare name such as `other`) is `default`. The compiler refuses a `match`
-//!   that leaves a value uncovered, so every function below answers for all 256 bytes.
+//!   that leaves a value uncovered. The tests write the reference's `switch` out this way and
+//!   check every table below against it.
 //! - `i32` is Java's `int`; a function's last expression is its return value.
+//! - `const NAME: [T; 256] = { .. };` is a table the compiler computes once, as Java's `static`
+//!   block fills a `static final` array once when the class loads. `[-1i8; 256]` is 256 copies of
+//!   `-1`, Java's `Arrays.fill`. Nothing can write to a `const` afterwards.
+//! - `table[byte as usize]`: `as usize` widens the byte to an index. A `u8` is `0..=255`, so it
+//!   always indexes a 256-entry table and the lookup cannot run off its end; this is the reason
+//!   the tables are exactly 256 entries long.
+//! - Inside a `const` block, `while` stands in for `for`, which Rust does not allow there.
+//!
+//! Why tables at all: the base-quality recalibration's context covariate looks up every base of
+//! every read, and complements every reverse-strand read. A table answers each byte
+//! with one load where the `match` was a chain of comparisons; the answers are the same bytes.
 
 /// `BaseUtils.simpleBaseToBaseIndex`.
 ///
@@ -37,22 +49,33 @@
 /// `baseIndexWithIupacMap`, sets `*` back to `-1` and maps the IUPAC codes to `N`; only
 /// `convertIUPACtoN` reads it, and nothing here does.
 pub fn simple_base_to_base_index(base: u8) -> i32 {
+    // `as i32` widens the stored `i8` with its sign, so `-1` stays `-1`.
     BASE_INDEX[base as usize] as i32
 }
 
 /// [`simple_base_to_base_index`] for every byte, looked up rather than matched: the context
 /// covariate asks it of every base of every read.
+///
+/// `i8` rather than Java's `int`: the values are `-1..=3`, and a quarter of the size keeps the
+/// whole table in four cache lines.
 const BASE_INDEX: [i8; 256] = {
+    // `Arrays.fill(baseIndexMap, -1)`: every byte is "not a base" until it is set below.
     let mut table = [-1i8; 256];
+    // `Base.A.ordinal()` is 0, in either case.
     table[b'A' as usize] = 0;
     table[b'a' as usize] = 0;
+    // "the wildcard character counts as an A", the reference's own note.
     table[b'*' as usize] = 0;
+    // `Base.C.ordinal()`, 1.
     table[b'C' as usize] = 1;
     table[b'c' as usize] = 1;
+    // `Base.G.ordinal()`, 2.
     table[b'G' as usize] = 2;
     table[b'g' as usize] = 2;
+    // `Base.T.ordinal()`, 3.
     table[b'T' as usize] = 3;
     table[b't' as usize] = 3;
+    // A block's last expression is its value: the finished table.
     table
 };
 
@@ -78,24 +101,32 @@ pub fn base_index_to_simple_base(base_index: i32) -> u8 {
 /// `default: return base;` is `COMPLEMENT`'s identity fill, so `N`, `n` and `*` come back
 /// unchanged and in their own case.
 pub fn simple_complement(base: u8) -> u8 {
+    // A `u8` indexes all 256 entries, so every byte has an answer, as every byte has a `case` or
+    // the `default` in the reference.
     COMPLEMENT[base as usize]
 }
 
 /// [`simple_complement`] for every byte: upper-case complements of ACGT in either case, every
 /// other byte itself.
 const COMPLEMENT: [u8; 256] = {
+    // `default: return base;` first: every byte maps to itself, which is what `N`, `n`, `*` and
+    // every non-base byte keep.
     let mut table = [0u8; 256];
     let mut byte = 0;
     while byte < 256 {
         table[byte] = byte as u8;
         byte += 1;
     }
+    // `case 'A': case 'a': return 'T';`: both cases give the UPPER-case complement.
     table[b'A' as usize] = b'T';
     table[b'a' as usize] = b'T';
+    // `case 'C': case 'c': return 'G';`
     table[b'C' as usize] = b'G';
     table[b'c' as usize] = b'G';
+    // `case 'G': case 'g': return 'C';`
     table[b'G' as usize] = b'C';
     table[b'g' as usize] = b'C';
+    // `case 'T': case 't': return 'A';`
     table[b'T' as usize] = b'A';
     table[b't' as usize] = b'A';
     table
@@ -118,7 +149,10 @@ mod tests {
 
     #[test]
     fn the_tables_answer_what_the_reference_matches() {
+        // Every one of the 256 bytes, against the reference's `switch` and table written out as
+        // `match`es: the tables must agree on the bytes no other test names, too.
         for byte in 0..=255u8 {
+            // `simpleBaseToBaseIndex`'s nine bytes, `-1` for the rest.
             let index = match byte {
                 b'A' | b'a' | b'*' => 0,
                 b'C' | b'c' => 1,
@@ -126,6 +160,7 @@ mod tests {
                 b'T' | b't' => 3,
                 _ => -1,
             };
+            // `simpleComplement`'s `switch`, case by case.
             let complement = match byte {
                 b'A' | b'a' => b'T',
                 b'C' | b'c' => b'G',
