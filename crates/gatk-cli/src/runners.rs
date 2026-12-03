@@ -3095,16 +3095,6 @@ pub fn pileup(parser: &Parser) -> Outcome {
         ),
         None => None,
     };
-    // The contigs whole, so a locus can be answered without a query per position.
-    let mut bases: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
-    if let Some(source) = reference.as_mut() {
-        for (name, length) in source.sequences().to_vec() {
-            let contig = source
-                .query_unchecked(&name, 1, length as i32)
-                .map_err(Thrown::from)?;
-            bases.insert(name, contig);
-        }
-    }
 
     let filter = read_filter(parser, &filters, &header)?;
     // The records the traversal would hand `apply`, unfiltered: the locus walker applies the
@@ -3162,11 +3152,21 @@ pub fn pileup(parser: &Parser) -> Outcome {
     let show_verbose = flag(parser, "show-verbose");
     let mut text = String::new();
     for one in &applied {
-        let base = bases
-            .get(&one.context.contig)
-            .and_then(|contig| contig.get((one.context.position - 1) as usize))
-            .map(|base| *base as char)
-            .unwrap_or('N');
+        // `referenceContext.getBase()`, one locus at a time through the reference's window, so a
+        // bad byte refuses at the locus whose window first holds it; `closeTool` closes the stream
+        // with the lines before it.
+        let position = one.context.position;
+        let base = match reference
+            .as_mut()
+            .map(|source| source.query(&one.context.contig, position, position))
+        {
+            Some(Ok(bases)) => bases[0] as char,
+            Some(Err(error @ gatk_engine::reference::ReferenceError::BadBase(_))) => {
+                let _ = std::fs::write(&output, &text);
+                return Err(Thrown::from(error));
+            }
+            _ => 'N',
+        };
         text.push_str(&gatk_tools::pileup::line(
             &one.context.pileup,
             base,
@@ -6164,7 +6164,7 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
             let sequences = gatk_tools::reference_walker::dictionary(&reference).sequences;
             for interval in &intervals {
                 if let Err(gatk_engine::reference::ReferenceError::UnknownContig(contig)) =
-                    reference.query(&interval.contig, interval.start, interval.start)
+                    reference.query_unchecked(&interval.contig, interval.start, interval.start)
                 {
                     return Err(Thrown::user(format!(
                         "Contig {contig} not present in the sequence dictionary {}\n",
@@ -13800,6 +13800,7 @@ pub fn gtf_to_bed(parser: &Parser) -> Outcome {
 /// where the reference answered `htsjdk.samtools.SAMFormatException: Invalid record length: 0`.
 fn reads_traversal_error(error: gatk_engine::reads::ReadsError) -> Thrown {
     match &error {
+        gatk_engine::reads::ReadsError::Reference(reference) => Thrown::from(reference.clone()),
         gatk_engine::reads::ReadsError::Malformed(detail) => {
             let message = match detail.strip_prefix("InvalidRecordLength(") {
                 Some(rest) => format!("Invalid record length: {}", rest.trim_end_matches(')')),
@@ -15835,7 +15836,7 @@ pub fn reblock_gvcf(parser: &Parser) -> Outcome {
 impl gatk_tools::gvcf_blocks::ReferenceBase for ReferenceBases<'_> {
     fn base(&mut self, contig: &str, position: i64) -> u8 {
         self.0
-            .query(contig, position as i32, position as i32)
+            .query_unchecked(contig, position as i32, position as i32)
             .ok()
             .and_then(|bases| bases.first().copied())
             .unwrap_or(b'N')
@@ -16695,7 +16696,7 @@ impl gatk_tools::variant_eval_engine::ReferenceBases for ReferenceBases<'_> {
             return Vec::new();
         }
         self.0
-            .query(contig, start as i32, end as i32)
+            .query_unchecked(contig, start as i32, end as i32)
             .unwrap_or_default()
     }
 }
@@ -17059,7 +17060,7 @@ pub fn variant_annotator(parser: &Parser) -> Outcome {
         let mut window: Option<(i64, Vec<u8>)> = None;
         if let Some(reference) = reference.as_mut() {
             let base = reference
-                .query(&vc.contig, vc.start as i32, vc.start as i32)
+                .query_unchecked(&vc.contig, vc.start as i32, vc.start as i32)
                 .ok()
                 .and_then(|bases| bases.first().copied());
             if !matches!(
@@ -17472,7 +17473,7 @@ pub fn genotype_gvcfs(parser: &Parser) -> Outcome {
     };
     let mut reference_base = |contig: &str, position: i64| -> u8 {
         reference
-            .query(contig, position as i32, position as i32)
+            .query_unchecked(contig, position as i32, position as i32)
             .ok()
             .and_then(|bases| bases.first().copied())
             .unwrap_or(b'N')
@@ -17562,7 +17563,7 @@ impl gatk_tools::combine_gvcfs::Reference for ReferenceBases<'_> {
 
     fn bases(&mut self, contig: &str, start: i64, end: i64) -> Vec<u8> {
         self.0
-            .query(contig, start as i32, end as i32)
+            .query_unchecked(contig, start as i32, end as i32)
             .unwrap_or_default()
     }
 }
@@ -21384,7 +21385,7 @@ pub fn ase_read_counter(parser: &Parser) -> Outcome {
         let base = match reference.as_mut() {
             Some(source) => match source.query(contig, position, position) {
                 Ok(bases) => bases[0],
-                Err(error) => return refuse(&text, Thrown::user(format!("{error:?}"))),
+                Err(error) => return refuse(&text, Thrown::from(error)),
             },
             None => {
                 return refuse(
@@ -23766,7 +23767,7 @@ impl<'p> SvClusterWalker<'p> {
                 collapser::FlagFieldLogic::Or,
                 &mut |contig, position| {
                     reference
-                        .query(contig, position, position)
+                        .query_unchecked(contig, position, position)
                         .ok()
                         .and_then(|bases| bases.first().copied())
                 },

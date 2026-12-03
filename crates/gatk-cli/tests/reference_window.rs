@@ -7,10 +7,12 @@
 //!  * **a bad byte refuses the run exactly when GATK's window cache converts it**, a thousand
 //!    bases behind the query that missed and a million ahead, for three tools of two query shapes
 //!    (a reference walker's locus at a time, ValidateVariants' REF span, ShiftFasta's whole
-//!    contig), with `Bad input: ...'<signed byte>'` at status two;
+//!    contig) and three read walkers (Pileup, LeftAlignIndels, ReadAnonymizer), with
+//!    `Bad input: ...'<signed byte>'` at status two;
 //!  * **the files the walker's `closeTool` leaves** are the oracle's;
 //!  * **htsjdk's three dictionary refusals**, wrapped in `CouldNotReadInputFile` with the FASTA's
-//!    absolute path, from the engine's reader and from the dictionary a tool reads on its own.
+//!    absolute path, from the engine's reader and from the dictionary a tool reads on its own, and
+//!    unwrapped for a Spark tool, whose reader is htsjdk's own.
 //!
 //! The FASTAs are built here with the generator the oracle's were (`mkref.py`: the LCG of
 //! `gatk-engine`'s reference tests, one seed per contig), so the bases the passing runs write are
@@ -217,6 +219,35 @@ fn a_bad_byte_refuses_the_run_whose_window_holds_it() {
             "{row}"
         );
     }
+
+    // Read walkers ask for the window of each read; one read at c1:99000 with a deletion.
+    let mut sam = String::from("@HD\tVN:1.6\tSO:coordinate\n");
+    for (contig, length) in &lengths {
+        sam += &format!("@SQ\tSN:{contig}\tLN:{length}\n");
+    }
+    let window = &contigs[0].1[98_999..99_019].to_ascii_uppercase();
+    let deleted = [&window[..10], &window[11..]].concat();
+    sam += &format!(
+        "@RG\tID:rg\tSM:s\nr1\t0\tc1\t99000\t60\t10M1D9M\t*\t0\t0\t{}\t{}\tRG:Z:rg\n",
+        String::from_utf8(deleted).expect("bases"),
+        "I".repeat(19)
+    );
+    let reads = dir.join("reads_bad.sam");
+    std::fs::write(&reads, sam).expect("the reads");
+    let reads = reads.to_str().expect("a UTF-8 path");
+    for tool in ["Pileup", "LeftAlignIndels", "ReadAnonymizer"] {
+        let output = dir.join(format!("{tool}.out"));
+        let output = output.to_str().expect("a UTF-8 path");
+        let outcome = run(&[tool, "-R", fasta, "-I", reads, "-O", output]);
+        assert_eq!(outcome.status, 2, "{tool}: {}", outcome.stderr);
+        assert_eq!(
+            user_error(&outcome),
+            Some(format!("{BAD}'88'").as_str()),
+            "{tool}"
+        );
+    }
+    // `closeTool` closes the pileup's stream: an empty file.
+    assert_eq!(read(&dir.join("Pileup.out")), "");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -272,6 +303,51 @@ fn a_dictionary_that_disagrees_with_the_index_refuses_the_reference() {
                 args[0]
             );
         }
+    }
+
+    // A Spark tool opens the FASTA through `ReferenceSequenceFileFactory`, and nothing wraps the
+    // `SAMException`: status three, the class printed.
+    let fasta = dir.join("dictx.fasta");
+    let fasta = fasta.to_str().expect("a UTF-8 path");
+    let reads = dir.join("reads_a.sam");
+    std::fs::write(
+        &reads,
+        "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:a\tLN:3000\n@SQ\tSN:b\tLN:2000\n@RG\tID:rg\tSM:s\n\
+         r1\t0\ta\t100\t60\t10M\t*\t0\t0\tACGTACGTAC\tIIIIIIIIII\tRG:Z:rg\n",
+    )
+    .expect("the reads");
+    let reads = reads.to_str().expect("a UTF-8 path");
+    let kmers = dir.join("kmers.txt");
+    let pileup = dir.join("pileup.txt");
+    for args in [
+        vec!["CountReadsSpark", "-R", fasta, "-I", reads],
+        vec![
+            "PileupSpark",
+            "-R",
+            fasta,
+            "-I",
+            reads,
+            "-O",
+            pileup.to_str().expect("UTF-8"),
+        ],
+        vec![
+            "FindBadGenomicKmersSpark",
+            "-R",
+            fasta,
+            "-O",
+            kmers.to_str().expect("UTF-8"),
+        ],
+    ] {
+        let outcome = run(&args);
+        assert_eq!(outcome.status, 3, "{}: {}", args[0], outcome.stderr);
+        assert!(
+            outcome.stderr.lines().any(|line| line
+                == "htsjdk.samtools.SAMException: Sequence dictionary and index contain \
+                    different numbers of contigs"),
+            "{}: {}",
+            args[0],
+            outcome.stderr
+        );
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

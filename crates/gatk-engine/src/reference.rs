@@ -412,10 +412,11 @@ pub fn upper_case_and_flatten_iupac(bases: &mut [u8]) {
 
 /// `StringUtil.toUpperCase`, then `BaseUtils.convertIUPACtoN(bases, true, _)`: the IUPAC codes
 /// become `N` and the first byte that is neither a base nor a code (`*` included, which
-/// `baseIndexWithIupacMap` takes back) is `BadInput`.
+/// `baseIndexWithIupacMap` takes back) is `BadInput`. The whole array is upper-cased first, as
+/// there, so a refused window keeps the same bytes the reference's cache does.
 fn convert_iupac_to_n(bases: &mut [u8]) -> Result<(), ReferenceError> {
+    bases.make_ascii_uppercase();
     for base in bases.iter_mut() {
-        *base = base.to_ascii_uppercase();
         match *base {
             b'A' | b'C' | b'G' | b'T' => {}
             b'N' | b'R' | b'Y' | b'M' | b'K' | b'W' | b'S' | b'B' | b'D' | b'H' | b'V' => {

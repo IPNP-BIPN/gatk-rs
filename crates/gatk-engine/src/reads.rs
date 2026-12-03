@@ -73,6 +73,10 @@ pub enum ReadsError {
         received: usize,
         file: String,
     },
+    /// The reference refused the window a read walker asked for (see
+    /// [`crate::reference::ReferenceError::BadBase`]), which is the reference's exception and not
+    /// the reads'.
+    Reference(crate::reference::ReferenceError),
 }
 
 /// `htsjdk.samtools.QueryInterval`: a reference *index*, not a name, and a 1-based closed span.

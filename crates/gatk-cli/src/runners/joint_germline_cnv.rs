@@ -460,7 +460,7 @@ impl Traversal<'_> {
             collapser::FlagFieldLogic::Or,
             &mut |contig, position| {
                 reference
-                    .query(contig, position, position)
+                    .query_unchecked(contig, position, position)
                     .ok()
                     .and_then(|bases| bases.first().copied())
             },
