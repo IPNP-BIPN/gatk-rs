@@ -623,10 +623,11 @@ fn dlamrg(n1: usize, n2: usize, a: &[f64], forward1: bool, forward2: bool, index
 /// `dlasdt`: the tree. One-based arrays of each node's centre row and the sizes on its left and
 /// right, and the number of levels.
 ///
-/// `LOG` is `Math.log`, here `jmath::math::log`.
+/// `LOG` is `Math.log`, here `java_math_log` (fdlibm).
 fn dlasdt(n: usize, msub: usize) -> (usize, usize, Vec<usize>, Vec<usize>, Vec<usize>) {
     let maxn = n.max(1);
-    let temp = jmath::math::log(maxn as f64 / (msub + 1) as f64) / jmath::math::log(2.0);
+    let temp = gatk_engine::natural_log_utils::java_math_log(maxn as f64 / (msub + 1) as f64)
+        / gatk_engine::natural_log_utils::java_math_log(2.0);
     let lvl = temp as usize + 1;
     let mut inode = vec![0; n + 1];
     let mut ndiml = vec![0; n + 1];

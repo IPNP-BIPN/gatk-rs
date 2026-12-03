@@ -81,6 +81,7 @@ pub(super) fn genomicsdb_startup(
         traversal,
         options,
         mut source,
+        bcf,
     } = genomicsdb_open(parser, tool, input)?;
     let mut bases = ReferenceBases(&mut source);
     let mut records = String::new();
@@ -93,7 +94,14 @@ pub(super) fn genomicsdb_startup(
         &mut |_| Ok(()),
     )
     .map_err(limitation)?;
-    start.text.push_str(&records);
+    match bcf {
+        Some(header) => start
+            .text
+            .push_str(&gatk_tools::genomicsdb_query::as_bcf2_decoded(
+                &header, &records,
+            )),
+        None => start.text.push_str(&records),
+    }
     Ok(start)
 }
 
@@ -118,6 +126,7 @@ pub(super) fn genomicsdb_startup_streamed(
         traversal,
         mut options,
         source,
+        bcf,
     } = genomicsdb_open(parser, tool, input)?;
     drop(source);
     let reference = argument(parser, "reference").expect("a reference, checked at the open");
@@ -140,11 +149,16 @@ pub(super) fn genomicsdb_startup_streamed(
                 &mut records,
                 &mut |text| {
                     let capacity = text.capacity();
+                    let taken = std::mem::replace(text, String::with_capacity(capacity));
+                    // Each flush holds whole records, so each is re-encoded on its own.
+                    let taken = match &bcf {
+                        Some(header) => {
+                            gatk_tools::genomicsdb_query::as_bcf2_decoded(header, &taken)
+                        }
+                        None => taken,
+                    };
                     sender
-                        .send(Message::Text(std::mem::replace(
-                            text,
-                            String::with_capacity(capacity),
-                        )))
+                        .send(Message::Text(taken))
                         .map_err(|_| "the reader of the query stopped.".to_string())
                 },
             )
@@ -236,6 +250,9 @@ struct Opened {
     traversal: Option<Vec<gatk_engine::interval::SimpleInterval>>,
     options: ExportOptions,
     source: gatk_engine::reference::ReferenceFileSource,
+    /// The workspace's header text under `--genomicsdb-use-bcf-codec`, which the records are
+    /// re-encoded against as `BCF2Codec` decodes them.
+    bcf: Option<String>,
 }
 
 /// The query: every array over its whole span, or each interval's arrays clipped to it.
@@ -294,13 +311,6 @@ fn genomicsdb_open(parser: &Parser, tool: &str, input: String) -> Result<Opened,
              GenomicsDB reader does not read."
         )));
     }
-    if flag(parser, "genomicsdb-use-bcf-codec") {
-        return Err(limitation(
-            "--genomicsdb-use-bcf-codec streams the workspace through BCF2Codec, whose records \
-             this port's GenomicsDB reader has not measured."
-                .to_string(),
-        ));
-    }
     // `initializeReference` runs before `initializeFeatures` opens the reader.
     let _ = reference_dictionary(parser)?;
     let options = export_options(parser, tool)?;
@@ -322,6 +332,7 @@ fn genomicsdb_open(parser: &Parser, tool: &str, input: String) -> Result<Opened,
     }
     let workspace = Workspace::open(std::path::Path::new(&directory)).map_err(limitation)?;
     let header = workspace.header().map_err(limitation)?;
+    let bcf = flag(parser, "genomicsdb-use-bcf-codec").then(|| header.clone());
     let dictionary = vcf_dictionary(&header);
     let start = variant_walker_validation(
         parser,
@@ -361,6 +372,7 @@ fn genomicsdb_open(parser: &Parser, tool: &str, input: String) -> Result<Opened,
         traversal,
         options,
         source,
+        bcf,
     })
 }
 

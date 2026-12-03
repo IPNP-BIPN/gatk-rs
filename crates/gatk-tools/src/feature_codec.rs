@@ -65,6 +65,16 @@ pub fn codec_of(head: &[u8], file_name: &str) -> Option<Codec> {
     }
 }
 
+/// `BEDCodec.canDecode`: `IOUtil.hasBlockCompressedExtension` stripped, then `.bed` ignoring case.
+fn is_bed_name(file_name: &str) -> bool {
+    let lower = file_name.to_lowercase();
+    let stripped = [".gz", ".gzip", ".bgz", ".bgzf"]
+        .iter()
+        .find_map(|extension| lower.strip_suffix(extension))
+        .unwrap_or(&lower);
+    stripped.ends_with(".bed")
+}
+
 fn codec_by_name(file_name: &str) -> Option<Codec> {
     let stripped = file_name
         .strip_suffix(".gz")
@@ -74,14 +84,14 @@ fn codec_by_name(file_name: &str) -> Option<Codec> {
     // its features are the VCF codec's; only an index of the file needs its own offsets.
     if stripped.ends_with(".vcf") || file_name.ends_with(".bcf") {
         Some(Codec::Vcf)
-    } else if stripped.ends_with(".bed") {
+    } else if is_bed_name(file_name) {
         Some(Codec::Bed)
     } else {
         None
     }
 }
 
-/// The magic line's length of the file's text, decompressed when it is block compressed.
+/// The magic line's length of the file's text, decompressed when it is gzip or block compressed.
 fn file_head(path: &str) -> Option<Vec<u8>> {
     use std::io::{BufRead, BufReader, Read};
     let mut file = BufReader::new(std::fs::File::open(path).ok()?);
@@ -89,10 +99,13 @@ fn file_head(path: &str) -> Option<Vec<u8>> {
     let limit = VCF4_MAGIC_HEADER.len() as u64;
     let mut head = Vec::new();
     if compressed {
-        // Past empty blocks, as the GZIPInputStream `canDecodeFile` tries reads through members.
-        let mut reader = htsjdk_bgzf::read::BgzfReader::new(file);
-        reader.set_read_through(true);
-        reader.take(limit).read_to_end(&mut head).ok()?;
+        // `canDecodeFile` tries a plain stream, then a `GZIPInputStream`, then a
+        // `BlockCompressedInputStream`. The gzip stream reads through every member, an empty first
+        // BGZF block included, and BGZF is gzip, so a multi-member gzip decoder answers all three.
+        flate2::read::MultiGzDecoder::new(file)
+            .take(limit)
+            .read_to_end(&mut head)
+            .ok()?;
     } else {
         file.take(limit).read_to_end(&mut head).ok()?;
     }
@@ -198,5 +211,20 @@ mod tests {
         let path = directory.path().join("sites.recal");
         std::fs::write(&path, bytes).unwrap();
         assert_eq!(codec_for(path.to_str().unwrap()), Some(Codec::Vcf));
+    }
+
+    /// `canDecodeFile` tries a plain `GZIPInputStream` as well as BGZF, and `BEDCodec` reads the
+    /// name past a block-compressed extension without its case.
+    #[test]
+    fn a_gzip_stream_with_the_magic_line_is_a_vcf_and_a_bed_is_one_by_name() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("calls.recal");
+        let file = std::fs::File::create(&path).unwrap();
+        let mut gzip = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+        gzip.write_all(b"##fileformat=VCFv4.2\n").unwrap();
+        gzip.finish().unwrap();
+        assert_eq!(codec_for(path.to_str().unwrap()), Some(Codec::Vcf));
+        assert_eq!(codec_for("/no/such/notes.BED.gzip"), Some(Codec::Bed));
     }
 }

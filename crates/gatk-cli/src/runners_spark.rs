@@ -2651,7 +2651,7 @@ fn write_pathseq_bam(
     let sort_order = header.attributes.get("SO").map(str::to_string);
     let sort_order = sort_order.as_deref();
     let taken = take_reads(parser, sort_order, reads.iter().cloned().map(Ok), output)?;
-    let parts = partition_reads(taken, reducers, output)?;
+    let parts = partition_reads(taken, reducers, output, None)?;
     write_spark_indexed(parser, header, sort_order, parts, output, (true, true))
 }
 
@@ -2924,12 +2924,12 @@ pub fn pathseq_filter_spark(parser: &Parser) -> Outcome {
     if !filtered.paired.is_empty() {
         cleared.set_sort_order("queryname");
         let output = argument(parser, "paired-output").ok_or_else(null_spark_tool_output)?;
-        write_spark_reads(parser, &cleared, &filtered.paired, &output, true)?;
+        write_spark_reads(parser, &cleared, &filtered.paired, &output, true, None)?;
     }
     if !filtered.unpaired.is_empty() {
         cleared.set_sort_order("unsorted");
         let output = argument(parser, "unpaired-output").ok_or_else(null_spark_tool_output)?;
-        write_spark_reads(parser, &cleared, &filtered.unpaired, &output, true)?;
+        write_spark_reads(parser, &cleared, &filtered.unpaired, &output, true, None)?;
     }
     Ok(None)
 }
@@ -3311,7 +3311,7 @@ pub fn print_reads_spark(parser: &Parser) -> Outcome {
     let records = gatk_tools::read_walker::traverse(&source, &intervals, &filter)
         .map_err(|error| Thrown::user(format!("{error:?}")))?;
     // `writeReads(ctx, output, reads, header, false)`: PrintReadsSpark asks for no sort.
-    write_spark_reads(parser, &header, &records, &output, false)?;
+    write_spark_reads(parser, &header, &records, &output, false, None)?;
     Ok(None)
 }
 
@@ -3654,7 +3654,12 @@ pub fn sort_sam_spark(parser: &Parser) -> Outcome {
     let order = scalar(parser, "sort-order").unwrap_or_else(|| "coordinate".to_string());
     let mut sorted = header.clone();
     sorted.set_sort_order(&order);
-    write_spark_sorted(parser, &sorted, records, &output)?;
+    let sizes = || disq_partition_sizes(parser, &source, &intervals, filter);
+    let sketch = Sketch {
+        shift: 15,
+        input_partitions: &sizes,
+    };
+    write_spark_sorted(parser, &sorted, records, &output, Some(sketch))?;
     Ok(None)
 }
 
@@ -4369,7 +4374,7 @@ pub fn extract_original_alignment_records_by_name_spark(parser: &Parser) -> Outc
         .into_iter()
         .filter(|record| names.contains(&record.read_name) != invert)
         .collect();
-    write_spark_reads(parser, &header, &kept, &output, false)?;
+    write_spark_reads(parser, &header, &kept, &output, false, None)?;
     Ok(None)
 }
 
@@ -5308,7 +5313,7 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
     let (written, sort_order) = disq_header(&sorted);
     let taken = if !grouped && hit_indices {
         let by_name = take_reads(parser, Some("queryname"), marked, &output)?;
-        let by_name = partition_reads(by_name, 1, &output)?.filter_map(|part| match part {
+        let by_name = partition_reads(by_name, 1, &output, None)?.filter_map(|part| match part {
             Ok((_, record)) => record.map(|record| Ok(record.into_owned())),
             Err(error) => Some(Err(error)),
         });
@@ -5327,7 +5332,7 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
     }
     // `write_spark_sorted` past the sort, the metrics being written before the reads.
     refuse_spark_cram_3_0(parser, &output)?;
-    let parts = partition_reads(taken, recommended_reducers(parser), &output)?;
+    let parts = partition_reads(taken, recommended_reducers(parser), &output, None)?;
     write_spark_partitions(parser, &written, sort_order.as_deref(), parts, &output)?;
     Ok(None)
 }
@@ -5489,7 +5494,7 @@ pub(super) fn reads_pipeline_reads(
         &sorted,
     )?;
     if let Some(output_bam) = argument(parser, "output-bam") {
-        write_spark_reads(parser, header, &finished, &output_bam, true)?;
+        write_spark_reads(parser, header, &finished, &output_bam, true, None)?;
     }
     let caller_filter = super::standard_hc_read_filter(header)?;
     let for_caller: Vec<BamRecord> = finished
@@ -5513,9 +5518,11 @@ fn write_spark_reads(
     records: &[BamRecord],
     output: &str,
     sort_to_header: bool,
+    sketch: Option<Sketch>,
 ) -> Result<(), Thrown> {
     if sort_to_header {
-        return write_spark_sorted(parser, header, records.iter().cloned().map(Ok), output);
+        let records = records.iter().cloned().map(Ok);
+        return write_spark_sorted(parser, header, records, output, sketch);
     }
     refuse_spark_cram_3_0(parser, output)?;
     let (header, sort_order) = disq_header(header);
@@ -5561,18 +5568,32 @@ fn write_spark_streamed(
 }
 
 /// [`write_spark_reads`] sorting to the header, the reads taken as they come: they are all taken,
-/// their refusals with them, before anything is written.
+/// their refusals with them, before anything is written. With a [`Sketch`], the bounds are
+/// `RangePartitioner`'s, sketched from the reads as they are taken.
 fn write_spark_sorted(
     parser: &Parser,
     header: &SamHeader,
     records: impl IntoIterator<Item = Result<BamRecord, Thrown>>,
     output: &str,
+    sketch: Option<Sketch>,
 ) -> Result<(), Thrown> {
     let (header, sort_order) = disq_header(header);
+    let reducers = recommended_reducers(parser);
+    let mut sketcher = sketch
+        .filter(|_| reducers > 1)
+        .map(|sketch| Sketcher::new(sketch, reducers));
+    let records = records.into_iter().inspect(|record| {
+        if let (Some(sketcher), Ok(record)) = (sketcher.as_mut(), record) {
+            sketcher.push(record);
+        }
+    });
     let taken = take_reads(parser, sort_order.as_deref(), records, output)?;
     refuse_spark_cram_3_0(parser, output)?;
-    let reducers = recommended_reducers(parser);
-    let parts = partition_reads(taken, reducers, output)?;
+    let bounds = match (sketcher, &taken) {
+        (Some(sketcher), Taken::Sorting(_, compare)) => sketcher.bounds(*compare)?,
+        _ => None,
+    };
+    let parts = partition_reads(taken, reducers, output, bounds)?;
     write_spark_partitions(parser, &header, sort_order.as_deref(), parts, output)
 }
 
@@ -6046,7 +6067,7 @@ fn sorted_partitions(
     output: &str,
 ) -> Result<Box<dyn Iterator<Item = Part<'static>>>, Thrown> {
     let taken = take_reads(parser, sort_order, records, output)?;
-    partition_reads(taken, recommended_reducers(parser), output)
+    partition_reads(taken, recommended_reducers(parser), output, None)
 }
 
 /// The sort itself, into `reducers` partitions.
@@ -6056,14 +6077,17 @@ fn sorted_partitions(
 /// not greater than (`getPartition`); the reads come in order, so that is decided as they pass.
 ///
 /// Past `sampleSizePerPartition` keys an input partition, Spark draws a reservoir sample instead,
-/// and its bounds differ. They are not reproduced, by decision: the bounds only decide where one
-/// part's BGZF stream ends and the next begins, so they change the compressed bytes and the `.bai`
-/// and `.sbi` offsets into them, never the decompressed reads. Splitting by count keeps the output
-/// a function of the reads alone, whatever the threads or the hardware.
+/// and its bounds differ. A writer that knows the id of the RDD the sample is seeded from hands
+/// those bounds in, sketched as the reads were taken ([`Sketch`]). Elsewhere they are not
+/// reproduced, by decision: the bounds only decide where one part's BGZF stream ends and the next
+/// begins, so they change the compressed bytes and the `.bai` and `.sbi` offsets into them, never
+/// the decompressed reads. Splitting by count keeps the output a function of the reads alone,
+/// whatever the threads or the hardware.
 fn partition_reads(
     taken: Taken,
     partitions: usize,
     output: &str,
+    bounds: Option<Vec<BamRecord>>,
 ) -> Result<Box<dyn Iterator<Item = Part<'static>>>, Thrown> {
     let (sorter, compare) = match taken {
         Taken::AsRead(records) => {
@@ -6074,6 +6098,33 @@ fn partition_reads(
         }
         Taken::Sorting(sorter, compare) => (sorter, compare),
     };
+    if let Some(bounds) = bounds {
+        let mut sorted = sorter.finish().map_err(sort_failure(output))?;
+        let output = output.to_string();
+        let mut at = 0usize;
+        let mut done = false;
+        return Ok(Box::new(std::iter::from_fn(move || {
+            if done {
+                return None;
+            }
+            let Some(record) = sorted.next() else {
+                done = true;
+                return Some(Ok((bounds.len(), None)));
+            };
+            let record = match record {
+                Ok(record) => record,
+                Err(error) => {
+                    done = true;
+                    return Some(Err(sort_failure(&output)(error)));
+                }
+            };
+            // `getPartition`: the first bound the key is not greater than, the reads in order.
+            while at < bounds.len() && compare(&record, &bounds[at]).is_gt() {
+                at += 1;
+            }
+            Some(Ok((at, Some(std::borrow::Cow::Owned(record)))))
+        })));
+    }
     let count = sorter.len() as usize;
     let bounds = if partitions <= 1 || count == 0 {
         0
@@ -6122,6 +6173,136 @@ fn partition_reads(
         }
         Some(Ok((partition, Some(std::borrow::Cow::Owned(record)))))
     })))
+}
+
+/// What `RangePartitioner.sketch` needs that the reads alone do not say: `shift`, the id of the
+/// RDD it builds, which counts the RDDs the tool made before (the reference logs it plus one, as
+/// the `MapPartitionsRDD` of the `sortByKey` stage); and the input partitions' sizes, counted only
+/// when there is more than one reducer, `None` when one partition holds every read.
+struct Sketch<'a> {
+    shift: i32,
+    input_partitions: &'a dyn Fn() -> Result<Option<Vec<usize>>, Thrown>,
+}
+
+/// The reads of each partition Disq cuts the input into, as the tool's traversal keeps them, or
+/// `None` when it is one partition.
+fn disq_partition_sizes(
+    parser: &Parser,
+    source: &ReadsDataSource,
+    intervals: &[gatk_engine::interval::SimpleInterval],
+    filter: &dyn Fn(&BamRecord) -> bool,
+) -> Result<Option<Vec<usize>>, Thrown> {
+    use gatk_tools::read_metadata::ReadPartitions;
+    let reads = disq_reads(parser, source, intervals)?;
+    if reads.count() == 1 {
+        return Ok(None);
+    }
+    (0..reads.count())
+        .map(|partition| {
+            reads
+                .reads(partition)
+                .map(|records| records.iter().filter(|record| filter(record)).count())
+                .map_err(|error| Thrown::user(format!("{error:?}")))
+        })
+        .collect::<Result<_, _>>()
+        .map(Some)
+}
+
+/// `RangePartitioner.sketch` fed the reads in their input order as they are taken: each input
+/// partition's reservoir, then `determineBounds`.
+///
+/// The sizes are counted at the first read and a refusal of the count waits for the traversal, as
+/// the count followed it when the reads were a list. Where the sketch cannot stand for Spark's,
+/// a count the reads do not match or an imbalanced partition Spark samples again, the bounds fall
+/// back to the split by count of [`partition_reads`].
+struct Sketcher<'a> {
+    sketch: Sketch<'a>,
+    reducers: usize,
+    sizes: Option<Result<Option<Vec<usize>>, Thrown>>,
+    reservoirs: Vec<gatk_tools::spark_range_partitioner::Reservoir<BamRecord>>,
+    /// Reads left in the input partition the last reservoir sketches.
+    left: usize,
+    taken: usize,
+}
+
+impl<'a> Sketcher<'a> {
+    fn new(sketch: Sketch<'a>, reducers: usize) -> Self {
+        Sketcher {
+            sketch,
+            reducers,
+            sizes: None,
+            reservoirs: Vec::new(),
+            left: 0,
+            taken: 0,
+        }
+    }
+
+    fn sizes(&mut self) -> &Result<Option<Vec<usize>>, Thrown> {
+        let count = self.sketch.input_partitions;
+        self.sizes.get_or_insert_with(count)
+    }
+
+    /// `sampleSizePerPartition` over the input partitions counted.
+    fn per_partition(&self, inputs: usize) -> usize {
+        gatk_tools::spark_range_partitioner::sample_sizes(self.reducers, inputs).0
+    }
+
+    fn push(&mut self, record: &BamRecord) {
+        use gatk_tools::spark_range_partitioner::Reservoir;
+        let sizes = match self.sizes() {
+            Ok(sizes) => sizes.clone(),
+            Err(_) => return,
+        };
+        self.taken += 1;
+        let inputs = sizes.as_ref().map_or(1, Vec::len);
+        let per_partition = self.per_partition(inputs);
+        while self.left == 0 && self.reservoirs.len() < inputs {
+            let index = self.reservoirs.len();
+            self.left = sizes.as_ref().map_or(usize::MAX, |sizes| sizes[index]);
+            self.reservoirs.push(Reservoir::new(
+                per_partition,
+                index as i32,
+                self.sketch.shift,
+            ));
+        }
+        // Reads past the count go to the last partition: `bounds` falls back unless they all fit.
+        self.left = self.left.saturating_sub(1);
+        if let Some(reservoir) = self.reservoirs.last_mut() {
+            reservoir.push_with(|| record.clone());
+        }
+    }
+
+    /// The bounds, or `None` to split by count.
+    fn bounds(mut self, compare: Compare) -> Result<Option<Vec<BamRecord>>, Thrown> {
+        use gatk_tools::spark_range_partitioner as range;
+        let sizes = match self.sizes() {
+            Ok(sizes) => sizes.clone(),
+            Err(thrown) => return Err(thrown.clone()),
+        };
+        let inputs = sizes.as_ref().map_or(1, Vec::len);
+        let counted = sizes
+            .as_ref()
+            .map_or(self.taken, |sizes| sizes.iter().sum());
+        // No partition holds more than all of them: every key is its sketch, however they are cut.
+        if self.taken > self.per_partition(inputs) && counted != self.taken {
+            return Ok(None);
+        }
+        while self.reservoirs.len() < inputs {
+            let index = self.reservoirs.len() as i32;
+            let per_partition = self.per_partition(inputs);
+            self.reservoirs.push(range::Reservoir::new(
+                per_partition,
+                index,
+                self.sketch.shift,
+            ));
+        }
+        let sketches = self
+            .reservoirs
+            .into_iter()
+            .map(range::Reservoir::finish)
+            .collect();
+        Ok(range::bounds(sketches, self.reducers, compare).ok())
+    }
 }
 
 /// `-O`, written with `print`: the text and no newline after it.
@@ -6239,6 +6420,9 @@ pub fn apply_bqsr_spark(parser: &Parser) -> Outcome {
         .map_err(|error| Thrown::user(format!("{error:?}")))?;
     // The report is opened in `runTool`, after the reads are defined and before any is read.
     let recal = argument(parser, "bqsr-recal-file").unwrap_or_default();
+    // `BucketUtils.openFile` wraps the `FileNotFoundException`'s own message, not htsjdk's.
+    std::fs::read(&recal)
+        .map_err(|error| Thrown::user(format!("{recal} ({})", java_io_reason(&error))))?;
     let recal_text = read_recalibration_table(&recal)?;
     let recalibrated = recalibrated(
         &header,
@@ -6246,7 +6430,12 @@ pub fn apply_bqsr_spark(parser: &Parser) -> Outcome {
         &super::apply_bqsr_arguments(parser),
         &records,
     )?;
-    write_spark_reads(parser, &header, &recalibrated, &output, true)?;
+    let sizes = || disq_partition_sizes(parser, &source, &intervals, &filter);
+    let sketch = Sketch {
+        shift: 16,
+        input_partitions: &sizes,
+    };
+    write_spark_reads(parser, &header, &recalibrated, &output, true, Some(sketch))?;
     Ok(None)
 }
 
@@ -6294,7 +6483,12 @@ pub fn bqsr_pipeline_spark(parser: &Parser) -> Outcome {
         &super::apply_bqsr_arguments(parser),
         &records,
     )?;
-    write_spark_reads(parser, &header, &recalibrated, &output, true)?;
+    let sizes = || disq_partition_sizes(parser, &source, &intervals, &filter);
+    let sketch = Sketch {
+        shift: 20,
+        input_partitions: &sizes,
+    };
+    write_spark_reads(parser, &header, &recalibrated, &output, true, Some(sketch))?;
     Ok(None)
 }
 

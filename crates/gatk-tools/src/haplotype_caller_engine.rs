@@ -192,8 +192,10 @@ impl ActiveRegionEvaluator {
             .set_use_posteriors_to_calculate_qual(use_posteriors_to_calculate_qual);
         self.engine
             .set_genotype_priors(crate::genotyping_engine::GenotypePriors::assuming_hw(
-                jmath::math::log10(self.arguments.snp_heterozygosity),
-                jmath::math::log10(self.arguments.indel_heterozygosity),
+                gatk_engine::natural_log_utils::java_math_log10(self.arguments.snp_heterozygosity),
+                gatk_engine::natural_log_utils::java_math_log10(
+                    self.arguments.indel_heterozygosity,
+                ),
             ));
     }
 

@@ -170,7 +170,9 @@ pub fn correct_gc_bias(counts: &mut Matrix, gc_content: &[f64]) {
                         .map(|n| {
                             let distance = (bin as f64 - n as f64).abs();
                             by_bin[n].len() as f64
-                                * (-distance * CORRELATION_DECAY_RATE_PER_BIN).exp()
+                                * gatk_engine::natural_log_utils::java_math_exp(
+                                    -distance * CORRELATION_DECAY_RATE_PER_BIN,
+                                )
                         })
                         .collect();
                     let mut dot = 0.0;
@@ -457,9 +459,9 @@ const INV_LOG_2: f64 = 1.0 / std::f64::consts::LN_2;
 /// a value just above the floor is not nudged and a value at the floor exactly is not floored.
 pub fn safe_log2(x: f64) -> f64 {
     if x < EPSILON {
-        jmath::math::log(EPSILON) * INV_LOG_2
+        gatk_engine::natural_log_utils::java_math_log(EPSILON) * INV_LOG_2
     } else {
-        jmath::math::log(x) * INV_LOG_2
+        gatk_engine::natural_log_utils::java_math_log(x) * INV_LOG_2
     }
 }
 

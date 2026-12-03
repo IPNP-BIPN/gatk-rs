@@ -378,8 +378,10 @@ impl RecalDatum {
     pub fn combine(&mut self, other: &RecalDatum) -> Result<(), RecalDatumError> {
         let expected_num_errors = self.calc_expected_errors()? + other.calc_expected_errors()?;
         self.increment(other.num_observations(), other.num_mismatches());
-        self.reported_quality =
-            -10.0 * jmath::math::log10(expected_num_errors / self.num_observations() as f64);
+        self.reported_quality = -10.0
+            * crate::natural_log_utils::java_math_log10(
+                expected_num_errors / self.num_observations() as f64,
+            );
         self.empirical_quality = UNINITIALIZED_EMPIRICAL_QUALITY;
         Ok(())
     }

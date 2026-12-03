@@ -1158,7 +1158,7 @@ fn lod_partition_precision(bands: &[f64]) -> Result<i32, String> {
         }
         last = value;
     }
-    Ok((-jmath::math::log10(smallest)).ceil() as i32)
+    Ok((-gatk_engine::natural_log_utils::java_math_log10(smallest)).ceil() as i32)
 }
 
 /// `Math.pow(10, p)` for the small integral exponents a band precision takes: a product of tens,

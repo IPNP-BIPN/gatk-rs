@@ -34,7 +34,8 @@ jmath.workspace = true
 libz-sys = "1"
 # A GenomicsDB query inflates its tiles through libdeflate, faster than zlib.
 libdeflate-sys = "1"
-# A query from the middle of a contig streams the fragment's gzipped book-keeping to its tile.
+# A query from the middle of a contig streams the fragment's gzipped book-keeping to its tile, and
+# `VCFCodec.canDecode` sniffs a gzip stream for the VCF magic.
 flate2 = "1"
 md-5.workspace = true
 # The GenomicsDB query writes VCF text, mostly integers, as fast as it can.

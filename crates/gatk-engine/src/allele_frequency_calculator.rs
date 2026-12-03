@@ -20,7 +20,7 @@
 //!
 //! # Which arithmetic
 //!
-//! `Math.log10` and `Math.pow` are HotSpot intrinsics: [`jmath::math::log10`] and
+//! `Math.log10` and `Math.pow` are HotSpot intrinsics: [`crate::natural_log_utils::java_math_log10`] and
 //! [`crate::math_utils::pow10`] stand in for them, as everywhere else in this crate. The
 //! combination count goes through commons-math's `CombinatoricsUtils.factorialLog`, which is
 //! `FastMath.log` of an exact factorial below 21, so it is [`jmath::fast_math::log`] here.
@@ -129,39 +129,16 @@ pub fn log10_one_minus_pow10(a: f64) -> f64 {
     if a == 0.0 {
         return f64::NEG_INFINITY;
     }
-    let ln10 = jmath::math::log(10.0);
-    log1mexp_with_host_exp(a * ln10) * (1.0 / ln10)
-}
-
-/// `NaturalLogUtils.log1mexp`, with the host's `exp` standing in for `Math.exp`.
-///
-/// The shared [`crate::natural_log_utils::log1mexp`] calls fdlibm, which is what the somatic
-/// likelihood suites were measured against. Here the golden says otherwise: a no-variant posterior
-/// of about 1e-19 goes through `log1p(-exp(a))` with `log1p` returning its tiny argument
-/// unchanged, so `exp(a)` reaches the output as it is, and fdlibm's answer is two ulp from the
-/// reference's where the host libm's is identical. It is the same trade [`pow10`] makes for
-/// `Math.pow`: the intrinsic cannot be transcribed (htsjdk-rs decision 0014), and the host is the
-/// closer stand-in on the points measured.
-fn log1mexp_with_host_exp(a: f64) -> f64 {
-    if a > 0.0 {
-        return f64::NAN;
-    }
-    if a == 0.0 {
-        return f64::NEG_INFINITY;
-    }
-    if a < jmath::math::log(0.5) {
-        (-std::hint::black_box(a).exp()).ln_1p()
-    } else {
-        jmath::math::log(-(a.exp_m1()))
-    }
+    let ln10 = crate::natural_log_utils::java_math_log(10.0);
+    crate::natural_log_utils::log1mexp(a * ln10) * (1.0 / ln10)
 }
 
 /// `MathUtils.log10SumLog10(a, b)`, the two-argument form, which is not the array one.
 fn log10_sum_log10_pair(a: f64, b: f64) -> f64 {
     if a > b {
-        a + jmath::math::log10(1.0 + pow10(b - a))
+        a + crate::natural_log_utils::java_math_log10(1.0 + pow10(b - a))
     } else {
-        b + jmath::math::log10(1.0 + pow10(a - b))
+        b + crate::natural_log_utils::java_math_log10(1.0 + pow10(a - b))
     }
 }
 
@@ -179,7 +156,7 @@ fn factorial_log(n: usize) -> f64 {
 /// genotype's alleles, `ploidy! / prod(count!)` taken in natural logs and converted.
 fn log10_combination_count(ploidy: usize, counts: &[(usize, usize)]) -> f64 {
     let ln = factorial_log(ploidy) - counts.iter().map(|&(_, c)| factorial_log(c)).sum::<f64>();
-    ln * jmath::math::log10(std::f64::consts::E)
+    ln * crate::natural_log_utils::java_math_log10(std::f64::consts::E)
 }
 
 /// `GenotypeUtils.genotypeIsUsableForAFCalculation`.
@@ -209,7 +186,10 @@ fn approximate_diploid_likelihoods(gq: i32, allele_count: usize) -> Vec<f64> {
 /// `Dirichlet.log10MeanWeights`.
 fn log10_mean_weights(alpha: &[f64]) -> Vec<f64> {
     let sum: f64 = alpha.iter().sum();
-    alpha.iter().map(|x| jmath::math::log10(x / sum)).collect()
+    alpha
+        .iter()
+        .map(|x| crate::natural_log_utils::java_math_log10(x / sum))
+        .collect()
 }
 
 fn is_span_del(allele: &Allele) -> bool {
@@ -240,7 +220,7 @@ impl Shape {
             .map(|counts| {
                 counts
                     .iter()
-                    .map(|&(_, count)| jmath::math::log10(count as f64))
+                    .map(|&(_, count)| crate::natural_log_utils::java_math_log10(count as f64))
                     .collect()
             })
             .collect();
@@ -445,7 +425,7 @@ impl AlleleFrequencyCalculator {
 
         let mut shapes = Shapes::default();
         let mut allele_counts = vec![0.0; allele_count];
-        let flat = -jmath::math::log10(allele_count as f64);
+        let flat = -crate::natural_log_utils::java_math_log10(allele_count as f64);
         let mut log10_allele_frequencies = vec![flat; allele_count];
         let mut maximum_difference = f64::INFINITY;
         while maximum_difference > CONVERGENCE {

@@ -138,6 +138,7 @@ pub fn to_engine_reading(
             filters: vc.filters.clone().unwrap_or_default(),
             info: JexlContext::new(),
             genotype_fields: Vec::new(),
+            samples: Vec::new(),
         }
     };
     Bridged {
@@ -233,6 +234,11 @@ pub fn filter_record_reading(
                 })
                 .collect()
         },
+        samples: vc
+            .genotypes
+            .iter()
+            .map(|genotype| genotype.sample_name.clone())
+            .collect(),
     }
 }
 

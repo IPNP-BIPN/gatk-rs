@@ -21,6 +21,7 @@ Two modes, and the difference is the whole point of Milestone C:
 """
 
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -331,7 +332,7 @@ def clear(out_dir):
             pass
 
 
-def run_oracle(tool, row_args, workdir, positional=(), tagged=(), lists=()):
+def run_oracle(tool, row_args, workdir, positional=(), tagged=(), lists=(), setup=""):
     """Run one row in the container. Returns (exit code, output as text or digest, error line)."""
     out_dir = workdir / "out"
     out_dir.mkdir(exist_ok=True)
@@ -342,7 +343,7 @@ def run_oracle(tool, row_args, workdir, positional=(), tagged=(), lists=()):
     # `gatk <Tool> <args>`: the tool name is the first token, which is the shape the bit-identity
     # claim is defined against, and the wrapper is what fixes the parser to Barclay.
     trust = f" {TRUST}" if SERVER else ""
-    command = f'{ENVIRONMENT if environment(tool) else ""}rm -rf /work/out/* && mkdir -p /work/tmp /work/tmp2 /work/out && {copies}java {JAVA_OPENS}{trust} -cp "$ORACLE_CP" org.broadinstitute.hellbender.Main {tool} {cli}; rc=$?; chmod -R a+rwX /work/out; exit $rc'
+    command = f'{ENVIRONMENT if environment(tool) else ""}rm -rf /work/out/* && mkdir -p /work/tmp /work/tmp2 /work/out && {setup}{copies}java {JAVA_OPENS}{trust} -cp "$ORACLE_CP" org.broadinstitute.hellbender.Main {tool} {cli}; rc=$?; chmod -R a+rwX /work/out; exit $rc'
     image = [IMAGE, command]
     if past_the_interpreter(tool):
         image = [
@@ -412,6 +413,22 @@ def read_output(out_dir, row_args=()):
             # What the rewritten plot scripts add (#807), which the reference does not write: the
             # exports, whose numbers suite `r-plots` measures against the reference's own traced
             # ones, and AlleleFrequencyQC's combined figure. The same list as r_plots_end_to_end.rs.
+            continue
+        if name.endswith((".vcf.gz", ".vcf.bgz")) and raw[:2] == b"\x1f\x8b":
+            # A block compressed VCF whose header holds the run's wall clock: its blocks cannot be
+            # compared, so the text is, with the date masked. One without a date stays binary.
+            text = gzip.decompress(raw).decode("utf-8", "replace")
+            if COMMAND_LINE_DATE.search(text):
+                digest = hashlib.sha256(without_start_time(text).encode()).hexdigest()
+                parts.append(f"{name}: BGZF TEXT sha256={digest} (command line date masked)")
+                continue
+        indexed = path.with_name(path.name.removesuffix(".tbi"))
+        if name.endswith(".tbi") and dated_bgzf(indexed):
+            # Its virtual offsets follow the compressed size of the dated blocks and the date's
+            # width, so each is compared as the uncompressed position less the date's length.
+            canonical = tabix_canonical(gzip.decompress(raw), *bgzf_positions(indexed.read_bytes()))
+            digest = hashlib.sha256(canonical.encode()).hexdigest()
+            parts.append(f"{name}: TABIX sha256={digest} (offsets as positions, dates taken out)")
             continue
         if name.endswith(".png"):
             parts.append(f"{name}: {png_shape(raw)}")
@@ -576,7 +593,75 @@ def traversals_unordered(raw):
     return "UNORDERED " + "\n".join(sorted(records))
 
 
+def dated_bgzf(path):
+    """Whether `path` is a block compressed VCF whose header carries a `##GATKCommandLine` date."""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return False
+    return raw[:2] == b"\x1f\x8b" and bool(
+        COMMAND_LINE_DATE.search(gzip.decompress(raw).decode("utf-8", "replace"))
+    )
+
+
+def bgzf_positions(raw):
+    """Each BGZF block's compressed offset, mapped to the uncompressed position it starts at, and
+    the end of the file mapped to the total; and the uncompressed text."""
+    starts, offset, position = {}, 0, 0
+    while offset + 18 <= len(raw) and raw[offset : offset + 2] == b"\x1f\x8b":
+        starts[offset] = position
+        # BSIZE, the block's size minus one, is the BC extra subfield's value; ISIZE ends the
+        # block (SAM spec 4.1).
+        end = offset + int.from_bytes(raw[offset + 16 : offset + 18], "little") + 1
+        position += int.from_bytes(raw[end - 4 : end], "little")
+        offset = end
+    starts[offset] = position
+    return starts, gzip.decompress(raw)
+
+
+def tabix_canonical(index, starts, text):
+    """A tabix index (decompressed) as text, every virtual offset as an uncompressed position.
+
+    The date in a `##GATKCommandLine` changes the compressed size of the blocks and, being
+    `November 24, 2026 at 9:18:21 PM UTC` wide or one wider, the uncompressed positions after it;
+    so a position counts the bytes before it minus the date's own. The layout is htsjdk's
+    `TabixIndex.write`: eight ints and the names, then per contig the bins (number, chunk count,
+    chunk begin/end pairs) and the linear index. An offset into no block start keeps its raw
+    address after `?`, so a stray one still differs."""
+    dates = [(m.end(2), m.end(2) - m.start(2)) for m in COMMAND_LINE_DATE_BYTES.finditer(text)]
+
+    def voffset(value):
+        block, within = value >> 16, value & 0xFFFF
+        if block not in starts:
+            return f"?{block}:{within}"
+        position = starts[block] + within
+        return str(position - sum(length for end, length in dates if end <= position))
+
+    def ints(at, count, width=4):
+        return [int.from_bytes(index[at + i * width : at + (i + 1) * width], "little", signed=True)
+                for i in range(count)], at + count * width
+
+    header, at = ints(0, 9)
+    lines = [f"header {header} names {index[at : at + header[8]]!r}"]
+    at += header[8]
+    for contig in range(header[1]):
+        (bins,), at = ints(at, 1)
+        for _ in range(bins):
+            (bin_number, chunks), at = ints(at, 2)
+            pairs, at = ints(at, 2 * chunks, 8)
+            lines.append(f"{contig} bin {bin_number} " + " ".join(voffset(v) for v in pairs))
+        (intervals,), at = ints(at, 1)
+        linear, at = ints(at, intervals, 8)
+        lines.append(f"{contig} linear " + " ".join(voffset(v) for v in linear))
+    lines.append(f"trailing {index[at:]!r}")
+    return "\n".join(lines)
+
+
 STARTED_ON = re.compile(r"^# Started on: .*$", re.MULTILINE)
+# `##GATKCommandLine=<...,Date="<now>">`, which every VCF written with its command line carries.
+COMMAND_LINE_DATE = re.compile(r'^(##GATKCommandLine=<.*?Date=")[^"]*(")', re.MULTILINE)
+# The same, on bytes, with the date itself as group 2 so its span can be measured.
+COMMAND_LINE_DATE_BYTES = re.compile(rb'^(##GATKCommandLine=<.*?Date=")([^"]*)"', re.MULTILINE)
 # `MafOutputRenderer.writeHeader` stamps the header with `new Date()` through the pattern
 # `yyyymmdd'T'hhmmss`, which is the wall clock again (the `mm` is minutes, not the month).
 MAF_DATE = re.compile(r"^(##  Funcotator \S+ \| Date )\d{8}T\d{6}( \| )", re.MULTILINE)
@@ -922,7 +1007,7 @@ def histogram_columns_sorted(text):
 
 
 def without_start_time(text):
-    """A metrics file with the one line that is the wall clock taken out, and a MAF's too.
+    """A metrics file with its wall-clock line taken out, and a MAF's and a VCF header's dates.
 
     `CommandLineProgram.getMetricsFile` heads every metrics file with the command line and then
     `# Started on: <now>`, so two runs of the reference already differ there. The line is kept and
@@ -930,6 +1015,7 @@ def without_start_time(text):
     around it is the same; only the time of day is not compared.
     """
     text = STARTED_ON.sub("# Started on: <start time>", text)
+    text = COMMAND_LINE_DATE.sub(r"\g<1><date>\g<2>", text)
     return MAF_DATE.sub(r"\g<1><date>\g<2>", text)
 
 
@@ -974,7 +1060,7 @@ def first_error(text):
     return text.strip().split("\n")[-1][:200] if text.strip() else ""
 
 
-def run_port(binary, tool, row_args, workdir, positional=(), tagged=(), lists=()):
+def run_port(binary, tool, row_args, workdir, positional=(), tagged=(), lists=(), setup=""):
     """Run the port binary on the same row, IN THE CONTAINER, at the same paths.
 
     Not on the host, and the reason is the output itself: a Tribble index records the file it was
@@ -997,7 +1083,7 @@ def run_port(binary, tool, row_args, workdir, positional=(), tagged=(), lists=()
     cli = " ".join(as_cli(row_args, positional, tagged, lists))
     python = past_the_interpreter(tool) == "python"
     loader = "/work/glibc/ld-linux-x86-64.so.2 --library-path /work/glibc " if python else ""
-    command = f"{ENVIRONMENT if environment(tool) else ''}rm -rf /work/out/* && mkdir -p /work/tmp /work/tmp2 /work/out && {copies}{loader}/work/port-binary/{binary.name} {tool} {cli}"
+    command = f"{ENVIRONMENT if environment(tool) else ''}rm -rf /work/out/* && mkdir -p /work/tmp /work/tmp2 /work/out && {setup}{copies}{loader}/work/port-binary/{binary.name} {tool} {cli}"
     broad, image = [], [PORT_WITH_R if past_the_interpreter(tool) == "Rscript" else IMAGE, command]
     if python:
         broad = [
@@ -1197,11 +1283,7 @@ def writable_copies(tool, row_args):
     refusal. Each such value is copied into the container's own `/work/tmp` first, which is not an
     output, and the row names the copy. Returns the shell prefix and the rewritten assignments.
     """
-    path = REPO / "tools" / "coverage" / "fixtures.json"
-    names = (
-        json.loads(path.read_text()).get("per_tool", {}).get(tool, {}).get("$writable", [])
-        if path.exists() else []
-    )
+    names = writable_arguments(tool)
     prefix, rewritten = "", []
     for pair in row_args:
         name, _, value = pair.partition("=")
@@ -1211,6 +1293,14 @@ def writable_copies(tool, row_args):
             pair = f"{name}={copy}"
         rewritten.append(pair)
     return prefix, rewritten
+
+
+def writable_arguments(tool):
+    """The arguments `writable_copies` copies before a row runs, per tool under `$writable`."""
+    path = REPO / "tools" / "coverage" / "fixtures.json"
+    if not path.exists():
+        return ()
+    return tuple(json.loads(path.read_text()).get("per_tool", {}).get(tool, {}).get("$writable", []))
 
 
 def list_arguments(tool):

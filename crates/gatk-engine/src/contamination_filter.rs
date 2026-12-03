@@ -79,21 +79,21 @@ pub enum ContaminationError {
 }
 
 impl ContaminationError {
-    pub fn class(&self) -> Option<&'static str> {
+    pub fn class(&self) -> &'static str {
         match self {
             ContaminationError::IndexOutOfRange { .. } => {
-                Some("java.lang.ArrayIndexOutOfBoundsException")
+                "java.lang.ArrayIndexOutOfBoundsException"
             }
-            ContaminationError::NonFiniteSum(_) => None,
+            ContaminationError::NonFiniteSum(error) => error.class(),
         }
     }
 
-    pub fn message(&self) -> Option<String> {
+    pub fn message(&self) -> String {
         match self {
             ContaminationError::IndexOutOfRange { index, length } => {
-                Some(format!("Index {index} out of bounds for length {length}"))
+                format!("Index {index} out of bounds for length {length}")
             }
-            ContaminationError::NonFiniteSum(_) => None,
+            ContaminationError::NonFiniteSum(error) => error.message().to_string(),
         }
     }
 }
@@ -185,7 +185,7 @@ pub fn contamination_error_probabilities<T>(
             } else {
                 single_contaminant.max(many_contaminant)
             };
-            let log_contaminant_likelihood = jmath::math::log(larger);
+            let log_contaminant_likelihood = crate::natural_log_utils::java_math_log(larger);
             log_odds.push(log_somatic_likelihood[index] - log_contaminant_likelihood);
         }
 

@@ -222,9 +222,9 @@ impl Histogram {
     /// `Histogram::new()`, and the one caller of this constructor is the hundredth-wide histogram
     /// in `crates/gatk-annotation/tests/allele_specific_rank_sum.rs`.
     pub fn with_bin_size(bin_size: f64) -> Self {
-        // `jmath::math::round` and `jmath::math::log10` are the port's `Math.round` and
+        // `jmath::math::round` and `java_math_log10` are the port's `Math.round` and
         // `Math.log10`, not Rust's own.
-        let places = jmath::math::round(-jmath::math::log10(bin_size));
+        let places = jmath::math::round(-crate::natural_log_utils::java_math_log10(bin_size));
         Histogram {
             bin_size,
             // Clamped to zero or more first, so the cast to an unsigned count cannot wrap.

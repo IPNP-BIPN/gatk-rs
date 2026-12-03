@@ -32,7 +32,7 @@ pub fn compute_log10_genotype_likelihoods(
 ) -> Vec<f64> {
     let allele_count = by_allele_and_read.len();
     let read_count = by_allele_and_read.first().map_or(0, Vec::len);
-    let log10_ploidy = jmath::math::log10(ploidy as f64);
+    let log10_ploidy = crate::natural_log_utils::java_math_log10(ploidy as f64);
     let triallelic_possible = allele_count > 2 && ploidy > 2;
     let rescaled = if triallelic_possible {
         Some(rescaled_non_log_likelihoods(by_allele_and_read))
@@ -51,8 +51,9 @@ pub fn compute_log10_genotype_likelihoods(
             2 => {
                 let (allele1, count1) = counts[0];
                 let (allele2, _) = counts[1];
-                let log10_count1 = jmath::math::log10(count1 as f64);
-                let log10_count2 = jmath::math::log10((ploidy - count1) as f64);
+                let log10_count1 = crate::natural_log_utils::java_math_log10(count1 as f64);
+                let log10_count2 =
+                    crate::natural_log_utils::java_math_log10((ploidy - count1) as f64);
                 let lks1 = &by_allele_and_read[allele1];
                 let lks2 = &by_allele_and_read[allele2];
                 let mut sum = 0.0;
@@ -74,7 +75,7 @@ pub fn compute_log10_genotype_likelihoods(
                 }
                 let mut sum = 0.0;
                 for value in &per_read {
-                    sum += jmath::math::log10(*value);
+                    sum += crate::natural_log_utils::java_math_log10(*value);
                 }
                 sum - read_count as f64 * log10_ploidy + log10_rescaling
             }

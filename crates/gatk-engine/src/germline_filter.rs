@@ -53,9 +53,12 @@ pub fn germline_probability(
     log_prior_somatic: f64,
 ) -> Result<f64, NonFiniteSum> {
     let log_prior_not_somatic = log1mexp(log_prior_somatic);
-    let log_prior_germline_het = (2.0 * population_af * (1.0 - population_af)).ln();
-    let log_prior_germline_hom_alt = (population_af * population_af).ln();
-    let log_prior_not_germline = ((1.0 - population_af) * (1.0 - population_af)).ln();
+    let log_prior_germline_het =
+        crate::natural_log_utils::java_math_log(2.0 * population_af * (1.0 - population_af));
+    let log_prior_germline_hom_alt =
+        crate::natural_log_utils::java_math_log(population_af * population_af);
+    let log_prior_not_germline =
+        crate::natural_log_utils::java_math_log((1.0 - population_af) * (1.0 - population_af));
 
     // Unnormalized, and the normal's odds reach both germline hypotheses and neither somatic one.
     let log_prob_germline_het = log_prior_germline_het
@@ -89,7 +92,7 @@ pub const MIN_ALLELE_FRACTION_FOR_GERMLINE_HOM_ALT: f64 = 0.9;
 
 /// `NaturalLogUtils.LOG_ONE_HALF`.
 fn log_one_half() -> f64 {
-    jmath::math::log(0.5)
+    crate::natural_log_utils::java_math_log(0.5)
 }
 
 /// What the wrapper refuses.
@@ -110,6 +113,14 @@ impl GermlineError {
             GermlineError::AlleleDepth(_) => "java.lang.ArrayIndexOutOfBoundsException",
             GermlineError::ArrayLengthsDiffer => "java.lang.IllegalArgumentException",
             GermlineError::NonFiniteSum(_) => "java.lang.IllegalArgumentException",
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            GermlineError::AlleleDepth(error) => error.message(),
+            GermlineError::ArrayLengthsDiffer => "Arrays must have same length".to_string(),
+            GermlineError::NonFiniteSum(error) => error.message().to_string(),
         }
     }
 }

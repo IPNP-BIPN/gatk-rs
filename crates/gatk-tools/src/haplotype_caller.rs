@@ -950,8 +950,8 @@ fn genotyping_engine_for(arguments: &HaplotypeCallerArguments, ploidy: usize) ->
         AlleleFrequencyCalculator::make_calculator(&priors),
     );
     engine.set_genotype_priors(GenotypePriors::assuming_hw(
-        jmath::math::log10(arguments.priors.snp_heterozygosity),
-        jmath::math::log10(arguments.priors.indel_heterozygosity),
+        gatk_engine::natural_log_utils::java_math_log10(arguments.priors.snp_heterozygosity),
+        gatk_engine::natural_log_utils::java_math_log10(arguments.priors.indel_heterozygosity),
     ));
     engine.set_use_posteriors_to_calculate_qual(arguments.use_posteriors_to_calculate_qual);
     engine

@@ -111,8 +111,13 @@ impl SomaticRefConfidence {
     /// The constructor's prior, from `--minimum-allele-fraction`.
     pub fn from_min_af(min_af: f64) -> SomaticRefConfidence {
         SomaticRefConfidence {
-            af_prior: (min_af != 0.0)
-                .then(|| (1.0 - jmath::math::log(2.0) / jmath::math::log(min_af), 1.0)),
+            af_prior: (min_af != 0.0).then(|| {
+                (
+                    1.0 - gatk_engine::natural_log_utils::java_math_log(2.0)
+                        / gatk_engine::natural_log_utils::java_math_log(min_af),
+                    1.0,
+                )
+            }),
         }
     }
 }
@@ -426,7 +431,9 @@ fn somatic_reference_confidence_context(
     // `addGenotypeData`: `MathUtils.logToLog10(lods.get(NON_REF))`.
     genotype.extended.push((
         "TLOD".to_string(),
-        htsjdk_vcf::variant::Value::Double(log_odds * jmath::math::log10(std::f64::consts::E)),
+        htsjdk_vcf::variant::Value::Double(
+            log_odds * gatk_engine::natural_log_utils::java_math_log10(std::f64::consts::E),
+        ),
     ));
     vc.genotypes = GenotypesContext::new(vec![genotype]);
     Ok(vc)
@@ -524,9 +531,11 @@ impl RefVsAnyTerms {
         let count = ploidy + 1;
         RefVsAnyTerms {
             count,
-            log10_ploidy: jmath::math::log10(ploidy as f64),
-            log10_one_third: -jmath::math::log10(3.0),
-            log10_counts: (0..count).map(|k| jmath::math::log10(k as f64)).collect(),
+            log10_ploidy: gatk_engine::natural_log_utils::java_math_log10(ploidy as f64),
+            log10_one_third: -gatk_engine::natural_log_utils::java_math_log10(3.0),
+            log10_counts: (0..count)
+                .map(|k| gatk_engine::natural_log_utils::java_math_log10(k as f64))
+                .collect(),
             values: vec![0.0; 512 * count],
             filled: vec![false; 512],
         }
@@ -659,12 +668,13 @@ fn indel_likelihoods(ploidy: usize, informative: usize) -> Vec<f64> {
     }
     let no_indel = qual_to_prob_log10(INDEL_QUAL);
     let indel = f64::from(INDEL_QUAL) / -10.0;
-    let denominator = -jmath::math::log10(ploidy as f64);
+    let denominator = -gatk_engine::natural_log_utils::java_math_log10(ploidy as f64);
     let n = informative as f64;
     likelihoods[0] = n * no_indel;
     for (alt_count, slot) in likelihoods.iter_mut().enumerate().skip(1) {
-        let reference = no_indel + jmath::math::log10((ploidy - alt_count) as f64);
-        let alternate = indel + jmath::math::log10(alt_count as f64);
+        let reference =
+            no_indel + gatk_engine::natural_log_utils::java_math_log10((ploidy - alt_count) as f64);
+        let alternate = indel + gatk_engine::natural_log_utils::java_math_log10(alt_count as f64);
         *slot = n * (approximate_log10_sum_log10(reference, alternate) + denominator);
     }
     likelihoods

@@ -224,8 +224,8 @@ fn within_one_ulp(x: f64, y: f64) -> bool {
     (order(x) - order(y)).abs() <= 1
 }
 
-/// `Math.log10`, correctly rounded as the JVM's is: the platform's can be an ulp away, which a
-/// sum of a read's flows carries into its likelihood.
+/// `Math.log10`, fdlibm as on arm64 Java (htsjdk-rs decision 0052): the platform's can be an ulp
+/// away, which a sum of a read's flows carries into its likelihood.
 ///
 /// Remembered by the input's bits, which is exact because the function is: a read's flow
 /// probabilities are few distinct values, and every haplotype and every shift took the logarithm
@@ -240,14 +240,14 @@ fn log10(value: f64) -> f64 {
             std::cell::RefCell::new(vec![(f64::NAN.to_bits() ^ 1, 0.0); SLOTS]);
     }
     if value.is_nan() {
-        return jmath::math::log10(value);
+        return gatk_engine::natural_log_utils::java_math_log10(value);
     }
     let bits = value.to_bits();
     let slot = (bits ^ (bits >> 29) ^ (bits >> 47)) as usize % SLOTS;
     CACHE.with_borrow_mut(|cache| {
         let entry = &mut cache[slot];
         if entry.0 != bits {
-            *entry = (bits, jmath::math::log10(value));
+            *entry = (bits, gatk_engine::natural_log_utils::java_math_log10(value));
         }
         entry.1
     })
@@ -392,7 +392,7 @@ mod tests {
         for value in inputs.iter().chain(inputs.iter()) {
             assert_eq!(
                 super::log10(*value).to_bits(),
-                jmath::math::log10(*value).to_bits(),
+                gatk_engine::natural_log_utils::java_math_log10(*value).to_bits(),
                 "{value:e}"
             );
         }

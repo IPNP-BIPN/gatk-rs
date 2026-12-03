@@ -187,8 +187,11 @@ impl RangeLayout {
             return keys.filter(|_| random.next_double() <= fraction).collect();
         }
         // `GapSampling`: drop a geometric count of keys, keep one, draw again.
-        let lnq = crate::sv_breakpoints::strict_log1p(-fraction);
-        let mut gap = || (jmath::math::log(random.next_double().max(5e-11)) / lnq) as i32;
+        let lnq = jmath::strict_math::log1p(-fraction);
+        let mut gap = || {
+            (gatk_engine::natural_log_utils::java_math_log(random.next_double().max(5e-11)) / lnq)
+                as i32
+        };
         let mut dropping = gap();
         let mut kept = Vec::new();
         for key in keys {

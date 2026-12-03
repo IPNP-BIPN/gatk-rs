@@ -1239,7 +1239,8 @@ fn prepare_region(
         let alt_pseudocount = if arguments.min_af == 0.0 {
             1.0
         } else {
-            1.0 - std::f64::consts::LN_2 / jmath::math::log(arguments.min_af)
+            1.0 - std::f64::consts::LN_2
+                / gatk_engine::natural_log_utils::java_math_log(arguments.min_af)
         };
         let filtered = crate::allele_filtering::filter_alleles(
             &likelihoods,
@@ -1482,7 +1483,8 @@ fn call_mutations(
     let alt_pseudocount = if arguments.min_af == 0.0 {
         1.0
     } else {
-        1.0 - std::f64::consts::LN_2 / jmath::math::log(arguments.min_af)
+        1.0 - std::f64::consts::LN_2
+            / gatk_engine::natural_log_utils::java_math_log(arguments.min_af)
     };
 
     let mut potential: Vec<Event> = Vec::new();
@@ -1611,7 +1613,8 @@ fn call_mutations(
         );
         vc.stop = i64::from(merged.end);
         // `MathUtils.logToLog10`: `ln * LOG10_E`, which is not always `ln / ln(10)` in the last bit.
-        let log10 = |x: f64| x * jmath::math::log10(std::f64::consts::E);
+        let log10 =
+            |x: f64| x * gatk_engine::natural_log_utils::java_math_log10(std::f64::consts::E);
         let doubles =
             |values: Vec<f64>| Value::List(values.into_iter().map(Value::Double).collect());
         // `getNegativeLogPopulationAFAnnotation`, from `featureContext.getValues(germline, loc)`:
@@ -1628,7 +1631,7 @@ fn call_mutations(
             doubles(
                 frequencies
                     .into_iter()
-                    .map(|f| -jmath::math::log10(f))
+                    .map(|f| -gatk_engine::natural_log_utils::java_math_log10(f))
                     .collect(),
             ),
         ));
@@ -1895,7 +1898,7 @@ pub(crate) fn log_evidence(matrix: &Matrix, prior: &[f64]) -> Result<f64, Mutect
                 if x < 1e-8 {
                     0.0
                 } else {
-                    x * jmath::math::log(x)
+                    x * gatk_engine::natural_log_utils::java_math_log(x)
                 }
             })
             .fold(0.0, |acc, v| acc + v);

@@ -383,7 +383,7 @@ fn changepoint_candidates(
 /// `calculateChangepointPenalty`: `A * C + B * C * log(N / (C + EPSILON))`.
 ///
 /// The epsilon keeps the logarithm finite at zero changepoints, where the whole term is multiplied
-/// by zero anyway. `Math.log` is correctly rounded, which is what [`jmath::math::log`] implements.
+/// by zero anyway. `Math.log` is [`crate::natural_log_utils::java_math_log`], fdlibm (htsjdk-rs decision 0052).
 fn changepoint_penalty(
     num_changepoints: usize,
     linear_factor: f64,
@@ -393,7 +393,9 @@ fn changepoint_penalty(
     linear_factor * num_changepoints as f64
         + log_linear_factor
             * num_changepoints as f64
-            * jmath::math::log(num_data as f64 / (num_changepoints as f64 + EPSILON))
+            * crate::natural_log_utils::java_math_log(
+                num_data as f64 / (num_changepoints as f64 + EPSILON),
+            )
 }
 
 /// One segment during backward selection.

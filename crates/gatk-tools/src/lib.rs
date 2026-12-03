@@ -219,6 +219,7 @@ pub mod shift_fasta;
 pub mod site_depth_to_baf;
 pub mod sort_vcf;
 pub mod spark_metrics;
+pub mod spark_range_partitioner;
 pub mod spark_sampler;
 pub mod split_cram;
 pub mod split_intervals;

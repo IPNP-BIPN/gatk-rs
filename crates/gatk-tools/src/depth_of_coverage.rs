@@ -415,7 +415,8 @@ pub fn check_base_quality(argument: &str, value: i64) -> Result<(), CoverageErro
 pub fn bin_endpoints(start: i32, stop: i32, bins: i32) -> Vec<i32> {
     let mut ends = vec![0; bins as usize + 1];
     ends[0] = start;
-    let scale = jmath::math::log10(f64::from(stop - start)) / f64::from(bins);
+    let scale =
+        gatk_engine::natural_log_utils::java_math_log10(f64::from(stop - start)) / f64::from(bins);
     for b in 1..bins as usize {
         let mut left =
             start + gatk_engine::math_utils::pow10((b as f64 - 1.0) * scale).floor() as i32;

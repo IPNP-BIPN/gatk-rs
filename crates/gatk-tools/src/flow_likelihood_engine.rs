@@ -339,9 +339,10 @@ pub fn log10_min_true_likelihood(
     filling_value: f64,
     cap: bool,
 ) -> f64 {
-    let log10_error_rate = jmath::math::log10(expected_error_rate);
+    let log10_error_rate = gatk_engine::natural_log_utils::java_math_log10(expected_error_rate);
     let large_event_error_rate = filling_value.max(0.000001);
-    let log10_catastrophic = jmath::math::log10(large_event_error_rate);
+    let log10_catastrophic =
+        gatk_engine::natural_log_utils::java_math_log10(large_event_error_rate);
     let errors = (length as f64 * expected_error_rate).ceil();
     let catastrophic = (length as f64 * large_event_error_rate).ceil();
     let (errors, catastrophic) = if cap {
@@ -540,7 +541,8 @@ impl FlowHmmEngine {
         let floor = |length: usize| {
             let errors = 3.0f64.max((length as f64 * expected).ceil());
             let catastrophic = 2.0f64.max((length as f64 * 0.001).ceil());
-            errors * jmath::math::log10(expected) + catastrophic * jmath::math::log10(0.001)
+            errors * gatk_engine::natural_log_utils::java_math_log10(expected)
+                + catastrophic * gatk_engine::natural_log_utils::java_math_log10(0.001)
         };
         result
             .filter_poorly_modeled_evidence(|_, _, read: &BamRecord| {
@@ -776,5 +778,5 @@ fn flow_pair_hmm(
     for j in 1..hap_len {
         total += matches[end][j] + insertions[end][j];
     }
-    jmath::math::log10(total) - initial_condition_log10()
+    gatk_engine::natural_log_utils::java_math_log10(total) - initial_condition_log10()
 }
