@@ -31,7 +31,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | AnnotateIntervals | gatk-rs | oracle-backed | 8 suite | 0 suite | 19/19 (100.0%) | 2 | 2268 probes (+54), 0/11 diverge | 4 | 0 | none | tests |
 | AnnotateVcfWithBamDepth | gatk-rs | oracle-backed | 54 suite | 0 suite | 23/23 (100.0%) | 2 | 2535 probes (+5), 0/11 diverge | 6 | 0 | none | tests |
 | AnnotateVcfWithExpectedAlleleFraction | gatk-rs | oracle-backed | 30 suite | 0 suite | 23/23 (100.0%) | 2 | 2436 probes (+2), 0/13 diverge | 4 | 2 | none | tests, held-out |
-| ApplyBQSR | gatk-rs | oracle-backed | 36306 suite | 0 suite | 21/21 (100.0%) | 2 | 3123 probes (+8), 0/12 diverge | 6 | 0 | none | tests, t=3 |
+| ApplyBQSR | gatk-rs | oracle-backed | 36306 suite | 0 suite | 21/21 (100.0%) | 2 | 3123 probes (+8), 0/12 diverge | 9 | 0 | none | tests, t=3 |
 | ApplyBQSRSpark | gatk-rs | oracle-backed | 5 | 3 | 20/20 (100.0%) | 2 | 3051 probes (+7), 0/12 diverge | 6 | 1 | none | tests, held-out |
 | ApplyVQSR | gatk-rs | oracle-backed | 395 suite | 0 suite | 25/25 (100.0%) | 2 | 2638 probes (+13), 0/17 diverge | 7 | 7 | none | tests, held-out, t=3 |
 | BQSRPipelineSpark | gatk-rs | oracle-backed | 5 | 3 | 23/23 (100.0%) | 2 | 4150 probes (+0), 0/14 diverge | 8 | 1 | none | tests, held-out |
@@ -235,7 +235,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | MergeVcfs | gatk-rs | oracle-backed | 38 suite | 0 suite | 27/27 (100.0%) | 2 | not measured | 8 | 0 | none | tests, fuzzer |
 | MethylationTypeCaller | gatk-rs | oracle-backed | 74 suite | 0 suite | 21/21 (100.0%) | 2 | 2711 probes (+42), 0/12 diverge | 6 | 0 | none | tests |
 | ModelSegments | gatk-rs | oracle-backed | 21 suite | 0 suite | 19/19 (100.0%) | 2 | 3526 probes (+1), 0/15 diverge | 6 | 0 | none | tests |
-| Mutect2 | gatk-rs | oracle-backed | 617 suite | 76 suite | 40/40 (100.0%) | 2 | 14428 probes (+0), 0/26 diverge | 13 | 0 | none; limit [identity-hashes](#identity-hashes) | tests, t=3 |
+| Mutect2 | gatk-rs | oracle-backed | 621 suite | 76 suite | 40/40 (100.0%) | 2 | 14428 probes (+0), 0/26 diverge | 13 | 0 | none; limit [identity-hashes](#identity-hashes) | tests, t=3 |
 | NVScoreVariants | gatk-rs | oracle-backed | 1373 suite | 0 suite | 10/10 (100.0%) | 2 | 962 probes (+2), 0/4 diverge | 4 | 0 | none; limit [nvscorevariants-bits](#nvscorevariants-bits) | tests |
 | NonNFastaSize | picard-rs | oracle-backed | not vendored | not vendored | 7/7 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
 | NormalizeFasta | picard-rs | oracle-backed | not vendored | not vendored | 8/8 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
@@ -310,7 +310,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | SvDiscoverFromLocalAssemblyContigAlignmentsSpark | gatk-rs | oracle-backed | 161 | 88 | 17/17 (100.0%) | 2 | 5831 probes (+5), 0/9 diverge | 6 | 5 | none | tests, held-out |
 | TagGermlineEvents | gatk-rs | oracle-backed | 15 suite | 0 suite | 17/17 (100.0%) | 2 | 2085 probes (+5), 0/8 diverge | 6 | 8 | none | tests, held-out |
 | TrainVariantAnnotationsModel | gatk-rs | oracle-backed | 131 suite | 10 suite | 11/11 (100.0%) | 2 | 1224 probes (+1), 0/10 diverge | 5 | 0 | none; limit [hdf5-clock](#hdf5-clock) | tests |
-| TransferReadTags | gatk-rs | oracle-backed | 65 suite | 0 suite | 19/19 (100.0%) | 2 | 1947 probes (+2), 0/10 diverge | 3 | 1 | none | tests, held-out |
+| TransferReadTags | gatk-rs | oracle-backed | 65 suite | 0 suite | 19/19 (100.0%) | 2 | 1947 probes (+2), 0/10 diverge | 5 | 1 | none | tests, held-out |
 | UmiAwareMarkDuplicatesWithMateCigar | picard-rs | oracle-backed | not vendored | not vendored | 26/26 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
 | UnmarkDuplicates | gatk-rs | oracle-backed | 49 suite | 0 suite | 19/19 (100.0%) | 2 | 2171 probes (+0), 0/8 diverge | 4 | 0 | none | tests |
 | UpdateVCFSequenceDictionary | gatk-rs | oracle-backed | 71 suite | 0 suite | 24/24 (100.0%) | 2 | 2247 probes (+0), 0/9 diverge | 4 | 3 | none | tests, held-out |
@@ -512,7 +512,7 @@ The other half of the chain: --mixing-fractions takes the table CalculateMixingF
 
 Suites: `apply-bqsr`, `tool-argument-declarations`, `tool-argument-enums`.
 
-Inputs: `reads.bai`, `reads.bam`, `reads2.bai`, `reads2.bam`, `recal.table`, `recal2.table`.
+Inputs: `reads.bai`, `reads.bam`, `reads.cram`, `reads.cram.bai`, `reads.sam`, `reads2.bai`, `reads2.bam`, `recal.table`, `recal2.table`.
 
 Held out: none.
 
@@ -820,7 +820,7 @@ Inputs: `indexed.vcf`, `matching.dict`, `pairs.bai`, `pairs.bam`, `regions.bed`.
 
 Held out: `--exclude-intervals`, `--intervals`.
 
-pairs.bam, whose reads are PAIRED: the discordant-pair and split-read evidence both need a mate, and the corpus's plain reads.bam has none. Every output name carries the extension its writer tests for, and ONE of them carries a name that does not: each of the four writers refuses a file it could not read back, before the traversal, and `--sd-file` is where that refusal is measured. Giving every argument a bad value would have refused every row; giving none would have measured none. Every accepted name is plain `.txt`, so the claim excludes block-compressed (`.txt.gz`) and `.bci` outputs: the port refuses both as its own limitation, and no row measures them. --site-depth-locs-vcf carries the corpus's indexed VCF, whose records are biallelic SNVs: the site-depth walk keeps those and steps past everything else. --depth-evidence-intervals carries the corpus's BED, because the depth counts are per interval and an interval file with no intervals is its own refusal. --site-depth-min-mapq and --depth-evidence-min-mapq carry their two different defaults and a value above them: the three floors are what let one read be counted for depth and not for site depth. --sequence-dictionary is pinned to the one that AGREES with the reads. The site-depth writer asserts that the dictionary it was given and the BAM's are the same object, and the corpus's other dictionary makes that an AssertionError rather than a user error.
+pairs.bam, whose reads are PAIRED: the discordant-pair and split-read evidence both need a mate, and the corpus's plain reads.bam has none. Every output name carries the extension its writer tests for, and ONE of them carries a name that does not: each of the four writers refuses a file it could not read back, before the traversal, and `--sd-file` is where that refusal is measured. Giving every argument a bad value would have refused every row; giving none would have measured none. Every accepted name is plain `.txt`, so the claim excludes block-compressed (`.txt.gz`) and `.bci` outputs. The port writes both (BGZF with a `.tbi`, and the BCI container), and they were measured content-equal to GATK on chr20 outside this array, but no row here measures them: adding those values would reshape the array and its measurement. --site-depth-locs-vcf carries the corpus's indexed VCF, whose records are biallelic SNVs: the site-depth walk keeps those and steps past everything else. --depth-evidence-intervals carries the corpus's BED, because the depth counts are per interval and an interval file with no intervals is its own refusal. --site-depth-min-mapq and --depth-evidence-min-mapq carry their two different defaults and a value above them: the three floors are what let one read be counted for depth and not for site depth. --sequence-dictionary is pinned to the one that AGREES with the reads. The site-depth writer asserts that the dictionary it was given and the BAM's are the same object, and the corpus's other dictionary makes that an AssertionError rather than a user error.
 
 ### CombineGVCFs
 
@@ -2276,7 +2276,7 @@ The reference runs in the Broad's image, whose python gets it past the import, a
 
 Suites: `transfer-read-tags`.
 
-Inputs: `qname.bam`, `reads.bam`, `umi.bam`.
+Inputs: `qname.bam`, `reads.bam`, `reads.cram`, `reads.sam`, `umi.bam`.
 
 Held out: `--read-index`.
 
