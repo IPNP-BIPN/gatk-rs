@@ -104,6 +104,8 @@ pub enum RegionError {
     Clip(ClipError),
 }
 
+/// Each refusal as the reference reports it: the class the runner prints in front of the message,
+/// and the message itself, word for word.
 impl RegionError {
     /// The Java class the reference throws, as the dump prints it.
     pub fn class(&self) -> &'static str {
@@ -248,6 +250,8 @@ impl AssemblyRegion {
         padding: i32,
         header: &SamHeader,
     ) -> Result<AssemblyRegion, RegionError> {
+        // `header.getSequence(contig)` is looked up first: an active span on a contig the
+        // dictionary lacks is a `UserException`, before any padding is applied.
         let Some(length) = contig_length(header, &active_span.contig) else {
             return Err(RegionError::MissingContig {
                 contig: active_span.contig.clone(),
@@ -347,6 +351,9 @@ impl AssemblyRegion {
     }
 
     /// The region's spans and flags without its reads, for a holder that reads only those.
+    ///
+    /// The port's own, with no Java counterpart: the reference shares the one object, where here a
+    /// copy that carries no reads costs nothing to hand on.
     pub fn without_reads(&self) -> AssemblyRegion {
         AssemblyRegion {
             active_span: self.active_span.clone(),
@@ -442,6 +449,10 @@ impl AssemblyRegion {
         if padding < 0 {
             return Err(RegionError::NegativePadding);
         }
+        // `expandWithinContig(padding, dictionary)`. The reference refuses a contig the
+        // dictionary lacks (`Contig .. not found in provided dictionary`); here it is taken as
+        // having no end. The trimmer only asks for flanks of the region's own span, whose contig
+        // `with_padding` found, and the intersection below keeps the result inside the region.
         let length = contig_length(header, &span.contig).unwrap_or(i32::MAX);
         let Some(padded) = span.expand_within_contig(padding, length) else {
             return Err(RegionError::NullPaddedSpan);
@@ -495,6 +506,8 @@ impl AssemblyRegion {
 
         let mut result = AssemblyRegion::new(new_active, new_padded.clone(), self.is_active)?;
 
+        // `ReadClipper.hardClipToRegion` on each read in turn: a clipping refusal ends the trim
+        // with nothing returned, as the exception leaves the stream.
         let mut trimmed: Vec<BamRecord> = Vec::new();
         for record in &self.reads {
             let clipped = clipping::hard_clip_to_region(
@@ -565,6 +578,7 @@ fn validate_addition(
         });
     }
 
+    // `if (!readsToUse.isEmpty())`: the order checks need a last read to compare with.
     if let Some(last) = collection.last() {
         if contig_name(last, header) != contig {
             return Err(RegionError::ReadOnDifferentContig {

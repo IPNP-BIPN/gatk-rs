@@ -74,8 +74,14 @@ pub fn is_base_inside_adaptor(read: &BamRecord, position: i32) -> bool {
 
 /// [`is_base_inside_adaptor`]'s two guards and boundary, once per read: the boundary and the
 /// strand, or `None` when no base of the read is inside an adaptor.
+///
+/// **Why**: the pileup asks `isBaseInsideAdaptor` once per read per locus, and both guards and the
+/// boundary depend only on the read. Computing them when the read enters the pileup leaves the
+/// per-locus test one comparison, with the same answer at every position.
 pub fn adaptor_of(read: &BamRecord) -> Option<(i32, bool)> {
+    // `?` answers `None` at once for `CANNOT_COMPUTE_ADAPTOR_BOUNDARY`, the first guard.
     let boundary = read_utils::adaptor_boundary(read)?;
+    // The second guard, `getFragmentLength() > DEFAULT_ADAPTOR_SIZE` on the signed `TLEN`.
     if read.inferred_insert_size > DEFAULT_ADAPTOR_SIZE {
         return None;
     }
@@ -200,6 +206,9 @@ impl<'a, 'h> Contexts<'a, 'h> {
 
     /// Hands a context's element list back to be filled for a later locus: a caller that drops each
     /// context before taking the next saves an allocation per locus.
+    ///
+    /// The port's own, with no counterpart in `LocusIteratorByState`: it changes where a pileup's
+    /// memory comes from, never what the next context holds.
     pub fn recycle(&mut self, context: AlignmentContext<'a>) {
         let mut elements = context.pileup.elements;
         elements.clear();
@@ -228,6 +237,9 @@ impl<'a, 'h> Contexts<'a, 'h> {
                 .first()
                 .map(|state| (state.read.reference_index, state.machine.genome_position()));
 
+            // The element list: a recycled one if the caller handed one back, cleared, and
+            // sized for every read state in the window, which is the most this locus can hold.
+            // `std::mem::take` moves the spare out and leaves an empty list in its place.
             let capacity = states.by_sample.iter().map(|s| s.states.len()).sum();
             let mut elements = std::mem::take(&mut self.spare);
             elements.clear();
@@ -241,6 +253,8 @@ impl<'a, 'h> Contexts<'a, 'h> {
                     }
                     // A state exists, so `location` is `Some`; the `0` is never used.
                     let position = location.map(|(_, p)| p).unwrap_or(0);
+                    // `isBaseInsideAdaptor(read, position)`, from the guards and boundary
+                    // [`adaptor_of`] computed when the read entered: `None` is never inside.
                     let inside = state.adaptor.is_some_and(|(boundary, reverse)| {
                         if reverse {
                             position <= boundary
@@ -268,11 +282,16 @@ impl<'a, 'h> Contexts<'a, 'h> {
             // offsets and location have been read.
             states.update_read_states()?;
 
+            // An empty locus is skipped, as `lazyLoadNextAlignmentContext` loops until one has
+            // elements; its list is kept for the next locus rather than dropped.
             if elements.is_empty() {
                 self.spare = elements;
             } else {
                 // `.expect(..)` unwraps the `Option`, panicking with that text if it were `None`.
                 let (reference_index, position) = location.expect("elements imply a location");
+                // The contig's name, looked up once per contig and then shared: `Arc<str>` is a
+                // reference-counted string, so `.clone()` copies a pointer, not the name. An
+                // index the dictionary lacks gives `""` here.
                 let contig = match &self.contig {
                     Some((index, name)) if *index == reference_index => name.clone(),
                     _ => {
@@ -286,6 +305,8 @@ impl<'a, 'h> Contexts<'a, 'h> {
                     }
                 };
                 let pileup = ReadPileup::shared(contig.clone(), position, elements);
+                // The context's own `String` name: the one handed back with a recycled context
+                // when it is the same contig, else a fresh copy. Either way the same text.
                 let name = if *self.spare_contig == *contig {
                     std::mem::take(&mut self.spare_contig)
                 } else {

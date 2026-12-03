@@ -113,12 +113,15 @@ impl SlippageError {
     }
 }
 
+/// Lets `?` pass an `AD` shorter than the alleles up as this filter's error: the reference's
+/// `ArrayIndexOutOfBoundsException` escapes the filter uncaught.
 impl From<AlleleDepthTooShort> for SlippageError {
     fn from(error: AlleleDepthTooShort) -> Self {
         SlippageError::AlleleDepth(error)
     }
 }
 
+/// Lets `?` pass a `logSumExp` over a non-finite sum up unchanged, as the Java exception is.
 impl From<NonFiniteSum> for SlippageError {
     fn from(error: NonFiniteSum) -> Self {
         SlippageError::NonFiniteSum(error)
@@ -161,6 +164,8 @@ pub fn slippage_error_probabilities<T>(
         return Ok(vec![round_finite_precision_errors(0.0); alternate_count]);
     };
 
+    // One probability for the site, copied to every alternate allele by the base class after
+    // `roundFinitePrecisionErrors`, which is why the vector holds one number repeated.
     let probability = calculate_error_probability(
         model,
         repeats_per_allele,

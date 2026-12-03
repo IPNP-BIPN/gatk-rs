@@ -1,5 +1,12 @@
 //! A `gendb://` workspace as the driving variants of `GenotypeGVCFs`, `GnarlyGenotyper` and
-//! `SelectVariants`: `FeatureDataSource.getGenomicsDBFeatureReader` with the VCF codec.
+//! `SelectVariants`: `FeatureDataSource.getGenomicsDBFeatureReader` with the VCF codec, or with
+//! `BCF2Codec` under `--genomicsdb-use-bcf-codec`, whose records are re-encoded as that codec
+//! decodes them.
+//!
+//! Two forms of the same startup: [`genomicsdb_startup`] runs every query before the traversal
+//! and hands back the whole text, and [`genomicsdb_startup_streamed`] runs them on a thread of
+//! their own while the traversal reads, so the workspace's records are never all in memory. The
+//! text the traversal reads is the same either way.
 //!
 //! The text the native query streams is [`gatk_tools::genomicsdb_query`]'s; what is here is the
 //! startup around it, in `GATKTool.onStartup`'s order (the reference, then the reader, then the
@@ -14,7 +21,11 @@
 //! - `|what: String| ...` is a closure, Java's lambda; one declared `let mut` may change what
 //!   it captured (here, the reference reader it reads bases through);
 //! - `x.max(0) as u32` clamps at zero and then converts; `as` never fails, so the clamp is what
-//!   keeps a negative count from wrapping to a huge unsigned one.
+//!   keeps a negative count from wrapping to a huge unsigned one;
+//! - `std::sync::mpsc::sync_channel(n)` is a queue between two threads that holds at most `n`
+//!   messages, Java's `ArrayBlockingQueue`: a sender blocks while it is full, and a receiver
+//!   whose sender is gone gets an error instead of waiting forever;
+//! - `std::thread::spawn(move || ...)` starts a thread that owns what the closure captured.
 use super::*;
 use gatk_tools::genomicsdb_query::{ExportOptions, Workspace};
 
@@ -86,6 +97,8 @@ fn export_options(parser: &Parser, tool: &str) -> Result<ExportOptions, Thrown> 
     } else {
         (max_alternate_alleles, max_genotype_count)
     };
+    // The non-ref allele is one of GenomicsDB's alternates, so it must hold one more than the
+    // genotyper may keep.
     if max_diploid - 1 < checked_alternates {
         return Err(bad_input(
             "GenomicsDB max alternate alleles (genomicsdb-max-alternate-alleles) must be at least \
@@ -98,12 +111,17 @@ fn export_options(parser: &Parser, tool: &str) -> Result<ExportOptions, Thrown> 
         produce_gt,
         max_diploid_alt_alleles: max_diploid.max(0) as u32,
         max_genotype_count: max_genotype_count.max(0) as u32,
+        // Every line kept until a streamed reader says otherwise (see [`PlainDecision`]).
         drop_plain_reference_blocks: None,
     })
 }
 
 /// Whether the streamed query drops plain reference block lines, and for how many samples: the
 /// reader says so once, before it reads; a reader that never does keeps every line.
+///
+/// GenotypeGVCFs answers it once it knows whether a plain reference block can change any output
+/// (`plain_reference_blocks_are_inert`): when it cannot, the query need not write those lines at
+/// all. The answer changes what is read, never what is written.
 pub(super) type PlainDecision = std::sync::mpsc::SyncSender<Option<usize>>;
 
 /// A variant walker's startup over a GenomicsDB workspace: the header and dictionary the reader
@@ -121,8 +139,10 @@ pub(super) fn genomicsdb_startup(
         mut source,
         bcf,
     } = genomicsdb_open(parser, tool, input)?;
+    // The reference bases the export fills each record's REF from.
     let mut bases = ReferenceBases(&mut source);
     let mut records = String::new();
+    // Every query into one string. The flush does nothing, so the text stays in `records`.
     query_all(
         &workspace,
         traversal.as_deref(),
@@ -132,6 +152,8 @@ pub(super) fn genomicsdb_startup(
         &mut |_| Ok(()),
     )
     .map_err(limitation)?;
+    // The records after the header text the walker's startup already holds; through the BCF
+    // codec they are first re-encoded as it decodes them.
     match bcf {
         Some(header) => start
             .text
@@ -166,13 +188,23 @@ pub(super) fn genomicsdb_startup_streamed(
         source,
         bcf,
     } = genomicsdb_open(parser, tool, input)?;
+    // The reference reader stays on this thread: the query thread opens its own from the same
+    // path, so the two never share one. The open above has already checked that it opens.
     drop(source);
     let reference = argument(parser, "reference").expect("a reference, checked at the open");
+    // So far `start.text` is the header alone; the reader needs its length to know where the
+    // records begin.
     let header_lines = start.text.lines().count();
+    // Text to the reader, at most four flushes ahead of it: the query waits rather than fill
+    // memory faster than the traversal reads.
     let (sender, receiver) = std::sync::mpsc::sync_channel::<Message>(4);
+    // The one answer the caller gives before the first record is read.
     let (decide, decision) = std::sync::mpsc::sync_channel::<Option<usize>>(1);
     std::thread::spawn(move || {
+        // A caller that drops `decide` without answering keeps every line: `recv` errs, and
+        // `.ok().flatten()` makes that `None`.
         options.drop_plain_reference_blocks = decision.recv().ok().flatten();
+        // The queries, as a closure so that every failure lands in one `Result` below.
         let run = || -> Result<(), String> {
             let mut source =
                 gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference))
@@ -185,6 +217,8 @@ pub(super) fn genomicsdb_startup_streamed(
                 &options,
                 &mut bases,
                 &mut records,
+                // The flush: take what the export has written so far, leave it an empty buffer
+                // of the same size to go on with, and send the taken text to the reader.
                 &mut |text| {
                     let capacity = text.capacity();
                     let taken = std::mem::replace(text, String::with_capacity(capacity));
@@ -195,23 +229,29 @@ pub(super) fn genomicsdb_startup_streamed(
                         }
                         None => taken,
                     };
+                    // A send fails only when the reader is gone, which ends the query.
                     sender
                         .send(Message::Text(taken))
                         .map_err(|_| "the reader of the query stopped.".to_string())
                 },
             )
         };
+        // The last message says how the query ended. `let _ =` ignores a reader already gone,
+        // which has nothing left to tell.
         let _ = sender.send(match run() {
             Ok(()) => Message::Done,
             Err(reason) => Message::Refused(reason),
         });
     });
+    // The reader starts with nothing to read; its first `fill_buf` waits for the first flush.
     let reader = QueryReader {
         receiver,
         text: Vec::new(),
         at: 0,
         done: false,
     };
+    // `true`: the text is UTF-8 or refused, as for a block-compressed file, since the export
+    // writes only UTF-8.
     Ok((
         start,
         (
@@ -224,21 +264,30 @@ pub(super) fn genomicsdb_startup_streamed(
 
 /// What the query thread hands the reader.
 enum Message {
+    /// Whole records, in query order, to be read before the next message.
     Text(String),
+    /// The query failed; the reason becomes the reader's read error at this point in the text.
     Refused(String),
+    /// Every query finished; the text ends here.
     Done,
 }
 
 /// The query's text as it is made. A thread that ends without saying it is done is an error, not
 /// the end of the records.
 struct QueryReader {
+    /// The query thread's messages, in the order it sent them.
     receiver: std::sync::mpsc::Receiver<Message>,
+    /// The text being read, the last `Message::Text`.
     text: Vec<u8>,
+    /// How much of `text` has been read.
     at: usize,
+    /// `Message::Done` has arrived: once `text` is read, the reader is at its end.
     done: bool,
 }
 
 impl std::io::Read for QueryReader {
+    // `read` in terms of the buffered pair below: copy what is available, at most `buf`'s
+    // length, and mark it read. A count of 0 is the end of the text, as `Read` requires.
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let available = std::io::BufRead::fill_buf(self)?;
         let count = available.len().min(buf.len());
@@ -249,6 +298,8 @@ impl std::io::Read for QueryReader {
 }
 
 impl std::io::BufRead for QueryReader {
+    // The unread rest of the current text, waiting for the next message when it is used up.
+    // A `while`, because a `Text` may be empty and must not read as the end.
     fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
         while self.at == self.text.len() && !self.done {
             match self.receiver.recv() {
@@ -258,6 +309,7 @@ impl std::io::BufRead for QueryReader {
                 }
                 Ok(Message::Done) => self.done = true,
                 Ok(Message::Refused(reason)) => return Err(std::io::Error::other(reason)),
+                // The sender is gone without `Done` or `Refused`: the thread panicked.
                 Err(_) => {
                     return Err(std::io::Error::other(
                         "the GenomicsDB query ended without finishing.",
@@ -273,6 +325,7 @@ impl std::io::BufRead for QueryReader {
     }
 }
 
+/// The port's own refusal, for a workspace this reader does not handle; never GATK's text.
 fn limitation(what: String) -> Thrown {
     Thrown::non_user(
         PORT_LIMITATION,
@@ -321,6 +374,8 @@ fn query_all(
         // clipped to it.
         Some(list) => {
             for interval in list {
+                // `as i64` widens the interval's coordinates to the arrays' type; it cannot lose
+                // a value.
                 let (begin, end) = (interval.start as i64, interval.end as i64);
                 for array in workspace.arrays().iter().filter(|array| {
                     array.contig == interval.contig && begin <= array.end && end >= array.start
@@ -341,6 +396,9 @@ fn query_all(
     Ok(())
 }
 
+/// Everything both startups do before the first query, in `onStartup`'s order: the URI, the
+/// reference's dictionary, the export options, the reference argument, the workspace and its
+/// header, the walker's validation, the traversal intervals, and last the reference reader.
 fn genomicsdb_open(parser: &Parser, tool: &str, input: String) -> Result<Opened, Thrown> {
     // The caller only routes a `gendb` input here, so the URI parses; `expect` panics otherwise.
     let path = genomicsdb_path(&input).expect("a GenomicsDB URI");
@@ -376,6 +434,7 @@ fn genomicsdb_open(parser: &Parser, tool: &str, input: String) -> Result<Opened,
     }
     let workspace = Workspace::open(std::path::Path::new(&directory)).map_err(limitation)?;
     let header = workspace.header().map_err(limitation)?;
+    // `then` makes `Some(header)` only when the flag is set: the header text to re-encode by.
     let bcf = flag(parser, "genomicsdb-use-bcf-codec").then(|| header.clone());
     let dictionary = vcf_dictionary(&header);
     let start = variant_walker_validation(
@@ -429,15 +488,18 @@ mod tests {
 
     #[test]
     fn genomicsdb_uris_resolve_as_ioutils_does() {
+        // Plain `gendb://`: the rest is the path, relative or absolute.
         assert_eq!(genomicsdb_path("gendb://ws").as_deref(), Some("ws"));
         assert_eq!(
             genomicsdb_path("gendb:///abs/ws").as_deref(),
             Some("/abs/ws")
         );
+        // `gendb.` names a scheme, which is kept on the path.
         assert_eq!(
             genomicsdb_path("gendb.gs://b/ws").as_deref(),
             Some("gs://b/ws")
         );
+        // A period with no scheme, a longer word than `gendb`, and no URI at all: not GenomicsDB.
         assert_eq!(genomicsdb_path("gendb.://ws"), None);
         assert_eq!(genomicsdb_path("gendbx://ws"), None);
         assert_eq!(genomicsdb_path("ws.g.vcf"), None);

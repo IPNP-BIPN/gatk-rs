@@ -96,6 +96,8 @@ pub enum TableError {
     },
 }
 
+/// The refusals as `Main` prints them: `UserException`s, so the run ends at status two with the
+/// decorated message.
 impl TableError {
     /// Both refusals are `UserException.BadInput`.
     pub fn java_class(&self) -> &str {
@@ -132,6 +134,7 @@ pub struct Row {
     pub cells: Vec<Option<String>>,
 }
 
+/// How a row is read out when the tables are written.
 impl Row {
     /// The cell as the table prints it.
     pub fn cell(&self, index: usize) -> &str {
@@ -219,6 +222,7 @@ pub enum Status {
     Subset,
 }
 
+/// `ReferencePair.Status`'s constants, which the analysis prints by their Java names.
 impl Status {
     /// The constant's `name()`.
     pub fn name(&self) -> &'static str {
@@ -244,6 +248,7 @@ pub struct Pair {
     pub analysis: BTreeSet<Status>,
 }
 
+/// The pair as the tool's standard output shows it.
 impl Pair {
     /// `ReferencePair.toString`.
     pub fn rendered(&self) -> String {
@@ -430,7 +435,9 @@ pub fn write_by_sequence_name(
 /// its length. Two rows of different lengths are skipped (the reference logs and moves on).
 pub fn snp_candidates(table: &Table, references: &[Reference]) -> Vec<(String, i64)> {
     let mut candidates = Vec::new();
+    // `getAllSequenceNames`, so the candidates come out in the order the reference writes them.
     for name in sequence_names(references) {
+        // `queryBySequenceName`: every row some reference names this sequence in.
         let rows: Vec<&Row> = table
             .rows
             .iter()
@@ -440,6 +447,9 @@ pub fn snp_candidates(table: &Table, references: &[Reference]) -> Vec<(String, i
                     .any(|cell| cell.as_deref() == Some(name.as_str()))
             })
             .collect();
+        // `rows.size() == 2`: the name under two MD5s, one per reference. A slice pattern
+        // `[first, second]` matches a list of exactly two and names both. Unequal lengths are
+        // the reference's `logger.warn` and `continue`.
         if let [first, second] = rows.as_slice() {
             if first.length == second.length {
                 candidates.push((name, first.length));
@@ -457,6 +467,9 @@ pub fn find_snps_table(
     sequences: &[(String, Vec<u8>, Vec<u8>)],
 ) -> String {
     let mut out = format!("Sequence Name\tPosition\t{first}\t{second}\n");
+    // The reference walks two base iterators side by side with a 1-based `position++`; `zip`
+    // is that walk, and `index + 1` that position. The two sequences have the same length here,
+    // which is what the reference's `ShouldNeverReachHereException` after the loop asserts.
     for (name, ours, theirs) in sequences {
         for (index, (a, b)) in ours.iter().zip(theirs).enumerate() {
             if a != b {

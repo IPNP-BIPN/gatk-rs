@@ -12,9 +12,9 @@ name = "gatk"
 path = "src/main.rs"
 
 [features]
-# mimalloc as the global allocator (see main.rs); on by default, `--no-default-features` builds
-# the binary with the system allocator to measure against it.
-default = ["mimalloc"]
+# mimalloc as the global allocator (see main.rs). Off by default: the binary ships the system
+# allocator (docs/speed/targets.md, entry 7), and `--features mimalloc` builds it with mimalloc to
+# measure against that.
 mimalloc = ["dep:mimalloc"]
 
 [dependencies]
@@ -43,7 +43,7 @@ sha2.workspace = true
 
 # The local shuffle's blocks, compressed as Spark compresses its shuffle files.
 zstd = "0.13"
-# The binary's allocator (see main.rs).
+# The allocator of a `--features mimalloc` build (see main.rs); not linked otherwise.
 mimalloc = { version = "0.1.52", default-features = false, optional = true }
 # HtsgetReader's client: the server is always asked over TLS, and its certificate is checked against
 # the machine's own roots, as the JDK checks it against its own.

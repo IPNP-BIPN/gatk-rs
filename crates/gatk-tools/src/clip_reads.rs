@@ -815,13 +815,19 @@ pub fn clip_reads_to(
     md5: bool,
 ) -> Result<(crate::sam_output::Written, String), crate::sam_output::RewriteError<ClipReadsError>> {
     use crate::sam_output::RewriteError;
+    // The arguments are checked before anything is read, as `onTraversalStart` checks them.
     let cycles = arguments.cycles().map_err(RewriteError::Refusal)?;
     let sequences = arguments.sequences_to_clip();
     let source_header = source.header();
     let traversed = crate::read_walker::traverse_iter(source, &options.intervals, false, filter)
         .map_err(RewriteError::Traversal)?;
+    // The statistics, kept as the reads go by, and the clip's own refusal if one comes: the
+    // writer below sees only a stream of reads, so the refusal waits here to be reported.
     let mut accumulator = ClippingData::new(&sequences);
     let mut refusal = None;
+    // A lazy stream: each read is clipped when the writer asks for it. `filter_map` drops a
+    // read by answering `None` and passes one on as `Some(Ok(read))`; `Some(Err(..))` stops
+    // the writer at that point.
     let clipped = traversed.filter_map(|record| {
         let record = match record {
             Ok(record) => record,
@@ -834,6 +840,7 @@ pub fn clip_reads_to(
         {
             return None;
         }
+        // `clipRead` on one read, with the read's examined bases and what was clipped.
         let clipped = match clip_one(
             &record,
             Some(source_header),
@@ -848,17 +855,22 @@ pub fn clip_reads_to(
                 return Some(Err(ReadsError::Malformed(String::new())));
             }
         };
+        // `accumulate`'s counters: a read shorter than `--min-read-length` after its clip is not
+        // written but still counts, as the Java counts after its length test either way.
         accumulator.n_total_reads += 1;
         accumulator.n_total_bases += clipped.examined_bases as i64;
         if clipped.was_clipped {
             accumulator.n_clipped_reads += 1;
             accumulator.add_data(&clipped.data);
         }
+        // `if (clippedRead.getLength() >= minReadLength) outputBam.addRead(clippedRead)`.
         (clipped.read.read_bases.len() as i32 >= arguments.min_read_length)
             .then_some(Ok(clipped.read))
     });
     let header = header_for_sam_writer(source_header, TOOL_NAME, options);
     let index = options.create_output_bam_index;
+    // A representation that only masks bases writes the reads as they come; one that can move a
+    // read (a soft or hard clip changes its start) is sorted first, as an unpresorted writer is.
     let written = if presorted(arguments.clipping_representation) {
         crate::sam_output::write_bam_file(path, &header, clipped, index, level, deflater, md5)
     } else {
@@ -875,6 +887,8 @@ pub fn clip_reads_to(
             Err(error) => Err(error),
         }
     };
+    // Which error ended the stream: a clip's refusal was replaced by a placeholder above, so a
+    // stream error with a refusal kept is the refusal; without one it is the traversal's own.
     match (written, refusal) {
         (Err(_), Some(error)) => Err(RewriteError::Refusal(error)),
         (Err(error), None) => Err(RewriteError::Traversal(error)),

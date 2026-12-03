@@ -91,6 +91,7 @@ use htsjdk_vcf::header::{HeaderLine, VcfHeader};
 use htsjdk_vcf::variant::{Genotype, Value, VariantContext};
 
 use crate::genotyping_engine::EngineError;
+// A hom-ref base as its values, before any record is built for it: what `submit_site` takes.
 use crate::reference_confidence_model::RefSite;
 
 /// `VCFConstants.MAX_GENOTYPE_QUAL`.
@@ -111,6 +112,7 @@ fn illegal_argument(message: String) -> EngineError {
     }
 }
 
+/// `GATKException.ShouldNeverReachHereException`, a nested class, hence the `$` in its name.
 fn should_never_reach_here(message: String) -> EngineError {
     EngineError::Runtime {
         class:
@@ -120,6 +122,7 @@ fn should_never_reach_here(message: String) -> EngineError {
     }
 }
 
+/// `GATKException`, which the combiner throws for a state its own checks should rule out.
 fn gatk_exception(message: String) -> EngineError {
     EngineError::Runtime {
         class: "org.broadinstitute.hellbender.exceptions.GATKException".to_string(),
@@ -130,9 +133,14 @@ fn gatk_exception(message: String) -> EngineError {
 /// `allele.equals(Allele.NON_REF_ALLELE)`: the symbolic `<NON_REF>`.
 fn is_non_ref(allele: &Allele) -> bool {
     // Compared as bases with one made once, not as a string made for every site.
+    // `OnceLock` is a value set by the first caller and shared by every later one, Java's lazily
+    // initialised `static final`.
     static NON_REF: std::sync::OnceLock<Allele> = std::sync::OnceLock::new();
     let non_ref =
         NON_REF.get_or_init(|| Allele::from_str("<NON_REF>", false).expect("a symbolic allele"));
+    // `Allele.equals` compares the reference flag too. htsjdk refuses a symbolic reference
+    // allele, so once `is_symbolic()` holds neither side can carry the flag, and ignoring it
+    // answers the same.
     allele.is_symbolic() && allele.equals_ignore_ref(non_ref)
 }
 
@@ -435,6 +443,8 @@ impl HomRefBlock {
         };
         Ok(HomRefBlock {
             // What the block's record keeps of it: its INFO and genotypes are the block's own.
+            // `toVariantContext` replaces both (`vcb.attributes(new LinkedHashMap<>(2))` then
+            // `END`, and `vcb.genotypes(genotype)`), so they are not copied only to be dropped.
             starting: VariantContext {
                 contig: starting.contig.clone(),
                 start: starting.start,
@@ -476,6 +486,8 @@ impl HomRefBlock {
     /// if ( !withinBounds(Math.min(genotype.getGQ(), VCFConstants.MAX_GENOTYPE_QUAL))) {
     /// ```
     fn add(&mut self, position: i64, new_end: i64, genotype: &Genotype) -> Result<(), EngineError> {
+        // The genotype read once into the values `add` uses, so that a site with no genotype
+        // object (see [`BlockCombiner::submit_site`]) runs the same code.
         self.add_values(
             position,
             new_end,
@@ -488,6 +500,11 @@ impl HomRefBlock {
     }
 
     /// [`HomRefBlock::add`] from the genotype's values.
+    ///
+    /// `ploidy` is `getPloidy()`, `gq` is `GQ` (absent is `getGQ() == -1`), `pl` and `pps` the
+    /// `PL` and `PP` arrays when present, `dp` the `DP`. Each is used exactly where `add` reads
+    /// that getter, so the checks and their order are the reference's.
+    // Seven arguments, the block's position pair and the five genotype values `add` reads.
     #[allow(clippy::too_many_arguments)]
     fn add_values(
         &mut self,
@@ -544,6 +561,7 @@ impl HomRefBlock {
             }
             (Some(_), None) => {}
         }
+        // `PP`, when the genotype has it: the same element-wise minimum as the `PL`s.
         if let Some(pps) = pps {
             match &mut self.min_pps {
                 None => self.min_pps = Some(pps),
@@ -571,6 +589,7 @@ impl HomRefBlock {
             (None, None) => self.min_gq.min(gq),
         };
         self.end = new_end;
+        // `if (genotype.hasDP()) DPs.add(Math.max(genotype.getDP(), 0))`.
         if let Some(dp) = dp {
             self.dps.push(dp.max(0));
         }
@@ -609,6 +628,8 @@ impl HomRefBlock {
     ///
     /// `gb.GQ(-1)` is a genotype without `GQ` (htsjdk's `hasGQ()` is `getGQ() != -1`), which is
     /// the `then_some` below: `Some(min_gq)` when the condition holds, `None` otherwise.
+    // By value: the block is finished when its record is made, so its starting record, its
+    // reference allele and its minima move into the record rather than being copied.
     fn into_variant_context(self, sample_name: &str, floor_blocks: bool) -> VariantContext {
         let mut vc = self.starting;
         vc.attributes = vec![("END".to_string(), Value::Int(self.end))];
@@ -687,6 +708,9 @@ pub struct BlockCombiner {
 }
 
 impl BlockCombiner {
+    /// `new GVCFBlockCombiner(gqPartitions, floorBlocks)`, with ReblockGVCFs' options when it is
+    /// the writer. Nothing is open and nothing is queued; `nextAvailableStart` starts at its
+    /// "none" value, -1.
     pub fn new(
         partitions: Vec<(i32, i32)>,
         floor_blocks: bool,
@@ -718,9 +742,12 @@ impl BlockCombiner {
     /// Position is not tested here: `submit` has already closed a block the record does not
     /// touch, and `HomRefBlock::add` refuses one that overlaps.
     fn can_merge(&self, g: &Genotype) -> bool {
+        // The three things the test reads of the genotype: its GQ, its ploidy, its PL's length.
         self.can_merge_values(g.gq, g.ploidy(), g.pl.as_ref().map(Vec::len))
     }
 
+    /// [`BlockCombiner::can_merge`] from the genotype's values: `gq` absent is `getGQ() == -1`,
+    /// and `pl_len` absent is `!g.hasPL()`.
     fn can_merge_values(&self, gq: Option<i32>, ploidy: usize, pl_len: Option<usize>) -> bool {
         self.current_block.as_ref().is_some_and(|block| {
             block.within_bounds(gq.unwrap_or(-1).min(MAX_GENOTYPE_QUAL))
@@ -805,8 +832,14 @@ impl BlockCombiner {
                 .add(vc.start, end, g)?;
             Ok(None)
         } else {
+            // `currentBlock != null ? currentBlock.toVariantContext(..) : null`, then the new
+            // block replaces it. `unwrap_or_default` is the empty string for a missing name.
+            // The new block is made first. The reference calls `toVariantContext` first, which
+            // changes nothing, so either way a GQ that fits no band leaves the open block as it
+            // was.
             let block = self.create_new_block(vc, g)?;
             let sample = self.sample_name.as_deref().unwrap_or_default();
+            // `replace` puts the new block in and hands back the old one, if any.
             Ok(self
                 .current_block
                 .replace(block)
@@ -953,10 +986,19 @@ impl BlockCombiner {
     /// [`BlockCombiner::submit`] of the site's record, without building it unless it is written:
     /// `submit`'s hom-ref path and `addHomRefSite`, from the site's values. Reblocking, a ploidy of
     /// zero and a site whose alternate is not `<NON_REF>` take the record's own path.
+    ///
+    /// The site's record is `makeReferenceConfidenceVariantContext`'s: one base, the alleles
+    /// `[ref, <NON_REF>]`, one genotype that is all reference with `GQ`, `PL` and `DP` and no `PP`.
+    /// For such a record `submit` takes the hom-ref path, and every value that path reads is one
+    /// of the site's fields, so this answers what `submit` of the record answers. The test below
+    /// runs both over the same sites and compares the blocks.
     pub fn submit_site(&mut self, site: RefSite) -> Result<(), EngineError> {
+        // The cases this does not reproduce field by field: ReblockGVCFs' writer has its own
+        // `submit`, a ploidy of zero is not hom-ref, and another alternate is not a hom-ref site.
         if self.reblocking.is_some() || site.ploidy == 0 || !is_non_ref(&site.non_ref) {
             return self.submit(site.into_variant_context());
         }
+        // `if (sampleName == null) sampleName = vc.getGenotype(0).getSampleName();`
         if self.sample_name.is_none() {
             self.sample_name = Some(site.sample.to_string());
         }
@@ -968,16 +1010,22 @@ impl BlockCombiner {
         }) {
             self.emit_current_block();
         }
+        // `addHomRefSite`: a site the last call covers is dropped. For a one-base record `getEnd()`
+        // is `getStart()`, so the reference's two tests collapse into one.
         if self.next_available_start != -1 {
             if site.position <= self.next_available_start
                 && self.contig_of_next_available_start.as_deref() == Some(&*site.contig)
             {
                 return Ok(());
             }
+            // "otherwise, reset to non-relevant".
             self.next_available_start = -1;
             self.contig_of_next_available_start = None;
         }
+        // The genotype's `DP`, which the record sets to the sum of its two `AD` values.
         let depth = site.ref_depth + site.non_ref_depth;
+        // `genotypeCanBeMergedInCurrentBlock(g)`, then `currentBlock.add(start, END or start, g)`:
+        // the record has no `END`, so the new end is the position itself.
         if self.can_merge_values(Some(site.gq), site.ploidy, Some(site.pl.len())) {
             return self
                 .current_block
@@ -994,6 +1042,7 @@ impl BlockCombiner {
                 );
         }
         // `createNewBlock`, then `HomRefBlock`'s constructor, for a genotype with a PL and no PP.
+        // `g.hasGQ()` holds, so the band is looked up with the capped GQ itself.
         let gq = site.gq.min(MAX_GENOTYPE_QUAL);
         let Some((lower, upper)) = self
             .partitions
@@ -1006,7 +1055,11 @@ impl BlockCombiner {
                 site.contig, site.position
             )));
         };
+        // The constructor's `minGQ`: from the `PL`s, as the record has no `PP`.
         let min_gq = calculate_gq_from_pls(&site.pl)?;
+        // [`HomRefBlock::new`] of the site's record, field by field: its ploidy is the
+        // genotype's (never 0 here), its one `DP` the depth, its `END` absent so its end is the
+        // position, and its minima the record's own `PL`.
         let block = HomRefBlock {
             starting: VariantContext {
                 stop: site.position,
@@ -1026,6 +1079,8 @@ impl BlockCombiner {
             min_pps: None,
             min_gq,
         };
+        // The block it replaces, if any, is the finished band `addHomRefSite` returns, which
+        // `submit` queues.
         let sample = self.sample_name.as_deref().unwrap_or_default();
         if let Some(done) = self.current_block.replace(block) {
             let vc = done.into_variant_context(sample, self.floor_blocks);
@@ -1033,6 +1088,7 @@ impl BlockCombiner {
         }
         Ok(())
     }
+
     /// `consumeFinalizedItems`. `std::mem::take` moves the queue out and leaves an empty one,
     /// the Java's copy-then-`clear()`.
     pub fn drain(&mut self) -> Vec<VariantContext> {
@@ -1116,12 +1172,15 @@ pub struct ReblockingWriter {
     vcf_output_end: i64,
     /// `bufferEnd`: the furthest stop of a record added to the buffer since the last flush.
     buffer_end: i64,
+    /// The contig of the records `vcf_output_end` and `buffer_end` count on; `None` at first.
     current_contig: Option<String>,
     /// What reached the underlying writer, in order.
     pub written: Vec<VariantContext>,
 }
 
 impl ReblockingWriter {
+    /// `new ReblockingGVCFWriter(underlyingWriter, gqPartitions, floorBlocks, referenceReader,
+    /// reblockingOptions)`: an empty buffer, no contig yet, and a combiner that knows it reblocks.
     pub fn new(
         partitions: Vec<(i32, i32)>,
         floor_blocks: bool,
@@ -1174,6 +1233,7 @@ impl ReblockingWriter {
         Ok(())
     }
 
+    /// `homRefBlockBuffer.sort(VCB_COMPARATOR)`, by start.
     fn sort_buffer(&mut self) {
         // `Comparator.comparingLong(getStart)` over a stable `List.sort`. `sort_by_key` is
         // stable too, so records with one start keep their order.
@@ -1446,6 +1506,8 @@ mod tests {
     /// overlap, a ploidy change, a contig change and a call in between.
     #[test]
     fn a_site_submitted_from_its_values_gives_the_blocks_its_record_does() {
+        // A hom-ref site: `dp` reads plus one `<NON_REF>` read, and a `PL` whose second entry is
+        // the GQ, so the block's recomputed GQ follows it.
         let site = |contig: &str, position: i64, ploidy: usize, gq: i32, dp: i32| RefSite {
             contig: contig.into(),
             position,
@@ -1462,11 +1524,15 @@ mod tests {
                 vec![0, gq, gq + 3]
             },
         };
+        // A real call at position 9, which closes the open block and covers its own base.
         let call = {
             let mut vc = site("1", 9, 2, 50, 4).into_variant_context();
             vc.alleles[1] = Allele::from_str("C", false).unwrap();
             vc
         };
+        // `None` stands for the call. In order: a merge, a band change (35 to 12), a merge, a
+        // gap of one base, a repeated position, the top band; then a ploidy change, the call, a
+        // site the call covers, a new block after it, a contig change, and a GQ of 0.
         let mut sites = Vec::new();
         for (position, gq) in [
             (1, 30),
@@ -1509,6 +1575,8 @@ mod tests {
             };
             sites.push(Some(site("2", position, 2, gq, draw % 40 - 1)));
         }
+        // Every outcome and every record drained, in order, as text: the two paths must agree
+        // on refusals as well as on blocks.
         let run = |light: bool, floor_blocks: bool| {
             let partitions = parse_partitions(&[10, 20, 60]).unwrap();
             let mut combiner = BlockCombiner::new(partitions, floor_blocks, None);
@@ -1526,6 +1594,7 @@ mod tests {
             out.extend(combiner.drain().iter().map(|vc| format!("{vc:?}")));
             out
         };
+        // Both block styles: with floor blocks the block's GQ is its band's lower bound.
         for floor_blocks in [false, true] {
             let expected = run(false, floor_blocks);
             assert!(expected.len() > sites.len() + 4, "the run makes blocks");
@@ -1539,6 +1608,8 @@ mod tests {
 
     #[test]
     fn partitions_close_below_and_open_above_with_a_last_band_to_one_hundred() {
+        // Each bound opens a band at the previous one, and a last band runs to 100 unless the
+        // list already ends there; a repeated bound and one past 100 are refused.
         assert_eq!(
             parse_partitions(&[20, 100]).unwrap(),
             vec![(0, 20), (20, 100)]
@@ -1550,12 +1621,14 @@ mod tests {
 
     #[test]
     fn the_gq_is_the_gap_between_the_two_smallest_pls() {
+        // Wherever the 0 is: second smallest minus smallest.
         assert_eq!(calculate_gq_from_pls(&[0, 25, 250]).unwrap(), 25);
         assert_eq!(calculate_gq_from_pls(&[40, 0, 10]).unwrap(), 10);
     }
 
     #[test]
     fn an_even_count_takes_the_mean_of_its_middle_depths() {
+        // The block's `DP` is the median of its depths, unsorted on the way in.
         assert_eq!(median(&[20, 22]), 21.0);
         assert_eq!(median(&[20, 30, 22]), 22.0);
     }
@@ -1690,6 +1763,9 @@ struct TlodBlock {
 }
 
 impl TlodBlock {
+    /// `new TLODBlock(startingVC, lower, upper, partitionPrecision)`: the band, the first record's
+    /// depth and end, and its `TLOD` as the first minimum when it has one. The minimum starts at
+    /// `Double.POSITIVE_INFINITY`, which the first `TLOD` always replaces.
     fn new(
         starting: &VariantContext,
         lower: i32,
@@ -1714,6 +1790,8 @@ impl TlodBlock {
         Ok(block)
     }
 
+    /// `withinBounds`, on the LOD binned to the partition precision: closed below, open above,
+    /// as the GQ bands are.
     fn within_bounds(&self, binned: i32) -> bool {
         binned >= self.lower && binned < self.upper
     }
@@ -1821,6 +1899,8 @@ pub struct SomaticBlockCombiner {
 }
 
 impl SomaticBlockCombiner {
+    /// `new SomaticGVCFBlockCombiner(gqPartitions, defaultPloidy, partitionPrecision)`, the
+    /// bands already binned to `precision` decimal places; nothing open, nothing queued.
     pub fn new(partitions: Vec<(i32, i32)>, precision: i32) -> SomaticBlockCombiner {
         SomaticBlockCombiner {
             partitions,
@@ -1833,6 +1913,9 @@ impl SomaticBlockCombiner {
         }
     }
 
+    /// `emitCurrentBlock`: write the open block, if any, and leave none open. The somatic
+    /// combiner's `super(gqPartitions, false)` never floors its blocks, so the block's record
+    /// takes the sample name alone.
     fn emit_current_block(&mut self) {
         if let Some(block) = self.current_block.take() {
             let sample = self.sample_name.clone().unwrap_or_default();

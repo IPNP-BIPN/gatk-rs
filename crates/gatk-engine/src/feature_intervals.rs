@@ -155,14 +155,20 @@ impl RegisteredCodecs {
         text: &str,
         reference: &SamHeader,
     ) -> Result<Vec<SimpleInterval>, IntervalArgumentError> {
+        // The `@SQ` lines, parsed as a SAM header is: the dictionary each record is checked
+        // against before it reaches the reference's.
         let file_dictionary = htsjdk_bam::reader::parse_header_text(text);
         let mut intervals = Vec::new();
         for line in text.lines() {
             let record = match interval_list::decode(line, Some(&file_dictionary)) {
                 Ok(Some(record)) => record,
+                // A header line, or a record the codec answers `null` for.
                 Ok(None) => continue,
+                // Sorted into the exception class the reference lets out (see [`codec_failure`]).
                 Err(error) => return Err(codec_failure(error)),
             };
+            // As for BED: rendered as `contig:start-end` and checked against the reference's
+            // dictionary, which is `createGenomeLoc(feature, true)`'s validation.
             intervals.push(crate::interval::parse_interval(
                 &format!("{}:{}-{}", record.contig, record.start, record.end),
                 reference,
@@ -186,6 +192,9 @@ impl RegisteredCodecs {
 /// malformed file produces two different exception classes depending on which of its lines is
 /// wrong.
 fn codec_failure(error: interval_list::IntervalListError) -> IntervalArgumentError {
+    // The two `TribbleException`s pass through as the codec's own message; every other refusal
+    // is an `IllegalArgumentException` (`NumberFormatException` is a subclass), which the
+    // handler turns into `MalformedFile`.
     match error {
         interval_list::IntervalListError::NoDictionary
         | interval_list::IntervalListError::FieldCount { .. } => {
@@ -248,8 +257,11 @@ impl RegisteredCodecs {
             samples: frame.samples,
         };
         let mut intervals = Vec::new();
-        // Built once rather than by `decode_line` for every line.
+        // Built once rather than by `decode_line` for every line. `decode_line_with` is
+        // `decode_line` with this table handed in, so each record decodes to the same variant;
+        // only the per-line rebuild of the INFO types is gone.
         let info_types = htsjdk_vcf::record_parse::InfoTypes::new(&header);
+        // `number` is the 0-based line index the decoder names in its errors.
         for (number, line) in text.lines().enumerate() {
             match htsjdk_vcf::record_parse::decode_line_with(
                 line,
@@ -259,12 +271,15 @@ impl RegisteredCodecs {
                 version,
             ) {
                 Ok(Some(decoded)) => {
+                    // The record's `getContig()`, `getStart()` and `getEnd()`, turned into the
+                    // `GenomeLoc` the reference builds through the same interval parser.
                     let variant = decoded.variant;
                     intervals.push(crate::interval::parse_interval(
                         &format!("{}:{}-{}", variant.contig, variant.start, variant.stop),
                         reference,
                     )?);
                 }
+                // A header line, which the decoder skips.
                 Ok(None) => continue,
                 // A record the codec cannot decode is a TribbleException, which
                 // `featureFileToIntervals` does not catch, so it leaves the engine as itself.
@@ -313,7 +328,16 @@ impl FeatureIntervals for RegisteredCodecs {
             Claimed::Vcf
         };
         // `FeatureDataSource` refuses a block compressed file with no tabix index beside it.
+        //
+        // The reference's constructor: `if (!hasIndex &&
+        // IOUtil.hasBlockCompressedExtension(featureInput.getFeaturePath()))`, which it explains
+        // as a guard against an htsjdk bug that can leave an unindexed block-compressed file
+        // half-parsed (gatk#4224). The test is on the name, before any byte is read, so it
+        // refuses a `.gz` path whatever the file holds.
         if has_block_compressed_extension(&name) && !Path::new(&format!("{name}.tbi")).exists() {
+            // `featureInput.toString()`: `IntervalUtils` builds the source with
+            // `new FeatureDataSource<>(featureFile)`, whose tag is the path as given, so the
+            // input prints as that tag, a `:`, then the absolute path.
             let absolute = if path.is_absolute() {
                 name.clone()
             } else {
@@ -321,16 +345,21 @@ impl FeatureIntervals for RegisteredCodecs {
                 let cwd = std::env::current_dir().unwrap_or_default();
                 format!("{}/{name}", cwd.display())
             };
+            // `UserException.MissingIndex(file, message)`'s format, "An index is required but
+            // was not found for file %s. %s", with `FeatureDataSource`'s message.
             return Some(Err(IntervalArgumentError::MissingIndex(format!(
                 "An index is required but was not found for file {name}:{absolute}. Support for \
                  unindexed block-compressed files has been temporarily disabled. Try running \
                  IndexFeatureFile on the input."
             ))));
         }
+        // Past the index check, a compressed file is read through its BGZF blocks (see
+        // [`read_feature_text`]); a file that cannot be read is the missing-file error.
         let text = match read_feature_text(path, &name) {
             Some(text) => text,
             None => return Some(Err(IntervalArgumentError::IntervalFileMissing(name))),
         };
+        // The codec that claimed the path decodes the text.
         Some(match claimed {
             Claimed::Bed => self.bed_intervals(&text, header, &name),
             Claimed::IntervalList => self.interval_list_intervals(&text, header),
@@ -344,16 +373,27 @@ impl FeatureIntervals for RegisteredCodecs {
 /// and as it is otherwise. `None` for a file that cannot be read, or one the extension calls
 /// block compressed and that is not BGZF.
 fn read_feature_text(path: &Path, name: &str) -> Option<String> {
+    // Plain text: read as it is. `.ok()` turns a read error, or bytes that are not UTF-8, into
+    // `None`.
     if !has_block_compressed_extension(name) {
         return std::fs::read_to_string(path).ok();
     }
+    // Every block inflated and joined, the bytes a `BlockCompressedInputStream` reads out in
+    // order. Each `?` answers `None` at the first failure: an unreadable file, a block that is
+    // not BGZF, or text that is not UTF-8.
     let bytes = std::fs::read(path).ok()?;
     let inflated = htsjdk_bgzf::read::decompress_all(&bytes).ok()?;
     String::from_utf8(inflated).ok()
 }
 
 /// `IOUtil.hasBlockCompressedExtension`.
+///
+/// `FileExtensions.BLOCK_COMPRESSED` is `.gz`, `.gzip`, `.bgz` and `.bgzf`, and the test is
+/// `toLowerCase().endsWith(extension)`, so `REGIONS.BED.GZ` matches too. The reference first strips
+/// an http URL's query string; a local path has none.
 fn has_block_compressed_extension(name: &str) -> bool {
+    // ASCII lower-casing: the four extensions are ASCII, so the other characters cannot change
+    // whether the name ends with one.
     let lower = name.to_ascii_lowercase();
     [".gz", ".gzip", ".bgz", ".bgzf"]
         .iter()

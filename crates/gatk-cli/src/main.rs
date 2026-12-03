@@ -6,8 +6,11 @@
 
 use std::io::Write;
 
-// mimalloc: on chr20 MarkDuplicatesSpark at local[4], 17% fewer instructions and 16% less peak RSS
-// than the system allocator.
+// mimalloc, only in a build with `--features mimalloc`; the shipped binary keeps the system
+// allocator. On glibc, under threads, mimalloc saved HaplotypeCaller and Mutect2 10 to 20% of their
+// CPU for 45 to 65% more peak RSS, the trade docs/speed/targets.md (entry 7) refuses. #1656 measured
+// chr20 MarkDuplicatesSpark at local[4] with it: 17% fewer instructions and 16% less peak RSS than
+// the system allocator.
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;

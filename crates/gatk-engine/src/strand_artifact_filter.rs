@@ -257,6 +257,8 @@ pub fn calculate_artifact_probabilities(
                 reverse_alt_count: reverse_alt,
             });
         } else {
+            // `strandArtifactProbability(..)`, through the per-thread memo: the counts and the
+            // indel size are the key, the three parameters the generation.
             steps.push(remembered_strand_artifact_probability(
                 strand_artifact_prior,
                 [total_forward, total_reverse, forward_alt, reverse_alt, size],
@@ -269,8 +271,14 @@ pub fn calculate_artifact_probabilities(
 }
 
 /// The E steps already computed under the current parameters, keyed by the counts and indel size.
+///
+/// The parameters are held as their bit patterns (`to_bits`), so "the same parameters" means the
+/// same doubles bit for bit, not two values that merely compare equal: `0.0` and `-0.0` are two
+/// keys, and a NaN is equal to itself here. Nothing is the port's guess about closeness.
 type EStepCache = std::cell::RefCell<([u64; 3], std::collections::HashMap<[i32; 5], EStep>)>;
 
+// One cache per thread, so no lock is taken and nothing is shared between the threads a
+// multi-threaded run filters on. `RefCell` lets the per-thread value be written through.
 thread_local! {
     static E_STEPS: EStepCache = Default::default();
 }
@@ -291,12 +299,18 @@ fn remembered_strand_artifact_probability(
     ];
     E_STEPS.with(|cache| {
         let mut cache = cache.borrow_mut();
+        // A new M step moved the parameters: every remembered step is stale, so the map starts
+        // again. The learning loop changes them once per iteration and then asks for every record.
         if cache.0 != parameters {
             *cache = (parameters, std::collections::HashMap::new());
         }
+        // `*step` copies the remembered `EStep` out (it is `Copy`): the same doubles the first
+        // call returned.
         if let Some(step) = cache.1.get(&counts) {
             return Ok(*step);
         }
+        // A refusal (`?`) is not remembered: the next ask for the same counts computes again and
+        // refuses again, as the reference, which has no cache, would.
         let [forward, reverse, forward_alt, reverse_alt, size] = counts;
         let step = strand_artifact_probability(
             strand_artifact_prior,

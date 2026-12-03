@@ -257,6 +257,9 @@ impl Histogram {
     /// zero. The binning is therefore not symmetric about zero, and the allele-specific rank sums,
     /// which store their Z scores through this, inherit that asymmetry.
     fn binned_value(&self, d: f64) -> i64 {
+        // `+`, `*`, `/` and `floor` are IEEE operations, the same double in Java and here;
+        // `Math.round` is the port's (`jmath`), whose NaN gives 0 and whose huge values saturate,
+        // which is what lets the range check above catch them.
         jmath::math::round(((d + BIN_EPSILON * self.bin_size) / self.bin_size).floor())
     }
 
@@ -274,13 +277,17 @@ impl Histogram {
     /// golden `crates/gatk-annotation/tests/data/allele_specific_rank_sum.txt.gz` the `ref-only`
     /// case, where every read supports the reference, is written `AS_RAW_BaseQRankSum=|NaN`.
     pub fn add(&mut self, d: f64) -> Result<(), HistogramError> {
+        // `if (d.isNaN()) { return; }`
         if d.is_nan() {
             return Ok(());
         }
+        // `getBinnedValue(d)`: `Math.round(Math.floor((d + BIN_EPSILON * binSize) / binSize))`.
         let key = self.binned_value(d);
+        // A key outside the `int` range is the reference's "suspiciously extreme" exception.
         if !Self::valid_bin_key(key) {
             return Err(HistogramError::ValueTooExtreme);
         }
+        // `dataList.add((int) binKey)`: the check above makes the narrowing exact.
         self.data.add(key as i32);
         Ok(())
     }
@@ -288,13 +295,16 @@ impl Histogram {
     /// `add(Double d, int count)`, which unlike the one-argument form does **not** drop a NaN: it
     /// bins it, and `Math.round(Math.floor(NaN))` is zero, so a NaN lands in bin zero.
     pub fn add_count(&mut self, d: f64, count: i32) -> Result<(), HistogramError> {
+        // "Cannot add non-positive counts to Histogram.", checked before the value is binned.
         if count < 1 {
             return Err(HistogramError::NonPositiveCount);
         }
+        // No NaN test here: the reference has none in this overload.
         let key = self.binned_value(d);
         if !Self::valid_bin_key(key) {
             return Err(HistogramError::ValueTooExtreme);
         }
+        // `dataList.add((int) binKey, count)`.
         self.data.add_count(key as i32, count);
         Ok(())
     }
@@ -313,6 +323,7 @@ impl Histogram {
         if self.bin_size != other.bin_size {
             return Err(HistogramError::MismatchedBinSize);
         }
+        // `dataList.add(h.dataList)`: every bin's count added to this one's.
         self.data.add_all(&other.data);
         Ok(())
     }
@@ -327,6 +338,9 @@ impl Histogram {
     /// `crates/gatk-annotation/tests/data/allele_specific_rank_sum.txt.gz` print `get(0.0)` in
     /// their last column, and it reads `null` whenever the value landed in another bin.
     pub fn get(&self, d: f64) -> Result<Option<i32>, HistogramError> {
+        // The same binning and the same range check as `add`, with the reference's other
+        // message ("Requested value is suspiciously extreme"), which `HistogramError` does not
+        // tell apart.
         let key = self.binned_value(d);
         if !Self::valid_bin_key(key) {
             return Err(HistogramError::ValueTooExtreme);
@@ -415,6 +429,8 @@ impl std::fmt::Display for Histogram {
             // `Double.toString(Double.NaN)`, not the empty string.
             return write!(f, "NaN");
         }
+        // As `CompressedDataList` writes its pairs: a comma before every pair but the first,
+        // keys ascending. Only the key's rendering differs, a value rather than an index.
         let mut first = true;
         for (key, count) in self.data.value_counts() {
             if !first {
@@ -452,6 +468,8 @@ fn format_fixed(value: f64, places: usize) -> String {
     if value.is_infinite() {
         return if value > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
     }
+    // The integer path when the digits fit in 128 bits, else the text path; the two answer the
+    // same string wherever both apply (the test below checks that over 1.4 million values).
     format_fixed_exact(value, places).unwrap_or_else(|| format_fixed_text(value, places))
 }
 
@@ -459,16 +477,32 @@ fn format_fixed(value: f64, places: usize) -> String {
 /// `floor(|value| * 10^(places + 1))` is a shift of `mantissa * 10^(places + 1)`, whose last digit
 /// is the first dropped one. `None` when that does not fit in a `u128`, which a bin value never
 /// is; the 30-digit text, which this skips, was most of an AS GenotypeGVCFs site's formatting.
+///
+/// Both paths keep the same rule: the digits up to `places`, plus one if the first dropped digit
+/// is 5 or more, the digits after it never consulted. That is the text path's rule, which this
+/// one must reproduce.
 fn format_fixed_exact(value: f64, places: usize) -> Option<String> {
+    // An IEEE 754 double: 1 sign bit, 11 exponent bits, 52 fraction bits. `abs` clears the sign,
+    // which is printed separately at the end.
     let bits = value.abs().to_bits();
     let (exponent, fraction) = ((bits >> 52) as i32, bits & ((1 << 52) - 1));
+    // A normal number is `(2^52 + fraction) * 2^(exponent - 1075)`: the hidden leading 1 bit and
+    // the bias of 1023, less the 52 fraction places. A subnormal (exponent field 0) has no hidden
+    // bit and the smallest exponent, `2^-1074`. Zero is the subnormal with fraction 0.
     let (mantissa, shift) = if exponent == 0 {
         (fraction, -1074)
     } else {
         (fraction | (1 << 52), exponent - 1075)
     };
+    // `mantissa * 10^(places + 1)`, the magnitude with one digit more than is kept, still times
+    // `2^shift`. `?` gives up when the power or the product overflows 128 bits: the mantissa is
+    // under 2^53, so this fits for every `places` up to 21.
     let scaled = u128::from(mantissa).checked_mul(10u128.checked_pow(places as u32 + 1)?)?;
+    // Applying `2^shift` exactly: a left shift multiplies, a right shift divides and drops the
+    // remainder, which is the `floor` the digits need.
     let digits = if shift >= 0 {
+        // A left shift past the top bit would lose digits: give up for the text path instead.
+        // A shift of zero or more is already a magnitude of 2^52 or more.
         if scaled.leading_zeros() as i32 <= shift {
             return None;
         }
@@ -476,14 +510,21 @@ fn format_fixed_exact(value: f64, places: usize) -> Option<String> {
     } else if shift > -128 {
         scaled >> -shift
     } else {
+        // Shifting a `u128` right by 128 or more is an overflow in Rust (a panic in a debug
+        // build); the answer is 0, every bit having been shifted out.
         0
     };
     // Half-up on the first dropped digit; a carry through nines is the integer's own.
     let kept = digits / 10 + u128::from(digits % 10 >= 5);
+    // `is_sign_negative` is true for `-0.0` too, as in the text path.
     let sign = if value.is_sign_negative() { "-" } else { "" };
+    // `%.0f` prints no point at all.
     if places == 0 {
         return Some(format!("{sign}{kept}"));
     }
+    // `kept` is the value times `10^places`, so dividing by that unit splits it at the point.
+    // `{:0places$}` pads the fraction with leading zeros to `places` digits: 5 at two places
+    // is `05`, so 1.05 prints as `1.05` and not `1.5`.
     let unit = 10u128.pow(places as u32);
     Some(format!("{sign}{}.{:0places$}", kept / unit, kept % unit))
 }
@@ -538,12 +579,19 @@ mod tests {
 
     #[test]
     fn integer_fixed_digits_are_the_thirty_digit_texts() {
+        // The cases that matter by name: the -38.15 the doc comment above discusses, a value
+        // whose first dropped digit is a 5, both zeros, a carry through nines (9.96 and
+        // 0.09996), and two subnormal-range values, the last the smallest double.
         let mut values: Vec<f64> = vec![-38.15, 0.05, 0.0, -0.0, 9.96, 0.09996, 1e-300, 5e-324];
+        // `k` times 0.1, 0.01 and 0.05, the bin centres of tenth, hundredth and twentieth-wide
+        // histograms, for 400,000 values of `k`.
         for k in -200_000i64..200_000 {
             values.push(k as f64 * 0.1);
             values.push(k as f64 * 0.01);
             values.push(k as f64 * 0.05);
         }
+        // A linear congruential generator, so the run is the same every time and needs no
+        // crate: arbitrary values, then scaled across magnitudes.
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
         for _ in 0..200_000 {
             state = state
@@ -552,8 +600,13 @@ mod tests {
             // Magnitudes from 1e-20 to 1e12, bits otherwise arbitrary.
             let value = f64::from_bits(state >> 1);
             let exponent = (state % 32) as i32 - 20;
-            values.push(value.fract() * 10f64.powi(exponent));
+            // The power of ten parsed from its literal, which is the correctly rounded value and
+            // needs no host transcendental (tools/audit/arithmetic.py).
+            let scale: f64 = format!("1e{exponent}").parse().expect("a float literal");
+            values.push(value.fract() * scale);
         }
+        // Wherever the integer path answers, it must answer the text path's string; where it
+        // gives up (`None`), `format_fixed` uses the text path anyway.
         for value in values {
             for places in 0..=5 {
                 if let Some(fast) = format_fixed_exact(value, places) {
@@ -565,12 +618,15 @@ mod tests {
                 }
             }
         }
+        // And through `format_fixed` itself: -38.15 is just under, as a double, so its first
+        // dropped digit is a 4; 0.09996 carries through the nines to 0.1.
         assert_eq!(format_fixed(-38.15, 1), "-38.1");
         assert_eq!(format_fixed(0.09996, 1), "0.1");
     }
 
     #[test]
     fn an_empty_histogram_has_no_median_and_prints_as_nan() {
+        // What a NaN-only `add` leaves, and what `AS_RAW_*RankSum` writes as `NaN`.
         let histogram = Histogram::new();
         assert_eq!(histogram.median(), None);
         assert_eq!(histogram.to_string(), "NaN");
@@ -578,6 +634,8 @@ mod tests {
 
     #[test]
     fn the_median_of_an_even_count_averages_the_two_middle_bins() {
+        // Two values in two bins: the median falls between them. The tolerance is for the
+        // product with the bin size, which this test does not pin to the bit.
         let mut histogram = Histogram::new();
         histogram.add(0.1).expect("a bin");
         histogram.add(0.2).expect("a bin");
@@ -596,6 +654,8 @@ mod tests {
 
     #[test]
     fn the_rendering_is_the_bin_centre_and_its_count() {
+        // `value,count` pairs joined by commas, in key order: bin -12 (three at -1.2) before
+        // bin 5. Each value is the bin key times the bin size, printed with one decimal.
         let mut histogram = Histogram::new();
         histogram.add_count(-1.2, 3).expect("a bin");
         histogram.add(0.5).expect("a bin");

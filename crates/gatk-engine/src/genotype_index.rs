@@ -105,6 +105,7 @@ pub enum GenotypeIndexError {
     TooManyGenotypes { ploidy: usize, alleles: usize },
 }
 
+/// The class and the message the reference's exception carries, which the dumps print.
 impl GenotypeIndexError {
     /// The reference's message text. For `TooManyGenotypes` it stops where the Java's format
     /// string goes on to `: approx. %.0f` (a `CombinatoricsUtils.binomialCoefficientDouble`
@@ -232,14 +233,26 @@ pub fn genotypes_in_canonical_order(ploidy: usize, allele_count: usize) -> Vec<V
 
 /// [`genotypes_in_canonical_order`], built once per shape on each thread: a shape of up to
 /// 65,536 genotypes is kept, a larger one built for the caller alone.
+///
+/// **Why**: the reference keeps caches of the same kind (`GenotypesCache`, `GenotypeAlleleCounts`
+/// per fixed ploidy and allele count), and every site of a caller asks for the same few shapes.
+/// The list is the same whichever call built it, so the cache changes the cost, never the order.
 pub fn canonical_genotypes(ploidy: usize, allele_count: usize) -> std::rc::Rc<[Vec<usize>]> {
+    // The cache: one table per (ploidy, allele count). `Rc<[..]>` is a shared, read-only list
+    // that is freed when its last holder drops it, so a caller keeps its copy for free.
     type Shapes = std::collections::HashMap<(usize, usize), std::rc::Rc<[Vec<usize>]>>;
+    // `thread_local!` gives each thread its own map, which is why `Rc` (not thread-safe) is
+    // enough and no lock is taken. `RefCell` is what lets the shared map be written through.
     thread_local! {
         static SHAPES: std::cell::RefCell<Shapes> = std::cell::RefCell::default();
     }
+    // A count past 65,536 (or one too large to compute) is built and returned uncached: a large
+    // shape is rare, and keeping it would hold its memory for the life of the thread.
     if !genotype_count(ploidy, allele_count).is_ok_and(|count| count <= 1 << 16) {
         return genotypes_in_canonical_order(ploidy, allele_count).into();
     }
+    // `.entry(..).or_insert_with(..)` builds the table only on the first ask for this shape;
+    // `.clone()` on an `Rc` copies the handle, not the list.
     SHAPES.with(|shapes| {
         shapes
             .borrow_mut()

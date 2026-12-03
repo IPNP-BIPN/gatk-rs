@@ -72,6 +72,8 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
 
+// The k-mer maps are only looked up, never iterated in an order anyone sees, so a faster hasher
+// than the standard one changes no result.
 use crate::fx_hash::{FxHashMap, FxHashSet};
 
 mod dangling_ends;
@@ -141,6 +143,7 @@ pub struct Edge {
     /// `currentSingleSampleMultiplicity`: what the sample being threaded has added so far.
     current_single_sample: i32,
     /// `PriorityQueue<Integer>`, a min-heap: the smallest is what `poll` drops and `peek` reads.
+    /// See [`Kept`] for the two forms it takes.
     single_sample: Kept,
     /// `singleSampleCapacity`, the graph's `numPruningSamples`.
     capacity: usize,
@@ -150,7 +153,10 @@ pub struct Edge {
 /// holds more than one count after a flush, the largest so far, so that is all that is kept.
 #[derive(Debug, Clone)]
 enum Kept {
+    /// A queue of capacity one: its only entry, the largest count flushed so far.
     One(i32),
+    /// Any other capacity. Rust's `BinaryHeap` is a max-heap; wrapping each value in `Reverse`
+    /// flips its ordering, so the largest `Reverse` is the smallest count, as in Java's queue.
     Heap(BinaryHeap<Reverse<i32>>),
 }
 
@@ -166,6 +172,7 @@ impl Edge {
     /// (`MultiSampleEdge.java:48-49`.) The unit test
     /// `the_pruning_multiplicity_keeps_the_largest_per_sample_counts` pins that.
     fn new(source: usize, target: usize, is_ref: bool, multiplicity: i32, capacity: usize) -> Edge {
+        // Either form starts holding the initial multiplicity, the constructor's `add`.
         let single_sample = if capacity == 1 {
             Kept::One(multiplicity)
         } else {
@@ -196,6 +203,7 @@ impl Edge {
         match &mut self.single_sample {
             // Pushed to a queue of one, then the smaller of the two polled.
             Kept::One(kept) => *kept = (*kept).max(self.current_single_sample),
+            // `add`, then `poll` once the queue is one over capacity: the smallest leaves.
             Kept::Heap(heap) => {
                 heap.push(Reverse(self.current_single_sample));
                 if heap.len() == self.capacity + 1 {
@@ -211,6 +219,7 @@ impl Edge {
     /// The queue always holds at least the constructor's entry, so the `unwrap_or(0)` (the value
     /// taken when the `Option` from `peek` is `None`) is never reached.
     pub fn pruning_multiplicity(&self) -> i32 {
+        // `peek()`: the smallest kept count, which for a queue of one is its only entry.
         match &self.single_sample {
             Kept::One(kept) => *kept,
             Kept::Heap(heap) => heap.peek().map(|value| value.0).unwrap_or(0),
@@ -255,7 +264,10 @@ pub struct ReadThreadingGraph {
     /// and an index into them.
     /// The vertex of each tracked k-mer, whose sequence is the k-mer.
     kmer_entries: Vec<Option<usize>>,
+    /// The hash half of `kmerToVertexMap`: k-mer to its position in `kmer_entries`. Only looked
+    /// up, never iterated, so its own order is not observable.
     kmer_index: FxHashMap<Vec<u8>, usize>,
+    /// `nonUniqueKmers`. Only asked `contains`, and stays empty for the linked graph.
     non_unique: FxHashSet<Vec<u8>>,
     /// `referencePath`: the reference's vertices in threading order, `None` until it is threaded.
     reference_path: Option<Vec<usize>>,
@@ -387,6 +399,8 @@ impl ReadThreadingGraph {
 
     /// `kmerToVertexMap`, in its order.
     pub fn kmer_to_vertex(&self) -> impl Iterator<Item = (&[u8], usize)> + '_ {
+        // The k-mer is read back from its vertex rather than stored twice: a tracked vertex's
+        // sequence is the k-mer it was created for. `.flatten()` skips the removed entries.
         self.kmer_entries
             .iter()
             .flatten()
@@ -500,6 +514,7 @@ impl ReadThreadingGraph {
             }
         }
         self.already_built = true;
+        // `.flatten()` over the `Option` entries skips the removed (`None`) ones.
         for vertex in self.kmer_entries.iter().flatten() {
             self.vertices[*vertex].additional_info.push('+');
         }
@@ -515,16 +530,25 @@ impl ReadThreadingGraph {
         let mut seen_codes = FxHashSet::default();
         for (_, sequences) in &self.pending {
             for sequence in sequences {
-                // `determineNonUniqueKmers` starts at 0, not at `start`.
+                // `determineNonUniqueKmers` starts at 0, not at `start` (ReadThreadingGraph.java
+                // lines 161-162):
+                // `final int stopPosition = seqForKmers.stop - kmerSize;`
+                // `for (int i = 0; i <= stopPosition; i++) {`
+                // A negative `stopPosition` runs no iteration in Java; `usize` cannot go below
+                // zero (the subtraction would panic), hence the guard.
                 if sequence.stop < k {
                     continue;
                 }
+                // Every k-mer the loop visits lies in the first `stop` bases.
                 let bases = &sequence.sequence[..sequence.stop];
                 // A k-mer of A, C, G and T alone is two bits a base, which tells k-mers apart as
                 // their bytes do; anything else is compared as bytes.
                 if (1..=31).contains(&k)
                     && bases.iter().all(|b| matches!(b, b'A' | b'C' | b'G' | b'T'))
                 {
+                    // A rolling code: each base shifts in two bits and the mask drops the bits
+                    // of the base that left the window, so `code` is always the last k bases.
+                    // `k <= 31` keeps the 2k bits and the shift below 64.
                     seen_codes.clear();
                     let mask = (1u64 << (2 * k)) - 1;
                     let mut code = 0u64;
@@ -536,12 +560,16 @@ impl ReadThreadingGraph {
                             _ => 3,
                         };
                         code = ((code << 2) | bits) & mask;
+                        // From the k-th base on the code is a whole k-mer, the one ending at `i`;
+                        // a code seen before is the same k-mer seen before.
                         if i + 1 >= k && !seen_codes.insert(code) {
                             non_unique.insert(bases[i + 1 - k..=i].to_vec());
                         }
                     }
                     continue;
                 }
+                // The byte path, the reference's own loop. `seen.insert` answers false for a
+                // k-mer already in the set, like `Set.add`.
                 seen.clear();
                 for i in 0..=sequence.stop - k {
                     let kmer = &sequence.sequence[i..i + k];

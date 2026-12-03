@@ -102,6 +102,8 @@ pub struct IsActiveArguments {
     pub active_region_alt_multiplier: f64,
 }
 
+/// The argument collection's own defaults (`HaplotypeCallerArgumentCollection` and
+/// `StandardCallerArgumentCollection`), what a command line that sets none of them gets.
 impl Default for IsActiveArguments {
     fn default() -> Self {
         IsActiveArguments {
@@ -137,11 +139,13 @@ pub struct RunningAverage {
 }
 
 impl RunningAverage {
+    /// `add(obs)`: the count first, then the mean moved by the observation's share of the gap.
     pub fn add(&mut self, observation: f64) {
         self.count += 1;
         self.mean += (observation - self.mean) / self.count as f64;
     }
 
+    /// `mean()`, which is zero before the first observation, as the Java field starts.
     pub fn mean(&self) -> f64 {
         self.mean
     }
@@ -180,7 +184,11 @@ impl ActiveRegionEvaluator {
             heterozygosity_standard_deviation: arguments.heterozygosity_standard_deviation,
             sample_ploidy: ploidy,
         };
+        // Two calculators from the same priors: one answers the single-sample shortcut, the other
+        // is owned by the genotyping engine for the multi-sample path.
         let calculator = AlleleFrequencyCalculator::make_calculator(&priors);
+        // `activeRegionArgs`: the caller's confidence capped at 4 (`Math.min`), every output
+        // flag off but the ones `configure_from_caller` sets later.
         let configuration = Configuration {
             standard_confidence_for_calling: MAXMIN_CONFIDENCE_FOR_ACTIVE_REGION_DISCOVERY
                 .min(arguments.standard_confidence_for_calling),
@@ -271,12 +279,15 @@ impl ActiveRegionEvaluator {
         } else {
             self.multi_sample_prob(context, ref_base, header, &mut soft_clips)?
         };
+        // The soft-clip average decides the state's type; it is the state's value either way.
         let mean = soft_clips.mean();
         let kind = if mean > AVERAGE_HQ_SOFTCLIPS_HQ_BASES_THRESHOLD {
             ActivityType::HighQualitySoftClips
         } else {
             ActivityType::None
         };
+        // `MathUtils.maxElementIndex(gts)`: the first of equal maxima, which is why it is not a
+        // plain `max_by` (that keeps the last).
         let max = max_element_index(&first_gls, 0, first_gls.len());
         Ok(ActivityState {
             prob,
@@ -415,6 +426,8 @@ fn gls_of(genotype: &Genotype) -> Vec<f64> {
     gls_from_pls(genotype.pl.as_ref().expect("a PL"))
 }
 
+/// The PLs read back as log10 likelihoods: an `int` widened to `double`, then divided, as
+/// `GenotypeLikelihoods.PLsToGLs` does.
 fn gls_from_pls(pls: &[i32]) -> Vec<f64> {
     pls.iter().map(|&pl| f64::from(pl) / -10.0).collect()
 }
@@ -425,6 +438,9 @@ fn pls_as_gls_in_place(likelihoods: &mut [f64]) {
         .iter()
         .copied()
         .fold(f64::NEG_INFINITY, f64::max);
+    // `gls_to_pls` inlined, without its vector: `floor(x + 0.5)` and the saturating `as i32`
+    // stand for its `Math.round` and its cap at `MAX_PL`. The test below holds the two together
+    // bit for bit on its cases, infinities included.
     for value in likelihoods {
         let pl = ((-10.0 * (*value - adjust)) + 0.5).floor() as i32;
         *value = f64::from(pl) / -10.0;

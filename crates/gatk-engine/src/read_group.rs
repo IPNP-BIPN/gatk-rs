@@ -36,16 +36,24 @@ pub fn resolve<'a>(record: &BamRecord, header: &'a SamHeader) -> Option<&'a Read
     // Looked up in the tags as read, which decoding the whole list would undo: a record written
     // back with its list made has every tag encoded again.
     let tag = htsjdk_bam::tag::Tag::new(b"RG");
-    // The last byte first: a run's group names share a long prefix and differ in the lane.
+    // `header.getReadGroup(readGroupName)`: the first `@RG` line whose ID is the name, or nothing.
+    // `|id: &str| { .. }` is a lambda, kept in a variable because both arms below call it.
+    // The last byte first: a run's group names share a long prefix and differ in the lane. The
+    // full comparison still decides, so the shortcut changes which lines are compared, never the
+    // answer.
     let find = |id: &str| {
         header
             .read_groups
             .iter()
             .find(|group| group.id.as_bytes().last() == id.as_bytes().last() && group.id == id)
     };
+    // `with_str` hands the closure the `RG` value when it is a string, or `None` when it is
+    // absent or of another type; the outer `Option` it returns is `None` only in the second case.
     match record.tags.with_str(tag, |id| id.map(find)) {
         Some(group) => group,
         // An `RG` that is not a string is looked up as the empty name.
+        // `cond.then(|| x)` is `cond ? x : null`, and `.flatten()` turns the nested "nothing or
+        // (a group or nothing)" into one "a group or nothing". No `RG` at all is the Java's `null`.
         None => record.tags.contains(tag).then(|| find("")).flatten(),
     }
 }
