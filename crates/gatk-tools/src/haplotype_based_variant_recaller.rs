@@ -816,6 +816,8 @@ pub struct EngineSettings {
     /// `EXACT` (`Some(true)`) or `ORIGINAL` (`Some(false)`): `Log10PairHMM(doExactLog10)` instead
     /// of `LoglessPairHMM`.
     pub log10_pair_hmm: Option<bool>,
+    /// `AVX_LOGLESS_CACHING(_OMP)`: GKL's native kernel, `VectorLoglessPairHMM`.
+    pub native_pair_hmm: Option<gatk_engine::pairhmm_gkl::Native>,
 }
 
 /// One read as the engine takes it: already trimmed to the haplotypes.
@@ -885,8 +887,9 @@ pub struct EngineResult {
     pub kept: Vec<usize>,
 }
 
-/// `PairHMMLikelihoodCalculationEngine.computeReadLikelihoods` with the Java `LOGLESS_CACHING`
-/// PairHMM, no likelihood cap (the tool's mismapping rate is off), and
+/// `PairHMMLikelihoodCalculationEngine.computeReadLikelihoods` with the PairHMM
+/// `--pair-hmm-implementation` names (the Java `LOGLESS_CACHING` one, `Log10PairHMM` or GKL's
+/// native kernel), no likelihood cap (the tool's mismapping rate is off), and
 /// `filterPoorlyModeledEvidence` after.
 pub fn compute_likelihoods(
     haplotypes: &[Vec<u8>],
@@ -944,8 +947,9 @@ pub fn compute_likelihoods(
         hmm_indels.push((ins, del, gcp));
     }
     // Every read against one haplotype at a time, several reads side by side: the batched
-    // recursion gives each read the bits the one-read recursion gives it. `Log10PairHMM`, for
-    // `EXACT` and `ORIGINAL`, has no batch form and scores one read at a time.
+    // recursion gives each read the bits the one-read recursion gives it, and so does GKL's kernel
+    // for `AVX_LOGLESS_CACHING(_OMP)`. `Log10PairHMM`, for `EXACT` and `ORIGINAL`, has no batch
+    // form and scores one read at a time.
     let views: Vec<gatk_engine::pair_hmm::HmmRead<'_>> = reads
         .iter()
         .zip(&hmm_quals)
@@ -964,15 +968,24 @@ pub fn compute_likelihoods(
         .iter()
         .map(|haplotype| {
             let mut row = vec![0.0; views.len()];
-            match settings.log10_pair_hmm {
-                Some(exact) => {
+            match (settings.log10_pair_hmm, settings.native_pair_hmm) {
+                (Some(exact), _) => {
                     for (value, read) in row.iter_mut().zip(&views) {
                         *value = gatk_engine::pair_hmm::log10_read_likelihood_given_haplotype_log10(
                             haplotype, read, exact,
                         );
                     }
                 }
-                None => gatk_engine::pair_hmm::reads_likelihoods_given_haplotype_log10(
+                (None, Some(native)) => {
+                    gatk_engine::pairhmm_gkl::reads_likelihoods_given_haplotypes_log10(
+                        native.variant,
+                        native.use_double,
+                        &[haplotype.as_slice()],
+                        &views,
+                        &mut row,
+                    )
+                }
+                (None, None) => gatk_engine::pair_hmm::reads_likelihoods_given_haplotype_log10(
                     haplotype, &views, &mut row,
                 ),
             }

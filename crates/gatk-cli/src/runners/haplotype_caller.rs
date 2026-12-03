@@ -1048,7 +1048,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
     })?;
     let mut reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(Thrown::from)?;
 
     // `getAllIntervalsForReference` over the reads' dictionary when no `-L` was given.
     let has_user_intervals = !intervals.is_empty() || source.traverses_unmapped();
@@ -1446,7 +1446,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
             .map(|(_, length)| *length as i32)
             .ok_or_else(|| format!("contig {contig} is not in the reference"))?;
         reference
-            .query(contig, 1, length)
+            .query_unchecked(contig, 1, length)
             .map_err(|error| format!("{error:?}"))
     };
     let mut random = gatk_random();
@@ -1845,8 +1845,10 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
     // `HaplotypeCallerEngine.makeVCFWriter`, which never allows a key the header lacks.
     let text = write_vcf_strict_or_lenient(false, &vcf_header, &written)?;
     if spark {
-        // A task that fails writes nothing the job commits.
+        // A task that fails writes nothing the job commits; Disq's parts directory, which the
+        // Hadoop job created and `abortJob` emptied, stays.
         if let Some(failure) = failure {
+            let _ = std::fs::create_dir_all(format!("{output}.parts"));
             return Err(failure);
         }
         if output.ends_with(".bcf") || output.ends_with(".bcf.gz") {
@@ -2282,7 +2284,7 @@ fn native_pd_pair_hmm(
 }
 
 /// `VectorLoglessPairHMM`, which `--pair-hmm-implementation AVX_LOGLESS_CACHING(_OMP)` names.
-fn native_pair_hmm(parser: &Parser) -> Option<gatk_engine::pairhmm_gkl::Native> {
+pub(super) fn native_pair_hmm(parser: &Parser) -> Option<gatk_engine::pairhmm_gkl::Native> {
     matches!(
         scalar(parser, "pair-hmm-implementation").as_deref(),
         Some("AVX_LOGLESS_CACHING") | Some("AVX_LOGLESS_CACHING_OMP")

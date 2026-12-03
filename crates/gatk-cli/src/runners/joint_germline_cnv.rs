@@ -460,7 +460,7 @@ impl Traversal<'_> {
             collapser::FlagFieldLogic::Or,
             &mut |contig, position| {
                 reference
-                    .query(contig, position, position)
+                    .query_unchecked(contig, position, position)
                     .ok()
                     .and_then(|bases| bases.first().copied())
             },
@@ -653,7 +653,7 @@ pub fn joint_germline_cnv_segmentation(parser: &Parser) -> Outcome {
     let keep = variant_output_filter(parser, intervals.as_deref())?;
     let reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(Thrown::from)?;
     let sequences: Vec<(String, i32)> = dictionary
         .sequences
         .iter()

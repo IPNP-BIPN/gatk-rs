@@ -154,6 +154,9 @@ pub fn left_align_indels_with(
                 gatk_engine::context::ContextError::Reference(
                     gatk_engine::reference::ReferenceError::UnknownContig(contig),
                 ) => ReadsError::ContigNotInDictionary(contig),
+                gatk_engine::context::ContextError::Reference(
+                    error @ gatk_engine::reference::ReferenceError::BadBase(_),
+                ) => ReadsError::Reference(error),
                 other => ReadsError::Malformed(format!("{other:?}")),
             })?;
         // The first read the util refuses ends the run, as the exception does in `apply`.

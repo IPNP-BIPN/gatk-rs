@@ -10,6 +10,8 @@
 //!
 //!  * **a refusal thrown as the engine is built leaves no VCF, and one thrown while calling does;**
 //!  * **the class and message are GATK's own, not the port's;**
+//!  * **a failure while calling leaves RampedHaplotypeCaller's off ramp and HaplotypeCallerSpark's
+//!    parts directory, as the reference does;**
 //!  * **and EXACT, ORIGINAL and `--dragen-pd-pair-hmm-implementation AVX_LOGLESS_CACHING` run.**
 
 use gatk_corpus as corpus;
@@ -290,5 +292,108 @@ fn an_avx_level_the_host_lacks_is_gkls_refusal() {
             "{case}: {stderr}"
         );
         assert!(!output.exists(), "{case}");
+    }
+}
+
+/// What a run that fails while calling leaves, as the reference leaves it: RampedHaplotypeCaller's
+/// `closeTool` tears the ramps down, so the off ramp is written with what was added before the
+/// throw (here nothing, `{"regions": []}`), and HaplotypeCallerSpark's aborted Hadoop job leaves
+/// Disq's parts directory, emptied. A refusal thrown as the engine is built leaves neither.
+#[test]
+fn a_failure_while_calling_leaves_the_ramp_and_the_parts_directory() {
+    use std::io::Read;
+    let text = golden();
+    let dir = scratch("leftovers");
+    let files = (
+        write_reference(&dir, &[("chr1", section(&text, "fasta", "chr1"))]),
+        write_bam(&dir, &section(&text, "sam", "input")),
+    );
+    let early: &[&str] = &[
+        "--adaptive-pruning",
+        "--adaptive-pruning-initial-error-rate",
+        "-0.099",
+    ];
+    // (case, arguments, off ramp type, first line, whether the zip is left)
+    let ramped: [(&str, &[&str], &str, &str, bool); 3] = [
+        (
+            "ramp-num-pruning-samples",
+            &["--num-pruning-samples", "0"],
+            "PRE_FILTER_OFF",
+            "java.lang.IllegalArgumentException: singleSampleCapacity must be > 0 but found: 0",
+            true,
+        ),
+        (
+            "ramp-max-mnp-distance",
+            &["--max-mnp-distance", "-1"],
+            "POST_ASSEMBLER_OFF",
+            "java.lang.IllegalArgumentException: maxMnpDistance may not be negative.",
+            true,
+        ),
+        (
+            "ramp-adaptive-pruning-initial-error-rate",
+            early,
+            "PRE_FILTER_OFF",
+            "java.lang.IllegalArgumentException: Must have positive error probability",
+            false,
+        ),
+    ];
+    for (case, extra, kind, first_line, leaves_zip) in ramped {
+        let zip = dir.join(format!("{case}.zip"));
+        let zip_name = zip.to_string_lossy().to_string();
+        let mut args = extra.to_vec();
+        args.extend(["--off-ramp-type", kind, "--off-ramp-file", &zip_name]);
+        let (outcome, _) = run(&dir, &files, "RampedHaplotypeCaller", case, &args);
+        assert_eq!(outcome.status, 3, "{case}: {}", outcome.stderr);
+        assert!(
+            outcome.stderr.lines().any(|line| line == first_line),
+            "{case}: {}",
+            outcome.stderr
+        );
+        assert_eq!(zip.exists(), leaves_zip, "{case}");
+        if leaves_zip {
+            let mut archive =
+                zip::ZipArchive::new(std::fs::File::open(&zip).expect("the zip")).expect("a zip");
+            assert_eq!(archive.len(), 1, "{case}");
+            let mut info = String::new();
+            archive
+                .by_name("info.json")
+                .expect("info.json")
+                .read_to_string(&mut info)
+                .expect("text");
+            assert_eq!(info, r#"{"regions": []}"#, "{case}");
+        }
+    }
+    let spark: [(&str, &[&str], &str, bool); 2] = [
+        (
+            "spark-num-pruning-samples",
+            &["--num-pruning-samples", "0"],
+            "java.lang.IllegalArgumentException: singleSampleCapacity must be > 0 but found: 0",
+            true,
+        ),
+        (
+            "spark-adaptive-pruning-initial-error-rate",
+            early,
+            "java.lang.IllegalArgumentException: Must have positive error probability",
+            false,
+        ),
+    ];
+    for (case, extra, first_line, leaves_parts) in spark {
+        let (outcome, output) = run(&dir, &files, "HaplotypeCallerSpark", case, extra);
+        assert_eq!(outcome.status, 3, "{case}: {}", outcome.stderr);
+        assert!(
+            outcome.stderr.lines().any(|line| line == first_line),
+            "{case}: {}",
+            outcome.stderr
+        );
+        assert!(!output.exists(), "{case}");
+        let parts = std::path::PathBuf::from(format!("{}.parts", output.display()));
+        assert_eq!(parts.is_dir(), leaves_parts, "{case}");
+        if leaves_parts {
+            assert_eq!(
+                std::fs::read_dir(&parts).expect("the parts").count(),
+                0,
+                "{case}"
+            );
+        }
     }
 }

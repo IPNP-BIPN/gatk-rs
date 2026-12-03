@@ -1059,12 +1059,14 @@ pub fn is_spanning_deletion_only(vc: &VariantContext) -> bool {
 
 /// A failure inside the traversal, with the record `VariantLocusWalker` names when it wraps an
 /// `IllegalStateException`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WalkFailure {
     pub error: EngineError,
     /// The record the wrapper names: the visited one by variant, the first overlapping one by
     /// locus. `None` when the error is not one the wrapper catches.
     pub record: Option<(String, i64, bool)>,
+    /// What was emitted before the failure, which the writer `closeTool` closes still holds.
+    pub calls_before: Vec<VariantContext>,
 }
 
 /// `VariantLocusWalker.traverse` and `GenotypeGVCFs.apply` over records already restricted to the
@@ -1105,6 +1107,7 @@ pub fn walk(
                     EngineError::Runtime { class, .. } if class == "java.lang.IllegalStateException"
                 );
                 WalkFailure {
+                    calls_before: std::mem::take(out),
                     record: wrapped.then(|| {
                         (
                             overlapping[0].contig.clone(),

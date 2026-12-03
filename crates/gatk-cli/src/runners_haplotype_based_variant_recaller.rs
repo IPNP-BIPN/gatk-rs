@@ -27,8 +27,9 @@ fn unclipped_span(read: &BamRecord) -> (i32, i32) {
 ///
 /// Per VCF record in each interval: the haplotype group that centres it best, the reads that
 /// contain it hard clipped to the group's span, the PairHMM likelihood of each read against each
-/// haplotype (the Java `LOGLESS_CACHING` kernel, or `Log10PairHMM` for `EXACT` and `ORIGINAL`;
-/// GKL's native ones are not wired here), the reads the
+/// haplotype (the Java `LOGLESS_CACHING` kernel, `Log10PairHMM` for `EXACT` and `ORIGINAL`, GKL's
+/// native one for `AVX_LOGLESS_CACHING(_OMP)`: `createLikelihoodCalculationEngine` hands the
+/// tool's `likelihoodArgs.pairHMM` to the engine as HaplotypeCaller's), the reads the
 /// engine disqualifies taken away, the haplotypes' events merged at each start the span holds,
 /// the likelihoods marginalized onto the merged alleles, and one block per start that is the
 /// record's own.
@@ -47,20 +48,8 @@ pub fn haplotype_based_variant_recaller(parser: &Parser) -> Outcome {
         scalar(parser, "likelihood-calculation-engine").unwrap_or_else(|| "PairHMM".to_string());
     let threshold = number_or(parser, "base-quality-score-threshold", 18);
     if engine == "PairHMM" {
-        // FASTEST_AVAILABLE, the default, stays on the Java kernel, as for HaplotypeCaller.
-        match scalar(parser, "pair-hmm-implementation").as_deref() {
-            None
-            | Some("LOGLESS_CACHING")
-            | Some("FASTEST_AVAILABLE")
-            | Some("EXACT")
-            | Some("ORIGINAL") => {}
-            Some(other) => {
-                return Err(Thrown::non_user(
-                    PORT_LIMITATION,
-                    format!("the {other} PairHMM is not ported for HaplotypeBasedVariantRecaller; LOGLESS_CACHING, EXACT and ORIGINAL are. This message is the port's own and not GATK's."),
-                ))
-            }
-        }
+        // Every kernel is ported; FASTEST_AVAILABLE, the default, stays on the Java one, as for
+        // HaplotypeCaller.
         if threshold < 6 {
             return Err(Thrown::non_user(
                 "java.lang.IllegalArgumentException",
@@ -77,7 +66,7 @@ pub fn haplotype_based_variant_recaller(parser: &Parser) -> Outcome {
     };
     let mut reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(Thrown::from)?;
     let output = scalar(parser, "matrix-file-csv").unwrap_or_default();
     write_file(&output, b"")?;
     let alleles_path = scalar(parser, "alleles-file-vcf").unwrap_or_default();
@@ -131,6 +120,7 @@ pub fn haplotype_based_variant_recaller(parser: &Parser) -> Outcome {
             0.02,
         ),
         log10_pair_hmm: super::haplotype_caller::log10_pair_hmm(parser),
+        native_pair_hmm: super::haplotype_caller::native_pair_hmm(parser),
     };
     let max_mnp_distance = number_or(parser, "max-mnp-distance", 0);
     let emit_spanning_dels = !flag(parser, "disable-spanning-event-genotyping");
@@ -218,7 +208,7 @@ pub fn haplotype_based_variant_recaller(parser: &Parser) -> Outcome {
             };
             let ref_bases = reference
                 .query(&span.contig, span.start, span.end)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?;
+                .map_err(Thrown::from)?;
 
             // The reads that contain the variant, filtered, then clipped to the span.
             let candidates = source

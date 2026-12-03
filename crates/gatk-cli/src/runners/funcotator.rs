@@ -700,12 +700,12 @@ impl LoadedReference {
     fn open(path: &str) -> Result<LoadedReference, Thrown> {
         let mut source =
             gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(path))
-                .map_err(|error| Thrown::user(format!("{error:?}")))?;
+                .map_err(Thrown::from)?;
         let mut contigs = std::collections::BTreeMap::new();
         for (name, length) in source.sequences().to_vec() {
             let bases = source
-                .query(&name, 1, length as i32)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?;
+                .query_unchecked(&name, 1, length as i32)
+                .map_err(Thrown::from)?;
             contigs.insert(name, bases);
         }
         Ok(LoadedReference { contigs })

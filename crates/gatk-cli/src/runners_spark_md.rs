@@ -843,7 +843,7 @@ fn assemble(job: &Job, reports: &[Vec<u8>]) -> Result<(), Thrown> {
                 let mut file = std::fs::File::open(part(index)).map_err(io)?;
                 std::io::copy(&mut file, out).map_err(io)?;
             }
-            Ok(())
+            Ok::<(), Thrown>(())
         })?;
         written.map_err(|e| failed(output, e.to_string()))?;
         let _ = std::fs::remove_dir_all(&directory);
@@ -888,7 +888,7 @@ fn assemble(job: &Job, reports: &[Vec<u8>]) -> Result<(), Thrown> {
             length += bytes.len() as u64;
         }
         out.write_all(&htsjdk_bgzf::EMPTY_GZIP_BLOCK).map_err(io)?;
-        Ok(length)
+        Ok::<u64, Thrown>(length)
     })?;
     let length = written.map_err(|e| failed(output, e.to_string()))?;
     let _ = std::fs::remove_dir_all(&directory);

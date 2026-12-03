@@ -471,7 +471,7 @@ fn genomicsdb_open(parser: &Parser, tool: &str, input: String) -> Result<Opened,
         });
     let source =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(Thrown::from)?;
     Ok(Opened {
         workspace,
         start,

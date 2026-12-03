@@ -373,7 +373,7 @@ pub fn mutect2(parser: &Parser) -> Outcome {
     })?;
     let reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(Thrown::from)?;
     let samples = gatk_tools::haplotype_caller::samples_from_header(&header);
     let normal_samples = arguments(parser, "normal-sample");
     for normal in &normal_samples {
@@ -425,7 +425,7 @@ pub fn mutect2(parser: &Parser) -> Outcome {
             .ok_or_else(|| format!("contig {contig} is not in the reference"))?;
         let bases = std::rc::Rc::new(
             reference
-                .query(contig, 1, length)
+                .query_unchecked(contig, 1, length)
                 .map_err(|error| format!("{error:?}"))?,
         );
         let mut kept = bases_of.borrow_mut();

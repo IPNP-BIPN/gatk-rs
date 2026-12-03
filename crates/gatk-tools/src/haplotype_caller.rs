@@ -574,6 +574,27 @@ fn call_variants_into(
         new_batch: &new_batch,
         run: &run,
     };
+    // `tearRamps` runs from `closeTool` after a failure too, so the zip then holds what was added
+    // before it.
+    struct RampOnShutdown<'a>(
+        Option<(
+            &'a std::sync::Mutex<crate::ramp_files::OffRamp>,
+            &'a std::path::Path,
+        )>,
+    );
+    impl Drop for RampOnShutdown<'_> {
+        fn drop(&mut self) {
+            // A sink poisoned by a panic is skipped: the panic is the failure reported.
+            if let Some((Ok(ramp), path)) = self.0.map(|(ramp, path)| (ramp.lock(), path)) {
+                let _ = ramp.write(path);
+            }
+        }
+    }
+    let mut ramp_on_shutdown = RampOnShutdown(
+        off_ramp
+            .as_ref()
+            .zip(arguments.off_ramp.as_ref().map(|(_, path)| path.as_path())),
+    );
     for group in group_intervals_by_contig(intervals) {
         let contig = group[0].contig.clone();
         let bases = contig_bases(&contig)
@@ -859,7 +880,7 @@ fn call_variants_into(
         )?;
     }
     // `tearRamps`: the zip is written as the engine shuts down.
-    if let (Some(ramp), Some((_, path))) = (&off_ramp, &arguments.off_ramp) {
+    if let Some((ramp, path)) = ramp_on_shutdown.0.take() {
         ramp.lock()
             .expect("a sink")
             .write(path)

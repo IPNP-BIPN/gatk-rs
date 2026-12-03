@@ -261,6 +261,9 @@ pub fn read_anonymizer_with(
                 gatk_engine::context::ContextError::Reference(
                     gatk_engine::reference::ReferenceError::UnknownContig(contig),
                 ) => ReadsError::ContigNotInDictionary(contig),
+                gatk_engine::context::ContextError::Reference(
+                    error @ gatk_engine::reference::ReferenceError::BadBase(_),
+                ) => ReadsError::Reference(error),
                 other => ReadsError::Malformed(format!("{other:?}")),
             })?;
         entry.read = anonymize_read(&entry.read, &bases, arguments);

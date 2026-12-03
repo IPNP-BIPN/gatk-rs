@@ -223,10 +223,32 @@ fn check(text: &str, label: &str, samples: &[&str], args: Args) {
             file(text, "file", label, &format!("{sample}.ref_histogram")),
             "{label}: the reference histograms of {sample}"
         );
+        // The golden's columns are sorted, the dump's canonical form for an identity hash order.
+        let mut sorted = collector.alt_histograms(sample);
+        sorted.sort_by(|left, right| left.value_label.cmp(&right.value_label));
         assert_eq!(
-            metrics(sample, collector.alt_histograms(sample)),
+            metrics(sample, sorted),
             file(text, "sorted", label, &format!("{sample}.alt_histogram")),
             "{label}: the alt histograms of {sample}"
+        );
+        // What is not a hash of an enum is the reference's: the contexts in the order of its
+        // reference histograms.
+        let reference = file(text, "file", label, &format!("{sample}.ref_histogram"));
+        let contexts: Vec<&str> = reference
+            .lines()
+            .find(|line| line.starts_with("depth\t"))
+            .expect("a histogram header")
+            .split('\t')
+            .skip(1)
+            .collect();
+        let alt_contexts: Vec<String> = collector
+            .alt_histograms(sample)
+            .chunks(6)
+            .map(|six| six[0].value_label[..3].to_string())
+            .collect();
+        assert_eq!(
+            alt_contexts, contexts,
+            "{label}: the alt contexts of {sample}"
         );
     }
 }

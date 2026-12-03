@@ -487,7 +487,7 @@ fn ref_base(
     }
     let base = source
         .query(contig, start as i32, start as i32)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        .map_err(Thrown::from)?;
     Allele::create(&base, true)
         .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))
 }
@@ -505,7 +505,7 @@ fn segments_vcf(parser: &Parser, start: &Start) -> Result<String, Thrown> {
     let mut fasta = match argument(parser, "reference") {
         Some(path) => Some((
             gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&path))
-                .map_err(|error| Thrown::user(format!("{error:?}")))?,
+                .map_err(Thrown::from)?,
             reference_dictionary(parser)?
                 .map(|header| header.sequences)
                 .unwrap_or_default(),

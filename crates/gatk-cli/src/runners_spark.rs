@@ -35,8 +35,23 @@ fn spark_reference_dictionary(parser: &Parser) -> Result<Option<SamHeader>, Thro
                 message: Some(format!("The specified fasta file ({path}) does not exist.")),
             });
         }
+        gatk_engine::reference::check_dictionary_against_index(std::path::Path::new(&path))
+            .map_err(spark_reference_error)?;
     }
     reference_dictionary(parser)
+}
+
+/// A reference refusal as a Spark tool meets it. `ReferenceFileSparkSource` opens the FASTA
+/// through `ReferenceSequenceFileFactory` and nothing wraps htsjdk's `SAMException`, so a `.dict`
+/// that disagrees with the `.fai` ends at three with the class printed. Measured on
+/// `CountReadsSpark`, `PileupSpark` and `FindBadGenomicKmersSpark`.
+fn spark_reference_error(error: gatk_engine::reference::ReferenceError) -> Thrown {
+    match error {
+        gatk_engine::reference::ReferenceError::BadDictionary { message, .. } => {
+            Thrown::non_user("htsjdk.samtools.SAMException", message)
+        }
+        other => Thrown::from(other),
+    }
 }
 
 /// `LibraryIdGenerator.UNKNOWN_LIBRARY`.
@@ -755,7 +770,7 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
     let mut reference = match argument(parser, "reference") {
         Some(path) => Some(
             gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&path))
-                .map_err(|error| Thrown::user(format!("{error:?}")))?,
+                .map_err(spark_reference_error)?,
         ),
         None => None,
     };
@@ -852,9 +867,9 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
                 // The whole-list path reads every contig here, and a refusal is its answer.
                 if let Some(source) = reference.as_mut() {
                     for (name, length) in source.sequences().to_vec() {
-                        if let Err(error) = source.query(&name, 1, length as i32) {
+                        if let Err(error) = source.query_unchecked(&name, 1, length as i32) {
                             let _ = std::fs::remove_file(&scratch);
-                            return Err(Thrown::user(format!("{error:?}")));
+                            return Err(Thrown::from(error));
                         }
                     }
                 }
@@ -882,8 +897,8 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
     if let Some(source) = reference.as_mut() {
         for (name, length) in source.sequences().to_vec() {
             let contig = source
-                .query(&name, 1, length as i32)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?;
+                .query_unchecked(&name, 1, length as i32)
+                .map_err(Thrown::from)?;
             bases.insert(name, contig);
         }
     }
@@ -3060,12 +3075,12 @@ pub fn find_bad_genomic_kmers_spark(parser: &Parser) -> Outcome {
     let reference_path = argument(parser, "reference").expect("the dictionary came from it");
     let mut reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(spark_reference_error)?;
     let mut chunks = Vec::new();
     for sequence in &dictionary.sequences {
         let bases = reference
-            .query(&sequence.name, 1, sequence.length)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .query_unchecked(&sequence.name, 1, sequence.length)
+            .map_err(Thrown::from)?;
         kmers::chunk_contig(&bases, k, &mut chunks);
     }
     if k < 0 {
@@ -3199,7 +3214,7 @@ pub fn collect_allelic_counts_spark(parser: &Parser) -> Outcome {
     })?;
     let mut reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(spark_reference_error)?;
 
     let filter = read_filter(parser, &filters, &header)?;
     let shard_size = number_or(parser, "read-shard-size", 10000).max(1);
@@ -3235,7 +3250,7 @@ pub fn collect_allelic_counts_spark(parser: &Parser) -> Outcome {
                 }
                 !oversized.get()
             });
-            let mut window = BaseWindow::default();
+            let mut window = BaseWindow::checked();
             let mut counts = Vec::new();
             let done = gatk_tools::locus_walker::for_each_streamed(
                 reads,
@@ -5821,7 +5836,7 @@ fn write_spark_indexed<'a>(
                 out.write_all(line.as_bytes()).map_err(io)?;
                 out.write_all(b"\n").map_err(io)?;
             }
-            Ok(())
+            Ok::<(), Thrown>(())
         })?;
         return written.map_err(|error| failed(output, error.to_string()));
     }
