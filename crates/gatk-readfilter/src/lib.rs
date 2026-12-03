@@ -560,7 +560,8 @@ impl Parameterized {
                     return Some(true);
                 }
                 // Negative when the mate maps before the read, hence the absolute value.
-                let length = read::fragment_length(read).abs();
+                // `Math.abs(Integer.MIN_VALUE)` is itself, which `abs` would panic on.
+                let length = read::fragment_length(read).wrapping_abs();
                 Some(length <= *max && length >= *min)
             }
             Parameterized::MateDistant { threshold } => Some(
@@ -1368,6 +1369,157 @@ mod tests {
         assert!(!filter.test(&with_cigar("5S5M")));
         // Soft and hard clips at one end are added together.
         assert!(!filter.test(&with_cigar("3H2S5M")));
+    }
+
+    /// Neither clip filter needs a cigar: an unmapped read without one has no clipped end and no
+    /// soft-clip block, so `OverclippedReadFilter` keeps it however few bases are aligned.
+    #[test]
+    fn clip_filters_keep_a_read_without_a_cigar() {
+        let mut read = mapped_read();
+        read.flags |= flags::READ_UNMAPPED;
+        assert!(read.cigar.elements.is_empty());
+        let overclipped = Parameterized::Overclipped {
+            min_aligned_bases: 30,
+            dont_require_both_ends: true,
+        };
+        assert_eq!(overclipped.decide(&read), Some(true));
+        let end_clipped = Parameterized::ExcessiveEndClipped {
+            max_clipped_bases: 0,
+        };
+        assert_eq!(end_clipped.decide(&read), Some(true));
+        // All clip, no aligned base: each end is the whole cigar, measured from its own side.
+        assert!(!end_clipped.test(&with_cigar("3H")));
+        assert!(Parameterized::ExcessiveEndClipped {
+            max_clipped_bases: 5
+        }
+        .test(&with_cigar("2H3S")));
+    }
+
+    /// `(int) (getLength() * fraction)` truncates toward zero, so a negative fraction still
+    /// allows no ambiguous base on a short read, and `--ambig-filter-bases` replaces the fraction.
+    #[test]
+    fn ambiguous_base_threshold_truncates_toward_zero() {
+        let fraction = |max_fraction| Parameterized::AmbiguousBase {
+            max_bases: None,
+            max_fraction,
+        };
+        let mut one_n = mapped_read();
+        one_n.read_bases = b"ACGTNACGTA".to_vec();
+        // 10 * 0.05 = 0.5, truncated to 0: one N is one too many.
+        assert!(!fraction(0.05).test(&one_n));
+        assert!(fraction(0.1).test(&one_n));
+        // 10 * -0.05 = -0.5, truncated to 0 as well; NaN casts to 0.
+        assert!(!fraction(-0.05).test(&one_n));
+        assert!(!fraction(f64::NAN).test(&one_n));
+        // A threshold below zero only ever rejects a read that HAS an ambiguous base.
+        let mut long = mapped_read();
+        long.read_bases = vec![b'A'; 100];
+        assert!(fraction(-0.05).test(&long));
+        long.read_bases[50] = b'N';
+        assert!(!fraction(-0.05).test(&long));
+        // The count, when given, is the threshold whatever the fraction says.
+        let count = Parameterized::AmbiguousBase {
+            max_bases: Some(1),
+            max_fraction: -0.05,
+        };
+        assert!(count.test(&one_n));
+        // `*` and lower case are regular bases; `.` and `n` are not.
+        one_n.read_bases = b"**acgtACGT".to_vec();
+        assert!(fraction(0.0).test(&one_n));
+        one_n.read_bases = b"acgt.ACGTn".to_vec();
+        assert!(!count.test(&one_n));
+    }
+
+    /// `isReverseStrand()` is the flag alone, so an unmapped read is judged by it too.
+    #[test]
+    fn read_strand_is_the_flag_on_mapped_and_unmapped_reads() {
+        let reverse = Parameterized::ReadStrand { keep_reverse: true };
+        let forward = Parameterized::ReadStrand {
+            keep_reverse: false,
+        };
+        let mut read = mapped_read();
+        assert!(forward.test(&read) && !reverse.test(&read));
+        read.flags |= flags::READ_REVERSE_STRAND;
+        assert!(reverse.test(&read) && !forward.test(&read));
+        read.flags |= flags::READ_UNMAPPED;
+        read.reference_index = NO_ALIGNMENT_REFERENCE_INDEX;
+        assert!(reverse.test(&read) && !forward.test(&read));
+    }
+
+    /// An unpaired read passes whatever its TLEN; a paired one is judged on `Math.abs(TLEN)`,
+    /// which leaves `Integer.MIN_VALUE` negative.
+    #[test]
+    fn fragment_length_judges_paired_reads_by_absolute_tlen() {
+        let defaults = Parameterized::FragmentLength {
+            min: 0,
+            max: 1_000_000,
+        };
+        let window = Parameterized::FragmentLength { min: 100, max: 120 };
+        let mut read = mapped_read();
+        read.inferred_insert_size = 5_000_000;
+        assert!(defaults.test(&read) && window.test(&read));
+        read.flags |= flags::READ_PAIRED;
+        assert!(!defaults.test(&read));
+        // The mate maps first: negative, measured by its absolute value.
+        read.inferred_insert_size = -110;
+        assert!(window.test(&read));
+        read.inferred_insert_size = -121;
+        assert!(!window.test(&read));
+        // Zero, the mate unmapped or on another contig, is below a minimum of one.
+        read.inferred_insert_size = 0;
+        assert!(defaults.test(&read));
+        assert!(!Parameterized::FragmentLength { min: 1, max: 10 }.test(&read));
+        read.inferred_insert_size = i32::MIN;
+        assert!(!defaults.test(&read));
+        assert!(Parameterized::FragmentLength {
+            min: i32::MIN,
+            max: 0
+        }
+        .test(&read));
+    }
+
+    /// `tp + hmerLength` must land in `[0, maxHmer]` for every base of every hmer, the tag is
+    /// read as signed bytes, and an absent tag rejects where a mistyped one throws.
+    #[test]
+    fn flow_tp_valid_bounds_each_base_of_each_hmer() {
+        // AAA CC GG TTT: hmer lengths 3, 2, 2, 3.
+        let with_tp = |cigar: &str, tp: Option<htsjdk_bam::tag::TagValue>| {
+            let mut read = flow_read(cigar, &[30; 10]);
+            if let Some(tp) = tp {
+                read.tags.insert(htsjdk_bam::Tag::new(b"tp"), tp);
+            }
+            read
+        };
+        let bytes = |values: [i8; 10]| {
+            Some(htsjdk_bam::tag::TagValue::ByteArray {
+                values: values.to_vec(),
+                unsigned: false,
+            })
+        };
+        let valid = |max_hmer| Parameterized::FlowTpValid { max_hmer };
+        let zeros = with_tp("10M", bytes([0; 10]));
+        assert_eq!(valid(12).decide(&zeros), Some(true));
+        assert_eq!(valid(3).decide(&zeros), Some(true));
+        // The 3-mers reach 3, which a maximum of 2 does not allow.
+        assert_eq!(valid(2).decide(&zeros), Some(false));
+        // -3 + 3 = 0 is inside, -4 + 3 = -1 is not.
+        let mut tp = [0; 10];
+        tp[0] = -3;
+        assert_eq!(valid(12).decide(&with_tp("10M", bytes(tp))), Some(true));
+        tp[0] = -4;
+        assert_eq!(valid(12).decide(&with_tp("10M", bytes(tp))), Some(false));
+        // The first hmer is exempt behind a hard clip.
+        assert_eq!(valid(12).decide(&with_tp("2H10M", bytes(tp))), Some(true));
+        // A maximum below zero rejects every read that has an hmer.
+        assert_eq!(valid(-1).decide(&zeros), Some(false));
+        // No tag: rejected. An integer tag: `ReadAttributeTypeMismatch`.
+        assert_eq!(valid(12).decide(&with_tp("10M", None)), Some(false));
+        let integer = with_tp("10M", Some(htsjdk_bam::tag::TagValue::Int(1)));
+        assert_eq!(valid(12).decide(&integer), None);
+        // A tag but no cigar: `getFirstCigarElement()` is null.
+        let mut no_cigar = with_tp("10M", bytes([0; 10]));
+        no_cigar.cigar.elements.clear();
+        assert_eq!(valid(12).decide(&no_cigar), None);
     }
 
     /// `EQUAL` and `NOT_EQUAL` are `Float.equals`, the other four are primitive comparisons.
