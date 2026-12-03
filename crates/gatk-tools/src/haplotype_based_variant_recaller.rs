@@ -816,6 +816,8 @@ pub struct EngineSettings {
     /// `EXACT` (`Some(true)`) or `ORIGINAL` (`Some(false)`): `Log10PairHMM(doExactLog10)` instead
     /// of `LoglessPairHMM`.
     pub log10_pair_hmm: Option<bool>,
+    /// `AVX_LOGLESS_CACHING(_OMP)`: GKL's native kernel, `VectorLoglessPairHMM`.
+    pub native_pair_hmm: Option<gatk_engine::pairhmm_gkl::Native>,
 }
 
 /// One read as the engine takes it: already trimmed to the haplotypes.
@@ -885,8 +887,9 @@ pub struct EngineResult {
     pub kept: Vec<usize>,
 }
 
-/// `PairHMMLikelihoodCalculationEngine.computeReadLikelihoods` with the Java `LOGLESS_CACHING`
-/// PairHMM, no likelihood cap (the tool's mismapping rate is off), and
+/// `PairHMMLikelihoodCalculationEngine.computeReadLikelihoods` with the PairHMM
+/// `--pair-hmm-implementation` names (the Java `LOGLESS_CACHING` one, `Log10PairHMM` or GKL's
+/// native kernel), no likelihood cap (the tool's mismapping rate is off), and
 /// `filterPoorlyModeledEvidence` after.
 pub fn compute_likelihoods(
     haplotypes: &[Vec<u8>],
@@ -940,6 +943,28 @@ pub fn compute_likelihoods(
             }
         }
         let gcp = vec![settings.gap_continuation_penalty; length];
+        if let Some(native) = settings.native_pair_hmm {
+            let views: Vec<&[u8]> = haplotypes.iter().map(Vec::as_slice).collect();
+            let mut values = vec![0.0; haplotypes.len()];
+            gatk_engine::pairhmm_gkl::reads_likelihoods_given_haplotypes_log10(
+                native.variant,
+                native.use_double,
+                &views,
+                &[gatk_engine::pair_hmm::HmmRead {
+                    bases: &read.bases,
+                    quals: &quals,
+                    insertion_quals: &ins,
+                    deletion_quals: &del,
+                    gap_continuation: &gcp,
+                }],
+                &mut values,
+            );
+            for (row, value) in matrix.iter_mut().zip(values) {
+                row.push(value);
+            }
+            hmm_quals.push(quals);
+            continue;
+        }
         for (h, haplotype) in haplotypes.iter().enumerate() {
             let value = match settings.log10_pair_hmm {
                 Some(exact) => gatk_engine::pair_hmm::log10_read_likelihood_given_haplotype_log10(

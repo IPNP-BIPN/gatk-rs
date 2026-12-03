@@ -2047,7 +2047,7 @@ pub(super) fn log10_pair_hmm(parser: &Parser) -> Option<bool> {
 }
 
 /// `VectorLoglessPairHMM`, which `--pair-hmm-implementation AVX_LOGLESS_CACHING(_OMP)` names.
-fn native_pair_hmm(parser: &Parser) -> Option<gatk_engine::pairhmm_gkl::Native> {
+pub(super) fn native_pair_hmm(parser: &Parser) -> Option<gatk_engine::pairhmm_gkl::Native> {
     matches!(
         scalar(parser, "pair-hmm-implementation").as_deref(),
         Some("AVX_LOGLESS_CACHING") | Some("AVX_LOGLESS_CACHING_OMP")
