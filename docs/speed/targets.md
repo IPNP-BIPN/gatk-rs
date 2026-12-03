@@ -94,11 +94,15 @@ second environment.
 if peak RSS does not rise against glibc on any measured tool, since the gate forbids trading RSS
 for CPU.
 
-**Result: admitted, not landed by W12.** On the macOS measurement below it saves 3 to 13% of CPU on
-top of `dist`, but PrintReads' peak RSS rises 8% (2,478 MB against 2,294 MB), but that host's baseline is
-Apple's allocator, so the criterion as written (against glibc) is not yet measured. #1474 carries the same `#[global_allocator]` line; it is decided there, on
-`Speed at scale`'s Linux rows, against this criterion. The guard admits the line in `main.rs`
-either way.
+**Result: admitted by the guard, refused by the measurement; the binary ships the system
+allocator.** On the macOS measurement below it saves 3 to 13% of CPU on top of `dist`, but
+PrintReads' peak RSS rises 8% (2,478 MB against 2,294 MB), and that host's baseline is Apple's
+allocator, not glibc. Entry 7 measured it against glibc and refused it: under threads it costs
+HaplotypeCaller and Mutect2 45 to 65% more peak RSS. main dropped the line (75194602, "The gatk
+binary keeps the system allocator"). #1656 put it back and #1667 moved it behind the `mimalloc`
+feature of `crates/gatk-cli`, which is off by default: the default build, the one every job and
+release builds, links the system allocator, and `--features mimalloc` builds the binary with
+mimalloc to measure against it. The guard admits the line in `main.rs` either way.
 
 ## 4. PairHMM across pairs, dispatched at run time (W12, P3)
 
@@ -1315,6 +1319,12 @@ timestamp only). Under threads mimalloc buys 10 to 20% of CPU and a third of the
 65% more peak RSS, 20% when tuned: the trade the rule refuses. So glibc stays, and #1474's
 `#[global_allocator]` line should not land. What would let it back is an allocator that keeps the
 threaded gain without the resident growth, measured against this table.
+
+**Where the line is now.** main removed it (75194602). #1656 reinstated it for MarkDuplicatesSpark
+(chr20, `local[4]`: 17% fewer instructions and 16% less peak RSS), a row this table does not
+cover, and #1667 put it behind `crates/gatk-cli`'s `mimalloc` feature. That feature is off by
+default, so the shipped binary keeps the system allocator, as this entry decided; building with
+`--features mimalloc` is how the two are compared.
 
 ## 8. Profile-guided optimisation of the shipped binary (W12, P0)
 
