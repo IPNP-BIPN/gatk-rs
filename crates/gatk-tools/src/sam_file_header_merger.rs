@@ -135,12 +135,20 @@ pub fn merge(headers: &[SamHeader]) -> Result<Merged, String> {
 
 /// What a walker's `ReadsPathDataSource` merges more than one input into, and what
 /// `MergingSamRecordIterator` translates each record by.
+///
+/// `MergingSamRecordIterator.next` rewrites a record's `RG` only when
+/// `hasReadGroupCollisions()`, and its `PG` only when `hasProgramGroupCollisions()`; without a
+/// collision every id maps to itself and the record goes through as it was read.
 pub struct WalkerMerged {
+    /// The merged header, as `getMergedHeader()` gives it.
     pub merged: Merged,
+    /// `hasReadGroupCollisions()`: some `@RG` id was taken already and was renamed.
     pub read_group_collisions: bool,
+    /// `hasProgramGroupCollisions()`: the same for `@PG`, over every round of the program merge.
     pub program_collisions: bool,
     /// Each input's ids, old to new, every id of the input included.
     pub read_groups: Vec<HashMap<String, String>>,
+    /// The `@PG` translation tables, `getProgramGroupId`'s, indexed as `headers` is.
     pub programs: Vec<HashMap<String, String>>,
 }
 
@@ -150,6 +158,7 @@ pub struct WalkerMerged {
 /// shortcut: `SamFileHeaderMerger` keeps its headers in a `LinkedHashSet`, so two equal headers
 /// (one BAM given twice) count once; here each input counts. Upgrade if that row is ever measured.
 pub fn merge_for_walker(headers: &[SamHeader]) -> Result<WalkerMerged, String> {
+    // `SAMFileHeader::getSortOrder`, which answers `unsorted` for a header with no `SO`.
     let order = |header: &SamHeader| {
         header
             .attributes
@@ -157,12 +166,16 @@ pub fn merge_for_walker(headers: &[SamHeader]) -> Result<WalkerMerged, String> {
             .unwrap_or("unsorted")
             .to_string()
     };
+    // The Java collects the orders into a `Set` and keeps the one element when its size is 1.
+    // Every input equal to the first is the same test; with no input there is no order to keep.
     let first = headers.first().map(order).unwrap_or_default();
     let order = if headers.iter().all(|header| order(header) == first) {
         first
     } else {
         "unsorted".to_string()
     };
+    // `new SamFileHeaderMerger(order, headers, true)`: the same merge `merge` runs, with this
+    // order, and the translation tables kept rather than dropped.
     let (merged, tables) = merge_in_order(headers, &order)?;
     Ok(WalkerMerged {
         merged,
@@ -176,11 +189,16 @@ pub fn merge_for_walker(headers: &[SamHeader]) -> Result<WalkerMerged, String> {
 /// Each input's translations of one kind of record, and whether any of them collided.
 type Translations = (Vec<HashMap<String, String>>, bool);
 
+/// The merger's `samReadGroupIdTranslation` and `samProgramGroupIdTranslation` with their
+/// collision flags: what [`merge_in_order`] hands back beside the header.
 struct Tables {
     read_groups: Translations,
     programs: Translations,
 }
 
+/// `SamFileHeaderMerger`'s constructor with the sort order already decided: the two callers differ
+/// only in how they decide it (`GATKSparkTool.identifySortOrder` for [`merge`],
+/// `ReadsPathDataSource.identifySortOrder` for [`merge_for_walker`]).
 fn merge_in_order(headers: &[SamHeader], order: &str) -> Result<(Merged, Tables), String> {
     // `getSequenceDictionary(headers)` and, on its `SequenceListsDifferException`,
     // `mergeSequenceDictionaries(headers)`. `match` on the `Option` takes the first arm when the
@@ -195,6 +213,8 @@ fn merge_in_order(headers: &[SamHeader], order: &str) -> Result<(Merged, Tables)
         sequences,
         ..SamHeader::default()
     };
+    // `mergeProgramGroups` then `mergeReadGroups`, the constructor's order, so a `@PG` refusal
+    // is met before a duplicate `@RG` id is; each answers its records and its tables.
     let (programs, program_tables) = merged_programs(headers)?;
     header.programs = programs
         .into_iter()
@@ -383,6 +403,7 @@ fn entries<'a>(
     Ok(all)
 }
 
+/// Merged header records of one kind: each id with its attributes, in the merged header's order.
 type Records = Vec<(String, Attributes)>;
 
 /// `mergeReadGroups`: one `mergeHeaderRecords` over every input's read groups, with a fresh
@@ -396,6 +417,7 @@ fn merged_read_groups(headers: &[SamHeader]) -> Result<(Records, Translations), 
             .collect()
     })?;
     let mut translations = vec![HashMap::new(); headers.len()];
+    // `hasReadGroupCollisions = mergeHeaderRecords(...)`: one call, so its flag is the answer.
     let (mut result, collided) =
         merge_records(&groups, &mut HashSet::new(), &mut translations, &mut 0);
     // `Collections.sort(result, RECORD_ID_COMPARATOR)`. Both sorts are stable. `String::cmp`
@@ -432,6 +454,7 @@ fn merged_programs(headers: &[SamHeader]) -> Result<(Records, Translations), Str
     let mut translations = vec![HashMap::new(); headers.len()];
     let mut counter = 0;
     let mut overall = Vec::new();
+    // `hasProgramGroupCollisions |= mergeHeaderRecords(...)`: a rename in any round counts.
     let mut collided = false;
     while !current.is_empty() {
         let (merged, collisions) =
@@ -554,6 +577,7 @@ fn merge_records(
         }
     }
     let mut result = Vec::new();
+    // `hasCollisions`: set by the first record whose id another record already took.
     let mut collided = false;
     for (id, same) in by_id {
         for (_, attributes, files) in same {

@@ -223,6 +223,7 @@ pub fn positional_downsample_with(
     random: &mut JavaRandom,
     non_random: bool,
 ) -> Vec<htsjdk_bam::record::BamRecord> {
+    // The same draws as the borrowing form, so the same reads, then each one copied out.
     positional_downsample_refs(reads, target, random, non_random)
         .into_iter()
         .cloned()
@@ -230,6 +231,10 @@ pub fn positional_downsample_with(
 }
 
 /// [`positional_downsample_with`], handing back the reads it keeps instead of copies of them.
+///
+/// A caller that only needs to know which reads survive (the region window, which keeps their
+/// indices through [`indices_in`]) pays no copy per read. The returned references point into
+/// `reads`, in the order the owning form returns its copies.
 pub fn positional_downsample_refs<'a>(
     reads: &'a [htsjdk_bam::record::BamRecord],
     target: usize,
@@ -240,6 +245,9 @@ pub fn positional_downsample_refs<'a>(
     let mut reservoir: ReservoirDownsampler<'a, htsjdk_bam::record::BamRecord> =
         ReservoirDownsampler::new(target);
     let mut previous: Option<(i32, i32)> = None;
+    // `finalizeReservoir`: signal end of input, take what survived, and reset the statistic so
+    // the same reservoir serves the next position. The reservoir holds references, so taking
+    // what survived moves references into `out` and copies no read.
     let drain = |reservoir: &mut ReservoirDownsampler<'a, htsjdk_bam::record::BamRecord>,
                  out: &mut Vec<&'a htsjdk_bam::record::BamRecord>| {
         reservoir.signal_end_of_input();
@@ -276,12 +284,20 @@ pub fn positional_downsample_refs<'a>(
 }
 
 /// Where each of `kept`, which are elements of `reads`, sits in `reads`.
+///
+/// The port's own, with no counterpart in the reference: it turns the downsamplers' borrowed
+/// survivors back into positions, in `kept`'s order, so a caller can keep its own per-read data
+/// alongside. A reference that is not into `reads` is a caller's bug, caught by the debug check.
 pub fn indices_in<T>(reads: &[T], kept: &[&T]) -> Vec<usize> {
+    // A slice's elements sit `size_of::<T>()` bytes apart from its first, so an element's
+    // address minus the slice's start, divided by that size, is its index. `max(1)` only keeps
+    // a zero-sized `T` from dividing by zero.
     let base = reads.as_ptr() as usize;
     let size = std::mem::size_of::<T>().max(1);
     kept.iter()
         .map(|read| {
             let index = (*read as *const T as usize - base) / size;
+            // The same element, not merely an equal one: the address must be the slot's.
             debug_assert!(std::ptr::eq(&reads[index], *read));
             index
         })
@@ -324,6 +340,7 @@ pub fn mutect_downsample(
     stride: i32,
     random: &mut JavaRandom,
 ) -> Vec<htsjdk_bam::record::BamRecord> {
+    // The same draws as the borrowing form, so the same reads, then each one copied out.
     mutect_downsample_refs(
         reads,
         max_reads_per_alignment_start,
@@ -337,6 +354,9 @@ pub fn mutect_downsample(
 }
 
 /// [`mutect_downsample`], handing back the reads it keeps instead of copies of them.
+///
+/// Mutect2's region window only needs the survivors' positions in `reads` (see [`indices_in`]),
+/// so a borrow per read replaces the clone per read the owning form makes.
 pub fn mutect_downsample_refs<'a>(
     reads: &'a [htsjdk_bam::record::BamRecord],
     max_reads_per_alignment_start: i32,
@@ -357,10 +377,14 @@ pub fn mutect_downsample_refs<'a>(
         (stride * max_suspicious_reads_per_alignment_start) as usize
     };
     let mut out: Vec<&'a htsjdk_bam::record::BamRecord> = Vec::with_capacity(reads.len());
+    // `pendingReads`, `firstReadInStride` (as its contig and start), `rejectAllReadsInStride` and
+    // `suspiciousReadCount`.
     let mut pending: Vec<&'a htsjdk_bam::record::BamRecord> = Vec::new();
     let mut first: Option<(i32, i32)> = None;
     let mut reject = false;
     let mut suspicious = 0usize;
+    // `finalizePendingReads`. A closure over `max_coverage`; the state it changes is passed in,
+    // because a closure that held those borrows itself would lock them for the whole loop.
     let finalize = |pending: &mut Vec<&'a htsjdk_bam::record::BamRecord>,
                     reject: bool,
                     out: &mut Vec<&'a htsjdk_bam::record::BamRecord>,
@@ -368,6 +392,8 @@ pub fn mutect_downsample_refs<'a>(
         if !reject {
             let mut batch: Vec<&'a htsjdk_bam::record::BamRecord> = if pending.len() <= max_coverage
             {
+                // At or under the cap every pending read is kept; cloning the list copies
+                // references, not reads.
                 pending.clone()
             } else {
                 let mut reservoir: ReservoirDownsampler<'a, htsjdk_bam::record::BamRecord> =

@@ -68,14 +68,21 @@ pub fn end_of_shard(shard_index: i32, shard_size: i32) -> i32 {
 pub fn compare_contigs(left: &str, right: &str, header: &SamHeader) -> Option<std::cmp::Ordering> {
     // A traversal asks about the same contig over and over: the last answer is tried first, and
     // kept only when that sequence has the name (a header's names are unique).
+    // One slot per thread, so threads never contend for it. It is shared by every header the
+    // thread sees, which is safe because a hit is checked against THIS header's sequence: an
+    // index left by another header either names the contig here too or falls to the scan.
     thread_local! {
         static LAST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
+    // `dictionary.getSequenceIndex(contig)`, `None` for a name it lacks.
     let index = |contig: &str| {
         let last = LAST.get();
+        // `get` answers `None` past the end, so a stale index from a longer header is a miss.
         if header.sequences.get(last).is_some_and(|s| s.name == contig) {
             return Some(last);
         }
+        // The scan the reference's map lookup stands for; `?` refuses an unknown contig before
+        // the slot is touched, so a miss never replaces a good answer.
         let found = header
             .sequences
             .iter()
@@ -224,6 +231,10 @@ pub fn interval_alignment_contexts<T: Located>(
 }
 
 /// A span, borrowed, for the comparisons below.
+///
+/// The loci the interval iterator walks are `SimpleInterval`s upstream, one allocated per base.
+/// This holds the contig as a borrow of the interval it came from, so a locus costs no
+/// allocation; [`Located`] makes it comparable with a context exactly as a `SimpleInterval` is.
 #[derive(Clone, Copy)]
 pub(crate) struct Span<'s> {
     pub(crate) contig: &'s str,
@@ -257,6 +268,9 @@ fn context_position<'s, C: Located>(context: &'s Option<(usize, C)>, locus: &Spa
 }
 
 /// The locus handed to `f`, rewritten in place: its contig is copied only when it changes.
+///
+/// `f` sees the same values a fresh `EmittedLocus` per base would hold; only the storage is reused,
+/// which is why `f` takes it by reference and must clone what it keeps.
 fn emitted<'e>(
     scratch: &'e mut EmittedLocus,
     locus: &Span<'_>,
@@ -290,6 +304,9 @@ pub fn for_each_interval_context<C: Located, E>(
             end: position,
         })
     });
+    // The one `EmittedLocus` every call to `f` sees, filled in by [`emitted`] for each locus.
+    // Built as a literal: start 0 fails `isValid`, so `SimpleInterval::new` would refuse it, and
+    // every field is overwritten before `f` ever reads it.
     let mut scratch = EmittedLocus {
         interval: SimpleInterval {
             contig: String::new(),
@@ -306,7 +323,13 @@ pub fn for_each_interval_context<C: Located, E>(
     let mut current_locus = loci.next();
     let mut current_context = contexts.next();
 
-    // `advanceAlignmentContextToCurrentInterval`.
+    // `advanceAlignmentContextToCurrentInterval`, as a closure: a local function that can read
+    // `header` from the enclosing scope. `*current_context = ..` writes through the `&mut` it was
+    // given.
+    //
+    // The reference loops while `compareLocatables(currentInterval, currentAlignmentContext,
+    // dictionary) > 0`. A refused comparison (`None`, an unknown contig) ends the loop here,
+    // where the reference throws.
     let catch_up = |current_locus: &Option<Span<'_>>,
                     current_context: &mut Option<(usize, C)>,
                     contexts: &mut dyn Iterator<Item = (usize, C)>| {
@@ -331,6 +354,8 @@ pub fn for_each_interval_context<C: Located, E>(
     // which the branches below replace with the next locus.
     while let Some(locus) = current_locus.take() {
         let position = context_position(&current_context, &locus);
+        // `SimpleInterval.overlaps`, which is `overlapsWithMargin(other, 0)`: the same contig and
+        // closed ranges that meet. Written out, as `Span` has no method of its own for it.
         let overlaps = locus.contig == position.contig
             && locus.start <= position.end
             && position.start <= locus.end;
@@ -345,6 +370,7 @@ pub fn for_each_interval_context<C: Located, E>(
             current_locus = loci.next();
             catch_up(&current_locus, &mut current_context, &mut contexts);
         } else {
+            // `createEmptyAlignmentContext(currentInterval)`, then the guarded catch-up.
             f(emitted(&mut scratch, &locus, None), None)?;
             current_locus = loci.next();
             if let Some(next) = &current_locus {
