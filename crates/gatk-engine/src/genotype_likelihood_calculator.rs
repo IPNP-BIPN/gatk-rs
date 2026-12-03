@@ -39,10 +39,11 @@
 //!    times `Math.log10` of the ploidy, plus the rescaling
 //!    (`GenotypeLikelihoodCalculator.java:106`).
 //!
-//! The constants and functions behind them: `Math.log10` is `jmath::math::log10` (correctly
-//! rounded, as `jmath` measured it), `Math.pow(10.0, x)` is [`crate::math_utils::pow10`] (the
-//! deferred intrinsic, see that module), and `MathUtils.approximateLog10SumLog10` with its
-//! `JacobianLogTable` is `pair_hmm::approximate_log10_sum_log10`.
+//! The constants and functions behind them: `Math.log10` is
+//! [`crate::natural_log_utils::java_math_log10`] (fdlibm, htsjdk-rs decision 0052),
+//! `Math.pow(10.0, x)` is [`crate::math_utils::pow10`] (the deferred intrinsic, see that module),
+//! and `MathUtils.approximateLog10SumLog10` with its `JacobianLogTable` is
+//! `pair_hmm::approximate_log10_sum_log10`.
 //!
 //! # Reading this file without reading Rust
 //!

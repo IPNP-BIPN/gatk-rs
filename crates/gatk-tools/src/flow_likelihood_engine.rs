@@ -391,7 +391,7 @@ impl FlowLikelihoodEngine {
 ///
 /// The catastrophic rate is `Math.max(fbargs.fillingValue, 0.000001)`, so a filling value of
 /// zero still gives a finite logarithm. `length` is the read's length in bases,
-/// `read.getLength()`. `jmath::math::log10` stands in for `Math.log10`.
+/// `read.getLength()`. `java_math_log10` stands in for `Math.log10`.
 pub fn log10_min_true_likelihood(
     length: usize,
     expected_error_rate: f64,

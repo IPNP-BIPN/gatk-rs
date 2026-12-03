@@ -42,8 +42,9 @@
 //! genotype likelihoods as raw bits (`gl bqd-dropout BQD 0 ...`, `gl frd-foreign-depth-cap FRD 0
 //! ...`), so every sum below keeps the reference's grouping and order, every `Math.max` and
 //! `Math.min` is [`java_max`]/[`java_min`] (which keep Java's `NaN` and signed-zero answers where
-//! Rust's built-ins do not), every `Math.log10` is `jmath::math::log10` and the one `Math.pow(10,
-//! x)` is [`pow10`], the deferred function `math_utils` documents.
+//! Rust's built-ins do not), every `Math.log10` is
+//! [`crate::natural_log_utils::java_math_log10`] and the one `Math.pow(10, x)` is [`pow10`], the
+//! deferred function `math_utils` documents.
 //!
 //! # Reading this file without reading Rust
 //!

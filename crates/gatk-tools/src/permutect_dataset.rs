@@ -588,7 +588,7 @@ fn add_datum(
             normal_ads[n + 1]
         ));
         // `-MathUtils.log10ToLog(tlod)` minus the natural log of `tumorDepth + 1`, with
-        // `jmath::math::log` standing for Java's `Math.log`.
+        // `java_math_log` standing for Java's `Math.log`.
         let log10_to_log = gatk_engine::allele_likelihoods::log10_to_log;
         let seq_error = -log10_to_log(tlod)
             - gatk_engine::natural_log_utils::java_math_log(f64::from(tumor_depth) + 1.0);

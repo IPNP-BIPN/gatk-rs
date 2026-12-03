@@ -46,9 +46,10 @@
 //! right, `Math.max` taken where it takes it (`f64::max` differs from `Math.max` only when
 //! an operand is NaN). Floating-point addition is not associative, and
 //! Rust does not fuse a multiply and an add unless asked, so writing the same expression gives
-//! the same rounding. The final logarithm is `jmath::math::log10`, Java's `Math.log10`, not the
-//! platform's, for the reason `docs/fgkl-and-lorikeet.md` measured on the PairHMM: the host
-//! `log10` differs from Java's in the last bits.
+//! the same rounding. The final logarithm is [`crate::natural_log_utils::strict_math_log10`],
+//! fdlibm's `log10` (htsjdk-rs decision 0052), not the platform's, for the reason
+//! `docs/fgkl-and-lorikeet.md` measured on the PairHMM: the host `log10` differs from Java's in
+//! the last bits.
 //!
 //! # Reading this file without reading Rust
 //!
