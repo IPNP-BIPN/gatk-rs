@@ -61,7 +61,7 @@ By kind, for the classes that name one:
 | `no-domain` | unmodelled type FeatureInput[NamedFeature] | 1 |
 | `no-domain` | unmodelled type List[FeatureInput[VariantContext]] | 1 |
 
-**Refused by the port.** 80 `PORT_LIMITATION` construction sites under `crates/`: 17 mapped to a tool and an argument, 48 to a tool alone, 15 to neither (a helper several tools share, or a message built elsewhere). 22 definitions are named by a mapped site; that overlaps the classes above, and understates: a refusal reached through a shared helper, such as an unported read filter named by `--read-filter` (and with it that filter's own arguments), is mapped to its tools and to no argument. The mapping reads the code, it does not run it: see [Port refusals](#port-refusals).
+**Refused by the port.** 79 `PORT_LIMITATION` construction sites under `crates/`: 16 mapped to a tool and an argument, 48 to a tool alone, 15 to neither (a helper several tools share, or a message built elsewhere). 21 definitions are named by a mapped site; that overlaps the classes above, and understates: a refusal reached through a shared helper, such as an unported read filter named by `--read-filter` (and with it that filter's own arguments), is mapped to its tools and to no argument. The mapping reads the code, it does not run it: see [Port refusals](#port-refusals).
 
 **Not visible from here.** 104 Picard tools are ported by picard-rs, with 2,651 arguments in the inventory. Their arrays, corpora and declarations live in picard-rs; this repository vendors only their per-tool row counts (`tools/dashboard/ports/picard-rs.json`), listed under [Picard tools ported by picard-rs](#picard-tools-ported-by-picard-rs). The 17 Picard tools gatk-rs carries itself are counted above like the others.
 
@@ -548,7 +548,6 @@ Every `PORT_LIMITATION` construction site, with the tools and arguments `argumen
 | `crates/gatk-cli/src/runners_ground_truth_reads_builder.rs` | `position` | - | - | {path}: an unreadable translation table is not ported. This message is the port's own and not GATK's. |
 | `crates/gatk-cli/src/runners_ground_truth_reads_builder.rs` | `ground_truth_reads_builder_traverse` | GroundTruthReadsBuilder | --false-snp-compensation, --gt-no-output, --subsampling-ratio | --subsampling-ratio between nought and one draws from an unseeded java.util.Random. This message is the port's own and … |
 | `crates/gatk-cli/src/runners_ground_truth_reads_builder.rs` | `ground_truth_reads_builder_traverse` | GroundTruthReadsBuilder | - | a tm tag that is not a string. This message is the port's own and not GATK's. |
-| `crates/gatk-cli/src/runners_haplotype_based_variant_recaller.rs` | `haplotype_based_variant_recaller` | HaplotypeBasedVariantRecaller | --pair-hmm-implementation | only the LOGLESS_CACHING PairHMM is ported. This message is the port's own and not GATK's. |
 | `crates/gatk-cli/src/runners_interpreter_tools.rs` | `stop_at` | - | - | {what_is_not_ported} is not ported. This message is the port's own and not GATK's. |
 | `crates/gatk-cli/src/runners_interpreter_tools.rs` | `port_limit` | ScoreVariantAnnotations, TrainVariantAnnotationsModel | - | {what} is not ported. This message is the port's own and not GATK's. |
 | `crates/gatk-cli/src/runners_interpreter_tools.rs` | `nv_score_variants` | NVScoreVariants | - | {why}. This message is the port's own and not GATK's. |
