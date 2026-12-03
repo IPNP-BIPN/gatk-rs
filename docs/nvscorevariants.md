@@ -69,8 +69,10 @@ The orders behind the zeros:
   the port uses its batch-64 orders there, and a file with 1 record over a multiple of the batch size
   lands on it. Against the reference at batch 1 the port's 1D score is 33/71 different, 18 ulp, at most
   2.0e-6, and 0/71 at `%.3f`.
-* **`torch.log`** is MKL `vsLn`, closed source. The port's is correctly rounded. It differs by 1 ulp on
-  1 of 71 rows of the softmax measured from the reference's own bits.
+* **`torch.log`** is MKL `vsLn`, closed source. The port's is the double's log rounded to a float:
+  fdlibm's since the htsjdk-rs pin carries decision 0052, correctly rounded before, and the two give
+  the same float for every positive finite `f32`. It differs by 1 ulp on 1 of 71 rows of the softmax
+  measured from the reference's own bits.
 * Thread counts above one are not modelled, since the reference itself moves there.
 
 ## Whole-tool comparison

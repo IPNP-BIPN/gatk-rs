@@ -38,11 +38,14 @@ file from a green run, then make a dirty `measured.json` fail CI, as picard-rs a
 
 Nothing else carries a stamp rule or a tolerance.
 
-**Pins.** gatk-rs takes htsjdk-rs at `0e6af7d` (12-02). That revision behaves as htsjdk 5.0.0
-does, bugs included: htsjdk-rs #323, with #322 and #324, reverted its deliberate divergences toward
-6.0.0 (below). It also holds #327 (BGZF read-ahead, libdeflate as the default deflater) and #314;
-not #325, which is open. What it still does differently from 5.0.0 is listed in
-[known-limits.md](known-limits.md), section 4.
+**Pins.** gatk-rs takes htsjdk-rs at `e8001d7` (12-03), the head of htsjdk-rs #340
+(`lot/v010-htsjdk`), which becomes an ancestor of main when #340 is merged with a merge commit. That
+revision behaves as htsjdk 5.0.0 does, bugs included: htsjdk-rs #323, with #322 and #324, reverted
+its deliberate divergences toward 6.0.0 (below), and #325 matches 5.0.0 on SAM line errors,
+unresolved SAM names and a shared CRAM reference source. It also holds #327 (BGZF read-ahead,
+libdeflate as the default deflater), #314, #331 (`jmath::math`'s `log`, `log10`, `exp` and `pow`
+are fdlibm on every target, decision 0052), #332 and #289. What it still does differently from
+5.0.0 is listed in [known-limits.md](known-limits.md), section 4.
 
 **Historical documents.** `docs/the-move-to-4.7.0.0-measured.md` records the survey that measured
 the move. It says the fixtures were built by 4.6.2.0, which was true of that survey. CI now builds
@@ -86,8 +89,9 @@ from 5.0.0 is that record's last section, and known-limits.md section 4 for gatk
 5. Re-run `tools/fermilite-conformance` against the fermi-lite that 4.7.0.0 bundles.
 6. Decide on a GKL 0.9.1 probe in htsjdk-rs.
 7. Decided: htsjdk 5.0.0 exactly, bugs included ([release.md](release.md), B). htsjdk-rs
-   reverted its 6.0.0 divergences (#322, #323, #324), and gatk-rs's pin `0e6af7d` holds the
-   reversion. Open: htsjdk-rs #325, and the differences known-limits.md section 4 lists.
+   reverted its 6.0.0 divergences (#322, #323, #324), and gatk-rs's pin `e8001d7` holds the
+   reversion and #325. Open: the merge of htsjdk-rs #340, and the differences known-limits.md
+   section 4 lists.
 8. Stale text:
    - ROADMAP still names 4.6.2.0, 3.4.0 and 4.2.0, and older suite counts.
    - About 600 files under `crates/` mention 4.6.2.0, mostly in doc comments, which record where

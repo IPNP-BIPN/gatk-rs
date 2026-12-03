@@ -783,9 +783,10 @@ fn raw_sample_value_the_reader_loses(line: &str, strings: &[String]) -> Option<S
 /// `contig:start`; `None` when there is no index or it does not say, and the read starts at the
 /// header. The records before the interval that it still reads are filtered as any others.
 ///
-/// shortcut: a hand parse of the `.tbi` and a seek of the BGZF file under a fresh reader, since
-/// the htsjdk-rs pin has neither a tabix reader nor a BGZF seek; htsjdk-rs #327 (perf/sprint-io)
-/// has both, and the pin bump replaces this.
+/// shortcut: a hand parse of the `.tbi` and a seek of the BGZF file under a fresh reader, written
+/// when the htsjdk-rs pin had neither a tabix reader nor a BGZF seek. The pin has both now
+/// (htsjdk-tribble's `tabix_reader`, `BgzfReader::seek_virtual`, from htsjdk-rs #327); moving to
+/// them is owed.
 fn seek_to(
     path: &str,
     index: &str,

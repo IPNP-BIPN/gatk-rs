@@ -23,8 +23,8 @@ reference kept beside them (`tests/data/*.aarch64.*`), and the x86-64 golden sta
 
 | Java | port | notes |
 |---|---|---|
-| `Math.log`, `Math.log10` | `jmath::math::log`, `log10` | fdlibm from the htsjdk-rs pin that carries decision 0052; until then the pinned jmath's are correctly rounded, and the local patch is what the measurements used |
-| `Math.log10` in the k-best scores and the PairHMM | `natural_log_utils::strict_math_log10` | fdlibm `e_log10.c`, already fdlibm at the current pin |
+| `Math.log`, `Math.log10` | `natural_log_utils::java_math_log`, `java_math_log10` = `jmath::strict_math::log`, `log10` | fdlibm. The htsjdk-rs pin `e8001d7` carries decision 0052 (htsjdk-rs #331), so `jmath::math::log` and `log10` are these same functions; before it they were correctly rounded |
+| `Math.log10` in the k-best scores and the PairHMM | `natural_log_utils::strict_math_log10` = `jmath::strict_math::log10` | fdlibm `e_log10.c`; gatk-rs's own transcription of it, the same operations in the same order, gave way to jmath's when the pin carried it |
 | `Math.exp` | `natural_log_utils::java_math_exp` = `jmath::strict_math::exp` | every former host-`exp` site (beta-binomial, `log10OneMinusPow10`, the FilterMutectCalls posteriors and clustering EM, LROM's E-step) goes through it or through `NaturalLogUtils`, which uses the same function |
 | `Math.pow` | `math_utils::java_math_pow` = `jmath::strict_math::pow`, and `pow10` | every `powi` that stood for a `Math.pow` (AlleleFrequencyQC, SeriesStats, CallCopyRatioSegments, FamilyLikelihoods, MannWhitneyU, VariantEval) goes through it too |
 | `Math.log1p`, `Math.expm1` | `jmath::math::log1p`, `expm1` | fdlibm on every JVM already (decision 0051) |
