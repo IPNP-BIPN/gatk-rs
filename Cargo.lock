@@ -1090,7 +1090,7 @@ dependencies = [
  "gatk-engine",
  "htsjdk-bam",
  "htsjdk-vcf",
- "jmath",
+ "jmath 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=8fa6118318d1f484c82b77254d2327fcba497189)",
 ]
 
 [[package]]
@@ -1098,7 +1098,7 @@ name = "gatk-barclay"
 version = "0.1.0"
 dependencies = [
  "gatk-corpus",
- "jmath",
+ "jmath 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=8fa6118318d1f484c82b77254d2327fcba497189)",
 ]
 
 [[package]]
@@ -1117,7 +1117,7 @@ dependencies = [
  "htsjdk-cram",
  "htsjdk-tribble",
  "htsjdk-vcf",
- "jmath",
+ "jmath 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=8fa6118318d1f484c82b77254d2327fcba497189)",
  "rcgen",
  "rustls",
  "sha2",
@@ -1148,7 +1148,7 @@ dependencies = [
  "htsjdk-bgzf",
  "htsjdk-tribble",
  "htsjdk-vcf",
- "jmath",
+ "jmath 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=8fa6118318d1f484c82b77254d2327fcba497189)",
  "metal",
 ]
 
@@ -1187,7 +1187,7 @@ dependencies = [
  "htsjdk-metrics",
  "htsjdk-tribble",
  "htsjdk-vcf",
- "jmath",
+ "jmath 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=8fa6118318d1f484c82b77254d2327fcba497189)",
  "libz-sys",
  "md-5",
  "regex",
@@ -1314,7 +1314,7 @@ version = "0.4.0"
 source = "git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=1e7128392d2e815dc4a1321d37941243523d3d6b#1e7128392d2e815dc4a1321d37941243523d3d6b"
 dependencies = [
  "htsjdk-bgzf",
- "jmath",
+ "jmath 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=1e7128392d2e815dc4a1321d37941243523d3d6b)",
  "md-5",
 ]
 
@@ -1340,7 +1340,7 @@ dependencies = [
  "flate2",
  "gkl-deflate",
  "htsjdk-bam",
- "jmath",
+ "jmath 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=1e7128392d2e815dc4a1321d37941243523d3d6b)",
  "libdeflate-sys",
  "md-5",
 ]
@@ -1350,7 +1350,7 @@ name = "htsjdk-metrics"
 version = "0.4.0"
 source = "git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=1e7128392d2e815dc4a1321d37941243523d3d6b#1e7128392d2e815dc4a1321d37941243523d3d6b"
 dependencies = [
- "jmath",
+ "jmath 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=1e7128392d2e815dc4a1321d37941243523d3d6b)",
 ]
 
 [[package]]
@@ -1361,7 +1361,7 @@ dependencies = [
  "flate2",
  "htsjdk-bam",
  "htsjdk-bgzf",
- "jmath",
+ "jmath 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=1e7128392d2e815dc4a1321d37941243523d3d6b)",
 ]
 
 [[package]]
@@ -1371,7 +1371,7 @@ source = "git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=1e7128392d2e815dc4a1321
 dependencies = [
  "htsjdk-bgzf",
  "htsjdk-tribble",
- "jmath",
+ "jmath 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=1e7128392d2e815dc4a1321d37941243523d3d6b)",
 ]
 
 [[package]]
@@ -1530,6 +1530,11 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 name = "jmath"
 version = "0.4.0"
 source = "git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=1e7128392d2e815dc4a1321d37941243523d3d6b#1e7128392d2e815dc4a1321d37941243523d3d6b"
+
+[[package]]
+name = "jmath"
+version = "0.4.0"
+source = "git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=8fa6118318d1f484c82b77254d2327fcba497189#8fa6118318d1f484c82b77254d2327fcba497189"
 
 [[package]]
 name = "jobserver"
