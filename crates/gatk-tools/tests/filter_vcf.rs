@@ -140,3 +140,77 @@ fn all_gts_filtered_counts_only_variant_genotypes() {
     // Every hom-ref genotype filtered is not a filtered site; the one het filtered is.
     assert_eq!(sites, ["PASS", "AllGtsFiltered"]);
 }
+
+/// The record-at-a-time run refuses what the whole-file read refuses, in its order: a record the
+/// reader refuses, however late, beats a missing dictionary and an earlier record the encoder
+/// refuses.
+#[test]
+fn a_late_read_refusal_beats_an_earlier_one() {
+    let header = |contig: &str| {
+        format!("##fileformat=VCFv4.2\n{contig}#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n")
+    };
+    let unknown_key = "chr1\t10\t.\tA\tG\t.\tPASS\tXX=1\n";
+    let bad_position = "chr1\tten\t.\tA\tG\t.\tPASS\t.\n";
+    let read_refusal = |text: &str| {
+        let failure = htsjdk_vcf::reader::read_vcf(text).expect_err("a record the reader refuses");
+        format!("{}:{}", failure.error.class(), failure.error.message())
+    };
+    let ours = |text: &str| {
+        let error = filter(text, &Thresholds::default()).expect_err("refused");
+        format!("{}:{}", error.java_class(), error.message())
+    };
+
+    let no_contigs = format!("{}{bad_position}", header(""));
+    assert_eq!(ours(&no_contigs), read_refusal(&no_contigs));
+
+    let contig = "##contig=<ID=chr1,length=100>\n";
+    let encoder_then_reader = format!("{}{unknown_key}{bad_position}", header(contig));
+    assert_eq!(
+        ours(&encoder_then_reader),
+        read_refusal(&encoder_then_reader)
+    );
+
+    let encoder_only = format!("{}{unknown_key}", header(contig));
+    assert!(ours(&encoder_only).starts_with("java.lang.IllegalStateException:Key XX found"));
+    let no_contigs_only = format!("{}{unknown_key}", header(""));
+    assert!(ours(&no_contigs_only).starts_with("picard.PicardException:"));
+}
+
+/// The script filter goes through the record-at-a-time run: a rejection joins the site filters,
+/// and a record the script refuses beats an earlier record the encoder refuses, as it did when
+/// every record was scripted before any was written.
+#[test]
+fn the_script_filter_runs_through_the_stream() {
+    use gatk_tools::filter_vcf::{filter_to, FilterError, ScriptFilter};
+    use gatk_tools::javascript_variant_filter::JavascriptVariantFilter;
+    let script = |source: &str| ScriptFilter {
+        name: "late".to_string(),
+        path: "late.js".to_string(),
+        script: JavascriptVariantFilter::new(source).expect("the script compiles"),
+    };
+    let header = "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=100>\n\
+                  #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
+
+    let text = format!("{header}chr1\t10\t.\tA\tG\t.\tPASS\t.\nchr1\t20\t.\tA\tG\t.\tPASS\t.\n");
+    let mut early = script("variant.getStart() < 15");
+    let out = filter_to(&text, &Thresholds::default(), true, Some(&mut early)).expect("filtered");
+    let sites: Vec<&str> = out
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| line.split('\t').nth(6).expect("a FILTER column"))
+        .collect();
+    assert_eq!(sites, ["PASS", "late"]);
+    assert!(out.contains(
+        "##FILTER=<ID=late,Description=\"Variant Filtered by Javascript file late.js\">"
+    ));
+
+    let text = format!("{header}chr1\t10\t.\tA\tG\t.\tPASS\tXX=1\nchr1\t20\t.\tA\tG\t.\tPASS\t.\n");
+    let mut throws = script("if (variant.getStart() > 15) { throw 'late'; } true");
+    let error =
+        filter_to(&text, &Thresholds::default(), true, Some(&mut throws)).expect_err("refused");
+    assert!(
+        matches!(error, FilterError::Script(_)),
+        "{}",
+        error.message()
+    );
+}
