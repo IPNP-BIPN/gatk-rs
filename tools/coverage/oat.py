@@ -40,6 +40,7 @@ import collections
 import concurrent.futures
 import gzip
 import json
+import math
 import os
 import re
 import subprocess
@@ -190,7 +191,11 @@ def candidates(defn, enums, fixture):
     declared, why = domains.domain_of(shape, {}, "perturb")
     bounded = domains._bound(shape, "min") is not None or domains._bound(shape, "max") is not None
     out = [("fixture", v) for v in fixture or []]
-    out += [(classify(label, bounded), v) for label, v in declared]
+    # A step off an infinite default is no value near it: -Infinity + inf is NaN, spelt `nan`,
+    # which Barclay refuses as a Double while the port's parser took it (HaplotypeCaller's
+    # --error-correction-log-odds in the first smoke run).
+    out += [(classify(label, bounded), v) for label, v in declared
+            if not label.startswith("default_") or math.isfinite(float(v))]
     if out:
         return out, None
     if why.startswith("free-form string"):
@@ -615,6 +620,8 @@ def self_test():
     probe = dict(bounded, name="--x", min="-Infinity", max="Infinity", type="Double", default="10.0")
     pool, _ = candidates(probe, {}, None)
     assert [c for c, _ in pool] == ["default", "probe", "probe"], pool
+    infinite = dict(probe, default="-Infinity")
+    assert all(v not in ("nan", "inf", "-inf") for _, v in candidates(infinite, {}, None)[0])
     assert candidates(dict(bounded, type="String", default="null"), {}, None)[1].startswith("free")
     assert candidates(dict(bounded, name="--gcs-max-retries"), {}, None)[1].startswith("external")
     flag = dict(bounded, name="--flag", type="Boolean", default="false", min="-Infinity")
