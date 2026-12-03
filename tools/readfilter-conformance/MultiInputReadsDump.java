@@ -26,10 +26,15 @@
  * the two inputs, whose merged read groups name two samples, is refused by MetadataUtils. And a
  * .cram among several inputs with no reference is refused before any of them is opened.
  *
+ * VariantAnnotator annotates two sites from the merged reads. A coordinate and a queryname input
+ * merge to SO:unsorted, which PostProcessReadsForRSEM and TransferReadTags refuse by the header,
+ * and SplitReads refuses any second input.
+ *
  * Output:
  *
  *     sam\t<name>=<an input's SAM text, escaped>
- *     out\t<label>=<the output's SAM text, the dump's directory as <dir>, escaped>
+ *     vcf\t<name>=<a VCF VariantAnnotator reads, escaped>
+ *     out\t<label>=<the output's SAM or VCF text, the dump's directory as <dir>, escaped>
  *     count\t<label>\t<CountReads' answer>
  *     recal\t<name>=<the recalibration table ApplyBQSR reads, escaped>
  *     file\t<name>=<a file the foreign-index case reads, base64>
@@ -41,9 +46,13 @@
 import org.broadinstitute.hellbender.tools.ClipReads;
 import org.broadinstitute.hellbender.tools.CountReads;
 import org.broadinstitute.hellbender.tools.PrintReads;
+import org.broadinstitute.hellbender.tools.SplitReads;
 import org.broadinstitute.hellbender.tools.copynumber.CollectAllelicCounts;
+import org.broadinstitute.hellbender.tools.walkers.annotator.VariantAnnotator;
 import org.broadinstitute.hellbender.tools.walkers.bqsr.ApplyBQSR;
 import org.broadinstitute.hellbender.tools.walkers.haplotypecaller.HaplotypeCaller;
+import org.broadinstitute.hellbender.tools.walkers.qc.PostProcessReadsForRSEM;
+import org.broadinstitute.hellbender.tools.walkers.qc.TransferReadTags;
 
 import htsjdk.samtools.SAMFileWriter;
 import htsjdk.samtools.SAMFileWriterFactory;
@@ -123,6 +132,63 @@ public class MultiInputReadsDump {
         // A .cram among the inputs and no reference: makeSamReaderFactory refuses by the names
         // alone, before any input is opened, so a CRAM that is not there is not what is refused.
         write(dir, "print-cram-no-reference", new PrintReads(), List.of(bamA, dir.resolve("absent.cram")), List.of());
+
+        annotate(dir, "va-ab", List.of(bamA, bamB));
+        // A coordinate and a queryname input merge to SO:unsorted, which each of these refuses in
+        // onTraversalStart before a record is read; SplitReads refuses any second input there.
+        final Path bamQ = bam(dir, "q", "@HD\tVN:1.6\tSO:queryname\n"
+                + "@SQ\tSN:chr1\tLN:1000\n"
+                + "@RG\tID:rgq\tSM:tumor\n"
+                + "q1\t0\tchr1\t300\t60" + READ + "\tRG:Z:rgq\n");
+        refusal(dir, "rsem-aq", new PostProcessReadsForRSEM(), List.of(bamA, bamQ),
+                List.of("-O", dir.resolve("out-rsem-aq.bam").toString()));
+        refusal(dir, "transfer-aq", new TransferReadTags(), List.of(bamA, bamQ),
+                List.of("-O", dir.resolve("out-transfer-aq.bam").toString(),
+                        "--unmapped-sam", bamA.toString(), "--read-tags", "RG"));
+        refusal(dir, "split-ab", new SplitReads(), List.of(bamA, bamB), List.of("-O", dir.toString()));
+        refusal(dir, "split-aq", new SplitReads(), List.of(bamA, bamQ), List.of("-O", dir.toString()));
+    }
+
+    /**
+     * VariantAnnotator over the two merged inputs: its reads context queries the merge, so the
+     * normal sample's reads are those of the second input's rg1, renamed rg1.1.
+     */
+    static void annotate(final Path dir, final String label, final List<Path> bams) throws Exception {
+        final String vcf = "##fileformat=VCFv4.2\n"
+                + "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n"
+                + "##contig=<ID=chr1,length=1000>\n"
+                + "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tnormal\ttumor\n"
+                + "chr1\t105\t.\tC\tT\t50\tPASS\t.\tGT\t0/1\t0/1\n"
+                + "chr1\t405\t.\tC\tT\t50\tPASS\t.\tGT\t0/1\t0/1\n";
+        System.out.printf("vcf\t%s=%s%n", label, ReferenceQueryDump.escape(vcf));
+        final Path variants = dir.resolve(label + ".vcf");
+        Files.writeString(variants, vcf);
+        final Path out = dir.resolve("out-" + label + ".vcf");
+        final List<String> argv = inputs(bams);
+        argv.addAll(List.of("-V", variants.toString(), "-O", out.toString(),
+                "-A", "Coverage", "-A", "DepthPerAlleleBySample"));
+        try {
+            new VariantAnnotator().instanceMain(argv.toArray(new String[0]));
+        } catch (final Exception | AssertionError e) {
+            error(dir, label, e);
+            return;
+        }
+        System.out.printf("out\t%s=%s%n", label,
+                ReferenceQueryDump.escape(Files.readString(out).replace(dir.toString(), "<dir>")));
+    }
+
+    /** A tool over the inputs that is expected to refuse them. */
+    static void refusal(final Path dir, final String label,
+                        final org.broadinstitute.hellbender.cmdline.CommandLineProgram tool,
+                        final List<Path> bams, final List<String> extra) {
+        final List<String> argv = inputs(bams);
+        argv.addAll(extra);
+        try {
+            tool.instanceMain(argv.toArray(new String[0]));
+            System.out.printf("out\t%s=%s%n", label, "no refusal");
+        } catch (final Exception | AssertionError e) {
+            error(dir, label, e);
+        }
     }
 
     /**

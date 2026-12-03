@@ -21,8 +21,12 @@
 //!    reads there as `RuntimeEOFException`, not as a user error;
 //!  * **CollectAllelicCounts' one sample**: the merged read groups name two, which
 //!    `MetadataUtils.readSampleName` refuses;
-//!  * **and a `.cram` among the inputs with no reference**, refused by its name before any input
-//!    is opened.
+//!  * **a `.cram` among the inputs with no reference**, refused by its name before any input is
+//!    opened;
+//!  * **VariantAnnotator's reads context** over the merge, the renamed read group's sample
+//!    included;
+//!  * **and the refusals `onTraversalStart` makes before a record is read**: PostProcessReadsForRSEM
+//!    and TransferReadTags over an `unsorted` merge, SplitReads over any second input.
 
 use gatk_corpus as corpus;
 
@@ -231,6 +235,87 @@ fn several_inputs_merge_as_the_reference_merges_them() {
             "count {case}: {}",
             outcome.stdout
         );
+    }
+}
+
+/// VariantAnnotator's reads context over the merge, and the tools whose `onTraversalStart` refuses a
+/// merge before reading it: an `unsorted` header (a coordinate and a queryname input), or any
+/// second input at all.
+#[test]
+fn the_merge_reaches_variant_annotator_and_the_start_refusals() {
+    let text = golden();
+    let dir = std::env::temp_dir().join("gatk-cli-multi-input-start");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let a = write_bam(&dir, &section(&text, "sam", "a"), "a");
+    let b = write_bam(&dir, &section(&text, "sam", "b"), "b");
+    let q = write_bam(&dir, &section(&text, "sam", "q"), "q");
+    // htsjdk writes no index for a BAM that is not coordinate-sorted.
+    std::fs::remove_file(dir.join("q.bai")).expect("the index");
+    let path = |name: &str| dir.join(name).to_string_lossy().to_string();
+    let run = |tool: &str, inputs: [&String; 2], extra: &[String]| {
+        let mut args = vec![tool.to_string()];
+        for input in inputs {
+            args.extend(["--input".to_string(), input.clone()]);
+        }
+        args.extend(extra.iter().cloned());
+        gatk_cli::run(&args)
+    };
+
+    // A first-input-only read would give DP=1, and no normal read at 105.
+    std::fs::write(dir.join("va-ab.vcf"), section(&text, "vcf", "va-ab")).expect("the VCF");
+    let annotations = ["-A", "Coverage", "-A", "DepthPerAlleleBySample"].map(String::from);
+    let mut extra = vec![
+        "-V".to_string(),
+        path("va-ab.vcf"),
+        "-O".to_string(),
+        path("out-va-ab.vcf"),
+    ];
+    extra.extend(annotations);
+    let outcome = run("VariantAnnotator", [&a, &b], &extra);
+    assert_eq!(outcome.status, 0, "va-ab: {}", outcome.stderr);
+    let written = std::fs::read_to_string(dir.join("out-va-ab.vcf")).expect("the output");
+    assert_eq!(
+        written.replace(&dir.to_string_lossy().to_string(), "<dir>"),
+        section(&text, "out", "va-ab")
+    );
+
+    let output = |case: &str| vec!["-O".to_string(), path(&format!("out-{case}.bam"))];
+    let mut transfer = output("transfer-aq");
+    transfer.extend(["--unmapped-sam".to_string(), a.clone()]);
+    transfer.extend(["--read-tags", "RG"].map(String::from));
+    let directory = vec!["-O".to_string(), dir.to_string_lossy().to_string()];
+    for (case, tool, inputs, extra) in [
+        (
+            "rsem-aq",
+            "PostProcessReadsForRSEM",
+            [&a, &q],
+            output("rsem-aq"),
+        ),
+        ("transfer-aq", "TransferReadTags", [&a, &q], transfer),
+        ("split-ab", "SplitReads", [&a, &b], directory.clone()),
+        ("split-aq", "SplitReads", [&a, &q], directory),
+    ] {
+        let outcome = run(tool, inputs, &extra);
+        let expected = refusal(&text, case, &dir);
+        let (class, message) = expected.split_once(": ").expect("a class and a message");
+        if class == "org.broadinstitute.hellbender.exceptions.UserException" {
+            assert_eq!(outcome.status, 2, "{case}: {}", outcome.stderr);
+            assert!(
+                outcome
+                    .stderr
+                    .contains(&format!("A USER ERROR has occurred: {message}")),
+                "{case}: {}",
+                outcome.stderr
+            );
+        } else {
+            assert_eq!(outcome.status, 3, "{case}: {}", outcome.stderr);
+            assert!(
+                outcome.stderr.contains(&expected),
+                "{case}: {}",
+                outcome.stderr
+            );
+        }
     }
 }
 

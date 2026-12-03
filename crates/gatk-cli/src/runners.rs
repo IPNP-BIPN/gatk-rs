@@ -1429,11 +1429,15 @@ fn open_walker_input(
 /// all of them, the header `SamFileHeaderMerger` makes of theirs and the records
 /// `MergingSamRecordIterator` merges. The index is there only when every input has one, which is
 /// when `ReadsPathDataSource.indicesAvailable` is true.
+///
+/// `never_traverses_unsorted`: the tool's `onTraversalStart` refuses an `unsorted` merged header
+/// before a record is read, so such a merge is handed over with its header and never traversed.
 fn merged_reads(
     parser: &Parser,
     inputs: &[String],
     intervals_given: bool,
     master_is_none: bool,
+    never_traverses_unsorted: bool,
 ) -> Result<OpenedReads, Thrown> {
     // `makeSamReaderFactory`, before any input is opened: `hasCramInput` asks the names alone, so
     // a `.cram` among them refuses even when an earlier input would not open.
@@ -1494,7 +1498,7 @@ fn merged_reads(
         return Err(limitation("with different sequence dictionaries"));
     }
     // An `unsorted` merge orders records by `System.identityHashCode`, which no run repeats.
-    if order != "coordinate" && order != "queryname" {
+    if order != "coordinate" && order != "queryname" && !never_traverses_unsorted {
         return Err(limitation(
             "that are not all coordinate or all queryname sorted",
         ));
@@ -1555,7 +1559,18 @@ fn read_walker_startup_with(
     let (source, index, deferred_parse_refusal) = if inputs.len() == 1 {
         open_walker_input(parser, &inputs[0], 0, 1, intervals_given, master.is_none())?
     } else {
-        merged_reads(parser, &inputs, intervals_given, master.is_none())?
+        // Each `onTraversalStart` here refuses an `unsorted` header, or any second input.
+        let never_traverses_unsorted = matches!(
+            tool,
+            "PostProcessReadsForRSEM" | "TransferReadTags" | "SplitReads"
+        );
+        merged_reads(
+            parser,
+            &inputs,
+            intervals_given,
+            master.is_none(),
+            never_traverses_unsorted,
+        )?
     };
     let header = source
         .as_ref()
@@ -15934,6 +15949,13 @@ pub fn split_reads(parser: &Parser) -> Outcome {
     let directory = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
+    // `onTraversalStart`, once the inputs are merged. Its `assertDirectoryIsWritable` before this
+    // is not ported.
+    if arguments(parser, "input").len() != 1 {
+        return Err(Thrown::user(
+            "This tool only accepts a single SAM/BAM/CRAM as input",
+        ));
+    }
     let input = arguments(parser, "input")
         .into_iter()
         .next()
@@ -20194,8 +20216,9 @@ pub(crate) fn overlap_map(
 /// * **a feature input with no index is refused at its first query**, which is the first record
 ///   annotated: the expressions' resources first, then `--dbsnp`, then every `--comparison`.
 ///
-/// More than one `--input`, a pedigree and the flow annotations' arguments are the port's
-/// limitations, and so is any annotation the engine does not carry.
+/// More than one `--input` is merged as the read walkers merge it. A pedigree and the flow
+/// annotations' arguments are the port's limitations, and so is any annotation the engine does not
+/// carry.
 pub fn variant_annotator(parser: &Parser) -> Outcome {
     use gatk_annotation::catalogue;
     use gatk_tools::genotyping_engine::EngineError;
@@ -20230,12 +20253,6 @@ pub fn variant_annotator(parser: &Parser) -> Outcome {
     pedigree_refusal(parser, &resolved)?;
     let annotation_flow_order = flow_order_for_annotations(parser, &resolved)?;
     let reads_paths = arguments(parser, "input");
-    if reads_paths.len() > 1 {
-        return Err(limitation(
-            "more than one --input is merged by coordinate, which is not ported for \
-             VariantAnnotator.",
-        ));
-    }
 
     let VariantWalkerStart {
         input,
@@ -20313,6 +20330,16 @@ pub fn variant_annotator(parser: &Parser) -> Outcome {
         None => None,
     };
     let reads = match reads_paths.first() {
+        // `ReadsPathDataSource` over all of them, queried by interval only when every one has an
+        // index. The interval step's dictionary is the driving variants', not the reads'.
+        Some(_) if reads_paths.len() > 1 => {
+            let (source, index, deferred) =
+                merged_reads(parser, &reads_paths, false, false, false)?;
+            if let Some(refusal) = deferred {
+                return Err(Thrown::non_user(refusal.exception(), refusal.message()));
+            }
+            source.map(|source| (source, index.is_some()))
+        }
         Some(path) => {
             let path = std::path::Path::new(path);
             let source = open_reads(
