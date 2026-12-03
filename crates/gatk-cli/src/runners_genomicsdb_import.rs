@@ -65,6 +65,14 @@ fn read_header(path: &str) -> Result<(String, htsjdk_vcf::reader::VcfFile), Thro
             ),
         ));
     }
+    // `getFeatureReader` on the file's URI: the NAME picks the reader, and a header it cannot read
+    // is htsjdk's own refusal.
+    let mut head = Vec::new();
+    let _ = std::fs::File::open(path)
+        .and_then(|file| std::io::Read::read_to_end(&mut std::io::Read::take(file, 16), &mut head));
+    if let Err(why) = gatk_engine::feature_file::vcf_inflates(path, &head) {
+        return Err(crate::feature_reader::malformed_header(path, why));
+    }
     let (_, mut reader) = open_feature_stream(path)?;
     // Up to the `#CHROM` line, or up to the first record without one.
     let (mut text, mut line) = (String::new(), String::new());

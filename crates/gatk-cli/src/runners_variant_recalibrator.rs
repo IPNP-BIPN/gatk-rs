@@ -464,17 +464,20 @@ fn read_feature_vcf_at(
         }
         gatk_tools::feature_codec::codec_for(path)?;
         let mut file = BufReader::new(std::fs::File::open(path).ok()?);
-        let mut stream: Box<dyn BufRead> =
-            if gatk_tools::read_walker_refusal::is_block_compressed(file.fill_buf().ok()?) {
-                {
-                    // As GZIPInputStream, past empty blocks: the index covers what follows one.
-                    let mut reader = htsjdk_bgzf::read::BgzfReader::new(file);
-                    reader.set_read_through(true);
-                    Box::new(BufReader::new(reader))
-                }
-            } else {
-                Box::new(file)
-            };
+        // The NAME picks the reader; a file it refuses, or plain gzip, is left to the whole read.
+        let head = file.fill_buf().ok()?;
+        let bgzf = head.get(3) == Some(&4);
+        let inflate = gatk_engine::feature_file::vcf_inflates(path, head).ok()?;
+        let mut stream: Box<dyn BufRead> = match (inflate, bgzf) {
+            (true, true) => {
+                // As GZIPInputStream, past empty blocks: the index covers what follows one.
+                let mut reader = htsjdk_bgzf::read::BgzfReader::new(file);
+                reader.set_read_through(true);
+                Box::new(BufReader::new(reader))
+            }
+            (true, false) => return None,
+            (false, _) => Box::new(file),
+        };
         let mut text = String::new();
         let mut line = Vec::new();
         loop {

@@ -174,7 +174,18 @@ impl Source {
     }
 }
 
-/// `createAppropriateIndexInMemory`'s choice, made from the name alone.
+/// `createAppropriateIndexInMemory`'s choice for the file it indexes: tabix for a name with any of
+/// `IOUtil.BLOCK_COMPRESSED_EXTENSIONS`, in any case, as `hasBlockCompressedExtension` reads it.
+pub fn input_index_kind(file_name: &str) -> IndexKind {
+    if gatk_engine::feature_file::has_block_compressed_extension(file_name) {
+        IndexKind::Tabix
+    } else {
+        index_kind(file_name)
+    }
+}
+
+/// The index named after a file from its name alone, as the port's writers name theirs; see
+/// [`input_index_kind`] for the file `IndexFeatureFile` is handed.
 pub fn index_kind(file_name: &str) -> IndexKind {
     if file_name.ends_with(".gz") || file_name.ends_with(".bgz") {
         IndexKind::Tabix
@@ -527,7 +538,7 @@ pub fn build_from(
     })?;
 
     let indexed_path = format!("file://{}", source.path);
-    let (index_type, properties, contigs, interval_contigs) = match index_kind(file_name) {
+    let (index_type, properties, contigs, interval_contigs) = match input_index_kind(file_name) {
         IndexKind::Tabix => {
             // A tabix index is not a Tribble index with a different header, and it is not built
             // from text: its positions are virtual offsets into the file that was handed in.
@@ -595,7 +606,7 @@ pub fn build_from(
 /// The two lists a caller needs when it holds an explicit output: a block compressed input refuses
 /// anything that does not end `.tbi`, and a plain one takes whatever it is given.
 pub fn check_output(file_name: &str, output_name: &str, path: &str) -> Result<(), Refusal> {
-    if index_kind(file_name) == IndexKind::Tabix && !output_name.ends_with(".tbi") {
+    if input_index_kind(file_name) == IndexKind::Tabix && !output_name.ends_with(".tbi") {
         return Err(Refusal::WrongIndexExtension {
             path: path.to_string(),
         });

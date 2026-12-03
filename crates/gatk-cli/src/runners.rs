@@ -92,20 +92,24 @@ pub fn index_feature_file(parser: &Parser) -> Outcome {
             path: input.clone(),
         })
     })?;
-    let name = output
-        .clone()
-        .unwrap_or_else(|| index_feature_file::default_output(&input));
+    let tabix =
+        index_feature_file::input_index_kind(&input) == index_feature_file::IndexKind::Tabix;
+    // `Tribble.tabixIndexPath` or `Tribble.indexPath`, after the index the input is given.
+    let name = output.clone().unwrap_or_else(|| {
+        if tabix {
+            format!("{input}.tbi")
+        } else {
+            index_feature_file::default_output(&input)
+        }
+    });
     // The header records the file's own identity, and its timestamp with it: a caller that wants
     // the reference's bytes has to supply the real one, which is what this does.
     let mut source = Source::new(&input);
     source.timestamp = modified_millis(&input);
-    // A `.gz` name read a line at a time, when nothing below would refuse it: the decoding and
+    // A block compressed name read a line at a time, when nothing below would refuse it: the decoding and
     // the output name are checked on the way, and any refusal is left to the run below.
     let (deflater, level) = index_tabix_compression(parser);
-    if input.ends_with(".gz")
-        && index_feature_file::index_kind(&input) == index_feature_file::IndexKind::Tabix
-        && index_feature_file::check_output(&input, &name, &input).is_ok()
-    {
+    if tabix && index_feature_file::check_output(&input, &name, &input).is_ok() {
         if let Some(index) =
             index_feature_file::build_tabix_streamed(&bytes, &source, &input, deflater, level)
         {
@@ -123,7 +127,7 @@ pub fn index_feature_file(parser: &Parser) -> Outcome {
     index_feature_file::check_output(&input, &name, &input).map_err(refused)?;
     // A block compressed input gets a tabix index, whose positions are the pointers a BGZF reader
     // reports rather than offsets into the text, so it is handed the FILE and not what is in it.
-    let index = match index_feature_file::index_kind(&input) {
+    let index = match index_feature_file::input_index_kind(&input) {
         index_feature_file::IndexKind::Tabix => {
             index_feature_file::build_tabix(&bytes, &source, &input, deflater, level)
                 .map_err(refused)?
@@ -203,7 +207,7 @@ fn index_tabix_compression(parser: &Parser) -> (htsjdk_bgzf::Deflater, u32) {
 
 /// The file's text, decompressed when the name says it is block compressed.
 fn decode(bytes: &[u8], path: &str) -> Result<String, Refusal> {
-    let raw = if path.ends_with(".gz") {
+    let raw = if gatk_engine::feature_file::has_block_compressed_extension(path) {
         htsjdk_bgzf::read::decompress_all(bytes).map_err(|_| {
             // A codec claimed the file (a plain gzip VCF), so the refusal is the tabix reader's.
             if gatk_tools::feature_codec::codec_for(path).is_some() {
@@ -220,6 +224,21 @@ fn decode(bytes: &[u8], path: &str) -> Result<String, Refusal> {
                 }
             }
         })?
+    } else if let Some(codec) = gatk_tools::feature_codec::codec_for(path) {
+        // A codec claimed the file, whatever its bytes, and reads them as they are: compressed
+        // bytes under a plain name are no VCF header.
+        if codec == gatk_tools::feature_codec::Codec::Vcf
+            && gatk_engine::feature_file::vcf_header_unreadable(path, bytes)
+        {
+            return Err(Refusal::CouldNotIndexFile {
+                path: path.to_string(),
+                detail: "htsjdk.tribble.TribbleException.InvalidHeader: Your input file has a \
+                         malformed header: We never saw the required CHROM header line (starting \
+                         with one #) for the input VCF file"
+                    .to_string(),
+            });
+        }
+        return Ok(String::from_utf8_lossy(bytes).into_owned());
     } else {
         bytes.to_vec()
     };
@@ -1058,23 +1077,30 @@ fn interval_arguments(
         padding,
         exclusion_padding,
     )
-    .map_err(|error| Thrown {
+    .map_err(interval_refusal)?;
+
+    Ok(Some(parameters))
+}
+
+/// An interval argument's refusal, as `mainEntry` reports its class.
+fn interval_refusal(error: gatk_engine::interval_arguments::IntervalArgumentError) -> Thrown {
+    use gatk_engine::interval_arguments::IntervalArgumentError as Refused;
+    Thrown {
         failure: match error {
             // A bad argument value is a `CommandLineException`, which is status ONE, and the two
             // interval refusals are exactly that where the parse failures are status two.
-            gatk_engine::interval_arguments::IntervalArgumentError::EmptyIntersection {
-                ..
+            Refused::EmptyIntersection { .. } | Refused::ExcludedEverything { .. } => {
+                Failure::CommandLine
             }
-            | gatk_engine::interval_arguments::IntervalArgumentError::ExcludedEverything {
-                ..
-            } => Failure::CommandLine,
+            // `FeatureDataSource`'s `GATKException`, which is no user error.
+            Refused::File(
+                gatk_engine::interval_args::IntervalArgumentError::FeatureSourceFailed(_),
+            ) => Failure::Other,
             _ => Failure::User,
         },
         exception: error.java_class(),
         message: Some(error.message()),
-    })?;
-
-    Ok(Some(parameters))
+    }
 }
 
 /// An integer argument, or zero where it was not given.
@@ -1849,12 +1875,13 @@ fn vcf_dictionary(text: &str) -> SamHeader {
 /// `SamFiles.findIndex`'s rule: a feature file's index is never named by replacing its extension.
 /// `IndexUtils.createSequenceDictionaryFromFeatureIndex`: the Tribble index's contig names, each
 /// at `UNKNOWN_SEQUENCE_LENGTH`, which is zero. `None` without an index or with an empty one.
+///
+/// `IndexUtils.loadTribbleIndex` looks for `Tribble.indexFile`, the name with `.idx` appended,
+/// whatever the name ends in.
+/// shortcut: `loadIndex` then tries the `.tbi` of a tabix-indexed file, which is not read here;
+/// port it when a header-less block-compressed input with a `.tbi` turns up.
 fn index_dictionary(path: &str) -> Option<SamHeader> {
-    let index = index_feature_file::default_output(path);
-    if !index.ends_with(".idx") {
-        return None;
-    }
-    let bytes = std::fs::read(&index).ok()?;
+    let bytes = std::fs::read(format!("{path}.idx")).ok()?;
     let parsed = htsjdk_tribble::index::TribbleIndex::read(&bytes).ok()?;
     let names = parsed.sequence_names();
     if names.is_empty() {
@@ -1872,7 +1899,7 @@ fn index_dictionary(path: &str) -> Option<SamHeader> {
 fn has_feature_index(path: &str) -> bool {
     // `isQueryableByInterval`: a GenomicsDB workspace is queried without an index.
     genomicsdb_query_runner::genomicsdb_path(path).is_some()
-        || std::path::Path::new(&index_feature_file::default_output(path)).is_file()
+        || gatk_engine::feature_file::has_index(path)
 }
 
 /// `CountVariants.doWork`, with the input read, the intervals resolved and the count written.
@@ -1926,6 +1953,7 @@ fn variant_walker_startup_over(
     input: String,
 ) -> Result<VariantWalkerStart, Thrown> {
     let (codec, text) = open_feature_input(&input)?;
+    driving_variants_indexed(&input)?;
     let header = vcf_dictionary(&text);
     variant_walker_validation(parser, input, text, codec, header)
 }
@@ -1971,20 +1999,119 @@ fn open_feature_input(input: &str) -> Result<(gatk_tools::feature_codec::Codec, 
     }
     let text = if crate::bcf::is_bcf(&input) {
         crate::bcf::read_as_text(&input)?
-    } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-        htsjdk_bgzf::read::decompress_all(&bytes)
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .ok_or_else(|| {
-                Thrown::non_user(
-                    gatk_tools::read_walker_refusal::SAM_FORMAT,
-                    format!("{input} is not a block compressed file"),
-                )
-            })?
     } else {
-        String::from_utf8_lossy(&bytes).into_owned()
+        feature_text_of(
+            &input,
+            codec == gatk_tools::feature_codec::Codec::Vcf,
+            bytes,
+        )?
     };
     Ok((codec, text))
+}
+
+/// A feature file's text as `FeatureDataSource`'s reader reads it: inflated when its NAME is block
+/// compressed (`gatk_engine::feature_file`), and refused when the bytes do not fit that reader.
+pub(crate) fn feature_text_of(input: &str, vcf: bool, bytes: Vec<u8>) -> Result<String, Thrown> {
+    crate::feature_reader::text(input, vcf, bytes).map_err(|refused| match refused {
+        crate::feature_reader::Refused::Header(_) => crate::feature_reader::not_initialized(input),
+        crate::feature_reader::Refused::Inflate => not_block_compressed(input),
+    })
+}
+
+/// `FeatureDataSource`'s refusal of a block-compressed driving file with no index, made once its
+/// reader has read the header. A variant walker names that input `drivingVariantFile`.
+fn driving_variants_indexed(input: &str) -> Result<(), Thrown> {
+    let feature_input = format!(
+        "{}:{}",
+        gatk_tools::update_vcf_sequence_dictionary::DRIVING_VARIANTS_NAME,
+        java_absolute_path(input)
+    );
+    feature_input_indexed(input, &feature_input)
+}
+
+/// `AbstractConcordanceWalker` opening its truth and then its eval input, each a `FeatureInput`
+/// named after its role: `BucketUtils.fileExists` on the truth first, then each reader with
+/// `FeatureDataSource`'s index check after it.
+fn concordance_inputs<T>(
+    truth: &str,
+    eval: &str,
+    read: impl Fn(&str) -> Result<T, Thrown>,
+) -> Result<(T, T), Thrown> {
+    if !bucket_file_exists(truth) {
+        return Err(Thrown::non_user(
+            "java.lang.IllegalArgumentException",
+            format!("Truth variants file {truth} does not exist or is not readable."),
+        ));
+    }
+    let truth_file = read(truth)?;
+    feature_input_indexed(truth, &format!("truth:{}", java_absolute_path(truth)))?;
+    let eval_file = read(eval)?;
+    feature_input_indexed(eval, &format!("eval:{}", java_absolute_path(eval)))?;
+    Ok((truth_file, eval_file))
+}
+
+/// `BucketUtils.fileExists`: `openFile` and one byte read. `openFile` opens a block compressed NAME
+/// as gzip, so bytes that are no gzip stream "do not exist".
+fn bucket_file_exists(path: &str) -> bool {
+    use std::io::Read;
+    let mut head = Vec::new();
+    // shortcut: the gzip header is checked and the first inflated byte is not; upgrade if a
+    // stream that breaks in its first block turns up.
+    std::fs::File::open(path)
+        .and_then(|file| file.take(10).read_to_end(&mut head))
+        .is_ok()
+        && (!gatk_engine::feature_file::has_block_compressed_extension(path)
+            || (head.len() == 10 && head.starts_with(&[0x1f, 0x8b, 8])))
+}
+
+/// [`driving_variants_indexed`] for any `FeatureInput`, given as `FeatureInput.toString()` prints
+/// it: `tag:absolute path`, or the absolute path alone.
+pub(crate) fn feature_input_indexed(input: &str, feature_input: &str) -> Result<(), Thrown> {
+    match gatk_engine::feature_file::missing_index(input, feature_input) {
+        Some(message) => Err(Thrown::user(message)),
+        None => Ok(()),
+    }
+}
+
+/// `GATKTool.initializeFeatures`: `FeatureManager` opens every `FeatureInput` argument the
+/// command line gave, whatever the tool later does with it. Each reader reads its header, then
+/// `FeatureDataSource` asks for an index, naming the input `tag:path` or the bare absolute path.
+///
+/// Only those two refusals are made here. A file that is missing, or that no codec claims, is left
+/// to the runner that reads it, as is a GenomicsDB workspace.
+/// shortcut: this runs before the runner, so a bad reference, reads input or tool-specific argument
+/// on the same command line is refused after it rather than before; move it into the walkers'
+/// startups if a row ever combines the two.
+pub(crate) fn feature_manager_refusal(parser: &Parser, tool: &str) -> Option<Thrown> {
+    let declarations = gatk_tools::tool_declarations::declarations(tool)?;
+    let feature_arguments = declarations
+        .iter()
+        .filter(|declaration| declaration.type_name == "FeatureInput");
+    for declaration in feature_arguments {
+        for (path, tag) in tagged_values(parser, declaration.long_name) {
+            let Some(codec) = gatk_tools::feature_codec::codec_for(&path) else {
+                continue;
+            };
+            let Ok(file) = std::fs::File::open(&path) else {
+                continue;
+            };
+            let vcf = codec == gatk_tools::feature_codec::Codec::Vcf;
+            if let Ok(Err(_)) =
+                crate::feature_reader::lines(&path, vcf, std::io::BufReader::new(file))
+            {
+                return Some(crate::feature_reader::not_initialized(&path));
+            }
+            let absolute = java_absolute_path(&path);
+            let feature_input = match tag {
+                Some(tag) => format!("{tag}:{absolute}"),
+                None => absolute,
+            };
+            if let Err(refusal) = feature_input_indexed(&path, &feature_input) {
+                return Some(refusal);
+            }
+        }
+    }
+    None
 }
 
 /// [`variant_walker_startup`] that reads the driving file's header and leaves its records in the
@@ -2018,6 +2145,7 @@ fn variant_walker_startup_streamed(
     let (header, lines) = reader
         .read_header()
         .map_err(|_| not_block_compressed(&input))?;
+    driving_variants_indexed(&input)?;
     let dictionary = vcf_dictionary(&header);
     let start = variant_walker_validation(parser, input, header, codec, dictionary)?;
     Ok((start, Some((reader, lines))))
@@ -2042,30 +2170,24 @@ fn open_feature_stream(
             .message(),
         )
     })?;
-    Ok((codec, open_line_stream(input)?))
+    let vcf = codec == gatk_tools::feature_codec::Codec::Vcf;
+    Ok((codec, open_line_stream(input, vcf)?))
 }
 
-/// The lines of `input`, block compressed or not, whatever its name says it holds.
-fn open_line_stream(input: &str) -> Result<crate::vcf_stream::LineReader, Thrown> {
+/// The lines of `input`, inflated when its NAME says it is block compressed, as
+/// [`feature_text_of`] reads them.
+fn open_line_stream(input: &str, vcf: bool) -> Result<crate::vcf_stream::LineReader, Thrown> {
     let missing = || {
         Thrown::user(format!(
             "Couldn't read file file://{}. Error was: It doesn't exist.",
             java_absolute_path(input)
         ))
     };
-    let mut file = std::io::BufReader::new(std::fs::File::open(input).map_err(|_| missing())?);
-    let first = std::io::BufRead::fill_buf(&mut file).map_err(|_| missing())?;
-    let reader = if gatk_tools::read_walker_refusal::is_block_compressed(first) {
-        crate::vcf_stream::LineReader::new(
-            Box::new(std::io::BufReader::new(htsjdk_bgzf::read::BgzfReader::new(
-                file,
-            ))),
-            true,
-        )
-    } else {
-        crate::vcf_stream::LineReader::new(Box::new(file), false)
-    };
-    Ok(reader)
+    let file = std::io::BufReader::new(std::fs::File::open(input).map_err(|_| missing())?);
+    match crate::feature_reader::lines(input, vcf, file).map_err(|_| missing())? {
+        Ok((reader, inflated)) => Ok(crate::vcf_stream::LineReader::new(reader, inflated)),
+        Err(_) => Err(crate::feature_reader::not_initialized(input)),
+    }
 }
 
 /// What [`open_feature_input`] says of a block compressed file it cannot decompress as UTF-8.
@@ -2936,12 +3058,17 @@ fn gather_shard(
         (String::from_utf8(text).map_err(|_| not_bgzf())?, true)
     } else {
         let bytes = std::fs::read(name).map_err(|_| unreadable())?;
-        let compressed = gatk_tools::read_walker_refusal::is_block_compressed(&bytes);
+        // `getFeatureReader` on the file's URI: the NAME picks the reader, and a header it cannot
+        // read is htsjdk's own refusal, which `getHeader` does not catch.
+        let (bytes, compressed) =
+            crate::feature_reader::bytes(name, true, bytes).map_err(|refused| match refused {
+                crate::feature_reader::Refused::Header(why) => {
+                    crate::feature_reader::malformed_header(name, why)
+                }
+                crate::feature_reader::Refused::Inflate => not_bgzf(),
+            })?;
         let text = if compressed {
-            htsjdk_bgzf::read::decompress_all(&bytes)
-                .ok()
-                .and_then(|bytes| String::from_utf8(bytes).ok())
-                .ok_or_else(not_bgzf)?
+            String::from_utf8(bytes).map_err(|_| not_bgzf())?
         } else {
             String::from_utf8_lossy(&bytes).into_owned()
         };
@@ -3241,10 +3368,11 @@ pub fn gather_vcfs_cloud(parser: &Parser) -> Outcome {
                         crate::bcf::read_as_text(input)
                             .map(String::into_bytes)
                             .unwrap_or_default()
-                    } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-                        htsjdk_bgzf::read::decompress_all(&bytes).unwrap_or_default()
                     } else {
-                        bytes
+                        // Read as the shard was: the name picks the reader.
+                        crate::feature_reader::bytes(input, true, bytes)
+                            .map(|(bytes, _)| bytes)
+                            .unwrap_or_default()
                     };
                     String::from_utf8_lossy(&text)
                         .lines()
@@ -4750,19 +4878,9 @@ fn feature_text(path: &str) -> Result<String, Thrown> {
         return crate::bcf::read_as_text(path);
     }
     crate::bcf::note_vcf(path);
-    if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-        htsjdk_bgzf::read::decompress_all(&bytes)
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .ok_or_else(|| {
-                Thrown::non_user(
-                    gatk_tools::read_walker_refusal::SAM_FORMAT,
-                    format!("{path} is not a block compressed file"),
-                )
-            })
-    } else {
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
-    }
+    let vcf =
+        gatk_tools::feature_codec::codec_for(path) == Some(gatk_tools::feature_codec::Codec::Vcf);
+    feature_text_of(path, vcf, bytes)
 }
 
 /// `getMissingSequencesIfSubset`: the reference's sequence names the input does not carry, in the
@@ -5284,19 +5402,23 @@ pub fn evaluate_info_field_concordance(parser: &Parser) -> Outcome {
         )
     })?;
 
-    let read = |path: &str| -> Result<htsjdk_vcf::reader::VcfFile, Thrown> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|error| Thrown::user(format!("{path}: {error}")))?;
-        htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
+    let read = |path: &str| -> Result<(String, htsjdk_vcf::reader::VcfFile), Thrown> {
+        let bytes =
+            std::fs::read(path).map_err(|error| Thrown::user(format!("{path}: {error}")))?;
+        let text = if crate::bcf::is_bcf(path) {
+            crate::bcf::read_as_text(path)?
+        } else {
+            feature_text_of(path, true, bytes)?
+        };
+        let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
             failure: Failure::User,
             exception: failure.error.class(),
             message: Some(failure.error.message()),
-        })
+        })?;
+        Ok((text, file))
     };
-    let eval_text = std::fs::read_to_string(&eval_path)
-        .map_err(|error| Thrown::user(format!("{eval_path}: {error}")))?;
-    let eval_file = read(&eval_path)?;
-    let truth_file = read(&truth_path)?;
+    let ((_, truth_file), (eval_text, eval_file)) =
+        concordance_inputs(&truth_path, &eval_path, read)?;
 
     // `onTraversalStart`'s two checks, which read the HEADERS and not the records: a key no header
     // declares is refused before the walk.
@@ -7289,24 +7411,23 @@ pub fn gather_bqsr_reports(parser: &Parser) -> Outcome {
             )),
         };
         let bytes = std::fs::read(path).map_err(refused)?;
-        // `GATKReport` reads through `makeZippedInputStream`, so a gzipped report is read too.
-        let text = if bytes.starts_with(&[0x1f, 0x8b]) {
-            gunzip(&bytes).map_err(refused)?
-        } else {
-            String::from_utf8(bytes).map_err(|_| {
+        let text = gatk_report_text(path, &bytes).map_err(|why| {
+            why.unwrap_or_else(|| {
                 refused(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
-                    "stream did not contain valid UTF-8",
+                    "the gzip stream stopped inflating",
                 ))
-            })?
-        };
+            })
+        })?;
         texts.push(text);
     }
     let borrowed: Vec<&str> = texts.iter().map(String::as_str).collect();
     // `GATKException` is not a user error, which is what puts it at status three; the empty input
     // list is an `IllegalArgumentException`, which is three as well.
-    let gathered = gather::gather(&borrowed)
-        .map_err(|error| Thrown::non_user(error.java_class(), error.message()))?;
+    let gathered = gather::gather(&borrowed).map_err(|error| match error.is_user() {
+        true => Thrown::user(error.message()),
+        false => Thrown::non_user(error.java_class(), error.message()),
+    })?;
     write_file(&output, gathered.as_bytes())?;
     // What `doWork` returns, which `handleResult` prints after `Tool returned:`.
     Ok(Some("0".to_string()))
@@ -7370,18 +7491,8 @@ pub fn concordance(parser: &Parser) -> Outcome {
         })?;
         let text = if crate::bcf::is_bcf(path) {
             crate::bcf::read_as_text(path)?
-        } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-            htsjdk_bgzf::read::decompress_all(&bytes)
-                .ok()
-                .and_then(|bytes| String::from_utf8(bytes).ok())
-                .ok_or_else(|| {
-                    Thrown::non_user(
-                        gatk_tools::read_walker_refusal::SAM_FORMAT,
-                        format!("{path} is not a block compressed file"),
-                    )
-                })?
         } else {
-            String::from_utf8_lossy(&bytes).into_owned()
+            feature_text_of(path, true, bytes)?
         };
         let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
             failure: Failure::User,
@@ -7390,8 +7501,8 @@ pub fn concordance(parser: &Parser) -> Outcome {
         })?;
         Ok((text, file))
     };
-    let (truth_text, truth_file) = read_vcf(&truth_path)?;
-    let (_, eval_file) = read_vcf(&eval_path)?;
+    let ((truth_text, truth_file), (_, eval_file)) =
+        concordance_inputs(&truth_path, &eval_path, read_vcf)?;
 
     // `validateSequenceDictionaries` still runs, and it is the ENGINE's: the master against the
     // reads, the reference and the features, then the reference against the reads. Only the best
@@ -8224,13 +8335,8 @@ pub fn calculate_genotype_posteriors(parser: &Parser) -> Outcome {
         })?;
         let support_text = if crate::bcf::is_bcf(&path) {
             crate::bcf::read_as_text(&path)?
-        } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-            htsjdk_bgzf::read::decompress_all(&bytes)
-                .ok()
-                .and_then(|bytes| String::from_utf8(bytes).ok())
-                .unwrap_or_default()
         } else {
-            String::from_utf8_lossy(&bytes).into_owned()
+            feature_text_of(&path, true, bytes)?
         };
         let support = htsjdk_vcf::reader::read_vcf(&support_text).map_err(|failure| Thrown {
             failure: Failure::User,
@@ -9513,12 +9619,7 @@ fn sv_sites(vcf: &str) -> Result<Vec<gatk_tools::collect_sv_evidence::Site>, Thr
         )
     };
     let bytes = std::fs::read(vcf).map_err(|_| unreadable())?;
-    let bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
-        htsjdk_bgzf::read::decompress_all(&bytes).map_err(|_| unreadable())?
-    } else {
-        bytes
-    };
-    let text = String::from_utf8(bytes).map_err(|_| unreadable())?;
+    let text = feature_text_of(vcf, true, bytes)?;
     let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
         failure: Failure::User,
         exception: "htsjdk.tribble.TribbleException",
@@ -13478,18 +13579,8 @@ fn feature_variants(
     }
     let text = if crate::bcf::is_bcf(path) {
         crate::bcf::read_as_text(path)?
-    } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-        htsjdk_bgzf::read::decompress_all(&bytes)
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .ok_or_else(|| {
-                Thrown::non_user(
-                    gatk_tools::read_walker_refusal::SAM_FORMAT,
-                    format!("{path} is not a block compressed file"),
-                )
-            })?
     } else {
-        String::from_utf8_lossy(&bytes).into_owned()
+        feature_text_of(path, true, bytes)?
     };
     let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
         failure: Failure::User,
@@ -13960,11 +14051,7 @@ pub fn compare_interval_lists(parser: &Parser) -> Outcome {
             0,
             0,
         )
-        .map_err(|refusal| Thrown {
-            failure: Failure::User,
-            exception: refusal.java_class(),
-            message: Some(refusal.message()),
-        })?;
+        .map_err(interval_refusal)?;
         lists.push(parameters.intervals);
     }
 
@@ -16409,33 +16496,31 @@ pub(crate) enum RecalibrationReads<'a> {
 /// The codec is chosen by the file's NAME, which is what `FeatureManager` does. Neither is read as
 /// an interval argument: these are features, so they are not checked against the reference's
 /// dictionary and a site on a contig the reference does not carry is simply a site no read is at.
+///
+/// The file is inflated when its NAME is block compressed (`gatk_engine::feature_file`), and
+/// `FeatureDataSource` refuses one its reader cannot read, then one with no index, naming the input
+/// `tag:path` when the command line tagged it.
 fn read_known_sites(
     path: &str,
+    tag: Option<&str>,
     known_sites: &mut gatk_tools::base_recalibrator::KnownSites,
 ) -> Result<(), Thrown> {
     use std::io::BufRead;
     let cannot_read = || Thrown::user(gatk_tools::read_walker_refusal::cannot_read(path, false));
     let refused = |error: &htsjdk_vcf::reader::ReadError| Thrown::user(format!("{error:?}"));
-    let mut file = std::io::BufReader::new(std::fs::File::open(path).map_err(|_| cannot_read())?);
-    let mut input: Box<dyn BufRead> = if gatk_tools::read_walker_refusal::is_block_compressed(
-        file.fill_buf().map_err(|_| cannot_read())?,
-    ) {
-        // GATK refuses a block-compressed feature file with no index; the wording is the
-        // reference's.
-        if !std::path::Path::new(&format!("{path}.tbi")).exists() {
-            return Err(Thrown::user(format!(
-                "An index is required but was not found for file {}. Support for \
-                     unindexed block-compressed files has been temporarily disabled. Try running \
-                     IndexFeatureFile on the input.",
-                java_absolute_path(path)
-            )));
-        }
-        Box::new(std::io::BufReader::new(flate2::read::MultiGzDecoder::new(
-            file,
-        )))
-    } else {
-        Box::new(file)
+    let file = std::io::BufReader::new(std::fs::File::open(path).map_err(|_| cannot_read())?);
+    let vcf = !(path.ends_with(".bed") || path.ends_with(".bed.gz"));
+    let mut input: Box<dyn BufRead> =
+        match crate::feature_reader::lines(path, vcf, file).map_err(|_| cannot_read())? {
+            Ok((reader, _)) => reader,
+            Err(_) => return Err(crate::feature_reader::not_initialized(path)),
+        };
+    let absolute = java_absolute_path(path);
+    let feature_input = match tag {
+        Some(tag) => format!("{tag}:{absolute}"),
+        None => absolute,
     };
+    feature_input_indexed(path, &feature_input)?;
     // One line as `str::lines` yields it: a non-UTF-8 byte fails the read, which is the refusal the
     // whole-file read gave.
     let mut next_line = |line: &mut String| -> Result<bool, Thrown> {
@@ -16548,15 +16633,15 @@ pub(crate) fn recalibration_table_over(
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
     let dictionary = gatk_tools::reference_walker::dictionary(&reference);
 
-    let sites_paths = arguments(parser, "known-sites");
+    let sites_paths = tagged_values(parser, "known-sites");
     if sites_paths.is_empty() {
         return Err(Thrown::command_line(
             "Argument known-sites was missing: Argument 'known-sites' is required",
         ));
     }
     let mut known_sites = gatk_tools::base_recalibrator::KnownSites::default();
-    for path in &sites_paths {
-        read_known_sites(path, &mut known_sites)?;
+    for (path, tag) in &sites_paths {
+        read_known_sites(path, tag.as_deref(), &mut known_sites)?;
     }
     known_sites.sort();
 
@@ -16841,13 +16926,16 @@ pub fn get_pileup_summaries(parser: &Parser) -> Outcome {
 
     // `read_vcf` takes the file's TEXT and not its path: the reader is the thing being compared,
     // so the filesystem stays out of it and the runner does the reading.
-    // A `.vcf.gz` is read through the codec's inflating stream; any other file as it was.
+    // A `.vcf.gz` is read through the codec's inflating stream; any other file as it was. A file
+    // whose name and bytes disagree goes the first way, whose reader refuses it.
     let mut magic = Vec::new();
     if let Ok(file) = std::fs::File::open(&variants) {
         use std::io::Read;
         file.take(64).read_to_end(&mut magic).ok();
     }
-    let text = if gatk_tools::read_walker_refusal::is_block_compressed(&magic) {
+    let text = if gatk_tools::read_walker_refusal::is_block_compressed(&magic)
+        || gatk_engine::feature_file::has_block_compressed_extension(&variants)
+    {
         feature_text(&variants)?
     } else {
         std::fs::read_to_string(&variants)
@@ -16999,6 +17087,10 @@ fn pileup_summaries_streamed(
     let mut file = std::io::BufReader::new(std::fs::File::open(variants).ok()?);
     let first = std::io::BufRead::fill_buf(&mut file).ok()?;
     let block = gatk_tools::read_walker_refusal::is_block_compressed(first);
+    // The NAME picks the reader: a file whose bytes disagree is left to the whole read's refusal.
+    if block != gatk_engine::feature_file::has_block_compressed_extension(variants) {
+        return None;
+    }
     let lines = if block {
         let bgzf = first.len() >= 18 && first[3] & 4 != 0 && first[12..14] == *b"BC";
         if !bgzf || gatk_tools::feature_codec::codec_for(variants).is_none() {
@@ -23736,14 +23828,35 @@ fn catalog_text(path: &str) -> Result<String, Thrown> {
     gunzip(&bytes).map_err(|_| Thrown::user("Error reading from catalog file".to_string()))
 }
 
-/// A `--bqsr-recal-file`, which `GATKReport` reads through `makeZippedInputStream`: gzipped or not.
+/// A `--bqsr-recal-file`, which `GATKReport` reads as [`gatk_report_text`] does.
 pub(crate) fn read_recalibration_table(path: &str) -> Result<String, Thrown> {
     let refused = || Thrown::user(gatk_tools::read_walker_refusal::cannot_read(path, false));
     let bytes = std::fs::read(path).map_err(|_| refused())?;
-    if bytes.starts_with(&[0x1f, 0x8b]) {
-        return gunzip(&bytes).map_err(|_| refused());
+    gatk_report_text(path, &bytes).map_err(|why| why.unwrap_or_else(refused))
+}
+
+/// A report's text as `new GATKReport(path)` reads it through `BucketUtils.openFile`: inflated
+/// (`makeZippedInputStream`, BGZF or gzip) when the NAME is block compressed, and as it is
+/// otherwise, decoded as `InputStreamReader` decodes it. A compressed table under a plain name is
+/// binary to the version check, which refuses it.
+///
+/// `Err(Some(_))` is `CouldNotReadInputFile` from `GZIPInputStream`'s header check; `Err(None)` a
+/// stream that stops inflating, which the caller words.
+pub(crate) fn gatk_report_text(path: &str, bytes: &[u8]) -> Result<String, Option<Thrown>> {
+    if !gatk_engine::feature_file::has_block_compressed_extension(path) {
+        return Ok(String::from_utf8_lossy(bytes).into_owned());
     }
-    String::from_utf8(bytes).map_err(|_| refused())
+    // `GZIPInputStream.readHeader`: the magic, the method, then six more header bytes.
+    let why = match bytes {
+        [] | [_] | [0x1f, 0x8b] => "java.io.EOFException",
+        [0x1f, 0x8b, 8, ..] if bytes.len() < 10 => "java.io.EOFException",
+        [0x1f, 0x8b, 8, ..] => return gunzip(bytes).map_err(|_| None),
+        [0x1f, 0x8b, ..] => "Unsupported compression method",
+        _ => "Not in GZIP format",
+    };
+    Err(Some(Thrown::user(format!(
+        "Couldn't read file. Error was: {path} with exception: {why}"
+    ))))
 }
 
 fn gunzip(bytes: &[u8]) -> std::io::Result<String> {
@@ -26079,16 +26192,8 @@ pub fn filter_variant_tranches(parser: &Parser) -> Outcome {
         })?;
         let text = if crate::bcf::is_bcf(&path) {
             crate::bcf::read_as_text(&path)?
-        } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-            let mut inflated = String::new();
-            std::io::Read::read_to_string(
-                &mut flate2::read::MultiGzDecoder::new(bytes.as_slice()),
-                &mut inflated,
-            )
-            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))?;
-            inflated
         } else {
-            String::from_utf8_lossy(&bytes).into_owned()
+            feature_text_of(&path, true, bytes)?
         };
         let file = htsjdk_vcf::reader::read_vcf(&text)
             .map_err(|failure| Thrown::user(format!("{:?}", failure.error)))?;
@@ -26892,7 +26997,7 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
     // the stream cannot read starts the run again whole, which refuses in its own words.
     let recal_stream = match readers.is_some() {
         true => {
-            let mut lines = open_line_stream(&recal_path).map_err(|_| restart())?;
+            let mut lines = open_line_stream(&recal_path, true).map_err(|_| restart())?;
             let (text, count) = lines.read_header().map_err(|_| restart())?;
             let header = htsjdk_vcf::reader::read_vcf(&text).map_err(|_| restart())?;
             Some((header, lines, count))
@@ -26929,19 +27034,7 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
                     .message(),
                 )
             })?;
-            let recal_text = if gatk_tools::read_walker_refusal::is_block_compressed(&recal_bytes) {
-                let mut inflated = String::new();
-                std::io::Read::read_to_string(
-                    &mut flate2::read::MultiGzDecoder::new(recal_bytes.as_slice()),
-                    &mut inflated,
-                )
-                .map_err(|error| {
-                    Thrown::non_user(PORT_FAILURE, format!("{recal_path}: {error}"))
-                })?;
-                inflated
-            } else {
-                String::from_utf8_lossy(&recal_bytes).into_owned()
-            };
+            let recal_text = feature_text_of(&recal_path, true, recal_bytes)?;
             Some(
                 htsjdk_vcf::reader::read_vcf(&recal_text)
                     .map_err(|failure| Thrown::user(format!("{:?}", failure.error)))?,
@@ -27609,18 +27702,8 @@ pub fn sv_concordance(parser: &Parser) -> Outcome {
         })?;
         let text = if crate::bcf::is_bcf(path) {
             crate::bcf::read_as_text(path)?
-        } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-            htsjdk_bgzf::read::decompress_all(&bytes)
-                .ok()
-                .and_then(|bytes| String::from_utf8(bytes).ok())
-                .ok_or_else(|| {
-                    Thrown::non_user(
-                        gatk_tools::read_walker_refusal::SAM_FORMAT,
-                        format!("{path} is not a block compressed file"),
-                    )
-                })?
         } else {
-            String::from_utf8_lossy(&bytes).into_owned()
+            feature_text_of(path, true, bytes)?
         };
         let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
             failure: Failure::User,
@@ -27629,8 +27712,8 @@ pub fn sv_concordance(parser: &Parser) -> Outcome {
         })?;
         Ok((text, file))
     };
-    let (truth_text, truth_file) = read_vcf(&truth_path)?;
-    let (eval_text, eval_file) = read_vcf(&eval_path)?;
+    let ((truth_text, truth_file), (eval_text, eval_file)) =
+        concordance_inputs(&truth_path, &eval_path, read_vcf)?;
 
     // The engine's own validation. The walker's two VCFs are plain strings and not `FeatureInput`s,
     // so `FeatureManager` finds no features and neither is compared with anything here.
@@ -29498,11 +29581,7 @@ fn load_stratification_engine(
             0,
             0,
         )
-        .map_err(|error| Thrown {
-            failure: Failure::User,
-            exception: error.java_class(),
-            message: Some(error.message()),
-        })?;
+        .map_err(interval_refusal)?;
         if names.contains(name) {
             return Err(bad_input(
                 stratify::StratifyError::DuplicateTrack { name: name.clone() }.message(),
@@ -29895,18 +29974,8 @@ pub fn reference_block_concordance(parser: &Parser) -> Outcome {
         })?;
         let text = if crate::bcf::is_bcf(path) {
             crate::bcf::read_as_text(path)?
-        } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-            htsjdk_bgzf::read::decompress_all(&bytes)
-                .ok()
-                .and_then(|bytes| String::from_utf8(bytes).ok())
-                .ok_or_else(|| {
-                    Thrown::non_user(
-                        gatk_tools::read_walker_refusal::SAM_FORMAT,
-                        format!("{path} is not a block compressed file"),
-                    )
-                })?
         } else {
-            String::from_utf8_lossy(&bytes).into_owned()
+            feature_text_of(path, true, bytes)?
         };
         htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
             failure: Failure::User,
@@ -29914,8 +29983,7 @@ pub fn reference_block_concordance(parser: &Parser) -> Outcome {
             message: Some(failure.error.message()),
         })
     };
-    let truth_file = read_vcf(&truth_path)?;
-    let eval_file = read_vcf(&eval_path)?;
+    let (truth_file, eval_file) = concordance_inputs(&truth_path, &eval_path, read_vcf)?;
     let intervals =
         concordance_walker_startup(parser, &truth_path, &eval_path, &truth_file.header)?;
     let dictionary: Vec<String> = sequence_dictionary_of(&truth_file.header)
@@ -30266,18 +30334,8 @@ pub fn merge_mutect2_calls_with_mc3(parser: &Parser) -> Outcome {
         })?;
         let text = if crate::bcf::is_bcf(path) {
             crate::bcf::read_as_text(path)?
-        } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-            htsjdk_bgzf::read::decompress_all(&bytes)
-                .ok()
-                .and_then(|bytes| String::from_utf8(bytes).ok())
-                .ok_or_else(|| {
-                    Thrown::non_user(
-                        gatk_tools::read_walker_refusal::SAM_FORMAT,
-                        format!("{path} is not a block compressed file"),
-                    )
-                })?
         } else {
-            String::from_utf8_lossy(&bytes).into_owned()
+            feature_text_of(path, true, bytes)?
         };
         htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
             failure: Failure::User,
@@ -30285,8 +30343,7 @@ pub fn merge_mutect2_calls_with_mc3(parser: &Parser) -> Outcome {
             message: Some(failure.error.message()),
         })
     };
-    let truth_file = read_vcf(&truth_path)?;
-    let eval_file = read_vcf(&eval_path)?;
+    let (truth_file, eval_file) = concordance_inputs(&truth_path, &eval_path, read_vcf)?;
     let intervals =
         concordance_walker_startup(parser, &truth_path, &eval_path, &truth_file.header)?;
     let dictionary: Vec<String> = sequence_dictionary_of(&truth_file.header)
@@ -30806,10 +30863,13 @@ pub fn analyze_covariates(parser: &Parser) -> Outcome {
         Vec::new();
     for (role, value) in [("BQSR", &bqsr), ("Before", &before), ("After", &after)] {
         let Some(path) = value else { continue };
-        let text = std::fs::read_to_string(path)
-            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))?;
+        let failed = |why: String| Thrown::non_user(PORT_FAILURE, format!("{path}: {why}"));
+        let bytes = std::fs::read(path).map_err(|error| failed(error.to_string()))?;
+        let text = gatk_report_text(path, &bytes)
+            .map_err(|why| why.unwrap_or_else(|| failed("the gzip stream stopped".to_string())))?;
+        // The report reader's refusals are `UserException`s, as `ApplyBQSR` reports them.
         let report = gatk_engine::recalibration_report::RecalibrationReport::parse(&text)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(|error| Thrown::user(error.message()))?;
         parsed_reports.push((role, report));
     }
     let roles: Vec<ac::RoleReport> = parsed_reports

@@ -1017,15 +1017,9 @@ fn resource_near(
     if gatk_tools::feature_codec::codec_for(path)? != gatk_tools::feature_codec::Codec::Vcf {
         return None;
     }
-    let mut file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
-    let compressed = gatk_tools::read_walker_refusal::is_block_compressed(file.fill_buf().ok()?);
-    let mut lines: Box<dyn BufRead> = if compressed {
-        Box::new(std::io::BufReader::new(htsjdk_bgzf::read::BgzfReader::new(
-            file,
-        )))
-    } else {
-        Box::new(file)
-    };
+    let file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    // The NAME picks the reader; a file it refuses is left to the whole read.
+    let (mut lines, compressed) = crate::feature_reader::lines(path, true, file).ok()?.ok()?;
     let spans = traversal_spans(traversal);
     let mut text = String::new();
     let mut line = Vec::new();

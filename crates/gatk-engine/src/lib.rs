@@ -138,6 +138,7 @@ pub mod dragen_genotypes;
 pub mod dragstr;
 pub mod error_probabilities;
 pub mod event_map;
+pub mod feature_file;
 pub mod feature_intervals;
 pub mod features;
 pub mod filtering_engine;

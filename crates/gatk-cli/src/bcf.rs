@@ -81,10 +81,9 @@ fn keep_noted(kept: &mut HashMap<String, Vec<Kept>>) {
         let Ok(bytes) = std::fs::read(&path) else {
             continue;
         };
-        let bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
-            htsjdk_bgzf::read::decompress_all(&bytes).unwrap_or_default()
-        } else {
-            bytes
+        // Read as the tool read it: the name picks the reader.
+        let Ok((bytes, _)) = crate::feature_reader::bytes(&path, true, bytes) else {
+            continue;
         };
         // A file the tool could read is one this parses; one it could not wrote no BCF.
         let Ok(file) = htsjdk_vcf::reader::read_vcf(&String::from_utf8_lossy(&bytes)) else {

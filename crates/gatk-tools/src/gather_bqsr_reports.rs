@@ -72,6 +72,24 @@ impl GatherError {
         }
     }
 
+    /// Whether `Main` prints it as a user error: `GATKReport`'s own refusals of a first line that is
+    /// no version (`UserException.BadInput`) and of no first line at all (`UserException`).
+    ///
+    /// A misnamed compressed table reaches the first of the two: `openFile` reads it as it is, so
+    /// its first "line" is the gzip header. Every other refusal of a table keeps the class
+    /// [`GatherError::java_class`] names, which is no user error. `ApplyBQSR` and
+    /// `AnalyzeCovariates` open their table through the same `openFile` and print the same two.
+    pub fn is_user(&self) -> bool {
+        use gatk_engine::gatk_report::ReportReadError;
+        // `GATKReport.loadReport` throws these two itself; the rest come from the parse below it.
+        matches!(
+            self,
+            GatherError::Report(RecalibrationReportError::Report(
+                ReportReadError::UnknownVersion(_) | ReportReadError::Empty
+            ))
+        )
+    }
+
     /// The exception's message, as `getMessage()` would return it.
     pub fn message(&self) -> String {
         match self {
