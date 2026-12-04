@@ -8,6 +8,11 @@ Compressed BGZF and BAM bytes may differ.
 
 > **This is not the official GATK.** It is an independent reimplementation, not affiliated
 > with or endorsed by the Broad Institute.
+>
+> **Experimental.** Not for production or clinical use: for that, use the official
+> [GATK](https://github.com/broadinstitute/gatk). Matching GATK's output on this project's
+> conformance suites is not validation on real data. Please report problems with this port here, not
+> to the GATK maintainers, who did not write it and cannot support it.
 
 ## State
 
