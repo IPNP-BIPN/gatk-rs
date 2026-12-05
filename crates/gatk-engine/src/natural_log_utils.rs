@@ -5,18 +5,10 @@
 //!
 //! # Which `exp` this is
 //!
-//! The reference calls `Math.exp`, whose only exact port is a transcription of GPL2-only HotSpot
-//! source (htsjdk-rs decision 0014, and htsjdk-rs #71 for why no route round it is open). This
-//! port calls [`jmath::strict_math::exp`], which is FDLIBM: permissively licensed, exact for
-//! `StrictMath.exp`, and measured at **1 ulp** worst-case against `Math.exp` (htsjdk-rs decision
-//! 0025).
-//!
-//! So this module is **not** bit-identical to the reference on every input, and saying otherwise
-//! would be the mistake this programme keeps catching. What it is, is bounded: every value it
-//! produces differs from the reference's by at most the accumulated effect of a 1-ulp `exp`. The
-//! suite measures that effect rather than assuming it, and G1.9's whole argument is that for
-//! `AllelePseudoDepth` the effect cannot reach the output, because the output is rounded to two
-//! decimals first.
+//! The reference calls `Math.exp`. This port calls [`jmath::strict_math::exp`], FDLIBM, on every
+//! target: that is aarch64 Java's `Math.exp` bit for bit, and at most **1 ulp** from x86-64 Java's
+//! intrinsic (htsjdk-rs decisions 0025 and 0052). The project's choice is output that does not
+//! depend on the machine and equals arm64 GATK's.
 //!
 //! # `logSumExp` has a path that is exact whatever `exp` does
 //!
@@ -46,80 +38,46 @@
 //! not for an all-`-Infinity` array, which returned early. The message names the inputs; the test
 //! is on their sum.
 
-use jmath::math::log;
 use jmath::strict_math::exp;
+use jmath::strict_math::log;
 
 use crate::math_utils::max_element_index;
 
-/// Java's `Math.exp`, chosen per target at compile time.
-///
-/// On aarch64 HotSpot has no `exp` intrinsic, so `Math.exp` is fdlibm, which
-/// [`jmath::strict_math::exp`] reproduces bit for bit (0 of 2,000,000 inputs differ). On x86-64
-/// it is the HotSpot `dexp` stub, which nothing here transcribes (decision 0014), so the host
-/// libm stays: it is ~1 ulp off on about 0.24% of inputs. Never dispatch on runtime CPU features.
-#[cfg(target_arch = "aarch64")]
+/// Java's `Math.exp`: fdlibm on every target, which is aarch64 Java's `Math.exp` bit for bit (0 of
+/// 1,000,000 inputs differ, htsjdk-rs decision 0052) and may be an ulp from x86-64 Java's `dexp`
+/// stub. The project's decision: output independent of the machine, equal to arm64 GATK.
+#[inline]
 pub fn java_math_exp(x: f64) -> f64 {
     exp(x)
 }
 
-/// Java's `Math.exp`, chosen per target at compile time: see the aarch64 definition.
-#[cfg(not(target_arch = "aarch64"))]
-pub fn java_math_exp(x: f64) -> f64 {
-    x.exp()
+/// Java's `Math.log`: fdlibm (`jmath::strict_math::log`) on every target, aarch64 Java's
+/// `Math.log` bit for bit (htsjdk-rs decision 0052). The pinned `jmath::math::log` is now this same
+/// function; before decision 0052 it answered correctly rounded, which is x86-64 Java's intrinsic.
+#[inline]
+pub fn java_math_log(x: f64) -> f64 {
+    log(x)
 }
 
-/// `StrictMath.log10`, ported from `fdlibm/e_log10.c` (FDLIBM 5.3) on
-/// [`jmath::strict_math::log`], its `__ieee754_log`; the port's `Math.log10` where a call site
-/// must not depend on the machine.
+/// Java's `Math.log10`: [`strict_math_log10`], aarch64 Java's `Math.log10` bit for bit, for the
+/// same reason as [`java_math_log`].
+#[inline]
+pub fn java_math_log10(x: f64) -> f64 {
+    strict_math_log10(x)
+}
+
+/// `StrictMath.log10`, FDLIBM 5.3's `e_log10.c`, which the pinned jmath carries as
+/// [`jmath::strict_math::log10`] (and as `jmath::math::log10`, decision 0052); the port's
+/// `Math.log10` where a call site must not depend on the machine.
 ///
 /// Java's `Math.log10` is not one function: on aarch64 HotSpot has no intrinsic, so it is fdlibm,
 /// bit for bit this (0 of 2,000,000 inputs differ, interpreted, C2 and `-Xcomp`); on x86-64 it is
-/// the HotSpot stub, measured correctly rounded ([`jmath::math::log10`]). The two differ by an ulp
-/// on 166 of the integers 1..=5000, enough to reorder tied k-best haplotypes. The k-best scores
-/// take fdlibm on every target so the port's output is the same on every machine: GATK's on ARM,
-/// and possibly not x86-64 GATK's where two haplotypes tie at the k cutoff.
-///
-/// ```text
-/// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
-///
-/// Developed at SunPro, a Sun Microsystems, Inc. business.
-/// Permission to use, copy, modify, and distribute this software
-/// is freely granted, provided that this notice is preserved.
-/// ```
-///
-/// `log10(10**N) = N` for N = 0..22; `x = 2**k * m` with `m` in [1, 2), so
-/// `log10(x) = k*log10_2_lo + ivln10*log(m) + k*log10_2_hi`, the constants as FDLIBM's bits.
+/// the HotSpot stub, correctly rounded. The two differ by an ulp on 166 of the integers 1..=5000,
+/// enough to reorder tied k-best haplotypes. The local transcription this replaced was the same
+/// operations in the same order, so every caller gets the same bits.
+#[inline]
 pub fn strict_math_log10(x: f64) -> f64 {
-    const TWO54: f64 = f64::from_bits(0x4350_0000_0000_0000);
-    const IVLN10: f64 = f64::from_bits(0x3FDB_CB7B_1526_E50E);
-    const LOG10_2HI: f64 = f64::from_bits(0x3FD3_4413_509F_6000);
-    const LOG10_2LO: f64 = f64::from_bits(0x3D59_FEF3_11F1_2B36);
-    let mut x = x;
-    let mut hx = (x.to_bits() >> 32) as i32;
-    let lx = x.to_bits() as u32;
-    let mut k: i32 = 0;
-    if hx < 0x0010_0000 {
-        if ((hx & 0x7fff_ffff) as u32 | lx) == 0 {
-            return f64::NEG_INFINITY;
-        }
-        if hx < 0 {
-            return f64::NAN;
-        }
-        // Subnormal: scale up.
-        k -= 54;
-        x *= TWO54;
-        hx = (x.to_bits() >> 32) as i32;
-    }
-    if hx >= 0x7ff0_0000 {
-        return x + x;
-    }
-    k += (hx >> 20) - 1023;
-    let i = ((k as u32) & 0x8000_0000) >> 31;
-    hx = (hx & 0x000f_ffff) | ((0x3ff - i as i32) << 20);
-    let y = f64::from(k + i as i32);
-    let x = f64::from_bits((u64::from(hx as u32) << 32) | (x.to_bits() & 0xffff_ffff));
-    let z = y * LOG10_2LO + IVLN10 * jmath::strict_math::log(x);
-    z + y * LOG10_2HI
+    jmath::strict_math::log10(x)
 }
 
 /// `LOG_ONE_HALF`, which is `Math.log(0.5)` and not a literal.
@@ -154,11 +112,6 @@ impl NonFiniteSum {
 /// addition is not associative, so reordering the loop would change the result even with an
 /// identical `exp`.
 pub fn log_sum_exp(log_values: &[f64]) -> Result<f64, NonFiniteSum> {
-    log_sum_exp_with(log_values, exp)
-}
-
-/// [`log_sum_exp`] with the `exp` chosen by the caller, the operation order unchanged.
-fn log_sum_exp_with(log_values: &[f64], exp: fn(f64) -> f64) -> Result<f64, NonFiniteSum> {
     // `maxElementIndex` refuses an empty array; the port's own version does the same, so an empty
     // slice would panic there rather than reach this.
     let max_index = max_element_index(log_values, 0, log_values.len());
@@ -188,16 +141,7 @@ fn log_sum_exp_with(log_values: &[f64], exp: fn(f64) -> f64) -> Result<f64, NonF
 /// this port returns a new vector either way. The distinction is observable only through aliasing,
 /// which Rust does not permit here, and the *values* are identical on both paths.
 pub fn normalize_log(array: &[f64], take_log_of_output: bool) -> Result<Vec<f64>, NonFiniteSum> {
-    normalize_log_with(array, take_log_of_output, exp)
-}
-
-/// [`normalize_log`] with the `exp` chosen by the caller, for both its own terms and the sum's.
-fn normalize_log_with(
-    array: &[f64],
-    take_log_of_output: bool,
-    exp: fn(f64) -> f64,
-) -> Result<Vec<f64>, NonFiniteSum> {
-    let log_sum = log_sum_exp_with(array, exp)?;
+    let log_sum = log_sum_exp(array)?;
     let result: Vec<f64> = array.iter().map(|value| value - log_sum).collect();
     if take_log_of_output {
         Ok(result)
@@ -212,23 +156,6 @@ fn normalize_log_with(
 /// function is 1-ulp-bounded rather than bit-identical, on every input.
 pub fn normalize_from_log_to_linear_space(array: &[f64]) -> Result<Vec<f64>, NonFiniteSum> {
     normalize_log(array, false)
-}
-
-/// [`normalize_from_log_to_linear_space`] through [`java_math_exp`] instead of fdlibm's `exp`.
-///
-/// That is fdlibm on aarch64 (exact against Java there) and the host libm on x86-64.
-///
-/// The reference's `Math.exp` is a HotSpot intrinsic neither function reproduces (decisions 0014
-/// and 0025), so which stand-in a call site takes is a measurement, not a principle, exactly as
-/// for the activity profile's kernel. `LearnReadOrientationModel`'s E-step is the caller that
-/// measured the host closer: built on fdlibm, two of the eight covering-array rows print one prior
-/// an ulp away from the oracle's; built on the host `exp`, all eight match. The same two rows
-/// match the fdlibm build exactly when the reference runs with `-XX:-UseLibmIntrinsic`, which is
-/// what pins the difference on the intrinsic and on nothing else in the EM.
-pub fn normalize_from_log_to_linear_space_host_exp(
-    array: &[f64],
-) -> Result<Vec<f64>, NonFiniteSum> {
-    normalize_log_with(array, false, java_math_exp)
 }
 
 /// `posteriors(logPriors, logLikelihoods)`, which is what the Dirichlet fixed point calls per read.
@@ -260,9 +187,9 @@ pub fn posteriors(log_priors: &[f64], log_likelihoods: &[f64]) -> Option<Vec<f64
 /// in G1.9 reaches it: the two arms are accurate in different halves of the range, and collapsing
 /// them to either one alone loses precision exactly where the other was chosen to keep it.
 ///
-/// `log1p` and `expm1` are the host libm's, which are **not** exact against the JVM (their rates
-/// are in the jmath table). A call site that reaches this function inherits that, not the 1-ulp
-/// bound `exp` carries.
+/// `log1p` and `expm1` are exact: `Math.log1p` and `Math.expm1` delegate to `StrictMath`, which is
+/// FDLIBM, and `jmath::math` ports it (htsjdk-rs decision 0051). The `exp` is fdlibm's, which is
+/// `StrictMath.exp` and one ulp from `Math.exp` at worst (decision 0025).
 pub fn log1mexp(a: f64) -> f64 {
     if a > 0.0 {
         return f64::NAN;
@@ -271,8 +198,8 @@ pub fn log1mexp(a: f64) -> f64 {
         return f64::NEG_INFINITY;
     }
     if a < log1mexp_threshold() {
-        (-exp(a)).ln_1p()
+        jmath::math::log1p(-exp(a))
     } else {
-        log(-(a.exp_m1()))
+        log(-jmath::math::expm1(a))
     }
 }

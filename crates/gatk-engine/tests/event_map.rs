@@ -207,3 +207,18 @@ fn every_row_matches_the_reference() {
         assert_eq!(g, e);
     }
 }
+
+/// `--max-mnp-distance` below zero: `AssemblyResultSet.getVariationEvents`'
+/// `ParamUtils.isPositiveOrZero`, GATK 4.7.0.0's `IllegalArgumentException` with this message.
+#[test]
+fn a_negative_mnp_distance_is_refused_before_any_event_is_built() {
+    let mut result_set = gatk_engine::assembly_result_set::AssemblyResultSet::new();
+    result_set.set_full_reference_with_padding(b"ACGTACGT".to_vec());
+    result_set.set_padded_reference_loc(SimpleInterval::new("chr1", 1, 8).unwrap());
+    assert_eq!(
+        result_set.variation_events(-1).unwrap_err(),
+        gatk_engine::assembly_result_set::ResultSetError::Event(EventError::IllegalArgument(
+            "maxMnpDistance may not be negative."
+        ))
+    );
+}

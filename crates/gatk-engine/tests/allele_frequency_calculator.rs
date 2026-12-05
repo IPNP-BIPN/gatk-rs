@@ -20,9 +20,11 @@ use htsjdk_vcf::allele::Allele;
 use htsjdk_vcf::variant::Genotype;
 
 fn golden() -> String {
+    // The suite's dump run on arm64 Java 17 (GATK 4.7.0.0 jar): `Math` is fdlibm there, as in the
+    // port on every target (htsjdk-rs decision 0052). The x86-64 golden beside it is unchanged.
     corpus::read_golden(
         &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/data/allele_frequency_calculator.txt.gz"),
+            .join("tests/data/allele_frequency_calculator.aarch64.txt.gz"),
     )
 }
 
@@ -388,4 +390,25 @@ fn non_ref_takes_the_indel_pseudocount_against_a_nine_base_reference() {
     assert_eq!(bits(result.log10_p_ref_by_allele[1]), "bdc8edf19f742b8f");
     assert!(!result.passes_threshold(0, -0.0));
     assert!(!result.passes_threshold(1, -0.0));
+}
+
+/// `--indel-heterozygosity` below zero makes the indel pseudocount negative, and the first
+/// iteration's `new Dirichlet(posteriorPseudocounts)` refuses it: GATK 4.7.0.0's
+/// `IllegalArgumentException`.
+#[test]
+fn a_negative_indel_pseudocount_is_the_dirichlets_refusal() {
+    let calculator = AlleleFrequencyCalculator::make_calculator(&Priors {
+        indel_heterozygosity: -0.099875,
+        ..Priors::default()
+    });
+    let error = calculator
+        .calculate(
+            "chr1",
+            100,
+            &[a(), at()],
+            &[pl("s", vec![a(), a()], &[0, 30, 300])],
+        )
+        .expect_err("refused");
+    assert_eq!(error.java_class(), "java.lang.IllegalArgumentException");
+    assert_eq!(error.message(), "Dirichlet parameters may not be negative");
 }

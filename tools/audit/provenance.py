@@ -35,8 +35,8 @@ ALLOWED = {
     # oracle image. Modified BSD, verified from the COPYING file of the 3.1.1 source tarball.
     "LAPACK": "LAPACK, BSD 3-Clause",
     # ARPACK as the initial import of arpack-ng carries it, which F2J translated into the
-    # org.netlib.arpack that Spark's symmetricEigs calls in the oracle image. BSD 3-Clause, verified
-    # from arpack-ng's COPYING ("Copyright (c) 1996-2008 Rice University").
+    # org.netlib.arpack that Spark's symmetricEigs calls in the oracle image. BSD 3-Clause,
+    # verified from arpack-ng's COPYING ("Copyright (c) 1996-2008 Rice University").
     "ARPACK": "ARPACK, BSD 3-Clause",
     # Apache Commons Math 3.5, which carries the second of GATK's two static random streams:
     # Utils.getRandomDataGenerator() is a RandomDataGenerator over a Well19937c. Apache 2.0,
@@ -62,6 +62,13 @@ ALLOWED = {
     "bwa/bwt.c": "BWA bwt.c, MIT",
     "bwa/bwa.c": "BWA bwa.c, MIT",
     "bwa/kseq.h": "kseq.h, MIT",
+    # GATK's `gatk` launcher script, at the root of the same repository as
+    # org.broadinstitute.hellbender, so under the same licence. Cited as repository/file, as BWA's are.
+    "gatk/gatk": "GATK launcher script, Apache 2.0",
+    # Intel GKL 0.9.1's PDHMM sources, the src/main/native/pdhmm directory GATK 4.7.0.0's
+    # libgkl_pdhmm.so is built from. MIT, verified from the header every file in it carries
+    # ("Copyright (c) 2023-2024 Intel Corporation"). The rest of GKL is unclassified.
+    "GKL/pdhmm": "Intel GKL pdhmm, MIT",
 }
 
 # Anything matching these is GPL2 and must not be transcribed. Listed explicitly rather than
@@ -80,6 +87,11 @@ CLAIM = re.compile(r"Ported from\s+`?([^\s`,]+)")
 
 
 def main(roots) -> int:
+    """Check every `Ported from` claim in the `.rs` files under `roots`; return 1 on a violation.
+
+    A claim fails when its source matches a FORBIDDEN entry, or when it starts with no ALLOWED
+    prefix, compared case-insensitively.
+    """
     violations, checked = [], 0
     for root in roots:
         for path in sorted(Path(root).rglob("*.rs")):

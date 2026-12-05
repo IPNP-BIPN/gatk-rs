@@ -39,12 +39,12 @@
 //! `&mut RecalibrationTables` for that reason: the mutation is real and hiding it would make the
 //! second run of the same table give a different answer for no visible cause.
 
-use htsjdk_bam::header::SamHeader;
+use htsjdk_bam::header::{ReadGroup, SamHeader};
 use htsjdk_bam::record::BamRecord;
 
 use crate::covariates::{
-    CovariateError, PerReadCovariateMatrix, ReadGroupCovariate, StandardCovariateList,
-    BASE_QUALITY_COVARIATE_DEFAULT_INDEX, NUM_REQUIRED_COVARITES,
+    ContextScratch, CovariateError, ReadGroupCovariate, StandardCovariateList,
+    NUM_REQUIRED_COVARITES,
 };
 use crate::math_utils::{fast_round, qual_to_prob};
 use crate::qual_quantizer::{bound_qual, QuantizationInfo, MAX_SAM_QUAL_SCORE, MIN_USABLE_Q_SCORE};
@@ -267,10 +267,51 @@ pub struct BqsrReadTransformer<'a> {
     constant_quality_score_prior: f64,
     emit_original_quals: bool,
     use_original_base_qualities: bool,
-    total_covariate_count: usize,
     static_quantized_mapping: Option<Vec<u8>>,
     quantized_quals: Vec<u8>,
     allow_missing_read_groups: bool,
+    /// The terms of each read group's estimates, by its key.
+    estimates: Vec<Option<Estimates>>,
+    /// The last read's group in the header and its key, which the next read's usually is.
+    last_group: Option<(*const ReadGroup, i32)>,
+    /// The context and the cycle keys of the read being recalibrated, which are the special
+    /// covariates' substitution keys in their order, and the context's buffers.
+    special_keys: [Vec<i32>; 2],
+    context_scratch: ContextScratch,
+}
+
+/// One read group's terms of the estimate, computed when first needed: the posterior by reported
+/// quality, and each special covariate's delta by reported quality and key, with the row's width.
+/// NaN is not computed yet. A row's first cell is the key -1, which has no datum, and a datum that
+/// is absent is a delta of 0.0: adding either leaves the sum as the reference's `continue` leaves
+/// it, since a sum that starts from 0.0 is never -0.0.
+struct Estimates {
+    /// The read group's datum and the prior it gives, or none when the table has no datum.
+    read_group: Option<(SharedDatum, f64)>,
+    posterior: Vec<f64>,
+    specials: [(Vec<f64>, usize); 2],
+}
+
+impl Estimates {
+    fn new(
+        tables: &RecalibrationTables,
+        quality_dimension: usize,
+        read_group: Option<(SharedDatum, f64)>,
+    ) -> Estimates {
+        let row = |j: usize| {
+            let width = tables.all_tables[j].dimensions()[2] + 1;
+            let mut cells = vec![f64::NAN; quality_dimension * width];
+            for quality in 0..quality_dimension {
+                cells[quality * width] = 0.0;
+            }
+            (cells, width)
+        };
+        Estimates {
+            read_group,
+            posterior: vec![f64::NAN; quality_dimension],
+            specials: [row(NUM_REQUIRED_COVARITES), row(NUM_REQUIRED_COVARITES + 1)],
+        }
+    }
 }
 
 impl<'a> BqsrReadTransformer<'a> {
@@ -314,16 +355,23 @@ impl<'a> BqsrReadTransformer<'a> {
             constant_quality_score_prior: arguments.global_qscore_prior,
             emit_original_quals: arguments.emit_original_quals,
             use_original_base_qualities: arguments.use_original_base_qualities,
-            total_covariate_count: covariates.size(),
             static_quantized_mapping,
             quantized_quals: quantization_info.quantized_quals.clone(),
             allow_missing_read_groups: arguments.allow_missing_read_groups,
+            estimates: Default::default(),
+            last_group: None,
+            special_keys: Default::default(),
+            context_scratch: ContextScratch::default(),
         })
     }
 
     /// `apply(read)`: the read with every usable base quality replaced.
     pub fn apply(&mut self, original: &BamRecord) -> Result<BamRecord, BqsrError> {
-        let mut read = original.clone();
+        self.apply_owned(original.clone())
+    }
+
+    /// [`Self::apply`] on a read the caller gives up, which is then not copied.
+    pub fn apply_owned(&mut self, mut read: BamRecord) -> Result<BamRecord, BqsrError> {
         if self.use_original_base_qualities {
             // `ReadUtils.resetOriginalBaseQualities`, which puts the OQ tag back into the qualities
             // and leaves the read alone when there is no OQ.
@@ -341,9 +389,24 @@ impl<'a> BqsrReadTransformer<'a> {
             set_tag(&mut read, b"OQ", &fastq);
         }
 
-        let mut matrix = PerReadCovariateMatrix::new(read.read_bases.len(), self.covariates.size());
+        // `populateCovariateMatrix` without the indel keys, of which only the substitution keys
+        // are read here: refused where it refuses, the read group first, then the context, then
+        // the cycle. The quality key is the base's quality, read where it is used.
+        let group = read_group::resolve(&read, self.header)
+            .ok_or(BqsrError::Covariate(CovariateError::NoReadGroupInHeader))?;
+        let [context_keys, cycle_keys] = &mut self.special_keys;
         self.covariates
-            .populate_per_read_covariate_matrix(&read, self.header, &mut matrix, false)
+            .context
+            .substitution_keys(
+                &read,
+                Some(self.header),
+                &mut self.context_scratch,
+                context_keys,
+            )
+            .map_err(BqsrError::Covariate)?;
+        self.covariates
+            .cycle
+            .substitution_keys(&read, cycle_keys)
             .map_err(BqsrError::Covariate)?;
 
         // The reference clears the indel qualities here. They are tags, and this port drops them
@@ -351,13 +414,19 @@ impl<'a> BqsrReadTransformer<'a> {
         clear_tag(&mut read, b"BI");
         clear_tag(&mut read, b"BD");
 
-        let identifier = read_group::resolve(&read, self.header)
-            .map(ReadGroupCovariate::read_group_identifier)
-            .ok_or(BqsrError::Covariate(CovariateError::NoReadGroupInHeader))?;
-        let rg_key = self.covariates.read_group.key_from_value(&identifier);
+        let rg_key = match self.last_group {
+            Some((seen, key)) if std::ptr::eq(seen, group) => key,
+            _ => {
+                let key = self
+                    .covariates
+                    .read_group
+                    .key_from_value(&ReadGroupCovariate::read_group_identifier(group));
+                self.last_group = Some((group, key));
+                key
+            }
+        };
 
-        let mut recalibrated = read.base_qualities.clone();
-        let pre_update = read.base_qualities.clone();
+        let mut recalibrated = std::mem::take(&mut read.base_qualities);
 
         if rg_key == READ_GROUP_MISSING_IN_RECAL_TABLE_CODE {
             if !self.allow_missing_read_groups {
@@ -367,10 +436,10 @@ impl<'a> BqsrReadTransformer<'a> {
                 ));
             }
             // Quantized, but not recalibrated: the table has nothing to recalibrate it with.
-            for (index, quality) in recalibrated.iter_mut().enumerate() {
+            for quality in recalibrated.iter_mut() {
                 *quality = match &self.static_quantized_mapping {
-                    Some(mapping) => mapping[pre_update[index] as usize],
-                    None => self.quantized_quals[pre_update[index] as usize],
+                    Some(mapping) => mapping[*quality as usize],
+                    None => self.quantized_quals[*quality as usize],
                 };
             }
             read.base_qualities = recalibrated;
@@ -378,60 +447,124 @@ impl<'a> BqsrReadTransformer<'a> {
         }
 
         let substitution = EventType::BaseSubstitution.ordinal() as i32;
-        let read_group_datum = self
-            .tables
-            .read_group_table()
-            .get2_keys(rg_key, substitution)
-            .ok()
-            .flatten()
-            .ok_or_else(|| BqsrError::NoReadGroupDatum(identifier.clone()))?;
+        let tables = &*self.tables;
+        // A key the covariate gives is a place in its list, so the slabs are found by it.
+        let index = usize::try_from(rg_key).expect("a known read group's key");
+        if self.estimates.len() <= index {
+            self.estimates.resize_with(index + 1, || None);
+        }
+        let constant_prior = self.constant_quality_score_prior;
+        let slab = self.estimates[index].get_or_insert_with(|| {
+            let read_group = tables
+                .read_group_table()
+                .get2_keys(rg_key, substitution)
+                .ok()
+                .flatten()
+                .map(|datum| {
+                    let prior = if constant_prior > 0.0 {
+                        constant_prior
+                    } else {
+                        datum.borrow().reported_quality()
+                    };
+                    (datum, prior)
+                });
+            Estimates::new(
+                tables,
+                tables.quality_score_table().dimensions()[1],
+                read_group,
+            )
+        });
+        let Some((read_group_datum, prior)) = slab.read_group.clone() else {
+            return Err(BqsrError::NoReadGroupDatum(
+                ReadGroupCovariate::read_group_identifier(group),
+            ));
+        };
 
-        let mut specials: Vec<Option<SharedDatum>> =
-            vec![None; self.total_covariate_count - NUM_REQUIRED_COVARITES];
-
+        // `hierarchicalBayesianQualityEstimate`, a term at a time: each one is a datum's empirical
+        // quality, which it computes once with the prior of its first call and keeps. That prior
+        // depends only on the read group and the reported quality, so each term is the same for the
+        // same keys, and is kept in `slab` by them.
+        let posterior_of = |reported: i32| {
+            let empirical_for_read_group = read_group_datum
+                .borrow_mut()
+                .empirical_quality_with_prior(prior);
+            match tables
+                .quality_score_table()
+                .get3_keys(rg_key, reported, substitution)
+                .ok()
+                .flatten()
+            {
+                None => empirical_for_read_group,
+                Some(datum) => datum
+                    .borrow_mut()
+                    .empirical_quality_with_prior(empirical_for_read_group),
+            }
+        };
+        // A special covariate's term, 0.0 for a datum that is absent.
+        let term_of = |j: usize, reported: i32, key: i32, posterior: f64| {
+            tables.all_tables[j]
+                .get4_keys(rg_key, reported, key, substitution)
+                .ok()
+                .flatten()
+                .map_or(0.0, |datum| {
+                    datum.borrow_mut().empirical_quality_with_prior(posterior) - posterior
+                })
+        };
+        let read_length = read.read_bases.len();
+        let [context_keys, cycle_keys] = &self.special_keys;
+        let Estimates {
+            read_group: _,
+            posterior: posteriors,
+            specials: [(context_terms, context_width), (cycle_terms, cycle_width)],
+        } = slab;
         // Indexed rather than iterated because the loop both reads and writes the slot, and the
         // reference's own `continue` leaves it untouched.
         #[allow(clippy::needless_range_loop)]
         for offset in 0..recalibrated.len() {
-            if (recalibrated[offset] as i32) < self.preserve_q_less_than {
+            let quality = recalibrated[offset];
+            if (quality as i32) < self.preserve_q_less_than {
                 continue;
             }
-            // The array is cleared and reused, so a covariate that is skipped this time does not
-            // keep the datum it had last time.
-            specials.iter_mut().for_each(|slot| *slot = None);
-
-            let keys = matrix.covariates_at_offset(offset, EventType::BaseSubstitution);
-            let reported = keys[BASE_QUALITY_COVARIATE_DEFAULT_INDEX];
-
-            let quality_score_datum = self
-                .tables
-                .quality_score_table()
-                .get3_keys(rg_key, reported, substitution)
-                .ok()
-                .flatten();
-
-            for j in NUM_REQUIRED_COVARITES..self.total_covariate_count {
-                // A key of -1 is skipped and its datum stays absent, which is why the first bases
-                // of a read, which have no context, are recalibrated from fewer covariates.
-                if keys[j] >= 0 {
-                    specials[j - NUM_REQUIRED_COVARITES] = self.tables.all_tables[j]
-                        .get4_keys(rg_key, reported, keys[j], substitution)
-                        .ok()
-                        .flatten();
+            // The matrix's bounds: a quality past the read's bases has no keys.
+            assert!(offset < read_length, "index out of bounds");
+            let reported = quality as i32;
+            // A key of -1 is skipped and its datum stays absent, which is why the first bases of
+            // a read, which have no context, are recalibrated from fewer covariates.
+            let (context_key, cycle_key) = (context_keys[offset], cycle_keys[offset]);
+            let q = quality as usize;
+            let (context_cell, cycle_cell) = ((context_key + 1) as usize, (cycle_key + 1) as usize);
+            let raw = if q < posteriors.len()
+                && context_key >= -1
+                && cycle_key >= -1
+                && context_cell < *context_width
+                && cycle_cell < *cycle_width
+            {
+                let mut posterior = posteriors[q];
+                if posterior.is_nan() {
+                    posterior = posterior_of(reported);
+                    posteriors[q] = posterior;
                 }
-            }
-
-            let prior = if self.constant_quality_score_prior > 0.0 {
-                self.constant_quality_score_prior
+                let context = &mut context_terms[q * *context_width + context_cell];
+                if context.is_nan() {
+                    *context = term_of(NUM_REQUIRED_COVARITES, reported, context_key, posterior);
+                }
+                let context = *context;
+                let cycle = &mut cycle_terms[q * *cycle_width + cycle_cell];
+                if cycle.is_nan() {
+                    *cycle = term_of(NUM_REQUIRED_COVARITES + 1, reported, cycle_key, posterior);
+                }
+                posterior + ((0.0 + context) + *cycle)
             } else {
-                read_group_datum.borrow().reported_quality()
+                // Keys the cells do not hold, computed each time.
+                let posterior = posterior_of(reported);
+                let mut delta = 0.0;
+                for (j, key) in [(0, context_key), (1, cycle_key)] {
+                    if key >= 0 {
+                        delta += term_of(NUM_REQUIRED_COVARITES + j, reported, key, posterior);
+                    }
+                }
+                posterior + delta
             };
-            let raw = hierarchical_bayesian_quality_estimate(
-                prior,
-                Some(&read_group_datum),
-                quality_score_datum.as_ref(),
-                &specials,
-            );
             let quantized = self.quantized_quals[bounded_integer_qual(raw) as usize];
             // Quantized twice when the static mapping is on, which the reference's own TODO calls
             // out and this port keeps.
@@ -440,14 +573,13 @@ impl<'a> BqsrReadTransformer<'a> {
                 Some(mapping) => mapping[quantized as usize],
             };
         }
-
         read.base_qualities = recalibrated;
         Ok(read)
     }
 }
 
 fn has_tag(read: &BamRecord, name: &[u8; 2]) -> bool {
-    read.tags.iter().any(|(tag, _)| tag.name() == *name)
+    read.tags.contains(htsjdk_bam::tag::Tag::new(name))
 }
 
 fn read_group_attribute(read: &BamRecord) -> Option<String> {
@@ -478,8 +610,13 @@ fn set_tag(read: &mut BamRecord, name: &[u8; 2], value: &str) {
     );
 }
 
+/// Only a tag the read holds: removing one decodes the list, and a read with its list made is
+/// written with every tag encoded again.
 fn clear_tag(read: &mut BamRecord, name: &[u8; 2]) {
-    read.tags.remove(htsjdk_bam::tag::Tag::new(name));
+    let tag = htsjdk_bam::tag::Tag::new(name);
+    if read.tags.contains(tag) {
+        read.tags.remove(tag);
+    }
 }
 
 /// `QualityUtils.MAX_SAM_QUAL_SCORE`, re-exported so a reader of this module sees the ceiling the

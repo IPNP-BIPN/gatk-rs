@@ -25,6 +25,12 @@
 /// the tool handed the descriptor an instance of it as a default.
 pub const SELECTOR: &str = "read-filter";
 
+/// Every argument that selects a read filter. `GATKReadFilterPluginDescriptor` asks
+/// `getAllUserEnabledReadFilterNames()`, which is `--read-filter`'s names and then
+/// `--inverted-read-filter`'s, so `--inverted-read-filter ReadStrandFilter
+/// --keep-reverse-strand-only true` is accepted where the port refused the argument.
+pub const SELECTORS: &[&str] = &[SELECTOR, "inverted-read-filter"];
+
 /// The arguments that name annotations and annotation groups.
 pub const ANNOTATION_SELECTOR: &str = "annotation";
 pub const ANNOTATION_GROUP_SELECTOR: &str = "annotation-group";
@@ -261,7 +267,84 @@ pub fn default_filters(tool: &str) -> Option<&'static [&'static str]> {
         | "SelectVariants"
         | "PostprocessGermlineCNVCalls"
         | "GenomicsDBImport"
-        | "ScoreVariantAnnotations" => Some(&["WellformedReadFilter"]),
+        | "ScoreVariantAnnotations"
+        | "AddFlowBaseQuality"
+        | "AddFlowSNVQuality"
+        | "AddOriginalAlignmentTags"
+        | "AlleleFrequencyQC"
+        | "AnnotateIntervals"
+        | "AnnotateVcfWithBamDepth"
+        | "AnnotateVcfWithExpectedAlleleFraction"
+        | "ApplyVQSR"
+        | "CalculateAverageCombinedAnnotations"
+        | "CalculateGenotypePosteriors"
+        | "CalculateMixingFractions"
+        | "CalibrateDragstrModel"
+        | "CheckReferenceCompatibility"
+        | "ClipReads"
+        | "CombineGVCFs"
+        | "CombineSegmentBreakpoints"
+        | "CompareReferences"
+        | "ComposeSTRTableFile"
+        | "Concordance"
+        | "CondenseDepthEvidence"
+        | "ConvertCountsToDepthFile"
+        | "CountBases"
+        | "CountBasesInReference"
+        | "CountFalsePositives"
+        | "CreateSomaticPanelOfNormals"
+        | "EvaluateInfoFieldConcordance"
+        | "ExampleMultiFeatureWalker"
+        | "ExtractVariantAnnotations"
+        | "FastaAlternateReferenceMaker"
+        | "FastaReferenceMaker"
+        | "FilterFuncotations"
+        | "FilterMutectCalls"
+        | "FilterVariantTranches"
+        | "FixMisencodedBaseQualityReads"
+        | "FlagStat"
+        | "FlowFeatureMapper"
+        | "FlowPairHMMAlignReadsToHaplotypes"
+        | "FuncotateSegments"
+        | "Funcotator"
+        | "GenotypeGVCFs"
+        | "GetSampleName"
+        | "GnarlyGenotyper"
+        | "GroundTruthReadsBuilder"
+        | "GroundTruthScorer"
+        | "GroupedSVCluster"
+        | "GtfToBed"
+        | "JointGermlineCNVSegmentation"
+        | "LeftAlignAndTrimVariants"
+        | "LeftAlignIndels"
+        | "MTLowHeteroplasmyFilterTool"
+        | "MergeAnnotatedRegions"
+        | "MergeAnnotatedRegionsByAnnotation"
+        | "MergeMutect2CallsWithMC3"
+        | "NuMTFilterTool"
+        | "PreprocessIntervals"
+        | "PrintReadCounts"
+        | "PrintReadsHeader"
+        | "PrintSVEvidence"
+        | "ReblockGVCF"
+        | "ReferenceBlockConcordance"
+        | "RemoveNearbyIndels"
+        | "SVAnnotate"
+        | "SVCluster"
+        | "SVConcordance"
+        | "SVStratify"
+        | "ShiftFasta"
+        | "SiteDepthtoBAF"
+        | "SplitIntervals"
+        | "SplitReads"
+        | "TagGermlineEvents"
+        | "UpdateVCFSequenceDictionary"
+        | "VCFComparator"
+        | "ValidateVariants"
+        | "VariantEval"
+        | "VariantFiltration"
+        | "VariantRecalibrator"
+        | "VariantsToTable" => Some(&["WellformedReadFilter"]),
         // `Pileup.getDefaultReadFilters` is the walker's own plus three of its own, and they are
         // not decoration: each one changes which reads reach a pileup, and therefore the depth
         // every line of the output reports.
@@ -298,7 +381,10 @@ pub fn default_filters(tool: &str) -> Option<&'static [&'static str]> {
         // `UnmarkDuplicates.getDefaultReadFilters` is a SINGLETON and not the walker's own: it
         // returns `ALLOW_ALL_READS` alone, so this is the one read walker here whose default chain
         // does not carry the wellformed filter at all.
-        "UnmarkDuplicates" => Some(&["AllowAllReadsReadFilter"]),
+        // `RevertBaseQualityScores` and `SplitNCigarReads` return the same singleton.
+        "UnmarkDuplicates" | "RevertBaseQualityScores" | "SplitNCigarReads" => {
+            Some(&["AllowAllReadsReadFilter"])
+        }
         // `InsertSizeMetricsCollector.getDefaultReadFilters`, Picard's checks as ten filters, and
         // the first of the pair where Picard takes the second. The mapping quality is parameterised
         // at nought, which is the declaration's default.
@@ -351,6 +437,17 @@ pub fn default_filters(tool: &str) -> Option<&'static [&'static str]> {
         "DiscoverVariantsFromContigAlignmentsSAMSpark"
         | "SvDiscoverFromLocalAssemblyContigAlignmentsSpark"
         | "CpxVariantReInterpreterSpark" => Some(&["MappedReadFilter"]),
+        // `LocusWalker`'s wellformed and mapped, then `DEFAULT_ADDITIONAL_READ_FILTERS`, which
+        // starts with mapped again: `getDefaultReadFilters()` as the golden dumps it. Without it
+        // a chr20 run counted the duplicates and the reads under mapping quality thirty.
+        "CollectAllelicCounts" => Some(&[
+            "WellformedReadFilter",
+            "MappedReadFilter",
+            "MappedReadFilter",
+            "NonZeroReferenceLengthAlignmentReadFilter",
+            "NotDuplicateReadFilter",
+            "MappingQualityReadFilter",
+        ]),
         // `PileupSpark.getDefaultReadFilters`: Pileup's five, with the wellformed filter LAST.
         // `GATKSparkTool`'s, then `CollectAllelicCounts.DEFAULT_ADDITIONAL_READ_FILTERS`.
         "CollectAllelicCountsSpark" => Some(&[
@@ -458,7 +555,11 @@ pub fn default_filters(tool: &str) -> Option<&'static [&'static str]> {
             "NotDuplicateReadFilter",
             "MappingQualityReadFilter",
         ]),
-        "Mutect2" | "GetNormalArtifactData" | "CollectF1R2Counts" => {
+        // `ASEReadCounter.getDefaultReadFilters` builds its eight from an empty list: no
+        // wellformed filter, and duplicates never reach the pileup.
+        "ASEReadCounter" => Some(&crate::ase_read_counter::DEFAULT_READ_FILTERS),
+        // `FilterAlignmentArtifacts.getDefaultReadFilters` is `Mutect2Engine.makeStandardMutect2ReadFilters`.
+        "Mutect2" | "GetNormalArtifactData" | "CollectF1R2Counts" | "FilterAlignmentArtifacts" => {
             Some(&crate::get_normal_artifact_data::STANDARD_MUTECT2_READ_FILTERS)
         }
         // `DepthOfCoverage.getDefaultReadFilters` is the locus walker's two with two of its own
@@ -492,6 +593,40 @@ pub fn default_filters(tool: &str) -> Option<&'static [&'static str]> {
         "StructuralVariantDiscoverer" => {
             Some(&["MappedReadFilter", "NotSecondaryAlignmentReadFilter"])
         }
+        // `CollectSVEvidence.getDefaultReadFilters`: the walker's, then mapped and not duplicate.
+        "CollectSVEvidence" => Some(&[
+            "WellformedReadFilter",
+            "MappedReadFilter",
+            "NotDuplicateReadFilter",
+        ]),
+        // `DownsampleByDuplicateSet.getDefaultReadFilters`: the walker's, then five of its own.
+        "DownsampleByDuplicateSet" => Some(&[
+            "WellformedReadFilter",
+            "MappingQualityAvailableReadFilter",
+            "MappedReadFilter",
+            "NotSecondaryAlignmentReadFilter",
+            "PassesVendorQualityCheckReadFilter",
+            "NonZeroReferenceLengthAlignmentReadFilter",
+        ]),
+        // `MethylationTypeCaller.getDefaultReadFilters`: the walker's, then mapped.
+        "MethylationTypeCaller" => Some(&["WellformedReadFilter", "MappedReadFilter"]),
+        // `ReadAnonymizer.getDefaultReadFilters` does not call super: seven filters, no wellformed one.
+        "ReadAnonymizer" => Some(&[
+            "ValidAlignmentStartReadFilter",
+            "ValidAlignmentEndReadFilter",
+            "ReadLengthEqualsCigarLengthReadFilter",
+            "SeqIsStoredReadFilter",
+            "MatchingBasesAndQualsReadFilter",
+            "MappedReadFilter",
+            "AlignmentAgreesWithHeaderReadFilter",
+        ]),
+        // `ValidateBasicSomaticShortMutations.getDefaultReadFilters`: the walker's, then three of its own.
+        "ValidateBasicSomaticShortMutations" => Some(&[
+            "WellformedReadFilter",
+            "PassesVendorQualityCheckReadFilter",
+            "NotDuplicateReadFilter",
+            "MappingQualityNotZeroReadFilter",
+        ]),
         _ => None,
     }
 }

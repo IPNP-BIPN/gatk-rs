@@ -37,7 +37,7 @@ use crate::assembly_result_set::{
     AssemblyResult, AssemblyResultSet, AssemblyStatus, ResultSetError,
 };
 use crate::cigar_utils::calculate_cigar;
-use crate::clipping::{hard_clip_soft_clipped_bases, ClipError};
+use crate::clipping::{hard_clip_soft_clipped_bases_cow, ClipError};
 use crate::graph_dot;
 use crate::haplotype::Haplotype;
 use crate::haplotype_alignment::HaplotypeCigarError;
@@ -50,6 +50,7 @@ use crate::read_threading_graph::{
 };
 use crate::seq_graph::{SeqGraph, SeqGraphError};
 use crate::smith_waterman::{SmithWatermanAligner, SwOverhangStrategy, SwParameters};
+use std::borrow::Cow;
 
 /// `DEFAULT_NUM_PATHS_PER_GRAPH`.
 pub const DEFAULT_NUM_PATHS_PER_GRAPH: usize = 128;
@@ -127,7 +128,7 @@ pub struct ReadThreadingAssembler {
     kmer_sizes: Vec<usize>,
     dont_increase_kmer_sizes_for_cycles: bool,
     allow_non_unique_kmers_in_ref: bool,
-    num_pruning_samples: usize,
+    num_pruning_samples: i32,
     num_best_haplotypes_per_graph: usize,
     prune_before_cycle_counting: bool,
     remove_paths_not_connected_to_ref: bool,
@@ -142,8 +143,9 @@ pub struct ReadThreadingAssembler {
     linked: bool,
     /// `recoverHaplotypesFromEdgesNotCoveredInJunctionTrees`.
     recover_uncovered_haplotypes: bool,
-    /// `setDebugHistogramOutput`: the two histograms, kept while the assembler runs.
-    histograms: Option<std::cell::RefCell<DebugHistograms>>,
+    /// `setDebugHistogramOutput`: the two histograms, kept while the assembler runs. Counts, so
+    /// the regions may add to them from any thread in any order.
+    histograms: Option<std::sync::Arc<std::sync::Mutex<DebugHistograms>>>,
     /// `setGraphWriter`: the file each assembled region's graphs replace.
     graph_output: Option<std::path::PathBuf>,
     /// `setDebugGraphTransformations`: every step's graph in its own file in the working
@@ -191,7 +193,7 @@ pub struct AssemblerSettings {
     pub kmer_sizes: Vec<usize>,
     pub dont_increase_kmer_sizes_for_cycles: bool,
     pub allow_non_unique_kmers_in_ref: bool,
-    pub num_pruning_samples: usize,
+    pub num_pruning_samples: i32,
     pub prune_factor: i32,
     pub use_adaptive_pruning: bool,
     pub initial_error_rate_for_pruning: f64,
@@ -216,6 +218,14 @@ impl ReadThreadingAssembler {
         let mut kmer_sizes = settings.kmer_sizes.clone();
         kmer_sizes.sort_unstable();
         let chain_pruner = if settings.use_adaptive_pruning {
+            // `AdaptiveChainPruner`'s `ParamUtils.isPositive`, which a NaN fails too.
+            let rate = settings.initial_error_rate_for_pruning;
+            if rate.is_nan() || rate <= 0.0 {
+                return Err(AssemblerError::Thrown(
+                    "java.lang.IllegalArgumentException: Must have positive error probability"
+                        .to_string(),
+                ));
+            }
             ChainPruner::Adaptive(AdaptivePruning {
                 initial_error_probability: settings.initial_error_rate_for_pruning,
                 log_odds_threshold: settings.pruning_log_odds_threshold,
@@ -343,6 +353,21 @@ impl ReadThreadingAssembler {
         })
     }
 
+    /// `MultiSampleEdge`'s `singleSampleCapacity > 0`, which the reference checks as
+    /// `buildGraphIfNecessary` creates the graph's first edge; nothing outside the graph happens
+    /// between that edge and the end of the build.
+    /// shortcut: a build that creates no edge passes here, where a later edge would still fail in
+    /// the reference; check edge creation itself if such a graph ever goes further.
+    fn check_pruning_samples(&self, graph: &ReadThreadingGraph) -> Result<(), AssemblerError> {
+        if self.num_pruning_samples <= 0 && graph.edge_count() > 0 {
+            return Err(AssemblerError::Thrown(format!(
+                "java.lang.IllegalArgumentException: singleSampleCapacity must be > 0 but found: {}",
+                self.num_pruning_samples
+            )));
+        }
+        Ok(())
+    }
+
     /// `new DotFilePrinter(refHaplotype.getGenomeLocation(), kmerSize)`.
     fn dot_file_printer(&self, ref_haplotype: &Haplotype, kmer_size: usize) -> DotFilePrinter {
         DotFilePrinter {
@@ -360,23 +385,30 @@ impl ReadThreadingAssembler {
     }
 
     pub fn keep_debug_histograms(&mut self) {
-        self.histograms = Some(std::cell::RefCell::new(DebugHistograms::default()));
+        self.histograms = Some(Default::default());
     }
 
     /// The histograms kept, if any.
     pub fn debug_histograms(&self) -> Option<DebugHistograms> {
-        self.histograms.as_ref().map(|h| h.borrow().clone())
+        self.histograms
+            .as_ref()
+            .map(|h| h.lock().expect("the histograms").clone())
     }
 
     fn count_kmer_size(&self, kmer_size: usize) {
         if let Some(h) = &self.histograms {
-            *h.borrow_mut().kmers.entry(kmer_size as i64).or_insert(0) += 1;
+            *h.lock()
+                .expect("the histograms")
+                .kmers
+                .entry(kmer_size as i64)
+                .or_insert(0) += 1;
         }
     }
 
     fn count_haplotypes(&self, set: &AssemblyResultSet) {
         if let Some(h) = &self.histograms {
-            *h.borrow_mut()
+            *h.lock()
+                .expect("the histograms")
                 .haplotypes
                 .entry(set.haplotype_count() as i64)
                 .or_insert(0) += 1;
@@ -411,7 +443,8 @@ impl ReadThreadingAssembler {
         let reads = self.hard_clipped_reads(region, header)?;
 
         let mut result_set = AssemblyResultSet::new();
-        result_set.set_region_for_genotyping(region.clone());
+        // Only its spans are read before `trimTo` sets the region the reads are genotyped in.
+        result_set.set_region_for_genotyping(region.without_reads());
         result_set.set_full_reference_with_padding(full_reference_with_padding.to_vec());
         result_set.set_padded_reference_loc(ref_loc.clone());
         let active_region_extended_location = region.padded_span().clone();
@@ -487,12 +520,20 @@ impl ReadThreadingAssembler {
         reads
             .iter()
             .map(|read| {
-                let clipped = hard_clip_soft_clipped_bases(read, Some(header), 0)
-                    .map_err(AssemblerError::Clip)?;
+                // Only the bases and qualities are kept: a read with no soft clip is not copied.
+                let (bases, qualities) =
+                    match hard_clip_soft_clipped_bases_cow(read, Some(header), 0)
+                        .map_err(AssemblerError::Clip)?
+                    {
+                        Cow::Borrowed(read) => {
+                            (read.read_bases.clone(), read.base_qualities.clone())
+                        }
+                        Cow::Owned(clipped) => (clipped.read_bases, clipped.base_qualities),
+                    };
                 Ok(SampleRead {
                     sample: sample_name(read, header).unwrap_or_else(|| NULL_SAMPLE.to_string()),
-                    bases: clipped.read_bases,
-                    qualities: clipped.base_qualities,
+                    bases,
+                    qualities,
                 })
             })
             .collect()
@@ -647,7 +688,7 @@ impl ReadThreadingAssembler {
         let mut graph = ReadThreadingGraph::new(
             kmer_size,
             self.min_base_quality_to_use_in_assembly,
-            self.num_pruning_samples,
+            self.num_pruning_samples.max(0) as usize,
         );
         graph.set_min_matching_bases_to_dangling_end_recovery(
             self.min_matching_bases_to_dangling_end_recovery,
@@ -658,6 +699,7 @@ impl ReadThreadingAssembler {
             graph.add_read(&read.sample, &read.bases, &read.qualities)?;
         }
         graph.build_graph_if_necessary()?;
+        self.check_pruning_samples(&graph)?;
         let mut dot = self.dot_file_printer(ref_haplotype, kmer_size);
         dot.save_read_threading(&graph, "raw_readthreading_graph")?;
 
@@ -807,7 +849,7 @@ impl ReadThreadingAssembler {
         let mut graph = ReadThreadingGraph::new_linked(
             kmer_size,
             self.min_base_quality_to_use_in_assembly,
-            self.num_pruning_samples,
+            self.num_pruning_samples.max(0) as usize,
         );
         graph.set_min_matching_bases_to_dangling_end_recovery(
             self.min_matching_bases_to_dangling_end_recovery,
@@ -818,6 +860,7 @@ impl ReadThreadingAssembler {
             graph.add_read(&read.sample, &read.bases, &read.qualities)?;
         }
         graph.build_graph_if_necessary()?;
+        self.check_pruning_samples(&graph)?;
         let mut dot = self.dot_file_printer(ref_haplotype, kmer_size);
         dot.save_read_threading(&graph, "raw_readthreading_graph")?;
         if self.prune_before_cycle_counting {

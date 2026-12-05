@@ -353,7 +353,9 @@ impl Table {
 
     /// `set(rowKey, columnName, value)`, which creates the row on first use.
     pub fn set(&mut self, row_key: &str, column: &str, value: Value) {
-        let index = match self.row_keys.iter().position(|key| key == row_key) {
+        // The keys are unique, and the row being set is nearly always the newest: searched from
+        // the end, filling a table is linear rather than quadratic in its rows.
+        let index = match self.row_keys.iter().rposition(|key| key == row_key) {
             Some(index) => index,
             None => {
                 self.row_keys.push(row_key.to_string());
@@ -769,6 +771,9 @@ impl Report {
     pub fn parse(text: &str) -> Result<Report, ReportReadError> {
         let mut lines = text.lines();
         let header = lines.next().ok_or(ReportReadError::Empty)?;
+        // `BufferedReader.readLine` also ends a line at a lone `\r`, which `str::lines` does not:
+        // a gzipped table read as it is can carry one before its first `\n`.
+        let header = header.split('\r').next().unwrap_or(header);
         // The reference's `GATKReportVersion.fromHeader`, which matches the whole prefix and then
         // the version string. v0.1 and v0.2 are known and refused; anything else is unknown, and
         // both come out of the same message here because only v1.1 is accepted.

@@ -590,3 +590,108 @@ fn the_reads_are_trimmed_before_the_line_is_built() {
         60
     );
 }
+
+/// `--max-mnp-distance` below zero: `EventMap.buildEventMapsForHaplotypes`'
+/// `ParamUtils.isPositiveOrZero`, thrown before the first haplotype, as GATK 4.7.0.0 does.
+#[test]
+fn a_negative_mnp_distance_is_the_references_refusal() {
+    assert_eq!(
+        gatk_tools::haplotype_based_variant_recaller::event_map(
+            b"ACGT",
+            &parse_cigar("4M"),
+            b"ACGT",
+            1,
+            -1
+        ),
+        Err((
+            "java.lang.IllegalArgumentException".to_string(),
+            "maxMnpDistance may not be negative.".to_string()
+        ))
+    );
+}
+
+/// `--pair-hmm-implementation AVX_LOGLESS_CACHING(_OMP)`: `createLikelihoodCalculationEngine`
+/// hands the tool's `likelihoodArgs.pairHMM` to the engine, so the matrix holds GKL's
+/// `VectorLoglessPairHMM` answers for the prepared reads. The kernel itself is held to GATK on an
+/// AVX-512 host by `gatk-engine`'s `gkl_pairhmm` digests; this pins that the recaller feeds it the
+/// reads and qualities the Java kernel gets, in both precisions.
+#[test]
+fn the_avx_kernel_scores_the_prepared_reads() {
+    use gatk_engine::pair_hmm::HmmRead;
+    use gatk_engine::pairhmm_gkl::{reads_likelihoods_given_haplotype_log10, Native, Variant};
+    use gatk_tools::haplotype_based_variant_recaller::{
+        compute_likelihoods, EngineRead, EngineSettings,
+    };
+    let haplotypes: Vec<Vec<u8>> = vec![
+        b"ACGTTGCAACGGTACCATGAACGTTGCA".to_vec(),
+        b"ACGTTGCAACGCTACCATGAACGTTGCA".to_vec(),
+        b"ACGTTGCAACGGTACATGAACGTTGCAT".to_vec(),
+    ];
+    let reads: Vec<EngineRead> = [
+        &b"GCAACGGTACCATGAAC"[..],
+        b"TTGCAACGCTACCATGA",
+        b"ACGGTACATGAACGTTG",
+    ]
+    .iter()
+    .map(|bases| EngineRead {
+        bases: bases.to_vec(),
+        quals: (0..bases.len()).map(|i| 20 + (i as u8 * 7) % 20).collect(),
+        insertion_quals: Some(vec![40; bases.len()]),
+        deletion_quals: Some(vec![43; bases.len()]),
+        mapping_quality: 60,
+    })
+    .collect();
+    for use_double in [false, true] {
+        let settings = EngineSettings {
+            pcr_error_model: "NONE".to_string(),
+            base_quality_score_threshold: 18,
+            gap_continuation_penalty: 10,
+            disable_cap_read_qualities_to_map_q: false,
+            dynamic_disqualification: false,
+            read_disqualification_scale: 1.0,
+            expected_error_rate_per_base: 0.02,
+            log10_pair_hmm: None,
+            native_pair_hmm: Some(Native {
+                variant: Variant::Avx512,
+                use_double,
+            }),
+        };
+        let result = compute_likelihoods(&haplotypes, &reads, &settings);
+        assert_eq!(result.kept, vec![0, 1, 2], "every read fits a haplotype");
+        for (h, haplotype) in haplotypes.iter().enumerate() {
+            let mut expected = vec![0.0; reads.len()];
+            let gcp: Vec<Vec<u8>> = reads.iter().map(|r| vec![10; r.bases.len()]).collect();
+            let inputs: Vec<HmmRead<'_>> = reads
+                .iter()
+                .zip(&gcp)
+                .map(|(read, gcp)| HmmRead {
+                    bases: &read.bases,
+                    quals: &read.quals,
+                    insertion_quals: read.insertion_quals.as_deref().unwrap(),
+                    deletion_quals: read.deletion_quals.as_deref().unwrap(),
+                    gap_continuation: gcp,
+                })
+                .collect();
+            reads_likelihoods_given_haplotype_log10(
+                Variant::Avx512,
+                use_double,
+                haplotype,
+                &inputs,
+                &mut expected,
+            );
+            let actual: Vec<u64> = result.likelihoods[h].iter().map(|v| v.to_bits()).collect();
+            let expected: Vec<u64> = expected.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(actual, expected, "haplotype {h}, double {use_double}");
+        }
+        // The Java kernel answers otherwise: the native one is what was used.
+        let java = compute_likelihoods(
+            &haplotypes,
+            &reads,
+            &EngineSettings {
+                native_pair_hmm: None,
+                ..settings.clone()
+            },
+        );
+        assert_ne!(java.likelihoods, result.likelihoods);
+    }
+}

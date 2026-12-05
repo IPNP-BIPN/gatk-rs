@@ -36,6 +36,7 @@ INVENTORY = REPO / "tools" / "inventory" / "generated" / "inventory.json"
 
 
 def load_tool(name, inventory_path=None):
+    """The inventory entry for the tool `name`; exits with a message when there is none."""
     with open(inventory_path or INVENTORY) as fh:
         inventory = json.load(fh)
     for tool in inventory["tools"]:
@@ -53,6 +54,7 @@ def tuples_of(params, domain, t):
 
 
 def _covered_by(row, combo, indices):
+    """Whether `row` assigns every parameter of `combo` its value index from `indices`."""
     return all(row.get(p) == i for p, i in zip(combo, indices))
 
 
@@ -106,7 +108,9 @@ def compile_constraints(declared, domain, excluded):
                 if str(held[name]) != str(value):
                     drop = f"{name} is held at {held[name]}, so the clause can never fire"
                     break
-                notes.append(f"{name} is held at the forbidden value {value}; clause still applies")
+                notes.append(
+                    f"{name} is held at the forbidden value {value}; clause still applies"
+                )
             else:
                 drop = f"{name} is not an argument of this tool"
                 break
@@ -131,17 +135,93 @@ def violates(assignment, constraints):
     return False
 
 
+class Feasibility:
+    """Which partial rows can still be completed into a row that fires no clause.
+
+    A partial row that fires no clause can still have no completion: `counts.tsv` forbids HDF5 and
+    `other.fasta` forbids TSV, so a row holding both leaves `--format` no value. The generator used
+    to fill such a parameter with its first value anyway, emitting a row the clauses forbid. Asking
+    this instead of `violates` before a value goes into a row keeps every row completable.
+
+    The clauses split the parameters into groups that share none, and each group is solved alone,
+    so a conflict between two parameters never makes the search walk every parameter between them.
+    """
+
+    def __init__(self, params, domain, constraints):
+        self.domain = domain
+        group_of = {}
+        for clause in constraints:
+            merged = set(clause["indices"])
+            for k in clause["indices"]:
+                merged |= group_of.get(k, set())
+            for k in merged:
+                group_of[k] = merged
+        self.group_of = {p: frozenset(g) for p, g in group_of.items()}
+        self.groups = {}
+        for p in params:
+            g = self.group_of.get(p)
+            if g is not None and g not in self.groups:
+                self.groups[g] = (
+                    [q for q in params if q in g],
+                    [c for c in constraints if next(iter(c["indices"])) in g],
+                )
+        self.cache = {}
+        if any(self._solve(g, {}) is None for g in self.groups):
+            raise SystemExit("the constraints forbid every row")
+
+    def _solve(self, group, row):
+        """The first values, in declared order, for `group`'s parameters `row` leaves unset that
+        fire none of its clauses; None when there are none."""
+        members, clauses = self.groups[group]
+        fixed = tuple(row.get(p) for p in members)
+        key = (group, fixed)
+        if key not in self.cache:
+            current = {p: v for p, v in zip(members, fixed) if v is not None}
+            free = [p for p in members if p not in current]
+
+            def search(n):
+                if n == len(free):
+                    return True
+                for value in range(len(self.domain[free[n]])):
+                    current[free[n]] = value
+                    if not violates(current, clauses) and search(n + 1):
+                        return True
+                del current[free[n]]
+                return False
+
+            ok = not violates(current, clauses) and search(0)
+            self.cache[key] = {p: current[p] for p in free} if ok else None
+        return self.cache[key]
+
+    def feasible(self, row, changed):
+        """Whether `row` has a completion, given that it had one before `changed` were set."""
+        groups = {self.group_of[p] for p in changed if p in self.group_of}
+        return all(self._solve(g, row) is not None for g in groups)
+
+    def completion(self, row):
+        """The first permitted values, in declared order, for every clause-bound parameter `row`
+        leaves unset; None when there are none."""
+        out = {}
+        for group in self.groups:
+            fill = self._solve(group, row)
+            if fill is None:
+                return None
+            out.update(fill)
+        return out
+
+
 def ipog(params, domain, t, constraints=()):
     """Build a t-way covering array. Rows are {parameter: value index}; None means unset."""
     if len(params) < t:
         raise SystemExit(f"{len(params)} parameters cannot support t={t}")
+    can = Feasibility(params, domain, constraints)
 
     # Step 1: the exhaustive array over the first t parameters, minus the forbidden rows.
     head, rest = params[:t], params[t:]
     rows = [
         dict(zip(head, indices))
         for indices in itertools.product(*[range(len(domain[p])) for p in head])
-        if not violates(dict(zip(head, indices)), constraints)
+        if can.feasible(dict(zip(head, indices)), head)
     ]
     if not rows:
         raise SystemExit(
@@ -157,17 +237,19 @@ def ipog(params, domain, t, constraints=()):
             for indices in itertools.product(*[range(len(domain[p])) for p in others]):
                 for value in range(len(domain[param])):
                     assignment = dict(zip(others + (param,), indices + (value,)))
-                    if violates(assignment, constraints):
+                    # A tuple no permitted row can hold is left out; verify reports it as forbidden.
+                    if not can.feasible(assignment, assignment):
                         continue
                     pending.add((others + (param,), indices + (value,)))
 
-        # Horizontal growth: extend each existing row with its best value.
+        # Horizontal growth: extend each existing row with its best value. Every row is completable,
+        # so some value of this parameter keeps it so.
         for row in rows:
             if not pending:
                 break
             best_value, best_gain, best_hit = None, -1, set()
             for value in range(len(domain[param])):
-                if violates({**row, param: value}, constraints):
+                if not can.feasible({**row, param: value}, (param,)):
                     continue
                 hit = {
                     (combo, indices)
@@ -177,39 +259,28 @@ def ipog(params, domain, t, constraints=()):
                 }
                 if len(hit) > best_gain:
                     best_value, best_gain, best_hit = value, len(hit), hit
-            if best_value is None:
-                # Every value of this parameter would make the row forbidden. The row cannot be
-                # extended, so it is dropped rather than emitted as a run that will be rejected.
-                row["__drop__"] = True
-                continue
             row[param] = best_value
             pending -= best_hit
-        rows = [r for r in rows if not r.pop("__drop__", False)]
 
         # Vertical growth: one row per tuple still uncovered, merged where rows do not conflict.
         for combo, indices in sorted(pending, key=lambda x: (tuple(x[0]), x[1])):
             assignment = dict(zip(combo, indices))
             for row in rows:
-                if all(row.get(p) in (None, v) for p, v in assignment.items()) and not violates(
-                    {**row, **assignment}, constraints
+                if all(row.get(p) in (None, v) for p, v in assignment.items()) and can.feasible(
+                    {**row, **assignment}, assignment
                 ):
                     row.update(assignment)
                     break
             else:
                 rows.append(dict(assignment))
 
-    # Any parameter left unset in a row takes its first permitted value: an unset parameter would
-    # mean the tool runs with the argument absent, which is a different test than the array claims.
+    # Any parameter left unset in a row takes its first permitted value, in declared order (the
+    # first permitted completion): an unset parameter would mean the tool runs with the argument
+    # absent, which is a different test than the array claims.
     for row in rows:
+        fill = can.completion(row)
         for param in params:
-            if param in row:
-                continue
-            for value in range(len(domain[param])):
-                if not violates({**row, param: value}, constraints):
-                    row[param] = value
-                    break
-            else:
-                row[param] = 0
+            row.setdefault(param, fill.get(param, 0))
     return rows
 
 
@@ -220,16 +291,35 @@ def verify(rows, params, domain, t, constraints=()):
     not coverage that was skipped, it is coverage that does not exist. Reporting it as missing
     would make a correct array look broken; folding it into the denominator would make an
     incomplete one look finished.
+
+    A tuple no clause names alone but that no permitted row can hold (the clauses together forbid
+    it) is forbidden too; `implied` names the smallest part of each such tuple that is, which is
+    the clause nobody declared. `violating` lists the rows that fire a clause or leave a parameter
+    unset: the array claims those runs, and the tool refuses them or runs something else.
     """
-    missing, forbidden, total = [], 0, 0
+    can = Feasibility(params, domain, constraints)
+    missing, forbidden, total, implied = [], 0, 0, set()
     for combo, indices in tuples_of(params, domain, t):
         if violates(dict(zip(combo, indices)), constraints):
             forbidden += 1
             continue
-        total += 1
-        if not any(_covered_by(row, combo, indices) for row in rows):
+        if any(_covered_by(row, combo, indices) for row in rows):
+            total += 1
+        elif not can.feasible(dict(zip(combo, indices)), combo):
+            forbidden += 1
+            pairs = list(zip(combo, indices))
+            implied.add(next(
+                sub for k in range(1, t + 1) for sub in itertools.combinations(pairs, k)
+                if not can.feasible(dict(sub), dict(sub))
+            ))
+        else:
+            total += 1
             missing.append((combo, indices))
-    return total, missing, forbidden
+    violating = [
+        n for n, row in enumerate(rows)
+        if any(row.get(p) is None for p in params) or violates(row, constraints)
+    ]
+    return total, missing, forbidden, sorted(implied), violating
 
 
 def as_arguments(row, domain):
@@ -239,6 +329,7 @@ def as_arguments(row, domain):
 
 def report(tool, domain, excluded, rows, t, total_tuples, missing, numeric_policy,
            forbidden=0, constraint_notes=()):
+    """The JSON report for one tool's array: its counts, coverage share, exclusions and rows."""
     covered = total_tuples - len(missing)
     return {
         "tool": tool["name"],
@@ -316,7 +407,93 @@ def summarize_all(inventory_path, t, fixtures, numeric_policy, limit=None, exclu
     }
 
 
+def verify_committed(paths, fixtures_path, inventory_path=None):
+    """The rows of the committed arrays at `paths` that fire a clause of `fixtures_path`, as text.
+
+    `--verify` checks the rows the generator writes now; the runners read the committed ones, and
+    a committed row that fires a clause is a run the tool refuses before it measures anything. A
+    row whose labels the domain no longer has is reported too: the fixtures moved and the array
+    was not regenerated, so no clause can be checked against it.
+    """
+    raw = json.load(open(fixtures_path))
+    fixtures, hand_excluded, per_tool = domains.load_fixtures(raw)
+    with open(inventory_path or INVENTORY) as fh:
+        tools = {tool["name"]: tool for tool in json.load(fh)["tools"]}
+    problems = []
+    for path in paths:
+        array = json.load(open(path))
+        if array["tool"] not in tools:
+            problems.append(f"{path}: no tool {array['tool']!r} in the inventory")
+            continue
+        tool = domains.with_hidden(tools[array["tool"]], per_tool)
+        own = domains.for_tool(fixtures, per_tool, tool["name"])
+        domain, excluded = domains.build(tool, own, array["numeric_policy"], hand_excluded)
+        constraints, _ = compile_constraints(
+            constraints_for(raw.get("constraints", []), tool["name"]), domain, excluded
+        )
+        labels = {p: [label for label, _ in domain[p]] for p in domain}
+        for entry in array["array"]:
+            try:
+                row = {p: labels[p].index(entry["labels"][p]) for p in domain}
+            except (KeyError, ValueError):
+                problems.append(f"{path} row {entry['row']}: its labels are not the domain's; "
+                                "regenerate the array")
+                continue
+            for clause in constraints:
+                if all(row[p] == i for p, i in clause["indices"].items()):
+                    fired = " ".join(f"{p}={domain[p][i][1]}" for p, i in clause["indices"].items())
+                    problems.append(f"{path} row {entry['row']} fires {fired}: {clause['why']}")
+    return problems
+
+
+def self_test():
+    """Plant what the checks exist to catch, and assert each is caught."""
+    import tempfile
+
+    # --a=x forbids --b=x and --c=x forbids --b=y, so no row holds --a=x with --c=x. IPOG used to
+    # leave --b unset in such a row and then fill it with x anyway, firing the first clause.
+    domain = {p: [("x", "x"), ("y", "y")] for p in ("--a", "--b", "--c")}
+    params = sorted(domain)
+    clauses = [{"indices": {"--a": 0, "--b": 0}}, {"indices": {"--b": 1, "--c": 0}}]
+    rows = ipog(params, domain, 2, clauses)
+    total, missing, forbidden, implied, violating = verify(rows, params, domain, 2, clauses)
+    assert (total, missing, forbidden, violating) == (9, [], 3, []), (total, missing, violating)
+    assert implied == [(("--a", 0), ("--c", 0))], implied
+    planted = verify(rows + [{"--a": 0, "--b": 0, "--c": 0}], params, domain, 2, clauses)
+    assert planted[4] == [len(rows)], planted
+
+    fixtures = REPO / "tools" / "coverage" / "fixtures.json"
+    committed = REPO / "tools" / "coverage" / "arrays" / "CollectReadCounts.t2.json"
+    assert verify_committed([committed], fixtures) == [], "the committed array fires a clause"
+    array = json.load(open(committed))
+    raw = json.load(open(fixtures))
+    values, hand_excluded, per_tool = domains.load_fixtures(raw)
+    tool = domains.with_hidden(load_tool(array["tool"]), per_tool)
+    own = domains.for_tool(values, per_tool, tool["name"])
+    built, _ = domains.build(tool, own, array["numeric_policy"], hand_excluded)
+    clause = next(c["forbid"] for c in raw["constraints"] if array["tool"] in c.get("tools", ()))
+    for name, value in clause.items():
+        array["array"][0]["labels"][name] = next(
+            label for label, v in built[name] if str(v) == str(value)
+        )
+    with tempfile.TemporaryDirectory() as tmp:
+        planted_path = Path(tmp) / committed.name
+        planted_path.write_text(json.dumps(array))
+        problems = verify_committed([planted_path], fixtures)
+    planted_text = " ".join(f"{name}={value}" for name, value in clause.items())
+    assert any(f" row 0 fires {planted_text}:" in p for p in problems), problems
+    print("covering: self-test passed")
+    return 0
+
+
 def main(argv):
+    """Build and print one tool's covering array, or size every tool with `--all`.
+
+    With `--json` the full report (or the `--all` summary) is also written. Returns 0 on success,
+    and 1 when the tool has fewer usable arguments than `--t` or a checked array misses a tuple or
+    holds a row that fires a clause. `--verify-committed` checks the committed arrays' rows instead,
+    and `--self-test` plants a violation for each check to catch.
+    """
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--tool")
     ap.add_argument("--all", action="store_true", help="size every tool in the inventory")
@@ -336,8 +513,29 @@ def main(argv):
         "Path-typed arguments have no domain without one.",
     )
     ap.add_argument("--verify", action="store_true", help="exhaustively check the array")
+    ap.add_argument(
+        "--verify-committed",
+        action="store_true",
+        help="check every committed array (or --tool's) against the --fixtures clauses: "
+        "exit 1 when a row fires one",
+    )
+    ap.add_argument("--self-test", action="store_true", help="plant violations and catch them")
     ap.add_argument("--json", help="write the full report here")
     args = ap.parse_args(argv)
+    if args.self_test:
+        return self_test()
+    if args.verify_committed:
+        if not args.fixtures:
+            ap.error("--verify-committed needs --fixtures")
+        arrays = REPO / "tools" / "coverage" / "arrays"
+        paths = sorted(arrays.glob("*.json")) + sorted((arrays / "picard").glob("*.json"))
+        if args.tool:
+            paths = [p for p in paths if p.name.split(".")[0] == args.tool]
+        problems = verify_committed(paths, args.fixtures, args.inventory)
+        for problem in problems:
+            print(f"  VIOLATING {problem}")
+        print(f"{len(paths)} committed arrays, clauses fired by their rows={len(problems)}")
+        return 1 if problems or not paths else 0
     if not args.tool and not args.all:
         ap.error("pass --tool <name> or --all")
 
@@ -393,9 +591,16 @@ def main(argv):
         constraints_for(declared_constraints, tool["name"]), domain, excluded
     )
     rows = ipog(params, domain, args.t, constraints)
-    total, missing, forbidden = (0, [], 0)
+    total, missing, forbidden, implied, violating = (0, [], 0, [], [])
     if args.verify or args.json:
-        total, missing, forbidden = verify(rows, params, domain, args.t, constraints)
+        total, missing, forbidden, implied, violating = verify(
+            rows, params, domain, args.t, constraints
+        )
+    notes += [
+        "forbidden by the clauses together, so no row holds it: "
+        + " ".join(f"{p}={domain[p][i][1]}" for p, i in sub)
+        for sub in implied
+    ]
 
     for note in notes:
         print(f"constraint note: {note}")
@@ -407,10 +612,12 @@ def main(argv):
     if args.verify:
         print(
             f"tuples={total} covered={total - len(missing)} missing={len(missing)} "
-            f"forbidden by constraints={forbidden}"
+            f"forbidden by constraints={forbidden} rows violating a clause={len(violating)}"
         )
         for combo, indices in missing[:5]:
             print(f"  MISSING {combo} = {indices}")
+        for n in violating[:5]:
+            print(f"  VIOLATING row {n}: {' '.join(as_arguments(rows[n], domain))}")
     if excluded:
         print("excluded arguments (each one narrows the claim):")
         for entry in excluded[:10]:
@@ -430,7 +637,7 @@ def main(argv):
             )
         print(f"wrote {args.json}")
 
-    return 1 if missing else 0
+    return 1 if missing or violating else 0
 
 
 if __name__ == "__main__":

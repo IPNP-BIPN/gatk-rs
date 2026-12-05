@@ -131,6 +131,30 @@ public class MakeFixtures {
         return text.toString();
     }
 
+    /**
+     * `vcf` rewritten as htsjdk's own `BCF2Writer` writes it (BCF 2.1, uncompressed), with the
+     * `.idx` its on-the-fly indexer writes beside it when `index` says so: a BCF input is then the
+     * bytes the reference writes, and the one REQUIRE_INDEX or an interval query looks for.
+     */
+    static void writeBcf(Path vcf, Path bcf, boolean index) throws Exception {
+        try (htsjdk.variant.vcf.VCFFileReader in = new htsjdk.variant.vcf.VCFFileReader(vcf, false)) {
+            htsjdk.variant.variantcontext.writer.VariantContextWriterBuilder builder =
+                    new htsjdk.variant.variantcontext.writer.VariantContextWriterBuilder()
+                            .setOutputPath(bcf)
+                            .setReferenceDictionary(in.getFileHeader().getSequenceDictionary())
+                            .clearOptions();
+            if (index) {
+                builder.setOption(htsjdk.variant.variantcontext.writer.Options.INDEX_ON_THE_FLY);
+            }
+            try (htsjdk.variant.variantcontext.writer.VariantContextWriter out = builder.build()) {
+                out.writeHeader(in.getFileHeader());
+                for (htsjdk.variant.variantcontext.VariantContext vc : in) {
+                    out.add(vc);
+                }
+            }
+        }
+    }
+
     static String vcf() {
         final StringBuilder text = new StringBuilder("##fileformat=VCFv4.2\n");
         text.append("##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n");
@@ -985,6 +1009,29 @@ public class MakeFixtures {
      * and one slice to a container, so the file holds four containers of 3, 3, 3 and 1 records
      * and a `--shard-records` of 3, 7 or ten million cuts it three different ways.
      */
+    /**
+     * `<name>.bam` again as SAM text and as CRAM against `reference`, with its `.crai`, both
+     * written by htsjdk from the same records, so a row can hand a reads-taking tool the three
+     * formats GATK opens.
+     */
+    static void samAndCram(final Path dir, final String name, final String reference) throws Exception {
+        final List<SAMRecord> records = new ArrayList<>();
+        final SAMFileHeader header;
+        try (final htsjdk.samtools.SamReader reader =
+                     htsjdk.samtools.SamReaderFactory.makeDefault().open(dir.resolve(name + ".bam"))) {
+            header = reader.getFileHeader();
+            reader.forEach(records::add);
+        }
+        try (final SAMFileWriter writer =
+                     new SAMFileWriterFactory().makeSAMWriter(header, true, dir.resolve(name + ".sam").toFile())) {
+            records.forEach(writer::addAlignment);
+        }
+        try (final SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(true)
+                .makeCRAMWriter(header, true, dir.resolve(name + ".cram"), dir.resolve(reference))) {
+            records.forEach(writer::addAlignment);
+        }
+    }
+
     static void splitCram(final Path dir) throws Exception {
         final SAMFileHeader header = new SAMFileHeader();
         final SAMSequenceDictionary dictionary = new SAMSequenceDictionary();
@@ -2515,7 +2562,7 @@ public class MakeFixtures {
      *  - short: a proper pair whose TLEN is shorter than the reads; unm, dup, qc: reads rejected as
      *    unmapped; half: a pair whose second read is unmapped; orph: a paired read with no mate;
      *    sec: a secondary alignment, which the tool's stream drops.
-     * `asm_coord.bam` holds the same records coordinate-sorted, which paired mode refuses.
+     * `asm_coord.bam` holds the same records coordinate-sorted and indexed, which paired mode refuses.
      */
     static final String AMPLICON =
             "GCTAGCCGACTTATGGCTAAAGACCTGGTTCGCAAGTTCGAAACCCAGGGTATCTACCCAGAGCACTGGATGAACCGTGCAGTCC"
@@ -2652,7 +2699,7 @@ public class MakeFixtures {
         }
         final SAMFileHeader coordinate = header.clone();
         coordinate.setSortOrder(SAMFileHeader.SortOrder.coordinate);
-        try (final SAMFileWriter writer = new SAMFileWriterFactory()
+        try (final SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(true)
                 .makeBAMWriter(coordinate, false, dir.resolve("asm_coord.bam").toFile())) {
             records.forEach(writer::addAlignment);
         }
@@ -3287,6 +3334,7 @@ public class MakeFixtures {
         aseBam(dir.resolve("ase.bam"));
         moleculeGroups(dir.resolve("molecules.bam"), false);
         moleculeGroups(dir.resolve("molecules_backwards.bam"), true);
+        coordinateCopy(dir.resolve("molecules.bam"), dir.resolve("molecules_coord.bam"));
         requalified(dir.resolve("requal.bam"));
         // The indel VCF, INDEXED: a variant walker refuses `-L` over an input with no random
         // access, so an unindexed one would answer a refusal on every interval row.
@@ -3431,6 +3479,30 @@ public class MakeFixtures {
                         indexed, new htsjdk.variant.vcf.VCFCodec(),
                         htsjdk.tribble.index.IndexFactory.IndexBalanceApproach.FOR_SEEK_TIME)
                 .write(dir.resolve("indexed.vcf.idx"));
+        // RevertSamSpark's `--output-map`: one output per read group of reads.bam and reads2.bam.
+        Files.writeString(dir.resolve("revert_map.tsv"), "READ_GROUP_ID\tOUTPUT\n"
+                + "rg1\t/work/out/mapped_rg1.bam\nrg2\t/work/out/mapped_rg2.bam\n",
+                StandardCharsets.UTF_8);
+        // ValidateVariants' `--dbsnp`: rs100 as `indexed.vcf` names it, rs800 under another ID, so
+        // the record at 800 fails the ID check, and a `.` at 1500, which is an ID like any other.
+        // `vv_filtered.vcf` is `indexed.vcf` with the record at 800 filtered and called 0/0, so it also
+        // fails the allele check, which `--do-not-validate-filtered-records` skips with the rest.
+        Files.writeString(dir.resolve("vv_dbsnp.vcf"), "##fileformat=VCFv4.2\n"
+                + "##contig=<ID=chr1,length=100000>\n"
+                + "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+                + "chr1\t100\trs100\tA\tC\t.\t.\t.\n"
+                + "chr1\t800\trs9800\tA\tC\t.\t.\t.\n"
+                + "chr1\t1500\t.\tA\tC\t.\t.\t.\n",
+                StandardCharsets.UTF_8);
+        new org.broadinstitute.hellbender.tools.IndexFeatureFile()
+                .instanceMain(new String[] {"-I", dir.resolve("vv_dbsnp.vcf").toString()});
+        final Path filtered = dir.resolve("vv_filtered.vcf");
+        Files.writeString(filtered, vcf()
+                        .replace("##contig", "##FILTER=<ID=LowQual,Description=\"Low quality\">\n##contig")
+                        .replace("rs800\tA\tC\t100\tPASS\t.\tGT\t0/1", "rs800\tA\tC\t100\tLowQual\t.\tGT\t0/0"),
+                StandardCharsets.UTF_8);
+        new org.broadinstitute.hellbender.tools.IndexFeatureFile()
+                .instanceMain(new String[] {"-I", filtered.toString()});
         // A reference, with the .fai and .dict beside it that GATK requires: the writer names all
         // three, so the naming is htsjdk's rather than this harness's.
         try (final htsjdk.samtools.reference.FastaReferenceWriter reference =
@@ -3459,6 +3531,17 @@ public class MakeFixtures {
             }
             other.startSequence("chrOther").appendBases(bases.toString());
         }
+        // A RefSeq gene list over `reference.fasta` for DepthOfCoverage's per-gene tables. GENEA has
+        // three exons inside chr1:101-200 and an intron the exclusion chr1:150-160 cuts into, GENED
+        // starts inside that window and runs past it, GENEB is half outside chr1:50000-50010, and
+        // GENEC lies where no row traverses. No two of them end at the same traversed locus,
+        // because the reference closes genes in a hash order when they do.
+        Files.writeString(dir.resolve("doc_genes.refseq"),
+                "0\tNM_000001\tchr1\t+\t100\t190\t100\t190\t3\t100,129,169,\t120,150,190,\t0\tGENEA\tcmpl\tcmpl\t0,0,0,\n"
+                + "0\tNM_000004\tchr1\t-\t180\t260\t180\t260\t2\t180,239,\t195,260,\t0\tGENED\tcmpl\tcmpl\t0,0,\n"
+                + "0\tNM_000003\tchr1\t+\t3000\t3100\t3000\t3100\t1\t3000,\t3100,\t0\tGENEC\tcmpl\tcmpl\t0,\n"
+                + "0\tNM_000002\tchr1\t+\t49990\t50005\t49990\t50005\t2\t49990,49999,\t49995,50005,\t0\tGENEB\tcmpl\tcmpl\t0,0,\n",
+                StandardCharsets.UTF_8);
         // The same bases as `other.fasta` under a different contig name. `CompareReferences` keys
         // its table by the sequence's MD5 and not by its name, so this reference and that one land
         // on ONE row carrying two names, which is the DIFFER_IN_SEQUENCE_NAMES answer. Without it
@@ -3475,6 +3558,24 @@ public class MakeFixtures {
                 bases.append("ACGT".charAt(i % 4));
             }
             renamed.startSequence("chrRenamed").appendBases(bases.toString());
+        }
+        // `reference.fasta`'s chr1 with three bases changed, one an ambiguity code: the same name
+        // and length under another MD5, which is the DIFFER_IN_SEQUENCE pair that
+        // `CompareReferences --base-comparison FIND_SNPS_ONLY` compares base by base.
+        try (final htsjdk.samtools.reference.FastaReferenceWriter snp =
+                     new htsjdk.samtools.reference.FastaReferenceWriterBuilder()
+                             .setFastaFile(dir.resolve("snp.fasta"))
+                             .setMakeFaiOutput(true)
+                             .setMakeDictOutput(true)
+                             .build()) {
+            final StringBuilder bases = new StringBuilder();
+            for (int i = 0; i < 100000; i++) {
+                bases.append("ACGT".charAt(i % 4));
+            }
+            bases.setCharAt(9, 'T');
+            bases.setCharAt(500, 'N');
+            bases.setCharAt(99999, 'R');
+            snp.startSequence("chr1").appendBases(bases.toString());
         }
         // The reads again, under `reference.fasta`'s own dictionary: the one input in this corpus
         // whose `@SQ` line carries an M5, which is the only way a command line reaches
@@ -3578,6 +3679,10 @@ public class MakeFixtures {
         Files.writeString(population, populationVcf(), StandardCharsets.UTF_8);
         new org.broadinstitute.hellbender.tools.IndexFeatureFile()
                 .instanceMain(new String[] {"-I", population.toString()});
+        // Both as BCF with their .idx, so a walker reads BCF2Codec's records and writes them back:
+        // one with a site per record and no INFO, one whose INFO carries floats.
+        writeBcf(dir.resolve("indexed.vcf"), dir.resolve("indexed.bcf"), true);
+        writeBcf(population, dir.resolve("population.bcf"), true);
         // The same population VCF with its frequencies moved, indexed like the rest: a feature
         // input is queried by interval, so an unindexed one is refused before the traversal.
         final Path shifted = dir.resolve("shifted.vcf");
@@ -4292,9 +4397,42 @@ public class MakeFixtures {
         funcotatorFixtures(dir);
         bwaIndexImage(dir);
         structuralVariantDiscovererFixtures(dir);
+        for (final String[] bam : new String[][] {
+                {"reads", "reference.fasta"}, {"va", "va_ref.fasta"}, {"faa", "faa_ref.fasta"},
+                {"tumor_normal", "reference.fasta"}, {"hbvr_haps", "mutect_ref.fasta"}}) {
+            samAndCram(dir, bam[0], bam[1]);
+        }
+        featureWalkerIndexes(dir);
         System.out.println("wrote " + dir);
         // GenomicsDBImport leaves threads behind that instanceMain, unlike main, does not exit past.
         System.exit(0);
+    }
+
+    /**
+     * Indexes beside the inputs of the feature walkers whose arrays vary `-L` and `-XL`: GATK
+     * refuses a bounded traversal over a feature file with no random access, so without one every
+     * interval row measured that refusal. Each tool keeps an unindexed value as well, so the
+     * refusal is still a row. Last, because `sv_truth.vcf` is written twice.
+     */
+    static void featureWalkerIndexes(final Path dir) throws Exception {
+        for (final String name : new String[] {"mito.vcf", "mc3.vcf", "m2.vcf", "rbc_truth.g.vcf",
+                "rbc_eval.g.vcf", "sv_eval.vcf", "sv_truth.vcf", "sv_calls.vcf",
+                "sv_cluster_input.vcf"}) {
+            htsjdk.tribble.index.IndexFactory.createDynamicIndex(
+                            dir.resolve(name), new htsjdk.variant.vcf.VCFCodec(),
+                            htsjdk.tribble.index.IndexFactory.IndexBalanceApproach.FOR_SEEK_TIME)
+                    .write(dir.resolve(name + ".idx"));
+        }
+        // The text feature formats, through IndexFeatureFile, which picks each file's codec. The
+        // other file of each kind (unfuncotated.vcf, counts.tsv, summed_missing.vcf...) stays
+        // unindexed, so the refusal is still a row.
+        for (final String name : new String[] {"vqsr_input.vcf", "summed.vcf", "depth.rd.txt",
+                "depth2.rd.txt", "depth3.rd.txt", "sv.counts.tsv", "funcotated.vcf", "cnn.vcf",
+                "funco_segments.seg", "tumour.seg", "normal.seg", "annotation.gtf", "depth.sd.txt",
+                "depth2.sd.txt", "baf_sites.vcf"}) {
+            new org.broadinstitute.hellbender.tools.IndexFeatureFile().instanceMain(
+                    new String[] {"-I", dir.resolve(name).toString()});
+        }
     }
 
     /**
@@ -6645,6 +6783,7 @@ public class MakeFixtures {
         }
         bwaReadBam(dir.resolve("bwa_reads.bam"), pairs, SAMFileHeader.SortOrder.queryname, true, null);
         bwaReadBam(dir.resolve("bwa_reads_unsorted.bam"), pairs, SAMFileHeader.SortOrder.unsorted, true, null);
+        coordinateCopy(dir.resolve("bwa_reads.bam"), dir.resolve("bwa_reads_coord.bam"));
         bwaReadBam(dir.resolve("bwa_reads_no_group.bam"), pairs, SAMFileHeader.SortOrder.queryname, false, null);
         bwaReadBam(dir.resolve("bwa_reads_dictionary.bam"), pairs, SAMFileHeader.SortOrder.queryname, true,
                 new String[] {"bwa1", String.valueOf(first.length()), "bwa2", String.valueOf(second.length())});
@@ -6756,6 +6895,21 @@ public class MakeFixtures {
                 "-R", microbes.toString(), "--tax-dump", dir.resolve("ps_taxa.tar.gz").toString(),
                 "-O", dir.resolve("ps_taxa.db").toString(), "--genbank-catalog", dir.resolve("ps_taxa.catalog").toString(),
                 "--min-non-virus-contig-length", "0"});
+    }
+
+    /**
+     * `out` holds `in`'s records coordinate-sorted, with the `.bai` beside it: the indexed copy a
+     * `--read-index` row needs where the tool's own input is unsorted or queryname-sorted.
+     */
+    static void coordinateCopy(final Path in, final Path out) throws Exception {
+        try (final htsjdk.samtools.SamReader reader = htsjdk.samtools.SamReaderFactory.makeDefault().open(in)) {
+            final SAMFileHeader header = reader.getFileHeader().clone();
+            header.setSortOrder(SAMFileHeader.SortOrder.coordinate);
+            try (final SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(true)
+                    .makeBAMWriter(header, false, out.toFile())) {
+                reader.forEach(writer::addAlignment);
+            }
+        }
     }
 
     static void bwaReadBam(final Path bam, final List<String[]> pairs, final SAMFileHeader.SortOrder order,
@@ -9326,6 +9480,10 @@ public class MakeFixtures {
                 }
             }
         }
+        // The BCF side of the VCF tools: variants.bcf beside its own .idx, and filter.bcf, whose
+        // INFO holds two float keys and whose genotypes FilterVcf rewrites, with no index at all.
+        writeBcf(new File(dir, "variants.vcf").toPath(), new File(dir, "variants.bcf").toPath(), true);
+        writeBcf(new File(dir, "filter.vcf").toPath(), new File(dir, "filter.bcf").toPath(), false);
     }
 
     /**

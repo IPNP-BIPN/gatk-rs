@@ -1,0 +1,44 @@
+{
+ "base": [
+  "--echo-to-stdout=true",
+  "--input=/work/fixtures/issue8768.cram",
+  "--mismatch-rate-threshold=0.05",
+  "--output-tsv=/work/out/cram8768.tsv",
+  "--reference=/work/fixtures/two_contigs.fasta",
+  "--tmp-dir=/work/tmp",
+  "--use-jdk-deflater=true",
+  "--verbose=true",
+  "--output=/work/out/cram8768.txt"
+ ],
+ "definitions": 19,
+ "tool": "CRAMIssue8768Detector",
+ "unverifiable": {
+  "--arguments_file": "covered elsewhere: the barclay-arguments-file suite expands it",
+  "--gatk-config-file": "path with no fixture: a configuration file the corpus does not carry",
+  "--gcs-max-retries": "external service: needs a Google Cloud Storage bucket",
+  "--gcs-project-for-requester-pays": "external service: needs a Google Cloud Storage bucket",
+  "--help": "covered elsewhere: prints the usage, which the usage-text golden measures",
+  "--output": "no value other than the base's",
+  "--version": "covered elsewhere: prints the version, which the usage-text golden measures"
+ },
+ "rows": [
+  {"add": [], "against": 0, "argument": null, "class": "base", "remove": [], "row": 0, "value": null},
+  {"add": ["--input=/work/fixtures/multislice.cram"], "against": 0, "argument": "--input", "class": "fixture", "remove": ["--input"], "row": 1, "value": "/work/fixtures/multislice.cram"},
+  {"add": ["--input=/work/fixtures/split.cram"], "against": 0, "argument": "--input", "class": "fixture", "remove": ["--input"], "row": 2, "value": "/work/fixtures/split.cram"},
+  {"add": ["--output-tsv=null"], "against": 0, "argument": "--output-tsv", "class": "fixture", "remove": ["--output-tsv"], "row": 3, "value": "null"},
+  {"add": ["--reference=/work/fixtures/reference.fasta"], "against": 0, "argument": "--reference", "class": "fixture", "remove": ["--reference"], "row": 4, "value": "/work/fixtures/reference.fasta"},
+  {"add": ["--mismatch-rate-threshold=0.0"], "against": 0, "argument": "--mismatch-rate-threshold", "class": "fixture", "remove": ["--mismatch-rate-threshold"], "row": 5, "value": "0.0"},
+  {"add": ["--mismatch-rate-threshold=-0.05"], "against": 0, "argument": "--mismatch-rate-threshold", "class": "probe", "remove": ["--mismatch-rate-threshold"], "row": 6, "value": "-0.05"},
+  {"add": ["--mismatch-rate-threshold=0.15000000000000002"], "against": 0, "argument": "--mismatch-rate-threshold", "class": "probe", "remove": ["--mismatch-rate-threshold"], "row": 7, "value": "0.15000000000000002"},
+  {"add": ["--verbose=false"], "against": 0, "argument": "--verbose", "class": "flag", "remove": ["--verbose"], "row": 8, "value": "false"},
+  {"add": ["--echo-to-stdout=false"], "against": 0, "argument": "--echo-to-stdout", "class": "flag", "remove": ["--echo-to-stdout"], "row": 9, "value": "false"},
+  {"add": ["--tmp-dir=/work/tmp2"], "against": 0, "argument": "--tmp-dir", "class": "fixture", "remove": ["--tmp-dir"], "row": 10, "value": "/work/tmp2"},
+  {"add": ["--showHidden=true"], "against": 0, "argument": "--showHidden", "class": "flag", "remove": ["--showHidden"], "row": 11, "value": "true"},
+  {"add": ["--verbosity=ERROR"], "against": 0, "argument": "--verbosity", "class": "enum", "remove": ["--verbosity"], "row": 12, "value": "ERROR"},
+  {"add": ["--verbosity=WARNING"], "against": 0, "argument": "--verbosity", "class": "enum", "remove": ["--verbosity"], "row": 13, "value": "WARNING"},
+  {"add": ["--verbosity=DEBUG"], "against": 0, "argument": "--verbosity", "class": "enum", "remove": ["--verbosity"], "row": 14, "value": "DEBUG"},
+  {"add": ["--QUIET=true"], "against": 0, "argument": "--QUIET", "class": "flag", "remove": ["--QUIET"], "row": 15, "value": "true"},
+  {"add": ["--use-jdk-deflater=false"], "against": 0, "argument": "--use-jdk-deflater", "class": "flag", "remove": ["--use-jdk-deflater"], "row": 16, "value": "false"},
+  {"add": ["--use-jdk-inflater=true"], "against": 0, "argument": "--use-jdk-inflater", "class": "flag", "remove": ["--use-jdk-inflater"], "row": 17, "value": "true"}
+ ]
+}

@@ -56,15 +56,22 @@ COMMENT = [
 
 
 def main(argv):
+    """Run the array for every named tool and write `measured.json` from their summaries.
+
+    Builds the shared corpus once, trains the scorers or builds the R-enabled port when a named
+    tool needs them, runs `run_array.py` per tool (up to `--jobs` side by side), and exits with a
+    message if any run fails or prints no summary line. Returns 0.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tool", action="append")
-    parser.add_argument("--port", help="the linux/amd64 port binary")
+    parser.add_argument("--port", help="the port's linux binary, of the oracle image's architecture")
     parser.add_argument("--fragment", help="write this run's tools here instead of measured.json")
     parser.add_argument("--merge", nargs="+", help="fragments to fold into measured.json")
     parser.add_argument("--t", type=int, default=2)
     parser.add_argument(
         "--corpus-dir",
-        help="where to write each tool's row-by-row corpus, which is what a divergence is read from",
+        help="where to write each tool's row-by-row corpus, which is what a divergence is "
+        "read from",
     )
     parser.add_argument(
         "--jobs",
@@ -88,6 +95,8 @@ def main(argv):
     sys.path.insert(0, str(RUNNER.parent))
     import run_array
 
+    for tool in options.tool:
+        run_array.check_platform(tool)
     fixtures = run_array.build_fixtures(Path(shared.name))
     # Before the tools run side by side, so that no two of them train into the corpus at once.
     if any(run_array.past_the_interpreter(tool) == "python" for tool in options.tool):
@@ -98,6 +107,7 @@ def main(argv):
         run_array.build_port_with_r()
 
     def measure_one(tool):
+        """Run `run_array.py` for one tool and return the completed process."""
         command = [
             sys.executable, str(RUNNER), "--tool", tool,
             "--t", str(options.t), "--port", options.port,

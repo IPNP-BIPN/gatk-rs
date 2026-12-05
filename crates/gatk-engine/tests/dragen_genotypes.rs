@@ -143,9 +143,9 @@ fn run_case(
                     .collect::<Vec<_>>()
                     .join(",")
             )),
-            Err(message) => gl_rows.push(format!(
-                "error\t{label}\t{config}\tGATKException: {message}"
-            )),
+            Err((class, message)) => {
+                gl_rows.push(format!("error\t{label}\t{config}\t{class}: {message}"))
+            }
         }
     }
     (filtered_rows, gl_rows)
@@ -315,4 +315,31 @@ fn every_row_matches_the_reference() {
         compared += 1;
     }
     assert!(compared > 500, "only {compared} rows compared");
+}
+
+/// `--max-effective-depth-adjustment-for-frd` above zero on a haploid sample with three alleles:
+/// `calculateFRDLikelihoods` reads the haploid ploidy model at the DIPLOID index of
+/// `allelesToIndex(gtAlleleIndex, fAlleleIndex)`, which for the second alternate against the
+/// reference is 3, past the haploid model's three genotypes. GATK 4.7.0.0 throws it as it is.
+#[test]
+fn frd_depth_adjustment_on_a_haploid_triallelic_site_is_the_references_index_error() {
+    let model = DragenGenotypesModel::new(false, true, 0, 4).expect("FRD alone");
+    let alleles = [
+        Allele::create(b"A", true).unwrap(),
+        Allele::create(b"C", false).unwrap(),
+        Allele::create(b"G", false).unwrap(),
+    ];
+    let likelihoods = vec![Vec::new(), Vec::new(), Vec::new()];
+    let sample = DragenSample {
+        likelihoods: &likelihoods,
+        reads: &[],
+        filtered: &[],
+    };
+    assert_eq!(
+        model.sample_log10_likelihoods(1, &alleles, &sample, 100, b"ACGTACGT", 4, 0.0),
+        Err((
+            "java.lang.ArrayIndexOutOfBoundsException",
+            "Index 3 out of bounds for length 3".to_string()
+        ))
+    );
 }

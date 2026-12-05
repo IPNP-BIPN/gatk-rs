@@ -33,10 +33,8 @@ use gatk_tools::select_variants::{genotype_jexl_context, FilterRecord, Record};
 use htsjdk_vcf::allele::Allele as VcfAllele;
 use htsjdk_vcf::variant::{Genotype as VcfGenotype, Value, VariantContext};
 
-/// One record in both models, with the file's own copy kept for the write-back's diff.
+/// One record in the engine's model, and what an expression over it reads.
 pub struct Bridged {
-    /// The record as it was decoded. Nothing writes to it; it is the baseline the diff is against.
-    pub original: VariantContext,
     pub record: Record,
     pub filter_record: FilterRecord,
 }
@@ -96,8 +94,25 @@ fn engine_genotype(genotype: &VcfGenotype, alleles: &[VcfAllele]) -> EngineGenot
     }
 }
 
-/// The record as the ported statics read it, with the file's copy kept beside it.
+/// The record as the ported statics read it.
 pub fn to_engine(vc: &VariantContext) -> Bridged {
+    to_engine_for(vc, true)
+}
+
+/// [`to_engine`], with the JEXL contexts left empty when no expression will read them: they are a
+/// map per record and one per genotype, and building them is most of the bridge's cost.
+pub fn to_engine_for(vc: &VariantContext, jexl: bool) -> Bridged {
+    to_engine_reading(vc, jexl.then_some(None))
+}
+
+/// [`to_engine_for`] with the JEXL contexts holding only `names` when there are some: what every
+/// expression reads, which [`gatk_engine::jexl::Expression::identifiers`] lists. `None` builds no
+/// context, `Some(None)` the whole one.
+pub fn to_engine_reading(
+    vc: &VariantContext,
+    names: Option<Option<&std::collections::HashSet<String>>>,
+) -> Bridged {
+    let jexl = names.is_some();
     let genotypes: Vec<EngineGenotype> = vc
         .genotypes
         .iter()
@@ -115,9 +130,39 @@ pub fn to_engine(vc: &VariantContext) -> Bridged {
             .map(|(key, value)| (key.clone(), rendered(value)))
             .collect(),
     };
+    let filter_record = if jexl {
+        filter_record_reading(vc, names.flatten())
+    } else {
+        FilterRecord {
+            id: vc.id.clone(),
+            filters: vc.filters.clone().unwrap_or_default(),
+            info: JexlContext::new(),
+            genotype_fields: Vec::new(),
+            samples: Vec::new(),
+        }
+    };
+    Bridged {
+        record: Record {
+            variant,
+            samples: vc
+                .genotypes
+                .iter()
+                .map(|genotype| genotype.sample_name.clone())
+                .collect(),
+        },
+        filter_record,
+    }
+}
+
+/// The record as a JEXL expression sees it, with only `names` in its contexts when there are some.
+pub fn filter_record_reading(
+    vc: &VariantContext,
+    names: Option<&std::collections::HashSet<String>>,
+) -> FilterRecord {
+    let wanted = |key: &str| names.is_none_or(|names| names.contains(key));
     // `VariantContextUtils.match`'s view of the record: what a JEXL expression can name, which is
     // the id, the filters, the INFO map and one map per genotype.
-    let filter_record = FilterRecord {
+    FilterRecord {
         id: vc.id.clone(),
         filters: vc.filters.clone().unwrap_or_default(),
         info: {
@@ -130,19 +175,27 @@ pub fn to_engine(vc: &VariantContext) -> Bridged {
             // `String` htsjdk's codec decoded it to. That is what makes `QUAL > 50` an answer
             // rather than a `NumberFormatException` (#1142).
             let mut context: JexlContext = JexlContext::new();
-            context.insert("CHROM".to_string(), JexlValue::Str(vc.contig.clone()));
-            context.insert("POS".to_string(), JexlValue::Int(vc.start as i32));
+            if wanted("CHROM") {
+                context.insert("CHROM".to_string(), JexlValue::Str(vc.contig.clone()));
+            }
+            if wanted("POS") {
+                context.insert("POS".to_string(), JexlValue::Int(vc.start as i32));
+            }
             // `-10 * getLog10PError()`, which is the QUAL column back again. A record whose QUAL
             // was `.` carries no error, and `hasLog10PError()` is what the writer asks; the value
             // here is the number either way, because the context has no null.
-            context.insert(
-                "QUAL".to_string(),
-                JexlValue::Double(-10.0 * vc.log10_p_error),
-            );
-            context.insert(
-                "N_ALLELES".to_string(),
-                JexlValue::Int(vc.alleles.len() as i32),
-            );
+            if wanted("QUAL") {
+                context.insert(
+                    "QUAL".to_string(),
+                    JexlValue::Double(-10.0 * vc.log10_p_error),
+                );
+            }
+            if wanted("N_ALLELES") {
+                context.insert(
+                    "N_ALLELES".to_string(),
+                    JexlValue::Int(vc.alleles.len() as i32),
+                );
+            }
             // `isFiltered() ? "1" : "0"`, which is what makes `FILTER == "1"` an expression.
             let filtered = vc
                 .filters
@@ -150,34 +203,42 @@ pub fn to_engine(vc: &VariantContext) -> Bridged {
                 .is_some_and(|filters| !filters.is_empty());
             // `isFiltered() ? "1" : "0"`: a STRING on both branches, which is the one fixed name
             // whose value is text rather than a number.
-            context.insert(
-                "FILTER".to_string(),
-                JexlValue::Str(if filtered { "1" } else { "0" }.to_string()),
-            );
+            if wanted("FILTER") {
+                context.insert(
+                    "FILTER".to_string(),
+                    JexlValue::Str(if filtered { "1" } else { "0" }.to_string()),
+                );
+            }
             for (key, value) in &vc.attributes {
-                context.insert(key.clone(), JexlValue::Str(rendered(value)));
+                if wanted(key) {
+                    context.insert(key.clone(), JexlValue::Str(rendered(value)));
+                }
             }
             // A filter the record carries resolves to `"1"` under its own name.
-            for filter in vc.filters.iter().flatten() {
+            for filter in vc.filters.iter().flatten().filter(|filter| wanted(filter)) {
                 context
                     .entry(filter.clone())
                     .or_insert_with(|| JexlValue::Str("1".to_string()));
             }
             context
         },
-        genotype_fields: vc.genotypes.iter().map(genotype_jexl_context).collect(),
-    };
-    Bridged {
-        original: vc.clone(),
-        record: Record {
-            variant,
-            samples: vc
-                .genotypes
+        genotype_fields: {
+            vc.genotypes
                 .iter()
-                .map(|genotype| genotype.sample_name.clone())
-                .collect(),
+                .map(|genotype| {
+                    let mut fields = genotype_jexl_context(genotype);
+                    if names.is_some() {
+                        fields.retain(|key, _| wanted(key));
+                    }
+                    fields
+                })
+                .collect()
         },
-        filter_record,
+        samples: vc
+            .genotypes
+            .iter()
+            .map(|genotype| genotype.sample_name.clone())
+            .collect(),
     }
 }
 
@@ -191,8 +252,12 @@ fn vcf_allele(original: &[VcfAllele], allele: &EngineAllele) -> VcfAllele {
     let text = String::from_utf8_lossy(&allele.bases).to_string();
     original
         .iter()
+        // The length first: a decoded allele's bases are a line's text, so the display string is
+        // the bases themselves and only an allele of the same length can be the one.
         .find(|candidate| {
-            candidate.display_string() == text && candidate.is_reference() == allele.is_reference
+            candidate.len() == allele.bases.len()
+                && candidate.is_reference() == allele.is_reference
+                && candidate.display_string() == text
         })
         .cloned()
         .unwrap_or_else(|| {
@@ -212,10 +277,14 @@ fn written_attributes(
 ) -> Vec<(String, Value)> {
     engine
         .iter()
-        .map(|(key, text)| {
+        .enumerate()
+        .map(|(index, (key, text))| {
+            // The same place first, where an attribute the bridge carried through still is; the
+            // keys are a map's, so the one found there is the one a search would find.
             let held = original
-                .iter()
-                .find(|(name, _)| name == key)
+                .get(index)
+                .filter(|(name, _)| name == key)
+                .or_else(|| original.iter().find(|(name, _)| name == key))
                 .filter(|(_, value)| rendered(value) == *text);
             match held {
                 Some((_, value)) => (key.clone(), value.clone()),
@@ -275,6 +344,26 @@ fn written_genotype(
 /// The id, the QUAL and the applied-or-not distinction of the filters are carried across
 /// untouched, because nothing in the pipeline can reach them: `SelectVariants` selects records and
 /// rewrites alleles, and a record it keeps is the record the file had.
+/// [`from_engine`] without the genotypes: the site, as an expression over the record reads it.
+pub fn from_engine_site(original: &VariantContext, record: &Record) -> VariantContext {
+    VariantContext {
+        contig: record.variant.contig.clone(),
+        start: record.variant.start as i64,
+        stop: record.variant.stop as i64,
+        id: original.id.clone(),
+        alleles: record
+            .variant
+            .alleles
+            .iter()
+            .map(|allele| vcf_allele(&original.alleles, allele))
+            .collect(),
+        log10_p_error: original.log10_p_error,
+        filters: original.filters.clone(),
+        attributes: written_attributes(&original.attributes, &record.variant.attributes),
+        genotypes: Vec::new().into(),
+    }
+}
+
 pub fn from_engine(original: &VariantContext, record: &Record) -> VariantContext {
     let alleles: Vec<VcfAllele> = record
         .variant

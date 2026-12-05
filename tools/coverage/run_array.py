@@ -21,6 +21,7 @@ Two modes, and the difference is the whole point of Milestone C:
 """
 
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -34,14 +35,28 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 ARRAYS = REPO / "tools" / "coverage" / "arrays"
-IMAGE = "gatk-rs-oracle:4.7.0.0"
-PLATFORM = "linux/amd64"
+# CI's image and platform unless the environment names others: a host that is not x86-64 runs the
+# arrays natively on an image of its own architecture, with a port binary built for it by
+# `build_port_linux.sh`. The tools under `$past_the_interpreter` cannot, see `check_platform`, and
+# the corpus is always built on CI's: MakeFixtures writes HDF5, whose library loads on x86-64 alone.
+CI_IMAGE, CI_PLATFORM = "gatk-rs-oracle:4.7.0.0", "linux/amd64"
+IMAGE = os.environ.get("GATK_RS_ORACLE_IMAGE", CI_IMAGE)
+PLATFORM = os.environ.get("GATK_RS_ORACLE_PLATFORM", CI_PLATFORM)
+# Every container is capped, and every JVM in it. Unpinned, a JVM takes a quarter of the memory it
+# sees, 27 GiB on a 108 GiB docker VM. The heap is the usage-text suite's pin (commit 7b91a33f), near
+# a 16 GB CI runner's own default: under it EstimateLibraryComplexity's MAX_RECORDS_IN_RAM default,
+# which follows `Runtime.maxMemory()`, is the golden's 4559413. No array row prints a heap-derived value.
+JAVA_MEMORY = os.environ.get("GATK_RS_JAVA_MEMORY", "-Xmx4g -XX:+UseG1GC")
+# The same flags for a JDK launcher (javac, keytool), which hands `-J` ones to its JVM.
+LAUNCHER_MEMORY = " ".join(f"-J{flag}" for flag in JAVA_MEMORY.split())
+DOCKER_MEMORY = os.environ.get("GATK_RS_DOCKER_MEMORY", "12g")
+DOCKER_RUN = ["docker", "run", "--rm", "--platform", PLATFORM, "--memory", DOCKER_MEMORY]
 
 # The `Add-Opens` of the GATK jar's own manifest. `java -jar` applies them and `java -cp` does not,
 # so a reference run off the classpath is a JVM the shipped launcher never starts. What they grant
-# is reflective access, which the tools measured before them never needed; `CreateReadCountPanelOfNormals`
-# is a Spark program, and Spark 3.5 on JDK 17 dies in `StorageUtils` with an `IllegalAccessError`
-# on `sun.nio.ch` without them, on every row.
+# is reflective access, which the tools measured before them never needed;
+# `CreateReadCountPanelOfNormals` is a Spark program, and Spark 3.5 on JDK 17 dies in
+# `StorageUtils` with an `IllegalAccessError` on `sun.nio.ch` without them, on every row.
 ADD_OPENS = (
     "java.base/java.lang", "java.base/java.lang.invoke", "java.base/java.lang.reflect",
     "java.base/java.io", "java.base/java.net", "java.base/java.nio", "java.base/java.util",
@@ -70,7 +85,7 @@ ADD_OPENS = (
 # configuration as a golden. Without -Dsamjdk.use_libdeflate=false, htsjdk 5.0.0 compresses with
 # libdeflate and every BGZF output (BAM, BAI, VCF.GZ, TBI) differs from the JDK deflater's bytes.
 JAVA_PROPS = json.loads((REPO / "tools" / "conformance" / "manifest.json").read_text())["default_java_props"]
-JAVA_OPENS = " ".join([*(f"--add-opens={module}=ALL-UNNAMED" for module in ADD_OPENS), *JAVA_PROPS])
+JAVA_OPENS = " ".join([*(f"--add-opens={module}=ALL-UNNAMED" for module in ADD_OPENS), *JAVA_PROPS, JAVA_MEMORY])
 
 # The Broad's own image of the release, which has the `python` and the `Rscript` the pinned one
 # deliberately lacks. A tool under `$past_the_interpreter` runs its REFERENCE there, so the array
@@ -83,13 +98,21 @@ JAVA_OPENS = " ".join([*(f"--add-opens={module}=ALL-UNNAMED" for module in ADD_O
 # `run_fuzz.py` turns this off: its branch probes run in the pinned image, without either.
 PAST_THE_INTERPRETER = True
 PORT_WITH_R = "gatk-rs-port-with-r:4.7.0.0"
-BROAD = json.loads((REPO / "tools" / "conformance" / "manifest.json").read_text())["oracle_with_r"]
-# The htsget server a tool under `$htsget_server` reaches, pinned in the manifest. It runs beside the
-# rows on a docker network of its own, as `htsget`; SERVER holds what each row then adds to its
+BROAD = json.loads(
+    (REPO / "tools" / "conformance" / "manifest.json").read_text()
+)["oracle_with_r"]
+# The htsget server a tool under `$htsget_server` reaches, pinned in the manifest. It runs beside
+# the rows on a docker network of its own, as `htsget`; SERVER holds what each row then adds to its
 # container (the network, the certificate's mount) and the reference's trust store, or None.
-HTSGET = json.loads((REPO / "tools" / "conformance" / "manifest.json").read_text())["htsget_server"]
+HTSGET = json.loads(
+    (REPO / "tools" / "conformance" / "manifest.json").read_text()
+)["htsget_server"]
 SERVER = None
-TRUST = "-Djavax.net.ssl.trustStore=/work/htsget/trust.p12 -Djavax.net.ssl.trustStorePassword=changeit -Djavax.net.ssl.trustStoreType=PKCS12"
+TRUST = (
+    "-Djavax.net.ssl.trustStore=/work/htsget/trust.p12 "
+    "-Djavax.net.ssl.trustStorePassword=changeit "
+    "-Djavax.net.ssl.trustStoreType=PKCS12"
+)
 NUMPY_WITHOUT_AVX512 = "AVX512F AVX512CD AVX512_SKX AVX512_CLX AVX512_CNL AVX512_ICL AVX512_SPR"
 
 # Values that mean "the argument is absent", so a held-at value carrying one must not be passed.
@@ -99,9 +122,9 @@ ABSENT = {"None", "null", "[]", ""}
 UNSET = "<unset>"
 
 
-# A corpus built once and handed to every row, by `measure.py` when it runs many tools. The files are
-# mounted READ-ONLY into every container, so one copy serves any number of runs, concurrent ones
-# included; `None` builds a corpus of this run's own.
+# A corpus built once and handed to every row, by `measure.py` when it runs many tools. The files
+# are mounted READ-ONLY into every container, so one copy serves any number of runs, concurrent
+# ones included; `None` builds a corpus of this run's own.
 FIXTURES_DIR = None
 
 
@@ -115,15 +138,15 @@ def build_fixtures(workdir):
     fixtures = workdir / "fixtures"
     fixtures.mkdir(parents=True, exist_ok=True)
     command = (
-        'cp /harness/MakeFixtures.java . && javac -cp "$ORACLE_CP" -d . MakeFixtures.java '
-        '&& java -Dsamjdk.try_use_intel_deflater=false -cp ".:$ORACLE_CP" MakeFixtures /out'
+        f'cp /harness/MakeFixtures.java . && javac {LAUNCHER_MEMORY} -cp "$ORACLE_CP" -d . MakeFixtures.java '
+        f'&& java {JAVA_MEMORY} -Dsamjdk.try_use_intel_deflater=false -cp ".:$ORACLE_CP" MakeFixtures /out'
     )
     result = subprocess.run(
         [
-            "docker", "run", "--rm", "--platform", PLATFORM,
+            "docker", "run", "--rm", "--platform", CI_PLATFORM, "--memory", DOCKER_MEMORY,
             "-v", f"{REPO}/tools/coverage:/harness:ro",
             "-v", f"{fixtures}:/out",
-            "-w", "/work", IMAGE, command,
+            "-w", "/work", CI_IMAGE, command,
         ],
         capture_output=True,
         text=True,
@@ -149,16 +172,17 @@ def train_scorers(fixtures):
     if (fixtures / "it" / "both.snp.scorer.pkl").read_bytes() != b"no pickle\n":
         return
     train = " && ".join(
-        f'java -cp "$ORACLE_CP" org.broadinstitute.hellbender.Main TrainVariantAnnotationsModel '
+        f'java {JAVA_MEMORY} -cp "$ORACLE_CP" org.broadinstitute.hellbender.Main TrainVariantAnnotationsModel '
         f"--annotations-hdf5 /work/fixtures/it/extract.annot.hdf5 --mode {mode} --output /work/fixtures/{prefix}"
         for prefix, modes in SCORERS.items()
         for mode in modes
     )
     result = subprocess.run(
         [
-            "docker", "run", "--rm", "--platform", PLATFORM,
+            *DOCKER_RUN,
             "-v", f"{fixtures}:/work/fixtures",
-            "-e", f"ORACLE_CP={BROAD['classpath']}", "-e", f"NPY_DISABLE_CPU_FEATURES={NUMPY_WITHOUT_AVX512}",
+            "-e", f"ORACLE_CP={BROAD['classpath']}",
+            "-e", f"NPY_DISABLE_CPU_FEATURES={NUMPY_WITHOUT_AVX512}",
             "-w", "/work", "--entrypoint", "sh", BROAD["image"], "-c",
             f"{train}; rc=$?; chmod -R a+rwX /work/fixtures/it; exit $rc",
         ],
@@ -186,7 +210,7 @@ def build_gcnv(fixtures):
         "--max-advi-iter-first-epoch 50 --max-advi-iter-subsequent-epochs 20 --num-thermal-advi-iters 20 "
         "--min-training-epochs 1 --max-training-epochs 2 --max-calling-iters 2 --output /work/fixtures/gcnv"
     )
-    gatk = 'java -cp "$ORACLE_CP" org.broadinstitute.hellbender.Main'
+    gatk = f'java {JAVA_MEMORY} -cp "$ORACLE_CP" org.broadinstitute.hellbender.Main'
     command = (
         "mkdir -p /work/fixtures/gcnv && python3 /harness/make_gcnv_fixture.py /work/fixtures/gcnv 4 10"
         f" && {gatk} DetermineGermlineContigPloidy {inputs} --contig-ploidy-priors /work/fixtures/gcnv/priors.tsv"
@@ -196,7 +220,7 @@ def build_gcnv(fixtures):
     )
     result = subprocess.run(
         [
-            "docker", "run", "--rm", "--platform", PLATFORM,
+            *DOCKER_RUN,
             "-v", f"{fixtures}:/work/fixtures",
             "-v", f"{REPO}/tools/python-tools:/harness:ro",
             *frozen_environment("tools/python-tools/gcnv_frozen_env.sh", fixtures),
@@ -331,7 +355,7 @@ def clear(out_dir):
             pass
 
 
-def run_oracle(tool, row_args, workdir, positional=(), tagged=(), lists=()):
+def run_oracle(tool, row_args, workdir, positional=(), tagged=(), lists=(), setup=""):
     """Run one row in the container. Returns (exit code, output as text or digest, error line)."""
     out_dir = workdir / "out"
     out_dir.mkdir(exist_ok=True)
@@ -342,16 +366,17 @@ def run_oracle(tool, row_args, workdir, positional=(), tagged=(), lists=()):
     # `gatk <Tool> <args>`: the tool name is the first token, which is the shape the bit-identity
     # claim is defined against, and the wrapper is what fixes the parser to Barclay.
     trust = f" {TRUST}" if SERVER else ""
-    command = f'{ENVIRONMENT if environment(tool) else ""}rm -rf /work/out/* && mkdir -p /work/tmp /work/tmp2 /work/out && {copies}java {JAVA_OPENS}{trust} -cp "$ORACLE_CP" org.broadinstitute.hellbender.Main {tool} {cli}; rc=$?; chmod -R a+rwX /work/out; exit $rc'
+    command = f'{ENVIRONMENT if environment(tool) else ""}rm -rf /work/out/* && mkdir -p /work/tmp /work/tmp2 /work/out && {setup}{copies}java {JAVA_OPENS}{trust} -cp "$ORACLE_CP" org.broadinstitute.hellbender.Main {tool} {cli}; rc=$?; chmod -R a+rwX /work/out; exit $rc'
     image = [IMAGE, command]
     if past_the_interpreter(tool):
         image = [
-            "-e", f"ORACLE_CP={BROAD['classpath']}", "-e", f"NPY_DISABLE_CPU_FEATURES={NUMPY_WITHOUT_AVX512}",
+            "-e", f"ORACLE_CP={BROAD['classpath']}",
+            "-e", f"NPY_DISABLE_CPU_FEATURES={NUMPY_WITHOUT_AVX512}",
             "--entrypoint", "sh", BROAD["image"], "-c", command,
         ]
     result = subprocess.run(
         [
-            "docker", "run", "--rm", "--platform", PLATFORM,
+            *DOCKER_RUN,
             "-v", f"{fixtures_of(workdir)}:/work/fixtures:ro",
             "-v", f"{out_dir}:/work/out",
             *frozen_environment(environment(tool), fixtures_of(workdir)),
@@ -363,7 +388,9 @@ def run_oracle(tool, row_args, workdir, positional=(), tagged=(), lists=()):
     )
     return (
         result.returncode,
-        with_stdout(read_output(out_dir, row_args), result.stdout + stderr_answer(tool, result.stderr)),
+        with_stdout(
+            read_output(out_dir, row_args), result.stdout + stderr_answer(tool, result.stderr)
+        ),
         first_error(result.stderr or result.stdout),
     )
 
@@ -381,7 +408,9 @@ def read_output(out_dir, row_args=()):
         return ""
     fragments = genomicsdb_names(produced, out_dir)
     # A fragment's name is a random uuid, so the order is the stable name's, not the file's.
-    produced.sort(key=lambda p: Path(fragments[p][1]) if p in fragments else p.relative_to(out_dir))
+    produced.sort(
+        key=lambda p: Path(fragments[p][1]) if p in fragments else p.relative_to(out_dir)
+    )
     parts = []
     for path in produced:
         raw = path.read_bytes()
@@ -406,12 +435,31 @@ def read_output(out_dir, row_args=()):
             masked = tribble_index_masked(raw)
             if masked is not None:
                 digest = hashlib.sha256(masked).hexdigest()
-                parts.append(f"{name}: TRIBBLE INDEX sha256={digest} bytes={len(raw)} (mtime masked)")
+                parts.append(
+                    f"{name}: TRIBBLE INDEX sha256={digest} bytes={len(raw)} (mtime masked)"
+                )
                 continue
         if name.endswith((".data.rds", ".ggplot.rds", ".af_combined.png")):
             # What the rewritten plot scripts add (#807), which the reference does not write: the
             # exports, whose numbers suite `r-plots` measures against the reference's own traced
-            # ones, and AlleleFrequencyQC's combined figure. The same list as r_plots_end_to_end.rs.
+            # ones, and AlleleFrequencyQC's combined figure. The same list as
+            # r_plots_end_to_end.rs.
+            continue
+        if name.endswith((".vcf.gz", ".vcf.bgz")) and raw[:2] == b"\x1f\x8b":
+            # A block compressed VCF whose header holds the run's wall clock: its blocks cannot be
+            # compared, so the text is, with the date masked. One without a date stays binary.
+            text = gzip.decompress(raw).decode("utf-8", "replace")
+            if COMMAND_LINE_DATE.search(text):
+                digest = hashlib.sha256(without_start_time(text).encode()).hexdigest()
+                parts.append(f"{name}: BGZF TEXT sha256={digest} (command line date masked)")
+                continue
+        indexed = path.with_name(path.name.removesuffix(".tbi"))
+        if name.endswith(".tbi") and dated_bgzf(indexed):
+            # Its virtual offsets follow the compressed size of the dated blocks and the date's
+            # width, so each is compared as the uncompressed position less the date's length.
+            canonical = tabix_canonical(gzip.decompress(raw), *bgzf_positions(indexed.read_bytes()))
+            digest = hashlib.sha256(canonical.encode()).hexdigest()
+            parts.append(f"{name}: TABIX sha256={digest} (offsets as positions, dates taken out)")
             continue
         if name.endswith(".png"):
             parts.append(f"{name}: {png_shape(raw)}")
@@ -420,13 +468,18 @@ def read_output(out_dir, row_args=()):
             # The masked length: the script's random digits are not always the same count.
             masked = scorer_masked(raw)
             digest = hashlib.sha256(masked).hexdigest()
-            parts.append(f"{name}: SCORER sha256={digest} bytes={len(masked)} (frames and the script's digits masked)")
+            parts.append(
+                f"{name}: SCORER sha256={digest} bytes={len(masked)} "
+                "(frames and the script's digits masked)"
+            )
             continue
         if name.endswith(".img"):
             masked = bwa_image_masked(raw)
             if masked is not None:
                 digest = hashlib.sha256(masked).hexdigest()
-                parts.append(f"{name}: BWA IMAGE sha256={digest} bytes={len(raw)} (addresses masked)")
+                parts.append(
+                    f"{name}: BWA IMAGE sha256={digest} bytes={len(raw)} (addresses masked)"
+                )
                 continue
         try:
             text = without_start_time(raw.decode("utf-8"))
@@ -470,14 +523,23 @@ def genomicsdb_names(produced, out_dir):
             for index, fragment in enumerate(fragments):
                 for path in produced:
                     if path.parent == fragment:
-                        stable = path.relative_to(out_dir).as_posix().replace(fragment.name, f"fragment-{index}")
+                        stable = path.relative_to(out_dir).as_posix().replace(
+                            fragment.name, f"fragment-{index}"
+                        )
                         found[path] = (found[path][0], stable)
             metas = sorted(
-                (p for p in produced if p.parent == array / "genomicsdb_meta_dir" and p.name.startswith("genomicsdb_meta_")),
+                (
+                    p
+                    for p in produced
+                    if p.parent == array / "genomicsdb_meta_dir"
+                    and p.name.startswith("genomicsdb_meta_")
+                ),
                 key=lambda p: p.read_bytes(),
             )
             for index, path in enumerate(metas):
-                stable = path.relative_to(out_dir).as_posix().replace(path.name, f"genomicsdb_meta_{index}.json")
+                stable = path.relative_to(out_dir).as_posix().replace(
+                    path.name, f"genomicsdb_meta_{index}.json"
+                )
                 found[path] = (found[path][0], stable)
     return found
 
@@ -554,6 +616,7 @@ def traversals_unordered(raw):
         flip = {"+": "-", "-": "+"}
 
         def canonical(line):
+            """The lesser of an `O` line's two spellings, forwards and read backwards."""
             steps = line[len("O\t*\t"):].split(" ")
             reverse = [step[:-1] + flip[step[-1]] for step in reversed(steps)]
             return "O\t*\t" + min(" ".join(steps), " ".join(reverse))
@@ -576,7 +639,75 @@ def traversals_unordered(raw):
     return "UNORDERED " + "\n".join(sorted(records))
 
 
+def dated_bgzf(path):
+    """Whether `path` is a block compressed VCF whose header carries a `##GATKCommandLine` date."""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return False
+    return raw[:2] == b"\x1f\x8b" and bool(
+        COMMAND_LINE_DATE.search(gzip.decompress(raw).decode("utf-8", "replace"))
+    )
+
+
+def bgzf_positions(raw):
+    """Each BGZF block's compressed offset, mapped to the uncompressed position it starts at, and
+    the end of the file mapped to the total; and the uncompressed text."""
+    starts, offset, position = {}, 0, 0
+    while offset + 18 <= len(raw) and raw[offset : offset + 2] == b"\x1f\x8b":
+        starts[offset] = position
+        # BSIZE, the block's size minus one, is the BC extra subfield's value; ISIZE ends the
+        # block (SAM spec 4.1).
+        end = offset + int.from_bytes(raw[offset + 16 : offset + 18], "little") + 1
+        position += int.from_bytes(raw[end - 4 : end], "little")
+        offset = end
+    starts[offset] = position
+    return starts, gzip.decompress(raw)
+
+
+def tabix_canonical(index, starts, text):
+    """A tabix index (decompressed) as text, every virtual offset as an uncompressed position.
+
+    The date in a `##GATKCommandLine` changes the compressed size of the blocks and, being
+    `November 24, 2026 at 9:18:21 PM UTC` wide or one wider, the uncompressed positions after it;
+    so a position counts the bytes before it minus the date's own. The layout is htsjdk's
+    `TabixIndex.write`: eight ints and the names, then per contig the bins (number, chunk count,
+    chunk begin/end pairs) and the linear index. An offset into no block start keeps its raw
+    address after `?`, so a stray one still differs."""
+    dates = [(m.end(2), m.end(2) - m.start(2)) for m in COMMAND_LINE_DATE_BYTES.finditer(text)]
+
+    def voffset(value):
+        block, within = value >> 16, value & 0xFFFF
+        if block not in starts:
+            return f"?{block}:{within}"
+        position = starts[block] + within
+        return str(position - sum(length for end, length in dates if end <= position))
+
+    def ints(at, count, width=4):
+        return [int.from_bytes(index[at + i * width : at + (i + 1) * width], "little", signed=True)
+                for i in range(count)], at + count * width
+
+    header, at = ints(0, 9)
+    lines = [f"header {header} names {index[at : at + header[8]]!r}"]
+    at += header[8]
+    for contig in range(header[1]):
+        (bins,), at = ints(at, 1)
+        for _ in range(bins):
+            (bin_number, chunks), at = ints(at, 2)
+            pairs, at = ints(at, 2 * chunks, 8)
+            lines.append(f"{contig} bin {bin_number} " + " ".join(voffset(v) for v in pairs))
+        (intervals,), at = ints(at, 1)
+        linear, at = ints(at, intervals, 8)
+        lines.append(f"{contig} linear " + " ".join(voffset(v) for v in linear))
+    lines.append(f"trailing {index[at:]!r}")
+    return "\n".join(lines)
+
+
 STARTED_ON = re.compile(r"^# Started on: .*$", re.MULTILINE)
+# `##GATKCommandLine=<...,Date="<now>">`, which every VCF written with its command line carries.
+COMMAND_LINE_DATE = re.compile(r'^(##GATKCommandLine=<.*?Date=")[^"]*(")', re.MULTILINE)
+# The same, on bytes, with the date itself as group 2 so its span can be measured.
+COMMAND_LINE_DATE_BYTES = re.compile(rb'^(##GATKCommandLine=<.*?Date=")([^"]*)"', re.MULTILINE)
 # `MafOutputRenderer.writeHeader` stamps the header with `new Date()` through the pattern
 # `yyyymmdd'T'hhmmss`, which is the wall clock again (the `mm` is minutes, not the month).
 MAF_DATE = re.compile(r"^(##  Funcotator \S+ \| Date )\d{8}T\d{6}( \| )", re.MULTILINE)
@@ -652,7 +783,11 @@ def png_shape(raw):
     width, height = int.from_bytes(raw[16:20], "big"), int.from_bytes(raw[20:24], "big")
     at, density = raw.find(b"pHYs"), "no pHYs"
     if at > 0:
-        x, y, unit = int.from_bytes(raw[at + 4 : at + 8], "big"), int.from_bytes(raw[at + 8 : at + 12], "big"), raw[at + 12]
+        x, y, unit = (
+            int.from_bytes(raw[at + 4 : at + 8], "big"),
+            int.from_bytes(raw[at + 8 : at + 12], "big"),
+            raw[at + 12],
+        )
         density = f"{x}x{y} per {'metre' if unit == 1 else 'unit'}"
     return f"PNG {width}x{height}, {density}"
 
@@ -671,23 +806,50 @@ def scorer_masked(raw):
         at += 9 + length
     out += raw[at:]
     return re.sub(
-        rb"\x8c.(/[ -~]*?/isolation-forest\.)\d+(\.py)", lambda m: b"\x8c?" + m[1] + b"N" + m[2], bytes(out), count=1, flags=re.S
+        rb"\x8c.(/[ -~]*?/isolation-forest\.)\d+(\.py)",
+        lambda m: b"\x8c?" + m[1] + b"N" + m[2],
+        bytes(out),
+        count=1,
+        flags=re.S,
     )
 
 
 def past_the_interpreter(tool):
-    """The interpreter a tool's reference runs past in the Broad's image, "python" or "Rscript",
-    per tool under `$past_the_interpreter`; None where it runs in the pinned image."""
+    """The interpreter a tool's reference runs past in the Broad's image.
+
+    That is "python" or "Rscript", per tool under `$past_the_interpreter`; None where it runs in
+    the pinned image, which is every tool when PAST_THE_INTERPRETER is off.
+    """
     path = REPO / "tools" / "coverage" / "fixtures.json"
     if not PAST_THE_INTERPRETER or not path.exists():
         return None
-    return json.loads(path.read_text()).get("per_tool", {}).get(tool, {}).get("$past_the_interpreter")
+    return (
+        json.loads(path.read_text()).get("per_tool", {}).get(tool, {})
+        .get("$past_the_interpreter")
+    )
+
+
+def check_platform(tool):
+    """Refuse a tool under `$past_the_interpreter` on a platform the Broad's image does not have.
+
+    That image is published for linux/amd64 alone, a python tool's port runs inside it through the
+    pinned image's x86-64 loader, and PORT_WITH_R is built on the amd64 oracle: those tools run on
+    the default image and platform, with an amd64 port binary, or not at all.
+    """
+    if past_the_interpreter(tool) and PLATFORM != BROAD["platform"]:
+        raise SystemExit(
+            f"{tool} runs past the interpreter in the Broad's image, which is {BROAD['platform']} only; "
+            f"run it without GATK_RS_ORACLE_IMAGE and GATK_RS_ORACLE_PLATFORM, on an amd64 port binary"
+        )
 
 
 def build_port_with_r():
     """PORT_WITH_R, from tools/coverage/port-with-r; docker's cache makes a second build free."""
     result = subprocess.run(
-        ["docker", "build", "--platform", PLATFORM, "-t", PORT_WITH_R, str(REPO / "tools" / "coverage" / "port-with-r")],
+        [
+            "docker", "build", "--platform", PLATFORM, "-t", PORT_WITH_R,
+            str(REPO / "tools" / "coverage" / "port-with-r"),
+        ],
         capture_output=True,
         text=True,
     )
@@ -701,7 +863,10 @@ def htsget_files(tool):
     path = REPO / "tools" / "coverage" / "fixtures.json"
     if not path.exists():
         return []
-    return json.loads(path.read_text()).get("per_tool", {}).get(tool, {}).get("$htsget_server", [])
+    return (
+        json.loads(path.read_text()).get("per_tool", {}).get(tool, {})
+        .get("$htsget_server", [])
+    )
 
 
 def start_htsget(files, workdir):
@@ -728,24 +893,31 @@ def start_htsget(files, workdir):
     copies = []
     for name in files:
         index = f"{name.removesuffix('.bam')}.bai" if name.endswith(".bam") else f"{name}.tbi"
-        copies.append(f"cp /work/fixtures/{name} data/ && cp /work/fixtures/{index} data/{name}.{index.rsplit('.', 1)[1]}")
+        copies.append(
+            f"cp /work/fixtures/{name} data/ && cp /work/fixtures/{index} "
+            f"data/{name}.{index.rsplit('.', 1)[1]}"
+        )
     prepare = (
-        "openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 2 -subj /CN=htsget "
+        "openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 2 "
+        "-subj /CN=htsget "
         "-addext subjectAltName=DNS:htsget -addext basicConstraints=critical,CA:FALSE "
-        "&& keytool -importcert -noprompt -alias htsget -file cert.pem -keystore trust.p12 "
+        f"&& keytool {LAUNCHER_MEMORY} -importcert -noprompt -alias htsget -file cert.pem -keystore trust.p12 "
         f"-storetype PKCS12 -storepass changeit && {' && '.join(copies)} && chmod -R a+rX /work/htsget"
     )
     network = f"{workdir.name}-htsget"
-    SERVER = ["--network", network, "-v", f"{served}:/work/htsget:ro", "-e", "SSL_CERT_FILE=/work/htsget/cert.pem"]
+    SERVER = [
+        "--network", network, "-v", f"{served}:/work/htsget:ro",
+        "-e", "SSL_CERT_FILE=/work/htsget/cert.pem",
+    ]
     steps = [
-        ["docker", "run", "--rm", "--platform", PLATFORM, "-v", f"{fixtures_of(workdir)}:/work/fixtures:ro",
+        [*DOCKER_RUN, "-v", f"{fixtures_of(workdir)}:/work/fixtures:ro",
          "-v", f"{served}:/work/htsget", "-w", "/work/htsget", IMAGE, prepare],
         ["docker", "network", "create", network],
-        ["docker", "run", "-d", "--name", network, "--network", network, "--network-alias", "htsget",
+        ["docker", "run", "-d", "--memory", DOCKER_MEMORY, "--name", network, "--network", network, "--network-alias", "htsget",
          "--platform", HTSGET["platform"], "-v", f"{served}:/work/htsget:ro", "-w", "/work/htsget",
          HTSGET["image"], "htsget-axum", "--config", "config.toml"],
         # Up once its ticket server answers over TLS.
-        ["docker", "run", "--rm", "--platform", PLATFORM, "--network", network, "-v", f"{served}:/work/htsget:ro",
+        [*DOCKER_RUN, "--network", network, "-v", f"{served}:/work/htsget:ro",
          IMAGE, "curl -sf --retry 30 --retry-delay 1 --retry-all-errors --cacert /work/htsget/cert.pem "
          "-o /dev/null https://htsget:8080/reads/service-info"],
     ]
@@ -776,7 +948,7 @@ def port_glibc(workdir):
         glibc.mkdir(exist_ok=True)
         libraries = " ".join(f"/usr/lib/x86_64-linux-gnu/{name}" for name in ("libc.so.6", "libm.so.6", "libgcc_s.so.1"))
         result = subprocess.run(
-            ["docker", "run", "--rm", "--platform", PLATFORM, "-v", f"{glibc}:/out", IMAGE,
+            [*DOCKER_RUN, "-v", f"{glibc}:/out", IMAGE,
              f"cp -L /lib64/ld-linux-x86-64.so.2 {libraries} /out/ && chmod -R a+rX /out"],
             capture_output=True,
             text=True,
@@ -842,10 +1014,14 @@ def hdf5_members(path):
         import h5py
     except ImportError:
         raw = path.read_bytes()
-        return f"BINARY sha256={hashlib.sha256(raw).hexdigest()} bytes={len(raw)} (no h5py to read it)"
+        return (
+            f"BINARY sha256={hashlib.sha256(raw).hexdigest()} bytes={len(raw)} "
+            "(no h5py to read it)"
+        )
     rendered = []
 
     def visit(name, obj):
+        """Add one group or dataset of the file to `rendered`, as the comparison sees it."""
         if isinstance(obj, h5py.Group):
             rendered.append(f"[{name}/]")
             return
@@ -856,7 +1032,10 @@ def hdf5_members(path):
             return
         data = obj[()]
         if obj.dtype.kind in ("S", "O", "U"):
-            values = [v.decode("utf-8") if isinstance(v, bytes) else str(v) for v in data.ravel().tolist()]
+            values = [
+                v.decode("utf-8") if isinstance(v, bytes) else str(v)
+                for v in data.ravel().tolist()
+            ]
             rendered.append(f"[{name}: string {list(obj.shape)} {values}]")
         else:
             values = [repr(v) for v in data.ravel().tolist()]
@@ -867,14 +1046,17 @@ def hdf5_members(path):
             handle.visititems(visit)
     except OSError as error:
         raw = path.read_bytes()
-        return f"BINARY sha256={hashlib.sha256(raw).hexdigest()} bytes={len(raw)} (not HDF5: {error})"
+        return (
+            f"BINARY sha256={hashlib.sha256(raw).hexdigest()} bytes={len(raw)} "
+            f"(not HDF5: {error})"
+        )
     return "HDF5 " + " ".join(sorted(rendered))
 
 
 # A read-count panel of normals' decomposition: the singular values, and the eigensample vectors in
 # their chunked matrix. What decides them is Spark's solver: the panel's Gramian is summed in an
-# order the cluster picks, its trailing eigenvalues are rounding noise, and whether their roots clear
-# `1e-9` times the first moves from run to run of ONE image (8, 6 and 7 on one fixture, see
+# order the cluster picks, its trailing eigenvalues are rounding noise, and whether their roots
+# clear `1e-9` times the first moves from run to run of ONE image (8, 6 and 7 on one fixture, see
 # docs/a-rank-is-not-a-byte.md). An eigenvector's sign is the solver's choice too. So their values,
 # the count of them and the chunks that count shapes are not compared; that they were written is,
 # because the branch that writes them (more than one panel sample, more than zero eigensamples
@@ -922,7 +1104,7 @@ def histogram_columns_sorted(text):
 
 
 def without_start_time(text):
-    """A metrics file with the one line that is the wall clock taken out, and a MAF's too.
+    """A metrics file with its wall-clock line taken out, and a MAF's and a VCF header's dates.
 
     `CommandLineProgram.getMetricsFile` heads every metrics file with the command line and then
     `# Started on: <now>`, so two runs of the reference already differ there. The line is kept and
@@ -930,6 +1112,7 @@ def without_start_time(text):
     around it is the same; only the time of day is not compared.
     """
     text = STARTED_ON.sub("# Started on: <start time>", text)
+    text = COMMAND_LINE_DATE.sub(r"\g<1><date>\g<2>", text)
     return MAF_DATE.sub(r"\g<1><date>\g<2>", text)
 
 
@@ -957,7 +1140,8 @@ def first_error(text):
 
     The user error is looked for first: a Spark thread stopped by that same refusal can log an
     `InterruptedException` ahead of it, on some runs and not others, and that line is the
-    scheduler's rather than the tool's. `ApplyBQSRSpark` measured 19 of 20 on it in run 40928504522.
+    scheduler's rather than the tool's. `ApplyBQSRSpark` measured 19 of 20 on it in run
+    40928504522.
 
     A Picard tool logs through htsjdk's `Log` instead, whose date sits in the second column:
     `GatherVcfs` catches its own refusal and logs it as `ERROR\t<date>\tGatherVcfs\t...` before
@@ -974,7 +1158,7 @@ def first_error(text):
     return text.strip().split("\n")[-1][:200] if text.strip() else ""
 
 
-def run_port(binary, tool, row_args, workdir, positional=(), tagged=(), lists=()):
+def run_port(binary, tool, row_args, workdir, positional=(), tagged=(), lists=(), setup=""):
     """Run the port binary on the same row, IN THE CONTAINER, at the same paths.
 
     Not on the host, and the reason is the output itself: a Tribble index records the file it was
@@ -984,9 +1168,8 @@ def run_port(binary, tool, row_args, workdir, positional=(), tagged=(), lists=()
     port. Running both sides at the same paths, over the same mounted files, is what makes the
     digests comparable at all.
 
-    The binary therefore has to be a linux/amd64 one, which is what CI builds. A laptop that
-    cannot produce one runs this without `--port` and gets the corpus, which is the half that does
-    not need a port.
+    The binary therefore has to be a linux one of the image's architecture: amd64 on CI, and
+    either one from `build_port_linux.sh`.
     """
     out_dir = workdir / "port"
     out_dir.mkdir(exist_ok=True)
@@ -997,7 +1180,7 @@ def run_port(binary, tool, row_args, workdir, positional=(), tagged=(), lists=()
     cli = " ".join(as_cli(row_args, positional, tagged, lists))
     python = past_the_interpreter(tool) == "python"
     loader = "/work/glibc/ld-linux-x86-64.so.2 --library-path /work/glibc " if python else ""
-    command = f"{ENVIRONMENT if environment(tool) else ''}rm -rf /work/out/* && mkdir -p /work/tmp /work/tmp2 /work/out && {copies}{loader}/work/port-binary/{binary.name} {tool} {cli}"
+    command = f"{ENVIRONMENT if environment(tool) else ''}rm -rf /work/out/* && mkdir -p /work/tmp /work/tmp2 /work/out && {setup}{copies}{loader}/work/port-binary/{binary.name} {tool} {cli}"
     broad, image = [], [PORT_WITH_R if past_the_interpreter(tool) == "Rscript" else IMAGE, command]
     if python:
         broad = [
@@ -1007,7 +1190,7 @@ def run_port(binary, tool, row_args, workdir, positional=(), tagged=(), lists=()
         image = [BROAD["image"], "-c", command]
     result = subprocess.run(
         [
-            "docker", "run", "--rm", "--platform", PLATFORM,
+            *DOCKER_RUN,
             "-v", f"{fixtures_of(workdir)}:/work/fixtures:ro",
             "-v", f"{out_dir}:/work/out",
             "-v", f"{binary.parent}:/work/port-binary:ro",
@@ -1021,7 +1204,9 @@ def run_port(binary, tool, row_args, workdir, positional=(), tagged=(), lists=()
     )
     return (
         result.returncode,
-        with_stdout(read_output(out_dir, row_args), result.stdout + stderr_answer(tool, result.stderr)),
+        with_stdout(
+            read_output(out_dir, row_args), result.stdout + stderr_answer(tool, result.stderr)
+        ),
         first_error(result.stderr or result.stdout),
     )
 
@@ -1072,10 +1257,16 @@ def outcome(code, text, error, keep_output=False):
 
 
 def escape(text):
+    """Backslash-escape backslashes, tabs and newlines, so a value fits one corpus field."""
     return text.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n")
 
 
 def main(argv):
+    """Run one tool's array, against the oracle and with `--port` against the port too.
+
+    Exits with a message when the tool has no array; otherwise returns what `run_rows` returns,
+    after the htsget server is stopped and the root-owned outputs are removed.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tool", required=True)
     parser.add_argument("--t", type=int, default=2)
@@ -1085,14 +1276,23 @@ def main(argv):
         "--fixtures-dir",
         help="a corpus MakeFixtures.java already built, to run against instead of building one",
     )
+    parser.add_argument(
+        "--array",
+        help="run this array file instead of the tool's t-wise one; a one-argument-at-a-time "
+        "sweep (oat.py) is expanded from its base first",
+    )
     options = parser.parse_args(argv)
     global FIXTURES_DIR
     FIXTURES_DIR = options.fixtures_dir
 
-    array_path = array_file(options.tool, options.t)
+    array_path = Path(options.array) if options.array else array_file(options.tool, options.t)
     if array_path is None:
         raise SystemExit(f"no array for {options.tool}; generate it with covering.py")
     array = json.loads(array_path.read_text())
+    if "base" in array:
+        import oat
+
+        array = oat.expanded(array)
     held = array.get("excluded", [])
 
     # `ignore_cleanup_errors` is not enough on its own and is kept for the rest: what a tool whose
@@ -1122,7 +1322,7 @@ def empty_output_in_container(workdir):
             continue
         subprocess.run(
             [
-                "docker", "run", "--rm", "--platform", PLATFORM,
+                *DOCKER_RUN,
                 "-v", f"{directory}:/work/out",
                 "-w", "/work", IMAGE, "rm -rf /work/out/*",
             ],
@@ -1134,10 +1334,10 @@ def empty_output_in_container(workdir):
 def positional_values(tool):
     """The `$positional` fixture values for a tool, which every row carries unchanged.
 
-    They are not part of the array: an assignment there is `--name=value`, and a positional argument
-    has no name. Holding them per tool is the same bargain a held-at fixture makes -- the values are
-    present on every row rather than covered against each other -- and it is the only way a tool
-    whose inputs are positional can be run at all.
+    They are not part of the array: an assignment there is `--name=value`, and a positional
+    argument has no name. Holding them per tool is the same bargain a held-at fixture makes -- the
+    values are present on every row rather than covered against each other -- and it is the only
+    way a tool whose inputs are positional can be run at all.
     """
     path = REPO / "tools" / "coverage" / "fixtures.json"
     if not path.exists():
@@ -1147,8 +1347,9 @@ def positional_values(tool):
 
 
 def output_on_failure(tool):
-    """Whether a failed row's output files are part of its answer, per tool under
-    `$output_on_failure`.
+    """Whether a failed row's output files are part of its answer, per tool.
+
+    The tool says so under `$output_on_failure`.
 
     `AlleleFrequencyQC` writes its metrics and only then runs an R script, which the image cannot,
     so EVERY row it accepts ends on a user error. Comparing the error alone would count twenty rows
@@ -1179,8 +1380,8 @@ def array_file(tool, t):
     """The tool's array, its name matched exactly.
 
     Picard's arrays sit under `arrays/picard/`: its `UpdateVcfSequenceDictionary` and GATK's
-    `UpdateVCFSequenceDictionary` differ only by case, which a case-insensitive checkout cannot hold
-    in one folder, and `Path.exists` there would answer for either.
+    `UpdateVCFSequenceDictionary` differ only by case, which a case-insensitive checkout cannot
+    hold in one folder, and `Path.exists` there would answer for either.
     """
     name = f"{tool}.t{t}.json"
     for folder in (ARRAYS, ARRAYS / "picard"):
@@ -1197,11 +1398,7 @@ def writable_copies(tool, row_args):
     refusal. Each such value is copied into the container's own `/work/tmp` first, which is not an
     output, and the row names the copy. Returns the shell prefix and the rewritten assignments.
     """
-    path = REPO / "tools" / "coverage" / "fixtures.json"
-    names = (
-        json.loads(path.read_text()).get("per_tool", {}).get(tool, {}).get("$writable", [])
-        if path.exists() else []
-    )
+    names = writable_arguments(tool)
     prefix, rewritten = "", []
     for pair in row_args:
         name, _, value = pair.partition("=")
@@ -1211,6 +1408,14 @@ def writable_copies(tool, row_args):
             pair = f"{name}={copy}"
         rewritten.append(pair)
     return prefix, rewritten
+
+
+def writable_arguments(tool):
+    """The arguments `writable_copies` copies before a row runs, per tool under `$writable`."""
+    path = REPO / "tools" / "coverage" / "fixtures.json"
+    if not path.exists():
+        return ()
+    return tuple(json.loads(path.read_text()).get("per_tool", {}).get(tool, {}).get("$writable", []))
 
 
 def list_arguments(tool):
@@ -1237,6 +1442,7 @@ def run_rows(options, array, held, workdir):
     lists = list_arguments(options.tool)
     outputs = set()
     if True:  # keeps the body's indentation while it lives in its own function
+        check_platform(options.tool)
         if FIXTURES_DIR is None:
             build_fixtures(workdir)
         if past_the_interpreter(options.tool) == "python":

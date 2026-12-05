@@ -65,21 +65,33 @@ pub fn codec_of(head: &[u8], file_name: &str) -> Option<Codec> {
     }
 }
 
+/// `BEDCodec.canDecode`: `IOUtil.hasBlockCompressedExtension` stripped, then `.bed` ignoring case.
+fn is_bed_name(file_name: &str) -> bool {
+    let lower = file_name.to_lowercase();
+    let stripped = [".gz", ".gzip", ".bgz", ".bgzf"]
+        .iter()
+        .find_map(|extension| lower.strip_suffix(extension))
+        .unwrap_or(&lower);
+    stripped.ends_with(".bed")
+}
+
 fn codec_by_name(file_name: &str) -> Option<Codec> {
     let stripped = file_name
         .strip_suffix(".gz")
         .or_else(|| file_name.strip_suffix(".bgz"))
         .unwrap_or(file_name);
-    if stripped.ends_with(".vcf") {
+    // `BCF2Codec`'s records are the ones the port reads a BCF into and renders as VCF text, so
+    // its features are the VCF codec's; only an index of the file needs its own offsets.
+    if stripped.ends_with(".vcf") || file_name.ends_with(".bcf") {
         Some(Codec::Vcf)
-    } else if stripped.ends_with(".bed") {
+    } else if is_bed_name(file_name) {
         Some(Codec::Bed)
     } else {
         None
     }
 }
 
-/// The magic line's length of the file's text, decompressed when it is block compressed.
+/// The magic line's length of the file's text, decompressed when it is gzip or block compressed.
 fn file_head(path: &str) -> Option<Vec<u8>> {
     use std::io::{BufRead, BufReader, Read};
     let mut file = BufReader::new(std::fs::File::open(path).ok()?);
@@ -87,7 +99,10 @@ fn file_head(path: &str) -> Option<Vec<u8>> {
     let limit = VCF4_MAGIC_HEADER.len() as u64;
     let mut head = Vec::new();
     if compressed {
-        htsjdk_bgzf::read::BgzfReader::new(file)
+        // `canDecodeFile` tries a plain stream, then a `GZIPInputStream`, then a
+        // `BlockCompressedInputStream`. The gzip stream reads through every member, an empty first
+        // BGZF block included, and BGZF is gzip, so a multi-member gzip decoder answers all three.
+        flate2::read::MultiGzDecoder::new(file)
             .take(limit)
             .read_to_end(&mut head)
             .ok()?;
@@ -112,16 +127,22 @@ pub fn features(text: &str, codec: Codec) -> Vec<(Feature, i64)> {
     found
 }
 
-/// The feature one line holds, or none for a line the codec skips.
+/// The feature one line of the file holds, or `None` for a line `decodeLoc` skips.
 pub fn feature_of_line(line: &str, codec: Codec) -> Option<Feature> {
     let trimmed = line.trim_end_matches(['\n', '\r']);
     if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("track") {
         return None;
     }
-    let columns: Vec<&str> = trimmed.split('\t').collect();
+    // The first eight columns are all either codec reads, so the rest are never split.
+    let mut columns: [&str; 8] = [""; 8];
+    let mut count = 0;
+    for column in trimmed.split('\t').take(8) {
+        columns[count] = column;
+        count += 1;
+    }
     match codec {
         Codec::Vcf => {
-            if columns.len() < 8 {
+            if count < 8 {
                 return None;
             }
             let start: i32 = columns[1].parse().ok()?;
@@ -134,7 +155,7 @@ pub fn feature_of_line(line: &str, codec: Codec) -> Option<Feature> {
             })
         }
         Codec::Bed => {
-            if columns.len() < 3 {
+            if count < 3 {
                 return None;
             }
             let start: i32 = columns[1].parse().ok()?;
@@ -150,7 +171,60 @@ pub fn feature_of_line(line: &str, codec: Codec) -> Option<Feature> {
 }
 
 fn end_attribute(info: &str) -> Option<i32> {
-    info.split(';')
-        .find_map(|field| field.strip_prefix("END="))
-        .and_then(|value| value.parse().ok())
+    // The first field that is `END=`, found without splitting every field of a long INFO.
+    let mut from = 0;
+    let field = loop {
+        let at = from + info[from..].find("END=")?;
+        if at == 0 || info.as_bytes()[at - 1] == b';' {
+            break &info[at + 4..];
+        }
+        from = at + 4;
+    };
+    field.split(';').next()?.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn end_is_the_first_field_named_end() {
+        assert_eq!(end_attribute("END=10"), Some(10));
+        assert_eq!(end_attribute("AC=1;END=20;DP=3"), Some(20));
+        assert_eq!(end_attribute("XEND=5;END=7"), Some(7));
+        assert_eq!(end_attribute("XEND=5"), None);
+        assert_eq!(end_attribute("END=x;END=7"), None);
+        assert_eq!(end_attribute("."), None);
+    }
+
+    /// A `.vcf.gz` whose first BGZF block is empty: the GZIPInputStream `canDecodeFile` tries reads
+    /// through it to the magic line, where `BlockCompressedInputStream.read` answers the end.
+    #[test]
+    fn the_magic_line_is_found_past_a_leading_empty_block() {
+        use std::io::Write;
+        let mut writer = htsjdk_bgzf::BgzfWriter::new(Vec::new());
+        writer.write_all(b"##fileformat=VCFv4.2\n").unwrap();
+        let mut bytes = htsjdk_bgzf::EMPTY_GZIP_BLOCK.to_vec();
+        bytes.extend(writer.into_inner().unwrap());
+        let directory = tempfile::tempdir().unwrap();
+        // Named so that only the bytes can say it is a VCF.
+        let path = directory.path().join("sites.recal");
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(codec_for(path.to_str().unwrap()), Some(Codec::Vcf));
+    }
+
+    /// `canDecodeFile` tries a plain `GZIPInputStream` as well as BGZF, and `BEDCodec` reads the
+    /// name past a block-compressed extension without its case.
+    #[test]
+    fn a_gzip_stream_with_the_magic_line_is_a_vcf_and_a_bed_is_one_by_name() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("calls.recal");
+        let file = std::fs::File::create(&path).unwrap();
+        let mut gzip = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+        gzip.write_all(b"##fileformat=VCFv4.2\n").unwrap();
+        gzip.finish().unwrap();
+        assert_eq!(codec_for(path.to_str().unwrap()), Some(Codec::Vcf));
+        assert_eq!(codec_for("/no/such/notes.BED.gzip"), Some(Codec::Bed));
+    }
 }

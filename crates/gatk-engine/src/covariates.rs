@@ -38,9 +38,7 @@
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 
-use crate::base_utils::{
-    base_index_to_simple_base, simple_base_to_base_index, simple_reverse_complement,
-};
+use crate::base_utils::{base_index_to_simple_base, simple_base_to_base_index, simple_complement};
 use crate::clipping::{clip_low_qual_ends, ClipError, ClippingRepresentation};
 use crate::read;
 use crate::read_group;
@@ -188,12 +186,16 @@ impl CovariateError {
 
 /// `PerReadCovariateMatrix`: the keys of one read, indexed by event type, position and covariate.
 ///
-/// The reference's shape is `int[event][position][covariate]` and so is this one. See the module
-/// note for why the key cache is not ported.
+/// The reference's shape is `int[event][position][covariate]` and so is this one's indexing, laid
+/// out in one buffer: three nested vectors were one allocation per event and position, 450 per
+/// 150-base read, most of the counting pass's allocator time. See the module note for why the
+/// key cache is not ported.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PerReadCovariateMatrix {
-    /// `[event][position][covariate]`.
-    covariates: Vec<Vec<Vec<i32>>>,
+    /// `[event][position][covariate]`, row-major.
+    covariates: Vec<i32>,
+    read_length: usize,
+    number_of_covariates: usize,
     /// The column `add_covariate` writes into, set by the list before each covariate runs.
     current_covariate_index: usize,
 }
@@ -201,12 +203,22 @@ pub struct PerReadCovariateMatrix {
 impl PerReadCovariateMatrix {
     pub fn new(read_length: usize, number_of_covariates: usize) -> PerReadCovariateMatrix {
         PerReadCovariateMatrix {
-            covariates: vec![
-                vec![vec![0; number_of_covariates]; read_length];
-                EventType::VALUES.len()
-            ],
+            covariates: vec![0; EventType::VALUES.len() * read_length * number_of_covariates],
+            read_length,
+            number_of_covariates,
             current_covariate_index: 0,
         }
+    }
+
+    /// The matrix [`PerReadCovariateMatrix::new`] makes for another read, in this one's allocation.
+    pub fn reset(&mut self, read_length: usize) {
+        self.covariates.clear();
+        self.covariates.resize(
+            EventType::VALUES.len() * read_length * self.number_of_covariates,
+            0,
+        );
+        self.read_length = read_length;
+        self.current_covariate_index = 0;
     }
 
     pub fn set_covariate_index(&mut self, index: usize) {
@@ -216,8 +228,8 @@ impl PerReadCovariateMatrix {
     /// `addCovariate(mismatch, insertion, deletion, readOffset)`.
     ///
     /// The reference performs **no bounds check**, "for performance reasons", and its own comment
-    /// says an offset past the end is an `ArrayIndexOutOfBoundsException`. Indexing a `Vec` in Rust
-    /// panics for the same reason, so the shape of the failure is the same.
+    /// says an offset past the end is an `ArrayIndexOutOfBoundsException`. An offset past the end
+    /// panics here for the same reason, so the shape of the failure is the same.
     pub fn add_covariate(
         &mut self,
         mismatch: i32,
@@ -226,19 +238,37 @@ impl PerReadCovariateMatrix {
         read_offset: usize,
     ) {
         let column = self.current_covariate_index;
-        self.covariates[EventType::BaseSubstitution.ordinal()][read_offset][column] = mismatch;
-        self.covariates[EventType::BaseInsertion.ordinal()][read_offset][column] = insertion;
-        self.covariates[EventType::BaseDeletion.ordinal()][read_offset][column] = deletion;
+        // The nested vectors' bounds check, which the flat index alone would not make: a column
+        // past the row would land in the next position's row.
+        assert!(read_offset < self.read_length && column < self.number_of_covariates);
+        let at = |event: EventType| self.cell(event, read_offset) + column;
+        let (m, i, d) = (
+            at(EventType::BaseSubstitution),
+            at(EventType::BaseInsertion),
+            at(EventType::BaseDeletion),
+        );
+        self.covariates[m] = mismatch;
+        self.covariates[i] = insertion;
+        self.covariates[d] = deletion;
     }
 
     /// `getCovariatesAtOffset(readPosition, errorModel)`.
     pub fn covariates_at_offset(&self, read_position: usize, error_model: EventType) -> &[i32] {
-        &self.covariates[error_model.ordinal()][read_position]
+        assert!(read_position < self.read_length);
+        let start = self.cell(error_model, read_position);
+        &self.covariates[start..start + self.number_of_covariates]
     }
 
-    /// `getMatrixForErrorModel(errorModel)`.
-    pub fn matrix_for_error_model(&self, error_model: EventType) -> &[Vec<i32>] {
-        &self.covariates[error_model.ordinal()]
+    /// `getMatrixForErrorModel(errorModel)`: one row of keys per position.
+    pub fn matrix_for_error_model(&self, error_model: EventType) -> std::slice::Chunks<'_, i32> {
+        let start = self.cell(error_model, 0);
+        let rows = self.read_length * self.number_of_covariates;
+        self.covariates[start..start + rows].chunks(self.number_of_covariates.max(1))
+    }
+
+    /// Where `[event][position][0]` is in the buffer.
+    fn cell(&self, event: EventType, position: usize) -> usize {
+        (event.ordinal() * self.read_length + position) * self.number_of_covariates
     }
 }
 
@@ -321,6 +351,17 @@ impl ReadGroupCovariate {
         self.key_for_read_group(value)
     }
 
+    /// The key [`ReadGroupCovariate::record_values`] writes at every position, and its refusal.
+    pub fn key_for_read(
+        &self,
+        record: &BamRecord,
+        header: &SamHeader,
+    ) -> Result<i32, CovariateError> {
+        let group =
+            read_group::resolve(record, header).ok_or(CovariateError::NoReadGroupInHeader)?;
+        Ok(self.key_for_read_group(&ReadGroupCovariate::read_group_identifier(group)))
+    }
+
     pub fn maximum_key_value(&self) -> i32 {
         self.lookup.len() as i32 - 1
     }
@@ -368,6 +409,13 @@ impl QualityScoreCovariate {
     pub fn maximum_key_value(&self) -> i32 {
         MAX_SAM_QUAL_SCORE
     }
+}
+
+/// The buffers [`ContextCovariate::substitution_keys`] keeps from read to read.
+#[derive(Debug, Default)]
+pub struct ContextScratch {
+    bases: Vec<u8>,
+    contexts: Vec<i32>,
 }
 
 /// `ContextCovariate`: the read's own preceding bases, not the reference's.
@@ -473,18 +521,80 @@ impl ContextCovariate {
         record: &BamRecord,
         header: Option<&SamHeader>,
     ) -> Result<Vec<u8>, CovariateError> {
-        let clipped = clip_low_qual_ends(
-            record,
-            header,
-            self.low_qual_tail,
-            ClippingRepresentation::WriteNs,
-        )
-        .map_err(CovariateError::Clip)?;
-        if read::is_reverse_strand(record) {
-            Ok(simple_reverse_complement(&clipped.read_bases))
+        let mut out = Vec::new();
+        self.stranded_clipped_into(record, header, &mut out)?;
+        Ok(out)
+    }
+
+    /// [`ContextCovariate::stranded_clipped_bytes`] into `out`, which it empties first.
+    fn stranded_clipped_into(
+        &self,
+        record: &BamRecord,
+        header: Option<&SamHeader>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), CovariateError> {
+        out.clear();
+        // Neither end at or below the tail threshold, compared as Java's signed bytes: the clip
+        // has nothing to cut and would hand back a copy of the whole read, of which only the
+        // bases are wanted.
+        let above = |index: usize| {
+            record
+                .base_qualities
+                .get(index)
+                .is_some_and(|&quality| quality as i8 > self.low_qual_tail as i8)
+        };
+        let length = record.read_bases.len();
+        let bases = if length > 0 && above(0) && above(length - 1) {
+            std::borrow::Cow::Borrowed(&record.read_bases[..])
         } else {
-            Ok(clipped.read_bases)
+            std::borrow::Cow::Owned(
+                clip_low_qual_ends(
+                    record,
+                    header,
+                    self.low_qual_tail,
+                    ClippingRepresentation::WriteNs,
+                )
+                .map_err(CovariateError::Clip)?
+                .read_bases,
+            )
+        };
+        if read::is_reverse_strand(record) {
+            out.extend(bases.iter().rev().map(|&base| simple_complement(base)));
+        } else {
+            out.extend_from_slice(&bases);
         }
+        Ok(())
+    }
+
+    /// The mismatch keys [`ContextCovariate::record_values`] writes, by read offset, into `keys`
+    /// (zero where it writes none), and its refusal: a counting pass without the indel tables reads
+    /// no other key.
+    pub fn substitution_keys(
+        &self,
+        record: &BamRecord,
+        header: Option<&SamHeader>,
+        scratch: &mut ContextScratch,
+        keys: &mut Vec<i32>,
+    ) -> Result<(), CovariateError> {
+        let ContextScratch {
+            bases: stranded_clipped_bases,
+            contexts: context_at_each_cycle,
+        } = scratch;
+        self.stranded_clipped_into(record, header, stranded_clipped_bases)?;
+        read_context_into(
+            stranded_clipped_bases,
+            self.mismatches_context_size,
+            self.mismatches_key_mask,
+            context_at_each_cycle,
+        );
+        keys.clear();
+        keys.resize(record.read_bases.len(), 0);
+        let negative_strand = read::is_reverse_strand(record);
+        let length = stranded_clipped_bases.len();
+        for (i, context_key) in context_at_each_cycle.iter().enumerate() {
+            keys[stranded_offset(negative_strand, i, length)] = *context_key;
+        }
+        Ok(())
     }
 
     /// `formatKey`: `None` for -1, which the reference spells as a Java null and never writes to a
@@ -592,8 +702,15 @@ pub fn context_from_key(key: i32) -> Result<String, CovariateError> {
 /// while the bases are ACGT, filling the key from the high bits down. It is not a restart from the
 /// N: it is the same key, assembled from the other end.
 pub fn read_context_at_each_position(bases: &[u8], context_size: i32, mask: i32) -> Vec<i32> {
+    let mut keys = Vec::with_capacity(bases.len());
+    read_context_into(bases, context_size, mask, &mut keys);
+    keys
+}
+
+/// [`read_context_at_each_position`] into `keys`, which it empties first.
+fn read_context_into(bases: &[u8], context_size: i32, mask: i32, keys: &mut Vec<i32>) {
+    keys.clear();
     let read_length = bases.len() as i32;
-    let mut keys: Vec<i32> = Vec::with_capacity(bases.len());
 
     // The first contextSize-1 bases have nothing in front of them.
     let mut i = 1;
@@ -603,7 +720,7 @@ pub fn read_context_at_each_position(bases: &[u8], context_size: i32, mask: i32)
     }
 
     if read_length < context_size {
-        return keys;
+        return;
     }
 
     let new_base_offset = 2 * (context_size - 1) + LENGTH_BITS;
@@ -646,8 +763,6 @@ pub fn read_context_at_each_position(bases: &[u8], context_size: i32, mask: i32)
             keys.push(-1);
         }
     }
-
-    keys
 }
 
 /// `CycleCovariate`: the position in the read, signed, with the sign in the low bit of the key.
@@ -690,6 +805,25 @@ impl CycleCovariate {
         key_from_cycle(cycle, self.maximum_cycle_value)
     }
 
+    /// The substitution keys [`CycleCovariate::record_values`] writes, by read offset, into
+    /// `keys`, and its refusal at the same base: a counting pass without the indel tables reads no
+    /// other key, and an indel key is refused only where the substitution key at the same base is.
+    pub fn substitution_keys(
+        &self,
+        record: &BamRecord,
+        keys: &mut Vec<i32>,
+    ) -> Result<(), CovariateError> {
+        keys.clear();
+        let (first, increment) = first_cycle_and_increment(record);
+        for i in 0..record.read_bases.len() as i32 {
+            keys.push(key_from_cycle(
+                first + i * increment,
+                self.maximum_cycle_value,
+            )?);
+        }
+        Ok(())
+    }
+
     pub fn maximum_key_value(&self) -> i32 {
         (self.maximum_cycle_value << 1) + 1
     }
@@ -707,16 +841,8 @@ pub fn cycle_key(
     indel: bool,
     max_cycle: i32,
 ) -> Result<i32, CovariateError> {
-    let is_neg_strand = read::is_reverse_strand(record);
-    let is_second_in_pair = read::is_paired(record) && read::is_second_of_pair(record);
     let read_length = record.read_bases.len() as i32;
-
-    let read_order_factor = if is_second_in_pair { -1 } else { 1 };
-    let (mut cycle, increment) = if is_neg_strand {
-        (read_length * read_order_factor, -read_order_factor)
-    } else {
-        (read_order_factor, read_order_factor)
-    };
+    let (mut cycle, increment) = first_cycle_and_increment(record);
 
     cycle += base_number * increment;
 
@@ -728,6 +854,21 @@ pub fn cycle_key(
         Ok(-1)
     } else {
         key_from_cycle(cycle, max_cycle)
+    }
+}
+
+/// The cycle of a read's base 0 and how it steps from base to base, which [`cycle_key`] starts
+/// from.
+fn first_cycle_and_increment(record: &BamRecord) -> (i32, i32) {
+    let is_neg_strand = read::is_reverse_strand(record);
+    let is_second_in_pair = read::is_paired(record) && read::is_second_of_pair(record);
+    let read_length = record.read_bases.len() as i32;
+
+    let read_order_factor = if is_second_in_pair { -1 } else { 1 };
+    if is_neg_strand {
+        (read_length * read_order_factor, -read_order_factor)
+    } else {
+        (read_order_factor, read_order_factor)
     }
 }
 

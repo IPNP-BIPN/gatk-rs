@@ -8,7 +8,9 @@
 //!  * **the bgzipped file gives the table the plain one gives**, which is the table the oracle
 //!    corpus checks for the plain VCF;
 //!  * **the sites are actually read**: no sites at all gives another table;
-//!  * **and a bgzipped file with no `.tbi` is refused in GATK's words**, as GATK refuses it.
+//!  * **a bgzipped file with no `.tbi` is refused in GATK's words**, as GATK refuses it, under its
+//!    tag when it has one;
+//!  * **and BGZF under a plain name is refused**: Tribble's reader goes by the name.
 
 use gatk_tools::main_entry::{self, Failure};
 
@@ -145,6 +147,11 @@ fn bgzip(text: &str) -> Vec<u8> {
 
 /// The run's exit status, and its table, or what it printed when it failed.
 fn recalibrate(dir: &std::path::Path, name: &str, sites: &str) -> (i32, String) {
+    recalibrate_as(dir, name, "--known-sites", sites)
+}
+
+/// [`recalibrate`] with the known sites given under `argument`, which may carry a tag.
+fn recalibrate_as(dir: &std::path::Path, name: &str, argument: &str, sites: &str) -> (i32, String) {
     let output = dir.join(format!("{name}.table"));
     let argv: Vec<String> = [
         "BaseRecalibrator",
@@ -152,7 +159,7 @@ fn recalibrate(dir: &std::path::Path, name: &str, sites: &str) -> (i32, String) 
         &dir.join("reference.fasta").to_string_lossy(),
         "-I",
         &dir.join("reads.bam").to_string_lossy(),
-        "--known-sites",
+        argument,
         sites,
         "-O",
         &output.to_string_lossy(),
@@ -208,4 +215,27 @@ fn a_bgzipped_known_sites_file_gives_the_plain_files_table() {
         message.contains("An index is required but was not found for file"),
         "{message}"
     );
+
+    // The oracle's br_tagged: a tagged input is named by its tag.
+    let unindexed = unindexed.to_string_lossy().to_string();
+    let (status, message) = recalibrate_as(&dir, "tagged", "--known-sites:dbsnp", &unindexed);
+    assert_eq!(status, main_entry::exit_status(Failure::User));
+    let expected = format!(
+        "A USER ERROR has occurred: An index is required but was not found for file \
+         dbsnp:{unindexed}. Support for unindexed block-compressed files has been temporarily \
+         disabled. Try running IndexFeatureFile on the input."
+    );
+    assert!(message.lines().any(|line| line == expected), "{message}");
+
+    // The oracle's br_bgzf: BGZF under a plain name is read as it is, and is no VCF header.
+    let misnamed = dir.join("misnamed.vcf");
+    std::fs::write(&misnamed, &compressed).expect("the misnamed sites");
+    let misnamed = misnamed.to_string_lossy().to_string();
+    let (status, message) = recalibrate(&dir, "misnamed", &misnamed);
+    assert_eq!(status, main_entry::exit_status(Failure::Other));
+    let expected = format!(
+        "org.broadinstitute.hellbender.exceptions.GATKException: Error initializing feature \
+         reader for path {misnamed}"
+    );
+    assert!(message.lines().any(|line| line == expected), "{message}");
 }

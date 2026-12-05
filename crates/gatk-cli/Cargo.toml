@@ -11,6 +11,12 @@ repository.workspace = true
 name = "gatk"
 path = "src/main.rs"
 
+[features]
+# mimalloc as the global allocator (see main.rs). Off by default: the binary ships the system
+# allocator (docs/speed/targets.md, entry 7), and `--features mimalloc` builds it with mimalloc to
+# measure against that.
+mimalloc = ["dep:mimalloc"]
+
 [dependencies]
 jmath.workspace = true
 gatk-annotation = { path = "../gatk-annotation" }
@@ -25,6 +31,7 @@ htsjdk-bam.workspace = true
 # The file plumbing under a runner: a block-compressed input is decompressed before the port's own
 # function is handed its text.
 htsjdk-bgzf.workspace = true
+md-5.workspace = true
 # SplitCRAM, which walks a CRAM's containers and writes them back.
 htsjdk-cram.workspace = true
 # The index a VCF WRITER builds on the fly, which is not the one IndexFeatureFile builds from the
@@ -34,6 +41,10 @@ htsjdk-vcf.workspace = true
 # FuncotatorDataSourceDownloader's --validate-integrity.
 sha2.workspace = true
 
+# The local shuffle's blocks, compressed as Spark compresses its shuffle files.
+zstd = "0.13"
+# The allocator of a `--features mimalloc` build (see main.rs); not linked otherwise.
+mimalloc = { version = "0.1.52", default-features = false, optional = true }
 # HtsgetReader's client: the server is always asked over TLS, and its certificate is checked against
 # the machine's own roots, as the JDK checks it against its own.
 ureq = { version = "2", default-features = false, features = ["tls", "native-certs"] }

@@ -1,8 +1,12 @@
 //! Ported from `org.broadinstitute.hellbender.tools.walkers.haplotypecaller`
 //! (`PairHMMLikelihoodCalculationEngine`, `ReadLikelihoodCalculationEngine`'s statics and
-//! defaults, `StandardPairHMMInputScoreImputator`) and `utils.pairhmm.PairHMM.computeLog10Likelihoods`,
-//! GATK 4.6.2.0: every read against every haplotype, the way HaplotypeCaller and Mutect2 score
-//! their reads.
+//! defaults, `StandardPairHMMInputScoreImputator`) and
+//! `utils.pairhmm.PairHMM.computeLog10Likelihoods`, GATK 4.7.0.0 (the four Java files are
+//! unchanged since 4.6.2.0): every read against every haplotype, the way HaplotypeCaller and
+//! Mutect2 score their reads. The partially determined function below follows
+//! `PDPairHMMLikelihoodCalculationEngine`, whose 4.7.0.0 file differs from 4.6.2.0's (its
+//! constructor builds the HMM with `hmmType.makeNewHMM` and can choose the AVX
+//! `VectorLoglessPairPDHMM`); the Java recursion it reaches is [`crate::pd_pair_hmm`]'s.
 //!
 //! Each read is prepared, scored with the Java `LoglessPairHMM` ([`crate::pair_hmm`]), and the
 //! matrix is then normalized and filtered:
@@ -26,16 +30,56 @@
 //! * `findTandemRepeatUnits` counts the repeat that ENDS at the base backwards and the one that
 //!   starts after it forwards, adds them only when the units agree, and otherwise re-counts the
 //!   forward unit backwards over the whole prefix.
+//!
+//! On the second point, the reference's per-read loop sets the flag once and never changes it:
+//!
+//! ```java
+//! final boolean isFirstHaplotype = true;
+//! ```
+//!
+//! (`PairHMM.java:228`), and it is the argument passed as `recacheReadValues`.
+//!
+//! # Which kernel, and why
+//!
+//! The Java `LoglessPairHMM` is the kernel the goldens pin. HaplotypeCaller's `FASTEST_AVAILABLE`
+//! would pick the Intel GKL `VectorLoglessPairHMM`, but in the pinned oracle image both vectorised
+//! flavours raise `HardwareFeatureException` (no `libgomp.so.1`), so every golden taken there is
+//! the scalar Java kernel's answer; the `pair-hmm` suite also shows that `LoglessPairHMM` and
+//! `Log10PairHMM` disagree on all twelve of its pairs, so the choice is not free. The fgkl PairHMM
+//! was rejected for the port (`docs/fgkl-and-lorikeet.md`, issue 1391): its last step is the
+//! platform's log10 and not Java's.
+//!
+//! The `pair-hmm-likelihood-engine` suite (`pair_hmm_likelihood_engine.txt.gz`, 1191 rows) then
+//! pins this file's preparation, normalization and filtering: the `processed` rows the prepared
+//! qualities, the `lk` rows each likelihood's bits, the `pcr` rows (63) every entry of the PCR
+//! cache, and the `repeat` rows `findTandemRepeatUnits`.
+//!
+//! # Reading this file without reading Rust
+//!
+//! - `u8` is an unsigned byte, where Java's `byte` is signed; `value as i8` reinterprets the same
+//!   bits as signed, which is how the quality comparisons stay Java's. `0xff & b` in the reference
+//!   is the opposite move, and the port's `u8` already holds that value.
+//! - `Result<T, LikelihoodEngineError>` is "a value or the reference's exception"; `?` returns
+//!   the error from the enclosing function at once, and `.map_err(...)` wraps it first.
+//! - `Option<T>` is "a value or nothing": `Some(params)` where the reference's `dragstrParams` is
+//!   set, `None` where it is `null`.
+//! - `for (a, x) in v.iter().enumerate()` walks `v` with the index `a`; `zip` walks two lists in
+//!   step.
+//! - `&bases[a..b]` is a view of `bases` from `a` up to `b`, not a copy: the reference's
+//!   `(array, offset, length)` arguments.
 
 use htsjdk_bam::record::BamRecord;
 
 use crate::allele_likelihoods::{AlleleLikelihoods, LikelihoodsError};
 use crate::allele_list::{AlleleList, SampleList};
-use crate::clipping::{hard_clip_soft_clipped_bases, ClipError};
+use crate::clipping::{hard_clip_soft_clipped_bases_cow, ClipError};
 use crate::dragstr::{dragstr_impute, DragstrError, DragstrParams};
 use crate::gpu;
 use crate::haplotype::Haplotype;
-use crate::pair_hmm::{fast_round, reads_likelihoods_given_haplotype_log10, HmmRead};
+use crate::pair_hmm::{
+    fast_round, log10_read_likelihood_given_haplotype_log10,
+    reads_likelihoods_given_haplotypes_log10, HmmRead,
+};
 use crate::read_utils::{base_deletion_qualities, base_insertion_qualities};
 use crate::tsv_table::java_double_to_string;
 
@@ -85,7 +129,8 @@ pub enum LikelihoodEngineError {
     NegativeGapContinuationPenalty,
     /// `IllegalArgumentException("log10globalReadMismappingRate must be negative")`.
     PositiveMismappingRate,
-    /// `IllegalArgumentException("baseQualityScoreThreshold must be greater than or equal to 6 ...")`.
+    /// `IllegalArgumentException("baseQualityScoreThreshold must be greater than or equal to 6
+    /// ...")`.
     BaseQualityThresholdTooLow,
     /// `PairHMM.initialize`: `haplotypeMaxLength must be > 0`.
     NoHaplotypeBases,
@@ -124,6 +169,15 @@ pub struct LikelihoodEngineArguments {
     pub dragstr_params: Option<DragstrParams>,
     /// `--pair-hmm-results-file`: every read-haplotype pair scored, appended as it is.
     pub results_file: Option<std::path::PathBuf>,
+    /// `AVX_LOGLESS_CACHING(_OMP)`: GKL's native kernel ([`crate::pairhmm_gkl`]) instead of the
+    /// Java one.
+    pub native_pair_hmm: Option<crate::pairhmm_gkl::Native>,
+    /// `EXACT` (`Some(true)`) or `ORIGINAL` (`Some(false)`): `Log10PairHMM(doExactLog10)` instead
+    /// of `LoglessPairHMM`.
+    pub log10_pair_hmm: Option<bool>,
+    /// `--dragen-pd-pair-hmm-implementation AVX_LOGLESS_CACHING`: GKL's native PDHMM
+    /// ([`crate::pairhmm_gkl::pdhmm`]) instead of the Java `LoglessPDPairHMM`.
+    pub native_pd_pair_hmm: Option<crate::pairhmm_gkl::pdhmm::NativePd>,
 }
 
 impl Default for LikelihoodEngineArguments {
@@ -141,6 +195,9 @@ impl Default for LikelihoodEngineArguments {
             modify_soft_clipped_bases: false,
             dragstr_params: None,
             results_file: None,
+            native_pair_hmm: None,
+            log10_pair_hmm: None,
+            native_pd_pair_hmm: None,
         }
     }
 }
@@ -157,6 +214,8 @@ pub struct PairHmmLikelihoodEngine {
 /// `getErrorModelAdjustedQual(repeatLength, rateFactor)`.
 pub fn error_model_adjusted_qual(repeat_length: i32, rate_factor: f64) -> u8 {
     // `Math.exp`; the answer is rounded to an integer, and the `pcr` rows measure every value.
+    // `MathUtils.fastRound`, `(int) (d + 0.5d)` for a positive `d`, which [`fast_round`]
+    // reproduces; the `(byte)` cast of a value from 10 to 40 is the value.
     let penalty =
         jmath::strict_exp::exp(f64::from(repeat_length) / (rate_factor * std::f64::consts::PI));
     MIN_ADJUSTED_QSCORE.max(fast_round(INITIAL_QSCORE - penalty + 1.0)) as u8
@@ -171,6 +230,15 @@ impl PairHmmLikelihoodEngine {
         if arguments.log10_global_read_mismapping_rate > 0.0 {
             return Err(LikelihoodEngineError::PositiveMismappingRate);
         }
+        // The reference first replaces the PCR model with `NONE` when DRAGstr parameters are set:
+        //
+        // ```java
+        // this.pcrErrorModel = this.dragstrParams == null ? pcrErrorModel : PCRErrorModel.NONE;
+        // ```
+        //
+        // (`PairHMMLikelihoodCalculationEngine.java:144`). The port keeps the model, but with
+        // DRAGstr the imputation discards the indel qualities it caps, so nothing printed or
+        // scored differs.
         let mut cache = Vec::new();
         if arguments.pcr_error_model.has_rate_factor() {
             let rate = arguments.pcr_error_model.rate_factor();
@@ -206,9 +274,9 @@ impl PairHmmLikelihoodEngine {
             let maybe_unclipped = if self.arguments.modify_soft_clipped_bases {
                 read
             } else {
-                clipped = hard_clip_soft_clipped_bases(read, None, 0)
+                clipped = hard_clip_soft_clipped_bases_cow(read, None, 0)
                     .map_err(LikelihoodEngineError::Clip)?;
-                &clipped
+                &*clipped
             };
             let bases = maybe_unclipped.read_bases.clone();
             let mut qualities = maybe_unclipped.base_qualities.clone();
@@ -245,7 +313,13 @@ impl PairHmmLikelihoodEngine {
         }
     }
 
-    /// `capMinimumReadQualities`; `setToFixedValueIfTooLow` compares signed bytes.
+    /// `capMinimumReadQualities`; `setToFixedValueIfTooLow` compares signed bytes:
+    ///
+    /// ```java
+    /// return currentVal < minQual ? fixedQual : currentVal;
+    /// ```
+    ///
+    /// so a quality of 128 or more, negative as a Java `byte`, is squashed to Q6 like a low one.
     fn cap_minimum_read_qualities(
         &self,
         mapping_quality: u8,
@@ -262,6 +336,7 @@ impl PairHmmLikelihoodEngine {
         };
         for i in 0..qualities.len() {
             if !self.arguments.disable_cap_read_qualities_to_map_q {
+                // `(byte) Math.min(0xff & readQuals[i], read.getMappingQuality())`: unsigned.
                 qualities[i] = qualities[i].min(mapping_quality);
             }
             qualities[i] = fixed(qualities[i], self.arguments.base_quality_score_threshold);
@@ -278,6 +353,17 @@ impl PairHmmLikelihoodEngine {
         samples: &[String],
         reads: &[Vec<BamRecord>],
     ) -> Result<AlleleLikelihoods<BamRecord, Haplotype>, LikelihoodEngineError> {
+        self.compute_read_likelihoods_owned(haplotypes, samples, reads.to_vec())
+    }
+
+    /// [`Self::compute_read_likelihoods`], the result keeping the reads it is given rather than
+    /// copies of them.
+    pub fn compute_read_likelihoods_owned(
+        &self,
+        haplotypes: &[Haplotype],
+        samples: &[String],
+        reads: Vec<Vec<BamRecord>>,
+    ) -> Result<AlleleLikelihoods<BamRecord, Haplotype>, LikelihoodEngineError> {
         // `initializePairHMM`: refused for haplotypes with no bases, before any read is looked at.
         let haplotype_max_length = haplotypes
             .iter()
@@ -293,7 +379,7 @@ impl PairHmmLikelihoodEngine {
         // The length of each read's `HMMQuals`, which the fixed threshold reads, and the qualities,
         // which the dynamic one reads.
         let mut hmm_qualities: Vec<Vec<Vec<u8>>> = Vec::with_capacity(samples.len());
-        for sample_reads in reads {
+        for sample_reads in &reads {
             let processed = self.modify_read_qualities(sample_reads)?;
             Self::print_processed(&processed, sample_reads, None);
             let mut sample_values = vec![vec![0.0; processed.len()]; haplotypes.len()];
@@ -332,7 +418,7 @@ impl PairHmmLikelihoodEngine {
                 .collect();
             // Milestone GPU: the same likelihoods from the device, for every read up to the first
             // the imputation refuses.
-            let device = if gpu::requested() {
+            let device = if gpu::requested() && self.arguments.log10_pair_hmm.is_none() {
                 let inputs: Vec<_> = hmm_reads
                     .iter()
                     .map(|read| gpu::ReadInputs {
@@ -347,15 +433,43 @@ impl PairHmmLikelihoodEngine {
             } else {
                 None
             };
-            // Otherwise one haplotype at a time against every read: the same bits as one pair at
-            // a time.
-            if device.is_none() {
-                for (a, haplotype) in haplotype_bases.iter().enumerate() {
-                    reads_likelihoods_given_haplotype_log10(
-                        haplotype,
-                        &hmm_reads,
-                        &mut sample_values[a][..hmm_reads.len()],
-                    );
+            // Otherwise on the CPU, every haplotype at once: `Log10PairHMM` for `EXACT` and
+            // `ORIGINAL`, GKL's kernel when `--pair-hmm-implementation` names it, the Java
+            // `LoglessPairHMM` otherwise. Each gives the same bits as one pair at a time.
+            if device.is_none() && !hmm_reads.is_empty() {
+                let views: Vec<&[u8]> = haplotype_bases.iter().map(Vec::as_slice).collect();
+                let mut flat = vec![0.0; views.len() * hmm_reads.len()];
+                match (
+                    self.arguments.log10_pair_hmm,
+                    self.arguments.native_pair_hmm,
+                ) {
+                    // `Log10PairHMM` has no batch form: one pair at a time, haplotype-major as the
+                    // batch kernels fill `flat`.
+                    (Some(exact), _) => {
+                        for (values, haplotype) in flat.chunks_mut(hmm_reads.len()).zip(&views) {
+                            for (value, read) in values.iter_mut().zip(&hmm_reads) {
+                                *value = log10_read_likelihood_given_haplotype_log10(
+                                    haplotype, read, exact,
+                                );
+                            }
+                        }
+                    }
+                    (None, Some(native)) => {
+                        crate::pairhmm_gkl::reads_likelihoods_given_haplotypes_log10(
+                            native.variant,
+                            native.use_double,
+                            &views,
+                            &hmm_reads,
+                            &mut flat,
+                        )
+                    }
+                    (None, None) => {
+                        reads_likelihoods_given_haplotypes_log10(&views, &hmm_reads, &mut flat)
+                    }
+                }
+                for (values, answers) in sample_values.iter_mut().zip(flat.chunks(hmm_reads.len()))
+                {
+                    values[..hmm_reads.len()].copy_from_slice(answers);
                 }
             }
             // The checks and the results file in the reference's order: read by read.
@@ -369,7 +483,10 @@ impl PairHmmLikelihoodEngine {
                     if likelihood > 0.0 || likelihood.is_nan() {
                         return Err(LikelihoodEngineError::InvalidLikelihood(likelihood));
                     }
-                    // `writeToResultsFileIfApplicable`.
+                    // `writeToResultsFileIfApplicable`: space-separated, each line starting with
+                    // its newline, after the header the constructor wrote without one.
+                    // `String.format("%e", lk)` is [`java_scientific`], which does not always
+                    // print the same digits; see its documentation.
                     if let Some(path) = &self.arguments.results_file {
                         let fastq = |q: &[u8]| -> String {
                             q.iter().map(|&b| b.saturating_add(33) as char).collect()
@@ -400,7 +517,7 @@ impl PairHmmLikelihoodEngine {
         let mut result = AlleleLikelihoods::new(
             SampleList::new(samples),
             AlleleList::new(haplotypes),
-            reads.to_vec(),
+            reads,
             values,
         )
         .map_err(LikelihoodEngineError::Likelihoods)?;
@@ -484,8 +601,6 @@ impl PairHmmLikelihoodEngine {
     }
 }
 
-/// `log10MinTrueLikelihood(maximumErrorPerBase, capLikelihoods)` for a read whose prepared
-/// qualities are `length` long: Q40 for each tolerated error, at most two when capped.
 /// A read's insertion and deletion opening penalties and its continuation penalties.
 type Imputed = (Vec<u8>, Vec<u8>, Vec<u8>);
 
@@ -547,6 +662,38 @@ impl PairHmmLikelihoodEngine {
             let processed = self.modify_read_qualities(sample_reads)?;
             Self::print_processed(&processed, sample_reads, Some(overlap_range));
             let mut sample_values = vec![vec![0.0; processed.len()]; haplotypes.len()];
+            // `VectorLoglessPairPDHMM`: every read imputed, then every pair scored in one native
+            // call, read-major, before the overlap check rules pairs out.
+            let native = match self.arguments.native_pd_pair_hmm {
+                Some(native) if !processed.is_empty() => {
+                    let imputed = processed
+                        .iter()
+                        .map(|read| self.impute(read))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let hmm_reads: Vec<HmmRead<'_>> = processed
+                        .iter()
+                        .zip(&imputed)
+                        .map(|(read, (insertion, deletion, gap))| HmmRead {
+                            bases: &read.bases,
+                            quals: &read.qualities,
+                            insertion_quals: insertion,
+                            deletion_quals: deletion,
+                            gap_continuation: gap,
+                        })
+                        .collect();
+                    let pd_haplotypes: Vec<(&[u8], &[u8])> = haplotype_bases
+                        .iter()
+                        .zip(&pd)
+                        .map(|(bases, pd)| (bases.as_slice(), pd.alternate_bases.as_slice()))
+                        .collect();
+                    Some(
+                        native
+                            .compute(&pd_haplotypes, &hmm_reads)
+                            .map_err(|failure| LikelihoodEngineError::Thrown(failure.gatk()))?,
+                    )
+                }
+                _ => None,
+            };
             for (r, read) in processed.iter().enumerate() {
                 let (insertion, deletion, gap_continuation) = self.impute(read)?;
                 // `UNCLIPPED_ORIGINAL_SPAN_ATTR`: the original read's unclipped span.
@@ -558,9 +705,13 @@ impl PairHmmLikelihoodEngine {
                 for (a, haplotype) in haplotype_bases.iter().enumerate() {
                     let extent = &pd[a].determined_extent;
                     let margin = overlap_range + 1;
-                    let likelihood = if overlap_range < 0
-                        || (extent.start <= span.1 + margin && span.0 - margin <= extent.end)
+                    let likelihood = if overlap_range >= 0
+                        && !(extent.start <= span.1 + margin && span.0 - margin <= extent.end)
                     {
+                        f64::NEG_INFINITY
+                    } else if let Some(native) = &native {
+                        native[r * haplotypes.len() + a]
+                    } else {
                         crate::pd_pair_hmm::pd_read_likelihood_given_haplotype_log10(
                             haplotype,
                             &pd[a].alternate_bases,
@@ -571,8 +722,6 @@ impl PairHmmLikelihoodEngine {
                             &gap_continuation,
                         )
                         .map_err(LikelihoodEngineError::Thrown)?
-                    } else {
-                        f64::NEG_INFINITY
                     };
                     sample_values[a][r] = likelihood;
                     if let Some(text) = results.as_deref_mut() {
@@ -620,6 +769,13 @@ impl PairHmmLikelihoodEngine {
 }
 
 /// `String.format("%e", value)`: six decimals and an exponent of at least two digits.
+///
+/// The six decimals are Rust's `{:.6e}`, the exact binary value rounded half to even, where Java
+/// rounds the `Double.toString` digits half-up ([`crate::java_format`] explains the difference
+/// and does it Java's way for `%E`). The two disagree when the shortest digits end in a 5 right
+/// after the sixth decimal: `-3.6202785` is stored as `-3.62027849999...`, which Rust prints as
+/// `-3.620278e+00` and Java as `-3.620279e+00`. It reaches `--pair-hmm-results-file` and
+/// `--pdhmm-results-file`; no golden row prints through it.
 pub fn java_scientific(value: f64) -> String {
     if value.is_nan() {
         return "NaN".to_string();
@@ -634,6 +790,12 @@ pub fn java_scientific(value: f64) -> String {
     format!("{mantissa}e{sign}{:02}", exponent.abs())
 }
 
+/// `log10MinTrueLikelihood(maximumErrorPerBase, capLikelihoods)` for a read whose prepared
+/// qualities are `length` long: Q40 for each tolerated error, at most two when capped.
+///
+/// `length` is the `HMMQuals` length, the hard-clipped read's, which the reference reads from the
+/// transient attribute before falling back to `read.getLength()`. `-4.0` is
+/// `log10QualPerBase`, and the multiplication by it is the reference's last operation.
 pub fn log10_min_true_likelihood(length: usize, maximum_error_per_base: f64, cap: bool) -> f64 {
     let errors = (length as f64 * maximum_error_per_base).ceil();
     let errors = if cap { 2.0f64.min(errors) } else { errors };
@@ -656,8 +818,17 @@ pub fn log10_dynamic_read_qual_threshold(qualities: &[u8], scale: f64) -> f64 {
         sum_mean += DYNAMIC_READ_QUAL_THRESH_LOOKUP_TABLE[mean];
         sum_variance += DYNAMIC_READ_QUAL_THRESH_LOOKUP_TABLE[mean + 1];
     }
+    // `Math.sqrt` through `jmath`, the same correctly rounded square root, in the reference's
+    // order: the scale times the root, then added to the summed means.
     let threshold = sum_mean + scale * jmath::math::sqrt(sum_variance);
-    // `QualityUtils.qualToErrorProbLog10`.
+    // `QualityUtils.qualToErrorProbLog10`:
+    //
+    // ```java
+    // return QualityUtils.qualToErrorProbLog10(threshold); // = threshold * -.1;
+    // ```
+    //
+    // The reference also refuses a negative `threshold` (`qual must be >= 0.0`), which a negative
+    // scale can produce; the port returns the positive product.
     threshold * -0.1
 }
 
@@ -712,9 +883,9 @@ fn find_number_of_repetitions(
 
 /// `ReadLikelihoodCalculationEngine.findTandemRepeatUnits(readBases, offset)`: the repeat unit
 /// around `offset` and its length in units, capped at `MAX_REPEAT_LENGTH`.
-pub fn find_tandem_repeat_units(bases: &[u8], offset: usize) -> (Vec<u8>, i32) {
+pub fn find_tandem_repeat_units(bases: &[u8], offset: usize) -> (&[u8], i32) {
     let mut max_bw = 0;
-    let mut best_bw_unit = vec![bases[offset]];
+    let mut best_bw_unit = &bases[offset..=offset];
     for str_len in 1..=MAX_STR_UNIT_LENGTH {
         if offset + 1 < str_len {
             break;
@@ -722,14 +893,14 @@ pub fn find_tandem_repeat_units(bases: &[u8], offset: usize) -> (Vec<u8>, i32) {
         let unit = &bases[offset + 1 - str_len..offset + 1];
         max_bw = find_number_of_repetitions(unit, &bases[..offset + 1], false);
         if max_bw > 1 {
-            best_bw_unit = unit.to_vec();
+            best_bw_unit = unit;
             break;
         }
     }
-    let mut best_unit = best_bw_unit.clone();
+    let mut best_unit = best_bw_unit;
     let mut max_rl = max_bw;
     if offset < bases.len() - 1 {
-        let mut best_fw_unit = vec![bases[offset + 1]];
+        let mut best_fw_unit = &bases[offset + 1..offset + 2];
         let mut max_fw = 0;
         for str_len in 1..=MAX_STR_UNIT_LENGTH {
             if offset + str_len + 1 > bases.len() {
@@ -738,7 +909,7 @@ pub fn find_tandem_repeat_units(bases: &[u8], offset: usize) -> (Vec<u8>, i32) {
             let unit = &bases[offset + 1..offset + str_len + 1];
             max_fw = find_number_of_repetitions(unit, &bases[offset + 1..], true);
             if max_fw > 1 {
-                best_fw_unit = unit.to_vec();
+                best_fw_unit = unit;
                 break;
             }
         }
@@ -747,7 +918,9 @@ pub fn find_tandem_repeat_units(bases: &[u8], offset: usize) -> (Vec<u8>, i32) {
         } else {
             // The backward unit may still be part of the forward one: `TTCTT(C) CCC` at (C) is
             // `(TTC)2` backwards and `(C)3` forwards, and is `(C)4`.
-            let backwards = find_number_of_repetitions(&best_fw_unit, &bases[..offset + 1], false);
+            let backwards = find_number_of_repetitions(best_fw_unit, &bases[..offset + 1], false);
+            // The reference stores this count back into `maxBW` before summing; nothing reads
+            // `maxBW` afterwards.
             max_rl = max_fw + backwards;
         }
         best_unit = best_fw_unit;

@@ -51,15 +51,19 @@ jobs:
           path: /tmp/port
 
       - name: The reference's outputs from earlier groups
+        # Merged into one directory, one subdirectory per step. Without merge-multiple, a pattern
+        # that matches exactly one artefact extracts it flat into the path, and the loop below,
+        # which looked one level down, placed nothing: every step that needs it was then "not run".
         uses: actions/download-artifact@v8
         with:
           pattern: scale-oracle-${{ inputs.arch }}-*
           path: /tmp/upstream
+          merge-multiple: true
 
       - name: Place them where the steps read them
         run: |
           mkdir -p scale-results
-          for dir in /tmp/upstream/scale-oracle-*/*; do
+          for dir in /tmp/upstream/*; do
             [ -d "$dir" ] || continue
             step="${dir##*/}"
             mkdir -p "scale-results/$step"
@@ -76,6 +80,8 @@ jobs:
 
       - name: Measure the group
         run: |
+          # Without `shell: bash` the step runs without pipefail, and `tee` would hide a crash.
+          set -o pipefail
           python3 tools/speed/bench.py --scale --platform ${{ inputs.platform }} --port /tmp/port/gatk --data /tmp/scale-data \
             --results scale-results ${{ steps.steps.outputs.args }} \
             --out /tmp/scale-${{ inputs.group }}.json | tee /tmp/scale-${{ inputs.group }}.txt
@@ -106,3 +112,17 @@ jobs:
           path: /tmp/own-outputs
           retention-days: 3
           compression-level: 0
+
+      - name: Every step of the group ran
+        # bench.py records a step it could not run, such as one whose reference input from an
+        # earlier group is missing, with a reason and exits 0. That is a failure of the group, not
+        # a row to pass over; it runs after the uploads so the next groups still get what ran.
+        run: |
+          python3 - /tmp/scale-${{ inputs.group }}.json <<'EOF'
+          import json, sys
+          steps = json.load(open(sys.argv[1]))["steps"]
+          not_run = sorted((name, entry["reason"]) for name, entry in steps.items() if "reason" in entry)
+          for name, reason in not_run:
+              print(f"::error::{name}: not run, {reason}")
+          sys.exit(1 if not_run else 0)
+          EOF

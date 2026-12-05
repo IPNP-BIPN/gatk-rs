@@ -29,17 +29,22 @@ Three kinds of rule:
   or a workflow, and fast-math flags in a `build.rs`. LLVM folds `powf` of a constant differently
   between profiles, which is a byte that moved once already between a debug and a release test
   run, so a profile is admitted only when every suite has run on it.
-* **A ratchet on the host's transcendentals.** `exp`, `ln`, `log10`, `powf`, `powi` and the rest
-  are the platform libm, not the JVM's. Some call sites are deliberate (`pow10` measured closer
-  to `Math.pow` with `powf` than with `strict_math::pow`, see
-  `docs/numeric-functions-a-ported-call-site-reaches.md`), so they are counted per file in
-  `arithmetic.json` rather than forbidden, and a file may not gain one without the record being
-  rewritten in the same change, where a reviewer sees it. `sqrt` is correctly rounded by IEEE 754
-  and is not counted.
+* **Every host transcendental is classified.** `exp`, `ln`, `log10`, `powf`, `powi` and the rest
+  are the platform libm, not the JVM's, and a Java `Math.*` is fdlibm here on every target
+  (htsjdk-rs decision 0052): `jmath::strict_math`, or `gatk_engine`'s `java_math_*`. A host call
+  that stays is recorded LINE BY LINE in `arithmetic.json` with its class and reason: `exact:`
+  (the result is exact, such as a power of two), `parse:` (it stands for `Double.parseDouble`,
+  not `Math`), `not-java:` (the reference is not the JVM), `unported:` (a
+  Java `Math` function jmath has no port of) or `test:` (a test's own tolerance or
+  input, never an expected value compared bit for bit). An unrecorded line fails, so does a
+  recorded line whose reason has no class, and so does a recorded line that is gone. Comment
+  lines are not calls and are not counted. `sqrt` is correctly rounded by IEEE 754 and is not
+  counted.
 
 Usage:
     arithmetic.py              check the tree (exit 1 on any violation)
-    arithmetic.py --record     rewrite the ratchet from the current tree (review the diff)
+    arithmetic.py --record     rewrite the record from the current tree, keeping every reason
+                               already written; a new line gets an empty reason, which fails
     arithmetic.py --self-test  plant every kind of violation in a scratch tree and check each is
                                caught, and that the clean tree passes: the guard verified in both
                                directions, as the provenance guard was (#82)
@@ -97,7 +102,16 @@ ALLOWED_PROFILES = {"dist": {"inherits": "release", "lto": "fat", "codegen-units
 # One line each, by path and text, so a second call site is still a violation.
 FUSED_IN_REFERENCE = {
     ("crates/gatk-tools/src/create_read_count_panel_of_normals.rs", "a.mul_add(b, c)"),
+    # GKL's AVX-512 PairHMM kernel, which gcc compiled with vfmadd: `Real::fused`, used by that
+    # variant only, and the FMA target feature that lets it be one instruction.
+    ("crates/gatk-engine/src/pairhmm_gkl/mod.rs", "self.mul_add(b, c)"),
+    ("crates/gatk-engine/src/pairhmm_gkl/mod.rs", '#[target_feature(enable = "avx2,fma")]'),
+    ("crates/gatk-engine/src/pairhmm_gkl/mod.rs", '&& std::arch::is_x86_feature_detected!("fma")'),
 }
+
+# Whole files that transcribe a reference which itself fuses throughout: glibc 2.35's FMA `logf`
+# and `log`, which GKL's `log10f` and `log10` reach on every FMA host.
+FUSED_REFERENCE_FILES = {"crates/gatk-engine/src/pairhmm_gkl/glibc.rs"}
 
 FORBIDDEN_CONFIG = {
     r"rustflags|RUSTFLAGS": "compiler flags are not part of the measured build",
@@ -114,14 +128,23 @@ FORBIDDEN_BUILD_SCRIPT = {
 TRANSCENDENTAL = re.compile(
     r"\.(exp|exp2|exp_m1|ln|ln_1p|log|log2|log10|powf|powi|cbrt|sin|cos|tan|asin|acos|atan|atan2"
     r"|sinh|cosh|tanh|asinh|acosh|atanh|hypot)\("
+    # The path form, `f64::ln(x)` or `.map(f64::exp)`, is the same call.
+    r"|\bf(32|64)::(exp|exp2|exp_m1|ln|ln_1p|log|log2|log10|powf|powi|cbrt|sin|cos|tan|asin|acos"
+    r"|atan|atan2|sinh|cosh|tanh|asinh|acosh|atanh|hypot)\b"
 )
 
 
 def rust_sources(root: pathlib.Path) -> list[pathlib.Path]:
+    """Every `.rs` file under `root/crates`, sorted, leaving out any `target` directory."""
     return sorted(p for p in (root / "crates").rglob("*.rs") if "target" not in p.parts)
 
 
 def config_files(root: pathlib.Path) -> list[pathlib.Path]:
+    """The build configuration the config rules apply to, sorted and without duplicates.
+
+    That is every `.cargo/config*` and `Cargo.toml` outside a `target` directory, the workflows,
+    and the CI template the oracle jobs are generated from.
+    """
     found = list((root / ".cargo").glob("config*")) if (root / ".cargo").is_dir() else []
     found += [p for p in root.rglob(".cargo/config*") if "target" not in p.parts]
     found += [p for p in root.rglob("Cargo.toml") if "target" not in p.parts]
@@ -151,17 +174,27 @@ def scan(
             if re.search(pattern, line):
                 if (str(path.relative_to(root)), line.strip()) in FUSED_IN_REFERENCE:
                     continue
+                if str(path.relative_to(root)) in FUSED_REFERENCE_FILES and "fuse" in reason:
+                    continue
                 found.append(f"{path.relative_to(root)}:{number}: {line.strip()}\n    -> {reason}")
     return found
 
 
-def transcendentals(root: pathlib.Path) -> dict[str, int]:
-    counts = {}
+CLASSES = ("exact:", "parse:", "not-java:", "unported:", "test:")
+
+
+def transcendentals(root: pathlib.Path) -> dict[str, list[str]]:
+    """Every non-comment line calling a host transcendental, stripped, by file."""
+    sites = {}
     for path in rust_sources(root):
-        n = len(TRANSCENDENTAL.findall(path.read_text(encoding="utf-8", errors="replace")))
-        if n:
-            counts[str(path.relative_to(root))] = n
-    return counts
+        lines = [
+            line.strip()
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines()
+            if TRANSCENDENTAL.search(line) and not line.strip().startswith("//")
+        ]
+        if lines:
+            sites[str(path.relative_to(root))] = lines
+    return sites
 
 
 def simd_files(root: pathlib.Path) -> tuple[dict[str, dict], list[str]]:
@@ -202,7 +235,7 @@ def profile_violations(root: pathlib.Path) -> tuple[list[str], set[str]]:
     return errors, passed
 
 
-def check(root: pathlib.Path, ratchet: dict[str, int]) -> list[str]:
+def check(root: pathlib.Path, ratchet: dict) -> list[str]:
     declared, violations = simd_files(root)
     for path in rust_sources(root):
         relative = str(path.relative_to(root))
@@ -217,14 +250,21 @@ def check(root: pathlib.Path, ratchet: dict[str, int]) -> list[str]:
     for path in config_files(root):
         skip = admitted if path == root / "Cargo.toml" else set()
         violations += scan(path, FORBIDDEN_CONFIG, root, skip)
-    for path, count in sorted(transcendentals(root).items()):
-        allowed = ratchet.get(path, 0)
-        if count > allowed:
-            violations.append(
-                f"{path}: {count} host transcendental call(s), {allowed} recorded\n"
-                "    -> the platform libm is not the JVM's; use jmath, or record the call site "
-                "with --record and say why in the change"
-            )
+    recorded = ratchet.get("sites", {})
+    found = transcendentals(root)
+    for path, lines in sorted(found.items()):
+        for line in sorted(set(lines)):
+            reason = recorded.get(path, {}).get(line, "")
+            if not reason.startswith(CLASSES):
+                violations.append(
+                    f"{path}: {line}\n    -> a host transcendental with no classified reason; the "
+                    "platform libm is not the JVM's: use jmath (Math.* is fdlibm, decision 0052), "
+                    f"or record the line with --record and give it a reason starting {CLASSES}"
+                )
+    for path, entries in sorted(recorded.items()):
+        for line in sorted(entries):
+            if line not in found.get(path, []):
+                violations.append(f"{path}: {line}\n    -> recorded but gone; rerun --record")
     return violations
 
 
@@ -260,8 +300,14 @@ def self_test() -> int:
     if check(ROOT, ratchet):
         failures.append("the clean tree is not clean")
     plants = [
-        ("crates/planted/src/lib.rs", "pub fn f(a: f64, b: f64, c: f64) -> f64 { a.mul_add(b, c) }\n"),
-        ("crates/planted/src/lib.rs", "pub fn f(a: f64, b: f64) -> f64 { unsafe { fadd_fast(a, b) } }\n"),
+        (
+            "crates/planted/src/lib.rs",
+            "pub fn f(a: f64, b: f64, c: f64) -> f64 { a.mul_add(b, c) }\n",
+        ),
+        (
+            "crates/planted/src/lib.rs",
+            "pub fn f(a: f64, b: f64) -> f64 { unsafe { fadd_fast(a, b) } }\n",
+        ),
         ("crates/planted/src/lib.rs", "pub fn f(a: f64, b: f64) -> f64 { a.algebraic_add(b) }\n"),
         ("crates/planted/src/lib.rs", "#![feature(core_intrinsics)]\n"),
         ("crates/planted/src/lib.rs", "use std::simd::f64x4;\n"),
@@ -279,6 +325,7 @@ def self_test() -> int:
         ("{simd-test}", None),
         ("{simd}", None),
         ("crates/planted/src/lib.rs", "pub fn f(x: f64) -> f64 { x.exp() }\n"),
+        ("crates/planted/src/lib.rs", "pub fn f(x: &[f64]) -> Vec<f64> { x.iter().copied().map(f64::ln).collect() }\n"),
         ("crates/planted/build.rs", 'fn main() { cc::Build::new().flag("-ffast-math"); }\n'),
         (".cargo/config.toml", '[build]\nrustflags = ["-C", "target-cpu=native"]\n'),
         ("Cargo.toml", "\n[profile.release]\nlto = true\n"),
@@ -317,16 +364,26 @@ def self_test() -> int:
 
 
 def main(argv: list[str]) -> int:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    """Check the tree, `--record` the ratchet or run the `--self-test`; return the exit code."""
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawTextHelpFormatter
+    )
     ap.add_argument("--record", action="store_true")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args(argv)
     if args.self_test:
         return self_test()
     if args.record:
-        counts = transcendentals(ROOT)
-        RATCHET.write_text(json.dumps(counts, indent=1, sort_keys=True) + "\n")
-        print(f"recorded {sum(counts.values())} host transcendental call(s) in {len(counts)} file(s)")
+        old = json.loads(RATCHET.read_text()) if RATCHET.exists() else {}
+        kept = old.get("sites", {})
+        sites = {
+            path: {line: kept.get(path, {}).get(line, "") for line in sorted(set(lines))}
+            for path, lines in transcendentals(ROOT).items()
+        }
+        record = {"$comment": old.get("$comment", ""), "sites": sites}
+        RATCHET.write_text(json.dumps(record, indent=1, sort_keys=True) + "\n")
+        blank = sum(1 for entries in sites.values() for reason in entries.values() if not reason)
+        print(f"recorded {sum(map(len, sites.values()))} line(s) in {len(sites)} file(s), {blank} without a reason")
         return 0
     violations = check(ROOT, json.loads(RATCHET.read_text()))
     for violation in violations:
@@ -334,7 +391,7 @@ def main(argv: list[str]) -> int:
     if violations:
         print(f"\n{len(violations)} arithmetic violation(s). See docs/speed/byte-neutrality.md.")
         return 1
-    print("no construct that reorders arithmetic, and no new host transcendental")
+    print("no construct that reorders arithmetic, and every host transcendental is classified")
     return 0
 
 

@@ -13,14 +13,17 @@ Every number is read from a committed source, and a number that no source holds 
   counted per tool; one that does not is counted for the suite, and the column says `suite`;
 * argument coverage and the `t` level, from each port's `measured.json`;
 * inputs and held-out arguments, from `tools/coverage/fixtures.json`. An argument with no values is
-  one no array varies, and the entry's `$why` says why;
+  one no array varies, and the entry's `$why` says why: one its `$why` never names by its long name
+  is counted as unreasoned;
 * quarantined fields, from each suite's `compare` rules, less those `tools/reports/limits.json`
   proves the reference itself does not reproduce; its entries are the known limits;
-* fuzzer coverage, from `tools/fuzz/measured.json`: the reference's JaCoCo probes the covering
+* fuzzer coverage, from each port's `tools/fuzz/measured.json` (a sibling's as the dashboard
+  vendors it): the reference's JaCoCo probes the covering
   array's rows reach, how many more the fuzzer's mutants reach, and on how many kept cases the
   port diverged;
-* the reference's own integration tests, from `tools/coverage/test_resources/measured.json` once a
-  CI run has frozen it (#1478);
+* test resources, from `tools/coverage/test_resources/measured.json`: of the invocations the
+  reference's `*IntegrationTest.java` make (`tools/coverage/test_resources.py`), how many the port
+  answered identically, and how many were excluded in writing or could not be read statically;
 * whether the tool meets ROADMAP.md's "What 100% repro means", criterion by criterion.
 
     python3 tools/reports/generate.py            # writes docs/VALIDATION.md
@@ -94,6 +97,11 @@ def quarantined(suite):
 
 
 def gather():
+    """Read the inventory, the manifests, the coverage and fuzz measurements and the fixtures.
+
+    Returns the inventory, a per-tool record (its port, suites, record and file counts,
+    quarantined rules, argument coverage and fuzz result) and the per-tool fixtures.
+    """
     inventory = json.loads(INVENTORY.read_text())
     manifest = json.loads(MANIFEST.read_text())
     measured_file = json.loads(MEASURED.read_text())
@@ -142,6 +150,9 @@ def gather():
         for name, value in port.get("coverage", {}).items():
             if name in tools and tools[name]["port"] == path.stem:
                 tools[name]["coverage"] = value
+        for name, value in port.get("fuzz", {}).items():
+            if name in tools and tools[name]["port"] == path.stem:
+                tools[name]["fuzz"] = value
     for name, value in measured.items():
         if name in tools and tools[name]["coverage"] is None:
             tools[name]["coverage"] = value
@@ -199,6 +210,10 @@ def coverage_text(value, stronger=None):
 
 
 def fuzz_text(value):
+    """Return a tool's fuzzer result as the report's text.
+
+    That is the probes reached, how many the fuzzer added, and how many kept cases diverged.
+    """
     if not value:
         return "not measured"
     gained = value["probes_total"] - value["probes_from_seeds"]
@@ -208,10 +223,22 @@ def fuzz_text(value):
     return text
 
 
+def tests_text(value, port):
+    """The integration tests' invocations the port reproduced, and what was set aside."""
+    if value is None or port not in (None, "gatk-rs"):
+        return "not measured"
+    if not value:
+        return "no invocation"
+    text = f"{value['matched']}/{value['replayed']}"
+    notes = [f"{value[k]} {k}" for k in ("excluded", "unextracted") if value.get(k)]
+    return text + (f" ({', '.join(notes)})" if notes else "")
+
+
 def fixture_summary(entry):
-    """Distinct input files an array draws on, and the arguments no array varies."""
+    """Distinct input files an array draws on, the arguments no array varies, and those of them
+    the entry's `$why` never names."""
     if not entry:
-        return [], []
+        return [], [], []
     inputs = set()
     for key, values in entry.items():
         if key.startswith("$"):
@@ -220,7 +247,9 @@ def fixture_summary(entry):
             if isinstance(value, str) and value.startswith("/work/fixtures/"):
                 inputs.add(value.rsplit("/", 1)[1])
     held = sorted(k for k, values in entry.items() if not k.startswith("$") and not values)
-    return sorted(inputs), held
+    why = " ".join(entry.get("$why", []))
+    unreasoned = [h for h in held if not re.search(rf"(?<![\w-]){re.escape(h)}(?![\w-])", why)]
+    return sorted(inputs), held, unreasoned
 
 
 def render(inventory, tools, fixtures, limits):
@@ -239,7 +268,10 @@ def render(inventory, tools, fixtures, limits):
         "outcome matched the reference, at the **t** level shown. **Fuzzer branches** are the reference's JaCoCo "
         "probes reached (a proxy for branches, not a percentage), how many of them only the "
         "fuzzer's mutants reached, and how many of the cases it kept the port answered "
-        "differently, re-run out of process (`tools/fuzz/run_fuzz.py`). A sibling port's goldens are not vendored "
+        "differently, re-run out of process (`tools/fuzz/run_fuzz.py`). **Test resources** are the "
+        "invocations the reference's own integration tests make on `src/test/resources`, read from "
+        "their sources and replayed on both sides (`tools/coverage/test_resources.py`): matched over "
+        "replayed, then those excluded in writing and those the extractor could not read. A sibling port's goldens are not vendored "
         "here, so its counts read `not vendored`; its own repository holds them.",
         "",
         "Each run's inputs, toolchain and container are in the `provenance` artefact CI keeps "
@@ -258,11 +290,12 @@ def render(inventory, tools, fixtures, limits):
         "",
         "HUNDRED",
         "",
-        "| tool | port | state | records | files | argument rows | t | fuzzer branches | inputs | held-out arguments | quarantined | 100% |",
-        "|---|---|---|---:|---:|---:|---:|---|---:|---:|---|---|",
+        "| tool | port | state | records | files | argument rows | t | fuzzer branches | test resources | inputs | held-out arguments | unreasoned | quarantined | 100% |",
+        "|---|---|---|---:|---:|---:|---:|---|---|---:|---:|---:|---|---|",
     ]
     details = []
     complete = 0
+    total_held = total_unreasoned = 0
     for name in sorted(tools):
         tool = tools[name]
         states = {status for _, status in tool["suites"]}
@@ -280,7 +313,9 @@ def render(inventory, tools, fixtures, limits):
         else:
             records = files = "not vendored"
         covered, level = coverage_text(tool["coverage"], tool.get("stronger"))
-        inputs, held = fixture_summary(fixtures.get(name))
+        inputs, held, unreasoned = fixture_summary(fixtures.get(name))
+        total_held += len(held)
+        total_unreasoned += len(unreasoned)
         quarantine = ", ".join(sorted(tool["quarantine"])) or "none"
         if tool.get("limits"):
             quarantine += "; limit " + ", ".join(f"[{i}](#{i})" for i in tool["limits"])
@@ -288,7 +323,7 @@ def render(inventory, tools, fixtures, limits):
         complete += not gaps
         lines.append(
             f"| {name} | {tool['port'] or '-'} | {state} | {records} | {files} | {covered} | {level} "
-            f"| {fuzz_text(tool['fuzz'])} | {len(inputs)} | {len(held)} | {quarantine} "
+            f"| {fuzz_text(tool['fuzz'])} | {tests_text(tool['tests'], tool['port'])} | {len(inputs)} | {len(held)} | {len(unreasoned)} | {quarantine} "
             f"| {', '.join(gaps) or 'yes'} |"
         )
         entry = fixtures.get(name)
@@ -296,16 +331,23 @@ def render(inventory, tools, fixtures, limits):
             why = " ".join(entry.get("$why", []))
             why = re.sub(r"\s+", " ", why).strip()
             block = [f"### {name}", ""]
-            block.append("Suites: " + (", ".join(f"`{i}`" for i, _ in tool["suites"]) or "none") + ".")
+            block.append(
+                "Suites: " + (", ".join(f"`{i}`" for i, _ in tool["suites"]) or "none") + "."
+            )
             block.append("")
             block.append("Inputs: " + (", ".join(f"`{i}`" for i in inputs) or "none") + ".")
             block.append("")
             block.append("Held out: " + (", ".join(f"`{h}`" for h in held) or "none") + ".")
+            if unreasoned:
+                block.extend(["", "Held out with no reason in `$why`: "
+                              + ", ".join(f"`{h}`" for h in unreasoned) + "."])
             if why:
                 block.extend(["", why])
             block.append("")
             details.extend(block)
     lines[lines.index("HUNDRED")] = f"**{complete} of {len(tools)} tools are at 100%.**"
+    lines.extend(["", f"Held-out arguments: {total_held}, of which {total_unreasoned} have no reason in "
+                  "their tool's `$why`."])
     lines.extend(["", "## Known limits", "", "From `tools/reports/limits.json`.", ""])
     for limit in limits:
         lines.extend([f"### {limit['id']}", "", f"**{limit['title']}.** Tools: "
@@ -319,6 +361,10 @@ def render(inventory, tools, fixtures, limits):
 
 
 def main(argv):
+    """Write docs/VALIDATION.md, or with `--check` report whether it is stale.
+
+    Returns the exit status: 1 when `--check` finds the committed file stale, else 0.
+    """
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args(argv)

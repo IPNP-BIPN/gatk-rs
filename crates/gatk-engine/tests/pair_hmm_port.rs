@@ -29,7 +29,12 @@ fn golden() -> String {
 
 /// One case's LoglessPairHMM answer, as the bits the golden holds.
 fn bits(text: &str, label: &str) -> u64 {
-    let prefix = format!("likelihood\t{label}\tLoglessPairHMM=");
+    bits_of(text, label, "LoglessPairHMM")
+}
+
+/// One case's answer from one implementation, as the bits the golden holds.
+fn bits_of(text: &str, label: &str, implementation: &str) -> u64 {
+    let prefix = format!("likelihood\t{label}\t{implementation}=");
     let row = text
         .lines()
         .find(|line| line.starts_with(&prefix))
@@ -192,12 +197,78 @@ fn every_likelihood_matches_the_golden() {
     }
 }
 
+/// `Log10PairHMM(doExactLog10)` over one pair of the fixture.
+fn log10_likelihood(pair: &Pair, exact: bool) -> f64 {
+    let read = pair.read.as_bytes();
+    let quals = vec![pair.base; read.len()];
+    let insertions = vec![pair.insertion; read.len()];
+    let deletions = vec![pair.deletion; read.len()];
+    let gaps = vec![pair.gap; read.len()];
+    gatk_engine::pair_hmm::log10_read_likelihood_given_haplotype_log10(
+        pair.haplotype.as_bytes(),
+        &gatk_engine::pair_hmm::HmmRead {
+            bases: read,
+            quals: &quals,
+            insertion_quals: &insertions,
+            deletion_quals: &deletions,
+            gap_continuation: &gaps,
+        },
+        exact,
+    )
+}
+
+/// `--pair-hmm-implementation EXACT`: the golden's `Log10PairHMM` is `new Log10PairHMM(true)`, every
+/// one of the twelve as bits.
+#[test]
+fn every_exact_log10_likelihood_matches_the_golden() {
+    let text = golden();
+    for pair in &PAIRS {
+        let ours = log10_likelihood(pair, true);
+        assert_eq!(
+            ours.to_bits(),
+            bits_of(&text, pair.label, "Log10PairHMM"),
+            "{}: {ours} against the golden's own",
+            pair.label
+        );
+    }
+}
+
+/// `--pair-hmm-implementation ORIGINAL`, `new Log10PairHMM(false)`, whose sums are
+/// `approximateLog10SumLog10` over arrays. The bits are the reference's: `PairHmmDump` with
+/// `new Log10PairHMM(false)` added beside the other two, run in `gatk-rs-oracle-arm64:4.7.0.0`,
+/// where its `Log10PairHMM(true)` rows equal this golden's.
+#[test]
+fn every_original_log10_likelihood_matches_the_reference() {
+    const ORIGINAL: [(&str, u64); 12] = [
+        ("identical", 0xbff21647c9a45648),
+        ("one-mismatch", 0xc0126d643b9571c4),
+        ("short-read", 0xbfe8d8590a6a7786),
+        ("deletion", 0xbfea7b42bbd048dd),
+        ("insertion", 0xc02064b23e60aaac),
+        ("low-base-quality", 0xc01a41dd34bf7763),
+        ("high-base-quality", 0xc01d807ce10185f1),
+        ("at-the-quality-threshold", 0xc00bd444f9bf84d8),
+        ("below-the-quality-threshold", 0xc00b305bce25a9b5),
+        ("cheap-gaps", 0xbff8693d193262c9),
+        ("long", 0xbffe1a75bdb97b3c),
+        ("homopolymer", 0xbfe4de808115509b),
+    ];
+    for (pair, (label, bits)) in PAIRS.iter().zip(ORIGINAL) {
+        assert_eq!(pair.label, label);
+        let ours = log10_likelihood(pair, false);
+        assert_eq!(ours.to_bits(), bits, "{label}: {ours}");
+    }
+}
+
 /// The initial condition, and what it is for.
 #[test]
 fn the_initial_condition_is_a_power_of_two() {
     // `Math.pow(2, 1020)`, which is exact, and its log10.
     assert_eq!(initial_condition(), 2f64.powi(1020));
-    assert_eq!(initial_condition_log10(), initial_condition().log10());
+    assert_eq!(
+        initial_condition_log10(),
+        gatk_engine::natural_log_utils::java_math_log10(initial_condition())
+    );
     // It is subtracted back off, so the answer does not depend on it: doubling the haplotype's
     // length does not scale the likelihood, because the seed is spread over that length.
     let text = golden();
@@ -210,17 +281,26 @@ fn the_initial_condition_is_a_power_of_two() {
 fn the_match_to_match_term_is_the_cached_expression() {
     let probs = qual_to_trans_probs(45, 45, 10);
     // The two indel openings are the plain error probabilities of their own qualities.
-    assert_eq!(probs[MATCH_TO_INSERTION], 10f64.powf(-4.5));
-    assert_eq!(probs[MATCH_TO_DELETION], 10f64.powf(-4.5));
+    assert_eq!(
+        probs[MATCH_TO_INSERTION],
+        jmath::strict_math::pow(10.0, -4.5)
+    );
+    assert_eq!(
+        probs[MATCH_TO_DELETION],
+        jmath::strict_math::pow(10.0, -4.5)
+    );
     // The gap continuation is one probability read two ways.
-    assert_eq!(probs[INDEL_TO_MATCH], 1.0 - 10f64.powf(-1.0));
+    assert_eq!(
+        probs[INDEL_TO_MATCH],
+        1.0 - jmath::strict_math::pow(10.0, -1.0)
+    );
     // The match-to-match term is written as `exp(log1p(-min(1, 10^sum)))` and not as
     // `1 - 10^sum`. The two agree bit for bit at this quality, and the reference writes the first
     // because it does not agree everywhere: `log1p` is what keeps a sum near one from losing its
     // significant digits. The port carries the reference's spelling rather than the shorter one
     // it happens to equal here.
     let sum = approximate_log10_sum_log10(-4.5, -4.5);
-    let naive = 1.0 - 10f64.powf(sum);
+    let naive = 1.0 - jmath::strict_math::pow(10.0, sum);
     assert_eq!(probs[MATCH_TO_MATCH].to_bits(), naive.to_bits());
     // Where the difference shows: a quality of one on both sides puts the sum near zero, and
     // there the two spellings are different doubles.
@@ -228,13 +308,13 @@ fn the_match_to_match_term_is_the_cached_expression() {
     let small_sum = approximate_log10_sum_log10(-0.1, -0.1);
     assert_ne!(
         small[MATCH_TO_MATCH].to_bits(),
-        (1.0 - 10f64.powf(small_sum)).to_bits()
+        (1.0 - jmath::strict_math::pow(10.0, small_sum)).to_bits()
     );
     // A quality past the maximum takes the other branch, which IS the naive expression.
     let past = match_to_match_prob(255, 255);
     assert_eq!(
         past,
-        1.0 - 10f64.powf(approximate_log10_sum_log10(-25.5, -25.5))
+        1.0 - jmath::strict_math::pow(10.0, approximate_log10_sum_log10(-25.5, -25.5))
     );
 }
 
@@ -244,8 +324,8 @@ fn a_mismatch_is_divided_by_three() {
     assert_eq!(TRISTATE_CORRECTION, 3.0);
     let matched = prior(b'A', b'A', 30);
     let mismatched = prior(b'A', b'C', 30);
-    assert_eq!(matched, 1.0 - 10f64.powf(-3.0));
-    assert_eq!(mismatched, 10f64.powf(-3.0) / 3.0);
+    assert_eq!(matched, 1.0 - jmath::strict_math::pow(10.0, -3.0));
+    assert_eq!(mismatched, jmath::strict_math::pow(10.0, -3.0) / 3.0);
     // An `N` on either side is a match, whichever side it is on.
     assert_eq!(prior(b'N', b'C', 30), matched);
     assert_eq!(prior(b'A', b'N', 30), matched);
@@ -432,4 +512,96 @@ fn reads_side_by_side_give_each_reads_own_bits() {
         "PairHMM kernel dispatched on this host: {:?}",
         Kernel::best()
     );
+}
+
+/// Many reads against many haplotypes that share prefixes (substitutions, indels, duplicates, as
+/// an assembly gives), each haplotype resuming from the columns an earlier one computed: every
+/// answer is still the single pair's bits, on every kernel the host can run.
+#[test]
+fn haplotypes_sharing_prefixes_give_each_pairs_own_bits() {
+    use gatk_engine::pair_hmm::{reads_likelihoods_given_haplotypes_log10_with, HmmRead, Kernel};
+    let mut state = 0x1638_u64;
+    let mut next = move |bound: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % bound
+    };
+    let bases = b"ACGTN";
+    for _ in 0..120 {
+        let base: Vec<u8> = (0..1 + next(200))
+            .map(|_| bases[next(4) as usize])
+            .collect();
+        let mut haplotypes = vec![base.clone()];
+        for _ in 0..next(12) {
+            let mut h = haplotypes[next(haplotypes.len() as u64) as usize].clone();
+            match next(4) {
+                0 => {
+                    let at = next(h.len() as u64) as usize;
+                    h[at] = bases[next(5) as usize];
+                }
+                1 => {
+                    let at = next(h.len() as u64 + 1) as usize;
+                    h.insert(at, bases[next(4) as usize]);
+                }
+                2 if h.len() > 1 => {
+                    h.remove(next(h.len() as u64) as usize);
+                }
+                _ => {}
+            }
+            haplotypes.push(h);
+        }
+        let reads: Vec<[Vec<u8>; 5]> = (0..next(13))
+            .map(|_| {
+                let length = next(120) as usize;
+                let start = next(base.len() as u64) as usize;
+                let read = (0..length)
+                    .map(|k| match base.get(start + k) {
+                        Some(&b) if next(10) < 9 => b,
+                        _ => bases[next(5) as usize],
+                    })
+                    .collect();
+                let mut quals = || -> Vec<u8> { (0..length).map(|_| 2 + next(50) as u8).collect() };
+                [read, quals(), quals(), quals(), quals()]
+            })
+            .collect();
+        let views: Vec<HmmRead<'_>> = reads
+            .iter()
+            .map(|[bases, quals, insertion, deletion, gap]| HmmRead {
+                bases,
+                quals,
+                insertion_quals: insertion,
+                deletion_quals: deletion,
+                gap_continuation: gap,
+            })
+            .collect();
+        let haplotype_views: Vec<&[u8]> = haplotypes.iter().map(Vec::as_slice).collect();
+        for &kernel in Kernel::available() {
+            let mut out = vec![0.0; haplotypes.len() * views.len()];
+            reads_likelihoods_given_haplotypes_log10_with(
+                kernel,
+                &haplotype_views,
+                &views,
+                &mut out,
+            );
+            for (a, haplotype) in haplotypes.iter().enumerate() {
+                for (r, read) in views.iter().enumerate() {
+                    let alone = read_likelihood_given_haplotype_log10(
+                        haplotype,
+                        read.bases,
+                        read.quals,
+                        read.insertion_quals,
+                        read.deletion_quals,
+                        read.gap_continuation,
+                    );
+                    assert_eq!(
+                        out[a * views.len() + r].to_bits(),
+                        alone.to_bits(),
+                        "{kernel:?} {haplotype:?} {:?}",
+                        read.bases
+                    );
+                }
+            }
+        }
+    }
 }

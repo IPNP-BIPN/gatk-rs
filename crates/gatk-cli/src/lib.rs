@@ -19,11 +19,16 @@
 //!
 //! Ported from `org.broadinstitute.hellbender.Main`.
 
+mod bcf;
+pub mod by_locus;
 pub mod command_line;
 pub mod definitions;
+mod feature_reader;
 pub mod picard;
 pub mod runners;
 pub mod variant_bridge;
+pub mod vcf_stream;
+pub mod wrapper;
 
 use gatk_tools::main_entry::{self, Failure, Route, Stream, Thrown};
 
@@ -124,16 +129,22 @@ pub fn run(args: &[String]) -> Outcome {
             if let Some(outcome) = picard::run(&name, main_entry::tool_arguments(args)) {
                 return outcome;
             }
+            if let Some(outcome) = picard::run_external(&name, main_entry::tool_arguments(args)) {
+                return outcome;
+            }
             // The parse comes before the run, and it only happens for a tool whose whole argument
             // surface converts: a parser missing a third of its arguments would refuse a command
             // line the reference accepts, which is a worse answer than refusing to parse at all.
-            // A tool asked for its own help answers with its usage and returns nothing, which is
-            // a success: `-h` after a tool name is the tool's argument and not the dispatcher's.
+            // A tool asked for its own help answers with its usage and returns 0, which is a
+            // success that `Main.handleResult` prints: `-h` after a tool name is the tool's
+            // argument and not the dispatcher's.
             let tool_args = main_entry::tool_arguments(args);
             let help = tool_args.iter().any(|arg| arg == "-h" || arg == "--help");
             if help {
                 if let Some(usage) = tool_usage(&name) {
                     stderr.push_str(&usage);
+                    stdout.push_str(&main_entry::tool_returned(Some("0")).unwrap_or_default());
+                    stdout.push('\n');
                     return Outcome {
                         stdout,
                         stderr,
@@ -199,18 +210,31 @@ pub fn run(args: &[String]) -> Outcome {
     }
 }
 
-/// What a `GATKTool` refuses at the end of `onStartup`, for a tool that declares the progress meter.
+/// What a `GATKTool` refuses in `onStartup` before the runner reads anything: its feature inputs
+/// (`initializeFeatures`), then, for a tool that declares the progress meter, the meter at the end.
 ///
 /// Spark tools and plain command-line programs declare no `--seconds-between-progress-updates`
-/// and build no meter, so for them this is `None`.
+/// and build no meter, so for them that half is `None`.
 fn startup_refusal(tool: &str, args: &[String]) -> Option<Thrown> {
-    let declares = gatk_tools::tool_declarations::declarations(tool)?
+    let declarations = gatk_tools::tool_declarations::declarations(tool)?;
+    let features = declarations
+        .iter()
+        .any(|declaration| declaration.type_name == "FeatureInput");
+    let meter = declarations
         .iter()
         .any(|declaration| declaration.long_name == "seconds-between-progress-updates");
-    if !declares {
+    if !features && !meter {
         return None;
     }
-    runners::progress_meter_refusal(&parsed(tool, args).ok()?)
+    let parser = parsed(tool, args).ok()?;
+    features
+        .then(|| runners::feature_manager_refusal(&parser, tool))
+        .flatten()
+        .or_else(|| {
+            meter
+                .then(|| runners::progress_meter_refusal(&parser))
+                .flatten()
+        })
 }
 
 /// Whether this port can hand a tool's command line to the ported Barclay parser at all.

@@ -35,10 +35,14 @@
 //! record filter. Records are decompressed by `htsjdk-bgzf` and decoded by `htsjdk-bam`, which
 //! are this programme's own ports, because what a record *is* is htsjdk's decision.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::sync::mpsc::{sync_channel, Receiver};
+use std::sync::Arc;
+use std::thread::JoinHandle;
 
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::reader::BamReader;
@@ -73,6 +77,10 @@ pub enum ReadsError {
         received: usize,
         file: String,
     },
+    /// The reference refused the window a read walker asked for (see
+    /// [`crate::reference::ReferenceError::BadBase`]), which is the reference's exception and not
+    /// the reads'.
+    Reference(crate::reference::ReferenceError),
 }
 
 /// `htsjdk.samtools.QueryInterval`: a reference *index*, not a name, and a 1-based closed span.
@@ -374,9 +382,11 @@ pub fn minimum_offset(linear_index: &[u64], start_pos: i32) -> u64 {
 ///
 /// Positional reads (`pread`) rather than a seek and a read, so two cursors over one source, or two
 /// threads, never move each other's position. Every read below asks for bytes `&data[at..]` would
-/// have given, so what comes back is the same as when the file was a `Vec`.
+/// have given, so what comes back is the same as when the file was a `Vec`. A clone is the same
+/// open file, which an inflating thread reads from.
+#[derive(Clone)]
 struct CompressedFile {
-    file: File,
+    file: Arc<File>,
     len: u64,
 }
 
@@ -412,7 +422,10 @@ impl CompressedFile {
         let file = File::open(path).map_err(io)?;
         file.read_at(&mut [0u8; 1], 0).map_err(io)?;
         let len = file.metadata().map_err(io)?.len();
-        Ok(CompressedFile { file, len })
+        Ok(CompressedFile {
+            file: Arc::new(file),
+            len,
+        })
     }
 
     fn len(&self) -> u64 {
@@ -453,6 +466,69 @@ fn malformed(error: impl std::fmt::Debug) -> ReadsError {
     ReadsError::Malformed(format!("{error:?}"))
 }
 
+/// Threads a stream inflates ahead of its reader on: inflating is a small share of a pass, so more
+/// would only idle.
+const STREAM_THREADS: usize = 4;
+
+/// The blocks from the start on, inflated ahead of the reader on threads of their own
+/// ([`BgzfReader::with_threads`]). The bytes and refusals are the serial reader's, in its order.
+struct Inflating<'a> {
+    reader: BgzfReader<BufReader<At<'a>>>,
+}
+
+impl<'a> Inflating<'a> {
+    fn new(file: &'a CompressedFile) -> Inflating<'a> {
+        let threads =
+            std::thread::available_parallelism().map_or(1, |n| n.get().min(STREAM_THREADS));
+        Inflating {
+            reader: BgzfReader::with_threads(file.reader_at(0), threads),
+        }
+    }
+
+    /// The next block's bytes appended to `out`; false at the end of the stream.
+    fn next_into(&mut self, out: &mut Vec<u8>) -> Result<bool, ReadsError> {
+        match self.reader.next_block().map_err(malformed)? {
+            Some(block) => {
+                out.extend_from_slice(&block.data);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+}
+
+/// How many blocks [`check_blocks`] inflates at once: at most 16 MiB either side of the inflate.
+const CHECKED_BLOCKS: usize = 256;
+
+/// Whether the file is BGZF blocks end to end, before any record is read.
+///
+/// Opening a BAM inflated it whole, so a damaged block anywhere was refused at the open, before
+/// any argument check that follows it. A file whose frames run cleanly to its end is now taken
+/// without inflating it: the reference reads lazily, so a block whose deflate stream or CRC is bad
+/// is refused where a reader reaches it, as `BlockCompressedInputStream` refuses it, and the
+/// traversal inflates the file once rather than twice. A file whose frames do not run to its end
+/// (cut short, not BGZF, a header the walk cannot vouch for) is checked as it was, inflating every
+/// block in batches, so its refusal stays at the open and stays the one it was.
+fn check_blocks(compressed: &CompressedFile) -> Result<(), ReadsError> {
+    if frames(compressed, 0, usize::MAX)? == compressed.len() {
+        return Ok(());
+    }
+    let mut address = 0u64;
+    loop {
+        let end = frames(compressed, address, CHECKED_BLOCKS)?;
+        if end == address {
+            let mut reader = compressed.blocks_from(address);
+            while reader.next_block().map_err(malformed)?.is_some() {}
+            return Ok(());
+        }
+        let bytes = compressed
+            .get(address, (end - address) as usize)?
+            .expect("frames inside the file");
+        htsjdk_bgzf::read::decompress_all(&bytes).map_err(malformed)?;
+        address = end;
+    }
+}
+
 /// Where up to `count` blocks from `address` end, walking only frames `BgzfReader::next_block`
 /// would accept: `address` itself where it cannot vouch for the first.
 fn frames(compressed: &CompressedFile, address: u64, count: usize) -> Result<u64, ReadsError> {
@@ -473,46 +549,82 @@ fn frames(compressed: &CompressedFile, address: u64, count: usize) -> Result<u64
     Ok(end)
 }
 
-/// How many blocks a stream inflates at once: at most 4 MiB either side of the inflate.
+/// How many blocks a tail cursor inflates at once where it has no prefetch: at most 4 MiB either
+/// side of the inflate.
 const STREAM_BLOCKS: usize = 64;
 
-/// The blocks from an address on, inflated a batch at a time on rayon's workers, which is how the
-/// whole file was inflated when it was held. The bytes are the serial reader's: where a batch
-/// does not inflate, its blocks go through the serial reader one at a time, so a refusal comes
-/// after the bytes before it, as it did.
-struct Inflating<'a> {
-    file: &'a CompressedFile,
-    address: u64,
+/// How many inflated blocks a reader is handed at once, and how many such handfuls wait ready:
+/// at most a few MiB ahead of the record being decoded.
+const AHEAD_BLOCKS: usize = 16;
+const AHEAD_BATCHES: usize = 2;
+
+/// Each block's compressed length and inflated bytes, as `BgzfReader::next_block` gave them.
+type Blocks = Vec<(u64, Vec<u8>)>;
+
+/// The serial reader's blocks from an address on, inflated on a thread of its own a few blocks
+/// ahead of the decoding, so a block inflates while the one before it is decoded. One thread, and
+/// no worker pool: the inflating costs what it cost serially, only earlier. The blocks, then a
+/// refusal, are handed over in order, so a refusal reaches the decoding only once it asks for the
+/// bytes past the blocks before it, as when the decoding inflated them itself.
+struct Prefetch {
+    batches: Receiver<Result<Blocks, ReadsError>>,
+    thread: Option<JoinHandle<()>>,
 }
 
-impl Inflating<'_> {
-    /// The next blocks' bytes appended to `out`; false at the end of the stream.
-    fn next_into(&mut self, out: &mut Vec<u8>) -> Result<bool, ReadsError> {
-        let end = frames(self.file, self.address, STREAM_BLOCKS)?;
-        if end > self.address {
-            let bytes = self
-                .file
-                .get(self.address, (end - self.address) as usize)?
-                .expect("frames inside the file");
-            if let Ok(inflated) = htsjdk_bgzf::read::decompress_all(&bytes) {
-                out.extend_from_slice(&inflated);
-                self.address = end;
-                return Ok(true);
+impl Prefetch {
+    /// The blocks from `address` on, none starting past `until`: past it, the reader's own.
+    fn new(file: CompressedFile, address: u64, until: u64) -> Prefetch {
+        let (send, batches) = sync_channel(AHEAD_BATCHES);
+        let thread = std::thread::spawn(move || {
+            let mut reader = file.blocks_from(address);
+            let mut at = address;
+            loop {
+                let mut blocks = Vec::with_capacity(AHEAD_BLOCKS);
+                let mut refusal = None;
+                let mut ended = false;
+                while blocks.len() < AHEAD_BLOCKS && !ended {
+                    match reader.next_block() {
+                        Ok(Some(block)) => {
+                            let length = block.block_compressed_size as u64;
+                            at += length;
+                            blocks.push((length, block.data));
+                            ended = at > until;
+                        }
+                        Ok(None) => ended = true,
+                        Err(error) => {
+                            refusal = Some(malformed(error));
+                            ended = true;
+                        }
+                    }
+                }
+                // A send refused is the reader dropped: nothing more is wanted.
+                if !blocks.is_empty() && send.send(Ok(blocks)).is_err() {
+                    return;
+                }
+                if let Some(refusal) = refusal {
+                    let _ = send.send(Err(refusal));
+                }
+                if ended {
+                    return;
+                }
             }
+        });
+        Prefetch {
+            batches,
+            thread: Some(thread),
         }
-        match self
-            .file
-            .blocks_from(self.address)
-            .next_block()
-            .map_err(malformed)?
-        {
-            Some(block) => {
-                out.extend_from_slice(&block.data);
-                self.address += block.block_compressed_size as u64;
-                Ok(true)
-            }
-            None => Ok(false),
+    }
+
+    /// The next blocks; none at the end of the stream, past `until`, or after a refusal.
+    fn next(&mut self) -> Result<Blocks, ReadsError> {
+        if let Ok(next) = self.batches.recv() {
+            return next;
         }
+        // Hung up without a word: the thread panicked, and so does the decoding.
+        if let Some(Err(panic)) = self.thread.take().map(JoinHandle::join) {
+            std::panic::resume_unwind(panic);
+        }
+        Ok(Vec::new())
     }
 }
 
@@ -596,6 +708,35 @@ pub struct ReadsDataSource {
     /// ends with the unplaced unmapped reads. Like the reference's, it is part of the traversal
     /// bounds the data source holds rather than an argument of each traversal.
     traverse_unmapped: bool,
+    /// The other inputs when `--input` named more than one: this source is the first, its header
+    /// the merged one, and its traversals `MergingSamRecordIterator`'s over every input.
+    merge: Option<Box<Merge>>,
+}
+
+/// What `SamFileHeaderMerger` maps an input's ids to, for the records `MergingSamRecordIterator`
+/// hands out: every id of the input, collided or not.
+#[derive(Debug, Clone, Default)]
+pub struct InputTranslation {
+    pub read_groups: std::collections::HashMap<String, String>,
+    pub programs: std::collections::HashMap<String, String>,
+}
+
+/// The merger's answer for the records: whether read groups or programs collided, which is when
+/// `MergingSamRecordIterator` rewrites a record's `RG` and `PG`, each input's translation, and the
+/// merged sort order's comparator.
+#[derive(Debug, Clone)]
+pub struct MergeTables {
+    pub read_group_collisions: bool,
+    pub program_collisions: bool,
+    /// One per input, in the order the inputs were given.
+    pub inputs: Vec<InputTranslation>,
+    /// `true` for `SO:queryname`, `false` for `SO:coordinate`: the only two orders merged here.
+    pub queryname: bool,
+}
+
+struct Merge {
+    others: Vec<ReadsDataSource>,
+    tables: MergeTables,
 }
 
 struct ReferenceIndex {
@@ -669,10 +810,20 @@ impl ReadsDataSource {
     /// `crate::transfer_read_tags`'s reference does, must be able to open it. Every interval query
     /// on a source opened this way finds no bins and returns nothing, which is the shape a caller
     /// with no intervals never reaches.
-    ///
-    /// Only the header is read, as `SamReaderFactory.open` reads it: a damaged block further on is
-    /// refused when a traversal reaches it, and one an indexed query never reaches is never read.
     pub fn open_unindexed(bam: &Path) -> Result<ReadsDataSource, ReadsError> {
+        Self::check(bam)?;
+        Self::open_checked(bam)
+    }
+
+    /// Whether the file is BGZF blocks end to end ([`check_blocks`]), which
+    /// [`Self::open_unindexed`] asks before it reads the header. A caller that needs the answer
+    /// before it opens asks here and then opens with [`Self::open_checked`], so it is asked once.
+    pub fn check(bam: &Path) -> Result<(), ReadsError> {
+        check_blocks(&CompressedFile::open(bam)?)
+    }
+
+    /// [`Self::open_unindexed`] for a file [`Self::check`] has already passed.
+    pub fn open_checked(bam: &Path) -> Result<ReadsDataSource, ReadsError> {
         let compressed = CompressedFile::open(bam)?;
         let (header, records_start) = read_header(&compressed)?;
         Ok(ReadsDataSource {
@@ -683,6 +834,7 @@ impl ReadsDataSource {
             index: Vec::new(),
             split_start: 0,
             traverse_unmapped: false,
+            merge: None,
         })
     }
 
@@ -729,11 +881,17 @@ impl ReadsDataSource {
             index: Vec::new(),
             split_start: 0,
             traverse_unmapped: false,
+            merge: None,
         })
     }
 
     pub fn header(&self) -> &SamHeader {
         &self.header
+    }
+
+    /// Whether an index was loaded, without which every query answers nothing.
+    pub fn has_index(&self) -> bool {
+        !self.index.is_empty()
     }
 
     /// Fill in the file a `RuntimeEOFException` names, which the cursor cannot know.
@@ -806,6 +964,15 @@ impl ReadsDataSource {
         from: u64,
         to: u64,
     ) -> Result<Records<'_>, ReadsError> {
+        self.merged_or(|source| source.query_within_one(intervals, from, to))
+    }
+
+    fn query_within_one(
+        &self,
+        intervals: &[SimpleInterval],
+        from: u64,
+        to: u64,
+    ) -> Result<Records<'_>, ReadsError> {
         let converted: Result<Vec<_>, _> = intervals
             .iter()
             .map(|i| convert_simple_interval_to_query_interval(i, &self.header))
@@ -840,6 +1007,10 @@ impl ReadsDataSource {
 
     /// [`Self::query_unmapped`], a record at a time.
     pub fn query_unmapped_iter(&self) -> Result<Records<'_>, ReadsError> {
+        self.merged_or(Self::query_unmapped_one)
+    }
+
+    fn query_unmapped_one(&self) -> Result<Records<'_>, ReadsError> {
         let start = match self.start_of_last_linear_bin() {
             Some(pointer) => pointer,
             // Disq (a source with a split start is one Disq cut) asks the index for the last
@@ -848,7 +1019,7 @@ impl ReadsDataSource {
             // No mapped reads in the file, so start at the first record.
             None => self.first_record_pointer()?,
         };
-        let cursor = BlockCursor::seek(&self.compressed, start)?;
+        let cursor = BlockCursor::seek(&self.compressed, start, u64::MAX)?;
         Ok(self.records(Kind::Unmapped {
             cursor,
             reached: false,
@@ -901,8 +1072,13 @@ impl ReadsDataSource {
 
     /// [`Self::iter_all`], a record at a time.
     pub fn records_all(&self) -> Result<Records<'_>, ReadsError> {
+        self.merged_or(Self::records_all_one)
+    }
+
+    fn records_all_one(&self) -> Result<Records<'_>, ReadsError> {
         if self.split_start != 0 {
-            let cursor = BlockCursor::seek(&self.compressed, self.split_start)?;
+            let mut cursor = BlockCursor::seek(&self.compressed, self.split_start, u64::MAX)?;
+            cursor.batched = true;
             return Ok(self.records(Kind::Tail(cursor)));
         }
         Ok(self.records(Kind::Stream(Stream::new(
@@ -913,6 +1089,164 @@ impl ReadsDataSource {
 
     fn records<'a>(&'a self, kind: Kind<'a>) -> Records<'a> {
         Records { source: self, kind }
+    }
+
+    /// `ReadsPathDataSource` over several inputs: `first` and `others` in the order they were
+    /// given, `header` the one `SamFileHeaderMerger` made of theirs, and `tables` its translations.
+    /// The dictionaries must be the same, which the caller has checked: an interval is converted
+    /// against the merged header for every input.
+    pub fn merged(
+        first: ReadsDataSource,
+        others: Vec<ReadsDataSource>,
+        header: SamHeader,
+        tables: MergeTables,
+    ) -> ReadsDataSource {
+        ReadsDataSource {
+            header,
+            merge: Some(Box::new(Merge { others, tables })),
+            ..first
+        }
+    }
+
+    /// `query` on each input, the first being this source, merged; or on this source alone.
+    fn merged_or<'a>(
+        &'a self,
+        query: impl Fn(&'a ReadsDataSource) -> Result<Records<'a>, ReadsError>,
+    ) -> Result<Records<'a>, ReadsError> {
+        let Some(merge) = &self.merge else {
+            return query(self);
+        };
+        let mut inputs = vec![query(self)?];
+        for other in &merge.others {
+            inputs.push(query(other)?);
+        }
+        Ok(self.records(Kind::Merge(Box::new(Merging {
+            heads: vec![None; inputs.len()],
+            inputs,
+            queue: Vec::new(),
+            started: false,
+            tables: &merge.tables,
+        }))))
+    }
+}
+
+/// `MergingSamRecordIterator` over a `PriorityQueue` of the inputs, ordered by their next records.
+///
+/// The queue is `java.util.PriorityQueue`'s binary heap, sifted as it sifts, so two inputs whose
+/// next records compare equal come out in the order the reference's queue gives them.
+struct Merging<'a> {
+    inputs: Vec<Records<'a>>,
+    heads: Vec<Option<BamRecord>>,
+    queue: Vec<usize>,
+    started: bool,
+    tables: &'a MergeTables,
+}
+
+impl Merging<'_> {
+    fn compare(&self, a: usize, b: usize) -> std::cmp::Ordering {
+        let (a, b) = (
+            self.heads[a].as_ref().expect("queued"),
+            self.heads[b].as_ref().expect("queued"),
+        );
+        if self.tables.queryname {
+            htsjdk_bam::query_name::compare(a, b)
+        } else {
+            htsjdk_bam::coordinate::compare(a, b)
+        }
+    }
+
+    /// `PriorityQueue.offer`: `siftUp`, which stops at a parent no greater.
+    fn offer(&mut self, input: usize) {
+        let mut k = self.queue.len();
+        self.queue.push(input);
+        while k > 0 {
+            let parent = (k - 1) >> 1;
+            if self.compare(input, self.queue[parent]).is_ge() {
+                break;
+            }
+            self.queue[k] = self.queue[parent];
+            k = parent;
+        }
+        self.queue[k] = input;
+    }
+
+    /// `PriorityQueue.poll`: the head, then the last moved to the root and `siftDown`.
+    fn poll(&mut self) -> Option<usize> {
+        let result = *self.queue.first()?;
+        let last = self.queue.pop().expect("not empty");
+        let n = self.queue.len();
+        if n > 0 {
+            let mut k = 0;
+            let half = n >> 1;
+            while k < half {
+                let mut child = 2 * k + 1;
+                let right = child + 1;
+                if right < n && self.compare(self.queue[child], self.queue[right]).is_gt() {
+                    child = right;
+                }
+                if self.compare(last, self.queue[child]).is_le() {
+                    break;
+                }
+                self.queue[k] = self.queue[child];
+                k = child;
+            }
+            self.queue[k] = last;
+        }
+        Some(result)
+    }
+
+    /// `addIfNotEmpty`: the input's next record read, and the input queued behind it.
+    fn add_if_not_empty(&mut self, input: usize) -> Result<(), ReadsError> {
+        if let Some(record) = self.inputs[input].next().transpose()? {
+            self.heads[input] = Some(record);
+            self.offer(input);
+        }
+        Ok(())
+    }
+
+    /// `MergingSamRecordIterator.next`: the least record, its input read on (whose refusal is
+    /// this call's, as the reference's `addIfNotEmpty` throws before `next` returns), and its `RG`
+    /// and `PG` translated when the merge had collisions of either.
+    fn next_record(&mut self) -> Result<Option<BamRecord>, ReadsError> {
+        if !self.started {
+            self.started = true;
+            for input in 0..self.inputs.len() {
+                self.add_if_not_empty(input)?;
+            }
+        }
+        let Some(input) = self.poll() else {
+            return Ok(None);
+        };
+        let mut record = self.heads[input].take().expect("queued");
+        self.add_if_not_empty(input)?;
+        let translation = &self.tables.inputs[input];
+        if self.tables.read_group_collisions {
+            translate(&mut record, b"RG", &translation.read_groups);
+        }
+        if self.tables.program_collisions {
+            translate(&mut record, b"PG", &translation.programs);
+        }
+        Ok(Some(record))
+    }
+}
+
+/// `record.setAttribute(tag, translation.get(old))`, on every record carrying the tag, the ones
+/// whose id did not change too: `setAttribute` decodes the record's tags, which it then writes in
+/// tag order. An id the input's header never declared maps to null, which drops the tag.
+fn translate(
+    record: &mut BamRecord,
+    name: &[u8; 2],
+    table: &std::collections::HashMap<String, String>,
+) {
+    let tag = htsjdk_bam::tag::Tag::new(name);
+    let Some(old) = record.tags.with_str(tag, |value| value.map(str::to_string)) else {
+        return;
+    };
+    match table.get(&old) {
+        Some(new) => record
+            .tags
+            .insert(tag, htsjdk_bam::tag::TagValue::Str(new.clone())),
+        None => record.tags.remove(tag),
     }
 }
 
@@ -941,6 +1275,8 @@ enum Kind<'a> {
         cursor: BlockCursor<'a>,
         reached: bool,
     },
+    /// Several inputs' records, merged.
+    Merge(Box<Merging<'a>>),
     Done,
 }
 
@@ -962,6 +1298,7 @@ impl Records<'_> {
         let source = self.source;
         match &mut self.kind {
             Kind::Done => Ok(None),
+            Kind::Merge(merging) => merging.next_record(),
             Kind::Stream(stream) => stream.next_record(),
             Kind::Tail(cursor) => cursor.next_record().map_err(|e| source.name_the_file(e)),
             Kind::Unmapped { cursor, reached } => loop {
@@ -997,7 +1334,8 @@ impl Records<'_> {
                         }
                         None => (chunk.start, chunk.end),
                     };
-                    *cursor = Some((BlockCursor::seek(&source.compressed, start)?, end));
+                    let reading = BlockCursor::seek(&source.compressed, start, end)?;
+                    *cursor = Some((reading, end));
                     continue;
                 };
                 if reading.virtual_pos() >= *end {
@@ -1037,10 +1375,7 @@ const STREAM_KEPT: usize = 4 << 20;
 impl<'a> Stream<'a> {
     fn new(compressed: &'a CompressedFile, records_start: usize) -> Result<Stream<'a>, ReadsError> {
         let mut stream = Stream {
-            blocks: Inflating {
-                file: compressed,
-                address: 0,
-            },
+            blocks: Inflating::new(compressed),
             buffer: Vec::new(),
             at: 0,
             ended: false,
@@ -1121,6 +1456,7 @@ impl ReadsDataSource {
             index,
             split_start: 0,
             traverse_unmapped: false,
+            merge: None,
         })
     }
 
@@ -1728,6 +2064,31 @@ fn first_read_in_split(
     Ok(None)
 }
 
+/// The blocks a [`Prefetch`] inflated ahead of a cursor, from `address` on.
+struct Ahead {
+    prefetch: Prefetch,
+    address: u64,
+    blocks: VecDeque<(u64, Vec<u8>)>,
+}
+
+impl Ahead {
+    /// The block at `address` where it is the next one inflated ahead; `None` where there is
+    /// none, and the cursor's own reader carries on from there.
+    fn block(&mut self, address: u64) -> Result<Option<(u64, Vec<u8>)>, ReadsError> {
+        if address != self.address {
+            return Ok(None);
+        }
+        if self.blocks.is_empty() {
+            self.blocks = self.prefetch.next()?.into();
+        }
+        let block = self.blocks.pop_front();
+        if let Some((length, _)) = &block {
+            self.address += length;
+        }
+        Ok(block)
+    }
+}
+
 /// Reads records from an arbitrary virtual file pointer, crossing BGZF block boundaries.
 ///
 /// `BAMFileIndexIterator` checks the position *before* pulling a record, so a record that starts
@@ -1736,24 +2097,46 @@ struct BlockCursor<'a> {
     data: &'a CompressedFile,
     /// The blocks from `next_address` on, while the cursor reads forward.
     reader: Option<BgzfReader<BufReader<At<'a>>>>,
+    /// The blocks inflated ahead, which come before `reader`'s while they last.
+    ahead: Option<Ahead>,
     /// Byte offset of the current block in the compressed file.
     block_address: u64,
     /// Byte offset of the block after the current one.
     next_address: u64,
     block: Vec<u8>,
     offset: usize,
+    /// Reading on, the blocks after the first inflate a batch at a time, as [`Inflating`] does;
+    /// `block` is then the batch, so the pointer is only right for a cursor nobody asks it of.
+    batched: bool,
+    /// A record that crosses blocks, gathered here; kept between records so that it is
+    /// allocated once.
+    scratch: Vec<u8>,
 }
 
 impl<'a> BlockCursor<'a> {
-    fn seek(data: &'a CompressedFile, pointer: u64) -> Result<BlockCursor<'a>, ReadsError> {
+    /// A cursor at `pointer`, inflating ahead the blocks up to the one `end` points into.
+    fn seek(
+        data: &'a CompressedFile,
+        pointer: u64,
+        end: u64,
+    ) -> Result<BlockCursor<'a>, ReadsError> {
         let address = vfp::block_address(pointer);
+        let until = vfp::block_address(end);
         let mut cursor = BlockCursor {
             data,
             reader: None,
+            // One block is not worth a thread.
+            ahead: (until > address).then(|| Ahead {
+                prefetch: Prefetch::new(data.clone(), address, until),
+                address,
+                blocks: VecDeque::new(),
+            }),
             block_address: address,
             next_address: address,
             block: Vec::new(),
             offset: 0,
+            batched: false,
+            scratch: Vec::new(),
         };
         cursor.load_block(address)?;
         cursor.offset = vfp::block_offset(pointer) as usize;
@@ -1763,6 +2146,40 @@ impl<'a> BlockCursor<'a> {
     fn load_block(&mut self, address: u64) -> Result<bool, ReadsError> {
         if address >= self.data.len() {
             return Ok(false);
+        }
+        if let Some(ahead) = &mut self.ahead {
+            match ahead.block(address)? {
+                Some((length, data)) => {
+                    self.block_address = address;
+                    self.next_address = address + length;
+                    self.block = data;
+                    self.offset = 0;
+                    return Ok(true);
+                }
+                None => self.ahead = None,
+            }
+        }
+        // Where the prefetch has no block for this address, a tail cursor inflates a batch at a time.
+        if self.batched && address == self.next_address && address != self.block_address {
+            let end = frames(self.data, address, STREAM_BLOCKS).unwrap_or(address);
+            let bytes = match end > address {
+                true => self
+                    .data
+                    .get(address, (end - address) as usize)
+                    .ok()
+                    .flatten(),
+                false => None,
+            };
+            if let Some(Ok(inflated)) = bytes.map(|bytes| htsjdk_bgzf::read::decompress_all(&bytes))
+            {
+                self.block_address = address;
+                self.next_address = end;
+                self.block = inflated;
+                self.offset = 0;
+                // The serial reader is behind the batch now.
+                self.reader = None;
+                return Ok(true);
+            }
         }
         // The reader carries on from the block before; anywhere else is a new one.
         let reader = match &mut self.reader {
@@ -1794,88 +2211,184 @@ impl<'a> BlockCursor<'a> {
         }
     }
 
-    /// Reads up to `n` bytes, crossing into following blocks as needed.
+    /// Appends up to `n` bytes to `out`, crossing into following blocks as needed, and answers
+    /// how many it appended.
     ///
-    /// A short result is the stream ending, and the caller decides what that means: the length
+    /// A short count is the stream ending, and the caller decides what that means: the length
     /// word ending short is the end of the records, and a record BODY ending short is
     /// `RuntimeEOFException`. Both need the count, which is why this returns what it read rather
     /// than `None`.
-    fn read_up_to(&mut self, n: usize) -> Result<Vec<u8>, ReadsError> {
-        let mut out = Vec::with_capacity(n.min(self.data.len() as usize));
-        while out.len() < n {
+    fn read_up_to(&mut self, n: usize, out: &mut Vec<u8>) -> Result<usize, ReadsError> {
+        let mut read = 0;
+        while read < n {
             if self.offset >= self.block.len() {
                 let next = self.next_address;
                 if !self.load_block(next)? {
-                    return Ok(out);
+                    return Ok(read);
                 }
                 // An empty block (the BGZF terminator) is not the end of the stream by itself.
                 if self.block.is_empty() && self.next_address >= self.data.len() {
-                    return Ok(out);
+                    return Ok(read);
                 }
                 continue;
             }
-            let take = (n - out.len()).min(self.block.len() - self.offset);
+            let take = (n - read).min(self.block.len() - self.offset);
             out.extend_from_slice(&self.block[self.offset..self.offset + take]);
             self.offset += take;
+            read += take;
         }
-        Ok(out)
+        Ok(read)
     }
 
     fn next_record(&mut self) -> Result<Option<BamRecord>, ReadsError> {
-        let size = self.read_up_to(4)?;
-        if size.len() < 4 {
+        // A record whole in the block at hand meets no boundary, so no read below can come up
+        // short on it: it is decoded where it lies rather than copied out first.
+        let at_hand = &self.block[self.offset.min(self.block.len())..];
+        if let Some(length) = at_hand.first_chunk::<4>() {
+            let block_size = i32::from_le_bytes(*length);
+            if block_size >= FIXED_BLOCK_SIZE as i32 && at_hand.len() >= 4 + block_size as usize {
+                let end = 4 + block_size as usize;
+                let decoded = decoded(&at_hand[..end]);
+                self.offset += end;
+                return decoded;
+            }
+        }
+        let mut bytes = std::mem::take(&mut self.scratch);
+        bytes.clear();
+        let record = match self.gather_record(&mut bytes) {
+            Ok(true) => decoded(&bytes),
+            Ok(false) => Ok(None),
+            Err(error) => Err(error),
+        };
+        self.scratch = bytes;
+        record
+    }
+
+    /// The record's length word and body into `bytes`, read as `BAMRecordCodec.decode` reads
+    /// them: false where the length itself ends short.
+    fn gather_record(&mut self, bytes: &mut Vec<u8>) -> Result<bool, ReadsError> {
+        if self.read_up_to(4, bytes)? < 4 {
             // `BAMRecordCodec.decode` catches the EOF on the LENGTH and answers null, which is
             // how a traversal ends rather than how it fails.
-            return Ok(None);
+            return Ok(false);
         }
-        let block_size = i32::from_le_bytes([size[0], size[1], size[2], size[3]]);
+        let block_size = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         // A length under the fixed block size, negative ones included, never reaches a read at
         // all: `BAMRecordCodec.decode` compares it first and raises `SAMFormatException`, which is
-        // what `BamRecord::decode` answers below with the bytes it was given.
-        let body = if (block_size as usize) < FIXED_BLOCK_SIZE || block_size < 0 {
-            self.read_up_to(block_size.max(0) as usize)?
-        } else {
-            // The body is read in TWO calls, and which one runs out decides the numbers the
-            // exception carries: the fixed block first, then the variable part after it. So a
-            // stream with a hundred bytes left and a length of a gigabyte reports the SECOND
-            // call, expecting the length less the fixed block and having received what was left
-            // after it.
-            let fixed = self.read_up_to(FIXED_BLOCK_SIZE)?;
-            if fixed.len() < FIXED_BLOCK_SIZE {
-                return Err(ReadsError::PrematureEof {
-                    expected: FIXED_BLOCK_SIZE as i64,
-                    received: fixed.len(),
-                    file: String::new(),
-                });
-            }
-            let rest_length = block_size as usize - FIXED_BLOCK_SIZE;
-            let rest = self.read_up_to(rest_length)?;
-            if rest.len() < rest_length {
-                // The EOF here is not caught: `BinaryCodec.readBytes` raises, and the file it
-                // names is filled in by the caller, which is the one that knows the path.
-                return Err(ReadsError::PrematureEof {
-                    expected: rest_length as i64,
-                    received: rest.len(),
-                    file: String::new(),
-                });
-            }
-            let mut body = fixed;
-            body.extend_from_slice(&rest);
-            body
-        };
-        let mut bytes = size;
-        bytes.extend_from_slice(&body);
-        match BamRecord::decode(&bytes) {
-            Ok(Some((record, _))) => Ok(Some(record)),
-            Ok(None) => Ok(None),
-            Err(e) => Err(ReadsError::Malformed(format!("{e:?}"))),
+        // what `BamRecord::decode` answers with the bytes it was given.
+        if (block_size as usize) < FIXED_BLOCK_SIZE || block_size < 0 {
+            self.read_up_to(block_size.max(0) as usize, bytes)?;
+            return Ok(true);
         }
+        // The body is read in TWO calls, and which one runs out decides the numbers the
+        // exception carries: the fixed block first, then the variable part after it. So a
+        // stream with a hundred bytes left and a length of a gigabyte reports the SECOND
+        // call, expecting the length less the fixed block and having received what was left
+        // after it.
+        let fixed = self.read_up_to(FIXED_BLOCK_SIZE, bytes)?;
+        if fixed < FIXED_BLOCK_SIZE {
+            return Err(ReadsError::PrematureEof {
+                expected: FIXED_BLOCK_SIZE as i64,
+                received: fixed,
+                file: String::new(),
+            });
+        }
+        let rest_length = block_size as usize - FIXED_BLOCK_SIZE;
+        let rest = self.read_up_to(rest_length, bytes)?;
+        if rest < rest_length {
+            // The EOF here is not caught: `BinaryCodec.readBytes` raises, and the file it
+            // names is filled in by the caller, which is the one that knows the path.
+            return Err(ReadsError::PrematureEof {
+                expected: rest_length as i64,
+                received: rest,
+                file: String::new(),
+            });
+        }
+        Ok(true)
+    }
+}
+
+/// `BAMRecordCodec.decode` on one record's bytes, its length word first.
+fn decoded(bytes: &[u8]) -> Result<Option<BamRecord>, ReadsError> {
+    match BamRecord::decode(bytes) {
+        Ok(Some((record, _))) => Ok(Some(record)),
+        Ok(None) => Ok(None),
+        Err(e) => Err(ReadsError::Malformed(format!("{e:?}"))),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Records cut across blocks at awkward places come back as they went in, whether a record
+    /// sits whole in its block (decoded in place) or crosses into the next (gathered); a body
+    /// cut short names the second read's numbers, as before either path existed.
+    #[test]
+    fn a_cursor_reads_records_whole_or_across_blocks_alike() {
+        use htsjdk_bgzf::BgzfWriter;
+        use std::io::Write as _;
+        let records: Vec<BamRecord> = (0..40)
+            .map(|i| BamRecord {
+                read_name: format!("read{i}"),
+                flags: 4,
+                read_bases: vec![b'A'; i * 7 % 90],
+                base_qualities: vec![30; i * 7 % 90],
+                ..BamRecord::default()
+            })
+            .collect();
+        let encoded: Vec<Vec<u8>> = records.iter().map(|r| r.encode().unwrap()).collect();
+        let stream = encoded.concat();
+        let path = std::env::temp_dir().join(format!("block-cursor-{}.bam", std::process::id()));
+        // In each of the cursor's modes: block by block or in batches, prefetched or not.
+        let read = |bytes: &[u8], cut: usize, (end, batched): (u64, bool)| {
+            let mut file = Vec::new();
+            for chunk in bytes.chunks(cut) {
+                let mut block = BgzfWriter::new(Vec::new());
+                block.write_all(chunk).unwrap();
+                file.extend(block.into_inner_without_terminator().unwrap());
+            }
+            file.extend(BgzfWriter::new(Vec::new()).into_inner().unwrap());
+            std::fs::write(&path, &file).unwrap();
+            let compressed = CompressedFile::open(&path).unwrap();
+            let mut cursor = BlockCursor::seek(&compressed, 0, end).unwrap();
+            cursor.batched = batched;
+            let mut got = Vec::new();
+            let end = loop {
+                match cursor.next_record() {
+                    Ok(Some(record)) => got.push(record.encode().unwrap()),
+                    other => break other.map(|_| ()),
+                }
+            };
+            (got, end)
+        };
+        let last_rest = encoded.last().unwrap().len() - 4 - FIXED_BLOCK_SIZE;
+        for mode in [(0, false), (0, true), (u64::MAX, false), (u64::MAX, true)] {
+            for cut in [13, 36, 37, 64, 500, 1 << 16] {
+                assert_eq!(
+                    read(&stream, cut, mode),
+                    (encoded.clone(), Ok(())),
+                    "cut {cut}, {mode:?}"
+                );
+                let (got, end) = read(&stream[..stream.len() - 5], cut, mode);
+                assert_eq!(
+                    got,
+                    encoded[..encoded.len() - 1],
+                    "cut {cut}, {mode:?}, short"
+                );
+                assert_eq!(
+                    end,
+                    Err(ReadsError::PrematureEof {
+                        expected: last_rest as i64,
+                        received: last_rest - 5,
+                        file: String::new(),
+                    }),
+                    "cut {cut}, {mode:?}, short"
+                );
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
 
     fn interval(reference_index: i32, start: i32, end: i32) -> QueryInterval {
         QueryInterval {

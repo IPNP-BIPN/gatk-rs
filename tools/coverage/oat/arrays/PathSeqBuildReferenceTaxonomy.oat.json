@@ -1,0 +1,41 @@
+{
+ "base": [
+  "--genbank-catalog=/work/fixtures/genbank.catalog",
+  "--min-non-virus-contig-length=500",
+  "--output=/work/out/taxonomy2.db",
+  "--reference=/work/fixtures/pathseq2.fasta",
+  "--refseq-catalog=null",
+  "--tax-dump=/work/fixtures/taxdump2.tar.gz",
+  "--tmp-dir=/work/tmp2",
+  "--use-jdk-deflater=false"
+ ],
+ "definitions": 18,
+ "tool": "PathSeqBuildReferenceTaxonomy",
+ "unverifiable": {
+  "--arguments_file": "covered elsewhere: the barclay-arguments-file suite expands it",
+  "--gatk-config-file": "path with no fixture: a configuration file the corpus does not carry",
+  "--gcs-max-retries": "external service: needs a Google Cloud Storage bucket",
+  "--gcs-project-for-requester-pays": "external service: needs a Google Cloud Storage bucket",
+  "--help": "covered elsewhere: prints the usage, which the usage-text golden measures",
+  "--version": "covered elsewhere: prints the version, which the usage-text golden measures"
+ },
+ "rows": [
+  {"add": [], "against": 0, "argument": null, "class": "base", "remove": [], "row": 0, "value": null},
+  {"add": ["--reference=/work/fixtures/pathseq.fasta"], "against": 0, "argument": "--reference", "class": "fixture", "remove": ["--reference"], "row": 1, "value": "/work/fixtures/pathseq.fasta"},
+  {"add": ["--output=/work/out/taxonomy.db"], "against": 0, "argument": "--output", "class": "fixture", "remove": ["--output"], "row": 2, "value": "/work/out/taxonomy.db"},
+  {"add": ["--refseq-catalog=/work/fixtures/refseq.catalog.gz"], "against": 0, "argument": "--refseq-catalog", "class": "fixture", "remove": ["--refseq-catalog"], "row": 3, "value": "/work/fixtures/refseq.catalog.gz"},
+  {"add": ["--genbank-catalog=null"], "against": 0, "argument": "--genbank-catalog", "class": "fixture", "remove": ["--genbank-catalog"], "row": 4, "value": "null"},
+  {"add": ["--tax-dump=/work/fixtures/taxdump.tar.gz"], "against": 0, "argument": "--tax-dump", "class": "fixture", "remove": ["--tax-dump"], "row": 5, "value": "/work/fixtures/taxdump.tar.gz"},
+  {"add": ["--min-non-virus-contig-length=0"], "against": 0, "argument": "--min-non-virus-contig-length", "class": "fixture", "remove": ["--min-non-virus-contig-length"], "row": 6, "value": "0"},
+  {"add": ["--min-non-virus-contig-length=1"], "against": 0, "argument": "--min-non-virus-contig-length", "class": "interior", "remove": ["--min-non-virus-contig-length"], "row": 7, "value": "1"},
+  {"add": ["--min-non-virus-contig-length=-1"], "against": 0, "argument": "--min-non-virus-contig-length", "class": "outside", "expect": "outside the declared bounds", "remove": ["--min-non-virus-contig-length"], "row": 8, "value": "-1"},
+  {"add": ["--tmp-dir=/work/tmp"], "against": 0, "argument": "--tmp-dir", "class": "fixture", "remove": ["--tmp-dir"], "row": 9, "value": "/work/tmp"},
+  {"add": ["--showHidden=true"], "against": 0, "argument": "--showHidden", "class": "flag", "remove": ["--showHidden"], "row": 10, "value": "true"},
+  {"add": ["--verbosity=ERROR"], "against": 0, "argument": "--verbosity", "class": "enum", "remove": ["--verbosity"], "row": 11, "value": "ERROR"},
+  {"add": ["--verbosity=WARNING"], "against": 0, "argument": "--verbosity", "class": "enum", "remove": ["--verbosity"], "row": 12, "value": "WARNING"},
+  {"add": ["--verbosity=DEBUG"], "against": 0, "argument": "--verbosity", "class": "enum", "remove": ["--verbosity"], "row": 13, "value": "DEBUG"},
+  {"add": ["--QUIET=true"], "against": 0, "argument": "--QUIET", "class": "flag", "remove": ["--QUIET"], "row": 14, "value": "true"},
+  {"add": ["--use-jdk-deflater=true"], "against": 0, "argument": "--use-jdk-deflater", "class": "flag", "remove": ["--use-jdk-deflater"], "row": 15, "value": "true"},
+  {"add": ["--use-jdk-inflater=true"], "against": 0, "argument": "--use-jdk-inflater", "class": "flag", "remove": ["--use-jdk-inflater"], "row": 16, "value": "true"}
+ ]
+}

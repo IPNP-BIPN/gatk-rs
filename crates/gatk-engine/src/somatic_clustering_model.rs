@@ -41,14 +41,14 @@
 //! accumulates the data they would consume.
 
 use crate::allele_fraction_cluster::{
-    double_stream_sum, learn_beta_binomial, learn_binomial, AlleleFractionCluster,
-    BetaDistributionShape, Datum, ShapeError,
+    double_stream_sum, learn_beta_binomial, learn_binomial, log_odds_correction,
+    AlleleFractionCluster, BetaDistributionShape, Datum, ShapeError,
 };
 use crate::java_format::format_decimals;
 use crate::java_hash::hash_map_order;
 use crate::math_utils::normalize_sum_to_one;
 use crate::mutect_engine::{log_one_third, posterior_probability_of_error};
-use crate::natural_log_utils::normalize_from_log_to_linear_space_host_exp;
+use crate::natural_log_utils::{java_math_exp, normalize_from_log_to_linear_space};
 use crate::natural_log_utils::{log_sum_exp, NonFiniteSum};
 
 /// `MAX_INDEL_SIZE_IN_PRIOR_MAP`.
@@ -166,6 +166,21 @@ pub struct SomaticClusteringModel {
     obvious_artifact_count: i32,
     /// `clustersHaveBeenInitialized`: the quantile initialisation runs once and never again.
     clusters_have_been_initialized: bool,
+    /// The per-cluster answers already computed for a pair of counts.
+    cache: std::cell::RefCell<LikelihoodCache>,
+}
+
+/// What the clusters answered for a pair of counts, kept while their shapes and weights stay
+/// what they were: every entry is a pure function of the counts and those, so a hit is the same
+/// double the computation would give.
+#[derive(Debug, Clone, Default)]
+struct LikelihoodCache {
+    /// The shapes and weights, as bits, the entries were computed under.
+    state: Vec<u64>,
+    /// `cluster_log_likelihoods(total, alt)`.
+    log_likelihoods: std::collections::HashMap<(i32, i32), Vec<f64>>,
+    /// `logOddsCorrection(FLAT, shape, alt, ref)` per cluster, keyed by `(alt, ref)`.
+    corrections: std::collections::HashMap<(i32, i32), Vec<f64>>,
 }
 
 impl SomaticClusteringModel {
@@ -200,10 +215,14 @@ impl SomaticClusteringModel {
                 ),
             ],
             // `log1p(0.01)` and `log(0.01)`: weights of 1.01 and 0.01, which do not sum to one.
-            log_cluster_weights: vec![INITIAL_HIGH_AF_WEIGHT.ln_1p(), INITIAL_HIGH_AF_WEIGHT.ln()],
+            log_cluster_weights: vec![
+                jmath::math::log1p(INITIAL_HIGH_AF_WEIGHT),
+                crate::natural_log_utils::java_math_log(INITIAL_HIGH_AF_WEIGHT),
+            ],
             data: Vec::new(),
             obvious_artifact_count: 0,
             clusters_have_been_initialized: false,
+            cache: Default::default(),
         }
     }
 
@@ -267,7 +286,42 @@ impl SomaticClusteringModel {
         log_sum_exp(&self.cluster_log_likelihoods(total_count, alt_count))
     }
 
+    /// The cache, emptied first if the clusters or their weights moved since it was filled.
+    fn cache(&self) -> std::cell::RefMut<'_, LikelihoodCache> {
+        let mut cache = self.cache.borrow_mut();
+        let state = self
+            .clusters
+            .iter()
+            .flat_map(|cluster| {
+                let shape = cluster.shape();
+                [shape.alpha().to_bits(), shape.beta().to_bits()]
+            })
+            .chain(
+                self.log_cluster_weights
+                    .iter()
+                    .map(|weight| weight.to_bits()),
+            );
+        if !cache.state.iter().copied().eq(state.clone()) {
+            cache.state = state.collect();
+            cache.log_likelihoods.clear();
+            cache.corrections.clear();
+        }
+        cache
+    }
+
     fn cluster_log_likelihoods(&self, total_count: i32, alt_count: i32) -> Vec<f64> {
+        let mut cache = self.cache();
+        if let Some(values) = cache.log_likelihoods.get(&(total_count, alt_count)) {
+            return values.clone();
+        }
+        let values = self.computed_cluster_log_likelihoods(total_count, alt_count);
+        cache
+            .log_likelihoods
+            .insert((total_count, alt_count), values.clone());
+        values
+    }
+
+    fn computed_cluster_log_likelihoods(&self, total_count: i32, alt_count: i32) -> Vec<f64> {
         self.clusters
             .iter()
             .enumerate()
@@ -286,14 +340,35 @@ impl SomaticClusteringModel {
     /// enters, and the prior that follows depends on the datum's indel length, which is why this
     /// takes `&mut self`.
     pub fn probability_of_sequencing_error(&mut self, datum: &Datum) -> Result<f64, NonFiniteSum> {
-        let log_cluster_likelihoods: Vec<f64> = self
-            .clusters
-            .iter()
-            .enumerate()
-            .map(|(index, cluster)| {
-                self.log_cluster_weights[index] + cluster.corrected_log_likelihood(datum)
-            })
-            .collect();
+        // `cluster.correctedLogLikelihood(datum)` is the datum's TLOD plus a correction that only
+        // the counts and the shape decide; the correction is what is kept.
+        let (alt, reference) = (datum.alt_count(), datum.total_count() - datum.alt_count());
+        let log_cluster_likelihoods: Vec<f64> = {
+            let mut cache = self.cache();
+            let corrections = cache
+                .corrections
+                .entry((alt, reference))
+                .or_insert_with(|| {
+                    self.clusters
+                        .iter()
+                        .map(|cluster| {
+                            log_odds_correction(
+                                BetaDistributionShape::FLAT,
+                                cluster.shape(),
+                                alt,
+                                reference,
+                            )
+                        })
+                        .collect()
+                });
+            corrections
+                .iter()
+                .enumerate()
+                .map(|(index, correction)| {
+                    self.log_cluster_weights[index] + (datum.tumor_log_odds() + correction)
+                })
+                .collect()
+        };
         let variant_log_likelihood = log_sum_exp(&log_cluster_likelihoods)?;
         let prior = self.log_prior_of_somatic_variant(datum.indel_length());
         posterior_probability_of_error(variant_log_likelihood, prior)
@@ -398,11 +473,9 @@ impl SomaticClusteringModel {
 
     /// `backgroundProbGivenSomatic(totalCount, altCount)`, the first cluster's normalised share.
     fn background_prob_given_somatic(&self, total_count: i32, alt_count: i32) -> f64 {
-        normalize_from_log_to_linear_space_host_exp(
-            &self.cluster_log_likelihoods(total_count, alt_count),
-        )
-        .map(|probabilities| probabilities[0])
-        .unwrap_or(f64::NAN)
+        normalize_from_log_to_linear_space(&self.cluster_log_likelihoods(total_count, alt_count))
+            .map(|probabilities| probabilities[0])
+            .unwrap_or(f64::NAN)
     }
 
     /// `learnAndClearAccumulatedData()`.
@@ -561,10 +634,11 @@ impl SomaticClusteringModel {
             let fraction_of_background_to_split =
                 MAX_FRACTION_OF_BACKGROUND_TO_SPLIT_OFF.min(biggest_mass / total_mass);
             let new_cluster_log_weight =
-                fraction_of_background_to_split.ln() + self.log_cluster_weights[0];
+                crate::natural_log_utils::java_math_log(fraction_of_background_to_split)
+                    + self.log_cluster_weights[0];
             // `log1p`, not `log(1 - x)`: the background keeps MORE weight than it had.
             let new_background_weight =
-                fraction_of_background_to_split.ln_1p() + self.log_cluster_weights[0];
+                jmath::math::log1p(fraction_of_background_to_split) + self.log_cluster_weights[0];
             self.clusters
                 .push(AlleleFractionCluster::binomial(biggest_peak)?);
             self.log_cluster_weights.push(new_cluster_log_weight);
@@ -590,8 +664,8 @@ impl SomaticClusteringModel {
             let weighted_log_likelihood = crate::somatic_likelihoods::sum(&weighted);
             let effective_somatic_count = crate::somatic_likelihoods::sum(&somatic_probs);
             let num_parameters = 2.0 * self.clusters.len() as f64;
-            let current_bic =
-                weighted_log_likelihood - num_parameters * effective_somatic_count.ln();
+            let current_bic = weighted_log_likelihood
+                - num_parameters * crate::natural_log_utils::java_math_log(effective_somatic_count);
             if current_bic < previous_bic {
                 self.clusters.pop();
                 self.log_cluster_weights = old_log_cluster_weights;
@@ -628,7 +702,7 @@ impl SomaticClusteringModel {
             }
             let cluster_log_likelihoods =
                 self.cluster_log_likelihoods(datum.total_count(), datum.alt_count());
-            let if_somatic = normalize_from_log_to_linear_space_host_exp(&cluster_log_likelihoods)
+            let if_somatic = normalize_from_log_to_linear_space(&cluster_log_likelihoods)
                 .unwrap_or_else(|_| vec![f64::NAN; cluster_log_likelihoods.len()]);
             let scaled: Vec<f64> = if_somatic
                 .iter()
@@ -645,7 +719,7 @@ impl SomaticClusteringModel {
         self.log_cluster_weights = normalize_sum_to_one(&total_cluster_responsibilities)
             .expect("the pseudocount keeps the sum positive")
             .iter()
-            .map(|value| value.ln())
+            .map(|value| crate::natural_log_utils::java_math_log(*value))
             .collect();
         let technical_artifact_count = self.obvious_artifact_count as f64
             + double_stream_sum(
@@ -658,9 +732,10 @@ impl SomaticClusteringModel {
         let variant_count = double_stream_sum(&Self::hash_map_values(&counts));
 
         if update_somatic_priors {
-            self.log_variant_vs_artifact_prior = ((variant_count + REGULARIZING_PSEUDOCOUNT)
-                / (variant_count + technical_artifact_count + REGULARIZING_PSEUDOCOUNT * 2.0))
-                .ln();
+            self.log_variant_vs_artifact_prior = crate::natural_log_utils::java_math_log(
+                (variant_count + REGULARIZING_PSEUDOCOUNT)
+                    / (variant_count + technical_artifact_count + REGULARIZING_PSEUDOCOUNT * 2.0),
+            );
             if let Some(callable_sites) = self.callable_sites {
                 for length in -MAX_INDEL_SIZE_IN_PRIOR_MAP..=MAX_INDEL_SIZE_IN_PRIOR_MAP {
                     let empirical_ratio = counts
@@ -670,7 +745,7 @@ impl SomaticClusteringModel {
                         .unwrap_or(0.0)
                         / callable_sites;
                     let floor = if length == 0 { 1.0e-8 } else { 1.0e-9 };
-                    let prior = empirical_ratio.max(floor).ln();
+                    let prior = crate::natural_log_utils::java_math_log(empirical_ratio.max(floor));
                     if let Some(entry) = self
                         .log_variant_priors
                         .iter_mut()
@@ -758,7 +833,7 @@ impl SomaticClusteringModel {
             "Background beta-binomial cluster".to_string(),
             format!(
                 "weight = {}, {}",
-                format_decimals(self.log_cluster_weights[0].exp(), 4),
+                format_decimals(java_math_exp(self.log_cluster_weights[0]), 4),
                 Self::describe(&self.clusters[0])
             ),
         ));
@@ -766,7 +841,7 @@ impl SomaticClusteringModel {
             "High-AF beta-binomial cluster".to_string(),
             format!(
                 "weight = {}, {}",
-                format_decimals(self.log_cluster_weights[1].exp(), 4),
+                format_decimals(java_math_exp(self.log_cluster_weights[1]), 4),
                 Self::describe(&self.clusters[1])
             ),
         ));
@@ -780,7 +855,7 @@ impl SomaticClusteringModel {
                 "Binomial cluster".to_string(),
                 format!(
                     "weight = {}, {}",
-                    format_decimals(self.log_cluster_weights[index].exp(), 4),
+                    format_decimals(java_math_exp(self.log_cluster_weights[index]), 4),
                     Self::describe(&self.clusters[index])
                 ),
             ));

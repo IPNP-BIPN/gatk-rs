@@ -53,8 +53,8 @@ fn check_uri(path: &str) -> Result<(), Thrown> {
     Ok(())
 }
 
-/// The bytes of a feature file, decompressed, and the parsed header of its header lines alone,
-/// which is all `getHeaderFromPath` reads.
+/// A feature file's header lines, read as far as they go and no further, and their parse, which
+/// is all `getHeaderFromPath` reads.
 fn read_header(path: &str) -> Result<(String, htsjdk_vcf::reader::VcfFile), Thrown> {
     if !Path::new(path).exists() {
         let absolute = java_absolute_path(path);
@@ -65,9 +65,25 @@ fn read_header(path: &str) -> Result<(String, htsjdk_vcf::reader::VcfFile), Thro
             ),
         ));
     }
-    let (_, text) = open_feature_input(path)?;
-    let header_end = header_length(&text);
-    let file = htsjdk_vcf::reader::read_vcf(&text[..header_end]).map_err(|failure| Thrown {
+    // `getFeatureReader` on the file's URI: the NAME picks the reader, and a header it cannot read
+    // is htsjdk's own refusal.
+    let mut head = Vec::new();
+    let _ = std::fs::File::open(path)
+        .and_then(|file| std::io::Read::read_to_end(&mut std::io::Read::take(file, 16), &mut head));
+    if let Err(why) = gatk_engine::feature_file::vcf_inflates(path, &head) {
+        return Err(crate::feature_reader::malformed_header(path, why));
+    }
+    let (_, mut reader) = open_feature_stream(path)?;
+    // Up to the `#CHROM` line, or up to the first record without one.
+    let (mut text, mut line) = (String::new(), String::new());
+    while reader.next_line(&mut line).map_err(|_| unreadable(path))? && line.starts_with('#') {
+        text.push_str(&line);
+        text.push('\n');
+        if line.starts_with("#CHROM") {
+            break;
+        }
+    }
+    let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
         failure: Failure::User,
         exception: "htsjdk.tribble.TribbleException",
         message: Some(failure.error.message()),
@@ -75,19 +91,9 @@ fn read_header(path: &str) -> Result<(String, htsjdk_vcf::reader::VcfFile), Thro
     Ok((text, file))
 }
 
-/// Where the header ends: the byte after the `#CHROM` line, or the whole text without one.
-fn header_length(text: &str) -> usize {
-    let mut position = 0;
-    for line in text.split_inclusive('\n') {
-        position += line.len();
-        if line.starts_with("#CHROM") {
-            return position;
-        }
-        if !line.starts_with('#') {
-            return position - line.len();
-        }
-    }
-    position
+/// An input that stops being readable part way.
+fn unreadable(path: &str) -> Thrown {
+    limitation(&format!("{path} could not be read to its end."))
 }
 
 /// `SampleNameMap(Path, boolean)`.
@@ -607,6 +613,7 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
                 gdb::row_bounds_json(0, row_bound).as_bytes(),
             )?;
 
+            let failure = std::cell::RefCell::new(None);
             let mut rows = Vec::with_capacity(upper - lower);
             for (row, sample) in samples.iter().enumerate().take(upper).skip(lower) {
                 rows.push(sample_cells(
@@ -616,29 +623,28 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
                     interval,
                     row as i64,
                     contig.offset,
+                    &failure,
                 )?);
             }
-            let cells =
-                gdb::load(rows, samples.len(), begin).map_err(|reason| limitation(&reason))?;
-            let files = gdb::fragment_files(&schema, &cells);
-            if !files.is_empty() {
-                let stamp = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|elapsed| elapsed.as_millis())
-                    .unwrap_or(0)
-                    .max(last_stamp + 1);
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_millis())
+                .unwrap_or(0)
+                .max(last_stamp + 1);
+            let fragment = array.join(format!(
+                "__{}{}_{stamp}",
+                uuid_like(&mut counter),
+                140_000_000_000_000u64 + u64::from(std::process::id())
+            ));
+            // The fragment is written a tile at a time as the loader hands its cells over.
+            let mut writer = gdb::FragmentWriter::new(&schema, fragment);
+            let loaded = gdb::load(rows, samples.len(), begin, &mut |cell| writer.push(cell));
+            if let Some(thrown) = failure.borrow_mut().take() {
+                return Err(thrown);
+            }
+            loaded.map_err(|reason| limitation(&reason))?;
+            if writer.finish().map_err(|reason| limitation(&reason))? {
                 last_stamp = stamp;
-                let fragment = array.join(format!(
-                    "__{}{}_{stamp}",
-                    uuid_like(&mut counter),
-                    140_000_000_000_000u64 + u64::from(std::process::id())
-                ));
-                std::fs::create_dir_all(&fragment).map_err(|error| {
-                    limitation(&format!("Creating the fragment failed ({error})."))
-                })?;
-                for (name, bytes) in files {
-                    write_file(&fragment.join(name), &bytes)?;
-                }
             }
         }
         lower = upper;
@@ -714,27 +720,15 @@ fn assert_index_exists(sample: &Sample) -> Result<(), Thrown> {
 }
 
 /// The text of each input, already held open for every batch that needs it.
-fn open_samples(samples: &[Sample]) -> Result<Vec<htsjdk_vcf::reader::VcfFile>, Thrown> {
+/// Each sample's header, and the String and Character FORMAT keys it declares.
+fn open_samples(
+    samples: &[Sample],
+) -> Result<Vec<(htsjdk_vcf::reader::VcfFile, Vec<String>)>, Thrown> {
     samples
         .iter()
         .map(|sample| {
-            let (text, _) = read_header(&sample.path)?;
-            if let Some(key) = raw_sample_value_the_reader_loses(&text) {
-                return Err(limitation(&format!(
-                    "{} has a value of {key} that reaches the workspace as the raw text of its \
-                     sample column, which this port's reader does not keep.",
-                    sample.path
-                )));
-            }
-            let mut file = htsjdk_vcf::reader::read_vcf(&text).map_err(|_| {
-                limitation(&format!(
-                    "{} has a record this port's reader refuses, and the reference only refuses \
-                     it, in its own words, if an interval reaches it.",
-                    sample.path
-                ))
-            })?;
-            restore_written_ft(&mut file);
-            Ok(file)
+            let (text, file) = read_header(&sample.path)?;
+            Ok((file, string_keys(&text)))
         })
         .collect()
 }
@@ -742,62 +736,141 @@ fn open_samples(samples: &[Sample]) -> Result<Vec<htsjdk_vcf::reader::VcfFile>, 
 /// The stream is the sample column as written (`VCFEncoder` copies a lazy genotype block), while
 /// the reader holds `FT=PASS` as no filter and sorts two names or more. So the one genotype gets
 /// back the `FT` its text carries, read before anything decodes the block and drops the text.
-fn restore_written_ft(file: &mut htsjdk_vcf::reader::VcfFile) {
-    for record in &mut file.records {
-        let written = record.genotypes.unparsed().and_then(|block| {
-            let mut columns = block.split('\t');
-            let (format, sample) = (columns.next()?, columns.next()?);
-            format
-                .split(':')
-                .zip(sample.split(':'))
-                .find(|(key, value)| *key == "FT" && *value != ".")
-                .map(|(_, value)| value.to_string())
-        });
-        if let (Some(written), Some(genotype)) = (written, record.genotypes.first_mut()) {
-            genotype.filters = Some(written);
-        }
+fn restore_written_ft(record: &mut htsjdk_vcf::variant::VariantContext) {
+    let written = record.genotypes.unparsed().and_then(|block| {
+        let mut columns = block.split('\t');
+        let (format, sample) = (columns.next()?, columns.next()?);
+        format
+            .split(':')
+            .zip(sample.split(':'))
+            .find(|(key, value)| *key == "FT" && *value != ".")
+            .map(|(_, value)| value.to_string())
+    });
+    if let (Some(written), Some(genotype)) = (written, record.genotypes.first_mut()) {
+        genotype.filters = Some(written);
     }
+}
+
+/// The String and Character FORMAT keys of a header.
+fn string_keys(header: &str) -> Vec<String> {
+    header
+        .lines()
+        .filter_map(|line| line.strip_prefix("##FORMAT=<ID="))
+        .filter(|rest| rest.contains("Type=String") || rest.contains("Type=Character"))
+        .filter_map(|rest| rest.split(',').next())
+        .map(str::to_string)
+        .collect()
 }
 
 /// The FORMAT key of a value the parsed genotype cannot give back. The stream's sample column is the
 /// raw text, so a `.` in a String field arrives as a `.`, where the parsed genotype has nothing, and
 /// `AD` or `PL` with a `.` inside the list arrives as that list, where the parsed genotype has none.
-fn raw_sample_value_the_reader_loses(text: &str) -> Option<String> {
-    let mut strings: Vec<&str> = Vec::new();
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("##FORMAT=<ID=") {
-            if line.contains("Type=String") || line.contains("Type=Character") {
-                strings.extend(rest.split(',').next());
-            }
-        } else if !line.starts_with('#') {
-            let mut columns = line.split('\t').skip(8);
-            let (Some(format), Some(sample)) = (columns.next(), columns.next()) else {
-                continue;
-            };
-            for (key, value) in format.split(':').zip(sample.split(':')) {
-                let lost = match key {
-                    "GT" => false,
-                    "AD" | "PL" => value != "." && value.split(',').any(|item| item == "."),
-                    _ => value == "." && (key == "FT" || strings.contains(&key)),
-                };
-                if lost {
-                    return Some(key.to_string());
-                }
-            }
+fn raw_sample_value_the_reader_loses(line: &str, strings: &[String]) -> Option<String> {
+    let mut columns = line.split('\t').skip(8);
+    let (format, sample) = (columns.next()?, columns.next()?);
+    format
+        .split(':')
+        .zip(sample.split(':'))
+        .find(|(key, value)| match *key {
+            "GT" => false,
+            "AD" | "PL" => *value != "." && value.split(',').any(|item| item == "."),
+            _ => *value == "." && (*key == "FT" || strings.iter().any(|string| string == key)),
+        })
+        .map(|(key, _)| key.to_string())
+}
+
+/// A reader of `path` from the first record tabix's linear index at `index` says can overlap
+/// `contig:start`; `None` when there is no index or it does not say, and the read starts at the
+/// header. The records before the interval that it still reads are filtered as any others.
+///
+/// shortcut: a hand parse of the `.tbi` and a seek of the BGZF file under a fresh reader, written
+/// when the htsjdk-rs pin had neither a tabix reader nor a BGZF seek. The pin has both now
+/// (htsjdk-tribble's `tabix_reader`, `BgzfReader::seek_virtual`, from htsjdk-rs #327); moving to
+/// them is owed.
+fn seek_to(
+    path: &str,
+    index: &str,
+    contig: &str,
+    start: i32,
+) -> Option<crate::vcf_stream::LineReader> {
+    use std::io::{Read, Seek};
+    let mut bytes = Vec::new();
+    htsjdk_bgzf::read::BgzfReader::new(std::fs::File::open(index).ok()?)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let mut at = 0usize;
+    let mut take = |n: usize| -> Option<&[u8]> {
+        let slice = bytes.get(at..at + n)?;
+        at += n;
+        Some(slice)
+    };
+    let int = |slice: &[u8]| i32::from_le_bytes(slice.try_into().expect("four bytes"));
+    if take(4)? != b"TBI\x01" {
+        return None;
+    }
+    let references = int(take(4)?);
+    // format, col_seq, col_beg, col_end, meta, skip
+    take(24)?;
+    let names_length = usize::try_from(int(take(4)?)).ok()?;
+    let names: Vec<&str> = std::str::from_utf8(take(names_length)?)
+        .ok()?
+        .split('\0')
+        .filter(|name| !name.is_empty())
+        .collect();
+    let wanted = names.iter().position(|name| *name == contig)?;
+    let names = names.len();
+    if usize::try_from(references).ok()? != names {
+        return None;
+    }
+    for reference in 0..names {
+        let bins = int(take(4)?);
+        for _ in 0..bins {
+            take(4)?;
+            let chunks = usize::try_from(int(take(4)?)).ok()?;
+            take(chunks * 16)?;
         }
+        let windows = usize::try_from(int(take(4)?)).ok()?;
+        let offsets = take(windows * 8)?;
+        if reference != wanted {
+            continue;
+        }
+        let window = (usize::try_from(start.max(1) - 1).ok()? >> 14).min(windows.checked_sub(1)?);
+        // An empty window may hold 0: the last earlier one that is not.
+        let offset = (0..=window)
+            .rev()
+            .map(|w| u64::from_le_bytes(offsets[w * 8..w * 8 + 8].try_into().expect("eight")))
+            .find(|offset| *offset != 0)?;
+        let mut file = std::fs::File::open(path).ok()?;
+        file.seek(std::io::SeekFrom::Start(offset >> 16)).ok()?;
+        let mut reader = std::io::BufReader::new(htsjdk_bgzf::read::BgzfReader::new(file));
+        std::io::copy(
+            &mut (&mut reader).take(offset & 0xffff),
+            &mut std::io::sink(),
+        )
+        .ok()?;
+        return Some(crate::vcf_stream::LineReader::new(Box::new(reader), true));
     }
     None
 }
 
-/// `reader.query(contig, start, end)` through the `NoMnpIterator`, then the conversion.
-fn sample_cells(
-    schema: &gdb::Schema,
-    file: &htsjdk_vcf::reader::VcfFile,
-    sample: &Sample,
-    interval: &gatk_engine::interval::SimpleInterval,
+/// `reader.query(contig, start, end)` through the `NoMnpIterator`, then the conversion: the
+/// sample's cells in the interval, read from its file a record at a time. A refusal is set in
+/// `failure` and ends the cells with an `Err` the loader passes back.
+///
+/// A record line on another contig or past the interval is never decoded, as the reference's
+/// index query never reads it; every line is checked for a value the reader loses, as the
+/// whole read did before anything was written.
+#[allow(clippy::too_many_arguments)]
+fn sample_cells<'a>(
+    schema: &'a gdb::Schema,
+    opened: &'a (htsjdk_vcf::reader::VcfFile, Vec<String>),
+    sample: &'a Sample,
+    interval: &'a gatk_engine::interval::SimpleInterval,
     row: i64,
     contig_offset: i64,
-) -> Result<Vec<gdb::Cell>, Thrown> {
+    failure: &'a std::cell::RefCell<Option<Thrown>>,
+) -> Result<Box<dyn Iterator<Item = Result<gdb::Cell, String>> + 'a>, Thrown> {
+    let (file, strings) = opened;
     if file.header.samples.len() != 1 {
         return Err(limitation(&format!(
             "{} does not hold exactly one sample, and a sample map's stream of it is one this \
@@ -805,28 +878,208 @@ fn sample_cells(
             sample.path
         )));
     }
-    let mut cells = Vec::new();
-    for record in &file.records {
-        if record.contig != interval.contig
-            || record.start > i64::from(interval.end)
-            || record.stop < i64::from(interval.start)
-        {
-            continue;
-        }
-        if gatk_tools::reference_confidence_merger::is_unmixed_mnp_ignoring_non_ref(record) {
-            return Err(Thrown::user(format!(
-                "Bad input: GenomicsDBImport does not support GVCFs with MNPs. MNP found at \
-                 {}:{:2} in VCF {}",
-                record.contig,
-                record.start,
-                java_absolute_path(&sample.path)
-            )));
-        }
-        cells.push(
-            schema
-                .cell(record, row, contig_offset)
-                .map_err(|reason| limitation(&reason))?,
-        );
+    let (_, mut reader) = open_feature_stream(&sample.path)?;
+    let (_, header_lines) = reader.read_header().map_err(|_| unreadable(&sample.path))?;
+    // The reference's index query starts at the interval: so does this, when the index says
+    // where, and reads from the header on otherwise.
+    let index = sample
+        .index
+        .clone()
+        .unwrap_or_else(|| format!("{}.tbi", sample.path));
+    if let Some(seeked) = seek_to(&sample.path, &index, &interval.contig, interval.start) {
+        reader = seeked;
     }
-    Ok(cells)
+    let lost: std::rc::Rc<std::cell::RefCell<Option<String>>> = Default::default();
+    let skip_lost = lost.clone();
+    // Set once a line is past the interval: a sorted file has nothing for it after that.
+    let past: std::rc::Rc<std::cell::Cell<bool>> = Default::default();
+    let skip_past = past.clone();
+    let mut seen_contig = false;
+    let (contig, end) = (interval.contig.as_str(), i64::from(interval.end));
+    let records = crate::vcf_stream::Records::new(
+        crate::vcf_stream::Body::Stream(reader),
+        file,
+        header_lines,
+    )
+    .skipping(move |line| {
+        let mut fields = line.split('\t');
+        let on_contig = fields.next() == Some(contig);
+        let position = fields.next().and_then(|text| text.parse::<i64>().ok());
+        seen_contig |= on_contig;
+        if (seen_contig && !on_contig) || (on_contig && position.is_some_and(|at| at > end)) {
+            // Handed on undecoded-as-skipped, for the cells to end at.
+            skip_past.set(true);
+            return false;
+        }
+        if let Some(key) = raw_sample_value_the_reader_loses(line, strings) {
+            skip_lost.borrow_mut().get_or_insert(key);
+        }
+        // A line whose position does not parse is decoded, and refused there.
+        !on_contig
+    });
+    let refuse = move |thrown: Thrown| {
+        *failure.borrow_mut() = Some(thrown);
+        Some(Err("refused".to_string()))
+    };
+    let lost_refusal = move |key: String| {
+        limitation(&format!(
+            "{} has a value of {key} that reaches the workspace as the raw text of its sample \
+             column, which this port's reader does not keep.",
+            sample.path
+        ))
+    };
+    let mut records = records;
+    let mut done = false;
+    // A plain reference block line in the interval becomes its cell without being decoded.
+    let plain = schema.plain_cells();
+    let interval_start = i64::from(interval.start);
+    let mut take = move |line: &str| -> Option<gdb::Cell> {
+        let cell = plain
+            .as_ref()?
+            .cell(schema, line, contig, row, contig_offset)?;
+        // What the decoded record's interval test lets through, read off the cell.
+        let (start, stop) = (
+            cell.column() - contig_offset + 1,
+            cell.end() - contig_offset + 1,
+        );
+        (start <= end && stop >= interval_start).then_some(cell)
+    };
+    Ok(Box::new(std::iter::from_fn(move || {
+        if done {
+            return None;
+        }
+        loop {
+            let next = records.next_with(&mut take);
+            if past.get() {
+                done = true;
+                return None;
+            }
+            if let Some(key) = lost.borrow_mut().take() {
+                done = true;
+                return refuse(lost_refusal(key));
+            }
+            let Some(record) = next else {
+                done = true;
+                return None;
+            };
+            let record = match record {
+                Ok(crate::vcf_stream::Taken::Line(cell)) => return Some(Ok(cell)),
+                Ok(crate::vcf_stream::Taken::Record(record)) => Ok(record),
+                Err(error) => Err(error),
+            };
+            let Ok(mut record) = record else {
+                done = true;
+                return refuse(limitation(&format!(
+                    "{} has a record this port's reader refuses, and the reference only refuses \
+                     it, in its own words, if an interval reaches it.",
+                    sample.path
+                )));
+            };
+            if record.contig != interval.contig
+                || record.start > end
+                || record.stop < i64::from(interval.start)
+            {
+                continue;
+            }
+            restore_written_ft(&mut record);
+            if gatk_tools::reference_confidence_merger::is_unmixed_mnp_ignoring_non_ref(&record) {
+                done = true;
+                return refuse(Thrown::user(format!(
+                    "Bad input: GenomicsDBImport does not support GVCFs with MNPs. MNP found at \
+                     {}:{:2} in VCF {}",
+                    record.contig,
+                    record.start,
+                    java_absolute_path(&sample.path)
+                )));
+            }
+            let cell = schema.cell(&record, row, contig_offset);
+            done = cell.is_err();
+            return Some(cell);
+        }
+    })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// From any start, the seeked read is a tail of the file's record lines that holds every
+    /// record reaching that start or past it, blocks that span windows included.
+    #[test]
+    fn a_seek_through_the_index_keeps_every_record_from_the_start() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("gatk-cli-import-seek-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        let path = dir.join("s.g.vcf.gz").display().to_string();
+        let mut text = String::from(
+            "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=400000>\n\
+             ##contig=<ID=chr2,length=400000>\n\
+             ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+        );
+        // Blocks of every length up to some that span several 16 kb windows.
+        let mut records: Vec<(String, i64, i64)> = Vec::new();
+        for contig in ["chr1", "chr2"] {
+            let mut position = 1;
+            let mut step = 1;
+            while position < 300_000 {
+                let end = position + (step * 37) % 50_000;
+                records.push((contig.to_string(), position, end));
+                position = end + 1;
+                step += 1;
+            }
+        }
+        for (contig, start, end) in &records {
+            text.push_str(&format!(
+                "{contig}\t{start}\t.\tA\t<NON_REF>\t.\t.\tEND={end}\n"
+            ));
+        }
+        let mut writer =
+            htsjdk_bgzf::BgzfWriter::new(std::fs::File::create(&path).expect("a file"));
+        writer.write_all(text.as_bytes()).expect("written");
+        writer.finish().expect("finished");
+        drop(writer);
+        let indexed = crate::run(&[
+            "IndexFeatureFile".to_string(),
+            "-I".to_string(),
+            path.clone(),
+        ]);
+        assert_eq!(indexed.status, 0, "{}", indexed.stderr);
+        let lines: Vec<String> = records
+            .iter()
+            .map(|(contig, start, end)| {
+                format!("{contig}\t{start}\t.\tA\t<NON_REF>\t.\t.\tEND={end}")
+            })
+            .collect();
+        let mut seeked_somewhere = false;
+        for contig in ["chr1", "chr2"] {
+            for start in [
+                1, 2, 16_384, 16_385, 40_000, 99_999, 250_000, 299_999, 350_000,
+            ] {
+                let Some(mut reader) = seek_to(&path, &format!("{path}.tbi"), contig, start) else {
+                    continue;
+                };
+                let mut tail = Vec::new();
+                let mut line = String::new();
+                while reader.next_line(&mut line).expect("a line") {
+                    tail.push(line.clone());
+                }
+                assert!(lines.ends_with(&tail), "{contig}:{start} is not a tail");
+                seeked_somewhere |= tail.len() < lines.len();
+                let first_needed = records
+                    .iter()
+                    .position(|(c, _, end)| c == contig && *end >= i64::from(start));
+                if let Some(first) = first_needed {
+                    assert!(
+                        lines.len() - tail.len() <= first,
+                        "{contig}:{start} starts too late"
+                    );
+                }
+            }
+        }
+        assert!(seeked_somewhere);
+        assert!(seek_to(&path, &format!("{path}.tbi"), "chrX", 1).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

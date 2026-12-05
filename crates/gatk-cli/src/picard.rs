@@ -82,6 +82,58 @@ pub fn work(name: &str) -> Option<Work> {
     }
 }
 
+/// The Picard tools GATK bundles, one name per line (`picard_tools.txt` says where it comes from).
+pub fn bundled() -> impl Iterator<Item = &'static str> {
+    include_str!("picard_tools.txt")
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+}
+
+/// A bundled Picard tool that [`work`] does not run is run by picard-rs, whose binary of the same
+/// name takes the same arguments, as GATK hands a Picard tool to Picard's own `instanceMain`.
+///
+/// The binary is looked for in `$PICARD_RS_BIN`, then beside this one, then on `PATH`. It writes to
+/// the two streams itself. A non-zero status becomes 4, as `PicardNonZeroExitException` does in
+/// `mainEntry`; a binary that cannot be found is a user error naming what to install.
+pub fn run_external(name: &str, args: &[String]) -> Option<crate::Outcome> {
+    if work(name).is_some() || !bundled().any(|tool| tool == name) {
+        return None;
+    }
+    let beside = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(name)));
+    let named =
+        std::env::var_os("PICARD_RS_BIN").map(|dir| std::path::PathBuf::from(dir).join(name));
+    let program = [named, beside]
+        .into_iter()
+        .flatten()
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| name.into());
+    let outcome = |stderr: String, status| crate::Outcome {
+        stdout: String::new(),
+        stderr,
+        status,
+    };
+    Some(
+        match std::process::Command::new(&program).args(args).status() {
+            Ok(status) if status.success() => outcome(String::new(), 0),
+            Ok(_) => outcome(
+                String::new(),
+                main_entry::exit_status(Failure::PicardNonZero),
+            ),
+            Err(error) => outcome(
+                main_entry::user_exception_report(&format!(
+                "{name} is a Picard tool, which this port runs with picard-rs's `{name}` binary, \
+                 and that binary could not be started ({error}). Install picard-rs beside gatk, \
+                 on PATH, or in the directory PICARD_RS_BIN names. This message is the port's own \
+                 and not GATK's."
+            )),
+                main_entry::exit_status(Failure::User),
+            ),
+        },
+    )
+}
+
 /// `PicardCommandLineProgramExecutor.instanceMain` and what `mainEntry` makes of it, for a tool
 /// [`work`] knows; `None` for any other.
 pub fn run(name: &str, args: &[String]) -> Option<crate::Outcome> {
@@ -110,6 +162,15 @@ pub fn run(name: &str, args: &[String]) -> Option<crate::Outcome> {
             stderr.push('\n');
             Ok(1)
         }
+        // `instanceMain` hands COMPRESSION_LEVEL to `setDefaultCompressionLevel` before `doWork`'s
+        // `try`, which refuses a level outside 0..=9 (no FAQ line: the `finally` is not reached).
+        Ok(parser) if invalid_compression_level(&parser).is_some() => Err(thrown(
+            "java.lang.IllegalArgumentException",
+            format!(
+                "Invalid compression level: {}",
+                invalid_compression_level(&parser).unwrap_or_default()
+            ),
+        )),
         Ok(parser) => {
             let _ = gatk_tools::tool_stdout::take();
             let result = work(&parser, &mut stderr);
@@ -318,20 +379,143 @@ pub(crate) fn assert_writable(path: &str) -> Result<(), Thrown> {
     Ok(())
 }
 
-/// A VCF's whole text, block-compressed or not, as `VCFFileReader` reads it.
+/// A VCF's whole text as `VCFFileReader` reads it: inflated when its NAME is block compressed
+/// (`gatk_engine::feature_file`), and refused when the bytes do not fit the reader that chose.
 pub(crate) fn vcf_text(path: &str) -> Result<String, Thrown> {
+    if crate::bcf::is_bcf(path) {
+        return crate::bcf::read_as_text(path);
+    }
+    crate::bcf::note_vcf(path);
     let bytes = std::fs::read(path)
         .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))?;
-    if bytes.starts_with(&[0x1f, 0x8b]) {
-        let inflated = htsjdk_bgzf::read::decompress_all(&bytes).map_err(|error| {
+    match crate::feature_reader::bytes(path, true, bytes) {
+        Ok((text, _)) => Ok(String::from_utf8_lossy(&text).into_owned()),
+        Err(refused) => Err(vcf_refusal(path, refused)),
+    }
+}
+
+/// What [`vcf_text`] says of a file its reader cannot read.
+fn vcf_refusal(path: &str, refused: crate::feature_reader::Refused) -> Thrown {
+    match refused {
+        crate::feature_reader::Refused::Header(why) => {
+            crate::feature_reader::malformed_header(path, why)
+        }
+        crate::feature_reader::Refused::Inflate => Thrown::non_user(
+            "htsjdk.tribble.TribbleException",
+            format!("{path}: the block compressed stream stopped inflating"),
+        ),
+    }
+}
+
+/// The lines of `path` as [`vcf_text`] reads them, read as they are needed.
+fn vcf_reader(path: &str) -> Result<crate::vcf_stream::LineReader, Thrown> {
+    let file = std::io::BufReader::new(
+        std::fs::File::open(path)
+            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))?,
+    );
+    match crate::feature_reader::lines(path, true, file)
+        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))?
+    {
+        Ok((reader, _)) => Ok(crate::vcf_stream::LineReader::new(reader, false)),
+        Err(refused) => Err(vcf_refusal(path, refused)),
+    }
+}
+
+/// [`vcf_text`] cut after the header and the first `records` record lines, read no further.
+///
+/// `VCFFileReader.iterator()` decodes one record ahead, so a tool that looks only at a file's
+/// first record has decoded its first two and never sees the rest. A record line is one that does
+/// not start with `#`; an empty one counts, as the codec's line counter does.
+pub(crate) fn vcf_prefix(path: &str, records: usize) -> Result<String, Thrown> {
+    let mut reader = vcf_reader(path)?;
+    let (mut text, mut line, mut seen) = (String::new(), String::new(), 0);
+    while seen < records
+        && reader.next_line(&mut line).map_err(|error| {
+            // `decompress_all`'s own error, which the reader carries inside an `io::Error`.
+            let error = match error.get_ref() {
+                Some(inner) => format!("{inner:?}"),
+                None => format!("{error:?}"),
+            };
             Thrown::non_user(
                 "htsjdk.tribble.TribbleException",
-                format!("{path}: {error:?}"),
+                format!("{path}: {error}"),
             )
-        })?;
-        return Ok(String::from_utf8_lossy(&inflated).into_owned());
+        })?
+    {
+        if !line.starts_with('#') {
+            seen += 1;
+        }
+        text.push_str(&line);
+        text.push('\n');
     }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(text)
+}
+
+/// The lines of the text [`vcf_text`] reads, read as they are needed; `None` when the file
+/// cannot be opened or read, which the whole-text path then refuses in its own words.
+///
+/// Both are decoded lossily, line by line here, which is the same text because a newline is never
+/// part of a multi-byte sequence.
+pub(crate) fn vcf_lines(path: &str) -> Option<crate::vcf_stream::LineReader> {
+    vcf_reader(path).ok()
+}
+
+/// [`write_vcf_with_dictionary`] fed one record at a time, for a Picard tool that need not hold
+/// its records.
+///
+/// The file, its index and the refusals are that path's: the header and the records as
+/// `write_vcf` encodes them, through the writer `write_variant_file` uses. Any refusal, here or
+/// in the writer, is `None` and leaves no output, and the caller then writes the whole text, which
+/// refuses in its own words.
+pub(crate) struct VcfStream<'a> {
+    writer: crate::runners::VariantStreamWriter,
+    encoder: htsjdk_vcf::encoder::VcfEncoder<'a>,
+}
+
+impl<'a> VcfStream<'a> {
+    pub(crate) fn create(
+        parser: &Parser,
+        output: &str,
+        header: &'a htsjdk_vcf::VcfHeader,
+        index: bool,
+        dictionary: Option<Vec<(String, i32)>>,
+    ) -> Option<Self> {
+        let text = header.write();
+        let block_compressed = output.ends_with(".gz") || output.ends_with(".bgz");
+        let has_dictionary = text
+            .lines()
+            .take_while(|line| line.starts_with("##"))
+            .any(|line| line.starts_with("##contig="));
+        // A BCF is the whole-text path's, which encodes it through its own writer.
+        if (index && !block_compressed && !has_dictionary) || crate::bcf::is_bcf(output) {
+            return None;
+        }
+        let writer =
+            crate::runners::VariantStreamWriter::create_as(parser, output, &text, index, false)
+                .ok()?
+                .picard(dictionary);
+        Some(VcfStream {
+            writer,
+            encoder: htsjdk_vcf::encoder::VcfEncoder::new(header),
+        })
+    }
+
+    pub(crate) fn write(&mut self, record: &htsjdk_vcf::variant::VariantContext) -> Option<()> {
+        self.writer.write(&self.encoder, record).ok()
+    }
+
+    /// A record already encoded by this stream's header, ending in its newline.
+    pub(crate) fn write_line(&mut self, line: &str) -> Option<()> {
+        self.writer.write_line(line).ok()
+    }
+
+    pub(crate) fn encoder(&self) -> &htsjdk_vcf::encoder::VcfEncoder<'a> {
+        &self.encoder
+    }
+
+    pub(crate) fn finish(self, parser: &Parser) -> Option<()> {
+        self.writer.finish(parser).ok()
+    }
 }
 
 /// `VCFHeader.setSequenceDictionary` on a header that has no contig lines: the dictionary's, in
@@ -545,6 +729,13 @@ impl TabixChecks {
     }
 }
 
+/// `COMPRESSION_LEVEL` when it is an int `BlockCompressedOutputStream` refuses.
+fn invalid_compression_level(parser: &Parser) -> Option<i64> {
+    scalar(parser, "COMPRESSION_LEVEL")
+        .and_then(|value| value.parse::<i64>().ok())
+        .filter(|level| !(0..=9).contains(level))
+}
+
 /// `COMPRESSION_LEVEL` when the command line set it, which `output_compression` reads in place of
 /// GATK's configured level: the field's default is `Defaults.COMPRESSION_LEVEL`, which is the same
 /// configured level, so an unset one is no different from a GATK tool's.
@@ -597,5 +788,50 @@ mod tests {
         assert!(outcome
             .stderr
             .ends_with("NO_SUCH is not a recognized option\n"));
+    }
+
+    #[test]
+    fn a_prefix_stops_after_its_records_and_keeps_the_header() {
+        let path = std::env::temp_dir().join(format!("vcf_prefix_{}.vcf", std::process::id()));
+        std::fs::write(&path, "##fileformat=VCFv4.2\n#CHROM\n1\n\n#late\n3\n").unwrap();
+        let path = path.to_str().unwrap();
+        assert_eq!(
+            super::vcf_prefix(path, 2).unwrap(),
+            "##fileformat=VCFv4.2\n#CHROM\n1\n\n"
+        );
+        assert_eq!(
+            super::vcf_prefix(path, 9).unwrap(),
+            super::vcf_text(path).unwrap()
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// The fuzzer's minimized case (CI run 44631489980): the reference answered EXIT=3 with
+    /// `java.lang.IllegalArgumentException: Invalid compression level: -1`, before reading INPUT.
+    #[test]
+    fn a_compression_level_outside_zero_to_nine_is_refused_before_the_tool_runs() {
+        for level in ["-1", "10"] {
+            let args: Vec<String> = [
+                "--COMMENT",
+                "reviewed_by_qc",
+                "--INPUT",
+                "/no/such.bam",
+                "--OUTPUT",
+                "/no/out.bam",
+                "--COMPRESSION_LEVEL",
+                level,
+            ]
+            .map(String::from)
+            .to_vec();
+            let outcome = super::run("AddCommentsToBam", &args).unwrap();
+            assert_eq!(outcome.status, 3, "{level}");
+            assert!(
+                outcome.stderr.contains(&format!(
+                    "java.lang.IllegalArgumentException: Invalid compression level: {level}"
+                )),
+                "{level}: {}",
+                outcome.stderr
+            );
+        }
     }
 }

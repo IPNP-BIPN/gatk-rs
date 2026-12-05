@@ -38,8 +38,14 @@ file from a green run, then make a dirty `measured.json` fail CI, as picard-rs a
 
 Nothing else carries a stamp rule or a tolerance.
 
-**Pins.** gatk-rs takes htsjdk-rs at `ba13fcc` (11-23). That revision has the move to htsjdk
-5.0.0, but not htsjdk-rs's deliberate divergences toward 6.0.0 (below).
+**Pins.** gatk-rs takes htsjdk-rs at `e8001d7` (12-03), the head of htsjdk-rs #340
+(`lot/v010-htsjdk`), which becomes an ancestor of main when #340 is merged with a merge commit. That
+revision behaves as htsjdk 5.0.0 does, bugs included: htsjdk-rs #323, with #322 and #324, reverted
+its deliberate divergences toward 6.0.0 (below), and #325 matches 5.0.0 on SAM line errors,
+unresolved SAM names and a shared CRAM reference source. It also holds #327 (BGZF read-ahead,
+libdeflate as the default deflater), #314, #331 (`jmath::math`'s `log`, `log10`, `exp` and `pow`
+are fdlibm on every target, decision 0052), #332 and #289. What it still does differently from
+5.0.0 is listed in [known-limits.md](known-limits.md), section 4.
 
 **Historical documents.** `docs/the-move-to-4.7.0.0-measured.md` records the survey that measured
 the move. It says the fixtures were built by 4.6.2.0, which was true of that survey. CI now builds
@@ -54,8 +60,8 @@ them with 4.7.0.0.
 | 121 covering arrays and `corpus/*.t2.txt` | 3.5.0, run live; a dirty result fails CI; every share is 1.0 | none |
 | speed | `picard-rs-speed:3.5.0` (11-25) | none |
 
-Pin: htsjdk-rs `2116a33` (10-22). Like gatk-rs's pin, it has the 5.0.0 move but not the 6.0.0
-divergences.
+Pin: htsjdk-rs `2116a33` (10-22). It has the 5.0.0 move, and predates the 6.0.0 divergences
+htsjdk-rs took in late November and has since reverted.
 
 ## htsjdk-rs
 
@@ -65,18 +71,13 @@ divergences.
 | `jmath.csv.gz` (`pow-portability`) | outside the manifest, handled by its own test | none |
 | the GKL probe job | **GKL 0.8.11**, which is Picard 3.5.0's; GATK 4.7.0.0 bundles 0.9.1 | decide whether a 0.9.1 probe is needed for gatk-rs's BGZF and inflater paths |
 
-**Deliberate divergences from 5.0.0.** Commits 6fdd743, c653151 and c019971 (11-24) make htsjdk-rs
-differ from htsjdk 5.0.0 on purpose, toward 6.0.0. The goldens still hold 5.0.0's output, and the
-tests count the rows that differ:
-- `query_conformance`: 6 rows;
-- `read_feature_conformance`: 1;
-- `attribute_type_conformance`: 12;
-- `bcf2_conformance`: 1;
-- `read_conformance`: a counter.
-
-Neither consumer's pin contains these commits. Bumping a pin past them changes gatk-rs and
-picard-rs output on those rows. Under the identity rule (htsjdk 5.0.0, bugs included), that needs
-an explicit decision before it lands.
+**Deliberate divergences from 5.0.0, reverted.** htsjdk-rs took four upstream fixes on purpose
+(#294, #295, #296, #298, merged 11-28; commits 6fdd743 and c653151 of 11-24 among them), and #290,
+#291 and #292 (11-26) lifted three refusals. htsjdk-rs #323 (`fix/match-htsjdk-500`) and #322
+reverted them, and #324 matched 5.0.0 on empty BGZF blocks in a BAM, empty SAM fields and CRAM read
+names past 0x7F; all three merged on 12-01 and 12-02. The rows they had moved are compared with the oracle again
+(htsjdk-rs `docs/htsjdk-upstream.md`, "Divergences to adopt with htsjdk 6"). What still differs
+from 5.0.0 is that record's last section, and known-limits.md section 4 for gatk-rs.
 
 ## The work, in order
 
@@ -87,8 +88,10 @@ an explicit decision before it lands.
    column of `docs/STATUS.md`.
 5. Re-run `tools/fermilite-conformance` against the fermi-lite that 4.7.0.0 bundles.
 6. Decide on a GKL 0.9.1 probe in htsjdk-rs.
-7. Decide whether the htsjdk-rs 6.0.0 divergences reach the consumers. Until then, leave the pins
-   where they are.
+7. Decided: htsjdk 5.0.0 exactly, bugs included ([release.md](release.md), B). htsjdk-rs
+   reverted its 6.0.0 divergences (#322, #323, #324), and gatk-rs's pin `e8001d7` holds the
+   reversion and #325. Open: the merge of htsjdk-rs #340, and the differences known-limits.md
+   section 4 lists.
 8. Stale text:
    - ROADMAP still names 4.6.2.0, 3.4.0 and 4.2.0, and older suite counts.
    - About 600 files under `crates/` mention 4.6.2.0, mostly in doc comments, which record where

@@ -223,7 +223,7 @@ const HONOURED: &[&str] = &[
     // Read only by the k-mer corrector, which is never given any k-mers.
     "min-observations-for-kmer-to-be-solid",
     "error-correction-log-odds",
-    // Without a native PairHMM or a DRAGstr model these change nothing.
+    // Read by the native PairHMM; without a DRAGstr model the other changes nothing.
     "native-pair-hmm-use-double-precision",
     "dont-use-dragstr-priors",
     "dont-use-dragstr-pair-hmm-scores",
@@ -801,6 +801,12 @@ const PIPELINE_HONOURED: &[&str] = &[
     "single-end-reads-end-position-significant",
     "static-quantized-quals",
     "use-original-qualities",
+    // `--output-bam` goes through `write_spark_reads`, which writes the `.sbi` as PrintReadsSpark
+    // does; `--use-nio` moves only the input's split points, and the reads are collected and
+    // sorted whole before anything is written.
+    "create-output-bam-splitting-index",
+    "splitting-index-granularity",
+    "use-nio",
 ];
 
 fn refuse_unported(parser: &Parser, tool: &str) -> Result<(), Thrown> {
@@ -870,9 +876,8 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
     let pipeline = tool == "ReadsPipelineSpark";
     let spark = pipeline || tool == "HaplotypeCallerSpark";
     refuse_unported(parser, tool)?;
-    // The kernels this port carries: the Java LOGLESS_CACHING PairHMM behind the PairHMM engine.
-    // FASTEST_AVAILABLE resolves to it wherever GKL's native kernel does not load, which is the
-    // reference container; a kernel named outright is refused.
+    // The likelihood engines this port carries; every PairHMM kernel is ported, see
+    // `log10_pair_hmm` and `native_pair_hmm`.
     match scalar(parser, "likelihood-calculation-engine").as_deref() {
         None | Some("PairHMM") | Some("FlowBased") | Some("FlowBasedHMM") => {}
         Some(other) => {
@@ -881,23 +886,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
             )))
         }
     }
-    match scalar(parser, "pair-hmm-implementation").as_deref() {
-        None | Some("LOGLESS_CACHING") | Some("FASTEST_AVAILABLE") => {}
-        Some(other) => {
-            return Err(limitation(&format!(
-                "the {other} PairHMM is not ported; only LOGLESS_CACHING is."
-            )))
-        }
-    }
-    // FASTEST_AVAILABLE falls back to the Java kernel where GKL's native PDHMM does not load.
-    match scalar(parser, "dragen-pd-pair-hmm-implementation").as_deref() {
-        None | Some("LOGLESS_CACHING") | Some("FASTEST_AVAILABLE") => {}
-        Some(other) => {
-            return Err(limitation(&format!(
-                "the {other} PDPairHMM is not ported; only LOGLESS_CACHING is."
-            )))
-        }
-    }
+    let native_pd_pair_hmm = native_pd_pair_hmm(parser)?;
     let output_mode =
         scalar(parser, "output-mode").unwrap_or_else(|| "EMIT_VARIANTS_ONLY".to_string());
     let assignment_method = SubsetMethod::from_name(
@@ -1059,7 +1048,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
     })?;
     let mut reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(Thrown::from)?;
 
     // `getAllIntervalsForReference` over the reads' dictionary when no `-L` was given.
     let has_user_intervals = !intervals.is_empty() || source.traverses_unmapped();
@@ -1080,31 +1069,31 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
     // `makePreReadFilterTransformer`, then the filters.
     let filter = read_filter(parser, &filters, &header)?;
     let transform_mapping_quality = flag(parser, "transform-dragen-mapping-quality");
-    let mut reads = Vec::new();
-    if let Some(given) = pipeline_reads {
-        reads = given;
-    } else {
-        for mut read in source
-            .iter_all()
-            .map_err(|error| Thrown::user(format!("{error:?}")))?
-        {
-            // `AssemblyRegionWalkerSpark` takes `getReads` as they are: neither transformer is
-            // the Spark tool's.
-            if !spark {
-                hc::iupac_to_n(&mut read).map_err(Thrown::user)?;
-            }
-            if filter(&read) {
-                // `makePostReadFilterTransformer`: DRAGEN's mapping quality swap, after the
-                // filters.
-                if transform_mapping_quality && !spark {
-                    gatk_engine::dragen_genotypes::transform_mapping_quality(&mut read).map_err(
-                        |message| Thrown::non_user("java.lang.IllegalArgumentException", message),
-                    )?;
-                }
-                reads.push(read);
-            }
+    let prepare = |mut read: htsjdk_bam::record::BamRecord| -> Result<_, Thrown> {
+        // `AssemblyRegionWalkerSpark` takes `getReads` as they are: neither transformer is the
+        // Spark tool's.
+        if !spark {
+            hc::iupac_to_n(&mut read).map_err(Thrown::user)?;
         }
-    }
+        if !filter(&read) {
+            return Ok(None);
+        }
+        // `makePostReadFilterTransformer`: DRAGEN's mapping quality swap, after the filters.
+        if transform_mapping_quality && !spark {
+            gatk_engine::dragen_genotypes::transform_mapping_quality(&mut read).map_err(
+                |message| Thrown::non_user("java.lang.IllegalArgumentException", message),
+            )?;
+        }
+        Ok(Some(read))
+    };
+    // With an index each shard is queried, and a read the transformers refuse refuses when the
+    // traversal reaches it, its class kept here.
+    let refused = std::cell::RefCell::new(None);
+    let (mut reads, queried) = match pipeline_reads {
+        Some(given) => (given, false),
+        None if spark => (super::prepare_reads(&source, &prepare)?, false),
+        None => super::assembly_region_reads(&source, &prepare)?,
+    };
 
     // `DragstrParamUtils.parse(hcArgs.likelihoodArgs.dragstrParams)`.
     let dragstr_params = dragstr_params(parser)?;
@@ -1332,6 +1321,9 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
                 dragstr_params.clone()
             },
             results_file: argument(parser, "pair-hmm-results-file").map(std::path::PathBuf::from),
+            native_pair_hmm: native_pair_hmm(parser),
+            log10_pair_hmm: log10_pair_hmm(parser),
+            native_pd_pair_hmm,
         },
         genotyping: HcGenotypingArguments {
             contamination: contamination.clone(),
@@ -1434,7 +1426,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         expressions: Vec::new(),
         allele_concordance: false,
         // The annotations' own arguments, which the plugin descriptor hands to their instances.
-        pseudo_depth: std::cell::RefCell::new(
+        pseudo_depth: std::sync::Mutex::new(
             gatk_annotation::allele_pseudo_depth::AllelePseudoDepth::new(
                 double_or(parser, "dirichlet-prior-pseudo-count", 1.0),
                 flag(parser, "dirichlet-keep-prior-in-count"),
@@ -1454,7 +1446,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
             .map(|(_, length)| *length as i32)
             .ok_or_else(|| format!("contig {contig} is not in the reference"))?;
         reference
-            .query(contig, 1, length)
+            .query_unchecked(contig, 1, length)
             .map_err(|error| format!("{error:?}"))
     };
     let mut random = gatk_random();
@@ -1462,7 +1454,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
     let assembly_variants = argument(parser, "debug-assembly-variants-out").map(|path| {
         (
             path,
-            std::cell::RefCell::new(gatk_tools::assembly_variants_out::AssemblyVariantsOut::new(
+            std::sync::Mutex::new(gatk_tools::assembly_variants_out::AssemblyVariantsOut::new(
                 header.sequences.iter().map(|s| s.name.clone()).collect(),
             )),
         )
@@ -1486,104 +1478,6 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         super::spark_runners::no_reads_refusal(parser, &reads, &traversal, shard_size)?;
         super::spark_runners::oversized_read_refusal(parser, &reads, &header, shard_size)?;
     }
-    let called = if spark && !flag(parser, "strict") {
-        let mut calls = Vec::new();
-        let mut failure = None;
-        'shards: for interval in &traversal {
-            let contig_length = header
-                .sequences
-                .iter()
-                .find(|sequence| sequence.name == interval.contig)
-                .map_or(interval.end, |sequence| sequence.length);
-            for start in (interval.start..=interval.end).step_by(shard_size as usize) {
-                let shard = gatk_engine::interval::SimpleInterval {
-                    contig: interval.contig.clone(),
-                    start,
-                    end: (start + shard_size - 1).min(interval.end),
-                };
-                let padded_start = (shard.start - shard_padding).max(1);
-                let padded_end = (shard.end + shard_padding).min(contig_length);
-                let contig_index = header
-                    .sequences
-                    .iter()
-                    .position(|sequence| sequence.name == shard.contig)
-                    .map_or(-1, |index| index as i32);
-                let shard_reads: Vec<htsjdk_bam::record::BamRecord> = reads
-                    .iter()
-                    .filter(|read| {
-                        read.reference_index == contig_index
-                            && read.alignment_start <= padded_end
-                            && read.alignment_end() >= padded_start
-                    })
-                    .cloned()
-                    .collect();
-                match hc::call_variants(
-                    &shard_reads,
-                    &header,
-                    std::slice::from_ref(&shard),
-                    &arguments,
-                    &annotator,
-                    &mut contig_bases,
-                    &mut random,
-                    assembly_variants.as_ref().map(|(_, queue)| queue),
-                ) {
-                    Ok(found) => calls.extend(found),
-                    Err(mut error) => {
-                        let mut before = std::mem::take(&mut calls);
-                        before.append(&mut error.calls_before);
-                        error.calls_before = before;
-                        failure = Some(error);
-                        break 'shards;
-                    }
-                }
-            }
-        }
-        match failure {
-            Some(error) => Err(error),
-            None => Ok(calls),
-        }
-    } else {
-        hc::call_variants(
-            &reads,
-            &header,
-            &traversal,
-            &arguments,
-            &annotator,
-            &mut contig_bases,
-            &mut random,
-            assembly_variants.as_ref().map(|(_, queue)| queue),
-        )
-    };
-    drop(random);
-    // A failure mid-traversal still writes what came before it, and the writer's own refusal of
-    // those records, raised as it closes, is what the run reports.
-    let (mut written, failure) = match called {
-        Ok(calls) => (calls, None),
-        // Before the VCF writer exists: the run ends with nothing more written.
-        Err(error) if error.at_startup && !spark_task_failure(spark, &error.message) => {
-            return Err(Thrown::non_user(
-                java_class_name(&error.class),
-                error.message,
-            ));
-        }
-        Err(error) if spark_task_failure(spark, &error.message) => {
-            eprintln!("ERROR Executor - Exception in task 0.0 in stage 0.0 (TID 0)");
-            return Err(Thrown::non_user(
-                "org.apache.spark.SparkException",
-                error.message,
-            ));
-        }
-        Err(error) => (
-            error.calls_before,
-            // A `UserException` is reported as a user error, by its message alone.
-            Some(if error.class.contains("UserException") {
-                Thrown::user(error.message)
-            } else {
-                Thrown::non_user(java_class_name(&error.class), error.message)
-            }),
-        ),
-    };
-
     // `makeVCFHeader`.
     let compound =
         |key: &str, id: &str, number: Cardinality, line_type: LineType, description: &str| {
@@ -1731,28 +1625,175 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
             ],
         });
     }
-    for (index, sequence) in header.sequences.iter().enumerate() {
-        lines.push(HeaderLine::Contig {
-            index: index as i32,
-            fields: vec![
-                ("ID".to_string(), sequence.name.clone()),
-                ("length".to_string(), sequence.length.to_string()),
-            ],
-        });
-    }
+    lines.extend(contig_lines(&header.sequences));
     let mut unique: Vec<HeaderLine> = Vec::with_capacity(lines.len());
     for line in lines {
         if !unique.contains(&line) {
             unique.push(line);
         }
     }
-    let mut vcf_header = VcfHeader {
+    let vcf_header = VcfHeader {
         lines: unique,
         samples: match &sample_name {
             Some(name) => vec![name.clone()],
             None => hc::samples_from_header(&header),
         },
     };
+    // The calls go to the VCF as the regions make them, when no Spark writer has to see them all.
+    let mut final_header = vcf_header.clone();
+    let streamed = (!spark).then(|| {
+        let combiner = gvcf_combiner(parser, &emit_mode, spark, &mut final_header);
+        if flag(parser, "sites-only-vcf-output") {
+            final_header.samples.clear();
+        }
+        combiner
+    });
+    let mut streamed =
+        streamed.map(|combiner| StreamedVcf::new(parser, &output, &final_header, combiner));
+    let called = if spark && !flag(parser, "strict") {
+        let mut calls = Vec::new();
+        let mut failure = None;
+        'shards: for interval in &traversal {
+            let contig_length = header
+                .sequences
+                .iter()
+                .find(|sequence| sequence.name == interval.contig)
+                .map_or(interval.end, |sequence| sequence.length);
+            for start in (interval.start..=interval.end).step_by(shard_size as usize) {
+                let shard = gatk_engine::interval::SimpleInterval {
+                    contig: interval.contig.clone(),
+                    start,
+                    end: (start + shard_size - 1).min(interval.end),
+                };
+                let padded_start = (shard.start - shard_padding).max(1);
+                let padded_end = (shard.end + shard_padding).min(contig_length);
+                let contig_index = header
+                    .sequences
+                    .iter()
+                    .position(|sequence| sequence.name == shard.contig)
+                    .map_or(-1, |index| index as i32);
+                let shard_reads: Vec<htsjdk_bam::record::BamRecord> = reads
+                    .iter()
+                    .filter(|read| {
+                        read.reference_index == contig_index
+                            && read.alignment_start <= padded_end
+                            && read.alignment_end() >= padded_start
+                    })
+                    .cloned()
+                    .collect();
+                let held =
+                    gatk_engine::assembly_region_walker::WalkerReads::held(&shard_reads, &header);
+                match hc::call_variants(
+                    &held,
+                    &header,
+                    std::slice::from_ref(&shard),
+                    &arguments,
+                    &annotator,
+                    &mut contig_bases,
+                    &mut random,
+                    assembly_variants.as_ref().map(|(_, queue)| queue),
+                ) {
+                    Ok(found) => calls.extend(found),
+                    Err(mut error) => {
+                        let mut before = std::mem::take(&mut calls);
+                        before.append(&mut error.calls_before);
+                        error.calls_before = before;
+                        failure = Some(error);
+                        break 'shards;
+                    }
+                }
+            }
+        }
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(calls),
+        }
+    } else {
+        let walker_reads = if queried {
+            super::queried_reads(
+                &source,
+                &header,
+                &prepare,
+                &refused,
+                Some(gatk_engine::assembly_region_walker::WINDOW),
+            )
+        } else {
+            gatk_engine::assembly_region_walker::WalkerReads::held(&reads, &header)
+        };
+        match &mut streamed {
+            Some(out) => hc::call_variants_to(
+                &walker_reads,
+                &header,
+                &traversal,
+                &arguments,
+                &annotator,
+                &mut contig_bases,
+                &mut random,
+                assembly_variants.as_ref().map(|(_, queue)| queue),
+                &mut |calls| out.take(calls),
+            )
+            .map(|()| Vec::new()),
+            None => hc::call_variants(
+                &walker_reads,
+                &header,
+                &traversal,
+                &arguments,
+                &annotator,
+                &mut contig_bases,
+                &mut random,
+                assembly_variants.as_ref().map(|(_, queue)| queue),
+            ),
+        }
+    };
+    drop(random);
+    // A failure mid-traversal still writes what came before it, and the writer's own refusal of
+    // those records, raised as it closes, is what the run reports.
+    let (mut written, failure) = match called {
+        Ok(calls) => (calls, None),
+        // Before the VCF writer exists: the run ends with nothing more written.
+        Err(error) if error.at_startup && !spark_task_failure(spark, &error.message) => {
+            return Err(Thrown::non_user(
+                java_class_name(&error.class),
+                error.message,
+            ));
+        }
+        // On Spark a GVCF goes through `GVCFBlockCombiningIterator`, whose constructor pulls the
+        // first calls inside `mapPartitions`, outside the Hadoop writer's abort handler: a failure
+        // there fails the executor task first. Elsewhere the writer logs the exception itself.
+        // shortcut: "before any call" stands for "while the combiner fills its first block",
+        // which a failure after a closed first block would contradict; refine if one is measured.
+        Err(error)
+            if spark_task_failure(spark, &error.message)
+                || (spark
+                    && emit_mode == "GVCF"
+                    && !error.at_startup
+                    && error.calls_before.is_empty()) =>
+        {
+            eprintln!("ERROR Executor - Exception in task 0.0 in stage 0.0 (TID 0)");
+            return Err(Thrown::non_user(
+                "org.apache.spark.SparkException",
+                error.message,
+            ));
+        }
+        Err(error) => (
+            {
+                // The side outputs failed to close: the reference's VCF is its header alone.
+                if let (true, Some(out)) = (error.closing, &mut streamed) {
+                    out.discard();
+                }
+                error.calls_before
+            },
+            // A `UserException` is reported as a user error, by its message alone.
+            Some(if let Some(thrown) = refused.take() {
+                thrown
+            } else if error.class.contains("UserException") {
+                Thrown::user(error.message)
+            } else {
+                Thrown::non_user(java_class_name(&error.class), error.message)
+            }),
+        ),
+    };
+
     // `--debug-assembly-variants-out`: `makeVCFHeader` without the tool's default lines and without
     // genotypes, then the queue, indexed on the fly, written as the engine shuts down.
     if let Some((path, queue)) = &assembly_variants {
@@ -1765,7 +1806,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
                 .collect(),
             samples: Vec::new(),
         };
-        let records = queue.borrow().records();
+        let records = queue.lock().expect("a sink").records();
         let text = write_vcf_strict_or_lenient(false, &debug_header, &records)?;
         super::write_variant_file(
             parser,
@@ -1782,21 +1823,13 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
             ),
         )?;
     }
+    if let Some(out) = streamed {
+        out.finish()?;
+        return failure.map_or(Ok(None), Err);
+    }
     // `GVCFWriter`: the reference records combined into GQ-band blocks.
-    if emit_mode == "GVCF" {
-        let bands: Vec<i32> = arguments_or_default_bands(parser);
-        let partitions = gatk_tools::gvcf_blocks::parse_partitions(&bands).map_err(|message| {
-            Thrown::command_line(format!(
-                "Argument GQBands has a bad value: are malformed: {message}"
-            ))
-        })?;
-        gatk_tools::gvcf_blocks::add_ranges_to_header(&mut vcf_header, &partitions);
-        let mut combiner = gatk_tools::gvcf_blocks::BlockCombiner::new(
-            partitions,
-            // `VariantsSparkSink` builds its `GVCFWriter` without the argument.
-            !spark && flag(parser, "floor-blocks"),
-            None,
-        );
+    let mut vcf_header = vcf_header;
+    if let Some(mut combiner) = gvcf_combiner(parser, &emit_mode, spark, &mut vcf_header)? {
         let mut combined = Vec::new();
         for vc in written {
             combiner
@@ -1812,8 +1845,10 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
     // `HaplotypeCallerEngine.makeVCFWriter`, which never allows a key the header lacks.
     let text = write_vcf_strict_or_lenient(false, &vcf_header, &written)?;
     if spark {
-        // A task that fails writes nothing the job commits.
+        // A task that fails writes nothing the job commits; Disq's parts directory, which the
+        // Hadoop job created and `abortJob` emptied, stays.
         if let Some(failure) = failure {
+            let _ = std::fs::create_dir_all(format!("{output}.parts"));
             return Err(failure);
         }
         if output.ends_with(".bcf") || output.ends_with(".bcf.gz") {
@@ -1842,6 +1877,166 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         return Err(failure);
     }
     Ok(None)
+}
+
+/// `GVCFWriter`'s GQ bands, added to the header, and the combiner that folds the reference
+/// records into their blocks: `None` unless `-ERC GVCF`.
+fn gvcf_combiner(
+    parser: &Parser,
+    emit_mode: &str,
+    spark: bool,
+    vcf_header: &mut VcfHeader,
+) -> Result<Option<gatk_tools::gvcf_blocks::BlockCombiner>, Thrown> {
+    if emit_mode != "GVCF" {
+        return Ok(None);
+    }
+    let bands: Vec<i32> = arguments_or_default_bands(parser);
+    let partitions = gatk_tools::gvcf_blocks::parse_partitions(&bands).map_err(|message| {
+        Thrown::command_line(format!(
+            "Argument GQBands has a bad value: are malformed: {message}"
+        ))
+    })?;
+    gatk_tools::gvcf_blocks::add_ranges_to_header(vcf_header, &partitions);
+    Ok(Some(gatk_tools::gvcf_blocks::BlockCombiner::new(
+        partitions,
+        // `VariantsSparkSink` builds its `GVCFWriter` without the argument.
+        !spark && flag(parser, "floor-blocks"),
+        None,
+    )))
+}
+
+/// HaplotypeCaller's VCF written as the regions' calls arrive (#1452): the bytes, md5 and index
+/// the held path writes, and its refusals in its order. The GQ bands' refusal comes first, then
+/// the combiner's, then the encoder's, and a refusal leaves the output untouched, as when the
+/// held text was refused before it was written.
+struct StreamedVcf<'a> {
+    parser: &'a Parser,
+    output: &'a str,
+    header: &'a VcfHeader,
+    encoder: htsjdk_vcf::encoder::VcfEncoder<'a>,
+    sites_only: bool,
+    /// `Err` is the GQ bands' refusal.
+    combiner: Result<Option<gatk_tools::gvcf_blocks::BlockCombiner>, Thrown>,
+    combining: Option<Thrown>,
+    /// The encoder's refusal; the combiner still sees every record, as it saw them all first.
+    encoding: Option<Thrown>,
+    /// Opened at the first record, so a run that fails before any writes nothing.
+    stream: Option<super::vcf_stream::VcfStream>,
+    line: String,
+}
+
+impl<'a> StreamedVcf<'a> {
+    fn new(
+        parser: &'a Parser,
+        output: &'a str,
+        header: &'a VcfHeader,
+        combiner: Result<Option<gatk_tools::gvcf_blocks::BlockCombiner>, Thrown>,
+    ) -> Self {
+        StreamedVcf {
+            parser,
+            output,
+            header,
+            encoder: htsjdk_vcf::encoder::VcfEncoder::new(header)
+                .with_missing_fields(htsjdk_vcf::encoder::MissingFields::Refuse),
+            sites_only: flag(parser, "sites-only-vcf-output"),
+            combiner,
+            combining: None,
+            encoding: None,
+            stream: None,
+            line: String::new(),
+        }
+    }
+
+    /// A region's calls.
+    fn take(&mut self, calls: Vec<gatk_tools::reference_confidence_model::RefRecord>) {
+        use gatk_tools::reference_confidence_model::RefRecord;
+        if self.combining.is_some() {
+            return;
+        }
+        let ready = match &mut self.combiner {
+            Err(_) => return,
+            Ok(None) => calls
+                .into_iter()
+                .map(RefRecord::into_variant_context)
+                .collect(),
+            Ok(Some(combiner)) => {
+                let mut ready = Vec::new();
+                for record in calls {
+                    let submitted = match record {
+                        RefRecord::Site(site) => combiner.submit_site(site),
+                        RefRecord::Call(vc) => combiner.submit(vc),
+                    };
+                    if let Err(error) = submitted {
+                        self.combining = Some(Thrown::non_user(PORT_FAILURE, format!("{error:?}")));
+                        return;
+                    }
+                    ready.extend(combiner.drain());
+                }
+                ready
+            }
+        };
+        self.write(ready);
+    }
+
+    fn write(&mut self, records: Vec<htsjdk_vcf::variant::VariantContext>) {
+        if self.encoding.is_some() {
+            return;
+        }
+        for mut record in records {
+            if self.sites_only {
+                record.genotypes = Vec::new().into();
+            }
+            if let Err(error) = self.encoder.encode_into(&record, &mut self.line) {
+                self.encoding = Some(super::encode_refusal(error));
+                return;
+            }
+            self.line.push('\n');
+            let (parser, output, header) = (self.parser, self.output, self.header);
+            self.stream
+                .get_or_insert_with(|| {
+                    super::vcf_stream::VcfStream::open(parser, output, &header.write())
+                })
+                .write_line(&self.line);
+            self.line.clear();
+        }
+    }
+
+    /// What was written goes, as if no call had been made.
+    fn discard(&mut self) {
+        if let Some(stream) = self.stream.take() {
+            stream.abandon();
+        }
+        if let Ok(combiner) = &mut self.combiner {
+            *combiner = None;
+        }
+        (self.combining, self.encoding) = (None, None);
+    }
+
+    fn finish(mut self) -> Result<(), Thrown> {
+        if let (Ok(Some(combiner)), None) = (&mut self.combiner, &self.combining) {
+            combiner.end_of_input();
+            let rest = combiner.drain();
+            self.write(rest);
+        }
+        let bands = std::mem::replace(&mut self.combiner, Ok(None)).err();
+        if let Some(refusal) = bands.or(self.combining.take()).or(self.encoding.take()) {
+            return Err(refusal);
+        }
+        let (parser, output, header) = (self.parser, self.output, self.header);
+        self.stream
+            .take()
+            .unwrap_or_else(|| super::vcf_stream::VcfStream::open(parser, output, &header.write()))
+            .finish()
+    }
+}
+
+/// A run that ends early leaves no partial file behind.
+impl Drop for StreamedVcf<'_> {
+    fn drop(&mut self) {
+        if let Some(stream) = self.stream.take() {
+            stream.abandon();
+        }
+    }
 }
 
 /// `--gvcf-gq-bands`, which defaults to every GQ from 1 to 60 and then 70, 80, 90 and 99.
@@ -1923,7 +2118,7 @@ pub(super) fn assembler_arguments(parser: &Parser, adaptive: bool) -> AssemblerA
                 "dont-increase-kmer-sizes-for-cycles",
             ),
             allow_non_unique_kmers_in_ref: flag(parser, "allow-non-unique-kmers-in-ref"),
-            num_pruning_samples: number_or(parser, "num-pruning-samples", 1).max(0) as usize,
+            num_pruning_samples: number_or(parser, "num-pruning-samples", 1),
             prune_factor: number_or(parser, "min-pruning", 2),
             use_adaptive_pruning: adaptive,
             initial_error_rate_for_pruning: double_or(
@@ -2026,4 +2221,76 @@ pub(crate) fn dragstr_params(
         gatk_engine::dragstr::parse(&text, &path)
             .map_err(|error| Thrown::user(format!("{error:?}")))?,
     ))
+}
+
+/// `EXACT` and `ORIGINAL`: `Log10PairHMM(doExactLog10)`. AVX_LOGLESS_CACHING(_OMP) is GKL's
+/// native kernel, which [`native_pair_hmm`] hands the engine; LOGLESS_CACHING and
+/// FASTEST_AVAILABLE stay on the Java `LoglessPairHMM`.
+pub(super) fn log10_pair_hmm(parser: &Parser) -> Option<bool> {
+    match scalar(parser, "pair-hmm-implementation").as_deref() {
+        Some("EXACT") => Some(true),
+        Some("ORIGINAL") => Some(false),
+        _ => None,
+    }
+}
+
+/// The PDPairHMM, which `--use-pdhmm` builds with the engine (`HaplotypeCallerEngine.initialize`)
+/// and nothing else does: `VectorLoglessPairPDHMM` for `--dragen-pd-pair-hmm-implementation
+/// AVX_LOGLESS_CACHING`, else the Java `LoglessPDPairHMM` (`None`), FASTEST_AVAILABLE included, as
+/// the PairHMM's. `getPDPairHMMArgs` refuses a memory limit under 1 MB first, whatever the
+/// implementation; then GKL's `initNative` refuses an AVX level the host lacks.
+/// `--native-dragen-pd-pair-hmm-threads` and `--native-dragen-pd-pair-open-mp-settings` move no bit.
+fn native_pd_pair_hmm(
+    parser: &Parser,
+) -> Result<Option<gatk_engine::pairhmm_gkl::pdhmm::NativePd>, Thrown> {
+    use gatk_engine::pairhmm_gkl::pdhmm;
+    if !flag(parser, "use-pdhmm") {
+        return Ok(None);
+    }
+    let memory_limit_mb = number_or(parser, "native-dragen-pd-pair-memory-limit", 1024);
+    if memory_limit_mb <= 0 {
+        // `PDHMMNativeArguments.setMaxMemoryInMB`, before GKL's own check could see it.
+        return Err(Thrown::non_user(
+            "java.lang.IllegalArgumentException",
+            "maxMemoryInMB must be a positive integer.".to_string(),
+        ));
+    }
+    if scalar(parser, "dragen-pd-pair-hmm-implementation").as_deref() != Some("AVX_LOGLESS_CACHING")
+    {
+        return Ok(None);
+    }
+    let kernel = pdhmm::kernel(scalar(parser, "native-dragen-pd-pair-avx-level").as_deref())
+        .ok_or_else(|| {
+            Thrown::non_user(
+                "java.lang.IllegalStateException",
+                "Requested AVX level is not available on this system.".to_string(),
+            )
+        })?;
+    // GKL's PairHMM `initNative` sets MXCSR.FTZ on the thread that builds the engine and runs the
+    // PDHMM. On the x86 host GKL's PDHMM stands for, every PairHMM but a Java one is GKL's, so
+    // FASTEST_AVAILABLE sets it too; the flow-based engines build no PairHMM.
+    let ftz = matches!(
+        scalar(parser, "likelihood-calculation-engine").as_deref(),
+        None | Some("PairHMM")
+    ) && !matches!(
+        scalar(parser, "pair-hmm-implementation").as_deref(),
+        Some("LOGLESS_CACHING" | "EXACT" | "ORIGINAL")
+    );
+    Ok(Some(pdhmm::NativePd {
+        kernel,
+        memory_limit_mb,
+        ftz,
+    }))
+}
+
+/// `VectorLoglessPairHMM`, which `--pair-hmm-implementation AVX_LOGLESS_CACHING(_OMP)` names.
+pub(super) fn native_pair_hmm(parser: &Parser) -> Option<gatk_engine::pairhmm_gkl::Native> {
+    matches!(
+        scalar(parser, "pair-hmm-implementation").as_deref(),
+        Some("AVX_LOGLESS_CACHING") | Some("AVX_LOGLESS_CACHING_OMP")
+    )
+    .then(|| gatk_engine::pairhmm_gkl::Native {
+        variant: gatk_engine::pairhmm_gkl::variant(),
+        use_double: flag(parser, "native-pair-hmm-use-double-precision"),
+    })
 }

@@ -11,7 +11,7 @@
 //! `QualityUtils.qualToProb`, `QualityUtils.qualToErrorProb` and
 //! `MathUtils.approximateLog10SumLog10`.
 
-use crate::math_utils::{qual_to_error_prob, qual_to_prob};
+use crate::math_utils::{java_math_pow, qual_to_error_prob, qual_to_prob};
 
 /// `LoglessPairHMM.INITIAL_CONDITION`, which is `2^1020`: large enough that the recursion cannot
 /// underflow a double, and a power of two so that dividing it out costs no precision.
@@ -80,7 +80,9 @@ pub fn jacobian_log(difference: f64) -> f64 {
 /// rounded.
 fn jacobian_entry(index: i32) -> f64 {
     let quantised = f64::from(-index) * JACOBIAN_TABLE_STEP;
-    jmath::math::log10(1.0 + std::hint::black_box(10f64).powf(quantised))
+    crate::natural_log_utils::java_math_log10(
+        1.0 + java_math_pow(std::hint::black_box(10f64), quantised),
+    )
 }
 
 /// `MathUtils.approximateLog10SumLog10`.
@@ -99,6 +101,23 @@ pub fn approximate_log10_sum_log10(a: f64, b: f64) -> f64 {
     }
 }
 
+/// `MathUtils.approximateLog10SumLog10(double[])`: the largest value (the first of equal ones), then
+/// each other finite one's table correction added to the running sum in turn.
+pub fn approximate_log10_sum_log10_values(values: &[f64]) -> f64 {
+    let max_index = crate::math_utils::max_element_index(values, 0, values.len());
+    let mut sum = values[max_index];
+    for (i, &value) in values.iter().enumerate() {
+        if i == max_index || value == f64::NEG_INFINITY {
+            continue;
+        }
+        let difference = sum - value;
+        if difference < JACOBIAN_MAX_TOLERANCE {
+            sum += jacobian_log(difference);
+        }
+    }
+    sum
+}
+
 /// `PairHMMModel.matchToMatchProb`, which is one minus the probability that EITHER an insertion or
 /// a deletion opened.
 ///
@@ -115,13 +134,23 @@ pub fn match_to_match_prob(insertion_qual: i32, deletion_qual: i32) -> f64 {
     let log10_sum =
         approximate_log10_sum_log10(-0.1 * f64::from(min_qual), -0.1 * f64::from(max_qual));
     if max_qual as usize > MAX_QUAL {
-        return 1.0 - 10f64.powf(log10_sum);
+        return 1.0 - java_math_pow(10.0, log10_sum);
     }
-    // `Math.log1p(-Math.min(1, Math.pow(10, log10Sum))) * INV_LN10`, then `Math.pow(10, that)`.
-    // `INV_LN10` is `1.0 / Math.log(10)`, which is one ulp below `LOG10_E`.
+    java_math_pow(
+        10.0,
+        match_to_match_prob_log10(insertion_qual, deletion_qual),
+    )
+}
+
+/// `PairHMMModel.matchToMatchProbLog10`: `Math.log1p(-Math.min(1, Math.pow(10, log10Sum))) *
+/// INV_LN10`, cached or not. `INV_LN10` is `1.0 / Math.log(10)`, which is one ulp below `LOG10_E`.
+pub fn match_to_match_prob_log10(insertion_qual: i32, deletion_qual: i32) -> f64 {
+    let log10_sum = approximate_log10_sum_log10(
+        -0.1 * f64::from(insertion_qual.min(deletion_qual)),
+        -0.1 * f64::from(insertion_qual.max(deletion_qual)),
+    );
     let inv_ln10 = 1.0 / std::f64::consts::LN_10;
-    let log10 = (-(10f64.powf(log10_sum)).min(1.0)).ln_1p() * inv_ln10;
-    10f64.powf(log10)
+    jmath::math::log1p(-java_math_pow(10.0, log10_sum).min(1.0)) * inv_ln10
 }
 
 /// `PairHMMModel.qualToTransProbs` for one base.
@@ -265,6 +294,94 @@ pub fn read_likelihood_given_haplotype_log10(
     crate::natural_log_utils::strict_math_log10(total) - initial_condition_log10()
 }
 
+/// `Log10PairHMM(doExactLog10)`, `EXACT` (`true`) and `ORIGINAL` (`false`): the same recursion in
+/// log10 space, each sum of terms `MathUtils.log10SumLog10` or, for `ORIGINAL`,
+/// `approximateLog10SumLog10`, both over an array.
+///
+/// The engine always passes `recacheReadValues` with the haplotype start at zero, so a pair writes
+/// every cell it reads but the borders: negative infinity, but for the deletion row zero, which is
+/// `log10(1 / haplotype length)` whichever haplotype of that length last set it. One pair at a
+/// time, two rows at a time, gives the reference's bits.
+pub fn log10_read_likelihood_given_haplotype_log10(
+    haplotype: &[u8],
+    read: &HmmRead,
+    exact: bool,
+) -> f64 {
+    let sum = |values: &[f64]| {
+        if exact {
+            crate::math_utils::log10_sum_log10(values)
+        } else {
+            approximate_log10_sum_log10_values(values)
+        }
+    };
+    let log10_3 = crate::natural_log_utils::java_math_log10(3.0);
+    let width = haplotype.len() + 1;
+    let mut previous_m = vec![f64::NEG_INFINITY; width];
+    let mut previous_x = vec![f64::NEG_INFINITY; width];
+    let mut previous_y =
+        vec![crate::natural_log_utils::java_math_log10(1.0 / haplotype.len() as f64); width];
+    let mut current_m = vec![f64::NEG_INFINITY; width];
+    let mut current_x = vec![f64::NEG_INFINITY; width];
+    let mut current_y = vec![f64::NEG_INFINITY; width];
+    for i in 0..read.bases.len() {
+        // `qualToTransProbsLog10` and `initializeLog10Priors` for this read base.
+        let (insertion, deletion, gap) = (
+            read.insertion_quals[i],
+            read.deletion_quals[i],
+            read.gap_continuation[i],
+        );
+        let match_to_match = match_to_match_prob_log10(i32::from(insertion), i32::from(deletion));
+        let match_to_insertion = f64::from(insertion) * -0.1;
+        let match_to_deletion = f64::from(deletion) * -0.1;
+        let indel_to_match = crate::qual_quantizer::qual_to_prob_log10(gap);
+        let gap_to_gap = f64::from(gap) * -0.1;
+        let quality = read.quals[i];
+        let matched = crate::qual_quantizer::qual_to_prob_log10(quality);
+        let mismatched = f64::from(quality) * -0.1 - log10_3;
+        let read_base = read.bases[i];
+        current_m[0] = f64::NEG_INFINITY;
+        current_x[0] = f64::NEG_INFINITY;
+        current_y[0] = f64::NEG_INFINITY;
+        for j in 1..width {
+            let haplotype_base = haplotype[j - 1];
+            let prior =
+                if read_base == haplotype_base || read_base == b'N' || haplotype_base == b'N' {
+                    matched
+                } else {
+                    mismatched
+                };
+            // `updateCell`.
+            current_m[j] = prior
+                + sum(&[
+                    previous_m[j - 1] + match_to_match,
+                    previous_x[j - 1] + indel_to_match,
+                    previous_y[j - 1] + indel_to_match,
+                ]);
+            current_x[j] = sum(&[
+                previous_m[j] + match_to_insertion,
+                previous_x[j] + gap_to_gap,
+            ]);
+            current_y[j] = sum(&[
+                current_m[j - 1] + match_to_deletion,
+                current_y[j - 1] + gap_to_gap,
+            ]);
+        }
+        std::mem::swap(&mut previous_m, &mut current_m);
+        std::mem::swap(&mut previous_x, &mut current_x);
+        std::mem::swap(&mut previous_y, &mut current_y);
+    }
+    // `finalLog10LikelihoodCalculation`, over the read's last row.
+    let mut total = f64::NEG_INFINITY;
+    for j in 1..width {
+        total = if j == 1 {
+            sum(&[previous_m[1], previous_x[1]])
+        } else {
+            sum(&[total, previous_m[j], previous_x[j]])
+        };
+    }
+    total
+}
+
 /// One read's bases and its four quality arrays, all of the same length, as
 /// [`read_likelihood_given_haplotype_log10`] takes them.
 #[derive(Debug, Clone, Copy)]
@@ -293,16 +410,70 @@ impl<const N: usize> Cell<N> {
         y: [0.0; N],
     };
 }
-
-/// The two rows of each width, kept per thread between calls: allocating them per haplotype was a
-/// tenth of a call.
-type Rows<const N: usize> = std::cell::RefCell<(Vec<Cell<N>>, Vec<Cell<N>>)>;
-thread_local! {
-    static ROWS_4: Rows<4> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
-    static ROWS_8: Rows<8> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+/// One read row of a chunk: each lane's five transitions. A lane whose read has ended holds zeros.
+#[derive(Clone, Copy)]
+struct Transitions<const N: usize> {
+    match_to_match: [f64; N],
+    indel_to_match: [f64; N],
+    match_to_insertion: [f64; N],
+    insertion_to_insertion: [f64; N],
+    match_to_deletion: [f64; N],
 }
 
-/// How [`reads_likelihoods_given_haplotype_log10`] runs its lanes. Every kernel does each lane's
+impl<const N: usize> Transitions<N> {
+    const ZERO: Self = Transitions {
+        match_to_match: [0.0; N],
+        indel_to_match: [0.0; N],
+        match_to_insertion: [0.0; N],
+        insertion_to_insertion: [0.0; N],
+        match_to_deletion: [0.0; N],
+    };
+}
+
+/// A haplotype's cells at one column, every row of a chunk, and each lane's last-row sum up to
+/// that column: what the next haplotype sharing the prefix up to it resumes from.
+#[derive(Default)]
+struct Snapshot<const N: usize> {
+    cells: Vec<Cell<N>>,
+    partial: Vec<f64>,
+}
+
+/// Every buffer a call needs, kept per thread between calls: allocating the rows per haplotype
+/// was a tenth of a call.
+struct Workspace<const N: usize> {
+    previous: Vec<Cell<N>>,
+    current: Vec<Cell<N>>,
+    transitions: Vec<Transitions<N>>,
+    /// Per row, the prior of each distinct haplotype byte for each lane.
+    priors: Vec<[f64; N]>,
+    snapshots: Vec<Snapshot<N>>,
+}
+
+impl<const N: usize> Workspace<N> {
+    const fn new() -> Self {
+        Workspace {
+            previous: Vec::new(),
+            current: Vec::new(),
+            transitions: Vec::new(),
+            priors: Vec::new(),
+            snapshots: Vec::new(),
+        }
+    }
+}
+
+impl<const N: usize> Default for Workspace<N> {
+    fn default() -> Self {
+        Workspace::new()
+    }
+}
+
+type Shared<const N: usize> = std::cell::RefCell<Workspace<N>>;
+thread_local! {
+    static WORKSPACE_4: Shared<4> = const { std::cell::RefCell::new(Workspace::new()) };
+    static WORKSPACE_8: Shared<8> = const { std::cell::RefCell::new(Workspace::new()) };
+}
+
+/// How [`reads_likelihoods_given_haplotypes_log10`] runs its lanes. Every kernel does each lane's
 /// scalar operations in the scalar order (`tools/audit/simd_kernels.json` declares this file), so
 /// they differ in speed only; the test forces each one the host has against the single pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -371,19 +542,53 @@ pub fn reads_likelihoods_given_haplotype_log10_with(
     reads: &[HmmRead<'_>],
     out: &mut [f64],
 ) {
+    reads_likelihoods_given_haplotypes_log10_with(kernel, &[haplotype], reads, out);
+}
+
+/// [`read_likelihood_given_haplotype_log10`] for every read against every haplotype, into `out`
+/// haplotype by haplotype (`out[a * reads.len() + r]`), with the same bits, on the widest kernel
+/// the host has.
+pub fn reads_likelihoods_given_haplotypes_log10(
+    haplotypes: &[&[u8]],
+    reads: &[HmmRead<'_>],
+    out: &mut [f64],
+) {
+    reads_likelihoods_given_haplotypes_log10_with(Kernel::best(), haplotypes, reads, out);
+}
+
+/// [`reads_likelihoods_given_haplotypes_log10`] on a named kernel.
+///
+/// # Panics
+///
+/// If the host cannot run `kernel` (it is not in [`Kernel::available`]).
+pub fn reads_likelihoods_given_haplotypes_log10_with(
+    kernel: Kernel,
+    haplotypes: &[&[u8]],
+    reads: &[HmmRead<'_>],
+    out: &mut [f64],
+) {
     assert!(
         Kernel::available().contains(&kernel),
         "{kernel:?} is not available here"
     );
+    assert_eq!(
+        haplotypes.len() * reads.len(),
+        out.len(),
+        "one answer per read and haplotype"
+    );
+    if reads.is_empty() || haplotypes.is_empty() {
+        return;
+    }
+    let plan = Plan::new(haplotypes);
     match kernel {
-        Kernel::Portable => lanes::<4>(&ROWS_4, haplotype, reads, out),
-        Kernel::Portable8 => lanes::<8>(&ROWS_8, haplotype, reads, out),
+        Kernel::Portable => lanes::<4>(&WORKSPACE_4, &plan, haplotypes, reads, out),
+        Kernel::Portable8 => lanes::<8>(&WORKSPACE_8, &plan, haplotypes, reads, out),
         #[cfg(target_arch = "x86_64")]
         // SAFETY: `available` detected the feature on this host.
-        Kernel::Avx2 => unsafe { avx2(haplotype, reads, out) },
+        Kernel::Avx2 => unsafe { avx2(&plan, haplotypes, reads, out) },
         #[cfg(target_arch = "x86_64")]
         // SAFETY: as above.
-        Kernel::Avx512 => unsafe { avx512(haplotype, reads, out) },
+        Kernel::Avx512 => unsafe { avx512(&plan, haplotypes, reads, out) },
         #[cfg(not(target_arch = "x86_64"))]
         Kernel::Avx2 | Kernel::Avx512 => unreachable!("refused by the assertion"),
     }
@@ -394,19 +599,91 @@ pub fn reads_likelihoods_given_haplotype_log10_with(
 /// `a * b + c` anyway, and the guard refuses it here).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn avx2(haplotype: &[u8], reads: &[HmmRead<'_>], out: &mut [f64]) {
-    lanes::<4>(&ROWS_4, haplotype, reads, out);
+unsafe fn avx2(plan: &Plan, haplotypes: &[&[u8]], reads: &[HmmRead<'_>], out: &mut [f64]) {
+    lanes::<4>(&WORKSPACE_4, plan, haplotypes, reads, out);
 }
 
 /// [`lanes`] with eight lanes and AVX-512F enabled, which in Rust implies fused multiply-add; Rust still never
 /// contracts `a * b + c`, and the assembly holds no fused instruction.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
-unsafe fn avx512(haplotype: &[u8], reads: &[HmmRead<'_>], out: &mut [f64]) {
-    lanes::<8>(&ROWS_8, haplotype, reads, out);
+unsafe fn avx512(plan: &Plan, haplotypes: &[&[u8]], reads: &[HmmRead<'_>], out: &mut [f64]) {
+    lanes::<8>(&WORKSPACE_8, plan, haplotypes, reads, out);
 }
 
-/// The body every kernel shares, `N` reads at a time.
+/// The order the haplotypes are swept in, and what each one reuses.
+///
+/// A cell at column `j` depends on the haplotype's first `j` bytes only, and on its length through
+/// the initial condition, so two haplotypes of one length that share their first `c` bytes have
+/// the same cells in columns `0..=c`, bit for bit. Sorted by length and then by bytes, each
+/// haplotype resumes at column `start` (its common prefix with the one before it, or 0) from the
+/// snapshot of that column the closest earlier haplotype that computed it took.
+struct Plan {
+    order: Vec<usize>,
+    /// Per position in `order`.
+    start: Vec<usize>,
+    /// Per position in `order`, the later positions whose snapshot it takes.
+    saves: Vec<Vec<usize>>,
+    /// Every distinct haplotype byte, and each haplotype's bytes as indices into it.
+    distinct: Vec<u8>,
+    codes: Vec<Vec<u8>>,
+}
+
+impl Plan {
+    fn new(haplotypes: &[&[u8]]) -> Plan {
+        let mut order: Vec<usize> = (0..haplotypes.len()).collect();
+        order.sort_by(|&a, &b| {
+            (haplotypes[a].len(), haplotypes[a]).cmp(&(haplotypes[b].len(), haplotypes[b]))
+        });
+        let mut start = vec![0usize; order.len()];
+        for k in 1..order.len() {
+            let (before, here) = (haplotypes[order[k - 1]], haplotypes[order[k]]);
+            if before.len() == here.len() {
+                start[k] = before.iter().zip(here).take_while(|(x, y)| x == y).count();
+            }
+        }
+        // The closest earlier position starting at or before this one's start computed (or was
+        // given) that column, and every position in between starts later, so shares it.
+        let mut saves = vec![Vec::new(); order.len()];
+        for k in 1..order.len() {
+            if start[k] > 0 {
+                let source = (0..k)
+                    .rev()
+                    .find(|&l| start[l] <= start[k])
+                    .expect("position 0 starts at 0");
+                saves[source].push(k);
+            }
+        }
+        for later in &mut saves {
+            later.sort_by_key(|&k| start[k]);
+        }
+        let mut distinct: Vec<u8> = Vec::new();
+        let codes = haplotypes
+            .iter()
+            .map(|haplotype| {
+                haplotype
+                    .iter()
+                    .map(|&base| match distinct.iter().position(|&d| d == base) {
+                        Some(code) => code as u8,
+                        None => {
+                            distinct.push(base);
+                            (distinct.len() - 1) as u8
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        Plan {
+            order,
+            start,
+            saves,
+            distinct,
+            codes,
+        }
+    }
+}
+
+/// The body every kernel shares, `N` reads at a time against every haplotype.
 ///
 /// Reads are taken in order of length, `N` at a time, so a lane rarely idles. A lane whose read
 /// has ended runs on zero transitions and priors, and its answer was taken at its last row. The
@@ -415,153 +692,196 @@ unsafe fn avx512(haplotype: &[u8], reads: &[HmmRead<'_>], out: &mut [f64]) {
 /// `inline(always)` is what puts this body, and [`sweep`], inside each `target_feature` wrapper.
 #[inline(always)]
 fn lanes<const N: usize>(
-    rows: &'static std::thread::LocalKey<Rows<N>>,
-    haplotype: &[u8],
+    workspace: &'static std::thread::LocalKey<Shared<N>>,
+    plan: &Plan,
+    haplotypes: &[&[u8]],
     reads: &[HmmRead<'_>],
     out: &mut [f64],
 ) {
-    assert_eq!(reads.len(), out.len(), "one answer per read");
-    let width = haplotype.len() + 1;
-    let initial = initial_condition() / haplotype.len() as f64;
     let mut order: Vec<usize> = (0..reads.len()).collect();
     order.sort_by_key(|&r| reads[r].bases.len());
-
-    let mut distinct: Vec<u8> = Vec::new();
-    let codes: Vec<u8> = haplotype
-        .iter()
-        .map(|&base| match distinct.iter().position(|&d| d == base) {
-            Some(code) => code as u8,
-            None => {
-                distinct.push(base);
-                (distinct.len() - 1) as u8
-            }
-        })
-        .collect();
-    let mut priors = vec![[0.0f64; N]; distinct.len()];
-
     // Taken out and put back rather than borrowed through a closure: a closure is compiled once
     // for every caller of `lanes::<N>`, without the caller's `target_feature`, so the AVX2 path
     // would run the portable body.
-    let (mut previous, mut current) = rows.take();
-    previous.resize(width, Cell::ZERO);
-    current.resize(width, Cell::ZERO);
-    sweep(
-        reads,
-        out,
-        &order,
-        &codes,
-        &distinct,
-        &mut priors,
-        &mut previous[..width],
-        &mut current[..width],
-        initial,
-    );
-    rows.set((previous, current));
+    let mut space = workspace.take();
+    let width = haplotypes.iter().map(|h| h.len()).max().unwrap_or(0) + 1;
+    space.previous.resize(width, Cell::ZERO);
+    space.current.resize(width, Cell::ZERO);
+    if space.snapshots.len() < haplotypes.len() {
+        space
+            .snapshots
+            .resize_with(haplotypes.len(), Snapshot::default);
+    }
+    for chunk in order.chunks(N) {
+        sweep(plan, haplotypes, reads, out, chunk, &mut space);
+    }
+    workspace.set(space);
 }
 
-/// The rows of [`lanes`], `N` reads at a time.
-#[allow(clippy::too_many_arguments)]
+/// One chunk of reads against every haplotype, in the plan's order.
 #[inline(always)]
-fn sweep<'a, const N: usize>(
+fn sweep<const N: usize>(
+    plan: &Plan,
+    haplotypes: &[&[u8]],
     reads: &[HmmRead<'_>],
     out: &mut [f64],
-    order: &[usize],
-    codes: &[u8],
-    distinct: &[u8],
-    priors: &mut [[f64; N]],
-    mut previous: &'a mut [Cell<N>],
-    mut current: &'a mut [Cell<N>],
-    initial: f64,
+    chunk: &[usize],
+    space: &mut Workspace<N>,
 ) {
     let tables = &*TABLES;
+    let distinct = &plan.distinct;
+    let longest = chunk
+        .iter()
+        .map(|&r| reads[r].bases.len())
+        .max()
+        .unwrap_or(0);
 
-    // The last row's match and insertion terms, summed in the reference's order.
-    let answer = |row: &[Cell<N>], lane: usize| -> f64 {
-        let mut total = 0.0;
-        for cell in &row[1..] {
-            total += cell.m[lane] + cell.x[lane];
+    // The rows' transitions and priors, which do not depend on the haplotype.
+    space.transitions.clear();
+    space.transitions.resize(longest, Transitions::ZERO);
+    space.priors.clear();
+    space.priors.resize(longest * distinct.len(), [0.0; N]);
+    for i in 0..longest {
+        let row = &mut space.transitions[i];
+        let priors = &mut space.priors[i * distinct.len()..(i + 1) * distinct.len()];
+        for (lane, &r) in chunk.iter().enumerate() {
+            let read = &reads[r];
+            if i >= read.bases.len() {
+                continue;
+            }
+            let insertion = usize::from(read.insertion_quals[i]);
+            let deletion = usize::from(read.deletion_quals[i]);
+            let gap = usize::from(read.gap_continuation[i]);
+            let quality = usize::from(read.quals[i]);
+            row.match_to_match[lane] = tables.match_to_match[insertion * 256 + deletion];
+            row.indel_to_match[lane] = tables.prob[gap];
+            row.match_to_insertion[lane] = tables.error[insertion];
+            row.insertion_to_insertion[lane] = tables.error[gap];
+            row.match_to_deletion[lane] = tables.error[deletion];
+            // `prior`, for each haplotype byte.
+            let read_base = read.bases[i];
+            for (prior, &base) in priors.iter_mut().zip(distinct) {
+                prior[lane] = if read_base == base || read_base == b'N' || base == b'N' {
+                    tables.prob[quality]
+                } else {
+                    tables.mismatch[quality]
+                };
+            }
         }
-        crate::natural_log_utils::strict_math_log10(total) - initial_condition_log10()
-    };
+    }
+    for snapshot in &mut space.snapshots[..haplotypes.len()] {
+        snapshot.cells.resize(longest + 1, Cell::ZERO);
+        snapshot.partial.resize(N, 0.0);
+    }
 
-    for chunk in order.chunks(N) {
+    let reads_count = reads.len();
+    for (k, &a) in plan.order.iter().enumerate() {
+        let haplotype = haplotypes[a];
+        let codes = &plan.codes[a][..];
+        let width = haplotype.len() + 1;
+        let start = plan.start[k];
+        let saves = &plan.saves[k];
+        let initial = initial_condition() / haplotype.len() as f64;
+        let restore = std::mem::take(&mut space.snapshots[k]);
+        // A later haplotype resuming at this one's own start takes the snapshot this one was given.
+        for &later in saves {
+            if plan.start[later] == start {
+                let snapshot = &mut space.snapshots[later];
+                snapshot.cells.copy_from_slice(&restore.cells);
+                snapshot.partial.copy_from_slice(&restore.partial);
+            }
+        }
+        let (mut previous, mut current) =
+            (&mut space.previous[..width], &mut space.current[..width]);
         previous.fill(Cell {
             y: [initial; N],
             ..Cell::ZERO
         });
+        // The last row's match and insertion terms, summed in the reference's order: from the
+        // resumed column's sum on, with the sums at the saved columns taken on the way.
+        let answer = |row: &[Cell<N>],
+                      lane: usize,
+                      from: usize,
+                      total: f64,
+                      snapshots: &mut [Snapshot<N>]|
+         -> f64 {
+            let (mut total, mut next) = (total, from + 1);
+            // The saves come in column order; an empty read's row-zero sum passes no snapshots,
+            // since nothing resumes from it.
+            let record = !snapshots.is_empty();
+            for &later in saves.iter().filter(|_| record) {
+                let column = plan.start[later];
+                if column > from {
+                    for cell in &row[next..=column] {
+                        total += cell.m[lane] + cell.x[lane];
+                    }
+                    next = column + 1;
+                    snapshots[later].partial[lane] = total;
+                }
+            }
+            for cell in &row[next..] {
+                total += cell.m[lane] + cell.x[lane];
+            }
+            crate::natural_log_utils::strict_math_log10(total) - initial_condition_log10()
+        };
         for (lane, &r) in chunk.iter().enumerate() {
             if reads[r].bases.is_empty() {
-                out[r] = answer(previous, lane);
+                // Row zero, summed from its first column, as the reference does.
+                out[a * reads_count + r] = answer(previous, lane, 0, 0.0, &mut []);
             }
         }
 
-        let longest = chunk
-            .iter()
-            .map(|&r| reads[r].bases.len())
-            .max()
-            .unwrap_or(0);
         for i in 0..longest {
-            let mut match_to_match = [0.0; N];
-            let mut indel_to_match = [0.0; N];
-            let mut match_to_insertion = [0.0; N];
-            let mut insertion_to_insertion = [0.0; N];
-            let mut match_to_deletion = [0.0; N];
-            for prior in priors.iter_mut() {
-                *prior = [0.0; N];
-            }
-            for (lane, &r) in chunk.iter().enumerate() {
-                let read = &reads[r];
-                if i >= read.bases.len() {
-                    continue;
-                }
-                let insertion = usize::from(read.insertion_quals[i]);
-                let deletion = usize::from(read.deletion_quals[i]);
-                let gap = usize::from(read.gap_continuation[i]);
-                let quality = usize::from(read.quals[i]);
-                match_to_match[lane] = tables.match_to_match[insertion * 256 + deletion];
-                indel_to_match[lane] = tables.prob[gap];
-                match_to_insertion[lane] = tables.error[insertion];
-                insertion_to_insertion[lane] = tables.error[gap];
-                match_to_deletion[lane] = tables.error[deletion];
-                // `prior`, for each haplotype byte.
-                let read_base = read.bases[i];
-                for (prior, &base) in priors.iter_mut().zip(distinct) {
-                    prior[lane] = if read_base == base || read_base == b'N' || base == b'N' {
-                        tables.prob[quality]
-                    } else {
-                        tables.mismatch[quality]
-                    };
-                }
-            }
-            let deletion_to_deletion = insertion_to_insertion;
-
-            current[0] = Cell::ZERO;
-            let mut left = Cell::ZERO;
-            for ((cell, window), &code) in
-                current[1..].iter_mut().zip(previous.windows(2)).zip(codes)
+            let row = &space.transitions[i];
+            let priors = &space.priors[i * distinct.len()..(i + 1) * distinct.len()];
+            let deletion_to_deletion = row.insertion_to_insertion;
+            // Column zero of every row past the first is zero; a resumed column is the snapshot's.
+            current[start] = if start == 0 {
+                Cell::ZERO
+            } else {
+                restore.cells[i + 1]
+            };
+            let mut left = current[start];
+            for ((cell, window), &code) in current[start + 1..]
+                .iter_mut()
+                .zip(previous[start..].windows(2))
+                .zip(&codes[start..])
             {
                 let (diagonal, up) = (&window[0], &window[1]);
                 let p = &priors[usize::from(code)];
                 let mut next = Cell::ZERO;
                 for lane in 0..N {
                     next.m[lane] = p[lane]
-                        * (diagonal.m[lane] * match_to_match[lane]
-                            + diagonal.x[lane] * indel_to_match[lane]
-                            + diagonal.y[lane] * indel_to_match[lane]);
-                    next.x[lane] = up.m[lane] * match_to_insertion[lane]
-                        + up.x[lane] * insertion_to_insertion[lane];
-                    next.y[lane] = left.m[lane] * match_to_deletion[lane]
+                        * (diagonal.m[lane] * row.match_to_match[lane]
+                            + diagonal.x[lane] * row.indel_to_match[lane]
+                            + diagonal.y[lane] * row.indel_to_match[lane]);
+                    next.x[lane] = up.m[lane] * row.match_to_insertion[lane]
+                        + up.x[lane] * row.insertion_to_insertion[lane];
+                    next.y[lane] = left.m[lane] * row.match_to_deletion[lane]
                         + left.y[lane] * deletion_to_deletion[lane];
                 }
                 *cell = next;
                 left = next;
             }
+            for &later in saves {
+                let column = plan.start[later];
+                if column > start {
+                    space.snapshots[later].cells[i + 1] = current[column];
+                }
+            }
             std::mem::swap(&mut previous, &mut current);
             for (lane, &r) in chunk.iter().enumerate() {
                 if reads[r].bases.len() == i + 1 {
-                    out[r] = answer(previous, lane);
+                    let from = if start == 0 {
+                        0.0
+                    } else {
+                        restore.partial[lane]
+                    };
+                    out[a * reads_count + r] =
+                        answer(previous, lane, start, from, &mut space.snapshots);
                 }
             }
         }
+        space.snapshots[k] = restore;
     }
 }

@@ -22,16 +22,28 @@ REPO = Path(__file__).resolve().parents[2]
 DATA = "crates/*/tests/data"
 
 # The same dump as its x86-64 sibling (which a suite still regenerates), run on arm64 Java: the
-# k-best scores take fdlibm's log10 on every target, which is arm64 Java's Math.log10, and the
-# oracle image is amd64, so no suite can regenerate these.
+# port's Math.* is fdlibm on every target (htsjdk-rs decision 0052), which is arm64 Java's, and
+# the oracle image is amd64, so no suite can regenerate these.
 # shortcut: produced on a developer's arm64 JVM, not by CI; declare a suite once an arm64 oracle
 # job exists.
 ARM64_REFERENCES = {
+    "crates/gatk-annotation/tests/data/heterozygosity_and_mq.aarch64.txt.gz",
+    "crates/gatk-annotation/tests/data/strand_bias.aarch64.txt.gz",
+    "crates/gatk-engine/tests/data/activity_profile.aarch64.txt.gz",
+    "crates/gatk-engine/tests/data/adaptive_chain_pruner.aarch64.txt.gz",
+    "crates/gatk-engine/tests/data/allele_frequency_calculator.aarch64.txt.gz",
+    "crates/gatk-engine/tests/data/mutect_engine_arithmetic.aarch64.txt.gz",
+    "crates/gatk-engine/tests/data/qual_quantizer.aarch64.txt.gz",
     "crates/gatk-engine/tests/data/read_threading_assembler.aarch64.txt.gz",
+    "crates/gatk-engine/tests/data/somatic_clustering_learn.aarch64.txt.gz",
+    "crates/gatk-engine/tests/data/somatic_clustering_model.aarch64.txt.gz",
+    "crates/gatk-engine/tests/data/somatic_validation_power.aarch64.txt.gz",
+    "crates/gatk-engine/tests/data/strand_artifact_estep.aarch64.txt.gz",
 }
 
 
 def committed_goldens():
+    """Return the sorted paths of the gzipped goldens git tracks under crates/*/tests/data."""
     out = subprocess.run(
         ["git", "ls-files", "crates/*/tests/data/*.txt.gz"],
         cwd=REPO,
@@ -61,6 +73,10 @@ def collapsing_keys(golden, compare_spec):
 
 
 def main():
+    """Report undeclared, missing and key-collapsing goldens; return 1 if there is any.
+
+    Also prints the count of committed and declared goldens, and the cases per suite status.
+    """
     manifest = comparator.load_manifest()
     # A `golden-pending` case declares `golden: null` on purpose: its dump has never been produced
     # by CI, and committing one from a developer machine is what decision 0008 is about. It is

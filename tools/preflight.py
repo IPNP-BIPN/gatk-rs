@@ -39,6 +39,7 @@ def step(name, command, shell=False):
 
 
 def main():
+    """Run every gate in the workflow's order, exiting at the first failure."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--suites", default="",
                         help="comma-separated suite ids to run through the oracle harness")
@@ -76,14 +77,17 @@ def main():
         # CI tests in release. A debug-only run has passed while release failed before.
         step("cargo test --release", ["cargo", "test", "--workspace", "--release"])
     step("The ports below are pinned by revision, and every revision resolves",
-         'if grep -E \'^(htsjdk|picard|jmath)[a-z-]* = \\{ git\' Cargo.toml | grep -qv \'rev = "\'; '
+         "if grep -E '^(htsjdk|picard|jmath)[a-z-]* = \\{ git' Cargo.toml "
+         '| grep -qv \'rev = "\'; '
          'then echo "a dependency is not pinned to a revision"; exit 1; fi; '
-         # Checking the form of the pin is not enough: one pin named the wrong repository's SHA for
-         # months because no crate depended on it, so cargo never resolved it. Cargo.lock is cargo's
-         # own record of having resolved a revision.
-         'for revision in $(grep -oE \'rev = "[0-9a-f]+"\' Cargo.toml | grep -oE \'[0-9a-f]+\' | sort -u); do '
+         # Checking the form of the pin is not enough: one pin named the wrong repository's SHA
+         # for months because no crate depended on it, so cargo never resolved it. Cargo.lock is
+         # cargo's own record of having resolved a revision.
+         'for revision in $(grep -oE \'rev = "[0-9a-f]+"\' Cargo.toml '
+         "| grep -oE '[0-9a-f]+' | sort -u); do "
          'if ! grep -q "$revision" Cargo.lock; then '
-         'echo "revision $revision is pinned in Cargo.toml and resolved nowhere in Cargo.lock"; exit 1; fi; done',
+         'echo "revision $revision is pinned in Cargo.toml and resolved nowhere in Cargo.lock"; '
+         "exit 1; fi; done",
          shell=True)
 
     # dashboard
@@ -99,12 +103,26 @@ def main():
     step("the usage catalogue is generated, not written",
          ["python3", "tools/declarations/generate_usage.py", "--check"])
 
+    step("No committed row fires a clause",
+         "python3 tools/coverage/covering.py --self-test && python3 tools/coverage/covering.py "
+         "--verify-committed --fixtures tools/coverage/fixtures.json", shell=True)
+    # Generated from the declarations, fixtures.json and oat/bases.json, which other changes move.
+    step("The one-argument-at-a-time sweep catches what it should",
+         ["python3", "tools/coverage/oat.py", "--self-test"])
+    step("The one-argument-at-a-time sweeps are generated, not written",
+         ["python3", "tools/coverage/oat.py", "--verify"])
+    step("The argument classes and the witness count what they should",
+         "python3 tools/coverage/argument_classes.py --self-test "
+         "&& python3 tools/coverage/witness.py --self-test", shell=True)
+    step("docs/ARGUMENTS.md is generated, not written",
+         ["python3", "tools/reports/arguments.py", "--check"])
+
     # Every covering array starts by compiling MakeFixtures.java, so a corpus that does not compile
     # fails all of them at once. Two PRs each added a reverseComplement and main stopped compiling
     # it with nothing local noticing. The class file is checked because a docker run can exit 0
     # having done nothing.
     step("MakeFixtures.java compiles against the oracle's classpath",
-         'out=$(mktemp -d) && docker run --rm --platform linux/amd64 '
+         "out=$(mktemp -d) && docker run --rm --platform linux/amd64 "
          '-v "$PWD/tools/coverage:/harness:ro" -v "$out:/out" -w /work gatk-rs-oracle:4.7.0.0 '
          '\'javac -cp "$ORACLE_CP" -d /out /harness/MakeFixtures.java\' '
          '&& test -f "$out/MakeFixtures.class"', shell=True)

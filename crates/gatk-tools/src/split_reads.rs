@@ -1,4 +1,5 @@
-//! Ported from `org.broadinstitute.hellbender.tools.SplitReads` (GATK 4.6.2.0).
+//! Ported from `org.broadinstitute.hellbender.tools.SplitReads` (GATK 4.7.0.0; `SplitReads.java`
+//! is unchanged since 4.6.2.0), with the `readersplitters` package it uses.
 //!
 //! The seventh whole tool of the record-transform archetype, and the first whose `-O` is a
 //! **directory** and whose run opens more than one writer. Its `apply` is one line; everything
@@ -54,6 +55,19 @@
 //! which is null when the read carries no `RG`. What saves the tool is a filter rather than the
 //! tool: `WellformedReadFilter`'s `HAS_READ_GROUP` drops the read first. Measured with that filter
 //! disabled, the run ends in `java.lang.NullPointerException`.
+//!
+//! # Reading this file without reading Rust
+//!
+//! - `Option<String>` is "a string or nothing", the Java `String` that may be null; the
+//!   compiler makes every use say what to do with the nothing, which is how the two spellings
+//!   of null below stay apart (`unwrap_or("null")` against `unwrap_or("unknown")`);
+//! - `Result<T, E>` is "a value or an error", how this file models a Java exception; a `?`
+//!   after a call hands its error straight back to the caller;
+//! - [`RunResult`] nests two of them: the outer error is an I/O failure reading or writing, the
+//!   inner one is the tool's own refusal;
+//! - `&[Splitter]` is a borrowed, read-only view of an array; the caller keeps ownership;
+//! - `.iter().position(..)` is the index of the first match, or `None`: the stand-in here for
+//!   the `LinkedHashMap` lookup.
 
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
@@ -67,10 +81,18 @@ use crate::sam_output::{header_for_sam_writer, Options};
 pub const TOOL_NAME: &str = "GATK SplitReads";
 
 /// `UNKNOWN_OUT_PREFIX`: what a **read** contributes when its splitter has no value for it.
+///
+/// ```java
+/// return key == null ? UNKNOWN_OUT_PREFIX : key.toString();
+/// ```
 pub const UNKNOWN_OUT_PREFIX: &str = "unknown";
 
 /// What a **header** contributes for the same missing value, because `addKey` concatenates the
-/// value as an `Object` and Java prints a null reference as these four characters.
+/// value as an `Object` and Java prints a null reference as these four characters:
+///
+/// ```java
+/// addKey(listKeys, listIndex + 1, key + "." + newKey, adder);
+/// ```
 pub const NULL_FROM_THE_HEADER: &str = "null";
 
 /// The three `ReaderSplitter`s this tool offers, in the order `onTraversalStart` adds them: the
@@ -87,7 +109,9 @@ pub enum Splitter {
 }
 
 impl Splitter {
-    /// The selector a `ReadGroupSplitter` applies to a read group.
+    /// The selector a `ReadGroupSplitter` applies to a read group: `getSplitByFunction()`, which
+    /// is `SAMReadGroupRecord::getSample`, `::getId` or `::getLibrary`. The ID is always present;
+    /// `SM` and `LB` may be absent, which is Java's null.
     fn value(self, group: &htsjdk_bam::header::ReadGroup) -> Option<String> {
         match self {
             Splitter::Sample => group.attributes.get("SM").map(str::to_string),
@@ -114,6 +138,10 @@ impl Splitter {
         read: &BamRecord,
         header: &SamHeader,
     ) -> Result<Option<String>, NoReadGroup> {
+        // `ReadUtils.getSAMReadGroupRecord(record, header)`: the read's `RG` tag looked up in the
+        // header. A read with no `RG`, or one naming a group the header lacks, both give Java a
+        // null group; both are the error here. `let ... = match` binds the tag's string or
+        // returns early.
         let id = match read.tags.get(Tag::new(b"RG")) {
             Some(TagValue::Str(id)) => id.clone(),
             _ => return Err(NoReadGroup),
@@ -127,7 +155,11 @@ impl Splitter {
     }
 }
 
-/// The read had no read group to ask, and the reference asked it anyway.
+/// The read had no read group to ask, and the reference asked it anyway:
+///
+/// ```java
+/// return getSplitByFunction().apply(ReadUtils.getSAMReadGroupRecord(record, header));
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoReadGroup;
 
@@ -137,6 +169,7 @@ impl NoReadGroup {
         "null".to_string()
     }
 
+    /// The class of what the reference throws.
     pub fn class(&self) -> &'static str {
         "java.lang.NullPointerException"
     }
@@ -153,6 +186,8 @@ pub enum SplitError {
 }
 
 impl SplitError {
+    /// The message of what the reference throws. The unrecognised key's is
+    /// `"Unrecognized attribute value found: " + attributeValue`.
     pub fn message(&self) -> String {
         match self {
             SplitError::NoReadGroup(error) => error.message(),
@@ -162,6 +197,8 @@ impl SplitError {
         }
     }
 
+    /// The class of what the reference throws; `$` is how Java names the nested class
+    /// `GATKException.ShouldNeverReachHereException`.
     pub fn class(&self) -> &'static str {
         match self {
             SplitError::NoReadGroup(error) => error.class(),
@@ -177,6 +214,9 @@ impl SplitError {
 /// One `.value` per splitter, and a missing value spelled [`NULL_FROM_THE_HEADER`]. With no
 /// splitters at all this is a single empty key, which is what makes a run with no `--split-*`
 /// write one file named after the input.
+///
+/// Java recurses (`addKey(listKeys, listIndex + 1, ...)`); the loop here builds the same list
+/// level by level, the first splitter's value varying slowest, which is the recursion's order.
 pub fn keys_from_header(header: &SamHeader, splitters: &[Splitter]) -> Vec<String> {
     let mut keys = vec![String::new()];
     for splitter in splitters {
@@ -184,6 +224,8 @@ pub fn keys_from_header(header: &SamHeader, splitters: &[Splitter]) -> Vec<Strin
         let mut next = Vec::with_capacity(keys.len() * values.len());
         for key in &keys {
             for value in &values {
+                // `as_deref` views an `Option<String>` as an `Option<&str>` so the fallback can be
+                // a plain string literal.
                 next.push(format!(
                     "{key}.{}",
                     value.as_deref().unwrap_or(NULL_FROM_THE_HEADER)
@@ -196,6 +238,13 @@ pub fn keys_from_header(header: &SamHeader, splitters: &[Splitter]) -> Vec<Strin
 }
 
 /// `getKey`: the same shape for one read, with a missing value spelled [`UNKNOWN_OUT_PREFIX`].
+///
+/// ```java
+/// .reduce("", (acc, item) -> acc + "." + item);
+/// ```
+///
+/// The first splitter that finds no read group ends it with [`NoReadGroup`], as the Java
+/// `map` throws on the first.
 pub fn key_for_read(
     read: &BamRecord,
     header: &SamHeader,
@@ -210,7 +259,8 @@ pub fn key_for_read(
     Ok(key)
 }
 
-/// One file the run left behind.
+/// One file the run left behind: its name, the BAM bytes, and the index bytes when
+/// `--create-output-bam-index` is on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputFile {
     /// `<input base name><key><input extension>`.
@@ -220,6 +270,12 @@ pub struct OutputFile {
 }
 
 /// `prepareSAMFileWriter`: the file a key is written to.
+///
+/// ```java
+/// pathSpec.getBaseName().orElse("") + keyName + pathSpec.getExtension().get()).toString());
+/// ```
+///
+/// The directory is the caller's to add: `OUTPUT_DIRECTORY.toPath().resolve(...)`.
 pub fn file_name(base_name: &str, key: &str, extension: &str) -> String {
     format!("{base_name}{key}{extension}")
 }
@@ -274,6 +330,9 @@ pub fn split_reads_with(
     let mut headers: Vec<SamHeader> = Vec::new();
     // The reads header the reference mutates in place, once per writer created.
     let mut growing = input_header.clone();
+    // `prepareSAMFileWriter` plus `outs.put`, as a closure (a lambda that captures and updates
+    // `growing`). `keys` and `headers` are passed in as `&mut`, borrowed writable references,
+    // rather than captured, because the loop below also reads them between calls.
     let mut open_writer = |key: &str, keys: &mut Vec<String>, headers: &mut Vec<SamHeader>| {
         growing = header_for_sam_writer(&growing, TOOL_NAME, options);
         match keys.iter().position(|existing| existing == key) {
@@ -290,6 +349,7 @@ pub fn split_reads_with(
     }
 
     let mut written: Vec<Vec<BamRecord>> = vec![Vec::new(); keys.len()];
+    // `apply`, one read at a time: `outs.computeIfAbsent(getKey(...), ...)`.
     for record in &records {
         let key = match key_for_read(record, &input_header, splitters) {
             Ok(key) => key,
@@ -310,6 +370,8 @@ pub fn split_reads_with(
         written[at].push(record.clone());
     }
 
+    // `closeTool`: every writer in `outs` closed in insertion order. `.zip` walks two lists in
+    // step, pairing each key with its header and its reads.
     let mut files = Vec::with_capacity(keys.len());
     for ((key, header), records) in keys.iter().zip(&headers).zip(&written) {
         let (bam, index) = crate::sam_output::write_records_with(
@@ -328,11 +390,168 @@ pub fn split_reads_with(
     Ok(Ok(files))
 }
 
+/// A file [`split_reads_to`] left, and its `.bai` when one was written.
+pub type SplitFile = (std::path::PathBuf, Option<Vec<u8>>);
+
+/// [`split_reads_with`] into `directory` as the reads come, holding neither the reads nor the
+/// files: each file is written to a scratch file beside it, renamed once every read is written. The
+/// first refusal, the traversal's or a key's, removes the scratch files and leaves `directory` as it
+/// was. Returns each file in the order the files were opened.
+///
+/// The files hold what [`split_reads_with`] returns for them: the same keys, headers and reads in
+/// the same order. Only where the reads wait differs, a writer per file instead of a list per
+/// file, so peak memory no longer grows with the input.
+// Nine arguments, each a command-line setting or a source; a struct would only rename them.
+#[allow(clippy::too_many_arguments)]
+pub fn split_reads_to(
+    directory: &std::path::Path,
+    source: &ReadsDataSource,
+    options: &Options,
+    splitters: &[Splitter],
+    base_name: &str,
+    extension: &str,
+    filter: &dyn Fn(&BamRecord) -> bool,
+    level: u32,
+    deflater: htsjdk_bgzf::Deflater,
+) -> Result<Vec<SplitFile>, crate::sam_output::RewriteError<SplitError>> {
+    use crate::sam_output::RewriteError;
+    // One BAM writer over a buffered file: the type every output file is written through.
+    type Writer = htsjdk_bam::writer::BamWriter<std::io::BufWriter<std::fs::File>>;
+    let input_header = source.header();
+    // The reads, pulled one at a time by the loop in `run`; a source that cannot be queried
+    // fails here, before any file is created.
+    let records = crate::read_walker::traverse_iter(source, &options.intervals, false, filter)
+        .map_err(RewriteError::Traversal)?;
+
+    // As in `split_reads_with`: a key put twice keeps its first place and the second header.
+    // The headers are settled before any file is opened, because a repeated key changes the
+    // header of a file an earlier key named; opening the files only afterwards writes each with
+    // the header that survives, as the second writer's file is the one the reference leaves.
+    let mut keys: Vec<String> = Vec::new();
+    let mut headers: Vec<SamHeader> = Vec::new();
+    // The reads header the reference mutates in place, once per writer created: every
+    // `prepareSAMFileWriter` adds one more `@PG` to it.
+    let mut growing = input_header.clone();
+    for key in keys_from_header(input_header, splitters) {
+        growing = header_for_sam_writer(&growing, TOOL_NAME, options);
+        match keys.iter().position(|existing| *existing == key) {
+            Some(at) => headers[at] = growing.clone(),
+            None => {
+                keys.push(key);
+                headers.push(growing.clone());
+            }
+        }
+    }
+
+    // Each file opened so far: where it goes, the scratch file it is written to meanwhile, and
+    // whether it is indexed. `writers` runs alongside, one writer per entry, in the same order.
+    let mut files: Vec<(std::path::PathBuf, std::path::PathBuf, bool)> = Vec::new();
+    let mut writers: Vec<Writer> = Vec::new();
+    // `prepareSAMFileWriter`'s file: create the scratch file and a writer over it, recording the
+    // scratch file BEFORE the header is written, so a failure from here on still removes it.
+    let open = |key: &str,
+                header: &SamHeader,
+                files: &mut Vec<(std::path::PathBuf, std::path::PathBuf, bool)>,
+                writers: &mut Vec<Writer>|
+     -> std::io::Result<()> {
+        let path = directory.join(file_name(base_name, key, extension));
+        let scratch = crate::sam_output::scratch_beside(&path);
+        let file = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&scratch)?);
+        files.push((path, scratch, false));
+        let writer =
+            htsjdk_bam::writer::BamWriter::with_compression(file, header, level, deflater)?;
+        // htsjdk indexes only a coordinate-sorted BAM, whatever `--create-output-bam-index` says.
+        let index = options.create_output_bam_index && crate::sam_output::indexes(header);
+        files.last_mut().expect("just pushed").2 = index;
+        writers.push(if index { writer.with_index() } else { writer });
+        Ok(())
+    };
+
+    // The traversal, as a closure so that every `?` inside it lands in `ended` below and the
+    // clean-up after it runs on every way out.
+    let run = || -> Result<(), RewriteError<SplitError>> {
+        // `onTraversalStart`: one file per key the header names, in `outs`'s order.
+        for (key, header) in keys.iter().zip(&headers) {
+            open(key, header, &mut files, &mut writers).map_err(RewriteError::Io)?;
+        }
+        // `apply`, one read at a time: `outs.computeIfAbsent(getKey(...), ...)`.
+        for record in records {
+            let record = record.map_err(RewriteError::Traversal)?;
+            // A read with no read group, or one the header lacks, is the reference's
+            // `NullPointerException` out of `getKey` (see [`NoReadGroup`]).
+            let key = key_for_read(&record, input_header, splitters)
+                .map_err(|error| RewriteError::Refusal(SplitError::NoReadGroup(error)))?;
+            let at = match keys.iter().position(|existing| *existing == key) {
+                Some(at) => at,
+                None => {
+                    // `createUnknownOutOnDemand` accepts exactly one string and refuses every other.
+                    if key != format!(".{UNKNOWN_OUT_PREFIX}") {
+                        return Err(RewriteError::Refusal(SplitError::UnrecognizedKey(key)));
+                    }
+                    // The unknown file opens on its first read, with one more `@PG` on the
+                    // growing header, and takes the next place in `outs`.
+                    growing = header_for_sam_writer(&growing, TOOL_NAME, options);
+                    open(&key, &growing, &mut files, &mut writers).map_err(RewriteError::Io)?;
+                    keys.push(key);
+                    keys.len() - 1
+                }
+            };
+            // `getWriter(key).addRead(read)`; a writer error is an I/O failure.
+            writers[at]
+                .write(&record)
+                .map_err(|error| RewriteError::Io(std::io::Error::other(format!("{error:?}"))))?;
+        }
+        Ok(())
+    };
+    let ended = run();
+    // `closeTool`: every writer finished in the order it was opened, each with its `.bai` when
+    // it is indexed. Skipped once the traversal failed, whose files are removed below.
+    let mut done = Vec::with_capacity(files.len());
+    let mut finished = ended.and_then(|()| {
+        for (writer, (path, scratch, index)) in writers.into_iter().zip(&files) {
+            let (out, bai) = if *index {
+                let (out, bai) = writer.finish_with_index().map_err(RewriteError::Io)?;
+                (out, Some(bai))
+            } else {
+                (writer.finish().map_err(RewriteError::Io)?, None)
+            };
+            // `into_inner` flushes the buffer to the scratch file; its error is the flush's.
+            out.into_inner()
+                .map_err(|error| RewriteError::Io(error.into_error()))?;
+            done.push((path.clone(), scratch.clone(), bai));
+        }
+        Ok(())
+    });
+    // Only when every file is complete does any of them take its real name, so a refusal or a
+    // write error leaves no file. A rename that fails stops the rest and fails the run; the
+    // files renamed before it stay.
+    if finished.is_ok() {
+        for (path, scratch, _) in &done {
+            if let Err(error) = std::fs::rename(scratch, path) {
+                finished = Err(RewriteError::Io(error));
+                break;
+            }
+        }
+    }
+    // On any failure, every scratch file goes. `let _ =` ignores a removal that fails, as one
+    // already renamed has no scratch file left to remove; the run's own error is the one kept.
+    if let Err(error) = finished {
+        for (_, scratch, _) in &files {
+            let _ = std::fs::remove_file(scratch);
+        }
+        return Err(error);
+    }
+    // The files under their real names, in the order they were opened.
+    Ok(done.into_iter().map(|(path, _, bai)| (path, bai)).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use htsjdk_bam::header::ReadGroup;
 
+    // Three read groups: two share sample `s1`, and `rg3` has no `LB`, which is Java's null
+    // library. Those two features are what the tests below turn on.
     fn header() -> SamHeader {
         let mut header = SamHeader::default();
         for (id, sample, library) in [
@@ -350,6 +569,7 @@ mod tests {
         header
     }
 
+    // A read with its `RG` tag set to `group`, or with no `RG` at all for `None`.
     fn read(group: Option<&str>) -> BamRecord {
         let mut read = BamRecord::default();
         if let Some(group) = group {
@@ -361,12 +581,17 @@ mod tests {
 
     #[test]
     fn the_header_decides_the_keys_and_keeps_the_duplicates() {
+        // One key per read group, not per sample: `getSplitsBy` maps every group and keeps the
+        // repeat, which is what makes the reference open two writers for `.s1`.
         let keys = keys_from_header(&header(), &[Splitter::Sample]);
         assert_eq!(keys, [".s1", ".s1", ".s2"], "two read groups, one sample");
     }
 
     #[test]
     fn a_missing_library_is_null_from_the_header_and_unknown_from_a_read() {
+        // The same missing `LB` is spelled two ways: the header's key concatenates Java's null
+        // as "null", while a read's key falls back to "unknown". So `rg3`'s reads never find
+        // the file the header opened for them.
         let header = header();
         assert_eq!(
             keys_from_header(&header, &[Splitter::LibraryName]),
@@ -380,6 +605,8 @@ mod tests {
 
     #[test]
     fn no_splitters_at_all_is_one_empty_key() {
+        // The recursion's base case with nothing to add: one key, empty, so one file named after
+        // the input with no suffix.
         assert_eq!(keys_from_header(&header(), &[]), [""]);
         assert_eq!(
             key_for_read(&read(Some("rg1")), &header(), &[]).unwrap(),
@@ -390,6 +617,8 @@ mod tests {
 
     #[test]
     fn a_read_with_no_read_group_is_the_reference_s_null_pointer() {
+        // No `RG` tag: the selector is applied to a null read group, and the run dies with a
+        // `NullPointerException` whose message is the string "null".
         let error = key_for_read(&read(None), &header(), &[Splitter::Sample]).unwrap_err();
         assert_eq!(error.class(), "java.lang.NullPointerException");
         assert_eq!(error.message(), "null");
@@ -404,6 +633,8 @@ mod tests {
             Splitter::ReadGroupId,
             Splitter::LibraryName,
         ];
+        // `rg3`'s read builds `.unknown` for its missing library, which no header key has, and
+        // only the bare `.unknown` key may be created on demand.
         let key = key_for_read(&read(Some("rg3")), &header, &splitters).unwrap();
         assert_eq!(key, ".s2.rg3.unknown");
         assert!(
@@ -429,6 +660,7 @@ mod tests {
                 Splitter::LibraryName,
             ],
         );
+        // 3 x 3 x 3 with the repeats kept; distinct, 2 samples x 3 ids x 3 libraries.
         assert_eq!(keys.len(), 27);
         let mut distinct = keys.clone();
         distinct.sort();

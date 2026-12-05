@@ -28,7 +28,9 @@ const START: i64 = 105;
 
 fn golden() -> String {
     let path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/strand_bias.txt.gz");
+        // The suite's dump run on arm64 Java 17 (GATK 4.7.0.0 jar): `Math` is fdlibm there, as in the
+        // port on every target (htsjdk-rs decision 0052). The x86-64 golden beside it is unchanged.
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/strand_bias.aarch64.txt.gz");
     let file = std::fs::File::open(&path).expect("golden");
     let mut text = String::new();
     flate2::read::GzDecoder::new(file)

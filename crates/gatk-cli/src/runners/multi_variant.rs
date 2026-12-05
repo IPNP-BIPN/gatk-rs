@@ -76,6 +76,14 @@ pub fn feature_inputs(parser: &Parser) -> Vec<FeatureInput> {
         .unwrap_or_default()
 }
 
+/// `FeatureInput.toString()`: `tag:absolute path`, or the absolute path when there is no tag.
+fn feature_input_string(input: &FeatureInput) -> String {
+    match &input.tag {
+        Some(tag) => format!("{tag}:{}", input.absolute),
+        None => input.absolute.clone(),
+    }
+}
+
 /// `initializeDrivingVariants` and the data source's constructor: the inputs checked for
 /// repeats, opened, their dictionaries cross-checked unless `cross_validate` is off, and merged.
 pub fn open(inputs: Vec<FeatureInput>, cross_validate: bool) -> Result<DrivingVariants, Thrown> {
@@ -93,6 +101,7 @@ pub fn open_unchecked(
     for input in inputs {
         let path = input.raw.clone();
         let (codec, text) = super::open_feature_input(&path)?;
+        super::feature_input_indexed(&path, &feature_input_string(&input))?;
         let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
             failure: Failure::User,
             exception: "htsjdk.tribble.TribbleException",
@@ -106,6 +115,43 @@ pub fn open_unchecked(
             file,
         });
     }
+    assemble(opened, cross_validate)
+}
+
+/// [`open`] with each input's header read and its records left in the file, for a traversal that
+/// reads them as it goes ([`DrivingVariants::stream`]): each `Driving` holds its header's text
+/// and no records. `None` on any refusal, so the caller opens them with [`open`], which refuses in
+/// its own words and order.
+pub fn open_streamed(
+    inputs: Vec<FeatureInput>,
+    cross_validate: bool,
+) -> Option<(DrivingVariants, Vec<(crate::vcf_stream::LineReader, usize)>)> {
+    engine::require_unique(&inputs).ok()?;
+    let (mut opened, mut readers) = (Vec::new(), Vec::new());
+    for input in inputs {
+        let path = input.raw.clone();
+        let (codec, mut reader) = super::open_feature_stream(&path).ok()?;
+        if codec != gatk_tools::feature_codec::Codec::Vcf
+            || super::feature_input_indexed(&path, &feature_input_string(&input)).is_err()
+        {
+            return None;
+        }
+        let (text, lines) = reader.read_header().ok()?;
+        let file = htsjdk_vcf::reader::read_vcf(&text).ok()?;
+        opened.push(Driving {
+            input,
+            path,
+            codec,
+            text,
+            file,
+        });
+        readers.push((reader, lines));
+    }
+    Some((assemble(opened, cross_validate).ok()?, readers))
+}
+
+/// The opened inputs' dictionaries cross-checked unless `cross_validate` is off, and merged.
+fn assemble(opened: Vec<Driving>, cross_validate: bool) -> Result<DrivingVariants, Thrown> {
     let versions: Vec<Option<String>> = opened
         .iter()
         .map(|driving| {
@@ -288,6 +334,61 @@ impl DrivingVariants {
             .map(|(input, index)| (input, reached[input][index]))
             .collect();
         Ok((order, merge.failure.map(thrown)))
+    }
+
+    /// [`merged`](Self::merged) with no `-L`, over inputs opened by [`open_streamed`]: each record
+    /// read when the merge needs it. A reader's refusal is `MergeStop::Input`, which the whole
+    /// open would have made before the traversal: the caller starts again from [`open`].
+    pub fn stream<'a>(
+        &'a self,
+        readers: Vec<(crate::vcf_stream::LineReader, usize)>,
+    ) -> impl Iterator<
+        Item = Result<(usize, VariantContext), engine::MergeStop<crate::vcf_stream::Failure>>,
+    > + 'a {
+        self.stream_with(readers, false)
+    }
+
+    /// [`stream`](Self::stream) for a tool that never reads the genotypes: they are copied through
+    /// unparsed ([`Records::deferring`](crate::vcf_stream::Records::deferring)).
+    pub fn stream_deferring<'a>(
+        &'a self,
+        readers: Vec<(crate::vcf_stream::LineReader, usize)>,
+    ) -> impl Iterator<
+        Item = Result<(usize, VariantContext), engine::MergeStop<crate::vcf_stream::Failure>>,
+    > + 'a {
+        self.stream_with(readers, true)
+    }
+
+    fn stream_with<'a>(
+        &'a self,
+        readers: Vec<(crate::vcf_stream::LineReader, usize)>,
+        deferring: bool,
+    ) -> impl Iterator<
+        Item = Result<(usize, VariantContext), engine::MergeStop<crate::vcf_stream::Failure>>,
+    > + 'a {
+        let contigs = self.merged.contigs();
+        let inputs: Vec<_> = readers
+            .into_iter()
+            .zip(&self.inputs)
+            .map(|((lines, header_lines), driving)| {
+                let contigs = contigs.clone();
+                let body = crate::vcf_stream::Body::Stream(lines);
+                if deferring {
+                    crate::vcf_stream::Records::deferring(body, &driving.file, header_lines)
+                } else {
+                    crate::vcf_stream::Records::new(body, &driving.file, header_lines)
+                }
+                .map(move |record| {
+                    record.map(|record| {
+                        (
+                            engine::key_of(&contigs, &record.contig, record.start),
+                            record,
+                        )
+                    })
+                })
+            })
+            .collect();
+        engine::Merging::new(inputs)
     }
 
     /// `MultiVariantWalker.traverse`'s wrapper around a failure inside `apply`.

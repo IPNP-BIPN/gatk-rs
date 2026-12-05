@@ -15,8 +15,8 @@
 //!   factorisation rounds differently;
 //! * **a stream's `sum()` is compensated**: `DoubleStream.sum` is Kahan summation, where
 //!   `MathUtils.sum` is a plain loop, and the mixture uses both;
-//! * **`Math.pow` is the host's**, as everywhere in this port ([`gatk_engine::math_utils::pow10`]
-//!   says why); `Math.log` and `Math.log10` are correctly rounded and are `jmath`'s.
+//! * `Math.pow`, `Math.log` and `Math.log10` are fdlibm on every target, as on arm64 Java
+//!   ([`gatk_engine::math_utils::java_math_pow`], `jmath::math`; htsjdk-rs decision 0052).
 //!
 //! What this cannot promise is the last bit of a number the model report prints at `%.16E`: the
 //! host `pow` is measured at 99.94% of `Math.pow`, and the E step takes it millions of times. The
@@ -84,15 +84,44 @@ impl ModelError {
 
 /// `Math.pow`, the host's and never folded at compile time.
 fn pow(x: f64, y: f64) -> f64 {
-    std::hint::black_box(x).powf(y)
+    gatk_engine::math_utils::java_math_pow(std::hint::black_box(x), y)
 }
 
 fn log10(x: f64) -> f64 {
-    jmath::math::log10(x)
+    gatk_engine::natural_log_utils::java_math_log10(x)
 }
 
 fn ln(x: f64) -> f64 {
-    jmath::math::log(x)
+    gatk_engine::natural_log_utils::java_math_log(x)
+}
+
+/// `Math.log` of 10.0, which the reference evaluates at every use: the same value, computed once.
+fn ln10() -> f64 {
+    static LN10: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *LN10.get_or_init(|| ln(10.0))
+}
+
+/// `n` zeros to work in, on the stack when they fit: the kernels run once per datum and Gaussian.
+enum Scratch {
+    Stack([f64; 16], usize),
+    Heap(Vec<f64>),
+}
+
+impl Scratch {
+    fn new(n: usize) -> Self {
+        if n <= 16 {
+            Scratch::Stack([0.0; 16], n)
+        } else {
+            Scratch::Heap(vec![0.0; n])
+        }
+    }
+
+    fn get(&mut self) -> &mut [f64] {
+        match self {
+            Scratch::Stack(values, n) => &mut values[..*n],
+            Scratch::Heap(values) => values,
+        }
+    }
 }
 
 /// `Gamma.digamma`, which answers NaN where the port's own refuses a non-terminating input.
@@ -215,18 +244,20 @@ fn nan_tolerant_log10_sum_log10(values: &[f64]) -> Result<f64, ModelError> {
     log10_sum_log10(values)
 }
 
-/// `MathUtils.normalizeLog10DeleteMePlease(array, false)`: the linear probabilities.
-fn normalize_to_linear(array: &[f64]) -> Vec<f64> {
+/// `MathUtils.normalizeLog10DeleteMePlease(array, false)`, the linear probabilities written into
+/// `normalized`, which is as long as `array`.
+fn normalize_to_linear_into(array: &[f64], normalized: &mut [f64]) {
     let max = array[max_element_index(array)];
-    let mut normalized: Vec<f64> = array.iter().map(|x| pow(10.0, x - max)).collect();
+    for (value, x) in normalized.iter_mut().zip(array) {
+        *value = pow(10.0, x - max);
+    }
     let mut sum = 0.0;
-    for value in &normalized {
+    for value in normalized.iter() {
         sum += value;
     }
-    for value in &mut normalized {
+    for value in normalized.iter_mut() {
         *value /= sum;
     }
-    normalized
 }
 
 /// `MathUtils.normalizeLog10DeleteMePlease(array, true)`, which rewrites `array` in place.
@@ -258,7 +289,7 @@ fn normal_distribution_log10(mean: f64, sd: f64, x: f64) -> Result<f64, ModelErr
     }
     let root_two_pi = (2.0 * std::f64::consts::PI).sqrt();
     let a = -1.0 * log10(sd * root_two_pi);
-    let b = -1.0 * ((x - mean) * (x - mean) / (2.0 * (sd * sd))) / ln(10.0);
+    let b = -1.0 * ((x - mean) * (x - mean) / (2.0 * (sd * sd))) / ln10();
     Ok(a + b)
 }
 
@@ -964,6 +995,9 @@ pub struct Gaussian {
     pub hyper_lambda: f64,
     cached_denom_log10: f64,
     cached_sigma_inverse: Option<Matrix>,
+    /// `cached_sigma_inverse` column by column, `[i * n + j]` holding row `j` of column `i`: the
+    /// order the kernel reads it in.
+    inverse_columns: Vec<f64>,
     p_var: Vec<f64>,
     p_var_index: usize,
 }
@@ -980,6 +1014,7 @@ impl Gaussian {
             hyper_lambda: 0.0,
             cached_denom_log10: 0.0,
             cached_sigma_inverse: None,
+            inverse_columns: Vec::new(),
             p_var: vec![0.0; num_variants],
             p_var_index: 0,
         }
@@ -1012,6 +1047,7 @@ impl Gaussian {
         match self.sigma.inverse() {
             Ok(inverse) => {
                 self.cached_sigma_inverse = Some(inverse);
+                self.cache_inverse_columns();
                 Ok(())
             }
             Err(_) => Err(ModelError::new(
@@ -1057,6 +1093,7 @@ impl Gaussian {
         if let Some(inverse) = &mut self.cached_sigma_inverse {
             inverse.times_equals(a);
         }
+        self.cache_inverse_columns();
         let n = self.mu.len();
         let mut sum = 0.0;
         for j in 1..=n {
@@ -1072,26 +1109,38 @@ impl Gaussian {
         Ok(())
     }
 
+    fn cache_inverse_columns(&mut self) {
+        self.inverse_columns.clear();
+        if let Some(inverse) = &self.cached_sigma_inverse {
+            for i in 0..inverse.columns() {
+                self.inverse_columns
+                    .extend(inverse.a.iter().map(|row| row[i]));
+            }
+        }
+    }
+
+    /// `evaluateDatumLog10`: each `cross[i]` summed over `j` from zero, then the kernel over `i`
+    /// from zero, the operations and their order the reference's.
     fn evaluate_datum_log10(&self, annotations: &[f64]) -> f64 {
         if self.p_mixture_log10 == f64::NEG_INFINITY {
             return f64::NEG_INFINITY;
         }
+        assert!(self.cached_sigma_inverse.is_some(), "a precomputed inverse");
         let n = self.mu.len();
-        let inverse = self
-            .cached_sigma_inverse
-            .as_ref()
-            .expect("a precomputed inverse");
-        let mut cross = vec![0.0; n];
-        for i in 0..n {
-            for j in 0..n {
-                cross[i] += (annotations[j] - self.mu[j]) * inverse.a[j][i];
-            }
+        let mut scratch = Scratch::new(n);
+        let difference = scratch.get();
+        for (d, (x, mu)) in difference.iter_mut().zip(annotations.iter().zip(&self.mu)) {
+            *d = x - mu;
         }
         let mut kernel = 0.0;
-        for i in 0..n {
-            kernel += cross[i] * (annotations[i] - self.mu[i]);
+        for (i, column) in self.inverse_columns.chunks_exact(n.max(1)).enumerate() {
+            let mut cross = 0.0;
+            for (d, inverse) in difference.iter().zip(column) {
+                cross += d * inverse;
+            }
+            kernel += cross * difference[i];
         }
-        ((-0.5 * kernel) / ln(10.0)) + self.cached_denom_log10
+        ((-0.5 * kernel) / ln10()) + self.cached_denom_log10
     }
 
     fn maximize(
@@ -1139,25 +1188,32 @@ impl Gaussian {
     }
 
     /// The weighted scatter matrix, one datum's outer product at a time, each regularised.
+    ///
+    /// Each term is `prob * (x[i] - mu[i]) * (x[j] - mu[j]) + reg`, evaluated left to right and
+    /// added to the sum as the reference's `plusEquals` adds it.
     fn accumulate_sigma(&mut self, data: &[&Datum]) {
         let n = self.mu.len();
-        let mut term = Matrix::zeros(n, n);
+        let mut scratch = Scratch::new(n);
+        let difference = scratch.get();
         for (index, datum) in data.iter().enumerate() {
             let prob = self.p_var[index];
-            for i in 0..n {
-                for j in 0..n {
+            for (d, (x, mu)) in difference
+                .iter_mut()
+                .zip(datum.annotations.iter().zip(&self.mu))
+            {
+                *d = x - mu;
+            }
+            for (i, row) in self.sigma.a.iter_mut().enumerate() {
+                let weighted = prob * difference[i];
+                for (j, (sum, d)) in row.iter_mut().zip(difference.iter()).enumerate() {
                     let reg = if i == j {
                         COVARIANCE_REGULARIZATION_EPSILON
                     } else {
                         0.0
                     };
-                    term.a[i][j] = prob
-                        * (datum.annotations[i] - self.mu[i])
-                        * (datum.annotations[j] - self.mu[j])
-                        + reg;
+                    *sum += weighted * d + reg;
                 }
             }
-            self.sigma.plus_equals(&term);
         }
     }
 
@@ -1328,14 +1384,14 @@ impl Mixture {
             let sum_lambda = self.sum_hyper_lambda();
             self.gaussians[g].precompute_denominator_for_variational_bayes(sum_lambda)?;
         }
+        let mut log10s = vec![0.0; self.gaussians.len()];
+        let mut normalized = vec![0.0; self.gaussians.len()];
         for datum in data {
-            let log10s: Vec<f64> = self
-                .gaussians
-                .iter()
-                .map(|g| g.evaluate_datum_log10(&datum.annotations))
-                .collect();
-            let normalized = normalize_to_linear(&log10s);
-            for (gaussian, p) in self.gaussians.iter_mut().zip(normalized) {
+            for (slot, gaussian) in log10s.iter_mut().zip(&self.gaussians) {
+                *slot = gaussian.evaluate_datum_log10(&datum.annotations);
+            }
+            normalize_to_linear_into(&log10s, &mut normalized);
+            for (gaussian, &p) in self.gaussians.iter_mut().zip(normalized.iter()) {
                 let index = gaussian.p_var_index;
                 gaussian.p_var[index] = p;
                 gaussian.p_var_index += 1;
@@ -1400,12 +1456,12 @@ impl Mixture {
         if datum.is_null.iter().any(|null| *null) {
             return self.evaluate_datum_marginalized(datum, random);
         }
-        let values: Vec<f64> = self
-            .gaussians
-            .iter()
-            .map(|g| g.p_mixture_log10 + g.evaluate_datum_log10(&datum.annotations))
-            .collect();
-        nan_tolerant_log10_sum_log10(&values)
+        let mut scratch = Scratch::new(self.gaussians.len());
+        let values = scratch.get();
+        for (value, g) in values.iter_mut().zip(&self.gaussians) {
+            *value = g.p_mixture_log10 + g.evaluate_datum_log10(&datum.annotations);
+        }
+        nan_tolerant_log10_sum_log10(values)
     }
 
     /// `evaluateDatumMarginalized`: twenty draws per missing dimension, WRITTEN INTO the datum, and

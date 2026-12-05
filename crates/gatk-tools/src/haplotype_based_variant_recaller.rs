@@ -418,7 +418,8 @@ fn is_regular_base(base: u8) -> bool {
 /// compounded and an insertion and a deletion there combined.
 ///
 /// `Err` is the `GATKException` for a cigar operator the walk does not take, or the
-/// `IllegalArgumentException` two events that cannot share a start raise.
+/// `IllegalArgumentException` a negative `max_mnp_distance` or two events that cannot share a
+/// start raise.
 pub fn event_map(
     haplotype: &[u8],
     cigar: &[CigarElement],
@@ -426,6 +427,13 @@ pub fn event_map(
     reference_start: i32,
     max_mnp_distance: i32,
 ) -> Result<std::collections::BTreeMap<i32, Event>, (String, String)> {
+    // `buildEventMapsForHaplotypes`' `ParamUtils.isPositiveOrZero`, before the first haplotype.
+    if max_mnp_distance < 0 {
+        return Err((
+            "java.lang.IllegalArgumentException".to_string(),
+            "maxMnpDistance may not be negative.".to_string(),
+        ));
+    }
     let mut proposed: Vec<Event> = Vec::new();
     let mut ref_pos: usize = 0;
     let mut alignment_pos: usize = 0;
@@ -805,6 +813,11 @@ pub struct EngineSettings {
     pub dynamic_disqualification: bool,
     pub read_disqualification_scale: f64,
     pub expected_error_rate_per_base: f64,
+    /// `EXACT` (`Some(true)`) or `ORIGINAL` (`Some(false)`): `Log10PairHMM(doExactLog10)` instead
+    /// of `LoglessPairHMM`.
+    pub log10_pair_hmm: Option<bool>,
+    /// `AVX_LOGLESS_CACHING(_OMP)`: GKL's native kernel, `VectorLoglessPairHMM`.
+    pub native_pair_hmm: Option<gatk_engine::pairhmm_gkl::Native>,
 }
 
 /// One read as the engine takes it: already trimmed to the haplotypes.
@@ -874,8 +887,9 @@ pub struct EngineResult {
     pub kept: Vec<usize>,
 }
 
-/// `PairHMMLikelihoodCalculationEngine.computeReadLikelihoods` with the Java `LOGLESS_CACHING`
-/// PairHMM, no likelihood cap (the tool's mismapping rate is off), and
+/// `PairHMMLikelihoodCalculationEngine.computeReadLikelihoods` with the PairHMM
+/// `--pair-hmm-implementation` names (the Java `LOGLESS_CACHING` one, `Log10PairHMM` or GKL's
+/// native kernel), no likelihood cap (the tool's mismapping rate is off), and
 /// `filterPoorlyModeledEvidence` after.
 pub fn compute_likelihoods(
     haplotypes: &[Vec<u8>],
@@ -885,14 +899,15 @@ pub fn compute_likelihoods(
     let rate = pcr_rate_factor(&settings.pcr_error_model);
     let pcr_cache: Vec<u8> = (0..=MAX_REPEAT_LENGTH)
         .map(|i| {
-            let value = 40.0
-                - (std::hint::black_box(f64::from(i)) / (rate * std::f64::consts::PI)).exp()
-                + 1.0;
+            let value =
+                40.0 - gatk_engine::natural_log_utils::java_math_exp(
+                    std::hint::black_box(f64::from(i)) / (rate * std::f64::consts::PI),
+                ) + 1.0;
             gatk_engine::pair_hmm::fast_round(value).max(10) as u8
         })
         .collect();
-    let mut matrix = vec![Vec::with_capacity(reads.len()); haplotypes.len()];
     let mut hmm_quals: Vec<Vec<u8>> = Vec::with_capacity(reads.len());
+    let mut hmm_indels: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::with_capacity(reads.len());
     for read in reads {
         let length = read.bases.len();
         let mut quals = read.quals.clone();
@@ -928,19 +943,55 @@ pub fn compute_likelihoods(
             }
         }
         let gcp = vec![settings.gap_continuation_penalty; length];
-        for (h, haplotype) in haplotypes.iter().enumerate() {
-            let value = gatk_engine::pair_hmm::read_likelihood_given_haplotype_log10(
-                haplotype,
-                &read.bases,
-                &quals,
-                &ins,
-                &del,
-                &gcp,
-            );
-            matrix[h].push(value);
-        }
         hmm_quals.push(quals);
+        hmm_indels.push((ins, del, gcp));
     }
+    // Every read against one haplotype at a time, several reads side by side: the batched
+    // recursion gives each read the bits the one-read recursion gives it, and so does GKL's kernel
+    // for `AVX_LOGLESS_CACHING(_OMP)`. `Log10PairHMM`, for `EXACT` and `ORIGINAL`, has no batch
+    // form and scores one read at a time.
+    let views: Vec<gatk_engine::pair_hmm::HmmRead<'_>> = reads
+        .iter()
+        .zip(&hmm_quals)
+        .zip(&hmm_indels)
+        .map(
+            |((read, quals), (ins, del, gcp))| gatk_engine::pair_hmm::HmmRead {
+                bases: &read.bases,
+                quals,
+                insertion_quals: ins,
+                deletion_quals: del,
+                gap_continuation: gcp,
+            },
+        )
+        .collect();
+    let matrix: Vec<Vec<f64>> = haplotypes
+        .iter()
+        .map(|haplotype| {
+            let mut row = vec![0.0; views.len()];
+            match (settings.log10_pair_hmm, settings.native_pair_hmm) {
+                (Some(exact), _) => {
+                    for (value, read) in row.iter_mut().zip(&views) {
+                        *value = gatk_engine::pair_hmm::log10_read_likelihood_given_haplotype_log10(
+                            haplotype, read, exact,
+                        );
+                    }
+                }
+                (None, Some(native)) => {
+                    gatk_engine::pairhmm_gkl::reads_likelihoods_given_haplotypes_log10(
+                        native.variant,
+                        native.use_double,
+                        &[haplotype.as_slice()],
+                        &views,
+                        &mut row,
+                    )
+                }
+                (None, None) => gatk_engine::pair_hmm::reads_likelihoods_given_haplotype_log10(
+                    haplotype, &views, &mut row,
+                ),
+            }
+            row
+        })
+        .collect();
     // filterPoorlyModeledEvidence.
     let mut kept = Vec::new();
     for (r, quals) in hmm_quals.iter().enumerate() {

@@ -70,7 +70,7 @@ impl CopyRatioSegment {
 
     /// `Math.pow(2, meanLog2CopyRatio)`, which is the space every comparison happens in.
     pub fn copy_ratio(&self) -> f64 {
-        2.0f64.powf(self.mean_log2_copy_ratio)
+        gatk_engine::math_utils::java_math_pow(2.0, self.mean_log2_copy_ratio)
     }
 }
 
@@ -150,7 +150,10 @@ pub fn length_weighted_statistics(segments: &[&CopyRatioSegment]) -> Statistics 
 
     let squares: Vec<f64> = segments
         .iter()
-        .map(|segment| f64::from(segment.length()) * (segment.copy_ratio() - mean).powi(2))
+        .map(|segment| {
+            f64::from(segment.length())
+                * gatk_engine::math_utils::java_math_pow(segment.copy_ratio() - mean, 2.0)
+        })
         .collect();
     let standard_deviation = (gatk_engine::allele_fraction_cluster::double_stream_sum(&squares)
         / (((count as f64 - 1.0) / count as f64) * total_length))

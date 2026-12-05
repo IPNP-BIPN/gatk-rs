@@ -1,0 +1,34 @@
+{
+ "base": [
+  "--input=/work/fixtures/reads.vcf",
+  "--output=/work/out/index.idx",
+  "--tmp-dir=/work/tmp",
+  "--use-jdk-deflater=true"
+ ],
+ "definitions": 14,
+ "tool": "IndexFeatureFile",
+ "unverifiable": {
+  "--arguments_file": "covered elsewhere: the barclay-arguments-file suite expands it",
+  "--gatk-config-file": "path with no fixture: a configuration file the corpus does not carry",
+  "--gcs-max-retries": "external service: needs a Google Cloud Storage bucket",
+  "--gcs-project-for-requester-pays": "external service: needs a Google Cloud Storage bucket",
+  "--help": "covered elsewhere: prints the usage, which the usage-text golden measures",
+  "--version": "covered elsewhere: prints the version, which the usage-text golden measures"
+ },
+ "rows": [
+  {"add": [], "against": 0, "argument": null, "class": "base", "remove": [], "row": 0, "value": null},
+  {"add": ["--input=/work/fixtures/regions.bed"], "against": 0, "argument": "--input", "class": "fixture", "remove": ["--input"], "row": 1, "value": "/work/fixtures/regions.bed"},
+  {"add": ["--input=/work/fixtures/reads.vcf.gz"], "against": 0, "argument": "--input", "class": "fixture", "remove": ["--input"], "row": 2, "value": "/work/fixtures/reads.vcf.gz"},
+  {"add": ["--input=/work/fixtures/reads.bam"], "against": 0, "argument": "--input", "class": "fixture", "remove": ["--input"], "row": 3, "value": "/work/fixtures/reads.bam"},
+  {"add": ["--input=/work/fixtures/indexed.bcf"], "against": 0, "argument": "--input", "class": "fixture", "remove": ["--input"], "row": 4, "value": "/work/fixtures/indexed.bcf"},
+  {"add": ["--output=/work/out/index.tbi"], "against": 0, "argument": "--output", "class": "fixture", "remove": ["--output"], "row": 5, "value": "/work/out/index.tbi"},
+  {"add": ["--tmp-dir=/work/tmp2"], "against": 0, "argument": "--tmp-dir", "class": "fixture", "remove": ["--tmp-dir"], "row": 6, "value": "/work/tmp2"},
+  {"add": ["--showHidden=true"], "against": 0, "argument": "--showHidden", "class": "flag", "remove": ["--showHidden"], "row": 7, "value": "true"},
+  {"add": ["--verbosity=ERROR"], "against": 0, "argument": "--verbosity", "class": "enum", "remove": ["--verbosity"], "row": 8, "value": "ERROR"},
+  {"add": ["--verbosity=WARNING"], "against": 0, "argument": "--verbosity", "class": "enum", "remove": ["--verbosity"], "row": 9, "value": "WARNING"},
+  {"add": ["--verbosity=DEBUG"], "against": 0, "argument": "--verbosity", "class": "enum", "remove": ["--verbosity"], "row": 10, "value": "DEBUG"},
+  {"add": ["--QUIET=true"], "against": 0, "argument": "--QUIET", "class": "flag", "remove": ["--QUIET"], "row": 11, "value": "true"},
+  {"add": ["--use-jdk-deflater=false"], "against": 0, "argument": "--use-jdk-deflater", "class": "flag", "remove": ["--use-jdk-deflater"], "row": 12, "value": "false"},
+  {"add": ["--use-jdk-inflater=true"], "against": 0, "argument": "--use-jdk-inflater", "class": "flag", "remove": ["--use-jdk-inflater"], "row": 13, "value": "true"}
+ ]
+}

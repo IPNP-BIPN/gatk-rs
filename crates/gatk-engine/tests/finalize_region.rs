@@ -42,6 +42,7 @@ fn record(f: &[&str]) -> BamRecord {
         read_bases: f[8].as_bytes().to_vec(),
         base_qualities: f[9].bytes().map(|b| b - 33).collect(),
         tags,
+        sam_text: None,
     }
 }
 
@@ -124,6 +125,7 @@ fn every_finalization_matches_the_reference() {
             soft_clip_low_quality_ends: flag(6),
             override_softclip_fragment_check: flag(7),
             track_hardclipped_reads: flag(8),
+            record_softclip_span: true,
         };
         match finalize_region(&mut region, &arguments, &header, &samples) {
             Ok(()) => {

@@ -209,6 +209,62 @@ fn every_run_matches_the_golden_in_the_dumps_order() {
                 (name.to_string(), unescape(content))
             })
             .collect();
-        assert_eq!(members(&tar_gz), expected, "{case}");
+        let mut actual = members(&tar_gz);
+        for (name, content) in actual.iter_mut() {
+            if let Some(stem) = name.strip_suffix(".alt_histogram") {
+                // GATK's contexts come in its reference histograms' order; inside one, the order
+                // is an identity hash and the golden holds the columns sorted.
+                let contexts: Vec<String> =
+                    header_columns(&expected[&format!("{stem}.ref_histogram")]);
+                let alt: Vec<String> = header_columns(content);
+                let mut alt_contexts: Vec<String> =
+                    alt.iter().map(|c| c[..3].to_string()).collect();
+                alt_contexts.dedup();
+                assert_eq!(alt_contexts, contexts, "{case}: {name}'s contexts");
+                *content = sort_columns(content);
+            }
+        }
+        assert_eq!(actual, expected, "{case}");
     }
+}
+
+/// The value labels of a metrics file's histogram, in its order.
+fn header_columns(metrics: &str) -> Vec<String> {
+    metrics
+        .lines()
+        .find(|line| line.starts_with("depth\t"))
+        .expect("a histogram header")
+        .split('\t')
+        .skip(1)
+        .map(str::to_string)
+        .collect()
+}
+
+/// `CollectF1R2CountsDump.sortColumns`: the histogram's columns sorted by label, which is the form
+/// the dump writes an alt histogram in.
+fn sort_columns(metrics: &str) -> String {
+    let mut lines: Vec<String> = metrics.split('\n').map(str::to_string).collect();
+    let Some(header) = lines
+        .iter()
+        .position(|line| line.starts_with("## HISTOGRAM"))
+    else {
+        return metrics.to_string();
+    };
+    let header = header + 1;
+    let columns: Vec<String> = lines[header].split('\t').map(str::to_string).collect();
+    let mut order: Vec<usize> = (1..columns.len()).collect();
+    order.sort_by(|&left, &right| columns[left].cmp(&columns[right]));
+    for line in lines.iter_mut().skip(header) {
+        if line.is_empty() {
+            break;
+        }
+        let fields: Vec<&str> = line.split('\t').collect();
+        let mut rebuilt = fields[0].to_string();
+        for &column in &order {
+            rebuilt.push('\t');
+            rebuilt.push_str(fields.get(column).copied().unwrap_or(""));
+        }
+        *line = rebuilt;
+    }
+    lines.join("\n")
 }

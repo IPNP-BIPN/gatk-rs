@@ -1,0 +1,41 @@
+{
+ "base": [
+  "--create-bai=true",
+  "--input=/work/fixtures/reads2.bam",
+  "--output=/work/out/elsewhere.sbi",
+  "--read-validation-stringency=LENIENT",
+  "--splitting-index-granularity=1024",
+  "--tmp-dir=/work/tmp2",
+  "--use-jdk-deflater=false"
+ ],
+ "definitions": 17,
+ "tool": "CreateHadoopBamSplittingIndex",
+ "unverifiable": {
+  "--arguments_file": "covered elsewhere: the barclay-arguments-file suite expands it",
+  "--gatk-config-file": "path with no fixture: a configuration file the corpus does not carry",
+  "--gcs-max-retries": "external service: needs a Google Cloud Storage bucket",
+  "--gcs-project-for-requester-pays": "external service: needs a Google Cloud Storage bucket",
+  "--help": "covered elsewhere: prints the usage, which the usage-text golden measures",
+  "--version": "covered elsewhere: prints the version, which the usage-text golden measures"
+ },
+ "rows": [
+  {"add": [], "against": 0, "argument": null, "class": "base", "remove": [], "row": 0, "value": null},
+  {"add": ["--input=/work/fixtures/reads.bam"], "against": 0, "argument": "--input", "class": "fixture", "remove": ["--input"], "row": 1, "value": "/work/fixtures/reads.bam"},
+  {"add": ["--input=/work/fixtures/reads.vcf"], "against": 0, "argument": "--input", "class": "fixture", "remove": ["--input"], "row": 2, "value": "/work/fixtures/reads.vcf"},
+  {"add": ["--read-validation-stringency=STRICT"], "against": 0, "argument": "--read-validation-stringency", "class": "enum", "remove": ["--read-validation-stringency"], "row": 3, "value": "STRICT"},
+  {"add": ["--read-validation-stringency=SILENT"], "against": 0, "argument": "--read-validation-stringency", "class": "enum", "remove": ["--read-validation-stringency"], "row": 4, "value": "SILENT"},
+  {"add": ["--output=/work/out/reads.bam.sbi"], "against": 0, "argument": "--output", "class": "fixture", "remove": ["--output"], "row": 5, "value": "/work/out/reads.bam.sbi"},
+  {"add": ["--splitting-index-granularity=4096"], "against": 0, "argument": "--splitting-index-granularity", "class": "fixture", "remove": ["--splitting-index-granularity"], "row": 6, "value": "4096"},
+  {"add": ["--splitting-index-granularity=4095"], "against": 0, "argument": "--splitting-index-granularity", "class": "probe", "remove": ["--splitting-index-granularity"], "row": 7, "value": "4095"},
+  {"add": ["--splitting-index-granularity=4097"], "against": 0, "argument": "--splitting-index-granularity", "class": "probe", "remove": ["--splitting-index-granularity"], "row": 8, "value": "4097"},
+  {"add": ["--create-bai=false"], "against": 0, "argument": "--create-bai", "class": "flag", "remove": ["--create-bai"], "row": 9, "value": "false"},
+  {"add": ["--tmp-dir=/work/tmp"], "against": 0, "argument": "--tmp-dir", "class": "fixture", "remove": ["--tmp-dir"], "row": 10, "value": "/work/tmp"},
+  {"add": ["--showHidden=true"], "against": 0, "argument": "--showHidden", "class": "flag", "remove": ["--showHidden"], "row": 11, "value": "true"},
+  {"add": ["--verbosity=ERROR"], "against": 0, "argument": "--verbosity", "class": "enum", "remove": ["--verbosity"], "row": 12, "value": "ERROR"},
+  {"add": ["--verbosity=WARNING"], "against": 0, "argument": "--verbosity", "class": "enum", "remove": ["--verbosity"], "row": 13, "value": "WARNING"},
+  {"add": ["--verbosity=DEBUG"], "against": 0, "argument": "--verbosity", "class": "enum", "remove": ["--verbosity"], "row": 14, "value": "DEBUG"},
+  {"add": ["--QUIET=true"], "against": 0, "argument": "--QUIET", "class": "flag", "remove": ["--QUIET"], "row": 15, "value": "true"},
+  {"add": ["--use-jdk-deflater=true"], "against": 0, "argument": "--use-jdk-deflater", "class": "flag", "remove": ["--use-jdk-deflater"], "row": 16, "value": "true"},
+  {"add": ["--use-jdk-inflater=true"], "against": 0, "argument": "--use-jdk-inflater", "class": "flag", "remove": ["--use-jdk-inflater"], "row": 17, "value": "true"}
+ ]
+}

@@ -147,19 +147,30 @@ struct Lines {
 
 enum Source {
     Plain(File),
-    Block(BgzfReader<File>),
+    Block(Box<BgzfReader<File>>),
 }
 
 impl Lines {
-    /// `vcf_text`'s choice: block compressed when the file starts as a gzip member does.
+    /// `vcf_text`'s choice, by the file's NAME: `None` for anything it would refuse, or inflate
+    /// other than as BGZF, which it then does whole.
     fn open(path: &str) -> Option<Lines> {
-        let mut file = File::open(path).ok()?;
-        let mut magic = [0u8; 2];
-        let compressed = file.read_exact(&mut magic).is_ok() && magic == [0x1f, 0x8b];
+        let mut head = Vec::new();
+        File::open(path)
+            .ok()?
+            .take(16)
+            .read_to_end(&mut head)
+            .ok()?;
+        let compressed = match gatk_engine::feature_file::vcf_inflates(path, &head) {
+            Ok(false) => false,
+            Ok(true) if head.get(3) == Some(&4) => true,
+            _ => return None,
+        };
         let file = File::open(path).ok()?;
         Some(Lines {
             source: if compressed {
-                Source::Block(BgzfReader::new(file))
+                // `fill` takes whole blocks, an empty one included, so it reads through as
+                // GZIPInputStream does.
+                Source::Block(Box::new(BgzfReader::new(file)))
             } else {
                 Source::Plain(file)
             },

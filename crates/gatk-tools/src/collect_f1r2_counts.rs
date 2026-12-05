@@ -1,5 +1,6 @@
 //! `CollectF1R2Counts`, ported from `F1R2CountsCollector`, `DepthOneHistograms`,
-//! `F1R2FilterConstants` and `F1R2FilterUtils` (GATK 4.6.2.0).
+//! `F1R2FilterConstants` and `F1R2FilterUtils` (GATK 4.7.0.0; all five Java files are unchanged
+//! since 4.6.2.0).
 //!
 //! The counts Mutect2's orientation-bias filter is trained on: for every three-base reference
 //! context, how deep the reference sites were, and what the alt sites looked like. The traversal is
@@ -25,13 +26,25 @@
 //!
 //! # Every skip is a skip of the whole site
 //!
+//! In `F1R2CountsCollector.process`, with the lines between them left out and two lines broken to
+//! fit 100 columns:
+//!
 //! ```java
 //! for (final Map.Entry<String, ReadPileup> entry : splitPileup.entrySet()) {
-//!     ...
-//!     if (!isPileupGood(samplePileup)) { return; }
-//!     ...
-//!     if (referenceSite) { ...; return; }
-//!     if (altCount == 1) { ...; return; }
+//!             if (!isPileupGood(samplePileup)) {
+//!                 return;
+//!             }
+//!             if (referenceSite) {
+//!                 refSiteHistograms.get(sample).get(refContext)
+//!                         .increment(Math.min(depth, CF1R2Args.maxDepth));
+//!                 return;
+//!             }
+//!             if (altCount == 1) {
+//!                 final ReadOrientation type =
+//!                         altF1R2 == 1 ? ReadOrientation.F1R2 : ReadOrientation.F2R1;
+//!                 depthOneAltHistograms.get(sample).increment(refContext, altBase, type, depth);
+//!                 return;
+//!             }
 //! ```
 //!
 //! Every branch but the alt-table one leaves `process` rather than the iteration, so at any site
@@ -44,9 +57,26 @@
 //!
 //! All 64 contexts are present whether or not they were seen, and every histogram is prefilled with
 //! the bins from one to `--f1r2-max-depth`. The reference histograms come out in the `HashMap`
-//! order of their 64 context strings, which is reproducible; the alt histograms are keyed by a pair
-//! holding an enum, whose `hashCode` is an identity hash, so THEIR order is not reproducible from
-//! one JVM to the next and [`alt_histograms`] hands them back sorted by label instead.
+//! order of their 64 context strings, which is reproducible, and the alt histograms' contexts come
+//! in that same order (`DepthOneHistograms` is a map of the same size over the same strings).
+//! Within a context the six are keyed by `ImmutablePair<Nucleotide, ReadOrientation>`, whose
+//! `hashCode` XORs two enum identity hashes: that order changes with the command line (four
+//! measured runs of the arm64 oracle, Mutect2 and CollectF1R2Counts, gave four), so
+//! [`Collector::alt_histograms`] puts them in their insertion order, as a `LinkedHashMap` would.
+//!
+//! # Reading this file without reading Rust
+//!
+//! - `&[Element]` is a borrowed, read-only view of a list; `&mut self` is a method that may change
+//!   the collector, the only kind that can.
+//! - `Option<&str>` is "a string or nothing"; `let Some(x) = y else { return; };` unwraps it or
+//!   leaves the method, the Java's `if (refContext == null) return;`.
+//! - `*map.entry(k).or_default().entry(b).or_insert(0) += 1` is "get or create the inner map for
+//!   `k`, get or create the count for `b`, add one": Java's `computeIfAbsent` then `merge`.
+//! - `.expect("..")` unwraps a value the code knows is there, and aborts with that text if not.
+//! - `(String, u8, ReadOrientation)` is a tuple used as a map key, standing for the Java's
+//!   context, alt base and orientation.
+//! - `x as i32`, `x as f64` are explicit numeric casts; Java widens implicitly.
+//! - `[0; 4]` is an array of four zeroes; `(1..=n)` is the inclusive range `1` to `n`.
 
 use gatk_engine::java_hash::{hash_map_order, string_hash_code};
 use htsjdk_metrics::file::Histogram;
@@ -70,11 +100,14 @@ pub const BASES: &[u8; 4] = b"ACGT";
 /// `ReadOrientation`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ReadOrientation {
+    /// `F1R2`.
     F1R2,
+    /// `F2R1`.
     F2R1,
 }
 
 impl ReadOrientation {
+    /// The constant's `name()`, as it appears in an alt histogram's label.
     pub fn label(&self) -> &'static str {
         match self {
             ReadOrientation::F1R2 => "F1R2",
@@ -86,8 +119,12 @@ impl ReadOrientation {
 /// `CollectF1R2CountsArgumentCollection`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Args {
+    /// `minMedianMapQual`, default 50: `isPileupGood` needs a median mapping quality at least this.
     pub min_median_map_qual: i32,
+    /// `minBaseQuality`, default 20: an element is kept only when its quality is STRICTLY above it
+    /// (`pe.getQual() > CF1R2Args.minBaseQuality`).
     pub min_base_quality: i32,
+    /// `maxDepth`: the last histogram bin, into which every deeper site falls.
     pub max_depth: i32,
 }
 
@@ -145,26 +182,34 @@ pub fn sample_order(samples: &[String]) -> Vec<String> {
 /// The alt counts of one sample, keyed by context, alt base and orientation.
 pub type AltCounts = HashMap<(String, u8, ReadOrientation), HashMap<i32, i64>>;
 
-/// One pileup element, reduced to what the collector reads from it.
+/// One pileup element, reduced to what the collector reads from it. The sample is borrowed from
+/// the header: a name per element per locus was most of a run's allocations.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Element {
-    pub sample: String,
+pub struct Element<'a> {
+    pub sample: &'a str,
     /// `PileupElement.getBase()`, which is `D` for a deletion and counts nowhere.
     pub base: u8,
+    /// `getQual()`.
     pub qual: u8,
+    /// `isReverseStrand()`.
     pub reverse_strand: bool,
+    /// `isFirstOfPair()`, which is `isPaired() && samRecord.getFirstOfPairFlag()`.
     pub first_of_pair: bool,
+    /// The read's mapping quality, what `getMappingQuals()` reads.
     pub mapping_quality: i32,
+    /// `isDeletion()`.
     pub deletion: bool,
+    /// `isAfterInsertion()`.
     pub after_insertion: bool,
+    /// `isBeforeDeletionStart()`.
     pub before_deletion_start: bool,
 }
 
-impl Element {
+impl<'a> Element<'a> {
     /// What `process` reads of a pileup element, `sample` being its read's.
     pub fn from_pileup(
         element: &gatk_engine::pileup::PileupElement<'_>,
-        sample: Option<String>,
+        sample: Option<&'a str>,
     ) -> Self {
         let flags = element.read.flags;
         Element {
@@ -182,6 +227,10 @@ impl Element {
 
     /// `ReadUtils.isF1R2`, which for an UNPAIRED read makes a forward read F2R1 and a reverse read
     /// F1R2, `isFirstOfPair` being false when the flag is not set.
+    ///
+    /// ```java
+    /// return read.isReverseStrand() != read.isFirstOfPair();
+    /// ```
     pub fn orientation(&self) -> ReadOrientation {
         if self.reverse_strand != self.first_of_pair {
             ReadOrientation::F1R2
@@ -194,11 +243,17 @@ impl Element {
 /// One row of the alt table, as `AltSiteRecord` writes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AltSiteRecord {
+    /// The three-base reference context.
     pub context: String,
+    /// `refCount`: reads carrying the reference base.
     pub ref_count: i32,
+    /// `altCount`: reads carrying the chosen alt base, never the other alt bases.
     pub alt_count: i32,
+    /// `refF1R2`: of the reference reads, those in F1R2 orientation.
     pub ref_f1r2: i32,
+    /// `altF1R2`: of the alt reads, those in F1R2 orientation.
     pub alt_f1r2: i32,
+    /// The alt base.
     pub alt: u8,
 }
 
@@ -232,10 +287,13 @@ pub struct Collector {
     ref_counts: HashMap<String, HashMap<String, HashMap<i32, i64>>>,
     /// Per sample, per (context, alt base, orientation), the counts by depth bin.
     alt_counts: HashMap<String, AltCounts>,
+    /// Per sample, the alt table's rows in the order they were written.
     alt_tables: HashMap<String, Vec<AltSiteRecord>>,
 }
 
 impl Collector {
+    /// `new F1R2CountsCollector(..)`: an empty set of counts for every sample, kept in the
+    /// `HashMap` order of [`sample_order`].
     pub fn new(args: Args, samples: &[String]) -> Self {
         let samples = sample_order(samples);
         let mut collector = Collector {
@@ -269,16 +327,18 @@ impl Collector {
         // One sample filters the pileup down to it; any other count splits the pileup by sample,
         // and the split holds only the samples that have a read HERE, in the hash order of that
         // subset.
-        let order = if self.samples.len() == 1 {
-            self.samples.clone()
+        let split;
+        let order: &[String] = if self.samples.len() == 1 {
+            &self.samples
         } else {
             let mut present: Vec<String> = Vec::new();
             for element in elements {
-                if !present.contains(&element.sample) {
-                    present.push(element.sample.clone());
+                if !present.iter().any(|known| known == element.sample) {
+                    present.push(element.sample.to_string());
                 }
             }
-            sample_order(&present)
+            split = sample_order(&present);
+            &split
         };
 
         for sample in order {
@@ -296,6 +356,8 @@ impl Collector {
                 return;
             }
 
+            // `[i32; 4]` is copied on assignment, so this is `Arrays.copyOf` and `base_counts`
+            // keeps the reference's count.
             let mut copy = base_counts;
             copy[base_index(ref_base).expect("a reference base")] = -1;
             let alt_index = max_element_index(&copy);
@@ -303,12 +365,14 @@ impl Collector {
 
             if reference_site {
                 let capped = depth.min(self.args.max_depth);
-                *self
-                    .ref_counts
-                    .get_mut(&sample)
-                    .expect("a known sample")
-                    .entry(context.to_string())
-                    .or_default()
+                let by_context = self.ref_counts.get_mut(sample).expect("a known sample");
+                // A context is a key once: only its first site pays for the string.
+                if !by_context.contains_key(context) {
+                    by_context.insert(context.to_string(), HashMap::new());
+                }
+                *by_context
+                    .get_mut(context)
+                    .expect("just inserted")
                     .entry(capped)
                     .or_insert(0) += 1;
                 return;
@@ -329,7 +393,7 @@ impl Collector {
                 let capped = depth.min(self.args.max_depth);
                 *self
                     .alt_counts
-                    .get_mut(&sample)
+                    .get_mut(sample)
                     .expect("a known sample")
                     .entry((context.to_string(), alt_base, orientation))
                     .or_default()
@@ -339,7 +403,7 @@ impl Collector {
             }
 
             self.alt_tables
-                .get_mut(&sample)
+                .get_mut(sample)
                 .expect("a known sample")
                 .push(AltSiteRecord {
                     context: context.to_string(),
@@ -369,6 +433,8 @@ impl Collector {
             .count() as i32;
         let mut is_indel = indels > indel_threshold;
         is_indel = is_indel || (depth == 0 && !pileup.is_empty());
+        // The Java recomputes `getBaseCounts()` here; the caller's counts are the same, and this
+        // parameter is not otherwise read.
         let _ = base_counts;
         depth > 0
             && !is_indel
@@ -397,10 +463,12 @@ impl Collector {
         files
     }
 
+    /// The samples, in the order the collector holds them.
     pub fn samples(&self) -> &[String] {
         &self.samples
     }
 
+    /// One sample's alt table rows, empty for a sample the collector does not know.
     pub fn alt_table(&self, sample: &str) -> &[AltSiteRecord] {
         self.alt_tables
             .get(sample)
@@ -433,12 +501,12 @@ impl Collector {
             .collect()
     }
 
-    /// The alt histograms, SORTED BY LABEL rather than in the reference's own order, which is an
-    /// identity hash order and is not reproducible.
+    /// The alt histograms: the contexts in the reference's own order, which is
+    /// [`ref_context_order`], and each context's six in the order they are put into its map.
     pub fn alt_histograms(&self, sample: &str) -> Vec<Histogram> {
         let counts = self.alt_counts.get(sample);
         let mut histograms: Vec<Histogram> = Vec::new();
-        for context in all_kmers() {
+        for context in ref_context_order() {
             let middle = context.as_bytes()[REF_CONTEXT_PADDING];
             for alt in *BASES {
                 if alt == middle {
@@ -455,7 +523,6 @@ impl Collector {
                 }
             }
         }
-        histograms.sort_by(|left, right| left.value_label.cmp(&right.value_label));
         histograms
     }
 }
@@ -500,6 +567,8 @@ fn max_element_index(counts: &[i32; 4]) -> usize {
     best
 }
 
+/// `samplePileup.getNumberOfElements(pe -> Nucleotide.decode(pe.getBase()) == base &&
+/// ReadUtils.isF1R2(pe.getRead()))`.
 fn count_f1r2(pileup: &[&Element], base: u8) -> i32 {
     pileup
         .iter()

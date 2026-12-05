@@ -1,0 +1,39 @@
+{
+ "base": [
+  "--input=/work/fixtures/summaries.table",
+  "--matched-normal=/work/fixtures/summaries.table",
+  "--output=/work/out/contamination2.table",
+  "--tmp-dir=/work/tmp2",
+  "--tumor-segmentation=/work/out/segments2.table",
+  "--use-jdk-deflater=false"
+ ],
+ "definitions": 18,
+ "tool": "CalculateContamination",
+ "unverifiable": {
+  "--arguments_file": "covered elsewhere: the barclay-arguments-file suite expands it",
+  "--gatk-config-file": "path with no fixture: a configuration file the corpus does not carry",
+  "--gcs-max-retries": "external service: needs a Google Cloud Storage bucket",
+  "--gcs-project-for-requester-pays": "external service: needs a Google Cloud Storage bucket",
+  "--help": "covered elsewhere: prints the usage, which the usage-text golden measures",
+  "--version": "covered elsewhere: prints the version, which the usage-text golden measures"
+ },
+ "rows": [
+  {"add": [], "against": 0, "argument": null, "class": "base", "remove": [], "row": 0, "value": null},
+  {"add": ["--input=/work/fixtures/summaries2.table"], "against": 0, "argument": "--input", "class": "fixture", "remove": ["--input"], "row": 1, "value": "/work/fixtures/summaries2.table"},
+  {"add": ["--matched-normal=/work/fixtures/summaries2.table"], "against": 0, "argument": "--matched-normal", "class": "fixture", "remove": ["--matched-normal"], "row": 2, "value": "/work/fixtures/summaries2.table"},
+  {"add": ["--output=/work/out/contamination.table"], "against": 0, "argument": "--output", "class": "fixture", "remove": ["--output"], "row": 3, "value": "/work/out/contamination.table"},
+  {"add": ["--tumor-segmentation=/work/out/segments.table"], "against": 0, "argument": "--tumor-segmentation", "class": "fixture", "remove": ["--tumor-segmentation"], "row": 4, "value": "/work/out/segments.table"},
+  {"add": ["--low-coverage-ratio-threshold=0.4"], "against": 0, "argument": "--low-coverage-ratio-threshold", "class": "probe", "remove": ["--low-coverage-ratio-threshold"], "row": 5, "value": "0.4"},
+  {"add": ["--low-coverage-ratio-threshold=0.6"], "against": 0, "argument": "--low-coverage-ratio-threshold", "class": "probe", "remove": ["--low-coverage-ratio-threshold"], "row": 6, "value": "0.6"},
+  {"add": ["--high-coverage-ratio-threshold=2.7"], "against": 0, "argument": "--high-coverage-ratio-threshold", "class": "probe", "remove": ["--high-coverage-ratio-threshold"], "row": 7, "value": "2.7"},
+  {"add": ["--high-coverage-ratio-threshold=3.3"], "against": 0, "argument": "--high-coverage-ratio-threshold", "class": "probe", "remove": ["--high-coverage-ratio-threshold"], "row": 8, "value": "3.3"},
+  {"add": ["--tmp-dir=/work/tmp"], "against": 0, "argument": "--tmp-dir", "class": "fixture", "remove": ["--tmp-dir"], "row": 9, "value": "/work/tmp"},
+  {"add": ["--showHidden=true"], "against": 0, "argument": "--showHidden", "class": "flag", "remove": ["--showHidden"], "row": 10, "value": "true"},
+  {"add": ["--verbosity=ERROR"], "against": 0, "argument": "--verbosity", "class": "enum", "remove": ["--verbosity"], "row": 11, "value": "ERROR"},
+  {"add": ["--verbosity=WARNING"], "against": 0, "argument": "--verbosity", "class": "enum", "remove": ["--verbosity"], "row": 12, "value": "WARNING"},
+  {"add": ["--verbosity=DEBUG"], "against": 0, "argument": "--verbosity", "class": "enum", "remove": ["--verbosity"], "row": 13, "value": "DEBUG"},
+  {"add": ["--QUIET=true"], "against": 0, "argument": "--QUIET", "class": "flag", "remove": ["--QUIET"], "row": 14, "value": "true"},
+  {"add": ["--use-jdk-deflater=true"], "against": 0, "argument": "--use-jdk-deflater", "class": "flag", "remove": ["--use-jdk-deflater"], "row": 15, "value": "true"},
+  {"add": ["--use-jdk-inflater=true"], "against": 0, "argument": "--use-jdk-inflater", "class": "flag", "remove": ["--use-jdk-inflater"], "row": 16, "value": "true"}
+ ]
+}

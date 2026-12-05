@@ -27,9 +27,11 @@ use gatk_engine::somatic_validation_power::{
 };
 
 fn golden() -> String {
+    // The suite's dump run on arm64 Java 17 (GATK 4.7.0.0 jar): `Math` is fdlibm there, as in the
+    // port on every target (htsjdk-rs decision 0052). The x86-64 golden beside it is unchanged.
     corpus::read_golden(
         &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/data/somatic_validation_power.txt.gz"),
+            .join("tests/data/somatic_validation_power.aarch64.txt.gz"),
     )
 }
 
@@ -47,30 +49,6 @@ fn integer(text: &str) -> i32 {
 fn hex(value: f64) -> String {
     format!("{:016x}", value.to_bits())
 }
-
-/// The rows that need the decision 0014 allowance, and how many ulps each needs.
-///
-/// One family: the flat beta-binomial (`alpha = beta = 1`) over twenty trials, from `k = 12` on.
-/// Its twenty-one terms are all near `1/21` but not bit-identical to each other, and one of them
-/// comes back from the platform's `exp` an ulp below the reference's. The sum is a plain `+=` with
-/// no compensation, so that ulp is not absorbed: it stands in every partial sum after it, and a
-/// second term compounds it to two from `k = 15` before the last two rows round back to one.
-///
-/// Nothing else in the golden needs an allowance. The three deeper shapes agree bit for bit at
-/// every `k`, and every `power` row does too, because a power's cumulative sum stops at
-/// `minCount - 1`, which is four at the most.
-const ALLOWANCE: &[(&str, i64)] = &[
-    ("3ff0000000000000,3ff0000000000000,20,12", 1),
-    ("3ff0000000000000,3ff0000000000000,20,13", 1),
-    ("3ff0000000000000,3ff0000000000000,20,14", 1),
-    ("3ff0000000000000,3ff0000000000000,20,15", 2),
-    ("3ff0000000000000,3ff0000000000000,20,16", 2),
-    ("3ff0000000000000,3ff0000000000000,20,17", 2),
-    ("3ff0000000000000,3ff0000000000000,20,18", 2),
-    ("3ff0000000000000,3ff0000000000000,20,19", 2),
-    ("3ff0000000000000,3ff0000000000000,20,20", 1),
-    ("3ff0000000000000,3ff0000000000000,20,21", 1),
-];
 
 fn distribution(alpha: &str, beta: &str, n: &str) -> BetaBinomialDistribution {
     BetaBinomialDistribution::new(bits(alpha), bits(beta), integer(n)).expect("shapes in range")
@@ -110,28 +88,10 @@ fn refusal(label: &str) -> String {
     format!("error\t{label}\t{text}")
 }
 
-/// One row's value against the golden's, exactly unless the allowance names it.
-fn agrees(kind: &str, label: &str, ours: f64, theirs: &str) -> bool {
-    if hex(ours) == theirs {
-        return true;
-    }
-    let Some((_, allowed)) = ALLOWANCE.iter().find(|(row, _)| *row == label) else {
-        return false;
-    };
-    assert_eq!(
-        kind, "cumulative",
-        "{label}: an allowance on the wrong kind"
-    );
-    let reference = bits(theirs);
-    let apart = ((ours.to_bits() as i64) - (reference.to_bits() as i64)).abs();
-    apart <= *allowed
-}
-
 #[test]
 fn every_row_matches_the_golden() {
     let text = golden();
     let mut rows = 0;
-    let mut allowed_rows = 0;
     for line in text.lines().filter(|line| !line.starts_with('#')) {
         let mut fields = line.splitn(3, '\t');
         let kind = fields.next().expect("a kind");
@@ -157,14 +117,7 @@ fn every_row_matches_the_golden() {
                 let ours = distribution(parts[0], parts[1], parts[2])
                     .cumulative_probability(integer(parts[3]))
                     .expect("a count in range");
-                assert!(
-                    agrees(kind, label, ours, theirs),
-                    "cumulative {label}: {} against {theirs}",
-                    hex(ours)
-                );
-                if hex(ours) != theirs {
-                    allowed_rows += 1;
-                }
+                assert_eq!(hex(ours), theirs, "cumulative {label}");
             }
             "power" => {
                 let ours = calculate_power(
@@ -186,5 +139,4 @@ fn every_row_matches_the_golden() {
         rows += 1;
     }
     assert_eq!(rows, 304, "the golden's row count");
-    assert_eq!(allowed_rows, ALLOWANCE.len(), "the rows that needed an ulp");
 }

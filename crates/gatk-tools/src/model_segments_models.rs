@@ -56,6 +56,103 @@ impl Span {
     }
 }
 
+/// One-base sites by contig and position, so "the sites inside this span" is two binary searches
+/// where the reference scans every site for every segment (a chr20 run spent a third of its time
+/// comparing contig names).
+pub struct SiteIndex<'a> {
+    by_contig: std::collections::HashMap<&'a str, Vec<(i32, usize)>>,
+}
+
+impl<'a> SiteIndex<'a> {
+    /// The sites in input order; a site's index is its place in that order.
+    pub fn new(sites: impl IntoIterator<Item = (&'a str, i32)>) -> Self {
+        let mut by_contig: std::collections::HashMap<&'a str, Vec<(i32, usize)>> =
+            std::collections::HashMap::new();
+        for (index, (contig, position)) in sites.into_iter().enumerate() {
+            by_contig.entry(contig).or_default().push((position, index));
+        }
+        for sites in by_contig.values_mut() {
+            sites.sort_unstable();
+        }
+        SiteIndex { by_contig }
+    }
+
+    fn range(&self, span: &Span) -> &[(i32, usize)] {
+        let Some(sites) = self.by_contig.get(span.contig.as_str()) else {
+            return &[];
+        };
+        let low = sites.partition_point(|(position, _)| *position < span.start);
+        let high = sites.partition_point(|(position, _)| *position <= span.end);
+        if low < high {
+            &sites[low..high]
+        } else {
+            &[]
+        }
+    }
+
+    /// The indices of the sites `span.contains_position` holds for, in input order.
+    pub fn within(&self, span: &Span) -> Vec<usize> {
+        let mut indices: Vec<usize> = self.range(span).iter().map(|(_, index)| *index).collect();
+        indices.sort_unstable();
+        indices
+    }
+
+    /// How many sites `span.contains_position` holds for.
+    pub fn count(&self, span: &Span) -> usize {
+        self.range(span).len()
+    }
+
+    /// The first site, in input order, that `span.contains_position` holds for.
+    pub fn first_within(&self, span: &Span) -> Option<usize> {
+        self.range(span).iter().map(|(_, index)| *index).min()
+    }
+}
+
+/// Spans by contig, sorted by start with the running maximum end, so "is this site inside any of
+/// them" is one binary search; overlapping spans are answered as a scan would.
+pub struct SpanIndex<'a> {
+    by_contig: std::collections::HashMap<&'a str, (Vec<i32>, Vec<i32>)>,
+}
+
+impl<'a> SpanIndex<'a> {
+    pub fn new(spans: &'a [Span]) -> Self {
+        let mut grouped: std::collections::HashMap<&'a str, Vec<(i32, i32)>> =
+            std::collections::HashMap::new();
+        for span in spans {
+            grouped
+                .entry(span.contig.as_str())
+                .or_default()
+                .push((span.start, span.end));
+        }
+        let by_contig = grouped
+            .into_iter()
+            .map(|(contig, mut spans)| {
+                spans.sort_unstable();
+                let starts = spans.iter().map(|(start, _)| *start).collect();
+                let mut maximum = i32::MIN;
+                let ends = spans
+                    .iter()
+                    .map(|(_, end)| {
+                        maximum = maximum.max(*end);
+                        maximum
+                    })
+                    .collect();
+                (contig, (starts, ends))
+            })
+            .collect();
+        SpanIndex { by_contig }
+    }
+
+    /// Whether any span's `contains_position` holds for the site.
+    pub fn contains(&self, contig: &str, position: i32) -> bool {
+        let Some((starts, ends)) = self.by_contig.get(contig) else {
+            return false;
+        };
+        let at_or_before = starts.partition_point(|start| *start <= position);
+        at_or_before > 0 && ends[at_or_before - 1] >= position
+    }
+}
+
 /// One allelic count: the site and the two read counts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Het {
@@ -144,13 +241,15 @@ impl CopyRatioData {
     fn new(copy_ratios: &[(Span, f64)], segments: &[Span]) -> Self {
         let mut points = Vec::new();
         let mut ranges = Vec::with_capacity(segments.len());
+        let midpoints = SiteIndex::new(
+            copy_ratios
+                .iter()
+                .map(|(span, _)| (span.contig.as_str(), (span.start + span.end) / 2)),
+        );
         for (segment_index, segment) in segments.iter().enumerate() {
             let start = points.len();
-            for (span, value) in copy_ratios {
-                let midpoint = (span.start + span.end) / 2;
-                if segment.contains_position(&span.contig, midpoint) {
-                    points.push((*value, segment_index));
-                }
+            for index in midpoints.within(segment) {
+                points.push((copy_ratios[index].1, segment_index));
             }
             ranges.push((start, points.len()));
         }
@@ -199,9 +298,9 @@ fn normal_term(quantity: f64, mean: f64, variance: f64) -> f64 {
 /// `NaturalLogUtils.logSumLog`, with `Math.log` and `FastMath.exp`.
 fn log_sum_log(a: f64, b: f64) -> f64 {
     if a > b {
-        a + jmath::math::log(1.0 + jmath::fast_math::exp(b - a))
+        a + gatk_engine::natural_log_utils::java_math_log(1.0 + jmath::fast_math::exp(b - a))
     } else {
-        b + jmath::math::log(1.0 + jmath::fast_math::exp(a - b))
+        b + gatk_engine::natural_log_utils::java_math_log(1.0 + jmath::fast_math::exp(a - b))
     }
 }
 
@@ -262,7 +361,8 @@ impl CopyRatioModeller {
             .map(|s| commons_mean(&data.segment(s).iter().map(|p| p.0).collect::<Vec<f64>>()))
             .map(|m| java_max(LOG2_COPY_RATIO_MIN, java_min(LOG2_COPY_RATIO_MAX, m)))
             .collect();
-        let outlier_uniform_log_likelihood = -jmath::math::log(data_range);
+        let outlier_uniform_log_likelihood =
+            -gatk_engine::natural_log_utils::java_math_log(data_range);
 
         let mut state = CopyRatioState {
             variance: variance_estimate,
@@ -352,8 +452,9 @@ impl CopyRatioModeller {
 
             // Outlier indicators.
             let outlier_log_probability =
-                jmath::math::log(state.outlier_probability) + outlier_uniform_log_likelihood;
-            let prefactor = jmath::math::log(
+                gatk_engine::natural_log_utils::java_math_log(state.outlier_probability)
+                    + outlier_uniform_log_likelihood;
+            let prefactor = gatk_engine::natural_log_utils::java_math_log(
                 (1.0 - state.outlier_probability)
                     / (2.0 * std::f64::consts::PI * state.variance).sqrt(),
             );
@@ -444,7 +545,7 @@ const AF_EPSILON: f64 = 1e-10;
 
 /// `AlleleFractionLikelihoods.log`: `Math.log` clamped below at `EPSILON`.
 fn af_log(x: f64) -> f64 {
-    jmath::math::log(java_max(AF_EPSILON, x))
+    gatk_engine::natural_log_utils::java_math_log(java_max(AF_EPSILON, x))
 }
 
 fn bias_posterior_mode(alpha: f64, beta: f64, f: f64, a: i32, r: i32) -> f64 {
@@ -461,18 +562,103 @@ fn bias_posterior_curvature(alpha: f64, f: f64, r: i32, n: i32, lambda0: f64) ->
     f64::from(n) * y * y - (f64::from(r) + alpha - 1.0) / (lambda0 * lambda0)
 }
 
-/// `AlleleFractionLikelihoods.hetLogLikelihood`.
-fn het_log_likelihood(parameters: &GlobalParameters, minor_fraction: f64, het: &Het) -> f64 {
-    let alpha = parameters.alpha();
-    let beta = parameters.beta();
-    let pi = parameters.outlier_probability;
+/// The terms of `hetLogLikelihood` that depend only on the parameters and the minor fraction: the
+/// same calls on the same arguments, made once per value instead of once per het.
+#[derive(Debug, Clone, Copy)]
+struct HetTerms {
+    alpha: f64,
+    beta: f64,
+    minor_fraction: f64,
+    major_fraction: f64,
+    log_pi: f64,
+    log_not_pi: f64,
+    logc_common: f64,
+    log_minor: f64,
+    log_major: f64,
+}
 
-    let log_pi = af_log(pi);
-    let log_not_pi = af_log((1.0 - pi) / 2.0);
-    let logc_common = alpha * af_log(beta) - jmath::gamma::log_gamma(alpha);
-    let major_fraction = 1.0 - minor_fraction;
-    let log_minor = af_log(minor_fraction);
-    let log_major = af_log(major_fraction);
+impl HetTerms {
+    fn new(parameters: &GlobalParameters, minor_fraction: f64) -> Self {
+        let alpha = parameters.alpha();
+        let beta = parameters.beta();
+        let pi = parameters.outlier_probability;
+        let major_fraction = 1.0 - minor_fraction;
+        HetTerms {
+            alpha,
+            beta,
+            minor_fraction,
+            major_fraction,
+            log_pi: af_log(pi),
+            log_not_pi: af_log((1.0 - pi) / 2.0),
+            logc_common: alpha * af_log(beta) - jmath::gamma::log_gamma(alpha),
+            log_minor: af_log(minor_fraction),
+            log_major: af_log(major_fraction),
+        }
+    }
+}
+
+/// The terms of `hetLogLikelihood` that depend only on the het's two counts:
+/// `Math.log` of `a + r + 1`, and the binomial coefficient's log.
+#[derive(Debug, Clone, Copy)]
+struct HetConstants {
+    log_depth_plus_one: f64,
+    binomial: f64,
+}
+
+impl HetConstants {
+    fn new(het: &Het) -> Self {
+        let (a, r) = (het.alt_count, het.ref_count);
+        HetConstants {
+            log_depth_plus_one: gatk_engine::natural_log_utils::java_math_log(f64::from(a + r + 1)),
+            binomial: binomial_coefficient_log(a + r, a),
+        }
+    }
+}
+
+/// `HetTerms::new`, remembering the last two pairs asked for in each slot (a segment): a slice
+/// sampler asks for every het of a segment at the current sample and the proposal, alternately.
+/// The two most recent `(key, terms)` of a slot, newer first.
+type HetTermsSlot = [Option<([u64; 4], HetTerms)>; 2];
+
+struct HetTermsCache(Vec<std::cell::Cell<HetTermsSlot>>);
+
+impl HetTermsCache {
+    fn new(slots: usize) -> Self {
+        HetTermsCache(vec![std::cell::Cell::new([None, None]); slots])
+    }
+
+    fn get(&self, slot: usize, parameters: &GlobalParameters, minor_fraction: f64) -> HetTerms {
+        let key = [
+            parameters.mean_bias.to_bits(),
+            parameters.bias_variance.to_bits(),
+            parameters.outlier_probability.to_bits(),
+            minor_fraction.to_bits(),
+        ];
+        let [newer, older] = self.0[slot].get();
+        for (cached, terms) in [newer, older].into_iter().flatten() {
+            if cached == key {
+                return terms;
+            }
+        }
+        let terms = HetTerms::new(parameters, minor_fraction);
+        self.0[slot].set([Some((key, terms)), newer]);
+        terms
+    }
+}
+
+/// `AlleleFractionLikelihoods.hetLogLikelihood`.
+fn het_log_likelihood(terms: &HetTerms, het: &Het, constants: &HetConstants) -> f64 {
+    let HetTerms {
+        alpha,
+        beta,
+        minor_fraction,
+        major_fraction,
+        log_pi,
+        log_not_pi,
+        logc_common,
+        log_minor,
+        log_major,
+    } = *terms;
 
     let a = het.alt_count;
     let r = het.ref_count;
@@ -505,8 +691,7 @@ fn het_log_likelihood(parameters: &GlobalParameters, minor_fraction: f64, het: &
     let ref_minor =
         log_not_pi + logc_ref + jmath::gamma::log_gamma(rho_ref) - rho_ref * af_log(tau_ref);
 
-    let binomial = binomial_coefficient_log(n, a);
-    let outlier = log_pi - jmath::math::log(f64::from(a + r + 1)) - binomial;
+    let outlier = log_pi - constants.log_depth_plus_one - constants.binomial;
     log_sum_exp(&[alt_minor, ref_minor, outlier])
 }
 
@@ -558,24 +743,30 @@ fn log_sum_exp(values: &[f64]) -> f64 {
         if index == max_index || *value == f64::NEG_INFINITY {
             continue;
         }
-        sum += (value - max_value).exp();
+        sum += gatk_engine::natural_log_utils::java_math_exp(value - max_value);
     }
     if sum.is_nan() || sum == f64::INFINITY {
         return f64::NAN;
     }
     max_value
         + if sum != 1.0 {
-            jmath::math::log(sum)
+            gatk_engine::natural_log_utils::java_math_log(sum)
         } else {
             0.0
         }
 }
 
 /// `segmentLogLikelihood`, a stream sum over the segment's hets.
-fn segment_log_likelihood(parameters: &GlobalParameters, minor_fraction: f64, hets: &[Het]) -> f64 {
-    let terms: Vec<f64> = hets
-        .iter()
-        .map(|het| het_log_likelihood(parameters, minor_fraction, het))
+fn segment_log_likelihood(
+    parameters: &GlobalParameters,
+    minor_fraction: f64,
+    data: &AlleleFractionData,
+    segment: usize,
+) -> f64 {
+    let (start, end) = data.ranges[segment];
+    let shared = HetTerms::new(parameters, minor_fraction);
+    let terms: Vec<f64> = (start..end)
+        .map(|index| het_log_likelihood(&shared, &data.hets[index], &data.constants[index]))
         .collect();
     double_stream_sum(&terms)
 }
@@ -587,7 +778,7 @@ fn total_log_likelihood(
     data: &AlleleFractionData,
 ) -> f64 {
     let terms: Vec<f64> = (0..data.ranges.len())
-        .map(|s| segment_log_likelihood(parameters, minor_fractions[s], data.segment(s)))
+        .map(|s| segment_log_likelihood(parameters, minor_fractions[s], data, s))
         .collect();
     double_stream_sum(&terms)
 }
@@ -595,6 +786,7 @@ fn total_log_likelihood(
 /// `AlleleFractionSegmentedData`.
 struct AlleleFractionData {
     hets: Vec<Het>,
+    constants: Vec<HetConstants>,
     segment_of: Vec<usize>,
     ranges: Vec<(usize, usize)>,
 }
@@ -604,17 +796,17 @@ impl AlleleFractionData {
         let mut ordered = Vec::new();
         let mut segment_of = Vec::new();
         let mut ranges = Vec::with_capacity(segments.len());
+        let sites = SiteIndex::new(hets.iter().map(|het| (het.contig.as_str(), het.position)));
         for (segment_index, segment) in segments.iter().enumerate() {
             let start = ordered.len();
-            for het in hets {
-                if segment.contains_position(&het.contig, het.position) {
-                    ordered.push(het.clone());
-                    segment_of.push(segment_index);
-                }
+            for index in sites.within(segment) {
+                ordered.push(hets[index].clone());
+                segment_of.push(segment_index);
             }
             ranges.push((start, ordered.len()));
         }
         AlleleFractionData {
+            constants: ordered.iter().map(HetConstants::new).collect(),
             hets: ordered,
             segment_of,
             ranges,
@@ -733,9 +925,8 @@ fn initialize(data: &AlleleFractionData) -> Result<(GlobalParameters, Vec<f64>),
         };
         let mut estimated = Vec::with_capacity(minor_fractions.len());
         for (segment, guess) in minor_fractions.iter().enumerate() {
-            let hets = data.segment(segment);
             estimated.push(argmax(
-                |f| segment_log_likelihood(&global, f, hets),
+                |f| segment_log_likelihood(&global, f, data, segment),
                 0.0,
                 MAX_MINOR_ALLELE_FRACTION,
                 *guess,
@@ -832,7 +1023,7 @@ impl AlleleFractionModeller {
         let minor_widths: Vec<f64> = (0..segments.len())
             .map(|s| {
                 width_at_mode(
-                    |f| segment_log_likelihood(&initial, f, data.segment(s)),
+                    |f| segment_log_likelihood(&initial, f, &data, s),
                     initial_minor[s],
                 )
             })
@@ -851,17 +1042,23 @@ impl AlleleFractionModeller {
             // Mean bias.
             {
                 let current = state.clone();
+                let cache = HetTermsCache::new(data.ranges.len());
                 state.global.mean_bias = MinibatchSliceSampler::new(
                     &all,
                     |_| Ok(0.0),
                     |index: &usize, value: f64| {
+                        let segment = data.segment_of[*index];
                         het_log_likelihood(
-                            &GlobalParameters {
-                                mean_bias: value,
-                                ..current.global
-                            },
-                            current.minor_fractions[data.segment_of[*index]],
+                            &cache.get(
+                                segment,
+                                &GlobalParameters {
+                                    mean_bias: value,
+                                    ..current.global
+                                },
+                                current.minor_fractions[segment],
+                            ),
                             &data.hets[*index],
+                            &data.constants[*index],
                         )
                     },
                     0.0,
@@ -876,17 +1073,23 @@ impl AlleleFractionModeller {
             // Bias variance.
             {
                 let current = state.clone();
+                let cache = HetTermsCache::new(data.ranges.len());
                 state.global.bias_variance = MinibatchSliceSampler::new(
                     &all,
                     |_| Ok(0.0),
                     |index: &usize, value: f64| {
+                        let segment = data.segment_of[*index];
                         het_log_likelihood(
-                            &GlobalParameters {
-                                bias_variance: value,
-                                ..current.global
-                            },
-                            current.minor_fractions[data.segment_of[*index]],
+                            &cache.get(
+                                segment,
+                                &GlobalParameters {
+                                    bias_variance: value,
+                                    ..current.global
+                                },
+                                current.minor_fractions[segment],
+                            ),
                             &data.hets[*index],
+                            &data.constants[*index],
                         )
                     },
                     1e-10,
@@ -901,17 +1104,23 @@ impl AlleleFractionModeller {
             // Outlier probability.
             {
                 let current = state.clone();
+                let cache = HetTermsCache::new(data.ranges.len());
                 state.global.outlier_probability = MinibatchSliceSampler::new(
                     &all,
                     |_| Ok(0.0),
                     |index: &usize, value: f64| {
+                        let segment = data.segment_of[*index];
                         het_log_likelihood(
-                            &GlobalParameters {
-                                outlier_probability: value,
-                                ..current.global
-                            },
-                            current.minor_fractions[data.segment_of[*index]],
+                            &cache.get(
+                                segment,
+                                &GlobalParameters {
+                                    outlier_probability: value,
+                                    ..current.global
+                                },
+                                current.minor_fractions[segment],
+                            ),
                             &data.hets[*index],
+                            &data.constants[*index],
                         )
                     },
                     0.0,
@@ -932,15 +1141,25 @@ impl AlleleFractionModeller {
                 for (segment_index, minor_width) in
                     minor_widths.iter().enumerate().take(segments.len())
                 {
-                    let hets_in_segment = data.segment(segment_index);
-                    if hets_in_segment.is_empty() {
+                    let (start, end) = data.ranges[segment_index];
+                    if start == end {
                         minor_fractions.push(f64::NAN);
                         continue;
                     }
+                    // The het indices stand in for the hets: the sampler reads only the length
+                    // and hands each element back, so the draws are the same.
+                    let hets_in_segment: Vec<usize> = (start..end).collect();
+                    let cache = HetTermsCache::new(1);
                     let value = MinibatchSliceSampler::new(
-                        hets_in_segment,
+                        &hets_in_segment,
                         |f| beta_log_density(2.0 * f, prior_alpha, 1.0),
-                        |het: &Het, f: f64| het_log_likelihood(&global, f, het),
+                        |index: &usize, f: f64| {
+                            het_log_likelihood(
+                                &cache.get(0, &global, f),
+                                &data.hets[*index],
+                                &data.constants[*index],
+                            )
+                        },
                         0.0,
                         0.5,
                         *minor_width,
@@ -1066,19 +1285,19 @@ impl<'a> MultidimensionalModeller<'a> {
         let means = copy_ratio.segment_means_summaries();
         let fractions = allele_fraction.minor_fraction_summaries();
         self.modeled_segments.clear();
+        let midpoints = SiteIndex::new(
+            self.copy_ratios
+                .iter()
+                .map(|(span, _)| (span.contig.as_str(), (span.start + span.end) / 2)),
+        );
+        let sites = SiteIndex::new(
+            self.hets
+                .iter()
+                .map(|het| (het.contig.as_str(), het.position)),
+        );
         for (index, segment) in self.current_segments.iter().enumerate() {
-            let num_copy_ratio = self
-                .copy_ratios
-                .iter()
-                .filter(|(span, _)| {
-                    segment.contains_position(&span.contig, (span.start + span.end) / 2)
-                })
-                .count() as i32;
-            let num_allele_fraction = self
-                .hets
-                .iter()
-                .filter(|het| segment.contains_position(&het.contig, het.position))
-                .count() as i32;
+            let num_copy_ratio = midpoints.count(segment) as i32;
+            let num_allele_fraction = sites.count(segment) as i32;
             self.modeled_segments.push(ModeledSegment::new(
                 segment.clone(),
                 num_copy_ratio,
@@ -1220,4 +1439,145 @@ fn merge_similar_segments(
         index += 1;
     }
     merged
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `hetLogLikelihood` straight through, every term computed at the call. (#1554's reference
+    /// body, against the remembered terms kept here.)
+    fn uncached(parameters: &GlobalParameters, minor_fraction: f64, het: &Het) -> f64 {
+        let alpha = parameters.alpha();
+        let beta = parameters.beta();
+        let pi = parameters.outlier_probability;
+
+        let log_pi = af_log(pi);
+        let log_not_pi = af_log((1.0 - pi) / 2.0);
+        let logc_common = alpha * af_log(beta) - jmath::gamma::log_gamma(alpha);
+        let major_fraction = 1.0 - minor_fraction;
+        let log_minor = af_log(minor_fraction);
+        let log_major = af_log(major_fraction);
+
+        let a = het.alt_count;
+        let r = het.ref_count;
+        let n = a + r;
+        let (af, rf, nf) = (f64::from(a), f64::from(r), f64::from(n));
+
+        let lambda0_alt = bias_posterior_mode(alpha, beta, minor_fraction, a, r);
+        let kappa_alt = bias_posterior_curvature(alpha, minor_fraction, r, n, lambda0_alt);
+        let rho_alt = java_max(1.0 - kappa_alt * lambda0_alt * lambda0_alt, AF_EPSILON);
+        let tau_alt = java_max(-kappa_alt * lambda0_alt, AF_EPSILON);
+        let logc_alt = logc_common
+            + af * log_minor
+            + rf * log_major
+            + (rf + alpha - rho_alt) * af_log(lambda0_alt)
+            + (tau_alt - beta) * lambda0_alt
+            - nf * af_log(minor_fraction + major_fraction * lambda0_alt);
+        let alt_minor =
+            log_not_pi + logc_alt + jmath::gamma::log_gamma(rho_alt) - rho_alt * af_log(tau_alt);
+
+        let lambda0_ref = bias_posterior_mode(alpha, beta, major_fraction, a, r);
+        let kappa_ref = bias_posterior_curvature(alpha, major_fraction, r, n, lambda0_ref);
+        let rho_ref = java_max(1.0 - kappa_ref * lambda0_ref * lambda0_ref, AF_EPSILON);
+        let tau_ref = java_max(-kappa_ref * lambda0_ref, AF_EPSILON);
+        let logc_ref = logc_common
+            + af * log_major
+            + rf * log_minor
+            + (rf + alpha - rho_ref) * af_log(lambda0_ref)
+            + (tau_ref - beta) * lambda0_ref
+            - nf * af_log(major_fraction + minor_fraction * lambda0_ref);
+        let ref_minor =
+            log_not_pi + logc_ref + jmath::gamma::log_gamma(rho_ref) - rho_ref * af_log(tau_ref);
+
+        let binomial = binomial_coefficient_log(n, a);
+        let outlier =
+            log_pi - gatk_engine::natural_log_utils::java_math_log(f64::from(a + r + 1)) - binomial;
+        log_sum_exp(&[alt_minor, ref_minor, outlier])
+    }
+
+    /// The remembered terms give the bits the straight computation gives: keys seen again after
+    /// others evicted them from their slot, and runs where only the outlier probability moves, as
+    /// its sampler does.
+    #[test]
+    fn the_remembered_likelihood_is_the_computed_one() {
+        let hets: Vec<Het> = (0..90)
+            .map(|k| Het {
+                contig: "chr1".to_string(),
+                position: k,
+                ref_count: (k * 7) % 61,
+                alt_count: (k * 13) % 47 + (k % 3),
+            })
+            .collect();
+        let cache = HetTermsCache::new(3);
+        for round in 0..2 {
+            for pi in [0.0, 1e-3, 0.02, 0.07, 0.1] {
+                for (b, mean_bias) in [0.7, 1.0, 1.13].iter().enumerate() {
+                    for minor_fraction in [0.0, 0.05, 0.31, 0.5] {
+                        let parameters = GlobalParameters {
+                            mean_bias: *mean_bias,
+                            bias_variance: 0.001 + 0.01 * (b + round) as f64,
+                            outlier_probability: pi,
+                        };
+                        for het in &hets {
+                            let slot = het.position as usize % 3;
+                            let terms = cache.get(slot, &parameters, minor_fraction);
+                            let ours = het_log_likelihood(&terms, het, &HetConstants::new(het));
+                            let theirs = uncached(&parameters, minor_fraction, het);
+                            assert_eq!(
+                                ours.to_bits(),
+                                theirs.to_bits(),
+                                "{parameters:?} {minor_fraction} {het:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn span(contig: &str, start: i32, end: i32) -> Span {
+        Span {
+            contig: contig.to_string(),
+            start,
+            end,
+        }
+    }
+
+    /// The indexes answer exactly what a scan with `contains_position` answers.
+    #[test]
+    fn the_indexes_agree_with_the_scan() {
+        let sites: Vec<(&str, i32)> = [("b", 5), ("a", 7), ("a", 3), ("a", 7), ("b", 1), ("a", 10)]
+            .into_iter()
+            .collect();
+        let index = SiteIndex::new(sites.iter().copied());
+        let spans = [
+            span("a", 3, 7),
+            span("a", 8, 9),
+            span("a", 7, 3),
+            span("b", 0, 100),
+            span("c", 0, 100),
+            span("a", 2, 20),
+            span("a", 30, 40),
+        ];
+        for query in &spans {
+            let scanned: Vec<usize> = (0..sites.len())
+                .filter(|i| query.contains_position(sites[*i].0, sites[*i].1))
+                .collect();
+            assert_eq!(index.within(query), scanned);
+            assert_eq!(index.count(query), scanned.len());
+            assert_eq!(index.first_within(query), scanned.first().copied());
+        }
+        let by_spans = SpanIndex::new(&spans);
+        for contig in ["a", "b", "c", "d"] {
+            for position in -2..45 {
+                let scanned = spans.iter().any(|s| s.contains_position(contig, position));
+                assert_eq!(
+                    by_spans.contains(contig, position),
+                    scanned,
+                    "{contig}:{position}"
+                );
+            }
+        }
+    }
 }

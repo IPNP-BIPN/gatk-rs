@@ -57,7 +57,7 @@
 // `VCFCodec.decodeLoc` and `BEDCodec.decodeLoc` are the codec's rather than this tool's, and two
 // tools reach them now, so they live in [`crate::feature_codec`]. They are re-exported here
 // because a caller that indexes a file names this module, not the codec.
-pub use crate::feature_codec::{codec_for, features, Codec};
+pub use crate::feature_codec::{codec_for, feature_of_line, features, Codec};
 
 use htsjdk_bgzf::read::BgzfReader;
 use htsjdk_bgzf::{vfp, Deflater};
@@ -174,7 +174,18 @@ impl Source {
     }
 }
 
-/// `createAppropriateIndexInMemory`'s choice, made from the name alone.
+/// `createAppropriateIndexInMemory`'s choice for the file it indexes: tabix for a name with any of
+/// `IOUtil.BLOCK_COMPRESSED_EXTENSIONS`, in any case, as `hasBlockCompressedExtension` reads it.
+pub fn input_index_kind(file_name: &str) -> IndexKind {
+    if gatk_engine::feature_file::has_block_compressed_extension(file_name) {
+        IndexKind::Tabix
+    } else {
+        index_kind(file_name)
+    }
+}
+
+/// The index named after a file from its name alone, as the port's writers name theirs; see
+/// [`input_index_kind`] for the file `IndexFeatureFile` is handed.
 pub fn index_kind(file_name: &str) -> IndexKind {
     if file_name.ends_with(".gz") || file_name.ends_with(".bgz") {
         IndexKind::Tabix
@@ -215,13 +226,10 @@ impl BlockMap {
             return vfp::make_file_pointer(self.end_address, 0).unwrap_or(0) as i64;
         }
         // The last block whose text begins at or before this offset, which is the one holding it.
-        let (address, start) = self
-            .blocks
-            .iter()
-            .rev()
-            .find(|(_, start)| *start <= offset)
-            .copied()
-            .expect("a block for every offset of the text");
+        let holding = self.blocks.partition_point(|(_, start)| *start <= offset);
+        let (address, start) = self.blocks[holding
+            .checked_sub(1)
+            .expect("a block for every offset of the text")];
         vfp::make_file_pointer(address, (offset - start) as u32).unwrap_or(0) as i64
     }
 }
@@ -280,42 +288,215 @@ pub fn build_tabix(
         path: source.path.clone(),
     })?;
     let (text, map) = block_map(compressed, &source.path)?;
-    let found = features(&text, codec);
-    let ordered: Vec<Feature> = found.iter().map(|(feature, _)| feature.clone()).collect();
-    // The same check the Tribble branch makes, in the same words: `createIndex` runs it before the
-    // creator sees anything, whichever creator it is.
-    htsjdk_tribble::index_write::check_ordering(&ordered, &source.path).map_err(|error| {
-        Refusal::CouldNotIndexFile {
-            path: source.path.clone(),
-            detail: wrapped(&error),
-        }
-    })?;
+    let mut tabix = TabixStream::new(codec, &source.path);
+    for (feature, offset) in features(&text, codec) {
+        tabix.add(feature, map.virtual_offset(offset as usize));
+    }
+    tabix.finish(map.virtual_offset(map.text_length), deflater, level)
+}
 
+/// [`build_tabix`] a feature at a time, for a writer that knows each record's virtual offset as it
+/// writes it: what `IndexingVariantContextWriter` does with a `TabixIndexCreator`.
+///
+/// Tribble checks the order of every feature before the creator sees any, so a creator's refusal
+/// is reported only when no ordering refusal follows it.
+pub struct TabixStream {
+    path: String,
+    creator: TabixIndexCreator,
+    /// `checkSorted`'s last feature, and the feature that opened each contig seen.
+    last: Option<Feature>,
+    visited: Vec<Feature>,
+    ordering: Option<Refusal>,
+    creating: Option<Refusal>,
+}
+
+impl TabixStream {
+    pub fn new(codec: Codec, path: &str) -> TabixStream {
+        TabixStream {
+            path: path.to_string(),
+            creator: TabixIndexCreator::new(match codec {
+                Codec::Vcf => TabixFormat::VCF,
+                Codec::Bed => TabixFormat::BED,
+            }),
+            last: None,
+            visited: Vec::new(),
+            ordering: None,
+            creating: None,
+        }
+    }
+
+    pub fn add(&mut self, feature: Feature, virtual_offset: i64) {
+        if self.ordering.is_some() {
+            return;
+        }
+        if let Some(error) = self.out_of_order(&feature) {
+            self.ordering = Some(Refusal::CouldNotIndexFile {
+                path: self.path.clone(),
+                detail: wrapped(&error),
+            });
+            return;
+        }
+        if self.creating.is_none() {
+            // `featToString`, which is what the reference's own refusal quotes.
+            let description = format!("{}:{}-{}", feature.contig, feature.start, feature.end);
+            let entry = FeatureRef {
+                contig: &feature.contig,
+                start: feature.start,
+                end: feature.end,
+                description: &description,
+                // No sequence dictionary: `IndexFeatureFile` passes one only when
+                // `--sequence-dictionary` is given, and it decides an allocation rather than any
+                // byte.
+                sequence_length: 0,
+            };
+            if let Err(error) = self.creator.add_feature(entry, virtual_offset) {
+                self.creating = Some(Refusal::CouldNotIndexFile {
+                    path: self.path.clone(),
+                    detail: format!("{}: {}", error.java_class(), error.message()),
+                });
+            }
+        }
+        if self.last.as_ref().map(|last| &last.contig) != Some(&feature.contig) {
+            self.visited.push(feature.clone());
+        }
+        self.last = Some(feature);
+    }
+
+    /// `check_ordering`'s verdict on this feature after the ones before it.
+    fn out_of_order(&self, feature: &Feature) -> Option<htsjdk_tribble::index_write::CreateError> {
+        let previous = self.last.as_ref()?;
+        let mut witness: Vec<Feature> = Vec::new();
+        if previous.contig == feature.contig {
+            witness.push(previous.clone());
+        } else {
+            let opened = self.visited.iter().find(|f| f.contig == feature.contig)?;
+            witness.extend([opened.clone(), previous.clone()]);
+        }
+        witness.push(feature.clone());
+        htsjdk_tribble::index_write::check_ordering(&witness, &self.path).err()
+    }
+
+    /// The index, its end the virtual offset where the text ends.
+    pub fn finish(self, end: i64, deflater: Deflater, level: u32) -> Result<Vec<u8>, Refusal> {
+        if let Some(refusal) = self.ordering.or(self.creating) {
+            return Err(refusal);
+        }
+        let index = self
+            .creator
+            .finish(end)
+            .map_err(|error| Refusal::CouldNotIndexFile {
+                path: self.path.clone(),
+                detail: format!("{}: {}", error.java_class(), error.message()),
+            })?;
+        // `TabixIndex.write` composes the body and hands it to a `BlockCompressedOutputStream`;
+        // the framing is done here rather than through `write_with` because the level is the
+        // RUN's and not htsjdk's, and htsjdk's own writer answers for htsjdk's default.
+        let mut writer = htsjdk_bgzf::BgzfWriter::with_deflater(Vec::new(), level, deflater);
+        std::io::Write::write_all(&mut writer, &index.write_body())
+            .expect("a vector never fails to be written to");
+        Ok(writer
+            .into_inner()
+            .expect("a vector never fails to be written to"))
+    }
+}
+
+/// [`build_tabix`] in one pass over the blocks, holding a line at a time rather than the text and
+/// every feature. `None` wherever `build_tabix`, or the whole text's UTF-8 check before it, would
+/// refuse (a block that does not decode, an empty file, text that is not UTF-8, features out of
+/// order, a feature the creator refuses), so the caller then runs the whole one, which refuses in
+/// its own words and order.
+///
+/// Each line's pointer is the block its first byte is in and that byte's offset there, as
+/// `BlockMap` gives it, and the end is the address past the last block.
+pub fn build_tabix_streamed(
+    compressed: &[u8],
+    source: &Source,
+    file_name: &str,
+    deflater: Deflater,
+    level: u32,
+) -> Option<Vec<u8>> {
+    let codec = codec_for(file_name)?;
     let mut creator = TabixIndexCreator::new(match codec {
         Codec::Vcf => TabixFormat::VCF,
         Codec::Bed => TabixFormat::BED,
     });
-    for (feature, offset) in &found {
-        // `featToString`, which is what the reference's own refusal quotes.
+    // `check_ordering`'s state: each contig met, and the last feature.
+    let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut last: Option<Feature> = None;
+    let mut add = |line: &[u8], pointer: i64| -> Option<()> {
+        let line = std::str::from_utf8(line).ok()?;
+        let Some(feature) = feature_of_line(line, codec) else {
+            return Some(());
+        };
+        let same_contig = last
+            .as_ref()
+            .is_some_and(|previous| previous.contig == feature.contig);
+        if same_contig && feature.start < last.as_ref()?.start {
+            return None;
+        }
+        if !same_contig && !visited.insert(feature.contig.clone()) {
+            return None;
+        }
         let description = format!("{}:{}-{}", feature.contig, feature.start, feature.end);
         let entry = FeatureRef {
             contig: &feature.contig,
             start: feature.start,
             end: feature.end,
             description: &description,
-            // No sequence dictionary: `IndexFeatureFile` passes one only when `--sequence-dictionary`
-            // is given, and it decides an allocation rather than any byte.
             sequence_length: 0,
         };
-        creator
-            .add_feature(entry, map.virtual_offset(*offset as usize))
-            .map_err(|error| Refusal::CouldNotIndexFile {
-                path: source.path.clone(),
-                detail: format!("{}: {}", error.java_class(), error.message()),
-            })?;
+        creator.add_feature(entry, pointer).ok()?;
+        last = Some(feature);
+        Some(())
+    };
+
+    let mut reader = BgzfReader::new(compressed);
+    // The line read so far, and the pointer of its first byte.
+    let (mut line, mut line_start): (Vec<u8>, Option<i64>) = (Vec::new(), None);
+    let (mut end_address, mut any_data) = (0u64, false);
+    while let Some(block) = reader.next_block().ok()? {
+        end_address = block.block_address + block.block_compressed_size as u64;
+        any_data |= !block.data.is_empty();
+        let mut from = 0;
+        while from < block.data.len() {
+            if line_start.is_none() {
+                line_start =
+                    Some(vfp::make_file_pointer(block.block_address, from as u32).ok()? as i64);
+            }
+            match block.data[from..].iter().position(|&byte| byte == b'\n') {
+                Some(at) => {
+                    line.extend_from_slice(&block.data[from..=from + at]);
+                    add(&line, line_start.take()?)?;
+                    line.clear();
+                    from += at + 1;
+                }
+                None => {
+                    line.extend_from_slice(&block.data[from..]);
+                    from = block.data.len();
+                }
+            }
+        }
     }
+    if !any_data && compressed.is_empty() {
+        return None;
+    }
+    if let Some(start) = line_start {
+        add(&line, start)?;
+    }
+    let end = vfp::make_file_pointer(end_address, 0).unwrap_or(0) as i64;
+    write_tabix(creator, end, source, deflater, level).ok()
+}
+
+/// A tabix creator finished at `end` and its index written, block compressed at the run's level.
+pub fn write_tabix(
+    creator: TabixIndexCreator,
+    end: i64,
+    source: &Source,
+    deflater: Deflater,
+    level: u32,
+) -> Result<Vec<u8>, Refusal> {
     let index = creator
-        .finish(map.virtual_offset(map.text_length))
+        .finish(end)
         .map_err(|error| Refusal::CouldNotIndexFile {
             path: source.path.clone(),
             detail: format!("{}: {}", error.java_class(), error.message()),
@@ -336,7 +517,17 @@ pub fn build(text: &str, source: &Source, file_name: &str) -> Result<Vec<u8>, Re
     let codec = codec_for(file_name).ok_or_else(|| Refusal::NoSuitableCodecs {
         path: source.path.clone(),
     })?;
-    let found = features(text, codec);
+    build_from(&features(text, codec), text.len() as i64, source, file_name)
+}
+
+/// [`build`] over features already placed, each at the file offset its record starts at, in a
+/// file `file_size` long: what a BCF is indexed from, whose offsets are not its text's.
+pub fn build_from(
+    found: &[(Feature, i64)],
+    file_size: i64,
+    source: &Source,
+    file_name: &str,
+) -> Result<Vec<u8>, Refusal> {
     let ordered: Vec<Feature> = found.iter().map(|(feature, _)| feature.clone()).collect();
     // Tribble's own complaint names the plain path here, where the index header holds a URI.
     htsjdk_tribble::index_write::check_ordering(&ordered, &source.path).map_err(|error| {
@@ -347,8 +538,7 @@ pub fn build(text: &str, source: &Source, file_name: &str) -> Result<Vec<u8>, Re
     })?;
 
     let indexed_path = format!("file://{}", source.path);
-    let file_size = text.len() as i64;
-    let (index_type, properties, contigs, interval_contigs) = match index_kind(file_name) {
+    let (index_type, properties, contigs, interval_contigs) = match input_index_kind(file_name) {
         IndexKind::Tabix => {
             // A tabix index is not a Tribble index with a different header, and it is not built
             // from text: its positions are virtual offsets into the file that was handed in.
@@ -362,7 +552,7 @@ pub fn build(text: &str, source: &Source, file_name: &str) -> Result<Vec<u8>, Re
         }
         IndexKind::Linear => {
             let mut creator = LinearIndexCreator::new(OPTIMAL_GVCF_INDEX_BIN_SIZE);
-            for (feature, position) in &found {
+            for (feature, position) in found {
                 creator.add_feature(feature, *position);
             }
             let contigs = creator.finalize(file_size, Vec::new()).map_err(|error| {
@@ -375,7 +565,7 @@ pub fn build(text: &str, source: &Source, file_name: &str) -> Result<Vec<u8>, Re
         }
         IndexKind::Dynamic => {
             let mut creator = DynamicIndexCreator::new(BalanceApproach::ForSeekTime);
-            for (feature, position) in &found {
+            for (feature, position) in found {
                 creator.add_feature(feature, *position);
             }
             let properties = creator.properties();
@@ -416,7 +606,7 @@ pub fn build(text: &str, source: &Source, file_name: &str) -> Result<Vec<u8>, Re
 /// The two lists a caller needs when it holds an explicit output: a block compressed input refuses
 /// anything that does not end `.tbi`, and a plain one takes whatever it is given.
 pub fn check_output(file_name: &str, output_name: &str, path: &str) -> Result<(), Refusal> {
-    if index_kind(file_name) == IndexKind::Tabix && !output_name.ends_with(".tbi") {
+    if input_index_kind(file_name) == IndexKind::Tabix && !output_name.ends_with(".tbi") {
         return Err(Refusal::WrongIndexExtension {
             path: path.to_string(),
         });

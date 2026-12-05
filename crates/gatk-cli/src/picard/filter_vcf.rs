@@ -1,14 +1,17 @@
 //! `FilterVcf.doWork`.
 
 use gatk_barclay::Parser;
-use gatk_tools::filter_vcf::{filter_to, ScriptFilter, Thresholds};
+use gatk_tools::filter_vcf::{
+    filter_stream, filter_to, in_insertion_order, FilterError, ScriptFilter, Thresholds,
+};
 use gatk_tools::javascript_variant_filter::{JavascriptVariantFilter, SCRIPT_ERROR};
-use gatk_tools::main_entry::Thrown;
+use gatk_tools::main_entry::{Thrown, PORT_FAILURE};
+use htsjdk_vcf::bcf2::writer::Origin;
 use htsjdk_vcf::reader::{read_vcf, ReadError, ReadFailure};
 
-use super::vcf_format_converter::{is_bcf, output_type};
+use super::vcf_format_converter::output_type;
 use super::{assert_readable, assert_writable, thrown, vcf_text, write_vcf};
-use crate::runners::{argument, flag, scalar};
+use crate::runners::{argument, flag, scalar, StreamedVcf};
 
 pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> {
     let input = argument(parser, "INPUT").unwrap_or_default();
@@ -35,8 +38,17 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
     };
     let file_name = output.rsplit('/').next().unwrap_or_default();
     let vcf_or_bcf = file_name.ends_with(".vcf") || file_name.ends_with(".bcf");
-    if is_bcf(&output) {
-        return Err(super::vcf_format_converter::bcf_limitation());
+    let javascript = argument(parser, "JAVASCRIPT_FILE").is_some_and(|file| file != "null");
+    if !javascript && output.ends_with(".vcf") && !crate::bcf::is_bcf(&input) {
+        if let Some(lines) = PlainLines::open(&input)? {
+            return streamed(
+                lines,
+                &input,
+                &output,
+                &thresholds,
+                flag(parser, "CREATE_INDEX"),
+            );
+        }
     }
     let text = vcf_text(&input)?;
     // The script filter is built once `new VCFFileReader` has read the header, before the first
@@ -59,7 +71,22 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
     output_type(&output)?;
     // Picard 3.5.0 sets or unsets `INDEX_ON_THE_FLY` from `CREATE_INDEX` (b976447cf); 3.4.0 kept
     // the builder's default and indexed whatever it said.
-    write_vcf(parser, &output, &filtered, flag(parser, "CREATE_INDEX"))?;
+    if crate::bcf::is_bcf(&input) && crate::bcf::is_bcf(&output) {
+        write_bcf(&input, &output, &filtered, flag(parser, "CREATE_INDEX"))?;
+    } else {
+        if crate::bcf::is_bcf(&output) {
+            // The VCF codec's records, under the filters in the order the iterator adds them.
+            if let Ok(file) = read_vcf(&filtered) {
+                for mut record in file.records {
+                    if let Some(filters) = record.filters.as_mut() {
+                        in_insertion_order(filters);
+                    }
+                    crate::bcf::keep_as(&file.header, record, Origin::VcfCodec);
+                }
+            }
+        }
+        write_vcf(parser, &output, &filtered, flag(parser, "CREATE_INDEX"))?;
+    }
     Ok(0)
 }
 
@@ -91,4 +118,157 @@ fn script_filter(file: &str) -> Result<ScriptFilter, Thrown> {
         path: file.to_string(),
         script,
     })
+}
+
+/// A plain-text `.vcf` input to a `.vcf` output, a record at a time: what the whole-file path
+/// writes, without the file, its records or the output ever held whole.
+fn streamed(
+    mut lines: PlainLines,
+    input: &str,
+    output: &str,
+    thresholds: &Thresholds,
+    create_index: bool,
+) -> Result<i32, Thrown> {
+    let mut sink = StreamedVcf::create(output, create_index)?;
+    let mut write_error = None;
+    let result = filter_stream(&mut lines, thresholds, true, |text| {
+        sink.write(text).map_err(|error| {
+            write_error = Some(error);
+            FilterError::Vcf(String::new(), String::new())
+        })
+    });
+    let failure = if let Some(error) = lines.error.take() {
+        Thrown::non_user(PORT_FAILURE, format!("{input}: {error}"))
+    } else if let Some(error) = write_error {
+        Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
+    } else if let Err(error) = result {
+        thrown(error.java_class(), error.message())
+    } else {
+        sink.finish()?;
+        return Ok(0);
+    };
+    sink.abandon();
+    Err(failure)
+}
+
+/// The lines of a file that is not gzipped, as `vcf_text(path).lines()` gives them: decoded
+/// lossily, without their `\n` or `\r\n`. A read failure ends the lines and is kept in `error`.
+struct PlainLines {
+    reader: std::io::BufReader<std::fs::File>,
+    line: Vec<u8>,
+    error: Option<std::io::Error>,
+}
+
+impl PlainLines {
+    /// `None` for a gzipped file or a block-compressed name, which [`vcf_text`] inflates whole or
+    /// refuses.
+    fn open(path: &str) -> Result<Option<Self>, Thrown> {
+        use std::io::BufRead;
+        let failed =
+            |error: std::io::Error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}"));
+        let file = std::fs::File::open(path).map_err(failed)?;
+        let mut reader = std::io::BufReader::with_capacity(1 << 20, file);
+        if reader
+            .fill_buf()
+            .map_err(failed)?
+            .starts_with(&[0x1f, 0x8b])
+            || gatk_engine::feature_file::has_block_compressed_extension(path)
+        {
+            return Ok(None);
+        }
+        Ok(Some(PlainLines {
+            reader,
+            line: Vec::new(),
+            error: None,
+        }))
+    }
+}
+
+impl Iterator for PlainLines {
+    type Item = String;
+
+    fn next(&mut self) -> Option<String> {
+        use std::io::BufRead;
+        self.line.clear();
+        match self.reader.read_until(b'\n', &mut self.line) {
+            Ok(0) => return None,
+            Ok(_) => {}
+            Err(error) => {
+                self.error = Some(error);
+                return None;
+            }
+        }
+        // `str::lines`: a `\r` goes only with the `\n` after it.
+        if self.line.ends_with(b"\n") {
+            self.line.pop();
+            if self.line.ends_with(b"\r") {
+                self.line.pop();
+            }
+        }
+        Some(String::from_utf8_lossy(&self.line).into_owned())
+    }
+}
+
+/// A BCF filtered into a BCF, as `FilterApplyingVariantIterator.next` builds each record: the BCF
+/// codec's own, with its INFO order and its 32-bit floats, under the filters the text gives it.
+///
+/// The text does not say how Java holds the site's filters, and a BCF codec record writes them in
+/// the order it holds them: a `HashSet`, or `passFilters()`'s empty set. A genotype's `PASS` is no
+/// filter to `BCF2Writer` as it is to the VCF codec, so the text's genotype filters are the
+/// record's. A VCF input is the VCF codec's records, which `run` keeps for the text path.
+fn write_bcf(input: &str, output: &str, filtered: &str, index: bool) -> Result<(), Thrown> {
+    use htsjdk_vcf::bcf2::java_hash::{order_through, Fill};
+
+    let file = read_vcf(filtered)
+        .map_err(|failure| thrown(failure.error.class(), failure.error.message()))?;
+    // FilterVcf keeps every record, in order, so the n-th filtered line is the n-th record read.
+    let sources = crate::bcf::read(input)?.records;
+    let mut records = Vec::with_capacity(sources.len());
+    for (mut record, out) in sources.into_iter().zip(&file.records) {
+        record.filters = out.filters.as_ref().map(|filters| {
+            let mut filters = filters.clone();
+            in_insertion_order(&mut filters);
+            let order = order_through(&filters, &[Fill::Put]);
+            order.into_iter().map(|at| filters[at].clone()).collect()
+        });
+        let genotypes = record
+            .genotypes
+            .try_get_mut()
+            .map_err(|error| thrown(error.class, error.message))?;
+        for genotype in genotypes {
+            genotype.filters = out
+                .genotype(&genotype.sample_name)
+                .and_then(|filtered| filtered.filters.clone());
+        }
+        records.push((record, Origin::Bcf2Codec, Origin::Bcf2Codec));
+    }
+    let dictionary: Vec<(String, i32)> = file
+        .header
+        .lines
+        .iter()
+        .filter_map(|line| match line {
+            htsjdk_vcf::header::HeaderLine::Contig { fields, .. } => {
+                let field = |key: &str| fields.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+                Some((
+                    field("ID")?.clone(),
+                    field("length").and_then(|v| v.parse().ok()).unwrap_or(0),
+                ))
+            }
+            _ => None,
+        })
+        .collect();
+    if index && dictionary.is_empty() {
+        return Err(thrown(
+            "java.lang.IllegalArgumentException",
+            "A reference dictionary is required for creating Tribble indices on the fly"
+                .to_string(),
+        ));
+    }
+    crate::bcf::write(
+        output,
+        &file.header,
+        &records,
+        index.then_some(dictionary.as_slice()),
+        false,
+    )
 }

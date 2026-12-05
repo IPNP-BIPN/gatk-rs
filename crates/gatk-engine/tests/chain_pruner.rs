@@ -182,7 +182,7 @@ fn print(out: &mut Vec<String>, label: &str, stage: &str, graph: &ReadThreadingG
         ));
     }
     for (kmer, vertex) in graph.kmer_to_vertex() {
-        let shown = at(*vertex).map_or("removed".to_string(), |p| p.to_string());
+        let shown = at(vertex).map_or("removed".to_string(), |p| p.to_string());
         out.push(format!(
             "kmer\t{label}\t{stage}\t{}\t{shown}",
             String::from_utf8_lossy(kmer)

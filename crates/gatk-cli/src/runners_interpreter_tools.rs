@@ -170,8 +170,14 @@ fn non_empty(text: &str) -> Result<(), Thrown> {
 /// `ReferenceUtils.loadFastaDictionary(File)`.
 fn load_fasta_dictionary(path: &str) -> Result<Vec<SequenceRecord>, Thrown> {
     let absolute = java_absolute_path(path);
-    let text = std::fs::read_to_string(path)
-        .map_err(|_| Thrown::non_user("java.lang.RuntimeException", absolute.clone()))?;
+    // `GATKPath.getInputStream`, which names the path as given and as a URI. shortcut: the URI is
+    // not percent-encoded, which a path with a space or a `%` would need.
+    let text = std::fs::read_to_string(path).map_err(|_| {
+        Thrown::non_user(
+            "java.lang.RuntimeException",
+            format!("Could not create open input stream for {absolute} (as URI file://{absolute})"),
+        )
+    })?;
     let header = htsjdk_bam::reader::parse_header_text(&text);
     if header.sequences.is_empty() {
         return Err(Thrown {
@@ -905,6 +911,7 @@ pub fn postprocess_germline_cnv_calls(parser: &Parser) -> Outcome {
         }
     }
 
+    crate::runners::output_filter_has_intervals(parser)?;
     check_python_packages(&["gcnvkernel"])?;
     let dictionary = match master {
         Some(master) => master.sequences,
@@ -1495,6 +1502,7 @@ pub fn score_variant_annotations(parser: &Parser) -> Outcome {
         intervals,
         ..
     } = variant_walker_startup(parser, "ScoreVariantAnnotations")?;
+    let keep = crate::runners::variant_output_filter(parser, intervals.as_deref())?;
     let prefix = require(parser, "output");
     let mut file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
         failure: Failure::User,
@@ -1790,7 +1798,8 @@ pub fn score_variant_annotations(parser: &Parser) -> Outcome {
         if sites_only {
             out.genotypes = Vec::new().into();
         }
-        if encoded.is_ok() {
+        // `IntervalFilteringVcfWriter` drops a record at the writer; the scores file holds it still.
+        if encoded.is_ok() && keep(&out) {
             encoded = encoder.encode_into(&out, &mut vcf);
             vcf.push('\n');
         }
