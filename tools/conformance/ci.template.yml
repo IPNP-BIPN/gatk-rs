@@ -497,7 +497,7 @@ jobs:
             --tool MakeSitesOnlyVcf --tool MergeVcfs --tool RenameSampleInVcf \
             --tool SetNmAndUqTags --tool SetNmMdAndUqTags --tool SortVcf --tool SplitVcfs \
             --tool UpdateVcfSequenceDictionary --tool VcfFormatConverter --tool VcfToIntervalList \
-            --port target/dist/gatk --corpus-dir /tmp/coverage-corpus
+            --port target/dist/gatk-rs --corpus-dir /tmp/coverage-corpus
 
       - name: The committed measurement is the one this run produces
         # Same rule as a golden: the number in the tree has to be the number CI re-derives, or the
@@ -583,7 +583,7 @@ jobs:
       - name: Run the t=3 array against both sides
         run: |
           python3 tools/coverage/measure.py --t 3 --tool ${{ matrix.tool }} \
-            --port target/release/gatk --corpus-dir /tmp/coverage-corpus \
+            --port target/release/gatk-rs --corpus-dir /tmp/coverage-corpus \
             --fragment /tmp/measured-t3-${{ matrix.tool }}.json
 
       - name: Publish the fragment and its corpus
@@ -672,7 +672,7 @@ jobs:
       - name: Fuzz the reference and replay against the port
         run: |
           python3 tools/fuzz/run_fuzz.py --shard ${{ matrix.shard }}/8 --iterations 30 \
-            --port target/dist/gatk
+            --port target/dist/gatk-rs
 
       - name: Publish the findings
         if: always()
@@ -769,7 +769,7 @@ jobs:
       - name: Every Spark tool's rows, at RAYON_NUM_THREADS 1 and 4
         # #72: a parallel path has to be proved byte-equal, not concordant. docs/spark-parallel.md.
         timeout-minutes: 60
-        run: python3 tools/coverage/thread_independence.py --port target/dist/gatk --threads 4
+        run: python3 tools/coverage/thread_independence.py --port target/dist/gatk-rs --threads 4
 
   oracle-with-r:
     name: "Oracle with R: the plots around their images"

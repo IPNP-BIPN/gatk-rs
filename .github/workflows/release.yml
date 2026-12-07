@@ -1,6 +1,6 @@
 name: Release
 
-# A `v*` tag gets a DRAFT GitHub release carrying `gatk` for three platforms, each archive with its
+# A `v*` tag gets a DRAFT GitHub release carrying `gatk-rs` for three platforms, each archive with its
 # sha256, a SHA256SUMS over all three, and install notes. Nothing is published until a person
 # reviews the draft and presses Publish.
 #
@@ -50,7 +50,7 @@ jobs:
             target: aarch64-apple-darwin
     env:
       NAME: gatk-rs-${{ github.ref_type == 'tag' && github.ref_name || 'dryrun' }}-${{ matrix.target }}
-      BIN: target/${{ matrix.target }}/dist/gatk
+      BIN: target/${{ matrix.target }}/dist/gatk-rs
     steps:
       - uses: actions/checkout@v7
 
