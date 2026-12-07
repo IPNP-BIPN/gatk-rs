@@ -59,6 +59,10 @@ jobs:
           # Pinned; must match rust-toolchain.toml. 1.99 and 1.100 miscompile SplitVcfs in release.
           toolchain: "1.98.0"
           targets: ${{ matrix.target }}
+          # rust-toolchain.toml asks for these two. Installed here with the toolchain, as the CI
+          # jobs do; added afterwards by the toml, rustup refused rustfmt on the Linux runners
+          # ("detected conflict: bin/cargo-fmt") and no Linux binary was built.
+          components: rustfmt, clippy
 
       - name: Build (Linux, against glibc 2.17)
         if: runner.os == 'Linux'
