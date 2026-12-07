@@ -49,6 +49,8 @@ CRITICAL_PATH = {
 }
 PORTS = REPO / "tools" / "dashboard" / "ports"
 LIMITS = REPO / "tools" / "reports" / "limits.json"
+# Written by tools/coverage/bit_identity.py from a run of .github/workflows/platforms.yml.
+BIT_IDENTITY = REPO / "tools" / "reports" / "bit_identity.json"
 REPORT = REPO / "docs" / "VALIDATION.md"
 
 
@@ -104,11 +106,13 @@ def gather():
     stronger = {key: value for key, value in measured_file.items() if re.fullmatch(r"t\d+", key)}
     fixtures = json.loads(FIXTURES.read_text()).get("per_tool", {})
     fuzzed = json.loads(FUZZED.read_text()).get("tools", {}) if FUZZED.exists() else {}
+    bit = json.loads(BIT_IDENTITY.read_text()).get("tools", {}) if BIT_IDENTITY.exists() else {}
     tools = {}
     for entry in inventory["tools"]:
         name = entry["name"] if isinstance(entry, dict) else entry
         tools[name] = {"name": name, "suites": [], "records": 0, "files": 0, "by_suite": False, "quarantine": set(),
                        "port": None, "coverage": None, "fuzz": fuzzed.get(name), "t3": t3.get(name),
+                       "bit": bit.get(name),
                        # Absent from a frozen replay means no integration test names the tool.
                        "tests": None if replayed is None else replayed.get(name, {})}
     for suite in manifest["suites"]:
@@ -198,6 +202,25 @@ def coverage_text(value, stronger=None):
     return rows_text(value), str(value.get("t", "-"))
 
 
+def bit_text(value):
+    """`yes (n rows)`, or how many rows held across platforms and against the reference."""
+    if not value:
+        return "not measured"
+    if value["rows"] == value["across"] == value["oracle"]:
+        return f"yes ({value['rows']} rows)"
+    return f"{value['oracle']}/{value['rows']} rows ({value['across']} equal across platforms)"
+
+
+def platforms_text():
+    """The platforms of the run the column is drawn from, and its link."""
+    if not BIT_IDENTITY.exists():
+        return "No run is recorded yet: every cell reads `not measured`."
+    report = json.loads(BIT_IDENTITY.read_text())
+    hosts = ", ".join(f"{label} ({host.get('class', '?')}, {host.get('model', '?')})"
+                      for label, host in sorted(report["platforms"].items()))
+    return f"Run: {report['run']}; platforms: {hosts}."
+
+
 def fuzz_text(value):
     if not value:
         return "not measured"
@@ -256,10 +279,16 @@ def render(inventory, tools, fixtures, limits):
         "`fuzzer` the differential fuzzer, and `quarantine` a field set aside. A criterion nothing "
         "has measured is not met.",
         "",
+        "**Bit-identical** is the same uncompressed content on every platform of the last "
+        "`platforms.yml` run and as the reference, over a sample of the tool's array rows: BGZF "
+        "inflated, CRAM decoded to SAM by the reference's htsjdk, text as is, with only the named "
+        "limits below set aside. Compressed bytes are not compared (decided 2026-12-07). "
+        + platforms_text(),
+        "",
         "HUNDRED",
         "",
-        "| tool | port | state | records | files | argument rows | t | fuzzer branches | inputs | held-out arguments | quarantined | 100% |",
-        "|---|---|---|---:|---:|---:|---:|---|---:|---:|---|---|",
+        "| tool | port | state | records | files | argument rows | t | fuzzer branches | inputs | held-out arguments | quarantined | bit-identical | 100% |",
+        "|---|---|---|---:|---:|---:|---:|---|---:|---:|---|---|---|",
     ]
     details = []
     complete = 0
@@ -289,7 +318,7 @@ def render(inventory, tools, fixtures, limits):
         lines.append(
             f"| {name} | {tool['port'] or '-'} | {state} | {records} | {files} | {covered} | {level} "
             f"| {fuzz_text(tool['fuzz'])} | {len(inputs)} | {len(held)} | {quarantine} "
-            f"| {', '.join(gaps) or 'yes'} |"
+            f"| {bit_text(tool['bit'])} | {', '.join(gaps) or 'yes'} |"
         )
         entry = fixtures.get(name)
         if entry:

@@ -121,4 +121,10 @@ field is refused at every validation stringency (5.0.0 goes by stringency).
   (`cargo zigbuild`), and the release workflow checks that with `objdump` and runs them in a
   CentOS 7 container. They are not static musl builds, because some call sites still use the
   platform's libm and musl's differs from glibc's.
-- The GPU path (Metal, `--features gatk-engine/gpu`) is not in the release binaries.
+- The CPUs measured are those GitHub's free runners give (`.github/workflows/platforms.yml`, which
+  records each one): x86-64 with AVX2 only (EPYC 7763) and with AVX-512 (EPYC 9V74/9V45, Xeon
+  6973P), whichever the fleet hands out; ARM Neoverse (`ubuntu-24.04-arm`, Azure Cobalt 100); Apple
+  M1 (`macos-14`, `macos-15`); and the maintainer's Apple M4 Max. **AWS Graviton (Neoverse V1/V2)
+  and any other named Intel or AMD part are not measured.**
+- The GPU path (Metal, `--features gatk-engine/gpu`) is not in the release binaries. Metal on the
+  Apple M4 Max is the only GPU architecture measured; the CUDA backend has never run on a device.

@@ -1,0 +1,249 @@
+# Phase 3 of the plan (blocker 10): the port on every CPU the free runners give, and whether it
+# writes the same uncompressed content on all of them, and the same as GATK 4.7.0.0.
+#
+# - x86-64: four `ubuntu-latest` jobs, because the fleet mixes AVX2-only EPYC 7763 and AVX-512
+#   hosts (EPYC 9V74/9V45, Xeon 6973P). Each records its CPU; `bit-identity` fails until one
+#   AVX2-only and one AVX-512 host have been seen, and the run is re-run until they are.
+# - ARM server: `ubuntu-24.04-arm` (Neoverse N2, Azure Cobalt 100).
+# - Apple Silicon: `macos-14` and `macos-15` (M1).
+#
+# Each platform job builds the shipped binary, times the PairHMM's vector kernels, and runs a
+# sample of every tool's covering array at one thread and at four (`thread_independence.py
+# --all-tools`), writing the SHA-256 of what each row left once decompressed. Every job runs at
+# the literal `/work`, as the oracle does: a path reaches a BAM header's length, so its offsets and
+# its .bai. One x86 job also runs the reference on the same rows. `bit-identity` compares them all
+# (`bit_identity.py`) and writes the report VALIDATION.md's `bit-identical` column is drawn from.
+#
+# A measurement on demand, a nightly and a push to `platforms/**`: never on a pull request, so the
+# free plan's 20 concurrent jobs stay with the PR checks.
+name: Platforms
+
+on:
+  push:
+    branches: ["platforms/**"]
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fixtures:
+    name: The corpus, built once in the pinned container
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/cache/restore@v6
+        with:
+          path: /tmp/oracle-image.tar
+          key: gatk-rs-oracle-${{ hashFiles('tools/oracle/**') }}
+
+      - name: Load the oracle image (or build it from the same pinned inputs)
+        run: |
+          if [ -f /tmp/oracle-image.tar ]; then
+            docker load -i /tmp/oracle-image.tar
+          else
+            docker build --platform linux/amd64 -t gatk-rs-oracle:4.7.0.0 tools/oracle
+          fi
+
+      - name: Build the fixtures
+        run: |
+          mkdir -p /tmp/corpus
+          cd tools/coverage
+          python3 -c "import run_array; from pathlib import Path; run_array.build_fixtures(Path('/tmp/corpus'))"
+          # tar keeps the mtimes, which a Tribble index records of the file it indexes.
+          sudo tar -C /tmp/corpus -cf /tmp/fixtures.tar fixtures
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: fixtures
+          path: /tmp/fixtures.tar
+          retention-days: 7
+
+  platform:
+    name: ${{ matrix.label }}
+    needs: fixtures
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: x86-1, runner: ubuntu-latest, oracle: true }
+          - { label: x86-2, runner: ubuntu-latest }
+          - { label: x86-3, runner: ubuntu-latest }
+          - { label: x86-4, runner: ubuntu-latest }
+          - { label: arm64, runner: ubuntu-24.04-arm }
+          - { label: macos-14, runner: macos-14 }
+          - { label: macos-15, runner: macos-15 }
+    env:
+      OUT: ${{ github.workspace }}/out/${{ matrix.label }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Record the host CPU
+        run: |
+          mkdir -p "$OUT"
+          python3 - <<'EOF'
+          import json, os, platform, subprocess
+          if platform.system() == "Darwin":
+              model = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout.strip()
+              flags, klass = [], "apple-silicon"
+          else:
+              info = open("/proc/cpuinfo").read()
+              field = lambda name: next((l.split(":", 1)[1].strip() for l in info.splitlines() if l.startswith(name)), "")
+              model = field("model name") or f"implementer {field('CPU implementer')} part {field('CPU part')}"
+              flags = (field("flags") or field("Features")).split()
+              if platform.machine() == "aarch64":
+                  klass = "arm64-neoverse" if field("CPU implementer") == "0x41" else "arm64"
+              else:
+                  klass = "x86-avx512" if "avx512f" in flags else "x86-avx2" if "avx2" in flags else "x86-sse"
+          host = {"class": klass, "model": model, "machine": platform.machine(), "runner": os.environ["RUNNER_NAME"],
+                  "flags": sorted(f for f in flags if f.startswith(("avx", "fma", "sse", "asimd", "sve", "fp")))}
+          print(json.dumps(host, indent=1))
+          open(os.path.join(os.environ["OUT"], "host.json"), "w").write(json.dumps(host, indent=1) + "\n")
+          EOF
+
+      - name: A real directory at /work, as the oracle has
+        # The port writes the canonical path of its reference into a VCF header, so a symlink will
+        # not do. macOS's root volume is sealed: an empty synthetic entry gives a mount point, and an
+        # APFS volume mounted on it is a real `/work`, which is how the Nix installer makes `/nix`.
+        run: |
+          if [ "$(uname)" = Darwin ]; then
+            printf 'work\n' | sudo tee -a /etc/synthetic.conf
+            sudo /System/Library/Filesystems/apfs.fs/Contents/Resources/apfs.util -t || true
+            container=$(diskutil info -plist / | plutil -extract APFSContainerReference raw -o - -)
+            sudo diskutil apfs addVolume "$container" APFS work -mountpoint /work
+          else
+            sudo mkdir -p /work
+          fi
+          sudo chown "$(id -u):$(id -g)" /work
+          ls -ld /work
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: fixtures
+          path: /tmp/fixtures-artifact
+
+      - name: Unpack the corpus at /work/fixtures
+        run: tar -C /work -xpf /tmp/fixtures-artifact/fixtures.tar && ls /work/fixtures | wc -l
+
+      - name: nasm
+        run: |
+          if [ "$(uname)" = Darwin ]; then
+            brew install nasm
+          else
+            sudo apt-get update -qq || echo "apt refresh incomplete; the install below is the gate"
+            sudo apt-get install -o Acquire::Retries=5 -y -qq nasm
+          fi
+          nasm -v
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          # Pinned; must match rust-toolchain.toml.
+          toolchain: "1.98.0"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: platforms-${{ matrix.label }}
+
+      - name: Build the port binary, in the shipped profile
+        run: cargo build --profile dist -p gatk-cli
+
+      - name: The PairHMM's vector kernels, timed on this host
+        run: cargo run --release -p gatk-engine --example pair_hmm_kernels | tee "$OUT/pair_hmm.txt"
+
+      - uses: actions/cache/restore@v6
+        if: matrix.oracle
+        with:
+          path: /tmp/oracle-image.tar
+          key: gatk-rs-oracle-${{ hashFiles('tools/oracle/**') }}
+
+      - name: Load the oracle image
+        if: matrix.oracle
+        run: |
+          if [ -f /tmp/oracle-image.tar ]; then
+            docker load -i /tmp/oracle-image.tar
+          else
+            docker build --platform linux/amd64 -t gatk-rs-oracle:4.7.0.0 tools/oracle
+          fi
+
+      - name: A sample of every tool's array, at one thread and at four, digested uncompressed
+        timeout-minutes: 90
+        run: |
+          python3 tools/coverage/thread_independence.py --port target/dist/gatk --host \
+            --fixtures /work/fixtures --root /work --all-tools --rows 2 --threads 4 \
+            --digests "$OUT/digests.json" --cram-dir "$OUT/cram" ${{ matrix.oracle && '--oracle' || '' }}
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: platform-${{ matrix.label }}
+          path: out/${{ matrix.label }}
+          retention-days: 30
+
+  bit-identity:
+    name: "bit-identity: the same uncompressed content on every platform, and as GATK"
+    needs: platform
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: platform-*
+          path: runs
+
+      - name: One directory per platform
+        run: for d in runs/platform-*; do mv "$d" "runs/${d#runs/platform-}"; done; ls runs
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: fixtures
+          path: /tmp/fixtures-artifact
+
+      - uses: actions/cache/restore@v6
+        with:
+          path: /tmp/oracle-image.tar
+          key: gatk-rs-oracle-${{ hashFiles('tools/oracle/**') }}
+
+      - name: Load the oracle image, which decodes the CRAMs
+        run: |
+          if [ -f /tmp/oracle-image.tar ]; then
+            docker load -i /tmp/oracle-image.tar
+          else
+            docker build --platform linux/amd64 -t gatk-rs-oracle:4.7.0.0 tools/oracle
+          fi
+          mkdir -p /tmp/corpus && sudo tar -C /tmp/corpus -xpf /tmp/fixtures-artifact/fixtures.tar
+
+      - name: The PairHMM timings
+        run: for f in runs/*/pair_hmm.txt; do echo "== $f"; cat "$f"; done | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: An AVX2-only and an AVX-512 x86 host were both seen
+        # The fleet decides which CPU a job gets; re-run the workflow until both classes appear.
+        run: |
+          cat runs/*/host.json
+          grep -l '"x86-avx2"' runs/*/host.json
+          grep -l '"x86-avx512"' runs/*/host.json
+
+      - name: Every row's digests, across platforms and against the reference
+        if: always()
+        run: |
+          python3 tools/coverage/bit_identity.py --runs runs --fixtures /tmp/corpus/fixtures \
+            --report runs/bit_identity.json \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: bit-identity
+          path: runs/bit_identity.json
+          retention-days: 90

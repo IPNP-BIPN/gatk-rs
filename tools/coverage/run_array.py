@@ -331,8 +331,9 @@ def clear(out_dir):
             pass
 
 
-def run_oracle(tool, row_args, workdir, positional=(), tagged=(), lists=()):
-    """Run one row in the container. Returns (exit code, output as text or digest, error line)."""
+def run_oracle(tool, row_args, workdir, positional=(), tagged=(), lists=(), raw=False):
+    """Run one row in the container. Returns (exit code, output as text or digest, error line);
+    with `raw`, (exit code, stdout, stderr), the files left in `workdir/out` for the caller."""
     out_dir = workdir / "out"
     out_dir.mkdir(exist_ok=True)
     clear(out_dir)
@@ -361,6 +362,8 @@ def run_oracle(tool, row_args, workdir, positional=(), tagged=(), lists=()):
         capture_output=True,
         text=True,
     )
+    if raw:
+        return result.returncode, result.stdout, result.stderr
     return (
         result.returncode,
         with_stdout(read_output(out_dir, row_args), result.stdout + stderr_answer(tool, result.stderr)),

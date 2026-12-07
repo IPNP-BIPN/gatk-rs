@@ -17,6 +17,10 @@ second backend) has a row.
 
 ## The second architecture: an NVIDIA T4, through CUDA
 
+**Written, never run** (2026-12-07). No NVIDIA device is reachable on the free plan the project
+runs on, so nothing below has executed on a card, and this page has no CUDA row. Blocker 6 is held
+on Metal alone until a run adds one (`docs/release.md`).
+
 `crates/gatk-engine/src/gpu/cuda.rs` is the Linux backend. Its kernels are not a second
 implementation: `tools/gpu/metal_to_cuda.py` derives `kernels.cu` from `kernels.metal` by rewriting
 only the address-space qualifiers, the parameter attributes and `clz`, so the arithmetic is the
