@@ -128,7 +128,7 @@ fn streamed(
         .iter()
         .zip(readers)
         .map(|(file, (lines, header_lines))| {
-            Records::new(Body::Stream(lines), file, header_lines)
+            Records::deferring(Body::Stream(lines), file, header_lines)
                 .map(|record| record.map_err(|_| Stop))
         })
         .collect();

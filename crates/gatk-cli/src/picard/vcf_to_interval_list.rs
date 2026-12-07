@@ -46,7 +46,7 @@ fn streamed(input: &str, output: &str, include_filtered: bool, method: IdMethod)
         let mut out = std::io::BufWriter::new(std::fs::File::create(&partial).ok()?);
         out.write_all(list_header(&sequences).as_bytes()).ok()?;
         let (mut count, mut merger) = (0, Merger::new(method.concatenates()));
-        for record in Records::new(Body::Stream(lines), &vcf, header_lines) {
+        for record in Records::deferring(Body::Stream(lines), &vcf, header_lines) {
             let record = record.ok()?;
             if let Some(interval) = to_interval(&record, include_filtered, &mut count) {
                 if let Some(merged) = merger.push(interval) {
