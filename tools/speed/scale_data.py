@@ -6,8 +6,9 @@
 
 Milestone D, D1. `scale.json` names each file, the public source it comes from, the command that
 derives it and the pinned image that command runs in. A file already in DIR with the pinned hash
-is kept; any other is derived again. Verification fails on the first hash that does not match,
-so a source that changed under its URL is caught before anything is timed on it.
+is kept; any other is derived again. Verification goes on past a hash that does not match and
+fails at the end with every one, so a source that changed under its URL is caught before anything
+is timed on it, and one CI run shows all the new hashes a re-pin needs.
 """
 
 import hashlib
@@ -48,6 +49,7 @@ def main(argv):
     data, pin = Path(argv[0]), "--pin" in argv
     data.mkdir(parents=True, exist_ok=True)
     spec = json.loads(SCALE.read_text())
+    mismatches = []
     for entry in spec["files"]:
         path = data / entry["name"]
         if not (path.exists() and entry.get("sha256") == sha256(path)):
@@ -56,7 +58,12 @@ def main(argv):
         if pin:
             entry["sha256"], entry["bytes"] = digest, path.stat().st_size
         elif digest != entry.get("sha256"):
-            raise SystemExit(f"{entry['name']}: sha256 {digest}, pinned {entry.get('sha256')}")
+            mismatches.append(
+                f"{entry['name']}: sha256 {digest}, bytes {path.stat().st_size}, "
+                f"pinned {entry.get('sha256')}"
+            )
+            print(mismatches[-1], flush=True)
+            continue
         print(f"ok {entry['name']} {digest} {path.stat().st_size}", flush=True)
     # htslib keeps the remote indexes it read (.crai, .tbi, .fai) beside the outputs; they are
     # the sources', not part of the data.
@@ -69,6 +76,8 @@ def main(argv):
         current = json.loads(SCALE.read_text())
         current["files"] = spec["files"]
         SCALE.write_text(json.dumps(current, indent=1) + "\n")
+    if mismatches:
+        raise SystemExit("\n".join(mismatches))
     return 0
 
 

@@ -204,7 +204,7 @@
   {
    "name": "NA12878.chr20.cram",
    "image": "samtools",
-   "derive": "samtools view -@ 4 -T chr20.fasta -C --output-fmt-option version=3.1 -o NA12878.chr20.cram NA12878.chr20.bam",
+   "derive": "samtools view -T chr20.fasta -C --output-fmt-option version=3.1 -o NA12878.chr20.cram NA12878.chr20.bam",
    "sha256": "36a826303dfcfd6b9d5c3ba42d896714a41d57d2e9816074766ddac53b4016af",
    "bytes": 302381318
   },
