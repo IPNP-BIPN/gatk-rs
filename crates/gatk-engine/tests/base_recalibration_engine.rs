@@ -17,7 +17,7 @@
 
 use gatk_corpus as corpus;
 use gatk_engine::base_recalibration_engine::{
-    calculate_fractional_error_array, calculate_is_snp_or_indel, round_to_n_decimal_places,
+    calculate_fractional_error_array, calculate_is_snp_or_indel, calculate_known_sites, round_to_n_decimal_places,
     BaseRecalibrationEngine, EngineArguments,
 };
 use gatk_engine::interval::SimpleInterval;
@@ -359,4 +359,40 @@ fn every_counted_datum_is_the_reference() {
         }
     }
     println!("base-recalibration-engine: {compared} datums compared");
+}
+
+/// `calculateKnownSites` at the edges the corpus's two known-site runs never reach: a site that
+/// ends on the read's soft start or starts on its soft end, one just past it, one starting inside
+/// a deletion (which steps back a base), one in a soft clip, and one over the whole read.
+///
+/// No golden holds these yet (cargo-mutants found eight surviving mutants here, docs/mutants.md).
+/// Each expected row is what GATK 4.7.0.0 answered in the pinned oracle image, calling the private
+/// method by reflection on `ArtificialReadUtils` reads of all-A bases
+/// (`tools/mutants/KnownSitesProbe.java`). Moving them into `BaseRecalibrationEngineDump` needs an
+/// x86 golden from CI.
+#[test]
+fn known_site_edges_are_the_references() {
+    let cases = [
+        ("10M", 95, 100, "1000000000"),
+        ("10M", 109, 115, "0000000001"),
+        ("10M", 110, 120, "0000000000"),
+        ("10M", 101, 102, "0110000000"),
+        ("5M2D5M", 105, 107, "0000110000"),
+        ("5M2D5M", 106, 106, "0000110000"),
+        ("2S8M", 98, 99, "1100000000"),
+        ("8M2S", 108, 109, "0000000011"),
+        ("5M5I", 104, 104, "0000100000"),
+        ("3M4I3M", 103, 104, "0000000110"),
+        ("10M", 50, 200, "1111111111"),
+        ("4M2N4M", 104, 105, "00001000"),
+    ];
+    for (cigar, start, end, expected) in cases {
+        let record = read("r", cigar, 100, &"A".repeat(expected.len()), 0);
+        let site = SimpleInterval { contig: "chr1".to_string(), start, end };
+        let covered: String = calculate_known_sites(&record, &[site])
+            .iter()
+            .map(|&b| if b { '1' } else { '0' })
+            .collect();
+        assert_eq!(covered, expected, "{cigar} at 100, site {start}-{end}");
+    }
 }
