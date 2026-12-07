@@ -12,6 +12,9 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 jni = "0.21"
+bwa-mem4.workspace = true
+clap.workspace = true
+tempfile = "3"
 gatk-engine = { path = "../gatk-engine" }
 gatk-fermilite = { path = "../gatk-fermilite" }
 gatk-tools = { path = "../gatk-tools" }

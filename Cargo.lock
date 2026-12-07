@@ -1176,6 +1176,8 @@ version = "0.1.0"
 name = "gatk-native"
 version = "0.1.0"
 dependencies = [
+ "bwa-mem4",
+ "clap",
  "gatk-engine",
  "gatk-fermilite",
  "gatk-tools",
@@ -1183,6 +1185,7 @@ dependencies = [
  "htsjdk-bam",
  "jni",
  "miniz_oxide",
+ "tempfile",
 ]
 
 [[package]]
