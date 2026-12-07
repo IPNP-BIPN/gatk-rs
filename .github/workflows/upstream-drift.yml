@@ -1,0 +1,215 @@
+# Upstream drift (tools/drift/README.md). Every night: build GATK from broadinstitute/gatk's default
+# branch, with htsjdk's and Picard's default branches laid over it, replay the conformance suites and
+# the critical-path covering arrays against it, bisect each new divergence to the upstream commit
+# that caused it, and open or update one `upstream-drift` issue per culprit.
+#
+# A pull request touching this file or tools/drift runs a dry run: the head oracle is built and a
+# few suites are replayed, and the issues it would write are printed instead of written.
+name: Upstream drift
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      suites:
+        description: "suite ids to replay (empty: all)"
+        default: ""
+      arrays:
+        description: "covering-array tools to replay (empty: the critical path)"
+        default: ""
+      dry_run:
+        description: "print the issues instead of writing them"
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - "tools/drift/**"
+      - ".github/workflows/upstream-drift.yml"
+
+concurrency:
+  group: upstream-drift-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  DRIFT_CLONES: /tmp/drift/clones
+  DRIFT_CACHE: /tmp/drift/cache
+  DRY_RUN: ${{ github.event_name == 'pull_request' || inputs.dry_run == true }}
+
+jobs:
+  head:
+    name: Build the upstream-head oracle
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+      arrays: ${{ steps.plan.outputs.arrays }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+          cache-dependency-path: tools/drift/drift.py
+
+      - id: cache
+        uses: actions/cache/restore@v6
+        with:
+          path: /tmp/oracle-image.tar
+          key: gatk-rs-oracle-${{ hashFiles('tools/oracle/**') }}
+
+      - name: Load or build the pinned oracle
+        run: |
+          if [ -f /tmp/oracle-image.tar ]; then docker load -i /tmp/oracle-image.tar
+          else docker build --platform linux/amd64 -t gatk-rs-oracle:4.7.0.0 tools/oracle; fi
+
+      - name: Upstream commits since the pins
+        run: |
+          python3 tools/drift/drift.py commits | tee /tmp/commits.txt
+          { echo '### Upstream commits since GATK 4.7.0.0, htsjdk 5.0.0, Picard 3.5.0'; echo '```';
+            cat /tmp/commits.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build the head oracle
+        run: |
+          python3 tools/drift/drift.py jar --state head --out /tmp/head.jar
+          python3 tools/drift/drift.py image --jar /tmp/head.jar --tag gatk-rs-drift:head
+          docker save gatk-rs-oracle:4.7.0.0 gatk-rs-drift:head | gzip -1 > /tmp/oracles.tar.gz
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: oracles
+          path: /tmp/oracles.tar.gz
+          retention-days: 1
+
+      - id: plan
+        # Suites pinned to another image (the Broad's, for R) cannot follow upstream and are left out.
+        env:
+          SUITES: ${{ github.event_name == 'pull_request' && 'readfilters pair-hmm apply-bqsr' || inputs.suites }}
+          ARRAYS: ${{ github.event_name == 'pull_request' && '-' || inputs.arrays }}
+        run: |
+          python3 - <<'EOF' >> "$GITHUB_OUTPUT"
+          import json, os
+          m = json.load(open("tools/conformance/manifest.json"))
+          ids = os.environ["SUITES"].split() or [s["id"] for s in m["suites"] if "oracle" not in s]
+          n = 8
+          shards = [" ".join(ids[i::n]) for i in range(n) if ids[i::n]]
+          arrays = os.environ["ARRAYS"].split() or [
+              "BaseRecalibrator", "ApplyBQSR", "HaplotypeCaller", "Mutect2", "GenotypeGVCFs",
+              "SelectVariants", "VariantFiltration", "FilterMutectCalls"]
+          arrays = [a for a in arrays if a != "-"]
+          print("shards=" + json.dumps(shards))
+          print("arrays=" + json.dumps(arrays))
+          EOF
+
+  replay:
+    name: "replay ${{ matrix.what }}"
+    needs: head
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        what: ${{ fromJSON(needs.head.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: oracles
+          path: /tmp
+      - run: gunzip -c /tmp/oracles.tar.gz | docker load
+      - name: Replay
+        run: |
+          python3 tools/drift/drift.py replay --image gatk-rs-drift:head \
+            --suites "${{ matrix.what }}" --out /tmp/replay.json
+          echo "${{ matrix.what }}" | md5sum | cut -c1-12 > /tmp/id
+      - id: id
+        run: echo "id=$(cat /tmp/id)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: replay-${{ steps.id.outputs.id }}
+          path: /tmp/replay.json
+          retention-days: 7
+
+  arrays:
+    name: "array ${{ matrix.tool }}"
+    needs: head
+    if: needs.head.outputs.arrays != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        tool: ${{ fromJSON(needs.head.outputs.arrays) }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: oracles
+          path: /tmp
+      - run: gunzip -c /tmp/oracles.tar.gz | docker load
+      - name: Replay the array against both oracles
+        run: |
+          python3 tools/drift/drift.py replay --image gatk-rs-drift:head \
+            --arrays "${{ matrix.tool }}" --out /tmp/replay.json
+      - uses: actions/upload-artifact@v7
+        with:
+          name: replay-array-${{ matrix.tool }}
+          path: /tmp/replay.json
+          retention-days: 7
+
+  report:
+    name: Bisect and report
+    needs: [head, replay, arrays]
+    if: always() && needs.head.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    permissions:
+      contents: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+          cache-dependency-path: tools/drift/drift.py
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: replay-*
+          path: /tmp/replay
+      - uses: actions/download-artifact@v8
+        with:
+          name: oracles
+          path: /tmp
+      - run: gunzip -c /tmp/oracles.tar.gz | docker load
+
+      - name: Upstream heads
+        run: python3 tools/drift/drift.py commits > /dev/null
+
+      - name: Keys already in an open issue
+        run: python3 tools/drift/drift.py known > /tmp/known.txt; wc -l < /tmp/known.txt
+
+      - name: Bisect new divergences
+        # A dry run does not bisect: one GATK build per step is the expensive part of the night.
+        if: env.DRY_RUN != 'true'
+        run: |
+          python3 tools/drift/drift.py bisect --results /tmp/replay/*/replay.json \
+            --known /tmp/known.txt --out /tmp/bisect.json
+
+      - name: Open or update issues
+        run: |
+          extra=()
+          [ -f /tmp/bisect.json ] && extra+=(--bisect /tmp/bisect.json)
+          [ "$DRY_RUN" = true ] && extra+=(--dry-run)
+          python3 tools/drift/drift.py report --results /tmp/replay/*/replay.json "${extra[@]}" \
+            | tee /tmp/report.txt
+          { echo '### Upstream drift'; echo '```'; head -c 60000 /tmp/report.txt; echo '```'; } \
+            >> "$GITHUB_STEP_SUMMARY"
