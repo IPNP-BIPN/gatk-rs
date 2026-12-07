@@ -7,7 +7,7 @@ use std::io::Write;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let outcome = gatk_cli::run(&args);
+    let outcome = gatk_cli::remote::run_staged(&args, gatk_cli::run);
     print!("{}", outcome.stdout);
     let _ = std::io::stdout().flush();
     eprint!("{}", outcome.stderr);

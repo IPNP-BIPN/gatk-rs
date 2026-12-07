@@ -12,9 +12,9 @@
 # Pinned toolchain: 1.99 and 1.100 miscompile SplitVcfs in release.
 FROM rust:1.98.0-bookworm AS build
 # picard-rs at a pinned revision; isal-sys builds ISA-L with autotools and nasm.
-# Move it to a revision with Picard's new syntax (picard-rs adopt/new-syntax) once that lands, so
-# that `gatk MarkDuplicates --INPUT x` is read as GATK reads it.
-ARG PICARD_RS_REV=0164bad2b37d20e35fab249334b52b8e42e6af52
+# This revision (picard-rs remote-io/object-store) reads `--INPUT x` as GATK does (picard-rs #544)
+# and stages gs://, s3:// and http(s):// paths; move it to main once that branch is merged.
+ARG PICARD_RS_REV=6c2d32e5c1476e7d034ee8edcf6c9bac129cc94e
 RUN apt-get update -qq \
  && apt-get install -y -qq --no-install-recommends cmake nasm autoconf automake libtool \
  && rm -rf /var/lib/apt/lists/*
@@ -34,6 +34,8 @@ RUN apt-get update -qq \
  && apt-get install -y -qq --no-install-recommends bash ca-certificates procps \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=build /out/ /usr/local/bin/
+# broadinstitute/gatk keeps its launcher at /gatk/gatk, and some WDLs call it by that path.
+RUN mkdir -p /gatk && ln -s /usr/local/bin/gatk /gatk/gatk
 COPY LICENSE NOTICE THIRD-PARTY-NOTICES /usr/share/doc/gatk-rs/
 RUN gatk --version
 CMD ["bash"]

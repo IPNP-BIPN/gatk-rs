@@ -47,6 +47,9 @@ htsjdk-metrics = { git = "https://github.com/IPNP-BIPN/htsjdk-rs", rev = "1e7128
 htsjdk-tribble = { git = "https://github.com/IPNP-BIPN/htsjdk-rs", rev = "1e7128392d2e815dc4a1321d37941243523d3d6b" }
 htsjdk-vcf = { git = "https://github.com/IPNP-BIPN/htsjdk-rs", rev = "1e7128392d2e815dc4a1321d37941243523d3d6b" }
 jmath = { git = "https://github.com/IPNP-BIPN/htsjdk-rs", rev = "1e7128392d2e815dc4a1321d37941243523d3d6b" }
+# gs://, s3:// and http(s):// paths (htsjdk-rs decision 0053). It depends on no other htsjdk-rs crate,
+# so it is taken at its own revision without moving the codecs' pin above.
+htsjdk-nio = { git = "https://github.com/IPNP-BIPN/htsjdk-rs", rev = "aff510b85ab46d722367d642732a40dd737a1382" }
 # GatherBamFiles writes a .md5 beside its output, which is the only digest a ported tool computes
 # for itself. htsjdk-bam already pulls this crate in for the same algorithm.
 md-5 = "0.11.0"

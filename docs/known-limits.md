@@ -39,7 +39,7 @@ There are 107 construction sites over 20 files, and about 45 more reasons reach 
 | unseeded randomness | Mutect2 `--genotype-germline-sites-fraction` below 1; GroundTruthReadsBuilder `--subsampling-ratio` (an unseeded `java.util.Random` has no byte to match) |
 | unmeasured hash order | HashMap order in PathSeqBuildReferenceTaxonomy; HashSet layout in ModelSegments |
 | JVM error text | IOException, native-loader and Spark task-failure messages are not reproduced |
-| remote storage | `gs://`, HDFS, remote GenomicsDB workspaces |
+| remote storage | HDFS and remote GenomicsDB workspaces (`gendb.gs://`). `gs://`, `s3://` and `http(s)://` are read and written ([drop-in.md](drop-in.md)); a read walker's BAM is read by ranges, every other remote input is copied in whole first |
 | GenomicsDBImport | 21 options, among them `--bypass-feature-reader`, `--consolidate`, `--genomicsdb-update-workspace-path`, `--merge-contigs-into-num-partitions` |
 | Python-backed tools | a missing Python package, `--python-script`, gcnvkernel's host-compiled C |
 

@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Runs remote_inputs.wdl under Cromwell's local backend with the port's image and with GATK
+# 4.7.0.0's, then compares the outputs (compare.py). Nothing is pushed anywhere; both images are
+# local.
+#
+#   tools/cromwell-smoke/run.sh CROMWELL_JAR PORT_IMAGE [ORACLE_IMAGE]
+#
+# Needs Java 17 for Cromwell and Docker. ORACLE_IMAGE defaults to tools/oracle's gatk-rs-oracle:4.7.0.0.
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+cromwell="$1"
+port="$2"
+oracle="${3:-gatk-rs-oracle:4.7.0.0}"
+work="$(mktemp -d)"
+cd "$work"
+
+run() {
+  local name="$1" inputs="$2"
+  echo "$inputs" > "$name.inputs.json"
+  java -Dbackend.providers.Local.config.root="$work/$name-executions" \
+    -jar "$cromwell" run "$here/remote_inputs.wdl" \
+    --inputs "$name.inputs.json" --metadata-output "$name.metadata.json" > "$name.log" 2>&1 \
+    || { tail -50 "$name.log"; exit 1; }
+}
+
+run port "{\"RemoteInputs.docker\": \"$port\", \"RemoteInputs.picard\": \"\"}"
+run oracle "{\"RemoteInputs.docker\": \"$oracle\", \"RemoteInputs.gatk\": \"python3 /opt/gatk/gatk\", \"RemoteInputs.picard\": \"python3 /opt/gatk/gatk\"}"
+python3 "$here/compare.py" port.metadata.json oracle.metadata.json
+echo "work directory: $work"

@@ -874,7 +874,7 @@ fn transcode_reads(
         }
         let mut fasta = htsjdk_cram::reader::FastaReference::open(std::path::Path::new(&reference));
         let records = reader.read_all(&mut fasta).map_err(cram_refusal)?;
-        let indexed = htsjdk_bam::sam_files::find_index(path).is_some();
+        let indexed = gatk_engine::reads::find_index(path).is_some();
         (reader.header, records, indexed)
     } else if bytes.is_empty()
         || bytes.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC)
@@ -1028,7 +1028,7 @@ fn read_walker_startup_with(
                 && !start.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC)
                 && !gatk_tools::read_walker_refusal::is_block_compressed(start) =>
         {
-            match std::fs::read(path) {
+            match gatk_engine::reads::read_path(path) {
                 Ok(whole) => transcode_reads(parser, path, &whole)?,
                 Err(_) => None,
             }
@@ -1053,7 +1053,7 @@ fn read_walker_startup_with(
     };
     let reader_refusal = gatk_tools::read_walker_refusal::refusal(
         &input,
-        path.exists(),
+        gatk_engine::reads::path_exists(path),
         path.is_dir(),
         decompressed.as_deref(),
         compressed,
@@ -1093,7 +1093,7 @@ fn read_walker_startup_with(
     // Only a BAM has an index at all: the compressed and plain text branches build a reader that
     // has none, so `indicesAvailable` is false there whatever the command line named.
     let index = if is_binary {
-        named_index.or_else(|| htsjdk_bam::sam_files::find_index(path))
+        named_index.or_else(|| gatk_engine::reads::find_index(path))
     } else {
         None
     };
@@ -1976,7 +1976,7 @@ pub fn print_reads(parser: &Parser) -> Outcome {
         || bytes.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC)
         || gatk_tools::read_walker_refusal::is_block_compressed(&bytes))
     {
-        let whole = std::fs::read(path).map_err(|_| {
+        let whole = gatk_engine::reads::read_path(path).map_err(|_| {
             Thrown::user(gatk_tools::read_walker_refusal::cannot_read(&input, false))
         })?;
         if let Some(transcoded) = transcode_reads(parser, path, &whole)? {
@@ -2000,7 +2000,7 @@ pub fn print_reads(parser: &Parser) -> Outcome {
         gatk_tools::read_walker_refusal::is_block_compressed(&bytes),
     )?;
     let index = if is_binary {
-        named_index.or_else(|| htsjdk_bam::sam_files::find_index(path))
+        named_index.or_else(|| gatk_engine::reads::find_index(path))
     } else {
         None
     };
@@ -2527,7 +2527,7 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
     };
     let named_index = read_index(parser, 1, is_binary, compressed)?;
     let index = if is_binary {
-        named_index.or_else(|| htsjdk_bam::sam_files::find_index(path))
+        named_index.or_else(|| gatk_engine::reads::find_index(path))
     } else {
         None
     };
@@ -16683,12 +16683,12 @@ pub fn variant_annotator(parser: &Parser) -> Outcome {
     let reads = match reads_paths.first() {
         Some(path) => {
             let path = std::path::Path::new(path);
-            let source = match htsjdk_bam::sam_files::find_index(path) {
+            let source = match gatk_engine::reads::find_index(path) {
                 Some(index) => gatk_engine::reads::ReadsDataSource::open(path, &index),
                 None => gatk_engine::reads::ReadsDataSource::open_unindexed(path),
             }
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
-            let indexed = htsjdk_bam::sam_files::find_index(path).is_some();
+            let indexed = gatk_engine::reads::find_index(path).is_some();
             Some((source, indexed))
         }
         None => None,

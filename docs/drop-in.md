@@ -64,19 +64,38 @@ a registry your workspace can pull from.
 
 ## gs:// and other remote paths
 
-The port reads local files only. A `gs://`, `http(s)://` or `hdfs://` path is taken as a local
-path, so the tool fails with a "not found" error (exit 2), and the wording depends on the tool.
+`gs://`, `s3://` and `http(s)://` paths are read and written, through htsjdk-rs's `htsjdk-nio`
+(`object_store`), as GATK reads and writes them through NIO:
 
-On Terra and the Cromwell cloud backends this rarely matters:
-- Cromwell localizes every `File` input to the VM's disk before the command runs.
-- Indexes declared as `File` inputs land beside their files.
+- **Credentials.** Application Default Credentials, in Google's order: `GOOGLE_APPLICATION_CREDENTIALS`,
+  gcloud's ADC file, then the VM's metadata server (what a Terra or Cromwell PAPI VM has). With none
+  of them, requests go unsigned, which reaches public buckets such as
+  `gs://gcp-public-data--broad-references`. S3 takes the usual `AWS_*` variables, or none for a
+  public bucket. `STORAGE_EMULATOR_HOST` points `gs://` at an emulator, as it does for GATK.
+- **GATK's arguments.** `--gcs-project-for-requester-pays` (sent once a bucket answers that it is
+  requester-pays), `--gcs-max-retries` (default 20) and `--cloud-prefetch-buffer` (default 40 MB)
+  act as in GATK, with GATK's own retry back-off and timeouts.
+- **Range reads.** A read walker's `--input` BAM is read through its `.bai`: `-L` fetches the index
+  and the blocks it covers, not the file. The tools that do this are listed in
+  `crates/gatk-cli/src/remote.rs` (`RANGE_READ_TOOLS`), among them PrintReads, CountReads,
+  BaseRecalibrator, CollectReadCounts and GetPileupSummaries.
+- **Other inputs** (VCFs, references, interval lists, CRAMs, any tool's inputs not in that list)
+  are copied into `--tmp-dir` with their index and dictionary files before the tool starts, as
+  Cromwell localizes a `File`. The variant walkers read a whole VCF even when it is local, so
+  this costs them only the copy. A reference FASTA is copied whole, where GATK would read it by
+  ranges.
+- **Outputs.** A remote `-O` (or any argument named `*output*`) is written in `--tmp-dir` and
+  uploaded, with the index or checksum the tool wrote beside it, once the tool succeeds. A tool
+  that fails leaves nothing in the bucket.
+- picard-rs's tools do the same for `INPUT=`/`OUTPUT=`, `--INPUT`/`--OUTPUT` and their kin
+  (`TMP_DIR` is the staging directory).
 
-The cases that remain:
-- a path passed as a WDL `String`, which some tasks do to stream from a bucket;
-- `--gcs-project-for-requester-pays`, which has nothing to act on;
-- a GenomicsDB workspace (`gendb://`) on a bucket. GenomicsDBImport and GenotypeGVCFs read
-  local workspaces only, so write and read the workspace on the task's local disk, as the
-  JointGenotyping WDL already does.
+Not carried: `hdfs://`, and a GenomicsDB workspace on a bucket (`gendb.gs://`). GenomicsDBImport
+and GenotypeGVCFs read and write local workspaces only, so keep the workspace on the task's local
+disk, as the JointGenotyping WDL already does.
+
+`tools/cromwell-smoke/` runs a WDL whose tasks read `gs://` inputs given as `String`s under
+Cromwell's local backend, with the port's image and with GATK 4.7.0.0's, and compares the outputs.
 
 ## What is refused, by tool
 
