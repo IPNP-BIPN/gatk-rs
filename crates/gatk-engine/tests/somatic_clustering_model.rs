@@ -41,9 +41,11 @@ use gatk_engine::somatic_clustering_model::{
 use gatk_engine::tsv_table::java_double_to_string;
 
 fn golden() -> String {
+    // The suite's dump run on arm64 Java 17 (GATK 4.7.0.0 jar): `Math` is fdlibm there, as in the
+    // port on every target (htsjdk-rs decision 0052). The x86-64 golden beside it is unchanged.
     corpus::read_golden(
         &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/data/somatic_clustering_model.txt.gz"),
+            .join("tests/data/somatic_clustering_model.aarch64.txt.gz"),
     )
 }
 

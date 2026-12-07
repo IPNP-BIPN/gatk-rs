@@ -447,8 +447,10 @@ pub fn assign_genotype_likelihoods_full(
             genotypes_for_event(&marginal, &merged.alleles, samples, ploidy, dragen.as_ref())?;
         // `resolveGenotypePriorCalculator`.
         if let Some(dragstr) = &arguments.dragstr {
-            let log10_snp = jmath::math::log10(dragstr.snp_heterozygosity);
-            let log10_indel = jmath::math::log10(dragstr.indel_heterozygosity);
+            let log10_snp =
+                gatk_engine::natural_log_utils::java_math_log10(dragstr.snp_heterozygosity);
+            let log10_indel =
+                gatk_engine::natural_log_utils::java_math_log10(dragstr.indel_heterozygosity);
             let priors = if !dragstr.use_priors {
                 GenotypePriors::assuming_hw(log10_snp, log10_indel)
             } else {
@@ -456,10 +458,12 @@ pub fn assign_genotype_likelihoods_full(
                     None => GenotypePriors::given_het_to_hom_ratio(
                         log10_snp,
                         log10_indel,
-                        jmath::math::log10(gatk_engine::math_utils::java_min(
-                            dragstr.snp_heterozygosity,
-                            dragstr.indel_heterozygosity,
-                        )),
+                        gatk_engine::natural_log_utils::java_math_log10(
+                            gatk_engine::math_utils::java_min(
+                                dragstr.snp_heterozygosity,
+                                dragstr.indel_heterozygosity,
+                            ),
+                        ),
                         f64::from(dragstr.het_hom_ratio),
                     ),
                     Some(strs) => {

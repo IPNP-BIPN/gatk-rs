@@ -212,7 +212,7 @@ const PRIOR_OTHER: usize = 3;
 impl GenotypePriors {
     fn new(snp: (f64, f64), indel: (f64, f64), other: (f64, f64)) -> Self {
         // `LOG10_SNP_NORMALIZATION_CONSTANT`: log10 of the three bases a SNP can turn into.
-        let normalization = jmath::math::log10(3.0);
+        let normalization = gatk_engine::natural_log_utils::java_math_log10(3.0);
         let mut het = [0.0; 4];
         let mut hom = [0.0; 4];
         het[PRIOR_SNP] = snp.0 - normalization;
@@ -247,7 +247,7 @@ impl GenotypePriors {
         log10_other_het: f64,
         het_hom_ratio: f64,
     ) -> Self {
-        let log10_ratio = jmath::math::log10(het_hom_ratio);
+        let log10_ratio = gatk_engine::natural_log_utils::java_math_log10(het_hom_ratio);
         GenotypePriors::new(
             (log10_snp_het, log10_snp_het - log10_ratio),
             (log10_indel_het, log10_indel_het - log10_ratio),
@@ -336,9 +336,13 @@ fn format_gp(value: f64) -> String {
 /// `MathUtils.log10SumLog10(a, b)`, the two-argument form.
 fn log10_sum_log10_two(a: f64, b: f64) -> f64 {
     if a > b {
-        a + jmath::math::log10(1.0 + gatk_engine::math_utils::pow10(b - a))
+        a + gatk_engine::natural_log_utils::java_math_log10(
+            1.0 + gatk_engine::math_utils::pow10(b - a),
+        )
     } else {
-        b + jmath::math::log10(1.0 + gatk_engine::math_utils::pow10(a - b))
+        b + gatk_engine::natural_log_utils::java_math_log10(
+            1.0 + gatk_engine::math_utils::pow10(a - b),
+        )
     }
 }
 
@@ -346,11 +350,11 @@ fn log10_sum_log10_two(a: f64, b: f64) -> f64 {
 fn log10_sum_log10_three(a: f64, b: f64, c: f64) -> f64 {
     use gatk_engine::math_utils::pow10;
     if a >= b && a >= c {
-        a + jmath::math::log10(1.0 + pow10(b - a) + pow10(c - a))
+        a + gatk_engine::natural_log_utils::java_math_log10(1.0 + pow10(b - a) + pow10(c - a))
     } else if b >= c {
-        b + jmath::math::log10(1.0 + pow10(a - b) + pow10(c - b))
+        b + gatk_engine::natural_log_utils::java_math_log10(1.0 + pow10(a - b) + pow10(c - b))
     } else {
-        c + jmath::math::log10(1.0 + pow10(a - c) + pow10(b - c))
+        c + gatk_engine::natural_log_utils::java_math_log10(1.0 + pow10(a - c) + pow10(b - c))
     }
 }
 
@@ -375,7 +379,7 @@ fn log10sum_log10(values: &[f64], start: usize, finish: usize) -> f64 {
             sum += gatk_engine::math_utils::pow10(value - max_value);
         }
     }
-    max_value + jmath::math::log10(1.0 + sum)
+    max_value + gatk_engine::natural_log_utils::java_math_log10(1.0 + sum)
 }
 
 /// `GATKVariantContextUtils.getGQLog10FromPosteriors`.

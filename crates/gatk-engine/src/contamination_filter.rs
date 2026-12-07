@@ -185,7 +185,7 @@ pub fn contamination_error_probabilities<T>(
             } else {
                 single_contaminant.max(many_contaminant)
             };
-            let log_contaminant_likelihood = jmath::math::log(larger);
+            let log_contaminant_likelihood = crate::natural_log_utils::java_math_log(larger);
             log_odds.push(log_somatic_likelihood[index] - log_contaminant_likelihood);
         }
 

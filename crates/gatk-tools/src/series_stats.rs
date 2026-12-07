@@ -179,7 +179,7 @@ impl SeriesStats {
         let mean = self.mean();
         let mut sum = 0.0;
         for (key, size) in &self.bins {
-            sum += (key.0 - mean).powi(2) * *size as f64;
+            sum += gatk_engine::math_utils::java_math_pow(key.0 - mean, 2.0) * *size as f64;
         }
         (sum / self.count as f64).sqrt()
     }

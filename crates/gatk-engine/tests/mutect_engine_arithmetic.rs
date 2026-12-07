@@ -27,9 +27,11 @@ use gatk_engine::mutect_engine::{
 use gatk_engine::tsv_table::java_double_to_string;
 
 fn golden() -> String {
+    // The suite's dump run on arm64 Java 17 (GATK 4.7.0.0 jar): `Math` is fdlibm there, as in the
+    // port on every target (htsjdk-rs decision 0052). The x86-64 golden beside it is unchanged.
     corpus::read_golden(
         &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/data/mutect_engine_arithmetic.txt.gz"),
+            .join("tests/data/mutect_engine_arithmetic.aarch64.txt.gz"),
     )
 }
 
@@ -100,15 +102,8 @@ fn every_posterior_matches_the_golden() {
     }
     assert_eq!(compared, 48);
     assert_eq!(answers.len() + refusals.len(), 48);
-    // Built on the host `exp` every input of the grid is bit-identical; fdlibm missed "100.0,-1.0"
-    // by an ulp (docs/numeric-functions-a-ported-call-site-reaches.md).
-    // The golden is x86-64 Java's. On aarch64 `Math.exp` is fdlibm, which the port matches there
-    // exactly, and it differs from the x86-64 intrinsic on this input (measured with arm64 Java 17).
-    let expected: &[&str] = if cfg!(target_arch = "aarch64") {
-        &["100.0,-1.0"]
-    } else {
-        &[]
-    };
+    // Against arm64 Java every input is bit-identical; the x86-64 golden differs at "100.0,-1.0".
+    let expected: &[&str] = &[];
     assert_eq!(within_one_ulp, expected);
 }
 

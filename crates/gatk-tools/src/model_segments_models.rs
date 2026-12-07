@@ -199,9 +199,9 @@ fn normal_term(quantity: f64, mean: f64, variance: f64) -> f64 {
 /// `NaturalLogUtils.logSumLog`, with `Math.log` and `FastMath.exp`.
 fn log_sum_log(a: f64, b: f64) -> f64 {
     if a > b {
-        a + jmath::math::log(1.0 + jmath::fast_math::exp(b - a))
+        a + gatk_engine::natural_log_utils::java_math_log(1.0 + jmath::fast_math::exp(b - a))
     } else {
-        b + jmath::math::log(1.0 + jmath::fast_math::exp(a - b))
+        b + gatk_engine::natural_log_utils::java_math_log(1.0 + jmath::fast_math::exp(a - b))
     }
 }
 
@@ -262,7 +262,8 @@ impl CopyRatioModeller {
             .map(|s| commons_mean(&data.segment(s).iter().map(|p| p.0).collect::<Vec<f64>>()))
             .map(|m| java_max(LOG2_COPY_RATIO_MIN, java_min(LOG2_COPY_RATIO_MAX, m)))
             .collect();
-        let outlier_uniform_log_likelihood = -jmath::math::log(data_range);
+        let outlier_uniform_log_likelihood =
+            -gatk_engine::natural_log_utils::java_math_log(data_range);
 
         let mut state = CopyRatioState {
             variance: variance_estimate,
@@ -352,8 +353,9 @@ impl CopyRatioModeller {
 
             // Outlier indicators.
             let outlier_log_probability =
-                jmath::math::log(state.outlier_probability) + outlier_uniform_log_likelihood;
-            let prefactor = jmath::math::log(
+                gatk_engine::natural_log_utils::java_math_log(state.outlier_probability)
+                    + outlier_uniform_log_likelihood;
+            let prefactor = gatk_engine::natural_log_utils::java_math_log(
                 (1.0 - state.outlier_probability)
                     / (2.0 * std::f64::consts::PI * state.variance).sqrt(),
             );
@@ -444,7 +446,7 @@ const AF_EPSILON: f64 = 1e-10;
 
 /// `AlleleFractionLikelihoods.log`: `Math.log` clamped below at `EPSILON`.
 fn af_log(x: f64) -> f64 {
-    jmath::math::log(java_max(AF_EPSILON, x))
+    gatk_engine::natural_log_utils::java_math_log(java_max(AF_EPSILON, x))
 }
 
 fn bias_posterior_mode(alpha: f64, beta: f64, f: f64, a: i32, r: i32) -> f64 {
@@ -506,7 +508,8 @@ fn het_log_likelihood(parameters: &GlobalParameters, minor_fraction: f64, het: &
         log_not_pi + logc_ref + jmath::gamma::log_gamma(rho_ref) - rho_ref * af_log(tau_ref);
 
     let binomial = binomial_coefficient_log(n, a);
-    let outlier = log_pi - jmath::math::log(f64::from(a + r + 1)) - binomial;
+    let outlier =
+        log_pi - gatk_engine::natural_log_utils::java_math_log(f64::from(a + r + 1)) - binomial;
     log_sum_exp(&[alt_minor, ref_minor, outlier])
 }
 
@@ -558,14 +561,14 @@ fn log_sum_exp(values: &[f64]) -> f64 {
         if index == max_index || *value == f64::NEG_INFINITY {
             continue;
         }
-        sum += (value - max_value).exp();
+        sum += gatk_engine::natural_log_utils::java_math_exp(value - max_value);
     }
     if sum.is_nan() || sum == f64::INFINITY {
         return f64::NAN;
     }
     max_value
         + if sum != 1.0 {
-            jmath::math::log(sum)
+            gatk_engine::natural_log_utils::java_math_log(sum)
         } else {
             0.0
         }

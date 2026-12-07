@@ -429,8 +429,8 @@ fn bqd_for_strand(
         if forwards { "1" } else { "2" },
         java_double_to_string(homopolymer_adjustment)
     ));
-    let log10_error = jmath::math::log10(BQD_FIXED_ERROR_RATE);
-    let log10_non_error = jmath::math::log10(1.0 - BQD_FIXED_ERROR_RATE);
+    let log10_error = crate::natural_log_utils::java_math_log10(BQD_FIXED_ERROR_RATE);
+    let log10_non_error = crate::natural_log_utils::java_math_log10(1.0 - BQD_FIXED_ERROR_RATE);
     let size = reads.len();
     let mut error_allele = vec![0.0; size + 1];
     let mut mean_quality = vec![0.0; size + 1];
@@ -517,7 +517,7 @@ fn frd_likelihoods(
     let mut output = vec![f64::NEG_INFINITY; count];
     let ref_length = java_length(&alleles[0]);
     let depth = likelihoods.first().map_or(0, Vec::len) as i32;
-    let log10_one_half = jmath::math::log10(0.5);
+    let log10_one_half = crate::natural_log_utils::java_math_log10(0.5);
     for foreign in 0..alleles.len() {
         let is_indel = java_length(&alleles[foreign]) != ref_length;
         let prior = if foreign == 0 {
@@ -664,8 +664,8 @@ fn frd_for_strand(
             }
         }
         let foreign_fraction = java_min(ratio / denominator, 0.5);
-        let log10_foreign = jmath::math::log10(foreign_fraction);
-        let log10_not_foreign = jmath::math::log10(1.0 - foreign_fraction);
+        let log10_foreign = crate::natural_log_utils::java_math_log10(foreign_fraction);
+        let log10_not_foreign = crate::natural_log_utils::java_math_log10(1.0 - foreign_fraction);
         let mut cumulative = 0.0;
         for container in reads {
             let Some(read) = container.index else {
