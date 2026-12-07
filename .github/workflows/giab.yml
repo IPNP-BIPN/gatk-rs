@@ -6,14 +6,15 @@ name: GIAB concordance
 # recall and F1 per variant type for each side and says whether the VCFs are identical once
 # decompressed. Free runners only. Results go to docs/broad-criteria.md with this run's link.
 #
-# Hours of runner time, so not on every PR: nightly on main, by hand, and on a PR labelled full-ci.
+# Hours of runner time, so not on every PR: nightly on main, by hand, and when a PR is labelled
+# full-ci (the labelling starts one run; pushes after it do not start another).
 
 on:
   workflow_dispatch:
   schedule:
     - cron: "41 2 * * *"
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
+    types: [labeled]
 
 concurrency:
   group: giab-${{ github.ref }}
@@ -25,7 +26,7 @@ env:
 jobs:
   data:
     name: HG002 chr20, from GIAB and NCBI, pinned by sha256
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
+    if: github.event_name != 'pull_request' || github.event.label.name == 'full-ci'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -51,7 +52,7 @@ jobs:
 
   image:
     name: The oracle image
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
+    if: github.event_name != 'pull_request' || github.event.label.name == 'full-ci'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -81,7 +82,7 @@ jobs:
 
   port:
     name: The port binary
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
+    if: github.event_name != 'pull_request' || github.event.label.name == 'full-ci'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
