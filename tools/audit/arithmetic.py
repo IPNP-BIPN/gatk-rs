@@ -102,7 +102,16 @@ ALLOWED_PROFILES = {"dist": {"inherits": "release", "lto": "fat", "codegen-units
 # One line each, by path and text, so a second call site is still a violation.
 FUSED_IN_REFERENCE = {
     ("crates/gatk-tools/src/create_read_count_panel_of_normals.rs", "a.mul_add(b, c)"),
+    # GKL's AVX-512 PairHMM kernel, which gcc compiled with vfmadd: `Real::fused`, used by that
+    # variant only, and the FMA target feature that lets it be one instruction.
+    ("crates/gatk-engine/src/pairhmm_gkl/mod.rs", "self.mul_add(b, c)"),
+    ("crates/gatk-engine/src/pairhmm_gkl/mod.rs", '#[target_feature(enable = "avx2,fma")]'),
+    ("crates/gatk-engine/src/pairhmm_gkl/mod.rs", '&& std::arch::is_x86_feature_detected!("fma")'),
 }
+
+# Whole files that transcribe a reference which itself fuses throughout: glibc 2.35's FMA `logf`
+# and `log`, which GKL's `log10f` and `log10` reach on every FMA host.
+FUSED_REFERENCE_FILES = {"crates/gatk-engine/src/pairhmm_gkl/glibc.rs"}
 
 FORBIDDEN_CONFIG = {
     r"rustflags|RUSTFLAGS": "compiler flags are not part of the measured build",
@@ -158,6 +167,8 @@ def scan(
         for pattern, reason in rules.items():
             if re.search(pattern, line):
                 if (str(path.relative_to(root)), line.strip()) in FUSED_IN_REFERENCE:
+                    continue
+                if str(path.relative_to(root)) in FUSED_REFERENCE_FILES and "fuse" in reason:
                     continue
                 found.append(f"{path.relative_to(root)}:{number}: {line.strip()}\n    -> {reason}")
     return found
