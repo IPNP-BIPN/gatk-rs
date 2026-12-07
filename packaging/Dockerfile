@@ -22,6 +22,8 @@ WORKDIR /src/gatk-rs
 COPY . .
 RUN cargo build --profile dist --locked -p gatk-cli \
  && install -D target/dist/gatk /out/gatk
+# --build-arg CARGO_BUILD_JOBS=4 where 121 fat-LTO links at once run out of memory (8 GB Docker).
+ARG CARGO_BUILD_JOBS
 RUN git clone -q https://github.com/IPNP-BIPN/picard-rs /src/picard-rs \
  && cd /src/picard-rs && git checkout -q "$PICARD_RS_REV" \
  && cargo build --profile dist --locked \

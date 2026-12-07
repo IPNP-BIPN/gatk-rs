@@ -5,7 +5,7 @@ version 1.0
 #
 #   PrintReads      a 5 GB BAM queried through its .bai for one 100 kb region
 #   SelectVariants  a bgzipped VCF with its .tbi
-#   VcfToIntervalList  a Picard tool on the same VCF
+#   IntervalListTools  a Picard tool, whose INPUT is a PicardHtsPath that GATK reads through NIO
 #
 # run.sh runs this workflow twice under Cromwell's local backend, once with the port's image and
 # once with GATK 4.7.0.0's, and compares the outputs' decompressed content.
@@ -20,16 +20,17 @@ workflow RemoteInputs {
     String bam = "gs://gatk-test-data/wgs_bam/NA12878_24RG_hg38/NA12878_24RG_small.hg38.bam"
     String vcf = "gs://gcp-public-data--broad-references/hg38/v0/Homo_sapiens_assembly38.known_indels.vcf.gz"
     String interval = "chr20:10000000-10100000"
+    String interval_list = "gs://gcp-public-data--broad-references/hg38/v0/wgs_calling_regions.hg38.interval_list"
   }
 
   call PrintReads { input: docker = docker, gatk = gatk, bam = bam, interval = interval }
   call SelectVariants { input: docker = docker, gatk = gatk, vcf = vcf, interval = interval }
-  call VcfToIntervalList { input: docker = docker, picard = picard, vcf = vcf }
+  call IntervalListTools { input: docker = docker, picard = picard, interval_list = interval_list }
 
   output {
     File reads = PrintReads.out
     File variants = SelectVariants.out
-    File intervals = VcfToIntervalList.out
+    File intervals = IntervalListTools.out
   }
 }
 
@@ -63,16 +64,16 @@ task SelectVariants {
   output { File out = "variants.vcf.gz" }
 }
 
-task VcfToIntervalList {
+task IntervalListTools {
   input {
     String docker
     String picard
-    String vcf
+    String interval_list
   }
   command <<<
     set -euo pipefail
-    ~{picard} VcfToIntervalList --INPUT ~{vcf} --OUTPUT sites.interval_list
+    ~{picard} IntervalListTools --INPUT ~{interval_list} --UNIQUE true --OUTPUT unique.interval_list
   >>>
   runtime { docker: docker }
-  output { File out = "sites.interval_list" }
+  output { File out = "unique.interval_list" }
 }
