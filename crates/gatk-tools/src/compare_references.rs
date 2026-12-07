@@ -378,20 +378,36 @@ pub fn write_table(table: &Table) -> String {
     out
 }
 
+
+/// `TableRow` as a `HashSet` element: `Objects.hash(md5)`, which is `31 + md5.hashCode()`.
+#[derive(Clone, PartialEq)]
+struct ByMd5<'a>(&'a Row);
+
+impl gatk_engine::java_hash::JavaHashCode for ByMd5<'_> {
+    fn java_hash_code(&self) -> i32 {
+        31i32.wrapping_add(gatk_engine::java_hash::string_hash_code(&self.0.md5))
+    }
+}
+
+/// `tableBySequenceName.get(name)`, a `HashSet<TableRow>`, in its iteration order. The rows go in
+/// reference by reference, as `buildTable` meets the name in each dictionary.
+fn by_name<'a>(table: &'a Table, name: &str) -> Vec<&'a Row> {
+    let mut set = gatk_engine::java_hash::JavaHashMap::new();
+    let references = table.rows.first().map_or(0, |row| row.cells.len());
+    for index in 0..references {
+        if let Some(row) = table.rows.iter().find(|row| row.cells[index].as_deref() == Some(name)) {
+            set.insert(ByMd5(row), ());
+        }
+    }
+    set.keys().map(|key| key.0).collect()
+}
+
 /// `writeTableBySequenceName`, which is `--display-sequences-by-name`.
 ///
 /// The names come out in the order the table met them, which is `tableBySequenceName`'s: a
 /// `LinkedHashMap`, so insertion order, and the insertion runs reference by reference and, inside
 /// one reference, in the dictionary's own order. What is under each name is a `HashSet<TableRow>`,
-/// and there this port stops short of the reference: `TableRow.hashCode` is `Objects.hash(md5)`,
-/// so the set's iteration order is a `java.util.HashSet`'s over a hash this repository has not
-/// measured. A name that reaches more than one row is therefore printed here in the TABLE's row
-/// order, which is the reference's answer only when the set holds one row.
-///
-/// That case is the whole of `--only-display-differing-sequences`, which prints exactly the names
-/// with more than one row, so the flag's `true` value is where the gap lives. It is declared
-/// rather than guessed: no row of this tool's covering array reaches it, because the corpus's two
-/// references share no sequence name.
+/// iterated in [`by_name`]'s order: `TableRow.hashCode` is `Objects.hash(md5)`.
 pub fn write_by_sequence_name(
     table: &Table,
     references: &[Reference],
@@ -400,15 +416,7 @@ pub fn write_by_sequence_name(
     let mut out = String::from("*********************************************************\n");
     out.push_str("Name \tMD5 \tReference\n");
     for name in sequence_names(references) {
-        let rows: Vec<&Row> = table
-            .rows
-            .iter()
-            .filter(|row| {
-                row.cells
-                    .iter()
-                    .any(|cell| cell.as_deref() == Some(name.as_str()))
-            })
-            .collect();
+        let rows = by_name(table, &name);
         if only_differing && rows.len() <= 1 {
             continue;
         }
@@ -438,15 +446,7 @@ pub fn snp_candidates(table: &Table, references: &[Reference]) -> Vec<(String, i
     // `getAllSequenceNames`, so the candidates come out in the order the reference writes them.
     for name in sequence_names(references) {
         // `queryBySequenceName`: every row some reference names this sequence in.
-        let rows: Vec<&Row> = table
-            .rows
-            .iter()
-            .filter(|row| {
-                row.cells
-                    .iter()
-                    .any(|cell| cell.as_deref() == Some(name.as_str()))
-            })
-            .collect();
+        let rows = by_name(table, &name);
         // `rows.size() == 2`: the name under two MD5s, one per reference. A slice pattern
         // `[first, second]` matches a list of exactly two and names both. Unequal lengths are
         // the reference's `logger.warn` and `continue`.

@@ -1983,9 +1983,14 @@ fn open_feature_input(input: &str) -> Result<(gatk_tools::feature_codec::Codec, 
         Ok(_) => {}
     }
     let bytes = std::fs::read(&input).map_err(|_| unreadable("It doesn't exist."))?;
-    // Codec discovery reads the file's first bytes, so an empty file has no codec either.
-    let codec = gatk_tools::feature_codec::codec_for(&input)
-        .filter(|_| !bytes.is_empty())
+    // Codec discovery reads the file's first bytes, so an empty file has no codec either. A BCF is
+    // decoded by BCF2Codec into the same VariantContexts, read below as the text VCFWriter writes.
+    let codec = (if crate::bcf::is_bcf(&input) {
+        Some(gatk_tools::feature_codec::Codec::Vcf)
+    } else {
+        gatk_tools::feature_codec::codec_for(&input)
+    })
+    .filter(|_| !bytes.is_empty())
         .ok_or_else(|| {
             Thrown::user(
                 index_feature_file::Refusal::NoSuitableCodecs {
@@ -13636,8 +13641,15 @@ pub fn compare_references(parser: &Parser) -> Outcome {
     // as it is on a tool that traverses.
     let dictionary = reference_dictionary(parser)?.unwrap_or_else(SamHeader::default);
     let master = master_dictionary(parser)?;
-    let best = master.unwrap_or(dictionary);
-    let _ = interval_arguments(parser, &best)?;
+    let _ = interval_arguments(parser, master.as_ref().unwrap_or(&dictionary))?;
+    // `validateSequenceDictionaries`, after the intervals: the master against the reference.
+    // shortcut: an `--input`'s dictionary is not checked against the master first; upgrade if a
+    // row ever gives this tool reads that disagree with `--sequence-dictionary`.
+    if let Some(master) = &master {
+        if !flag(parser, "disable-sequence-dictionary-validation") {
+            validate_against_master(master, "reference", &dictionary.sequences)?;
+        }
+    }
 
     // The enums arrive as their constant names, and `scalar` is what reads one: `argument` reads
     // the `Tagged` and `Str` values a path or a string argument holds, and an enum is neither.
