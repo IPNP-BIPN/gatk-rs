@@ -383,7 +383,7 @@ def scale_command(step, side, port, threads):
     return f"/work/port-binary/{Path(port).name} {step['name']} {args}"
 
 
-def time_step(step, options):
+def time_step(step, options, budget=None):
     """Both sides of one step in the pinned container, under the memory limit, kept on disk."""
     results = Path(options.results).resolve()
     missing = [n for n in step["needs"] if not any((results / n / "oracle").glob("*"))]
@@ -396,6 +396,8 @@ def time_step(step, options):
     spec = {
         "scale": True,
         "reps": 0,
+        "runs": options.scale_runs,
+        "budget": budget,
         "timeout": options.timeout or step.get("timeout", 10800),
         "out": {side: f"/work/result/{side}" for side in ("oracle", "port")},
         "warm": [f"/work/in/{n}/{f.name}" for n in step["needs"] for f in (results / n / "oracle").iterdir()
@@ -510,16 +512,29 @@ def scale(options):
                                  cwd=REPO).stdout.strip(),
         "steps": {},
     }
-    for step in scale_steps(options.step):
+    steps = scale_steps(options.step)
+    started = time.perf_counter()
+    for index, step in enumerate(steps):
         name = step["name"]
         print(f"{name}: running", flush=True)
-        raw, reason = time_step(step, options)
+        # The job's remaining time shared among the steps still to run, which caps the repeats.
+        budget = None
+        if options.job_budget:
+            budget = max(0.0, (options.job_budget - (time.perf_counter() - started)) / (len(steps) - index))
+        raw, reason = time_step(step, options, budget)
         if raw is None:
             document["steps"][name] = {"reason": reason}
             print(f"{name}: not measured, {reason}", flush=True)
             continue
         here = results / name
-        entry = {"oracle": raw["cold"]["oracle"][0], "port": raw["cold"]["port"][0], "host": raw["host"]}
+        # The run of median wall time stands for each side, or the failed one if any failed (no
+        # repeat follows a failure); every run is kept for its spread.
+        entry = {side: next((r for r in raw["cold"][side] if r["exit"] != 0),
+                            sorted(raw["cold"][side], key=lambda r: r["wall"])[(len(raw["cold"][side]) - 1) // 2])
+                 for side in ("oracle", "port")}
+        entry["host"] = raw["host"]
+        entry["runs"] = {side: [{k: r[k] for k in ("wall", "cpu", "rss_kib", "exit")} for r in raw["cold"][side]]
+                         for side in ("oracle", "port")}
         for side, run in (("oracle", entry["oracle"]), ("port", entry["port"])):
             if run["exit"] != 0:
                 run["log_tail"] = log_tail(here / f"{side}.log")
@@ -563,6 +578,11 @@ def scale_row(name, entry):
             value = f"{run[key] / 1048576:.2f} GiB"
         else:
             value = f"{run[key]:.0f} s"
+        side = "oracle" if run is o else "port"
+        spread = [r[key] for r in entry.get("runs", {}).get(side, [])]
+        if len(spread) > 1:
+            scale = 1048576 if key == "rss_kib" else 1
+            value += f" (n={len(spread)}, {min(spread) / scale:.{2 if scale > 1 else 0}f}–{max(spread) / scale:.{2 if scale > 1 else 0}f})"
         return f"{value}{' (' + state + ')' if state and key == 'wall' else ''}"
 
     ratio_wall = p["wall"] / o["wall"] if o["wall"] and not side_state(o) and not side_state(p) else None
@@ -646,6 +666,9 @@ def main(argv):
     parser.add_argument("--memory", default="14g", help="with --scale: the container's memory limit")
     parser.add_argument("--keep-port-output", action="store_true", help="with --scale: keep the port's files")
     parser.add_argument("--platform", help="with --scale: the container platform (default linux/amd64)")
+    parser.add_argument("--scale-runs", type=int, default=1, help="with --scale: runs per side per step")
+    parser.add_argument("--job-budget", type=float,
+                        help="with --scale: seconds the whole job may take; repeats stop to fit it")
     parser.add_argument("--across", nargs="+", help="scale measurements from other CPUs: do the bytes agree?")
     options = parser.parse_args(argv)
 

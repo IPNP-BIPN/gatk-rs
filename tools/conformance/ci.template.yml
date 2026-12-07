@@ -626,8 +626,9 @@ jobs:
     # V.6. The arrays cover pairs of argument values; this measures which of the reference's
     # branches those pairs reach, mutates one argument at a time to reach more, and replays every
     # case it keeps against the port. The number goes to tools/fuzz/measured.json, frozen from this
-    # job's artefacts like every other measurement; a divergence is evidence for a finding, not a
-    # red build, so the job fails only when the harness cannot fuzz anything at all.
+    # job's artefacts like every other measurement. A divergence fails the shard after its findings
+    # are written, as does a shard that cannot fuzz anything at all; the budget is a fixed number
+    # of iterations, and the probes reached are what measured.json reports.
     needs: oracle-image
     runs-on: ubuntu-latest
     strategy:
@@ -680,6 +681,44 @@ jobs:
         with:
           name: fuzz-findings-${{ matrix.shard }}
           path: tools/fuzz/findings/
+          if-no-files-found: ignore
+
+  limit-proofs:
+    name: The known limits, re-proven on native x86-64
+    # Each limit in tools/reports/limits.json that lifts a suite's comparison rule rests on a proof
+    # that the reference does not reproduce itself there. Some of those proofs were measured under
+    # emulation on an arm64 laptop; this re-measures them on the runner: every suite concerned runs
+    # twice, and must differ with the rules off and agree with them on. On main and on demand only.
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    needs: oracle-image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/cache/restore@v6
+        with:
+          path: /tmp/oracle-image.tar
+          key: gatk-rs-oracle-${{ hashFiles('tools/oracle/**') }}
+
+      - name: Load the oracle image
+        run: |
+          if [ -f /tmp/oracle-image.tar ]; then
+            docker load -i /tmp/oracle-image.tar
+          else
+            docker build --platform linux/amd64 -t gatk-rs-oracle:4.7.0.0 tools/oracle
+          fi
+
+      - name: Run each limit's suites twice
+        run: |
+          lscpu | grep -E 'Model name|Architecture'
+          python3 tools/reports/prove_limits.py --out limit-proofs.json
+
+      - name: Publish the proofs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: limit-proofs
+          path: limit-proofs.json
           if-no-files-found: ignore
 
   nvscorevariants:
@@ -906,6 +945,14 @@ jobs:
         # What each tool's state rests on, counted from the goldens and measurements committed
         # here, so a freeze that does not regenerate it fails.
         run: python3 tools/reports/generate.py --check
+
+      - name: The covering array's masks are the declared ones
+        # tools/coverage/run_array.py rewrites an output only through a rule it declares, so the
+        # set of masks a tool's 100% is judged against stays closed.
+        run: python3 tools/coverage/check_normalisations.py
+
+      - name: ROADMAP.md's counts are generated, not written
+        run: python3 tools/reports/roadmap_counts.py --check
 
   coverage:
     name: Covering arrays cover what they claim

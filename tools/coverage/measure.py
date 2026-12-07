@@ -41,6 +41,7 @@ MEASURED = REPO / "tools" / "coverage" / "measured.json"
 SUMMARY = re.compile(
     r"tool=(?P<tool>\S+) t=(?P<t>\d+) rows=(?P<rows>\d+) rejected=(?P<rejected>\d+) "
     r"distinct_outputs=(?P<distinct>\d+) matched=(?P<matched>\d+) share=(?P<share>[\d.]+)"
+    r"(?: normalised=(?P<normalised>\S+))?"
 )
 
 COMMENT = [
@@ -134,15 +135,28 @@ def main(argv):
             "matched": int(match["matched"]),
             "t": int(match["t"]),
             "share": float(match["share"]),
+            # The declared rewrites (run_array.NORMALISATIONS) that changed something on this run.
+            "normalised": [] if match["normalised"] in (None, "none") else match["normalised"].split(","),
         }
 
     if options.fragment:
         Path(options.fragment).write_text(json.dumps({"t": options.t, "tools": tools}, indent=2) + "\n")
         print(f"wrote {options.fragment}: {len(tools)} tools")
-        return 0
+        return gate(tools)
     write(options.t, tools)
     print(f"wrote {MEASURED.relative_to(REPO)}: {len(tools)} tools at t={options.t}")
-    return 0
+    return gate(tools)
+
+
+def gate(tools):
+    """Non-zero when any tool measured here has a row the port did not answer as the reference did.
+
+    Written after the measurement, so the artefact still carries the numbers a red build is read from.
+    """
+    below = sorted(f"{name} {v['matched']}/{v['rows']}" for name, v in tools.items() if v["matched"] != v["rows"])
+    for line in below:
+        print(f"::error::covering array below 1.000: {line}")
+    return 1 if below else 0
 
 
 def section(t):

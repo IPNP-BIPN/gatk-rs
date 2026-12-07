@@ -135,19 +135,27 @@ def main(spec_path):
     reps, timeout = spec["reps"], spec["timeout"]
     runs = {"oracle": [], "port": []}
     if spec.get("scale"):
-        # One run per side at scale, each into its own kept directory; the inputs are read once
-        # first so neither side pays the page cache for the other.
+        # `runs` runs per side at scale, alternating which side goes first, each side into its own
+        # kept directory (the last run's output stays); the inputs are read once first so neither
+        # side pays the page cache for the other. A further pair starts only if, at the pace so
+        # far, it ends within `budget` seconds, and never after a run that failed.
         for path in spec.get("warm", []):
             subprocess.run(["cat", path], stdout=subprocess.DEVNULL, check=False)
-        for side in ("oracle", "port"):
-            # Both sides write to the same path, /work/out, which points at the side's own kept
-            # directory: an output records the path it was written to (a BAM's @PG CL).
-            out = Path(spec["out"][side])
-            out.mkdir(parents=True, exist_ok=True)
-            if OUT.is_symlink() or OUT.exists():
-                OUT.unlink() if OUT.is_symlink() else shutil.rmtree(OUT)
-            OUT.symlink_to(out)
-            runs[side].append(run(spec[side], timeout, out, out.with_name(f"{side}.log")))
+        started, budget = time.perf_counter(), spec.get("budget")
+        for rep in range(spec.get("runs", 1)):
+            spent = time.perf_counter() - started
+            if rep and (any(r["exit"] != 0 for side in runs.values() for r in side)
+                        or budget and spent / rep * (rep + 1) > budget):
+                break
+            for side in ("oracle", "port") if rep % 2 == 0 else ("port", "oracle"):
+                # Both sides write to the same path, /work/out, which points at the side's own kept
+                # directory: an output records the path it was written to (a BAM's @PG CL).
+                out = Path(spec["out"][side])
+                out.mkdir(parents=True, exist_ok=True)
+                if OUT.is_symlink() or OUT.exists():
+                    OUT.unlink() if OUT.is_symlink() else shutil.rmtree(OUT)
+                OUT.symlink_to(out)
+                runs[side].append(run(spec[side], timeout, out, out.with_name(f"{side}.log")))
         reps = -1
     for rep in range(reps + 1):
         order = ("oracle", "port") if rep % 2 == 0 else ("port", "oracle")
