@@ -3,6 +3,7 @@ import org.broadinstitute.barclay.argparser.CommandLineProgramProperties;
 import org.broadinstitute.hellbender.engine.GATKTool;
 import org.broadinstitute.hellbender.engine.filters.ReadFilter;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.util.*;
 
@@ -15,7 +16,8 @@ import java.util.*;
  *
  *     <tool>\t<filter>,<filter>,...
  *
- * A tool whose constructor or getDefaultReadFilters() throws prints ERROR and the class thrown.
+ * A tool whose constructor throws is allocated without it, as {@link #instance} says. A tool whose
+ * getDefaultReadFilters() still throws prints ERROR and the class thrown.
  * Spark tools are no GATKTool and are not listed.
  *
  * Usage: DefaultReadFiltersDump
@@ -30,7 +32,7 @@ public class DefaultReadFiltersDump {
                     || c.getAnnotation(CommandLineProgramProperties.class) == null) continue;
             String name = c.getSimpleName();
             try {
-                GATKTool tool = (GATKTool) c.getDeclaredConstructor().newInstance();
+                GATKTool tool = instance(c);
                 List<ReadFilter> filters = tool.getDefaultReadFilters();
                 StringJoiner j = new StringJoiner(",");
                 for (ReadFilter f : filters) j.add(f.getClass().getSimpleName());
@@ -41,5 +43,23 @@ public class DefaultReadFiltersDump {
             }
         }
         out.forEach((k, v) -> System.out.println(k + "\t" + v));
+    }
+
+    /**
+     * The tool, built by its no-argument constructor; if that throws, allocated without running it.
+     * ExamplePostTraversalPythonExecutor and ExampleStreamingPythonExecutor build a
+     * PythonScriptExecutor in a field initializer, which throws CannotExecuteScript where no
+     * `python` is on the PATH, as in the oracle image. Their default read filters are their
+     * walker's and read no field, so this measures the method rather than the host.
+     */
+    static GATKTool instance(Class<?> c) throws Exception {
+        try {
+            return (GATKTool) c.getDeclaredConstructor().newInstance();
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            Field f = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe");
+            f.setAccessible(true);
+            Object unsafe = f.get(null);
+            return (GATKTool) unsafe.getClass().getMethod("allocateInstance", Class.class).invoke(unsafe, c);
+        }
     }
 }

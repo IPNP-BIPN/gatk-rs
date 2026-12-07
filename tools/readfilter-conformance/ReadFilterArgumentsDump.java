@@ -17,7 +17,7 @@
  * Output:
  *
  *     tool\t<every GATKTool whose command line takes --read-filter>
- *     bam\t<the corpus BAM, base64>
+ *     bam\t<the corpus BAM, base64; written at level 0, so its bytes do not depend on the deflater>
  *     argument\t<filter>\t<full name>\t<type>\t<optional|required>\t<default>
  *     case\t<filter>\t<arguments after -I, tab-separated>\t<count | ERROR <class>: <message>>
  *
@@ -94,6 +94,23 @@ public class ReadFilterArgumentsDump {
     static final Set<String> THROWING = Set.of(
             "optical_duplicate_not_a_number", "tag_high", "tag_not_a_number");
 
+    /**
+     * The tool, built by its no-argument constructor; if that throws, allocated without running it.
+     * The two Python example tools build a PythonScriptExecutor in a field initializer, which
+     * throws CannotExecuteScript where no `python` is on the PATH, as in the oracle image; whether
+     * a tool takes --read-filter does not depend on that field. DefaultReadFiltersDump does the same.
+     */
+    static GATKTool instance(final Class<?> c) throws Exception {
+        try {
+            return (GATKTool) c.getDeclaredConstructor().newInstance();
+        } catch (final java.lang.reflect.InvocationTargetException e) {
+            final Field f = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe");
+            f.setAccessible(true);
+            final Object unsafe = f.get(null);
+            return (GATKTool) unsafe.getClass().getMethod("allocateInstance", Class.class).invoke(unsafe, c);
+        }
+    }
+
     public static void main(final String[] args) throws Exception {
         final Path dir = Path.of("read-filter-arguments-dump").toAbsolutePath();
         PrintReadsDump.emptyDirectory(dir);
@@ -109,12 +126,12 @@ public class ReadFilterArgumentsDump {
                 continue;
             }
             try {
-                final GATKTool tool = (GATKTool) c.getDeclaredConstructor().newInstance();
+                final GATKTool tool = instance(c);
                 if (tool.getPluginDescriptors().stream()
                         .anyMatch(d -> d instanceof GATKReadFilterPluginDescriptor)) {
                     tools.add(c.getSimpleName());
                 }
-            } catch (final ReflectiveOperationException | RuntimeException e) {
+            } catch (final Exception e) {
                 // A tool that cannot be built without arguments has no command line to ask.
             }
         }
@@ -122,7 +139,7 @@ public class ReadFilterArgumentsDump {
 
         final SAMFileHeader header = ReadFilterDump.header();
         final Path bam = dir.resolve("corpus.bam");
-        try (SAMFileWriter writer = new SAMFileWriterFactory().makeBAMWriter(header, true, bam)) {
+        try (SAMFileWriter writer = new SAMFileWriterFactory().setCompressionLevel(0).makeBAMWriter(header, true, bam)) {
             for (final SAMRecord record : ReadFilterDump.corpus(header)) {
                 if (!THROWING.contains(record.getReadName()) && encodes(header, record)
                         && !throwsOnAnyFilter(header, record)) {
