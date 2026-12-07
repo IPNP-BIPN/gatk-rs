@@ -156,7 +156,8 @@ def overlay(fat, layers, out):
     for layer in layers:
         with zipfile.ZipFile(layer) as z:
             for info in z.infolist():
-                if info.filename.startswith("META-INF/") or info.is_dir():
+                # Root-level resources (Picard's log4j2.xml) are the fat jar's to keep.
+                if info.filename.startswith("META-INF/") or info.is_dir() or "/" not in info.filename:
                     continue
                 replaced.add(info.filename.split("/", 1)[0] + "/")
                 entries.append((info, z.read(info)))

@@ -60,12 +60,14 @@ class Overlay(unittest.TestCase):
             with zipfile.ZipFile(layer, "w") as z:
                 z.writestr("META-INF/MANIFEST.MF", "Implementation-Version: 5.1.0\n")
                 z.writestr("htsjdk/A.class", "new")
+                z.writestr("log4j2.xml", "layer's")
             drift.overlay(fat, [layer], out)
             with zipfile.ZipFile(out) as z:
                 self.assertEqual(z.read("htsjdk/A.class"), b"new")
                 self.assertNotIn("htsjdk/Gone.class", z.namelist())
                 self.assertEqual(z.read("org/broadinstitute/Main.class"), b"gatk")
                 self.assertIn(b"4.7.0.0", z.read("META-INF/MANIFEST.MF"))
+                self.assertNotIn("log4j2.xml", z.namelist())
 
 
 class Report(unittest.TestCase):
