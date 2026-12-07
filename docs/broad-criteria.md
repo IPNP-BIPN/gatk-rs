@@ -9,7 +9,7 @@ accepted exceptions are the named limits in `tools/reports/limits.json`.
 
 | Criterion | State on 2026-12-07 | Evidence |
 |---|---|---|
-| GIAB HG002 chr20, hap.py v0.3.12 against v4.2.1 | workflow written, data pinned; first run started, numbers pending | `.github/workflows/giab.yml`, RUN_GIAB |
+| GIAB HG002 chr20, hap.py v0.3.12 against v4.2.1 | workflow written, data pinned; first run started, numbers pending | `.github/workflows/giab.yml`, [run 47926748286](https://github.com/IPNP-BIPN/gatk-rs/actions/runs/47926748286) |
 | GIAB HG001, HG003 to HG007 | not started | see below |
 | WARP germline WGS, plumbing inputs | blocked: the reads sit in a requester-pays bucket | measured below |
 | WARP somatic (Ultima WGS), plumbing inputs | blocked: the input CRAM is not public | measured below |
@@ -49,7 +49,7 @@ the comparison still holds.
 11,256 indels on chr20 (recall, precision and F1 all 1.0). That was run locally, with no run link,
 and it tests the harness only.
 
-**Numbers.** RUN_GIAB_SENTENCE
+**Numbers.** None yet. The first run, [47926748286](https://github.com/IPNP-BIPN/gatk-rs/actions/runs/47926748286), started on 2026-12-07 from PR #1707's `full-ci` label. Its `giab-report` artifact and step summary carry the hap.py tables and the identity line for each side. They go here, with that link, once it finishes. If a port step fails (on `main` the read steps run out of memory or time on chr20 30x; the streaming fixes are being merged elsewhere), its row says so, and later port steps still run on the reference's outputs.
 
 **HG001 and HG003 to HG007.** Not started. Each needs its own spec beside `HG002.json`. HG001 has a
 300x novoalign GRCh38 BAM on the GIAB FTP, which would be downsampled to 30x with `-s SEED.1`. A
