@@ -396,3 +396,61 @@ fn known_site_edges_are_the_references() {
         assert_eq!(covered, expected, "{cigar} at 100, site {start}-{end}");
     }
 }
+
+/// An `N` moves the reference cursor and not the read's. The corpus's reference repeats `ACGT`,
+/// so a cursor that moved the wrong way by four bases landed on the same letters and no golden
+/// row could tell (cargo-mutants, docs/mutants.md). Over a reference that does not repeat, the
+/// read below matches every base it is aligned to, so GATK's `calculateIsSNPOrIndel` (`refPos +=
+/// elementLength` for `N`) counts no event.
+#[test]
+fn a_skipped_region_moves_only_the_reference() {
+    let reference = "AACCGGTTAGCTTGCA";
+    // 4M on AACC, 2N over GG, 6M on TTAGCT.
+    let record = read("n", "4M2N6M", 1, "AACCTTAGCT", 0);
+    let bases = reference_for(reference, &record);
+    let (mut snp, mut ins, mut del) = (vec![0; 10], vec![0; 10], vec![0; 10]);
+    let events = calculate_is_snp_or_indel(&record, &bases, &mut snp, &mut ins, &mut del).unwrap();
+    assert_eq!(events, 0);
+    assert_eq!(snp, vec![0; 10]);
+}
+
+/// `RecalUtils.updatePlatformForRead` with no `DEFAULT_PLATFORM`: a read group without `PL` is a
+/// `MalformedRead`. The corpus's only read group has a platform, so nothing checked the refusal.
+#[test]
+fn a_read_group_without_a_platform_is_refused() {
+    let reference = "ACGTACGTACGTACGT";
+    let mut header = header(reference);
+    header.read_groups[0].attributes.remove("PL");
+    let mut engine = BaseRecalibrationEngine::new(EngineArguments::default(), &header).unwrap();
+    let error = engine
+        .process_read(&read("np", "10M", 1, "ACGTACGTAC", 0), &header, reference.as_bytes(), &[])
+        .unwrap_err();
+    assert!(
+        error.message().contains(
+            "The input .bam file contains reads with no platform information. \
+             First observed at read with name = np"
+        ),
+        "{}",
+        error.message()
+    );
+}
+
+/// `BAQ.excludeReadFromBAQ`: with BAQ on, an unmapped, vendor-failed or duplicate read with an
+/// error gets no BAQ array, so `processRead` counts it as processed and adds nothing to a table.
+/// The corpus's BAQ run held none of the three.
+#[test]
+fn baq_leaves_duplicate_and_vendor_failed_reads_out_of_the_tables() {
+    let reference = "ACGTACGTACGTACGT";
+    let header = header(reference);
+    for flags in [0x400u16, 0x200] {
+        let arguments = EngineArguments { enable_baq: true, ..EngineArguments::default() };
+        let mut engine = BaseRecalibrationEngine::new(arguments, &header).unwrap();
+        // One mismatch, so BAQ is asked for at all (`nErrors == 0` skips it).
+        engine
+            .process_read(&read("x", "10M", 1, "ACGTTCGTAC", flags), &header, reference.as_bytes(), &[])
+            .unwrap();
+        assert_eq!(engine.num_reads_processed(), 1, "flags {flags:#x}");
+        let leaves: usize = engine.tables.all_tables.iter().map(|t| t.all_leaves().len()).sum();
+        assert_eq!(leaves, 0, "flags {flags:#x}");
+    }
+}
