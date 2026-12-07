@@ -307,21 +307,36 @@ fn store_errors_in_block(i: i64, block_start: i64, error_array: &[i32], fraction
 /// `getReadIndexForReferenceCoordinate`, whose **deletion case steps back one base**, and a start
 /// past the read's length collapses the whole range to the end.
 pub fn calculate_known_sites(record: &BamRecord, known_sites: &[SimpleInterval]) -> Vec<bool> {
+    let spans: Vec<(i32, i32)> = known_sites
+        .iter()
+        .map(|site| (site.start, site.end))
+        .collect();
+    let mut covered = Vec::new();
+    known_sites_into(record, &spans, &mut covered);
+    covered
+}
+
+/// [`calculate_known_sites`] over the sites' `(start, end)` on the read's contig, into `covered`.
+fn known_sites_into(record: &BamRecord, known_sites: &[(i32, i32)], covered: &mut Vec<bool>) {
     let read_length = record.read_bases.len();
-    let mut covered = vec![false; read_length];
+    covered.clear();
+    covered.resize(read_length, false);
+    if known_sites.is_empty() {
+        return;
+    }
     let soft_start = crate::read_utils::soft_start(record);
     let soft_end = crate::read_utils::soft_end(record);
 
-    for site in known_sites {
-        if site.end < soft_start || site.start > soft_end {
+    for &(site_start, site_end) in known_sites {
+        if site_end < soft_start || site_start > soft_end {
             continue;
         }
-        let (start_index, start_op) = crate::read_utils::read_index_for_read(record, site.start);
+        let (start_index, start_op) = crate::read_utils::read_index_for_read(record, site_start);
         let mut feature_start = if start_index == -1 { 0 } else { start_index };
         if start_op == Some(Op::D) {
             feature_start -= 1;
         }
-        let (end_index, _) = crate::read_utils::read_index_for_read(record, site.end);
+        let (end_index, _) = crate::read_utils::read_index_for_read(record, site_end);
         let mut feature_end = if end_index == -1 {
             read_length as i32
         } else {
@@ -337,7 +352,6 @@ pub fn calculate_known_sites(record: &BamRecord, known_sites: &[SimpleInterval])
             *slot = true;
         }
     }
-    covered
 }
 
 /// `calculateSkipArray(read, knownSites)`: a base is skipped when it is not a regular base, when its
@@ -347,15 +361,29 @@ pub fn calculate_skip_array(
     known_sites: &[SimpleInterval],
     preserve_qscores_less_than: i32,
 ) -> Vec<bool> {
-    let known = calculate_known_sites(record, known_sites);
-    (0..record.read_bases.len())
-        .map(|i| {
-            let base = record.read_bases[i];
-            let regular = matches!(base.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T');
-            let quality = record.base_qualities.get(i).copied().unwrap_or(0) as i32;
-            !regular || quality < preserve_qscores_less_than || known[i]
-        })
-        .collect()
+    let spans: Vec<(i32, i32)> = known_sites
+        .iter()
+        .map(|site| (site.start, site.end))
+        .collect();
+    let mut skip = Vec::new();
+    skip_into(record, &spans, preserve_qscores_less_than, &mut skip);
+    skip
+}
+
+/// [`calculate_skip_array`] over the sites' spans, into `skip`.
+fn skip_into(
+    record: &BamRecord,
+    known_sites: &[(i32, i32)],
+    preserve_qscores_less_than: i32,
+    skip: &mut Vec<bool>,
+) {
+    known_sites_into(record, known_sites, skip);
+    for (i, known) in skip.iter_mut().enumerate() {
+        let base = record.read_bases[i];
+        let regular = matches!(base.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T');
+        let quality = record.base_qualities.get(i).copied().unwrap_or(0) as i32;
+        *known = !regular || quality < preserve_qscores_less_than || *known;
+    }
 }
 
 /// Some of one contig's bases: `bases` are the contig's from the zero-based `start` on, and
@@ -389,6 +417,9 @@ pub struct BaseRecalibrationEngine {
     /// `new BAQ()`, made the first time a read is BAQ'ed: its emission table is 49 MB, which a run
     /// without BAQ, the default, never reads.
     baq: std::cell::OnceCell<Baq>,
+    /// What the counting pass has counted and not yet moved into `tables`: see [`Tally`].
+    tally: Vec<Tally>,
+    scratch: Scratch,
     finalized: bool,
     num_reads_processed: u64,
 }
@@ -401,11 +432,18 @@ impl BaseRecalibrationEngine {
         let covariates = StandardCovariateList::from_header(&arguments.covariates, header)
             .map_err(EngineError::Covariate)?;
         let tables = RecalibrationTables::new(&covariates).map_err(EngineError::Nested)?;
+        let tally = tables
+            .all_tables
+            .iter()
+            .map(|table| Tally::new(table.dimensions(), !arguments.enable_baq))
+            .collect();
         Ok(BaseRecalibrationEngine {
             arguments,
             covariates,
             tables,
             baq: std::cell::OnceCell::new(),
+            tally,
+            scratch: Scratch::default(),
             finalized: false,
             num_reads_processed: 0,
         })
@@ -444,68 +482,245 @@ impl BaseRecalibrationEngine {
         reference: &ReferenceWindow<'_>,
         known_sites: &[SimpleInterval],
     ) -> Result<(), EngineError> {
+        let spans: Vec<(i32, i32)> = known_sites
+            .iter()
+            .map(|site| (site.start, site.end))
+            .collect();
+        self.process_read_spans(original, header, reference, &spans)
+    }
+
+    /// [`process_read_in`](BaseRecalibrationEngine::process_read_in) with the known sites as their
+    /// `(start, end)` on the read's contig, which is all the counting pass reads of them.
+    pub fn process_read_spans(
+        &mut self,
+        original: &BamRecord,
+        header: &SamHeader,
+        reference: &ReferenceWindow<'_>,
+        known_sites: &[(i32, i32)],
+    ) -> Result<(), EngineError> {
         let read = self.transform(original, header)?;
+        let read = &*read;
         if read.read_bases.is_empty() {
             // The whole read was inside the adaptor.
             return Ok(());
         }
-        no_platform_refusal(&read, header)?;
+        no_platform_refusal(read, header)?;
 
         let length = read.read_bases.len();
-        let mut is_snp = vec![0i32; length];
-        let mut is_insertion = vec![0i32; length];
-        let mut is_deletion = vec![0i32; length];
+        // Buffers kept from read to read: the counting pass made a dozen vectors a read.
+        let mut scratch = std::mem::take(&mut self.scratch);
+        for marks in [
+            &mut scratch.is_snp,
+            &mut scratch.is_insertion,
+            &mut scratch.is_deletion,
+        ] {
+            marks.clear();
+            marks.resize(length, 0);
+        }
+        let Scratch {
+            is_snp,
+            is_insertion,
+            is_deletion,
+            ..
+        } = &mut scratch;
         // `queryAndPrefetch(read.getContig(), read.getStart(), read.getEnd())`: the read's own span.
-        let span_start = crate::read_utils::start(&read).max(1) as usize - 1;
-        let span_end = (crate::read_utils::end(&read) as usize).min(reference.contig_length);
+        let span_start = crate::read_utils::start(read).max(1) as usize - 1;
+        let span_end = (crate::read_utils::end(read) as usize).min(reference.contig_length);
         let reference_bases = reference.slice(span_start, span_end);
-        let n_errors = calculate_is_snp_or_indel(
-            &read,
-            reference_bases,
-            &mut is_snp,
-            &mut is_insertion,
-            &mut is_deletion,
-        )?;
+        let n_errors =
+            calculate_is_snp_or_indel(read, reference_bases, is_snp, is_insertion, is_deletion);
+        let n_errors = match n_errors {
+            Ok(n_errors) => n_errors,
+            Err(error) => {
+                self.scratch = scratch;
+                return Err(error);
+            }
+        };
 
         // See the module note: the model runs only when there is something to marginalise over AND
         // the flag is on, and the flag is off by default.
+        // `None` is the flat array, whose fractional errors are the marks themselves.
         let baq_array = if n_errors == 0 || !self.arguments.enable_baq {
-            flat_baq_array(length)
+            None
         } else {
-            match self.calculate_baq_array(&read, reference) {
-                Some(array) => array,
+            match self.calculate_baq_array(read, reference) {
+                Some(array) => Some(array),
                 // "some reads just can't be BAQ'ed". The read is still counted as processed and
                 // then dropped, because the reference's `if (baqArray != null)` guards only the
                 // counting and `numReadsProcessed++` is outside it.
                 None => {
+                    self.scratch = scratch;
                     self.num_reads_processed += 1;
                     return Ok(());
                 }
             }
         };
 
-        let mut matrix = PerReadCovariateMatrix::new(length, self.covariates.size());
-        self.covariates
-            .populate_per_read_covariate_matrix(&read, header, &mut matrix, true)
+        let counted = (|| {
+            if !self.arguments.compute_indel_bqsr_tables {
+                return self.count_substitutions(
+                    read,
+                    header,
+                    known_sites,
+                    baq_array.as_deref(),
+                    &mut scratch,
+                );
+            }
+            let Scratch {
+                is_snp,
+                is_insertion,
+                is_deletion,
+                skip,
+                ..
+            } = &mut scratch;
+            let mut matrix = PerReadCovariateMatrix::new(length, self.covariates.size());
+            self.covariates
+                .populate_per_read_covariate_matrix(read, header, &mut matrix, true)
+                .map_err(EngineError::Covariate)?;
+            skip_into(
+                read,
+                known_sites,
+                self.arguments.preserve_qscores_less_than,
+                skip,
+            );
+            let errors = match &baq_array {
+                None => Errors::Marks([is_snp, is_insertion, is_deletion].map(|marks| &marks[..])),
+                Some(baq_array) => Errors::Fractions([
+                    calculate_fractional_error_array(is_snp, baq_array)?,
+                    calculate_fractional_error_array(is_insertion, baq_array)?,
+                    calculate_fractional_error_array(is_deletion, baq_array)?,
+                ]),
+            };
+            self.update_tables(read, &matrix, skip, &errors)
+        })();
+        self.scratch = scratch;
+        counted?;
+        self.num_reads_processed += 1;
+        Ok(())
+    }
+
+    /// The covariates, the skip array and the counting of a read when only substitutions are
+    /// counted, which is every run without the hidden indel flag: the same keys, refusals and
+    /// increments in the same order as the matrix and [`update_tables`](Self::update_tables), less
+    /// the insertion and deletion keys that nothing would read.
+    fn count_substitutions(
+        &mut self,
+        read: &BamRecord,
+        header: &SamHeader,
+        known_sites: &[(i32, i32)],
+        baq_array: Option<&[u8]>,
+        scratch: &mut Scratch,
+    ) -> Result<(), EngineError> {
+        let covariates = &self.covariates;
+        // The key is the read's `RG` tag looked up in the header: each header group's key is kept.
+        if !scratch
+            .read_groups
+            .as_ref()
+            .is_some_and(|(seen, _)| std::ptr::eq(*seen, header))
+        {
+            let keys = header
+                .read_groups
+                .iter()
+                .map(|group| {
+                    covariates.read_group.key_from_value(
+                        &crate::covariates::ReadGroupCovariate::read_group_identifier(group),
+                    )
+                })
+                .collect();
+            scratch.read_groups = Some((header as *const SamHeader, keys));
+        }
+        // Read from the tag block, which decoding the read's whole tag list would not need.
+        let known = scratch.read_groups.as_ref().and_then(|(_, keys)| {
+            read.tags.with_str(htsjdk_bam::tag::Tag::new(b"RG"), |tag| {
+                let tag = tag?;
+                // `read_group::resolve`'s own search: the first group of that ID.
+                let index = header
+                    .read_groups
+                    .iter()
+                    .position(|group| group.id == tag)?;
+                Some(keys[index])
+            })
+        });
+        let read_group = match known {
+            Some(key) => key,
+            // No group of that ID, or no `RG` string: the covariate's own refusal.
+            None => covariates
+                .read_group
+                .key_for_read(read, header)
+                .map_err(EngineError::Covariate)?,
+        };
+        covariates
+            .context
+            .substitution_keys(
+                read,
+                Some(header),
+                &mut scratch.context_buffers,
+                &mut scratch.context,
+            )
             .map_err(EngineError::Covariate)?;
-        let skip = calculate_skip_array(
-            &read,
+        covariates
+            .cycle
+            .substitution_keys(read, &mut scratch.cycle)
+            .map_err(EngineError::Covariate)?;
+        skip_into(
+            read,
             known_sites,
             self.arguments.preserve_qscores_less_than,
+            &mut scratch.skip,
         );
-        let snp_errors = calculate_fractional_error_array(&is_snp, &baq_array)?;
-        let insertion_errors = calculate_fractional_error_array(&is_insertion, &baq_array)?;
-        let deletion_errors = calculate_fractional_error_array(&is_deletion, &baq_array)?;
-
-        self.update_tables(
-            &read,
-            &matrix,
-            &skip,
-            &snp_errors,
-            &insertion_errors,
-            &deletion_errors,
-        )?;
-        self.num_reads_processed += 1;
+        let fractions = match baq_array {
+            None => None,
+            Some(baq_array) => Some(calculate_fractional_error_array(
+                &scratch.is_snp,
+                baq_array,
+            )?),
+        };
+        let substitution = EventType::BaseSubstitution.ordinal() as i32;
+        let [_, quality_table, context_table, cycle_table] = &mut self.tables.all_tables[..] else {
+            unreachable!("the standard covariates make four tables");
+        };
+        let [_, quality_tally, context_tally, cycle_tally] = &mut self.tally[..] else {
+            unreachable!("one tally a table");
+        };
+        for offset in 0..read.read_bases.len() {
+            if scratch.skip[offset] {
+                continue;
+            }
+            let qual = read.base_qualities[offset];
+            // The quality covariate's key, which is the quality itself.
+            let base_quality = qual as i32;
+            let is_error = match &fractions {
+                None => scratch.is_snp[offset] as f64,
+                Some(fractions) => fractions[offset],
+            };
+            increment(
+                quality_tally,
+                quality_table,
+                qual,
+                is_error,
+                &[read_group, base_quality, substitution],
+            )?;
+            let context = scratch.context[offset];
+            if context >= 0 {
+                increment(
+                    context_tally,
+                    context_table,
+                    qual,
+                    is_error,
+                    &[read_group, base_quality, context, substitution],
+                )?;
+            }
+            let cycle = scratch.cycle[offset];
+            if cycle >= 0 {
+                increment(
+                    cycle_tally,
+                    cycle_table,
+                    qual,
+                    is_error,
+                    &[read_group, base_quality, cycle, substitution],
+                )?;
+            }
+        }
         Ok(())
     }
 
@@ -552,7 +767,16 @@ impl BaseRecalibrationEngine {
     }
 
     /// `makeReadTransform()`: four transforms in this order.
-    fn transform(&self, read: &BamRecord, header: &SamHeader) -> Result<BamRecord, EngineError> {
+    fn transform<'r>(
+        &self,
+        read: &'r BamRecord,
+        header: &SamHeader,
+    ) -> Result<std::borrow::Cow<'r, BamRecord>, EngineError> {
+        // Most reads come out as they went in: a consolidated cigar equal to theirs, qualities
+        // present, and nothing to clip. Those are not copied at all.
+        if self.untouched(read) {
+            return Ok(std::borrow::Cow::Borrowed(read));
+        }
         let mut out = read.clone();
         // `consolidateCigar`, which collapses zero-length and repeated elements.
         // `new CigarBuilder()`, whose no-argument form keeps deletions at the ends.
@@ -586,11 +810,44 @@ impl BaseRecalibrationEngine {
             .iter()
             .any(|element| element.op == htsjdk_bam::cigar::Op::S);
         if adaptor_outside && !soft_clipped {
-            return Ok(out);
+            return Ok(std::borrow::Cow::Owned(out));
         }
         let clipped = crate::clipping::hard_clip_adaptor_sequence(&out, Some(header))
             .and_then(|read| crate::clipping::hard_clip_soft_clipped_bases(&read, Some(header), 0));
-        Ok(clipped.unwrap_or(out))
+        Ok(std::borrow::Cow::Owned(clipped.unwrap_or(out)))
+    }
+
+    /// Whether [`transform`](Self::transform) would hand back a copy of `read` unchanged: its cigar
+    /// consolidates to itself, no default qualities are filled in, no soft clip and no adaptor
+    /// boundary inside the read. The same tests in the same order, on the read itself.
+    fn untouched(&self, read: &BamRecord) -> bool {
+        if self.arguments.default_base_qualities >= 0
+            && read.base_qualities.len() < read.read_bases.len()
+        {
+            return false;
+        }
+        if read
+            .cigar
+            .elements
+            .iter()
+            .any(|element| element.op == htsjdk_bam::cigar::Op::S)
+        {
+            return false;
+        }
+        let mut builder = crate::cigar_builder::CigarBuilder::new(false);
+        for element in &read.cigar.elements {
+            if builder.add(*element).is_err() {
+                // The transform keeps the cigar as it is then.
+                return crate::read_utils::adaptor_boundary(read)
+                    .is_none_or(|boundary| !crate::read_utils::is_inside_read(read, boundary));
+            }
+        }
+        // A cigar the builder refuses to make is kept as it is, as in the transform.
+        if builder.make(true).is_ok_and(|cigar| cigar != read.cigar) {
+            return false;
+        }
+        crate::read_utils::adaptor_boundary(read)
+            .is_none_or(|boundary| !crate::read_utils::is_inside_read(read, boundary))
     }
 
     /// `updateRecalTablesForRead`: only the quality score table and the additional ones are counted.
@@ -600,12 +857,18 @@ impl BaseRecalibrationEngine {
         read: &BamRecord,
         matrix: &PerReadCovariateMatrix,
         skip: &[bool],
-        snp_errors: &[f64],
-        insertion_errors: &[f64],
-        deletion_errors: &[f64],
+        errors: &Errors<'_>,
     ) -> Result<(), EngineError> {
-        let insertion_quals = crate::read_utils::base_insertion_qualities(read);
-        let deletion_quals = crate::read_utils::base_deletion_qualities(read);
+        // Only the hidden indel flag counts insertions and deletions, so only it reads their
+        // qualities.
+        let (insertion_quals, deletion_quals) = if self.arguments.compute_indel_bqsr_tables {
+            (
+                crate::read_utils::base_insertion_qualities(read),
+                crate::read_utils::base_deletion_qualities(read),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
         for offset in 0..read.read_bases.len() {
             if skip[offset] {
@@ -620,17 +883,17 @@ impl BaseRecalibrationEngine {
             for event in events.iter().copied() {
                 let keys = matrix.covariates_at_offset(offset, event);
                 let event_index = event.ordinal() as i32;
-                let (qual, is_error) = match event {
-                    EventType::BaseSubstitution => {
-                        (read.base_qualities[offset], snp_errors[offset])
-                    }
-                    EventType::BaseInsertion => (insertion_quals[offset], insertion_errors[offset]),
-                    EventType::BaseDeletion => (deletion_quals[offset], deletion_errors[offset]),
+                let qual = match event {
+                    EventType::BaseSubstitution => read.base_qualities[offset],
+                    EventType::BaseInsertion => insertion_quals[offset],
+                    EventType::BaseDeletion => deletion_quals[offset],
                 };
+                let is_error = errors.at(event, offset);
                 let read_group = keys[READ_GROUP_COVARIATE_DEFAULT_INDEX];
                 let base_quality = keys[BASE_QUALITY_COVARIATE_DEFAULT_INDEX];
 
-                increment_datum(
+                increment(
+                    &mut self.tally[1],
                     &mut self.tables.all_tables[1],
                     qual,
                     is_error,
@@ -643,7 +906,8 @@ impl BaseRecalibrationEngine {
                 for i in NUM_REQUIRED_COVARITES..self.covariates.size() {
                     let special = keys[i];
                     if special >= 0 {
-                        increment_datum(
+                        increment(
+                            &mut self.tally[i],
                             &mut self.tables.all_tables[i],
                             qual,
                             is_error,
@@ -659,7 +923,8 @@ impl BaseRecalibrationEngine {
     /// What this engine counted, as plain values that can cross threads (a table's datum is an
     /// `Rc`): every table's cells with their keys, and the reads it processed. Not a reference
     /// method; it is how a counting thread hands its share to [`BaseRecalibrationEngine::absorb`].
-    pub fn counted(&self) -> Counted {
+    pub fn counted(&mut self) -> Counted {
+        self.flush();
         let cells = self
             .tables
             .all_tables
@@ -698,10 +963,18 @@ impl BaseRecalibrationEngine {
 
     /// `finalizeData()`: collapse the quality score table into the read group table, then round.
     pub fn finalize_data(&mut self) -> Result<(), EngineError> {
+        self.flush();
         collapse_quality_score_table_to_read_group_table(&mut self.tables)?;
         round_table_values(&mut self.tables)?;
         self.finalized = true;
         Ok(())
+    }
+
+    /// Moves the [`Tally`]'s cells into `tables`, which hold every count once this has run.
+    fn flush(&mut self) {
+        for (tally, table) in self.tally.iter_mut().zip(&mut self.tables.all_tables) {
+            tally.flush_into(table);
+        }
     }
 
     pub fn is_finalized(&self) -> bool {
@@ -714,6 +987,240 @@ impl BaseRecalibrationEngine {
 pub struct Counted {
     cells: Vec<(usize, Vec<i32>, RecalDatum)>,
     reads: u64,
+}
+
+/// The per-read buffers the counting pass keeps between reads.
+#[derive(Default)]
+struct Scratch {
+    is_snp: Vec<i32>,
+    is_insertion: Vec<i32>,
+    is_deletion: Vec<i32>,
+    skip: Vec<bool>,
+    context: Vec<i32>,
+    context_buffers: crate::covariates::ContextScratch,
+    cycle: Vec<i32>,
+    /// A header and the read group key of each of its `@RG` lines, in its order.
+    read_groups: Option<(*const SamHeader, Vec<i32>)>,
+}
+
+/// A read's errors by event: the marks themselves when the BAQ array is flat, which is what
+/// `calculateFractionalErrorArray` makes of them then, or the fractions it computes.
+enum Errors<'a> {
+    Marks([&'a [i32]; 3]),
+    Fractions([Vec<f64>; 3]),
+}
+
+impl Errors<'_> {
+    fn at(&self, event: EventType, offset: usize) -> f64 {
+        match self {
+            Errors::Marks(marks) => marks[event.ordinal()][offset] as f64,
+            Errors::Fractions(fractions) => fractions[event.ordinal()][offset],
+        }
+    }
+}
+
+/// [`increment_datum`] into the engine's [`Tally`] where it counts (see there), every key is inside
+/// its table and the quality is the key's, and into the table itself otherwise, which is where the
+/// table's own refusal, or the datum's, comes from.
+#[inline(always)]
+fn increment(
+    tally: &mut Tally,
+    table: &mut crate::recalibration_tables::NestedIntegerArray,
+    qual: u8,
+    is_error: f64,
+    keys: &[i32],
+) -> Result<(), EngineError> {
+    match tally.counted_cell(qual, keys) {
+        Some(count) => {
+            count_into(count, is_error);
+            tally.pending += 1;
+            Ok(())
+        }
+        None => increment_elsewhere(tally, table, qual, is_error, keys),
+    }
+}
+
+/// One base into a [`Count`].
+#[inline(always)]
+fn count_into(count: &mut Count, is_error: f64) {
+    // Without BAQ an error is a whole mark, which is what a count holds.
+    assert!(
+        is_error == 0.0 || is_error == 1.0,
+        "a fractional error counted without BAQ"
+    );
+    *count += 1 | (u64::from(is_error == 1.0) << 32);
+}
+
+/// [`increment`]'s way for a base its tally does not take as it stands: after the tally is moved
+/// into the table when a count could pass `u32::MAX`, or into the table itself.
+#[cold]
+#[inline(never)]
+fn increment_elsewhere(
+    tally: &mut Tally,
+    table: &mut crate::recalibration_tables::NestedIntegerArray,
+    qual: u8,
+    is_error: f64,
+    keys: &[i32],
+) -> Result<(), EngineError> {
+    if tally.counting && tally.pending == u64::from(u32::MAX) {
+        tally.flush_into(table);
+        if let Some(count) = tally.counted_cell(qual, keys) {
+            count_into(count, is_error);
+            tally.pending += 1;
+            return Ok(());
+        }
+    }
+    increment_datum(table, qual, is_error, keys)
+}
+
+/// One cell of a [`Tally`]: how many bases in the low 32 bits, how many of them errors in the
+/// high 32, so that one addition counts a base.
+type Count = u64;
+
+/// The bases a [`Count`] holds.
+fn observations(count: Count) -> u32 {
+    count as u32
+}
+
+/// The errors a [`Count`] holds.
+fn errors(count: Count) -> u32 {
+    (count >> 32) as u32
+}
+
+/// One table's counts, flat, as a counting pass WITHOUT BAQ makes them, for the datum each cell
+/// becomes when it is moved into the table ([`Tally::flush_into`]). Without BAQ every error a
+/// datum is incremented by is 0 or 1, so its mismatches are 0 or `MULTIPLIER` added up, which no
+/// order rounds: they are exactly the errors counted here times `MULTIPLIER`, and the datum is the
+/// one counting into the table would have made, its reported quality being the cell's quality key.
+/// With BAQ the errors are fractions whose sums depend on their order, and the table is counted
+/// into directly, as before. The table's `Rc<RefCell>` tree, walked key by key and checked at
+/// every level for every base, was half the counting pass.
+///
+/// The cells are one array per event over the keys inside the table's dimensions; any other key is
+/// the table's to refuse. They are moved into the table before any count could pass `u32::MAX`. A
+/// covariate's key is the outermost index, read group and quality the inner ones, and an array
+/// holds only the rows up to the highest key counted, in room reserved for all of them: reads use
+/// the low context and cycle keys only (a quarter of 1024 and a third of 1002 at 151 bases), so
+/// the pages of the others are never written nor read by a flush (six counting threads held
+/// 130 MB more, and 300 MB at the flush, with every key's cells made).
+struct Tally {
+    /// Whether this tally counts at all: only without BAQ.
+    counting: bool,
+    dimensions: Vec<usize>,
+    /// Cells per event: every dimension but the event's, multiplied.
+    width: usize,
+    /// Cells per key of the outermost dimension: the read group and quality dimensions.
+    row: usize,
+    /// One array per event, its rows up to the highest key counted into.
+    cells: Vec<Vec<Count>>,
+    /// Increments since the last flush, which bounds every cell's count.
+    pending: u64,
+}
+
+impl Tally {
+    fn new(dimensions: &[usize], counting: bool) -> Tally {
+        // The read group table, of two dimensions, is never counted into.
+        let counting = counting && dimensions.len() >= 3;
+        Tally {
+            counting,
+            dimensions: dimensions.to_vec(),
+            width: dimensions[..dimensions.len() - 1].iter().product(),
+            row: match dimensions {
+                [_, qualities, _] => *qualities,
+                [groups, qualities, _, _] => groups * qualities,
+                _ => 1,
+            },
+            cells: vec![Vec::new(); dimensions.last().copied().unwrap_or(0)],
+            pending: 0,
+        }
+    }
+
+    /// The cell a base of quality `qual` at `keys` is counted into: `None` where this tally does
+    /// not count, where `new RecalDatum(1, isError, qual)` would refuse the quality, where the
+    /// quality is not the quality key (a key the tally keeps instead of a quality in every cell),
+    /// where a count could pass `u32::MAX`, and for a key outside its dimension.
+    #[inline(always)]
+    fn counted_cell(&mut self, qual: u8, keys: &[i32]) -> Option<&mut Count> {
+        if !self.counting
+            || (qual as i8) < 0
+            || keys.get(1) != Some(&(qual as i32))
+            || self.pending >= u64::from(u32::MAX)
+        {
+            return None;
+        }
+        self.cell(keys)
+    }
+
+    /// The cell for `keys`; `None` for a key outside its dimension or a table of another shape.
+    #[inline(always)]
+    fn cell(&mut self, keys: &[i32]) -> Option<&mut Count> {
+        // A negative key is a huge one as a `u32`, so one comparison checks both ends.
+        let inside =
+            |key: i32, width: usize| ((key as u32 as usize) < width).then_some(key as usize);
+        let (at, event) = match (keys, &self.dimensions[..]) {
+            (&[read_group, quality, event], &[d0, d1, d2]) => (
+                inside(read_group, d0)? * d1 + inside(quality, d1)?,
+                inside(event, d2)?,
+            ),
+            (&[read_group, quality, middle, event], &[d0, d1, d2, d3]) => (
+                (inside(middle, d2)? * d0 + inside(read_group, d0)?) * d1 + inside(quality, d1)?,
+                inside(event, d3)?,
+            ),
+            _ => return None,
+        };
+        let cells = &mut self.cells[event];
+        if at >= cells.len() {
+            return Some(Tally::grow(cells, at, self.row, self.width));
+        }
+        Some(&mut cells[at])
+    }
+
+    /// `cells` made long enough for `at`'s row, `at` being inside the table's `width`.
+    #[cold]
+    #[inline(never)]
+    fn grow(cells: &mut Vec<Count>, at: usize, row: usize, width: usize) -> &mut Count {
+        if cells.capacity() == 0 {
+            // Address space only: a page is mapped once a row on it is.
+            cells.reserve_exact(width);
+        }
+        cells.resize((at / row + 1) * row, 0);
+        &mut cells[at]
+    }
+
+    /// Every counted cell into `table`, placed where the table has none and added where it has one
+    /// (exact, the errors being whole: see [`RecalDatum::absorb`]); the tally is empty after.
+    fn flush_into(&mut self, table: &mut crate::recalibration_tables::NestedIntegerArray) {
+        let (groups, qualities) = (self.dimensions[0], self.dimensions[1]);
+        let four = self.dimensions.len() == 4;
+        for (event, cells) in self.cells.iter_mut().enumerate() {
+            for (at, &count) in cells.iter().enumerate() {
+                if observations(count) == 0 {
+                    continue;
+                }
+                // The keys back from the place `cell` made of them.
+                let (rest, quality) = ((at / qualities), (at % qualities) as i32);
+                let mut keys = vec![(rest % groups) as i32, quality];
+                if four {
+                    keys.push((rest / groups) as i32);
+                }
+                keys.push(event as i32);
+                let datum = RecalDatum::from_scaled_counts(
+                    i64::from(observations(count)),
+                    f64::from(errors(count)) * crate::recal_datum::MULTIPLIER,
+                    keys[1] as i8,
+                );
+                // Every key is inside the table's dimensions, so neither call can refuse.
+                match table.get(&keys).expect("a key inside the table") {
+                    Some(existing) => existing.borrow_mut().absorb(&datum),
+                    None => table
+                        .put(Rc::new(RefCell::new(datum)), &keys)
+                        .expect("a key inside the table"),
+                }
+            }
+            *cells = Vec::new();
+        }
+        self.pending = 0;
+    }
 }
 
 /// `RecalUtils.incrementDatum*keys`: increment where there is a datum, create one where there is
@@ -746,12 +1253,12 @@ fn increment_datum(
 /// `RecalUtils.updatePlatformForRead` with neither `FORCE_PLATFORM` nor `DEFAULT_PLATFORM`, which no
 /// tool here declares.
 fn no_platform_refusal(read: &BamRecord, header: &SamHeader) -> Result<(), EngineError> {
-    let group = match read.tags.get(htsjdk_bam::tag::Tag::new(b"RG")) {
-        Some(htsjdk_bam::tag::TagValue::Str(name)) => {
-            header.read_groups.iter().find(|group| group.id == *name)
-        }
-        _ => None,
-    };
+    let group = read
+        .tags
+        .with_str(htsjdk_bam::tag::Tag::new(b"RG"), |name| {
+            let name = name?;
+            header.read_groups.iter().find(|group| group.id == name)
+        });
     if group.is_some_and(|group| group.attributes.get("PL").is_none()) {
         let name = &read.read_name;
         let contig = usize::try_from(read.reference_index)

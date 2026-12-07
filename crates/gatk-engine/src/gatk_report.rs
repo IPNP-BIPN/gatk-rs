@@ -353,7 +353,9 @@ impl Table {
 
     /// `set(rowKey, columnName, value)`, which creates the row on first use.
     pub fn set(&mut self, row_key: &str, column: &str, value: Value) {
-        let index = match self.row_keys.iter().position(|key| key == row_key) {
+        // The keys are unique, and the row being set is nearly always the newest: searched from
+        // the end, filling a table is linear rather than quadratic in its rows.
+        let index = match self.row_keys.iter().rposition(|key| key == row_key) {
             Some(index) => index,
             None => {
                 self.row_keys.push(row_key.to_string());
