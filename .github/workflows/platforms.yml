@@ -181,6 +181,31 @@ jobs:
             --fixtures /work/fixtures --root /work --all-tools --rows 2 --threads 4 \
             --digests "$OUT/digests.json" --cram-dir "$OUT/cram" ${{ matrix.oracle && '--oracle' || '' }}
 
+      - name: "GKL's own PairHMM on this host against the port's (#1662: where the port carries it)"
+        # GKL's AVX2 and AVX-512 kernels give different bits, and #1662 reproduces each as GATK runs
+        # it: its real `.so`, from the GATK jar, inside the Broad's image (glibc 2.35), on this CPU.
+        if: startsWith(matrix.label, 'x86') && hashFiles('tools/gkl-pairhmm/oracle.sh') != ''
+        env:
+          BROAD_IMAGE: broadinstitute/gatk@sha256:7da5cf586e1c463f0c72908f9ac7dec8c29e37912c82d6e7b3c250f27fcb3891
+        run: |
+          set -eux
+          kernels=avx
+          if grep -qw avx512f /proc/cpuinfo; then kernels="avx avx512"; fi
+          mkdir -p /tmp/gkl
+          GKL_VECTORS_OUT=/tmp/gkl/v.txt cargo test --release -p gatk-engine --test gkl_pairhmm -- --ignored write_vectors
+          docker pull -q "$BROAD_IMAGE"
+          docker run --rm -v "$PWD/tools/gkl-pairhmm:/h:ro" -v /tmp/gkl:/gkl --entrypoint sh "$BROAD_IMAGE" -c \
+            "(command -v gcc && command -v unzip) || (apt-get update -qq && apt-get install -y -qq gcc libc6-dev unzip); sh /h/oracle.sh /gatk/gatk-package-4.7.0.0-local.jar /gkl/v.txt /gkl/out $kernels; chmod -R a+rwX /gkl"
+          cat /tmp/gkl/out/host.txt | tee "$OUT/gkl_pairhmm.txt"
+          for kernel in $kernels; do
+            variant=$([ "$kernel" = avx ] && echo avx2 || echo avx512)
+            GKL_VECTORS_IN=/tmp/gkl/v.txt GKL_ORACLE_OUT=/tmp/gkl/out/$kernel.out GKL_VARIANT=$variant \
+              cargo test --release -p gatk-engine --test gkl_pairhmm -- --ignored against_oracle --nocapture 2>&1 | tee -a "$OUT/gkl_pairhmm.txt"
+            GKL_VECTORS_IN=/tmp/gkl/v.txt GKL_ORACLE_OUT=/tmp/gkl/out/$kernel.double.out GKL_VARIANT=$variant GKL_USE_DOUBLE=1 \
+              cargo test --release -p gatk-engine --test gkl_pairhmm -- --ignored against_oracle --nocapture 2>&1 | tee -a "$OUT/gkl_pairhmm.txt"
+          done
+          echo "GKL kernels checked on this host: $kernels" | tee -a "$OUT/gkl_pairhmm.txt"
+
       - uses: actions/upload-artifact@v7
         if: always()
         with:
