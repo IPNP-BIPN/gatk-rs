@@ -187,9 +187,15 @@ def build_jar(clones, state, cache, out):
 def build_image(jar, tag, base=BASE_IMAGE):
     with tempfile.TemporaryDirectory() as ctx:
         shutil.copy(jar, Path(ctx) / "oracle.jar")
-        sh(["docker", "build", "--platform", "linux/amd64", "-q", "-t", tag,
-            "--build-arg", f"BASE={base}", "-f", str(REPO / "tools/drift/Dockerfile"), ctx],
-           capture=False)
+        # A busy Docker daemon times BuildKit out ("DeadlineExceeded"); that is not a commit that
+        # fails to build, so it is retried rather than reported as one.
+        for attempt in range(3):
+            result = sh(["docker", "build", "--platform", "linux/amd64", "-q", "-t", tag,
+                         "--build-arg", f"BASE={base}", "-f", str(REPO / "tools/drift/Dockerfile"),
+                         ctx], check=attempt == 2)
+            if result.returncode == 0:
+                break
+            print(f"docker build of {tag} failed, retrying: {result.stderr.strip()[-200:]}", flush=True)
     return tag
 
 
