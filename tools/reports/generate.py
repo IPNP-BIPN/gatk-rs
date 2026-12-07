@@ -161,9 +161,9 @@ def gather():
     for limit in limits:
         for name in limit["tools"]:
             tool = tools[name]
-            # A covering-array mask is only known once a run has recorded which ones fired.
-            unknown = tool["normalised"] is None
-            stale = {r for r in limit.get("rules", []) if not (unknown and r.startswith("run_array:"))} - tool["quarantine"]
+            # A covering-array mask fires only on the rows that write its file, so one that did not
+            # fire for a tool of the limit is not a stale entry; a suite rule no suite declares is.
+            stale = {r for r in limit.get("rules", []) if not r.startswith("run_array:")} - tool["quarantine"]
             if stale:
                 raise SystemExit(f"limits.json: {limit['id']} covers {sorted(stale)}, which no suite of {name} declares")
             tool["quarantine"] -= set(limit.get("rules", []))

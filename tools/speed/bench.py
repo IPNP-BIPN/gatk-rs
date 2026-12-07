@@ -527,11 +527,16 @@ def scale(options):
             print(f"{name}: not measured, {reason}", flush=True)
             continue
         here = results / name
-        # The run of median wall time stands for each side, or the failed one if any failed (no
-        # repeat follows a failure); every run is kept for its spread.
-        entry = {side: next((r for r in raw["cold"][side] if r["exit"] != 0),
-                            sorted(raw["cold"][side], key=lambda r: r["wall"])[(len(raw["cold"][side]) - 1) // 2])
-                 for side in ("oracle", "port")}
+        # The first run's output is the one kept and compared, so a failed first run stands for its
+        # side (no repeat follows it); otherwise the finished run of median wall time does, and a
+        # repeat that failed is kept in `runs` and counted, never put in the first run's place.
+        def stands_for(side_runs):
+            if side_runs[0]["exit"] != 0:
+                return side_runs[0]
+            done = sorted((r for r in side_runs if r["exit"] == 0), key=lambda r: r["wall"])
+            return done[(len(done) - 1) // 2]
+        entry = {side: stands_for(raw["cold"][side]) for side in ("oracle", "port")}
+        entry["repeat_failures"] = {side: sum(r["exit"] != 0 for r in raw["cold"][side][1:]) for side in ("oracle", "port")}
         entry["host"] = raw["host"]
         entry["runs"] = {side: [{k: r[k] for k in ("wall", "cpu", "rss_kib", "exit")} for r in raw["cold"][side]]
                          for side in ("oracle", "port")}

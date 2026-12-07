@@ -78,7 +78,8 @@ def main(argv):
                     masked_equal = comparator.compare_case(str(second[dump]), str(first[dump]), suite["compare"])[0]
                     verdicts.append({"suite": suite["id"], "dump": dump,
                                      "differs_without_rules": unstable, "equal_with_rules": masked_equal})
-            proven = bool(verdicts) and all(v["differs_without_rules"] and v["equal_with_rules"] for v in verdicts)
+            # Some case must show the instability; every case must agree once the rules mask it.
+            proven = any(v["differs_without_rules"] for v in verdicts) and all(v["equal_with_rules"] for v in verdicts)
             failed += not proven
             report["limits"][limit["id"]] = {"proven": proven, "cases": verdicts}
             print(f"{'proven    ' if proven else 'NOT PROVEN'} {limit['id']} on {report['host']}: {verdicts}")
