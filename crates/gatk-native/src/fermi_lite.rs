@@ -167,7 +167,9 @@ pub extern "system" fn Java_org_broadinstitute_hellbender_utils_fermi_FermiLiteA
     _class: JClass<'local>,
 ) -> jstring {
     guard(&mut env, std::ptr::null_mut(), |env| {
-        Ok(env.new_string(gatk_fermilite::FML_COMMIT).map_err(jni_error)?.into_raw())
+        // The C library's commit, marked so that GATK can tell which library answered.
+        let version = format!("{} (gatk-native)", gatk_fermilite::FML_COMMIT);
+        Ok(env.new_string(version).map_err(jni_error)?.into_raw())
     })
 }
 
