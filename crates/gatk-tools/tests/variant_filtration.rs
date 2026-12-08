@@ -93,14 +93,16 @@ fn parse_record(line: &str) -> Record {
                     );
                 }
             }
-            // `isCalled`: a GT with at least one allele that is not `.`; a mixed call counts.
-            let called = format.iter().zip(&values).any(|(key, value)| {
-                *key == "GT" && value.split(['/', '|']).any(|allele| allele != ".")
-            });
+            // `isCalled()`: some allele that is not `.`; no GT at all is UNAVAILABLE.
+            let called = format
+                .iter()
+                .zip(&values)
+                .find(|(key, _)| **key == "GT")
+                .is_some_and(|(_, gt)| gt.split(['/', '|']).any(|allele| allele != "."));
             GenotypeFields {
                 fields,
-                called,
                 filters,
+                called,
             }
         })
         .collect();
