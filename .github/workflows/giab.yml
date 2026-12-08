@@ -1,0 +1,237 @@
+name: GIAB concordance
+
+# Phase 8, the Broad's own criteria: the germline chain on GIAB HG002 chr20 (tools/giab/HG002.json),
+# GATK 4.7.0.0 and the port, each step of the port on the reference's output of the step before,
+# then hap.py against the GIAB v4.2.1 benchmark for both sides' calls. The report gives precision,
+# recall and F1 per variant type for each side and says whether the VCFs are identical once
+# decompressed. Free runners only. Results go to docs/broad-criteria.md with this run's link.
+#
+# Hours of runner time, so not on every PR: nightly on main, by hand, and when a PR is labelled
+# full-ci (the labelling starts one run; pushes after it do not start another).
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "41 2 * * *"
+  pull_request:
+    types: [labeled]
+
+concurrency:
+  group: giab-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SPEC: tools/giab/HG002.json
+
+jobs:
+  data:
+    name: HG002 chr20, from GIAB and NCBI, pinned by sha256
+    if: github.event_name != 'pull_request' || github.event.label.name == 'full-ci'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - id: key
+        run: |
+          echo "key=giab-data-$(python3 -c "import json,hashlib;print(hashlib.sha256(json.dumps(json.load(open('$SPEC'))['files'],sort_keys=True).encode()).hexdigest()[:16])")" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v6
+        with:
+          path: /tmp/giab-data
+          key: ${{ steps.key.outputs.key }}
+
+      - name: Derive the data and check every hash
+        run: python3 tools/speed/scale_data.py /tmp/giab-data --spec "$SPEC"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: giab-data
+          path: /tmp/giab-data
+          retention-days: 3
+          compression-level: 0
+
+  image:
+    name: The oracle image
+    if: github.event_name != 'pull_request' || github.event.label.name == 'full-ci'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # The same key as speed-scale-arch.yml's x86-64 image, so the two share one build.
+      - id: cache
+        uses: actions/cache@v6
+        with:
+          path: /tmp/oracle-image.tar
+          key: gatk-rs-oracle-${{ hashFiles('tools/oracle/**') }}
+
+      - name: Build it when the cache misses
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          for attempt in 1 2 3; do
+            docker build --platform linux/amd64 -t gatk-rs-oracle:4.7.0.0 tools/oracle && break
+            [ "$attempt" = 3 ] && exit 1
+            echo "build attempt $attempt failed; retrying"; sleep $((attempt * 120))
+          done
+          docker save gatk-rs-oracle:4.7.0.0 -o /tmp/oracle-image.tar
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: giab-image
+          path: /tmp/oracle-image.tar
+          retention-days: 3
+
+  port:
+    name: The port binary
+    if: github.event_name != 'pull_request' || github.event.label.name == 'full-ci'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: nasm, which is what makes GKL's igzip exact rather than merely valid
+        run: |
+          sudo apt-get update -qq || echo "apt refresh incomplete; the install below is the gate"
+          sudo apt-get install -y -qq nasm
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          # Pinned; must match rust-toolchain.toml.
+          toolchain: "1.97.1"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo build --release -p gatk-cli
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: giab-port-binary
+          path: target/release/gatk
+          retention-days: 3
+
+  prep:
+    name: MarkDuplicates, BaseRecalibrator, ApplyBQSR
+    needs: [data, image, port]
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Room on the disk for two sides' BAMs
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: actions/download-artifact@v8
+        with: {name: giab-image, path: /tmp/image}
+
+      - run: docker load -i /tmp/image/oracle-image.tar
+
+      - uses: actions/download-artifact@v8
+        with: {name: giab-data, path: /tmp/giab-data}
+
+      - uses: actions/download-artifact@v8
+        with: {name: giab-port-binary, path: /tmp/port}
+
+      - name: Run the prep steps, both sides
+        run: |
+          chmod +x /tmp/port/gatk
+          lscpu | grep -E 'Model name|Architecture'; nproc; free -g
+          steps=$(python3 -c "import json;print(' '.join('--step ' + s['name'] for s in json.load(open('$SPEC'))['steps'] if s['group'] == 'prep'))")
+          python3 tools/speed/bench.py --scale --spec "$SPEC" --port /tmp/port/gatk --data /tmp/giab-data \
+            --results giab-results $steps --keep-port-output --out /tmp/giab-prep.json \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: giab-json-prep
+          path: /tmp/giab-prep.json
+
+      # Only the reference's: each port step runs on the reference's output of the step before.
+      - name: The reference's outputs, for the next job
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p /tmp/own
+          for step in MarkDuplicates BaseRecalibrator ApplyBQSR; do
+            if [ -d "giab-results/$step/oracle" ]; then mv "giab-results/$step/oracle" "/tmp/own/$step"; fi
+          done
+          ls /tmp/own
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: giab-oracle-prep
+          path: /tmp/own
+          retention-days: 3
+          compression-level: 0
+
+  call:
+    name: HaplotypeCaller, then hap.py
+    needs: prep
+    if: ${{ !cancelled() && needs.prep.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Room on the disk for two sides' BAMs
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: actions/download-artifact@v8
+        with: {name: giab-image, path: /tmp/image}
+
+      - run: docker load -i /tmp/image/oracle-image.tar
+
+      - uses: actions/download-artifact@v8
+        with: {name: giab-data, path: /tmp/giab-data}
+
+      - uses: actions/download-artifact@v8
+        with: {name: giab-port-binary, path: /tmp/port}
+
+      - uses: actions/download-artifact@v8
+        with: {name: giab-oracle-prep, path: /tmp/upstream}
+
+      - uses: actions/download-artifact@v8
+        with: {name: giab-json-prep, path: /tmp}
+
+      - name: Place the reference's prep outputs where the steps read them
+        run: |
+          mkdir -p giab-results
+          for dir in /tmp/upstream/*; do
+            mkdir -p "giab-results/${dir##*/}"
+            mv "$dir" "giab-results/${dir##*/}/oracle"
+          done
+
+      - name: Run the call steps, both sides
+        run: |
+          chmod +x /tmp/port/gatk
+          lscpu | grep -E 'Model name|Architecture'; nproc; free -g
+          steps=$(python3 -c "import json;print(' '.join('--step ' + s['name'] for s in json.load(open('$SPEC'))['steps'] if s['group'] == 'call'))")
+          python3 tools/speed/bench.py --scale --spec "$SPEC" --port /tmp/port/gatk --data /tmp/giab-data \
+            --results giab-results $steps --keep-port-output --out /tmp/giab-call.json \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: giab-json-call
+          path: /tmp/giab-call.json
+
+      - name: hap.py on both sides, and the report
+        if: ${{ !cancelled() }}
+        run: |
+          python3 tools/giab/report.py --spec "$SPEC" --data /tmp/giab-data --results giab-results \
+            --bench /tmp/giab-prep.json /tmp/giab-call.json \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            --out /tmp/giab-report.md
+          cat /tmp/giab-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: giab-report
+          path: |
+            /tmp/giab-report.md
+            giab-results/happy
+            giab-results/HaplotypeCaller/*/calls.vcf.gz*
