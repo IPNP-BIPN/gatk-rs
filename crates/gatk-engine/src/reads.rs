@@ -462,58 +462,6 @@ fn malformed(error: impl std::fmt::Debug) -> ReadsError {
     ReadsError::Malformed(format!("{error:?}"))
 }
 
-/// How many blocks [`check_blocks`] inflates at once: at most 16 MiB either side of the inflate.
-const CHECKED_BLOCKS: usize = 256;
-
-/// Whether the file is BGZF blocks end to end, before any record is read.
-///
-/// Opening a BAM inflated it whole, so a damaged block anywhere was refused at the open, before
-/// any argument check that follows it. A file whose frames run cleanly to its end is now taken
-/// without inflating it: the reference reads lazily, so a block whose deflate stream or CRC is bad
-/// is refused where a reader reaches it, as `BlockCompressedInputStream` refuses it, and the
-/// traversal inflates the file once rather than twice. A file whose frames do not run to its end
-/// (cut short, not BGZF, a header the walk cannot vouch for) is checked as it was, inflating every
-/// block in batches, so its refusal stays at the open and stays the one it was.
-fn check_blocks(compressed: &CompressedFile) -> Result<(), ReadsError> {
-    if frames(compressed, 0, usize::MAX)? == compressed.len() {
-        return Ok(());
-    }
-    let mut address = 0u64;
-    loop {
-        let end = frames(compressed, address, CHECKED_BLOCKS)?;
-        if end == address {
-            let mut reader = compressed.blocks_from(address);
-            while reader.next_block().map_err(malformed)?.is_some() {}
-            return Ok(());
-        }
-        let bytes = compressed
-            .get(address, (end - address) as usize)?
-            .expect("frames inside the file");
-        htsjdk_bgzf::read::decompress_all(&bytes).map_err(malformed)?;
-        address = end;
-    }
-}
-
-/// Where up to `count` blocks from `address` end, walking only frames `BgzfReader::next_block`
-/// would accept: `address` itself where it cannot vouch for the first.
-fn frames(compressed: &CompressedFile, address: u64, count: usize) -> Result<u64, ReadsError> {
-    let mut end = address;
-    for _ in 0..count {
-        let Some(head) = compressed.get(end, 18)? else {
-            break;
-        };
-        if head[..4] != [0x1f, 0x8b, 8, 4] || u16::from_le_bytes([head[10], head[11]]) != 6 {
-            break;
-        }
-        let length = u64::from(u16::from_le_bytes([head[16], head[17]])) + 1;
-        if length < 18 || end + length > compressed.len() {
-            break;
-        }
-        end += length;
-    }
-    Ok(end)
-}
-
 /// How many inflated blocks a reader is handed at once, and how many such handfuls wait ready:
 /// at most a few MiB ahead of the record being decoded.
 const AHEAD_BLOCKS: usize = 16;
@@ -635,7 +583,7 @@ pub fn file_start(path: &Path) -> Option<Vec<u8>> {
     Some(start)
 }
 
-/// [`file_start`] of the inflated stream, for a file [`ReadsDataSource::check`] passed.
+/// [`file_start`] of the inflated stream: a block it cannot inflate is refused.
 pub fn inflated_start(path: &Path) -> Result<Vec<u8>, ReadsError> {
     let compressed = CompressedFile::open(path)?;
     let mut blocks = compressed.blocks_from(0);
@@ -665,6 +613,10 @@ pub struct ReadsDataSource {
     /// The virtual pointer no record before which is read: Disq's guessed first record for a
     /// Spark tool, and 0, which clips nothing, for everything else.
     split_start: u64,
+    /// `ReadsPathDataSource.traverseUnmapped`: `-L unmapped` was given, so a walker's traversal
+    /// ends with the unplaced unmapped reads. Like the reference's, it is part of the traversal
+    /// bounds the data source holds rather than an argument of each traversal.
+    traverse_unmapped: bool,
 }
 
 struct ReferenceIndex {
@@ -679,6 +631,16 @@ impl ReadsDataSource {
         let mut source = Self::open_unindexed(bam)?;
         source.index = Self::read_reference_indexes(bai)?;
         Ok(source)
+    }
+
+    /// The half of `setTraversalBounds` that says whether the unplaced unmapped reads are wanted.
+    pub fn set_traverse_unmapped(&mut self, traverse_unmapped: bool) {
+        self.traverse_unmapped = traverse_unmapped;
+    }
+
+    /// Whether a walker's traversal of this source ends with the unplaced unmapped reads.
+    pub fn traverses_unmapped(&self) -> bool {
+        self.traverse_unmapped
     }
 
     fn read_reference_indexes(bai: &Path) -> Result<Vec<ReferenceIndex>, ReadsError> {
@@ -728,20 +690,10 @@ impl ReadsDataSource {
     /// `crate::transfer_read_tags`'s reference does, must be able to open it. Every interval query
     /// on a source opened this way finds no bins and returns nothing, which is the shape a caller
     /// with no intervals never reaches.
+    ///
+    /// Only the header is read, as `SamReaderFactory.open` reads it: a damaged block further on is
+    /// refused when a traversal reaches it, and one an indexed query never reaches is never read.
     pub fn open_unindexed(bam: &Path) -> Result<ReadsDataSource, ReadsError> {
-        Self::check(bam)?;
-        Self::open_checked(bam)
-    }
-
-    /// Whether the file is BGZF blocks end to end ([`check_blocks`]), which
-    /// [`Self::open_unindexed`] asks before it reads the header. A caller that needs the answer
-    /// before it opens asks here and then opens with [`Self::open_checked`], so it is asked once.
-    pub fn check(bam: &Path) -> Result<(), ReadsError> {
-        check_blocks(&CompressedFile::open(bam)?)
-    }
-
-    /// [`Self::open_unindexed`] for a file [`Self::check`] has already passed.
-    pub fn open_checked(bam: &Path) -> Result<ReadsDataSource, ReadsError> {
         let compressed = CompressedFile::open(bam)?;
         let (header, records_start) = read_header(&compressed)?;
         Ok(ReadsDataSource {
@@ -751,6 +703,7 @@ impl ReadsDataSource {
             path: bam.display().to_string(),
             index: Vec::new(),
             split_start: 0,
+            traverse_unmapped: false,
         })
     }
 
@@ -796,6 +749,7 @@ impl ReadsDataSource {
             path: path.display().to_string(),
             index: Vec::new(),
             split_start: 0,
+            traverse_unmapped: false,
         })
     }
 
@@ -909,6 +863,9 @@ impl ReadsDataSource {
     pub fn query_unmapped_iter(&self) -> Result<Records<'_>, ReadsError> {
         let start = match self.start_of_last_linear_bin() {
             Some(pointer) => pointer,
+            // Disq (a source with a split start is one Disq cut) asks the index for the last
+            // linear bin and, when there is none, reads no unplaced reads at all.
+            None if self.split_start != 0 => return Ok(self.records(Kind::Done)),
             // No mapped reads in the file, so start at the first record.
             None => self.first_record_pointer()?,
         };
@@ -925,7 +882,7 @@ impl ReadsDataSource {
     /// The loop overwrites rather than maximising, so a reference whose linear index is shorter
     /// than an earlier one's still wins by being later. htsjdk's own comment explains the shape:
     /// no read may align to the last sequences in the dictionary.
-    fn start_of_last_linear_bin(&self) -> Option<u64> {
+    pub fn start_of_last_linear_bin(&self) -> Option<u64> {
         let mut last = None;
         for reference in &self.index {
             if let Some(&offset) = reference.linear.last() {
@@ -1137,8 +1094,8 @@ impl Stream {
         if have.len() >= 4 {
             let length = i32::from_le_bytes([have[0], have[1], have[2], have[3]]);
             if length >= FIXED_BLOCK_SIZE as i32 {
-                // shortcut: a damaged length reads the rest of the stream to report `have`; the
-                // file passed `check_blocks`, so only a corrupt record gets here.
+                // shortcut: a damaged length reads the rest of the stream to report `have`; a
+                // block that does not inflate on the way is refused by `fill` first.
                 self.fill(4 + length as usize)?;
             }
         }
@@ -1186,6 +1143,7 @@ impl ReadsDataSource {
             path: bam.display().to_string(),
             index,
             split_start: 0,
+            traverse_unmapped: false,
         })
     }
 

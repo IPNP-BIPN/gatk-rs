@@ -231,15 +231,16 @@ fn a_block_that_does_not_inflate_is_refused_where_the_records_reach_it() {
     assert_eq!(names(source.read_chunk_iter(&chunk)), wanted);
 }
 
+/// The open reads the header only, as `SamReaderFactory.open` does: a file cut short opens, and
+/// its traversal is what refuses it, where it reaches the cut.
 #[test]
-fn a_file_cut_short_is_still_refused_at_the_open() {
+fn a_file_cut_short_is_refused_where_the_traversal_reaches_the_cut() {
     let dir = scratch("short");
     let (header, records) = stream();
     let (path, _) = write(&dir, &header, &records);
     let bam = std::fs::read(&path).unwrap();
     std::fs::write(&path, &bam[..bam.len() - 10]).unwrap();
-    assert!(matches!(
-        ReadsDataSource::open_unindexed(&path),
-        Err(ReadsError::Malformed(_))
-    ));
+    let source = ReadsDataSource::open_unindexed(&path).unwrap();
+    let read = names(source.records_all().unwrap());
+    assert!(matches!(read.last(), Some(Err(ReadsError::Malformed(_)))));
 }
