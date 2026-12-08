@@ -33,9 +33,9 @@ const RANGE_READ_TOOLS: &[&str] = &[
 /// The value after `--name` or `-short`, the last one given.
 fn value<'a>(args: &'a [String], names: &[&str]) -> Option<&'a str> {
     args.windows(2)
-        .filter(|pair| names.contains(&pair[0].as_str()))
+        .rev()
+        .find(|pair| names.contains(&pair[0].as_str()))
         .map(|pair| pair[1].as_str())
-        .last()
 }
 
 /// `--gcs-max-retries`, `--gcs-project-for-requester-pays`, `--cloud-prefetch-buffer` in MB.
@@ -73,6 +73,24 @@ fn role(tool: &str, name: Option<&str>, url: &str) -> Role {
     }
 }
 
+/// Local path, remote path, for each word staging changed: `NAME=gs://x` became `NAME=/tmp/.../x`,
+/// so the part after what the two words share.
+fn staged_paths(given: &[String], staged: &[String]) -> Vec<(String, String)> {
+    given
+        .iter()
+        .zip(staged)
+        .filter(|(given, staged)| given != staged)
+        .map(|(given, staged)| {
+            let shared = given
+                .char_indices()
+                .zip(staged.chars())
+                .find(|((_, a), b)| a != b)
+                .map_or(given.len(), |((index, _), _)| index);
+            (staged[shared..].to_string(), given[shared..].to_string())
+        })
+        .collect()
+}
+
 /// `run`, with the command line's remote paths read, staged and written back.
 pub fn run_staged(args: &[String], run: impl Fn(&[String]) -> Outcome) -> Outcome {
     if !args.iter().any(|arg| arg.contains("://")) {
@@ -95,6 +113,7 @@ pub fn run_staged(args: &[String], run: impl Fn(&[String]) -> Outcome) -> Outcom
             }
         }
     };
+    crate::command_line::set_staged_paths(staged_paths(args, &staged.args));
     let outcome = run(&staged.args);
     let mut outcome = Outcome {
         stdout: staged.rewrite(&outcome.stdout),
@@ -162,6 +181,19 @@ mod tests {
         assert_eq!(
             role("SelectVariants", Some("V"), "gs://b/x.vcf.gz"),
             Role::Unknown
+        );
+    }
+
+    #[test]
+    fn the_staged_paths_are_the_changed_words() {
+        let given = strings(&["SelectVariants", "-V", "gs://b/x.vcf", "--y=s3://b/o.vcf"]);
+        let staged = strings(&["SelectVariants", "-V", "/t/0/x.vcf", "--y=/t/1/o.vcf"]);
+        assert_eq!(
+            staged_paths(&given, &staged),
+            vec![
+                ("/t/0/x.vcf".to_string(), "gs://b/x.vcf".to_string()),
+                ("/t/1/o.vcf".to_string(), "s3://b/o.vcf".to_string()),
+            ]
         );
     }
 

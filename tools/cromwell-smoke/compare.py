@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Compares two Cromwell runs' outputs by decompressed content.
 
-The lines that record a command line are the only ones masked (`@PG ... CL:` in a BAM header and
-`##GATKCommandLine` in a VCF), as the conformance suites mask them: they name the tool's own
+The lines that record a command line are the only ones masked (`@PG ... CL:` in a BAM or interval list
+header and `##GATKCommandLine` in a VCF), as the conformance suites mask them: they name the tool's own
 version and invocation, not the data. Every other byte, decompressed, must be equal.
 
     compare.py PORT_OUTPUTS.json ORACLE_OUTPUTS.json
@@ -24,7 +24,8 @@ def content(path):
         header = "\n".join(line for line in header.split("\n") if not line.startswith("@PG"))
         return header.encode() + data[8 + text_len :]
     lines = data.split(b"\n")
-    return b"\n".join(line for line in lines if not line.startswith(b"##GATKCommandLine"))
+    masked = (b"##GATKCommandLine", b"@PG")
+    return b"\n".join(line for line in lines if not line.startswith(masked))
 
 
 def main():
