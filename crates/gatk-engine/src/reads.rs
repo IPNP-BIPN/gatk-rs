@@ -29,7 +29,7 @@
 //! # What is a dependency and what is a port
 //!
 //! The `.bai` bytes are parsed by [`htsjdk_bam::index::read_bai`], under the rule in
-//! `docs/when-a-dependency-is-cheaper-than-a-port.md`: a bin's chunk list is what the format
+//! `docs/a-library-first-and-gatks-rules-on-top.md`: a bin's chunk list is what the format
 //! says it is. Everything that decides *which records come back* is ported here: `regionToBins`,
 //! the linear-index minimum offset, `optimizeChunkList`, the interval optimisation and the
 //! record filter. Records are decompressed by `htsjdk-bgzf` and decoded by `htsjdk-bam`, which

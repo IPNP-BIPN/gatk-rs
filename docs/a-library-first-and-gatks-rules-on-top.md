@@ -1,0 +1,90 @@
+# A library first, and GATK's rules on top of it
+
+This note replaces `when-a-dependency-is-cheaper-than-a-port.md`, which ruled that no third-party
+implementation of a file format may sit on the read or write path. htsjdk-rs decision 0056 retires
+htsjdk-rs: gatk-rs moves to established Rust libraries, and nothing of htsjdk-rs is moved here.
+
+## The rule
+
+- **Files are read and written by a library.** noodles first (0.121.0: bam, sam, bgzf, cram, csi,
+  tabix, vcf, bcf, fasta, core), flate2 for deflate. No format code is ported, from htsjdk or from
+  anywhere else.
+- **gatk-rs writes only what is GATK's.** The behaviour of GATK's own classes, written in idiomatic
+  Rust from GATK's code and the format specifications, applied to the library's records. The FASTA
+  rule below is the first example.
+- **A library's defect is fixed in the library.** An issue first, one at a time, then a pull
+  request. Not a patched copy here.
+- **Own code where no library does the job, or where a measurement asks for it.** If the GIAB
+  measurement shows that one of htsjdk's reading rules changes a call, the rule is proposed to
+  noodles first, and written here only if that fails.
+
+What this gives up, and how a result is judged instead, is set out in htsjdk-rs decision 0056: the
+output is no longer promised identical to GATK Java where an htsjdk rule decided it. It is judged by
+GIAB truth, and by the oracle suites with each divergence listed and traced to its rule.
+
+## The FASTA rule, applied on top of noodles-fasta
+
+What a GATK tool sees when it queries the reference is not what the file holds.
+`CachingIndexedFastaSequenceFile` defaults to `preserveCase = false` and `preserveIUPAC = false`.
+Measured in `crates/gatk-engine/tests/data/reference_query.txt.gz`:
+
+| in the file | what the reference returns |
+|---|---|
+| `acgtNNNNacgt` | `ACGTNNNNACGT` |
+| `ACGTRYKMSWBD` | `ACGTNNNNNNNN` |
+
+Roughly half of the human reference is soft-masked, so a reader that returns the file's bases
+differs from GATK at every soft-masked or ambiguous position. noodles-fasta returns the file's
+bases. Three rules go on top of it:
+
+1. **Case and IUPAC.** Upper-case every base, then replace `N R Y M K W S B D H V` with `N`
+   (`StringUtil.toUpperCase` then `BaseUtils.convertIUPACtoN`). This is
+   `gatk_engine::reference::upper_case_and_flatten_iupac`, a few lines that stay.
+2. **The bounds are GATK's.** A query with `start > stop + 1` is refused. `start == stop + 1` is
+   legal and returns no bases. A query past the end of a contig is refused by the `.fai`'s length
+   column, not by the file's length. These are checked before noodles is asked.
+3. **The `.fai` decides, on well-formed files.** GATK seeks: the first base's offset is
+   `offset + (position / line_bases) * line_width + position % line_bases`, and each line boundary
+   crossed is a jump of `line_width - line_bases` bytes. Nothing looks for a newline. noodles-fasta
+   seeks to the first base the same way, then reads lines and strips their terminators. The two
+   agree on every file whose `.fai` matches it, CRLF files included. They differ on a `.fai` that
+   disagrees with its own file: there GATK returns whatever bytes the arithmetic points at, a line
+   terminator among the bases included (htsjdk-rs's first hand-written `.fai` showed it). gatk-rs
+   does not reproduce that answer; a `.fai` that does not match its FASTA is an input error.
+
+The measurement that pins rules 1 and 2 stays: `reference_query.txt.gz` in gatk-engine, and the
+`indexed-fasta` queries until they move into gatk-rs's own goldens.
+
+## The `.bai` and the record filter
+
+`crates/gatk-engine/src/reads.rs` keeps what decides which records come back, because each of
+those is GATK's or htsjdk's query behaviour as GATK uses it: `regionToBins`, the linear-index
+minimum offset, `optimizeChunkList`, the merging of abutting intervals and the stateful record
+filter that places an unmapped read with its mate's coordinate. The index itself is parsed by the
+library. Whether noodles-csi's query returns the same records as that code is measured in the pull
+request that moves `reads.rs` onto it.
+
+## Pinning
+
+Each noodles crate is pinned to its minor version (`noodles = "0.121.0"` is `^0.121.0`), and
+`Cargo.lock` holds the exact release. The old rule, exact `=` pins, existed because a byte-identity
+claim cannot float. A content claim can float within a minor version: noodles is at 0.x, where a
+minor release is the breaking one, so `^0.121.0` admits patch releases only.
+
+Each new noodles release is its own pull request, with the full suites, and the pull request names
+every behaviour change the suites saw. Example: noodles-vcf 0.98 reads a missing allele inside an
+ALT list (`A,.`) as `None`, where 0.97 kept the text `.`.
+
+## STATUS.md and the README
+
+The old note said that taking a dependency for CRAM would drop the status to bio-identical in
+`docs/STATUS.md`. That now happens format by format: the pull request that moves a format onto
+noodles updates `docs/STATUS.md` for every tool whose goldens then differ from the oracle, and
+names the rule behind each difference. The README and `docs/VALIDATION.md` stop promising byte
+identity when the last htsjdk-rs crate leaves `Cargo.lock`.
+
+## Licence
+
+noodles is MIT and flate2 is MIT or Apache 2.0, both compatible with gatk-rs's Apache 2.0.
+`tools/audit/provenance.py` audits ported symbols, which a dependency is not. A dependency is
+recorded where it is declared: its `Cargo.toml` line carries a comment saying what it does here.
