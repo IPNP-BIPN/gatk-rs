@@ -175,3 +175,42 @@ fn a_late_read_refusal_beats_an_earlier_one() {
     let no_contigs_only = format!("{}{unknown_key}", header(""));
     assert!(ours(&no_contigs_only).starts_with("picard.PicardException:"));
 }
+
+/// A run with a script reads the whole file first: a rejection joins the site filters, and a record
+/// the script refuses beats an earlier record the encoder refuses, every record being scripted
+/// before any is written.
+#[test]
+fn the_script_filter_scripts_every_record_before_writing() {
+    use gatk_tools::filter_vcf::{filter_to, FilterError, ScriptFilter};
+    use gatk_tools::javascript_variant_filter::JavascriptVariantFilter;
+    let script = |source: &str| ScriptFilter {
+        name: "late".to_string(),
+        path: "late.js".to_string(),
+        script: JavascriptVariantFilter::new(source).expect("the script compiles"),
+    };
+    let header = "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=100>\n\
+                  #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
+
+    let text = format!("{header}chr1\t10\t.\tA\tG\t.\tPASS\t.\nchr1\t20\t.\tA\tG\t.\tPASS\t.\n");
+    let mut early = script("variant.getStart() < 15");
+    let out = filter_to(&text, &Thresholds::default(), true, Some(&mut early)).expect("filtered");
+    let sites: Vec<&str> = out
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| line.split('\t').nth(6).expect("a FILTER column"))
+        .collect();
+    assert_eq!(sites, ["PASS", "late"]);
+    assert!(out.contains(
+        "##FILTER=<ID=late,Description=\"Variant Filtered by Javascript file late.js\">"
+    ));
+
+    let text = format!("{header}chr1\t10\t.\tA\tG\t.\tPASS\tXX=1\nchr1\t20\t.\tA\tG\t.\tPASS\t.\n");
+    let mut throws = script("if (variant.getStart() > 15) { throw 'late'; } true");
+    let error =
+        filter_to(&text, &Thresholds::default(), true, Some(&mut throws)).expect_err("refused");
+    assert!(
+        matches!(error, FilterError::Script(_)),
+        "{}",
+        error.message()
+    );
+}
