@@ -1,0 +1,48 @@
+name: Image
+
+# The image packaging/Dockerfile describes: the one a WDL task names as its `docker:`.
+#
+# - A pull request that touches the Dockerfile builds it, and the image's own `--version` check
+#   runs, so a broken image is caught before it merges. Nothing is pushed.
+# - A `v*` tag builds it and pushes `ghcr.io/<owner>/gatk-rs:<tag>` with the workflow's own token.
+#   The tag is the maintainer's decision (docs/release.md), so the push needs no other step.
+#   `<owner>` is read from the repository, so the image follows the repository if it moves.
+#
+# No `latest` tag: a pipeline names the version it was validated with.
+
+on:
+  pull_request:
+    paths:
+      - packaging/Dockerfile
+      - packaging/Dockerfile.dockerignore
+      - .github/workflows/image.yml
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    name: Build the image (push on a tag)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build
+        run: docker build -f packaging/Dockerfile -t gatk-rs:ci .
+
+      - name: Push to GHCR
+        if: github.ref_type == 'tag'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/gatk-rs:${GITHUB_REF_NAME}"
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag gatk-rs:ci "$image"
+          docker push "$image"
+          echo "pushed $image" >> "$GITHUB_STEP_SUMMARY"

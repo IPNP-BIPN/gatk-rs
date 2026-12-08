@@ -53,4 +53,9 @@ jQuery v1.9.1 | (c) 2005, 2012 jQuery Foundation, Inc. | jquery.org/license
 
 --
 
+gatk-rs links htsjdk-rs, which carries Apache-2.0 code of its own: htsjdk's CRAM
+implementation (Copyright 2013-2016 EMBL-EBI) and Murmur3 (Copyright (C) 2011 The Guava
+Authors). Files of gatk-rs translated from Apache-2.0 libraries keep their original notice in
+their header, which tools/audit/apache_headers.py checks in CI.
+
 Every other third-party notice is in THIRD-PARTY-NOTICES.
