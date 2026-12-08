@@ -35,6 +35,7 @@ pub use funcotator::{funcotate_segments, funcotator, funcotator_data_source_down
 pub type Outcome = Result<Option<String>, Thrown>;
 
 mod haplotype_caller;
+mod vcf_stream;
 pub use haplotype_caller::{
     haplotype_caller, haplotype_caller_modes, haplotype_caller_spark, ramped_haplotype_caller,
     reads_pipeline_spark,
@@ -23889,6 +23890,26 @@ pub(crate) fn encode_vcf_until_refused(
         out.push('\n');
     }
     (out, None)
+}
+
+/// What the strict VCF writer throws for a record it cannot encode.
+pub(crate) fn encode_refusal(error: htsjdk_vcf::encoder::EncodeError) -> Thrown {
+    match error {
+        htsjdk_vcf::encoder::EncodeError::MissingFromHeader {
+            key,
+            field,
+            contig,
+            start,
+        } => Thrown::non_user(
+            "java.lang.IllegalStateException",
+            format!(
+                "Key {key} found in VariantContext field {field} at {contig}:{start} but this \
+                 key isn't defined in the VCFHeader.  We require all VCFs to have complete VCF \
+                 headers by default."
+            ),
+        ),
+        other => Thrown::user(format!("{other:?}")),
+    }
 }
 
 /// [`java_variant_context_string`] once the genotypes have been decoded, which is
