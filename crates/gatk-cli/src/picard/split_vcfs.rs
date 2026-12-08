@@ -5,18 +5,19 @@
 //!
 //! Picard streams: each record goes to its writer, and its writer's on-the-fly index, before the
 //! next is read, so an index refusing an earlier record comes before `STRICT` refuses a later one.
+//! A run nothing refuses is streamed the same way ([`stream`]); the rest is decided here.
+
+mod stream;
 
 use gatk_barclay::Parser;
 use gatk_tools::main_entry::{Thrown, PORT_FAILURE};
-use gatk_tools::split_vcfs::{record_type, split_stream, RecordType, Split, SplitError};
+use gatk_tools::split_vcfs::{split_stream, RecordType, Split, SplitError};
 
 use super::vcf_format_converter::{bcf_limitation, is_bcf, output_type};
 use super::{
-    assert_readable, record_features, thrown, vcf_lines, vcf_text, virtual_offsets, write_vcf,
-    TabixChecks, VcfStream,
+    assert_readable, record_features, thrown, vcf_text, virtual_offsets, write_vcf, TabixChecks,
 };
 use crate::runners::{argument, dictionary_from_any, flag, output_compression, write_variant_file};
-use crate::vcf_stream::{Body, Records};
 
 fn block(path: &str) -> bool {
     path.ends_with(".vcf.gz") || path.ends_with(".vcf.bgz")
@@ -30,47 +31,52 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
     if is_bcf(&input) {
         return Err(bcf_limitation());
     }
-    let create_index = flag(parser, "CREATE_INDEX");
-    let strict = flag(parser, "STRICT");
-    // Read through `SamReaderFactory`, as a SAM header.
-    let dictionary = || -> Result<Option<Vec<(String, i32)>>, Thrown> {
-        match argument(parser, "SEQUENCE_DICTIONARY") {
-            None => Ok(None),
-            Some(path) => Ok(Some(
-                dictionary_from_any(&path)?
-                    .into_iter()
-                    .map(|record| (record.name.clone(), record.length))
-                    .collect(),
-            )),
-        }
-    };
-    if let Ok(given) = dictionary() {
-        let outputs = [snp_output.as_str(), indel_output.as_str()];
-        if streamed(parser, &input, outputs, strict, create_index, given).is_some() {
-            return Ok(0);
-        }
+    if stream::split(parser, &input, &snp_output, &indel_output) {
+        return Ok(0);
     }
-    let text = vcf_text(&input)?;
-    let given = dictionary()?;
+    exact(parser, &input, &snp_output, &indel_output)
+}
+
+/// The run with the whole input in hand, which is what decides every refusal.
+fn exact(
+    parser: &Parser,
+    input: &str,
+    snp_output: &str,
+    indel_output: &str,
+) -> Result<i32, Thrown> {
+    let text = vcf_text(input)?;
+    let create_index = flag(parser, "CREATE_INDEX");
+    // Read through `SamReaderFactory`, as a SAM header.
+    let given: Option<Vec<(String, i32)>> = match argument(parser, "SEQUENCE_DICTIONARY") {
+        None => None,
+        Some(path) => Some(
+            dictionary_from_any(&path)?
+                .into_iter()
+                .map(|record| (record.name.clone(), record.length))
+                .collect(),
+        ),
+    };
     let refuse = |error: SplitError| thrown(error.java_class(), error.message());
     // The library's own dictionary check is the header's; a given dictionary answers it instead.
     // The reader and the dictionary refuse before the two writers are built and refuse a name.
-    let written = split_stream(&text, strict, create_index && given.is_none()).map_err(refuse)?;
-    output_type(&snp_output)?;
-    output_type(&indel_output)?;
+    let written = split_stream(
+        &text,
+        flag(parser, "STRICT"),
+        create_index && given.is_none(),
+    )
+    .map_err(refuse)?;
+    output_type(snp_output)?;
+    output_type(indel_output)?;
     // The builder hands the TabixIndexCreator it made for a `.vcf.gz` SNP file to the text INDEL
     // writer it builds next, so two files' positions reach one index.
-    let shared = create_index && block(&snp_output) && !block(&indel_output);
+    let shared = create_index && block(snp_output) && !block(indel_output);
     if create_index {
-        index_refusal(parser, &snp_output, &indel_output, &written)?;
+        index_refusal(parser, snp_output, indel_output, &written)?;
     }
     if let Some(kind) = written.unexpected {
         return Err(refuse(SplitError::UnexpectedType(kind)));
     }
-    for (output, text) in [
-        (&snp_output, &written.snps),
-        (&indel_output, &written.indels),
-    ] {
+    for (output, text) in [(snp_output, &written.snps), (indel_output, &written.indels)] {
         if block(output) {
             // A tabix index takes its contigs in the order they come, whatever dictionary it has.
             write_vcf(parser, output, text, create_index)?;
@@ -94,56 +100,6 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
         })?;
     }
     Ok(0)
-}
-
-/// The run above with each record written to its file as it is read. `None` on any refusal,
-/// having written nothing, so the run above refuses in its own words and order: the reader, the
-/// dictionary, `STRICT`, an output name, an index the records' order refuses, the writers. A
-/// `.vcf.gz` SNP file indexed with a text INDEL file shares its index with it, and two outputs of
-/// one name write over each other, so both are left to the run above.
-fn streamed(
-    parser: &Parser,
-    input: &str,
-    outputs: [&str; 2],
-    strict: bool,
-    create_index: bool,
-    given: Option<Vec<(String, i32)>>,
-) -> Option<()> {
-    let [snp_output, indel_output] = outputs;
-    if (create_index && block(snp_output) && !block(indel_output)) || snp_output == indel_output {
-        return None;
-    }
-    let mut lines = vcf_lines(input)?;
-    let (text, header_lines) = lines.read_header().ok()?;
-    let file = htsjdk_vcf::reader::read_vcf(&text).ok()?;
-    let has_dictionary = file
-        .header
-        .lines
-        .iter()
-        .any(|line| matches!(line, htsjdk_vcf::header::HeaderLine::Contig { .. }));
-    if create_index && given.is_none() && !has_dictionary {
-        return None;
-    }
-    output_type(snp_output).ok()?;
-    output_type(indel_output).ok()?;
-    // A block compressed file is `write_vcf`'s, a text one `write_variant_file`'s with the
-    // dictionary given.
-    let open = |output: &str| {
-        let dictionary = if block(output) { None } else { given.clone() };
-        VcfStream::create(parser, output, &file.header, create_index, dictionary)
-    };
-    let (mut snps, mut indels) = (open(snp_output)?, open(indel_output)?);
-    for record in Records::new(Body::Stream(lines), &file, header_lines) {
-        let record = record.ok()?;
-        match record_type(&record) {
-            RecordType::Indel => indels.write(&record)?,
-            RecordType::Snp => snps.write(&record)?,
-            _ if strict => return None,
-            _ => {}
-        }
-    }
-    snps.finish(parser)?;
-    indels.finish(parser)
 }
 
 /// The on-the-fly indexes' refusals, fed as the two writers feed them: each record at its own
@@ -216,4 +172,163 @@ fn file_positions(
         .len()
         .saturating_sub(htsjdk_bgzf::EMPTY_GZIP_BLOCK.len());
     Ok((Box::new(virtual_offsets(&compressed)), (end as i64) << 16))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    /// An empty directory of the test's own.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("split-vcfs-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// SNPs, indels and a MIXED record over two contigs, one sample, long enough to fill several
+    /// BGZF blocks so the tabix offsets cross block boundaries.
+    fn input() -> String {
+        let mut text = String::from(
+            "##fileformat=VCFv4.2\n\
+             ##INFO=<ID=DP,Number=1,Type=Integer,Description=\"Depth\">\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+             ##contig=<ID=chr1,length=1000000>\n\
+             ##contig=<ID=chr2,length=1000000>\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n",
+        );
+        for contig in ["chr1", "chr2"] {
+            for at in 1..4000 {
+                let (reference, alternate) = match at % 5 {
+                    0 => ("A", "AT"),
+                    1 => ("AC", "A"),
+                    2 => ("A", "C,AT"),
+                    _ => ("G", "T"),
+                };
+                text.push_str(&format!(
+                    "{contig}\t{}\trs{at}\t{reference}\t{alternate}\t50\tPASS\tDP={at}\tGT\t0/1\n",
+                    at * 10
+                ));
+            }
+        }
+        text
+    }
+
+    /// Every file a run left in `dir`, by name, with an `.idx`'s timestamp zeroed: the two runs
+    /// write their files at different moments.
+    fn files(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut found: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                let mut bytes = std::fs::read(&path).unwrap();
+                if name.ends_with(".idx") {
+                    // magic, type, version, the indexed path and its NUL, then the size and the
+                    // timestamp, eight bytes each.
+                    let nul = 12 + bytes[12..].iter().position(|&b| b == 0).unwrap();
+                    bytes[nul + 9..nul + 17].fill(0);
+                }
+                (name, bytes)
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// The streamed run writes what the exact path writes, byte for byte, for every pairing of
+    /// a text and a block-compressed output, indexed or not.
+    #[test]
+    fn the_stream_writes_what_the_exact_path_writes() {
+        let scratch = scratch("same-bytes");
+        let source = scratch.join("in.vcf");
+        std::fs::write(&source, input()).unwrap();
+        let compressed = scratch.join("in.vcf.gz");
+        let mut writer = htsjdk_bgzf::BgzfWriter::new(Vec::new());
+        std::io::Write::write_all(&mut writer, input().as_bytes()).unwrap();
+        std::fs::write(&compressed, writer.into_inner().unwrap()).unwrap();
+
+        for input in [&source, &compressed] {
+            for (snp, indel) in [("vcf.gz", "vcf.gz"), ("vcf", "vcf"), ("vcf", "vcf.gz")] {
+                for index in ["true", "false"] {
+                    let mut answers = Vec::new();
+                    for streamed in [true, false] {
+                        let out = scratch.join(format!("out-{snp}-{indel}-{index}"));
+                        let _ = std::fs::remove_dir_all(&out);
+                        std::fs::create_dir(&out).unwrap();
+                        let (snp_output, indel_output) = (
+                            out.join(format!("snp.{snp}"))
+                                .to_string_lossy()
+                                .into_owned(),
+                            out.join(format!("indel.{indel}"))
+                                .to_string_lossy()
+                                .into_owned(),
+                        );
+                        let arguments: Vec<String> = [
+                            "--INPUT",
+                            &input.to_string_lossy(),
+                            "--SNP_OUTPUT",
+                            &snp_output,
+                            "--INDEL_OUTPUT",
+                            &indel_output,
+                            "--STRICT",
+                            "false",
+                            "--CREATE_INDEX",
+                            index,
+                        ]
+                        .map(String::from)
+                        .to_vec();
+                        let parser = super::super::parse("SplitVcfs", &arguments).unwrap();
+                        let input = input.to_string_lossy();
+                        if streamed {
+                            assert!(super::stream::split(
+                                &parser,
+                                &input,
+                                &snp_output,
+                                &indel_output
+                            ));
+                        } else {
+                            super::exact(&parser, &input, &snp_output, &indel_output).unwrap();
+                        }
+                        answers.push(files(&out));
+                    }
+                    assert_eq!(answers[0], answers[1], "{input:?} {snp} {indel} {index}");
+                    assert!(answers[0].len() >= 2);
+                }
+            }
+        }
+    }
+
+    /// A record STRICT refuses leaves the run to the exact path, and nothing of the stream behind.
+    #[test]
+    fn a_refusal_is_left_to_the_exact_path() {
+        let scratch = scratch("refusal");
+        let source = scratch.join("in.vcf");
+        std::fs::write(&source, input()).unwrap();
+        let snp_output = scratch.join("snp.vcf").to_string_lossy().into_owned();
+        let indel_output = scratch.join("indel.vcf").to_string_lossy().into_owned();
+        let input = source.to_string_lossy().into_owned();
+        let arguments: Vec<String> = [
+            "--INPUT",
+            &input,
+            "--SNP_OUTPUT",
+            &snp_output,
+            "--INDEL_OUTPUT",
+            &indel_output,
+        ]
+        .map(String::from)
+        .to_vec();
+        let parser = super::super::parse("SplitVcfs", &arguments).unwrap();
+        assert!(!super::stream::split(
+            &parser,
+            &input,
+            &snp_output,
+            &indel_output
+        ));
+        let left: Vec<String> = std::fs::read_dir(scratch)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, ["in.vcf"]);
+    }
 }
