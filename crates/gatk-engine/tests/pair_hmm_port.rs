@@ -441,7 +441,14 @@ fn reads_side_by_side_give_each_reads_own_bits() {
 #[test]
 fn fast_round_rounds_negatives_away_from_zero() {
     use gatk_engine::pair_hmm::fast_round;
-    for (value, expected) in [(-2.5, -3), (-2.4, -2), (-0.5, -1), (-0.4, 0), (0.0, 0), (2.5, 3)] {
+    for (value, expected) in [
+        (-2.5, -3),
+        (-2.4, -2),
+        (-0.5, -1),
+        (-0.4, 0),
+        (0.0, 0),
+        (2.5, 3),
+    ] {
         assert_eq!(fast_round(value), expected, "fastRound({value})");
     }
 }

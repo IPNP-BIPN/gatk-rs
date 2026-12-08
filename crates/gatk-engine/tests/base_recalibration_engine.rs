@@ -17,8 +17,8 @@
 
 use gatk_corpus as corpus;
 use gatk_engine::base_recalibration_engine::{
-    calculate_fractional_error_array, calculate_is_snp_or_indel, calculate_known_sites, round_to_n_decimal_places,
-    BaseRecalibrationEngine, EngineArguments,
+    calculate_fractional_error_array, calculate_is_snp_or_indel, calculate_known_sites,
+    round_to_n_decimal_places, BaseRecalibrationEngine, EngineArguments,
 };
 use gatk_engine::interval::SimpleInterval;
 use htsjdk_bam::cigar::{Cigar, CigarElement, Op};
@@ -388,7 +388,11 @@ fn known_site_edges_are_the_references() {
     ];
     for (cigar, start, end, expected) in cases {
         let record = read("r", cigar, 100, &"A".repeat(expected.len()), 0);
-        let site = SimpleInterval { contig: "chr1".to_string(), start, end };
+        let site = SimpleInterval {
+            contig: "chr1".to_string(),
+            start,
+            end,
+        };
         let covered: String = calculate_known_sites(&record, &[site])
             .iter()
             .map(|&b| if b { '1' } else { '0' })
@@ -423,7 +427,12 @@ fn a_read_group_without_a_platform_is_refused() {
     header.read_groups[0].attributes.remove("PL");
     let mut engine = BaseRecalibrationEngine::new(EngineArguments::default(), &header).unwrap();
     let error = engine
-        .process_read(&read("np", "10M", 1, "ACGTACGTAC", 0), &header, reference.as_bytes(), &[])
+        .process_read(
+            &read("np", "10M", 1, "ACGTACGTAC", 0),
+            &header,
+            reference.as_bytes(),
+            &[],
+        )
         .unwrap_err();
     assert!(
         error.message().contains(
@@ -443,14 +452,27 @@ fn baq_leaves_duplicate_and_vendor_failed_reads_out_of_the_tables() {
     let reference = "ACGTACGTACGTACGT";
     let header = header(reference);
     for flags in [0x400u16, 0x200] {
-        let arguments = EngineArguments { enable_baq: true, ..EngineArguments::default() };
+        let arguments = EngineArguments {
+            enable_baq: true,
+            ..EngineArguments::default()
+        };
         let mut engine = BaseRecalibrationEngine::new(arguments, &header).unwrap();
         // One mismatch, so BAQ is asked for at all (`nErrors == 0` skips it).
         engine
-            .process_read(&read("x", "10M", 1, "ACGTTCGTAC", flags), &header, reference.as_bytes(), &[])
+            .process_read(
+                &read("x", "10M", 1, "ACGTTCGTAC", flags),
+                &header,
+                reference.as_bytes(),
+                &[],
+            )
             .unwrap();
         assert_eq!(engine.num_reads_processed(), 1, "flags {flags:#x}");
-        let leaves: usize = engine.tables.all_tables.iter().map(|t| t.all_leaves().len()).sum();
+        let leaves: usize = engine
+            .tables
+            .all_tables
+            .iter()
+            .map(|t| t.all_leaves().len())
+            .sum();
         assert_eq!(leaves, 0, "flags {flags:#x}");
     }
 }
