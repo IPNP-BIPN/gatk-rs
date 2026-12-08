@@ -72,7 +72,8 @@ The 8 suites bisected, each to a single commit (`candidates: 1`):
 | gatk `8caefa10` Mutect2 WDL runs ModelSegments | `pileup-summary` (the dump no longer compiles: a `List<File>` became `List<Path>`) |
 | htsjdk `6a3fcd30` Migrate from java.io.File to java.nio.file.Path (6.0.0) | `referencecontext`, `hc-pdhmm` |
 
-The bisection built 17 states (one GATK build per GATK commit visited, one htsjdk build per htsjdk
-commit) in about 80 minutes. That is about what one night's report job costs for a new culprit.
+The bisection built 16 states (10 GATK builds, 7 htsjdk builds; states are shared between suites)
+in about two hours, on a machine shared with other jobs. A new culprit costs one night's report job
+about that much.
 The dry-run report for these results would open the four issues above, plus one for the 38
 divergences this run did not bisect. The nightly job bisects all of them.
