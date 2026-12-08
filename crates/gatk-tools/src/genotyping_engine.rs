@@ -886,7 +886,14 @@ impl GenotypingEngine {
             }
         }
         for allele in emitted {
-            let deletion_size = vc.reference().len() as i64 - allele.len() as i64;
+            // `Allele.length()`, 0 for a symbolic allele: GATK records `<NON_REF>` as a deletion of
+            // the whole reference, which keeps a downstream `*` inside it.
+            let length = if allele.is_symbolic() {
+                0
+            } else {
+                allele.len()
+            };
+            let deletion_size = vc.reference().len() as i64 - length as i64;
             if deletion_size > 0 {
                 self.upstream_deletions.push_back((
                     vc.contig.clone(),

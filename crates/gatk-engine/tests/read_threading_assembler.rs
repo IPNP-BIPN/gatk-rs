@@ -21,6 +21,12 @@ use htsjdk_bam::tag::{Tag, TagValue, Tags};
 
 const CONTIG: &str = "chr1";
 
+/// The same dump run on arm64 Java 17 (GATK 4.7.0.0 jar, 2026-11-29), on every target: the k-best
+/// scores use fdlibm's `log10` everywhere, which is arm64 Java's `Math.log10`. The x86-64 golden
+/// (`read_threading_assembler.txt.gz`, still the conformance suite's) differs from it on 99 rows,
+/// each a haplotype score an ulp apart.
+const GOLDEN: &str = "tests/data/read_threading_assembler.aarch64.txt.gz";
+
 /// The rows of one case, inputs and outputs.
 #[derive(Default)]
 struct Case {
@@ -261,10 +267,8 @@ fn run(case: &Case) -> Vec<String> {
 
 #[test]
 fn every_case_matches_the_reference() {
-    let golden = corpus::read_golden(
-        &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/data/read_threading_assembler.txt.gz"),
-    );
+    let golden =
+        corpus::read_golden(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(GOLDEN));
     let cases = cases(&golden);
     assert!(cases.len() >= 40, "{} cases", cases.len());
     let mut compared = 0;
