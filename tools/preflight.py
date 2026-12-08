@@ -59,6 +59,8 @@ def main():
     # test: the x86-64 job, minus the parts that need the runner
     step("Every ported symbol comes from a licence-compatible source",
          ["python3", "tools/audit/provenance.py", "crates"])
+    step("Every file ported from Apache-2.0 code keeps its notice",
+         ["python3", "tools/audit/apache_headers.py"])
     step("A change made for speed cannot reorder arithmetic",
          ["python3", "tools/audit/arithmetic.py"])
     step("The arithmetic guard catches what it forbids",
