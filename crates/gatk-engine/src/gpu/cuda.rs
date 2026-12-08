@@ -19,6 +19,8 @@ const SOURCE: &str = include_str!("kernels.cu");
 /// instructions than the software binary64 Apple GPUs need. `GATK_RS_CUDA_SOFT_F64=1` keeps the
 /// integer kernels, so both can be timed on one card.
 const SOURCE_F64: &str = include_str!("kernels_f64.cu");
+/// GATK's native PairHMM, GKL 0.9.1's, in f32 then f64 (`float-pinned`, crate::pairhmm_gkl).
+const SOURCE_GKL: &str = include_str!("kernels_gkl.cu");
 /// The scratch one launch may hold. A batch past it is split rather than refused.
 const SCRATCH_BYTES: usize = 256 << 20;
 /// Threads per block: each thread holds a whole software binary64, so fewer than the maximum.
@@ -33,6 +35,8 @@ struct Context {
     conv2d_fused: CudaFunction,
     f64_ops_native: CudaFunction,
     pair_hmm_native: CudaFunction,
+    /// f32 AVX2, f32 AVX-512, f64 AVX2, f64 AVX-512.
+    gkl: [CudaFunction; 4],
 }
 
 fn soft_f64() -> bool {
@@ -53,11 +57,16 @@ fn build() -> Option<Context> {
     let ptx = compile_ptx_with_opts(SOURCE, options.clone())
         .map_err(|e| writeln!(std::io::stderr(), "kernels.cu does not compile: {e:?}"))
         .ok()?;
+    let ptx_gkl = compile_ptx_with_opts(SOURCE_GKL, options.clone())
+        .map_err(|e| writeln!(std::io::stderr(), "kernels_gkl.cu does not compile: {e:?}"))
+        .ok()?;
     let ptx_f64 = compile_ptx_with_opts(SOURCE_F64, options)
         .map_err(|e| writeln!(std::io::stderr(), "kernels_f64.cu does not compile: {e:?}"))
         .ok()?;
     let module = context.load_module(ptx).ok()?;
     let module_f64 = context.load_module(ptx_f64).ok()?;
+    let module_gkl = context.load_module(ptx_gkl).ok()?;
+    let gkl = |name: &str| module_gkl.load_function(name).ok();
     Some(Context {
         f64_ops: module.load_function("f64_ops").ok()?,
         pair_hmm: module.load_function("pair_hmm").ok()?,
@@ -65,6 +74,12 @@ fn build() -> Option<Context> {
         conv2d_fused: module.load_function("conv2d_fused").ok()?,
         f64_ops_native: module_f64.load_function("f64_ops_native").ok()?,
         pair_hmm_native: module_f64.load_function("pair_hmm_native").ok()?,
+        gkl: [
+            gkl("gkl_f32_avx2")?,
+            gkl("gkl_f32_avx512")?,
+            gkl("gkl_f64_avx2")?,
+            gkl("gkl_f64_avx512")?,
+        ],
         stream: context.default_stream(),
         context,
     })
@@ -264,5 +279,125 @@ pub fn conv2d_fused(
             dst.extend(read_back(c, &out, count)?.into_iter().map(f32::from_bits));
         }
         Ok(dst)
+    })
+}
+
+/// One GKL pass over `jobs` (haplotype, read) in `T`, chunked to the scratch bound.
+#[allow(clippy::too_many_arguments)]
+fn gkl_pass<T: DeviceRepr + ValidAsZeroBits + Copy>(
+    c: &Context,
+    kernel: &CudaFunction,
+    codes: &CudaSlice<u8>,
+    haplotype_spans: &CudaSlice<u32>,
+    initial: &[T],
+    read_spans: &CudaSlice<u32>,
+    rows: &[T],
+    jobs: &[[u32; 2]],
+    row: usize,
+) -> Result<Vec<T>, cudarc::driver::DriverError> {
+    let initial = upload(c, initial)?;
+    let rows = upload(c, rows)?;
+    let per_dispatch = (SCRATCH_BYTES / std::mem::size_of::<T>() / (3 * row)).max(1);
+    let mut values = Vec::with_capacity(jobs.len());
+    for chunk in jobs.chunks(per_dispatch) {
+        let flat: Vec<u32> = chunk.iter().flatten().copied().collect();
+        let jobs = upload(c, &flat)?;
+        let mut scratch = zeros::<T>(c, chunk.len() * 3 * row)?;
+        let mut out = zeros::<T>(c, chunk.len())?;
+        let (count, row) = (chunk.len() as u32, row as u32);
+        let mut launch = c.stream.launch_builder(kernel);
+        launch
+            .arg(codes)
+            .arg(haplotype_spans)
+            .arg(&initial)
+            .arg(read_spans)
+            .arg(&rows)
+            .arg(&jobs)
+            .arg(&mut scratch)
+            .arg(&mut out)
+            .arg(&count)
+            .arg(&row);
+        // SAFETY: the arguments are gkl_pair's, in order; `uint2` and `PairJob` are pairs of `u32`.
+        unsafe { launch.launch(grid(chunk.len())) }?;
+        values.extend(read_back(c, &out, chunk.len())?);
+    }
+    Ok(values)
+}
+
+pub fn gkl_pair_hmm_log10(
+    variant: crate::pairhmm_gkl::Variant,
+    use_double: bool,
+    haplotypes: &[&[u8]],
+    reads: &[crate::pair_hmm::HmmRead<'_>],
+) -> Option<Vec<f64>> {
+    use crate::pairhmm_gkl::{device, Variant};
+    let fused = usize::from(variant == Variant::Avx512);
+    let mut codes = Vec::new();
+    let mut haplotype_spans = Vec::with_capacity(2 * haplotypes.len());
+    for h in haplotypes {
+        haplotype_spans.extend([codes.len() as u32, h.len() as u32]);
+        codes.extend(device::codes(h));
+    }
+    let mut read_spans = Vec::with_capacity(2 * reads.len());
+    let mut at = 0u32;
+    for r in reads {
+        read_spans.extend([at, r.bases.len() as u32]);
+        at += r.bases.len() as u32;
+    }
+    let row = haplotypes.iter().map(|h| h.len()).max().unwrap_or(0) + 1;
+    let n = reads.len();
+    let all: Vec<[u32; 2]> = (0..haplotypes.len() * n)
+        .map(|k| [(k % n) as u32, (k / n) as u32])
+        .collect();
+    let initial_f64: Vec<f64> = haplotypes
+        .iter()
+        .map(|h| device::initial_f64(h.len()))
+        .collect();
+    with_context(|c| {
+        let codes = upload(c, &codes)?;
+        let haplotype_spans = upload(c, &haplotype_spans)?;
+        let read_spans = upload(c, &read_spans)?;
+        let double = |jobs: &[[u32; 2]]| {
+            gkl_pass(
+                c,
+                &c.gkl[2 + fused],
+                &codes,
+                &haplotype_spans,
+                &initial_f64,
+                &read_spans,
+                &device::rows_f64(reads),
+                jobs,
+                row,
+            )
+        };
+        let first = if use_double {
+            Err(double(&all)?)
+        } else {
+            let initial: Vec<f32> = haplotypes
+                .iter()
+                .map(|h| device::initial_f32(h.len()))
+                .collect();
+            Ok(gkl_pass(
+                c,
+                &c.gkl[fused],
+                &codes,
+                &haplotype_spans,
+                &initial,
+                &read_spans,
+                &device::rows_f32(reads),
+                &all,
+                row,
+            )?)
+        };
+        let mut failed = None;
+        let answer = device::finish(variant, use_double, haplotypes, reads, first, |pairs| {
+            let jobs: Vec<[u32; 2]> = pairs.iter().map(|&(a, r)| [r as u32, a as u32]).collect();
+            double(&jobs).map_err(|e| failed = Some(e)).ok()
+        });
+        match (answer, failed) {
+            (Some(answer), None) => Ok(answer),
+            (_, Some(e)) => Err(e),
+            (None, None) => unreachable!("finish answers unless redo failed"),
+        }
     })
 }

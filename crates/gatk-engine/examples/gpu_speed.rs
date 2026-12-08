@@ -166,5 +166,88 @@ fn main() {
             many_s / dev_s,
         );
         assert!(same, "the device's bits are not the CPU path's");
+        gkl_row("random reads", &haplotypes, &reads, read_count, read_length);
+        // HaplotypeCaller's case: the haplotypes are one window with a few SNVs each, and each read
+        // a stretch of one of them with 1% substitutions, so few pairs fall under GKL's f32
+        // threshold and need the f64 redo.
+        let related: Vec<Vec<u8>> = (0..haplotype_count)
+            .map(|_| {
+                let mut h = haplotypes[0].clone();
+                for _ in 0..3 {
+                    let at = random.next() as usize % h.len();
+                    h[at] = b"ACGT"[(random.next() % 4) as usize];
+                }
+                h
+            })
+            .collect();
+        let drawn: Vec<Read> = reads
+            .iter()
+            .enumerate()
+            .map(|(k, r)| {
+                let h = &related[k % related.len()];
+                let start = random.next() as usize % (h.len() - read_length + 1);
+                let mut bases = h[start..start + read_length].to_vec();
+                for b in &mut bases {
+                    if random.next() % 100 == 0 {
+                        *b = b"ACGT"[(random.next() % 4) as usize];
+                    }
+                }
+                (bases, r.1.clone(), r.2.clone(), r.3.clone(), r.4.clone())
+            })
+            .collect();
+        gkl_row(
+            "one window, reads from it",
+            &related,
+            &drawn,
+            read_count,
+            read_length,
+        );
     }
+}
+
+/// GATK's native PairHMM (GKL 0.9.1's, `pairhmm_gkl`) on the CPU port, one thread in its own
+/// vector lanes, against the device's GKL kernels (CUDA only; skipped elsewhere).
+fn gkl_row(
+    what: &str,
+    haplotypes: &[Vec<u8>],
+    reads: &[Read],
+    read_count: usize,
+    read_length: usize,
+) {
+    use gatk_engine::pairhmm_gkl::{reads_likelihoods_given_haplotypes_log10, variant};
+    let hmm: Vec<HmmRead<'_>> = reads
+        .iter()
+        .map(|r| HmmRead {
+            bases: &r.0,
+            quals: &r.1,
+            insertion_quals: &r.2,
+            deletion_quals: &r.3,
+            gap_continuation: &r.4,
+        })
+        .collect();
+    let refs: Vec<&[u8]> = haplotypes.iter().map(Vec::as_slice).collect();
+    let variant = variant();
+    let mut cpu = vec![0.0; refs.len() * hmm.len()];
+    let t = Instant::now();
+    reads_likelihoods_given_haplotypes_log10(variant, false, &refs, &hmm, &mut cpu);
+    let cpu_s = seconds(t);
+    // Warm the GKL module, then time.
+    gpu::gkl_pair_hmm_log10(variant, false, &refs[..1], &hmm[..1]);
+    let t = Instant::now();
+    let Some(dev) = gpu::gkl_pair_hmm_log10(variant, false, &refs, &hmm) else {
+        return;
+    };
+    let dev_s = seconds(t);
+    let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    let same = bits(&cpu) == bits(&dev);
+    // An f32 result under MIN_ACCEPTED (1e-28) is a log10 likelihood under log10(1e-28) - 36.1236.
+    let redone = cpu.iter().filter(|&&v| v < -64.1236).count();
+    println!(
+        "GKL {variant:?}, {what}: {}x{} hap, {read_count}x{read_length} read | f64 redo {redone} of {} pairs | cpu port 1 thread {cpu_s:.3} s | device {dev_s:.3} s | x {:.2} | same bits {same}",
+        haplotypes.len(),
+        haplotypes[0].len(),
+        cpu.len(),
+        cpu_s / dev_s
+    );
+    assert!(same, "the device's GKL bits are not the CPU port's");
 }

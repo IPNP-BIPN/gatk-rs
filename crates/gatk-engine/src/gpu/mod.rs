@@ -48,6 +48,23 @@ pub fn pair_hmm_log10(haplotypes: &[Vec<u8>], reads: &[ReadInputs]) -> Option<Ve
     None
 }
 
+/// GATK's native PairHMM (GKL 0.9.1, `crate::pairhmm_gkl`) for every read against every haplotype,
+/// `out[a * reads.len() + r]`, the CPU port's bits: f32 on the device, the pairs under GKL's
+/// threshold again in f64 on the device. CUDA only; `None` elsewhere or when the path is not taken.
+pub fn gkl_pair_hmm_log10(
+    variant: crate::pairhmm_gkl::Variant,
+    use_double: bool,
+    haplotypes: &[&[u8]],
+    reads: &[crate::pair_hmm::HmmRead<'_>],
+) -> Option<Vec<f64>> {
+    #[cfg(all(feature = "gpu", target_os = "linux"))]
+    if requested() {
+        return backend::gkl_pair_hmm_log10(variant, use_double, haplotypes, reads);
+    }
+    let _ = (variant, use_double, haplotypes, reads);
+    None
+}
+
 /// The kernel's own binary64 addition (`operation` 0) or multiplication (1) over IEEE bit
 /// patterns, so a test can hold it to the host's. `None` when the device path is not taken.
 #[doc(hidden)]

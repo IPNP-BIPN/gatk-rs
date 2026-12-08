@@ -226,3 +226,89 @@ fn the_device_pair_hmm_is_the_cpu_pair_hmm() {
         }
     }
 }
+
+/// GKL's PairHMM on the device (CUDA only) against the CPU port of it (`pairhmm_gkl`), which
+/// tests/gkl_pairhmm.rs holds to GKL 0.9.1's own library: both x86 builds, f32 with its f64 redo
+/// and all-f64. Low qualities send pairs under the f32 threshold, and low gap continuations push
+/// the doubled matrix past the float range, into the exact redo.
+#[test]
+fn the_device_gkl_pair_hmm_is_the_cpu_gkl_pair_hmm() {
+    use gatk_engine::pair_hmm::HmmRead;
+    use gatk_engine::pairhmm_gkl::{reads_likelihoods_given_haplotypes_log10, Variant};
+    let mut random = Random(0x3C6E_F372_FE94_F82B);
+    let reference = bases(&mut random, 900);
+    let haplotypes: Vec<Vec<u8>> = (0..10)
+        .map(|_| {
+            let start = random.below(300) as usize;
+            reference[start..start + 1 + random.below(500) as usize].to_vec()
+        })
+        .collect();
+    let reads: Vec<Read> = (0..80)
+        .map(|k| {
+            let length = 1 + random.below(250) as usize;
+            let b = bases(&mut random, length);
+            let quality = |r: &mut Random, low: u64, high: u64| -> Vec<u8> {
+                (0..length)
+                    .map(|_| (low + r.below(high - low)) as u8)
+                    .collect()
+            };
+            // Every fourth read has near-zero gap qualities; some have qualities past 127 (masked).
+            let (gap_low, gap_high) = if k % 4 == 0 { (0, 3) } else { (5, 15) };
+            Read {
+                qualities: quality(&mut random, 0, if k % 7 == 0 { 140 } else { 60 }),
+                insertion: quality(&mut random, 1, 70),
+                deletion: quality(&mut random, 1, 70),
+                gap: quality(&mut random, gap_low, gap_high),
+                bases: b,
+            }
+        })
+        .chain(std::iter::once(Read {
+            bases: vec![],
+            qualities: vec![],
+            insertion: vec![],
+            deletion: vec![],
+            gap: vec![],
+        }))
+        .collect();
+    let hmm: Vec<HmmRead<'_>> = reads
+        .iter()
+        .map(|r| HmmRead {
+            bases: &r.bases,
+            quals: &r.qualities,
+            insertion_quals: &r.insertion,
+            deletion_quals: &r.deletion,
+            gap_continuation: &r.gap,
+        })
+        .collect();
+    let refs: Vec<&[u8]> = haplotypes.iter().map(Vec::as_slice).collect();
+    for variant in [Variant::Avx2, Variant::Avx512] {
+        for use_double in [false, true] {
+            let device = gpu::gkl_pair_hmm_log10(variant, use_double, &refs, &hmm);
+            // Metal has no GKL kernel: only a CUDA host must have run it.
+            if cfg!(target_os = "linux") && gpu::requested() {
+                assert!(
+                    device.is_some(),
+                    "GATK_RS_GPU is set but the CUDA GKL path did not run"
+                );
+            }
+            let Some(device) = device else { return };
+            let mut cpu = vec![0.0; refs.len() * hmm.len()];
+            reads_likelihoods_given_haplotypes_log10(variant, use_double, &refs, &hmm, &mut cpu);
+            let wrong: Vec<usize> = (0..cpu.len())
+                .filter(|&k| !same(cpu[k], device[k].to_bits()))
+                .collect();
+            for &k in wrong.iter().take(10) {
+                eprintln!(
+                    "{variant:?} double={use_double} pair {k}: cpu {:e}, gpu {:e}",
+                    cpu[k], device[k]
+                );
+            }
+            assert!(
+                wrong.is_empty(),
+                "{variant:?} double={use_double}: {} of {} differ",
+                wrong.len(),
+                cpu.len()
+            );
+        }
+    }
+}

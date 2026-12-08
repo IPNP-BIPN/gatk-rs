@@ -801,6 +801,128 @@ pub fn full_prob_pair(
     (single[0], double[0])
 }
 
+/// What the CUDA backend's GKL kernels (`gpu/kernels_gkl.cu`) take and give, from this module's
+/// own tables and with its own finishing, so the device answers are this kernel's bits.
+#[cfg(all(feature = "gpu", target_os = "linux"))]
+pub(crate) mod device {
+    use super::*;
+
+    /// Per read row, eleven factors in `T`: mm, gapm, mx, xx, my, yy, then distm for the haplotype
+    /// codes A C T G N; the rows of every read in turn.
+    fn flat<T: Real>(tables: &Tables<T>, reads: &[HmmRead<'_>]) -> Vec<T> {
+        let mut out = Vec::new();
+        for read in reads {
+            for row in rows::<T, 1>(tables, &[read]) {
+                out.extend([
+                    row.mm[0],
+                    row.gapm[0],
+                    row.mx[0],
+                    row.xx[0],
+                    row.my[0],
+                    row.yy[0],
+                ]);
+                out.extend(row.dist.iter().map(|d| d[0]));
+            }
+        }
+        out
+    }
+    pub(crate) fn rows_f32(reads: &[HmmRead<'_>]) -> Vec<f32> {
+        flat(&F32, reads)
+    }
+    pub(crate) fn rows_f64(reads: &[HmmRead<'_>]) -> Vec<f64> {
+        flat(&F64, reads)
+    }
+    /// Row 0's Y of the doubled matrix, `initial / len · 2`, as [`full_prob`] computes it.
+    pub(crate) fn initial_f32(len: usize) -> f32 {
+        F32.initial / f32::from_len(len) * 2.0
+    }
+    pub(crate) fn initial_f64(len: usize) -> f64 {
+        F64.initial / f64::from_len(len) * 2.0
+    }
+    pub(crate) fn codes(haplotype: &[u8]) -> Vec<u8> {
+        haplotype.iter().map(|&b| code(b)).collect()
+    }
+
+    fn exact<T: Real>(
+        variant: Variant,
+        tables: &Tables<T>,
+        haplotype: &[u8],
+        read: &HmmRead<'_>,
+    ) -> T {
+        let codes = codes(haplotype);
+        match variant {
+            Variant::Avx2 => exact_pair::<T, false>(tables, &codes, read),
+            Variant::Avx512 => exact_pair::<T, true>(tables, &codes, read),
+        }
+    }
+
+    /// [`reads_likelihoods_given_haplotypes_log10`]'s answers from the device's raw ones:
+    /// `first` holds every pair `a * reads.len() + r` in f32 (f64 with `use_double`), and `redo`
+    /// computes the listed pairs in f64 on the device. A non-finite doubled matrix is redone here
+    /// at GKL's own scale, as [`full_prob`] does; the logs are the same glibc ones.
+    pub(crate) fn finish(
+        variant: Variant,
+        use_double: bool,
+        haplotypes: &[&[u8]],
+        reads: &[HmmRead<'_>],
+        first: Result<Vec<f32>, Vec<f64>>,
+        redo: impl FnOnce(&[(usize, usize)]) -> Option<Vec<f64>>,
+    ) -> Option<Vec<f64>> {
+        let n = reads.len();
+        let pair = |k: usize| (k / n.max(1), k % n.max(1));
+        let double_or_exact = |k: usize, v: f64| {
+            let (a, r) = pair(k);
+            let v = if v.finite() {
+                v
+            } else {
+                exact(variant, &F64, haplotypes[a], &reads[r])
+            };
+            log10_or_minus_infinity(v) - LOG10_INITIAL_F64
+        };
+        let single = match first {
+            Err(double) => {
+                debug_assert!(use_double);
+                return Some(
+                    double
+                        .into_iter()
+                        .enumerate()
+                        .map(|(k, v)| double_or_exact(k, v))
+                        .collect(),
+                );
+            }
+            Ok(single) => single,
+        };
+        let single: Vec<f32> = single
+            .into_iter()
+            .enumerate()
+            .map(|(k, v)| {
+                let (a, r) = pair(k);
+                if v.finite() {
+                    v
+                } else {
+                    exact(variant, &F32, haplotypes[a], &reads[r])
+                }
+            })
+            .collect();
+        let fallback: Vec<usize> = (0..single.len())
+            .filter(|&k| single[k] < MIN_ACCEPTED)
+            .collect();
+        let double = if fallback.is_empty() {
+            Vec::new()
+        } else {
+            redo(&fallback.iter().map(|&k| pair(k)).collect::<Vec<_>>())?
+        };
+        let mut out: Vec<f64> = single
+            .iter()
+            .map(|&v| (glibc::log10f(v) - LOG10_INITIAL_F32) as f64)
+            .collect();
+        for (&k, &v) in fallback.iter().zip(&double) {
+            out[k] = double_or_exact(k, v);
+        }
+        Some(out)
+    }
+}
+
 /// glibc's `log10`, with its answers for zero (an f64 result flushed away entirely) and NaN.
 fn log10_or_minus_infinity(value: f64) -> f64 {
     if value.is_nan() {

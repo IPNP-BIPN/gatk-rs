@@ -67,6 +67,38 @@
         }
       },
       "allowed": {}
+    },
+    "crates/gatk-engine/src/gpu/kernels_gkl.cu": {
+      "kernels": {
+        "gkl_f32_avx2": {
+          "class": "float-pinned",
+          "what": "GKL 0.9.1's PairHMM (AVX2 build) in f32, the doubled matrix, one read/haplotype pair per thread, CUDA only",
+          "how": "a transcription of pairhmm_gkl's row_cells/full_prob, one pair per thread: __fmul_rn/__fadd_rn (f32), __dmul_rn/__dadd_rn (f64), never contracted (NVRTC --fmad=false, no fast math, no -ftz); a fused multiply-add (__fmaf_rn/__fma_rn) only where the CPU path fuses, GKL's AVX-512 build (four per cell), none in the AVX2 instances; x86 flush-to-zero by the port's doubled matrix and explicit flush, not the card's; last-row sums left folds in column order; the logs, the f64 threshold and a non-finite pair's exact redo on the host, in the port's code",
+          "test": "crates/gatk-engine/tests/gpu.rs"
+        },
+        "gkl_f32_avx512": {
+          "class": "float-pinned",
+          "what": "GKL 0.9.1's PairHMM (AVX512 build) in f32, the doubled matrix, one read/haplotype pair per thread, CUDA only",
+          "how": "a transcription of pairhmm_gkl's row_cells/full_prob, one pair per thread: __fmul_rn/__fadd_rn (f32), __dmul_rn/__dadd_rn (f64), never contracted (NVRTC --fmad=false, no fast math, no -ftz); a fused multiply-add (__fmaf_rn/__fma_rn) only where the CPU path fuses, GKL's AVX-512 build (four per cell), none in the AVX2 instances; x86 flush-to-zero by the port's doubled matrix and explicit flush, not the card's; last-row sums left folds in column order; the logs, the f64 threshold and a non-finite pair's exact redo on the host, in the port's code",
+          "test": "crates/gatk-engine/tests/gpu.rs"
+        },
+        "gkl_f64_avx2": {
+          "class": "float-pinned",
+          "what": "GKL 0.9.1's PairHMM (AVX2 build) in f64, the doubled matrix, one read/haplotype pair per thread, CUDA only",
+          "how": "a transcription of pairhmm_gkl's row_cells/full_prob, one pair per thread: __fmul_rn/__fadd_rn (f32), __dmul_rn/__dadd_rn (f64), never contracted (NVRTC --fmad=false, no fast math, no -ftz); a fused multiply-add (__fmaf_rn/__fma_rn) only where the CPU path fuses, GKL's AVX-512 build (four per cell), none in the AVX2 instances; x86 flush-to-zero by the port's doubled matrix and explicit flush, not the card's; last-row sums left folds in column order; the logs, the f64 threshold and a non-finite pair's exact redo on the host, in the port's code",
+          "test": "crates/gatk-engine/tests/gpu.rs"
+        },
+        "gkl_f64_avx512": {
+          "class": "float-pinned",
+          "what": "GKL 0.9.1's PairHMM (AVX512 build) in f64, the doubled matrix, one read/haplotype pair per thread, CUDA only",
+          "how": "a transcription of pairhmm_gkl's row_cells/full_prob, one pair per thread: __fmul_rn/__fadd_rn (f32), __dmul_rn/__dadd_rn (f64), never contracted (NVRTC --fmad=false, no fast math, no -ftz); a fused multiply-add (__fmaf_rn/__fma_rn) only where the CPU path fuses, GKL's AVX-512 build (four per cell), none in the AVX2 instances; x86 flush-to-zero by the port's doubled matrix and explicit flush, not the card's; last-row sums left folds in column order; the logs, the f64 threshold and a non-finite pair's exact redo on the host, in the port's code",
+          "test": "crates/gatk-engine/tests/gpu.rs"
+        }
+      },
+      "allowed": {
+        "__fmaf_rn": "GKL's AVX-512 build fuses these four multiply-adds per cell (pairhmm_gkl Variant::Avx512); the CPU path computes the same a\u00b7b+c with one rounding (f32::mul_add)",
+        "__fma_rn": "the same four fused multiply-adds in GKL's f64 redo (f64::mul_add on the CPU path)"
+      }
     }
   }
 }

@@ -44,3 +44,43 @@ organisation setting with billing, so it is done by an owner:
 It costs $0.07 a minute, always billed, included minutes do not apply. The macOS `gpu` job takes
 26 minutes on three cores; on four, with the cache warm, a run should take 30 to 45 minutes, so
 about $2 to $3, and up to about $4 for the first, cold one.
+
+## GATK's native PairHMM on the T4: the GKL kernel (2026-12-08)
+
+`kernels_gkl.cu` is GKL 0.9.1's VectorLoglessPairHMM on a CUDA card: binary32 first, the f64 redo
+for pairs under GKL's threshold, GKL's constants and operation order, fused multiply-adds only
+where GKL's AVX-512 build fuses (4 `fma.rn` per cell in the PTX of the two AVX-512 kernels, 0 in the
+AVX2 ones, no `.ftz`). Each thread holds a strip of 8 read rows (4 in f64) in registers and sweeps
+the haplotype, so only the strip's top row goes through global memory. The cells and their
+operations are unchanged; only the order the independent cells are visited in changes.
+
+Measured on a free Colab T4 (driver 580.82.07, CUDA 13.0 NVRTC; host Intel Xeon @ 2.00GHz, 2
+vCPUs), against the port's GKL path on one CPU core of that host. `tests/gpu.rs` passes (both
+variants, f32 then redo, and all-f64), and every pair below has the CPU port's bits. "One window" is
+HaplotypeCaller's case: haplotypes that differ by a few SNVs, reads drawn from them with 1%
+substitutions, so no pair needs the f64 redo. "Random reads" sends every pair to the redo, the
+worst case.
+
+| Workload (haplotypes x length, reads x 150) | Variant | CPU, 1 core | T4 | x |
+|---|---|---|---|---|
+| one window, 4 x 300, 100 reads | AVX-512 / AVX2 | 0.052 / 0.057 s | 0.006 / 0.005 s | 9.1 / 11.7 |
+| one window, 16 x 400, 500 reads | AVX-512 / AVX2 | 1.296 / 1.322 s | 0.012 / 0.012 s | 104 / 108 |
+| one window, 32 x 500, 2,000 reads | AVX-512 / AVX2 | 11.18 / 11.06 s | 0.152 / 0.152 s | 73 / 73 |
+| random reads, 32 x 500, 2,000 reads (all redone in f64) | AVX-512 / AVX2 | 15.27 / 16.46 s | 1.086 / 1.258 s | 14 / 13 |
+
+About 32-40 billion cells a second in binary32. The comparison is one core: a 32-core server
+divides the ratio by about 32. PairHMM is about 3% of HaplotypeCaller's time (#1626), so this is a
+kernel figure, not a tool one; the workspace has not run on this path.
+
+Expected on other cards, **not measured** (scaled from the T4 by FP32 throughput for the binary32
+pass and by FP64 throughput for the redo; A100 and H100 are only on paid Colab):
+
+| Card | FP32 TFLOPS | FP64 TFLOPS | binary32 pass vs T4 | f64 redo vs T4 |
+|---|---|---|---|---|
+| T4 (measured) | 8.1 | 0.25 | 1x | 1x |
+| L4 | 30 | 0.5 | about 3.5x | about 2x |
+| A10 / A10G | 31 | 1.0 | about 3.5x | about 4x |
+| L40S | 91 | 1.4 | about 10x | about 5x |
+| V100 | 15.7 | 7.8 | about 2x | about 30x |
+| A100 | 19.5 | 9.7 | about 2.5x | about 40x |
+| H100 SXM | 67 | 34 | about 8x | about 130x |
