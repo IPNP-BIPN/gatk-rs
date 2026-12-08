@@ -16,11 +16,12 @@
 //! rather than out of the input order: both orders of the same pair write the same file, which the
 //! golden's `two-files` and `reversed` pin.
 //!
-//! Reproducing that needs the heap itself, not a stable merge. This port carries a small
-//! `java.util.PriorityQueue`: an array-backed binary heap whose `offer` sifts up while the new
-//! element is STRICTLY smaller than its parent and whose `poll` moves the last element to the root
-//! and sifts down. On a tie the element already nearer the root stays there, which is why the
-//! stream that reached the root first keeps winning whatever order the files were given in.
+//! Reproducing that needs the heap itself, not a stable merge. The merge runs through the shared
+//! `gatk_engine::priority_queue::PriorityQueue`, the array-backed binary heap `java.util.PriorityQueue`
+//! documents, with the tie rules recorded in `docs/jdk-derived-code-rewritten-from-behaviour.md`:
+//! an offered element moves up only past a parent it is STRICTLY smaller than. On a tie the element
+//! already nearer the root stays there, which is why the stream that reached the root first keeps
+//! winning whatever order the files were given in.
 //!
 //! # Two comments collapse into one
 //!
@@ -33,6 +34,10 @@
 //! first. A file declaring a subset therefore fails as surely as one declaring a reordering: the
 //! subset shifts the index of everything after what it dropped.
 
+use std::cell::Cell;
+use std::cmp::Ordering;
+
+use gatk_engine::priority_queue::PriorityQueue;
 use htsjdk_vcf::comparator::VariantContextComparator;
 use htsjdk_vcf::header::{HeaderLine, VcfHeader};
 use htsjdk_vcf::merge::{smart_merge_headers, Source};
@@ -219,79 +224,51 @@ pub fn merge(inputs: &[String], comments: &[String]) -> Result<String, MergeErro
         }
     }
 
-    // `new MergingIterator<>(comparator, iterators)`: a PriorityQueue of iterators, ordered by
-    // their peeked head. The queue is Java's, and so is the tie-breaking, which is why it is
-    // written out rather than replaced by a stable merge.
-    let mut positions = vec![0usize; streams.len()];
-    let mut heap: Vec<usize> = Vec::new();
-    let head = |stream: usize, positions: &[usize]| -> Option<&VariantContext> {
-        streams[stream].get(positions[stream])
-    };
-    let order = |left: usize, right: usize, positions: &[usize]| -> Result<i32, MergeError> {
-        let first = head(left, positions).expect("a live stream");
-        let second = head(right, positions).expect("a live stream");
-        comparator
-            .compare(first, second)
-            .map_err(|_| MergeError::UnsortedInput)
-    };
-
-    // `offer`, which sifts up while the new element is strictly less than its parent.
-    for stream in 0..streams.len() {
-        if head(stream, &positions).is_none() {
-            continue;
-        }
-        heap.push(stream);
-        let mut child = heap.len() - 1;
-        while child > 0 {
-            let parent = (child - 1) / 2;
-            if order(heap[child], heap[parent], &positions)? >= 0 {
-                break;
+    // `new MergingIterator<>(comparator, iterators)`: a `java.util.PriorityQueue` of iterators,
+    // ordered by their peeked head. Equal heads leave in the order the heap's shape decides, so
+    // this is the shared heap (`gatk_engine::priority_queue`, behaviour in
+    // `docs/jdk-derived-code-rewritten-from-behaviour.md`) rather than a stable merge.
+    //
+    // A `Cell` is a value that can be changed through a shared borrow: the comparator reads each
+    // stream's position while the loop below advances it. A comparison that fails is recorded in
+    // `failure` and checked after each queue operation, which is where the reference would throw.
+    let positions: Vec<Cell<usize>> = vec![Cell::new(0); streams.len()];
+    let head = |stream: usize| streams[stream].get(positions[stream].get());
+    let failure = Cell::new(false);
+    let mut queue = PriorityQueue::new(|left: &usize, right: &usize| {
+        let first = head(*left).expect("a live stream");
+        let second = head(*right).expect("a live stream");
+        match comparator.compare(first, second) {
+            Ok(order) => order.cmp(&0),
+            Err(_) => {
+                failure.set(true);
+                Ordering::Equal
             }
-            heap.swap(child, parent);
-            child = parent;
+        }
+    });
+    let checked = || {
+        if failure.get() {
+            Err(MergeError::UnsortedInput)
+        } else {
+            Ok(())
+        }
+    };
+    for stream in 0..streams.len() {
+        if head(stream).is_some() {
+            queue.push(stream);
+            checked()?;
         }
     }
 
     let mut records = Vec::new();
-    while !heap.is_empty() {
-        let stream = heap[0];
-        records.push(streams[stream][positions[stream]].clone());
-        positions[stream] += 1;
-
-        // `poll` then `add`: the root leaves, the last element takes its place and sifts down, and
-        // the advanced iterator is offered again if it still has a record.
-        let last = heap.pop().expect("a non-empty heap");
-        if !heap.is_empty() {
-            heap[0] = last;
-            let mut parent = 0;
-            loop {
-                let left = 2 * parent + 1;
-                if left >= heap.len() {
-                    break;
-                }
-                let right = left + 1;
-                let mut smallest = left;
-                if right < heap.len() && order(heap[right], heap[left], &positions)? < 0 {
-                    smallest = right;
-                }
-                if order(heap[smallest], heap[parent], &positions)? >= 0 {
-                    break;
-                }
-                heap.swap(parent, smallest);
-                parent = smallest;
-            }
-        }
-        if head(stream, &positions).is_some() {
-            heap.push(stream);
-            let mut child = heap.len() - 1;
-            while child > 0 {
-                let parent = (child - 1) / 2;
-                if order(heap[child], heap[parent], &positions)? >= 0 {
-                    break;
-                }
-                heap.swap(child, parent);
-                child = parent;
-            }
+    while let Some(stream) = queue.pop() {
+        checked()?;
+        records.push(streams[stream][positions[stream].get()].clone());
+        positions[stream].set(positions[stream].get() + 1);
+        // `add`: the advanced iterator is offered again if it still has a record.
+        if head(stream).is_some() {
+            queue.push(stream);
+            checked()?;
         }
     }
 

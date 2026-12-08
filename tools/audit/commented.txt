@@ -16,5 +16,7 @@ crates/gatk-engine/src/java_random.rs 1.811
 crates/gatk-engine/src/mann_whitney.rs 0.947
 crates/gatk-engine/src/math_utils.rs 2.077
 crates/gatk-engine/src/permutation.rs 1.114
+crates/gatk-engine/src/priority_queue.rs 0.294
+crates/gatk-engine/src/stream_sum.rs 0.393
 crates/gatk-engine/src/well19937c.rs 1.115
 crates/gatk-tools/src/multi_pass.rs 1.085
