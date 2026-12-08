@@ -1653,54 +1653,85 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
     let called = if spark && !flag(parser, "strict") {
         let mut calls = Vec::new();
         let mut failure = None;
-        'shards: for interval in &traversal {
+        // `Shard.divideIntervalIntoShards` over each interval: the shard and its padded span.
+        let mut shards = Vec::new();
+        for interval in &traversal {
             let contig_length = header
                 .sequences
                 .iter()
                 .find(|sequence| sequence.name == interval.contig)
                 .map_or(interval.end, |sequence| sequence.length);
             for start in (interval.start..=interval.end).step_by(shard_size as usize) {
-                let shard = gatk_engine::interval::SimpleInterval {
-                    contig: interval.contig.clone(),
-                    start,
-                    end: (start + shard_size - 1).min(interval.end),
-                };
-                let padded_start = (shard.start - shard_padding).max(1);
-                let padded_end = (shard.end + shard_padding).min(contig_length);
-                let contig_index = header
-                    .sequences
-                    .iter()
-                    .position(|sequence| sequence.name == shard.contig)
-                    .map_or(-1, |index| index as i32);
-                let shard_reads: Vec<htsjdk_bam::record::BamRecord> = reads
-                    .iter()
-                    .filter(|read| {
-                        read.reference_index == contig_index
-                            && read.alignment_start <= padded_end
-                            && read.alignment_end() >= padded_start
-                    })
-                    .cloned()
-                    .collect();
-                let held =
-                    gatk_engine::assembly_region_walker::WalkerReads::held(&shard_reads, &header);
-                match hc::call_variants(
-                    &held,
-                    &header,
-                    std::slice::from_ref(&shard),
-                    &arguments,
-                    &annotator,
-                    &mut contig_bases,
-                    &mut random,
-                    assembly_variants.as_ref().map(|(_, queue)| queue),
-                ) {
-                    Ok(found) => calls.extend(found),
-                    Err(mut error) => {
-                        let mut before = std::mem::take(&mut calls);
-                        before.append(&mut error.calls_before);
-                        error.calls_before = before;
-                        failure = Some(error);
-                        break 'shards;
-                    }
+                let end = (start + shard_size - 1).min(interval.end);
+                let padded = (
+                    (start - shard_padding).max(1),
+                    (end + shard_padding).min(contig_length),
+                );
+                shards.push((
+                    gatk_engine::interval::SimpleInterval {
+                        contig: interval.contig.clone(),
+                        start,
+                        end,
+                    },
+                    padded,
+                ));
+            }
+        }
+        let reads_of = |shard: &gatk_engine::interval::SimpleInterval,
+                        (padded_start, padded_end): (i32, i32)| {
+            let contig_index = header
+                .sequences
+                .iter()
+                .position(|sequence| sequence.name == shard.contig)
+                .map_or(-1, |index| index as i32);
+            reads
+                .iter()
+                .filter(|read| {
+                    read.reference_index == contig_index
+                        && read.alignment_start <= padded_end
+                        && read.alignment_end() >= padded_start
+                })
+                .cloned()
+                .collect::<Vec<htsjdk_bam::record::BamRecord>>()
+        };
+        if flag(parser, "shuffle") {
+            // `SparkSharder.shard` with a shuffle: `groupByKey` on the `ShardBoundary`, so a shard
+            // no read overlaps is gone and the rest come out in `AppendOnlyMap` slot order, the
+            // slot from `Objects.hash(interval, paddedSpan)`. shortcut: one reduce partition, as
+            // the reads RDD of a BAM under one split has; refine for a multi-split input.
+            let keyed = shards
+                .into_iter()
+                .filter(|(shard, padded)| !reads_of(shard, *padded).is_empty())
+                .map(|entry| (entry, ()))
+                .collect();
+            shards = gatk_tools::sv_discovery::append_only_group(keyed, |(shard, padded)| {
+                shard_boundary_hash(shard, *padded)
+            })
+            .into_iter()
+            .map(|(shard, _)| shard)
+            .collect();
+        }
+        'shards: for (shard, padded) in shards {
+            let shard_reads = reads_of(&shard, padded);
+            let held =
+                gatk_engine::assembly_region_walker::WalkerReads::held(&shard_reads, &header);
+            match hc::call_variants(
+                &held,
+                &header,
+                std::slice::from_ref(&shard),
+                &arguments,
+                &annotator,
+                &mut contig_bases,
+                &mut random,
+                assembly_variants.as_ref().map(|(_, queue)| queue),
+            ) {
+                Ok(found) => calls.extend(found),
+                Err(mut error) => {
+                    let mut before = std::mem::take(&mut calls);
+                    before.append(&mut error.calls_before);
+                    error.calls_before = before;
+                    failure = Some(error);
+                    break 'shards;
                 }
             }
         }
@@ -2293,4 +2324,43 @@ pub(super) fn native_pair_hmm(parser: &Parser) -> Option<gatk_engine::pairhmm_gk
         variant: gatk_engine::pairhmm_gkl::variant(),
         use_double: flag(parser, "native-pair-hmm-use-double-precision"),
     })
+}
+
+/// `ShardBoundary.hashCode`: `Objects.hash(interval, paddedSpan)` over two `SimpleInterval`s,
+/// each `31 * (31 * start + end) + contig.hashCode()`.
+fn shard_boundary_hash(shard: &gatk_engine::interval::SimpleInterval, padded: (i32, i32)) -> i32 {
+    let interval = |start: i32, end: i32| {
+        (31i32.wrapping_mul(start).wrapping_add(end))
+            .wrapping_mul(31)
+            .wrapping_add(gatk_tools::local_assembler_engine::java_string_hash(
+                &shard.contig,
+            ))
+    };
+    (31 + interval(shard.start, shard.end))
+        .wrapping_mul(31)
+        .wrapping_add(interval(padded.0, padded.1))
+}
+
+#[cfg(test)]
+mod tests {
+    /// chr1:1-1589 and chr1:1611-3000 at padding 100 (an `-XL chr1:1590-1610` row): Java's
+    /// hashes, and `groupByKey` hands the second shard out first.
+    #[test]
+    fn shuffled_shards_come_out_in_slot_order() {
+        let shard = |start, end| gatk_engine::interval::SimpleInterval {
+            contig: "chr1".to_string(),
+            start,
+            end,
+        };
+        let first = (shard(1, 1589), (1, 1689));
+        let second = (shard(1611, 3000), (1511, 3000));
+        assert_eq!(super::shard_boundary_hash(&first.0, first.1), 99301853);
+        assert_eq!(super::shard_boundary_hash(&second.0, second.1), 150113085);
+        let order = gatk_tools::sv_discovery::append_only_group(
+            vec![(first, ()), (second, ())],
+            |(shard, padded)| super::shard_boundary_hash(shard, *padded),
+        );
+        assert_eq!(order[0].0 .0.start, 1611);
+        assert_eq!(order[1].0 .0.start, 1);
+    }
 }
