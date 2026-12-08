@@ -3,6 +3,7 @@
 
     python3 tools/speed/scale_data.py DIR          # derive what is missing, verify everything
     python3 tools/speed/scale_data.py DIR --pin    # derive, then write the hashes to scale.json
+    python3 tools/speed/scale_data.py DIR --spec tools/giab/HG002.json   # another chain's data
 
 Milestone D, D1. `scale.json` names each file, the public source it comes from, the command that
 derives it and the pinned image that command runs in. A file already in DIR with the pinned hash
@@ -45,7 +46,10 @@ def derive(entry, spec, data):
 def main(argv):
     if not argv or argv[0].startswith("-"):
         raise SystemExit(__doc__)
+    global SCALE
     data, pin = Path(argv[0]), "--pin" in argv
+    if "--spec" in argv:
+        SCALE = Path(argv[argv.index("--spec") + 1]).resolve()
     data.mkdir(parents=True, exist_ok=True)
     spec = json.loads(SCALE.read_text())
     for entry in spec["files"]:
@@ -62,7 +66,7 @@ def main(argv):
     # the sources', not part of the data.
     listed = {entry["name"] for entry in spec["files"]}
     for stray in data.iterdir():
-        if stray.name not in listed and stray.suffix in (".crai", ".tbi", ".fai", ".csi"):
+        if stray.name not in listed and stray.suffix in (".crai", ".tbi", ".fai", ".csi", ".bai", ".gzi"):
             stray.unlink()
     if pin:
         # Read again, so an edit made to the steps while the data was derived is kept.

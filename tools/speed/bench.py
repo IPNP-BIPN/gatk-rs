@@ -674,6 +674,7 @@ def main(argv):
     parser.add_argument("--scale-runs", type=int, default=1, help="with --scale: runs per side per step")
     parser.add_argument("--job-budget", type=float,
                         help="with --scale: seconds the whole job may take; repeats stop to fit it")
+    parser.add_argument("--spec", help="with --scale: another chain in scale.json's form (default scale.json)")
     parser.add_argument("--across", nargs="+", help="scale measurements from other CPUs: do the bytes agree?")
     options = parser.parse_args(argv)
 
@@ -689,6 +690,8 @@ def main(argv):
         if not options.data:
             parser.error("--scale needs --data")
         run_array.PLATFORM = options.platform or run_array.PLATFORM
+        global SCALE
+        SCALE = Path(options.spec).resolve() if options.spec else SCALE
         return scale(options)
     options.timeout = options.timeout or 600
 
