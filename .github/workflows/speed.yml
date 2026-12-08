@@ -17,6 +17,11 @@ on:
       - ".github/workflows/speed.yml"
   workflow_dispatch:
 
+# A new push to a PR cancels its older run. On main a running run finishes, and only the newest queued one waits.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   oracle-image:
     name: The pinned oracle image
@@ -58,11 +63,11 @@ jobs:
       - name: nasm, which is what makes GKL's igzip exact rather than merely valid
         run: |
           sudo apt-get update -qq || echo "apt refresh incomplete; the install below is the gate"
-          sudo apt-get install -y -qq nasm
+          sudo apt-get install -o Acquire::Retries=5 -y -qq nasm
           nasm -v
 
       - name: h5py, which the row probe needs to compare an HDF5 output
-        run: sudo apt-get install -y -qq python3-h5py
+        run: sudo apt-get install -o Acquire::Retries=5 -y -qq python3-h5py
 
       - uses: Swatinem/rust-cache@v2
 
@@ -148,7 +153,7 @@ jobs:
           docker run --rm -e GLIBC_TUNABLES="${{ matrix.baseline }}" \
             -v "$PWD":/repo:ro -v "$PWD/target/release":/b:ro -v /tmp/gatk-4.7.0.0:/jar:ro \
             eclipse-temurin:17-jdk bash -c '
-              (apt-get update -qq && apt-get install -y -qq python3) >/dev/null
+              (apt-get update -qq && apt-get install -o Acquire::Retries=5 -y -qq python3) >/dev/null
               python3 /repo/tools/speed/fmc_scale.py /b/gatk /jar/gatk-package-4.7.0.0-local.jar 5' \
             | tee /tmp/fmc.md
           cat /tmp/fmc.md >> "$GITHUB_STEP_SUMMARY"
