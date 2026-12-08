@@ -707,6 +707,7 @@ impl Parameterized {
                     && !read::is_supplementary_alignment(read),
             ),
             Parameterized::ReadTagValue { tag, op, value } => {
+                use htsjdk_bam::tag::TagValue;
                 let name = tag.as_bytes();
                 match attribute_as_float(read, &[name[0], name[1]]) {
                     // `hasAttribute` first: an absent tag is filtered out, not an error.
@@ -1403,6 +1404,14 @@ mod tests {
             htsjdk_bam::tag::TagValue::Str("high".to_string()),
         );
         assert_eq!(filter.decide(&with_text), None);
+
+        // An integer tag such as `NM:i:0` is read as its number, not refused.
+        let mut with_int = mapped_read();
+        with_int.tags.insert(
+            htsjdk_bam::Tag::new(b"TV"),
+            htsjdk_bam::tag::TagValue::Int(0),
+        );
+        assert_eq!(filter.decide(&with_int), Some(true));
     }
 
     /// A read with no `RG` throws rather than being filtered out.
