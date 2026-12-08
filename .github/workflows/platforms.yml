@@ -222,6 +222,12 @@ jobs:
             docker run --rm --platform linux/amd64 -v "$PWD/tools/coverage:/harness:ro" gatk-rs-oracle:4.7.0.0 \
               'java /harness/JavaMathProbe.java' | tee "$OUT/java_math.oracle.json"
           fi
+          if [ "$(uname -m)" = x86_64 ]; then
+            # GATK's own released image, on every x86 CPU: whether the reference's Math is one function on x86.
+            docker run --rm -v "$PWD/tools/coverage:/harness:ro" --entrypoint java \
+              broadinstitute/gatk@sha256:7da5cf586e1c463f0c72908f9ac7dec8c29e37912c82d6e7b3c250f27fcb3891 \
+              /harness/JavaMathProbe.java | tee "$OUT/java_math.broad.json"
+          fi
 
       - uses: actions/upload-artifact@v7
         if: always()

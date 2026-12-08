@@ -11,8 +11,9 @@ comparator, and the same named limits, as the covering arrays (decided 2026-12-0
     python3 tools/coverage/bit_identity.py --runs DIR [--fixtures DIR] [--report FILE] [--run-url URL]
 
 `--report` writes `tools/reports/bit_identity.json`, which `tools/reports/generate.py` renders as
-VALIDATION.md's `bit-identical` column. Exit 1 if any row differs between platforms or from the
-reference.
+VALIDATION.md's `bit-identical` column. Exit 1 if any row differs between platforms, or differs
+from the reference without being listed, with its reason, in `bit_identity_known.json` (a ratchet:
+a listed row that now matches is printed, to be removed).
 """
 
 import argparse
@@ -104,7 +105,8 @@ def java_math(runs):
     """
     probes = {}
     for path in sorted(runs.glob("*/java_math*.json")):
-        label = path.parent.name + (" (reference JVM)" if path.name == "java_math.oracle.json" else "")
+        which = {"java_math.oracle.json": " (reference JVM)", "java_math.broad.json": " (Broad image JVM)"}
+        label = path.parent.name + which.get(path.name, "")
         probes[label] = json.loads(path.read_text())
     functions = sorted({k for probe in probes.values() for k, v in probe.items() if isinstance(v, dict)})
     table = {}
@@ -131,6 +133,13 @@ def main(argv):
     rows = sum(t["rows"] for t in tools.values())
     across = sum(t["across"] for t in tools.values())
     to_oracle = sum(t["oracle"] for t in tools.values())
+    # A refusal's row is its exit code alone: count the rows that carry content.
+    first = json.loads(next(iter(sorted(runs.glob("*/digests.json")))).read_text())["port"]
+    with_output = sum(1 for entry in first.values() if entry["files"] or entry["cram"])
+    known = json.loads((Path(__file__).parent / "bit_identity_known.json").read_text())["rows"]
+    differing = {f"{tool}/{d['row']}" for tool, record in tools.items() for d in record["differs"]}
+    unlisted = sorted(differing - set(known))
+    stale = sorted(set(known) - differing)
     for label, host in hosts.items():
         print(f"{label}: {host.get('class', '?')} {host.get('model', '?')}")
     for tool, record in tools.items():
@@ -139,7 +148,12 @@ def main(argv):
                   f"{record['oracle']}/{record['rows']} also equal to the reference")
             for differ in record["differs"]:
                 print(f"  row {differ['row']}: {differ['groups']}")
-    print(f"rows={rows} platforms={len(hosts)} equal_across={across} equal_to_reference={to_oracle}")
+    print(f"rows={rows} platforms={len(hosts)} equal_across={across} equal_to_reference={to_oracle} "
+          f"with_output={with_output} (the rest are refusals: an exit code and no file)")
+    print(f"differing from the reference: {len(differing)}, listed {len(differing) - len(unlisted)}, "
+          f"not listed {len(unlisted)}: {unlisted}")
+    if stale:
+        print(f"listed in bit_identity_known.json but now equal to the reference (remove them): {stale}")
     reference_host = sorted(p.parent.name for p in runs.glob("*/digests.json") if json.loads(p.read_text())["oracle"])
     placed = [label + " (" + hosts[label].get("class", "?") + ")" for label in reference_host]
     print("reference ran on: " + ", ".join(placed))
@@ -155,11 +169,13 @@ def main(argv):
             "run": options.run_url,
             "platforms": hosts,
             "reference_host": reference_host,
+            "rows_with_output": with_output,
+            "known_differences": len(differing) - len(unlisted),
             "java_math": {"jvms": jvms, "functions": math_table},
             "tools": {tool: {k: v for k, v in record.items() if k != "differs"} for tool, record in tools.items()},
         }
         Path(options.report).write_text(json.dumps(report, indent=1, sort_keys=True) + "\n")
-    return 0 if rows and across == rows and to_oracle == rows else 1
+    return 0 if rows and across == rows and not unlisted else 1
 
 
 if __name__ == "__main__":
