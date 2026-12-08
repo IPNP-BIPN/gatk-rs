@@ -11605,6 +11605,18 @@ pub fn add_original_alignment_tags(parser: &Parser) -> Outcome {
         version: crate::TOOLKIT_VERSION,
     };
     let (level, deflater) = output_compression(parser);
+    // The read-at-a-time writer writes BAM; a `.sam` or `.cram` output goes through `write_bam`,
+    // which picks the format by name.
+    if output.ends_with(".sam") || output.ends_with(".cram") {
+        let run = gatk_tools::add_original_alignment_tags::add_original_alignment_tags_with(
+            &source, &options, &filter, level, deflater,
+        )
+        .map_err(reads_traversal_error)?;
+        return match run {
+            Ok((bytes, bai)) => write_bam(parser, &output, &bytes, bai),
+            Err(refusal) => Err(Thrown::non_user(refusal.class(), refusal.message())),
+        };
+    }
     let written = gatk_tools::add_original_alignment_tags::add_original_alignment_tags_to(
         std::path::Path::new(&output),
         &source,
