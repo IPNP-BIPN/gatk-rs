@@ -43,16 +43,19 @@ bases. Three rules go on top of it:
 2. **The bounds are GATK's.** A query with `start > stop + 1` is refused. `start == stop + 1` is
    legal and returns no bases. A query past the end of a contig is refused by the `.fai`'s length
    column, not by the file's length. These are checked before noodles is asked.
-3. **The `.fai` decides, on well-formed files.** GATK seeks: the first base's offset is
+3. **The `.fai`'s arithmetic decides where the bases are.** GATK seeks: the first base's offset is
    `offset + (position / line_bases) * line_width + position % line_bases`, and each line boundary
-   crossed is a jump of `line_width - line_bases` bytes. Nothing looks for a newline. noodles-fasta
-   seeks to the first base the same way, then reads lines and strips their terminators. The two
-   agree on every file whose `.fai` matches it, CRLF files included. They differ on a `.fai` that
-   disagrees with its own file: there GATK returns whatever bytes the arithmetic points at, a line
-   terminator among the bases included (htsjdk-rs's first hand-written `.fai` showed it). gatk-rs
-   does not reproduce that answer; a `.fai` that does not match its FASTA is an input error.
+   crossed is a jump of `line_width - line_bases` bytes. Nothing looks for a newline, so a CRLF
+   file is read right only because its `.fai` says the terminator is two bytes, and a `.fai` that
+   disagrees with its own file returns whatever bytes the arithmetic points at, a line terminator
+   among the bases included (htsjdk-rs's first hand-written `.fai` showed it). gatk-rs keeps that
+   arithmetic: it takes the `.fai` records from noodles-fasta's index reader, and reads the bytes
+   they point at itself. It does not use noodles-fasta's `query`, which seeks to the first base the
+   same way but then reads lines and strips their terminators. The two agree on a `.fai` that
+   matches its file and differ on one that does not. That comparison is read from noodles-fasta
+   0.70's code, not measured.
 
-The measurement that pins rules 1 and 2 stays: `reference_query.txt.gz` in gatk-engine, and the
+The measurement that pins these rules stays: `reference_query.txt.gz` in gatk-engine, and the
 `indexed-fasta` queries until they move into gatk-rs's own goldens.
 
 ## The `.bai` and the record filter
