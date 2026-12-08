@@ -105,7 +105,7 @@ fn run_limited(arguments: &str, paths: &[&std::path::Path]) -> std::process::Out
     std::process::Command::new("sh")
         .arg("-c")
         .arg(format!("ulimit -v {LIMIT_KIB} && exec \"$0\" {arguments}"))
-        .arg(env!("CARGO_BIN_EXE_gatk"))
+        .arg(env!("CARGO_BIN_EXE_gatk-rs"))
         .args(paths)
         // Each glibc arena reserves 64 MiB of address space and a thread pool makes one per
         // thread, which is address space and not memory.

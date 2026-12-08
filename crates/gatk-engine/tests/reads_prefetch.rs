@@ -232,14 +232,16 @@ fn a_block_that_does_not_inflate_is_refused_where_the_records_reach_it() {
 }
 
 #[test]
-fn a_file_cut_short_is_still_refused_at_the_open() {
+fn a_file_cut_short_is_refused_where_the_reading_reaches_it() {
     let dir = scratch("short");
     let (header, records) = stream();
     let (path, _) = write(&dir, &header, &records);
     let bam = std::fs::read(&path).unwrap();
     std::fs::write(&path, &bam[..bam.len() - 10]).unwrap();
-    assert!(matches!(
-        ReadsDataSource::open_unindexed(&path),
-        Err(ReadsError::Malformed(_))
-    ));
+    // Only the header is read at the open, as `SamReaderFactory.open` reads it.
+    let source = ReadsDataSource::open_unindexed(&path).unwrap();
+    assert!(source
+        .records_all()
+        .unwrap()
+        .any(|record| matches!(record, Err(ReadsError::Malformed(_)))));
 }

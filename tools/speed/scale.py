@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Port against GATK at multi-GB scale, equal threads. Run by `speed-scale.yml`.
+"""Port against GATK at multi-GB scale, equal threads. Run by `speed-bam.yml`.
 
-    python3 tools/speed/scale.py --gatk /opt/gatk/gatk --port target/release/gatk \
+    python3 tools/speed/scale.py --gatk /opt/gatk/gatk --port target/release/gatk-rs \
         --bam /work/in.bam --threads 4 --out scale.json
     python3 tools/speed/scale.py --compare x86_64.json aarch64.json
 

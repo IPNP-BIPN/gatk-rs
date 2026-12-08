@@ -10,8 +10,8 @@ given. What is compared is the exit code, stdout and the sha256 of every file wr
 A tool with a parallel path runs every row of its array; the others, which spawn no thread to vary,
 run a sample, so that a thread added later cannot arrive unobserved.
 
-    python3 tools/coverage/thread_independence.py --port target/release/gatk
-    python3 tools/coverage/thread_independence.py --port target/release/gatk --host --fixtures DIR
+    python3 tools/coverage/thread_independence.py --port target/release/gatk-rs
+    python3 tools/coverage/thread_independence.py --port target/release/gatk-rs --host --fixtures DIR
 
 By default both runs are in the container, at the array's paths, with the binary CI builds. `--host`
 runs the binary here with `/work` rewritten, for a laptop; a row that needs ISA-L refuses on both

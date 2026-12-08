@@ -73,7 +73,7 @@ folded at compile time once its argument becomes a constant across crates, is ex
 arrays check, because they run the `dist` binary.
 
 **The suites that prove it.** Every covering array, `thread_independence.py` and the end-to-end
-`Speed` rows, all on `target/dist/gatk`; the in-process suites unchanged on `release`.
+`Speed` rows, all on `target/dist/gatk-rs`; the in-process suites unchanged on `release`.
 
 **Result.** Section "P0 and P3, measured" below.
 

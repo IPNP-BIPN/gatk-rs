@@ -1,14 +1,16 @@
 [package]
 name = "gatk-cli"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
-# `gatk <Tool> <args>`: the reference's own command, letter for letter, so a GATK command line runs
-# unchanged. Comparing the two means naming each by its path, never by `gatk` on a PATH.
+# `gatk-rs <Tool> <args>`: the reference's own command line, letter for letter, under a name that is
+# not GATK's, so the port never answers to `gatk` on a PATH unless someone asks it to. Running it
+# as `gatk` is an explicit opt-in (a symlink; docs/drop-in.md). docs/binary-name.md: the name is a
+# proposal, chosen by the maintainer.
 [[bin]]
-name = "gatk"
+name = "gatk-rs"
 path = "src/main.rs"
 
 [dependencies]

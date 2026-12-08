@@ -90,7 +90,7 @@ fn resource(every: i64) -> String {
 }
 
 fn gatk(arguments: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_gatk"))
+    Command::new(env!("CARGO_BIN_EXE_gatk-rs"))
         .args(arguments)
         .output()
         .expect("the tool runs")
