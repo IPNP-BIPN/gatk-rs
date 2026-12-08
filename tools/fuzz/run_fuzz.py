@@ -14,7 +14,7 @@
    limit. The rest are kept with their full command lines.
 
     python3 tools/fuzz/run_fuzz.py --tool CountReads --iterations 60
-    python3 tools/fuzz/run_fuzz.py --tool CountReads --iterations 60 --port target/release/gatk
+    python3 tools/fuzz/run_fuzz.py --tool CountReads --iterations 60 --port target/release/gatk-rs
     python3 tools/fuzz/run_fuzz.py --merge tools/fuzz/findings   # -> tools/fuzz/measured.json
 
 Findings land in tools/fuzz/findings/ and are published by CI rather than committed; what is
