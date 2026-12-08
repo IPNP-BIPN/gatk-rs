@@ -6367,7 +6367,7 @@
       "tools": [
         "CreateReadCountPanelOfNormals"
       ],
-      "why": "numEigensamples is the length of what Spark's computeSVD returns, which is lower than min(requested, surviving) when trailing values fall under rCond. On a rank-deficient panel those values are rounding noise, so they depend on the order the driver sums the Gramian in: on one fixture twelve runs at local[4] gave eleven sets of bits and ranks of 6 and 7. At local[1] the count did not move in 44 fresh runs, while the noise did in 2 of them (docs/spark-parallel.md). So this suite runs at local[1] only and holds the count and the values above the noise, not their bits. The sibling suite keeps the cap and leaves the count out, and is unchanged.",
+      "why": "numEigensamples is the length of what Spark's computeSVD returns, which is lower than min(requested, surviving) when trailing values fall under rCond. On a rank-deficient panel those values are rounding noise, so they depend on the order the driver sums the Gramian in: on one fixture twelve runs at local[4] gave eleven sets of bits and ranks of 6 and 7. At local[1] the count did not move in 44 fresh runs, while the noise did in 2 of them (docs/spark-parallel.md). So this suite runs at local[1] only and holds the values above the noise, not their bits. A CI run then moved the count at local[1] too (nine-no-filters, 9 then 8), so the count is held only where every eigensample it counts is signal, and elsewhere as the bounds signal..min(requested, surviving). The sibling suite keeps the cap and leaves the count out, and is unchanged.",
       "compare": {
         "mode": "lines"
       },
@@ -6375,7 +6375,7 @@
         {
           "dump": "PanelRankDump",
           "golden": "crates/gatk-tools/tests/data/panel_rank.txt.gz",
-          "why": "Frozen from the candidate artefact of run 41548433758, at local[1]."
+          "why": "Frozen from the candidate artefact of run 41548433758, at local[1]; its noise-counted rows rewritten to the bounds the same artefact implies (signal..min(requested, surviving))."
         }
       ]
     },
@@ -6845,8 +6845,8 @@
     },
     {
       "id": "usage-text",
-      "java_props": ["-Duser.language=en", "-Duser.country=US", "-Dsamjdk.use_libdeflate=false", "-Xmx4g"],
-      "$java_props_why": "EstimateLibraryComplexity derives its MAX_RECORDS_IN_RAM default from Runtime.maxMemory(), so with the default heap the usage text moved with the runner (4448099 vs 4370179). The heap is pinned so the golden does not.",
+      "java_props": ["-Duser.language=en", "-Duser.country=US", "-Dsamjdk.use_libdeflate=false", "-Xmx4g", "-XX:+UseG1GC"],
+      "$java_props_why": "EstimateLibraryComplexity derives its MAX_RECORDS_IN_RAM default from Runtime.maxMemory(), so with the default heap the usage text moved with the runner (4448099 vs 4370179). The heap is pinned so the golden does not. So is the collector: at -Xmx4g some runners still got 4370179, which is maxMemory less a ParallelGC survivor space; G1 reports the whole heap, 4559413, the golden's value (run 45919252383 against run 45362755663).",
       "status": "oracle-backed",
       "title": "what `gatk <Tool> --help` prints, for every tool `Main` can name",
       "harness": "tools/argument-conformance",
@@ -7005,6 +7005,27 @@
           "dump": "CountReadsPlumbingDump",
           "golden": "crates/gatk-tools/tests/data/count_reads_plumbing.txt.gz",
           "why": "From the pinned container on a real x86-64 runner, published as the golden-pending artefact of the run that added this suite, and identical to the local smoke run. Nine command lines: the value the tool returns, the bytes the output file holds, and the two refusals."
+        }
+      ]
+    },
+    {
+      "id": "cram-output",
+      "status": "oracle-backed",
+      "needs_fixtures": true,
+      "title": "what a read walker writes for an output named .cram, .sam or anything else",
+      "harness": "tools/argument-conformance",
+      "tools": [
+        "PrintReads"
+      ],
+      "compare": {
+        "mode": "lines"
+      },
+      "why": "GATKTool.createSAMWriter hands the output's name to SAMFileWriterFactory.makeWriter, which chooses the writer by extension: htsjdk 5.0.0's CRAM 3.1 under the NORMAL profile for .cram, with CRAMBAIIndexer's <output>.bai; SAM text and no index for .sam; BAM for anything else, its index named by stripping only a trailing .bam. Before the writer, a .cram output without -R is MISSING_REFERENCE_FOR_CRAM, and --output-cram-version is read for every output, so 3.2 refuses a BAM run too; 3.0 changes the file definition's minor version and nothing else.",
+      "cases": [
+        {
+          "dump": "CramOutputDump",
+          "golden": "crates/gatk-cli/tests/data/cram_output.txt.gz",
+          "why": "Twelve PrintReads runs over the corpus's reads.bam, queryname.bam and reference.fasta: every file each leaves, byte for byte, or its refusal. Pending the candidate artefact of the CI run that adds this suite."
         }
       ]
     },
