@@ -31,6 +31,13 @@ TEMPLATE = HERE / "ci.template.yml"
 WORKFLOW = REPO / ".github" / "workflows" / "ci.yml"
 MARKER = "# {{ORACLE_JOBS}}"
 
+# True outside a stack of pull requests and on its top layer: see the comment above `jobs:` in
+# ci.template.yml, which repeats this expression on the jobs it owns.
+TOP_OF_STACK = (
+    "github.event.pull_request.stack == null"
+    " || github.event.pull_request.stack.position == github.event.pull_request.stack.size"
+)
+
 CACHE_KEY = "gatk-rs-oracle-${{ hashFiles('tools/oracle/**') }}"
 IMAGE_TAR = "/tmp/oracle-image.tar"
 
@@ -64,6 +71,10 @@ def oracle_jobs(manifest):
     out.append(
         f"""  oracle-image:
     name: Build the pinned oracle image
+    # Every job that needs this image is skipped with it, and so is the image when the pull request
+    # changes prose only (the `changes` job in ci.template.yml).
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && ({TOP_OF_STACK})
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -139,9 +150,18 @@ def oracle_jobs(manifest):
         with:
           path: {IMAGE_TAR}
           key: {CACHE_KEY}
-          fail-on-cache-miss: true
 
-      - run: docker load -i {IMAGE_TAR}
+      - name: Load the oracle image
+        # The cache holds 10 GiB for the whole repository, and a pull request that changes
+        # tools/oracle keeps its own 881 MiB entry: when the queue is hours long that entry can be
+        # evicted between the job that built it and this one. The image is then rebuilt here, from
+        # the same pinned inputs, rather than failing the job.
+        run: |
+          if [ -f {IMAGE_TAR} ]; then
+            docker load -i {IMAGE_TAR}
+          else
+            docker build --platform linux/amd64 -t gatk-rs-oracle:4.7.0.0 tools/oracle
+          fi
 {extra_pulls}
       - name: Regenerate and compare
         # Every rule that canonicalizes anything away is declared in tools/conformance/manifest.json
@@ -185,9 +205,18 @@ def oracle_jobs(manifest):
         with:
           path: {IMAGE_TAR}
           key: {CACHE_KEY}
-          fail-on-cache-miss: true
 
-      - run: docker load -i {IMAGE_TAR}
+      - name: Load the oracle image
+        # The cache holds 10 GiB for the whole repository, and a pull request that changes
+        # tools/oracle keeps its own 881 MiB entry: when the queue is hours long that entry can be
+        # evicted between the job that built it and this one. The image is then rebuilt here, from
+        # the same pinned inputs, rather than failing the job.
+        run: |
+          if [ -f {IMAGE_TAR} ]; then
+            docker load -i {IMAGE_TAR}
+          else
+            docker build --platform linux/amd64 -t gatk-rs-oracle:4.7.0.0 tools/oracle
+          fi
 
       - name: Run the probe
 {why_lines}
@@ -259,6 +288,7 @@ def gate_job(rendered):
         # and `success` on an empty result is how a green tick comes to mean less than it looks.
         env:
           RESULTS: ${{{{ toJSON(needs) }}}}
+          STACK: ${{{{ toJSON(github.event.pull_request.stack) }}}}
         run: |
           python3 - <<'PY'
           import json
@@ -273,6 +303,13 @@ def gate_job(rendered):
           for name in bad:
               print(f"{{name}}: {{results[name]['result']}}")
           print(f"{{len(results) - len(bad)}}/{{len(results)}} jobs green")
+          # A green layer below the top has not been through the oracle, and must not read as if.
+          stack = json.loads(os.environ["STACK"] or "null")
+          if stack and stack["position"] != stack["size"]:
+              print(
+                  f"::notice::Layer {{stack['position']}} of {{stack['size']}} in stack "
+                  f"{{stack['number']}}: the oracle jobs ran on the top layer, not on this one"
+              )
           sys.exit(1 if bad else 0)
           PY
 """
