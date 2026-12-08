@@ -28,6 +28,7 @@ sides there and counts as a refusal, so only the x86-64 run is the measurement.
 import argparse
 import gzip
 import hashlib
+import zlib
 import json
 import os
 import shlex
@@ -112,6 +113,24 @@ def is_bgzf(raw):
     return raw[:4] == b"\x1f\x8b\x08\x04" and raw[12:14] == b"BC"
 
 
+def inflated(raw):
+    """Every gzip member inflated in turn; bytes after the last member are kept as they are.
+
+    A tool may write text after its BGZF blocks (seen on CI): that tail is content too, so it is
+    digested rather than rejected the way `gzip.decompress` rejects it.
+    """
+    out = []
+    while raw[:2] == b"\x1f\x8b":
+        member = zlib.decompressobj(31)
+        out.append(member.decompress(raw))
+        if not member.eof:
+            break
+        raw = member.unused_data
+    else:
+        out.append(raw)
+    return b"".join(out)
+
+
 def decompressed(directory, cram_dir=None, label=""):
     """Every file under `directory` rewritten in place as its uncompressed content.
 
@@ -123,8 +142,9 @@ def decompressed(directory, cram_dir=None, label=""):
     for path in sorted(p for p in directory.rglob("*") if p.is_file()):
         raw = path.read_bytes()
         if is_bgzf(raw):
-            raw = gzip.decompress(raw)
-        if raw[:4] == b"CRAM":
+            raw = inflated(raw)
+        # The magic and a CRAM major version: a text output may start with the word CRAM.
+        if raw[:4] == b"CRAM" and raw[4:5] in (b"\x02", b"\x03", b"\x04"):
             # Out of the row's own digest: what is compared is the SAM the reference decodes it to.
             digest = hashlib.sha256(raw).hexdigest()
             if cram_dir is not None:
