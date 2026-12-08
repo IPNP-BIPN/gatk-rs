@@ -62,8 +62,9 @@ pub const EMPTY_GZIP_BLOCK: [u8; 28] = [
 /// `new BlockCompressedOutputStream(outputStream, (File) null)` takes htsjdk's STATIC defaults, and
 /// `CommandLineProgram` sets both before `doWork`: the level from `GATKConfig` and the deflater from
 /// `--use-jdk-deflater`. [`write_bam_header_block`] writes at htsjdk's own level five, so its block
-/// is inflated and deflated again here. The uncompressed bytes decide where a block ends, so the
-/// second pass cuts the header exactly where the first one did.
+/// is inflated and deflated again here, by noodles-bgzf and flate2. The header still ends on a
+/// block boundary, which is what lets the shard follow it verbatim; where the blocks inside it are
+/// cut is noodles-bgzf's choice and not htsjdk's.
 pub fn header_block(header: &SamHeader, level: u32) -> std::io::Result<Vec<u8>> {
     use std::io::Write;
     let block = write_bam_header_block(header)?;
@@ -135,9 +136,12 @@ mod tests {
     }
 
     #[test]
-    fn the_header_block_at_htsjdk_level_is_the_plain_one() {
+    fn the_header_block_carries_the_plain_header_at_any_level() {
         let at_five = header_block(&header(), gatk_engine::bgzf::HTSJDK_COMPRESSION_LEVEL).unwrap();
-        assert_eq!(at_five, write_bam_header_block(&header()).unwrap());
+        assert_eq!(
+            gatk_engine::bgzf::decompress_all(&at_five).unwrap(),
+            gatk_engine::bgzf::decompress_all(&write_bam_header_block(&header()).unwrap()).unwrap()
+        );
         let at_two = header_block(&header(), 2).unwrap();
         assert_eq!(
             gatk_engine::bgzf::decompress_all(&at_two).unwrap(),
