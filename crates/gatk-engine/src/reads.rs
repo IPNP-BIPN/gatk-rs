@@ -453,33 +453,6 @@ fn malformed(error: impl std::fmt::Debug) -> ReadsError {
     ReadsError::Malformed(format!("{error:?}"))
 }
 
-/// How many blocks [`check_blocks`] inflates at once: at most 16 MiB either side of the inflate.
-const CHECKED_BLOCKS: usize = 256;
-
-/// `decompress_all`'s answer for the whole file, keeping none of what it inflates.
-///
-/// Opening a BAM inflated it whole, so a damaged block anywhere was refused at the open, before
-/// any argument check that follows it. The refusal stays where it was; only the inflated copy goes.
-/// The file is cut at frames `BgzfReader::next_block` would accept, so each batch's first failing
-/// block is the one the whole stream would have stopped at; where the walk cannot vouch for a
-/// frame the serial reader takes over and refuses it in its own way.
-fn check_blocks(compressed: &CompressedFile) -> Result<(), ReadsError> {
-    let mut address = 0u64;
-    loop {
-        let end = frames(compressed, address, CHECKED_BLOCKS)?;
-        if end == address {
-            let mut reader = compressed.blocks_from(address);
-            while reader.next_block().map_err(malformed)?.is_some() {}
-            return Ok(());
-        }
-        let bytes = compressed
-            .get(address, (end - address) as usize)?
-            .expect("frames inside the file");
-        htsjdk_bgzf::read::decompress_all(&bytes).map_err(malformed)?;
-        address = end;
-    }
-}
-
 /// Where up to `count` blocks from `address` end, walking only frames `BgzfReader::next_block`
 /// would accept: `address` itself where it cannot vouch for the first.
 fn frames(compressed: &CompressedFile, address: u64, count: usize) -> Result<u64, ReadsError> {
@@ -589,7 +562,7 @@ pub fn file_start(path: &Path) -> Option<Vec<u8>> {
     Some(start)
 }
 
-/// [`file_start`] of the inflated stream, for a file [`ReadsDataSource::check`] passed.
+/// [`file_start`] of the inflated stream: a block it cannot inflate is refused.
 pub fn inflated_start(path: &Path) -> Result<Vec<u8>, ReadsError> {
     let compressed = CompressedFile::open(path)?;
     let mut blocks = compressed.blocks_from(0);
@@ -725,20 +698,10 @@ impl ReadsDataSource {
     /// `crate::transfer_read_tags`'s reference does, must be able to open it. Every interval query
     /// on a source opened this way finds no bins and returns nothing, which is the shape a caller
     /// with no intervals never reaches.
+    ///
+    /// Only the header is read, as `SamReaderFactory.open` reads it: a damaged block further on is
+    /// refused when a traversal reaches it, and one an indexed query never reaches is never read.
     pub fn open_unindexed(bam: &Path) -> Result<ReadsDataSource, ReadsError> {
-        Self::check(bam)?;
-        Self::open_checked(bam)
-    }
-
-    /// Whether the whole file inflates, which [`Self::open_unindexed`] asks before it reads the
-    /// header. A caller that needs the answer before it opens asks here and then opens with
-    /// [`Self::open_checked`], so the file is inflated once and not twice.
-    pub fn check(bam: &Path) -> Result<(), ReadsError> {
-        check_blocks(&CompressedFile::open(bam)?)
-    }
-
-    /// [`Self::open_unindexed`] for a file [`Self::check`] has already passed.
-    pub fn open_checked(bam: &Path) -> Result<ReadsDataSource, ReadsError> {
         let compressed = CompressedFile::open(bam)?;
         let (header, records_start) = read_header(&compressed)?;
         Ok(ReadsDataSource {
@@ -1317,8 +1280,8 @@ impl<'a> Stream<'a> {
         if have.len() >= 4 {
             let length = i32::from_le_bytes([have[0], have[1], have[2], have[3]]);
             if length >= FIXED_BLOCK_SIZE as i32 {
-                // shortcut: a damaged length reads the rest of the stream to report `have`; the
-                // file passed `check_blocks`, so only a corrupt record gets here.
+                // shortcut: a damaged length reads the rest of the stream to report `have`; a
+                // block that does not inflate on the way is refused by `fill` first.
                 self.fill(4 + length as usize)?;
             }
         }
