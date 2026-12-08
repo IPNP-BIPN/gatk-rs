@@ -37,8 +37,8 @@ use crate::genotyping_engine::{Configuration, GenotypePriors, GenotypingEngine};
 use crate::haplotype_caller_engine::{ActiveRegionEvaluator, ActivityType, IsActiveArguments};
 use crate::hc_genotyping::{CallAnnotator, HcGenotypingArguments};
 use crate::hc_region::{
-    assembler_from, call_region_records, AssemblerArguments, CallRegionContext, RegionAssemblyArguments,
-    RegionAssemblyError,
+    assembler_from, call_region_records, AssemblerArguments, CallRegionContext,
+    RegionAssemblyArguments, RegionAssemblyError,
 };
 use crate::variant_annotator_engine::Engine as AnnotatorEngine;
 
