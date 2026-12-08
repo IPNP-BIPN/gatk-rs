@@ -27,6 +27,8 @@ use noodles::{bam, bgzf, csi, sam, tabix, vcf};
 enum Kind {
     Bgzf,
     Bai,
+    /// A CRAM's `.bai`, whose chunks are container offsets: a BAI to read, of no BAM to query.
+    CramBai,
     Vcf,
 }
 
@@ -110,7 +112,11 @@ fn scan(golden: &Path) -> Vec<(Kind, Found)> {
             let kind = if start == b"H4sIBA" {
                 Some(Kind::Bgzf)
             } else if start == b"QkFJAQ" {
-                Some(Kind::Bai)
+                Some(if line[..i].ends_with(".cram.bai\t") {
+                    Kind::CramBai
+                } else {
+                    Kind::Bai
+                })
             } else {
                 None
             };
@@ -1045,6 +1051,7 @@ fn noodles_reads_what_htsjdk_rs_reads() {
         for (kind, found) in items {
             match kind {
                 Kind::Bai => bais.push(found),
+                Kind::CramBai => compare_bai(&found, &[], &mut report),
                 Kind::Vcf => compare_vcf(&found, &found.bytes, &mut report),
                 Kind::Bgzf => {
                     let ours = htsjdk_bgzf::read::decompress_all(&found.bytes);
