@@ -300,8 +300,16 @@ def main(argv):
                 ran += 1
                 total += 1
                 accepted += 1 if one[0] == 0 else 0
-                # stderr is the log, with its clock: not compared, as in run_array.
-                if one[:3] == many[:3]:
+                if options.digests:
+                    # The same content the platforms are compared on: GenomicsDB's generated names
+                    # and a tar's mtimes go through the comparator, not raw bytes.
+                    at_n = content_digest(tool, given, many[0], many[1], many[3], output_dir())
+                    at_1 = digests["port"][key]
+                    equal = all(at_1[k] == at_n[k] for k in ("exit", "sha256"))
+                else:
+                    # stderr is the log, with its clock: not compared, as in run_array.
+                    equal = one[:3] == many[:3]
+                if equal:
                     same += 1
                 else:
                     differing.append((tool, row["row"], one, many))

@@ -96,6 +96,28 @@ def compare(runs, crams):
     return hosts, dict(sorted(tools.items()))
 
 
+def java_math(runs):
+    """Per function, the hosts grouped by the bits their JVM's Math printed (JavaMathProbe.java).
+
+    Not part of the gate: it measures the reference, whose x86 and arm64 Math may differ, and so
+    names which side the port follows (the x86 oracle, decided 2026-12-08).
+    """
+    probes = {}
+    for path in sorted(runs.glob("*/java_math*.json")):
+        label = path.parent.name + (" (reference JVM)" if path.name == "java_math.oracle.json" else "")
+        probes[label] = json.loads(path.read_text())
+    functions = sorted({k for probe in probes.values() for k, v in probe.items() if isinstance(v, dict)})
+    table = {}
+    for function in functions:
+        groups = defaultdict(list)
+        for label, probe in probes.items():
+            entry = probe.get(function)
+            if entry:
+                groups[entry["sha256"][:12]].append(f"{label} ({entry['math_ne_strict']} != StrictMath)")
+        table[function] = dict(groups)
+    return {label: probe.get("java", "?") for label, probe in probes.items()}, table
+
+
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--runs", required=True, help="one directory per platform job")
@@ -118,12 +140,22 @@ def main(argv):
             for differ in record["differs"]:
                 print(f"  row {differ['row']}: {differ['groups']}")
     print(f"rows={rows} platforms={len(hosts)} equal_across={across} equal_to_reference={to_oracle}")
+    reference_host = sorted(p.parent.name for p in runs.glob("*/digests.json") if json.loads(p.read_text())["oracle"])
+    placed = [label + " (" + hosts[label].get("class", "?") + ")" for label in reference_host]
+    print("reference ran on: " + ", ".join(placed))
+    jvms, math_table = java_math(runs)
+    for function, groups in math_table.items():
+        print(f"java Math.{function}: {len(groups)} distinct output(s)")
+        for digest, labels in groups.items():
+            print(f"  {digest}: {'; '.join(labels)}")
     if options.report:
         report = {
             "$why": "Written by tools/coverage/bit_identity.py from one run of .github/workflows/platforms.yml; "
                     "rendered by tools/reports/generate.py as VALIDATION.md's bit-identical column.",
             "run": options.run_url,
             "platforms": hosts,
+            "reference_host": reference_host,
+            "java_math": {"jvms": jvms, "functions": math_table},
             "tools": {tool: {k: v for k, v in record.items() if k != "differs"} for tool, record in tools.items()},
         }
         Path(options.report).write_text(json.dumps(report, indent=1, sort_keys=True) + "\n")

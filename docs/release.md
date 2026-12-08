@@ -27,7 +27,7 @@ without a test having failed.
 | 7 | #1454: the held-out arguments back in the arrays | **red**: the issue is open and VALIDATION.md on `main` counts 575 held-out arguments over 118 tools (596 over 119 on 2026-11-24) | merged: #1462, #1469, #1470, #1471; open: #1468, #1516, #1517, #1518, #1627, #1628, #1645, #1663 and the lot #1648; drafts: #1506, #1594; a written reason for the rest: #1529 | nothing |
 | 8 | The fuzzer on every tool | **red**: VALIDATION.md on `main` reads "not measured" for 18 gatk-rs tools and for all 104 picard-rs tools | #1476 (draft); the report reading picard-rs's measurements: #1531 (draft); picard-rs #481 is merged | nothing |
 | 9 | t=3 on the critical path | **amber**: the arrays are merged (#1464, #1501) | none open | VALIDATION.md on `main` still shows t=2 for all 312 tools: carry t into `measured.json` |
-| 10 | **Redefined on 2026-12-07**, free runners only: x86-64 AVX2, x86-64 AVX-512, ARM Neoverse (`ubuntu-24.04-arm`) and Apple Silicon (`macos-14`/`macos-15`, and the local M4 Max) measured: the same uncompressed content on all four and as GATK 4.7.0.0, and faster than Java on CPU and peak RSS, with no trade-off. AWS Graviton (Neoverse V1/V2) and any named Intel part are not measured, and [known-limits.md](known-limits.md) says so | **red**: `platforms.yml` records each runner's CPU and writes VALIDATION.md's `bit-identical` column; no run of it has passed yet | `.github/workflows/platforms.yml` with `tools/coverage/bit_identity.py`; #1647 (the port against x86 GATK, by CPU class); #1659 (fdlibm on every target, without which x86 and arm64 differ); #1662 (GKL's AVX PairHMM); #1493 (scale on `ubuntu-latest` and `ubuntu-24.04-arm`) | a green `platforms.yml` run on a tree with #1659 merged, linked here |
+| 10 | **Redefined on 2026-12-07**, free runners only: x86-64 AVX2, x86-64 AVX-512, ARM Neoverse (`ubuntu-24.04-arm`) and Apple Silicon (`macos-14`/`macos-15`, and the local M4 Max) measured: the same uncompressed content on all four and as GATK 4.7.0.0, and faster than Java on CPU and peak RSS, with no trade-off. AWS Graviton (Neoverse V1/V2) and any named Intel part are not measured, and [known-limits.md](known-limits.md) says so | **red**: `platforms.yml` records each runner's CPU and writes VALIDATION.md's `bit-identical` column; no run of it has passed yet | `.github/workflows/platforms.yml` with `tools/coverage/bit_identity.py`; #1647 (the port against x86 GATK, by CPU class); #1659 and lot/v010-gatk-fixes (the math target: fdlibm, with x86 HotSpot's `Math` at the call sites where fdlibm misses the x86 reference); #1662 (GKL's AVX PairHMM); #1493 (scale on `ubuntu-latest` and `ubuntu-24.04-arm`) | a green `platforms.yml` run on a tree with the math target merged, linked here |
 | 11 | The reference's own instabilities recorded as limits, not quarantines | **green**: #1477 is merged (2026-11-29); VALIDATION.md on `main` quarantines nothing, and 10 tools carry a named limit instead | none | nothing |
 
 Blocker 1, per step. The failures are the owner's of 2026-11-24; the fixes were re-read on
@@ -68,7 +68,7 @@ do.
 |---|---|---|
 | A | Identity is **content**, not bytes: the same records, headers and metrics, and the same VCF text once decompressed. Compressed BGZF and BAM bytes may differ | The README already says so; CHANGELOG, known-limits.md and R4 now do. ROADMAP.md and the header `tools/reports/generate.py` writes into VALIDATION.md still speak of bytes and are not touched here |
 | B | htsjdk **5.0.0 exactly, bugs included**: it is what GATK 4.7.0.0 and Picard 3.5.0 ship | known-limits.md section 4 describes the reverse (fixes taken from 5.0.1 to 6.0.0). The rollback is htsjdk-rs #323, with #322, #324, #325 and #327, and picard-rs #533, all open; then gatk-rs moves its pin (#1665, draft), which is still `ba13fcc` |
-| C | The math target | fdlibm for `Math.*` on every target is #1659, which merges #1537 and #1636. #1611 is per architecture, which the 2026-11-30 decision sets aside: close it if #1659 replaces it. "x86-64's results everywhere" is **on hold** until #1647 reports how far the port is from x86-64 GATK. The CHANGELOG's "on real x86-64", and known-limits.md's `Math.exp` row and Platforms notes, wait on this |
+| C | The math target | **Decided 2026-12-08 (option 1):** fdlibm (#1659), except at the call sites where it misses the x86-64 reference, which get x86 HotSpot's `Math` back (CNV tools, GroundTruthScorer, LearnReadOrientationModel, the HaplotypeCaller family; lot/v010-gatk-fixes). The reference is GATK 4.7.0.0 on x86-64, on every platform the port runs on. #1611 (glibc's `exp` on x86-64 only) is superseded: close it when #1659 merges. HotSpot's own x86/arm64 gap is measured on the free runners by `platforms.yml` (`JavaMathProbe.java`) and named in known-limits.md |
 | D | GKL's AVX-512 PairHMM, emulated, as the default GKL variant | #1662 (open): `AVX_LOGLESS_CACHING` runs a port of GKL 0.9.1's kernel, AVX-512 by default and AVX2 with `GATK_RS_GKL_PAIRHMM=avx2`. Its AVX-512 variant has not been checked against GKL yet: that needs #1647's AVX-512 runners. known-limits.md still says "only `LOGLESS_CACHING`" |
 | E | LocalAssembler keeps insertion order | Stock GATK's order there comes from JVM identity hashes; the port's is GATK's with a `LinkedHashMap`. An accepted divergence from stock GATK, now in known-limits.md section 3 |
 | F | The licence GitHub shows | `NOASSERTION`. `LICENSE` (194 lines) opens with a copyright header ahead of the Apache-2.0 text, which is the likely reason GitHub does not recognise it; not confirmed |
@@ -79,7 +79,7 @@ Owed in [known-limits.md](known-limits.md), deliberately not changed yet:
 - section 4 (htsjdk 5.0.0 divergences) and the fourth kind in its introduction: after htsjdk-rs
   #323 merges and gatk-rs's pin moves (B);
 - the PairHMM row of section 1: after #1662 merges (D);
-- the `Math.exp` row of section 3 and the Platforms notes: after the math target is settled (C).
+- the `Math.exp` row of section 3 and the Platforms notes: the math target is settled (C, 2026-12-08); they wait on the x86/arm64 HotSpot gap `platforms.yml` measures.
 
 Not verified on 2026-11-30:
 
@@ -102,8 +102,11 @@ Not verified on 2026-11-30:
   workflow fails if one needs a newer symbol. musl would reach every Linux but changes the libm
   behind the host `exp`, `ln` and `pow` sites that remain; it is back on the table once those go
   through FDLIBM (#1659).
-- **The math target (C).** Decided: fdlibm everywhere (#1659), which makes the output independent
-  of the CPU and equal to arm64 GATK. #1647 measures how far that is from x86-64 GATK, per CPU class.
+- **The math target (C).** Decided on 2026-12-08, option 1: fdlibm, with x86 HotSpot's `Math` at
+  the call sites where fdlibm misses the x86-64 reference. The reference is x86-64 GATK on every
+  platform; arm64 Java's last digits are a named limit of the reference, not a second target. #1647
+  on `main` and on #1659 measured 0 records differing from x86 GATK on the HaplotypeCaller → VCF
+  chain on AVX2, AVX-512 and arm64 hosts (runs 47922335241, 47925261631).
 - **The oracle's JDK (#115).** Still open, and one of the seven issues blocker 5 has to close.
 - **Blocker 10's machines.** Settled on 2026-12-07: the free runners only (blocker 10 above).
   Graviton is not measured; a paid machine is the maintainer's call.
