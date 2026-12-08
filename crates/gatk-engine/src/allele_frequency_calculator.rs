@@ -420,7 +420,9 @@ impl AlleleFrequencyCalculator {
             .map(|a| {
                 if a.is_reference() {
                     self.ref_pseudocount
-                } else if a.len() == ref_length {
+                } else if !a.is_symbolic() && a.len() == ref_length {
+                    // `Allele.length()` is 0 for a symbolic allele, so `<NON_REF>` is never a SNP
+                    // even against a nine-base reference.
                     self.snp_pseudocount
                 } else {
                     self.indel_pseudocount

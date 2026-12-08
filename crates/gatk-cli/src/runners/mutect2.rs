@@ -441,7 +441,6 @@ pub fn mutect2(parser: &Parser) -> Outcome {
             .insert(contig.to_string(), bases.clone());
         Ok(bases)
     };
-    let mut contig_bases = |contig: &str| shared_bases(contig).map(|bases| (*bases).clone());
 
     // The filters, then `makePostReadFilterTransformer`'s palindrome clipper.
     let filter = read_filter(parser, &filters, &header)?;
@@ -733,7 +732,8 @@ pub fn mutect2(parser: &Parser) -> Outcome {
         &traversal,
         &arguments,
         &annotator,
-        &mut contig_bases,
+        // Once per contig, so the one copy is not the per-read one.
+        &mut |contig: &str| shared_bases(contig).map(|bases| bases.to_vec()),
         &mut random,
         assembly_variants.as_ref().map(|(_, queue)| queue),
     );
