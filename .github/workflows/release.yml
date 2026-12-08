@@ -59,6 +59,9 @@ jobs:
           # Pinned; must match rust-toolchain.toml. 1.99 and 1.100 miscompile SplitVcfs in release.
           toolchain: "1.98.0"
           targets: ${{ matrix.target }}
+          # The components rust-toolchain.toml names, installed here at once: left out, rustup adds
+          # them on the first cargo call and fails on the `cargo-fmt` this step already placed.
+          components: rustfmt, clippy
 
       - name: Build (Linux, against glibc 2.17)
         if: runner.os == 'Linux'
