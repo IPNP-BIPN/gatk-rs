@@ -66,8 +66,10 @@ def oracle_jobs(manifest):
     out.append(
         f"""  oracle-image:
     name: Build the pinned oracle image
-    # Every job that needs this image is skipped with it.
-    if: {TOP_OF_STACK}
+    # Every job that needs this image is skipped with it, and so is the image when the pull request
+    # changes prose only (the `changes` job in ci.template.yml).
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && ({TOP_OF_STACK})
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

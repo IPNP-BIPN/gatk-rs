@@ -1,24 +1,10 @@
 # Milestone GPU.1's determinism gate (#76) on a second GPU architecture. Hand-written, apart from
-# ci.yml, because the T4 runner is billed per minute: it runs only when a kernel, its host or this
-# file changes, or by hand, not on every pull request.
+# ci.yml, because the T4 runner is billed per minute: it runs by hand only.
 name: GPU gate
 
+# Dispatch only. `gpu-t4` is a larger runner, which GitHub's free plan does not provide: on a push
+# or a pull request this job would sit in the queue until it expires, and hold the run open.
 on:
-  push:
-    branches: [main]
-    paths:
-      - "crates/gatk-engine/src/gpu/**"
-      - "crates/gatk-engine/src/pair_hmm.rs"
-      - "crates/gatk-engine/tests/gpu.rs"
-      - "crates/gatk-engine/Cargo.toml"
-      - ".github/workflows/gpu-gate.yml"
-  pull_request:
-    paths:
-      - "crates/gatk-engine/src/gpu/**"
-      - "crates/gatk-engine/src/pair_hmm.rs"
-      - "crates/gatk-engine/tests/gpu.rs"
-      - "crates/gatk-engine/Cargo.toml"
-      - ".github/workflows/gpu-gate.yml"
   workflow_dispatch:
 
 concurrency:

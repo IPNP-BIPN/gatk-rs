@@ -646,6 +646,7 @@ def main(argv):
     parser.add_argument("--memory", default="14g", help="with --scale: the container's memory limit")
     parser.add_argument("--keep-port-output", action="store_true", help="with --scale: keep the port's files")
     parser.add_argument("--platform", help="with --scale: the container platform (default linux/amd64)")
+    parser.add_argument("--spec", help="with --scale: another chain in scale.json's form (default scale.json)")
     parser.add_argument("--across", nargs="+", help="scale measurements from other CPUs: do the bytes agree?")
     options = parser.parse_args(argv)
 
@@ -661,6 +662,8 @@ def main(argv):
         if not options.data:
             parser.error("--scale needs --data")
         run_array.PLATFORM = options.platform or run_array.PLATFORM
+        global SCALE
+        SCALE = Path(options.spec).resolve() if options.spec else SCALE
         return scale(options)
     options.timeout = options.timeout or 600
 
