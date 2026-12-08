@@ -21,9 +21,23 @@ pub const FML_OPT_SIZE: usize = 80;
 /// `fml_opt_init` as the bytes of an `fml_opt_t`, in the order of its fields.
 pub fn default_options() -> [u8; FML_OPT_SIZE] {
     let ints: [i32; 17] = [
-        1, 0, 4, 8, 33, 0, // n_threads, ec_k, min_cnt, max_cnt, min_asm_ovlp, min_merge_len
+        1,
+        0,
+        4,
+        8,
+        33,
+        0, // n_threads, ec_k, min_cnt, max_cnt, min_asm_ovlp, min_merge_len
         gatk_fermilite::MAG_F_NO_SIMPL | gatk_fermilite::MAG_F_POPOPEN, // flag
-        0, 300, 4, 3, 512, 50, 64, 0, 0, 6, // min_ovlp .. min_merge_len, trim_len, trim_depth
+        0,
+        300,
+        4,
+        3,
+        512,
+        50,
+        64,
+        0,
+        0,
+        6, // min_ovlp .. min_merge_len, trim_len, trim_depth
     ];
     let floats: [f32; 3] = [0.7, 10.0, 0.15];
     let mut out = [0u8; FML_OPT_SIZE];
@@ -40,13 +54,33 @@ pub fn default_options() -> [u8; FML_OPT_SIZE] {
 /// the cleaning flag (offset 24).
 pub fn options(opts: &[u8]) -> Result<FmlOpt, String> {
     if opts.len() != FML_OPT_SIZE {
-        return Err(format!("fml_opt_t is {FML_OPT_SIZE} bytes, got {}", opts.len()));
+        return Err(format!(
+            "fml_opt_t is {FML_OPT_SIZE} bytes, got {}",
+            opts.len()
+        ));
     }
     let defaults = default_options();
     const NAMES: [&str; 20] = [
-        "n_threads", "ec_k", "min_cnt", "max_cnt", "min_asm_ovlp", "min_merge_len", "flag",
-        "min_ovlp", "min_elen", "min_ensr", "min_insr", "max_bdist", "max_bdiff", "max_bvtx",
-        "mag min_merge_len", "trim_len", "trim_depth", "min_dratio1", "max_bcov", "max_bfrac",
+        "n_threads",
+        "ec_k",
+        "min_cnt",
+        "max_cnt",
+        "min_asm_ovlp",
+        "min_merge_len",
+        "flag",
+        "min_ovlp",
+        "min_elen",
+        "min_ensr",
+        "min_insr",
+        "max_bdist",
+        "max_bdiff",
+        "max_bvtx",
+        "mag min_merge_len",
+        "trim_len",
+        "trim_depth",
+        "min_dratio1",
+        "max_bcov",
+        "max_bfrac",
     ];
     for (field, name) in NAMES.iter().enumerate() {
         let at = field * 4;
@@ -66,7 +100,11 @@ pub fn options(opts: &[u8]) -> Result<FmlOpt, String> {
 pub fn assembly_data(contigs: &[Contig]) -> Vec<u8> {
     let mut ints: Vec<i32> = vec![contigs.len() as i32, 0];
     for contig in contigs {
-        ints.extend([contig.seq.len() as i32, contig.nsr, contig.ovlp.len() as i32]);
+        ints.extend([
+            contig.seq.len() as i32,
+            contig.nsr,
+            contig.ovlp.len() as i32,
+        ]);
         for overlap in &contig.ovlp {
             ints.extend([overlap.raw_len, overlap.raw_id]);
         }
@@ -102,7 +140,9 @@ pub(crate) unsafe fn free_buffer(data: *mut u8) {
     let base = (data as *mut u64).sub(1);
     let len = *base as usize;
     let words = len.div_ceil(8) + 1;
-    drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(base, words)));
+    drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+        base, words,
+    )));
 }
 
 pub(crate) fn new_direct_buffer(env: &mut JNIEnv<'_>, bytes: &[u8]) -> Result<jobject, String> {
@@ -117,7 +157,10 @@ pub(crate) fn new_direct_buffer(env: &mut JNIEnv<'_>, bytes: &[u8]) -> Result<jo
     }
 }
 
-pub(crate) fn direct_bytes<'a>(env: &mut JNIEnv<'_>, buffer: &'a JByteBuffer<'_>) -> Result<&'a [u8], String> {
+pub(crate) fn direct_bytes<'a>(
+    env: &mut JNIEnv<'_>,
+    buffer: &'a JByteBuffer<'_>,
+) -> Result<&'a [u8], String> {
     let address = env.get_direct_buffer_address(buffer).map_err(jni_error)?;
     let capacity = env.get_direct_buffer_capacity(buffer).map_err(jni_error)?;
     // SAFETY: a direct buffer's address and capacity, which the Java caller keeps alive for the call.
@@ -125,15 +168,21 @@ pub(crate) fn direct_bytes<'a>(env: &mut JNIEnv<'_>, buffer: &'a JByteBuffer<'_>
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_broadinstitute_hellbender_utils_fermi_FermiLiteAssembler_createDefaultOptions<'local>(
+pub extern "system" fn Java_org_broadinstitute_hellbender_utils_fermi_FermiLiteAssembler_createDefaultOptions<
+    'local,
+>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jobject {
-    guard(&mut env, std::ptr::null_mut(), |env| new_direct_buffer(env, &default_options()))
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        new_direct_buffer(env, &default_options())
+    })
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_broadinstitute_hellbender_utils_fermi_FermiLiteAssembler_createAssemblyData<'local>(
+pub extern "system" fn Java_org_broadinstitute_hellbender_utils_fermi_FermiLiteAssembler_createAssemblyData<
+    'local,
+>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     opts: JByteBuffer<'local>,
@@ -148,7 +197,9 @@ pub extern "system" fn Java_org_broadinstitute_hellbender_utils_fermi_FermiLiteA
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_broadinstitute_hellbender_utils_fermi_FermiLiteAssembler_destroyByteBuffer<'local>(
+pub extern "system" fn Java_org_broadinstitute_hellbender_utils_fermi_FermiLiteAssembler_destroyByteBuffer<
+    'local,
+>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     buffer: JByteBuffer<'local>,
@@ -162,7 +213,9 @@ pub extern "system" fn Java_org_broadinstitute_hellbender_utils_fermi_FermiLiteA
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_broadinstitute_hellbender_utils_fermi_FermiLiteAssembler_getVersion<'local>(
+pub extern "system" fn Java_org_broadinstitute_hellbender_utils_fermi_FermiLiteAssembler_getVersion<
+    'local,
+>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
@@ -196,7 +249,10 @@ mod tests {
     #[test]
     fn a_buffer_survives_its_round_trip() {
         let (data, len) = leak_buffer(b"twelve bytes");
-        assert_eq!(unsafe { std::slice::from_raw_parts(data, len) }, b"twelve bytes");
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(data, len) },
+            b"twelve bytes"
+        );
         unsafe { free_buffer(data) };
     }
 }

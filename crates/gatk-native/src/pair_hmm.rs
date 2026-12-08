@@ -27,11 +27,18 @@ pub struct Read {
 pub fn likelihoods(reads: &[Read], haplotypes: &[Vec<u8>]) -> Result<Vec<f64>, String> {
     for (index, read) in reads.iter().enumerate() {
         let n = read.bases.len();
-        if [&read.quals, &read.insertion_quals, &read.deletion_quals, &read.gap_continuation]
-            .iter()
-            .any(|array| array.len() != n)
+        if [
+            &read.quals,
+            &read.insertion_quals,
+            &read.deletion_quals,
+            &read.gap_continuation,
+        ]
+        .iter()
+        .any(|array| array.len() != n)
         {
-            return Err(format!("read {index}: its quality arrays are not as long as its bases"));
+            return Err(format!(
+                "read {index}: its quality arrays are not as long as its bases"
+            ));
         }
     }
     let views: Vec<HmmRead<'_>> = reads
@@ -71,7 +78,9 @@ fn byte_arrays(env: &mut JNIEnv<'_>, arrays: &JObjectArray<'_>) -> Result<Vec<Ve
 
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
-pub extern "system" fn Java_io_github_ipnpbipn_gatkrs_RustPairHmm_computeLikelihoodsNative<'local>(
+pub extern "system" fn Java_io_github_ipnpbipn_gatkrs_RustPairHmm_computeLikelihoodsNative<
+    'local,
+>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     bases: JObjectArray<'local>,
@@ -97,13 +106,15 @@ pub extern "system" fn Java_io_github_ipnpbipn_gatkrs_RustPairHmm_computeLikelih
             .zip(insertion_quals)
             .zip(deletion_quals)
             .zip(gap_continuation)
-            .map(|((((bases, quals), insertion_quals), deletion_quals), gap_continuation)| Read {
-                bases,
-                quals,
-                insertion_quals,
-                deletion_quals,
-                gap_continuation,
-            })
+            .map(
+                |((((bases, quals), insertion_quals), deletion_quals), gap_continuation)| Read {
+                    bases,
+                    quals,
+                    insertion_quals,
+                    deletion_quals,
+                    gap_continuation,
+                },
+            )
             .collect();
         let haplotypes = byte_arrays(env, &haplotypes)?;
         let values = likelihoods(&reads, &haplotypes)?;
@@ -134,7 +145,11 @@ mod tests {
             gap_continuation: vec![10; bases.len()],
         };
         let reads = [read(b"ACGTAC"), read(b"TTGCA")];
-        let haplotypes = [b"GGACGTACGG".to_vec(), b"ATTGCATT".to_vec(), b"ACGT".to_vec()];
+        let haplotypes = [
+            b"GGACGTACGG".to_vec(),
+            b"ATTGCATT".to_vec(),
+            b"ACGT".to_vec(),
+        ];
         let all = likelihoods(&reads, &haplotypes).unwrap();
         for (r, read) in reads.iter().enumerate() {
             for (h, haplotype) in haplotypes.iter().enumerate() {

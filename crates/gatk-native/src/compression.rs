@@ -32,27 +32,44 @@ pub fn inflate(data: &[u8], limit: usize) -> Result<Vec<u8>, String> {
         .map_err(|error| format!("invalid deflate stream: {:?}", error.status))
 }
 
-fn region(env: &mut JNIEnv<'_>, array: &JByteArray<'_>, offset: jint, length: jint) -> Result<Vec<u8>, String> {
+fn region(
+    env: &mut JNIEnv<'_>,
+    array: &JByteArray<'_>,
+    offset: jint,
+    length: jint,
+) -> Result<Vec<u8>, String> {
     let size = env.get_array_length(array).map_err(jni_error)?;
     if offset < 0 || length < 0 || offset.checked_add(length).is_none_or(|end| end > size) {
-        return Err(format!("region {offset}+{length} outside an array of {size}"));
+        return Err(format!(
+            "region {offset}+{length} outside an array of {size}"
+        ));
     }
     let mut buffer = vec![0i8; length as usize];
-    env.get_byte_array_region(array, offset, &mut buffer).map_err(jni_error)?;
+    env.get_byte_array_region(array, offset, &mut buffer)
+        .map_err(jni_error)?;
     Ok(buffer.into_iter().map(|b| b as u8).collect())
 }
 
-fn put(env: &mut JNIEnv<'_>, array: &JByteArray<'_>, offset: jint, capacity: jint, bytes: &[u8]) -> Result<jint, String> {
+fn put(
+    env: &mut JNIEnv<'_>,
+    array: &JByteArray<'_>,
+    offset: jint,
+    capacity: jint,
+    bytes: &[u8],
+) -> Result<jint, String> {
     let size = env.get_array_length(array).map_err(jni_error)?;
     if offset < 0 || capacity < 0 || offset.checked_add(capacity).is_none_or(|end| end > size) {
-        return Err(format!("region {offset}+{capacity} outside an array of {size}"));
+        return Err(format!(
+            "region {offset}+{capacity} outside an array of {size}"
+        ));
     }
     // Did not fit: the caller sees nothing written and `finished()` false, as with GKL.
     if bytes.len() > capacity as usize {
         return Ok(-1);
     }
     let signed: Vec<i8> = bytes.iter().map(|&b| b as i8).collect();
-    env.set_byte_array_region(array, offset, &signed).map_err(jni_error)?;
+    env.set_byte_array_region(array, offset, &signed)
+        .map_err(jni_error)?;
     Ok(bytes.len() as jint)
 }
 
@@ -105,10 +122,16 @@ mod tests {
 
     #[test]
     fn every_level_round_trips() {
-        let data: Vec<u8> = (0..20_000u32).map(|i| b"ACGTN"[(i * i % 7 % 5) as usize]).collect();
+        let data: Vec<u8> = (0..20_000u32)
+            .map(|i| b"ACGTN"[(i * i % 7 % 5) as usize])
+            .collect();
         for level in -1..=9 {
             let compressed = deflate(&data, level).unwrap();
-            assert_eq!(inflate(&compressed, data.len()).unwrap(), data, "level {level}");
+            assert_eq!(
+                inflate(&compressed, data.len()).unwrap(),
+                data,
+                "level {level}"
+            );
         }
     }
 

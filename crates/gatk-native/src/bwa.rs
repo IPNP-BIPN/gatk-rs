@@ -149,19 +149,42 @@ impl MemOptT {
         let mut out = [0u8; MEM_OPT_SIZE];
         let mut int = |at: usize, v: i32| out[at..at + 4].copy_from_slice(&v.to_ne_bytes());
         for (at, v) in [
-            (0, self.a), (4, self.b), (8, self.o_del), (12, self.e_del), (16, self.o_ins),
-            (20, self.e_ins), (24, self.pen_unpaired), (28, self.pen_clip5), (32, self.pen_clip3),
-            (36, self.w), (40, self.zdrop), (56, self.t), (60, self.flag), (64, self.min_seed_len),
-            (68, self.min_chain_weight), (72, self.max_chain_extend), (80, self.split_width),
-            (84, self.max_occ), (88, self.max_chain_gap), (92, self.n_threads),
-            (96, self.chunk_size), (120, self.mapq_coef_fac), (124, self.max_ins),
-            (128, self.max_matesw), (132, self.max_xa_hits), (136, self.max_xa_hits_alt),
+            (0, self.a),
+            (4, self.b),
+            (8, self.o_del),
+            (12, self.e_del),
+            (16, self.o_ins),
+            (20, self.e_ins),
+            (24, self.pen_unpaired),
+            (28, self.pen_clip5),
+            (32, self.pen_clip3),
+            (36, self.w),
+            (40, self.zdrop),
+            (56, self.t),
+            (60, self.flag),
+            (64, self.min_seed_len),
+            (68, self.min_chain_weight),
+            (72, self.max_chain_extend),
+            (80, self.split_width),
+            (84, self.max_occ),
+            (88, self.max_chain_gap),
+            (92, self.n_threads),
+            (96, self.chunk_size),
+            (120, self.mapq_coef_fac),
+            (124, self.max_ins),
+            (128, self.max_matesw),
+            (132, self.max_xa_hits),
+            (136, self.max_xa_hits_alt),
         ] {
             int(at, v);
         }
         for (at, v) in [
-            (76, self.split_factor), (100, self.mask_level), (104, self.drop_ratio),
-            (108, self.xa_drop_ratio), (112, self.mask_level_redun), (116, self.mapq_coef_len),
+            (76, self.split_factor),
+            (100, self.mask_level),
+            (104, self.drop_ratio),
+            (108, self.xa_drop_ratio),
+            (112, self.mask_level_redun),
+            (116, self.mapq_coef_len),
         ] {
             out[at..at + 4].copy_from_slice(&v.to_ne_bytes());
         }
@@ -174,7 +197,10 @@ impl MemOptT {
 
     pub fn from_bytes(bytes: &[u8]) -> Result<MemOptT, String> {
         if bytes.len() != MEM_OPT_SIZE {
-            return Err(format!("mem_opt_t is {MEM_OPT_SIZE} bytes, got {}", bytes.len()));
+            return Err(format!(
+                "mem_opt_t is {MEM_OPT_SIZE} bytes, got {}",
+                bytes.len()
+            ));
         }
         let int = |at: usize| i32::from_ne_bytes(bytes[at..at + 4].try_into().expect("four"));
         let float = |at: usize| f32::from_ne_bytes(bytes[at..at + 4].try_into().expect("four"));
@@ -228,7 +254,11 @@ impl MemOptT {
     /// `mem_process_seqs` makes it, and the answer does not depend on the thread count.
     pub fn mem_flags(&self) -> Result<Vec<String>, String> {
         let d = MemOptT::default();
-        let refuse = |name: &str| Err(format!("BWA option {name} cannot be expressed to the Rust aligner"));
+        let refuse = |name: &str| {
+            Err(format!(
+                "BWA option {name} cannot be expressed to the Rust aligner"
+            ))
+        };
         if self.mat != fill_scmat(self.a, self.b) {
             return refuse("scoring matrix (not the one a and b fill)");
         }
@@ -248,8 +278,14 @@ impl MemOptT {
                 return refuse("mapQ_coef_len/mapQ_coef_fac");
             }
         }
-        let known = MEM_F_PE | MEM_F_NOPAIRING | MEM_F_ALL | MEM_F_NO_MULTI | MEM_F_NO_RESCUE
-            | MEM_F_SOFTCLIP | MEM_F_SMARTPE | MEM_F_PRIMARY5;
+        let known = MEM_F_PE
+            | MEM_F_NOPAIRING
+            | MEM_F_ALL
+            | MEM_F_NO_MULTI
+            | MEM_F_NO_RESCUE
+            | MEM_F_SOFTCLIP
+            | MEM_F_SMARTPE
+            | MEM_F_PRIMARY5;
         if self.flag & !known != 0 {
             return refuse(&format!("flag {:#x}", self.flag & !known));
         }
@@ -263,33 +299,97 @@ impl MemOptT {
         let all = self.a != d.a;
         pass(all, "-A", self.a.to_string());
         pass(all || self.b != d.b, "-B", self.b.to_string());
-        pass(all || self.o_del != d.o_del || self.o_ins != d.o_ins, "-O", format!("{},{}", self.o_del, self.o_ins));
-        pass(all || self.e_del != d.e_del || self.e_ins != d.e_ins, "-E", format!("{},{}", self.e_del, self.e_ins));
-        pass(all || self.pen_clip5 != d.pen_clip5 || self.pen_clip3 != d.pen_clip3, "-L", format!("{},{}", self.pen_clip5, self.pen_clip3));
-        pass(all || self.pen_unpaired != d.pen_unpaired, "-U", self.pen_unpaired.to_string());
+        pass(
+            all || self.o_del != d.o_del || self.o_ins != d.o_ins,
+            "-O",
+            format!("{},{}", self.o_del, self.o_ins),
+        );
+        pass(
+            all || self.e_del != d.e_del || self.e_ins != d.e_ins,
+            "-E",
+            format!("{},{}", self.e_del, self.e_ins),
+        );
+        pass(
+            all || self.pen_clip5 != d.pen_clip5 || self.pen_clip3 != d.pen_clip3,
+            "-L",
+            format!("{},{}", self.pen_clip5, self.pen_clip3),
+        );
+        pass(
+            all || self.pen_unpaired != d.pen_unpaired,
+            "-U",
+            self.pen_unpaired.to_string(),
+        );
         pass(all || self.t != d.t, "-T", self.t.to_string());
         pass(all || self.zdrop != d.zdrop, "-d", self.zdrop.to_string());
         pass(self.w != d.w, "-w", self.w.to_string());
-        pass(self.max_mem_intv != d.max_mem_intv, "-y", self.max_mem_intv.to_string());
-        pass(self.min_seed_len != d.min_seed_len, "-k", self.min_seed_len.to_string());
-        pass(self.min_chain_weight != d.min_chain_weight, "-W", self.min_chain_weight.to_string());
-        pass(self.max_chain_extend != d.max_chain_extend, "-N", self.max_chain_extend.to_string());
-        pass(self.split_factor != d.split_factor, "-r", self.split_factor.to_string());
-        pass(self.split_width != d.split_width, "-s", self.split_width.to_string());
+        pass(
+            self.max_mem_intv != d.max_mem_intv,
+            "-y",
+            self.max_mem_intv.to_string(),
+        );
+        pass(
+            self.min_seed_len != d.min_seed_len,
+            "-k",
+            self.min_seed_len.to_string(),
+        );
+        pass(
+            self.min_chain_weight != d.min_chain_weight,
+            "-W",
+            self.min_chain_weight.to_string(),
+        );
+        pass(
+            self.max_chain_extend != d.max_chain_extend,
+            "-N",
+            self.max_chain_extend.to_string(),
+        );
+        pass(
+            self.split_factor != d.split_factor,
+            "-r",
+            self.split_factor.to_string(),
+        );
+        pass(
+            self.split_width != d.split_width,
+            "-s",
+            self.split_width.to_string(),
+        );
         pass(self.max_occ != d.max_occ, "-c", self.max_occ.to_string());
-        pass(self.max_chain_gap != d.max_chain_gap, "-G", self.max_chain_gap.to_string());
-        pass(self.mask_level != d.mask_level, "-X", self.mask_level.to_string());
-        pass(self.drop_ratio != d.drop_ratio, "-D", self.drop_ratio.to_string());
-        pass(self.mapq_coef_len != d.mapq_coef_len, "-Q", (self.mapq_coef_len as i32).to_string());
-        pass(self.max_matesw != d.max_matesw, "-m", self.max_matesw.to_string());
+        pass(
+            self.max_chain_gap != d.max_chain_gap,
+            "-G",
+            self.max_chain_gap.to_string(),
+        );
+        pass(
+            self.mask_level != d.mask_level,
+            "-X",
+            self.mask_level.to_string(),
+        );
+        pass(
+            self.drop_ratio != d.drop_ratio,
+            "-D",
+            self.drop_ratio.to_string(),
+        );
+        pass(
+            self.mapq_coef_len != d.mapq_coef_len,
+            "-Q",
+            (self.mapq_coef_len as i32).to_string(),
+        );
+        pass(
+            self.max_matesw != d.max_matesw,
+            "-m",
+            self.max_matesw.to_string(),
+        );
         pass(
             self.max_xa_hits != d.max_xa_hits || self.max_xa_hits_alt != d.max_xa_hits_alt,
             "-h",
             format!("{},{}", self.max_xa_hits, self.max_xa_hits_alt),
         );
         for (bit, flag) in [
-            (MEM_F_NOPAIRING, "-P"), (MEM_F_ALL, "-a"), (MEM_F_NO_MULTI, "-M"),
-            (MEM_F_NO_RESCUE, "-S"), (MEM_F_SOFTCLIP, "-Y"), (MEM_F_PRIMARY5, "-5"),
+            (MEM_F_NOPAIRING, "-P"),
+            (MEM_F_ALL, "-a"),
+            (MEM_F_NO_MULTI, "-M"),
+            (MEM_F_NO_RESCUE, "-S"),
+            (MEM_F_SOFTCLIP, "-Y"),
+            (MEM_F_PRIMARY5, "-5"),
         ] {
             if self.flag & bit != 0 {
                 out.push(flag.to_string());
@@ -366,7 +466,7 @@ impl Index {
         }
         let flags = options.mem_flags()?;
         let paired = options.flag & (MEM_F_PE | MEM_F_SMARTPE) != 0;
-        if paired && sequences.len() % 2 != 0 {
+        if paired && !sequences.len().is_multiple_of(2) {
             return Err("paired alignment of an odd number of sequences".into());
         }
         let sam = self.run_mem(sequences, paired, &flags)?;
@@ -375,7 +475,11 @@ impl Index {
             let fields: Vec<&str> = line.split('\t').collect();
             let flag: i32 = field(&fields, 1)?;
             let number: usize = field(&fields, 0)?;
-            let read = if paired && flag & 0x80 != 0 { number + 1 } else { number };
+            let read = if paired && flag & 0x80 != 0 {
+                number + 1
+            } else {
+                number
+            };
             lines
                 .get_mut(read)
                 .ok_or_else(|| format!("BWA answered for read {read} of {}", sequences.len()))?
@@ -391,7 +495,10 @@ impl Index {
     }
 
     fn contig_aligner(&self, zdrop: i32) -> Result<Arc<ContigAligner>, String> {
-        let mut cache = self.contig_aligners.lock().map_err(|_| "poisoned lock".to_string())?;
+        let mut cache = self
+            .contig_aligners
+            .lock()
+            .map_err(|_| "poisoned lock".to_string())?;
         if let Some(aligner) = cache.get(&zdrop) {
             return Ok(aligner.clone());
         }
@@ -401,7 +508,12 @@ impl Index {
         Ok(aligner)
     }
 
-    fn run_mem(&self, sequences: &[Vec<u8>], paired: bool, flags: &[String]) -> Result<String, String> {
+    fn run_mem(
+        &self,
+        sequences: &[Vec<u8>],
+        paired: bool,
+        flags: &[String],
+    ) -> Result<String, String> {
         use std::io::Write;
         let io = |e: std::io::Error| e.to_string();
         let directory = tempfile::tempdir().map_err(io)?;
@@ -455,7 +567,9 @@ impl Index {
                 .find_map(|t| t.strip_prefix(name))
         };
         let int_tag = |name: &str, missing: i32| -> Result<i32, String> {
-            tag(name).map_or(Ok(missing), |v| v.parse().map_err(|_| format!("bad tag {name}{v}")))
+            tag(name).map_or(Ok(missing), |v| {
+                v.parse().map_err(|_| format!("bad tag {name}{v}"))
+            })
         };
         let rid = if flag & 0x4 == 0 || fields.get(2).is_some_and(|r| *r != "*") {
             self.contig(fields.get(2).copied().unwrap_or("*")).ok()
@@ -480,12 +594,23 @@ impl Index {
         }
         if flag & 0x9 == 1 {
             let next = fields.get(6).copied().unwrap_or("*");
-            let mate = if next == "=" { rid.ok_or("'=' with no contig")? } else { self.contig(next)? };
+            let mate = if next == "=" {
+                rid.ok_or("'=' with no contig")?
+            } else {
+                self.contig(next)?
+            };
             let mate_pos: i32 = field(fields, 7)?;
             put(out, mate);
             put(out, mate_pos - 1);
             let tlen: i32 = field(fields, 8)?;
-            put(out, if flag & 0x4 != 0 || rid != Some(mate) { 0 } else { tlen });
+            put(
+                out,
+                if flag & 0x4 != 0 || rid != Some(mate) {
+                    0
+                } else {
+                    tlen
+                },
+            );
         }
         Ok(())
     }
@@ -608,7 +733,9 @@ fn string(env: &mut JNIEnv<'_>, s: &JString<'_>) -> Result<String, String> {
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_createReferenceIndex<'local>(
+pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_createReferenceIndex<
+    'local,
+>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     reference: JString<'local>,
@@ -620,8 +747,11 @@ pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_
         let prefix = string(env, &prefix)?;
         let algorithm = string(env, &algorithm)?;
         if !["auto", "is", "rb2"].contains(&algorithm.as_str()) {
-            env.throw_new("java/lang/IllegalArgumentException", format!("wrong algorithm name '{algorithm}'"))
-                .map_err(jni_error)?;
+            env.throw_new(
+                "java/lang/IllegalArgumentException",
+                format!("wrong algorithm name '{algorithm}'"),
+            )
+            .map_err(jni_error)?;
             return Ok(JNI_FALSE);
         }
         // The algorithm changes how the suffix array is built, never what it is.
@@ -635,7 +765,9 @@ pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_createIndexImageFile<'local>(
+pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_createIndexImageFile<
+    'local,
+>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     prefix: JString<'local>,
@@ -644,20 +776,27 @@ pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_
     guard(&mut env, JNI_FALSE, |env| {
         let prefix = string(env, &prefix)?;
         let image = string(env, &image)?;
-        let known = indexed_prefixes().lock().map_err(|_| "poisoned lock")?.get(&prefix).cloned();
+        let known = indexed_prefixes()
+            .lock()
+            .map_err(|_| "poisoned lock")?
+            .get(&prefix)
+            .cloned();
         // An index made elsewhere: its prefix is the FASTA's own name when `bwa index` defaulted it.
         let fasta = known.unwrap_or_else(|| PathBuf::from(&prefix));
         let bytes = std::fs::read(&fasta).map_err(|_| {
             format!("the Rust BWA builds an image from the FASTA, and none was found for index prefix {prefix}")
         })?;
-        let built = gatk_tools::bwa_index_image::build_image(&bytes).map_err(|e| format!("{e:?}"))?;
+        let built =
+            gatk_tools::bwa_index_image::build_image(&bytes).map_err(|e| format!("{e:?}"))?;
         std::fs::write(&image, built).map_err(|e| format!("{image}: {e}"))?;
         Ok(JNI_TRUE)
     })
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_openIndex<'local>(
+pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_openIndex<
+    'local,
+>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     image: JString<'local>,
@@ -669,7 +808,9 @@ pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_destroyIndex<'local>(
+pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_destroyIndex<
+    'local,
+>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     address: jlong,
@@ -684,7 +825,9 @@ pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_createDefaultOptions<'local>(
+pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_createDefaultOptions<
+    'local,
+>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jobject {
@@ -694,7 +837,9 @@ pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_getRefContigNames<'local>(
+pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_getRefContigNames<
+    'local,
+>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     address: jlong,
@@ -716,7 +861,9 @@ pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_createAlignments<'local>(
+pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_createAlignments<
+    'local,
+>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     sequences_buffer: JByteBuffer<'local>,
@@ -737,7 +884,9 @@ pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_destroyByteBuffer<'local>(
+pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_destroyByteBuffer<
+    'local,
+>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     buffer: JByteBuffer<'local>,
@@ -751,12 +900,17 @@ pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_getVersion<'local>(
+pub extern "system" fn Java_org_broadinstitute_hellbender_utils_bwa_BwaMemIndex_getVersion<
+    'local,
+>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
     guard(&mut env, std::ptr::null_mut(), |env| {
-        Ok(env.new_string("bwa-mem4 41b46129 (gatk-native)").map_err(jni_error)?.into_raw())
+        Ok(env
+            .new_string("bwa-mem4 41b46129 (gatk-native)")
+            .map_err(jni_error)?
+            .into_raw())
     })
 }
 
@@ -773,22 +927,38 @@ mod tests {
 
     #[test]
     fn intra_contig_options_are_recognised_and_refused_as_flags() {
-        let o = MemOptT { o_del: 16, o_ins: 16, b: 9, zdrop: 40, ..MemOptT::default() };
+        let o = MemOptT {
+            o_del: 16,
+            o_ins: 16,
+            b: 9,
+            zdrop: 40,
+            ..MemOptT::default()
+        };
         assert!(o.is_intra_contig());
         assert!(o.mem_flags().is_err());
     }
 
     #[test]
     fn a_changed_match_score_passes_every_score() {
-        let o = MemOptT { a: 2, mat: fill_scmat(2, 4), ..MemOptT::default() };
+        let o = MemOptT {
+            a: 2,
+            mat: fill_scmat(2, 4),
+            ..MemOptT::default()
+        };
         let flags = o.mem_flags().unwrap().join(" ");
-        assert!(flags.contains("-A 2") && flags.contains("-B 4") && flags.contains("-T 30"), "{flags}");
+        assert!(
+            flags.contains("-A 2") && flags.contains("-B 4") && flags.contains("-T 30"),
+            "{flags}"
+        );
     }
 
     #[test]
     fn supplementary_hard_clips_go_back_to_soft() {
         assert_eq!(cigar_ops("5H10M", true).unwrap(), vec![5 << 4 | 4, 10 << 4]);
-        assert_eq!(cigar_ops("5H10M", false).unwrap(), vec![5 << 4 | 5, 10 << 4]);
+        assert_eq!(
+            cigar_ops("5H10M", false).unwrap(),
+            vec![5 << 4 | 5, 10 << 4]
+        );
     }
 
     #[test]

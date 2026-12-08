@@ -29,7 +29,12 @@ pub fn align(
     strategy_ordinal: i32,
 ) -> Result<(String, i32), String> {
     let alignment = SmithWatermanJavaAligner
-        .align(reference, alternate, &parameters, strategy(strategy_ordinal)?)
+        .align(
+            reference,
+            alternate,
+            &parameters,
+            strategy(strategy_ordinal)?,
+        )
         .map_err(|error| format!("{error:?}"))?;
     Ok((alignment.cigar.to_text(), alignment.alignment_offset))
 }
@@ -72,7 +77,13 @@ mod tests {
     #[test]
     fn a_read_inside_the_reference_is_found_where_it_is() {
         // SOFTCLIP takes the exact-match path SWNativeAlignerWrapper also takes.
-        let (cigar, offset) = align(b"AAACCCGGGTTT", b"CCCGGG", SwParameters::new(200, -150, -260, -11), 0).unwrap();
+        let (cigar, offset) = align(
+            b"AAACCCGGGTTT",
+            b"CCCGGG",
+            SwParameters::new(200, -150, -260, -11),
+            0,
+        )
+        .unwrap();
         assert_eq!((cigar.as_str(), offset), ("6M", 3));
     }
 
