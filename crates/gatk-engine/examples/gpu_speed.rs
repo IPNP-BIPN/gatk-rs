@@ -250,4 +250,45 @@ fn gkl_row(
         cpu_s / dev_s
     );
     assert!(same, "the device's GKL bits are not the CPU port's");
+    // GKL itself, timed by tools/gkl-pairhmm/harness.c (GKL_TIME=1) on the same CPU: the workload in
+    // its input format, and the device's answers as GKL's harness prints them (read-major), to cmp.
+    if let Some(dir) = std::env::var_os("GKL_VECTORS_DIR") {
+        use std::fmt::Write as _;
+        let hex = |b: &[u8]| {
+            b.iter().fold(String::new(), |mut s, x| {
+                let _ = write!(s, "{x:02x}");
+                s
+            })
+        };
+        let mut input = format!("B {} {}\n", reads.len(), haplotypes.len());
+        for r in reads {
+            let _ = writeln!(
+                input,
+                "R {} {} {} {} {}",
+                String::from_utf8_lossy(&r.0),
+                hex(&r.1),
+                hex(&r.2),
+                hex(&r.3),
+                hex(&r.4)
+            );
+        }
+        for h in haplotypes {
+            let _ = writeln!(input, "H {}", String::from_utf8_lossy(h));
+        }
+        let name = format!(
+            "{variant:?}-{}-{}x{}",
+            what.replace(' ', "_").replace(',', ""),
+            haplotypes.len(),
+            reads.len()
+        );
+        let mut answers = String::new();
+        for r in 0..reads.len() {
+            for a in 0..haplotypes.len() {
+                let _ = writeln!(answers, "{:016x}", dev[a * reads.len() + r].to_bits());
+            }
+        }
+        let dir = std::path::Path::new(&dir);
+        std::fs::write(dir.join(format!("{name}.in")), input).unwrap();
+        std::fs::write(dir.join(format!("{name}.device")), answers).unwrap();
+    }
 }

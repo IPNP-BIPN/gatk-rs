@@ -72,8 +72,18 @@ About 32-40 billion cells a second in binary32. The comparison is one core: a 32
 divides the ratio by about 32. PairHMM is about 3% of HaplotypeCaller's time (#1626), so this is a
 kernel figure, not a tool one; the workspace has not run on this path.
 
+The CPU column is the port's transcription of GKL (`pairhmm_gkl`), not GKL's own library: GKL
+itself was **not timed** on the T4's host. The port is held to GKL's bits, not to its speed, and
+GKL's hand-tuned intrinsics may well be faster, so the ratio against GKL itself is unknown and
+probably lower than the table's. The run that would settle it is ready: `gpu_speed` with
+`GKL_VECTORS_DIR` writes each workload and the device's answers, and `tools/gkl-pairhmm/harness.c`
+with `GKL_TIME=1` times `computeLikelihoodsNative` from GATK 4.7.0.0's `libgkl_pairhmm` on them and
+prints its answers for `cmp`. Colab answered HTTP 503 to twelve T4 requests on 2026-12-08, so it
+has not run.
+
 Expected on other cards, **not measured** (scaled from the T4 by FP32 throughput for the binary32
-pass and by FP64 throughput for the redo; A100 and H100 are only on paid Colab):
+pass and by FP64 throughput for the redo; TFLOPS are approximate, from the vendors' datasheets,
+not checked here; A100 and H100 are only on paid Colab):
 
 | Card | FP32 TFLOPS | FP64 TFLOPS | binary32 pass vs T4 | f64 redo vs T4 |
 |---|---|---|---|---|

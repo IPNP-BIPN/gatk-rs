@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <time.h>
 typedef struct { int len; void *data; } Arr;           // byte/double/object arrays
 typedef struct { Arr *f[6]; } Obj;                       // read or hap holder: fields by id
 static const char *FIELDS[6] = {"readBases","readQuals","insertionGOP","deletionGOP","overallGCP","haplotypeBases"};
@@ -59,7 +60,14 @@ int main(int argc, char **argv){
       for(int k=1;k<5;k++){ char *x=strtok(NULL," \n"); o->f[k]=hexbytes(x,n);} reads[r]=o; }
     for(int a=0;a<nh;a++){ fgets(line,sizeof line,in); char *b=strtok(line+2," \n"); Obj *o=calloc(1,sizeof *o); o->f[5]=bytes(b,strlen(b)); haps[a]=o; }
     Arr ra={nr,reads}, ha={nh,haps}; double *res=malloc(sizeof(double)*nr*nh); Arr la={nr*nh,res};
+    struct timespec t0,t1; clock_gettime(CLOCK_MONOTONIC,&t0);
     comp(env,0,&ra,&ha,&la);
+    clock_gettime(CLOCK_MONOTONIC,&t1);
+    if(getenv("GKL_TIME")){ // GATK's call alone, timed; its log10 likelihoods only, read-major
+      fprintf(stderr,"computeLikelihoodsNative %d x %d: %.3f s\n",nr,nh,(t1.tv_sec-t0.tv_sec)+(t1.tv_nsec-t0.tv_nsec)/1e9);
+      for(long k=0;k<(long)nr*nh;k++){ uint64_t lb; memcpy(&lb,&res[k],8); fprintf(out,"%016llx\n",(unsigned long long)lb); pairs++; }
+      continue;
+    }
     for(int r=0;r<nr;r++) for(int a=0;a<nh;a++){
       Obj *R=reads[r]; testcase t={R->f[0]->len,haps[a]->f[5]->len,R->f[1]->data,R->f[2]->data,R->f[3]->data,R->f[4]->data,haps[a]->f[5]->data,R->f[0]->data};
       float f=kf(&t); double d=kd(&t); uint64_t lb,db; uint32_t fb; double L=res[r*nh+a];
