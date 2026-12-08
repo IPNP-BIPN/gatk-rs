@@ -236,13 +236,13 @@
       "share": 1.0
     },
     "MarkDuplicatesSpark": {
-      "rows": 27,
-      "accepted": 21,
-      "rejected": 6,
-      "distinct_outputs": 21,
-      "matched": 26,
+      "rows": 29,
+      "accepted": 22,
+      "rejected": 7,
+      "distinct_outputs": 22,
+      "matched": 29,
       "t": 2,
-      "share": 0.963
+      "share": 1.0
     },
     "CollectAllelicCountsSpark": {
       "rows": 19,
@@ -353,11 +353,11 @@
       "share": 1.0
     },
     "HtsgetReader": {
-      "rows": 11,
-      "accepted": 0,
-      "rejected": 11,
-      "distinct_outputs": 0,
-      "matched": 11,
+      "rows": 12,
+      "accepted": 9,
+      "rejected": 3,
+      "distinct_outputs": 5,
+      "matched": 12,
       "t": 2,
       "share": 1.0
     },
@@ -416,28 +416,28 @@
       "share": 1.0
     },
     "DetermineGermlineContigPloidy": {
-      "rows": 32,
-      "accepted": 0,
-      "rejected": 32,
-      "distinct_outputs": 0,
-      "matched": 32,
+      "rows": 18,
+      "accepted": 8,
+      "rejected": 10,
+      "distinct_outputs": 5,
+      "matched": 18,
       "t": 2,
       "share": 1.0
     },
     "GermlineCNVCaller": {
-      "rows": 46,
-      "accepted": 0,
-      "rejected": 46,
-      "distinct_outputs": 0,
-      "matched": 46,
+      "rows": 19,
+      "accepted": 12,
+      "rejected": 7,
+      "distinct_outputs": 12,
+      "matched": 19,
       "t": 2,
       "share": 1.0
     },
     "PostprocessGermlineCNVCalls": {
       "rows": 20,
-      "accepted": 0,
-      "rejected": 20,
-      "distinct_outputs": 0,
+      "accepted": 8,
+      "rejected": 12,
+      "distinct_outputs": 4,
       "matched": 20,
       "t": 2,
       "share": 1.0
@@ -1761,9 +1761,9 @@
       "accepted": 12,
       "rejected": 8,
       "distinct_outputs": 11,
-      "matched": 7,
+      "matched": 20,
       "t": 2,
-      "share": 0.35
+      "share": 1.0
     },
     "FixVcfHeader": {
       "rows": 21,
@@ -1851,9 +1851,9 @@
       "accepted": 11,
       "rejected": 15,
       "distinct_outputs": 11,
-      "matched": 22,
+      "matched": 26,
       "t": 2,
-      "share": 0.846
+      "share": 1.0
     },
     "UpdateVcfSequenceDictionary": {
       "rows": 18,

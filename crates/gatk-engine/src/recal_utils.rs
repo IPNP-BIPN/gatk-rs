@@ -95,7 +95,16 @@ pub fn generate_argument_table(
     row("force_platform", Value::Str("null".to_string()));
     row("quantizing_levels", Value::Int(quantizing_levels as i64));
     row("recalibration_report", Value::Str("null".to_string()));
-    row("binary_tag_name", Value::Str("null".to_string()));
+    row(
+        "binary_tag_name",
+        Value::Str(
+            arguments
+                .binary_tag_name
+                .as_deref()
+                .unwrap_or("null")
+                .to_string(),
+        ),
+    );
     table
 }
 
@@ -273,12 +282,20 @@ pub fn output_recalibration_report(
     tables: &RecalibrationTables,
     covariates: &StandardCovariateList,
 ) -> String {
+    let argument_table =
+        generate_argument_table(arguments, quantizing_levels, &covariates.covariate_names());
+    output_report_with_arguments(argument_table, quantization_info, tables, covariates)
+}
+
+/// The report around an argument table already built: a gather writes its first input's as read.
+pub fn output_report_with_arguments(
+    argument_table: Table,
+    quantization_info: &QuantizationInfo,
+    tables: &RecalibrationTables,
+    covariates: &StandardCovariateList,
+) -> String {
     let mut report = Report::new();
-    report.add_table(generate_argument_table(
-        arguments,
-        quantizing_levels,
-        &covariates.covariate_names(),
-    ));
+    report.add_table(argument_table);
     report.add_table(generate_quantization_table(quantization_info));
     for table in generate_report_tables(tables, covariates) {
         report.add_table(table);

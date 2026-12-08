@@ -71,8 +71,15 @@ def run(command, timeout, out=OUT, log=None):
 
     timer = threading.Timer(timeout, expire)
     timer.start()
+    # ru_maxrss is the largest single process; a tool that waits on an interpreter holds both.
+    done = threading.Event()
+    tree = [0]
+    sampler = threading.Thread(target=sample_tree, args=(child.pid, done, tree), daemon=True)
+    sampler.start()
     _, status, usage = os.wait4(child.pid, 0)
     wall = time.perf_counter() - start
+    done.set()
+    sampler.join()
     timer.cancel()
     if log:
         sink.close()
@@ -83,10 +90,29 @@ def run(command, timeout, out=OUT, log=None):
         "wall": wall,
         "cpu": usage.ru_utime + usage.ru_stime,
         "rss_kib": usage.ru_maxrss,
+        "tree_rss_kib": max(tree[0], usage.ru_maxrss),
         "exit": child.returncode,
         "timed_out": expired.is_set(),
         "oom_killed": kills is not None and after is not None and after > kills,
     }
+
+
+def sample_tree(group, done, peak):
+    """The peak, every 10 ms, of the summed resident set of the child's process group."""
+    page_kib = os.sysconf("SC_PAGE_SIZE") // 1024
+    while not done.wait(0.01):
+        total = 0
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+            except (OSError, IndexError):
+                continue
+            # fields[2] is the process group, fields[21] the resident set in pages.
+            if int(fields[2]) == group:
+                total += int(fields[21]) * page_kib
+        peak[0] = max(peak[0], total)
 
 
 def steady(command, iterations, timeout):
