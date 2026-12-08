@@ -272,6 +272,11 @@ fn read_table(path: &str) -> Result<Table, Thrown> {
             absolute_path(path)
         ))
     })?;
+    table_from_text(path, &text)
+}
+
+/// [`read_table`] of `path`'s table already read, such as an HDF5 counts file handed back as its TSV.
+fn table_from_text(path: &str, text: &str) -> Result<Table, Thrown> {
     let header = htsjdk_bam::reader::parse_header_text(
         &text
             .lines()
@@ -595,7 +600,18 @@ pub fn read_interval_collection(path: &str) -> Result<Vec<SequenceRecord>, Throw
 
 /// `new SimpleIntervalCollection(file)`: its dictionary and its intervals.
 pub fn read_interval_spans(path: &str) -> Result<(Vec<SequenceRecord>, Vec<Span>), Thrown> {
-    let table = read_table(path)?;
+    interval_spans(read_table(path)?)
+}
+
+/// [`read_interval_spans`] of `path`'s table already read as `text`.
+pub fn read_interval_spans_text(
+    path: &str,
+    text: &str,
+) -> Result<(Vec<SequenceRecord>, Vec<Span>), Thrown> {
+    interval_spans(table_from_text(path, text)?)
+}
+
+fn interval_spans(table: Table) -> Result<(Vec<SequenceRecord>, Vec<Span>), Thrown> {
     let [contig, start, end] = table.mandatory(["CONTIG", "START", "END"])?;
     let spans = table.decode(|row| {
         let (first, last) = (row.int(start)?, row.int(end)?);
@@ -609,7 +625,20 @@ pub fn read_interval_spans(path: &str) -> Result<(Vec<SequenceRecord>, Vec<Span>
 /// column names, and each row's values for the caller to decode.
 #[allow(clippy::type_complexity)]
 pub fn read_sample_rows(path: &str) -> Result<(String, Vec<String>, Vec<Vec<String>>), Thrown> {
-    let table = read_table(path)?;
+    sample_rows(read_table(path)?)
+}
+
+/// [`read_sample_rows`] of `path`'s table already read as `text`.
+#[allow(clippy::type_complexity)]
+pub fn read_sample_rows_text(
+    path: &str,
+    text: &str,
+) -> Result<(String, Vec<String>, Vec<Vec<String>>), Thrown> {
+    sample_rows(table_from_text(path, text)?)
+}
+
+#[allow(clippy::type_complexity)]
+fn sample_rows(table: Table) -> Result<(String, Vec<String>, Vec<Vec<String>>), Thrown> {
     let sample = table.metadata()?.sample;
     let rows = table.decode(|row| Ok(row.values.to_vec()))?;
     Ok((sample, table.columns.clone(), rows))
