@@ -127,4 +127,5 @@ field is refused at every validation stringency (5.0.0 goes by stringency).
   M1 (`macos-14`, `macos-15`); and the maintainer's Apple M4 Max. **AWS Graviton (Neoverse V1/V2)
   and any other named Intel or AMD part are not measured.**
 - The GPU path (Metal, `--features gatk-engine/gpu`) is not in the release binaries. Metal on the
-  Apple M4 Max is the only GPU architecture measured; the CUDA backend has never run on a device.
+  Apple M4 Max is measured on the whole workspace; the CUDA backend has run its kernel tests and
+  `gpu_speed` on one NVIDIA Tesla T4 (Google Colab, 2026-12-08), bit-identical, not the workspace.
