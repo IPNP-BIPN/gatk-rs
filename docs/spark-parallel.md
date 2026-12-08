@@ -98,9 +98,11 @@ The port folds in order, which is the usual run. The `nine` panel's last value i
 first against a threshold of `1e-9`, so a rare order could move its count, though none has at
 `local[1]`.
 
-**The suite.** `create-read-count-panel-rank` is `golden-pending`, at `local[1]`, 19 rows. Seven have a
-count lower than `min(requested, surviving)`. It holds the count and the values above `1e-6` of the
-first to eleven digits, and not the bits, which a golden could not hold.
+**The suite.** `create-read-count-panel-rank` runs at `local[1]`, 19 rows. Seven have a count lower
+than `min(requested, surviving)`. It holds the values above `1e-6` of the first to eleven digits, and
+not the bits, which a golden could not hold. It held the count too, until a CI run moved
+`nine-no-filters` from 9 to 8; now the count is exact only where every value it counts is signal, and
+is the bounds `signal..min(requested, surviving)` where it counts noise.
 
 Against a local dump, not a golden, the port matches all 19 counts and, on the 15 rows where it takes
 the reference's path, those values. Its full bits on those 15 equal the usual run wherever that was

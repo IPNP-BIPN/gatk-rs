@@ -1,154 +1,120 @@
 # gatk-rs
 
-Native Rust reimplementation of the Broad Institute's
-[GATK](https://github.com/broadinstitute/gatk), targeting **byte-identical** output against a
-pinned reference build. Work in progress.
+A reimplementation in Rust of the Broad Institute's [GATK](https://github.com/broadinstitute/gatk).
+The reference it is checked against is **GATK 4.7.0.0**, with Picard 3.5.0, htsjdk 5.0.0 and Intel
+GKL 0.9.1 underneath. The `gatk` binary takes GATK's tool names and arguments, and its outputs are
+meant to have the same content as GATK's: the same records, headers and metrics once decompressed.
+Compressed BGZF and BAM bytes may differ.
 
 > **This is not the official GATK.** It is an independent reimplementation, not affiliated
 > with or endorsed by the Broad Institute.
+>
+> **Experimental.** Not for production or clinical use: for that, use the official
+> [GATK](https://github.com/broadinstitute/gatk). Matching GATK's output on this project's
+> conformance suites is not validation on real data. Please report problems with this port here, not
+> to the GATK maintainers, who did not write it and cannot support it.
 
-## Reference version
+## State
 
-Ported from GATK `4.6.2.0`, commit `76edc75c26504da94bbaee66584e107e76ee15de`, which pins:
+- **Tools.** The reference's inventory has 312 documented tools.
+  - `gatk` runs 208 of them itself: the 191 GATK tools and 17 of the Picard tools GATK bundles.
+  - The other 104 bundled Picard tools run through [picard-rs](https://github.com/IPNP-BIPN/picard-rs)'s
+    binaries, which `gatk` finds beside itself or on `PATH`.
+  - GATK's 20 `Example*` tools are not ported.
+- **Evidence.** All 312 tools are oracle-backed ([docs/STATUS.md](docs/STATUS.md)). The tools
+  `gatk` runs itself are covered by this repository's 366 conformance suites (371 cases); the
+  Picard tools by picard-rs's suites.
+  - On every CI run, each suite's golden is regenerated in a pinned GATK 4.7.0.0 container on
+    x86-64 and compared with the committed one, and the port's output is compared with the golden.
+  - [docs/VALIDATION.md](docs/VALIDATION.md) has the counts per tool.
+  - [docs/reference-version.md](docs/reference-version.md) gives the version each piece of
+    evidence is checked against, and what still has to be regenerated.
+- **What a suite does not reach.** Some argument combinations are refused with
+  `gatk_rs::PortLimitation` (exit status 3) and are not answered differently. Some outputs of the
+  reference are not stable from run to run. Both lists are in [docs/known-limits.md](docs/known-limits.md).
+- **Floating point.** The port takes `Math.log10` from FDLIBM on every platform, which is what
+  HotSpot's `Math` gives on arm64. Its output therefore matches arm64 GATK. It can differ from
+  x86-64 GATK in last digits:
+  - x86-64 HotSpot uses its own `Math` intrinsics;
+  - GATK's default PairHMM there is Intel GKL's AVX kernel, while the port carries only the Java
+    LOGLESS_CACHING kernel.
 
-| Dependency | Version |
-|---|---|
-| Picard | 3.4.0 |
-| htsjdk | 4.2.0 |
-| Barclay | 5.0.0 |
-| Intel GKL | 0.8.11 |
+  Some `exp`, `ln` and `pow` call sites still use the platform's libm.
+  [docs/x86-validation.md](docs/x86-validation.md) measures the difference on a real input. On
+  NA12878 chr20:10-14 Mb, run natively on arm64 through HaplotypeCaller, GenotypeGVCFs and VQSR,
+  the port's output equals GATK 4.7.0.0's at every step. The x86-64 numbers come from that
+  workflow's runs.
+- **No releases yet.** The release workflow and its checklist are in [docs/release.md](docs/release.md).
 
-gatk-rs and htsjdk-rs use those exact pins. picard-rs does not: it moved ahead to Picard `3.5.0`
-(htsjdk `5.0.0`) on its own, once the cost of the move had been measured, so the three
-repositories no longer name one set of pins. What picard-rs needs from htsjdk 5.0.0 is three
-behaviours, and it ports them beside the Picard code that reaches them; see picard-rs
-[decision 0013](https://github.com/IPNP-BIPN/picard-rs/blob/main/docs/decisions/0013-picard-rs-moves-to-3.5.0-on-its-own.md).
+## Install
 
-GATK 4.7.0.0 (htsjdk 5.0.0, Picard 3.5.0) was released on 2026-08-18, and the target here
-deliberately stays at 4.6.2.0: 278 conformance suites in this repository are oracle-backed against
-it. The delta, and the order the rest of the move has to happen in, are recorded in ROADMAP.md.
+**From a release** (once one is published): download one archive per platform, for Linux x86-64,
+Linux arm64 or macOS arm64, each with its `.sha256`. The release notes give the commands.
+- The Linux binaries need glibc 2.17 or later.
+- Any x86-64 CPU works: the binary is built without `target-cpu=native` and tested on QEMU's
+  baseline `qemu64`.
 
-## Origin
+**From source**, with Rust **1.98.0** exactly. `rust-toolchain.toml` pins it; rustc 1.99 and 1.100
+miscompile a release build.
 
-This grows out of [broadinstitute/gatk#9384](https://github.com/broadinstitute/gatk/pull/9384)
-("Native Apple Silicon (arm64) support for GATK"), which established that GATK's
-floating-point callers are **bio-identical but not bit-identical** across CPU architectures:
-Java `Math.log/exp/pow` differ by roughly 1 ULP between architectures, and only `StrictMath`
-is portable.
-
-That finding located precisely where the reference implementation stops being a property of
-the algorithm and starts being a property of the JVM and the host. This project makes that
-boundary explicit, testable, and eliminated.
-
-## Method
-
-Every feature branch ports a **named symbol** of the pinned reference source, read from the
-pinned clone and translated. Behavior is never reconstructed from documentation or memory.
-
+```bash
+cargo build --profile dist -p gatk-cli     # target/dist/gatk
 ```
-main                                  shared infrastructure only
-└── tool/gatk-<toolname>               one per tool
-    └── feat/gatk-<toolname>-<feature> one per ported symbol
+
+**Docker:** `docker build -f packaging/Dockerfile -t gatk-rs .` builds an image with `gatk` and
+picard-rs's Picard tools on `PATH`.
+
+**Bioconda:** a draft recipe is in `packaging/bioconda/`. It has not been submitted.
+
+The crates are not on crates.io: htsjdk-rs, bwa-mem4 and fgkl are git dependencies pinned by
+revision.
+
+## Usage
+
+```bash
+gatk HaplotypeCaller -R ref.fasta -I sample.bam -O sample.g.vcf.gz -ERC GVCF
+gatk --java-options "-Xmx4g" GenotypeGVCFs -R ref.fasta -V sample.g.vcf.gz -O sample.vcf.gz
 ```
 
-The tool inventory is **generated**, not hand-written: 375 tools and 10,796 arguments are
-derived mechanically from the reference's own machine-readable tool documentation, along with
-argument schemas, branch names, and the differential test matrix.
+The launcher's own options, such as `--java-options` and `--spark-runner`, are accepted and
+ignored, with a note on stderr. There is no JVM, and no memory cap.
 
-## What exists today
+[docs/drop-in.md](docs/drop-in.md) covers replacing `gatk` in a WDL or Cromwell/Terra pipeline:
+what is the same, what is refused, and inputs on `gs://`. That last one is not read; Cromwell
+localizes inputs to local files before a task runs.
 
-| layer | state |
-|---|---|
-| tool inventory | generated: 311 tools, 13,130 arguments, from the pinned reference's own CLI |
-| status dashboard | generated from the inventory and the ports' manifests: [docs/STATUS.md](docs/STATUS.md) |
-| covering arrays | generated and verified per tool: [what pairwise coverage costs](docs/what-pairwise-coverage-costs.md) |
-| oracle image | digest-pinned `linux/amd64`, GATK 4.6.2.0, probe asserts the contract during the build |
-| `gatk-readfilter` | **all 56 read filters, oracle-backed**: 79 instances over 59 records, 4,661 decisions identical to the reference, plus `JexlExpressionReadTagValueFilter` with commons-jexl 2.1.1's arithmetic ported under it (186 evaluations and 186 filter decisions) |
-| `gatk-tools` | **`PrintReads`, byte-identical**: six output BAMs and their `.bai` indexes compared byte for byte against the pinned reference, under the JDK deflater. Plus the two traversals underneath: `ReadWalker`, 66 `apply` calls over 14 traversals, `IntervalWalker`, 25 `apply` calls over 24 argument combinations of `-L`, `-XL`, padding, set rule and merging rule, and `LocusWalker`, 217 `apply` calls over 8 traversals including the same interval run with and without `emitEmptyLoci` |
-| `gatk-engine` | intervals, the GATKRead adapter, `ReadUtils` coordinate mapping (872 probed positions), `CigarBuilder` and the clipping arithmetic (604 clips), `ReadClipper` in full, all 14 entry points (3,068 clipped reads), `ReferenceDataSource` (45 queries), `ReadsDataSource` (29 interval queries against a fixture BAM and its `.bai`), `ReferenceContext` (352 window answers), the interval argument pipeline behind `-L` and `-XL` (files and `unmapped` included), the Feature lookahead cache (20 queries at two lookahead settings), and the pileup floor every locus tool stands on: `AlignmentStateMachine` (244 stops over 26 cigars), `PileupElement` (217 elements, plus 231 `createPileupForReadAndOffset` calls including the offsets it refuses), `ReadPileup` (3 pileups and 24 overlap fixes), the sample partition and state advance (56 traversal steps), `LocusIteratorByState` itself (148 pileups over 12 argument settings), and the context iterators above it (99 contexts over 6 routes, empty loci included) |
+## How a result is checked
 
-`gatk-engine` reaches an indexed FASTA and a `.bai` through `htsjdk-bam`, this programme's own
-port, and has no third-party reader of any file format left in it. It had two, both `noodles`,
-under a rule that says to depend where a format's bytes are unambiguous; the rule, and the
-measurement that took those two back, are
-[here](docs/when-a-dependency-is-cheaper-than-a-port.md).
+- **Goldens.** They come from the reference itself: GATK 4.7.0.0's release zip in a
+  digest-pinned `linux/amd64` container on JDK 17, run only on real x86-64 CI runners. The
+  container asserts during its build which native libraries load.
+- **Covering arrays.** Over each tool's arguments, t-wise covering arrays (t=2, and t=3 on the
+  critical path) are run against the reference and the port. A coverage-guided differential
+  fuzzer adds cases the arrays miss.
+- **What may differ.** A field that may legitimately differ, such as a command line, a date or an
+  identity hash, is masked by a rule the suite declares. Whatever is masked is listed per suite in
+  [docs/VALIDATION.md](docs/VALIDATION.md).
 
-The read filters come first because they are stateless, touch no floating point, and every tool
-that reads reads runs a chain of them. A wrong filter does not produce a wrong number, it produces
-a different set of reads, and every number downstream inherits that.
-
-## Coverage
-
-"Every parameter" is defined operationally, because exhaustive does not exist here:
-HaplotypeCaller alone has 174 arguments, implying on the order of 2^174 combinations.
-
-1. **t-wise covering arrays**, generated per tool. `t=2` everywhere, `t=3` on the critical
-   path. Combinatorial interaction testing is the established standard for this problem.
-2. **Coverage-guided differential fuzzing** against the instrumented Java oracle, steering
-   toward reference branches the covering arrays never reach. Divergences are minimized and
-   promoted to permanent regression cases.
-3. **The reference's own test resources**, which encode the edge cases upstream cared about.
-
-## Bit-identity contract
-
-Goldens come from the pinned reference in a digest-pinned `linux/amd64` container on JDK 17,
-produced only on real x86-64 CI. A suite that writes BGZF also declares **which deflater** its
-bytes come from, and installs it rather than asking for it: `--use-jdk-deflater` does not restore
-the JDK deflater, it only declines to install the Intel one, and the setter is static and global. Emulated x86-64 on Apple Silicon does not expose AVX, so GKL
-native paths can silently fail to load and yield goldens matching no real machine; the oracle
-runner asserts the resolved provider state and fails rather than degrading.
-
-Verified rather than asserted, on 2026-07-29: the oracle jobs were dispatched on a real x86-64
-runner and re-derived all ten goldens from the pinned container, comparing 6,108 rows line by
-line with no divergence.
-
-Fields legitimately allowed to vary are canonicalized under explicitly declared rules, and
-every comparison records what was compared raw versus canonicalized. Values that cannot be
-matched exactly are quarantined with their measured divergence rate and reported as
-**bio-identical** rather than **bit-identical**.
-
-## Part of a three-repository program
+## The three repositories
 
 | Repo | Ports | Depends on |
 |---|---|---|
-| `htsjdk-rs` | htsjdk 4.2.0 | (none) |
-| `picard-rs` | Picard 3.5.0 | `htsjdk-rs` |
-| `gatk-rs` | GATK 4.6.2.0 | `picard-rs`, `htsjdk-rs` |
+| [htsjdk-rs](https://github.com/IPNP-BIPN/htsjdk-rs) | htsjdk 5.0.0 | (none) |
+| [picard-rs](https://github.com/IPNP-BIPN/picard-rs) | Picard 3.5.0 | `htsjdk-rs` |
+| `gatk-rs` | GATK 4.7.0.0 | `htsjdk-rs`; picard-rs's binaries at run time |
 
-The topology mirrors upstream. GATK's `Main.getPackageList()` returns
-`["org.broadinstitute.hellbender", "picard"]`, which is why `gatk MarkDuplicates` runs Picard's
-code, and why the dependency runs in that direction here too.
+This started from [broadinstitute/gatk#9384](https://github.com/broadinstitute/gatk/pull/9384)
+(native Apple silicon support for GATK). That work found that GATK's callers give results that
+are the same biologically but not bit for bit across CPU architectures: Java's
+`Math.log/exp/pow` differ by about 1 ULP between them, and only `StrictMath` is portable.
 
-## Relationship to `fulcrumgenomics/riker`
-
-[riker](https://github.com/fulcrumgenomics/riker) is an independent, MIT-licensed Rust
-reimplementation of Picard's QC tools from the maintainers of Picard and htsjdk. It overlaps this
-program's Picard layer only, not its GATK layer. The distinction that governs the relationship:
-**riker targets functional equivalence, this program targets byte equivalence.** riker is the
-better tool to *use*; this is a byte-for-byte reproduction of the existing one, bugs included.
-
-That makes riker a source of divergence candidates and never a source to port from. Its `ERRATA`
-documents exactly where a careful reimplementer chooses to differ from Picard, and every entry is
-pinned as a conformance case in `picard-rs`, measured against the reference rather than trusted.
-See `picard-rs` for the two entries pinned so far, and htsjdk-rs decision 0020 for a case where
-byte comparison surfaced a behaviour (alignment-block cycle binning is not in riker's errata) that
-careful reimplementation did not.
-
-## Commit attribution
-
-Commits are co-authored with the model that wrote them. On 2026-07-21 the history of all three
-repositories was rewritten to add that trailer uniformly, at the maintainer's request, changing
-every commit SHA. `gatk-rs` pins no dependencies yet, so nothing here was invalidated; the note is
-recorded for symmetry with the other two repositories, whose SHA-pinned historical builds are no
-longer bit-reproducible as a result. The trade was made deliberately.
+[riker](https://github.com/fulcrumgenomics/riker) is an independent Rust reimplementation of
+Picard's QC tools aiming at functional equivalence. This programme aims at the same outputs as the
+existing tools, bugs included. It is checked against Picard itself and never ports from riker.
 
 ## License
 
-Apache License 2.0, matching GATK. See `LICENSE`.
-
-Worth stating because it is easy to get wrong: GATK is **Apache 2.0**, not BSD-3-Clause.
-Several third-party descriptions (including the Homebrew formula) say BSD-3-Clause; the
-authoritative source is `LICENSE.TXT` in the pinned clone, which is Apache 2.0 with a Broad
-preamble. GitHub's API reports `NOASSERTION` for the same reason. The three repositories in
-this program therefore do not share one licence: `htsjdk-rs` and `picard-rs` are MIT,
-`gatk-rs` is Apache 2.0.
+Apache License 2.0, matching GATK (GATK is Apache 2.0, not BSD-3-Clause, whatever some third-party
+descriptions say). See `LICENSE` and `NOTICE`. Code ported from other projects, among them ISA-L,
+zlib, FDLIBM, Commons Math, LAPACK and numpy, is credited in `THIRD-PARTY-NOTICES`. htsjdk-rs and
+picard-rs are MIT, matching their references.
