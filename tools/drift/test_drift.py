@@ -42,6 +42,18 @@ class Bisect(unittest.TestCase):
         self.assertEqual(len(calls), len(set(calls)))         # no state is built twice
         self.assertLess(len(calls), 3 * 9)
 
+    def test_a_flake_is_not_bisected(self):
+        calls = []
+
+        def diverges(clones, cache, seq, i, keys, t):
+            calls.append(i)
+            return {k: False for k in keys}       # the nightly failure does not come back
+
+        drift.sequence, drift.diverges = (lambda clones: SEQ), diverges
+        result = drift.bisect(None, None, ["suite:flaky"], 2)
+        self.assertEqual(result["suite:flaky"]["verdict"], "did not reproduce at the head")
+        self.assertEqual(calls, [len(SEQ)])
+
     def test_steps_over_an_unbuildable_state(self):
         mid = len(SEQ) // 2
         result, _ = self.run_with({"suite:a": 20}, unbuildable={mid})
@@ -79,8 +91,11 @@ class Report(unittest.TestCase):
         culprit = {"verdict": "culprit", "project": "gatk", "sha": "abc" * 10, "subject": "x (#1)"}
         actions = drift.report(
             "o/r", {"suite:old", "suite:a", "suite:b"},
-            {"suite:a": {"kind": "content"}, "suite:b": {"kind": "harness"}},
-            {"suite:a": culprit, "suite:b": culprit}, {"gatk": "f" * 40}, dry_run=True,
+            {"suite:a": {"kind": "content"}, "suite:b": {"kind": "harness"},
+             "suite:flaky": {"kind": "content"}},
+            {"suite:a": culprit, "suite:b": culprit,
+             "suite:flaky": {"verdict": "did not reproduce at the head"}},
+            {"gatk": "f" * 40}, dry_run=True,
         )
         verbs = [(a[0], a[1]) for a in actions]
         self.assertEqual(verbs, [("create", None), ("close", 7)])

@@ -210,7 +210,9 @@ def replay_suite(image, suite):
     text = result.stdout + result.stderr
     kind = "harness" if re.search(r"\.java:\d+: error:|Exception in thread|could not build", text) \
         else "content"
-    return kind, text[-1500:]
+    said = [line.strip() for line in text.splitlines()
+            if re.search(r"^FAIL|error:|Exception|first differ", line.strip())]
+    return kind, " / ".join(said)[:1500] or text[-1500:]
 
 
 def array_corpus(image, tool, t, out):
@@ -279,8 +281,13 @@ def bisect(clones, cache, keys, t):
                 memo[(i, k)] = None if answer is None else answer[k]
         return {k: memo[(i, k)] for k in todo}
 
+    # A divergence the nightly replay saw once must be seen again before it is blamed on anyone:
+    # a replay starved by a busy runner can fail a suite that passes on the next try.
+    at_head = at(len(seq), keys)
+    result = {k: {"verdict": "did not reproduce at the head"} for k in keys if at_head[k] is False}
+    keys = [k for k in keys if at_head[k] is not False]
     at_pins = at(0, keys)
-    result = {k: {"verdict": "diverges at the pins already"} for k in keys if at_pins[k]}
+    result.update({k: {"verdict": "diverges at the pins already"} for k in keys if at_pins[k]})
     result.update({k: {"verdict": "the pins do not build"} for k in keys if at_pins[k] is None})
     bounds = {k: [0, len(seq)] for k in keys if at_pins[k] is False}  # lo reproduces, hi diverges
     while any(hi - lo > 1 for lo, hi in bounds.values()):
@@ -382,6 +389,9 @@ def report(repo, covered, results, bisected, heads, dry_run):
         if key in known:
             continue  # already in an open issue, which stays as it is
         verdict = bisected.get(key, {"verdict": "not bisected"})
+        if verdict["verdict"] == "did not reproduce at the head":
+            print(f"{key}: diverged once, not on the retry; no issue", flush=True)
+            continue
         group = verdict.get("sha") or verdict["verdict"]
         groups.setdefault(group, (verdict, {}))[1][key] = item
     actions = []
