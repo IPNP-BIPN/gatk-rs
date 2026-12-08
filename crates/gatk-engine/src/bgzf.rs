@@ -209,6 +209,25 @@ mod tests {
     }
 
     #[test]
+    fn a_large_buffer_takes_the_threaded_reader_and_is_refused_the_same_way() {
+        // Incompressible, so the compressed size passes the 4 MiB threshold.
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let data: Vec<u8> = (0..6 << 20)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect();
+        let bytes = compress(&data, 2).unwrap();
+        assert!(bytes.len() > 1 << 22);
+        assert_eq!(decompress_all(&bytes).unwrap(), data);
+        assert!(decompress_all(&bytes[..bytes.len() - EOF_BLOCK.len() - 100]).is_err());
+        assert!(decompress_all(&bytes[..bytes.len() - EOF_BLOCK.len() + 5]).is_err());
+    }
+
+    #[test]
     fn what_is_not_whole_bgzf_is_refused() {
         let bytes = compress(b"ACGT\n", 5).unwrap();
         assert!(decompress_all(&bytes[..bytes.len() - 3]).is_err());

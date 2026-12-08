@@ -139,8 +139,6 @@ fn the_default_output_is_appended_to_the_whole_name() {
 fn a_block_compressed_input_gets_the_reference_tabix_index() {
     let text = golden();
     let compressed = bytes(&text, "input", "compressed");
-    // GATK replaces htsjdk's static deflater factory, so the reference's own `.tbi` is GKL's
-    // bytes: its single block is 104 long, which `java.util.zip` gives at no level.
     let ours = build_tabix(
         &compressed,
         &source("compressed"),
@@ -151,9 +149,17 @@ fn a_block_compressed_input_gets_the_reference_tabix_index() {
         gatk_engine::bgzf::HTSJDK_COMPRESSION_LEVEL,
     )
     .expect("the tabix index");
-    assert_eq!(ours, bytes(&text, "index", "compressed"));
-    // The explicit-output case is the same index under another name, so the same bytes answer it.
-    assert_eq!(ours, bytes(&text, "index", "compressed-explicit"));
+    // What the index points at, not how it is deflated (htsjdk-rs decision 0055).
+    let ours = gatk_corpus::tabix_content(&ours, &compressed);
+    assert_eq!(
+        ours,
+        gatk_corpus::tabix_content(&bytes(&text, "index", "compressed"), &compressed)
+    );
+    // The explicit-output case is the same index under another name, so the same content answers it.
+    assert_eq!(
+        ours,
+        gatk_corpus::tabix_content(&bytes(&text, "index", "compressed-explicit"), &compressed)
+    );
 }
 
 /// A file whose name promises BGZF and whose bytes are not, which is the one refusal here that is
