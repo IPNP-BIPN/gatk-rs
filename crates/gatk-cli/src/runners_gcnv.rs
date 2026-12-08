@@ -220,13 +220,22 @@ struct ReadCounts {
     records: Vec<(Span, String)>,
 }
 
-/// `SimpleCountCollection.read`, for the TSV the collection writes.
+/// `SimpleCountCollection.read`, TSV or HDF5 (by its first bytes), the HDF5 read as the TSV it would
+/// be written as.
 fn read_counts(path: &str) -> Result<ReadCounts, Thrown> {
-    if path.ends_with(".hdf5") || path.ends_with(".h5") {
-        return Err(port_limit("Reading an HDF5 read-counts file"));
-    }
-    let (dictionary, spans) = tables::read_interval_spans(path)?;
-    let (sample, columns, rows) = tables::read_sample_rows(path)?;
+    let ((dictionary, spans), (sample, columns, rows)) =
+        if gatk_tools::hdf5_reader::is_hdf5_file(path) {
+            let text = gatk_tools::collect_read_counts::read_text(path)?;
+            (
+                tables::read_interval_spans_text(path, &text)?,
+                tables::read_sample_rows_text(path, &text)?,
+            )
+        } else {
+            (
+                tables::read_interval_spans(path)?,
+                tables::read_sample_rows(path)?,
+            )
+        };
     let count = columns.iter().position(|c| c == "COUNT").ok_or_else(|| {
         Thrown::user(
             "Bad input: Bad header in file.  Not all mandatory columns are present.  Missing: COUNT",
