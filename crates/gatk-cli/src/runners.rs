@@ -23135,11 +23135,7 @@ fn donor_header(donor: &str) -> Result<SamHeader, Thrown> {
 /// a cluster is collapsed inside `apply` of the record that closed it, and at the end only by the
 /// final flush.
 pub fn sv_cluster(parser: &Parser) -> Outcome {
-    SvClusterWalker::streamed_or_whole(parser, sv_cluster_run)
-}
-
-fn sv_cluster_run(parser: &Parser, stream: bool) -> Outcome {
-    let mut walker = SvClusterWalker::start(parser, "SVCluster", Vec::new(), stream)?;
+    let mut walker = SvClusterWalker::start(parser, "SVCluster", Vec::new())?;
     let mut engine = walker.engine(sv_cluster_linkage(parser));
     let traversed = walker.traverse(|walker, mut record| {
         let member = walker.member(&mut record)?;
@@ -23170,10 +23166,6 @@ fn sv_cluster_run(parser: &Parser, stream: bool) -> Outcome {
 /// Each stratum's engine closes its clusters as `SVCluster`'s does, at a new contig of its own
 /// included, and the engines are flushed at the end in the `HashMap` order the strata already have.
 pub fn grouped_sv_cluster(parser: &Parser) -> Outcome {
-    SvClusterWalker::streamed_or_whole(parser, grouped_sv_cluster_run)
-}
-
-fn grouped_sv_cluster_run(parser: &Parser, stream: bool) -> Outcome {
     use gatk_tools::grouped_sv_cluster as grouped;
     use htsjdk_vcf::variant::Value;
 
@@ -23186,7 +23178,7 @@ fn grouped_sv_cluster_run(parser: &Parser, stream: bool) -> Outcome {
         description: "Stratum ID".to_string(),
         extra: Vec::new(),
     };
-    let mut walker = SvClusterWalker::start(parser, "GroupedSVCluster", vec![strat_line], stream)?;
+    let mut walker = SvClusterWalker::start(parser, "GroupedSVCluster", vec![strat_line])?;
     let config = argument(parser, "stratify-config").ok_or_else(|| {
         Thrown::command_line(
             "Argument stratify-config was missing: Argument 'stratify-config' is required",
@@ -23403,8 +23395,6 @@ struct SvClusterWalker<'p> {
     input: String,
     /// The driving variants, until [`Self::traverse`] walks them.
     driving: Option<multi_variant::DrivingVariants>,
-    /// Each input's records left in its file, when they are read as the traversal needs them.
-    readers: Option<Vec<(crate::vcf_stream::LineReader, usize)>>,
     intervals: Option<Vec<gatk_engine::interval::SimpleInterval>>,
     output: String,
     algorithm: gatk_tools::sv_cluster::Algorithm,
@@ -23434,27 +23424,12 @@ struct SvClusterWalker<'p> {
     pending: Vec<htsjdk_vcf::variant::VariantContext>,
 }
 
-/// What a streamed traversal answers when it stops: the run starts again with its inputs read
-/// whole, so whatever stopped it is refused in the reference's order and its output rewritten.
-const SV_CLUSTER_RESTART: &str = "gatk_rs::SvClusterRestart";
-
 impl<'p> SvClusterWalker<'p> {
-    /// `run` with the driving variants read as the traversal needs them, and again with them read
-    /// whole if that run refuses anything at all: the whole read is the one whose refusals are the
-    /// reference's, and a refused run is rare enough to read twice.
-    fn streamed_or_whole(parser: &Parser, run: fn(&Parser, bool) -> Outcome) -> Outcome {
-        match run(parser, true) {
-            Err(_) => run(parser, false),
-            done => done,
-        }
-    }
-
     /// The walker's startup and `onTraversalStart`, with `extra` header lines the subclass adds.
     fn start(
         parser: &'p Parser,
         tool: &str,
         extra: Vec<htsjdk_vcf::header::HeaderLine>,
-        stream: bool,
     ) -> Result<Self, Thrown> {
         use gatk_tools::sv_collapser as collapser;
         use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType};
@@ -23467,21 +23442,11 @@ impl<'p> SvClusterWalker<'p> {
             ));
         }
         let cross_validate = !flag(parser, "disable-sequence-dictionary-validation");
-        let restart = || Thrown::non_user(SV_CLUSTER_RESTART, "the streamed traversal stopped");
-        let (driving, readers) = if stream {
-            let (driving, readers) =
-                multi_variant::open_streamed(inputs, cross_validate).ok_or_else(restart)?;
-            (driving, Some(readers))
-        } else {
-            (multi_variant::open(inputs, cross_validate)?, None)
-        };
+        let driving = multi_variant::open(inputs, cross_validate)?;
         let VariantWalkerStart { intervals, .. } = driving.startup(parser)?;
-        // Only a traversal with no `-L` is streamed. A whole read under `-L` asks each input for an
-        // index here, before the writer exists, as the data source's construction does.
+        // Under `-L` each input is asked for an index here, before the writer exists, as the data
+        // source's construction does.
         if gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref()).is_some() {
-            if readers.is_some() {
-                return Err(restart());
-            }
             driving.reached(intervals.as_deref())?;
         }
         let output = argument(parser, "output").ok_or_else(|| {
@@ -23624,7 +23589,6 @@ impl<'p> SvClusterWalker<'p> {
             parser,
             input: String::new(),
             driving: Some(driving),
-            readers,
             intervals,
             output,
             algorithm,
@@ -23662,16 +23626,6 @@ impl<'p> SvClusterWalker<'p> {
             .iter()
             .map(|input| input.input.name().to_string())
             .collect();
-        if let Some(readers) = self.readers.take() {
-            for item in driving.stream(readers) {
-                let (input, record) = item.map_err(|_| {
-                    Thrown::non_user(SV_CLUSTER_RESTART, "the streamed traversal stopped")
-                })?;
-                self.input.clone_from(&names[input]);
-                apply(self, std::borrow::Cow::Owned(record))?;
-            }
-            return Ok(());
-        }
         let (order, failure) = driving.merged(self.intervals.as_deref())?;
         for (input, record) in order {
             self.input.clone_from(&names[input]);
