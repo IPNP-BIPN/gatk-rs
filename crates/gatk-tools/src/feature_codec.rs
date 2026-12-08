@@ -37,8 +37,35 @@ pub enum Codec {
     Bed,
 }
 
+/// `VCFCodec.VCF4_MAGIC_HEADER`, which `canDecode` compares the file's first bytes with.
+pub const VCF4_MAGIC_HEADER: &str = "##fileformat=VCFv4";
+
 /// `FeatureManager.getCodecForFile`, for the two formats this port reads.
-pub fn codec_for(file_name: &str) -> Option<Codec> {
+///
+/// `VCFCodec.canDecode` reads the file's first bytes, plain or through BGZF, whatever it is called,
+/// so a VCF named `.recal` is one. `BEDCodec.canDecode` reads the name alone.
+pub fn codec_for(path: &str) -> Option<Codec> {
+    match file_head(path) {
+        Some(head) => codec_of(&head, path),
+        // A file that cannot be read is the caller's own refusal to give, so it is judged by name.
+        None => codec_by_name(path),
+    }
+}
+
+/// [`codec_for`] for a file whose first bytes, decompressed, are already in hand.
+// shortcut: a VCF named `.bed` takes the VCF codec where GATK refuses it as claimed by two
+// codecs, upgrade if that refusal is ever needed.
+pub fn codec_of(head: &[u8], file_name: &str) -> Option<Codec> {
+    if head.starts_with(VCF4_MAGIC_HEADER.as_bytes()) {
+        Some(Codec::Vcf)
+    } else if codec_by_name(file_name) == Some(Codec::Bed) {
+        Some(Codec::Bed)
+    } else {
+        None
+    }
+}
+
+fn codec_by_name(file_name: &str) -> Option<Codec> {
     let stripped = file_name
         .strip_suffix(".gz")
         .or_else(|| file_name.strip_suffix(".bgz"))
@@ -52,6 +79,24 @@ pub fn codec_for(file_name: &str) -> Option<Codec> {
     }
 }
 
+/// The magic line's length of the file's text, decompressed when it is block compressed.
+fn file_head(path: &str) -> Option<Vec<u8>> {
+    use std::io::{BufRead, BufReader, Read};
+    let mut file = BufReader::new(std::fs::File::open(path).ok()?);
+    let compressed = crate::read_walker_refusal::is_block_compressed(file.fill_buf().ok()?);
+    let limit = VCF4_MAGIC_HEADER.len() as u64;
+    let mut head = Vec::new();
+    if compressed {
+        htsjdk_bgzf::read::BgzfReader::new(file)
+            .take(limit)
+            .read_to_end(&mut head)
+            .ok()?;
+    } else {
+        file.take(limit).read_to_end(&mut head).ok()?;
+    }
+    Some(head)
+}
+
 /// Every feature of the file with the byte offset its line starts at, which is what the creators
 /// index against.
 pub fn features(text: &str, codec: Codec) -> Vec<(Feature, i64)> {
@@ -60,51 +105,48 @@ pub fn features(text: &str, codec: Codec) -> Vec<(Feature, i64)> {
     for line in text.split_inclusive('\n') {
         let start_of_line = offset;
         offset += line.len() as i64;
-        let trimmed = line.trim_end_matches(['\n', '\r']);
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("track") {
-            continue;
+        if let Some(feature) = feature_of_line(line, codec) {
+            found.push((feature, start_of_line));
         }
-        let columns: Vec<&str> = trimmed.split('\t').collect();
-        let feature = match codec {
-            Codec::Vcf => {
-                if columns.len() < 8 {
-                    continue;
-                }
-                let start: i32 = match columns[1].parse() {
-                    Ok(start) => start,
-                    Err(_) => continue,
-                };
-                // `VariantContext.getEnd()`: the reference allele's span, or END when it is given.
-                let end = end_attribute(columns[7]).unwrap_or(start + columns[3].len() as i32 - 1);
-                Feature {
-                    contig: columns[0].to_string(),
-                    start,
-                    end,
-                }
-            }
-            Codec::Bed => {
-                if columns.len() < 3 {
-                    continue;
-                }
-                let start: i32 = match columns[1].parse() {
-                    Ok(start) => start,
-                    Err(_) => continue,
-                };
-                let end: i32 = match columns[2].parse() {
-                    Ok(end) => end,
-                    Err(_) => continue,
-                };
-                // BEDCodec turns a half-open zero-based interval into a closed one-based one.
-                Feature {
-                    contig: columns[0].to_string(),
-                    start: start + 1,
-                    end,
-                }
-            }
-        };
-        found.push((feature, start_of_line));
     }
     found
+}
+
+/// The feature one line holds, or none for a line the codec skips.
+pub fn feature_of_line(line: &str, codec: Codec) -> Option<Feature> {
+    let trimmed = line.trim_end_matches(['\n', '\r']);
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("track") {
+        return None;
+    }
+    let columns: Vec<&str> = trimmed.split('\t').collect();
+    match codec {
+        Codec::Vcf => {
+            if columns.len() < 8 {
+                return None;
+            }
+            let start: i32 = columns[1].parse().ok()?;
+            // `VariantContext.getEnd()`: the reference allele's span, or END when it is given.
+            let end = end_attribute(columns[7]).unwrap_or(start + columns[3].len() as i32 - 1);
+            Some(Feature {
+                contig: columns[0].to_string(),
+                start,
+                end,
+            })
+        }
+        Codec::Bed => {
+            if columns.len() < 3 {
+                return None;
+            }
+            let start: i32 = columns[1].parse().ok()?;
+            let end: i32 = columns[2].parse().ok()?;
+            // BEDCodec turns a half-open zero-based interval into a closed one-based one.
+            Some(Feature {
+                contig: columns[0].to_string(),
+                start: start + 1,
+                end,
+            })
+        }
+    }
 }
 
 fn end_attribute(info: &str) -> Option<i32> {
