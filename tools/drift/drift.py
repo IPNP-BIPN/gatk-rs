@@ -310,7 +310,9 @@ def bisect(clones, cache, keys, t, details=None, budget=None):
         sig = signature((details or {}).get(k))
         groups.setdefault((span[k], sig or k), []).append(k)
     leads = {members[0]: members for members in groups.values()}
-    keys = list(leads)
+    # GATK's own keys first: the search advances the first open key, and a budget spent on a
+    # dependency head must not starve them.
+    keys = sorted(leads, key=lambda k: k.startswith("heads:"))
 
     def at(i, todo):
         need = [k for k in todo if (i, k) not in memo]
@@ -416,6 +418,8 @@ def issue_body(culprit, items, heads):
     lines += ["", "| what diverges | kind | detail |", "|---|---|---|"]
     for key, item in sorted(items.items()):
         detail = re.sub(r"\s+", " ", item.get("detail", ""))[:180].replace("|", "/")
+        if item.get("via"):
+            detail = f"same failure line as {item['via']}, not searched itself: {detail}"
         lines.append(f"| `{key}` | {item['kind']} | `{detail}` |")
     lines += [
         "",
@@ -460,7 +464,7 @@ def report(repo, covered, results, bisected, heads, dry_run):
             print(f"{key}: diverged once, not on the retry; no issue", flush=True)
             continue
         group = verdict.get("sha") or verdict["verdict"]
-        groups.setdefault(group, (verdict, {}))[1][key] = item
+        groups.setdefault(group, (verdict, {}))[1][key] = {**item, "via": verdict.get("via")}
     actions = []
     for group, (verdict, items) in groups.items():
         existing = by_culprit.get(group)

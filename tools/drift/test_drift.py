@@ -116,7 +116,7 @@ class Report(unittest.TestCase):
             "o/r", {"suite:old", "suite:a", "suite:b"},
             {"suite:a": {"kind": "content"}, "suite:b": {"kind": "harness"},
              "suite:flaky": {"kind": "content"}, "suite:later": {"kind": "content"}},
-            {"suite:a": culprit, "suite:b": culprit,
+            {"suite:a": culprit, "suite:b": {**culprit, "via": "suite:a"},
              "suite:flaky": {"verdict": "did not reproduce at the head"}},
             {"gatk": "f" * 40}, dry_run=True,
         )
@@ -125,6 +125,7 @@ class Report(unittest.TestCase):
         body = actions[0][3]
         self.assertIn("`x (#1)`", body)                       # subject only inside a code span
         self.assertIn("<!-- drift-key: suite:a -->", body)
+        self.assertIn("same failure line as suite:a, not searched itself", body)
 
 
 if __name__ == "__main__":
