@@ -8,320 +8,395 @@ How to read it: **records** and **files** count the lines of the goldens CI re-d
 
 Each run's inputs, toolchain and container are in the `provenance` artefact CI keeps (`tools/provenance/record.py`).
 
-| tool | port | state | records | files | argument rows | t | fuzzer branches | inputs | held-out arguments | quarantined |
-|---|---|---|---:|---:|---:|---:|---|---:|---:|---|
-| ASEReadCounter | gatk-rs | oracle-backed | 10 suite | 0 suite | 20/20 (100.0%) | 2 | 2762 probes (+5), 0/13 diverge | 4 | 6 | none |
-| AccumulateQualityYieldMetrics | picard-rs | oracle-backed | not vendored | not vendored | 6/6 (100.0%) | 2 | not measured | 0 | 0 | none |
-| AccumulateVariantCallingMetrics | picard-rs | oracle-backed | not vendored | not vendored | 15/15 (100.0%) | 2 | not measured | 0 | 0 | none |
-| AddCommentsToBam | gatk-rs | oracle-backed | 21 suite | 0 suite | 14/14 (100.0%) | 2 | not measured | 5 | 0 | none |
-| AddFlowBaseQuality | gatk-rs | oracle-backed | 121 suite | 0 suite | 24/24 (100.0%) | 2 | 2528 probes (+1), 0/10 diverge | 2 | 6 | none |
-| AddFlowSNVQuality | gatk-rs | oracle-backed | 319 suite | 0 suite | 26/26 (100.0%) | 2 | 2631 probes (+1), 0/11 diverge | 2 | 8 | none |
-| AddOATag | picard-rs | oracle-backed | not vendored | not vendored | 9/9 (100.0%) | 2 | not measured | 0 | 0 | none |
-| AddOrReplaceReadGroups | picard-rs | oracle-backed | not vendored | not vendored | 21/21 (100.0%) | 2 | not measured | 0 | 0 | none |
-| AddOriginalAlignmentTags | gatk-rs | oracle-backed | 16 suite | 0 suite | 18/18 (100.0%) | 2 | 2280 probes (+32), 0/10 diverge | 4 | 3 | none |
-| AlleleFrequencyQC | gatk-rs | oracle-backed | 408 suite | 0 suite | 26/26 (100.0%) | 2 | 3654 probes (+0), 0/14 diverge | 6 | 6 | none |
-| AnalyzeCovariates | gatk-rs | oracle-backed | 15 suite | 0 suite | 11/11 (100.0%) | 2 | 1760 probes (+1), 0/7 diverge | 2 | 1 | none |
-| AnalyzeSaturationMutagenesis | gatk-rs | oracle-backed | 30 suite | 0 suite | 21/21 (100.0%) | 2 | 3013 probes (+10), 0/13 diverge | 6 | 1 | none |
-| AnnotateIntervals | gatk-rs | oracle-backed | 8 suite | 0 suite | 19/19 (100.0%) | 2 | 2268 probes (+54), 0/11 diverge | 4 | 0 | none |
-| AnnotateVcfWithBamDepth | gatk-rs | oracle-backed | 54 suite | 0 suite | 23/23 (100.0%) | 2 | 2535 probes (+5), 0/11 diverge | 6 | 0 | none |
-| AnnotateVcfWithExpectedAlleleFraction | gatk-rs | oracle-backed | 30 suite | 0 suite | 23/23 (100.0%) | 2 | 2436 probes (+2), 0/13 diverge | 4 | 2 | none |
-| ApplyBQSR | gatk-rs | oracle-backed | 36306 suite | 0 suite | 21/21 (100.0%) | 2 | 3123 probes (+8), 0/12 diverge | 6 | 0 | none |
-| ApplyBQSRSpark | gatk-rs | oracle-backed | 5 | 3 | 20/20 (100.0%) | 2 | 3051 probes (+7), 0/12 diverge | 6 | 1 | none |
-| ApplyVQSR | gatk-rs | oracle-backed | 395 suite | 0 suite | 25/25 (100.0%) | 2 | 2638 probes (+13), 0/17 diverge | 7 | 7 | none |
-| BQSRPipelineSpark | gatk-rs | oracle-backed | 5 | 3 | 23/23 (100.0%) | 2 | 4150 probes (+0), 0/14 diverge | 8 | 1 | none |
-| BaitDesigner | picard-rs | oracle-backed | not vendored | not vendored | 18/18 (100.0%) | 2 | not measured | 0 | 0 | none |
-| BamIndexStats | picard-rs | oracle-backed | not vendored | not vendored | 9/9 (100.0%) | 2 | not measured | 0 | 0 | none |
-| BamToBfq | picard-rs | oracle-backed | not vendored | not vendored | 17/17 (100.0%) | 2 | not measured | 0 | 0 | none |
-| BaseRecalibrator | gatk-rs | oracle-backed | 12 suite | 0 suite | 21/21 (100.0%) | 2 | 3759 probes (+28), 0/12 diverge | 8 | 0 | none |
-| BaseRecalibratorSpark | gatk-rs | oracle-backed | 6 | 1 | 22/22 (100.0%) | 2 | 3906 probes (+2), 0/13 diverge | 8 | 1 | none |
-| BedToIntervalList | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | 0 | 0 | none |
-| BpmToNormalizationManifestCsv | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | 0 | 0 | none |
-| BuildBamIndex | gatk-rs | oracle-backed | 16 suite | 0 suite | 18/18 (100.0%) | 2 | not measured | 7 | 0 | none |
-| BwaAndMarkDuplicatesPipelineSpark | gatk-rs | oracle-backed | 30 | 12 | 19/19 (100.0%) | 2 | 496 probes (+0), 0/4 diverge | 4 | 5 | none |
-| BwaMemIndexImageCreator | gatk-rs | oracle-backed | 37 suite | 0 suite | 15/15 (100.0%) | 2 | 1038 probes (+2), 0/8 diverge | 5 | 0 | none |
-| BwaSpark | gatk-rs | oracle-backed | 93 | 37 | 15/15 (100.0%) | 2 | 2200 probes (+2), 0/8 diverge | 5 | 5 | none |
-| CRAMIssue8768Detector | gatk-rs | oracle-backed | 54 suite | 0 suite | 11/11 (100.0%) | 2 | 1201 probes (+0), 0/7 diverge | 5 | 0 | none |
-| CalcMetadataSpark | gatk-rs | oracle-backed | 60 | 15 | 21/21 (100.0%) | 2 | 2107 probes (+1), 0/11 diverge | 3 | 6 | none |
-| CalculateAverageCombinedAnnotations | gatk-rs | oracle-backed | 11 suite | 0 suite | 16/16 (100.0%) | 2 | 1960 probes (+2), 0/9 diverge | 4 | 7 | none |
-| CalculateContamination | gatk-rs | oracle-backed | 42 suite | 0 suite | 8/8 (100.0%) | 2 | 1304 probes (+5), 0/6 diverge | 2 | 0 | none |
-| CalculateFingerprintMetrics | picard-rs | oracle-backed | not vendored | not vendored | 19/19 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CalculateGenotypePosteriors | gatk-rs | oracle-backed | 38 suite | 0 suite | 23/23 (100.0%) | 2 | 2930 probes (+7), 0/12 diverge | 5 | 1 | none |
-| CalculateMixingFractions | gatk-rs | oracle-backed | 11 suite | 0 suite | 23/23 (100.0%) | 2 | 2699 probes (+4), 0/10 diverge | 6 | 0 | none |
-| CalculateReadGroupChecksum | picard-rs | oracle-backed | not vendored | not vendored | 6/6 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CalibrateDragstrModel | gatk-rs | oracle-backed | 132 suite | 0 suite | 20/20 (100.0%) | 2 | 2662 probes (+0), 0/8 diverge | 5 | 7 | none |
-| CallCopyRatioSegments | gatk-rs | oracle-backed | 14 suite | 0 suite | 8/8 (100.0%) | 2 | 1508 probes (+17), 0/7 diverge | 1 | 0 | none |
-| CallableLoci | gatk-rs | oracle-backed | 23 suite | 0 suite | 18/18 (100.0%) | 2 | 2776 probes (+0), 0/11 diverge | 4 | 0 | none |
-| CheckDuplicateMarking | picard-rs | oracle-backed | not vendored | not vendored | 13/13 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CheckFingerprint | picard-rs | oracle-backed | not vendored | not vendored | 19/19 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CheckIlluminaDirectory | picard-rs | oracle-backed | not vendored | not vendored | 17/17 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CheckPileup | gatk-rs | oracle-backed | 33 suite | 0 suite | 21/21 (100.0%) | 2 | 3151 probes (+33), 0/13 diverge | 6 | 0 | none |
-| CheckReferenceCompatibility | gatk-rs | oracle-backed | 25 suite | 0 suite | 20/20 (100.0%) | 2 | 2065 probes (+18), 0/10 diverge | 4 | 2 | none |
-| CheckTerminatorBlock | gatk-rs | oracle-backed | 27 suite | 0 suite | 12/12 (100.0%) | 2 | not measured | 5 | 0 | none |
-| CleanSam | picard-rs | oracle-backed | not vendored | not vendored | 9/9 (100.0%) | 2 | not measured | 0 | 0 | none |
-| ClipReads | gatk-rs | oracle-backed | 170 suite | 0 suite | 24/24 (100.0%) | 2 | 2506 probes (+2), 0/13 diverge | 5 | 0 | none |
-| ClusterCrosscheckMetrics | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CollectAlignmentSummaryMetrics | picard-rs | oracle-backed | not vendored | not vendored | 20/20 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CollectAllelicCounts | gatk-rs | oracle-backed | 6 suite | 0 suite | 19/19 (100.0%) | 2 | 3007 probes (+2), 0/11 diverge | 6 | 0 | none |
-| CollectAllelicCountsSpark | gatk-rs | oracle-backed | 72 | 11 | 19/19 (100.0%) | 2 | 3287 probes (+2), 0/9 diverge | 6 | 4 | none |
-| CollectArraysVariantCallingMetrics | picard-rs | oracle-backed | not vendored | not vendored | 11/11 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CollectBaseDistributionByCycle | picard-rs | oracle-backed | not vendored | not vendored | 12/12 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CollectBaseDistributionByCycleSpark | gatk-rs | oracle-backed | 6 | 2 | 21/21 (100.0%) | 2 | 2145 probes (+4), 0/13 diverge | 4 | 2 | none |
-| CollectDuplicateMetrics | picard-rs | oracle-backed | not vendored | not vendored | 9/9 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CollectF1R2Counts | gatk-rs | oracle-backed | 24 suite | 12 suite | 17/17 (100.0%) | 2 | 3118 probes (+5), 0/9 diverge | 3 | 5 | none |
-| CollectGcBiasMetrics | picard-rs | oracle-backed | not vendored | not vendored | 27/27 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CollectHiSeqXPfFailMetrics | picard-rs | oracle-backed | not vendored | not vendored | 12/12 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CollectHsMetrics | picard-rs | oracle-backed | not vendored | not vendored | 17/17 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CollectIlluminaBasecallingMetrics | picard-rs | oracle-backed | not vendored | not vendored | 14/14 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CollectIlluminaLaneMetrics | picard-rs | oracle-backed | not vendored | not vendored | 14/14 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CollectIndependentReplicateMetrics | picard-rs | oracle-backed | not vendored | not vendored | 14/14 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CollectInsertSizeMetrics | picard-rs | oracle-backed | not vendored | not vendored | 22/22 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CollectInsertSizeMetricsSpark | gatk-rs | oracle-backed | 53 | 11 | 21/21 (100.0%) | 2 | 2286 probes (+3), 0/9 diverge | 4 | 2 | none |
-| CollectJumpingLibraryMetrics | picard-rs | oracle-backed | not vendored | not vendored | 15/15 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CollectMultipleMetrics | picard-rs | oracle-backed | not vendored | not vendored | 16/16 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CollectMultipleMetricsSpark | gatk-rs | oracle-backed | 58 | 18 | 23/23 (100.0%) | 2 | 2268 probes (+26), 0/10 diverge | 4 | 2 | none |
-| CollectOxoGMetrics | picard-rs | oracle-backed | not vendored | not vendored | 18/18 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CollectQualityYieldMetrics | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CollectQualityYieldMetricsFlow | picard-rs | oracle-backed | not vendored | not vendored | 12/12 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CollectQualityYieldMetricsSNVQ | picard-rs | oracle-backed | not vendored | not vendored | 12/12 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CollectQualityYieldMetricsSpark | gatk-rs | oracle-backed | 6 | 2 | 22/22 (100.0%) | 2 | 2128 probes (+1), 0/12 diverge | 4 | 1 | none |
-| CollectRawWgsMetrics | picard-rs | oracle-backed | not vendored | not vendored | 22/22 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CollectReadCounts | gatk-rs | oracle-backed | 6 suite | 0 suite | 18/18 (100.0%) | 2 | 2546 probes (+59), 0/10 diverge | 6 | 0 | none |
-| CollectRnaSeqMetrics | picard-rs | oracle-backed | not vendored | not vendored | 27/27 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CollectRrbsMetrics | picard-rs | oracle-backed | not vendored | not vendored | 19/19 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CollectSVEvidence | gatk-rs | oracle-backed | 19 suite | 0 suite | 20/20 (100.0%) | 2 | 2396 probes (+3), 0/8 diverge | 5 | 2 | none |
-| CollectSamErrorMetrics | picard-rs | oracle-backed | not vendored | not vendored | 28/28 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CollectSequencingArtifactMetrics | picard-rs | oracle-backed | not vendored | not vendored | 19/19 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CollectTargetedPcrMetrics | picard-rs | oracle-backed | not vendored | not vendored | 18/18 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CollectUmiPrevalenceMetrics | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CollectVariantCallingMetrics | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CollectWgsMetrics | picard-rs | oracle-backed | not vendored | not vendored | 22/22 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CollectWgsMetricsWithNonZeroCoverage | picard-rs | oracle-backed | not vendored | not vendored | 23/23 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CombineGVCFs | gatk-rs | oracle-backed | 255 suite | 0 suite | 26/26 (100.0%) | 2 | 4141 probes (+2), 0/12 diverge | 7 | 6 | none |
-| CombineGenotypingArrayVcfs | picard-rs | oracle-backed | not vendored | not vendored | 15/15 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CombineSegmentBreakpoints | gatk-rs | oracle-backed | 12 suite | 0 suite | 18/18 (100.0%) | 2 | 2260 probes (+0), 0/6 diverge | 5 | 8 | none |
-| CompareBaseQualities | gatk-rs | oracle-backed | 31 suite | 0 suite | 11/11 (100.0%) | 2 | 1102 probes (+2), 0/4 diverge | 0 | 0 | none |
-| CompareDuplicatesSpark | gatk-rs | oracle-backed | 48 | 6 | 22/22 (100.0%) | 2 | 2335 probes (+2), 0/12 diverge | 4 | 2 | none |
-| CompareGtcFiles | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CompareIntervalLists | gatk-rs | oracle-backed | 14 suite | 0 suite | 7/7 (100.0%) | 2 | 1182 probes (+6), 0/6 diverge | 0 | 0 | none |
-| CompareMetrics | picard-rs | oracle-backed | not vendored | not vendored | 32/32 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CompareReferences | gatk-rs | oracle-backed | 34 suite | 0 suite | 20/20 (100.0%) | 2 | 1991 probes (+2), 0/10 diverge | 2 | 4 | none |
-| CompareSAMs | picard-rs | oracle-backed | not vendored | not vendored | 11/11 (100.0%) | 2 | not measured | 0 | 0 | none |
-| ComposeSTRTableFile | gatk-rs | oracle-backed | 12 suite | 0 suite | 22/22 (100.0%) | 2 | 2071 probes (+0), 0/5 diverge | 3 | 8 | none |
-| Concordance | gatk-rs | oracle-backed | 84 suite | 0 suite | 16/16 (100.0%) | 2 | 2516 probes (+17), 0/7 diverge | 4 | 0 | none |
-| CondenseDepthEvidence | gatk-rs | oracle-backed | 18 suite | 0 suite | 18/18 (100.0%) | 2 | 2047 probes (+35), 0/9 diverge | 2 | 7 | none |
-| ConvertCountsToDepthFile | gatk-rs | oracle-backed | 55 suite | 0 suite | 21/21 (100.0%) | 2 | not measured | 2 | 4 | none |
-| ConvertHaplotypeDatabaseToVcf | picard-rs | oracle-backed | not vendored | not vendored | 12/12 (100.0%) | 2 | not measured | 0 | 0 | none |
-| ConvertHeaderlessHadoopBamShardToBam | gatk-rs | oracle-backed | 21 suite | 0 suite | 12/12 (100.0%) | 2 | 985 probes (+2), 0/6 diverge | 5 | 0 | none |
-| ConvertSequencingArtifactToOxoG | picard-rs | oracle-backed | not vendored | not vendored | 13/13 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CountBases | gatk-rs | oracle-backed | 50 suite | 0 suite | 21/21 (100.0%) | 2 | 2111 probes (+25), 0/12 diverge | 5 | 0 | none |
-| CountBasesInReference | gatk-rs | oracle-backed | 191 suite | 0 suite | 19/19 (100.0%) | 2 | 2046 probes (+0), 0/6 diverge | 4 | 0 | none |
-| CountBasesSpark | gatk-rs | oracle-backed | 6 | 0 | 19/19 (100.0%) | 2 | 1989 probes (+4), 0/11 diverge | 5 | 1 | none |
-| CountFalsePositives | gatk-rs | oracle-backed | 14 suite | 0 suite | 24/24 (100.0%) | 2 | 2273 probes (+30), 0/7 diverge | 2 | 2 | none |
-| CountReads | gatk-rs | oracle-backed | 36418 suite | 6 suite | 21/21 (100.0%) | 2 | 2110 probes (+25), 0/12 diverge | 5 | 0 | none |
-| CountReadsSpark | gatk-rs | oracle-backed | 9 | 1 | 19/19 (100.0%) | 2 | 2017 probes (+4), 0/11 diverge | 5 | 1 | none |
-| CountVariants | gatk-rs | oracle-backed | 36417 suite | 12 suite | 23/23 (100.0%) | 2 | 2356 probes (+4), 0/10 diverge | 4 | 0 | none |
-| CountVariantsSpark | gatk-rs | oracle-backed | 7 | 0 | 19/19 (100.0%) | 2 | 1682 probes (+8), 0/11 diverge | 7 | 1 | none |
-| CpxVariantReInterpreterSpark | gatk-rs | oracle-backed | 81 | 24 | 19/19 (100.0%) | 2 | 3828 probes (+5), 0/12 diverge | 8 | 5 | none |
-| CreateBafRegressMetricsFile | picard-rs | oracle-backed | not vendored | not vendored | 9/9 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CreateExtendedIlluminaManifest | picard-rs | oracle-backed | not vendored | not vendored | 13/13 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CreateHadoopBamSplittingIndex | gatk-rs | oracle-backed | 43 suite | 0 suite | 11/11 (100.0%) | 2 | 1012 probes (+10), 0/7 diverge | 3 | 0 | none |
-| CreateReadCountPanelOfNormals | gatk-rs | oracle-backed | 445 suite | 0 suite | 25/25 (100.0%) | 2 | 2161 probes (+22), 0/10 diverge | 5 | 0 | none |
-| CreateSequenceDictionary | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CreateSomaticPanelOfNormals | gatk-rs | oracle-backed | 29 suite | 0 suite | 21/21 (100.0%) | 2 | 2345 probes (+4), 0/8 diverge | 3 | 8 | none |
-| CreateVerifyIDIntensityContaminationMetricsFile | picard-rs | oracle-backed | not vendored | not vendored | 9/9 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CrosscheckFingerprints | picard-rs | oracle-backed | not vendored | not vendored | 24/24 (100.0%) | 2 | not measured | 0 | 0 | none |
-| CrosscheckReadGroupFingerprints | picard-rs | oracle-backed | not vendored | not vendored | 20/20 (100.0%) | 2 | not measured | 0 | 0 | none |
-| DenoiseReadCounts | gatk-rs | oracle-backed | 13 suite | 0 suite | 6/6 (100.0%) | 2 | 1458 probes (+0), 0/3 diverge | 1 | 3 | none |
-| DepthOfCoverage | gatk-rs | oracle-backed | 60 suite | 0 suite | 20/20 (100.0%) | 2 | 3023 probes (+74), 0/14 diverge | 2 | 1 | none |
-| DetermineGermlineContigPloidy | gatk-rs | oracle-backed | 306 suite | 150 suite | 32/32 (100.0%) | 2 | 1046 probes (+2), 0/4 diverge | 2 | 0 | none |
-| DiscoverVariantsFromContigAlignmentsSAMSpark | gatk-rs | oracle-backed | 96 | 12 | 19/19 (100.0%) | 2 | 3995 probes (+6), 0/12 diverge | 5 | 5 | none |
-| DownsampleByDuplicateSet | gatk-rs | oracle-backed | 23 suite | 0 suite | 18/18 (100.0%) | 2 | 1955 probes (+0), 0/9 diverge | 2 | 6 | none |
-| DownsampleSam | picard-rs | oracle-backed | not vendored | not vendored | 13/13 (100.0%) | 2 | not measured | 0 | 0 | none |
-| DumpTabixIndex | gatk-rs | oracle-backed | 11 suite | 0 suite | 7/7 (100.0%) | 2 | 1015 probes (+2), 0/5 diverge | 3 | 0 | none |
-| EstimateLibraryComplexity | picard-rs | oracle-backed | not vendored | not vendored | 14/14 (100.0%) | 2 | not measured | 0 | 0 | none |
-| EvaluateInfoFieldConcordance | gatk-rs | oracle-backed | 13 suite | 0 suite | 21/21 (100.0%) | 2 | 2234 probes (+5), 0/10 diverge | 3 | 2 | none |
-| ExampleMultiFeatureWalker | gatk-rs | oracle-backed | 36 suite | 0 suite | 16/16 (100.0%) | 2 | 2034 probes (+0), 0/7 diverge | 5 | 7 | none |
-| ExtractFingerprint | picard-rs | oracle-backed | not vendored | not vendored | 15/15 (100.0%) | 2 | not measured | 0 | 0 | none |
-| ExtractIlluminaBarcodes | picard-rs | oracle-backed | not vendored | not vendored | 30/30 (100.0%) | 2 | not measured | 0 | 0 | none |
-| ExtractOriginalAlignmentRecordsByNameSpark | gatk-rs | oracle-backed | 13 | 6 | 22/22 (100.0%) | 2 | 1989 probes (+7), 0/11 diverge | 6 | 1 | none |
-| ExtractSVEvidenceSpark | gatk-rs | oracle-backed | 69 | 36 | 24/24 (100.0%) | 2 | 2970 probes (+0), 0/11 diverge | 5 | 6 | none |
-| ExtractSequences | picard-rs | oracle-backed | not vendored | not vendored | 7/7 (100.0%) | 2 | not measured | 0 | 0 | none |
-| ExtractVariantAnnotations | gatk-rs | oracle-backed | 178 suite | 0 suite | 29/29 (100.0%) | 2 | 2998 probes (+1), 0/12 diverge | 3 | 3 | none |
-| FastaAlternateReferenceMaker | gatk-rs | oracle-backed | 13 suite | 0 suite | 21/21 (100.0%) | 2 | 2488 probes (+2), 0/12 diverge | 7 | 0 | none |
-| FastaReferenceMaker | gatk-rs | oracle-backed | 28 suite | 0 suite | 21/21 (100.0%) | 2 | 2069 probes (+2), 0/11 diverge | 4 | 0 | none |
-| FastqToSam | picard-rs | oracle-backed | not vendored | not vendored | 21/21 (100.0%) | 2 | not measured | 0 | 0 | none |
-| FifoBuffer | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | 0 | 0 | none |
-| FilterAlignmentArtifacts | gatk-rs | oracle-backed | 271 suite | 0 suite | 21/21 (100.0%) | 2 | 4865 probes (+2), 0/7 diverge | 6 | 3 | none |
-| FilterFuncotations | gatk-rs | oracle-backed | 10 suite | 0 suite | 16/16 (100.0%) | 2 | 2477 probes (+0), 0/6 diverge | 2 | 9 | none |
-| FilterIntervals | gatk-rs | oracle-backed | 11 suite | 0 suite | 11/11 (100.0%) | 2 | 2309 probes (+3), 0/7 diverge | 4 | 1 | none |
-| FilterMutectCalls | gatk-rs | oracle-backed | 320 suite | 0 suite | 24/24 (100.0%) | 2 | 3736 probes (+5), 0/13 diverge | 12 | 3 | none |
-| FilterSamReads | picard-rs | oracle-backed | not vendored | not vendored | 26/26 (100.0%) | 2 | not measured | 0 | 0 | none |
-| FilterVariantTranches | gatk-rs | oracle-backed | 60 suite | 0 suite | 15/15 (100.0%) | 2 | 2161 probes (+5), 0/10 diverge | 4 | 7 | none |
-| FilterVcf | gatk-rs | oracle-backed | 20 suite | 0 suite | 9/20 (45.0%) | 2 | not measured | 8 | 0 | none |
-| FindBadGenomicKmersSpark | gatk-rs | oracle-backed | 63 | 12 | 21/21 (100.0%) | 2 | 2120 probes (+4), 0/12 diverge | 4 | 5 | none |
-| FindBreakpointEvidenceSpark | gatk-rs | oracle-backed | 9344 | 8309 | 26/26 (100.0%) | 2 | 5309 probes (+20), 0/14 diverge | 9 | 3 | none |
-| FindMendelianViolations | picard-rs | oracle-backed | not vendored | not vendored | 12/12 (100.0%) | 2 | not measured | 0 | 0 | none |
-| FixMateInformation | picard-rs | oracle-backed | not vendored | not vendored | 12/12 (100.0%) | 2 | not measured | 0 | 0 | none |
-| FixMisencodedBaseQualityReads | gatk-rs | oracle-backed | 40 suite | 0 suite | 21/21 (100.0%) | 2 | 2155 probes (+25), 0/12 diverge | 5 | 0 | none |
-| FixVcfHeader | gatk-rs | oracle-backed | 26 suite | 0 suite | 21/21 (100.0%) | 2 | not measured | 8 | 0 | none |
-| FlagStat | gatk-rs | oracle-backed | 30 suite | 0 suite | 21/21 (100.0%) | 2 | 2124 probes (+25), 0/12 diverge | 5 | 0 | none |
-| FlagStatSpark | gatk-rs | oracle-backed | 5 | 1 | 19/19 (100.0%) | 2 | 2008 probes (+4), 0/11 diverge | 5 | 1 | none |
-| FlowFeatureMapper | gatk-rs | oracle-backed | 197 suite | 0 suite | 25/25 (100.0%) | 2 | 3066 probes (+11), 0/15 diverge | 2 | 8 | none |
-| FlowPairHMMAlignReadsToHaplotypes | gatk-rs | oracle-backed | 16 suite | 0 suite | 40/40 (100.0%) | 2 | 2646 probes (+0), 0/10 diverge | 4 | 8 | none |
-| FuncotateSegments | gatk-rs | oracle-backed | 11 suite | 0 suite | 25/25 (100.0%) | 2 | 6148 probes (+0), 0/12 diverge | 10 | 7 | none |
-| Funcotator | gatk-rs | oracle-backed | 15 suite | 0 suite | 31/31 (100.0%) | 2 | 5849 probes (+20), 0/24 diverge | 9 | 6 | none |
-| FuncotatorDataSourceDownloader | gatk-rs | oracle-backed | 54 suite | 10 suite | 8/8 (100.0%) | 2 | 1568 probes (+286), 0/4 diverge | 2 | 2 | none |
-| GatherBQSRReports | gatk-rs | oracle-backed | 9 suite | 0 suite | 6/6 (100.0%) | 2 | 1907 probes (+0), 0/3 diverge | 2 | 0 | none |
-| GatherBamFiles | gatk-rs | oracle-backed | 28 suite | 0 suite | 11/11 (100.0%) | 2 | not measured | 4 | 0 | none |
-| GatherNormalArtifactData | gatk-rs | oracle-backed | 11 suite | 0 suite | 6/6 (100.0%) | 2 | 1106 probes (+0), 0/3 diverge | 2 | 0 | none |
-| GatherPileupSummaries | gatk-rs | oracle-backed | 11 suite | 0 suite | 6/6 (100.0%) | 2 | 1199 probes (+2), 0/6 diverge | 5 | 0 | none |
-| GatherTranches | gatk-rs | oracle-backed | 11 suite | 0 suite | 8/8 (100.0%) | 2 | 1113 probes (+2), 0/7 diverge | 4 | 0 | none |
-| GatherVcfs | gatk-rs | oracle-backed | 28 suite | 0 suite | 34/34 (100.0%) | 2 | not measured | 8 | 0 | none |
-| GatherVcfsCloud | gatk-rs | oracle-backed | 36309 suite | 0 suite | 11/11 (100.0%) | 2 | 1047 probes (+2), 0/5 diverge | 2 | 0 | none |
-| GeneExpressionEvaluation | gatk-rs | oracle-backed | 21 suite | 0 suite | 19/19 (100.0%) | 2 | 2777 probes (+4), 0/12 diverge | 4 | 6 | none |
-| GenomicsDBImport | gatk-rs | oracle-backed | 3620 | 3341 | 19/19 (100.0%) | 2 | 2174 probes (+48), 0/9 diverge | 6 | 11 | none |
-| GenotypeConcordance | picard-rs | oracle-backed | not vendored | not vendored | 12/12 (100.0%) | 2 | not measured | 0 | 0 | none |
-| GenotypeGVCFs | gatk-rs | oracle-backed | 19 suite | 0 suite | 39/39 (100.0%) | 2 | 5528 probes (+6), 0/19 diverge | 11 | 0 | none |
-| GermlineCNVCaller | gatk-rs | oracle-backed | 297 suite | 150 suite | 46/46 (100.0%) | 2 | 1062 probes (+0), 0/3 diverge | 2 | 0 | none |
-| GetNormalArtifactData | gatk-rs | oracle-backed | 7 suite | 0 suite | 19/19 (100.0%) | 2 | 2729 probes (+0), 0/6 diverge | 2 | 0 | none |
-| GetPileupSummaries | gatk-rs | oracle-backed | 8 suite | 0 suite | 19/19 (100.0%) | 2 | 3053 probes (+2), 0/10 diverge | 6 | 0 | none |
-| GetSampleName | gatk-rs | oracle-backed | 35 suite | 0 suite | 21/21 (100.0%) | 2 | 1824 probes (+2), 0/9 diverge | 5 | 0 | none |
-| GnarlyGenotyper | gatk-rs | oracle-backed | 47 suite | 0 suite | 28/28 (100.0%) | 2 | 3562 probes (+2), 0/10 diverge | 4 | 5 | none |
-| GroundTruthReadsBuilder | gatk-rs | oracle-backed | 17 suite | 0 suite | 32/32 (100.0%) | 2 | 3122 probes (+3), 0/21 diverge | 5 | 8 | none |
-| GroundTruthScorer | gatk-rs | oracle-backed | 59 suite | 0 suite | 30/30 (100.0%) | 2 | 3704 probes (+0), 0/12 diverge | 6 | 8 | none |
-| GroupedSVCluster | gatk-rs | oracle-backed | 257 suite | 0 suite | 23/23 (100.0%) | 2 | 3860 probes (+0), 0/13 diverge | 9 | 8 | none |
-| GtcToVcf | picard-rs | oracle-backed | not vendored | not vendored | 18/18 (100.0%) | 2 | not measured | 0 | 0 | none |
-| GtfToBed | gatk-rs | oracle-backed | 9 suite | 0 suite | 20/20 (100.0%) | 2 | 2184 probes (+4), 0/10 diverge | 3 | 4 | none |
-| HaplotypeBasedVariantRecaller | gatk-rs | oracle-backed | 7 suite | 0 suite | 48/48 (100.0%) | 2 | 4112 probes (+2), 0/12 diverge | 5 | 3 | none |
-| HaplotypeCaller | gatk-rs | oracle-backed | 587 suite | 50 suite | 50/50 (100.0%) | 2 | 12968 probes (+2), 0/32 diverge | 14 | 0 | mask_identity_hashes, sort_segments_with |
-| HaplotypeCallerSpark | gatk-rs | oracle-backed | 64 | 15 | 49/49 (100.0%) | 2 | 11894 probes (+2), 0/27 diverge | 11 | 15 | none |
-| HtsgetReader | gatk-rs | oracle-backed | 865 | 41 | 12/12 (100.0%) | 2 | 1084 probes (+2), 0/5 diverge | 0 | 0 | none |
-| IdentifyContaminant | picard-rs | oracle-backed | not vendored | not vendored | 13/13 (100.0%) | 2 | not measured | 0 | 0 | none |
-| IlluminaBasecallsToFastq | picard-rs | oracle-backed | not vendored | not vendored | not measured | - | not measured | 0 | 0 | none |
-| IlluminaBasecallsToSam | picard-rs | oracle-backed | not vendored | not vendored | 31/31 (100.0%) | 2 | not measured | 0 | 0 | none |
-| IndexFeatureFile | gatk-rs | oracle-backed | 36278 suite | 0 suite | 8/8 (100.0%) | 2 | 1219 probes (+10), 0/9 diverge | 0 | 0 | none |
-| IntervalListToBed | picard-rs | oracle-backed | not vendored | not vendored | 8/8 (100.0%) | 2 | not measured | 0 | 0 | none |
-| IntervalListTools | picard-rs | oracle-backed | not vendored | not vendored | 34/34 (100.0%) | 2 | not measured | 0 | 0 | none |
-| JointGermlineCNVSegmentation | gatk-rs | oracle-backed | 257 suite | 0 suite | 22/22 (100.0%) | 2 | 4190 probes (+0), 0/10 diverge | 6 | 8 | none |
-| LearnReadOrientationModel | gatk-rs | oracle-backed | 22 suite | 0 suite | 12/12 (100.0%) | 2 | 1836 probes (+2), 0/6 diverge | 2 | 0 | none |
-| LeftAlignAndTrimVariants | gatk-rs | oracle-backed | 128 suite | 0 suite | 22/22 (100.0%) | 2 | 2810 probes (+3), 0/15 diverge | 4 | 0 | none |
-| LeftAlignIndels | gatk-rs | oracle-backed | 40 suite | 0 suite | 19/19 (100.0%) | 2 | 2385 probes (+0), 0/7 diverge | 6 | 0 | none |
-| LiftOverHaplotypeMap | picard-rs | oracle-backed | not vendored | not vendored | 8/8 (100.0%) | 2 | not measured | 0 | 0 | none |
-| LiftOverIntervalList | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | 0 | 0 | none |
-| LiftoverVcf | picard-rs | oracle-backed | not vendored | not vendored | 17/17 (100.0%) | 2 | not measured | 0 | 0 | none |
-| LocalAssembler | gatk-rs | oracle-backed | 30 suite | 0 suite | 21/21 (100.0%) | 2 | 3269 probes (+3), 0/12 diverge | 5 | 1 | none |
-| MTLowHeteroplasmyFilterTool | gatk-rs | oracle-backed | 24 suite | 0 suite | 15/15 (100.0%) | 2 | 2224 probes (+0), 0/10 diverge | 2 | 7 | none |
-| MakeSitesOnlyVcf | gatk-rs | oracle-backed | 20 suite | 0 suite | 16/16 (100.0%) | 2 | not measured | 4 | 0 | none |
-| MakeVcfSampleNameMap | picard-rs | oracle-backed | not vendored | not vendored | 6/6 (100.0%) | 2 | not measured | 0 | 0 | none |
-| MarkDuplicates | picard-rs | oracle-backed | not vendored | not vendored | 47/47 (100.0%) | 2 | not measured | 0 | 0 | none |
-| MarkDuplicatesSpark | gatk-rs | oracle-backed | 368 | 203 | 26/27 (96.3%) | 2 | 3023 probes (+2), 0/12 diverge | 6 | 0 | none |
-| MarkDuplicatesWithMateCigar | picard-rs | oracle-backed | not vendored | not vendored | 30/30 (100.0%) | 2 | not measured | 0 | 0 | none |
-| MarkIlluminaAdapters | picard-rs | oracle-backed | not vendored | not vendored | 28/28 (100.0%) | 2 | not measured | 0 | 0 | none |
-| MeanQualityByCycle | picard-rs | oracle-backed | not vendored | not vendored | 12/12 (100.0%) | 2 | not measured | 0 | 0 | none |
-| MeanQualityByCycleSpark | gatk-rs | oracle-backed | 9 | 2 | 21/21 (100.0%) | 2 | 2162 probes (+4), 0/13 diverge | 4 | 2 | none |
-| MergeAnnotatedRegions | gatk-rs | oracle-backed | 14 suite | 0 suite | 18/18 (100.0%) | 2 | 2040 probes (+0), 0/6 diverge | 5 | 8 | none |
-| MergeAnnotatedRegionsByAnnotation | gatk-rs | oracle-backed | 9 suite | 0 suite | 22/22 (100.0%) | 2 | 1986 probes (+0), 0/7 diverge | 5 | 8 | none |
-| MergeBamAlignment | picard-rs | oracle-backed | not vendored | not vendored | not measured | - | not measured | 0 | 0 | none |
-| MergeMutect2CallsWithMC3 | gatk-rs | oracle-backed | 12 suite | 0 suite | 16/16 (100.0%) | 2 | 1811 probes (+0), 0/6 diverge | 3 | 10 | none |
-| MergeMutectStats | gatk-rs | oracle-backed | 11 suite | 0 suite | 7/7 (100.0%) | 2 | 1126 probes (+2), 0/5 diverge | 3 | 0 | none |
-| MergePedIntoVcf | picard-rs | oracle-backed | not vendored | not vendored | 19/19 (100.0%) | 2 | not measured | 0 | 0 | none |
-| MergeSamFiles | picard-rs | oracle-backed | not vendored | not vendored | 18/18 (100.0%) | 2 | not measured | 0 | 0 | none |
-| MergeVcfs | gatk-rs | oracle-backed | 38 suite | 0 suite | 27/27 (100.0%) | 2 | not measured | 8 | 0 | none |
-| MethylationTypeCaller | gatk-rs | oracle-backed | 74 suite | 0 suite | 21/21 (100.0%) | 2 | 2711 probes (+42), 0/12 diverge | 6 | 0 | none |
-| ModelSegments | gatk-rs | oracle-backed | 21 suite | 0 suite | 19/19 (100.0%) | 2 | 3526 probes (+1), 0/15 diverge | 6 | 0 | none |
-| Mutect2 | gatk-rs | oracle-backed | 617 suite | 76 suite | 40/40 (100.0%) | 2 | 14428 probes (+0), 0/26 diverge | 13 | 0 | mask_identity_hashes, sort_segments_with |
-| NVScoreVariants | gatk-rs | oracle-backed | 1373 suite | 0 suite | 10/10 (100.0%) | 2 | 962 probes (+2), 0/4 diverge | 4 | 0 | none |
-| NonNFastaSize | picard-rs | oracle-backed | not vendored | not vendored | 7/7 (100.0%) | 2 | not measured | 0 | 0 | none |
-| NormalizeFasta | picard-rs | oracle-backed | not vendored | not vendored | 8/8 (100.0%) | 2 | not measured | 0 | 0 | none |
-| NuMTFilterTool | gatk-rs | oracle-backed | 35 suite | 0 suite | 15/15 (100.0%) | 2 | 2183 probes (+0), 0/7 diverge | 2 | 7 | none |
-| ParallelCopyGCSDirectoryIntoHDFSSpark | gatk-rs | oracle-backed | 6 | 0 | 16/16 (100.0%) | 2 | 1522 probes (+3), 0/6 diverge | 1 | 5 | none |
-| PathSeqBuildKmers | gatk-rs | oracle-backed | 122 suite | 0 suite | 8/8 (100.0%) | 2 | 1256 probes (+17), 0/7 diverge | 2 | 1 | none |
-| PathSeqBuildReferenceTaxonomy | gatk-rs | oracle-backed | 161 suite | 0 suite | 9/9 (100.0%) | 2 | 1296 probes (+7), 0/9 diverge | 6 | 0 | none |
-| PathSeqBwaSpark | gatk-rs | oracle-backed | 92 | 32 | 22/22 (100.0%) | 2 | 1512 probes (+0), 0/6 diverge | 5 | 5 | none |
-| PathSeqFilterSpark | gatk-rs | oracle-backed | 188 | 109 | 20/20 (100.0%) | 2 | 2798 probes (+0), 0/9 diverge | 5 | 7 | none |
-| PathSeqPipelineSpark | gatk-rs | oracle-backed | 151 | 103 | 25/25 (100.0%) | 2 | 2830 probes (+2), 0/7 diverge | 6 | 5 | none |
-| PathSeqScoreSpark | gatk-rs | oracle-backed | 110 | 56 | 15/15 (100.0%) | 2 | 2083 probes (+0), 0/7 diverge | 3 | 9 | none |
-| Pileup | gatk-rs | oracle-backed | 9 suite | 0 suite | 18/18 (100.0%) | 2 | 2701 probes (+8), 0/10 diverge | 4 | 0 | none |
-| PileupSpark | gatk-rs | oracle-backed | 11 | 4 | 22/22 (100.0%) | 2 | 2993 probes (+19), 0/16 diverge | 6 | 1 | none |
-| PlotDenoisedCopyRatios | gatk-rs | oracle-backed | 379 | 0 | 11/11 (100.0%) | 2 | 1457 probes (+2), 0/6 diverge | 5 | 0 | none |
-| PlotModeledSegments | gatk-rs | oracle-backed | 338 | 0 | 11/11 (100.0%) | 2 | 1656 probes (+2), 0/8 diverge | 6 | 0 | none |
-| PositionBasedDownsampleSam | picard-rs | oracle-backed | not vendored | not vendored | 12/12 (100.0%) | 2 | not measured | 0 | 0 | none |
-| PostProcessReadsForRSEM | gatk-rs | oracle-backed | 43 suite | 0 suite | 20/20 (100.0%) | 2 | 2146 probes (+24), 0/10 diverge | 2 | 2 | none |
-| PostprocessGermlineCNVCalls | gatk-rs | oracle-backed | 333 suite | 150 suite | 20/20 (100.0%) | 2 | 1748 probes (+0), 0/6 diverge | 3 | 5 | none |
-| PreprocessIntervals | gatk-rs | oracle-backed | 21 suite | 0 suite | 20/20 (100.0%) | 2 | 2009 probes (+15), 0/8 diverge | 4 | 0 | none |
-| PrintBGZFBlockInformation | gatk-rs | oracle-backed | 18 suite | 8 suite | 6/6 (100.0%) | 2 | 1005 probes (+4), 0/6 diverge | 0 | 0 | none |
-| PrintDistantMates | gatk-rs | oracle-backed | 75 suite | 0 suite | 19/19 (100.0%) | 2 | 2221 probes (+0), 0/9 diverge | 4 | 0 | none |
-| PrintFileDiagnostics | gatk-rs | oracle-backed | 9 suite | 0 suite | 6/6 (100.0%) | 2 | 968 probes (+0), 0/4 diverge | 2 | 0 | none |
-| PrintReadCounts | gatk-rs | oracle-backed | 44 suite | 0 suite | 17/17 (100.0%) | 2 | 1940 probes (+0), 0/7 diverge | 2 | 4 | none |
-| PrintReads | gatk-rs | oracle-backed | 36292 suite | 0 suite | 21/21 (100.0%) | 2 | 2140 probes (+25), 0/12 diverge | 5 | 0 | none |
-| PrintReadsHeader | gatk-rs | oracle-backed | 19 suite | 0 suite | 19/19 (100.0%) | 2 | 1810 probes (+0), 0/6 diverge | 4 | 0 | none |
-| PrintReadsSpark | gatk-rs | oracle-backed | 19 | 11 | 23/23 (100.0%) | 2 | 2169 probes (+8), 0/14 diverge | 5 | 1 | none |
-| PrintSVEvidence | gatk-rs | oracle-backed | 27 suite | 0 suite | 17/17 (100.0%) | 2 | 2156 probes (+5), 0/9 diverge | 5 | 7 | none |
-| PrintVariantsSpark | gatk-rs | oracle-backed | 19 | 5 | 23/23 (100.0%) | 2 | 2097 probes (+1), 0/9 diverge | 7 | 2 | none |
-| QualityScoreDistribution | picard-rs | oracle-backed | not vendored | not vendored | 15/15 (100.0%) | 2 | not measured | 0 | 0 | none |
-| QualityScoreDistributionSpark | gatk-rs | oracle-backed | 6 | 2 | 21/21 (100.0%) | 2 | 2120 probes (+2), 0/9 diverge | 4 | 2 | none |
-| RampedHaplotypeCaller | gatk-rs | oracle-backed | 576 suite | 50 suite | 54/54 (100.0%) | 2 | 14390 probes (+52), 0/34 diverge | 16 | 0 | mask_identity_hashes, sort_segments_with |
-| ReadAnonymizer | gatk-rs | oracle-backed | 28 suite | 0 suite | 22/22 (100.0%) | 2 | 2290 probes (+1), 0/9 diverge | 6 | 0 | none |
-| ReadsPipelineSpark | gatk-rs | oracle-backed | 133 | 48 | 53/53 (100.0%) | 2 | 14460 probes (+86), 0/28 diverge | 11 | 26 | none |
-| ReblockGVCF | gatk-rs | oracle-backed | 255 suite | 0 suite | 56/56 (100.0%) | 2 | 4880 probes (+0), 0/17 diverge | 8 | 7 | none |
-| ReferenceBlockConcordance | gatk-rs | oracle-backed | 18 suite | 0 suite | 17/17 (100.0%) | 2 | 1764 probes (+0), 0/5 diverge | 3 | 10 | none |
-| RemoveNearbyIndels | gatk-rs | oracle-backed | 102 suite | 0 suite | 24/24 (100.0%) | 2 | 2303 probes (+0), 0/14 diverge | 2 | 2 | none |
-| RenameSampleInVcf | gatk-rs | oracle-backed | 20 suite | 0 suite | 15/15 (100.0%) | 2 | not measured | 5 | 0 | none |
-| ReorderSam | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | 0 | 0 | none |
-| ReplaceSamHeader | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | 0 | 0 | none |
-| RevertBaseQualityScores | gatk-rs | oracle-backed | 49 suite | 0 suite | 19/19 (100.0%) | 2 | 2187 probes (+0), 0/7 diverge | 4 | 0 | none |
-| RevertOriginalBaseQualitiesAndAddMateCigar | picard-rs | oracle-backed | not vendored | not vendored | 15/15 (100.0%) | 2 | not measured | 0 | 0 | none |
-| RevertSam | picard-rs | oracle-backed | not vendored | not vendored | 21/21 (100.0%) | 2 | not measured | 0 | 0 | none |
-| RevertSamSpark | gatk-rs | oracle-backed | 67 | 21 | 28/28 (100.0%) | 2 | 2632 probes (+8), 0/18 diverge | 4 | 3 | none |
-| SVAnnotate | gatk-rs | oracle-backed | 15 suite | 0 suite | 18/18 (100.0%) | 2 | 2777 probes (+2), 0/9 diverge | 4 | 9 | none |
-| SVCluster | gatk-rs | oracle-backed | 256 suite | 0 suite | 24/24 (100.0%) | 2 | 3563 probes (+0), 0/11 diverge | 5 | 8 | none |
-| SVConcordance | gatk-rs | oracle-backed | 10 suite | 0 suite | 40/40 (100.0%) | 2 | 3011 probes (+3), 0/8 diverge | 6 | 9 | none |
-| SVStratify | gatk-rs | oracle-backed | 286 suite | 0 suite | 16/16 (100.0%) | 2 | 2739 probes (+1), 0/9 diverge | 8 | 8 | none |
-| SamFormatConverter | picard-rs | oracle-backed | not vendored | not vendored | 9/9 (100.0%) | 2 | not measured | 0 | 0 | none |
-| SamToFastq | picard-rs | oracle-backed | not vendored | not vendored | 19/19 (100.0%) | 2 | not measured | 0 | 0 | none |
-| SamToFastqWithTags | picard-rs | oracle-backed | not vendored | not vendored | 18/18 (100.0%) | 2 | not measured | 0 | 0 | none |
-| ScatterIntervalsByNs | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | 0 | 0 | none |
-| ScoreVariantAnnotations | gatk-rs | oracle-backed | 210 suite | 51 suite | 27/27 (100.0%) | 2 | 2639 probes (+2), 0/14 diverge | 6 | 7 | mask_hdf5_modification_times |
-| SelectVariants | gatk-rs | oracle-backed | 36903 suite | 0 suite | 51/51 (100.0%) | 2 | 2736 probes (+5), 0/14 diverge | 7 | 0 | none |
-| SetNmAndUqTags | gatk-rs | oracle-backed | 10 suite | 0 suite | 16/16 (100.0%) | 2 | not measured | 7 | 0 | none |
-| SetNmMdAndUqTags | gatk-rs | oracle-backed | 10 suite | 0 suite | 16/16 (100.0%) | 2 | not measured | 7 | 0 | none |
-| ShiftFasta | gatk-rs | oracle-backed | 37 suite | 0 suite | 21/21 (100.0%) | 2 | 1855 probes (+2), 0/9 diverge | 0 | 2 | none |
-| SimpleMarkDuplicatesWithMateCigar | picard-rs | oracle-backed | not vendored | not vendored | 35/35 (100.0%) | 2 | not measured | 0 | 0 | none |
-| SiteDepthtoBAF | gatk-rs | oracle-backed | 30 suite | 0 suite | 18/18 (100.0%) | 2 | 2082 probes (+0), 0/7 diverge | 5 | 9 | none |
-| SortGff | picard-rs | oracle-backed | not vendored | not vendored | 14/14 (100.0%) | 2 | not measured | 0 | 0 | none |
-| SortSam | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | 0 | 0 | none |
-| SortSamSpark | gatk-rs | oracle-backed | 21 | 10 | 23/23 (100.0%) | 2 | 2176 probes (+11), 0/13 diverge | 5 | 1 | none |
-| SortVcf | gatk-rs | oracle-backed | 28 suite | 0 suite | 16/16 (100.0%) | 2 | not measured | 6 | 0 | none |
-| SplitCRAM | gatk-rs | oracle-backed | 31 suite | 0 suite | 11/11 (100.0%) | 2 | 983 probes (+2), 0/7 diverge | 2 | 0 | none |
-| SplitIntervals | gatk-rs | oracle-backed | 78 suite | 0 suite | 25/25 (100.0%) | 2 | 1923 probes (+6), 0/12 diverge | 4 | 0 | none |
-| SplitNCigarReads | gatk-rs | oracle-backed | 114 suite | 0 suite | 21/21 (100.0%) | 2 | 2769 probes (+4), 0/11 diverge | 6 | 0 | none |
-| SplitReads | gatk-rs | oracle-backed | 77 suite | 0 suite | 20/20 (100.0%) | 2 | 2173 probes (+3), 0/9 diverge | 4 | 0 | none |
-| SplitSamByLibrary | picard-rs | oracle-backed | not vendored | not vendored | 9/9 (100.0%) | 2 | not measured | 0 | 0 | none |
-| SplitSamByNumberOfReads | picard-rs | oracle-backed | not vendored | not vendored | 13/13 (100.0%) | 2 | not measured | 0 | 0 | none |
-| SplitVcfs | gatk-rs | oracle-backed | 22 suite | 0 suite | 22/26 (84.6%) | 2 | not measured | 10 | 0 | none |
-| StructuralVariantDiscoverer | gatk-rs | oracle-backed | 3 suite | 0 suite | 23/23 (100.0%) | 2 | 3778 probes (+0), 0/14 diverge | 9 | 5 | none |
-| StructuralVariationDiscoveryPipelineSpark | gatk-rs | oracle-backed | 1037 | 733 | 27/27 (100.0%) | 2 | 7002 probes (+3), 0/19 diverge | 11 | 2 | none |
-| SvDiscoverFromLocalAssemblyContigAlignmentsSpark | gatk-rs | oracle-backed | 161 | 88 | 17/17 (100.0%) | 2 | 5831 probes (+5), 0/9 diverge | 6 | 5 | none |
-| TagGermlineEvents | gatk-rs | oracle-backed | 15 suite | 0 suite | 17/17 (100.0%) | 2 | 2085 probes (+5), 0/8 diverge | 6 | 8 | none |
-| TrainVariantAnnotationsModel | gatk-rs | oracle-backed | 131 suite | 10 suite | 11/11 (100.0%) | 2 | 1224 probes (+1), 0/10 diverge | 5 | 0 | mask_hdf5_modification_times |
-| TransferReadTags | gatk-rs | oracle-backed | 65 suite | 0 suite | 19/19 (100.0%) | 2 | 1947 probes (+2), 0/10 diverge | 3 | 1 | none |
-| UmiAwareMarkDuplicatesWithMateCigar | picard-rs | oracle-backed | not vendored | not vendored | 26/26 (100.0%) | 2 | not measured | 0 | 0 | none |
-| UnmarkDuplicates | gatk-rs | oracle-backed | 49 suite | 0 suite | 19/19 (100.0%) | 2 | 2171 probes (+0), 0/8 diverge | 4 | 0 | none |
-| UpdateVCFSequenceDictionary | gatk-rs | oracle-backed | 71 suite | 0 suite | 24/24 (100.0%) | 2 | 2247 probes (+0), 0/9 diverge | 4 | 3 | none |
-| UpdateVcfSequenceDictionary | gatk-rs | oracle-backed | 24 suite | 0 suite | 18/18 (100.0%) | 2 | not measured | 7 | 0 | none |
-| VCFComparator | gatk-rs | oracle-backed | 279 suite | 0 suite | 40/40 (100.0%) | 2 | 3370 probes (+6), 0/17 diverge | 0 | 13 | none |
-| ValidateBasicSomaticShortMutations | gatk-rs | oracle-backed | 171 suite | 0 suite | 22/22 (100.0%) | 2 | 3108 probes (+3), 0/11 diverge | 3 | 0 | none |
-| ValidateSamFile | picard-rs | oracle-backed | not vendored | not vendored | 15/15 (100.0%) | 2 | not measured | 0 | 0 | none |
-| ValidateVariants | gatk-rs | oracle-backed | 25 suite | 0 suite | 40/40 (100.0%) | 2 | 2618 probes (+12), 0/15 diverge | 4 | 2 | none |
-| VariantAnnotator | gatk-rs | oracle-backed | 13 suite | 0 suite | 83/83 (100.0%) | 2 | 5219 probes (+4), 0/21 diverge | 8 | 13 | none |
-| VariantEval | gatk-rs | oracle-backed | 258 suite | 0 suite | 68/68 (100.0%) | 2 | 4051 probes (+2), 0/33 diverge | 7 | 6 | none |
-| VariantFiltration | gatk-rs | oracle-backed | 227 suite | 0 suite | 24/24 (100.0%) | 2 | 2470 probes (+0), 0/9 diverge | 3 | 2 | none |
-| VariantRecalibrator | gatk-rs | oracle-backed | 270 suite | 0 suite | 26/26 (100.0%) | 2 | 4076 probes (+2), 0/14 diverge | 5 | 3 | none |
-| VariantsToTable | gatk-rs | oracle-backed | 75 suite | 0 suite | 23/23 (100.0%) | 2 | 2355 probes (+5), 0/12 diverge | 2 | 2 | none |
-| VcfFormatConverter | gatk-rs | oracle-backed | 13 suite | 0 suite | 17/17 (100.0%) | 2 | not measured | 6 | 0 | none |
-| VcfToAdpc | picard-rs | oracle-backed | not vendored | not vendored | 15/15 (100.0%) | 2 | not measured | 0 | 0 | none |
-| VcfToIntervalList | gatk-rs | oracle-backed | 12 suite | 0 suite | 12/12 (100.0%) | 2 | not measured | 4 | 0 | none |
-| ViewSam | picard-rs | oracle-backed | not vendored | not vendored | 14/14 (100.0%) | 2 | not measured | 0 | 0 | none |
+**Quarantined** lists the fields a suite's comparison sets aside that nothing below accounts for. A **limit** is one the reference itself does not hold still, or a decision that keeps it, written down with its proof under [Known limits](#known-limits), whose verdict says what is claimed; where a field the tool writes is set aside, the ROADMAP calls the tool bio-identical.
+
+**100%** is ROADMAP.md's "What 100% repro means": `yes`, or the criteria not met yet. `tests` is the reference's integration tests replayed on both sides, `t=2` and `t=3` the covering arrays (t=3 on the critical path only), `held-out` an argument no array varies, `fuzzer` the differential fuzzer, and `quarantine` a field set aside. A criterion nothing has measured is not met.
+
+**0 of 312 tools are at 100%.**
+
+| tool | port | state | records | files | argument rows | t | fuzzer branches | inputs | held-out arguments | quarantined | 100% |
+|---|---|---|---:|---:|---:|---:|---|---:|---:|---|---|
+| ASEReadCounter | gatk-rs | oracle-backed | 10 suite | 0 suite | 20/20 (100.0%) | 2 | 2762 probes (+5), 0/13 diverge | 4 | 3 | none | tests, held-out |
+| AccumulateQualityYieldMetrics | picard-rs | oracle-backed | not vendored | not vendored | 6/6 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| AccumulateVariantCallingMetrics | picard-rs | oracle-backed | not vendored | not vendored | 15/15 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| AddCommentsToBam | gatk-rs | oracle-backed | 21 suite | 0 suite | 14/14 (100.0%) | 2 | not measured | 5 | 0 | none | tests, fuzzer |
+| AddFlowBaseQuality | gatk-rs | oracle-backed | 121 suite | 0 suite | 24/24 (100.0%) | 2 | 2528 probes (+1), 0/10 diverge | 2 | 3 | none | tests, held-out |
+| AddFlowSNVQuality | gatk-rs | oracle-backed | 319 suite | 0 suite | 26/26 (100.0%) | 2 | 2631 probes (+1), 0/11 diverge | 2 | 5 | none | tests, held-out |
+| AddOATag | picard-rs | oracle-backed | not vendored | not vendored | 9/9 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| AddOrReplaceReadGroups | picard-rs | oracle-backed | not vendored | not vendored | 21/21 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| AddOriginalAlignmentTags | gatk-rs | oracle-backed | 16 suite | 0 suite | 18/18 (100.0%) | 2 | 2280 probes (+32), 0/10 diverge | 4 | 0 | none | tests |
+| AlleleFrequencyQC | gatk-rs | oracle-backed | 408 suite | 0 suite | 26/26 (100.0%) | 2 | 3654 probes (+0), 0/14 diverge | 10 | 4 | none | tests, held-out |
+| AnalyzeCovariates | gatk-rs | oracle-backed | 15 suite | 0 suite | 11/11 (100.0%) | 2 | 1760 probes (+1), 0/7 diverge | 2 | 1 | none | tests, held-out |
+| AnalyzeSaturationMutagenesis | gatk-rs | oracle-backed | 30 suite | 0 suite | 21/21 (100.0%) | 2 | 3013 probes (+10), 0/13 diverge | 6 | 1 | none; limit [asm-rejected-reads](#asm-rejected-reads) | tests, held-out |
+| AnnotateIntervals | gatk-rs | oracle-backed | 8 suite | 0 suite | 19/19 (100.0%) | 2 | 2268 probes (+54), 0/11 diverge | 4 | 0 | none | tests |
+| AnnotateVcfWithBamDepth | gatk-rs | oracle-backed | 54 suite | 0 suite | 23/23 (100.0%) | 2 | 2535 probes (+5), 0/11 diverge | 6 | 0 | none | tests |
+| AnnotateVcfWithExpectedAlleleFraction | gatk-rs | oracle-backed | 30 suite | 0 suite | 23/23 (100.0%) | 2 | 2436 probes (+2), 0/13 diverge | 4 | 2 | none | tests, held-out |
+| ApplyBQSR | gatk-rs | oracle-backed | 36306 suite | 0 suite | 21/21 (100.0%) | 2 | 3123 probes (+8), 0/12 diverge | 6 | 0 | none | tests, t=3 |
+| ApplyBQSRSpark | gatk-rs | oracle-backed | 5 | 3 | 20/20 (100.0%) | 2 | 3051 probes (+7), 0/12 diverge | 6 | 1 | none | tests, held-out |
+| ApplyVQSR | gatk-rs | oracle-backed | 395 suite | 0 suite | 25/25 (100.0%) | 2 | 2638 probes (+13), 0/17 diverge | 7 | 4 | none | tests, held-out, t=3 |
+| BQSRPipelineSpark | gatk-rs | oracle-backed | 5 | 3 | 23/23 (100.0%) | 2 | 4150 probes (+0), 0/14 diverge | 8 | 1 | none | tests, held-out |
+| BaitDesigner | picard-rs | oracle-backed | not vendored | not vendored | 18/18 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| BamIndexStats | picard-rs | oracle-backed | not vendored | not vendored | 9/9 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| BamToBfq | picard-rs | oracle-backed | not vendored | not vendored | 17/17 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| BaseRecalibrator | gatk-rs | oracle-backed | 12 suite | 0 suite | 21/21 (100.0%) | 2 | 3759 probes (+28), 0/12 diverge | 8 | 0 | none | tests, t=3 |
+| BaseRecalibratorSpark | gatk-rs | oracle-backed | 6 | 1 | 22/22 (100.0%) | 2 | 3906 probes (+2), 0/13 diverge | 8 | 1 | none | tests, held-out |
+| BedToIntervalList | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| BpmToNormalizationManifestCsv | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| BuildBamIndex | gatk-rs | oracle-backed | 16 suite | 0 suite | 18/18 (100.0%) | 2 | not measured | 7 | 0 | none | tests, fuzzer |
+| BwaAndMarkDuplicatesPipelineSpark | gatk-rs | oracle-backed | 30 | 12 | 19/19 (100.0%) | 2 | 496 probes (+0), 0/4 diverge | 4 | 2 | none | tests, held-out |
+| BwaMemIndexImageCreator | gatk-rs | oracle-backed | 37 suite | 0 suite | 15/15 (100.0%) | 2 | 1038 probes (+2), 0/8 diverge | 5 | 0 | none; limit [bwa-index-pointers](#bwa-index-pointers) | tests |
+| BwaSpark | gatk-rs | oracle-backed | 93 | 37 | 15/15 (100.0%) | 2 | 2200 probes (+2), 0/8 diverge | 5 | 2 | none | tests, held-out |
+| CRAMIssue8768Detector | gatk-rs | oracle-backed | 54 suite | 0 suite | 11/11 (100.0%) | 2 | 1201 probes (+0), 0/7 diverge | 5 | 0 | none | tests |
+| CalcMetadataSpark | gatk-rs | oracle-backed | 60 | 15 | 21/21 (100.0%) | 2 | 2107 probes (+1), 0/11 diverge | 3 | 3 | none | tests, held-out |
+| CalculateAverageCombinedAnnotations | gatk-rs | oracle-backed | 11 suite | 0 suite | 16/16 (100.0%) | 2 | 1960 probes (+2), 0/9 diverge | 4 | 4 | none | tests, held-out |
+| CalculateContamination | gatk-rs | oracle-backed | 42 suite | 0 suite | 8/8 (100.0%) | 2 | 1304 probes (+5), 0/6 diverge | 2 | 0 | none | tests |
+| CalculateFingerprintMetrics | picard-rs | oracle-backed | not vendored | not vendored | 19/19 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CalculateGenotypePosteriors | gatk-rs | oracle-backed | 38 suite | 0 suite | 23/23 (100.0%) | 2 | 2930 probes (+7), 0/12 diverge | 8 | 0 | none | tests |
+| CalculateMixingFractions | gatk-rs | oracle-backed | 11 suite | 0 suite | 23/23 (100.0%) | 2 | 2699 probes (+4), 0/10 diverge | 6 | 0 | none | tests |
+| CalculateReadGroupChecksum | picard-rs | oracle-backed | not vendored | not vendored | 6/6 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CalibrateDragstrModel | gatk-rs | oracle-backed | 132 suite | 0 suite | 20/20 (100.0%) | 2 | 2662 probes (+0), 0/8 diverge | 5 | 4 | none | tests, held-out |
+| CallCopyRatioSegments | gatk-rs | oracle-backed | 14 suite | 0 suite | 8/8 (100.0%) | 2 | 1508 probes (+17), 0/7 diverge | 1 | 0 | none | tests |
+| CallableLoci | gatk-rs | oracle-backed | 23 suite | 0 suite | 18/18 (100.0%) | 2 | 2776 probes (+0), 0/11 diverge | 4 | 0 | none | tests |
+| CheckDuplicateMarking | picard-rs | oracle-backed | not vendored | not vendored | 13/13 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CheckFingerprint | picard-rs | oracle-backed | not vendored | not vendored | 19/19 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CheckIlluminaDirectory | picard-rs | oracle-backed | not vendored | not vendored | 17/17 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CheckPileup | gatk-rs | oracle-backed | 33 suite | 0 suite | 21/21 (100.0%) | 2 | 3151 probes (+33), 0/13 diverge | 6 | 0 | none | tests |
+| CheckReferenceCompatibility | gatk-rs | oracle-backed | 25 suite | 0 suite | 20/20 (100.0%) | 2 | 2065 probes (+18), 0/10 diverge | 4 | 2 | none | tests, held-out |
+| CheckTerminatorBlock | gatk-rs | oracle-backed | 27 suite | 0 suite | 12/12 (100.0%) | 2 | not measured | 5 | 0 | none | tests, fuzzer |
+| CleanSam | picard-rs | oracle-backed | not vendored | not vendored | 9/9 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| ClipReads | gatk-rs | oracle-backed | 170 suite | 0 suite | 24/24 (100.0%) | 2 | 2506 probes (+2), 0/13 diverge | 5 | 0 | none | tests |
+| ClusterCrosscheckMetrics | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CollectAlignmentSummaryMetrics | picard-rs | oracle-backed | not vendored | not vendored | 20/20 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CollectAllelicCounts | gatk-rs | oracle-backed | 6 suite | 0 suite | 19/19 (100.0%) | 2 | 3007 probes (+2), 0/11 diverge | 6 | 0 | none | tests |
+| CollectAllelicCountsSpark | gatk-rs | oracle-backed | 72 | 11 | 19/19 (100.0%) | 2 | 3287 probes (+2), 0/9 diverge | 6 | 1 | none | tests, held-out |
+| CollectArraysVariantCallingMetrics | picard-rs | oracle-backed | not vendored | not vendored | 11/11 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CollectBaseDistributionByCycle | picard-rs | oracle-backed | not vendored | not vendored | 12/12 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CollectBaseDistributionByCycleSpark | gatk-rs | oracle-backed | 6 | 2 | 21/21 (100.0%) | 2 | 2145 probes (+4), 0/13 diverge | 4 | 2 | none | tests, held-out |
+| CollectDuplicateMetrics | picard-rs | oracle-backed | not vendored | not vendored | 9/9 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CollectF1R2Counts | gatk-rs | oracle-backed | 24 suite | 12 suite | 17/17 (100.0%) | 2 | 3118 probes (+5), 0/9 diverge | 3 | 2 | none | tests, held-out |
+| CollectGcBiasMetrics | picard-rs | oracle-backed | not vendored | not vendored | 27/27 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CollectHiSeqXPfFailMetrics | picard-rs | oracle-backed | not vendored | not vendored | 12/12 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CollectHsMetrics | picard-rs | oracle-backed | not vendored | not vendored | 17/17 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CollectIlluminaBasecallingMetrics | picard-rs | oracle-backed | not vendored | not vendored | 14/14 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CollectIlluminaLaneMetrics | picard-rs | oracle-backed | not vendored | not vendored | 14/14 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CollectIndependentReplicateMetrics | picard-rs | oracle-backed | not vendored | not vendored | 14/14 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CollectInsertSizeMetrics | picard-rs | oracle-backed | not vendored | not vendored | 22/22 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CollectInsertSizeMetricsSpark | gatk-rs | oracle-backed | 53 | 11 | 21/21 (100.0%) | 2 | 2286 probes (+3), 0/9 diverge | 4 | 2 | none | tests, held-out |
+| CollectJumpingLibraryMetrics | picard-rs | oracle-backed | not vendored | not vendored | 15/15 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CollectMultipleMetrics | picard-rs | oracle-backed | not vendored | not vendored | 16/16 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CollectMultipleMetricsSpark | gatk-rs | oracle-backed | 58 | 18 | 23/23 (100.0%) | 2 | 2268 probes (+26), 0/10 diverge | 4 | 2 | none | tests, held-out |
+| CollectOxoGMetrics | picard-rs | oracle-backed | not vendored | not vendored | 18/18 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CollectQualityYieldMetrics | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CollectQualityYieldMetricsFlow | picard-rs | oracle-backed | not vendored | not vendored | 12/12 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CollectQualityYieldMetricsSNVQ | picard-rs | oracle-backed | not vendored | not vendored | 12/12 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CollectQualityYieldMetricsSpark | gatk-rs | oracle-backed | 6 | 2 | 22/22 (100.0%) | 2 | 2128 probes (+1), 0/12 diverge | 4 | 1 | none | tests, held-out |
+| CollectRawWgsMetrics | picard-rs | oracle-backed | not vendored | not vendored | 22/22 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CollectReadCounts | gatk-rs | oracle-backed | 6 suite | 0 suite | 18/18 (100.0%) | 2 | 2546 probes (+59), 0/10 diverge | 6 | 0 | none | tests |
+| CollectRnaSeqMetrics | picard-rs | oracle-backed | not vendored | not vendored | 27/27 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CollectRrbsMetrics | picard-rs | oracle-backed | not vendored | not vendored | 19/19 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CollectSVEvidence | gatk-rs | oracle-backed | 19 suite | 0 suite | 20/20 (100.0%) | 2 | 2396 probes (+3), 0/8 diverge | 5 | 2 | none | tests, held-out |
+| CollectSamErrorMetrics | picard-rs | oracle-backed | not vendored | not vendored | 28/28 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CollectSequencingArtifactMetrics | picard-rs | oracle-backed | not vendored | not vendored | 19/19 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CollectTargetedPcrMetrics | picard-rs | oracle-backed | not vendored | not vendored | 18/18 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CollectUmiPrevalenceMetrics | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CollectVariantCallingMetrics | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CollectWgsMetrics | picard-rs | oracle-backed | not vendored | not vendored | 22/22 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CollectWgsMetricsWithNonZeroCoverage | picard-rs | oracle-backed | not vendored | not vendored | 23/23 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CombineGVCFs | gatk-rs | oracle-backed | 255 suite | 0 suite | 26/26 (100.0%) | 2 | 4141 probes (+2), 0/12 diverge | 8 | 3 | none | tests, held-out |
+| CombineGenotypingArrayVcfs | picard-rs | oracle-backed | not vendored | not vendored | 15/15 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CombineSegmentBreakpoints | gatk-rs | oracle-backed | 12 suite | 0 suite | 18/18 (100.0%) | 2 | 2260 probes (+0), 0/6 diverge | 5 | 5 | none | tests, held-out |
+| CompareBaseQualities | gatk-rs | oracle-backed | 31 suite | 0 suite | 11/11 (100.0%) | 2 | 1102 probes (+2), 0/4 diverge | 0 | 0 | none | tests |
+| CompareDuplicatesSpark | gatk-rs | oracle-backed | 48 | 6 | 22/22 (100.0%) | 2 | 2335 probes (+2), 0/12 diverge | 4 | 2 | none | tests, held-out |
+| CompareGtcFiles | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CompareIntervalLists | gatk-rs | oracle-backed | 14 suite | 0 suite | 7/7 (100.0%) | 2 | 1182 probes (+6), 0/6 diverge | 0 | 0 | none | tests |
+| CompareMetrics | picard-rs | oracle-backed | not vendored | not vendored | 32/32 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CompareReferences | gatk-rs | oracle-backed | 34 suite | 0 suite | 20/20 (100.0%) | 2 | 1991 probes (+2), 0/10 diverge | 2 | 4 | none | tests, held-out |
+| CompareSAMs | picard-rs | oracle-backed | not vendored | not vendored | 11/11 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| ComposeSTRTableFile | gatk-rs | oracle-backed | 12 suite | 0 suite | 22/22 (100.0%) | 2 | 2071 probes (+0), 0/5 diverge | 3 | 5 | none | tests, held-out |
+| Concordance | gatk-rs | oracle-backed | 84 suite | 0 suite | 16/16 (100.0%) | 2 | 2516 probes (+17), 0/7 diverge | 4 | 0 | none | tests |
+| CondenseDepthEvidence | gatk-rs | oracle-backed | 18 suite | 0 suite | 18/18 (100.0%) | 2 | 2047 probes (+35), 0/9 diverge | 2 | 4 | none | tests, held-out |
+| ConvertCountsToDepthFile | gatk-rs | oracle-backed | 55 suite | 0 suite | 21/21 (100.0%) | 2 | not measured | 2 | 4 | none | tests, held-out, fuzzer |
+| ConvertHaplotypeDatabaseToVcf | picard-rs | oracle-backed | not vendored | not vendored | 12/12 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| ConvertHeaderlessHadoopBamShardToBam | gatk-rs | oracle-backed | 21 suite | 0 suite | 12/12 (100.0%) | 2 | 985 probes (+2), 0/6 diverge | 5 | 0 | none | tests |
+| ConvertSequencingArtifactToOxoG | picard-rs | oracle-backed | not vendored | not vendored | 13/13 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CountBases | gatk-rs | oracle-backed | 50 suite | 0 suite | 21/21 (100.0%) | 2 | 2111 probes (+25), 0/12 diverge | 5 | 0 | none | tests |
+| CountBasesInReference | gatk-rs | oracle-backed | 191 suite | 0 suite | 19/19 (100.0%) | 2 | 2046 probes (+0), 0/6 diverge | 4 | 0 | none | tests |
+| CountBasesSpark | gatk-rs | oracle-backed | 6 | 0 | 19/19 (100.0%) | 2 | 1989 probes (+4), 0/11 diverge | 5 | 1 | none | tests, held-out |
+| CountFalsePositives | gatk-rs | oracle-backed | 14 suite | 0 suite | 24/24 (100.0%) | 2 | 2273 probes (+30), 0/7 diverge | 2 | 2 | none | tests, held-out |
+| CountReads | gatk-rs | oracle-backed | 36418 suite | 6 suite | 21/21 (100.0%) | 2 | 2110 probes (+25), 0/12 diverge | 5 | 0 | none | tests |
+| CountReadsSpark | gatk-rs | oracle-backed | 9 | 1 | 19/19 (100.0%) | 2 | 2017 probes (+4), 0/11 diverge | 5 | 1 | none | tests, held-out |
+| CountVariants | gatk-rs | oracle-backed | 36417 suite | 12 suite | 23/23 (100.0%) | 2 | 2356 probes (+4), 0/10 diverge | 4 | 0 | none | tests |
+| CountVariantsSpark | gatk-rs | oracle-backed | 7 | 0 | 19/19 (100.0%) | 2 | 1682 probes (+8), 0/11 diverge | 7 | 1 | none | tests, held-out |
+| CpxVariantReInterpreterSpark | gatk-rs | oracle-backed | 81 | 24 | 19/19 (100.0%) | 2 | 3828 probes (+5), 0/12 diverge | 8 | 2 | none | tests, held-out |
+| CreateBafRegressMetricsFile | picard-rs | oracle-backed | not vendored | not vendored | 9/9 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CreateExtendedIlluminaManifest | picard-rs | oracle-backed | not vendored | not vendored | 13/13 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CreateHadoopBamSplittingIndex | gatk-rs | oracle-backed | 43 suite | 0 suite | 11/11 (100.0%) | 2 | 1012 probes (+10), 0/7 diverge | 3 | 0 | none | tests |
+| CreateReadCountPanelOfNormals | gatk-rs | oracle-backed | 445 suite | 0 suite | 25/25 (100.0%) | 2 | 2161 probes (+22), 0/10 diverge | 6 | 0 | none; limit [panel-of-normals-rank](#panel-of-normals-rank) | tests |
+| CreateSequenceDictionary | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CreateSomaticPanelOfNormals | gatk-rs | oracle-backed | 29 suite | 0 suite | 21/21 (100.0%) | 2 | 2345 probes (+4), 0/8 diverge | 3 | 5 | none | tests, held-out |
+| CreateVerifyIDIntensityContaminationMetricsFile | picard-rs | oracle-backed | not vendored | not vendored | 9/9 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CrosscheckFingerprints | picard-rs | oracle-backed | not vendored | not vendored | 24/24 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| CrosscheckReadGroupFingerprints | picard-rs | oracle-backed | not vendored | not vendored | 20/20 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| DenoiseReadCounts | gatk-rs | oracle-backed | 13 suite | 0 suite | 6/6 (100.0%) | 2 | 1458 probes (+0), 0/3 diverge | 8 | 0 | none | tests |
+| DepthOfCoverage | gatk-rs | oracle-backed | 60 suite | 0 suite | 20/20 (100.0%) | 2 | 3023 probes (+74), 0/14 diverge | 2 | 1 | none | tests, held-out |
+| DetermineGermlineContigPloidy | gatk-rs | oracle-backed | 306 suite | 150 suite | 18/18 (100.0%) | 2 | 1046 probes (+2), 0/4 diverge | 4 | 0 | none | tests |
+| DiscoverVariantsFromContigAlignmentsSAMSpark | gatk-rs | oracle-backed | 96 | 12 | 19/19 (100.0%) | 2 | 3995 probes (+6), 0/12 diverge | 5 | 2 | none | tests, held-out |
+| DownsampleByDuplicateSet | gatk-rs | oracle-backed | 23 suite | 0 suite | 18/18 (100.0%) | 2 | 1955 probes (+0), 0/9 diverge | 2 | 3 | none | tests, held-out |
+| DownsampleSam | picard-rs | oracle-backed | not vendored | not vendored | 13/13 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| DumpTabixIndex | gatk-rs | oracle-backed | 11 suite | 0 suite | 7/7 (100.0%) | 2 | 1015 probes (+2), 0/5 diverge | 3 | 0 | none | tests |
+| EstimateLibraryComplexity | picard-rs | oracle-backed | not vendored | not vendored | 14/14 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| EvaluateInfoFieldConcordance | gatk-rs | oracle-backed | 13 suite | 0 suite | 21/21 (100.0%) | 2 | 2234 probes (+5), 0/10 diverge | 3 | 2 | none | tests, held-out |
+| ExampleMultiFeatureWalker | gatk-rs | oracle-backed | 36 suite | 0 suite | 16/16 (100.0%) | 2 | 2034 probes (+0), 0/7 diverge | 5 | 4 | none | tests, held-out |
+| ExtractFingerprint | picard-rs | oracle-backed | not vendored | not vendored | 15/15 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| ExtractIlluminaBarcodes | picard-rs | oracle-backed | not vendored | not vendored | 30/30 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| ExtractOriginalAlignmentRecordsByNameSpark | gatk-rs | oracle-backed | 13 | 6 | 22/22 (100.0%) | 2 | 1989 probes (+7), 0/11 diverge | 6 | 1 | none | tests, held-out |
+| ExtractSVEvidenceSpark | gatk-rs | oracle-backed | 69 | 36 | 24/24 (100.0%) | 2 | 2970 probes (+0), 0/11 diverge | 5 | 3 | none | tests, held-out |
+| ExtractSequences | picard-rs | oracle-backed | not vendored | not vendored | 7/7 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| ExtractVariantAnnotations | gatk-rs | oracle-backed | 178 suite | 0 suite | 29/29 (100.0%) | 2 | 2998 probes (+1), 0/12 diverge | 3 | 3 | none | tests, held-out |
+| FastaAlternateReferenceMaker | gatk-rs | oracle-backed | 13 suite | 0 suite | 21/21 (100.0%) | 2 | 2488 probes (+2), 0/12 diverge | 7 | 0 | none | tests |
+| FastaReferenceMaker | gatk-rs | oracle-backed | 28 suite | 0 suite | 21/21 (100.0%) | 2 | 2069 probes (+2), 0/11 diverge | 4 | 0 | none | tests |
+| FastqToSam | picard-rs | oracle-backed | not vendored | not vendored | 21/21 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| FifoBuffer | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| FilterAlignmentArtifacts | gatk-rs | oracle-backed | 271 suite | 0 suite | 21/21 (100.0%) | 2 | 4865 probes (+2), 0/7 diverge | 6 | 2 | none | tests, held-out |
+| FilterFuncotations | gatk-rs | oracle-backed | 10 suite | 0 suite | 16/16 (100.0%) | 2 | 2477 probes (+0), 0/6 diverge | 2 | 6 | none | tests, held-out |
+| FilterIntervals | gatk-rs | oracle-backed | 11 suite | 0 suite | 11/11 (100.0%) | 2 | 2309 probes (+3), 0/7 diverge | 5 | 1 | none | tests, held-out |
+| FilterMutectCalls | gatk-rs | oracle-backed | 320 suite | 0 suite | 24/24 (100.0%) | 2 | 3736 probes (+5), 0/13 diverge | 12 | 0 | none | tests, t=3 |
+| FilterSamReads | picard-rs | oracle-backed | not vendored | not vendored | 26/26 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| FilterVariantTranches | gatk-rs | oracle-backed | 60 suite | 0 suite | 15/15 (100.0%) | 2 | 2161 probes (+5), 0/10 diverge | 4 | 4 | none | tests, held-out |
+| FilterVcf | gatk-rs | oracle-backed | 20 suite | 0 suite | 20/20 (100.0%) | 2 | not measured | 8 | 0 | none | tests, fuzzer |
+| FindBadGenomicKmersSpark | gatk-rs | oracle-backed | 63 | 12 | 21/21 (100.0%) | 2 | 2120 probes (+4), 0/12 diverge | 4 | 2 | none | tests, held-out |
+| FindBreakpointEvidenceSpark | gatk-rs | oracle-backed | 9344 | 8309 | 26/26 (100.0%) | 2 | 5309 probes (+20), 0/14 diverge | 9 | 3 | none | tests, held-out |
+| FindMendelianViolations | picard-rs | oracle-backed | not vendored | not vendored | 12/12 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| FixMateInformation | picard-rs | oracle-backed | not vendored | not vendored | 12/12 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| FixMisencodedBaseQualityReads | gatk-rs | oracle-backed | 40 suite | 0 suite | 21/21 (100.0%) | 2 | 2155 probes (+25), 0/12 diverge | 5 | 0 | none | tests |
+| FixVcfHeader | gatk-rs | oracle-backed | 26 suite | 0 suite | 21/21 (100.0%) | 2 | not measured | 8 | 0 | none | tests, fuzzer |
+| FlagStat | gatk-rs | oracle-backed | 30 suite | 0 suite | 21/21 (100.0%) | 2 | 2124 probes (+25), 0/12 diverge | 5 | 0 | none | tests |
+| FlagStatSpark | gatk-rs | oracle-backed | 5 | 1 | 19/19 (100.0%) | 2 | 2008 probes (+4), 0/11 diverge | 5 | 1 | none | tests, held-out |
+| FlowFeatureMapper | gatk-rs | oracle-backed | 197 suite | 0 suite | 25/25 (100.0%) | 2 | 3066 probes (+11), 0/15 diverge | 2 | 5 | none | tests, held-out |
+| FlowPairHMMAlignReadsToHaplotypes | gatk-rs | oracle-backed | 16 suite | 0 suite | 40/40 (100.0%) | 2 | 2646 probes (+0), 0/10 diverge | 6 | 3 | none | tests, held-out |
+| FuncotateSegments | gatk-rs | oracle-backed | 11 suite | 0 suite | 25/25 (100.0%) | 2 | 6148 probes (+0), 0/12 diverge | 10 | 4 | none | tests, held-out |
+| Funcotator | gatk-rs | oracle-backed | 15 suite | 0 suite | 31/31 (100.0%) | 2 | 5849 probes (+20), 0/24 diverge | 9 | 3 | none | tests, held-out |
+| FuncotatorDataSourceDownloader | gatk-rs | oracle-backed | 54 suite | 10 suite | 8/8 (100.0%) | 2 | 1568 probes (+286), 0/4 diverge | 2 | 2 | none | tests, held-out |
+| GatherBQSRReports | gatk-rs | oracle-backed | 9 suite | 0 suite | 6/6 (100.0%) | 2 | 1907 probes (+0), 0/3 diverge | 2 | 0 | none | tests |
+| GatherBamFiles | gatk-rs | oracle-backed | 28 suite | 0 suite | 11/11 (100.0%) | 2 | not measured | 4 | 0 | none | tests, fuzzer |
+| GatherNormalArtifactData | gatk-rs | oracle-backed | 11 suite | 0 suite | 6/6 (100.0%) | 2 | 1106 probes (+0), 0/3 diverge | 2 | 0 | none | tests |
+| GatherPileupSummaries | gatk-rs | oracle-backed | 11 suite | 0 suite | 6/6 (100.0%) | 2 | 1199 probes (+2), 0/6 diverge | 5 | 0 | none | tests |
+| GatherTranches | gatk-rs | oracle-backed | 11 suite | 0 suite | 8/8 (100.0%) | 2 | 1113 probes (+2), 0/7 diverge | 4 | 0 | none | tests |
+| GatherVcfs | gatk-rs | oracle-backed | 28 suite | 0 suite | 34/34 (100.0%) | 2 | not measured | 8 | 0 | none | tests, fuzzer |
+| GatherVcfsCloud | gatk-rs | oracle-backed | 36309 suite | 0 suite | 11/11 (100.0%) | 2 | 1047 probes (+2), 0/5 diverge | 2 | 0 | none | tests |
+| GeneExpressionEvaluation | gatk-rs | oracle-backed | 21 suite | 0 suite | 19/19 (100.0%) | 2 | 2777 probes (+4), 0/12 diverge | 4 | 3 | none | tests, held-out |
+| GenomicsDBImport | gatk-rs | oracle-backed | 3620 | 3341 | 19/19 (100.0%) | 2 | 2174 probes (+48), 0/9 diverge | 6 | 11 | none; limit [genomicsdb-names-and-clock](#genomicsdb-names-and-clock) | tests, held-out |
+| GenotypeConcordance | picard-rs | oracle-backed | not vendored | not vendored | 12/12 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| GenotypeGVCFs | gatk-rs | oracle-backed | 19 suite | 0 suite | 39/39 (100.0%) | 2 | 5528 probes (+6), 0/19 diverge | 11 | 0 | none | tests, t=3 |
+| GermlineCNVCaller | gatk-rs | oracle-backed | 297 suite | 150 suite | 19/19 (100.0%) | 2 | 1062 probes (+0), 0/3 diverge | 5 | 0 | none | tests |
+| GetNormalArtifactData | gatk-rs | oracle-backed | 7 suite | 0 suite | 19/19 (100.0%) | 2 | 2729 probes (+0), 0/6 diverge | 2 | 0 | none | tests |
+| GetPileupSummaries | gatk-rs | oracle-backed | 8 suite | 0 suite | 19/19 (100.0%) | 2 | 3053 probes (+2), 0/10 diverge | 6 | 0 | none | tests |
+| GetSampleName | gatk-rs | oracle-backed | 35 suite | 0 suite | 21/21 (100.0%) | 2 | 1824 probes (+2), 0/9 diverge | 5 | 0 | none | tests |
+| GnarlyGenotyper | gatk-rs | oracle-backed | 47 suite | 0 suite | 28/28 (100.0%) | 2 | 3562 probes (+2), 0/10 diverge | 4 | 5 | none | tests, held-out |
+| GroundTruthReadsBuilder | gatk-rs | oracle-backed | 17 suite | 0 suite | 32/32 (100.0%) | 2 | 3122 probes (+3), 0/21 diverge | 7 | 3 | none | tests, held-out |
+| GroundTruthScorer | gatk-rs | oracle-backed | 59 suite | 0 suite | 30/30 (100.0%) | 2 | 3704 probes (+0), 0/12 diverge | 8 | 3 | none | tests, held-out |
+| GroupedSVCluster | gatk-rs | oracle-backed | 257 suite | 0 suite | 23/23 (100.0%) | 2 | 3860 probes (+0), 0/13 diverge | 9 | 5 | none | tests, held-out |
+| GtcToVcf | picard-rs | oracle-backed | not vendored | not vendored | 18/18 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| GtfToBed | gatk-rs | oracle-backed | 9 suite | 0 suite | 20/20 (100.0%) | 2 | 2184 probes (+4), 0/10 diverge | 3 | 4 | none | tests, held-out |
+| HaplotypeBasedVariantRecaller | gatk-rs | oracle-backed | 7 suite | 0 suite | 48/48 (100.0%) | 2 | 4112 probes (+2), 0/12 diverge | 5 | 3 | none | tests, held-out |
+| HaplotypeCaller | gatk-rs | oracle-backed | 587 suite | 50 suite | 50/50 (100.0%) | 2 | 12968 probes (+2), 0/32 diverge | 14 | 0 | none; limit [identity-hashes](#identity-hashes) | tests, t=3 |
+| HaplotypeCallerSpark | gatk-rs | oracle-backed | 64 | 15 | 49/49 (100.0%) | 2 | 11894 probes (+2), 0/27 diverge | 11 | 15 | none | tests, held-out |
+| HtsgetReader | gatk-rs | oracle-backed | 865 | 41 | 12/12 (100.0%) | 2 | 1084 probes (+2), 0/5 diverge | 0 | 0 | none | tests |
+| IdentifyContaminant | picard-rs | oracle-backed | not vendored | not vendored | 13/13 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| IlluminaBasecallsToFastq | picard-rs | oracle-backed | not vendored | not vendored | 30/30 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| IlluminaBasecallsToSam | picard-rs | oracle-backed | not vendored | not vendored | 31/31 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| IndexFeatureFile | gatk-rs | oracle-backed | 36278 suite | 0 suite | 8/8 (100.0%) | 2 | 1219 probes (+10), 0/9 diverge | 0 | 0 | none | tests |
+| IntervalListToBed | picard-rs | oracle-backed | not vendored | not vendored | 8/8 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| IntervalListTools | picard-rs | oracle-backed | not vendored | not vendored | 34/34 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| JointGermlineCNVSegmentation | gatk-rs | oracle-backed | 257 suite | 0 suite | 22/22 (100.0%) | 2 | 4190 probes (+0), 0/10 diverge | 6 | 5 | none | tests, held-out |
+| LearnReadOrientationModel | gatk-rs | oracle-backed | 22 suite | 0 suite | 12/12 (100.0%) | 2 | 1836 probes (+2), 0/6 diverge | 2 | 0 | none | tests |
+| LeftAlignAndTrimVariants | gatk-rs | oracle-backed | 128 suite | 0 suite | 22/22 (100.0%) | 2 | 2810 probes (+3), 0/15 diverge | 4 | 0 | none | tests |
+| LeftAlignIndels | gatk-rs | oracle-backed | 40 suite | 0 suite | 19/19 (100.0%) | 2 | 2385 probes (+0), 0/7 diverge | 6 | 0 | none | tests |
+| LiftOverHaplotypeMap | picard-rs | oracle-backed | not vendored | not vendored | 8/8 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| LiftOverIntervalList | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| LiftoverVcf | picard-rs | oracle-backed | not vendored | not vendored | 17/17 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| LocalAssembler | gatk-rs | oracle-backed | 30 suite | 0 suite | 21/21 (100.0%) | 2 | 3269 probes (+3), 0/12 diverge | 5 | 1 | none | tests, held-out |
+| MTLowHeteroplasmyFilterTool | gatk-rs | oracle-backed | 24 suite | 0 suite | 15/15 (100.0%) | 2 | 2224 probes (+0), 0/10 diverge | 2 | 4 | none | tests, held-out |
+| MakeSitesOnlyVcf | gatk-rs | oracle-backed | 20 suite | 0 suite | 16/16 (100.0%) | 2 | not measured | 4 | 0 | none | tests, fuzzer |
+| MakeVcfSampleNameMap | picard-rs | oracle-backed | not vendored | not vendored | 6/6 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| MarkDuplicates | picard-rs | oracle-backed | not vendored | not vendored | 47/47 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| MarkDuplicatesSpark | gatk-rs | oracle-backed | 368 | 203 | 29/29 (100.0%) | 2 | 3023 probes (+2), 0/12 diverge | 6 | 0 | none | tests, t=3 |
+| MarkDuplicatesWithMateCigar | picard-rs | oracle-backed | not vendored | not vendored | 30/30 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| MarkIlluminaAdapters | picard-rs | oracle-backed | not vendored | not vendored | 28/28 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| MeanQualityByCycle | picard-rs | oracle-backed | not vendored | not vendored | 12/12 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| MeanQualityByCycleSpark | gatk-rs | oracle-backed | 9 | 2 | 21/21 (100.0%) | 2 | 2162 probes (+4), 0/13 diverge | 4 | 1 | none | tests, held-out |
+| MergeAnnotatedRegions | gatk-rs | oracle-backed | 14 suite | 0 suite | 18/18 (100.0%) | 2 | 2040 probes (+0), 0/6 diverge | 5 | 5 | none | tests, held-out |
+| MergeAnnotatedRegionsByAnnotation | gatk-rs | oracle-backed | 9 suite | 0 suite | 22/22 (100.0%) | 2 | 1986 probes (+0), 0/7 diverge | 5 | 5 | none | tests, held-out |
+| MergeBamAlignment | picard-rs | oracle-backed | not vendored | not vendored | 38/38 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| MergeMutect2CallsWithMC3 | gatk-rs | oracle-backed | 12 suite | 0 suite | 16/16 (100.0%) | 2 | 1811 probes (+0), 0/6 diverge | 3 | 7 | none | tests, held-out |
+| MergeMutectStats | gatk-rs | oracle-backed | 11 suite | 0 suite | 7/7 (100.0%) | 2 | 1126 probes (+2), 0/5 diverge | 3 | 0 | none | tests |
+| MergePedIntoVcf | picard-rs | oracle-backed | not vendored | not vendored | 19/19 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| MergeSamFiles | picard-rs | oracle-backed | not vendored | not vendored | 18/18 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| MergeVcfs | gatk-rs | oracle-backed | 38 suite | 0 suite | 27/27 (100.0%) | 2 | not measured | 8 | 0 | none | tests, fuzzer |
+| MethylationTypeCaller | gatk-rs | oracle-backed | 74 suite | 0 suite | 21/21 (100.0%) | 2 | 2711 probes (+42), 0/12 diverge | 6 | 0 | none | tests |
+| ModelSegments | gatk-rs | oracle-backed | 21 suite | 0 suite | 19/19 (100.0%) | 2 | 3526 probes (+1), 0/15 diverge | 6 | 0 | none | tests |
+| Mutect2 | gatk-rs | oracle-backed | 617 suite | 76 suite | 40/40 (100.0%) | 2 | 14428 probes (+0), 0/26 diverge | 13 | 0 | none; limit [identity-hashes](#identity-hashes) | tests, t=3 |
+| NVScoreVariants | gatk-rs | oracle-backed | 1373 suite | 0 suite | 10/10 (100.0%) | 2 | 962 probes (+2), 0/4 diverge | 4 | 0 | none; limit [nvscorevariants-bits](#nvscorevariants-bits) | tests |
+| NonNFastaSize | picard-rs | oracle-backed | not vendored | not vendored | 7/7 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| NormalizeFasta | picard-rs | oracle-backed | not vendored | not vendored | 8/8 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| NuMTFilterTool | gatk-rs | oracle-backed | 35 suite | 0 suite | 15/15 (100.0%) | 2 | 2183 probes (+0), 0/7 diverge | 2 | 4 | none | tests, held-out |
+| ParallelCopyGCSDirectoryIntoHDFSSpark | gatk-rs | oracle-backed | 6 | 0 | 16/16 (100.0%) | 2 | 1522 probes (+3), 0/6 diverge | 2 | 0 | none | tests |
+| PathSeqBuildKmers | gatk-rs | oracle-backed | 122 suite | 0 suite | 8/8 (100.0%) | 2 | 1256 probes (+17), 0/7 diverge | 2 | 1 | none | tests, held-out |
+| PathSeqBuildReferenceTaxonomy | gatk-rs | oracle-backed | 161 suite | 0 suite | 9/9 (100.0%) | 2 | 1296 probes (+7), 0/9 diverge | 6 | 0 | none | tests |
+| PathSeqBwaSpark | gatk-rs | oracle-backed | 92 | 32 | 22/22 (100.0%) | 2 | 1512 probes (+0), 0/6 diverge | 6 | 0 | none | tests |
+| PathSeqFilterSpark | gatk-rs | oracle-backed | 188 | 109 | 20/20 (100.0%) | 2 | 2798 probes (+0), 0/9 diverge | 7 | 1 | none | tests, held-out |
+| PathSeqPipelineSpark | gatk-rs | oracle-backed | 151 | 103 | 25/25 (100.0%) | 2 | 2830 probes (+2), 0/7 diverge | 7 | 0 | none | tests |
+| PathSeqScoreSpark | gatk-rs | oracle-backed | 110 | 56 | 15/15 (100.0%) | 2 | 2083 probes (+0), 0/7 diverge | 6 | 0 | none | tests |
+| Pileup | gatk-rs | oracle-backed | 9 suite | 0 suite | 18/18 (100.0%) | 2 | 2701 probes (+8), 0/10 diverge | 4 | 0 | none | tests |
+| PileupSpark | gatk-rs | oracle-backed | 11 | 4 | 22/22 (100.0%) | 2 | 2993 probes (+19), 0/16 diverge | 6 | 0 | none | tests |
+| PlotDenoisedCopyRatios | gatk-rs | oracle-backed | 379 | 0 | 11/11 (100.0%) | 2 | 1457 probes (+2), 0/6 diverge | 5 | 0 | none | tests |
+| PlotModeledSegments | gatk-rs | oracle-backed | 338 | 0 | 11/11 (100.0%) | 2 | 1656 probes (+2), 0/8 diverge | 6 | 0 | none | tests |
+| PositionBasedDownsampleSam | picard-rs | oracle-backed | not vendored | not vendored | 12/12 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| PostProcessReadsForRSEM | gatk-rs | oracle-backed | 43 suite | 0 suite | 20/20 (100.0%) | 2 | 2146 probes (+24), 0/10 diverge | 2 | 2 | none | tests, held-out |
+| PostprocessGermlineCNVCalls | gatk-rs | oracle-backed | 333 suite | 150 suite | 20/20 (100.0%) | 2 | 1748 probes (+0), 0/6 diverge | 5 | 5 | none | tests, held-out |
+| PreprocessIntervals | gatk-rs | oracle-backed | 21 suite | 0 suite | 20/20 (100.0%) | 2 | 2009 probes (+15), 0/8 diverge | 4 | 0 | none | tests |
+| PrintBGZFBlockInformation | gatk-rs | oracle-backed | 18 suite | 8 suite | 6/6 (100.0%) | 2 | 1005 probes (+4), 0/6 diverge | 0 | 0 | none | tests |
+| PrintDistantMates | gatk-rs | oracle-backed | 75 suite | 0 suite | 19/19 (100.0%) | 2 | 2221 probes (+0), 0/9 diverge | 4 | 0 | none | tests |
+| PrintFileDiagnostics | gatk-rs | oracle-backed | 9 suite | 0 suite | 6/6 (100.0%) | 2 | 968 probes (+0), 0/4 diverge | 2 | 0 | none | tests |
+| PrintReadCounts | gatk-rs | oracle-backed | 44 suite | 0 suite | 17/17 (100.0%) | 2 | 1940 probes (+0), 0/7 diverge | 2 | 4 | none | tests, held-out |
+| PrintReads | gatk-rs | oracle-backed | 36318 suite | 18 suite | 21/21 (100.0%) | 2 | 2140 probes (+25), 0/12 diverge | 6 | 0 | none | tests |
+| PrintReadsHeader | gatk-rs | oracle-backed | 19 suite | 0 suite | 19/19 (100.0%) | 2 | 1810 probes (+0), 0/6 diverge | 4 | 0 | none | tests |
+| PrintReadsSpark | gatk-rs | oracle-backed | 19 | 11 | 23/23 (100.0%) | 2 | 2169 probes (+8), 0/14 diverge | 6 | 0 | none | tests |
+| PrintSVEvidence | gatk-rs | oracle-backed | 27 suite | 0 suite | 17/17 (100.0%) | 2 | 2156 probes (+5), 0/9 diverge | 5 | 4 | none | tests, held-out |
+| PrintVariantsSpark | gatk-rs | oracle-backed | 19 | 5 | 23/23 (100.0%) | 2 | 2097 probes (+1), 0/9 diverge | 7 | 1 | none | tests, held-out |
+| QualityScoreDistribution | picard-rs | oracle-backed | not vendored | not vendored | 15/15 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| QualityScoreDistributionSpark | gatk-rs | oracle-backed | 6 | 2 | 21/21 (100.0%) | 2 | 2120 probes (+2), 0/9 diverge | 4 | 1 | none | tests, held-out |
+| RampedHaplotypeCaller | gatk-rs | oracle-backed | 576 suite | 50 suite | 54/54 (100.0%) | 2 | 14390 probes (+52), 0/34 diverge | 16 | 0 | none; limit [identity-hashes](#identity-hashes) | tests |
+| ReadAnonymizer | gatk-rs | oracle-backed | 28 suite | 0 suite | 22/22 (100.0%) | 2 | 2290 probes (+1), 0/9 diverge | 6 | 0 | none | tests |
+| ReadsPipelineSpark | gatk-rs | oracle-backed | 133 | 48 | 53/53 (100.0%) | 2 | 14460 probes (+86), 0/28 diverge | 13 | 12 | none | tests, held-out |
+| ReblockGVCF | gatk-rs | oracle-backed | 255 suite | 0 suite | 56/56 (100.0%) | 2 | 4880 probes (+0), 0/17 diverge | 9 | 4 | none | tests, held-out |
+| ReferenceBlockConcordance | gatk-rs | oracle-backed | 18 suite | 0 suite | 17/17 (100.0%) | 2 | 1764 probes (+0), 0/5 diverge | 3 | 7 | none | tests, held-out |
+| RemoveNearbyIndels | gatk-rs | oracle-backed | 102 suite | 0 suite | 24/24 (100.0%) | 2 | 2303 probes (+0), 0/14 diverge | 2 | 2 | none | tests, held-out |
+| RenameSampleInVcf | gatk-rs | oracle-backed | 20 suite | 0 suite | 15/15 (100.0%) | 2 | not measured | 5 | 0 | none | tests, fuzzer |
+| ReorderSam | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| ReplaceSamHeader | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| RevertBaseQualityScores | gatk-rs | oracle-backed | 49 suite | 0 suite | 19/19 (100.0%) | 2 | 2187 probes (+0), 0/7 diverge | 4 | 0 | none | tests |
+| RevertOriginalBaseQualitiesAndAddMateCigar | picard-rs | oracle-backed | not vendored | not vendored | 15/15 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| RevertSam | picard-rs | oracle-backed | not vendored | not vendored | 21/21 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| RevertSamSpark | gatk-rs | oracle-backed | 67 | 21 | 28/28 (100.0%) | 2 | 2632 probes (+8), 0/18 diverge | 4 | 2 | none | tests, held-out |
+| SVAnnotate | gatk-rs | oracle-backed | 15 suite | 0 suite | 18/18 (100.0%) | 2 | 2777 probes (+2), 0/9 diverge | 4 | 6 | none | tests, held-out |
+| SVCluster | gatk-rs | oracle-backed | 256 suite | 0 suite | 24/24 (100.0%) | 2 | 3563 probes (+0), 0/11 diverge | 5 | 5 | none | tests, held-out |
+| SVConcordance | gatk-rs | oracle-backed | 10 suite | 0 suite | 40/40 (100.0%) | 2 | 3011 probes (+3), 0/8 diverge | 6 | 6 | none | tests, held-out |
+| SVStratify | gatk-rs | oracle-backed | 286 suite | 0 suite | 16/16 (100.0%) | 2 | 2739 probes (+1), 0/9 diverge | 8 | 5 | none | tests, held-out |
+| SamFormatConverter | picard-rs | oracle-backed | not vendored | not vendored | 9/9 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| SamToFastq | picard-rs | oracle-backed | not vendored | not vendored | 19/19 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| SamToFastqWithTags | picard-rs | oracle-backed | not vendored | not vendored | 18/18 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| ScatterIntervalsByNs | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| ScoreVariantAnnotations | gatk-rs | oracle-backed | 210 suite | 51 suite | 27/27 (100.0%) | 2 | 2639 probes (+2), 0/14 diverge | 6 | 7 | none; limit [hdf5-clock](#hdf5-clock) | tests, held-out |
+| SelectVariants | gatk-rs | oracle-backed | 36903 suite | 0 suite | 51/51 (100.0%) | 2 | 2736 probes (+5), 0/14 diverge | 7 | 0 | none | tests, t=3 |
+| SetNmAndUqTags | gatk-rs | oracle-backed | 10 suite | 0 suite | 16/16 (100.0%) | 2 | not measured | 7 | 0 | none | tests, fuzzer |
+| SetNmMdAndUqTags | gatk-rs | oracle-backed | 10 suite | 0 suite | 16/16 (100.0%) | 2 | not measured | 7 | 0 | none | tests, fuzzer |
+| ShiftFasta | gatk-rs | oracle-backed | 37 suite | 0 suite | 21/21 (100.0%) | 2 | 1855 probes (+2), 0/9 diverge | 0 | 2 | none | tests, held-out |
+| SimpleMarkDuplicatesWithMateCigar | picard-rs | oracle-backed | not vendored | not vendored | 35/35 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| SiteDepthtoBAF | gatk-rs | oracle-backed | 30 suite | 0 suite | 18/18 (100.0%) | 2 | 2082 probes (+0), 0/7 diverge | 5 | 6 | none | tests, held-out |
+| SortGff | picard-rs | oracle-backed | not vendored | not vendored | 14/14 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| SortSam | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| SortSamSpark | gatk-rs | oracle-backed | 21 | 10 | 23/23 (100.0%) | 2 | 2176 probes (+11), 0/13 diverge | 5 | 0 | none | tests |
+| SortVcf | gatk-rs | oracle-backed | 28 suite | 0 suite | 16/16 (100.0%) | 2 | not measured | 6 | 0 | none | tests, fuzzer |
+| SplitCRAM | gatk-rs | oracle-backed | 31 suite | 0 suite | 11/11 (100.0%) | 2 | 983 probes (+2), 0/7 diverge | 2 | 0 | none | tests |
+| SplitIntervals | gatk-rs | oracle-backed | 78 suite | 0 suite | 25/25 (100.0%) | 2 | 1923 probes (+6), 0/12 diverge | 4 | 0 | none | tests |
+| SplitNCigarReads | gatk-rs | oracle-backed | 114 suite | 0 suite | 21/21 (100.0%) | 2 | 2769 probes (+4), 0/11 diverge | 6 | 0 | none | tests |
+| SplitReads | gatk-rs | oracle-backed | 77 suite | 0 suite | 20/20 (100.0%) | 2 | 2173 probes (+3), 0/9 diverge | 4 | 0 | none | tests |
+| SplitSamByLibrary | picard-rs | oracle-backed | not vendored | not vendored | 9/9 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| SplitSamByNumberOfReads | picard-rs | oracle-backed | not vendored | not vendored | 13/13 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| SplitVcfs | gatk-rs | oracle-backed | 22 suite | 0 suite | 26/26 (100.0%) | 2 | not measured | 10 | 0 | none | tests, fuzzer |
+| StructuralVariantDiscoverer | gatk-rs | oracle-backed | 3 suite | 0 suite | 23/23 (100.0%) | 2 | 3778 probes (+0), 0/14 diverge | 9 | 2 | none | tests, held-out |
+| StructuralVariationDiscoveryPipelineSpark | gatk-rs | oracle-backed | 1037 | 733 | 27/27 (100.0%) | 2 | 7002 probes (+3), 0/19 diverge | 12 | 0 | none | tests |
+| SvDiscoverFromLocalAssemblyContigAlignmentsSpark | gatk-rs | oracle-backed | 161 | 88 | 17/17 (100.0%) | 2 | 5831 probes (+5), 0/9 diverge | 7 | 0 | none | tests |
+| TagGermlineEvents | gatk-rs | oracle-backed | 15 suite | 0 suite | 17/17 (100.0%) | 2 | 2085 probes (+5), 0/8 diverge | 6 | 5 | none | tests, held-out |
+| TrainVariantAnnotationsModel | gatk-rs | oracle-backed | 131 suite | 10 suite | 11/11 (100.0%) | 2 | 1224 probes (+1), 0/10 diverge | 5 | 0 | none; limit [hdf5-clock](#hdf5-clock) | tests |
+| TransferReadTags | gatk-rs | oracle-backed | 65 suite | 0 suite | 19/19 (100.0%) | 2 | 1947 probes (+2), 0/10 diverge | 3 | 1 | none | tests, held-out |
+| UmiAwareMarkDuplicatesWithMateCigar | picard-rs | oracle-backed | not vendored | not vendored | 26/26 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| UnmarkDuplicates | gatk-rs | oracle-backed | 49 suite | 0 suite | 19/19 (100.0%) | 2 | 2171 probes (+0), 0/8 diverge | 4 | 0 | none | tests |
+| UpdateVCFSequenceDictionary | gatk-rs | oracle-backed | 71 suite | 0 suite | 24/24 (100.0%) | 2 | 2247 probes (+0), 0/9 diverge | 4 | 3 | none | tests, held-out |
+| UpdateVcfSequenceDictionary | gatk-rs | oracle-backed | 24 suite | 0 suite | 18/18 (100.0%) | 2 | not measured | 7 | 0 | none | tests, fuzzer |
+| VCFComparator | gatk-rs | oracle-backed | 279 suite | 0 suite | 40/40 (100.0%) | 2 | 3370 probes (+6), 0/17 diverge | 1 | 7 | none | tests, held-out |
+| ValidateBasicSomaticShortMutations | gatk-rs | oracle-backed | 171 suite | 0 suite | 22/22 (100.0%) | 2 | 3108 probes (+3), 0/11 diverge | 3 | 0 | none | tests |
+| ValidateSamFile | picard-rs | oracle-backed | not vendored | not vendored | 15/15 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| ValidateVariants | gatk-rs | oracle-backed | 25 suite | 0 suite | 40/40 (100.0%) | 2 | 2618 probes (+12), 0/15 diverge | 4 | 2 | none | tests, held-out |
+| VariantAnnotator | gatk-rs | oracle-backed | 13 suite | 0 suite | 83/83 (100.0%) | 2 | 5219 probes (+4), 0/21 diverge | 9 | 8 | none | tests, held-out |
+| VariantEval | gatk-rs | oracle-backed | 258 suite | 0 suite | 68/68 (100.0%) | 2 | 4051 probes (+2), 0/33 diverge | 12 | 4 | none | tests, held-out |
+| VariantFiltration | gatk-rs | oracle-backed | 227 suite | 0 suite | 24/24 (100.0%) | 2 | 2470 probes (+0), 0/9 diverge | 3 | 2 | none | tests, held-out, t=3 |
+| VariantRecalibrator | gatk-rs | oracle-backed | 270 suite | 0 suite | 26/26 (100.0%) | 2 | 4076 probes (+2), 0/14 diverge | 5 | 3 | none | tests, held-out, t=3 |
+| VariantsToTable | gatk-rs | oracle-backed | 75 suite | 0 suite | 23/23 (100.0%) | 2 | 2355 probes (+5), 0/12 diverge | 2 | 2 | none | tests, held-out |
+| VcfFormatConverter | gatk-rs | oracle-backed | 13 suite | 0 suite | 17/17 (100.0%) | 2 | not measured | 6 | 0 | none | tests, fuzzer |
+| VcfToAdpc | picard-rs | oracle-backed | not vendored | not vendored | 15/15 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+| VcfToIntervalList | gatk-rs | oracle-backed | 12 suite | 0 suite | 12/12 (100.0%) | 2 | not measured | 4 | 0 | none | tests, fuzzer |
+| ViewSam | picard-rs | oracle-backed | not vendored | not vendored | 14/14 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer |
+
+## Known limits
+
+From `tools/reports/limits.json`.
+
+### identity-hashes
+
+**The callers' debug outputs print System.identityHashCode.** Tools: HaplotypeCaller, RampedHaplotypeCaller, Mutect2. Rules: `mask_identity_hashes`, `sort_segments_with`.
+
+Verdict: bio-identical in the debug outputs of suite `hc-debug-outputs`; no suite of the three tools sets aside anything else.
+
+Vertex ids and labels in the dot files, junction-tree node names and the genotyper debug's `double[]` renderings are `System.identityHashCode`, and the files holding junction trees print them from identity-keyed `HashMap`s, so in an order those hashes decide. Measured 2026-11-19: the suite's dump ran twice in a row in `gatk-rs-oracle:4.7.0.0` on one arm64 Mac under emulation (`python3 tools/conformance/run_suite.py --suites hc-debug-outputs`, twice). The two dumps and the CI golden, three runs of the reference on the same input, differ pairwise on 129 of 214 rows; with `mask_identity_hashes` alone on 3 of them, the junction-tree files; with both rules on none. Nothing outside those shapes moves, and those shapes move in every run: no port can be byte-identical to a reference that is not byte-identical to itself.
+
+### hdf5-clock
+
+**Java's HDF5 library stamps object headers with the clock.** Tools: TrainVariantAnnotationsModel, ScoreVariantAnnotations. Rules: `mask_hdf5_modification_times`.
+
+Verdict: bio-identical in the 48 bytes of seconds; every other byte of the annotations, the models' score files and the VCF is compared.
+
+The masked file is the annotations ExtractVariantAnnotations writes, which the port reads as training input and never writes in this suite. The committed golden is its own proof: its two passes, `default` and `seven`, run the same ExtractVariantAnnotations command on the same fixture in the same container, and their `extract.annot.hdf5` are 175,040 bytes each and differ in 12 bytes, every one inside one of the twelve Object Modification Time messages, which read 2026-11-05T07:34:31 and 07:34:42 UTC. The same clock is why the dump compares the doubles of `score.scores.hdf5` rather than its bytes, and the scorer pickle is hashed without the name of the temporary script it ran from, random in every run (`tools/python-tools/dump_vets.py`).
+
+### nvscorevariants-bits
+
+**NVScoreVariants' bits past the dense layers.** Tools: NVScoreVariants.
+
+Verdict: byte-identical in what the tool writes (the VCF and its `%.3f` scores); the intermediate floats are not claimed.
+
+MKL's `SGEMM` sums the dense layers in an order set by the thread count and the batch size, so the reference's own floats move with them: against one thread at batch 64, four threads differ on 2047 of 2840 dense_2.0 values and on 20 of 71 scores by up to 5 ulp, one thread at batch 1 on 43 of 71 scores. Its VCF and score file are identical at 1, 2, 4 and 16 threads, and its score file at batch sizes 1, 7 and 64. `docs/nvscorevariants.md`, suite `nvscorevariants`.
+
+### panel-of-normals-rank
+
+**CreateReadCountPanelOfNormals' eigensample count is a solver's rank.** Tools: CreateReadCountPanelOfNormals.
+
+Verdict: bio-identical in the panel's eigensamples: suites hold the cap the rank is taken under, whether the basis is empty, and at `local[1]` the count and the values above the noise.
+
+The count is the number of singular values over rCond 1e-9, decided on values that are rounding noise on a rank-deficient panel, in the order Spark folds the Gramian. The same fixture answered 8, 6 and 7 eigensamples on two CI runs and a laptop with one image; twelve runs at `local[4]` gave eleven sets of bits and ranks 6 and 7; two identical runs in one container wrote HDF5 panels differing in 268 bytes (#1270). `docs/a-rank-is-not-a-byte.md`, `docs/spark-parallel.md`, suites `create-read-count-panel-of-normals`, `create-read-count-panel-rank` and `create-read-count-panel-arpack`.
+
+### asm-rejected-reads
+
+**AnalyzeSaturationMutagenesis --write-rejected-reads.** Tools: AnalyzeSaturationMutagenesis.
+
+Verdict: held out of the covering array at false; the other outputs are compared byte for byte.
+
+GATK writes BAMs asynchronously, and a read rejected before its report exists is added to the rejected BAM twice, once tagged `XX:unmapped` and again, after `processReport` retags the same object `XX:lowQ`. Whether the first copy was encoded before the retag depends on the writer thread: 4 of 18 reference runs under load kept `XX:unmapped` on `dup1` and `qc1` (`tools/coverage/fixtures.json`).
+
+### bwa-index-pointers
+
+**BwaMemIndexImageCreator writes heap addresses.** Tools: BwaMemIndexImageCreator.
+
+Verdict: byte-identical outside the address fields and padding, which the covering array zeroes from the image's layout; the golden holds the size and the instability.
+
+BWA's serialiser writes in-process pointers through JNI, which address-space layout randomisation moves on every run: one reference built twice in one process gives two images of the same length differing in nine bytes. `docs/pointers-that-reach-the-output.md`.
+
+### genomicsdb-names-and-clock
+
+**GenomicsDBImport names fragments by UUID, thread and clock.** Tools: GenomicsDBImport.
+
+Verdict: byte-identical outside the fragment and metadata names, the header's `Date` and the schema's absolute path, which the dump numbers or masks.
+
+Two reference runs on the same input wrote 134 files of which 133 are identical; what differs is the fragment and `genomicsdb_meta` file names (a UUID, a thread id and the wall clock), `Date` in `vcfheader.vcf` and the absolute path in `__array_schema.tdb` (suite `genomicsdb-import`, #1400).
+
+### double-to-string-above-2-53
+
+**DecimalFormat above 2^53 (68 values).** Tools: none named.
+
+Verdict: a decision, not an instability: the reference is stable here, and the port follows the specification where Java 17 departs from it.
+
+Above 2^53 Java 17's pre-Schubfach converter stops producing the shortest decimal form, and `DecimalFormat` keeps that converter until JDK 26, so 68 renderings across the two repositories' corpora differ. Below 2^53 nothing differs on 903,121 measured values. An oracle on JDK 26 takes the 68 to 0 for one golden regenerated in each repository, against a runtime GATK does not ship on: decision #115, open. The ROADMAP measures nothing a gatk-rs tool prints within eleven orders of magnitude of 2^53. `docs/licence-compatibility-risk.md`.
+
 
 ## What each array draws on and leaves out
 
@@ -331,9 +406,9 @@ Suites: `ase-read-counter`.
 
 Inputs: `ase.bam`, `ase_sites.vcf`, `ase_sites_unindexed.vcf`, `reference.fasta`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--exclude-intervals`, `--intervals`, `--keep-reverse-strand-only`, `--read-filter-tag-op`, `--read-index`.
+Held out: `--exclude-intervals`, `--intervals`, `--read-index`.
 
---input is ase.bam, reads over four sites of reference.fasta: at 1001 two A and two G, one A at mapping quality 10, one G at base quality 2, a C that is neither allele, a pair whose mates agree, a pair whose mates disagree (which the three overlap handlings treat three ways) and an improper pair; 1102 three reads; 1203 multiallelic and 1304 homozygous in the VCF, both skipped. --variant is ase_sites.vcf, indexed, and the same file unindexed, which the locus query refuses. --reference is reference.fasta or null, and without one the first locus indexes an empty array. --min-mapping-quality and --min-base-quality are 0 and 20, --min-depth-of-non-filtered-base -1 and 3; --output is a file or null, the second writing to stdout, which the array compares. --read-index, --intervals and --exclude-intervals are held out, and the three read-filter arguments whose filters no row selects, as for CondenseDepthEvidence.
+--input is ase.bam, reads over four sites of reference.fasta: at 1001 two A and two G, one A at mapping quality 10, one G at base quality 2, a C that is neither allele, a pair whose mates agree, a pair whose mates disagree (which the three overlap handlings treat three ways) and an improper pair; 1102 three reads; 1203 multiallelic and 1304 homozygous in the VCF, both skipped. --variant is ase_sites.vcf, indexed, and the same file unindexed, which the locus query refuses. --reference is reference.fasta or null, and without one the first locus indexes an empty array. --min-mapping-quality and --min-base-quality are 0 and 20, --min-depth-of-non-filtered-base -1 and 3; --output is a file or null, the second writing to stdout, which the array compares. --read-index, --intervals and --exclude-intervals are held out, as for CondenseDepthEvidence.
 
 ### AddCommentsToBam
 
@@ -351,9 +426,9 @@ Suites: `add-flow-base-quality`.
 
 Inputs: `flow.bam`, `mutect_ref.fasta`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--exclude-intervals`, `--keep-reverse-strand-only`, `--read-filter-tag-op`, `--read-index`, `--sequence-dictionary`.
+Held out: `--exclude-intervals`, `--read-index`, `--sequence-dictionary`.
 
-flow.bam is Ultima reads in two flow groups (TGCA at the default maximal class, TACG at mc 8), every read with a signed tp array and varied qualities, every third with a t0 string, and one holding a 13-base hmer longer than either class. Each flow-matrix argument moves the matrix the tool reads its bands from; --replace-quality-mode moves the answer from XQ to OQ and QUAL. --flow-matrix-mods carries two instruction lists valid under both classes; --reference is the reads' own or none. --flow-fill-empty-bins-value 0 is the mode that estimates the floor from the read's own best quality.
+flow.bam is Ultima reads in two flow groups (TGCA at the default maximal class, TACG at mc 8), every read with a signed tp array and varied qualities, every third with a t0 string, and one holding a 13-base hmer longer than either class. Each flow-matrix argument moves the matrix the tool reads its bands from; --replace-quality-mode moves the answer from XQ to OQ and QUAL. --flow-matrix-mods carries two instruction lists valid under both classes; --reference is the reads' own or none. --flow-fill-empty-bins-value 0 is the mode that estimates the floor from the read's own best quality. The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags.
 
 ### AddFlowSNVQuality
 
@@ -361,7 +436,7 @@ Suites: `add-flow-snv-quality`.
 
 Inputs: `flow.bam`, `mutect_ref.fasta`.
 
-Held out: `--debug-collect-stats-into`, `--debug-read-name`, `--dont-require-soft-clips-both-ends`, `--exclude-intervals`, `--keep-reverse-strand-only`, `--read-filter-tag-op`, `--read-index`, `--sequence-dictionary`.
+Held out: `--debug-collect-stats-into`, `--debug-read-name`, `--exclude-intervals`, `--read-index`, `--sequence-dictionary`.
 
 flow.bam as for AddFlowBaseQuality, with one supplementary and one QC-failed read so the two keep switches drop them. --max-phred-score moves both the clamp and the floor, 90 dropping the floor to 1e-9 and 30 raising it to 1e-3. --snvq-mode picks one of four formulae; --output-quality-attribute moves the base quality to a tag and leaves QUAL. The boundary flows are spread unless --keep-boundary-flows. The debug switches are held out: one writes a statistics file beside the output, the other only matters with it.
 
@@ -371,19 +446,19 @@ Suites: `add-oa-tags`.
 
 Inputs: `pairs.bai`, `pairs.bam`, `reads.bai`, `reads.bam`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--keep-reverse-strand-only`, `--read-filter-tag-op`.
+Held out: none.
 
-`getMateReferenceName` on an unpaired read throws, so the pairs file is the answer and the unpaired one is the refusal -- htsjdk's `IllegalStateException` rather than the tool's own exception, which is a different handler and a different exit status. The three read-filter arguments below are held out. Each belongs to a filter that no row selects -- --read-filter-tag-op to ReadTagValueFilter, --keep-reverse-strand-only to ReadStrandFilter, --dont-require-soft-clips-both-ends to OverclippedReadFilter -- and the reference refuses a command line that carries an argument whose filter is not among the selected ones: `Argument "/read-filter-tag-op" is only valid when the argument "ReadTagValueFilter" is specified`. With them in the array all twenty rows are that one refusal and the array measures nothing. Which filter owns which argument, and what the refusal costs, is measured by the filter-resolution and read-filter-catalogue suites.
+`getMateReferenceName` on an unpaired read throws, so the pairs file is the answer and the unpaired one is the refusal -- htsjdk's `IllegalStateException` rather than the tool's own exception, which is a different handler and a different exit status. The three read-filter arguments vary with the filter each belongs to: --read-filter selects ReadTagValueFilter, ReadStrandFilter or OverclippedReadFilter beside the shared values, and --read-filter-tag (NM), --read-filter-tag-op, --keep-reverse-strand-only and --dont-require-soft-clips-both-ends are each forbidden beside a row that does not select their filter, because the reference refuses that command line: `Argument "/read-filter-tag-op" is only valid when the argument "ReadTagValueFilter" is specified`. A selected filter is never left without the argument it requires, and pairs of arguments whose filters differ are forbidden too, since one --read-filter selects one filter per row. With them in the array all twenty rows are that one refusal and the array measures nothing. Which filter owns which argument, and what the refusal costs, is measured by the filter-resolution and read-filter-catalogue suites.
 
 ### AlleleFrequencyQC
 
 Suites: `multi-variant-walker`, `allele-frequency-qc`, `r-plots`.
 
-Inputs: `afqc_1kg.vcf`, `afqc_1kg2.vcf`, `cgv_ref.fasta`, `gg_dbsnp.vcf`, `ve_cnv.bed`, `ve_strat.bed`.
+Inputs: `afqc_1kg.vcf`, `afqc_1kg2.vcf`, `cgv_ref.fasta`, `gg.ped`, `gg_dbsnp.vcf`, `no_such_ancestral.fasta`, `sv_trio.ped`, `ve_ancestral.fasta`, `ve_cnv.bed`, `ve_strat.bed`.
 
-Held out: `--ancestral-alignments`, `--input`, `--pedigree`, `--read-index`, `--sequence-dictionary`, `--variant-output-filtering`.
+Held out: `--input`, `--read-index`, `--sequence-dictionary`, `--variant-output-filtering`.
 
-AlleleFrequencyQC is VariantEval with its modules and stratifiers preset, so every VariantEval argument is still declared and still parsed, and --eval-module, --stratification-module and the two do-not-use flags are varied to show that the presets override them. -O is the metrics file; --debugFile is where the report goes, and null sends it to a temporary file nothing compares. --eval is tagged: the Thousand Genomes set is given again as a second eval track, which is what puts two rows in each allele-frequency bin, in either order; the call set alone leaves one row per bin and a statistic of nought; afqc_eval_noalias.vcf has no ##sampleAlias line and is the NullPointerException the tool raises before VariantEval starts. --comparison null leaves the comp-AF stratifier without a comp. The reference runs in the Broad's image and the port in one with R ($past_the_interpreter), so a run that gets as far as the plot draws it: the PNGs are compared by pixel size and resolution, and the combined figure the port adds is not. --pedigree, --ancestral-alignments and --list are held out as for VariantEval.
+AlleleFrequencyQC is VariantEval with its modules and stratifiers preset, so every VariantEval argument is still declared and still parsed, and --eval-module, --stratification-module and the two do-not-use flags are varied to show that the presets override them. -O is the metrics file; --debugFile is where the report goes, and null sends it to a temporary file nothing compares. --eval is tagged: the Thousand Genomes set is given again as a second eval track, which is what puts two rows in each allele-frequency bin, in either order; the call set alone leaves one row per bin and a statistic of nought; afqc_eval_noalias.vcf has no ##sampleAlias line and is the NullPointerException the tool raises before VariantEval starts. --comparison null leaves the comp-AF stratifier without a comp. The reference runs in the Broad's image and the port in one with R ($past_the_interpreter), so a run that gets as far as the plot draws it: the PNGs are compared by pixel size and resolution, and the combined figure the port adds is not. --list is held out as for VariantEval. --pedigree is gg.ped, which names the eval's samples, or sv_trio.ped, which STRICT validation refuses for lacking them. --ancestral-alignments is absent, ve_ancestral.fasta (cgv_ref's chr1 with every third base swapped for its transition partner, and chr2 in lower case) or a file that does not exist: every eval then carries the bases it spans as ANCESTRALALLELE, which CountVariants and TiTvVariantEvaluator read.
 
 ### AnalyzeCovariates
 
@@ -457,7 +532,7 @@ Suites: `apply-vqsr-tranches`, `apply-vqsr-site-filtering`, `apply-vqsr-allele-s
 
 Inputs: `indel.tranches`, `snp.tranches`, `vqsr_alleles.recal.vcf`, `vqsr_input.vcf`, `vqsr_sites.recal.vcf`, `vqsr_snp_applied.vcf`, `vqsr_unindexed.recal.vcf`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--exclude-intervals`, `--input`, `--intervals`, `--keep-reverse-strand-only`, `--read-filter-tag-op`, `--read-index`.
+Held out: `--exclude-intervals`, `--input`, `--intervals`, `--read-index`.
 
 --variant is vqsr_input.vcf: SNPs, an insertion, a deletion, a MIXED site, a multiallelic SNP, a SNP beside a spanning deletion, and a SNP filtered LowQual; and vqsr_snp_applied.vcf, the REFERENCE's own -AS SNP pass over it, which makes a row a second run. --recal-file is the per-allele recal file first (which -AS matches allele by allele and a site run takes at the right end), then the site file, which -AS refuses at its first allele, and the site file without its index, refused at the first record. --tranches-file is SNP or INDEL, read only with a --truth-sensitivity-filter-level (99.0 or none), and absent in the third value, the reference's NullPointerException. --lod-score-cutoff is none or 1.0, the pair of them the mutual exclusion. --ignore-filter lets LowQual through or is absent. --output is plain or BGZF. The index, the filtering mode, the command line and the engine's read and interval arguments are held as for FilterVariantTranches.
 
@@ -507,7 +582,7 @@ Suites: `spark-walkers`.
 
 Inputs: `bwa.fasta`, `bwa_named.img`, `bwa_reads.bam`, `bwa_reads_no_group.bam`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--keep-reverse-strand-only`, `--output-shard-tmp-dir`, `--read-filter-tag-op`, `--read-index`.
+Held out: `--output-shard-tmp-dir`, `--read-index`.
 
 The same reads with the marking over them, which is why the fixture repeats fragments. The flow arguments are held out: they read flow reads, and these are not.
 
@@ -527,7 +602,7 @@ Suites: `spark-walkers`.
 
 Inputs: `bwa.fasta`, `bwa_named.img`, `bwa_reads.bam`, `bwa_reads_dictionary.bam`, `bwa_reads_unsorted.bam`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--keep-reverse-strand-only`, `--output-shard-tmp-dir`, `--read-filter-tag-op`, `--read-index`.
+Held out: `--output-shard-tmp-dir`, `--read-index`.
 
 Reads as a sequencer leaves them, paired and single-ended, on a reference with its own image and one named by the argument. A filter that a paired run applies after alignment is the suite's, as is the non-image, which kills the reference's JVM. --sharded-output is held out: the reference then writes one part per reducer with its Hadoop checksums, which the suite measures.
 
@@ -547,7 +622,7 @@ Suites: `spark-walkers`.
 
 Inputs: `insert_pairs.bam`, `insert_pairs2.bam`, `reads.bam`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--keep-reverse-strand-only`, `--output-shard-tmp-dir`, `--read-filter-tag-op`, `--read-index`, `--reference`.
+Held out: `--output-shard-tmp-dir`, `--read-index`, `--reference`.
 
 Paired reads, for the fragment sizes, and an unpaired BAM, which keeps the refusal of a read with no mate in the array.
 
@@ -557,9 +632,9 @@ Suites: `calculate-average-combined-annotations`.
 
 Inputs: `summed.vcf`, `summed_missing.vcf`, `sums.list`, `sums_two.list`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--exclude-intervals`, `--input`, `--intervals`, `--keep-reverse-strand-only`, `--read-filter-tag-op`, `--read-index`.
+Held out: `--exclude-intervals`, `--input`, `--intervals`, `--read-index`.
 
---variant is summed.vcf, sites with RAW_GT_COUNT and two summed annotations (one site's divisor zero, one missing a sum), and summed_missing.vcf, whose third site lacks RAW_GT_COUNT and is refused where the walk reaches it, leaving the header and two records. --summed-annotation-to- divide is sums_two.list, naming MQ_SUM and QD_SUM, and sums.list, naming them the other way round with one annotation no site carries, which still gains its header line. The index and the output filtering mode are held for the reasons NuMTFilterTool gives, and the engine's read arguments are held out likewise.
+--variant is summed.vcf, sites with RAW_GT_COUNT and two summed annotations (one site's divisor zero, one missing a sum), and summed_missing.vcf, whose third site lacks RAW_GT_COUNT and is refused where the walk reaches it, leaving the header and two records. --summed-annotation-to- divide is sums_two.list, naming MQ_SUM and QD_SUM, and sums.list, naming them the other way round with one annotation no site carries, which still gains its header line. The index and the output filtering mode are held for the reasons NuMTFilterTool gives, and the engine's read arguments are held out likewise. The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags.
 
 ### CalculateContamination
 
@@ -573,11 +648,11 @@ Held out: none.
 
 Suites: `calculate-genotype-posteriors`, `family-priors`.
 
-Inputs: `duo.vcf`, `population.vcf`, `reads.bai`, `reads.bam`, `shifted.vcf`.
+Inputs: `cgp_trio.vcf`, `cgp_trio_haploid.vcf`, `duo.vcf`, `population.vcf`, `reads.bai`, `reads.bam`, `shifted.vcf`, `sv_trio.ped`.
 
-Held out: `--pedigree`.
+Held out: none.
 
-duo.vcf is the driving callset and population.vcf the supporting one: the corpus already carries a two-sample VCF and a panel with allele counts, which is exactly the pair this tool was written for. --num-reference-samples-if-no-call carries zero and a hundred. It is the argument that decides what a site the panel does not carry gets: with zero and fewer than ten input samples the prior is FLAT, so PP equals PL and PG is all zeros, and with a hundred it is a pseudocount of two hundred reference chromosomes. --default-to-allele-count and --discovered-allele-count-priors-off move where the counts come from: AC rather than MLEAC, and the input's own samples in or out. --pedigree is held out and --skip-family-priors is held TRUE: the family half is a second algorithm this port does not carry, and every row that asked for it would measure that refusal rather than the posteriors. --add-output-vcf-command-line and --create-output-variant-index are held at false, as on every other variant writer here.
+duo.vcf is the driving callset and population.vcf the supporting one: the corpus already carries a two-sample VCF and a panel with allele counts, which is exactly the pair this tool was written for. --num-reference-samples-if-no-call carries zero and a hundred. It is the argument that decides what a site the panel does not carry gets: with zero and fewer than ten input samples the prior is FLAT, so PP equals PL and PG is all zeros, and with a hundred it is a pseudocount of two hundred reference chromosomes. --default-to-allele-count and --discovered-allele-count-priors-off move where the counts come from: AC rather than MLEAC, and the input's own samples in or out. --pedigree is sv_trio.ped, whose trio cgp_trio.vcf carries and duo.vcf does not: over duo.vcf the family priors run with no trio, which only adds JL and JP to the header. cgp_trio.vcf walks every branch of FamilyLikelihoods (see MakeFixtures.java), and cgp_trio_haploid.vcf gives the child two PLs, the refusal the family priors raise. --skip-family-priors and --de-novo-prior turn that half off and move its one prior. --add-output-vcf-command-line and --create-output-variant-index are held at false, as on every other variant writer here.
 
 ### CalculateMixingFractions
 
@@ -595,7 +670,7 @@ Suites: `calibrate-dragstr-model`.
 
 Inputs: `dragstr.bam`, `dragstr_str.zip`, `dragstr_str_all.zip`, `mutect_ref.fasta`, `mutect_tn.bam`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--exclude-intervals`, `--keep-reverse-strand-only`, `--read-filter-tag-op`, `--read-index`, `--sequence-dictionary`, `--shard-size`.
+Held out: `--exclude-intervals`, `--read-index`, `--sequence-dictionary`, `--shard-size`.
 
 dragstr.bam is one sample's reads tiled over mutect_ref.fasta, some carrying a one-base deletion or insertion in a homopolymer, some with XQ, some supplementary, some at MQ 10; mutect_tn.bam has two samples, which the tool refuses. dragstr_str.zip and dragstr_str_all.zip are the reference's own ComposeSTRTableFile over mutect_ref.fasta with the default decimation and with none. --force-estimation true estimates from what little data there is; false writes the defaults. --max-period 2 is below the table's periods, which the reference indexes past. --parallel and --threads are held: the parallel collection is not ported.
 
@@ -675,9 +750,9 @@ Suites: `spark-walkers`.
 
 Inputs: `reads.bai`, `reads.bam`, `reads2.bai`, `reads2.bam`, `sq_tags.bai`, `sq_tags.bam`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--keep-reverse-strand-only`, `--output-shard-tmp-dir`, `--read-filter-tag-op`.
+Held out: `--output-shard-tmp-dir`.
 
-CollectAllelicCounts' values over the Spark engine's arguments. Intervals are required, so -L has no <unset>. The far window is one shard: two would fail two tasks at once on local[2], and the log line that comes first is a race.
+CollectAllelicCounts' values over the Spark engine's arguments. Intervals are required, so -L has no <unset>. The far window is one shard: two would fail two tasks at once on local[2], and the log line that comes first is a race. The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags.
 
 ### CollectBaseDistributionByCycleSpark
 
@@ -695,9 +770,9 @@ Suites: `collect-f1r2-counts`.
 
 Inputs: `f1r2.bam`, `reference.fasta`, `tumor_normal.bam`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--keep-reverse-strand-only`, `--read-filter-tag-op`, `--read-index`, `--sequence-dictionary`.
+Held out: `--read-index`, `--sequence-dictionary`.
 
-f1r2.bam is one sample over reference.fasta's ACGT repeat, forty-base pairs so Mutect2's length filter keeps them, built to reach every place a site can go: the alt table, a depth-one histogram, a reference histogram, a tie between alt bases, a site under the median mapping quality, an indel site and a k-mer cut short at each end of the contig. tumor_normal.bam is the second input because it carries two samples, which is the path that splits the pileup and stops at the first sample in hash order that returns. --read-index is held out so each BAM finds its own index beside it. --f1r2-min-bq 5 lets the two low-quality alt bases at 1031 through; --f1r2-median-mq 30 lets the block at 2001 in; --f1r2-max-depth 3 caps the depth bins where the default does not. --intervals keeps the window over the reads, and its second value leaves the far end out. --max-depth-per-sample is held at zero: this port does not reproduce the downsampler's stream.
+f1r2.bam is one sample over reference.fasta's ACGT repeat, forty-base pairs so Mutect2's length filter keeps them, built to reach every place a site can go: the alt table, a depth-one histogram, a reference histogram, a tie between alt bases, a site under the median mapping quality, an indel site and a k-mer cut short at each end of the contig. tumor_normal.bam is the second input because it carries two samples, which is the path that splits the pileup and stops at the first sample in hash order that returns. --read-index is held out so each BAM finds its own index beside it. --f1r2-min-bq 5 lets the two low-quality alt bases at 1031 through; --f1r2-median-mq 30 lets the block at 2001 in; --f1r2-max-depth 3 caps the depth bins where the default does not. --intervals keeps the window over the reads, and its second value leaves the far end out. --max-depth-per-sample is held at zero: this port does not reproduce the downsampler's stream. The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags.
 
 ### CollectInsertSizeMetricsSpark
 
@@ -751,11 +826,11 @@ pairs.bam, whose reads are PAIRED: the discordant-pair and split-read evidence b
 
 Suites: `multi-variant-walker`, `combine-gvcfs`.
 
-Inputs: `cg_ab.list`, `cg_abc.list`, `cg_bc.list`, `cg_dbsnp.vcf`, `cg_mnp_pair.list`, `cg_nonref_pair.list`, `cgv_ref.fasta`.
+Inputs: `cg_ab.list`, `cg_abc.list`, `cg_bc.list`, `cg_dbsnp.vcf`, `cg_mnp_pair.list`, `cg_nonref_pair.list`, `cgv_ref.fasta`, `gg.ped`.
 
-Held out: `--flow-order-for-annotations`, `--founder-id`, `--input`, `--pedigree`, `--read-index`, `--sequence-dictionary`.
+Held out: `--input`, `--read-index`, `--sequence-dictionary`.
 
-The corpus is combineGvcfsFixtures in MakeFixtures.java: GVCFs over cgv_ref.fasta, whose chr1 is mutect_ref.fasta's and whose chr2 is 500 fixed bases. --variant is a collection and a row gives it one value, so each value is a .list of the files one run merges: cg_abc.list is the three that merge (a diploid sample with a deletion, a multiallelic SNP, a phased pair and a zero-depth block; a second diploid sample whose blocks run into that deletion, with a SNP under it and an insertion at the multiallelic site; and a haploid sample with a longer deletion), cg_ab.list and cg_bc.list two of them each, so the diploid pair merges without the haploid sample and the haploid one merges with a single diploid. cg_mnp_pair.list puts cg_a beside an MNP, which apply() refuses, and cg_nonref_pair.list beside a variant with no <NON_REF>, which the merger refuses. Both refusals sit at chr1:100, so a row whose interval misses that site answers instead. --intervals is absent, a window starting inside cg_a's deletion (so --ignore-variants-starting-outside-interval has a record to drop and the merger a deletion to trim), or a window on chr2 over the hom-var SNP. --exclude-intervals cuts the phased pair out or nothing. --break-bands-at-multiples-of is 0 or 100, which splits the chr1 blocks at 100, 200 and 300; --convert-to-base-pair-resolution is the special case of 1. --annotation-group, --annotation and --annotations-to-exclude decide which raw keys the merger combines: the default group, the allele-specific one, AS_RMSMappingQuality added, and ExcessHet or RMSMappingQuality removed. Every input carries both the raw and the allele-specific keys. Removing RMSMappingQuality is refused whenever a group selects it: Barclay records every selected annotation that declares an argument as a predecessor, given or not, and GATK refuses to disable one the tool does not name individually. --dbsnp is cg_dbsnp.vcf or absent. The merger never reads its records; it adds the DB header line, which is what a row can observe. --reference is held at cgv_ref.fasta: the corpus has no second reference carrying both contigs at these lengths, and any other refuses every row on the dictionary check. --sequence-dictionary is held out for the same reason: both shared dictionaries name chr1 at 100 kb or chrOther, which the dictionary check refuses on every row. --input and --read-index are held out: this tool reads no reads. --pedigree and --founder-id are held out: they feed only the pedigree annotations (InbreedingCoeff, ExcessHet, PossibleDeNovo), none of which is reducible, and the merger combines reducible annotations alone, so no row could observe them. --flow-order-for-annotations is held out: it feeds only the flow-based annotations, and the corpus holds no flow data. --variant-output-filtering is held at ANYWHERE: any other mode needs -L, and a third of the rows have none. --max-variants-per-shard is held at 0: above it the reference writes one file per shard, a writer this port does not carry, and the generator's other value is -1, which the parser refuses. --disable-read-filter is held at WellformedReadFilter: the shared MappedReadFilter is also a --read-filter value, and a row naming it on both sides is refused for the conflict. No read filter reaches a variant walker. --add-output-vcf-command-line and --create-output-variant-index are held at FALSE for the reason every variant writer holds them: one writes the run's own time into the header and the other writes the output file's last-modified time into an index.
+The corpus is combineGvcfsFixtures in MakeFixtures.java: GVCFs over cgv_ref.fasta, whose chr1 is mutect_ref.fasta's and whose chr2 is 500 fixed bases. --variant is a collection and a row gives it one value, so each value is a .list of the files one run merges: cg_abc.list is the three that merge (a diploid sample with a deletion, a multiallelic SNP, a phased pair and a zero-depth block; a second diploid sample whose blocks run into that deletion, with a SNP under it and an insertion at the multiallelic site; and a haploid sample with a longer deletion), cg_ab.list and cg_bc.list two of them each, so the diploid pair merges without the haploid sample and the haploid one merges with a single diploid. cg_mnp_pair.list puts cg_a beside an MNP, which apply() refuses, and cg_nonref_pair.list beside a variant with no <NON_REF>, which the merger refuses. Both refusals sit at chr1:100, so a row whose interval misses that site answers instead. --intervals is absent, a window starting inside cg_a's deletion (so --ignore-variants-starting-outside-interval has a record to drop and the merger a deletion to trim), or a window on chr2 over the hom-var SNP. --exclude- intervals cuts the phased pair out or nothing. --break-bands-at-multiples-of is 0 or 100, which splits the chr1 blocks at 100, 200 and 300; --convert-to-base-pair-resolution is the special case of 1. --annotation-group, --annotation and --annotations-to-exclude decide which raw keys the merger combines: the default group, the allele-specific one, AS_RMSMappingQuality added, and ExcessHet or RMSMappingQuality removed. Every input carries both the raw and the allele-specific keys. Removing RMSMappingQuality is refused whenever a group selects it: Barclay records every selected annotation that declares an argument as a predecessor, given or not, and GATK refuses to disable one the tool does not name individually. --dbsnp is cg_dbsnp.vcf or absent. The merger never reads its records; it adds the DB header line, which is what a row can observe. --reference is held at cgv_ref.fasta: the corpus has no second reference carrying both contigs at these lengths, and any other refuses every row on the dictionary check. --sequence-dictionary is held out for the same reason: both shared dictionaries name chr1 at 100 kb or chrOther, which the dictionary check refuses on every row. --input and --read-index are held out: this tool reads no reads. --pedigree is gg.ped and --founder-id names one of its samples: both feed only the pedigree annotations (InbreedingCoeff, ExcessHet), which the merger never recomputes, so a row measures the annotation descriptor's check that a pedigree annotation was requested, and nothing else. --variant-output-filtering is held at ANYWHERE: any other mode needs -L, and a third of the rows have none. --max-variants-per-shard is held at 0: above it the reference writes one file per shard, a writer this port does not carry, and the generator's other value is -1, which the parser refuses. --disable-read-filter is held at WellformedReadFilter: the shared MappedReadFilter is also a --read-filter value, and a row naming it on both sides is refused for the conflict. No read filter reaches a variant walker. --add-output- vcf-command-line and --create-output-variant-index are held at FALSE for the reason every variant writer holds them: one writes the run's own time into the header and the other writes the output file's last-modified time into an index. --annotation also asks for HmerIndelLength and --flow- order-for-annotations is absent or TGCA: a flow annotation is not one this tool computes, so it adds its header line and the order is only validated, refused when no flow annotation is asked for.
 
 ### CombineSegmentBreakpoints
 
@@ -763,9 +838,9 @@ Suites: `combine-segment-breakpoints`.
 
 Inputs: `csb_columns.list`, `csb_labels.list`, `csb_pair.list`, `csb_pair_header.list`, `two_contigs.fasta`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--exclude-intervals`, `--input`, `--intervals`, `--keep-reverse-strand-only`, `--read-filter-tag-op`, `--read-index`, `--sequence-dictionary`.
+Held out: `--exclude-intervals`, `--input`, `--intervals`, `--read-index`, `--sequence-dictionary`.
 
---segments takes exactly two files, so each value is a .list of two: tumour.seg and normal.seg, neither with a SAM header, or tumour.seg and csb_header.seg, whose dictionary the merge takes. --labels is absent (1 and 2) or a .list of T and N. --columns-of-interest is CALL and MEAN, CALL alone (which both files carry, so it takes the labels), or a column neither has, refused. --reference is two_contigs.fasta or absent, which without a SAM header is refused. The engine's read, interval and dictionary arguments are held out.
+--segments takes exactly two files, so each value is a .list of two: tumour.seg and normal.seg, neither with a SAM header, or tumour.seg and csb_header.seg, whose dictionary the merge takes. --labels is absent (1 and 2) or a .list of T and N. --columns-of-interest is CALL and MEAN, CALL alone (which both files carry, so it takes the labels), or a column neither has, refused. --reference is two_contigs.fasta or absent, which without a SAM header is refused. The engine's read, interval and dictionary arguments are held out. The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags.
 
 ### CompareBaseQualities
 
@@ -811,7 +886,7 @@ Suites: `compose-str-table-file`.
 
 Inputs: `decimation.txt`, `mutect_ref.fasta`, `two_contigs.fasta`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--exclude-intervals`, `--input`, `--keep-reverse-strand-only`, `--read-filter-tag-op`, `--read-index`, `--reference-sequence-buffer-size`, `--sequence-dictionary`.
+Held out: `--exclude-intervals`, `--input`, `--read-index`, `--reference-sequence-buffer-size`, `--sequence-dictionary`.
 
 mutect_ref.fasta is three thousand random bases, whose short tandem repeats are the ones chance makes; two_contigs.fasta repeats ACGT on two contigs, so every site is one long period-4 repeat and the second contig's masks start at one. decimation.txt is a small matrix with a comment and a blank line; DEFAULT and NONE are the two built-in tables. --intervals absent scans every contig; the two windows cut the first one. --max-period 2 and --max-repeats 3 cap what is found and what is counted.
 
@@ -831,9 +906,9 @@ Suites: `condense-depth-evidence`.
 
 Inputs: `depth.rd.txt`, `depth2.rd.txt`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--exclude-intervals`, `--input`, `--intervals`, `--keep-reverse-strand-only`, `--read-filter-tag-op`, `--read-index`.
+Held out: `--exclude-intervals`, `--input`, `--intervals`, `--read-index`.
 
-depth.rd.txt is ten adjacent hundred-base bins, a one-base gap, two more and a contig change; depth2.rd.txt has three samples, fifty-base bins and a count above 2^31, which Integer.parseUnsignedInt reads and the merge sums as a wrapped int. Two files of different widths and bin sizes, so each maximum and minimum cuts them somewhere different. --max-interval-size is the default 1000 and 250; --min-interval-size is 0 and 300. The pair 300 over 250 is the minimum-above-maximum refusal, and 300 under 1000 drops the short runs. --output carries a lower-case name and one in mixed case: the codec lower-cases before it tests the suffix, so Condensed.RD.TXT is depth evidence too. --compression-level is 4 and 0, which a TEXT output never reads: the pair measures that it changes nothing. A block-compressed or .bci output is a refusal of the port's own, so the claim is narrower by those two formats. --input and --read-index are held out, as for PrintReadCounts: this tool reads a feature file and no reads. --intervals and --exclude-intervals are held out because a bounded feature traversal needs an index and measures the random-access path rather than the merge. --read-filter-tag-op, --keep-reverse-strand-only and --dont-require-soft-clips-both-ends are held out for the reason AddOriginalAlignmentTags gives: each belongs to a filter no row selects, and the reference refuses the whole command line for it, so every row was that one refusal and the first array accepted nothing.
+depth.rd.txt is ten adjacent hundred-base bins, a one-base gap, two more and a contig change; depth2.rd.txt has three samples, fifty-base bins and a count above 2^31, which Integer.parseUnsignedInt reads and the merge sums as a wrapped int. Two files of different widths and bin sizes, so each maximum and minimum cuts them somewhere different. --max-interval-size is the default 1000 and 250; --min-interval-size is 0 and 300. The pair 300 over 250 is the minimum-above-maximum refusal, and 300 under 1000 drops the short runs. --output carries a lower-case name and one in mixed case: the codec lower-cases before it tests the suffix, so Condensed.RD.TXT is depth evidence too. --compression-level is 4 and 0, which a TEXT output never reads: the pair measures that it changes nothing. A block-compressed or .bci output is a refusal of the port's own, so the claim is narrower by those two formats. --input and --read-index are held out, as for PrintReadCounts: this tool reads a feature file and no reads. --intervals and --exclude-intervals are held out because a bounded feature traversal needs an index and measures the random-access path rather than the merge. The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags.
 
 ### ConvertCountsToDepthFile
 
@@ -929,7 +1004,7 @@ Suites: `spark-walkers`.
 
 Inputs: `sv_alt_tigs.txt`, `sv_assembly.bam`, `sv_cnv.vcf`, `sv_contigs.bam`, `sv_contigs.fasta`, `sv_cpx.vcf`, `sv_cpx_empty.vcf`, `sv_truth.vcf`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--keep-reverse-strand-only`, `--output-shard-tmp-dir`, `--read-filter-tag-op`, `--read-index`.
+Held out: `--output-shard-tmp-dir`, `--read-index`.
 
 A VCF of complex calls and one with none, over the contigs behind them and over others. The refusals are rows of the spark-walkers golden. -L and -XL are held unset because a query needs the VCF indexed; that refusal is a row. --cnv-calls and --truth-vcf are read by nothing here, which the array measures. --add-output-vcf-command-line is held false because its line stamps the clock.
 
@@ -945,11 +1020,11 @@ Held out: none.
 
 Suites: `create-read-count-panel-of-normals`, `create-read-count-panel-rank`, `create-read-count-panel-arpack`, `f2j-dgesdd`.
 
-Inputs: `pon_annotated.tsv`, `pon_s1.counts.tsv`, `pon_s4.counts.tsv`, `pon_s8.counts.tsv`, `pon_shifted.counts.tsv`.
+Inputs: `pon_annotated.tsv`, `pon_s1.counts.tsv`, `pon_s4.counts.tsv`, `pon_s8.counts.hdf5`, `pon_s8.counts.tsv`, `pon_shifted.counts.tsv`.
 
 Held out: none.
 
-pon_s1 to pon_s8 are eight counts tables over forty bins, written by MakeFixtures in SimpleCountCollection's TSV layout with something for each filter to take: a low-median bin, a bin with two zero samples, a sample with many zeros and a sample far from the others. The corpus's own counts.tsv is four windows of two reads or fewer, which no percentile can split. --input is a list: the eight, the first four, the first alone (a panel of one sample, which writes no decomposition), and the eight with pon_shifted, whose intervals start one base later and are refused as not matching. --annotated-intervals is pon_annotated.tsv, the GC content of the same bins, or absent. --maximum-chunk-size 100 splits both chunked matrices into several chunks of two rows, and 1 is below one row of forty values, which the tool refuses before reading a second file. The numeric arguments carry values inside their bounds, each chosen to run or skip a step: a percentile of zero and a percentage of a hundred skip their filter, the defaults take the low bin, sample 7 and bin 5's zeros, and the third value of each keeps what the default drops or drops what it keeps. The bounds themselves are Barclay's check, which refuses before the tool runs and would fill a row in three with one refusal. --number-of-eigensamples 0 and the single-sample input are the two ways no decomposition is written; 3 truncates below the panel's sample count.
+pon_s1 to pon_s8 are eight counts tables over forty bins, written by MakeFixtures in SimpleCountCollection's TSV layout with something for each filter to take: a low-median bin, a bin with two zero samples, a sample with many zeros and a sample far from the others. The corpus's own counts.tsv is four windows of two reads or fewer, which no percentile can split. --input is a list: the eight, the first four, the first alone (a panel of one sample, which writes no decomposition), and the eight with pon_shifted, whose intervals start one base later and are refused as not matching. --annotated-intervals is pon_annotated.tsv, the GC content of the same bins, or absent. --maximum-chunk-size 100 splits both chunked matrices into several chunks of two rows, and 1 is below one row of forty values, which the tool refuses before reading a second file. The numeric arguments carry values inside their bounds, each chosen to run or skip a step: a percentile of zero and a percentage of a hundred skip their filter, the defaults take the low bin, sample 7 and bin 5's zeros, and the third value of each keeps what the default drops or drops what it keeps. The bounds themselves are Barclay's check, which refuses before the tool runs and would fill a row in three with one refusal. --number-of-eigensamples 0 and the single-sample input are the two ways no decomposition is written; 3 truncates below the panel's sample count. The fifth --input is the eight samples again in HDF5, each written by the reference's own SimpleCountCollection.writeHDF5 from its TSV, so the panel it builds is the first value's with other file names.
 
 ### CreateSomaticPanelOfNormals
 
@@ -957,7 +1032,7 @@ Suites: `brent-optimizer`, `create-somatic-panel-of-normals`.
 
 Inputs: `pon_germline.vcf`, `pon_nocontig.vcf`, `pon_normals.vcf`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--exclude-intervals`, `--input`, `--keep-reverse-strand-only`, `--read-filter-tag-op`, `--read-index`, `--reference`, `--sequence-dictionary`.
+Held out: `--exclude-intervals`, `--input`, `--read-index`, `--reference`, `--sequence-dictionary`.
 
 pon_normals.vcf is three normals with AD at every site, built so each rule of the panel is reached: two carriers, one carrier, a multiallelic site that counts every genotype, a spanning deletion and a site with no alternate (both skipped), and sites the germline resource weighs. pon_nocontig.vcf is the same body with no contig line, which the tool reads as a null dictionary after its writer exists. --germline-resource is pon_germline.vcf or absent, whose AF values move sites 600 to 800 across --max-germline-probability's two values. --min-sample-count 1 keeps the single-carrier site and 3 keeps only the sites every normal carries.
 
@@ -965,11 +1040,11 @@ pon_normals.vcf is three normals with AD at every site, built so each rule of th
 
 Suites: `denoise-read-counts`.
 
-Inputs: `counts.tsv`.
+Inputs: `counts.hdf5`, `counts.tsv`, `pon.hdf5`, `pon_annotated.tsv`, `pon_gc.hdf5`, `pon_one.hdf5`, `pon_s8.counts.hdf5`, `pon_s8.counts.tsv`.
 
-Held out: `--annotated-intervals`, `--count-panel-of-normals`, `--number-of-eigensamples`.
+Held out: none.
 
-counts.tsv, written by the REFERENCE's own CollectReadCounts: this tool is the next link of that chain and reads exactly what it wrote. --count-panel-of-normals and --annotated-intervals are held OUT. The first is an HDF5 panel and the second turns on the GC-bias correction; neither is written by this port, so a row carrying either would measure the refusal rather than the standardisation. --number-of-eigensamples is held out with them: it only means anything with a panel. The two outputs carry two paths each, and a run with no panel writes the SAME bytes to both: the denoised result is the standardised one when there is nothing to denoise with.
+counts.tsv, written by the REFERENCE's own CollectReadCounts: this tool is the next link of that chain and reads exactly what it wrote. counts.hdf5 is the same counts in the HDF5 layout the same tool writes with --format HDF5. pon_s8 is the eighth panel sample, as TSV and as HDF5, over the forty bins the panels were built on: the panels are the reference's own CreateReadCountPanelOfNormals over the eight samples (pon.hdf5), the same with their GC content (pon_gc.hdf5, which corrects the sample by it), and over the first sample alone (pon_one.hdf5, which stores no eigensamples). A four-window counts file against a panel is refused for not matching its intervals; one pair measures that refusal and the constraints keep it to one. --annotated-intervals is ignored with a warning when a panel is given, and without one it turns on a GC-bias correction this port does not carry, so it is constrained to panel rows. --number-of-eigensamples is left off (every eigensample) or carries zero (the standardized result twice), two, and twenty, which is more than any panel holds and is cut to what it does. The two outputs carry two paths each, and a run with no panel writes the SAME bytes to both: the denoised result is the standardised one when there is nothing to denoise with.
 
 ### DepthOfCoverage
 
@@ -985,11 +1060,11 @@ A SMALL window, chr1:101-200, because every base of the interval is a row whethe
 
 Suites: `interpreter-tools`, `gcnv-frozen`.
 
-Inputs: `nothing`, `nothing.tsv`.
+Inputs: `intervals.interval_list`, `p-model`, `priors.tsv`, `sample3.counts.tsv`.
 
 Held out: none.
 
-The import in onStartup fails for want of python before doWork, so every row the parser accepts ends on the same line and no input is opened. What the array measures is the parser over the tool's arguments, in-range values only.
+Past the interpreter: both sides run in the Broad's image, the port through the pinned image's glibc, and hand gcnvkernel GATK's own cohort or case script, under gcnv_frozen_env.sh with one pytensor compile directory between them ($environment). Four samples of make_gcnv_fixture.py (three contigs, ten intervals each) and the case-mode model under gcnv/ are made once by the reference before the rows (run_array.build_gcnv). Every numeric argument has two in-range values, the iteration, epoch and sampling counts small ones so that a row takes seconds: the parser's bounds are measured on every other tool, and a third, out-of-range value would refuse all but a row or two before the script. --mapping-error-rate keeps 0.0 for the collection's own refusal. --convergence-snr-averaging-window takes 20, not 10: Java allows any window, but gcnvkernel's ELBO convergence tracker asserts one above 10.
 
 ### DiscoverVariantsFromContigAlignmentsSAMSpark
 
@@ -997,7 +1072,7 @@ Suites: `spark-walkers`.
 
 Inputs: `sv_cnv.vcf`, `sv_contigs.bam`, `sv_contigs.fasta`, `sv_contigs_small.bam`, `sv_truth.vcf`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--keep-reverse-strand-only`, `--output-shard-tmp-dir`, `--read-filter-tag-op`, `--read-index`.
+Held out: `--output-shard-tmp-dir`, `--read-index`.
 
 Contigs with each signature and a smaller set; the refusals, and the contigs the interpreter cannot read, are rows of the spark-walkers golden. The interval leaves each contig whole, since a contig cut in two has no primary alignment. --add-output-vcf-command-line is held at false because its line stamps the clock.
 
@@ -1007,9 +1082,9 @@ Suites: `downsample-by-duplicate-set`.
 
 Inputs: `molecules.bam`, `molecules_backwards.bam`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--exclude-intervals`, `--intervals`, `--keep-reverse-strand-only`, `--read-filter-tag-op`, `--read-index`.
+Held out: `--exclude-intervals`, `--intervals`, `--read-index`.
 
---input is molecules.bam, reads grouped by MI as fgbio leaves them: molecules of two and four reads, one of three (rejected as unpaired), one on a single strand, and a three-read last one that escapes every rule because the last set is never asked; molecules_backwards.bam swaps two molecules, which the walker refuses as not sorted by MI. --fraction-to-keep is 0.5 and 1.0: the seeded draws keep and drop whole molecules, and a rejected molecule costs no draw. --min-reads is 1 and 4, --min-per-strand-reads 0 and 1. --read-index, --intervals and --exclude-intervals are held out: the file is unsorted and unindexed. The three read-filter arguments whose filters no row selects are held out as for CondenseDepthEvidence.
+--input is molecules.bam, reads grouped by MI as fgbio leaves them: molecules of two and four reads, one of three (rejected as unpaired), one on a single strand, and a three-read last one that escapes every rule because the last set is never asked; molecules_backwards.bam swaps two molecules, which the walker refuses as not sorted by MI. --fraction-to-keep is 0.5 and 1.0: the seeded draws keep and drop whole molecules, and a rejected molecule costs no draw. --min-reads is 1 and 4, --min-per-strand-reads 0 and 1. --read-index, --intervals and --exclude-intervals are held out: the file is unsorted and unindexed. The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags.
 
 ### DumpTabixIndex
 
@@ -1037,9 +1112,9 @@ Suites: `multi-feature-walker`.
 
 Inputs: `depth.rd.txt`, `evidence.list`, `evidence_twice.list`, `reference.fasta`, `sv.dict`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--exclude-intervals`, `--input`, `--intervals`, `--keep-reverse-strand-only`, `--read-filter-tag-op`, `--read-index`.
+Held out: `--exclude-intervals`, `--input`, `--intervals`, `--read-index`.
 
---feature is depth.rd.txt alone and evidence.list, which Barclay expands into depth2 and depth3: two files sharing three bins, so the heap hands equal intervals over in its own order, and one a file names twice. --sequence-dictionary is sv.dict or null and --reference reference.fasta or null: both, one, or neither, the last refused as having no dictionary, and the reference alone misreporting chr2 as an unsorted input after printing everything before it. The engine's read arguments are held out for the reasons CondenseDepthEvidence gives.
+--feature is depth.rd.txt alone and evidence.list, which Barclay expands into depth2 and depth3: two files sharing three bins, so the heap hands equal intervals over in its own order, and one a file names twice. --sequence-dictionary is sv.dict or null and --reference reference.fasta or null: both, one, or neither, the last refused as having no dictionary, and the reference alone misreporting chr2 as an unsorted input after printing everything before it. The engine's read arguments are held out for the reasons CondenseDepthEvidence gives. The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags.
 
 ### ExtractOriginalAlignmentRecordsByNameSpark
 
@@ -1057,7 +1132,7 @@ Suites: `spark-walkers`.
 
 Inputs: `sv_evidence.bam`, `sv_evidence2.bam`, `sv_evidence_lone.bam`, `sv_ignore.txt`, `sv_ignore_bad.txt`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--keep-reverse-strand-only`, `--output-shard-tmp-dir`, `--read-filter-tag-op`, `--read-index`, `--reference`.
+Held out: `--output-shard-tmp-dir`, `--read-index`, `--reference`.
 
 Reads with every kind of evidence, another template size, and an unpaired read for the refusal. The aligner image and kmers are required and never opened by this tool.
 
@@ -1095,9 +1170,9 @@ Suites: `multi-variant-walker`, `filter-alignment-artifacts`.
 
 Inputs: `faa.bam`, `faa.img`, `faa.vcf`, `faa2.bam`, `faa2.vcf`, `faa_ref.fasta`.
 
-Held out: `--bam-output`, `--read-index`, `--sequence-dictionary`.
+Held out: `--read-index`, `--sequence-dictionary`.
 
-faa_ref.fasta is two random contigs and faa.img the reference's own BwaMemIndexImageCreator over it. faa.bam and faa2.bam tile both contigs with reads that copy the reference base for base, so NO read supports any call: the realignment (the Mutect2 assembler, the PairHMM and BWA-MEM over the unitigs), which this port does not carry, has nothing to realign on any row, and what the array measures is the walker around it: which calls are read, which are skipped as filtered, and what the output carries. The realignment arguments (--kmer-size, --minimum-seed-length, --drop-ratio, --seed-split-factor, the score and mismatch thresholds, --max-reasonable-fragment-length, --num-regular-contigs, --indel-start-tolerance) are varied and answer nothing on this corpus, which is the honest reading of their rows. --bam-output is not given: it writes the assembled haplotypes. --smith-waterman leaves out AVX_ENABLED, which refuses on a machine without AVX and so measures the runner's CPU. A plain VCF output with an index is forbidden because its .idx records the output's modification time; the command line is held off because it records the date.
+faa_ref.fasta is two random contigs and faa.img the reference's own BwaMemIndexImageCreator over it. faa.bam and faa2.bam tile both contigs with reads that copy the reference base for base, so NO read supports any call: the realignment (the Mutect2 assembler, the PairHMM and BWA-MEM over the unitigs), which this port does not carry, has nothing to realign on any row, and what the array measures is the walker around it: which calls are read, which are skipped as filtered, and what the output carries. The realignment arguments (--kmer-size, --minimum-seed-length, --drop-ratio, --seed- split-factor, the score and mismatch thresholds, --max-reasonable-fragment-length, --num-regular- contigs, --indel-start-tolerance) are varied and answer nothing on this corpus, which is the honest reading of their rows. --bam-output is absent or haplotypes.bam: the writer the tool opens is never closed, so the BAM and its .bai are left empty. --smith-waterman leaves out AVX_ENABLED, which refuses on a machine without AVX and so measures the runner's CPU. A plain VCF output with an index is forbidden because its .idx records the output's modification time; the command line is held off because it records the date.
 
 ### FilterFuncotations
 
@@ -1105,7 +1180,7 @@ Suites: `filter-funcotations`.
 
 Inputs: `funcotated.vcf`, `unfuncotated.vcf`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--exclude-intervals`, `--input`, `--intervals`, `--keep-reverse-strand-only`, `--read-filter-tag-op`, `--read-index`, `--reference`, `--sequence-dictionary`.
+Held out: `--exclude-intervals`, `--input`, `--intervals`, `--read-index`, `--reference`, `--sequence-dictionary`.
 
 --variant is funcotated.vcf, one record per filter (ClinVar, LoF over two transcripts, LMM, an autosomal recessive compound het pair and a hom-var), one matching nothing and already filtered, and a multiallelic site; and the same records under a header with no FUNCOTATION line, refused before the writer. --ref-version is b37, whose Gencode_19 keys the file carries, or hg38, whose keys it does not. --allele-frequency-data-source is exac or gnomad. The engine's read, interval and dictionary arguments are held out, the writer's index, filtering mode and command line held.
 
@@ -1113,11 +1188,11 @@ Held out: `--dont-require-soft-clips-both-ends`, `--exclude-intervals`, `--input
 
 Suites: `filter-intervals`.
 
-Inputs: `annotated.tsv`, `bins.interval_list`, `bins2.interval_list`, `counts.tsv`.
+Inputs: `annotated.tsv`, `bins.interval_list`, `bins2.interval_list`, `counts.hdf5`, `counts.tsv`.
 
 Held out: `--read-index`.
 
-annotated.tsv and counts.tsv, both produced by the REFERENCE's own AnnotateIntervals and CollectReadCounts over four windows of the corpus's contig. Four rather than one because this tool removes a contig's only surviving interval: a table of one row filters to none and the run is then refused for having nothing left. The counts differ between windows (2, 2, 1 and 0), and the two low-count thresholds are the two sides of them: 1 drops the empty window and 0 drops nothing. A threshold of five is above every count the corpus carries, so every row holding it ended with an empty mask and the array measured one refusal eleven times instead of the filters. --annotated-intervals carries the table and NOTHING, because the tool accepts either input alone and refuses a command line with neither: the empty value is that refusal. --input and --read-index are held out of the shared values: this tool's --input is a COUNTS table rather than reads, which is why it carries its own. --intervals takes an interval LIST rather than a window, and that is the tool rather than the fixture: the argument is REQUIRED, the intersection with the inputs is by list equality rather than by overlap, and a contig left with one interval loses it. So a window naming a single bin always ends with nothing, and only a file naming several can produce output. The two files name four bins and two. --exclude-intervals carries a window OFF the bins as well as one that cuts the first of them, for the same reason: an exclusion that clips a bin does not shrink it, it deletes it, and with every shared value clipping one, no row could produce a file at all. The four other interval arguments are HELD at what a copy-number tool accepts: it bins and pads by its own arguments and refuses the standard ones outright, so every row that varied them measured one IllegalArgumentException. That refusal is the runner's own check and is measured by the tools that share it. The percentages, the percentiles and the two segmental-duplication bounds carry values INSIDE their declared range. The generator takes a domain from the declaration's min and max, and for these it produced -1.0 and 2.0: every one of the forty-nine rows was refused by the parser and the array measured the range check rather than the three filters.
+annotated.tsv and counts.tsv, both produced by the REFERENCE's own AnnotateIntervals and CollectReadCounts over four windows of the corpus's contig. Four rather than one because this tool removes a contig's only surviving interval: a table of one row filters to none and the run is then refused for having nothing left. The counts differ between windows (2, 2, 1 and 0), and the two low-count thresholds are the two sides of them: 1 drops the empty window and 0 drops nothing. A threshold of five is above every count the corpus carries, so every row holding it ended with an empty mask and the array measured one refusal eleven times instead of the filters. --annotated-intervals carries the table and NOTHING, because the tool accepts either input alone and refuses a command line with neither: the empty value is that refusal. --input and --read-index are held out of the shared values: this tool's --input is a COUNTS table rather than reads, which is why it carries its own. --intervals takes an interval LIST rather than a window, and that is the tool rather than the fixture: the argument is REQUIRED, the intersection with the inputs is by list equality rather than by overlap, and a contig left with one interval loses it. So a window naming a single bin always ends with nothing, and only a file naming several can produce output. The two files name four bins and two. --exclude-intervals carries a window OFF the bins as well as one that cuts the first of them, for the same reason: an exclusion that clips a bin does not shrink it, it deletes it, and with every shared value clipping one, no row could produce a file at all. The four other interval arguments are HELD at what a copy-number tool accepts: it bins and pads by its own arguments and refuses the standard ones outright, so every row that varied them measured one IllegalArgumentException. That refusal is the runner's own check and is measured by the tools that share it. The percentages, the percentiles and the two segmental-duplication bounds carry values INSIDE their declared range. The generator takes a domain from the declaration's min and max, and for these it produced -1.0 and 2.0: every one of the forty-nine rows was refused by the parser and the array measured the range check rather than the three filters. --input carries the same counts twice: as the TSV and as the HDF5 file the reference's own CollectReadCounts writes with --format HDF5. SimpleCountCollection.read picks the reader by the file's first bytes, so the second value measures the port's HDF5 reader end to end.
 
 ### FilterMutectCalls
 
@@ -1125,7 +1200,7 @@ Suites: `filter-mutect-calls`.
 
 Inputs: `missing.stats`, `mutect.vcf`, `mutect_contaminated.table`, `mutect_contamination.table`, `mutect_nocallable.vcf`, `mutect_nocallable.vcf.stats`, `mutect_priors.tar.gz`, `mutect_ref.dict`, `mutect_ref.fasta`, `mutect_segments.table`, `mutect_tn.bai`, `mutect_tn.bam`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--keep-reverse-strand-only`, `--read-filter-tag-op`.
+Held out: none.
 
 mutect.vcf is the reference's own Mutect2 run over mutect_tn.bam and mutect_ref.fasta, four calls with every INFO field and header line a real run carries: a clean somatic SNV, a two-read one, one on forward reads alone and one near the reads' starts, with mutect.vcf.stats beside it. mutect_nocallable.vcf is the same calls with a stats table whose callable count is zero. --stats absent reads the table beside the VCF; a path to a missing file is refused after the header is written. The model inputs are the reference's own over the same reads: mutect_priors.tar.gz is LearnReadOrientationModel over f1r2_tn.tar.gz (tumour and normal priors, which turn three calls into orientation artifacts), mutect_contamination.table and mutect_segments.table are CalculateContamination over the tumour's pileups (an estimate of 0.0, one segment over the call at 1000), and mutect_contaminated.table names the tumour at 0.1 and the normal at 0.2. --input and --read-index give the calls' own BAM and its index, which a variant walker opens and never reads; --exclude-intervals drops the call at 1600. Every numeric threshold has its default first and a value that moves a call second.
 
@@ -1135,7 +1210,7 @@ Suites: `filter-variant-tranches`.
 
 Inputs: `cnn.vcf`, `snp_tranches.list`, `snp_truth.vcf`, `truth.list`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--exclude-intervals`, `--input`, `--intervals`, `--keep-reverse-strand-only`, `--read-filter-tag-op`, `--read-index`.
+Held out: `--exclude-intervals`, `--input`, `--intervals`, `--read-index`.
 
 --variant is cnn.vcf: SNPs and indels scored in CNN_2D, one unscored, one already filtered. --resource is snp_truth.vcf and truth.list, which adds indel_truth.vcf, whose deletion is spelled with a longer reference so the match extends the shorter one. Without the indel resource the two scored indels have nothing to match and the tool refuses. --snp-tranche is the default 99.95 and a .list of 99.0, 90.0 and 99.0 again, deduplicated and sorted; --indel-tranche is 99.4 and 50.0. --info-key is CNN_2D and CNN_1D, which the header does not declare. --invalidate-previous-filters drops LowQual and its header line. The index and the output filtering mode are held for the reasons NuMTFilterTool gives, --add-output-vcf-command-line at false since it writes the run's own time into the header, and the engine's read arguments are held out likewise.
 
@@ -1147,7 +1222,7 @@ Inputs: `filter.vcf`, `filter_broken.js`, `filter_no_contigs.vcf`, `filter_varia
 
 Held out: none.
 
-picard-rs's fixtures for this tool, under the corpus's picard/ directory (MakeFixtures' Picard class writes them byte for byte as picard-rs does). filter.vcf (MakeFixtures) has a site for each filter on each side of the thresholds below, and missing QD, FS, GQ and DP, which the reference reads as their defaults (-1 for a genotype's GQ and DP, so MIN_GQ=0 still filters a genotype without one). filter_no_contigs.vcf is refused because an output named .vcf needs a dictionary; trio.vcf, vcf_unsorted_samples.vcf and vcf_sites_only.vcf are the corpus's other shapes. The compared file is output.vcf; the .idx beside it records a timestamp and is not compared. JAVASCRIPT_FILE keeps single-base sites past position 1000 (a site the script rejects is filtered under the script's base name), or is not JavaScript at all. OUTPUT is also a .vcf.gz, which htsjdk block-compresses with a tabix index beside it (picard-rs#374); the .vcf.gz and its .tbi are compared byte for byte.
+picard-rs's fixtures for this tool, under the corpus's picard/ directory (MakeFixtures' Picard class writes them byte for byte as picard-rs does). filter.vcf (MakeFixtures) has a site for each filter on each side of the thresholds below, and missing QD, FS, GQ and DP, which the reference reads as their defaults (-1 for a genotype's GQ and DP, so MIN_GQ=0 still filters a genotype without one). filter_no_contigs.vcf is refused because an output named .vcf needs a dictionary; trio.vcf, vcf_unsorted_samples.vcf and vcf_sites_only.vcf are the corpus's other shapes. The compared file is output.vcf; the .idx beside it records a timestamp and is not compared. JAVASCRIPT_FILE keeps single-base sites past position 1000 (a site the script rejects is filtered under the script's base name), or is not JavaScript at all. The port runs the script in Boa with stand-ins for the Java objects Nashorn binds; a script that reaches what they do not mirror (Java.type, a string's length(), a run-time error) is a port limitation, never a different answer (docs/filtervcf-javascript.md). OUTPUT is also a .vcf.gz, which htsjdk block-compresses with a tabix index beside it (picard-rs#374); the .vcf.gz and its .tbi are compared byte for byte.
 
 ### FindBadGenomicKmersSpark
 
@@ -1155,7 +1230,7 @@ Suites: `spark-walkers`.
 
 Inputs: `amplicon.fasta`, `pathseq_kmers.fasta`, `reads.bam`, `reference.fasta`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--keep-reverse-strand-only`, `--output-shard-tmp-dir`, `--read-filter-tag-op`, `--read-index`.
+Held out: `--output-shard-tmp-dir`, `--read-index`.
 
 The tool writes what its tables hold, so the reference that repeats and the sizes that find its repeats are what vary. The reads are optional and only their dictionary matters.
 
@@ -1209,7 +1284,7 @@ Suites: `flow-feature-mapper`.
 
 Inputs: `flow_snv.bam`, `mutect_ref.fasta`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--exclude-intervals`, `--floor-blocks`, `--gvcf-gq-bands`, `--keep-reverse-strand-only`, `--read-filter-tag-op`, `--read-index`, `--sequence-dictionary`.
+Held out: `--exclude-intervals`, `--floor-blocks`, `--gvcf-gq-bands`, `--read-index`, `--sequence-dictionary`.
 
 flow_snv.bam is overlapping Ultima reads carrying substitutions at a few shared sites, so the feature queue emits several records at one position; one read is soft-clipped, one has an insertion, every third is reverse, one is a duplicate and one in five carries an integer XI tag. --reference is required in practice: without it the mapper indexes an empty array. The surround, the score bounds and the read switches each move which features are written; --copy-attr copies XI as an Integer or t0 as a String. GVCF output is not ported and left out. --add-output-vcf-command-line and --create-output-variant-index are held at FALSE for the reason every variant writer holds them: one writes the run's own time into the header and the other writes the output file's last-modified time into an index.
 
@@ -1217,11 +1292,11 @@ flow_snv.bam is overlapping Ultima reads carrying substitutions at a few shared 
 
 Suites: `flow-pairhmm-align-reads-to-haplotypes`.
 
-Inputs: `flow.bam`, `haplotypes.fasta`, `haplotypes_dup.fasta`, `mutect_ref.fasta`.
+Inputs: `dragstr.txt`, `flow.bam`, `haplotypes.fasta`, `haplotypes_dup.fasta`, `mutect_ref.fasta`, `no_such_dragstr.txt`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--dragstr-params-path`, `--exclude-intervals`, `--keep-reverse-strand-only`, `--pair-hmm-results-file`, `--read-filter-tag-op`, `--read-index`, `--sequence-dictionary`.
+Held out: `--exclude-intervals`, `--read-index`, `--sequence-dictionary`.
 
-flow.bam as for AddFlowBaseQuality: 60 reads, so one full buffer of fifty and a final one of ten, each taking the flow order and class of its first read. haplotypes.fasta is the reference stretch, a copy with three substitutions, one with a three-base deletion and one shorter than any read; haplotypes_dup.fasta repeats the reference's bases under a second name. --ref-haplotype names the first, the second, or nothing in the file. --aligner PairHMM is the engine refusal; FlowBasedHMM is not ported and left out. The PairHMM engine's own paths are held.
+flow.bam as for AddFlowBaseQuality: 60 reads, so one full buffer of fifty and a final one of ten, each taking the flow order and class of its first read. haplotypes.fasta is the reference stretch, a copy with three substitutions, one with a three-base deletion and one shorter than any read; haplotypes_dup.fasta repeats the reference's bases under a second name. --ref-haplotype names the first, the second, or nothing in the file. --aligner PairHMM is the engine refusal; FlowBasedHMM is not ported and left out. The PairHMM engine's own paths are held. --dragstr-params-path and --pair-hmm-results-file are absent, given or (the parameters) a file that does not exist: this tool builds its aligner itself and reads neither, so every value answers the same.
 
 ### FuncotateSegments
 
@@ -1229,7 +1304,7 @@ Suites: `funcotate-segments`.
 
 Inputs: `funco_ds`, `funco_ds27`, `funco_ds43`, `funco_ref.fasta`, `funco_segments.seg`, `funco_segments_alt.seg`, `funco_segments_short.seg`, `funco_severity.tsv`, `funco_transcripts.list`, `reference.fasta`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--exclude-intervals`, `--input`, `--keep-reverse-strand-only`, `--read-filter-tag-op`, `--read-index`, `--sequence-dictionary`.
+Held out: `--exclude-intervals`, `--input`, `--read-index`, `--sequence-dictionary`.
 
 funco_segments.seg is three segments over the Funcotator corpus's two genes: one from ALPHA's flank into its intron, one from ALPHA's first exon into BETA's, and one over neither; funco_segments_alt.seg names its columns another way (chr, start, end, sample, Segment_Call) with a call the converter does not know; funco_segments_short.seg holds a segment of 101 bases, which the gene list refuses at the default minimum and accepts at 50. The folders, versions and references are Funcotator's; only funco_ds and funco_ds27 have hg19. VCF output refuses a segment's undeclared INFO keys unless --lenient. -L is a refusal, because a segment file has no index, and ALL is refused before any segment is read. Reads and the master dictionary are held out, and the index and command-line line held false for the reason Funcotator's are. The MAF header's `Date` is masked by run_array.py. --exclude-intervals is held out: any interval argument makes the unindexed segment file be queried and refused with the message -L already measures, so its rows would repeat that refusal.
 
@@ -1239,7 +1314,7 @@ Suites: `funcotator`.
 
 Inputs: `funco_annotated.vcf`, `funco_ds`, `funco_ds27`, `funco_ds43`, `funco_ref.fasta`, `funco_severity.tsv`, `funco_transcripts.list`, `funco_variants.vcf`, `reference.fasta`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--input`, `--keep-reverse-strand-only`, `--read-filter-tag-op`, `--read-index`, `--sequence-dictionary`.
+Held out: `--input`, `--read-index`, `--sequence-dictionary`.
 
 funco_variants.vcf is eighteen SNPs over a 6 kb chr1 of seeded bases (funco_ref.fasta) holding two genes: ALPHA on + (a coding transcript of two exons with UTRs, start and stop codons, and a one-exon lncRNA) and BETA on - (its mirror, and a transcript tagged MANE_Select that is not basic). The records sit in every region the factory tells apart: both flanks, the 5' UTR, the start codon, the CDS (a multiallelic site among them), the splice-site windows either side of an exon end, the intron, the stop codon, the 3' UTR and the gaps between genes; one carries an INFO field and one is filtered. funco_annotated.vcf is the same records under a `Funcotator Version` header line, which is refused unless --reannotate-vcf. reference.fasta's chr1 has another length, which the dictionary check refuses. funco_ds holds GENCODE at version 28 under hg38 and hg19 behind an old-style manifest line the reader does not parse; funco_ds43 version 43 under hg38 alone behind a new-style line, whose swallowed date check logs an exception; funco_ds27 version 27 with no manifest. The MAF renderer aliases all three versions and rewrites chr1 as 1 under hg19. The two flank sizes, the splice window, the transcript list (a file of IDs, or one ID), the severity file and the annotation defaults and overrides each move at least one record's funcotation. Reads and the master dictionary are held out (the tool reads neither), the on-the-fly index and the command-line header line are held false because both carry the time of the run, and --variant-output-filtering is held at its default as it is for FilterFuncotations. The MAF header's `Date` is masked by run_array.py.
 
@@ -1327,7 +1402,7 @@ Suites: `gene-expression-evaluation`.
 
 Inputs: `genes.gff3`, `genes_noname.gff3`, `mutect_ref.fasta`, `rna.bam`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--exclude-intervals`, `--keep-reverse-strand-only`, `--read-filter-tag-op`, `--read-index`, `--sequence-dictionary`.
+Held out: `--exclude-intervals`, `--read-index`, `--sequence-dictionary`.
 
 rna.bam is one sample's pairs over mutect_ref.fasta with MC and MQ written, some spliced across the first gene's intron, some multi-mapped (NH 2), some at MQ 5 and some duplicates. genes.gff3 holds two stranded genes with an mRNA and exons, and an unstranded one overlapping the second; genes_noname.gff3 adds a gene with no Name, refused under the default label. --read-strands, --multi-overlap-method, --multi-map-method and --unspliced each move the counts.
 
@@ -1355,11 +1430,11 @@ The inputs are the CombineGVCFs corpus: cg_a.g.vcf, a diploid sample with a know
 
 Suites: `interpreter-tools`, `gcnv-frozen`.
 
-Inputs: `nothing`, `nothing.tsv`.
+Inputs: `annotated.tsv`, `g-model`, `intervals.interval_list`, `p-calls`, `sample3.counts.tsv`.
 
 Held out: none.
 
-The import in onStartup fails for want of python before doWork, so every row the parser accepts ends on the same line and no input is opened. What the array measures is the parser over the tool's arguments, in-range values only.
+Past the interpreter as DetermineGermlineContigPloidy is: the same image, environment and fixture, with the reference's ploidy calls, and its cohort model for case mode and as an initial model, under gcnv/. Two in-range values per numeric argument, the iteration, epoch and sampling counts small. The arguments a model fixes are refused in CASE mode once SET, and a row carries every argument it varies, so each has <unset> as a value and a constraint keeps the other off CASE rows; --num-gc-bins is left free so that the refusal is measured. --convergence-snr-averaging-window takes 20, not 10: Java allows any window, but gcnvkernel's ELBO convergence tracker asserts one above 10.
 
 ### GetNormalArtifactData
 
@@ -1401,21 +1476,21 @@ gn_sites.g.vcf is three reblocked samples in the shape GenomicsDB exports: a SNP
 
 Suites: `ground-truth-reads-builder`.
 
-Inputs: ``, `gt.bam`, `gt_maternal.fasta`, `gt_paternal.fasta`, `mutect_ref.fasta`.
+Inputs: ``, `dragstr.txt`, `gt.bam`, `gt_maternal.fasta`, `gt_paternal.fasta`, `mutect_ref.fasta`, `no_such_dragstr.txt`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--dragstr-params-path`, `--exclude-intervals`, `--keep-reverse-strand-only`, `--pair-hmm-results-file`, `--read-filter-tag-op`, `--read-index`, `--sequence-dictionary`.
+Held out: `--exclude-intervals`, `--read-index`, `--sequence-dictionary`.
 
-gt.bam over its two ancestors: gt_maternal.fasta carries substitutions at 650, 700 and 820, gt_paternal.fasta a two-base insertion after 760, and gtrb/ the translation tables between them; gtrb_late/ starts its tables at 620, so the reads before it index a table at minus one. The reads carry tm tags of Q, Z and AQ, one-sided and two-sided soft clips and both strands. --subsampling-ratio is held at one: the tool draws from an unseeded java.util.Random, so any other ratio in (0, 1) is a different answer on every run of the reference itself. --gt-debug is held at false: it only logs. PairHMM is the engine refusal onTraversalStart makes after opening both ancestral references.
+gt.bam over its two ancestors: gt_maternal.fasta carries substitutions at 650, 700 and 820, gt_paternal.fasta a two-base insertion after 760, and gtrb/ the translation tables between them; gtrb_late/ starts its tables at 620, so the reads before it index a table at minus one. The reads carry tm tags of Q, Z and AQ, one-sided and two-sided soft clips and both strands. --subsampling-ratio is held at one: the tool draws from an unseeded java.util.Random, so any other ratio in (0, 1) is a different answer on every run of the reference itself. --gt-debug is held at false: it only logs. PairHMM is the engine refusal onTraversalStart makes after opening both ancestral references. --dragstr-params-path is absent, dragstr.txt or a file that does not exist, and --pair-hmm-results-file absent or given: the engine factory parses the parameters and opens the results file for a PairHMM engine, which the tool then refuses, so the missing file is refused first and the results file is left empty; the FlowBased engine reads neither.
 
 ### GroundTruthScorer
 
 Suites: `series-stats`, `ground-truth-scorer`.
 
-Inputs: `flow_snv.bam`, `gt.bam`, `gt_features.vcf`, `gt_prior.csv`, `gt_prior_short.csv`, `mutect_ref.fasta`.
+Inputs: `dragstr.txt`, `flow_snv.bam`, `gt.bam`, `gt_features.vcf`, `gt_prior.csv`, `gt_prior_short.csv`, `mutect_ref.fasta`, `no_such_dragstr.txt`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--dragstr-params-path`, `--exclude-intervals`, `--keep-reverse-strand-only`, `--pair-hmm-results-file`, `--read-filter-tag-op`, `--read-index`, `--sequence-dictionary`.
+Held out: `--exclude-intervals`, `--read-index`, `--sequence-dictionary`.
 
-gt.bam is the tool's own corpus: substitutions at shared sites, an insertion and a deletion that make cycle skips, a left, a right and a two-sided soft clip (only a one-sided clip is clipped), reverse reads and an rq tag that is a float, an integer or absent; flow_snv.bam is the mapper's. --likelihood-calculation-engine must be FlowBased: PairHMM is the refusal onTraversalStart makes before the CSV is opened. gt_prior_short.csv is the index the prior reader runs past. --report-file is never paired with --omit-zeros-from-report false: the four-level table is then five million rows whatever the reads say, so the pair measures the writer's patience; the constraint says so. --pair-hmm-results-file and --dragstr-params-path belong to the PairHMM engine, which the tool refuses, and the implementation is held at its default for the same reason. --gt-no-output, --add-mean-call and the other switches name false first, so the rows the generator fills write the CSV.
+gt.bam is the tool's own corpus: substitutions at shared sites, an insertion and a deletion that make cycle skips, a left, a right and a two-sided soft clip (only a one-sided clip is clipped), reverse reads and an rq tag that is a float, an integer or absent; flow_snv.bam is the mapper's. --likelihood-calculation-engine must be FlowBased: PairHMM is the refusal onTraversalStart makes before the CSV is opened. gt_prior_short.csv is the index the prior reader runs past. --report-file is never paired with --omit-zeros-from-report false: the four-level table is then five million rows whatever the reads say, so the pair measures the writer's patience; the constraint says so. --gt-no-output, --add-mean-call and the other switches name false first, so the rows the generator fills write the CSV. --dragstr-params-path is absent, dragstr.txt or a file that does not exist, and --pair-hmm-results-file absent or given: the engine factory parses the parameters and opens the results file for a PairHMM engine, which the tool then refuses, so the missing file is refused first and the results file is left empty; the FlowBased engine reads neither.
 
 ### GroupedSVCluster
 
@@ -1423,7 +1498,7 @@ Suites: `multi-variant-walker`, `grouped-sv-cluster`.
 
 Inputs: `sv_calls.vcf`, `sv_cluster_input.vcf`, `sv_grp_clustering.tsv`, `sv_grp_clustering_short.tsv`, `sv_grp_strata.tsv`, `sv_grp_track.bed`, `sv_ploidy.tsv`, `sv_ploidy_haploid.tsv`, `sv_reference.fasta`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--exclude-intervals`, `--input`, `--intervals`, `--keep-reverse-strand-only`, `--read-filter-tag-op`, `--read-index`, `--sequence-dictionary`.
+Held out: `--exclude-intervals`, `--input`, `--intervals`, `--read-index`, `--sequence-dictionary`.
 
 SVCluster's inputs, reference and ploidy tables, stratified before they are clustered. --stratify-config is sv_grp_strata.tsv: deletions by size, duplications, insertions in the TR track, breakends; the inversion matches nothing and is written straight out. --clustering-config is the table naming every group, or the same without BND_all, which onTraversalStart refuses. --track-name and --track-intervals are held at TR and sv_grp_track.bed; the stratification thresholds are varied. The cluster parameters are the table's own, so SVCluster's command-line ones are absent here.
 
@@ -1483,7 +1558,7 @@ Suites: `multi-variant-walker`, `joint-germline-cnv-segmentation`, `port-limitat
 
 Inputs: `jgcs.ped`, `jgcs_bins.interval_list`, `jgcs_cohort.vcf`, `jgcs_male1.vcf`, `jgcs_ref.fasta`, `jgcs_swapped.ped`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--input`, `--keep-reverse-strand-only`, `--read-filter-tag-op`, `--read-index`, `--read-validation-stringency`, `--sequence-dictionary`, `--variant-output-filtering`.
+Held out: `--input`, `--read-index`, `--read-validation-stringency`, `--sequence-dictionary`, `--variant-output-filtering`.
 
 --variant is jgcs_male1.vcf, ONE sample written as GermlineCNVCaller writes segments, which is the only input the defragmenter runs on; and jgcs_cohort.vcf, three samples, which skips it and is clustered by max clique alone. The pedigree names the three sexes, or moves them round, which is what the allosomal ploidy reads. --model-call-intervals turns the defragmenter into the binned one. Every clustering and defragmentation threshold carries its default and a value that moves the answer on this corpus; --minimum-qs-score 60 drops the QS 30 call and keeps the QS 60 one. --combine-variants-distance, --max-distance and --ref-padding only regroup the records or pad a reference window the tool never reads, and --max-records-in-ram is declared and never read: each is varied to show it changes nothing. --reference is jgcs_ref.fasta, the only reference the calls fit. --input and --read-index are held out: the tool reads no reads, and a BAM would add a dictionary check over a different reference. --sequence-dictionary is held out for the same reason: the tool disables cross-validation, and the reference's own dictionary is the only one the calls fit. The command-line header line and the output index are held as for the other VCF writers. --variant-output-filtering is held out: any value is refused without -L, which would make it a one-line refusal pair with the intervals' first value rather than a measurement of the filter.
 
@@ -1533,9 +1608,9 @@ Suites: `mt-low-heteroplasmy`.
 
 Inputs: `mito.vcf`, `mito_plain.vcf`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--exclude-intervals`, `--input`, `--intervals`, `--keep-reverse-strand-only`, `--read-filter-tag-op`, `--read-index`.
+Held out: `--exclude-intervals`, `--input`, `--intervals`, `--read-index`.
 
---variant is mito.vcf, whose five unfiltered sites below 0.1 are past the default allowance of three, and mito_plain.vcf, the same calls without AS_FilterStatus, whose merge the filter refuses once the file fails. --max-allowed-low-hets is 3 and 10, which the five sites do not reach, so the file comes out untouched. --low-het-threshold is 0.1 and 0.6 and changes nothing: the field is a private final with a constant initialiser, so javac folded every read of it. --create-output-variant-index is held at false and --variant-output-filtering at ANYWHERE for the reasons NuMTFilterTool gives, and the engine's read arguments are held out likewise.
+--variant is mito.vcf, whose five unfiltered sites below 0.1 are past the default allowance of three, and mito_plain.vcf, the same calls without AS_FilterStatus, whose merge the filter refuses once the file fails. --max-allowed-low-hets is 3 and 10, which the five sites do not reach, so the file comes out untouched. --low-het-threshold is 0.1 and 0.6 and changes nothing: the field is a private final with a constant initialiser, so javac folded every read of it. --create-output-variant-index is held at false and --variant-output-filtering at ANYWHERE for the reasons NuMTFilterTool gives, and the engine's read arguments are held out likewise. The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags.
 
 ### MakeSitesOnlyVcf
 
@@ -1563,7 +1638,7 @@ Suites: `spark-walkers`.
 
 Inputs: `reads.bai`, `reads.bam`, `reads2.bai`, `reads2.bam`.
 
-Held out: `--chart`, `--output-shard-tmp-dir`.
+Held out: `--chart`.
 
 The Spark values every record walker here has. `--chart` needs an R the pinned container does not have, so it is measured nowhere.
 
@@ -1573,9 +1648,9 @@ Suites: `merge-annotated-regions`.
 
 Inputs: `reference.fasta`, `regions.seg`, `regions.tsv`, `regions2.seg`, `two_contigs.fasta`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--exclude-intervals`, `--input`, `--intervals`, `--keep-reverse-strand-only`, `--read-filter-tag-op`, `--read-index`, `--sequence-dictionary`.
+Held out: `--exclude-intervals`, `--input`, `--intervals`, `--read-index`, `--sequence-dictionary`.
 
---segments is regions.seg, unsorted, chained and abutting, regions2.seg with another spelling of the locatable columns and a comment, and regions.tsv, the same rows under a name the codec does not claim, which is refused before a line is read. --reference is two_contigs.fasta, naming chr1 and chr2, and reference.fasta, naming chr1 alone: a file of two or more rows with a chr2 row is then refused by the dictionary sort's compareContigs. --input, --read-index, --intervals, --exclude-intervals and the three read-filter arguments whose filters no row selects are held out for the reasons CondenseDepthEvidence gives, and --sequence-dictionary with them: beside a reference it is compared against that reference's, which measures the engine's validation rather than the tool.
+--segments is regions.seg, unsorted, chained and abutting, regions2.seg with another spelling of the locatable columns and a comment, and regions.tsv, the same rows under a name the codec does not claim, which is refused before a line is read. --reference is two_contigs.fasta, naming chr1 and chr2, and reference.fasta, naming chr1 alone: a file of two or more rows with a chr2 row is then refused by the dictionary sort's compareContigs. --input, --read-index, --intervals and --exclude-intervals are held out for the reasons CondenseDepthEvidence gives, and --sequence-dictionary with them: beside a reference it is compared against that reference's, which measures the engine's validation rather than the tool. The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags.
 
 ### MergeAnnotatedRegionsByAnnotation
 
@@ -1583,9 +1658,9 @@ Suites: `merge-annotated-regions-by-annotation`.
 
 Inputs: `annotations.list`, `reference.fasta`, `regions.seg`, `regions2.seg`, `two_contigs.fasta`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--exclude-intervals`, `--input`, `--intervals`, `--keep-reverse-strand-only`, `--read-filter-tag-op`, `--read-index`, `--sequence-dictionary`.
+Held out: `--exclude-intervals`, `--input`, `--intervals`, `--read-index`, `--sequence-dictionary`.
 
---annotations-to-match is CALL, annotations.list naming CALL and name, and ABSENT, which the file does not carry. --max-merge-distance is the default and 50, which splits the chain. --reference is two_contigs.fasta and reference.fasta, as for MergeAnnotatedRegions. The output's locatable column names are arguments. --input, --read-index, --intervals, --exclude-intervals and the three read-filter arguments whose filters no row selects are held out for the reasons CondenseDepthEvidence gives, and --sequence-dictionary with them: beside a reference it is compared against that reference's, which measures the engine's validation rather than the tool.
+--annotations-to-match is CALL, annotations.list naming CALL and name, and ABSENT, which the file does not carry. --max-merge-distance is the default and 50, which splits the chain. --reference is two_contigs.fasta and reference.fasta, as for MergeAnnotatedRegions. The output's locatable column names are arguments. --input, --read-index, --intervals and --exclude-intervals are held out for the reasons CondenseDepthEvidence gives, and --sequence-dictionary with them: beside a reference it is compared against that reference's, which measures the engine's validation rather than the tool. The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags.
 
 ### MergeMutect2CallsWithMC3
 
@@ -1593,9 +1668,9 @@ Suites: `merge-mutect2-mc3`.
 
 Inputs: `m2.vcf`, `m2_no_tumor.vcf`, `mc3.vcf`.
 
-Held out: `--confidence`, `--dont-require-soft-clips-both-ends`, `--exclude-intervals`, `--input`, `--intervals`, `--keep-reverse-strand-only`, `--read-filter-tag-op`, `--read-index`, `--reference`, `--sequence-dictionary`.
+Held out: `--confidence`, `--exclude-intervals`, `--input`, `--intervals`, `--read-index`, `--reference`, `--sequence-dictionary`.
 
---truth is mc3.vcf: a site Mutect2 also calls, one it misses, one it calls filtered, and one where it calls another allele; --evaluation is m2.vcf, with those and a multiallelic call MC3 lacks and a filtered one it lacks, and the same without its ##tumor_sample line, the reference's NullPointerException. --output is plain or BGZF. The engine's read, interval and dictionary arguments are held out, and the writer's index, filtering mode and command line held.
+--truth is mc3.vcf: a site Mutect2 also calls, one it misses, one it calls filtered, and one where it calls another allele; --evaluation is m2.vcf, with those and a multiallelic call MC3 lacks and a filtered one it lacks, and the same without its ##tumor_sample line, the reference's NullPointerException. --output is plain or BGZF. The engine's read, interval and dictionary arguments are held out, and the writer's index, filtering mode and command line held. The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags.
 
 ### MergeMutectStats
 
@@ -1663,17 +1738,17 @@ Suites: `numt-filter`.
 
 Inputs: `mito.vcf`, `mito_plain.vcf`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--exclude-intervals`, `--input`, `--intervals`, `--keep-reverse-strand-only`, `--read-filter-tag-op`, `--read-index`.
+Held out: `--exclude-intervals`, `--input`, `--intervals`, `--read-index`.
 
---variant is mito.vcf, Mutect2-shaped calls with AD, AF and AS_FilterStatus, and mito_plain.vcf, the same calls without AS_FilterStatus, which the filter's merge refuses as soon as it filters anything: `lists are not the same size`. --autosomal-coverage is the default 0, which leaves the cutoff at zero and the output unfiltered, and 30; --max-numt-autosomal-copies is 4 and 1, so the Poisson's mean and therefore the cutoff move. --output is a VCF and a block-compressed one. --create-output-variant-index is held at false for the reason every variant writer holds it: the index records the output's last-modified time. --variant-output-filtering is held at ANYWHERE: any other mode needs -L, and -L is held out. --input, --read-index, --intervals, --exclude-intervals and the three read-filter arguments whose filters no row selects are held out for the reasons CondenseDepthEvidence gives.
+--variant is mito.vcf, Mutect2-shaped calls with AD, AF and AS_FilterStatus, and mito_plain.vcf, the same calls without AS_FilterStatus, which the filter's merge refuses as soon as it filters anything: `lists are not the same size`. --autosomal-coverage is the default 0, which leaves the cutoff at zero and the output unfiltered, and 30; --max-numt-autosomal-copies is 4 and 1, so the Poisson's mean and therefore the cutoff move. --output is a VCF and a block-compressed one. --create-output-variant-index is held at false for the reason every variant writer holds it: the index records the output's last-modified time. --variant-output-filtering is held at ANYWHERE: any other mode needs -L, and -L is held out. --input, --read-index, --intervals and --exclude-intervals are held out for the reasons CondenseDepthEvidence gives. The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags.
 
 ### ParallelCopyGCSDirectoryIntoHDFSSpark
 
 Suites: `spark-walkers`.
 
-Inputs: `bwa.fasta`.
+Inputs: `bwa.fasta`, `reads.bai`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--keep-reverse-strand-only`, `--output-shard-tmp-dir`, `--read-filter-tag-op`, `--read-index`.
+Held out: none.
 
 Only the two refusals can be reached: past them the reference needs a Google Cloud Storage and an HDFS. Every row names one of them.
 
@@ -1701,9 +1776,9 @@ pathseq.fasta names its contigs in every form the tool parses (ref|, taxid|, bot
 
 Suites: `spark-walkers`.
 
-Inputs: `bwa_reads.bam`, `bwa_reads_unsorted.bam`, `nowhere.bam`, `ps_microbe.dict`, `ps_microbe.img`.
+Inputs: `bwa_reads.bam`, `bwa_reads_unsorted.bam`, `nowhere.bam`, `ps_microbe.dict`, `ps_microbe.img`, `reads.bai`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--keep-reverse-strand-only`, `--output-shard-tmp-dir`, `--read-filter-tag-op`, `--read-index`.
+Held out: none.
 
 Each input alone and both, on five contigs of which one no read reaches and one repeats another for alternate hits. --input and the other refusals are the suite's rows. --sharded-output and --num-reducers are held out as for PathSeqScoreSpark.
 
@@ -1711,9 +1786,9 @@ Each input alone and both, on five contigs of which one no read reaches and one 
 
 Suites: `spark-walkers`.
 
-Inputs: `pathseq_filter.bam`, `pathseq_filter.bfi`, `pathseq_filter.hss`, `pathseq_filter_aligned.bam`, `ps_host.img`.
+Inputs: `pathseq_filter.bam`, `pathseq_filter.bfi`, `pathseq_filter.hss`, `pathseq_filter_aligned.bam`, `ps_host.img`, `reads.bai`, `reference.fasta`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--ignore-alignment-contigs`, `--keep-reverse-strand-only`, `--output-shard-tmp-dir`, `--read-filter-tag-op`, `--read-index`, `--reference`.
+Held out: `--ignore-alignment-contigs`.
 
 An unaligned BAM with something for each transformer and a BAM with alignments and NM tags. --filter-bwa-image names a host image that holds nothing of those reads, so every read goes through BWA and the rows that drop some are the suite's. --sharded-output and the outputs' indexes are held out as for the other tools that write one BAM, and --ignore-alignment-contigs would refuse every row it fills over --is-host-aligned, so a suite row carries it. STRICT is held out: these reads carry flags a validator refuses, and it refuses inside a task whatever else the row holds. --sharded-output, --num-reducers and the partition size are held out because the reference then writes one part per reducer with Hadoop checksums, which the port refuses or writes as one part.
 
@@ -1721,9 +1796,9 @@ An unaligned BAM with something for each transformer and a BAM with alignments a
 
 Suites: `spark-walkers`.
 
-Inputs: `bwa_reads.bam`, `bwa_reads_unsorted.bam`, `ps_host.img`, `ps_microbe.dict`, `ps_microbe.img`, `ps_taxa.db`.
+Inputs: `bwa_reads.bam`, `bwa_reads_unsorted.bam`, `ps_host.img`, `ps_microbe.dict`, `ps_microbe.img`, `ps_taxa.db`, `reads.bai`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--keep-reverse-strand-only`, `--output-shard-tmp-dir`, `--read-filter-tag-op`, `--read-index`.
+Held out: none.
 
 The filter, the alignment and the scores over one BAM, in one batch and in several, whose order the partition size decides. --num-reducers is a refusal the suite measures.
 
@@ -1731,11 +1806,11 @@ The filter, the alignment and the scores over one BAM, in one batch and in sever
 
 Suites: `spark-walkers`.
 
-Inputs: `pathseq.db`, `pathseq_score_paired.bam`, `pathseq_score_unpaired.bam`.
+Inputs: `pathseq.db`, `pathseq_score_paired.bam`, `pathseq_score_unpaired.bam`, `reads.bai`, `reads.bam`, `reference.fasta`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--exclude-intervals`, `--input`, `--intervals`, `--keep-reverse-strand-only`, `--output-shard-tmp-dir`, `--read-filter-tag-op`, `--read-index`, `--reference`.
+Held out: none.
 
-Each input alone and both, with a contig the taxonomy does not know and alternate hits on XA and SA. --input is a refusal a suite row measures, and the intervals and the reference are never read, since the tool opens its reads through its own two arguments. STRICT is held out: these reads carry flags a validator refuses, and it refuses inside a task whatever else the row holds. --sharded-output, --num-reducers and the partition size are held out because the reference then writes one part per reducer with Hadoop checksums, which the port refuses or writes as one part.
+Each input alone and both, with a contig the taxonomy does not know and alternate hits on XA and SA. --input is refused, since the tool opens its reads through its own two arguments; the intervals and the reference are never read past the engine, which refuses an interval with no dictionary to place it on. STRICT is held out: these reads carry flags a validator refuses, and it refuses inside a task whatever else the row holds. --sharded-output, --num-reducers and the partition size are held out because the reference then writes one part per reducer with Hadoop checksums, which the port refuses or writes as one part.
 
 ### Pileup
 
@@ -1753,7 +1828,7 @@ Suites: `spark-walkers`.
 
 Inputs: `deep.bai`, `deep.bam`, `indexed.vcf`, `reads.bai`, `reads.bam`, `regions.bed`.
 
-Held out: `--output-shard-tmp-dir`.
+Held out: none.
 
 --intervals and --exclude-intervals take <unset> as a value so the array has rows that run without -L at all: Disq reads the whole file there, and the locus walker shards the whole dictionary, which no row measured while every row set -L.
 
@@ -1791,11 +1866,11 @@ qname.bam holds the four answers passesRSEMFilter gives -- a proper pair of sing
 
 Suites: `interpreter-tools`, `gcnv-frozen`.
 
-Inputs: `nothing`, `nothing.vcf`, `shard`.
+Inputs: `g-calls`, `g-model`, `nothing`, `nothing.vcf`, `p-calls`.
 
 Held out: `--input`, `--read-index`, `--reference`, `--sequence-dictionary`, `--variant-output-filtering`.
 
-GATKTool's startup comes first, and -L there reads the shards' interval lists for its dictionary, so a -L over a shard directory that holds none is refused ahead of the import that otherwise ends every row. --reference, --input and the rest of the standard arguments are held out: past that import nothing reads them.
+Past the interpreter: both sides run in the Broad's image under gcnv_frozen_env.sh ($environment), the port through the pinned image's glibc, and hand gcnvkernel GATK's segment_gcnv_calls.py; the call and model shards and the ploidy calls are the reference's own, made before the rows (run_array.build_gcnv). GATKTool's startup comes first, and -L there reads the shards' interval lists for its dictionary. --input-intervals-vcf and --clustered-breakpoints name a file that is not there, which the script refuses: the composer's joint-calling path is not ported. --reference, --input and the rest of the standard arguments are held out: past the import nothing reads them.
 
 ### PreprocessIntervals
 
@@ -1835,9 +1910,9 @@ sv.counts.tsv is the table the REFERENCE's own CollectReadCounts wrote, under th
 
 ### PrintReads
 
-Suites: `printreads`, `expanded-command-line`, `tool-argument-declarations`, `tool-argument-enums`.
+Suites: `printreads`, `expanded-command-line`, `tool-argument-declarations`, `tool-argument-enums`, `cram-output`.
 
-Inputs: `reads.bai`, `reads.bam`, `reads.vcf`, `reads2.bai`, `reads2.bam`.
+Inputs: `reads.bai`, `reads.bam`, `reads.vcf`, `reads2.bai`, `reads2.bam`, `unmapped.intervals`.
 
 Held out: none.
 
@@ -1853,11 +1928,11 @@ Held out: none.
 
 Suites: `spark-walkers`.
 
-Inputs: `reads.bai`, `reads.bam`, `reads.vcf`, `reads2.bai`, `reads2.bam`.
+Inputs: `reads.bai`, `reads.bam`, `reads.vcf`, `reads2.bai`, `reads2.bam`, `unmapped.intervals`.
 
-Held out: `--output-shard-tmp-dir`.
+Held out: none.
 
---intervals and --exclude-intervals take <unset> as a value so the array has rows that run without -L at all: Disq reads the whole file there, and the locus walker shards the whole dictionary, which no row measured while every row set -L.
+--intervals and --exclude-intervals take <unset> as a value so the array has rows that run without -L at all: Disq reads the whole file there, and the locus walker shards the whole dictionary, which no row measured while every row set -L. unmapped and an interval file ending in it are -L values too: reads2.bam ends in an unplaced unmapped read, which only they bring into the output.
 
 ### PrintSVEvidence
 
@@ -1865,9 +1940,9 @@ Suites: `print-sv-evidence`.
 
 Inputs: `depth.rd.txt`, `evidence.list`, `reference.fasta`, `samples.list`, `sv.dict`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--exclude-intervals`, `--input`, `--intervals`, `--keep-reverse-strand-only`, `--read-filter-tag-op`, `--read-index`.
+Held out: `--exclude-intervals`, `--input`, `--intervals`, `--read-index`.
 
---evidence-file is depth.rd.txt alone and evidence.list, which Barclay expands into depth2 and depth3: the second pair shares three bins, so the sort merger WIDENS them with bravo's counts, and every other bin carries -1 for the samples its file does not have. --sample-names is `null`, absent, so the union of the headers alphabetically, and samples.list: zulu twice, bravo, and nobody, which no file carries. The set keeps zulu once, first; nobody is a column of -1 rather than a refusal. --sequence-dictionary is sv.dict, which names both contigs the depth files use, or absent; --reference is reference.fasta, whose dictionary names chr1 alone, or absent. With both, the master is the larger and wins; with the reference alone, chr2 is in no dictionary and the sort merger's compareLocatables refuses it; with neither, the walker has no dictionary at all. --output carries a mixed-case name, which the codec lower-cases, and --compression-level is 4 and 0, which a text output never reads. A block-compressed or .bci output, and any evidence type but depth, are refusals of the port's own, so the claim is narrower by those. --input, --read-index, --intervals, --exclude-intervals and the three read-filter arguments whose filters no row selects are held out for the reasons CondenseDepthEvidence gives.
+--evidence-file is depth.rd.txt alone and evidence.list, which Barclay expands into depth2 and depth3: the second pair shares three bins, so the sort merger WIDENS them with bravo's counts, and every other bin carries -1 for the samples its file does not have. --sample-names is `null`, absent, so the union of the headers alphabetically, and samples.list: zulu twice, bravo, and nobody, which no file carries. The set keeps zulu once, first; nobody is a column of -1 rather than a refusal. --sequence-dictionary is sv.dict, which names both contigs the depth files use, or absent; --reference is reference.fasta, whose dictionary names chr1 alone, or absent. With both, the master is the larger and wins; with the reference alone, chr2 is in no dictionary and the sort merger's compareLocatables refuses it; with neither, the walker has no dictionary at all. --output carries a mixed-case name, which the codec lower-cases, and --compression-level is 4 and 0, which a text output never reads. A block-compressed or .bci output, and any evidence type but depth, are refusals of the port's own, so the claim is narrower by those. --input, --read-index, --intervals and --exclude-intervals are held out for the reasons CondenseDepthEvidence gives.
 
 ### PrintVariantsSpark
 
@@ -1875,7 +1950,7 @@ Suites: `spark-walkers`.
 
 Inputs: `reads.bai`, `reads.bam`, `reads.vcf.gz`, `reads2.bai`, `reads2.bam`, `sites.vcf`, `sites.vcf.gz`.
 
-Held out: `--output-shard-tmp-dir`, `--reference`.
+Held out: `--reference`.
 
 CountVariantsSpark's values, with a plain and a block-compressed output, which Disq writes as text with no index and as BGZF with its .tbi. The sites-only VCFs reach the writer, where a record with genotypes never does, and the genotyped one is that failure. No --reference: the corpus's other dictionary only refuses, and the startup's refusal is the other Spark tools' to measure.
 
@@ -1885,7 +1960,7 @@ Suites: `spark-walkers`.
 
 Inputs: `reads.bai`, `reads.bam`, `reads2.bai`, `reads2.bam`.
 
-Held out: `--chart`, `--output-shard-tmp-dir`.
+Held out: `--chart`.
 
 The Spark values every record walker here has. `--chart` needs an R the pinned container does not have, so it is measured nowhere.
 
@@ -1913,21 +1988,21 @@ indels.bam is the input that makes the tool do something visible: its reads carr
 
 Suites: `spark-walkers`.
 
-Inputs: `callers.ped`, `contamination.txt`, `dragstr.txt`, `given_alleles.vcf`, `known.bed`, `mutect_pl.bam`, `mutect_ref.fasta`, `mutect_t.bam`, `ploidy_haploid.bed`, `ploidy_mixed.bed`, `resources.vcf`.
+Inputs: `callers.ped`, `contamination.txt`, `dragstr.txt`, `given_alleles.vcf`, `known.bed`, `mutect_pl.bai`, `mutect_pl.bam`, `mutect_ref.fasta`, `mutect_t.bai`, `mutect_t.bam`, `ploidy_haploid.bed`, `ploidy_mixed.bed`, `resources.vcf`.
 
-Held out: `--align`, `--alm-path`, `--binary-tag-name`, `--bwa-mem-index-image`, `--create-output-bam-splitting-index`, `--debug-assembly-region-state`, `--debug-assembly-variants-out`, `--debug-genotyper-output`, `--dragen-378-concordance-mode`, `--flow-end-pos-uncertainty`, `--flow-q-is-known-end`, `--flow-quality-sum-strategy`, `--flow-skip-start-homopolymers`, `--flowbased`, `--graph-output`, `--haplotype-debug-histogram-output`, `--output-shard-tmp-dir`, `--pair-hmm-results-file`, `--pdhmm-results-file`, `--read-index`, `--sharded-output`, `--single-end-alignment`, `--single-end-reads-clipping-is-end`, `--single-end-reads-end-position-significant`, `--splitting-index-granularity`, `--use-nio`.
+Held out: `--align`, `--alm-path`, `--binary-tag-name`, `--bwa-mem-index-image`, `--debug-assembly-region-state`, `--debug-assembly-variants-out`, `--debug-genotyper-output`, `--graph-output`, `--haplotype-debug-histogram-output`, `--pair-hmm-results-file`, `--pdhmm-results-file`, `--single-end-alignment`.
 
-HaplotypeCallerSpark's caller values, over mutect_pl.bam: mutect_t.bam under a read group that names a platform, which the recalibration refuses to go without, and that second input stays as the refusal. --align has its own suite rows, since it asks for a fixture of unaligned reads none of these values are. The flow arguments because the marking only reads them over flow reads, which this tool would recalibrate with nothing to compare. --binary-tag-name only reaches a table this tool never writes. --enable-all-annotations stays off: the reference's Kryo cannot broadcast the annotation engine it builds, and which of two exceptions it reports (a lambda, a thread) moves from row to row. The port refuses it with the first. The engine's debug files are held out: under Spark nothing closes them, so they hold what their buffers flushed, and the port refuses them rather than write them complete. --dragen-pd-pair-hmm-implementation is held at LOGLESS_CACHING, the one PDHMM kernel ported.
+HaplotypeCallerSpark's caller values, over mutect_pl.bam: mutect_t.bam under a read group that names a platform, which the recalibration refuses to go without, and that second input stays as the refusal. --align has its own suite rows, since it asks for a fixture of unaligned reads none of these values are. --bwa-mem-index-image and --single-end-alignment are held out with it: they configure the aligner alone. The marking's flow arguments vary, inert over these reads. --binary-tag-name only reaches a table this tool never writes. --enable-all-annotations stays off: the reference's Kryo cannot broadcast the annotation engine it builds, and which of two exceptions it reports (a lambda, a thread) moves from row to row. The port refuses it with the first. The engine's debug files (--graph-output, --debug-assembly-variants-out, --haplotype-debug-histogram-output, --pair-hmm-results-file, --pdhmm-results-file, --alm-path, --debug-assembly-region-state, --debug-genotyper-output) are held out: under Spark nothing closes them, so they hold what their buffers flushed, and the port refuses them rather than write them complete. --dragen-pd-pair-hmm-implementation is held at LOGLESS_CACHING, the one PDHMM kernel ported. --dragen-378-concordance-mode is true or unset beside a --dragen-mode that may be unset, and --output-shard-tmp-dir is given only where --sharded-output is not, both pairs being Barclay mutexes; --read-index is each BAM's own index or unset.
 
 ### ReblockGVCF
 
 Suites: `multi-variant-walker`, `reblock-gvcf`.
 
-Inputs: `cg_a.g.vcf`, `cg_ab.list`, `cg_c.g.vcf`, `cg_dbsnp.vcf`, `cgv_ref.fasta`, `rb_missing.g.vcf`, `rb_s.g.vcf`, `rb_shards.list`.
+Inputs: `cg_a.g.vcf`, `cg_ab.list`, `cg_c.g.vcf`, `cg_dbsnp.vcf`, `cgv_ref.fasta`, `gg.ped`, `rb_missing.g.vcf`, `rb_s.g.vcf`, `rb_shards.list`.
 
-Held out: `--flow-order-for-annotations`, `--founder-id`, `--input`, `--pedigree`, `--population-callset`, `--read-index`, `--sequence-dictionary`.
+Held out: `--input`, `--population-callset`, `--read-index`, `--sequence-dictionary`.
 
-The inputs are one sample, sR, over cgv_ref.fasta: rb_s.g.vcf walks every branch of regenotypeVC (blocks in three bands, a weak het, a 0/0 call with an alternate, a dropped deletion whose gap is filled with a block, a no-call called from its PLs, a block with a GQ and no PL, a LowQual SNP, a GQ0 block, TREE_SCORE, EXTRA, an A-length AFA and a FORMAT SPARE, a hom-var with MQ and no RAW_MQandDP, and a spanning deletion under a deletion); rb_shards.list is it with its chr2 shard; cg_a and cg_c are the CombineGVCFs samples; rb_missing.g.vcf has a block with neither GQ nor PL, refused unless --allow-missing-hom-ref-data; cg_ab.list is two samples, refused at startup. --gvcf-gq-bands takes one value per row, so the default [20, 100] is only ever the row's absence: 60 and 10 re-band, and 101 is refused as malformed after the output file exists. --annotations-to-keep EXTRA keeps an unrecognised key and AFA is refused as allele-length; --format-annotations-to-remove removes SPARE or SB from the genotypes and the header. --population-callset, --pedigree, --founder-id and --flow-order-for-annotations are held out: the port does not carry the population priors or the pedigree and flow annotations. --reference is held at cgv_ref.fasta, the one reference carrying both contigs. --sequence-dictionary, --input and --read-index are held out, as for CombineGVCFs. --add-output-vcf-command-line and --create-output-variant-index are held at FALSE for the reason every variant writer holds them: one writes the run's own time into the header and the other writes the output file's last-modified time into an index. --max-variants-per-shard is held at 0 and --disable-read-filter at WellformedReadFilter, for the reasons CombineGVCFs gives. --variant-output-filtering is held at ANYWHERE: every other mode needs -L, and a row without one refuses the whole command line before the tool runs.
+The inputs are one sample, sR, over cgv_ref.fasta: rb_s.g.vcf walks every branch of regenotypeVC (blocks in three bands, a weak het, a 0/0 call with an alternate, a dropped deletion whose gap is filled with a block, a no-call called from its PLs, a block with a GQ and no PL, a LowQual SNP, a GQ0 block, TREE_SCORE, EXTRA, an A-length AFA and a FORMAT SPARE, a hom-var with MQ and no RAW_MQandDP, and a spanning deletion under a deletion); rb_shards.list is it with its chr2 shard; cg_a and cg_c are the CombineGVCFs samples; rb_missing.g.vcf has a block with neither GQ nor PL, refused unless --allow-missing-hom-ref-data; cg_ab.list is two samples, refused at startup. --gvcf- gq-bands takes one value per row, so the default [20, 100] is only ever the row's absence: 60 and 10 re-band, and 101 is refused as malformed after the output file exists. --annotations-to-keep EXTRA keeps an unrecognised key and AFA is refused as allele-length; --format-annotations-to-remove removes SPARE or SB from the genotypes and the header. --population-callset is held out: the port does not carry the population priors. --pedigree is gg.ped and --founder-id one sample, which reach only the annotation descriptor's pedigree check, as for CombineGVCFs. --reference is held at cgv_ref.fasta, the one reference carrying both contigs. --sequence-dictionary, --input and --read- index are held out, as for CombineGVCFs. --add-output-vcf-command-line and --create-output-variant- index are held at FALSE for the reason every variant writer holds them: one writes the run's own time into the header and the other writes the output file's last-modified time into an index. --max- variants-per-shard is held at 0 and --disable-read-filter at WellformedReadFilter, for the reasons CombineGVCFs gives. --variant-output- filtering is held at ANYWHERE: every other mode needs -L, and a row without one refuses the whole command line before the tool runs. --annotation also asks for HmerIndelLength and --flow-order-for- annotations is absent or TGCA: a flow annotation is not one this tool computes, so it adds its header line and the order is only validated, refused when no flow annotation is asked for.
 
 ### ReferenceBlockConcordance
 
@@ -1935,9 +2010,9 @@ Suites: `reference-block-concordance`.
 
 Inputs: `rbc_eval.g.vcf`, `rbc_multi.g.vcf`, `rbc_truth.g.vcf`.
 
-Held out: `--confidence`, `--dont-require-soft-clips-both-ends`, `--exclude-intervals`, `--input`, `--intervals`, `--keep-reverse-strand-only`, `--read-filter-tag-op`, `--read-index`, `--reference`, `--sequence-dictionary`.
+Held out: `--confidence`, `--exclude-intervals`, `--input`, `--intervals`, `--read-index`, `--reference`, `--sequence-dictionary`.
 
---truth and --evaluation are two single-sample GVCFs whose blocks cut chr1 and chr2 differently and at different GQs, each with a variant site the hom-ref filter drops; --evaluation also takes a two-sample GVCF the length extraction refuses. The three histogram outputs carry two names each. Every metrics file is headed by the time the run started, which run_array replaces before comparing. The engine's read, interval and dictionary arguments are held out.
+--truth and --evaluation are two single-sample GVCFs whose blocks cut chr1 and chr2 differently and at different GQs, each with a variant site the hom-ref filter drops; --evaluation also takes a two-sample GVCF the length extraction refuses. The three histogram outputs carry two names each. Every metrics file is headed by the time the run started, which run_array replaces before comparing. The engine's read, interval and dictionary arguments are held out. The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags.
 
 ### RemoveNearbyIndels
 
@@ -1975,7 +2050,7 @@ Suites: `spark-walkers`.
 
 Inputs: `reads.bai`, `reads.bam`, `reads2.bai`, `reads2.bam`.
 
-Held out: `--output-map`, `--output-shard-tmp-dir`, `--remove-default-attributes-to-clear`.
+Held out: `--output-map`, `--remove-default-attributes-to-clear`.
 
 SortSamSpark's values and writer. `cram` is left out of the file format because Disq's CRAM writer is not ported, and `--output-map` because a row cannot carry both it and `--output`; the map is measured by the `revert-sam-map` runs of the spark-walkers golden. `--remove-default-attributes-to-clear` always fails, so it would take every row it sits on; the `revert-sam-defaults` run measures it.
 
@@ -1985,7 +2060,7 @@ Suites: `sv-annotate`.
 
 Inputs: `sv_annotate.vcf`, `sv_calls.vcf`, `sv_genes.gtf`, `sv_noncoding.bed`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--exclude-intervals`, `--input`, `--intervals`, `--keep-reverse-strand-only`, `--read-filter-tag-op`, `--read-index`, `--reference`, `--sequence-dictionary`.
+Held out: `--exclude-intervals`, `--input`, `--intervals`, `--read-index`, `--reference`, `--sequence-dictionary`.
 
 --variant is sv_annotate.vcf, one SV per rule: a deletion in a CDS, an intronic insertion, a UTR duplication, an enhancer deletion far from both genes, an inversion and a duplication spanning a gene, a multiallelic CNV, a short breakend pair, a complex dupINV and a translocation; and sv_calls.vcf, SVStratify's calls. --protein-coding-gtf and --non-coding-bed are the fixtures or absent, which turns their annotations off. --promoter-window-length is the default, a short window and zero, whose promoter interval is refused before the writer. --max-breakend-as-cnv-length is zero, which leaves a breakend a breakend, or long enough to read the pair as a deletion; the default -1 cannot be written, an int taking no null. The engine's read, interval and dictionary arguments are held out.
 
@@ -1995,7 +2070,7 @@ Suites: `multi-variant-walker`, `sv-cluster`, `port-limitations`.
 
 Inputs: `sv_calls.vcf`, `sv_cluster_input.vcf`, `sv_ploidy.tsv`, `sv_ploidy_haploid.tsv`, `sv_reference.fasta`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--exclude-intervals`, `--input`, `--intervals`, `--keep-reverse-strand-only`, `--read-filter-tag-op`, `--read-index`, `--sequence-dictionary`.
+Held out: `--exclude-intervals`, `--input`, `--intervals`, `--read-index`, `--sequence-dictionary`.
 
 --variant is sv_cluster_input.vcf, calls that group under every linkage (overlapping deletions with and without breakpoint evidence, duplications, subtyped insertions, an inversion, breakends with one far end, and a depth-only DEL/DUP pair only --enable-cnv joins); and sv_calls.vcf, whose genotypes carry no ECN, which --fast-mode's carrier test refuses. --reference is sv_reference.fasta, the only reference the calls fit. --ploidy-table gives s2 two or one copy of chr1, read for the samples --fast-mode drops. The algorithm, the two summary strategies, the flag logic (declared and never read), --variant-prefix and the four switches are all varied; --algorithm DEFRAGMENT_CNV is the port's limitation and not listed. The sample-overlap arguments are held at 0, since the carrier test they need refuses the second input differently inside the linkage. The engine's read, interval and dictionary arguments are held out as for SVStratify.
 
@@ -2005,7 +2080,7 @@ Suites: `sv-concordance`.
 
 Inputs: `sv.dict`, `sv_bad.vcf`, `sv_calls.vcf`, `sv_eval.vcf`, `sv_eval_sites.vcf`, `sv_truth.vcf`.
 
-Held out: `--confidence`, `--dont-require-soft-clips-both-ends`, `--exclude-intervals`, `--input`, `--intervals`, `--keep-reverse-strand-only`, `--read-filter-tag-op`, `--read-index`, `--reference`.
+Held out: `--confidence`, `--exclude-intervals`, `--input`, `--intervals`, `--read-index`, `--reference`.
 
 --evaluation is sv_eval.vcf, one call near each truth call of its type, a deletion near nothing, and a CNV compared by copy number; and the same records without samples. --truth is sv_truth.vcf, which shares sample s1 with the eval file and carries AC/AF/AN on its insertion; sv_calls.vcf, SVStratify's calls, which share no sample; and sv_bad.vcf, whose second deletion has no ALGORITHMS and is refused unwrapped. The interval-overlap and window arguments carry their defaults and a value that breaks one pairing each; the sample-overlap ones are held at 0, since a truth genotype is stripped of its ECN and any positive threshold refuses the first comparison. --sequence-dictionary is held at sv.dict, and the reference and the engine's read and interval arguments are held out. --stratify-config, --clustering-config and --track-intervals have no fixture, so the three --stratify-* thresholds they would use are varied without a stratification to reach.
 
@@ -2015,7 +2090,7 @@ Suites: `multi-variant-walker`, `sv-stratify`.
 
 Inputs: `sv.dict`, `sv_bad.vcf`, `sv_calls.vcf`, `sv_overlap.tsv`, `sv_rm.bed`, `sv_strata.tsv`, `sv_track_files.list`, `sv_track_names.list`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--exclude-intervals`, `--input`, `--intervals`, `--keep-reverse-strand-only`, `--read-filter-tag-op`, `--read-index`, `--reference`.
+Held out: `--exclude-intervals`, `--input`, `--intervals`, `--read-index`, `--reference`.
 
 --variant is sv_calls.vcf, a DEL of each size, a DUP, an INS with and without a length, an INV and a BND to chr2, and sv_bad.vcf, whose second deletion has no ALGORITHMS and is refused inside apply. --stratify-config is sv_strata.tsv, exclusive strata over the RM track, and sv_overlap.tsv, two DEL strata one record can match at once over both tracks. --track-name and --track-intervals are RM and sv_rm.bed, or the two .list files naming both tracks; a row pairing one with the other is the count refusal, and sv_overlap.tsv under RM alone names an unregistered track. the output directory, which --split-output needs along with --output-prefix. The thresholds carry their defaults and a second value each. The reference and the engine's read and interval arguments are held out, the writer's index, filtering mode and command line held as elsewhere. --split-output and --allow-multiple-matches list the accepting value first, and --max-variants-per-shard is held at 0, so the rows that fill in the rest are runs rather than refusals. --sequence-dictionary is held at sv.dict: without it the tool refuses before anything else.
 
@@ -2075,9 +2150,9 @@ Suites: `site-depth-to-baf`.
 
 Inputs: `baf_sites.vcf`, `baf_sites2.vcf`, `depth.sd.txt`, `sd.list`, `sv.dict`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--exclude-intervals`, `--input`, `--intervals`, `--keep-reverse-strand-only`, `--read-filter-tag-op`, `--read-index`, `--reference`, `--sample-names`.
+Held out: `--exclude-intervals`, `--input`, `--intervals`, `--read-index`, `--reference`, `--sample-names`.
 
---site-depth is depth.sd.txt alone, one sample, or sd.list, which Barclay expands into both files: two samples per locus, so the median shift and the deviation test have something to act on, and a locus with one surviving sample is written as .50 whatever it measured. --baf-sites-vcf is baf_sites.vcf and baf_sites2.vcf, the same loci with ref and alt swapped, so the same depths give each sample the other fraction. Both hold an indel BAFSiteIterator skips. --min-total-depth 10 and 30, --max-std 0.2 and 0.05, --min-het-probability 0.5 and 0.9: each keeps a different set of the sites, since the depths are chosen to straddle each threshold. --baf-evidence-output carries a mixed-case name, which the codec lower-cases. --sequence-dictionary is held at sv.dict and --reference out: the tool asserts the sites VCF's dictionary IS the walk's, and a mismatch is an AssertionError whose message the port does not reproduce, so a row that varied either would measure that gap. --sample-names is held out: it reaches only a .bci output, and a .bci or block-compressed output is a refusal of the port's own. --input, --read-index, --intervals, --exclude-intervals and the three read-filter arguments whose filters no row selects are held out for the reasons CondenseDepthEvidence gives.
+--site-depth is depth.sd.txt alone, one sample, or sd.list, which Barclay expands into both files: two samples per locus, so the median shift and the deviation test have something to act on, and a locus with one surviving sample is written as .50 whatever it measured. --baf-sites-vcf is baf_sites.vcf and baf_sites2.vcf, the same loci with ref and alt swapped, so the same depths give each sample the other fraction. Both hold an indel BAFSiteIterator skips. --min-total-depth 10 and 30, --max-std 0.2 and 0.05, --min-het-probability 0.5 and 0.9: each keeps a different set of the sites, since the depths are chosen to straddle each threshold. --baf-evidence-output carries a mixed-case name, which the codec lower-cases. --sequence-dictionary is held at sv.dict and --reference out: the tool asserts the sites VCF's dictionary IS the walk's, and a mismatch is an AssertionError whose message the port does not reproduce, so a row that varied either would measure that gap. --sample-names is held out: it reaches only a .bci output, and a .bci or block-compressed output is a refusal of the port's own. --input, --read-index, --intervals and --exclude-intervals are held out for the reasons CondenseDepthEvidence gives.
 
 ### SortSamSpark
 
@@ -2085,7 +2160,7 @@ Suites: `spark-walkers`.
 
 Inputs: `reads.bai`, `reads.bam`, `reads.vcf`, `reads2.bai`, `reads2.bam`.
 
-Held out: `--output-shard-tmp-dir`.
+Held out: none.
 
 PrintReadsSpark's values: SortSamSpark is its writer asked to sort to the header, so the same inputs and Spark arguments measure the sort, both orders coming from the enum itself.
 
@@ -2153,17 +2228,17 @@ Suites: `structural-variant-discoverer`.
 
 Inputs: `svd.bam`, `svd2.bam`, `svd_cnv.vcf`, `svd_coord.bam`, `svd_noncanonical.txt`, `svd_noncanonical_other.txt`, `svd_other.fasta`, `svd_ref.dict`, `svd_ref.fasta`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--intervals`, `--keep-reverse-strand-only`, `--read-filter-tag-op`, `--read-index`.
+Held out: `--intervals`, `--read-index`.
 
-svd.bam is queryname-sorted assembled contigs over svd_ref.fasta (chr1, chr2 and chrUn_alt), with their primary, supplementary and secondary lines as BWA writes them: a deletion called by two contigs, an insertion, a tandem duplication, a replacement written as a linked DEL and INS, both intra-chromosome strand switches, an inter-chromosome and a reference-order-swap breakend pair, a deletion on the reverse strand, one at MQ 25 (LOW_MQ at the default --min-mq and not at 20), one inside a single gapped alignment, a tandem contraction, a small duplication with inserted bases, a deletion whose contig also maps whole to chrUn_alt, one with a secondary line, an unmapped contig and an insertion whose middle maps at MQ 5. svd2.bam is three contigs of the same sample and no breakend; svd_coord.bam is them coordinate-sorted and indexed, the queryname refusal. --disable-read-filter NotSecondaryAlignmentReadFilter lets the secondary line in, which makes its contig ambiguous and drops a call; MappedReadFilter lets the unmapped contig in, which AlignmentInterval refuses on svd.bam and not on svd2.bam, which has none. --disable-tool-default-read-filters is forbidden with svd.bam: it is the same refusal as MappedReadFilter there, and on svd2.bam it is accepted. The contig with only supplementary lines (No primary line) is reached by --inverted-read-filter NotSupplementaryAlignmentReadFilter. --read-filter MappingQualityReadFilter drops the MQ 5 line (INSSEQ_MAP disappears) and PrimaryLineReadFilter leaves only the gapped call. --non-canonical-contig-names-file svd_noncanonical.txt names chrUn_alt, which turns an ambiguous contig into a deletion annotated with CTG_GOOD_NONCANONICAL_MAPPING; the other file names contigs the dictionary lacks, which changes nothing. --cnv-calls svd_cnv.vcf annotates svd2.bam's deletion and duplication with EXTERNAL_CNV_CALLS and refuses svd.bam, whose breakends have no end (the reference's own IllegalArgumentException). svd_other.fasta cuts chr2 to 2900 bases, which the dictionary validation refuses; it is forbidden without --disable-sequence-dictionary-validation, so its rows run on a reference that still holds every base a call asks for. The validation refusal is the read walkers' startup, measured by their arrays. Refusals compared by hand against the oracle, one run each, and left out of the rows they would spend: a file with no read group (svd_norg.bam, the sample refusal), a names file that is not there, copy-number calls for another sample (svd_cnv_other.vcf), a master dictionary the reads disagree with (svd_other.dict), and -L, which every queryname-sorted file refuses for want of an index; -XL alone varies instead and is refused the same way. The SVVCFWriter builds its own writer, so --create-output-variant-index, -md5, --sites-only-vcf-output and --max-variants-per-shard vary and change nothing, and a .vcf.gz output is plain text. --add-output-vcf-command-line is held at false for the reason every variant writer holds it: the line carries the run's date. --read-index is held out: a queryname-sorted file cannot be indexed, so the one index in the corpus belongs to the refused coordinate-sorted file. --read-filter-tag-op, --keep-reverse-strand-only and --dont-require-soft-clips-both-ends belong to filters no row selects and are refused without them, as for AddOriginalAlignmentTags. The complex-event path (three or more alignments) is not in the corpus: the port refuses it as its own limitation.
+svd.bam is queryname-sorted assembled contigs over svd_ref.fasta (chr1, chr2 and chrUn_alt), with their primary, supplementary and secondary lines as BWA writes them: a deletion called by two contigs, an insertion, a tandem duplication, a replacement written as a linked DEL and INS, both intra-chromosome strand switches, an inter-chromosome and a reference-order-swap breakend pair, a deletion on the reverse strand, one at MQ 25 (LOW_MQ at the default --min-mq and not at 20), one inside a single gapped alignment, a tandem contraction, a small duplication with inserted bases, a deletion whose contig also maps whole to chrUn_alt, one with a secondary line, an unmapped contig and an insertion whose middle maps at MQ 5. svd2.bam is three contigs of the same sample and no breakend; svd_coord.bam is them coordinate-sorted and indexed, the queryname refusal. --disable-read-filter NotSecondaryAlignmentReadFilter lets the secondary line in, which makes its contig ambiguous and drops a call; MappedReadFilter lets the unmapped contig in, which AlignmentInterval refuses on svd.bam and not on svd2.bam, which has none. --disable-tool-default-read-filters is forbidden with svd.bam: it is the same refusal as MappedReadFilter there, and on svd2.bam it is accepted. The contig with only supplementary lines (No primary line) is reached by --inverted-read-filter NotSupplementaryAlignmentReadFilter. --read-filter MappingQualityReadFilter drops the MQ 5 line (INSSEQ_MAP disappears) and PrimaryLineReadFilter leaves only the gapped call. --non-canonical-contig-names-file svd_noncanonical.txt names chrUn_alt, which turns an ambiguous contig into a deletion annotated with CTG_GOOD_NONCANONICAL_MAPPING; the other file names contigs the dictionary lacks, which changes nothing. --cnv-calls svd_cnv.vcf annotates svd2.bam's deletion and duplication with EXTERNAL_CNV_CALLS and refuses svd.bam, whose breakends have no end (the reference's own IllegalArgumentException). svd_other.fasta cuts chr2 to 2900 bases, which the dictionary validation refuses; it is forbidden without --disable-sequence-dictionary-validation, so its rows run on a reference that still holds every base a call asks for. The validation refusal is the read walkers' startup, measured by their arrays. Refusals compared by hand against the oracle, one run each, and left out of the rows they would spend: a file with no read group (svd_norg.bam, the sample refusal), a names file that is not there, copy-number calls for another sample (svd_cnv_other.vcf), a master dictionary the reads disagree with (svd_other.dict), and -L, which every queryname-sorted file refuses for want of an index; -XL alone varies instead and is refused the same way. The SVVCFWriter builds its own writer, so --create-output-variant-index, -md5, --sites-only-vcf-output and --max-variants-per-shard vary and change nothing, and a .vcf.gz output is plain text. --add-output-vcf-command-line is held at false for the reason every variant writer holds it: the line carries the run's date. --read-index is held out: a queryname-sorted file cannot be indexed, so the one index in the corpus belongs to the refused coordinate-sorted file. The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags. The complex-event path (three or more alignments) is not in the corpus: the port refuses it as its own limitation.
 
 ### StructuralVariationDiscoveryPipelineSpark
 
 Suites: `sv-evidence`, `sv-partitions`.
 
-Inputs: `svbp_cnv.vcf`, `svbp_cross.txt`, `svbp_external.bed`, `svbp_gaps.txt`, `svbp_kill-wrong-length.txt`, `svbp_kill.txt`, `svbp_other.bam`, `svbp_reads.bam`, `svbp_shallow.bam`, `svbp_sv.fasta`, `svbp_sv.fasta.img`.
+Inputs: `reads.bai`, `svbp_cnv.vcf`, `svbp_cross.txt`, `svbp_external.bed`, `svbp_gaps.txt`, `svbp_kill-wrong-length.txt`, `svbp_kill.txt`, `svbp_other.bam`, `svbp_reads.bam`, `svbp_shallow.bam`, `svbp_sv.fasta`, `svbp_sv.fasta.img`.
 
-Held out: `--output-shard-tmp-dir`, `--read-index`.
+Held out: none.
 
 Evidence directories and the interval file stay off: Hadoop leaves its checksums beside the one and the other prints a duration. The dump reads both. The command line records the date. The same donor genome, with the discovery stage's reference and thresholds.
 
@@ -2171,9 +2246,9 @@ Evidence directories and the interval file stay off: Hadoop leaves its checksums
 
 Suites: `spark-walkers`.
 
-Inputs: `sv_alt_tigs.txt`, `sv_assembly.bam`, `sv_assembly_no_breakend.bam`, `sv_cnv.vcf`, `sv_contigs.fasta`, `sv_truth.vcf`.
+Inputs: `reads.bai`, `sv_alt_tigs.txt`, `sv_assembly.bam`, `sv_assembly_no_breakend.bam`, `sv_cnv.vcf`, `sv_contigs.fasta`, `sv_truth.vcf`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--keep-reverse-strand-only`, `--output-shard-tmp-dir`, `--read-filter-tag-op`, `--read-index`.
+Held out: none.
 
 The rich set of contigs, and one without breakends for --cnv-calls: a CNV file stops on a breakend, whose end is negative, so that pair is forbidden and is a row of the spark-walkers golden. --use-jdk-deflater is held true so --write-sam replays on a host without ISA-L, and --add-output-vcf-command-line false because its line stamps the clock.
 
@@ -2183,9 +2258,9 @@ Suites: `tag-germline-events`.
 
 Inputs: `normal.seg`, `normal2.seg`, `reference.fasta`, `regions.seg`, `tumour.seg`, `two_contigs.fasta`.
 
-Held out: `--dont-require-soft-clips-both-ends`, `--exclude-intervals`, `--input`, `--intervals`, `--keep-reverse-strand-only`, `--read-filter-tag-op`, `--read-index`, `--sequence-dictionary`.
+Held out: `--exclude-intervals`, `--input`, `--intervals`, `--read-index`, `--sequence-dictionary`.
 
---segments is the called tumour segments and regions.seg, whose CALL column has a neutral 0 and whose rows overlap, which the tagger refuses. --called-matched-normal-seg-file is normal.seg, one amplification matching a tumour segment's breakpoints within a few bases and one reciprocally overlapping another, and normal2.seg, a deletion matching exactly. --endpoint-padding is the default and 2, which loses the breakpoint match; --reciprocal-threshold is the default 0.75 and 0.95, which loses the overlap. --reference is two_contigs.fasta and reference.fasta, whose missing chr2 refuses regions.seg once it gets past the overlap check. --input, --read-index, --intervals, --exclude-intervals and the three read-filter arguments whose filters no row selects are held out for the reasons CondenseDepthEvidence gives, and --sequence-dictionary with them: beside a reference it is compared against that reference's, which measures the engine's validation rather than the tool.
+--segments is the called tumour segments and regions.seg, whose CALL column has a neutral 0 and whose rows overlap, which the tagger refuses. --called-matched-normal-seg-file is normal.seg, one amplification matching a tumour segment's breakpoints within a few bases and one reciprocally overlapping another, and normal2.seg, a deletion matching exactly. --endpoint-padding is the default and 2, which loses the breakpoint match; --reciprocal-threshold is the default 0.75 and 0.95, which loses the overlap. --reference is two_contigs.fasta and reference.fasta, whose missing chr2 refuses regions.seg once it gets past the overlap check. --input, --read-index, --intervals and --exclude-intervals are held out for the reasons CondenseDepthEvidence gives, and --sequence-dictionary with them: beside a reference it is compared against that reference's, which measures the engine's validation rather than the tool. The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags.
 
 ### TrainVariantAnnotationsModel
 
@@ -2239,11 +2314,11 @@ picard-rs's fixtures for this tool, under the corpus's picard/ directory (MakeFi
 
 Suites: `multi-variant-walker`, `vcf-comparator`.
 
-Inputs: none.
+Inputs: `gg.ped`.
 
-Held out: `--allow-new-stars`, `--allow-old-rms-mapping-quality-annotation-data`, `--annotation`, `--annotation-group`, `--annotations-to-exclude`, `--assembly-complexity-reference-mode`, `--dirichlet-keep-prior-in-count`, `--dont-require-soft-clips-both-ends`, `--input`, `--keep-reverse-strand-only`, `--positions-only`, `--read-filter-tag-op`, `--read-index`.
+Held out: `--allow-new-stars`, `--allow-old-rms-mapping-quality-annotation-data`, `--assembly-complexity-reference-mode`, `--dirichlet-keep-prior-in-count`, `--input`, `--positions-only`, `--read-index`.
 
-Two pairs of inputs, each actual one difference away from its expected per site, in position order: a single-sample GVCF pair (QUAL, an INFO rank sum, the PLs and so the GQ, a genotype DP, the phasing, a dbSNP id, a GQ-zero variant actual lacks, a 1/2 made 0/1 and a filter) and a two-sample VCF pair (the site DP, InbreedingCoeff, QD, a multiallelic AC and a GQ). Which difference a row reaches first is what its tolerances decide, and the answer names it. --variant is TAGGED: the tool reads its inputs by tag, so each value is a whole set of tagged inputs (`$tagged`): a GVCF pair, the same GVCF twice with the tags reversed, the VCF pair, one single-sample VCF with no <NON_REF> under both tags, two inputs neither tagged expected, and one input alone. The last three are the three refusals before the comparison. No pair lets a record's genotypes leave an allele uncalled. Trimming that allele recomputes the record's annotations through GATK's annotation engine, which is not ported: the claim excludes those records, and --annotation, --annotation-group, --annotations-to-exclude, --pedigree and --founder-id, which configure that engine alone, are held out. --positions-only is mutually exclusive with eight of the other tolerances, and --allow-new-stars with --allow-extra-alleles: every row sets every argument, so both are held out, --positions-only because it has the most partners. --input and --read-index carry no value: the walker opens reads it never consults. --ignore-attribute carries the rank sum that differs and the site DP that differs, so each value silences a different complaint. --read-filter-tag-op, --keep-reverse-strand-only and --dont-require-soft-clips-both-ends belong to read filters no row enables, and --allow-old-rms-mapping-quality-annotation-data, --assembly-complexity-reference-mode and --dirichlet-keep-prior-in-count to annotations: each is refused without its plugin, and every row would set it. A run that finds nothing prints nothing, so every accepted row answers the same and distinct_outputs is one by construction: what varies is WHICH complaint a rejected row reports.
+Two pairs of inputs, each actual one difference away from its expected per site, in position order: a single-sample GVCF pair (QUAL, an INFO rank sum, the PLs and so the GQ, a genotype DP, the phasing, a dbSNP id, a GQ-zero variant actual lacks, a 1/2 made 0/1 and a filter) and a two-sample VCF pair (the site DP, InbreedingCoeff, QD, a multiallelic AC and a GQ). Which difference a row reaches first is what its tolerances decide, and the answer names it. --variant is TAGGED: the tool reads its inputs by tag, so each value is a whole set of tagged inputs (`$tagged`): a GVCF pair, the same GVCF twice with the tags reversed, the VCF pair, one single-sample VCF with no <NON_REF> under both tags, two inputs neither tagged expected, and one input alone. The last three are the three refusals before the comparison. The trim pair calls one alternate of two at every variant, so the trim drops the other and the record keeps only the keys the annotation engine claims, an allele- specific one subset to the called alleles: actual differs in DP (Coverage), in ReadPosRankSum, in the dropped allele's AS_RAW_MQ and in a called allele's AS_SB_TABLE. --annotation (AS_QualByDepth), --annotation-group (either standard group alone) and --annotations-to-exclude (Coverage or ReadPosRankSumTest) decide which of those a row reports. --pedigree is gg.ped and --founder-id one sample: they reach only the annotation descriptor's pedigree check. --positions-only is mutually exclusive with eight of the other tolerances, and --allow-new-stars with --allow-extra-alleles: every row sets every argument, so both are held out, --positions-only because it has the most partners. --input and --read-index carry no value: the walker opens reads it never consults. --ignore-attribute carries the rank sum that differs and the site DP that differs, so each value silences a different complaint. --allow-old-rms-mapping-quality-annotation-data, --assembly-complexity-reference-mode and --dirichlet-keep-prior-in-count belong to annotations: each is refused without its plugin, and every row would set it. A run that finds nothing prints nothing, so every accepted row answers the same and distinct_outputs is one by construction: what varies is WHICH complaint a rejected row reports. The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags.
 
 ### ValidateBasicSomaticShortMutations
 
@@ -2269,21 +2344,21 @@ blocks.g.vcf, a GVCF of two reference blocks and a variant between them, all car
 
 Suites: `variant-annotator`.
 
-Inputs: `va.bam`, `va.vcf`, `va2.bam`, `va_comp.vcf`, `va_dbsnp.vcf`, `va_dbsnp_noidx.vcf`, `va_noidx.vcf`, `va_ref.fasta`.
+Inputs: `va.bam`, `va.vcf`, `va2.bam`, `va_comp.vcf`, `va_dbsnp.vcf`, `va_dbsnp_noidx.vcf`, `va_noidx.vcf`, `va_ref.fasta`, `va_trio.ped`.
 
-Held out: `--allow-old-rms-mapping-quality-annotation-data`, `--assembly-complexity-reference-mode`, `--dirichlet-keep-prior-in-count`, `--dont-require-soft-clips-both-ends`, `--flow-order-for-annotations`, `--founder-id`, `--keep-reverse-strand-only`, `--pedigree`, `--read-filter-tag-op`, `--read-index`, `--read-validation-stringency`, `--sequence-dictionary`, `--variant-output-filtering`.
+Held out: `--allow-old-rms-mapping-quality-annotation-data`, `--assembly-complexity-reference-mode`, `--dirichlet-keep-prior-in-count`, `--flow-order-for-annotations`, `--read-index`, `--read-validation-stringency`, `--sequence-dictionary`, `--variant-output-filtering`.
 
-va.vcf is three samples written out of order over va_ref.fasta (an AC repeat at 501-520 and an N at 700): a SNP, a three-base deletion, a two-base insertion, a deletion of one repeat unit, a triallelic SNP, an MNP, a SNP over the N, a filtered SNP with an rsID, a record with no alternate and a SNP no read reaches. Every called genotype carries PLs but the one over the N, so a -G StandardAnnotation row runs with the reference, which skips that site, and is refused by ExcessHet without it. va_noidx.vcf is the same file with no index, refused under -L. va.bam is the three samples' reads with varied mapping and base qualities, soft clips, duplicates, QC failures, secondary and supplementary lines, reads starting inside the deletion and varied fragment lengths; va2.bam is two of the samples at another length and step. --min-base-quality-score, --disable-read-filter NotDuplicateReadFilter and the two enabled filters change which pileup elements pick an allele, and the pileup's rank is the likelihood row it fills, whichever read that row belongs to. --annotation names one annotation per row among those whose output the reads decide; the rest the port carries were compared by hand against the oracle, one run each, over this corpus. --annotation-group is limited to the groups every member of which the port carries: StandardMutectAnnotation, GenotypeAnnotation and AS_StandardAnnotation each hold one it does not (AS_StrandBiasMutectAnnotation, AllelePseudoDepth, the allele-specific rank sums), and --enable-all-annotations is held at false for the same reason and the flow annotations. --resource is tagged res (va_res.vcf) or res and res2 (va_res2.vcf), and --expression reads one field per row: per-allele, per-reference-and-allele, scalar, ID, FILTER, a flag, the second resource's field (refused when only res is given) and an unbounded field, which --resource-allele-concordance refuses at the multiallelic site it cannot index into. --comparison is untagged, so its flag is named by the file's absolute path: va_comp.vcf, or va_dbsnp.vcf; a comparison tagged DB, refused, and one tagged after a standard key were compared by hand. --dbsnp is va_dbsnp.vcf, which matches some sites and not others, or its copy with no index, refused at the first site annotated. --allow-old-rms-mapping-quality-annotation-data, --assembly-complexity-reference-mode and --dirichlet-keep-prior-in-count are held out: each is refused without its annotation, and the port's parser does not yet tie an annotation's arguments to it. --pedigree, --founder-id and --flow-order-for-annotations are held out: the port carries no pedigree or flow annotation for this tool. --read-filter-tag-op, --keep-reverse-strand-only and --dont-require-soft-clips-both-ends belong to filters no row enables, and each is refused without it; --read-validation-stringency, --sequence-dictionary and --read-index are held out, as for the other variant walkers that read BAMs. --variant-output-filtering is held out: every mode but ANYWHERE needs -L, and was compared by hand. --add-output-vcf-command-line and --create-output-variant-index are held at FALSE for the reason every variant writer holds them, and --max-variants-per-shard at 0.
+va.vcf is three samples written out of order over va_ref.fasta (an AC repeat at 501-520 and an N at 700): a SNP, a three-base deletion, a two-base insertion, a deletion of one repeat unit, a triallelic SNP, an MNP, a SNP over the N, a filtered SNP with an rsID, a record with no alternate and a SNP no read reaches. Every called genotype carries PLs but the one over the N, so a -G StandardAnnotation row runs with the reference, which skips that site, and is refused by ExcessHet without it. va_noidx.vcf is the same file with no index, refused under -L. va.bam is the three samples' reads with varied mapping and base qualities, soft clips, duplicates, QC failures, secondary and supplementary lines, reads starting inside the deletion and varied fragment lengths; va2.bam is two of the samples at another length and step. --min-base-quality-score, --disable-read-filter NotDuplicateReadFilter and the two enabled filters change which pileup elements pick an allele, and the pileup's rank is the likelihood row it fills, whichever read that row belongs to. --annotation names one annotation per row among those whose output the reads decide; the rest the port carries were compared by hand against the oracle, one run each, over this corpus. --annotation-group is limited to the groups every member of which the port carries: StandardMutectAnnotation, GenotypeAnnotation and AS_StandardAnnotation each hold one it does not (AS_StrandBiasMutectAnnotation, AllelePseudoDepth, the allele-specific rank sums), and --enable-all-annotations is held at false for the same reason and the flow annotations. --resource is tagged res (va_res.vcf) or res and res2 (va_res2.vcf), and --expression reads one field per row: per-allele, per-reference-and-allele, scalar, ID, FILTER, a flag, the second resource's field (refused when only res is given) and an unbounded field, which --resource-allele-concordance refuses at the multiallelic site it cannot index into. --comparison is untagged, so its flag is named by the file's absolute path: va_comp.vcf, or va_dbsnp.vcf; a comparison tagged DB, refused, and one tagged after a standard key were compared by hand. --dbsnp is va_dbsnp.vcf, which matches some sites and not others, or its copy with no index, refused at the first site annotated. --allow-old-rms-mapping-quality-annotation-data, --assembly-complexity-reference-mode and --dirichlet-keep-prior-in-count are held out: each is refused without its annotation, and the port's parser does not yet tie an annotation's arguments to it. --pedigree is va_trio.ped, which makes va.vcf's three samples one trio, and PossibleDeNovo is the annotation that reads it; --founder-id names a parent. --flow-order-for-annotations is held out: the port carries no flow annotation for this tool. The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags. --read-validation-stringency, --sequence-dictionary and --read-index are held out, as for the other variant walkers that read BAMs. --variant-output-filtering is held out: every mode but ANYWHERE needs -L, and was compared by hand. --add-output-vcf-command-line and --create-output-variant-index are held at FALSE for the reason every variant writer holds them, and --max-variants-per-shard at 0.
 
 ### VariantEval
 
 Suites: `multi-variant-walker`, `variant-eval`.
 
-Inputs: `cgv_ref.fasta`, `gg_dbsnp.vcf`, `ve_cnv.bed`, `ve_eval.vcf`, `ve_eval2.vcf`, `ve_strat.bed`, `ve_strat_noidx.bed`.
+Inputs: `cgv_ref.fasta`, `gg_dbsnp.vcf`, `no_such_ancestral.fasta`, `sv_trio.ped`, `ve_ancestral.fasta`, `ve_cnv.bed`, `ve_eval.vcf`, `ve_eval2.vcf`, `ve_families.ped`, `ve_strat.bed`, `ve_strat_noidx.bed`, `ve_trio.vcf`.
 
-Held out: `--ancestral-alignments`, `--input`, `--pedigree`, `--read-index`, `--sequence-dictionary`, `--variant-output-filtering`.
+Held out: `--input`, `--read-index`, `--sequence-dictionary`, `--variant-output-filtering`.
 
-ve_eval2.vcf is two diploid samples written by hand over cgv_ref.fasta: a SNP shared with ve_eval.vcf, a LowQual SNP, a deletion, an insertion, an MNP, an AC0 site, a doubly filtered triallelic SNP, a mixed site, a symbolic deletion, a phased SNP and a 20-base deletion on chr2. ve_eval.vcf is the reference's own GenotypeGVCFs over cg_combined.g.vcf, whose haploid sample VariantAFEvaluator refuses. It comes second, since the first value fills the rows. --stratification-module and --eval-module each name one module per row beside the standard ones, and not every module: AlleleFrequency, CpG, Contig and the rest cross into tens of thousands of states, and the reference ran out of heap on five of them together. Each was compared by hand against the oracle instead. Family and MendelianViolationEvaluator need a pedigree, which the port refuses, so --pedigree and --ancestral-alignments are held out and --list is held at false: all three are port limitations. --selectExps and --selectNames carry two paired values and no null, because a row pairing one with the other's absence measures one IllegalArgumentException on every such row. ve_strat_noidx.bed is refused at the first eval IntervalStratification queries, and ve_cnv.bed is indexed because VariantSummary queries it for a CNV with no comp. --input, --read-index, --sequence-dictionary and --variant-output-filtering are held out, as for CombineGVCFs, and the writer holds are the ones every variant tool keeps.
+ve_eval2.vcf is two diploid samples written by hand over cgv_ref.fasta: a SNP shared with ve_eval.vcf, a LowQual SNP, a deletion, an insertion, an MNP, an AC0 site, a doubly filtered triallelic SNP, a mixed site, a symbolic deletion, a phased SNP and a 20-base deletion on chr2. ve_eval.vcf is the reference's own GenotypeGVCFs over cg_combined.g.vcf, whose haploid sample VariantAFEvaluator refuses. It comes second, since the first value fills the rows. --stratification- module and --eval-module each name one module per row beside the standard ones, and not every module: AlleleFrequency, CpG, Contig and the rest cross into tens of thousands of states, and the reference ran out of heap on five of them together. Each was compared by hand against the oracle instead. ve_trio.vcf is a trio, a father/child pair and an unrelated sample, and ve_families.ped their families: MendelianViolationEvaluator and the Family stratification read it. sv_trio.ped names the trio only, so STRICT validation refuses the other samples and SILENT lets them by. --list is held at false: a port limitation. --selectExps and --selectNames carry two paired values and no null, because a row pairing one with the other's absence measures one IllegalArgumentException on every such row. ve_strat_noidx.bed is refused at the first eval IntervalStratification queries, and ve_cnv.bed is indexed because VariantSummary queries it for a CNV with no comp. --input, --read- index, --sequence- dictionary and --variant-output-filtering are held out, as for CombineGVCFs, and the writer holds are the ones every variant tool keeps. --ancestral-alignments is absent, ve_ancestral.fasta (cgv_ref's chr1 with every third base swapped for its transition partner, and chr2 in lower case) or a file that does not exist: every eval then carries the bases it spans as ANCESTRALALLELE, which CountVariants and TiTvVariantEvaluator read.
 
 ### VariantFiltration
 
