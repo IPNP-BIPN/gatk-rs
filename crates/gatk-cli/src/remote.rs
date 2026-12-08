@@ -68,6 +68,8 @@ fn role(tool: &str, name: Option<&str>, url: &str) -> Role {
         }
         // A directory of data sources is not staged: Funcotator reads local ones only.
         Some("data-sources-path") => Role::Remote,
+        // CreateSequenceDictionary's `--URI` is text written into `UR:`, never opened.
+        Some("URI" | "UR") => Role::Remote,
         Some(name) if is_output(name) => Role::Output,
         _ => Role::Unknown,
     }
@@ -177,6 +179,10 @@ mod tests {
         assert_eq!(
             role("HaplotypeCaller", Some("bam-output"), "gs://b/y.bam"),
             Role::Output
+        );
+        assert_eq!(
+            role("CreateSequenceDictionary", Some("URI"), "http://h/x.fa"),
+            Role::Remote
         );
         assert_eq!(
             role("SelectVariants", Some("V"), "gs://b/x.vcf.gz"),

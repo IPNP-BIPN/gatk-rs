@@ -14,7 +14,7 @@ FROM rust:1.98.0-bookworm AS build
 # picard-rs at a pinned revision; isal-sys builds ISA-L with autotools and nasm.
 # This revision (picard-rs remote-io/object-store) reads `--INPUT x` as GATK does (picard-rs #544)
 # and stages gs://, s3:// and http(s):// paths; move it to main once that branch is merged.
-ARG PICARD_RS_REV=5f4acc76e41df206fe8dc19305f52fced798bbfa
+ARG PICARD_RS_REV=54fc3ba4fcdeea29989a13bfa2fa199273f8d9de
 RUN apt-get update -qq \
  && apt-get install -y -qq --no-install-recommends cmake nasm autoconf automake libtool \
  && rm -rf /var/lib/apt/lists/*
