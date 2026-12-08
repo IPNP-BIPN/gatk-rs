@@ -423,3 +423,63 @@ fn the_trim_javadoc_describes_a_region_the_code_does_not_produce() {
         "the javadoc's answer and the code's now agree, which they did not: {produced}"
     );
 }
+
+/// A Spark tool's reads have no header link, so `SAMRecord.getReadGroup()` is null and
+/// `hardClipAttributes` leaves the flow tags whole; a walker's reads have theirs clipped with the
+/// bases. HaplotypeCallerSpark then builds the flow matrix from the unclipped `tp`.
+#[test]
+fn a_headerless_trim_leaves_the_flow_tags_unclipped() {
+    use htsjdk_bam::header::{ReadGroup, SequenceRecord};
+    use htsjdk_bam::tag::{Tag, TagValue, Tags};
+    let mut header = SamHeader::default();
+    header.sequences.push(SequenceRecord::new("chr1", 1000));
+    let mut group = ReadGroup::new("rgFlow");
+    group.attributes.set("FO", "TGCA");
+    header.read_groups.push(group);
+    let mut tags = Tags::new();
+    tags.insert(Tag::new(b"RG"), TagValue::Str("rgFlow".to_string()));
+    tags.insert(
+        Tag::new(b"tp"),
+        TagValue::ByteArray {
+            values: (0..10).collect(),
+            unsigned: false,
+        },
+    );
+    let read = BamRecord {
+        read_name: "r".to_string(),
+        flags: 0,
+        reference_index: 0,
+        alignment_start: 101,
+        mapping_quality: 60,
+        cigar: htsjdk_bam::text_parse::parse_cigar("10M").unwrap(),
+        mate_reference_index: -1,
+        mate_alignment_start: 0,
+        inferred_insert_size: 0,
+        read_bases: b"ACGTACGTAC".to_vec(),
+        base_qualities: vec![30; 10],
+        tags,
+        sam_text: None,
+    };
+    let tp_length = |headerless: bool| {
+        let mut region =
+            AssemblyRegion::new(interval("chr1", 101, 110), interval("chr1", 101, 110), true)
+                .unwrap();
+        region.set_headerless_reads(headerless);
+        region.add(read.clone(), &header).unwrap();
+        let trimmed = region
+            .trim(
+                &interval("chr1", 105, 110),
+                &interval("chr1", 105, 110),
+                &header,
+            )
+            .unwrap();
+        let clipped = &trimmed.reads()[0];
+        assert_eq!(clipped.cigar.to_text(), "4H6M");
+        match clipped.tags.get(Tag::new(b"tp")) {
+            Some(TagValue::ByteArray { values, .. }) => values.len(),
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(tp_length(false), 6);
+    assert_eq!(tp_length(true), 10);
+}

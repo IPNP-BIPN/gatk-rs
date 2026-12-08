@@ -157,6 +157,7 @@ pub fn finalize_region(
     } else {
         ClippingRepresentation::HardclipBases
     };
+    let clip_header = region.clip_header(header);
     let mut reads_to_use = Vec::new();
     let mut hard_clipped_reads_to_use = Vec::new();
     // Each read is moved through the clips, and a clip that leaves it as it was hands it on
@@ -165,10 +166,10 @@ pub fn finalize_region(
         // The tracked copy, made from the original before it moves on: one copy at most, and its
         // error raised after the main clips', where the reference raises it.
         let hard = arguments.track_hardclipped_reads.then(|| {
-            let soft = hard_clip_soft_clipped_bases_cow(&original, Some(header), 0)?;
+            let soft = hard_clip_soft_clipped_bases_cow(&original, clip_header, 0)?;
             let low = clip_low_qual_ends_cow(
                 &soft,
-                Some(header),
+                clip_header,
                 min_tail_quality,
                 ClippingRepresentation::HardclipBases,
             )?;
@@ -182,22 +183,18 @@ pub fn finalize_region(
             || !(arguments.override_softclip_fragment_check
                 || read_utils::has_well_defined_fragment_size(&original))
         {
-            changed(hard_clip_soft_clipped_bases_cow(
-                &original,
-                Some(header),
-                0,
-            )?)
-            .unwrap_or(original)
+            changed(hard_clip_soft_clipped_bases_cow(&original, clip_header, 0)?)
+                .unwrap_or(original)
         } else {
             revert_soft_clipped_bases_keeping_span(
                 original,
-                header,
+                clip_header,
                 arguments.record_softclip_span,
             )?
         };
         let read = changed(clip_low_qual_ends_cow(
             &unclipped,
-            Some(header),
+            clip_header,
             min_tail_quality,
             tail,
         )?)
@@ -244,12 +241,12 @@ pub fn finalize_region(
 /// `.into()` widens the `i32` to the tag's integer type.
 fn revert_soft_clipped_bases_keeping_span(
     read: BamRecord,
-    header: &SamHeader,
+    header: Option<&SamHeader>,
     record_span: bool,
 ) -> Result<BamRecord, FinalizeError> {
     let soft_start = read_utils::start(&read);
     let soft_end = read_utils::end(&read);
-    let mut result = revert_soft_clipped_bases_owned(read, Some(header))?;
+    let mut result = revert_soft_clipped_bases_owned(read, header)?;
     if !record_span {
         return Ok(result);
     }
@@ -283,7 +280,7 @@ fn hard_clip_and_possibly_keep(
     if read_utils::start(&read) > read_utils::end(&read) || read::is_unmapped(&read) {
         return Ok(None);
     }
-    let adaptor_clipped = hard_clip_adaptor_sequence_owned(read, Some(header))?;
+    let adaptor_clipped = hard_clip_adaptor_sequence_owned(read, region.clip_header(header))?;
     if adaptor_clipped.read_bases.is_empty() || adaptor_clipped.cigar.read_length() == 0 {
         return Ok(None);
     }
@@ -300,8 +297,12 @@ fn hard_clip_and_possibly_keep(
         read_utils::start(&adaptor_clipped),
         read_utils::end(&adaptor_clipped),
     );
-    let clipped =
-        hard_clip_to_region_owned(adaptor_clipped, Some(header), padded.start, padded.end)?;
+    let clipped = hard_clip_to_region_owned(
+        adaptor_clipped,
+        region.clip_header(header),
+        padded.start,
+        padded.end,
+    )?;
     if read_utils::start(&clipped) <= read_utils::end(&clipped)
         && !clipped.read_bases.is_empty()
         && overlaps

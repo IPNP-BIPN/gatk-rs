@@ -236,6 +236,10 @@ pub struct AssemblyRegion {
     /// `hardClippedPileupReads`, kept to the same checks independently of `reads`.
     hard_clipped_pileup_reads: Vec<BamRecord>,
     has_been_finalized: bool,
+    /// The reads carry no header link, as a Spark tool's do (`ReadsSparkSource` makes them
+    /// headerless): `SAMRecord.getReadGroup()` is then null, so a hard clip leaves the flow
+    /// tags (`tp`, `t0`, ...) whole (`SAMRecordToGATKReadAdapter.hardClipAttributes`).
+    headerless_reads: bool,
 }
 
 impl AssemblyRegion {
@@ -289,7 +293,19 @@ impl AssemblyRegion {
             reads: Vec::new(),
             hard_clipped_pileup_reads: Vec::new(),
             has_been_finalized: false,
+            headerless_reads: false,
         })
+    }
+
+    /// Marks the region's reads as headerless; see [`AssemblyRegion::clip_header`].
+    pub fn set_headerless_reads(&mut self, headerless: bool) {
+        self.headerless_reads = headerless;
+    }
+
+    /// The header a clip of this region's reads sees through the read's own link: none when the
+    /// reads are headerless.
+    pub fn clip_header<'h>(&self, header: &'h SamHeader) -> Option<&'h SamHeader> {
+        (!self.headerless_reads).then_some(header)
     }
 
     /// `getSpan()`, the active span.
@@ -362,6 +378,7 @@ impl AssemblyRegion {
             reads: Vec::new(),
             hard_clipped_pileup_reads: Vec::new(),
             has_been_finalized: self.has_been_finalized,
+            headerless_reads: self.headerless_reads,
         }
     }
 
@@ -505,6 +522,7 @@ impl AssemblyRegion {
         })?;
 
         let mut result = AssemblyRegion::new(new_active, new_padded.clone(), self.is_active)?;
+        result.headerless_reads = self.headerless_reads;
 
         // `ReadClipper.hardClipToRegion` on each read in turn: a clipping refusal ends the trim
         // with nothing returned, as the exception leaves the stream.
@@ -512,7 +530,7 @@ impl AssemblyRegion {
         for record in &self.reads {
             let clipped = clipping::hard_clip_to_region(
                 record,
-                Some(header),
+                self.clip_header(header),
                 new_padded.start,
                 new_padded.end,
             )

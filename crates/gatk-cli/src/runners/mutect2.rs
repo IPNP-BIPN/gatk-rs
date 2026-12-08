@@ -564,6 +564,7 @@ pub fn mutect2(parser: &Parser) -> Outcome {
                 "kmer-length-for-read-error-correction",
                 25,
             ),
+            headerless_reads: false,
         },
         flow_engine: flow_engine_arguments(parser),
         flow_hmm: flow_hmm_arguments(parser, pcr_model(parser), pair_hmm_dragstr.clone()),

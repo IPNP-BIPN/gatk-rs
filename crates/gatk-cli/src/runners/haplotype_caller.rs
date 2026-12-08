@@ -1260,6 +1260,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
                 "kmer-length-for-read-error-correction",
                 25,
             ),
+            headerless_reads: spark,
         },
         flow_engine: flow_engine_arguments(parser),
         stepwise_flow: flag(parser, "use-flow-aligner-for-stepwise-hc-filtering").then(|| {

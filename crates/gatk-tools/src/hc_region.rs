@@ -215,6 +215,7 @@ pub fn prepare_region(
     context: &CallRegionContext<'_>,
 ) -> Result<Prepared, RegionAssemblyError> {
     let calling = |e: String| RegionAssemblyError::Calling(e);
+    region.set_headerless_reads(context.assembly.headerless_reads);
     // `referenceModelForNoVariation` answers nothing outside reference-confidence mode.
     // `--just-determine-active-regions`: both engines leave before anything.
     if context.just_determine_active_regions {
@@ -1417,6 +1418,10 @@ pub struct RegionAssemblyArguments {
     pub error_correct_reads: bool,
     /// `--kmer-length-for-read-error-correction`.
     pub kmer_length_for_read_error_correction: i32,
+    /// The reads are a Spark tool's, with no header link: see
+    /// [`AssemblyRegion::set_headerless_reads`]. Reproduces the GATK bug fixed by
+    /// broadinstitute/gatk#9606; remove the switch once that is in the reference.
+    pub headerless_reads: bool,
 }
 
 impl Default for RegionAssemblyArguments {
@@ -1433,6 +1438,7 @@ impl Default for RegionAssemblyArguments {
             capture_assembly_failure_bam: None,
             error_correct_reads: false,
             kmer_length_for_read_error_correction: 25,
+            headerless_reads: false,
         }
     }
 }
