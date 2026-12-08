@@ -32,6 +32,11 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# bash -eo pipefail: a step piped into tee fails when the command before the pipe does.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   fixtures:
     name: The corpus, built once in the pinned container
