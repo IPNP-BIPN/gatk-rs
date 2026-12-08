@@ -17,11 +17,15 @@
 # That is the one place this file still reasons the way Dependabot labels rather than the way
 # cargo resolves.
 #
-# pull_request_target runs this file as it stands on main and never checks out the branch under
-# test, so the write token here is never handed to code from the pull request.
+# `pull_request`, not `pull_request_target`: since 2026-12-03 GitHub refuses the latter on public
+# repositories unless an Actions policy allows it, and every run here ended in a startup failure.
+# This is GitHub's documented form for Dependabot: on a pull request Dependabot opened, the
+# `permissions` below raise the token to write; on a fork's pull request it stays read-only, and
+# the job is skipped anyway. Nothing from the branch is checked out or run: the job only reads
+# Dependabot's metadata and calls `gh pr merge --auto`.
 name: Dependabot auto-merge
 
-on: pull_request_target
+on: pull_request
 
 permissions:
   contents: write
