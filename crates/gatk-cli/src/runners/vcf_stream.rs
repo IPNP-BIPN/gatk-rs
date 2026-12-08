@@ -155,7 +155,7 @@ impl VcfStream {
             Body::Block(writer) => {
                 if let Index::Tabix(index) = &mut self.index {
                     if let Some(feature) =
-                        index_feature_file::line_feature(line, index_feature_file::Codec::Vcf)
+                        index_feature_file::feature_of_line(line, index_feature_file::Codec::Vcf)
                     {
                         match writer.file_pointer() {
                             Ok(offset) => index.add(feature, offset as i64),

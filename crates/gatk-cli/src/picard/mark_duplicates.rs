@@ -159,15 +159,14 @@ impl Input {
             Thrown::user(gatk_tools::read_walker_refusal::cannot_read(input, false))
         })?;
         let binary = if is_block_compressed(&bytes) {
-            ReadsDataSource::check(path)
-                .and_then(|()| gatk_engine::reads::inflated_start(path))
+            gatk_engine::reads::inflated_start(path)
                 .map(|inflated| inflated.starts_with(&BAM_MAGIC))
                 .unwrap_or(false)
         } else {
             bytes.starts_with(&BAM_MAGIC)
         };
         if binary {
-            return ReadsDataSource::open_checked(path)
+            return ReadsDataSource::open_unindexed(path)
                 .map(Input::Bam)
                 .map_err(refused);
         }

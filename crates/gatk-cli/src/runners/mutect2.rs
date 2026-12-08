@@ -402,19 +402,22 @@ pub fn mutect2(parser: &Parser) -> Outcome {
         }
     }
 
-    let traversal: Vec<gatk_engine::interval::SimpleInterval> = if intervals.is_empty() {
-        header
-            .sequences
-            .iter()
-            .filter_map(|sequence| {
-                gatk_engine::interval::SimpleInterval::new(&sequence.name, 1, sequence.length)
-            })
-            .collect()
-    } else {
-        intervals
-    };
+    // `-L unmapped` alone leaves an EMPTY list of user intervals, not none.
+    let traversal: Vec<gatk_engine::interval::SimpleInterval> =
+        if intervals.is_empty() && !source.traverses_unmapped() {
+            header
+                .sequences
+                .iter()
+                .filter_map(|sequence| {
+                    gatk_engine::interval::SimpleInterval::new(&sequence.name, 1, sequence.length)
+                })
+                .collect()
+        } else {
+            intervals
+        };
 
-    // Each contig read once and shared: the clipper asks for one per read.
+    // Shared, not cloned: the clipper asks for the contig once per read, and a copy of a whole
+    // contig per read made a 5 kb run over a 4 Mb BAM take minutes.
     let reference = std::cell::RefCell::new(reference);
     let bases_of: std::cell::RefCell<std::collections::HashMap<String, std::rc::Rc<Vec<u8>>>> =
         Default::default();
@@ -439,7 +442,6 @@ pub fn mutect2(parser: &Parser) -> Outcome {
             .insert(contig.to_string(), bases.clone());
         Ok(bases)
     };
-    let mut contig_bases = |contig: &str| shared_bases(contig).map(|bases| (*bases).clone());
 
     // The filters, then `makePostReadFilterTransformer`'s palindrome clipper.
     let filter = read_filter(parser, &filters, &header)?;
@@ -730,7 +732,8 @@ pub fn mutect2(parser: &Parser) -> Outcome {
         &traversal,
         &arguments,
         &annotator,
-        &mut contig_bases,
+        // Once per contig, so the one copy is not the per-read one.
+        &mut |contig: &str| shared_bases(contig).map(|bases| bases.to_vec()),
         &mut random,
         assembly_variants.as_ref().map(|(_, queue)| queue),
     );
@@ -1034,6 +1037,13 @@ fn permutect_datasets(
         engines,
         normal_samples: normal_samples.to_vec(),
         read_groups: header.read_groups.iter().map(|g| g.id.clone()).collect(),
-        contigs: header.sequences.iter().map(|s| s.name.clone()).collect(),
+        // `getBestAvailableSequenceDictionary()`: the master, then the reference, then the reads.
+        contigs: master_dictionary(parser)?
+            .or(reference_dictionary(parser)?)
+            .unwrap_or_else(|| header.clone())
+            .sequences
+            .into_iter()
+            .map(|s| s.name)
+            .collect(),
     }))
 }

@@ -22,7 +22,7 @@ pub fn initial_condition() -> f64 {
 /// transcribed decimal is a different double from `Math.log10(Math.pow(2, 1020))`, and the
 /// difference lands in the seventh digit of every likelihood.
 pub fn initial_condition_log10() -> f64 {
-    jmath::math::log10(initial_condition())
+    crate::natural_log_utils::strict_math_log10(initial_condition())
 }
 /// `TRISTATE_CORRECTION`: a mismatch may be any of the three other bases, so the error probability
 /// is divided by three.
@@ -262,7 +262,7 @@ pub fn read_likelihood_given_haplotype_log10(
     for j in 1..width {
         total += previous_m[j] + previous_x[j];
     }
-    jmath::math::log10(total) - initial_condition_log10()
+    crate::natural_log_utils::strict_math_log10(total) - initial_condition_log10()
 }
 
 /// One read's bases and its four quality arrays, all of the same length, as
@@ -276,16 +276,9 @@ pub struct HmmRead<'a> {
     pub gap_continuation: &'a [u8],
 }
 
-/// Reads computed side by side. Each lane is one read and does that read's own multiplies and
-/// adds, never fused, so vectorising across lanes cannot move a bit.
-const LANES: usize = 4;
-type Lanes = [f64; LANES];
-/// AVX-512's lanes: each term of a column in one 512-bit register. Eight lanes were no faster
-/// than four on an M-series core, so the other paths keep four.
-#[cfg(target_arch = "x86_64")]
-const WIDE_LANES: usize = 8;
-
 /// One column of a row: the match, insertion and deletion values of every lane, side by side.
+/// Each lane is one read and does that read's own multiplies and adds, never fused, so computing
+/// the lanes in one vector instruction cannot move a bit.
 #[derive(Clone, Copy)]
 struct Cell<const N: usize> {
     m: [f64; N],
@@ -301,14 +294,128 @@ impl<const N: usize> Cell<N> {
     };
 }
 
+/// The two rows of each width, kept per thread between calls: allocating them per haplotype was a
+/// tenth of a call.
+type Rows<const N: usize> = std::cell::RefCell<(Vec<Cell<N>>, Vec<Cell<N>>)>;
+thread_local! {
+    static ROWS_4: Rows<4> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    static ROWS_8: Rows<8> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
+
+/// How [`reads_likelihoods_given_haplotype_log10`] runs its lanes. Every kernel does each lane's
+/// scalar operations in the scalar order (`tools/audit/simd_kernels.json` declares this file), so
+/// they differ in speed only; the test forces each one the host has against the single pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kernel {
+    /// Four lanes, in whatever the target's baseline vectors are: SSE2 on x86-64, NEON on arm64.
+    Portable,
+    /// Eight lanes in the baseline vectors: the body [`Kernel::Avx512`] runs, compiled without
+    /// AVX-512, so a host without it still holds the eight-lane body to the single pair. Never
+    /// picked by [`Kernel::best`]: eight lanes were no faster than four on an M-series core.
+    Portable8,
+    /// Four lanes in one 256-bit register.
+    Avx2,
+    /// Eight lanes in one 512-bit register.
+    Avx512,
+}
+
+impl Kernel {
+    /// Every kernel this host can run, the portable ones first, detected once.
+    pub fn available() -> &'static [Kernel] {
+        static AVAILABLE: std::sync::OnceLock<Vec<Kernel>> = std::sync::OnceLock::new();
+        AVAILABLE.get_or_init(|| {
+            #[allow(unused_mut)]
+            let mut kernels = vec![Kernel::Portable, Kernel::Portable8];
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    kernels.push(Kernel::Avx2);
+                }
+                if std::arch::is_x86_feature_detected!("avx512f") {
+                    kernels.push(Kernel::Avx512);
+                }
+            }
+            kernels
+        })
+    }
+
+    /// The widest vector kernel this host can run: AVX-512, else AVX2, else the four-lane portable.
+    pub fn best() -> Kernel {
+        let available = Kernel::available();
+        [Kernel::Avx512, Kernel::Avx2]
+            .into_iter()
+            .find(|kernel| available.contains(kernel))
+            .unwrap_or(Kernel::Portable)
+    }
+}
+
 /// [`read_likelihood_given_haplotype_log10`] for every read of `reads` against one haplotype,
-/// into `out` in read order, with the same bits.
-///
-/// Reads are taken in order of length, [`LANES`] at a time, so a lane rarely idles. A lane whose
-/// read has ended runs on zero transitions and priors, and its answer was taken at its last row.
-/// The prior is looked up, not chosen: each distinct haplotype byte gets a code, and every row
-/// holds the prior of each code for each lane, which keeps the inner loop free of branches.
+/// into `out` in read order, with the same bits, on the widest kernel the host has.
 pub fn reads_likelihoods_given_haplotype_log10(
+    haplotype: &[u8],
+    reads: &[HmmRead<'_>],
+    out: &mut [f64],
+) {
+    reads_likelihoods_given_haplotype_log10_with(Kernel::best(), haplotype, reads, out);
+}
+
+/// [`reads_likelihoods_given_haplotype_log10`] on a named kernel, which is how the test reaches
+/// each one.
+///
+/// # Panics
+///
+/// If the host cannot run `kernel` (it is not in [`Kernel::available`]).
+pub fn reads_likelihoods_given_haplotype_log10_with(
+    kernel: Kernel,
+    haplotype: &[u8],
+    reads: &[HmmRead<'_>],
+    out: &mut [f64],
+) {
+    assert!(
+        Kernel::available().contains(&kernel),
+        "{kernel:?} is not available here"
+    );
+    match kernel {
+        Kernel::Portable => lanes::<4>(&ROWS_4, haplotype, reads, out),
+        Kernel::Portable8 => lanes::<8>(&ROWS_8, haplotype, reads, out),
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `available` detected the feature on this host.
+        Kernel::Avx2 => unsafe { avx2(haplotype, reads, out) },
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: as above.
+        Kernel::Avx512 => unsafe { avx512(haplotype, reads, out) },
+        #[cfg(not(target_arch = "x86_64"))]
+        Kernel::Avx2 | Kernel::Avx512 => unreachable!("refused by the assertion"),
+    }
+}
+
+/// [`lanes`] compiled with AVX2 enabled and nothing else: the same source, so the same operations
+/// per lane, in 256-bit registers. Fused multiply-add is deliberately not enabled (Rust would not contract
+/// `a * b + c` anyway, and the guard refuses it here).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn avx2(haplotype: &[u8], reads: &[HmmRead<'_>], out: &mut [f64]) {
+    lanes::<4>(&ROWS_4, haplotype, reads, out);
+}
+
+/// [`lanes`] with eight lanes and AVX-512F enabled, which in Rust implies fused multiply-add; Rust still never
+/// contracts `a * b + c`, and the assembly holds no fused instruction.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn avx512(haplotype: &[u8], reads: &[HmmRead<'_>], out: &mut [f64]) {
+    lanes::<8>(&ROWS_8, haplotype, reads, out);
+}
+
+/// The body every kernel shares, `N` reads at a time.
+///
+/// Reads are taken in order of length, `N` at a time, so a lane rarely idles. A lane whose read
+/// has ended runs on zero transitions and priors, and its answer was taken at its last row. The
+/// prior is looked up, not chosen: each distinct haplotype byte gets a code, and every row holds
+/// the prior of each code for each lane, which keeps the inner loop free of branches.
+/// `inline(always)` is what puts this body, and [`sweep`], inside each `target_feature` wrapper.
+#[inline(always)]
+fn lanes<const N: usize>(
+    rows: &'static std::thread::LocalKey<Rows<N>>,
     haplotype: &[u8],
     reads: &[HmmRead<'_>],
     out: &mut [f64],
@@ -330,129 +437,29 @@ pub fn reads_likelihoods_given_haplotype_log10(
             }
         })
         .collect();
+    let mut priors = vec![[0.0f64; N]; distinct.len()];
 
-    thread_local! {
-        // The two rows, kept between calls: allocating them per haplotype was a tenth of a call.
-        static ROWS: std::cell::RefCell<(Vec<Cell<LANES>>, Vec<Cell<LANES>>)> =
-            const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
-        #[cfg(target_arch = "x86_64")]
-        static WIDE_ROWS: std::cell::RefCell<(Vec<Cell<WIDE_LANES>>, Vec<Cell<WIDE_LANES>>)> =
-            const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
-    }
-    #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("avx512f") {
-        WIDE_ROWS.with_borrow_mut(|(previous, current)| {
-            previous.resize(width, Cell::ZERO);
-            current.resize(width, Cell::ZERO);
-            let mut priors = vec![[0.0f64; WIDE_LANES]; distinct.len()];
-            // SAFETY: the CPU has just been seen to support AVX-512F.
-            unsafe {
-                sweep_avx512(
-                    reads,
-                    out,
-                    &order,
-                    &codes,
-                    &distinct,
-                    &mut priors,
-                    &mut previous[..width],
-                    &mut current[..width],
-                    initial,
-                );
-            }
-        });
-        return;
-    }
-    let mut priors = vec![[0.0f64; LANES]; distinct.len()];
-    ROWS.with_borrow_mut(|(previous, current)| {
-        previous.resize(width, Cell::ZERO);
-        current.resize(width, Cell::ZERO);
-        sweep_dispatched(
-            reads,
-            out,
-            &order,
-            &codes,
-            &distinct,
-            &mut priors,
-            &mut previous[..width],
-            &mut current[..width],
-            initial,
-        );
-    });
-}
-
-/// [`sweep`] compiled for the widest vectors this CPU has, chosen at run time: the release build
-/// targets the x86-64 baseline, where the four lanes take two 128-bit operations. Every lane still
-/// does its own multiplies and adds in the same order, and AVX2 brings no fused multiply-add
-/// (that is the separate `fma` feature, never enabled), so each width gives the same bits.
-#[allow(clippy::too_many_arguments)]
-fn sweep_dispatched(
-    reads: &[HmmRead<'_>],
-    out: &mut [f64],
-    order: &[usize],
-    codes: &[u8],
-    distinct: &[u8],
-    priors: &mut [Lanes],
-    previous: &mut [Cell<LANES>],
-    current: &mut [Cell<LANES>],
-    initial: f64,
-) {
-    #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("avx2") {
-        // SAFETY: the CPU has just been seen to support AVX2.
-        unsafe {
-            return sweep_avx2(
-                reads, out, order, codes, distinct, priors, previous, current, initial,
-            );
-        }
-    }
+    // Taken out and put back rather than borrowed through a closure: a closure is compiled once
+    // for every caller of `lanes::<N>`, without the caller's `target_feature`, so the AVX2 path
+    // would run the portable body.
+    let (mut previous, mut current) = rows.take();
+    previous.resize(width, Cell::ZERO);
+    current.resize(width, Cell::ZERO);
     sweep(
-        reads, out, order, codes, distinct, priors, previous, current, initial,
+        reads,
+        out,
+        &order,
+        &codes,
+        &distinct,
+        &mut priors,
+        &mut previous[..width],
+        &mut current[..width],
+        initial,
     );
+    rows.set((previous, current));
 }
 
-/// [`sweep`] with AVX2's 256-bit registers.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn sweep_avx2(
-    reads: &[HmmRead<'_>],
-    out: &mut [f64],
-    order: &[usize],
-    codes: &[u8],
-    distinct: &[u8],
-    priors: &mut [Lanes],
-    previous: &mut [Cell<LANES>],
-    current: &mut [Cell<LANES>],
-    initial: f64,
-) {
-    sweep(
-        reads, out, order, codes, distinct, priors, previous, current, initial,
-    );
-}
-
-/// [`sweep`] with AVX-512's registers, [`WIDE_LANES`] reads at a time. AVX-512F brings fused
-/// multiply-add instructions, but Rust fuses only an explicit `mul_add`, which this has none of.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn sweep_avx512(
-    reads: &[HmmRead<'_>],
-    out: &mut [f64],
-    order: &[usize],
-    codes: &[u8],
-    distinct: &[u8],
-    priors: &mut [[f64; WIDE_LANES]],
-    previous: &mut [Cell<WIDE_LANES>],
-    current: &mut [Cell<WIDE_LANES>],
-    initial: f64,
-) {
-    sweep(
-        reads, out, order, codes, distinct, priors, previous, current, initial,
-    );
-}
-
-/// The rows of [`reads_likelihoods_given_haplotype_log10`], [`LANES`] reads at a time. Inlined
-/// into each of [`sweep_dispatched`]'s copies, so that each is compiled for its own width.
+/// The rows of [`lanes`], `N` reads at a time.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn sweep<'a, const N: usize>(
@@ -474,7 +481,7 @@ fn sweep<'a, const N: usize>(
         for cell in &row[1..] {
             total += cell.m[lane] + cell.x[lane];
         }
-        jmath::math::log10(total) - initial_condition_log10()
+        crate::natural_log_utils::strict_math_log10(total) - initial_condition_log10()
     };
 
     for chunk in order.chunks(N) {
