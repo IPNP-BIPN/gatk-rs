@@ -82,9 +82,12 @@ pub struct Record {
 /// One sample's fields, as far as a genotype expression reads them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GenotypeFields {
+    /// `GenotypeJEXLContext`'s names for this genotype, laid over the record's context.
     pub fields: Context,
     /// The FT the genotype arrived with, already split.
     pub filters: Vec<String>,
+    /// `isCalled()`: only a called genotype is filtered or made a no-call.
+    pub called: bool,
 }
 
 /// The arguments this port reads.
@@ -204,21 +207,37 @@ fn filter_one(
 
     let mut genotype_filters = Vec::with_capacity(record.genotypes.len());
     let mut no_called = Vec::with_capacity(record.genotypes.len());
+    // `setFilteredGenotypeToNocall`: a genotype that is not called is kept as it is, and a called
+    // one's filters are a LIST, its FT split and every matching expression's name appended, so a
+    // name it already carried is there twice.
     for genotype in &record.genotypes {
         let mut names = genotype.filters.clone();
-        for expression in genotype_expressions {
+        let expressions = if genotype.called {
+            genotype_expressions
+        } else {
+            &[]
+        };
+        for expression in expressions {
             let mut context = record.info.clone();
             context.extend(genotype.fields.clone());
+            // `GenotypeJEXLContext` binds `GQ` to `Genotype.getGQ()`, which is -1 when the
+            // genotype has none: never a missing value, so `--missing-values-evaluate-as-failing`
+            // cannot reach it.
+            context
+                .entry("GQ".to_string())
+                .or_insert(gatk_engine::jexl::Value::Int(-1));
             if matches(
                 &context,
                 expression,
                 arguments.invert_genotype_filter_expression,
                 arguments.missing_values_evaluate_as_failing,
             ) {
-                push_once(&mut names, &expression.name);
+                names.push(expression.name.clone());
             }
         }
-        no_called.push(arguments.set_filtered_genotypes_to_no_call && !names.is_empty());
+        no_called.push(
+            arguments.set_filtered_genotypes_to_no_call && genotype.called && !names.is_empty(),
+        );
         genotype_filters.push(names);
     }
 
@@ -370,6 +389,28 @@ mod tests {
             },
         );
         assert_eq!(rendered_filters(&invalidated[0]), ".");
+    }
+
+    #[test]
+    fn a_genotype_without_gq_reads_it_as_minus_one_not_missing() {
+        let mut records = vec![record(100, true, &[], None)];
+        records[0].genotypes.push(GenotypeFields {
+            fields: Context::new(),
+            filters: Vec::new(),
+            called: true,
+        });
+        let expressions = vec![MatchExp::new("LowGQ", "GQ>10.0").expect("parses")];
+        let kept = filter_records(
+            &records,
+            &[],
+            &expressions,
+            &[],
+            &Arguments {
+                missing_values_evaluate_as_failing: true,
+                ..Arguments::default()
+            },
+        );
+        assert!(kept[0].genotype_filters[0].is_empty());
     }
 
     #[test]
