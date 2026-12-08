@@ -185,38 +185,21 @@ pub fn conv2d_fused(
     bias: &[f32],
     shape: &ConvShape,
 ) -> Option<Vec<f32>> {
-    let total = shape.batch
-        * shape.outputs
-        * (shape.height + 1 - shape.kernel_height)
-        * (shape.width + 1 - shape.kernel_width);
-    let word = |v: usize| u32::try_from(v).expect("a convolution past 2^32 elements");
+    let total = super::conv_outputs(shape);
     with_context(|c| {
         let d = &c.device;
         let (src, weight, bias) = (buffer(d, src), buffer(d, weight), buffer(d, bias));
         let mut dst = Vec::with_capacity(total);
         for first in (0..total).step_by(CONV_OUTPUTS_PER_DISPATCH) {
             let count = CONV_OUTPUTS_PER_DISPATCH.min(total - first);
-            let words = [
-                shape.batch,
-                shape.inputs,
-                shape.height,
-                shape.width,
-                shape.outputs,
-                shape.kernel_height,
-                shape.kernel_width,
-                shape.block,
-                usize::from(shape.bias_last),
-                usize::from(shape.padded),
-                first,
-            ]
-            .map(word);
+            let (words, count_word) = super::conv_words(shape, first, count);
             let words = buffer(d, &words);
             let out = buffer(d, &vec![0u32; count]);
             run(
                 c,
                 &c.conv2d_fused,
                 &[&src, &weight, &bias, &out, &words],
-                &[word(count)],
+                &[count_word],
                 count,
             )?;
             dst.extend(read_back::<f32>(&out, count));

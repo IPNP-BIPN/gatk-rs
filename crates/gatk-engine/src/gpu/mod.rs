@@ -2,11 +2,17 @@
 //! only while it produces the CPU path's bytes. docs/gpu/eligibility.md says what may run here.
 //!
 //! The device path is taken when the crate is built with the `gpu` feature, the host has a Metal
-//! device, and `GATK_RS_GPU` is set to anything but `0`. Otherwise every entry point answers
+//! device (macOS) or a CUDA one (Linux), and `GATK_RS_GPU` is set to anything but `0`. Otherwise every entry point answers
 //! `None` and the caller runs its CPU code, which is the reference either way.
 
+#[cfg(all(feature = "gpu", target_os = "linux"))]
+mod cuda;
 #[cfg(all(feature = "gpu", target_os = "macos"))]
 mod metal;
+#[cfg(all(feature = "gpu", target_os = "linux"))]
+use cuda as backend;
+#[cfg(all(feature = "gpu", target_os = "macos"))]
+use metal as backend;
 
 /// Whether the environment asks for the device path.
 pub fn requested() -> bool {
@@ -15,9 +21,9 @@ pub fn requested() -> bool {
 
 /// The device the path would run on, when it is requested and present.
 pub fn device_name() -> Option<String> {
-    #[cfg(all(feature = "gpu", target_os = "macos"))]
+    #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "linux")))]
     if requested() {
-        return metal::device_name();
+        return backend::device_name();
     }
     None
 }
@@ -26,9 +32,9 @@ pub fn device_name() -> Option<String> {
 /// patterns, so a test can hold it to the host's. `None` when the device path is not taken.
 #[doc(hidden)]
 pub fn f64_ops(operation: u32, a: &[u64], b: &[u64]) -> Option<Vec<u64>> {
-    #[cfg(all(feature = "gpu", target_os = "macos"))]
+    #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "linux")))]
     if requested() {
-        return metal::f64_ops(operation, a, b);
+        return backend::f64_ops(operation, a, b);
     }
     let _ = (operation, a, b);
     None
@@ -59,9 +65,9 @@ pub fn conv2d_fused(
     bias: &[f32],
     shape: &ConvShape,
 ) -> Option<Vec<f32>> {
-    #[cfg(all(feature = "gpu", target_os = "macos"))]
+    #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "linux")))]
     if requested() {
-        return metal::conv2d_fused(src, weight, bias, shape);
+        return backend::conv2d_fused(src, weight, bias, shape);
     }
     let _ = (src, weight, bias, shape);
     None
@@ -71,10 +77,40 @@ pub fn conv2d_fused(
 /// IEEE bit patterns, so a test can hold it to the host's. `None` when the device path is not taken.
 #[doc(hidden)]
 pub fn f32_ops(operation: u32, a: &[u32], b: &[u32], c: &[u32]) -> Option<Vec<u32>> {
-    #[cfg(all(feature = "gpu", target_os = "macos"))]
+    #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "linux")))]
     if requested() {
-        return metal::f32_ops(operation, a, b, c);
+        return backend::f32_ops(operation, a, b, c);
     }
     let _ = (operation, a, b, c);
     None
+}
+
+/// How many outputs a [`conv2d_fused`] writes.
+#[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "linux")))]
+fn conv_outputs(shape: &ConvShape) -> usize {
+    shape.batch
+        * shape.outputs
+        * (shape.height + 1 - shape.kernel_height)
+        * (shape.width + 1 - shape.kernel_width)
+}
+
+/// The kernel's `ConvShape` words for the `count` outputs from `first`, and `count` as a word.
+#[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "linux")))]
+fn conv_words(shape: &ConvShape, first: usize, count: usize) -> ([u32; 11], u32) {
+    let word = |v: usize| u32::try_from(v).expect("a convolution past 2^32 elements");
+    let words = [
+        shape.batch,
+        shape.inputs,
+        shape.height,
+        shape.width,
+        shape.outputs,
+        shape.kernel_height,
+        shape.kernel_width,
+        shape.block,
+        usize::from(shape.bias_last),
+        usize::from(shape.padded),
+        first,
+    ]
+    .map(word);
+    (words, word(count))
 }
