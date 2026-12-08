@@ -143,6 +143,20 @@
         "GATK does not ship on: decision #115, open. The ROADMAP measures nothing a gatk-rs tool prints",
         "within eleven orders of magnitude of 2^53. `docs/licence-compatibility-risk.md`."
       ]
+    },
+    {
+      "id": "x86-math-exp-pow",
+      "title": "Math.exp and Math.pow: an ulp from x86-64 HotSpot's stubs on ~0.24% / ~0.035% of inputs",
+      "tools": [],
+      "verdict": "a decision, not an instability: the port is correctly rounded on every target, which x86-64 Java is for log and log10 and its exp and pow stubs nearly are",
+      "proof": [
+        "Of 400,000 vectors from the oracle JVM, x86-64 `Math.log` and `Math.log10` differ from the",
+        "correctly rounded value on 0, `Math.exp` (the `dexp` stub) on 949 and `Math.pow` (`dpow`) on",
+        "138; the port is correctly rounded on all of them, so it equals x86-64 Java except on those.",
+        "The stubs are GPL-2-only Intel LIBM and are not transcribed (htsjdk-rs decision 0014). aarch64",
+        "Java runs fdlibm, so the port differs from arm64 GATK by design.",
+        "`docs/math-is-x86-64-hotspot-by-correct-rounding.md`, `crates/gatk-engine/tests/x86_math.rs`."
+      ]
     }
   ]
 }

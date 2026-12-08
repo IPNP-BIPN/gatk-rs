@@ -1143,10 +1143,11 @@ pub(crate) fn gq_log10_from_likelihoods(chosen: usize, likelihoods: &[f64]) -> f
             .fold(f64::NEG_INFINITY, f64::max);
         let total: f64 = likelihoods
             .iter()
-            .map(|value| 10f64.powf(value - max))
+            .map(|value| gatk_engine::math_utils::java_math_pow(10.0, value - max))
             .sum();
-        let normalised = 10f64.powf(likelihoods[chosen] - max) / total;
-        (1.0 - normalised).log10()
+        let normalised =
+            gatk_engine::math_utils::java_math_pow(10.0, likelihoods[chosen] - max) / total;
+        gatk_engine::natural_log_utils::java_math_log10(1.0 - normalised)
     } else {
         -quality
     }

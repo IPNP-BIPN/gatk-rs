@@ -22,9 +22,8 @@
 //!
 //! # `Math.exp` inside `logSumExp`
 //!
-//! A het's likelihood is `NaturalLogUtils.logSumExp` of three terms, which calls `Math.exp`. That
-//! function is not portable (htsjdk-rs decision 0014); [`gatk_engine::natural_log_utils::log_sum_exp`]
-//! is the repository's measured stand-in, within one ulp. The likelihoods only decide whether a
+//! A het's likelihood is `NaturalLogUtils.logSumExp` of three terms, which calls `Math.exp`:
+//! [`gatk_engine::natural_log_utils::java_math_exp`], x86-64 Java's by correct rounding. The likelihoods only decide whether a
 //! proposal lies on the slice and where Brent's search steps next, and no likelihood is printed.
 
 use gatk_engine::copy_number_mcmc::{
@@ -530,14 +529,7 @@ fn binomial_coefficient_log(n: i32, k: i32) -> f64 {
     jmath::combinatorics::binomial_coefficient_log(n, k).unwrap_or(f64::NAN)
 }
 
-/// `NaturalLogUtils.logSumExp`, with the host's `exp` standing in for `Math.exp`.
-///
-/// Not [`gatk_engine::natural_log_utils::log_sum_exp`], whose `exp` is FDLIBM: that stand-in is
-/// within one ulp of `Math.exp`, and one ulp is enough here. On a row segmented at a penalty of
-/// 0.1 (121 segments), FDLIBM moved one Brent step of the allele-fraction initializer and every
-/// allele-fraction decile after it, where the host's `exp` answered the reference's bytes. Like
-/// `AllelePseudoDepth`'s `pow`, the host libm is the closer stand-in on the points this reaches;
-/// the covering array is what says so on the platform CI runs.
+/// `NaturalLogUtils.logSumExp`, through `java_math_exp` and `jmath::math::log`.
 ///
 /// The refusal on a non-finite sum is the reference's `IllegalArgumentException`; a likelihood
 /// has nowhere to report it from, so it answers NaN, which no comparison accepts.
@@ -558,7 +550,7 @@ fn log_sum_exp(values: &[f64]) -> f64 {
         if index == max_index || *value == f64::NEG_INFINITY {
             continue;
         }
-        sum += (value - max_value).exp();
+        sum += gatk_engine::natural_log_utils::java_math_exp(value - max_value);
     }
     if sum.is_nan() || sum == f64::INFINITY {
         return f64::NAN;

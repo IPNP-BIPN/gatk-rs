@@ -406,8 +406,8 @@ impl JtPath {
         out.last = graph.edge(last_edge).target;
         // `computeLogPenaltyScore`, added as one term.
         out.score = self.score
-            + (crate::natural_log_utils::strict_math_log10(f64::from(multiplicity))
-                - crate::natural_log_utils::strict_math_log10(f64::from(total)));
+            + (crate::natural_log_utils::java_math_log10(f64::from(multiplicity))
+                - crate::natural_log_utils::java_math_log10(f64::from(total)));
         // `traverseEdgeForAllTrees`.
         out.active = self
             .active

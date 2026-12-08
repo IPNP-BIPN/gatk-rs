@@ -205,9 +205,9 @@ pub fn find_best_haplotypes(
                 let target = graph.edge(edge).target;
                 // `computeLogPenaltyScore`: the base-ten logarithm of the multiplicity minus that of
                 // the total, both through jmath.
-                let step = crate::natural_log_utils::strict_math_log10(f64::from(
+                let step = crate::natural_log_utils::java_math_log10(f64::from(
                     graph.edge(edge).multiplicity,
-                )) - crate::natural_log_utils::strict_math_log10(f64::from(total));
+                )) - crate::natural_log_utils::java_math_log10(f64::from(total));
                 let mut vertices = path.vertices.clone();
                 vertices.push(target);
                 let mut edges = path.edges.clone();

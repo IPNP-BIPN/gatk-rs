@@ -42,13 +42,13 @@ pub fn chi_squared_statistic(bins: &[Vec<f64>], variance: f64) -> f64 {
         .iter()
         .map(|entries| {
             if entries.len() >= 2 {
-                (entries[0] - entries[1]).powi(2)
+                gatk_engine::math_utils::java_math_pow(entries[0] - entries[1], 2.0)
             } else {
                 0.0
             }
         })
         .sum();
-    sum / variance.powi(2)
+    sum / gatk_engine::math_utils::java_math_pow(variance, 2.0)
 }
 
 /// The degrees of freedom: the bin count less one, counted over the bins the report holds and not

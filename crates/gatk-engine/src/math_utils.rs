@@ -18,12 +18,11 @@
 //! entries for equality (`GenotypeUtils.computeDiploidGenotypeCounts` does, twice) are comparing
 //! the results of two separate `pow` calls.
 //!
-//! # `Math.pow` is still the deferred function
+//! # Which `Math.pow`
 //!
-//! [`pow10`] is the platform's `powf`, as `fisher_exact` already does, and for the same reason:
-//! `Math.pow` is a HotSpot intrinsic that decision 0007 (in `htsjdk-rs`) records as unported. The
-//! conformance golden is what decides whether the two agree on the inputs these annotations
-//! produce, rather than an assumption made here.
+//! [`pow10`] goes through [`java_math_pow`]: x86-64 Java's `Math.pow` reproduced by correct
+//! rounding on every target, an ulp from the `dpow` stub on ~0.04% of inputs
+//! (`docs/math-is-x86-64-hotspot-by-correct-rounding.md`).
 //!
 //! # Reading this file without reading Rust
 //!
@@ -65,29 +64,44 @@ pub fn max_element_index(array: &[f64], start: usize, end: usize) -> usize {
     max_i
 }
 
-/// `Math.pow(10.0, x)`. See the module note: the deferred intrinsic, measured rather than assumed.
+/// `Math.pow(10.0, x)`, through [`java_math_pow`].
 ///
-/// **What**: ten raised to the power `x`.
+/// **What**: ten raised to the power `x`, as x86-64 Java computes it, by correct rounding.
 ///
-/// **How**: the platform's own `powf`, called at run time and kept from being folded.
+/// **Why it was the host's `powf` until now**: htsjdk-rs decision 0027 measured fdlibm one ulp
+/// from x86-64's `Math.pow` on some inputs, and the goldens were x86-64 Java's. Swapping this to
+/// fdlibm made the BAQ emission table match and `genotype-counts` stop matching, so the host libm
+/// was kept as the closer stand-in, a different one per host. The correctly rounded `pow` is
+/// x86-64 Java's on every host (`docs/math-is-x86-64-hotspot-by-correct-rounding.md`).
 ///
-/// **Why it is not `jmath::strict_pow`**, which would be the obvious choice: `StrictMath.pow` and
-/// `Math.pow` are not the same function, and the goldens hold `Math.pow`. htsjdk-rs decision 0027
-/// measured the gap at one ulp, and one ulp is enough: swapping this to fdlibm makes the BAQ
-/// emission table match and makes `genotype-counts` stop matching. The host libm is the closer
-/// stand-in for the intrinsic on both platforms measured so far.
+/// **Why the `black_box` is gone**: LLVM folds the host `powf` of a constant at compile time with
+/// its own APFloat, which on aarch64 disagrees with the same machine's libm in the last bit, so
+/// the host call needed it to give one answer per host rather than one per optimisation level.
+/// The correctly rounded `pow` is ordinary Rust arithmetic, so a fold of it computes the same IEEE
+/// operations in the same order and cannot change the result.
 ///
-/// **Why the `black_box`**: without it LLVM folds `10.0f64.powf(constant)` at compile time with its
-/// own APFloat, and on aarch64 that disagrees with the same machine's libm in the last bit —
-/// `10^-0.4` is `3fd97a967f7524b2` at run time and `...b3` folded. The BAQ table is built from
-/// constants, so it passed in debug and failed in `--release`. Forcing the call keeps one answer
-/// per host rather than one per optimisation level.
-///
-/// **Why it is a named function rather than inlined at each call site**: so that there is exactly
-/// one place to change if decision 0007 is ever closed, and so that a reader grepping for the
-/// deferred function finds every use of it.
+/// **Why it is a named function rather than inlined at each call site**: so a reader grepping for
+/// `Math.pow` finds every use of it.
 pub fn pow10(x: f64) -> f64 {
-    std::hint::black_box(10.0f64).powf(x)
+    java_math_pow(10.0, x)
+}
+
+/// Java's `Math.pow`, named so every call site that reaches it says so.
+///
+/// **What**: x86-64 HotSpot's `Math.pow`, reproduced by correct rounding on every target
+/// ([`crate::correctly_rounded::pow`]), with `Math.pow`'s special cases.
+///
+/// **How close**: HotSpot's `dpow` stub is not correctly rounded; on 138 of the oracle's 400,000
+/// inputs (~0.04%) it is an ulp from this. The stub is GPL-2-only Intel LIBM and is not
+/// transcribable (htsjdk-rs decision 0014). aarch64 Java's `Math.pow` is fdlibm
+/// (`jmath::strict_math::pow`) and differs from this by design.
+///
+/// **Why not `f64::powi` at integer exponents**: `powi` is repeated multiplication, which is not
+/// correctly rounded (`powi(10, -5)` is not `1e-05`), so every `Math.pow` with an integer exponent
+/// comes here too.
+#[inline]
+pub fn java_math_pow(x: f64, y: f64) -> f64 {
+    crate::correctly_rounded::pow(x, y)
 }
 
 /// `MathUtils.log10SumLog10(array)`, with a **capital S**.

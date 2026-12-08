@@ -82,9 +82,9 @@ impl ModelError {
 // The numeric functions the reference names.
 // ================================================================================================
 
-/// `Math.pow`, the host's and never folded at compile time.
+/// `Math.pow`, x86-64 Java's by correct rounding.
 fn pow(x: f64, y: f64) -> f64 {
-    std::hint::black_box(x).powf(y)
+    gatk_engine::math_utils::java_math_pow(x, y)
 }
 
 fn log10(x: f64) -> f64 {

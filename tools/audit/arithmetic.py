@@ -30,9 +30,11 @@ Three kinds of rule:
   between profiles, which is a byte that moved once already between a debug and a release test
   run, so a profile is admitted only when every suite has run on it.
 * **A ratchet on the host's transcendentals.** `exp`, `ln`, `log10`, `powf`, `powi` and the rest
-  are the platform libm, not the JVM's. Some call sites are deliberate (`pow10` measured closer
-  to `Math.pow` with `powf` than with `strict_math::pow`, see
-  `docs/numeric-functions-a-ported-call-site-reaches.md`), so they are counted per file in
+  are the platform libm, not the JVM's: a Java `Math.exp`, `log`, `log10` or `pow` is
+  `gatk_engine`'s `java_math_*` (x86-64 HotSpot's by correct rounding,
+  `docs/math-is-x86-64-hotspot-by-correct-rounding.md`) and a `StrictMath.*` is
+  `jmath::strict_math`, on every target. The calls left are exact (`powi` of two) or named
+  (`log1p`, `expm1`: `docs/numeric-functions-a-ported-call-site-reaches.md`), so they are counted per file in
   `arithmetic.json` rather than forbidden, and a file may not gain one without the record being
   rewritten in the same change, where a reviewer sees it. `sqrt` is correctly rounded by IEEE 754
   and is not counted.
@@ -222,7 +224,8 @@ def check(root: pathlib.Path, ratchet: dict[str, int]) -> list[str]:
         if count > allowed:
             violations.append(
                 f"{path}: {count} host transcendental call(s), {allowed} recorded\n"
-                "    -> the platform libm is not the JVM's; use jmath, or record the call site "
+                "    -> the platform libm is not the JVM's; use java_math_* (Math.*) or "
+                "jmath::strict_math (StrictMath.*), or record the call site "
                 "with --record and say why in the change"
             )
     return violations

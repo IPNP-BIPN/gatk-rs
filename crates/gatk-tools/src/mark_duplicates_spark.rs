@@ -1182,7 +1182,9 @@ impl DuplicationMetrics {
         let roi = |x: f64| {
             size as f64
                 * (1.0
-                    - jmath::strict_math::exp(-(x * self.read_pairs_examined as f64) / size as f64))
+                    - gatk_engine::natural_log_utils::java_math_exp(
+                        -(x * self.read_pairs_examined as f64) / size as f64,
+                    ))
                 / unique as f64
         };
         Some(Histogram {
@@ -1201,7 +1203,7 @@ impl DuplicationMetrics {
 
 /// `DuplicationMetrics.f`.
 fn f(x: f64, c: f64, n: f64) -> f64 {
-    c / x - 1.0 + jmath::strict_math::exp(-n / x)
+    c / x - 1.0 + gatk_engine::natural_log_utils::java_math_exp(-n / x)
 }
 
 /// `DuplicationMetrics.estimateLibrarySize`: forty bisections, and nothing where there is nothing

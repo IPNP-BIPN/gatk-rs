@@ -171,7 +171,7 @@ impl PairHmmBatch {
         let offset = crate::pair_hmm::initial_condition_log10();
         totals
             .into_iter()
-            .map(|bits| crate::natural_log_utils::strict_math_log10(f64::from_bits(bits)) - offset)
+            .map(|bits| crate::natural_log_utils::java_math_log10(f64::from_bits(bits)) - offset)
             .collect()
     }
 }
