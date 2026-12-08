@@ -19,10 +19,16 @@ A STATE is `gatk=<sha>,htsjdk=<sha>,picard=<sha>`. The jar is GATK built at its 
 laid over the GATK fat jar's own `htsjdk/` and `picard/` classes, which is how a newer htsjdk
 reaches GATK without GATK's build having to accept it.
 
+Two oracles are replayed. `gatk-head` is GATK's default branch with the htsjdk and Picard it pins,
+which is what GATK itself ships; its keys read `suite:<id>`. `head` also lays htsjdk's and Picard's
+default branches over it; its keys read `heads:suite:<id>` and count only where `gatk-head` agrees
+with 4.7.0.0. The first catches GATK's own changes even while a dependency head breaks GATK.
+
 The bisection runs over one sequence: GATK's first-parent commits since 4.7.0.0, then htsjdk's
 since 5.0.0 with GATK at its head, then Picard's since 3.5.0 with both at their heads. State `i`
-takes the first `i` commits of that sequence. The good end is checked before a search starts, so
-a suite that already failed at the pins is reported as such, not blamed on a commit.
+takes the first `i` commits of that sequence. A `suite:` key is searched among the GATK commits,
+a `heads:` key among the rest. Each key is confirmed at its head and checked at its good end before
+the search, so a flake is not bisected and an old failure is not blamed on a commit.
 
 Reuses tools/conformance/run_suite.py (`--oracle-image`) and tools/coverage/run_array.py
 (`GATK_RS_ORACLE_IMAGE`); it adds no comparison of its own.
@@ -36,6 +42,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 
@@ -93,6 +100,10 @@ def sequence(clones):
                   "--format=%H %s", f"{PINS[project]}..origin/HEAD")
         out += [(project, *line.split(" ", 1)) for line in log.splitlines() if line]
     return out
+
+
+def gatk_commits(seq):
+    return sum(1 for project, _, _ in seq if project == "gatk")
 
 
 def state_at(seq, i):
@@ -262,34 +273,83 @@ def diverges(clones, cache, seq, i, keys, t):
     except RuntimeError as error:
         print(f"state {i} ({state_str(state)}) does not build: {str(error)[:300]}", flush=True)
         return None
-    suites = [k.split(":", 1)[1] for k in keys if k.startswith("suite:")]
-    arrays = [k.split(":", 1)[1] for k in keys if k.startswith("array:")]
+    plain = {k: k.removeprefix("heads:") for k in keys}
+    suites = [v.split(":", 1)[1] for v in plain.values() if v.startswith("suite:")]
+    arrays = [v.split(":", 1)[1] for v in plain.values() if v.startswith("array:")]
     bad = replay(tag, suites, arrays, t)
-    return {k: k in bad for k in keys}
+    return {k: plain[k] in bad for k in keys}
 
 
-def bisect(clones, cache, keys, t):
-    """{key: {first_bad, last_good}} as sequence entries; one search shared by every key."""
+def signature(item):
+    """The failure line shared by every suite one cause breaks the same way, or None."""
+    for part in (item or {}).get("detail", "").split(" / "):
+        if re.search(r"Exception|Error\b|NoSuch", part) and not re.search(r"\.java:\d+: error:", part):
+            return re.sub(r"\d+", "#", part)[:200]
+    return None
+
+
+class OutOfTime(Exception):
+    pass
+
+
+def bisect(clones, cache, keys, t, details=None, budget=None):
+    """{key: verdict}; one search shared by every key. Keys left when `budget` seconds run out get
+    no verdict and are searched again on the next run.
+
+    Keys that fail with the same exception line in the same range are searched once, through the
+    first of them: a dependency head that breaks GATK breaks every suite that touches the class.
+    """
     seq = sequence(clones)
+    n_gatk = gatk_commits(seq)
+    span = {k: (n_gatk, len(seq)) if k.startswith("heads:") else (0, n_gatk) for k in keys}
+    deadline = None if budget is None else time.monotonic() + budget
     memo = {}
+    result = {}
+    groups = {}
+    for k in keys:
+        sig = signature((details or {}).get(k))
+        groups.setdefault((span[k], sig or k), []).append(k)
+    leads = {members[0]: members for members in groups.values()}
+    keys = list(leads)
 
     def at(i, todo):
         need = [k for k in todo if (i, k) not in memo]
         if need:
+            if deadline is not None and time.monotonic() > deadline:
+                raise OutOfTime
             answer = diverges(clones, cache, seq, i, need, t)
             for k in need:
                 memo[(i, k)] = None if answer is None else answer[k]
         return {k: memo[(i, k)] for k in todo}
 
-    # A divergence the nightly replay saw once must be seen again before it is blamed on anyone:
-    # a replay starved by a busy runner can fail a suite that passes on the next try.
-    at_head = at(len(seq), keys)
-    result = {k: {"verdict": "did not reproduce at the head"} for k in keys if at_head[k] is False}
-    keys = [k for k in keys if at_head[k] is not False]
-    at_pins = at(0, keys)
-    result.update({k: {"verdict": "diverges at the pins already"} for k in keys if at_pins[k]})
-    result.update({k: {"verdict": "the pins do not build"} for k in keys if at_pins[k] is None})
-    bounds = {k: [0, len(seq)] for k in keys if at_pins[k] is False}  # lo reproduces, hi diverges
+    try:
+        # Both ends of every range at once, so a state that ends one range and starts another is
+        # built once. A divergence the nightly replay saw once must be seen again at the head before
+        # it is blamed on anyone: a replay starved by a busy runner can fail a suite that then passes.
+        ends = {}
+        for k in keys:
+            for i in span[k]:
+                ends.setdefault(i, []).append(k)
+        for i in sorted(ends):
+            at(i, ends[i])
+        at_head = {k: memo[(span[k][1], k)] for k in keys}
+        at_pins = {k: memo[(span[k][0], k)] for k in keys}
+        result.update({k: {"verdict": "did not reproduce at the head"} for k in keys if at_head[k] is False})
+        keys = [k for k in keys if at_head[k] is not False]
+        result.update({k: {"verdict": "diverges at the pins already"} for k in keys if at_pins[k]})
+        result.update({k: {"verdict": "the good end does not build"} for k in keys if at_pins[k] is None})
+        bounds = {k: list(span[k]) for k in keys if at_pins[k] is False}  # lo reproduces, hi diverges
+        search(seq, bounds, at, result)
+    except OutOfTime:
+        print(f"out of time: {len(leads) - len(result)} search(es) left for the next run", flush=True)
+    for lead, members in leads.items():
+        if lead in result:
+            for k in members[1:]:
+                result[k] = {**result[lead], "via": lead}
+    return result
+
+
+def search(seq, bounds, at, result):
     while any(hi - lo > 1 for lo, hi in bounds.values()):
         open_ = [k for k, (lo, hi) in bounds.items() if hi - lo > 1]
         lo, hi = bounds[open_[0]]
@@ -313,11 +373,15 @@ def bisect(clones, cache, keys, t):
             if bad is None:
                 continue
             bounds[k][1 if bad else 0] = mid
+        for k in [k for k, (lo, hi) in bounds.items() if hi - lo == 1]:
+            lo, hi = bounds.pop(k)
+            project, sha, subject = seq[hi - 1]
+            result[k] = {"verdict": "culprit", "project": project, "sha": sha, "subject": subject,
+                         "state": state_str(state_at(seq, hi)), "candidates": 1}
     for k, (lo, hi) in bounds.items():
         project, sha, subject = seq[hi - 1]
         result[k] = {"verdict": "culprit", "project": project, "sha": sha, "subject": subject,
                      "state": state_str(state_at(seq, hi)), "candidates": hi - lo}
-    return result
 
 
 # --- report --------------------------------------------------------------------------------------
@@ -388,7 +452,10 @@ def report(repo, covered, results, bisected, heads, dry_run):
     for key, item in results.items():
         if key in known:
             continue  # already in an open issue, which stays as it is
-        verdict = bisected.get(key, {"verdict": "not bisected"})
+        verdict = bisected.get(key)
+        if verdict is None:
+            print(f"{key}: not bisected yet; searched on a later run, no issue", flush=True)
+            continue
         if verdict["verdict"] == "did not reproduce at the head":
             print(f"{key}: diverged once, not on the retry; no issue", flush=True)
             continue
@@ -437,7 +504,8 @@ def main(argv):
     sub = ap.add_subparsers(dest="command", required=True)
     sub.add_parser("commits")
     p = sub.add_parser("jar")
-    p.add_argument("--state", default="head", help="`head`, `pins`, or gatk=..,htsjdk=..,picard=..")
+    p.add_argument("--state", default="head",
+                   help="`head`, `gatk-head`, `pins`, or gatk=..,htsjdk=..,picard=..")
     p.add_argument("--out", required=True)
     p = sub.add_parser("image")
     p.add_argument("--jar", required=True)
@@ -447,11 +515,13 @@ def main(argv):
     p.add_argument("--suites", default="")
     p.add_argument("--arrays", default="")
     p.add_argument("--t", type=int, default=2)
+    p.add_argument("--prefix", default="", help="`heads:` for the replay of the all-heads oracle")
     p.add_argument("--out", required=True)
     p = sub.add_parser("bisect")
     p.add_argument("--results", nargs="+", required=True)
     p.add_argument("--known", help="keys to skip, one per line (already in an open issue)")
     p.add_argument("--t", type=int, default=2)
+    p.add_argument("--budget-minutes", type=float, help="start no new state after this long")
     p.add_argument("--out", required=True)
     p = sub.add_parser("report")
     p.add_argument("--results", nargs="+", required=True)
@@ -470,6 +540,9 @@ def main(argv):
             shard = json.loads(Path(path).read_text())
             covered |= set(shard["covered"])
             diverged.update(shard["diverged"])
+        # A key the GATK-head oracle already moves is GATK's doing, whatever the dependency heads do.
+        diverged = {k: v for k, v in diverged.items()
+                    if not (k.startswith("heads:") and k.removeprefix("heads:") in diverged)}
         return covered, diverged
 
     if args.command == "commits":
@@ -481,6 +554,8 @@ def main(argv):
         ensure_clones(args.clones)
         if args.state == "head":
             state = {p: head_of(args.clones, p) for p in ORDER}
+        elif args.state == "gatk-head":
+            state = {**PINS, "gatk": head_of(args.clones, "gatk")}
         elif args.state == "pins":
             state = dict(PINS)
         else:
@@ -491,15 +566,16 @@ def main(argv):
         build_image(args.jar, args.tag)
     elif args.command == "replay":
         suites, arrays = args.suites.split(), args.arrays.split()
-        found = replay(args.image, suites, arrays, args.t)
-        covered = [f"suite:{s}" for s in suites] + [f"array:{a}" for a in arrays]
+        found = {args.prefix + k: v for k, v in replay(args.image, suites, arrays, args.t).items()}
+        covered = [f"{args.prefix}suite:{s}" for s in suites] + [f"{args.prefix}array:{a}" for a in arrays]
         Path(args.out).write_text(json.dumps({"covered": covered, "diverged": found}, indent=1) + "\n")
     elif args.command == "bisect":
         _, results = merged(args.results)
         known = set(Path(args.known).read_text().split()) if args.known else set()
         keys = sorted(set(results) - known)
         ensure_clones(args.clones)
-        out = bisect(args.clones, args.cache, keys, args.t) if keys else {}
+        budget = args.budget_minutes * 60 if args.budget_minutes else None
+        out = bisect(args.clones, args.cache, keys, args.t, results, budget) if keys else {}
         Path(args.out).write_text(json.dumps(out, indent=1) + "\n")
     elif args.command == "report":
         covered, results = merged(args.results)

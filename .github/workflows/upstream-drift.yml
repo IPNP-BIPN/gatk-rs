@@ -1,6 +1,6 @@
 # Upstream drift (tools/drift/README.md). Every night: build GATK from broadinstitute/gatk's default
-# branch, with htsjdk's and Picard's default branches laid over it, replay the conformance suites and
-# the critical-path covering arrays against it, bisect each new divergence to the upstream commit
+# branch, once with the htsjdk and Picard it pins and once with their default branches laid over it,
+# replay the conformance suites (both) and the critical-path covering arrays (the first) against it, bisect each new divergence to the upstream commit
 # that caused it, and open or update one `upstream-drift` issue per culprit.
 #
 # A pull request touching this file or tools/drift runs a dry run: the head oracle is built and a
@@ -74,11 +74,14 @@ jobs:
           { echo '### Upstream commits since GATK 4.7.0.0, htsjdk 5.0.0, Picard 3.5.0'; echo '```';
             cat /tmp/commits.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Build the head oracle
+      - name: Build the head oracles
         run: |
+          python3 tools/drift/drift.py jar --state gatk-head --out /tmp/gatk-head.jar
+          python3 tools/drift/drift.py image --jar /tmp/gatk-head.jar --tag gatk-rs-drift:gatk-head
           python3 tools/drift/drift.py jar --state head --out /tmp/head.jar
           python3 tools/drift/drift.py image --jar /tmp/head.jar --tag gatk-rs-drift:head
-          docker save gatk-rs-oracle:4.7.0.0 gatk-rs-drift:head | gzip -1 > /tmp/oracles.tar.gz
+          docker save gatk-rs-oracle:4.7.0.0 gatk-rs-drift:gatk-head gatk-rs-drift:head \
+            | gzip -1 > /tmp/oracles.tar.gz
 
       - uses: actions/upload-artifact@v7
         with:
@@ -107,7 +110,7 @@ jobs:
           EOF
 
   replay:
-    name: "replay ${{ matrix.what }}"
+    name: "replay ${{ matrix.oracle }}: ${{ matrix.what }}"
     needs: head
     runs-on: ubuntu-latest
     timeout-minutes: 300
@@ -115,6 +118,7 @@ jobs:
       fail-fast: false
       matrix:
         what: ${{ fromJSON(needs.head.outputs.shards) }}
+        oracle: [gatk-head, head]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -124,9 +128,10 @@ jobs:
       - run: gunzip -c /tmp/oracles.tar.gz | docker load
       - name: Replay
         run: |
-          python3 tools/drift/drift.py replay --image gatk-rs-drift:head \
-            --suites "${{ matrix.what }}" --out /tmp/replay.json
-          echo "${{ matrix.what }}" | md5sum | cut -c1-12 > /tmp/id
+          prefix=""; [ "${{ matrix.oracle }}" = head ] && prefix="heads:"
+          python3 tools/drift/drift.py replay --image "gatk-rs-drift:${{ matrix.oracle }}" \
+            --prefix "$prefix" --suites "${{ matrix.what }}" --out /tmp/replay.json
+          echo "${{ matrix.oracle }} ${{ matrix.what }}" | md5sum | cut -c1-12 > /tmp/id
       - id: id
         run: echo "id=$(cat /tmp/id)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v7
@@ -154,7 +159,7 @@ jobs:
       - run: gunzip -c /tmp/oracles.tar.gz | docker load
       - name: Replay the array against both oracles
         run: |
-          python3 tools/drift/drift.py replay --image gatk-rs-drift:head \
+          python3 tools/drift/drift.py replay --image gatk-rs-drift:gatk-head \
             --arrays "${{ matrix.tool }}" --out /tmp/replay.json
       - uses: actions/upload-artifact@v7
         with:
@@ -199,10 +204,11 @@ jobs:
 
       - name: Bisect new divergences
         # A dry run does not bisect: one GATK build per step is the expensive part of the night.
+        # What the budget leaves gets no issue and is searched again the next night.
         if: env.DRY_RUN != 'true'
         run: |
           python3 tools/drift/drift.py bisect --results /tmp/replay/*/replay.json \
-            --known /tmp/known.txt --out /tmp/bisect.json
+            --known /tmp/known.txt --budget-minutes 260 --out /tmp/bisect.json
 
       - name: Open or update issues
         run: |
