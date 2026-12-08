@@ -4,11 +4,16 @@ on:
   push:
     branches: [main]
   pull_request:
+    # `labeled`, so that adding `full-ci` starts the full run (see the `changes` job).
+    types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
+  schedule:
+    - cron: "41 2 * * *"
 
 # A new push to a PR cancels its older run. On main a running run finishes, and only the newest queued one waits.
+# The event is in the group so that a push to main does not displace the nightly full run.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # In a stack of pull requests every layer triggers this workflow, and the top layer holds the
@@ -18,6 +23,70 @@ concurrency:
 # `stack` is null and everything runs. A layer becomes the top without a new run when the one above
 # it is closed or unstacked: push to it, or dispatch this workflow on its branch, before merging.
 jobs:
+  changes:
+    name: What this run has to check
+    # The free plan runs 20 jobs at a time for the whole organisation, and a full run is about a
+    # hundred jobs and twelve runner-hours. So a pull request runs the jobs its files can affect,
+    # and the hours-long ones (the covering arrays, t=3, the fuzzer, the device) run nightly on
+    # main, on a dispatch, or on a pull request labelled `full-ci`. `CI complete` is required by
+    # main's ruleset, which is why this is an `if` per job and not a `paths:` on the workflow: a
+    # workflow filtered out reports no check at all, and the pull request could never merge.
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+      packages: ${{ steps.diff.outputs.packages }}
+      full: ${{ github.event_name != 'pull_request' && github.event_name != 'push' || contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # A pull request checks out its merge commit, whose first parent is the base it merges
+          # into, so HEAD^1..HEAD is exactly what the pull request changes today.
+          fetch-depth: 2
+
+      - id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          python3 - <<'PY'
+          import os, subprocess, tomllib
+          from pathlib import Path
+
+          out = open(os.environ["GITHUB_OUTPUT"], "a")
+          if os.environ["EVENT"] != "pull_request":
+              # main, a dispatch and the nightly check everything.
+              out.write("code=true\npackages=--workspace\n")
+              raise SystemExit
+          files = subprocess.run(["git", "diff", "--name-only", "HEAD^1", "HEAD"],
+                                 capture_output=True, text=True, check=True).stdout.split()
+          prose = lambda f: f.endswith(".md") or f.startswith("docs/") or f.startswith("LICENSE")
+          code = [f for f in files if not prose(f)]
+          # Each crate, and the workspace crates that depend on it: a change to the engine is
+          # tested through the tools built on it.
+          deps = {}
+          for manifest in Path("crates").glob("*/Cargo.toml"):
+              toml = tomllib.loads(manifest.read_text())
+              names = set()
+              for table in ("dependencies", "dev-dependencies", "build-dependencies"):
+                  names |= set(toml.get(table, {}))
+              deps[manifest.parent.name] = (toml["package"]["name"], names)
+          touched = {f.split("/")[1] for f in code if f.startswith("crates/")}
+          if not code:
+              packages = ""
+          elif any(not f.startswith("crates/") for f in code) or not touched <= set(deps):
+              # Cargo.toml, Cargo.lock, tools/, .github/: anything outside one crate can reach all.
+              packages = "--workspace"
+          else:
+              names = {deps[d][0] for d in touched}
+              grown = True
+              while grown:
+                  more = {n for n, d in deps.values() if d & names} - names
+                  names |= more
+                  grown = bool(more)
+              packages = " ".join(f"-p {n}" for n in sorted(names))
+          print(f"{len(files)} files, {len(code)} outside prose; cargo test {packages or '(none)'}")
+          out.write(f"code={'true' if code else 'false'}\npackages={packages}\n")
+          PY
+
   guard:
     name: Repository invariants
     runs-on: ubuntu-latest
@@ -47,6 +116,8 @@ jobs:
 
   test:
     name: Test on real x86-64
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -113,9 +184,10 @@ jobs:
 
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace --release
+      - run: cargo test --release ${{ needs.changes.outputs.packages }}
 
       - name: Which PairHMM kernels this runner held to the single pair, and what each costs
+        if: contains(needs.changes.outputs.packages, 'gatk-engine') || needs.changes.outputs.packages == '--workspace'
         # docs/speed/targets.md, entry 4. The test above already forced every kernel the runner has;
         # a passing test's output is captured, so this prints the list, the time per kernel and the
         # one dispatch picks. The binaries are the step above's, so it costs seconds.
@@ -145,7 +217,8 @@ jobs:
 
   determinism:
     name: "Determinism: the same suites in a different environment"
-    if: github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && (github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -218,7 +291,8 @@ jobs:
     # it runs the `test` job's suites, compared by the same assertions, with the PairHMM routed
     # through the Metal kernel. The tests refuse to pass if GATK_RS_GPU is set and the device path
     # did not run, so a runner without Metal fails here rather than falling back to the CPU.
-    if: github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size
+    needs: changes
+    if: needs.changes.outputs.full == 'true' && (github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size)
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
@@ -293,7 +367,8 @@ jobs:
 
   argument-coverage:
     name: The covering array, against the port binary
-    needs: oracle-image
+    needs: [changes, oracle-image]
+    if: needs.changes.outputs.full == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -538,7 +613,8 @@ jobs:
     # since HaplotypeCaller's array alone is 300 rows; each writes a fragment, and
     # argument-coverage-t3-merge folds them into measured.json's `t3` section, frozen from that
     # job's artefact like the t=2 number.
-    needs: oracle-image
+    needs: [changes, oracle-image]
+    if: needs.changes.outputs.full == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -598,9 +674,9 @@ jobs:
 
   argument-coverage-t3-merge:
     name: The t=3 measurement, merged
-    needs: argument-coverage-t3
+    needs: [changes, argument-coverage-t3]
     # Nothing to merge on a layer where the shards were skipped.
-    if: always() && (github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size)
+    if: always() && needs.changes.outputs.full == 'true' && (github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -629,7 +705,8 @@ jobs:
     # job's artefacts like every other measurement. A divergence fails the shard after its findings
     # are written, as does a shard that cannot fuzz anything at all; the budget is a fixed number
     # of iterations, and the probes reached are what measured.json reports.
-    needs: oracle-image
+    needs: [changes, oracle-image]
+    if: needs.changes.outputs.full == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -728,7 +805,8 @@ jobs:
     # AVX2, so this is where those measurements get checked: which CPU dispatch the reference took,
     # how far the port's layers are from it there, and whether the printed scores still agree. The
     # bit-level lines are printed and asserted nowhere. The printed scores are asserted.
-    if: github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && (github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -812,7 +890,8 @@ jobs:
 
   oracle-with-r:
     name: "Oracle with R: the plots around their images"
-    if: github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && (github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
