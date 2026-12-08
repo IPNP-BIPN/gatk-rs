@@ -179,3 +179,69 @@ pub fn records(text: &str) -> Vec<BamRecord> {
     assert!(!records.is_empty(), "the golden carries no records");
     records
 }
+
+/// What a BGZF file (BAM, `.vcf.gz`) holds, whatever deflater wrote it: its blocks inflated and
+/// joined. flate2 inflates, so the judge is not the writer it judges.
+pub fn inflate_bgzf(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    flate2::read::MultiGzDecoder::new(bytes)
+        .read_to_end(&mut out)
+        .expect("a BGZF stream");
+    out
+}
+
+/// The 28-byte empty block the SAM specification ends every BGZF file with.
+pub const BGZF_EOF: [u8; 28] = [
+    0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x06, 0x00, 0x42, 0x43, 0x02, 0x00,
+    0x1b, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+/// A golden compares what the file holds, not how it is stored (htsjdk-rs decision 0055): `ours`
+/// must end with the end-of-file block and inflate to what `expected` inflates to.
+pub fn assert_same_bgzf_content(label: &str, ours: &[u8], expected: &[u8]) {
+    assert!(
+        ours.ends_with(&BGZF_EOF),
+        "{label}: no BGZF end-of-file block"
+    );
+    let (ours, expected) = (inflate_bgzf(ours), inflate_bgzf(expected));
+    assert!(
+        !expected.is_empty(),
+        "{label}: the golden inflates to nothing"
+    );
+    assert_eq!(
+        ours.len(),
+        expected.len(),
+        "{label}: inflated length differs"
+    );
+    if let Some(at) = ours.iter().zip(&expected).position(|(a, b)| a != b) {
+        panic!("{label}: first inflated byte difference at offset {at}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_ignores_how_the_blocks_were_deflated() {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+        // Two single-member gzip streams of the same payload at different levels: other bytes,
+        // the same content. Then a payload that differs.
+        let member = |payload: &[u8], level| {
+            let mut e = GzEncoder::new(Vec::new(), Compression::new(level));
+            e.write_all(payload).unwrap();
+            let mut out = e.finish().unwrap();
+            out.extend_from_slice(&BGZF_EOF);
+            out
+        };
+        let payload = b"BAM\x01header and records, header and records";
+        let (fast, best) = (member(payload, 1), member(payload, 9));
+        assert_ne!(fast, best);
+        assert_same_bgzf_content("same", &fast, &best);
+        let other = member(b"BAM\x01header and records, header and recordz", 9);
+        let caught = std::panic::catch_unwind(|| assert_same_bgzf_content("other", &other, &best));
+        assert!(caught.is_err());
+    }
+}
