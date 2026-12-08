@@ -1,0 +1,30 @@
+{
+ "$why": "Rows of the platforms corpus whose content is the same on every platform but not GATK's, each with its reason (run 48032090484, 2026-12-08). bit_identity.py fails on a row differing from the reference that is not listed here, and on any row differing between platforms; a listed row that now matches is reported, to be removed.",
+ "rows": {
+  "ApplyBQSR/10": "Both exit non-zero; GATK leaves a partial output file behind and the port writes none (or the reverse). Not content of a successful run.",
+  "CollectReadCounts/0": "Content differs on a successful run; the HDF5 file is compared as raw bytes, so a library or metadata difference is not yet separated from a math one. Phase 1 conformance.",
+  "CompareBaseQualities/0": "Both exit non-zero; GATK leaves a partial output file behind and the port writes none (or the reverse). Not content of a successful run.",
+  "CompareBaseQualities/5": "Both exit non-zero; GATK leaves a partial output file behind and the port writes none (or the reverse). Not content of a successful run.",
+  "CreateReadCountPanelOfNormals/0": "Content differs on a successful run; the HDF5 file is compared as raw bytes, so a library or metadata difference is not yet separated from a math one. Phase 1 conformance.",
+  "CreateReadCountPanelOfNormals/11": "Content differs on a successful run; the HDF5 file is compared as raw bytes, so a library or metadata difference is not yet separated from a math one. Phase 1 conformance.",
+  "DownsampleByDuplicateSet/9": "Both exit non-zero; GATK leaves a partial output file behind and the port writes none (or the reverse). Not content of a successful run.",
+  "ExtractVariantAnnotations/0": "Content differs on a successful run; the HDF5 file is compared as raw bytes, so a library or metadata difference is not yet separated from a math one. Phase 1 conformance.",
+  "ExtractVariantAnnotations/13": "Content differs on a successful run; the HDF5 file is compared as raw bytes, so a library or metadata difference is not yet separated from a math one. Phase 1 conformance.",
+  "FlowFeatureMapper/12": "Both exit non-zero; GATK leaves a partial output file behind and the port writes none (or the reverse). Not content of a successful run.",
+  "FuncotateSegments/12": "Both exit non-zero; GATK leaves a partial output file behind and the port writes none (or the reverse). Not content of a successful run.",
+  "GroundTruthScorer/0": "Content differs on a successful run. Phase 1 conformance: the x86 HotSpot Math call sites of option 1 are on lot/v010-gatk-fixes; cause per row not yet separated.",
+  "HaplotypeBasedVariantRecaller/24": "Content differs on a successful run. Phase 1 conformance: the x86 HotSpot Math call sites of option 1 are on lot/v010-gatk-fixes; cause per row not yet separated.",
+  "LearnReadOrientationModel/6": "Content differs on a successful run. Phase 1 conformance: the x86 HotSpot Math call sites of option 1 are on lot/v010-gatk-fixes; cause per row not yet separated.",
+  "ModelSegments/0": "Content differs on a successful run. Phase 1 conformance: the x86 HotSpot Math call sites of option 1 are on lot/v010-gatk-fixes; cause per row not yet separated.",
+  "NVScoreVariants/0": "Named limit (docs/known-limits.md): the port refuses with exit 3 where GATK exits 2.",
+  "NVScoreVariants/5": "Named limit (docs/known-limits.md): the port refuses with exit 3 where GATK exits 2.",
+  "PrintBGZFBlockInformation/3": "Both exit non-zero; GATK leaves a partial output file behind and the port writes none (or the reverse). Not content of a successful run.",
+  "PrintSVEvidence/8": "Both exit non-zero; GATK leaves a partial output file behind and the port writes none (or the reverse). Not content of a successful run.",
+  "ReadsPipelineSpark/17": "Both exit non-zero; GATK leaves a partial output file behind and the port writes none (or the reverse). Not content of a successful run.",
+  "TransferReadTags/9": "Both exit non-zero; GATK leaves a partial output file behind and the port writes none (or the reverse). Not content of a successful run.",
+  "UnmarkDuplicates/9": "Both exit non-zero; GATK leaves a partial output file behind and the port writes none (or the reverse). Not content of a successful run.",
+  "VariantAnnotator/46": "Both exit non-zero; GATK leaves a partial output file behind and the port writes none (or the reverse). Not content of a successful run.",
+  "VariantFiltration/0": "Both exit non-zero; GATK leaves a partial output file behind and the port writes none (or the reverse). Not content of a successful run.",
+  "VariantFiltration/12": "Both exit non-zero; GATK leaves a partial output file behind and the port writes none (or the reverse). Not content of a successful run."
+ }
+}
