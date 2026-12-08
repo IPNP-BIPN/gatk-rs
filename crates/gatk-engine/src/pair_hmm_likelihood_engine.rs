@@ -124,6 +124,9 @@ pub struct LikelihoodEngineArguments {
     pub dragstr_params: Option<DragstrParams>,
     /// `--pair-hmm-results-file`: every read-haplotype pair scored, appended as it is.
     pub results_file: Option<std::path::PathBuf>,
+    /// `AVX_LOGLESS_CACHING(_OMP)`: GKL's native kernel ([`crate::pairhmm_gkl`]) instead of the
+    /// Java one.
+    pub native_pair_hmm: Option<crate::pairhmm_gkl::Native>,
 }
 
 impl Default for LikelihoodEngineArguments {
@@ -141,6 +144,7 @@ impl Default for LikelihoodEngineArguments {
             modify_soft_clipped_bases: false,
             dragstr_params: None,
             results_file: None,
+            native_pair_hmm: None,
         }
     }
 }
@@ -347,9 +351,25 @@ impl PairHmmLikelihoodEngine {
             } else {
                 None
             };
-            // Otherwise one haplotype at a time against every read: the same bits as one pair at
-            // a time.
-            if device.is_none() {
+            // Otherwise on the CPU: GKL's kernel takes every haplotype at once, the Java kernel one
+            // at a time; either gives the same bits as one pair at a time.
+            if let (None, Some(native)) = (&device, self.arguments.native_pair_hmm) {
+                let views: Vec<&[u8]> = haplotype_bases.iter().map(Vec::as_slice).collect();
+                let mut flat = vec![0.0; views.len() * hmm_reads.len()];
+                crate::pairhmm_gkl::reads_likelihoods_given_haplotypes_log10(
+                    native.variant,
+                    native.use_double,
+                    &views,
+                    &hmm_reads,
+                    &mut flat,
+                );
+                for (values, answers) in sample_values
+                    .iter_mut()
+                    .zip(flat.chunks(hmm_reads.len().max(1)))
+                {
+                    values[..hmm_reads.len()].copy_from_slice(answers);
+                }
+            } else if device.is_none() {
                 for (a, haplotype) in haplotype_bases.iter().enumerate() {
                     reads_likelihoods_given_haplotype_log10(
                         haplotype,
