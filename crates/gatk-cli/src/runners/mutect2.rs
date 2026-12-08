@@ -402,20 +402,24 @@ pub fn mutect2(parser: &Parser) -> Outcome {
         }
     }
 
-    let traversal: Vec<gatk_engine::interval::SimpleInterval> = if intervals.is_empty() {
-        header
-            .sequences
-            .iter()
-            .filter_map(|sequence| {
-                gatk_engine::interval::SimpleInterval::new(&sequence.name, 1, sequence.length)
-            })
-            .collect()
-    } else {
-        intervals
-    };
+    // `-L unmapped` alone leaves an EMPTY list of user intervals, not none.
+    let traversal: Vec<gatk_engine::interval::SimpleInterval> =
+        if intervals.is_empty() && !source.traverses_unmapped() {
+            header
+                .sequences
+                .iter()
+                .filter_map(|sequence| {
+                    gatk_engine::interval::SimpleInterval::new(&sequence.name, 1, sequence.length)
+                })
+                .collect()
+        } else {
+            intervals
+        };
 
-    let mut bases_of: std::collections::HashMap<String, Vec<u8>> = Default::default();
-    let mut contig_bases = |contig: &str| -> Result<Vec<u8>, String> {
+    // Shared, not cloned: the clipper asks for the contig once per read, and a copy of a whole
+    // contig per read made a 5 kb run over a 4 Mb BAM take minutes.
+    let mut bases_of: std::collections::HashMap<String, std::rc::Rc<Vec<u8>>> = Default::default();
+    let mut contig_bases = |contig: &str| -> Result<std::rc::Rc<Vec<u8>>, String> {
         if let Some(bases) = bases_of.get(contig) {
             return Ok(bases.clone());
         }
@@ -425,9 +429,11 @@ pub fn mutect2(parser: &Parser) -> Outcome {
             .find(|(name, _)| name == contig)
             .map(|(_, length)| *length as i32)
             .ok_or_else(|| format!("contig {contig} is not in the reference"))?;
-        let bases = reference
-            .query(contig, 1, length)
-            .map_err(|error| format!("{error:?}"))?;
+        let bases = std::rc::Rc::new(
+            reference
+                .query(contig, 1, length)
+                .map_err(|error| format!("{error:?}"))?,
+        );
         bases_of.insert(contig.to_string(), bases.clone());
         Ok(bases)
     };
@@ -452,7 +458,7 @@ pub fn mutect2(parser: &Parser) -> Outcome {
                 Some(name) => contig_bases(name).ok(),
                 None => None,
             };
-            m2::palindrome_artifact_clip(&read, &header, bases.as_deref())
+            m2::palindrome_artifact_clip(&read, &header, bases.as_deref().map(Vec::as_slice))
                 .map_err(|e| Thrown::non_user(PORT_FAILURE, e))?
         } else {
             read
@@ -715,7 +721,8 @@ pub fn mutect2(parser: &Parser) -> Outcome {
         &traversal,
         &arguments,
         &annotator,
-        &mut contig_bases,
+        // Once per contig, so the one copy is not the per-read one.
+        &mut |contig: &str| contig_bases(contig).map(|bases| bases.to_vec()),
         &mut random,
         assembly_variants.as_ref().map(|(_, queue)| queue),
     );
@@ -1013,6 +1020,13 @@ fn permutect_datasets(
         engines,
         normal_samples: normal_samples.to_vec(),
         read_groups: header.read_groups.iter().map(|g| g.id.clone()).collect(),
-        contigs: header.sequences.iter().map(|s| s.name.clone()).collect(),
+        // `getBestAvailableSequenceDictionary()`: the master, then the reference, then the reads.
+        contigs: master_dictionary(parser)?
+            .or(reference_dictionary(parser)?)
+            .unwrap_or_else(|| header.clone())
+            .sequences
+            .into_iter()
+            .map(|s| s.name)
+            .collect(),
     }))
 }
