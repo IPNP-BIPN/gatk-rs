@@ -89,8 +89,6 @@ pub struct GenotypeFields {
     pub called: bool,
     /// The FT the genotype arrived with, already split.
     pub filters: Vec<String>,
-    /// `isCalled()`: only a called genotype is filtered or made a no-call.
-    pub called: bool,
 }
 
 /// The arguments this port reads.
