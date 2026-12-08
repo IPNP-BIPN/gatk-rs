@@ -5424,7 +5424,6 @@ fn write_disq_cram(
     })
 }
 
-
 /// `BAMIndexer.processAlignment` for a read `BuildBamIndex` read back: bin 0 on a reference too
 /// long for the binning scheme or for a read with no start, else the read's own.
 fn index_read(

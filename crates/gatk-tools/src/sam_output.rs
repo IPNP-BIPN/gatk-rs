@@ -203,9 +203,12 @@ pub fn write_bam_file(
             md5: md5.then(<md5::Md5 as md5::Digest>::new),
         };
         let (out, index) = write_stream(out, header, records, create_index, level, deflater)?;
-        let md5 = out
-            .md5
-            .map(|md5| format!("{:032x}", u128::from_be_bytes(md5::Digest::finalize(md5).into())));
+        let md5 = out.md5.map(|md5| {
+            format!(
+                "{:032x}",
+                u128::from_be_bytes(md5::Digest::finalize(md5).into())
+            )
+        });
         Ok((index, md5))
     })?;
     Ok(written.map(|(index, md5)| Written { index, md5 }))
