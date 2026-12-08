@@ -143,19 +143,32 @@ fn spark_verbosity(parser: &Parser) -> Result<(), Thrown> {
 }
 
 /// `ReadsSparkSource.getHeader` for a local path: Disq's format by extension, then the file.
-fn spark_reads_header(input: &str) -> Result<ReadsDataSource, Thrown> {
-    spark_reads_open(input, false)
+fn spark_reads_header(parser: &Parser, input: &str) -> Result<ReadsDataSource, Thrown> {
+    spark_reads_open(parser, input, false)
 }
 
 /// `spark_reads_header`, where the tools that take a BAM a partition at a time ask for no more of it
 /// than the header's blocks.
-fn spark_reads_open(input: &str, splits_by_itself: bool) -> Result<ReadsDataSource, Thrown> {
+fn spark_reads_open(
+    parser: &Parser,
+    input: &str,
+    splits_by_itself: bool,
+) -> Result<ReadsDataSource, Thrown> {
     let failed = |cause: String| {
         Thrown::user(format!(
             "Failed to read bam header from {input}\n Caused by:{cause}"
         ))
     };
     let lower = input.to_ascii_lowercase();
+    let path = std::path::Path::new(input);
+    // SAM text, and CRAM decoded against `--reference`, are read as the BAM they transcode to.
+    if lower.ends_with(".sam") || lower.ends_with(".cram") {
+        if let Ok(bytes) = std::fs::read(path) {
+            if let Some(transcoded) = transcode_reads(parser, path, &bytes)? {
+                return transcoded_source(path, transcoded);
+            }
+        }
+    }
     if lower.ends_with(".cram") {
         return Err(Thrown::non_user(
             PORT_LIMITATION,
@@ -166,7 +179,6 @@ fn spark_reads_open(input: &str, splits_by_itself: bool) -> Result<ReadsDataSour
     if !(lower.ends_with(".bam") || lower.ends_with(".sam")) {
         return Err(failed(format!("Cannot find format extension for {input}")));
     }
-    let path = std::path::Path::new(input);
     if !path.exists() {
         return Err(failed(format!("File {input} does not exist")));
     }
@@ -250,7 +262,7 @@ pub(super) fn spark_startup(parser: &Parser, tool: &str) -> Result<SparkStart, T
         tool,
         "FindBreakpointEvidenceSpark" | "StructuralVariationDiscoveryPipelineSpark"
     );
-    let source = spark_reads_open(&input, splits_by_itself)?;
+    let source = spark_reads_open(parser, &input, splits_by_itself)?;
     let header = source.header().clone();
     // Disq reads the header at `--read-validation-stringency`, and STRICT refuses this line.
     if let Some(group) = header.read_groups.iter().find(|group| {
@@ -269,9 +281,9 @@ pub(super) fn spark_startup(parser: &Parser, tool: &str) -> Result<SparkStart, T
     // `initializeIntervals`, against `getBestAvailableSequenceDictionary`: the reference's, then
     // the reads'.
     let best = reference.clone().unwrap_or_else(|| header.clone());
-    let intervals = match interval_arguments(parser, &best)? {
-        Some(parameters) => parameters.intervals,
-        None => Vec::new(),
+    let (intervals, traverse_unmapped) = match interval_arguments(parser, &best)? {
+        Some(parameters) => (parameters.intervals, parameters.traverse_unmapped),
+        None => (Vec::new(), false),
     };
 
     // The aligners' `validateSequenceDictionaries`: unaligned reads need no dictionary.
@@ -283,11 +295,14 @@ pub(super) fn spark_startup(parser: &Parser, tool: &str) -> Result<SparkStart, T
         }
     }
 
-    let source = if splits_by_itself {
+    let mut source = if splits_by_itself {
         spark_split_source(parser, &input, source)?
     } else {
         spark_traversal_source(parser, &input, source)?
     };
+    // `getUnfilteredReads` hands Disq the traversal parameters, unmapped bit included, whatever
+    // kind of Spark tool asks.
+    source.set_traverse_unmapped(traverse_unmapped);
 
     Ok(SparkStart {
         source,
@@ -324,6 +339,13 @@ fn no_spark_index(input: &str) -> Thrown {
     )
 }
 
+/// A `.sam` or `.cram` input, which [`spark_reads_open`] read as the BAM it transcodes to: a
+/// source that is reopened by its path would read the text or the CRAM as a BAM.
+fn is_transcoded(input: &str) -> bool {
+    let lower = input.to_ascii_lowercase();
+    lower.ends_with(".sam") || lower.ends_with(".cram")
+}
+
 /// The BAM a tool takes a partition at a time, with its index under intervals.
 fn spark_split_source(
     parser: &Parser,
@@ -335,6 +357,9 @@ fn spark_split_source(
     }
     let path = std::path::Path::new(input);
     let index = htsjdk_bam::sam_files::find_index(path).ok_or_else(|| no_spark_index(input))?;
+    if is_transcoded(input) {
+        return Ok(source);
+    }
     ReadsDataSource::open_for_splits(path, Some(&index))
         .map_err(|error| Thrown::user(format!("{error:?}")))
 }
@@ -349,6 +374,8 @@ fn spark_traversal_source(
     let source = if intervals_specified(parser) {
         let path = std::path::Path::new(input);
         match htsjdk_bam::sam_files::find_index(path) {
+            // The transcoded source already carries the index its CRAM's `.crai` gave it.
+            Some(_) if is_transcoded(input) => source,
             Some(index) => ReadsDataSource::open(path, &index)
                 .map_err(|error| Thrown::user(format!("{error:?}")))?,
             None => return Err(no_spark_index(input)),
@@ -412,7 +439,7 @@ fn variant_spark_startup(
         ));
     }
     let reads = match inputs.first() {
-        Some(input) => Some(spark_reads_header(input)?.header().clone()),
+        Some(input) => Some(spark_reads_header(parser, input)?.header().clone()),
         None => None,
     };
 
@@ -697,18 +724,20 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
     let records = gatk_tools::read_walker::traverse(&source, &intervals, &filter)
         .map_err(|error| Thrown::user(format!("{error:?}")))?;
     let shard_size = number_or(parser, "read-shard-size", 10000).max(1);
-    let whole: Vec<gatk_engine::interval::SimpleInterval> = if intervals.is_empty() {
-        dictionary
-            .iter()
-            .map(|(name, length)| gatk_engine::interval::SimpleInterval {
-                contig: name.clone(),
-                start: 1,
-                end: *length as i32,
-            })
-            .collect()
-    } else {
-        intervals.clone()
-    };
+    // `-L unmapped` alone leaves an EMPTY list of user intervals, not none.
+    let whole: Vec<gatk_engine::interval::SimpleInterval> =
+        if intervals.is_empty() && !source.traverses_unmapped() {
+            dictionary
+                .iter()
+                .map(|(name, length)| gatk_engine::interval::SimpleInterval {
+                    contig: name.clone(),
+                    start: 1,
+                    end: *length as i32,
+                })
+                .collect()
+        } else {
+            intervals.clone()
+        };
     no_reads_refusal(parser, &records, &whole, shard_size)?;
     oversized_read_refusal(parser, &records, &header, shard_size)?;
     // `Shard.divideIntervalIntoShards` with no padding.
@@ -1261,12 +1290,27 @@ impl gatk_tools::read_metadata::ReadPartitions for DisqReads<'_> {
         let Some(chunk) = &self.chunks[partition] else {
             return Ok(Vec::new());
         };
-        if self.intervals.is_empty() {
-            self.source.read_chunk(chunk)
+        let unmapped = self.source.traverses_unmapped();
+        if self.intervals.is_empty() && !unmapped {
+            return self.source.read_chunk(chunk);
+        }
+        // With traversal parameters, `-L unmapped` alone queries no mapped reads at all.
+        let mut reads = if self.intervals.is_empty() {
+            Vec::new()
         } else {
             self.source
-                .query_within(self.intervals, chunk.start, chunk.end)
+                .query_within(self.intervals, chunk.start, chunk.end)?
+        };
+        // The unplaced reads, whole, go to the one partition whose span holds the index's last
+        // linear bin; a file with no such bin gives none to any partition.
+        if unmapped {
+            if let Some(last) = self.source.start_of_last_linear_bin() {
+                if chunk.start <= last && last < chunk.end {
+                    reads.extend(self.source.query_unmapped()?);
+                }
+            }
         }
+        Ok(reads)
     }
 }
 
@@ -1297,18 +1341,6 @@ fn disq_reads<'a>(
                 ),
             ),
         })?;
-    if chunks.len() > 1
-        && arguments(parser, "intervals")
-            .iter()
-            .any(|l| l == "unmapped")
-    {
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            "-L unmapped over a BAM Disq cuts into several partitions adds unplaced reads to the \
-             partitions the index's last offset falls in, and this port does not follow it. This \
-             message is the port's own and not GATK's.",
-        ));
-    }
     Ok(DisqReads {
         source,
         chunks,
@@ -2340,7 +2372,31 @@ pub fn pathseq_score_spark(parser: &Parser) -> Outcome {
     let tool = "PathSeqScoreSpark";
     resolve_read_filters(parser, tool)?;
     spark_context(parser)?;
-    if !arguments(parser, "input").is_empty() {
+    // `initializeToolInputs` runs before `runTool`: the reference, `--input` for its dictionary,
+    // and the intervals against the best of the two, which none at all cannot resolve.
+    let reference = reference_dictionary(parser)?;
+    let reads = match arguments(parser, "input").first() {
+        Some(input) => Some(spark_reads_header(parser, input)?.header().clone()),
+        None => None,
+    };
+    match reference.as_ref().or(reads.as_ref()) {
+        Some(best) => {
+            interval_arguments(parser, best)?;
+        }
+        None if intervals_specified(parser) => {
+            return Err(Thrown::user(
+                "We require at least one input source that has a sequence dictionary (reference \
+                 or reads) when intervals are specified",
+            ))
+        }
+        None => {}
+    }
+    if !flag(parser, "disable-sequence-dictionary-validation") {
+        if let (Some(reference), Some(reads)) = (&reference, &reads) {
+            validate_reference_against_reads(reference, reads)?;
+        }
+    }
+    if reads.is_some() {
         return Err(bad_input(
             "Please use --paired-input or --unpaired-input instead of --input".to_string(),
         ));
@@ -2353,7 +2409,7 @@ pub fn pathseq_score_spark(parser: &Parser) -> Outcome {
         if !std::path::Path::new(&path).exists() {
             return Ok(None);
         }
-        let source = spark_reads_header(&path)?;
+        let source = spark_reads_header(parser, &path)?;
         let header = source.header().clone();
         let records = gatk_tools::read_walker::traverse(&source, &[], &|_| true)
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
@@ -2847,7 +2903,7 @@ pub fn find_bad_genomic_kmers_spark(parser: &Parser) -> Outcome {
         ));
     }
     let reads = match inputs.first() {
-        Some(input) => Some(spark_reads_header(input)?.header().clone()),
+        Some(input) => Some(spark_reads_header(parser, input)?.header().clone()),
         None => None,
     };
     interval_arguments(parser, &dictionary)?;
@@ -3034,10 +3090,12 @@ pub fn collect_allelic_counts_spark(parser: &Parser) -> Outcome {
                 end: (start + shard_size - 1).min(interval.end),
             };
             // The shuffle groups reads by shard, so a shard no read reaches never exists.
+            // An unplaced read, which `-L unmapped` adds to every traversal, is in no shard.
             if flag(parser, "shuffle")
                 && gatk_tools::read_walker::traverse(&source, std::slice::from_ref(&shard), &filter)
                     .map_err(|error| Thrown::user(format!("{error:?}")))?
-                    .is_empty()
+                    .iter()
+                    .all(|read| read.reference_index < 0)
             {
                 continue;
             }
@@ -3363,7 +3421,7 @@ pub fn pathseq_bwa_spark(parser: &Parser) -> Outcome {
             continue;
         }
         loaded = true;
-        let source = spark_reads_header(&path)?;
+        let source = spark_reads_header(parser, &path)?;
         let mut header = source.header().clone();
         if !header.sequences.is_empty() {
             return Err(bad_input(
@@ -3949,17 +4007,6 @@ fn write_reverted(
             Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
         })?;
     }
-    // `--sharded-output` is BAM parts under whatever the directory is called.
-    let sharded = flag(parser, "sharded-output");
-    if !output.ends_with(".bam") && !output.ends_with(".sam") && !sharded {
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            format!(
-                "{output}: Disq's CRAM writer is not ported yet. This message is the port's own \
-                 and not GATK's."
-            ),
-        ));
-    }
     write_spark_partitions(parser, header, Some(sort_order), partitions, output)
 }
 
@@ -4182,7 +4229,7 @@ pub fn compare_duplicates_spark(parser: &Parser) -> Outcome {
     let input2 = argument(parser, "input2").ok_or_else(|| {
         Thrown::command_line("Argument input2 was missing: Argument 'input2' is required")
     })?;
-    let second_source = spark_reads_header(&input2)?;
+    let second_source = spark_reads_header(parser, &input2)?;
     let second_header = second_source.header().clone();
     let second_source = spark_traversal_source(parser, &input2, second_source)?;
 
@@ -4642,7 +4689,7 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
     }
     let sources = inputs
         .iter()
-        .map(|input| spark_reads_header(input))
+        .map(|input| spark_reads_header(parser, input))
         .collect::<Result<Vec<ReadsDataSource>, Thrown>>()?;
     let own_headers: Vec<SamHeader> = sources.iter().map(|s| s.header().clone()).collect();
     let merged = gatk_tools::sam_file_header_merger::merge(&own_headers)
@@ -5093,10 +5140,20 @@ fn write_spark_indexed(
         return Ok(());
     }
 
+    if output.ends_with(".cram") {
+        return write_disq_cram(parser, header, partitions, output);
+    }
+
     if output.ends_with(".sam") {
         // Disq's SAM writer: the text, whatever the partitions, and no index of any kind.
         let records: Vec<BamRecord> = partitions.iter().flatten().cloned().collect();
-        let text = htsjdk_bam::sam_file::write_sam(header, &records)
+        // `SAMTextHeaderCodec.encode(.., false)`: the writer prints the current version.
+        let mut header = header.clone();
+        header.attributes.set(
+            htsjdk_bam::header::VERSION_TAG,
+            htsjdk_bam::header::CURRENT_VERSION,
+        );
+        let text = htsjdk_bam::sam_file::write_sam(&header, &records)
             .ok_or_else(|| failed(output, "the SAM text could not be built".to_string()))?;
         return std::fs::write(output, text).map_err(|error| failed(output, error.to_string()));
     }
@@ -5168,6 +5225,70 @@ fn write_spark_indexed(
             .map_err(|error| failed(&format!("{output}.sbi"), error.to_string()))?;
     }
     Ok(())
+}
+
+/// Disq's `CramSink`: a header part, one part per partition, and the terminator, merged.
+///
+/// * The header part is `CRAMContainerStreamWriter.writeHeader` on a stream named
+///   `<parts directory>/header`, and that NAME is the file definition's id, where a
+///   non-Spark CRAM carries its own URI. The parts directory is `--output-shard-tmp-dir`, or
+///   `<output>.parts/` as `ReadsSparkSink.getDefaultPartsDirectory` builds it.
+/// * Each partition is a fresh `CRAMContainerStreamWriter` closed by `finish(false)`: containers
+///   only, its record counter and tag blocks starting over, and nothing for an empty partition.
+/// * The terminator is `CramIO.writeCramEOF` of CRAM 3.1.
+///
+/// No index is written: `CramSink` makes only a `.crai`, which GATK never asks for, and ignores
+/// the `.bai` and `.sbi` options.
+fn write_disq_cram(
+    parser: &Parser,
+    header: &SamHeader,
+    partitions: &[Vec<BamRecord>],
+    output: &str,
+) -> Result<(), Thrown> {
+    // `ReadsSparkSource.checkCramReference`, which `ReadsSparkSink.writeReads` opens with.
+    let reference = argument(parser, "reference")
+        .ok_or_else(|| Thrown::user("A reference is required for CRAM input".to_string()))?;
+    if !std::path::Path::new(&reference).exists() {
+        return Err(Thrown::user(format!(
+            "The specified fasta file ({reference}) does not exist."
+        )));
+    }
+    let parts =
+        argument(parser, "output-shard-tmp-dir").unwrap_or_else(|| format!("{output}.parts/"));
+    let header_id = format!("{parts}/header");
+    let mut source = htsjdk_cram::reader::FastaReference::open(std::path::Path::new(&reference));
+    let refused = |error: htsjdk_cram::reader::CramError| {
+        Thrown::non_user(error.java_exception(), error.message())
+    };
+    // Disq writes CRAM 3.1 only, which `refuse_spark_cram_3_0` has made sure of.
+    let options = super::reads_output::cram_options(1);
+    // A writer given no records writes its header and the terminator; a partition's containers
+    // are what a writer of the same header writes between the two.
+    let empty =
+        htsjdk_cram::writer::write_cram_with(header, &[], &header_id, &mut source, options, false)
+            .map_err(refused)?
+            .0;
+    // `CramIO.ZERO_F_EOF_MARKER`, the version 3 terminator every writer ends with.
+    let eof = 38;
+    let header_length = empty.len() - eof;
+    let mut cram = empty[..header_length].to_vec();
+    for partition in partitions {
+        let part = htsjdk_cram::writer::write_cram_with(
+            header,
+            partition,
+            &header_id,
+            &mut source,
+            options,
+            false,
+        )
+        .map_err(refused)?
+        .0;
+        cram.extend_from_slice(&part[header_length..part.len() - eof]);
+    }
+    cram.extend_from_slice(&empty[header_length..]);
+    std::fs::write(output, cram).map_err(|error| {
+        Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
+    })
 }
 
 /// `SparkUtils.sortUsingElementsAsKeys` with `ReadsSparkSink.getSAMRecordComparator`: `sortByKey`
