@@ -14286,7 +14286,7 @@ fn pileup_summaries_streamed(
         max_depth_per_sample: walk.max_depth_per_sample,
         ..gatk_tools::locus_walker::Options::default()
     };
-    if !gatk_tools::locus_walker::streams(&options) {
+    if !gatk_tools::locus_walker::streams(&options) || walk.source.traverses_unmapped() {
         return None;
     }
     // The whole run's two readings: a gzip file through the codec as BGZF, anything else as text,
