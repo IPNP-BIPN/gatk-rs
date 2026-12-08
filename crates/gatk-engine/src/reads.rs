@@ -494,7 +494,7 @@ impl Inflating<'_> {
                 .file
                 .get(self.address, (end - self.address) as usize)?
                 .expect("frames inside the file");
-            if let Ok(inflated) = htsjdk_bgzf::read::decompress_all(&bytes) {
+            if let Ok(inflated) = crate::bgzf::decompress_all(&bytes) {
                 out.extend_from_slice(&inflated);
                 self.address = end;
                 return Ok(true);

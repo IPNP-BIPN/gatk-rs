@@ -17,6 +17,7 @@
 //! * one input only, for the tools that do not merge, and `--read-index` names nothing: Disq finds
 //!   the index beside the BAM itself.
 use super::*;
+use gatk_engine::bgzf::WriterExt as _;
 use gatk_tools::{sv_breakpoints, sv_evidence};
 
 /// [`reference_dictionary`] for a Spark tool, whose `ReferenceFileSparkSource` refuses a missing
@@ -645,9 +646,9 @@ pub(super) fn write_spark_vcf(
             .map_err(|error| failed(error.to_string()))?;
         return Ok(None);
     }
-    let (level, deflater) = output_compression(parser);
+    let (level, _) = output_compression(parser);
     let part = |text: &str| -> Result<Vec<u8>, Thrown> {
-        let mut stream = htsjdk_bgzf::BgzfWriter::with_deflater(Vec::new(), level, deflater);
+        let mut stream = gatk_engine::bgzf::writer(Vec::new(), level);
         std::io::Write::write_all(&mut stream, text.as_bytes())
             .map_err(|error| failed(error.to_string()))?;
         stream
@@ -656,22 +657,16 @@ pub(super) fn write_spark_vcf(
     };
     let mut bytes = part(header_text)?;
     bytes.extend_from_slice(&part(records_text)?);
-    bytes.extend_from_slice(&htsjdk_bgzf::EMPTY_GZIP_BLOCK);
+    bytes.extend_from_slice(&gatk_engine::bgzf::EOF_BLOCK);
     std::fs::write(output, &bytes).map_err(|error| failed(error.to_string()))?;
 
     if flag(parser, "create-output-variant-index") {
         // Disq finalizes the index at the position the records end, BEFORE the terminator it
         // appends, where `IndexFeatureFile` reads the whole file and ends the last chunk after it.
         let source = index_feature_file::Source::new(output);
-        let records_end = bytes.len() - htsjdk_bgzf::EMPTY_GZIP_BLOCK.len();
-        let index = index_feature_file::build_tabix(
-            &bytes[..records_end],
-            &source,
-            output,
-            deflater,
-            level,
-        )
-        .map_err(|refusal| Thrown::user(refusal.message()))?;
+        let records_end = bytes.len() - gatk_engine::bgzf::EOF_BLOCK.len();
+        let index = index_feature_file::build_tabix(&bytes[..records_end], &source, output, level)
+            .map_err(|refusal| Thrown::user(refusal.message()))?;
         let name = format!("{output}.tbi");
         std::fs::write(&name, index).map_err(|error| failed(error.to_string()))?;
     }
@@ -5163,7 +5158,7 @@ fn write_spark_indexed(
         htsjdk_bam::writer::BamWriter::with_compression(Vec::new(), header, level, deflater)
             .and_then(|writer| writer.finish())
             .map_err(|error| failed(output, error.to_string()))?;
-    header_part.truncate(header_part.len() - htsjdk_bgzf::EMPTY_GZIP_BLOCK.len());
+    header_part.truncate(header_part.len() - gatk_engine::bgzf::EOF_BLOCK.len());
 
     // Each partition's records, whose offsets the splitting index records relative to the whole
     // file. `SBIIndexMerger` keeps every part's own offsets, counted from that part's first
@@ -5174,7 +5169,7 @@ fn write_spark_indexed(
     let mut encoded = Vec::new();
     for partition in partitions {
         let shift = (bam.len() as u64) << 16;
-        let mut stream = htsjdk_bgzf::BgzfWriter::with_deflater(Vec::new(), level, deflater);
+        let mut stream = gatk_engine::bgzf::writer(Vec::new(), level);
         for (index, record) in partition.iter().enumerate() {
             encoded.clear();
             record
@@ -5195,7 +5190,7 @@ fn write_spark_indexed(
         bam.extend_from_slice(&part);
     }
     let terminator_offset = (bam.len() as u64) << 16;
-    bam.extend_from_slice(&htsjdk_bgzf::EMPTY_GZIP_BLOCK);
+    bam.extend_from_slice(&gatk_engine::bgzf::EOF_BLOCK);
     std::fs::write(output, &bam).map_err(|error| failed(output, error.to_string()))?;
 
     if write_bai && sort_order == Some("coordinate") {
