@@ -58,6 +58,23 @@ bases. Three rules go on top of it:
 The measurement that pins these rules stays: `reference_query.txt.gz` in gatk-engine, and the
 `indexed-fasta` queries until they move into gatk-rs's own goldens.
 
+## BGZF
+
+`gatk_engine::bgzf` is noodles-bgzf 0.54 with flate2 underneath. It carries three things noodles
+does not hand out, each marked `shortcut:` with the issue it waits on: the 28-byte terminator block
+(`pub(crate)` in noodles), htsjdk's `checkTermination` (CheckTerminatorBlock, GatherBamFiles and
+AddCommentsToBam answer from it), and a refusal of a partial block header after the last block,
+which noodles reads as a clean end of stream. `--use-jdk-deflater` is still accepted and changes
+nothing: every block is flate2's. Compressed bytes therefore differ from GATK's; goldens compare
+the inflated bytes, and an index by what its virtual offsets point at in its own file
+(`gatk_corpus::by_content`).
+
+Measured on NA12878 chr20 (968 MB BAM, 7.39 GB inflated), load 8 to 10: noodles-bgzf inflates at
+about half the port's speed (1.07 s against 0.52 s on 8 threads; rapidgzip-core 0.74 s; noodles with
+its `libdeflate` feature 1.05 s) and deflates level 2 at about half too (0.33 s against 0.17 s for
+1 GB on 8 threads). It stays: BGZF is a small share of a tool's time, and the speed is a noodles
+issue to raise, not code to keep here.
+
 ## The `.bai` and the record filter
 
 `crates/gatk-engine/src/reads.rs` keeps what decides which records come back, because each of
