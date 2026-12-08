@@ -6,6 +6,11 @@ on:
   pull_request:
     # `labeled`, so that adding `full-ci` starts the full run (see the `changes` job).
     types: [opened, synchronize, reopened, labeled]
+  # The merge queue tests the commit main will actually get, a group of pull requests at once. The
+  # oracle-backed jobs run there and not on each pull request: the free plan's 20 runners cannot
+  # give a hundred open pull requests an oracle run each.
+  merge_group:
+    types: [checks_requested]
   workflow_dispatch:
   schedule:
     - cron: "41 2 * * *"
@@ -35,7 +40,11 @@ jobs:
     outputs:
       code: ${{ steps.diff.outputs.code }}
       packages: ${{ steps.diff.outputs.packages }}
-      full: ${{ github.event_name != 'pull_request' && github.event_name != 'push' || contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+      # The oracle-backed jobs (determinism, the oracle, NVScoreVariants, R): everywhere but on a pull
+      # request, where `test` and the repository checks are what gates entry to the merge queue.
+      heavy: ${{ steps.diff.outputs.code == 'true' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) }}
+      # The hours-long jobs (covering arrays, t=3, the fuzzer, the device) stay nightly, off the queue.
+      full: ${{ github.event_name != 'pull_request' && github.event_name != 'push' && github.event_name != 'merge_group' || contains(github.event.pull_request.labels.*.name, 'full-ci') }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -224,7 +233,7 @@ jobs:
   determinism:
     name: "Determinism: the same suites in a different environment"
     needs: changes
-    if: needs.changes.outputs.code == 'true' && (github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size)
+    if: needs.changes.outputs.heavy == 'true' && (github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -377,7 +386,7 @@ jobs:
     # Every job that needs this image is skipped with it, and so is the image when the pull request
     # changes prose only (the `changes` job in ci.template.yml).
     needs: changes
-    if: needs.changes.outputs.code == 'true' && (github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size)
+    if: needs.changes.outputs.heavy == 'true' && (github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -1157,7 +1166,7 @@ jobs:
     # how far the port's layers are from it there, and whether the printed scores still agree. The
     # bit-level lines are printed and asserted nowhere. The printed scores are asserted.
     needs: changes
-    if: needs.changes.outputs.code == 'true' && (github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size)
+    if: needs.changes.outputs.heavy == 'true' && (github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -1242,7 +1251,7 @@ jobs:
   oracle-with-r:
     name: "Oracle with R: the plots around their images"
     needs: changes
-    if: needs.changes.outputs.code == 'true' && (github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size)
+    if: needs.changes.outputs.heavy == 'true' && (github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
