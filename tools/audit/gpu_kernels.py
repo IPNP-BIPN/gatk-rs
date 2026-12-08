@@ -19,7 +19,8 @@ the test that holds it to the CPU path; this script refuses:
 * a record naming a CPU-equality test that does not exist.
 
 Class `float-pinned` admits floating point only under the rule's conditions and must say how it
-meets them; `quarantined` kernels never ship and are reported as bio-identical. Neither exists yet.
+meets them (`how`, refused when missing): the CUDA backend's native-binary64 PairHMM is one.
+`quarantined` kernels never ship and are reported as bio-identical; none exists yet.
 
 Usage:
     gpu_kernels.py              check the tree (exit 1 on any violation)
@@ -97,6 +98,8 @@ def check(root: pathlib.Path) -> list[str]:
             if kernel.get("class") not in CLASSES:
                 errors.append(f"{path}: kernel `{name}` has no class among {sorted(CLASSES)}")
             classes.add(kernel.get("class"))
+            if kernel.get("class") == "float-pinned" and not kernel.get("how", "").strip():
+                errors.append(f"{path}: float-pinned kernel `{name}` does not say how it meets the rule")
             test = kernel.get("test", "")
             if not test or not (root / test).exists():
                 errors.append(f"{path}: kernel `{name}` names no existing CPU-equality test")

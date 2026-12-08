@@ -15,6 +15,10 @@ use cudarc::nvrtc::{compile_ptx_with_opts, CompileOptions};
 use super::{ConvShape, ReadInputs};
 
 const SOURCE: &str = include_str!("kernels.cu");
+/// PairHMM on the card's binary64 unit (`float-pinned`): same operations, same order, far fewer
+/// instructions than the software binary64 Apple GPUs need. `GATK_RS_CUDA_SOFT_F64=1` keeps the
+/// integer kernels, so both can be timed on one card.
+const SOURCE_F64: &str = include_str!("kernels_f64.cu");
 /// The scratch one launch may hold. A batch past it is split rather than refused.
 const SCRATCH_BYTES: usize = 256 << 20;
 /// Threads per block: each thread holds a whole software binary64, so fewer than the maximum.
@@ -27,6 +31,12 @@ struct Context {
     pair_hmm: CudaFunction,
     f32_ops: CudaFunction,
     conv2d_fused: CudaFunction,
+    f64_ops_native: CudaFunction,
+    pair_hmm_native: CudaFunction,
+}
+
+fn soft_f64() -> bool {
+    std::env::var_os("GATK_RS_CUDA_SOFT_F64").is_some_and(|v| !v.is_empty() && v != "0")
 }
 
 static CONTEXT: OnceLock<Option<Context>> = OnceLock::new();
@@ -40,15 +50,21 @@ fn build() -> Option<Context> {
         use_fast_math: Some(false),
         ..Default::default()
     };
-    let ptx = compile_ptx_with_opts(SOURCE, options)
+    let ptx = compile_ptx_with_opts(SOURCE, options.clone())
         .map_err(|e| writeln!(std::io::stderr(), "kernels.cu does not compile: {e:?}"))
         .ok()?;
+    let ptx_f64 = compile_ptx_with_opts(SOURCE_F64, options)
+        .map_err(|e| writeln!(std::io::stderr(), "kernels_f64.cu does not compile: {e:?}"))
+        .ok()?;
     let module = context.load_module(ptx).ok()?;
+    let module_f64 = context.load_module(ptx_f64).ok()?;
     Some(Context {
         f64_ops: module.load_function("f64_ops").ok()?,
         pair_hmm: module.load_function("pair_hmm").ok()?,
         f32_ops: module.load_function("f32_ops").ok()?,
         conv2d_fused: module.load_function("conv2d_fused").ok()?,
+        f64_ops_native: module_f64.load_function("f64_ops_native").ok()?,
+        pair_hmm_native: module_f64.load_function("pair_hmm_native").ok()?,
         stream: context.default_stream(),
         context,
     })
@@ -120,7 +136,12 @@ pub fn f64_ops(operation: u32, a: &[u64], b: &[u64]) -> Option<Vec<u64>> {
         if n > 0 {
             let (a, b) = (upload(c, a)?, upload(c, b)?);
             let count = n as u32;
-            let mut launch = c.stream.launch_builder(&c.f64_ops);
+            let kernel = if soft_f64() {
+                &c.f64_ops
+            } else {
+                &c.f64_ops_native
+            };
+            let mut launch = c.stream.launch_builder(kernel);
             launch
                 .arg(&a)
                 .arg(&b)
@@ -150,8 +171,15 @@ pub fn pair_hmm_log10(haplotypes: &[Vec<u8>], reads: &[ReadInputs]) -> Option<Ve
             let jobs = upload(c, &flat(chunk))?;
             let mut scratch = zeros::<u64>(c, chunk.len() * p.stride)?;
             let mut out = zeros::<u64>(c, chunk.len())?;
-            let (count, stride) = (chunk.len() as u32, p.stride as u32);
-            let mut launch = c.stream.launch_builder(&c.pair_hmm);
+            // The native kernel takes the words per row and lays its rows out across the launch;
+            // the integer one takes the words per pair. Same scratch either way.
+            let (kernel, width) = if soft_f64() {
+                (&c.pair_hmm, p.stride)
+            } else {
+                (&c.pair_hmm_native, p.stride / 3)
+            };
+            let (count, stride) = (chunk.len() as u32, width as u32);
+            let mut launch = c.stream.launch_builder(kernel);
             launch
                 .arg(&read_bases)
                 .arg(&read_spans)

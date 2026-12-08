@@ -50,6 +50,23 @@
         }
       },
       "allowed": {}
+    },
+    "crates/gatk-engine/src/gpu/kernels_f64.cu": {
+      "kernels": {
+        "f64_ops_native": {
+          "class": "float-pinned",
+          "what": "the card's binary64 add and multiply, so the test holds the unit to the host's",
+          "how": "__dadd_rn/__dmul_rn: IEEE binary64, round to nearest-even, subnormals kept, never contracted",
+          "test": "crates/gatk-engine/tests/gpu.rs"
+        },
+        "pair_hmm_native": {
+          "class": "float-pinned",
+          "what": "LoglessPairHMM's lattice and last-row sum on the card's binary64 unit, one read/haplotype pair per thread, CUDA only",
+          "how": "__dadd_rn/__dmul_rn only: IEEE binary64, round to nearest-even, subnormals kept, never contracted (and NVRTC --fmad=false, no fast math); kernels.cu's pair_hmm operations in the same order, which are the CPU path's; one pair per thread, no cross-thread reduction, the last-row sum left to right; no transcendental on the device (the host takes the log10)",
+          "test": "crates/gatk-engine/tests/gpu.rs"
+        }
+      },
+      "allowed": {}
     }
   }
 }

@@ -8,7 +8,10 @@
 use std::time::Instant;
 
 use gatk_engine::gpu;
-use gatk_engine::pair_hmm::read_likelihood_given_haplotype_log10;
+use gatk_engine::pair_hmm::{
+    read_likelihood_given_haplotype_log10, reads_likelihoods_given_haplotype_log10_with, HmmRead,
+    Kernel,
+};
 
 struct Random(u64);
 impl Random {
@@ -51,6 +54,27 @@ fn cpu(haplotypes: &[Vec<u8>], reads: &[Read], threads: usize) -> Vec<f64> {
     })
 }
 
+/// The port's fastest CPU kernel on this host (AVX-512, AVX2 or NEON), one thread, read-major.
+fn vector(kernel: Kernel, haplotypes: &[Vec<u8>], reads: &[Read]) -> Vec<f64> {
+    let hmm: Vec<HmmRead<'_>> = reads
+        .iter()
+        .map(|r| HmmRead {
+            bases: &r.0,
+            quals: &r.1,
+            insertion_quals: &r.2,
+            deletion_quals: &r.3,
+            gap_continuation: &r.4,
+        })
+        .collect();
+    let mut by_haplotype = vec![vec![0.0; reads.len()]; haplotypes.len()];
+    for (haplotype, out) in haplotypes.iter().zip(&mut by_haplotype) {
+        reads_likelihoods_given_haplotype_log10_with(kernel, haplotype, &hmm, out);
+    }
+    (0..reads.len())
+        .flat_map(|r| by_haplotype.iter().map(move |h| h[r]))
+        .collect()
+}
+
 fn seconds(start: Instant) -> f64 {
     start.elapsed().as_secs_f64()
 }
@@ -61,8 +85,19 @@ fn main() {
         std::process::exit(2);
     };
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    println!("device: {device}; cores: {cores}");
-    println!("workload | pairs | cells | cpu 1 thread s | cpu {cores} threads s | device s | x vs 1 thread | x vs {cores} threads | same bits");
+    let best = *Kernel::available()
+        .last()
+        .expect("the portable kernel is always there");
+    let soft = std::env::var_os("GATK_RS_CUDA_SOFT_F64").is_some_and(|v| !v.is_empty() && v != "0");
+    println!(
+        "device: {device}; cores: {cores}; cpu vector kernel: {best:?}; device binary64: {}",
+        if soft {
+            "software (integer)"
+        } else {
+            "native where the backend has it"
+        }
+    );
+    println!("workload | pairs | cells | cpu 1 thread s | cpu {best:?} 1 thread s | cpu {cores} threads s | device s | x vs 1 thread | x vs {best:?} | x vs {cores} threads | same bits");
     // An active region's shape: a few haplotypes of a few hundred bases, reads of 150.
     for (haplotype_count, haplotype_length, read_count, read_length) in [
         (4, 300, 100, 150),
@@ -101,6 +136,9 @@ fn main() {
         let one = cpu(&haplotypes, &reads, 1);
         let one_s = seconds(t);
         let t = Instant::now();
+        let fast = vector(best, &haplotypes, &reads);
+        let fast_s = seconds(t);
+        let t = Instant::now();
         let many = cpu(&haplotypes, &reads, cores);
         let many_s = seconds(t);
         let t = Instant::now();
@@ -109,7 +147,7 @@ fn main() {
         // reported as such, not a difference in bits.
         let Some(dev) = gpu::pair_hmm_log10(&haplotypes, &inputs) else {
             println!(
-                "{haplotype_count}x{haplotype_length} hap, {read_count}x{read_length} read | {} | {} | {one_s:.3} | {many_s:.3} | timed out | - | - | -",
+                "{haplotype_count}x{haplotype_length} hap, {read_count}x{read_length} read | {} | {} | {one_s:.3} | {fast_s:.3} | {many_s:.3} | timed out | - | - | - | -",
                 haplotype_count * read_count,
                 haplotype_count * read_count * haplotype_length * read_length,
             );
@@ -117,12 +155,14 @@ fn main() {
         };
         let dev_s = seconds(t);
         let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-        let same = bits(&one) == bits(&many) && bits(&one) == bits(&dev);
+        let same =
+            bits(&one) == bits(&many) && bits(&one) == bits(&dev) && bits(&one) == bits(&fast);
         println!(
-            "{haplotype_count}x{haplotype_length} hap, {read_count}x{read_length} read | {} | {} | {one_s:.3} | {many_s:.3} | {dev_s:.3} | {:.2} | {:.2} | {same}",
+            "{haplotype_count}x{haplotype_length} hap, {read_count}x{read_length} read | {} | {} | {one_s:.3} | {fast_s:.3} | {many_s:.3} | {dev_s:.3} | {:.2} | {:.2} | {:.2} | {same}",
             haplotype_count * read_count,
             haplotype_count * read_count * haplotype_length * read_length,
             one_s / dev_s,
+            fast_s / dev_s,
             many_s / dev_s,
         );
         assert!(same, "the device's bits are not the CPU path's");
