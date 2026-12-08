@@ -3644,6 +3644,55 @@ public class MakeFixtures {
                     .instanceMain(new String[] {"-I", path.toString()});
         }
 
+        // CalculateGenotypePosteriors' family priors: the same trio with likelihoods, over the
+        // corpus's chr1 like duo.vcf. The sites reach every branch of FamilyLikelihoods: a de novo
+        // het the default prior overturns, an inherited het, a hom-ref child with neither GQ nor
+        // depth (the "no data" no-call), a no-called child (the trio is left alone), a no-called
+        // parent (a pair), a triallelic site (never a family site), a child whose input PP the
+        // reference keeps over the one it computes, and a hom-var child of het parents.
+        // cgp_trio_haploid.vcf gives the child two PLs, which the family priors refuse.
+        for (final String[] file : new String[][] {
+                // pos, ALT, dad, kid, mom; each GT:GQ:DP:PL, or with a PP after it
+                {"cgp_trio.vcf",
+                        "101 C 0/0:30:20:0,30,300 0/1:99:20:200,0,200 0/0:30:20:0,30,300",
+                        "201 C 0/1:99:20:250,0,250 0/1:99:20:200,0,200 0/0:40:20:0,40,400",
+                        "301 C 0/0:40:20:0,40,400 0/0:0:0:0,0,0 0/0:40:20:0,40,400",
+                        "401 C 0/0:40:20:0,40,400 ./.:.:.:. 0/1:99:20:300,0,300",
+                        "501 C ./.:.:.:. 1/1:60:20:600,60,0 0/1:99:20:300,0,300",
+                        "601 C,G 0/1:99:20:300,0,300,300,300,300 0/2:99:20:300,300,300,0,300,300 0/0:40:20:0,40,400,40,400,400",
+                        "701 C 0/1:99:20:300,0,300 0/1:50:20:50,0,500:7,0,40 0/0:40:20:0,40,400",
+                        "801 C 0/1:99:20:300,0,300 1/1:30:20:300,30,0 0/1:99:20:300,0,300"},
+                {"cgp_trio_haploid.vcf",
+                        "101 C 0/0:30:20:0,30,300 0:57:19:0,57 0/0:30:20:0,30,300"}}) {
+            final StringBuilder text = new StringBuilder("##fileformat=VCFv4.2\n");
+            text.append("##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Read depth\">\n");
+            text.append("##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Genotype quality\">\n");
+            text.append("##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n");
+            text.append("##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"Phred-scaled genotype likelihoods\">\n");
+            text.append("##FORMAT=<ID=PP,Number=G,Type=Integer,Description=\"Phred-scaled Posterior Genotype Probabilities\">\n");
+            text.append("##contig=<ID=chr1,length=100000>\n");
+            text.append("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tdad\tkid\tmom\n");
+            for (int row = 1; row < file.length; row++) {
+                final String[] f = file[row].split(" ");
+                final boolean withPp = f[3].split(":").length == 5;
+                text.append("chr1\t").append(f[0]).append("\t.\tA\t").append(f[1])
+                        .append("\t100\tPASS\t.\t").append(withPp ? "GT:GQ:DP:PL:PP" : "GT:GQ:DP:PL");
+                for (int sample = 2; sample <= 4; sample++) {
+                    final String genotype = f[sample];
+                    text.append('\t').append(withPp && genotype.split(":").length == 4 ? genotype + ":." : genotype);
+                }
+                text.append('\n');
+            }
+            final Path path = dir.resolve(file[0]);
+            Files.writeString(path, text.toString(), StandardCharsets.UTF_8);
+            new org.broadinstitute.hellbender.tools.IndexFeatureFile()
+                    .instanceMain(new String[] {"-I", path.toString()});
+        }
+        // VariantAnnotator's PossibleDeNovo: va.vcf's three samples as one trio.
+        Files.writeString(dir.resolve("va_trio.ped"),
+                "vafam\ts1\ts2\ts3\t1\t0\nvafam\ts2\t0\t0\t1\t0\nvafam\ts3\t0\t0\t2\t0\n",
+                StandardCharsets.UTF_8);
+
         // The bins as an interval LIST, which is the only way one `-L` value can name more than
         // one of them. `FilterIntervals` intersects the requested intervals with its inputs' by
         // list equality and then removes a contig's only survivor, so a window naming a single bin
@@ -3738,6 +3787,68 @@ public class MakeFixtures {
         Files.writeString(dir.resolve("pon_annotated.tsv"), ponAnnotated.toString(),
                 StandardCharsets.UTF_8);
 
+        // The same counts in HDF5, each written by the REFERENCE's own HDF5 writer, so the port reads
+        // the layout the HDF5 C library produces rather than its own: `counts.hdf5` by
+        // `CollectReadCounts --format HDF5` over the four windows, and each `pon_sN.counts.hdf5` by
+        // `SimpleCountCollection.writeHDF5` from its TSV twin.
+        new org.broadinstitute.hellbender.tools.copynumber.CollectReadCounts()
+                .instanceMain(new String[] {
+                        "--input", dir.resolve("reads.bam").toString(),
+                        "--reference", dir.resolve("reference.fasta").toString(),
+                        "--intervals", "chr1:1-1000",
+                        "--intervals", "chr1:2001-3000",
+                        "--intervals", "chr1:4001-5000",
+                        "--intervals", "chr1:6001-7000",
+                        "--interval-merging-rule", "OVERLAPPING_ONLY",
+                        "--format", "HDF5",
+                        "--output", dir.resolve("counts.hdf5").toString(),
+                });
+        for (int s = 1; s <= ponDepth.length; s++) {
+            org.broadinstitute.hellbender.tools.copynumber.formats.collections.SimpleCountCollection
+                    .read(dir.resolve("pon_s" + s + ".counts.tsv").toFile())
+                    .writeHDF5(dir.resolve("pon_s" + s + ".counts.hdf5").toFile());
+        }
+        // Three panels for `DenoiseReadCounts`, each made by the reference's own
+        // `CreateReadCountPanelOfNormals` over the eight TSVs: one plain, one that carries the GC
+        // content the sample is then corrected by, and one of a single sample, which stores no
+        // eigensamples at all.
+        String[][] panels = {
+            {"pon.hdf5", "8", null},
+            {"pon_gc.hdf5", "8", dir.resolve("pon_annotated.tsv").toString()},
+            {"pon_one.hdf5", "1", null},
+        };
+        // The tool is a Spark program, and Spark reads JDK internals this JVM was not opened to, so
+        // each panel is built in a child JVM opened the way Spark's own launcher opens it.
+        String[] sparkOpens = {"java.lang", "java.lang.invoke", "java.lang.reflect", "java.io",
+            "java.net", "java.nio", "java.util", "java.util.concurrent",
+            "java.util.concurrent.atomic", "sun.nio.ch", "sun.nio.cs", "sun.security.action",
+            "sun.util.calendar"};
+        for (String[] panel : panels) {
+            List<String> panelArgs = new ArrayList<>();
+            panelArgs.add(Paths.get(System.getProperty("java.home"), "bin", "java").toString());
+            for (String module : sparkOpens) {
+                panelArgs.add("--add-opens=java.base/" + module + "=ALL-UNNAMED");
+            }
+            panelArgs.add("-cp");
+            panelArgs.add(System.getProperty("java.class.path"));
+            panelArgs.add("org.broadinstitute.hellbender.Main");
+            panelArgs.add("CreateReadCountPanelOfNormals");
+            for (int s = 1; s <= Integer.parseInt(panel[1]); s++) {
+                panelArgs.add("--input");
+                panelArgs.add(dir.resolve("pon_s" + s + ".counts.tsv").toString());
+            }
+            if (panel[2] != null) {
+                panelArgs.add("--annotated-intervals");
+                panelArgs.add(panel[2]);
+            }
+            panelArgs.add("--output");
+            panelArgs.add(dir.resolve(panel[0]).toString());
+            Process child = new ProcessBuilder(panelArgs).inheritIO().start();
+            if (child.waitFor() != 0) {
+                throw new IllegalStateException("CreateReadCountPanelOfNormals failed for " + panel[0]);
+            }
+        }
+
         // Two depth-evidence files for `CondenseDepthEvidence`, written in the codec's own layout:
         // a header of column names and zero-based half-open bins. The first is a run of ten
         // adjacent hundred-base bins, a one-base gap, two more, and a contig change, so every
@@ -3783,6 +3894,10 @@ public class MakeFixtures {
         Files.writeString(dir.resolve("read_names.txt"), "HWI:1:FC:1:1:1:1\n@HWI:1:FC:1:1:3:3/1\n");
         Files.writeString(dir.resolve("read_names2.txt"), "HWI:1:FC:1:1:2:2/2\nnobody\n");
         Files.writeString(dir.resolve("samples.list"), "zulu\nbravo\nnobody\nzulu\n",
+                StandardCharsets.UTF_8);
+        // `-L` from a GATK interval file whose last line is `unmapped`, the way
+        // `reads_data_source_test1_unmapped2.intervals` in GATK's own tests names it.
+        Files.writeString(dir.resolve("unmapped.intervals"), "chr1:1-6000\nunmapped\n",
                 StandardCharsets.UTF_8);
         // For `SiteDepthtoBAF`: allele depths for two samples at four chr1 sites and one chr2 site,
         // zero-based on disk, and two sites VCFs over the same loci, the second with every ref and
@@ -4656,6 +4771,22 @@ public class MakeFixtures {
             reference.startSequence("chr1").appendBases(chr1);
             reference.startSequence("chr2").appendBases(chr2);
         }
+        // `VariantEval --ancestral-alignments`: chr1 with every third base swapped for its transition
+        // partner, so an ancestral allele is sometimes the reference and sometimes not, and chr2 in
+        // lower case, which the evaluators upper-case before comparing.
+        try (final htsjdk.samtools.reference.FastaReferenceWriter ancestral =
+                     new htsjdk.samtools.reference.FastaReferenceWriterBuilder()
+                             .setFastaFile(dir.resolve("ve_ancestral.fasta"))
+                             .setMakeFaiOutput(true)
+                             .setMakeDictOutput(true)
+                             .build()) {
+            final StringBuilder swapped = new StringBuilder(chr1);
+            for (int i = 0; i < swapped.length(); i += 3) {
+                swapped.setCharAt(i, "GTAC".charAt("ACGT".indexOf(swapped.charAt(i))));
+            }
+            ancestral.startSequence("chr1").appendBases(swapped.toString());
+            ancestral.startSequence("chr2").appendBases(chr2.toLowerCase());
+        }
         final java.util.Map<String, String> bases = java.util.Map.of("chr1", chr1, "chr2", chr2);
         // chr2:21 is a hom-var SNP to whichever base the reference does not hold there.
         final String chr2Ref = chr2.substring(20, 21);
@@ -4870,6 +5001,61 @@ public class MakeFixtures {
         Files.writeString(dir.resolve("ve_eval2.vcf"), text, StandardCharsets.UTF_8);
         new org.broadinstitute.hellbender.tools.IndexFeatureFile()
                 .instanceMain(new String[] {"-I", dir.resolve("ve_eval2.vcf").toString()});
+        // VariantEval's pedigree arguments: a trio, a father/child pair and an unrelated sample over
+        // the same reference, and their PED. The sites walk every bucket MendelianViolation counts:
+        // each kind of violation, an inherited het, a low-GQ child (counted under one threshold and
+        // not the other), a no-called child, a no-called parent and a triallelic site it skips.
+        // sv_trio.ped names the trio only, so STRICT validation refuses this file with it.
+        Files.writeString(dir.resolve("ve_families.ped"),
+                "fam1\tkid\tdad\tmom\t1\t0\nfam1\tdad\t0\t0\t1\t0\nfam1\tmom\t0\t0\t2\t0\n"
+                        + "fam2\tchild2\tdad2\t0\t2\t0\nfam2\tdad2\t0\t0\t1\t0\n"
+                        + "fam3\tloner\t0\t0\t0\t0\n",
+                StandardCharsets.UTF_8);
+        final StringBuilder trio = new StringBuilder("##fileformat=VCFv4.2\n"
+                + "##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Genotype Quality\">\n"
+                + "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n"
+                + "##contig=<ID=chr1,length=3000>\n"
+                + "##contig=<ID=chr2,length=500>\n"
+                + "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tdad\tkid\tmom\tdad2\tchild2\tloner\n");
+        // pos, then dad, kid, mom, dad2, child2 and loner; the kid's GQ is the last field.
+        for (final String row : new String[] {
+                "110 0/0 0/1 0/0 0/0 0/0 0/0 60", // hom-ref parents, het child
+                "120 0/0 1/1 0/0 0/0 1/1 0/0 60", // hom-var children of hom-ref parents
+                "130 0/1 1/1 0/1 0/1 0/1 0/0 60", // inherited
+                "140 1/1 0/0 0/0 1/1 0/0 0/0 60", // hom-ref children of a hom-var father
+                "150 1/1 0/1 1/1 0/0 0/0 0/1 60", // het child of hom-var parents
+                "160 0/1 0/1 0/0 0/0 0/0 0/0 20", // inherited, under a GQ threshold of 50
+                "170 0/0 ./. 0/0 0/0 0/0 0/0 60", // child no-called
+                "180 ./. 0/1 0/0 0/0 0/1 0/0 60", // a no-called father: a pair
+                "200 0/0 0/0 0/0 0/0 0/0 0/0 60",
+                "210 0/1 0/0 1/1 0/1 1/1 0/0 60"}) { // hom-ref child of het and hom-var parents
+            final String[] f = row.split(" ");
+            final int position = Integer.parseInt(f[0]);
+            final String base = ref.apply(position, 1);
+            trio.append("chr1\t").append(position).append("\t.\t").append(base).append('\t')
+                    .append(other.apply(base)).append("\t100.00\tPASS\t.\tGT:GQ");
+            for (int sample = 1; sample <= 6; sample++) {
+                trio.append('\t').append(f[sample]).append(':').append(sample == 2 ? f[7] : "60");
+            }
+            trio.append('\n');
+        }
+        final String base190 = ref.apply(190, 1);
+        trio.append("chr1\t190\t.\t").append(base190).append('\t').append(other.apply(base190))
+                .append(",G\t100.00\tPASS\t.\tGT:GQ\t0/1:60\t1/2:60\t0/2:60\t0/0:60\t0/0:60\t0/0:60\n");
+        final String[] lines = trio.toString().split("\n");
+        // The triallelic site is written last above; put it back in position order.
+        final StringBuilder sorted = new StringBuilder();
+        for (final String line : lines) {
+            if (line.startsWith("#")) {
+                sorted.append(line).append('\n');
+            }
+        }
+        java.util.Arrays.stream(lines).filter(line -> !line.startsWith("#"))
+                .sorted(java.util.Comparator.comparingInt(line -> Integer.parseInt(line.split("\t")[1])))
+                .forEach(line -> sorted.append(line).append('\n'));
+        Files.writeString(dir.resolve("ve_trio.vcf"), sorted.toString(), StandardCharsets.UTF_8);
+        new org.broadinstitute.hellbender.tools.IndexFeatureFile()
+                .instanceMain(new String[] {"-I", dir.resolve("ve_trio.vcf").toString()});
         final String strat = "chr1\t90\t150\nchr1\t305\t345\nchr2\t0\t35\n";
         Files.writeString(dir.resolve("ve_strat.bed"), strat, StandardCharsets.UTF_8);
         new org.broadinstitute.hellbender.tools.IndexFeatureFile()
@@ -5622,8 +5808,46 @@ public class MakeFixtures {
         Files.writeString(dir.resolve("vcfc_plain.vcf"), vcfHeader.replace("\ts2\n", "\n")
                 + "chr1\t100\t.\tT\tC\t500.30\tPASS\tAC=1;AF=0.500;AN=2;DP=30\t"
                 + "GT:AD:DP:GQ:PL\t" + het + "\n", StandardCharsets.UTF_8);
+        // A GVCF pair whose every variant calls one alternate of two, so the trim drops the other
+        // and the record's annotations go through the engine: actual differs in DP at 100 (claimed
+        // by Coverage), in ReadPosRankSum at 200, in the dropped allele's AS_RAW_MQ at 300 (subset
+        // away) and in a called allele's AS_SB_TABLE at 400 (claimed by AS_StrandOddsRatio).
+        final String trimHeader = gvcfHeader.replace("##INFO=<ID=BaseQRankSum",
+                "##INFO=<ID=AS_RAW_MQ,Number=1,Type=String,Description=\"AS_RAW_MQ\">\n"
+                + "##INFO=<ID=AS_SB_TABLE,Number=1,Type=String,Description=\"AS_SB_TABLE\">\n"
+                + "##INFO=<ID=BaseQRankSum");
+        final String trimGenotype = "\tGT:AD:DP:GQ:PL\t0/1:15,15,0,0:30:99:"
+                + "300,0,300,345,345,690,345,345,690,690\n";
+        final String[][] trim = {
+                {"chr1\t1\t.\tA\t<NON_REF>" + String.format(block, 99)},
+                {"chr1\t100\t.\tT\tC,G,<NON_REF>\t300.00\t.\tDP=30;MLEAC=1,0,0" + trimGenotype,
+                 "chr1\t100\t.\tT\tC,G,<NON_REF>\t300.00\t.\tDP=32;MLEAC=1,0,0" + trimGenotype},
+                {"chr1\t101\t.\tA\t<NON_REF>" + String.format(block, 199)},
+                {"chr1\t200\t.\tT\tA,G,<NON_REF>\t300.00\t.\tDP=30;ReadPosRankSum=1.200" + trimGenotype,
+                 "chr1\t200\t.\tT\tA,G,<NON_REF>\t300.00\t.\tDP=30;ReadPosRankSum=1.500" + trimGenotype},
+                {"chr1\t201\t.\tA\t<NON_REF>" + String.format(block, 299)},
+                {"chr1\t300\t.\tT\tC,A,<NON_REF>\t300.00\t.\tAS_RAW_MQ=54000.00|54000.00|100.00|0.00;DP=30"
+                        + trimGenotype,
+                 "chr1\t300\t.\tT\tC,A,<NON_REF>\t300.00\t.\tAS_RAW_MQ=54000.00|54000.00|900.00|0.00;DP=30"
+                        + trimGenotype},
+                {"chr1\t301\t.\tA\t<NON_REF>" + String.format(block, 399)},
+                {"chr1\t400\t.\tT\tG,C,<NON_REF>\t300.00\t.\tAS_SB_TABLE=8,7|8,7|0,0|0,0;DP=30" + trimGenotype,
+                 "chr1\t400\t.\tT\tG,C,<NON_REF>\t300.00\t.\tAS_SB_TABLE=8,7|5,10|0,0|0,0;DP=30" + trimGenotype},
+                {"chr1\t401\t.\tA\t<NON_REF>" + String.format(block, 2000)},
+        };
+        final StringBuilder trimExpected = new StringBuilder(trimHeader);
+        final StringBuilder trimActual = new StringBuilder(trimHeader);
+        for (final String[] site : trim) {
+            trimExpected.append(site[0]);
+            trimActual.append(site.length > 1 ? site[1] : site[0]);
+        }
+        Files.writeString(dir.resolve("vcfc_trim_expected.g.vcf"), trimExpected.toString(),
+                StandardCharsets.UTF_8);
+        Files.writeString(dir.resolve("vcfc_trim_actual.g.vcf"), trimActual.toString(),
+                StandardCharsets.UTF_8);
         for (final String name : new String[] {"vcfc_expected.g.vcf", "vcfc_same.g.vcf",
-                "vcfc_actual.g.vcf", "vcfc_expected.vcf", "vcfc_actual.vcf", "vcfc_plain.vcf"}) {
+                "vcfc_actual.g.vcf", "vcfc_expected.vcf", "vcfc_actual.vcf", "vcfc_plain.vcf",
+                "vcfc_trim_expected.g.vcf", "vcfc_trim_actual.g.vcf"}) {
             htsjdk.tribble.index.IndexFactory.createDynamicIndex(
                             dir.resolve(name), new htsjdk.variant.vcf.VCFCodec(),
                             htsjdk.tribble.index.IndexFactory.IndexBalanceApproach.FOR_SEEK_TIME)
