@@ -130,15 +130,18 @@ fn every_run_replays_as_the_reference_ran_it() {
     std::fs::write("roots.pem", certified.cert.pem()).unwrap();
     std::env::set_var("SSL_CERT_FILE", root.join("roots.pem"));
     let config = Arc::new(
-        rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![certified.cert.der().clone()],
-                rustls::pki_types::PrivateKeyDer::Pkcs8(
-                    certified.signing_key.serialize_der().into(),
-                ),
-            )
-            .unwrap(),
+        // object_store also enables rustls's aws-lc-rs, so the default provider is ambiguous.
+        rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certified.cert.der().clone()],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(certified.signing_key.serialize_der().into()),
+        )
+        .unwrap(),
     );
     let secure = std::net::TcpListener::bind(("localhost", 18443)).expect("the TLS port");
     let plain = std::net::TcpListener::bind(("localhost", 18080)).expect("the plain port");
