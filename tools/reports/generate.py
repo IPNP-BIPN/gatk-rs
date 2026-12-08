@@ -15,10 +15,14 @@ Every number is read from a committed source, and a number that no source holds 
 * inputs and held-out arguments, from `tools/coverage/fixtures.json`. An argument with no values is
   one no array varies, and the entry's `$why` says why: one its `$why` never names by its long name
   is counted as unreasoned;
-* quarantined fields, from each suite's `compare` rules;
+* quarantined fields, from each suite's `compare` rules, less those `tools/reports/limits.json`
+  proves the reference itself does not reproduce; its entries are the known limits;
 * fuzzer coverage, from `tools/fuzz/measured.json`: the reference's JaCoCo probes the covering
   array's rows reach, how many more the fuzzer's mutants reach, and on how many kept cases the
-  port diverged.
+  port diverged;
+* the reference's own integration tests, from `tools/coverage/test_resources/measured.json` once a
+  CI run has frozen it (#1478);
+* whether the tool meets ROADMAP.md's "What 100% repro means", criterion by criterion.
 
     python3 tools/reports/generate.py            # writes docs/VALIDATION.md
     python3 tools/reports/generate.py --check    # fails if the committed file is stale
@@ -37,7 +41,15 @@ MANIFEST = REPO / "tools" / "conformance" / "manifest.json"
 MEASURED = REPO / "tools" / "coverage" / "measured.json"
 FUZZED = REPO / "tools" / "fuzz" / "measured.json"
 FIXTURES = REPO / "tools" / "coverage" / "fixtures.json"
+REPLAYED = REPO / "tools" / "coverage" / "test_resources" / "measured.json"
+# The critical path, which ROADMAP.md holds to t=3 rather than t=2 (#1454).
+CRITICAL_PATH = {
+    "MarkDuplicatesSpark", "BaseRecalibrator", "ApplyBQSR", "HaplotypeCaller", "GenotypeGVCFs",
+    "Mutect2", "FilterMutectCalls", "SelectVariants", "VariantFiltration", "VariantRecalibrator",
+    "ApplyVQSR",
+}
 PORTS = REPO / "tools" / "dashboard" / "ports"
+LIMITS = REPO / "tools" / "reports" / "limits.json"
 REPORT = REPO / "docs" / "VALIDATION.md"
 
 
@@ -87,6 +99,8 @@ def gather():
     manifest = json.loads(MANIFEST.read_text())
     measured_file = json.loads(MEASURED.read_text())
     measured = measured_file.get("tools", {})
+    t3 = measured_file.get("t3", {})
+    replayed = json.loads(REPLAYED.read_text()).get("tools", {}) if REPLAYED.exists() else None
     # The stronger arrays, measured on the critical path only: `t3` beside the t=2 `tools`.
     stronger = {key: value for key, value in measured_file.items() if re.fullmatch(r"t\d+", key)}
     fixtures = json.loads(FIXTURES.read_text()).get("per_tool", {})
@@ -94,8 +108,10 @@ def gather():
     tools = {}
     for entry in inventory["tools"]:
         name = entry["name"] if isinstance(entry, dict) else entry
-        tools[name] = {"suites": [], "records": 0, "files": 0, "by_suite": False, "quarantine": set(),
-                       "port": None, "coverage": None, "fuzz": fuzzed.get(name)}
+        tools[name] = {"name": name, "suites": [], "records": 0, "files": 0, "by_suite": False, "quarantine": set(),
+                       "port": None, "coverage": None, "fuzz": fuzzed.get(name), "t3": t3.get(name),
+                       # Absent from a frozen replay means no integration test names the tool.
+                       "tests": None if replayed is None else replayed.get(name, {})}
     for suite in manifest["suites"]:
         records, files, per_tool = count_suite(suite)
         for name in suite.get("tools", []):
@@ -134,7 +150,41 @@ def gather():
         for name, value in stronger[level].items():
             if name in tools:
                 tools[name]["stronger"] = value
-    return inventory, tools, fixtures
+    limits = json.loads(LIMITS.read_text())["limits"]
+    for limit in limits:
+        for name in limit["tools"]:
+            tool = tools[name]
+            stale = set(limit.get("rules", [])) - tool["quarantine"]
+            if stale:
+                raise SystemExit(f"limits.json: {limit['id']} covers {sorted(stale)}, which no suite of {name} declares")
+            tool["quarantine"] -= set(limit.get("rules", []))
+            tool.setdefault("limits", []).append(limit["id"])
+    return inventory, tools, fixtures, limits
+
+
+def missing(tool, held):
+    """The criteria of ROADMAP.md's 100% a tool does not meet yet, in the order the ROADMAP lists them.
+
+    An unmeasured criterion is not met. A held-out argument counts against the tool until its reason
+    is one the ROADMAP admits; no committed source classifies the reasons yet, so every one counts.
+    """
+    gaps = []
+    tests = tool["tests"]
+    if tests is None or tests and (tests["matched"] < tests["replayed"] or tests["unextracted"]):
+        gaps.append("tests")
+    coverage = tool["coverage"]
+    if not coverage or coverage.get("matched") != coverage.get("rows"):
+        gaps.append("t=2")
+    if held:
+        gaps.append("held-out")
+    if tool["name"] in CRITICAL_PATH and not (tool["t3"] and tool["t3"]["matched"] == tool["t3"]["rows"]):
+        gaps.append("t=3")
+    fuzz = tool["fuzz"]
+    if not fuzz or fuzz.get("diverged", 0):
+        gaps.append("fuzzer")
+    if tool["quarantine"]:
+        gaps.append("quarantine")
+    return gaps
 
 
 def coverage_text(value, stronger=None):
@@ -177,7 +227,7 @@ def fixture_summary(entry):
     return sorted(inputs), held, unreasoned
 
 
-def render(inventory, tools, fixtures):
+def render(inventory, tools, fixtures, limits):
     reference = inventory.get("reference")
     lines = [
         "# Validation report",
@@ -199,10 +249,24 @@ def render(inventory, tools, fixtures):
         "Each run's inputs, toolchain and container are in the `provenance` artefact CI keeps "
         "(`tools/provenance/record.py`).",
         "",
-        "| tool | port | state | records | files | argument rows | t | fuzzer branches | inputs | held-out arguments | unreasoned | quarantined |",
-        "|---|---|---|---:|---:|---:|---:|---|---:|---:|---:|---|",
+        "**Quarantined** lists the fields a suite's comparison sets aside that nothing below accounts "
+        "for. A **limit** is one the reference itself does not hold still, or a decision that keeps "
+        "it, written down with its proof under [Known limits](#known-limits), whose verdict says what is "
+        "claimed; where a field the tool writes is set aside, the ROADMAP calls the tool bio-identical.",
+        "",
+        "**100%** is ROADMAP.md's \"What 100% repro means\": `yes`, or the criteria not met yet. "
+        "`tests` is the reference's integration tests replayed on both sides, `t=2` and `t=3` the "
+        "covering arrays (t=3 on the critical path only), `held-out` an argument no array varies, "
+        "`fuzzer` the differential fuzzer, and `quarantine` a field set aside. A criterion nothing "
+        "has measured is not met.",
+        "",
+        "HUNDRED",
+        "",
+        "| tool | port | state | records | files | argument rows | t | fuzzer branches | inputs | held-out arguments | unreasoned | quarantined | 100% |",
+        "|---|---|---|---:|---:|---:|---:|---|---:|---:|---:|---|---|",
     ]
     details = []
+    complete = 0
     total_held = total_unreasoned = 0
     for name in sorted(tools):
         tool = tools[name]
@@ -225,9 +289,14 @@ def render(inventory, tools, fixtures):
         total_held += len(held)
         total_unreasoned += len(unreasoned)
         quarantine = ", ".join(sorted(tool["quarantine"])) or "none"
+        if tool.get("limits"):
+            quarantine += "; limit " + ", ".join(f"[{i}](#{i})" for i in tool["limits"])
+        gaps = missing(tool, held)
+        complete += not gaps
         lines.append(
             f"| {name} | {tool['port'] or '-'} | {state} | {records} | {files} | {covered} | {level} "
-            f"| {fuzz_text(tool['fuzz'])} | {len(inputs)} | {len(held)} | {len(unreasoned)} | {quarantine} |"
+            f"| {fuzz_text(tool['fuzz'])} | {len(inputs)} | {len(held)} | {len(unreasoned)} | {quarantine} "
+            f"| {', '.join(gaps) or 'yes'} |"
         )
         entry = fixtures.get(name)
         if entry:
@@ -247,7 +316,16 @@ def render(inventory, tools, fixtures):
             block.append("")
             details.extend(block)
     lines.extend(["", f"Held-out arguments: {total_held}, of which {total_unreasoned} have no reason in "
-                  "their tool's `$why`.", "", "## What each array draws on and leaves out", ""])
+                  "their tool's `$why`."])
+    lines[lines.index("HUNDRED")] = f"**{complete} of {len(tools)} tools are at 100%.**"
+    lines.extend(["", "## Known limits", "", "From `tools/reports/limits.json`.", ""])
+    for limit in limits:
+        lines.extend([f"### {limit['id']}", "", f"**{limit['title']}.** Tools: "
+                      + (", ".join(limit["tools"]) or "none named") + "."])
+        if limit.get("rules"):
+            lines[-1] += " Rules: " + ", ".join(f"`{r}`" for r in limit["rules"]) + "."
+        lines.extend(["", f"Verdict: {limit['verdict']}.", "", " ".join(limit["proof"]), ""])
+    lines.extend(["", "## What each array draws on and leaves out", ""])
     lines.extend(details)
     return "\n".join(lines).rstrip() + "\n"
 

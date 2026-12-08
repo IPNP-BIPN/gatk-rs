@@ -214,3 +214,47 @@ fn a_refusal_reaches_the_dispatcher() {
         main_entry::exit_status(Failure::CommandLine)
     );
 }
+
+/// `VCFCodec.canDecode` reads the file's first line and not its name: GATK 4.7.0.0 indexes a VCF
+/// named `.recal` (VariantRecalibrator's own output) and refuses a `.vcf` without the magic line.
+#[test]
+fn the_codec_is_chosen_by_content_for_a_vcf() {
+    let text = golden();
+    let dir = scratch("by-content");
+    let input = dir.join("reads.recal");
+    std::fs::write(&input, bytes(&text, "input", "plain")).expect("the fixture");
+    let path = input.to_string_lossy().to_string();
+    let written = gatk_cli::run(&args(&["IndexFeatureFile", "-I", &path]));
+    assert_eq!(written.status, 0, "{}", written.stderr);
+    assert_eq!(written.stdout, format!("Tool returned:\n{path}.idx\n"));
+    let mut source = Source::new(&path);
+    source.timestamp = std::fs::metadata(&input)
+        .and_then(|data| data.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|since| since.as_millis() as i64)
+        .expect("a timestamp");
+    let text_in = String::from_utf8(bytes(&text, "input", "plain")).expect("a text fixture");
+    let expected = build(&text_in, &source, &path).expect("the index");
+    assert_eq!(
+        std::fs::read(format!("{path}.idx")).expect("the index"),
+        expected
+    );
+
+    let nameless = dir.join("headless.vcf");
+    std::fs::write(
+        &nameless,
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nchr1\t1\t.\tA\tC\t5\t.\t.\n",
+    )
+    .expect("the fixture");
+    let nameless = nameless.to_string_lossy().to_string();
+    let refused = gatk_cli::run(&args(&["IndexFeatureFile", "-I", &nameless]));
+    assert_eq!(refused.status, 2);
+    assert!(
+        refused.stderr.contains(&format!(
+            "Cannot read file://{nameless} because no suitable codecs found"
+        )),
+        "{}",
+        refused.stderr
+    );
+}

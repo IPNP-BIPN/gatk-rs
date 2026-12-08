@@ -493,7 +493,9 @@
       ],
       "--intervals": [
         "chr1:1-6000",
-        "chr1:50000-60000"
+        "chr1:50000-60000",
+        "unmapped",
+        "/work/fixtures/unmapped.intervals"
       ]
     },
     "CreateHadoopBamSplittingIndex": {
@@ -1178,14 +1180,18 @@
         "pseudocount of two hundred reference chromosomes.",
         "--default-to-allele-count and --discovered-allele-count-priors-off move where the counts",
         "come from: AC rather than MLEAC, and the input's own samples in or out.",
-        "--pedigree is held out and --skip-family-priors is held TRUE: the family half is a second",
-        "algorithm this port does not carry, and every row that asked for it would measure that",
-        "refusal rather than the posteriors.",
+        "--pedigree is sv_trio.ped, whose trio cgp_trio.vcf carries and duo.vcf does not: over",
+        "duo.vcf the family priors run with no trio, which only adds JL and JP to the header.",
+        "cgp_trio.vcf walks every branch of FamilyLikelihoods (see MakeFixtures.java), and",
+        "cgp_trio_haploid.vcf gives the child two PLs, the refusal the family priors raise.",
+        "--skip-family-priors and --de-novo-prior turn that half off and move its one prior.",
         "--add-output-vcf-command-line and --create-output-variant-index are held at false, as on",
         "every other variant writer here."
       ],
       "--variant": [
-        "/work/fixtures/duo.vcf"
+        "/work/fixtures/duo.vcf",
+        "/work/fixtures/cgp_trio.vcf",
+        "/work/fixtures/cgp_trio_haploid.vcf"
       ],
       "--supporting-callsets": [
         "/work/fixtures/population.vcf",
@@ -1200,9 +1206,13 @@
         "100"
       ],
       "--skip-family-priors": [
+        "false",
         "true"
       ],
-      "--pedigree": [],
+      "--pedigree": [
+        "<unset>",
+        "/work/fixtures/sv_trio.ped"
+      ],
       "--intervals": [
         "chr1:1-6000",
         "chr1:50000-60000"
@@ -1221,6 +1231,10 @@
       ],
       "--max-variants-per-shard": [
         "0"
+      ],
+      "--de-novo-prior": [
+        "1.0E-6",
+        "0.001"
       ]
     },
     "ValidateBasicSomaticShortMutations": {
@@ -1449,16 +1463,26 @@
     "DenoiseReadCounts": {
       "$why": [
         "counts.tsv, written by the REFERENCE's own CollectReadCounts: this tool is the next link",
-        "of that chain and reads exactly what it wrote.",
-        "--count-panel-of-normals and --annotated-intervals are held OUT. The first is an HDF5",
-        "panel and the second turns on the GC-bias correction; neither is written by this port, so",
-        "a row carrying either would measure the refusal rather than the standardisation.",
-        "--number-of-eigensamples is held out with them: it only means anything with a panel.",
+        "of that chain and reads exactly what it wrote. counts.hdf5 is the same counts in the HDF5",
+        "layout the same tool writes with --format HDF5.",
+        "pon_s8 is the eighth panel sample, as TSV and as HDF5, over the forty bins the panels were",
+        "built on: the panels are the reference's own CreateReadCountPanelOfNormals over the eight",
+        "samples (pon.hdf5), the same with their GC content (pon_gc.hdf5, which corrects the sample",
+        "by it), and over the first sample alone (pon_one.hdf5, which stores no eigensamples).",
+        "A four-window counts file against a panel is refused for not matching its intervals; one",
+        "pair measures that refusal and the constraints keep it to one.",
+        "--annotated-intervals is ignored with a warning when a panel is given, and without one it",
+        "turns on a GC-bias correction this port does not carry, so it is constrained to panel rows.",
+        "--number-of-eigensamples is left off (every eigensample) or carries zero (the standardized result twice), two, and twenty,",
+        "which is more than any panel holds and is cut to what it does.",
         "The two outputs carry two paths each, and a run with no panel writes the SAME bytes to",
         "both: the denoised result is the standardised one when there is nothing to denoise with."
       ],
       "--input": [
-        "/work/fixtures/counts.tsv"
+        "/work/fixtures/counts.tsv",
+        "/work/fixtures/counts.hdf5",
+        "/work/fixtures/pon_s8.counts.tsv",
+        "/work/fixtures/pon_s8.counts.hdf5"
       ],
       "--standardized-copy-ratios": [
         "/work/out/standardized.tsv",
@@ -1468,9 +1492,22 @@
         "/work/out/denoised.tsv",
         "/work/out/denoised2.tsv"
       ],
-      "--count-panel-of-normals": [],
-      "--annotated-intervals": [],
-      "--number-of-eigensamples": []
+      "--count-panel-of-normals": [
+        "null",
+        "/work/fixtures/pon.hdf5",
+        "/work/fixtures/pon_gc.hdf5",
+        "/work/fixtures/pon_one.hdf5"
+      ],
+      "--annotated-intervals": [
+        "null",
+        "/work/fixtures/pon_annotated.tsv"
+      ],
+      "--number-of-eigensamples": [
+        "<unset>",
+        "0",
+        "2",
+        "20"
+      ]
     },
     "DepthOfCoverage": {
       "$why": [
@@ -1693,6 +1730,9 @@
     "FilterIntervals": {
       "$why": [
         "annotated.tsv and counts.tsv, both produced by the REFERENCE's own AnnotateIntervals and",
+        "--input carries the same counts twice: as the TSV and as the HDF5 file the reference's own",
+        "CollectReadCounts writes with --format HDF5. SimpleCountCollection.read picks the reader by",
+        "the file's first bytes, so the second value measures the port's HDF5 reader end to end.",
         "CollectReadCounts over four windows of the corpus's contig. Four rather than one because this tool",
         "removes a contig's only surviving interval: a table of one row filters to none and the run is then",
         "refused for having nothing left. The counts differ between windows (2, 2, 1 and 0), and the two",
@@ -1722,7 +1762,8 @@
         ""
       ],
       "--input": [
-        "/work/fixtures/counts.tsv"
+        "/work/fixtures/counts.tsv",
+        "/work/fixtures/counts.hdf5"
       ],
       "--output": [
         "/work/out/filtered.interval_list",
@@ -3126,11 +3167,12 @@
     "PrintSVEvidence": {
       "$why": [
         "--evidence-file is depth.rd.txt alone and evidence.list, which Barclay expands into depth2 and",
+        "--sequence-dictionary is sv.dict, which names both contigs the depth files use, or absent;",
+        "--input, --read-index, --intervals and --exclude-intervals are held out for the reasons CondenseDepthEvidence gives.",
         "depth3: the second pair shares three bins, so the sort merger WIDENS them with bravo's counts, and",
         "every other bin carries -1 for the samples its file does not have. --sample-names is `null`, absent,",
         "so the union of the headers alphabetically, and samples.list: zulu twice, bravo, and nobody, which",
         "no file carries. The set keeps zulu once, first; nobody is a column of -1 rather than a refusal.",
-        "--sequence-dictionary is sv.dict, which names both contigs the depth files use, or absent;",
         "--reference is reference.fasta, whose dictionary names chr1 alone, or absent. With both, the master",
         "is the larger and wins; with the reference alone, chr2 is in no dictionary and the sort merger's",
         "compareLocatables refuses it; with neither, the walker has no dictionary at all. --output carries a",
@@ -3180,6 +3222,7 @@
     },
     "SiteDepthtoBAF": {
       "$why": [
+        "--input, --read-index, --intervals and --exclude-intervals are held out for the reasons CondenseDepthEvidence gives.",
         "--site-depth is depth.sd.txt alone, one sample, or sd.list, which Barclay expands into both files:",
         "two samples per locus, so the median shift and the deviation test have something to act on, and a",
         "locus with one surviving sample is written as .50 whatever it measured. --baf-sites-vcf is",
@@ -3299,6 +3342,8 @@
     },
     "MergeAnnotatedRegions": {
       "$why": [
+        "--input, --read-index, --intervals and --exclude-intervals are held out for the reasons CondenseDepthEvidence gives, and",
+        "The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags.",
         "--segments is regions.seg, unsorted, chained and abutting, regions2.seg with another spelling of the",
         "locatable columns and a comment, and regions.tsv, the same rows under a name the codec does not",
         "claim, which is refused before a line is read. --reference is two_contigs.fasta, naming chr1 and",
@@ -3372,6 +3417,8 @@
     },
     "MergeAnnotatedRegionsByAnnotation": {
       "$why": [
+        "--input, --read-index, --intervals and --exclude-intervals are held out for the reasons CondenseDepthEvidence gives, and",
+        "The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags.",
         "--annotations-to-match is CALL, annotations.list naming CALL and name, and ABSENT, which the file",
         "does not carry. --max-merge-distance is the default and 50, which splits the chain. --reference is",
         "two_contigs.fasta and reference.fasta, as for MergeAnnotatedRegions. The output's locatable column",
@@ -3460,6 +3507,8 @@
     },
     "TagGermlineEvents": {
       "$why": [
+        "--input, --read-index, --intervals and --exclude-intervals are held out for the reasons CondenseDepthEvidence gives, and",
+        "The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags.",
         "--segments is the called tumour segments and regions.seg, whose CALL column has a neutral 0 and",
         "whose rows overlap, which the tagger refuses. --called-matched-normal-seg-file is normal.seg, one",
         "amplification matching a tumour segment's breakpoints within a few bases and one reciprocally",
@@ -3572,6 +3621,8 @@
     },
     "NuMTFilterTool": {
       "$why": [
+        "--input, --read-index, --intervals and --exclude-intervals are held out for the reasons CondenseDepthEvidence gives.",
+        "The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags.",
         "--variant is mito.vcf, Mutect2-shaped calls with AD, AF and AS_FilterStatus, and mito_plain.vcf, the",
         "same calls without AS_FilterStatus, which the filter's merge refuses as soon as it filters anything:",
         "`lists are not the same size`. --autosomal-coverage is the default 0, which leaves the cutoff at",
@@ -3652,6 +3703,7 @@
     },
     "MTLowHeteroplasmyFilterTool": {
       "$why": [
+        "The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags.",
         "--variant is mito.vcf, whose five unfiltered sites below 0.1 are past the default allowance of",
         "three, and mito_plain.vcf, the same calls without AS_FilterStatus, whose merge the filter refuses",
         "once the file fails. --max-allowed-low-hets is 3 and 10, which the five sites do not reach, so the",
@@ -3988,12 +4040,13 @@
     "ASEReadCounter": {
       "$why": [
         "--input is ase.bam, reads over four sites of reference.fasta: at 1001 two A and two G, one A at",
+        "--min-mapping-quality and --min-base-quality are 0 and 20, --min-depth-of-non-filtered-base -1 and",
+        "--read-index, --intervals and --exclude-intervals are held out, as for CondenseDepthEvidence.",
         "mapping quality 10, one G at base quality 2, a C that is neither allele, a pair whose mates agree, a",
         "pair whose mates disagree (which the three overlap handlings treat three ways) and an improper pair;",
         "1102 three reads; 1203 multiallelic and 1304 homozygous in the VCF, both skipped. --variant is",
         "ase_sites.vcf, indexed, and the same file unindexed, which the locus query refuses. --reference is",
         "reference.fasta or null, and without one the first locus indexes an empty array.",
-        "--min-mapping-quality and --min-base-quality are 0 and 20, --min-depth-of-non-filtered-base -1 and",
         "3; --output is a file or null, the second writing to stdout, which the array compares. --intervals",
         "and --exclude-intervals are held out, as for CondenseDepthEvidence. --read-index is each BAM's own",
         "index or unset; a row pairing a BAM with another's index is forbidden, since it would measure htsjdk",
@@ -4710,6 +4763,7 @@
     "ReferenceBlockConcordance": {
       "$why": [
         "--truth and --evaluation are two single-sample GVCFs whose blocks cut chr1 and chr2 differently and",
+        "The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags.",
         "at different GQs, each with a variant site the hom-ref filter drops; --evaluation also takes a",
         "two-sample GVCF the length extraction refuses. The three histogram outputs carry two names each.",
         "Every metrics file is headed by the time the run started, which run_array replaces before comparing.",
@@ -4874,6 +4928,7 @@
         "--truth is mc3.vcf: a site Mutect2 also calls, one it misses, one it calls filtered, and one where",
         "it calls another allele; --evaluation is m2.vcf, with those and a multiallelic call MC3 lacks and a",
         "filtered one it lacks, and the same without its ##tumor_sample line, the reference's",
+        "The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags.",
         "NullPointerException. --output is plain or BGZF. mc3.vcf and m2.vcf have indexes, m2_no_tumor.vcf",
         "none. --reference and --sequence-dictionary are the corpus's chr1 or unset, and --confidence a BED",
         "or unset: GATK declares it 'TO BE IMPLEMENTED' and never opens it. The engine's read arguments are",
@@ -5048,6 +5103,7 @@
     },
     "CollectF1R2Counts": {
       "$why": [
+        "The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags.",
         "f1r2.bam is one sample over reference.fasta's ACGT repeat, forty-base pairs so Mutect2's length",
         "filter keeps them, built to reach every place a site can go: the alt table, a depth-one histogram, a",
         "reference histogram, a tie between alt bases, a site under the median mapping quality, an indel site",
@@ -5144,7 +5200,10 @@
         "drops or drops what it keeps. The bounds themselves are Barclay's check, which refuses",
         "before the tool runs and would fill a row in three with one refusal.",
         "--number-of-eigensamples 0 and the single-sample input are the two ways no decomposition",
-        "is written; 3 truncates below the panel's sample count."
+        "is written; 3 truncates below the panel's sample count.",
+        "The fifth --input is the eight samples again in HDF5, each written by the reference's own",
+        "SimpleCountCollection.writeHDF5 from its TSV, so the panel it builds is the first value's",
+        "with other file names."
       ],
       "$lists": [
         "--input"
@@ -5153,7 +5212,8 @@
         "/work/fixtures/pon_s1.counts.tsv /work/fixtures/pon_s2.counts.tsv /work/fixtures/pon_s3.counts.tsv /work/fixtures/pon_s4.counts.tsv /work/fixtures/pon_s5.counts.tsv /work/fixtures/pon_s6.counts.tsv /work/fixtures/pon_s7.counts.tsv /work/fixtures/pon_s8.counts.tsv",
         "/work/fixtures/pon_s1.counts.tsv /work/fixtures/pon_s2.counts.tsv /work/fixtures/pon_s3.counts.tsv /work/fixtures/pon_s4.counts.tsv",
         "/work/fixtures/pon_s1.counts.tsv",
-        "/work/fixtures/pon_s1.counts.tsv /work/fixtures/pon_s2.counts.tsv /work/fixtures/pon_s3.counts.tsv /work/fixtures/pon_s4.counts.tsv /work/fixtures/pon_s5.counts.tsv /work/fixtures/pon_s6.counts.tsv /work/fixtures/pon_s7.counts.tsv /work/fixtures/pon_s8.counts.tsv /work/fixtures/pon_shifted.counts.tsv"
+        "/work/fixtures/pon_s1.counts.tsv /work/fixtures/pon_s2.counts.tsv /work/fixtures/pon_s3.counts.tsv /work/fixtures/pon_s4.counts.tsv /work/fixtures/pon_s5.counts.tsv /work/fixtures/pon_s6.counts.tsv /work/fixtures/pon_s7.counts.tsv /work/fixtures/pon_s8.counts.tsv /work/fixtures/pon_shifted.counts.tsv",
+        "/work/fixtures/pon_s1.counts.hdf5 /work/fixtures/pon_s2.counts.hdf5 /work/fixtures/pon_s3.counts.hdf5 /work/fixtures/pon_s4.counts.hdf5 /work/fixtures/pon_s5.counts.hdf5 /work/fixtures/pon_s6.counts.hdf5 /work/fixtures/pon_s7.counts.hdf5 /work/fixtures/pon_s8.counts.hdf5"
       ],
       "--annotated-intervals": [
         "/work/fixtures/pon_annotated.tsv",
@@ -5806,19 +5866,21 @@
         "cgv_ref.fasta: the corpus has no second reference carrying both contigs at these lengths, and any other",
         "refuses every row on the dictionary check. --input is mutect_t.bam or unset and --read-index its index or",
         "unset, never an index without its BAM: the tool reads no reads, so a given BAM adds GATKTool's",
-        "reads-against-reference and reads-against-master dictionary checks. --pedigree and --founder-id are held out:",
-        "they feed only the pedigree annotations (InbreedingCoeff, ExcessHet, PossibleDeNovo), none of which is",
-        "reducible, and the merger combines reducible annotations alone, so no row could observe them.",
-        "--flow-order-for-annotations is held out: it feeds only the flow-based annotations, and the corpus holds no",
-        "flow data. --variant-output-filtering is held at ANYWHERE: any other mode needs -L, and a third of the rows",
-        "have none. --max-variants-per-shard is held at 0: above it the reference writes one file per shard, a writer",
-        "this port does not carry, and the generator's other value is -1, which the parser refuses.",
-        "--disable-read-filter is held at WellformedReadFilter: the shared MappedReadFilter is also a --read-filter",
-        "value, and a row naming it on both sides is refused for the conflict. No read filter reaches a variant walker.",
-        "--add-output-vcf-command-line and --create-output-variant-index are held at FALSE for the reason every variant",
-        "writer holds them: one writes the run's own time into the header and the other writes the output file's",
-        "last-modified time into an index. --sequence-dictionary is unset or the reference's own .dict; a dictionary",
-        "beside another reference is forbidden, the dictionary check's refusal being measured elsewhere."
+        "reads-against-reference and reads-against-master dictionary checks. --pedigree is gg.ped and --founder-id",
+        "names one of its samples: both feed only the pedigree annotations (InbreedingCoeff, ExcessHet), which the",
+        "merger never recomputes, so a row measures the annotation descriptor's check that a pedigree annotation was",
+        "requested, and nothing else. --annotation also asks for HmerIndelLength and --flow-order-for-annotations is",
+        "absent or TGCA: a flow annotation is not one this tool computes, so it adds its header line and the order is",
+        "only validated, refused when no flow annotation is asked for. --variant-output-filtering is held at ANYWHERE:",
+        "any other mode needs -L, and a third of the rows have none. --max-variants-per-shard is held at 0: above it",
+        "the reference writes one file per shard, a writer this port does not carry, and the generator's other value is",
+        "-1, which the parser refuses. --disable-read-filter is held at WellformedReadFilter: the shared",
+        "MappedReadFilter is also a --read-filter value, and a row naming it on both sides is refused for the conflict.",
+        "No read filter reaches a variant walker. --add-output-vcf-command-line and --create-output-variant-index are",
+        "held at FALSE for the reason every variant writer holds them: one writes the run's own time into the header",
+        "and the other writes the output file's last-modified time into an index. --sequence-dictionary is unset or the",
+        "reference's own .dict; a dictionary beside another reference is forbidden, the dictionary check's refusal",
+        "being measured elsewhere."
       ],
       "--variant": [
         "/work/fixtures/cg_abc.list",
@@ -5857,7 +5919,8 @@
       ],
       "--annotation": [
         "null",
-        "AS_RMSMappingQuality"
+        "AS_RMSMappingQuality",
+        "HmerIndelLength"
       ],
       "--annotations-to-exclude": [
         "null",
@@ -5876,9 +5939,18 @@
         "<unset>",
         "/work/fixtures/mutect_t.bai"
       ],
-      "--pedigree": [],
-      "--founder-id": [],
-      "--flow-order-for-annotations": [],
+      "--pedigree": [
+        "<unset>",
+        "/work/fixtures/gg.ped"
+      ],
+      "--founder-id": [
+        "<unset>",
+        "sB"
+      ],
+      "--flow-order-for-annotations": [
+        "<unset>",
+        "TGCA"
+      ],
       "--add-output-vcf-command-line": [
         "false"
       ],
@@ -6147,18 +6219,18 @@
     "FlowPairHMMAlignReadsToHaplotypes": {
       "$why": [
         "flow.bam as for AddFlowBaseQuality: 60 reads, so one full buffer of fifty and a final one of ten,",
-        "each taking the flow order and class of its first read. haplotypes.fasta is the reference stretch,",
-        "a copy with three substitutions, one with a three-base deletion and one shorter than any read;",
-        "haplotypes_dup.fasta repeats the reference's bases under a second name. --ref-haplotype names",
-        "the first, the second, or nothing in the file. --aligner PairHMM is the engine refusal;",
-        "FlowBasedHMM is not ported and left out. The PairHMM engine's own paths are held.",
-        "--read-index is each BAM's own index or unset; a row pairing a BAM with another's index is",
-        "forbidden, since it would measure htsjdk reading a foreign index rather than the tool.",
-        "--sequence-dictionary is unset or the reference's own .dict; a dictionary beside another reference",
-        "is forbidden, the dictionary check's refusal being measured elsewhere. --exclude-intervals is unset",
-        "or chr1:360-440, inside the window -L names.",
-        "--pair-hmm-results-file and --dragstr-params-path belong to the PairHMM engine, which this tool does",
-        "not run, so no row could reach them."
+        "each taking the flow order and class of its first read. haplotypes.fasta is the reference stretch, a",
+        "copy with three substitutions, one with a three-base deletion and one shorter than any read;",
+        "haplotypes_dup.fasta repeats the reference's bases under a second name. --ref-haplotype names the",
+        "first, the second, or nothing in the file. --aligner PairHMM is the engine refusal; FlowBasedHMM is",
+        "not ported and left out. The PairHMM engine's own paths are held. --read-index is each BAM's own",
+        "index or unset; a row pairing a BAM with another's index is forbidden, since it would measure htsjdk",
+        "reading a foreign index rather than the tool. --sequence-dictionary is unset or the reference's own",
+        ".dict; a dictionary beside another reference is forbidden, the dictionary check's refusal being",
+        "measured elsewhere. --exclude-intervals is unset or chr1:360-440, inside the window -L names.",
+        "--dragstr-params-path and --pair-hmm-results-file are absent, given or (the parameters) a file that",
+        "does not exist: this tool builds its aligner itself and reads neither, so every value answers the",
+        "same."
       ],
       "--input": [
         "/work/fixtures/flow.bam"
@@ -6238,8 +6310,15 @@
         "false",
         "true"
       ],
-      "--dragstr-params-path": [],
-      "--pair-hmm-results-file": [],
+      "--dragstr-params-path": [
+        "<unset>",
+        "/work/fixtures/dragstr.txt",
+        "/work/fixtures/no_such_dragstr.txt"
+      ],
+      "--pair-hmm-results-file": [
+        "<unset>",
+        "/work/out/pairhmm_results.txt"
+      ],
       "--read-index": [
         "<unset>",
         "/work/fixtures/flow.bai"
@@ -6425,19 +6504,27 @@
         "reads its inputs by tag, so each value is a whole set of tagged inputs (`$tagged`): a GVCF pair, the",
         "same GVCF twice with the tags reversed, the VCF pair, one single-sample VCF with no <NON_REF> under",
         "both tags, two inputs neither tagged expected, and one input alone. The last three are the three",
-        "refusals before the comparison. No pair lets a record's genotypes leave an allele uncalled. Trimming",
-        "that allele recomputes the record's annotations through GATK's annotation engine, which is not",
-        "ported: the claim excludes those records, and --annotation, --annotation-group,",
-        "--annotations-to-exclude, --pedigree and --founder-id, which configure that engine alone, are held",
-        "out. --positions-only is mutually exclusive with eight of the other tolerances, and",
-        "--allow-new-stars with --allow-extra-alleles: each partner takes <unset>, and constraints keep the",
-        "pairs apart. --input and --read-index carry no value: the walker opens reads it never consults.",
+        "refusals before the comparison. The trim pair calls one alternate of two at every variant, so the",
+        "ReadPosRankSumTest) decide which of those a row reports. --pedigree is gg.ped and --founder-id one",
+        "sample: they reach only the annotation descriptor's pedigree check. --positions-only is mutually",
+        "exclusive with eight of the other tolerances, and --allow-new-stars with --allow-extra-alleles:",
+        "every row sets every argument, so both are held out, --positions-only because it has the most",
+        "partners. --input and --read-index carry no value: the walker opens reads it never consults.",
         "--ignore-attribute carries the rank sum that differs and the site DP that differs, so each value",
         "silences a different complaint. --allow-old-rms-mapping-quality-annotation-data,",
         "--assembly-complexity-reference-mode and --dirichlet-keep-prior-in-count belong to annotations: each",
         "is refused without its plugin, and every row would set it. A run that finds nothing prints nothing,",
         "so every accepted row answers the same and distinct_outputs is one by construction: what varies is",
         "WHICH complaint a rejected row reports. The three read-filter arguments vary with their filters, as",
+        "for AddOriginalAlignmentTags.",
+        "trim drops the other and the record keeps only the keys the annotation engine claims, an",
+        "allele-specific one subset to the called alleles: actual differs in DP (Coverage), in",
+        "ReadPosRankSum, in the dropped allele's AS_RAW_MQ and in a called allele's AS_SB_TABLE. --annotation",
+        "(AS_QualByDepth), --annotation-group (either standard group alone) and --annotations-to-exclude",
+        "(Coverage or ReadPosRankSumTest) decide which of those a row reports. --pedigree and --founder-id",
+        "are held out. --positions-only is mutually exclusive with eight of the other tolerances, and",
+        "--allow-new-stars with --allow-extra-alleles: each partner takes <unset>, and constraints keep the",
+        "pairs apart. --input and --read-index carry no value: the walker opens reads it never consults.",
         "for AddOriginalAlignmentTags. --input is reads.bam or unset and --read-index its index or unset,",
         "never an index without its BAM."
       ],
@@ -6446,6 +6533,7 @@
       ],
       "--variant": [
         "expected:/work/fixtures/vcfc_expected.g.vcf actual:/work/fixtures/vcfc_actual.g.vcf",
+        "expected:/work/fixtures/vcfc_trim_expected.g.vcf actual:/work/fixtures/vcfc_trim_actual.g.vcf",
         "actual:/work/fixtures/vcfc_same.g.vcf expected:/work/fixtures/vcfc_expected.g.vcf",
         "expected:/work/fixtures/vcfc_expected.vcf actual:/work/fixtures/vcfc_actual.vcf",
         "expected:/work/fixtures/vcfc_plain.vcf actual:/work/fixtures/vcfc_plain.vcf",
@@ -6514,9 +6602,20 @@
         "2147483647",
         "100"
       ],
-      "--annotation": [],
-      "--annotation-group": [],
-      "--annotations-to-exclude": [],
+      "--annotation": [
+        "<unset>",
+        "AS_QualByDepth"
+      ],
+      "--annotation-group": [
+        "<unset>",
+        "StandardAnnotation",
+        "AS_StandardAnnotation"
+      ],
+      "--annotations-to-exclude": [
+        "<unset>",
+        "Coverage",
+        "ReadPosRankSumTest"
+      ],
       "--read-filter-tag-op": [
         "<unset>",
         "GREATER"
@@ -6543,6 +6642,14 @@
       "--read-filter-tag": [
         "<unset>",
         "NM"
+      ],
+      "--pedigree": [
+        "<unset>",
+        "/work/fixtures/gg.ped"
+      ],
+      "--founder-id": [
+        "<unset>",
+        "s1"
       ],
       "--ignore-quals": [
         "<unset>",
@@ -6854,16 +6961,26 @@
       ],
       "--annotation": [
         "null",
-        "StrandBiasBySample"
+        "StrandBiasBySample",
+        "HmerIndelLength"
       ],
       "--annotations-to-exclude": [
         "null",
         "ExcessHet"
       ],
       "--population-callset": [],
-      "--pedigree": [],
-      "--founder-id": [],
-      "--flow-order-for-annotations": [],
+      "--pedigree": [
+        "<unset>",
+        "/work/fixtures/gg.ped"
+      ],
+      "--founder-id": [
+        "<unset>",
+        "sR"
+      ],
+      "--flow-order-for-annotations": [
+        "<unset>",
+        "TGCA"
+      ],
       "--sequence-dictionary": [
         "<unset>",
         "/work/fixtures/cgv_ref.dict"
@@ -6898,21 +7015,31 @@
         "GQ0 block, TREE_SCORE, EXTRA, an A-length AFA and a FORMAT SPARE, a hom-var with MQ and no",
         "RAW_MQandDP, and a spanning deletion under a deletion); rb_shards.list is it with its chr2 shard;",
         "cg_a and cg_c are the CombineGVCFs samples; rb_missing.g.vcf has a block with neither GQ nor PL,",
+        "removes SPARE or SB from the genotypes and the header. --population-callset is held out: the port",
+        "does not carry the population priors. --pedigree is gg.ped and --founder-id one sample, which reach",
+        "only the annotation descriptor's pedigree check, as for CombineGVCFs. --reference is held at",
+        "cgv_ref.fasta, the one reference carrying both contigs. --sequence-dictionary, --input and --read-",
+        "index are held out, as for CombineGVCFs. --add-output-vcf-command-line and --create-output-variant-",
+        "index are held at FALSE for the reason every variant writer holds them: one writes the run's own",
+        "time into the header and the other writes the output file's last-modified time into an index. --max-",
+        "variants-per-shard is held at 0 and --disable-read-filter at WellformedReadFilter, for the reasons",
+        "CombineGVCFs gives. --variant-output- filtering is held at ANYWHERE: every other mode needs -L, and",
+        "a row without one refuses the whole command line before the tool runs. --annotation also asks for",
+        "HmerIndelLength and --flow-order-for- annotations is absent or TGCA: a flow annotation is not one",
+        "this tool computes, so it adds its header line and the order is only validated, refused when no flow",
+        "annotation is asked for.",
         "refused unless --allow-missing-hom-ref-data; cg_ab.list is two samples, refused at startup.",
         "--gvcf-gq-bands takes one value per row, so the default [20, 100] is only ever the row's absence: 60",
         "and 10 re-band, and 101 is refused as malformed after the output file exists. --annotations-to-keep",
         "EXTRA keeps an unrecognised key and AFA is refused as allele-length; --format-annotations-to-remove",
-        "removes SPARE or SB from the genotypes and the header. --population-callset, --pedigree,",
-        "--founder-id and --flow-order-for-annotations are held out: the port does not carry the population",
-        "priors or the pedigree and flow annotations. --reference is held at cgv_ref.fasta, the one reference",
-        "carrying both contigs. --input is mutect_t.bam or unset, --read-index its index or unset, never an",
-        "index without its BAM, and --sequence-dictionary cgv_ref.dict or unset.",
-        "--add-output-vcf-command-line and --create-output-variant-index are held at FALSE for the reason",
-        "every variant writer holds them: one writes the run's own time into the header and the other writes",
-        "the output file's last-modified time into an index. --max-variants-per-shard is held at 0 and",
-        "--disable-read-filter at WellformedReadFilter, for the reasons CombineGVCFs gives.",
-        "--variant-output-filtering is held at ANYWHERE: every other mode needs -L, and a row without one",
-        "refuses the whole command line before the tool runs."
+        "annotations. --reference is held at cgv_ref.fasta, the one reference carrying both contigs. --input",
+        "is mutect_t.bam or unset, --read-index its index or unset, never an index without its BAM, and",
+        "--sequence-dictionary cgv_ref.dict or unset. --add-output-vcf-command-line and",
+        "--create-output-variant-index are held at FALSE for the reason every variant writer holds them: one",
+        "writes the run's own time into the header and the other writes the output file's last-modified time",
+        "into an index. --max-variants-per-shard is held at 0 and --disable-read-filter at",
+        "WellformedReadFilter, for the reasons CombineGVCFs gives. --variant-output-filtering is held at",
+        "tool runs. --annotation also asks for HmerIndelLength and --flow-order-for-annotations is absent or"
       ]
     },
     "GnarlyGenotyper": {
@@ -7018,7 +7145,8 @@
     "VariantEval": {
       "--eval": [
         "/work/fixtures/ve_eval2.vcf",
-        "/work/fixtures/ve_eval.vcf"
+        "/work/fixtures/ve_eval.vcf",
+        "/work/fixtures/ve_trio.vcf"
       ],
       "--output": [
         "/work/out/ve.txt",
@@ -7057,7 +7185,8 @@
         "FilterType",
         "Sample",
         "JexlExpression",
-        "OneBPIndel"
+        "OneBPIndel",
+        "Family"
       ],
       "--eval-module": [
         "null",
@@ -7066,7 +7195,8 @@
         "IndelSummary",
         "ValidationReport",
         "GenotypeFilterSummary",
-        "IndelLengthHistogram"
+        "IndelLengthHistogram",
+        "MendelianViolationEvaluator"
       ],
       "--selectExps": [
         "QD > 5.0",
@@ -7117,8 +7247,16 @@
       "--list": [
         "false"
       ],
-      "--pedigree": [],
-      "--ancestral-alignments": [],
+      "--pedigree": [
+        "<unset>",
+        "/work/fixtures/ve_families.ped",
+        "/work/fixtures/sv_trio.ped"
+      ],
+      "--ancestral-alignments": [
+        "<unset>",
+        "/work/fixtures/ve_ancestral.fasta",
+        "/work/fixtures/no_such_ancestral.fasta"
+      ],
       "--input": [
         "<unset>",
         "/work/fixtures/mutect_t.bam"
@@ -7146,19 +7284,33 @@
         "ve_eval.vcf, a LowQual SNP, a deletion, an insertion, an MNP, an AC0 site, a doubly filtered",
         "triallelic SNP, a mixed site, a symbolic deletion, a phased SNP and a 20-base deletion on chr2.",
         "ve_eval.vcf is the reference's own GenotypeGVCFs over cg_combined.g.vcf, whose haploid sample",
+        "instead. ve_trio.vcf is a trio, a father/child pair and an unrelated sample, and ve_families.ped",
+        "their families: MendelianViolationEvaluator and the Family stratification read it. sv_trio.ped names",
+        "the trio only, so STRICT validation refuses the other samples and SILENT lets them by. --list is",
+        "held at false: a port limitation. --selectExps and --selectNames carry two paired values and no",
+        "null, because a row pairing one with the other's absence measures one IllegalArgumentException on",
+        "every such row. ve_strat_noidx.bed is refused at the first eval IntervalStratification queries, and",
+        "ve_cnv.bed is indexed because VariantSummary queries it for a CNV with no comp. --input, --read-",
+        "index, --sequence- dictionary and --variant-output-filtering are held out, as for CombineGVCFs, and",
+        "the writer holds are the ones every variant tool keeps. --ancestral-alignments is absent,",
+        "ve_ancestral.fasta (cgv_ref's chr1 with every third base swapped for its transition partner, and",
+        "chr2 in lower case) or a file that does not exist: every eval then carries the bases it spans as",
+        "ANCESTRALALLELE, which CountVariants and TiTvVariantEvaluator read.",
         "VariantAFEvaluator refuses. It comes second, since the first value fills the rows.",
         "--stratification-module and --eval-module each name one module per row beside the standard ones, and",
         "not every module: AlleleFrequency, CpG, Contig and the rest cross into tens of thousands of states,",
         "and the reference ran out of heap on five of them together. Each was compared by hand against the",
         "oracle instead. Family and MendelianViolationEvaluator need a pedigree, which the port refuses, so",
-        "--pedigree and --ancestral-alignments are held out and --list is held at false: all three are port",
-        "limitations. --selectExps and --selectNames carry two paired values and no null, because a row",
-        "pairing one with the other's absence measures one IllegalArgumentException on every such row.",
-        "ve_strat_noidx.bed is refused at the first eval IntervalStratification queries, and ve_cnv.bed is",
-        "indexed because VariantSummary queries it for a CNV with no comp. --input is mutect_t.bam or unset,",
-        "--read-index its index or unset, never an index without its BAM, and --sequence-dictionary",
-        "cgv_ref.dict or unset; --variant-output-filtering is held out, as for CombineGVCFs, and the writer",
-        "holds are the ones every variant tool keeps."
+        "queries it for a CNV with no comp. --input is mutect_t.bam or unset, --read-index its index or",
+        "unset, never an index without its BAM, and --sequence-dictionary cgv_ref.dict or unset;",
+        "--variant-output-filtering is held out, as for CombineGVCFs, and the writer holds are the ones every",
+        "variant tool keeps. --ancestral-alignments is absent, ve_ancestral.fasta (cgv_ref's chr1 with every",
+        "third base swapped for its transition partner, and chr2 in lower case) or a file that does not",
+        "exist: every eval then carries the bases it spans as ANCESTRALALLELE, which CountVariants and"
+      ],
+      "--pedigreeValidationType": [
+        "STRICT",
+        "SILENT"
       ]
     },
     "VariantAnnotator": {
@@ -7234,7 +7386,8 @@
         "FisherStrand",
         "ReadPosRankSumTest",
         "TandemRepeat",
-        "ReferenceBases"
+        "ReferenceBases",
+        "PossibleDeNovo"
       ],
       "--annotation-group": [
         "null",
@@ -7252,8 +7405,14 @@
       "--allow-old-rms-mapping-quality-annotation-data": [],
       "--assembly-complexity-reference-mode": [],
       "--dirichlet-keep-prior-in-count": [],
-      "--pedigree": [],
-      "--founder-id": [],
+      "--pedigree": [
+        "<unset>",
+        "/work/fixtures/va_trio.ped"
+      ],
+      "--founder-id": [
+        "<unset>",
+        "s2"
+      ],
       "--flow-order-for-annotations": [],
       "--read-filter": [
         "null",
@@ -7326,13 +7485,16 @@
         "copy with no index, refused at the first site annotated.",
         "--allow-old-rms-mapping-quality-annotation-data, --assembly-complexity-reference-mode and",
         "--dirichlet-keep-prior-in-count are held out: each is refused without its annotation, and",
-        "the port's parser does not yet tie an annotation's arguments to it. --pedigree, --founder-id",
-        "and --flow-order-for-annotations are held out: the port carries no pedigree or flow",
-        "annotation for this tool. The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags. --read-validation-stringency, --sequence-dictionary and --read-index are held out, as for the",
+        "the port's parser does not yet tie an annotation's arguments to it.",
+        "--pedigree is va_trio.ped, which makes va.vcf's three samples one trio, and PossibleDeNovo is",
+        "the annotation that reads it; --founder-id names a parent. --flow-order-for-annotations is held",
+        "out: the port carries no flow annotation for this tool. The three read-filter arguments vary with",
+        "their filters, as for AddOriginalAlignmentTags.",
         "other variant walkers that read BAMs. --variant-output-filtering is held out: every mode but",
         "ANYWHERE needs -L, and was compared by hand.",
         "--add-output-vcf-command-line and --create-output-variant-index are held at FALSE for the",
-        "reason every variant writer holds them, and --max-variants-per-shard at 0."
+        "reason every variant writer holds them, and --max-variants-per-shard at 0.",
+        "annotation for this tool. The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags. --read-validation-stringency, --sequence-dictionary and --read-index are held out, as for the"
       ],
       "--read-filter-tag": [
         "<unset>",
@@ -7696,7 +7858,6 @@
         "Refusals compared by hand against the oracle, one run each, and left out of the rows they",
         "would spend: a file with no read group (svd_norg.bam, the sample refusal), a names file that",
         "is not there, copy-number calls for another sample (svd_cnv_other.vcf), a master dictionary",
-        "the reads disagree with (svd_other.dict), and -L (--intervals), which every queryname-sorted file refuses",
         "for want of an index; -XL alone varies instead and is refused the same way.",
         "The SVVCFWriter builds its own writer, so --create-output-variant-index, -md5,",
         "--sites-only-vcf-output and --max-variants-per-shard vary and change nothing, and a .vcf.gz",
@@ -7706,7 +7867,8 @@
         "corpus belongs to the refused coordinate-sorted file.",
         "The three read-filter arguments vary with their filters, as for AddOriginalAlignmentTags.",
         "The complex-event path (three or more alignments) is not in the corpus: the port refuses it",
-        "as its own limitation."
+        "as its own limitation.",
+        "the reads disagree with (svd_other.dict), and -L (--intervals), which every queryname-sorted file refuses"
       ],
       "--input": [
         "/work/fixtures/svd.bam",
@@ -8436,8 +8598,16 @@
       "--list": [
         "false"
       ],
-      "--pedigree": [],
-      "--ancestral-alignments": [],
+      "--pedigree": [
+        "<unset>",
+        "/work/fixtures/gg.ped",
+        "/work/fixtures/sv_trio.ped"
+      ],
+      "--ancestral-alignments": [
+        "<unset>",
+        "/work/fixtures/ve_ancestral.fasta",
+        "/work/fixtures/no_such_ancestral.fasta"
+      ],
       "--input": [
         "<unset>",
         "/work/fixtures/mutect_t.bam"
@@ -8474,12 +8644,16 @@
         "line and is the NullPointerException the tool raises before VariantEval starts. --comparison null leaves the",
         "comp-AF stratifier without a comp. The reference runs in the Broad's image and the port in one with R",
         "($past_the_interpreter), so a run that gets as far as the plot draws it: the PNGs are compared by pixel size",
-        "and resolution, and the combined figure the port adds is not. --pedigree, --ancestral-alignments and --list",
-        "are held out as for VariantEval. --sequence-dictionary is unset or the reference's own .dict; a dictionary",
-        "beside another reference is forbidden, the dictionary check's refusal being measured elsewhere.",
-        "--variant-output-filtering is unset, STARTS_IN or OVERLAPS, and forbidden without -L. --input is mutect_t.bam",
-        "or unset and --read-index its index or unset, never an index without its BAM: the tool reads no reads, so a",
-        "given BAM adds GATKTool's reads-against-reference and reads-against-master dictionary checks."
+        "and resolution, and the combined figure the port adds is not. --list is held out as for VariantEval.",
+        "--pedigree is gg.ped, which names the eval's samples, or sv_trio.ped, which STRICT validation refuses for",
+        "lacking them. --ancestral-alignments is absent, ve_ancestral.fasta (cgv_ref's chr1 with every third base",
+        "swapped for its transition partner, and chr2 in lower case) or a file that does not exist: every eval then",
+        "carries the bases it spans as ANCESTRALALLELE, which CountVariants and TiTvVariantEvaluator read.",
+        "--sequence-dictionary is unset or the reference's own .dict; a dictionary beside another reference is",
+        "forbidden, the dictionary check's refusal being measured elsewhere. --variant-output-filtering is unset,",
+        "STARTS_IN or OVERLAPS, and forbidden without -L. --input is mutect_t.bam or unset and --read-index its index",
+        "or unset, never an index without its BAM: the tool reads no reads, so a given BAM adds GATKTool's",
+        "reads-against-reference and reads-against-master dictionary checks."
       ]
     },
     "GroundTruthScorer": {
@@ -8528,8 +8702,15 @@
       "--pair-hmm-implementation": [
         "FASTEST_AVAILABLE"
       ],
-      "--pair-hmm-results-file": [],
-      "--dragstr-params-path": [],
+      "--pair-hmm-results-file": [
+        "<unset>",
+        "/work/out/pairhmm_results.txt"
+      ],
+      "--dragstr-params-path": [
+        "<unset>",
+        "/work/fixtures/dragstr.txt",
+        "/work/fixtures/no_such_dragstr.txt"
+      ],
       "--flow-fill-empty-bins-value": [
         "0.001",
         "0",
@@ -8602,19 +8783,20 @@
         "gt.bam is the tool's own corpus: substitutions at shared sites, an insertion and a deletion that",
         "make cycle skips, a left, a right and a two-sided soft clip (only a one-sided clip is clipped),",
         "reverse reads and an rq tag that is a float, an integer or absent; flow_snv.bam is the mapper's.",
-        "--likelihood-calculation-engine must be FlowBased: PairHMM is the refusal",
-        "onTraversalStart makes before the CSV is opened. gt_prior_short.csv is the index the prior",
-        "reader runs past. --report-file is never paired with --omit-zeros-from-report false: the",
-        "four-level table is then five million rows whatever the reads say, so the pair measures the",
-        "writer's patience; the constraint says so. --pair-hmm-results-file and --dragstr-params-path",
-        "belong to the PairHMM engine, which the tool refuses, and the implementation is held at its",
-        "default for the same reason.",
-        "--gt-no-output, --add-mean-call and the other switches name false first, so the rows the generator fills write the CSV.",
-        "--read-index is each BAM's own index or unset; a row pairing a BAM with another's index is",
-        "forbidden, since it would measure htsjdk reading a foreign index rather than the tool.",
-        "--sequence-dictionary is unset or the reference's own .dict; a dictionary beside another reference",
-        "is forbidden, the dictionary check's refusal being measured elsewhere. --exclude-intervals is unset",
-        "or chr1:670-680, inside the window -L names."
+        "--likelihood-calculation-engine must be FlowBased: PairHMM is the refusal onTraversalStart makes",
+        "before the CSV is opened. gt_prior_short.csv is the index the prior reader runs past. --report-file",
+        "is never paired with --omit-zeros-from-report false: the four-level table is then five million rows",
+        "whatever the reads say, so the pair measures the writer's patience; the constraint says so.",
+        "--gt-no-output, --add-mean-call and the other switches name false first, so the rows the generator",
+        "fills write the CSV. --read-index is each BAM's own index or unset; a row pairing a BAM with",
+        "another's index is forbidden, since it would measure htsjdk reading a foreign index rather than the",
+        "tool. --sequence-dictionary is unset or the reference's own .dict; a dictionary beside another",
+        "reference is forbidden, the dictionary check's refusal being measured elsewhere. --exclude-intervals",
+        "is unset or chr1:670-680, inside the window -L names. --dragstr-params-path is absent, dragstr.txt",
+        "or a file that does not exist, and --pair-hmm-results-file absent or given: the engine factory",
+        "parses the parameters and opens the results file for a PairHMM engine, which the tool then refuses,",
+        "so the missing file is refused first and the results file is left empty; the FlowBased engine reads",
+        "neither."
       ],
       "--gt-no-output": [
         "false",
@@ -8718,8 +8900,15 @@
       "--pair-hmm-implementation": [
         "FASTEST_AVAILABLE"
       ],
-      "--pair-hmm-results-file": [],
-      "--dragstr-params-path": [],
+      "--pair-hmm-results-file": [
+        "<unset>",
+        "/work/out/pairhmm_results.txt"
+      ],
+      "--dragstr-params-path": [
+        "<unset>",
+        "/work/fixtures/dragstr.txt",
+        "/work/fixtures/no_such_dragstr.txt"
+      ],
       "--flow-fill-empty-bins-value": [
         "0.001",
         "0",
@@ -8789,20 +8978,21 @@
       ],
       "$why": [
         "gt.bam over its two ancestors: gt_maternal.fasta carries substitutions at 650, 700 and 820,",
-        "gt_paternal.fasta a two-base insertion after 760, and gtrb/ the translation tables between",
-        "them; gtrb_late/ starts its tables at 620, so the reads before it index a table at minus one.",
-        "The reads carry tm tags of Q, Z and AQ, one-sided and two-sided soft clips and both strands.",
-        "--subsampling-ratio is held at one: the tool draws from an unseeded java.util.Random, so any",
-        "other ratio in (0, 1) is a different answer on every run of the reference itself. --gt-debug",
-        "is held at false: it only logs. PairHMM is the engine refusal onTraversalStart makes after",
-        "opening both ancestral references.",
-        "--read-index is each BAM's own index or unset; a row pairing a BAM with another's index is",
-        "forbidden, since it would measure htsjdk reading a foreign index rather than the tool.",
-        "--sequence-dictionary is unset or the reference's own .dict; a dictionary beside another reference",
-        "is forbidden, the dictionary check's refusal being measured elsewhere. --exclude-intervals is unset",
-        "or chr1:694-716, inside the window -L names.",
-        "--pair-hmm-results-file and --dragstr-params-path belong to the PairHMM engine, which this tool does",
-        "not run, so no row could reach them."
+        "gt_paternal.fasta a two-base insertion after 760, and gtrb/ the translation tables between them;",
+        "gtrb_late/ starts its tables at 620, so the reads before it index a table at minus one. The reads",
+        "carry tm tags of Q, Z and AQ, one-sided and two-sided soft clips and both strands.",
+        "--subsampling-ratio is held at one: the tool draws from an unseeded java.util.Random, so any other",
+        "ratio in (0, 1) is a different answer on every run of the reference itself. --gt-debug is held at",
+        "false: it only logs. PairHMM is the engine refusal onTraversalStart makes after opening both",
+        "ancestral references. --read-index is each BAM's own index or unset; a row pairing a BAM with",
+        "another's index is forbidden, since it would measure htsjdk reading a foreign index rather than the",
+        "tool. --sequence-dictionary is unset or the reference's own .dict; a dictionary beside another",
+        "reference is forbidden, the dictionary check's refusal being measured elsewhere. --exclude-intervals",
+        "is unset or chr1:694-716, inside the window -L names. --dragstr-params-path is absent, dragstr.txt",
+        "or a file that does not exist, and --pair-hmm-results-file absent or given: the engine factory",
+        "parses the parameters and opens the results file for a PairHMM engine, which the tool then refuses,",
+        "so the missing file is refused first and the results file is left empty; the FlowBased engine reads",
+        "neither."
       ]
     },
     "HaplotypeBasedVariantRecaller": {
@@ -9079,15 +9269,15 @@
         "output carries. The realignment arguments (--kmer-size, --minimum-seed-length, --drop-ratio,",
         "--seed-split-factor, the score and mismatch thresholds, --max-reasonable-fragment-length,",
         "--num-regular-contigs, --indel-start-tolerance) are varied and answer nothing on this corpus, which",
-        "is the honest reading of their rows. --smith-waterman leaves out AVX_ENABLED, which refuses on a",
-        "machine without AVX and so measures the runner's CPU. A plain VCF output with an index is forbidden",
-        "because its .idx records the output's modification time; the command line is held off because it",
-        "records the date. --read-index is each BAM's own index or unset; a row pairing a BAM with another's",
-        "index is forbidden, since it would measure htsjdk reading a foreign index rather than the tool.",
-        "--sequence-dictionary is unset or the reference's own .dict; a dictionary beside another reference",
-        "is forbidden, the dictionary check's refusal being measured elsewhere.",
-        "--bam-output is held out: it writes the haplotypes the Mutect2 assembler builds, which the port",
-        "refuses as its own limitation, so every row carrying it would measure that refusal."
+        "is the honest reading of their rows. --bam-output is absent or haplotypes.bam: the writer the tool",
+        "opens is never closed, so the BAM and its .bai are left empty. --smith-waterman leaves out",
+        "AVX_ENABLED, which refuses on a machine without AVX and so measures the runner's CPU. A plain VCF",
+        "output with an index is forbidden because its .idx records the output's modification time; the",
+        "command line is held off because it records the date. --read-index is each BAM's own index or unset;",
+        "a row pairing a BAM with another's index is forbidden, since it would measure htsjdk reading a",
+        "foreign index rather than the tool. --sequence-dictionary is unset or the reference's own .dict; a",
+        "dictionary beside another reference is forbidden, the dictionary check's refusal being measured",
+        "elsewhere."
       ],
       "--variant": [
         "/work/fixtures/faa.vcf",
@@ -9107,7 +9297,10 @@
         "/work/out/filtered.vcf",
         "/work/out/filtered.vcf.gz"
       ],
-      "--bam-output": [],
+      "--bam-output": [
+        "<unset>",
+        "/work/out/haplotypes.bam"
+      ],
       "--read-index": [
         "<unset>",
         "/work/fixtures/faa.bai",
@@ -13286,6 +13479,8 @@
       "--intervals": [
         "chr1:1-6000",
         "chr1:50000-60000",
+        "unmapped",
+        "/work/fixtures/unmapped.intervals",
         "<unset>"
       ],
       "--output": [
@@ -13328,7 +13523,9 @@
       "$why": [
         "--intervals and --exclude-intervals take <unset> as a value so the array has rows",
         "that run without -L at all: Disq reads the whole file there, and the locus walker",
-        "shards the whole dictionary, which no row measured while every row set -L."
+        "shards the whole dictionary, which no row measured while every row set -L.",
+        "unmapped and an interval file ending in it are -L values too: reads2.bam ends in an",
+        "unplaced unmapped read, which only they bring into the output."
       ],
       "--sharded-output": [
         "false",
@@ -18596,23 +18793,28 @@
     },
     "PostprocessGermlineCNVCalls": {
       "$why": [
-        "GATKTool's startup comes first, and -L there reads the shards' interval lists for its dictionary, so a -L over",
-        "a shard directory that holds none is refused ahead of the import that otherwise ends every row. --reference",
-        "and --sequence-dictionary are held out: past that import nothing reads them. --variant-output-filtering is",
-        "held out too: a mode with -L ends at the same import, and the port does not refuse a mode without -L, a port",
-        "limitation. --input is reads.bam or unset and --read-index its index or unset, never an index without its BAM:",
-        "the tool reads no reads, so a given BAM adds GATKTool's reads-against-reference and reads-against-master",
-        "dictionary checks."
+        "Past the interpreter: both sides run in the Broad's image under gcnv_frozen_env.sh ($environment), the port",
+        "through the pinned image's glibc, and hand gcnvkernel GATK's segment_gcnv_calls.py; the call and model shards",
+        "and the ploidy calls are the reference's own, made before the rows (run_array.build_gcnv). GATKTool's startup",
+        "comes first, and -L there reads the shards' interval lists for its dictionary. --input-intervals-vcf and",
+        "--clustered-breakpoints name a file that is not there, which the script refuses: the composer's joint-calling",
+        "path is not ported. --reference and --sequence-dictionary are held out: past the import nothing reads them.",
+        "--variant-output-filtering is held out too: the port does not refuse a mode without -L, a port limitation.",
+        "--input is reads.bam or unset and --read-index its index or unset, never an index without its BAM: the tool",
+        "reads no reads, so a given BAM adds GATKTool's reads-against-reference and reads-against-master dictionary",
+        "checks."
       ],
+      "$past_the_interpreter": "python",
+      "$environment": "tools/python-tools/gcnv_frozen_env.sh",
       "--calls-shard-path": [
-        "/work/fixtures/it/shard",
+        "/work/fixtures/gcnv/g-calls",
         "/work/fixtures/nothing"
       ],
       "--model-shard-path": [
-        "/work/fixtures/it/shard"
+        "/work/fixtures/gcnv/g-model"
       ],
       "--contig-ploidy-calls": [
-        "/work/fixtures/nothing"
+        "/work/fixtures/gcnv/p-calls"
       ],
       "--sample-index": [
         "0",
@@ -18624,7 +18826,7 @@
       ],
       "--allosomal-contig": [
         "null",
-        "chr2"
+        "chrX"
       ],
       "--input-intervals-vcf": [
         "null",
@@ -18845,70 +19047,331 @@
       "--variant-output-filtering": []
     },
     "DetermineGermlineContigPloidy": {
-      "--input": [
-        "/work/fixtures/nothing.tsv"
-      ],
-      "--output-prefix": [
-        "p",
-        "q"
-      ],
-      "--output": [
-        "/work/out/made"
+      "$past_the_interpreter": "python",
+      "$environment": "tools/python-tools/gcnv_frozen_env.sh",
+      "$lists": [
+        "--input"
       ],
       "$why": [
-        "The import in onStartup fails for want of python before doWork, so every row the parser accepts ends on the same line and",
-        "no input is opened. What the array measures is the parser over the tool's arguments, in-range values only."
+        "Past the interpreter: both sides run in the Broad's image, the port through the pinned image's glibc, and hand",
+        "gcnvkernel GATK's own cohort or case script, under gcnv_frozen_env.sh with one pytensor compile directory between",
+        "them ($environment). Four samples of make_gcnv_fixture.py (three contigs, ten intervals each) and the case-mode",
+        "model under gcnv/ are made once by the reference before the rows (run_array.build_gcnv). Every numeric argument has",
+        "two in-range values, the iteration, epoch and sampling counts small ones so that a row takes seconds: the parser's",
+        "bounds are measured on every other tool, and a third, out-of-range value would refuse all but a row or two before",
+        "the script. --mapping-error-rate keeps 0.0 for the collection's own refusal. --convergence-snr-averaging-window",
+        "takes 20, not 10: Java allows any window, but gcnvkernel's ELBO convergence tracker asserts one above 10."
       ],
-      "--contig-ploidy-priors": [
-        "null",
-        "/work/fixtures/nothing.tsv"
-      ],
-      "--model": [
-        "null",
-        "/work/fixtures/nothing"
+      "--input": [
+        "/work/fixtures/gcnv/sample0.counts.tsv /work/fixtures/gcnv/sample1.counts.tsv /work/fixtures/gcnv/sample2.counts.tsv /work/fixtures/gcnv/sample3.counts.tsv",
+        "/work/fixtures/gcnv/sample3.counts.tsv"
       ],
       "--intervals": [
-        "null"
+        "null",
+        "/work/fixtures/gcnv/intervals.interval_list"
       ],
       "--exclude-intervals": [
         "null"
-      ]
-    },
-    "GermlineCNVCaller": {
-      "--input": [
-        "/work/fixtures/nothing.tsv"
       ],
       "--output-prefix": [
         "p",
         "q"
       ],
+      "--contig-ploidy-priors": [
+        "/work/fixtures/gcnv/priors.tsv",
+        "null"
+      ],
+      "--model": [
+        "null",
+        "/work/fixtures/gcnv/p-model"
+      ],
       "--output": [
-        "/work/out/made"
+        "/work/out/ploidy"
+      ],
+      "--mapping-error-rate": [
+        "0.3",
+        "0.1",
+        "0.0"
+      ],
+      "--mean-bias-standard-deviation": [
+        "1.0",
+        "0.5"
+      ],
+      "--global-psi-scale": [
+        "0.001",
+        "0.01"
+      ],
+      "--sample-psi-scale": [
+        "1.0E-4",
+        "0.001"
+      ],
+      "--learning-rate": [
+        "0.05",
+        "0.1"
+      ],
+      "--adamax-beta-1": [
+        "0.9",
+        "0.8"
+      ],
+      "--adamax-beta-2": [
+        "0.999",
+        "0.99"
+      ],
+      "--log-emission-samples-per-round": [
+        "20",
+        "50"
+      ],
+      "--log-emission-sampling-median-rel-error": [
+        "5.0E-4",
+        "0.01"
+      ],
+      "--log-emission-sampling-rounds": [
+        "1",
+        "2"
+      ],
+      "--max-advi-iter-first-epoch": [
+        "10",
+        "20"
+      ],
+      "--max-advi-iter-subsequent-epochs": [
+        "10",
+        "20"
+      ],
+      "--min-training-epochs": [
+        "1",
+        "2"
+      ],
+      "--max-training-epochs": [
+        "2",
+        "3"
+      ],
+      "--initial-temperature": [
+        "2.0",
+        "1.0"
+      ],
+      "--num-thermal-advi-iters": [
+        "10",
+        "20"
+      ],
+      "--convergence-snr-averaging-window": [
+        "5000",
+        "20"
+      ],
+      "--convergence-snr-trigger-threshold": [
+        "0.1",
+        "0.5"
+      ],
+      "--convergence-snr-countdown-window": [
+        "10",
+        "5"
+      ],
+      "--max-calling-iters": [
+        "1",
+        "2"
+      ],
+      "--caller-update-convergence-threshold": [
+        "0.001",
+        "0.01"
+      ],
+      "--caller-internal-admixing-rate": [
+        "0.75",
+        "0.5"
+      ],
+      "--caller-external-admixing-rate": [
+        "0.75",
+        "1.0"
+      ]
+    },
+    "GermlineCNVCaller": {
+      "$past_the_interpreter": "python",
+      "$environment": "tools/python-tools/gcnv_frozen_env.sh",
+      "$lists": [
+        "--input"
       ],
       "$why": [
-        "The import in onStartup fails for want of python before doWork, so every row the parser accepts ends on the same line and",
-        "no input is opened. What the array measures is the parser over the tool's arguments, in-range values only."
+        "Past the interpreter as DetermineGermlineContigPloidy is: the same image, environment and fixture, with the reference's",
+        "ploidy calls, and its cohort model for case mode and as an initial model, under gcnv/. Two in-range values per numeric",
+        "argument, the iteration, epoch and sampling counts small. The arguments a model fixes are refused in CASE mode once",
+        "SET, and a row carries every argument it varies, so each has <unset> as a value and a constraint keeps the other off",
+        "CASE rows; --num-gc-bins is left free so that the refusal is measured. --convergence-snr-averaging-window takes 20,",
+        "not 10: Java allows any window, but gcnvkernel's ELBO convergence tracker asserts one above 10."
+      ],
+      "--input": [
+        "/work/fixtures/gcnv/sample0.counts.tsv /work/fixtures/gcnv/sample1.counts.tsv /work/fixtures/gcnv/sample2.counts.tsv /work/fixtures/gcnv/sample3.counts.tsv",
+        "/work/fixtures/gcnv/sample3.counts.tsv"
+      ],
+      "--intervals": [
+        "null",
+        "/work/fixtures/gcnv/intervals.interval_list"
+      ],
+      "--exclude-intervals": [
+        "null"
+      ],
+      "--output-prefix": [
+        "p",
+        "q"
       ],
       "--run-mode": [
         "COHORT",
         "CASE"
       ],
       "--contig-ploidy-calls": [
-        "/work/fixtures/nothing"
+        "/work/fixtures/gcnv/p-calls"
       ],
       "--model": [
-        "null",
-        "/work/fixtures/nothing"
+        "/work/fixtures/gcnv/g-model",
+        "null"
       ],
       "--annotated-intervals": [
         "null",
-        "/work/fixtures/nothing.tsv"
+        "/work/fixtures/gcnv/annotated.tsv"
       ],
-      "--intervals": [
-        "null"
+      "--output": [
+        "/work/out/gcnv"
       ],
-      "--exclude-intervals": [
-        "null"
+      "--mapping-error-rate": [
+        "0.01",
+        "0.02"
+      ],
+      "--sample-psi-scale": [
+        "0.01",
+        "0.001"
+      ],
+      "--depth-correction-tau": [
+        "10000.0",
+        "1000.0"
+      ],
+      "--active-class-padding-hybrid-mode": [
+        "50000",
+        "1000"
+      ],
+      "--num-samples-copy-ratio-approx": [
+        "200",
+        "50"
+      ],
+      "--p-alt": [
+        "5.0E-4",
+        "0.001"
+      ],
+      "--cnv-coherence-length": [
+        "10000.0",
+        "5000.0"
+      ],
+      "--max-copy-number": [
+        "5",
+        "3"
+      ],
+      "--max-bias-factors": [
+        "<unset>",
+        "2"
+      ],
+      "--interval-psi-scale": [
+        "<unset>",
+        "0.001"
+      ],
+      "--log-mean-bias-standard-deviation": [
+        "<unset>",
+        "0.2"
+      ],
+      "--init-ard-rel-unexplained-variance": [
+        "<unset>",
+        "0.2"
+      ],
+      "--enable-bias-factors": [
+        "<unset>",
+        "false"
+      ],
+      "--num-gc-bins": [
+        "<unset>",
+        "10"
+      ],
+      "--gc-curve-standard-deviation": [
+        "<unset>",
+        "0.5"
+      ],
+      "--p-active": [
+        "<unset>",
+        "0.2"
+      ],
+      "--class-coherence-length": [
+        "<unset>",
+        "5000.0"
+      ],
+      "--learning-rate": [
+        "0.01",
+        "0.05"
+      ],
+      "--adamax-beta-1": [
+        "0.9",
+        "0.8"
+      ],
+      "--adamax-beta-2": [
+        "0.99",
+        "0.999"
+      ],
+      "--log-emission-samples-per-round": [
+        "20",
+        "50"
+      ],
+      "--log-emission-sampling-median-rel-error": [
+        "0.005",
+        "0.01"
+      ],
+      "--log-emission-sampling-rounds": [
+        "1",
+        "2"
+      ],
+      "--max-advi-iter-first-epoch": [
+        "10",
+        "20"
+      ],
+      "--max-advi-iter-subsequent-epochs": [
+        "10",
+        "20"
+      ],
+      "--min-training-epochs": [
+        "1",
+        "2"
+      ],
+      "--max-training-epochs": [
+        "2",
+        "3"
+      ],
+      "--initial-temperature": [
+        "1.5",
+        "1.0"
+      ],
+      "--num-thermal-advi-iters": [
+        "10",
+        "20"
+      ],
+      "--convergence-snr-averaging-window": [
+        "500",
+        "20"
+      ],
+      "--convergence-snr-trigger-threshold": [
+        "0.1",
+        "0.5"
+      ],
+      "--convergence-snr-countdown-window": [
+        "10",
+        "5"
+      ],
+      "--max-calling-iters": [
+        "1",
+        "2"
+      ],
+      "--caller-update-convergence-threshold": [
+        "0.001",
+        "0.01"
+      ],
+      "--caller-internal-admixing-rate": [
+        "0.75",
+        "0.5"
+      ],
+      "--caller-external-admixing-rate": [
+        "1.0",
+        "0.75"
       ]
     },
     "FindBreakpointEvidenceSpark": {
@@ -22703,6 +23166,326 @@
     },
     {
       "tools": [
+        "DenoiseReadCounts"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/counts.tsv",
+        "--count-panel-of-normals": "/work/fixtures/pon_gc.hdf5"
+      },
+      "why": "A four-window counts file against a forty-bin panel is refused for not matching its intervals; counts.tsv with pon.hdf5 measures that refusal once."
+    },
+    {
+      "tools": [
+        "DenoiseReadCounts"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/counts.tsv",
+        "--count-panel-of-normals": "/work/fixtures/pon_one.hdf5"
+      },
+      "why": "A four-window counts file against a forty-bin panel is refused for not matching its intervals; counts.tsv with pon.hdf5 measures that refusal once."
+    },
+    {
+      "tools": [
+        "DenoiseReadCounts"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/counts.hdf5",
+        "--count-panel-of-normals": "/work/fixtures/pon.hdf5"
+      },
+      "why": "A four-window counts file against a forty-bin panel is refused for not matching its intervals; counts.tsv with pon.hdf5 measures that refusal once."
+    },
+    {
+      "tools": [
+        "DenoiseReadCounts"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/counts.hdf5",
+        "--count-panel-of-normals": "/work/fixtures/pon_gc.hdf5"
+      },
+      "why": "A four-window counts file against a forty-bin panel is refused for not matching its intervals; counts.tsv with pon.hdf5 measures that refusal once."
+    },
+    {
+      "tools": [
+        "DenoiseReadCounts"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/counts.hdf5",
+        "--count-panel-of-normals": "/work/fixtures/pon_one.hdf5"
+      },
+      "why": "A four-window counts file against a forty-bin panel is refused for not matching its intervals; counts.tsv with pon.hdf5 measures that refusal once."
+    },
+    {
+      "tools": [
+        "DenoiseReadCounts"
+      ],
+      "forbid": {
+        "--count-panel-of-normals": "null",
+        "--annotated-intervals": "/work/fixtures/pon_annotated.tsv"
+      },
+      "why": "Without a panel, --annotated-intervals turns on a GC-bias correction this port refuses as its own limitation; with one the reference ignores it, which is what the array measures."
+    },
+    {
+      "tools": [
+        "DenoiseReadCounts"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/counts.hdf5",
+        "--annotated-intervals": "/work/fixtures/pon_annotated.tsv"
+      },
+      "why": "Implied by the two above: counts.hdf5 meets no panel, and --annotated-intervals needs one, so the pair has no row that runs. Without it the generator fills the row with a forbidden value."
+    },
+    {
+      "tools": [
+        "GermlineCNVCaller"
+      ],
+      "forbid": {
+        "--model": "/work/fixtures/gcnv/g-model",
+        "--max-bias-factors": "2"
+      },
+      "why": "gcnvkernel loads the model's W_tu with the shape the model was built with (the default bias factors), and stops on any other: 'Loaded mean for \"W_tu\" has an unexpected shape'."
+    },
+    {
+      "tools": [
+        "GermlineCNVCaller"
+      ],
+      "forbid": {
+        "--model": "/work/fixtures/gcnv/g-model",
+        "--annotated-intervals": "/work/fixtures/gcnv/annotated.tsv"
+      },
+      "why": "With --model, COHORT mode models the model's own intervals, which carry no GC_CONTENT (it was built without --annotated-intervals), yet still enables explicit GC bias modeling, and gcnvkernel stops on the missing annotation. Scoped to COHORT, the clause would need three arguments, and covering.py drops the rows it cannot extend under one, losing pairs; so CASE's refusal of --annotated-intervals, checked only once a model is given, goes unmeasured here."
+    },
+    {
+      "tools": [
+        "GermlineCNVCaller"
+      ],
+      "forbid": {
+        "--run-mode": "CASE",
+        "--max-bias-factors": "2"
+      },
+      "why": "A model fixes it, and CASE mode refuses it once set; --num-gc-bins measures that refusal."
+    },
+    {
+      "tools": [
+        "GermlineCNVCaller"
+      ],
+      "forbid": {
+        "--run-mode": "CASE",
+        "--interval-psi-scale": "0.001"
+      },
+      "why": "A model fixes it, and CASE mode refuses it once set; --num-gc-bins measures that refusal."
+    },
+    {
+      "tools": [
+        "GermlineCNVCaller"
+      ],
+      "forbid": {
+        "--run-mode": "CASE",
+        "--log-mean-bias-standard-deviation": "0.2"
+      },
+      "why": "A model fixes it, and CASE mode refuses it once set; --num-gc-bins measures that refusal."
+    },
+    {
+      "tools": [
+        "GermlineCNVCaller"
+      ],
+      "forbid": {
+        "--run-mode": "CASE",
+        "--init-ard-rel-unexplained-variance": "0.2"
+      },
+      "why": "A model fixes it, and CASE mode refuses it once set; --num-gc-bins measures that refusal."
+    },
+    {
+      "tools": [
+        "GermlineCNVCaller"
+      ],
+      "forbid": {
+        "--run-mode": "CASE",
+        "--enable-bias-factors": "false"
+      },
+      "why": "A model fixes it, and CASE mode refuses it once set; --num-gc-bins measures that refusal."
+    },
+    {
+      "tools": [
+        "GermlineCNVCaller"
+      ],
+      "forbid": {
+        "--run-mode": "CASE",
+        "--gc-curve-standard-deviation": "0.5"
+      },
+      "why": "A model fixes it, and CASE mode refuses it once set; --num-gc-bins measures that refusal."
+    },
+    {
+      "tools": [
+        "GermlineCNVCaller"
+      ],
+      "forbid": {
+        "--run-mode": "CASE",
+        "--p-active": "0.2"
+      },
+      "why": "A model fixes it, and CASE mode refuses it once set; --num-gc-bins measures that refusal."
+    },
+    {
+      "tools": [
+        "GermlineCNVCaller"
+      ],
+      "forbid": {
+        "--run-mode": "CASE",
+        "--class-coherence-length": "5000.0"
+      },
+      "why": "A model fixes it, and CASE mode refuses it once set; --num-gc-bins measures that refusal."
+    },
+    {
+      "tools": [
+        "DetermineGermlineContigPloidy"
+      ],
+      "forbid": {
+        "--intervals": "/work/fixtures/gcnv/intervals.interval_list",
+        "--interval-set-rule": "INTERSECTION"
+      },
+      "why": "Copy-number tools refuse an -L that is padded, intersected or merged across abutting intervals; that refusal is CopyNumberArgumentValidationUtils' and measured on PreprocessIntervals and FilterIntervals, and here it would stop the rows with -L before the script."
+    },
+    {
+      "tools": [
+        "DetermineGermlineContigPloidy"
+      ],
+      "forbid": {
+        "--intervals": "/work/fixtures/gcnv/intervals.interval_list",
+        "--interval-padding": "100"
+      },
+      "why": "Copy-number tools refuse an -L that is padded, intersected or merged across abutting intervals; that refusal is CopyNumberArgumentValidationUtils' and measured on PreprocessIntervals and FilterIntervals, and here it would stop the rows with -L before the script."
+    },
+    {
+      "tools": [
+        "DetermineGermlineContigPloidy"
+      ],
+      "forbid": {
+        "--intervals": "/work/fixtures/gcnv/intervals.interval_list",
+        "--interval-exclusion-padding": "50"
+      },
+      "why": "Copy-number tools refuse an -L that is padded, intersected or merged across abutting intervals; that refusal is CopyNumberArgumentValidationUtils' and measured on PreprocessIntervals and FilterIntervals, and here it would stop the rows with -L before the script."
+    },
+    {
+      "tools": [
+        "DetermineGermlineContigPloidy"
+      ],
+      "forbid": {
+        "--intervals": "/work/fixtures/gcnv/intervals.interval_list",
+        "--interval-merging-rule": "ALL"
+      },
+      "why": "Copy-number tools refuse an -L that is padded, intersected or merged across abutting intervals; that refusal is CopyNumberArgumentValidationUtils' and measured on PreprocessIntervals and FilterIntervals, and here it would stop the rows with -L before the script."
+    },
+    {
+      "tools": [
+        "GermlineCNVCaller"
+      ],
+      "forbid": {
+        "--intervals": "/work/fixtures/gcnv/intervals.interval_list",
+        "--interval-set-rule": "INTERSECTION"
+      },
+      "why": "Copy-number tools refuse an -L that is padded, intersected or merged across abutting intervals; that refusal is CopyNumberArgumentValidationUtils' and measured on PreprocessIntervals and FilterIntervals, and here it would stop the rows with -L before the script."
+    },
+    {
+      "tools": [
+        "GermlineCNVCaller"
+      ],
+      "forbid": {
+        "--intervals": "/work/fixtures/gcnv/intervals.interval_list",
+        "--interval-padding": "100"
+      },
+      "why": "Copy-number tools refuse an -L that is padded, intersected or merged across abutting intervals; that refusal is CopyNumberArgumentValidationUtils' and measured on PreprocessIntervals and FilterIntervals, and here it would stop the rows with -L before the script."
+    },
+    {
+      "tools": [
+        "GermlineCNVCaller"
+      ],
+      "forbid": {
+        "--intervals": "/work/fixtures/gcnv/intervals.interval_list",
+        "--interval-exclusion-padding": "50"
+      },
+      "why": "Copy-number tools refuse an -L that is padded, intersected or merged across abutting intervals; that refusal is CopyNumberArgumentValidationUtils' and measured on PreprocessIntervals and FilterIntervals, and here it would stop the rows with -L before the script."
+    },
+    {
+      "tools": [
+        "GermlineCNVCaller"
+      ],
+      "forbid": {
+        "--intervals": "/work/fixtures/gcnv/intervals.interval_list",
+        "--interval-merging-rule": "ALL"
+      },
+      "why": "Copy-number tools refuse an -L that is padded, intersected or merged across abutting intervals; that refusal is CopyNumberArgumentValidationUtils' and measured on PreprocessIntervals and FilterIntervals, and here it would stop the rows with -L before the script."
+    },
+    {
+      "tools": [
+        "ReadsPipelineSpark"
+      ],
+      "forbid": {
+        "--dragen-378-concordance-mode": "true",
+        "--dragen-mode": "false"
+      },
+      "why": "Barclay's mutex fires on an argument being given, whatever its value: the two together are refused while the command line is parsed."
+    },
+    {
+      "tools": [
+        "ReadsPipelineSpark"
+      ],
+      "forbid": {
+        "--dragen-378-concordance-mode": "true",
+        "--dragen-mode": "true"
+      },
+      "why": "Barclay's mutex fires on an argument being given, whatever its value: the two together are refused while the command line is parsed."
+    },
+    {
+      "tools": [
+        "ReadsPipelineSpark"
+      ],
+      "forbid": {
+        "--flow-mode": "STANDARD",
+        "--dragen-378-concordance-mode": "true"
+      },
+      "why": "DRAGEN mode and flow mode are refused together, as in HaplotypeCaller."
+    },
+    {
+      "tools": [
+        "ReadsPipelineSpark"
+      ],
+      "forbid": {
+        "--flow-mode": "ADVANCED",
+        "--dragen-378-concordance-mode": "true"
+      },
+      "why": "DRAGEN mode and flow mode are refused together, as in HaplotypeCaller."
+    },
+    {
+      "tools": [
+        "ReadsPipelineSpark"
+      ],
+      "forbid": {
+        "--read-index": "/work/fixtures/mutect_pl.bai",
+        "--input": "/work/fixtures/mutect_t.bam"
+      },
+      "why": "Each BAM takes its own index; a foreign one would measure htsjdk reading it rather than the tool."
+    },
+    {
+      "tools": [
+        "ReadsPipelineSpark"
+      ],
+      "forbid": {
+        "--read-index": "/work/fixtures/mutect_t.bai",
+        "--input": "/work/fixtures/mutect_pl.bam"
+      },
+      "why": "Each BAM takes its own index; a foreign one would measure htsjdk reading it rather than the tool."
+    },
+    {
+      "tools": [
+        "ReadsPipelineSpark"
+      ],
+      "forbid": {
+        "--output-shard-tmp-dir": "/work/tmp/parts",
+        "--sharded-output": "false"
+      },
+      "why": "Barclay's mutex fires on an argument being given, whatever its value: the two together are refused while the command line is parsed."
+    },
+    {
+      "tools": [
         "MeanQualityByCycleSpark",
         "PileupSpark",
         "PrintReadsSpark",
@@ -22932,76 +23715,6 @@
         "--allow-extra-alleles": "true"
       },
       "why": "Barclay refuses --allow-extra-alleles beside --allow-new-stars when both are GIVEN."
-    },
-    {
-      "tools": [
-        "ReadsPipelineSpark"
-      ],
-      "forbid": {
-        "--dragen-378-concordance-mode": "true",
-        "--dragen-mode": "false"
-      },
-      "why": "Barclay's mutex fires on an argument being given, whatever its value: the two together are refused while the command line is parsed."
-    },
-    {
-      "tools": [
-        "ReadsPipelineSpark"
-      ],
-      "forbid": {
-        "--dragen-378-concordance-mode": "true",
-        "--dragen-mode": "true"
-      },
-      "why": "Barclay's mutex fires on an argument being given, whatever its value: the two together are refused while the command line is parsed."
-    },
-    {
-      "tools": [
-        "ReadsPipelineSpark"
-      ],
-      "forbid": {
-        "--flow-mode": "STANDARD",
-        "--dragen-378-concordance-mode": "true"
-      },
-      "why": "DRAGEN mode and flow mode are refused together, as in HaplotypeCaller."
-    },
-    {
-      "tools": [
-        "ReadsPipelineSpark"
-      ],
-      "forbid": {
-        "--flow-mode": "ADVANCED",
-        "--dragen-378-concordance-mode": "true"
-      },
-      "why": "DRAGEN mode and flow mode are refused together, as in HaplotypeCaller."
-    },
-    {
-      "tools": [
-        "ReadsPipelineSpark"
-      ],
-      "forbid": {
-        "--read-index": "/work/fixtures/mutect_pl.bai",
-        "--input": "/work/fixtures/mutect_t.bam"
-      },
-      "why": "Each BAM takes its own index; a foreign one would measure htsjdk reading it rather than the tool."
-    },
-    {
-      "tools": [
-        "ReadsPipelineSpark"
-      ],
-      "forbid": {
-        "--read-index": "/work/fixtures/mutect_t.bai",
-        "--input": "/work/fixtures/mutect_pl.bam"
-      },
-      "why": "Each BAM takes its own index; a foreign one would measure htsjdk reading it rather than the tool."
-    },
-    {
-      "tools": [
-        "ReadsPipelineSpark"
-      ],
-      "forbid": {
-        "--output-shard-tmp-dir": "/work/tmp/parts",
-        "--sharded-output": "false"
-      },
-      "why": "Barclay's mutex fires on an argument being given, whatever its value: the two together are refused while the command line is parsed."
     },
     {
       "tools": [
