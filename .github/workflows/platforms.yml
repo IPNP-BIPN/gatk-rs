@@ -211,6 +211,18 @@ jobs:
           done
           echo "GKL kernels checked on this host: $kernels" | tee -a "$OUT/gkl_pairhmm.txt"
 
+      - name: The JVM's own Math on this host, against StrictMath (the reference's x86/arm64 gap)
+        if: always()
+        run: |
+          # The runner image's Java 17, the major version GATK 4.7.0.0 runs on.
+          java_home="${JAVA_HOME_17_X64:-${JAVA_HOME_17_arm64:-$JAVA_HOME}}"
+          "$java_home/bin/java" tools/coverage/JavaMathProbe.java | tee "$OUT/java_math.json"
+          if [ "${{ matrix.oracle }}" = true ]; then
+            # And the reference's own JVM, in the pinned container.
+            docker run --rm --platform linux/amd64 -v "$PWD/tools/coverage:/harness:ro" gatk-rs-oracle:4.7.0.0 \
+              'java /harness/JavaMathProbe.java' | tee "$OUT/java_math.oracle.json"
+          fi
+
       - uses: actions/upload-artifact@v7
         if: always()
         with:
