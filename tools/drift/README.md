@@ -48,5 +48,31 @@ smoke test: the measurement is the x86 run in CI (docs/x86-validation.md).
 
 ## Measured
 
-See the pull request that added this tool for the first local run, and the workflow's job summary
-for every run after it.
+The first run was local, on 2026-12-08, on Apple silicon under emulation, so it is a smoke test.
+It used the upstream heads gatk `99963319154d`, htsjdk `c406c4705cfe` and picard `40c3e2b56197`.
+Since the pins, GATK has 13 commits, htsjdk 161 and Picard 3.
+
+- **GATK master with htsjdk and Picard at their pins**: 71 suites replayed (the ones the 13 GATK
+  commits touch: pileups, the locus iterator, read orientation, HaplotypeCaller, Mutect2), 60
+  reproduce 4.7.0.0. Ten diverge. An eleventh, `hc-pdhmm`, failed once and passed on two retries,
+  which is why a divergence is now confirmed before it is bisected.
+- **All three heads**: of the first 54 suites replayed, 35 fail. Every suite that opens a
+  reference FASTA stops on `NoSuchFieldError: REFERENCE_FASTA`: GATK's classes, compiled against
+  htsjdk 5.0.0, do not run on htsjdk master. The run was stopped there, because it costs about
+  three hours under emulation.
+- **4.7.0.0 rebuilt from source** with `-DversionOverride=4.7.0.0` reproduces all 8 suites
+  bisected below, so the source build stands in for the release zip.
+
+The 8 suites bisected, each to a single commit (`candidates: 1`):
+
+| upstream commit | suites it moves |
+|---|---|
+| gatk `6274dc38` Gentle refactoring of ActivityProfile code and new somatic ActivityProfile for Mutect2 | `hc-alleles`, `hc-debug-outputs`, `mutect2-end-to-end` |
+| gatk `aa9a8076` LearnReadOrientationModel loads tables for one ref context at a time | `collect-f1r2-counts`, `learn-read-orientation-model` |
+| gatk `8caefa10` Mutect2 WDL runs ModelSegments | `pileup-summary` (the dump no longer compiles: a `List<File>` became `List<Path>`) |
+| htsjdk `6a3fcd30` Migrate from java.io.File to java.nio.file.Path (6.0.0) | `referencecontext`, `hc-pdhmm` |
+
+The bisection built 17 states (one GATK build per GATK commit visited, one htsjdk build per htsjdk
+commit) in about 80 minutes. That is about what one night's report job costs for a new culprit.
+The dry-run report for these results would open the four issues above, plus one for the 38
+divergences this run did not bisect. The nightly job bisects all of them.
