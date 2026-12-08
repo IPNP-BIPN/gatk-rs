@@ -31,15 +31,12 @@
  },
  "rust": {
   "gatk-rs": {
-   "commit": "9d02c82638",
    "suites": 367
   },
   "picard-rs": {
-   "commit": "3a2921df16",
    "suites": 124
   },
   "htsjdk-rs": {
-   "commit": "a3c0cfa3fb",
    "suites": 103
   }
  },

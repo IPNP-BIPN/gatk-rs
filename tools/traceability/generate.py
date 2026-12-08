@@ -193,10 +193,9 @@ def build(args):
         tools_by_name.setdefault(fqn.rsplit(".", 1)[1], fqn)
 
     ports = collections.defaultdict(lambda: collections.defaultdict(lambda: {"kind": None, "n": 0}))
-    ambiguous, suites, refs, suite_totals = [], collections.defaultdict(set), {}, {}
+    ambiguous, suites, suite_totals = [], collections.defaultdict(set), {}
     for name, (checkout, own) in rust.items():
-        ref = args.ref
-        refs[name] = git(checkout, "rev-parse", "--short=10", ref).strip()
+        ref = args.ref if name == "gatk-rs" else args.sibling_ref
         paths = [
             p for p in git(checkout, "ls-tree", "-r", "--name-only", ref, "--", "crates").split()
             if p.endswith(".rs") and "/src/" in p
@@ -216,7 +215,8 @@ def build(args):
     out = {
         "generated_by": "tools/traceability/generate.py",
         "java": {p: {"tag": t} for p, (_, t) in clones.items()},
-        "rust": {r: {"commit": refs[r], "suites": suite_totals[r]} for r in rust},
+        # No commit is recorded: it would make every commit stale the map, mapping changed or not.
+        "rust": {r: {"suites": suite_totals[r]} for r in rust},
         "classes": {},
         "ambiguous": collections.Counter(),
     }
@@ -258,10 +258,6 @@ def markdown(data):
         "Rust sources' own citations (docs/COMMENTING.md) and the conformance manifests. Do not edit",
         "by hand; `--check` fails when this file is stale. The full map, with every module and suite,",
         "is `docs/traceability.json`.",
-        "",
-        "Rust commits read: "
-        + ", ".join(f"{r} `{v['commit']}`" for r, v in data["rust"].items())
-        + ".",
         "",
         "A class counts as **ported** when a Rust file cites it in a `//!` module doc or a `///` item",
         "doc. A citation in an inline `//` comment only is listed under `mentioned_in` in the JSON and",
@@ -319,7 +315,8 @@ def main(argv):
         ap.add_argument(f"--{p}", default=str((REPO / default).resolve()), help=f"{p} Java clone")
     for r, (default, _) in RUST.items():
         ap.add_argument(f"--{r}", default=str((REPO / default).resolve()), help=f"{r} checkout")
-    ap.add_argument("--ref", default="HEAD", help="ref read in every Rust checkout")
+    ap.add_argument("--ref", default="HEAD", help="ref read in this repository")
+    ap.add_argument("--sibling-ref", default="origin/main", help="ref read in picard-rs and htsjdk-rs")
     ap.add_argument("--check", action="store_true")
     args = ap.parse_args(argv)
     data = build(args)

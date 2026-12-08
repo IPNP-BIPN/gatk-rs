@@ -5,8 +5,6 @@ Rust sources' own citations (docs/COMMENTING.md) and the conformance manifests. 
 by hand; `--check` fails when this file is stale. The full map, with every module and suite,
 is `docs/traceability.json`.
 
-Rust commits read: gatk-rs `9d02c82638`, picard-rs `3a2921df16`, htsjdk-rs `a3c0cfa3fb`.
-
 A class counts as **ported** when a Rust file cites it in a `//!` module doc or a `///` item
 doc. A citation in an inline `//` comment only is listed under `mentioned_in` in the JSON and
 does not count. **Suites** are the conformance suites that run the class as a tool or whose
