@@ -1,0 +1,10 @@
+[package]
+name = "zbench"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+libz-sys = "=1.1.33"
+libz-rs-sys = "=0.6.8"
+[profile.release]
+debug = false
+[workspace]

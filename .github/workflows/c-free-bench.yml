@@ -1,0 +1,138 @@
+name: C-free bench (throwaway)
+
+# Benjamin's rule: a C dependency leaves only if its pure-Rust replacement is as fast. This branch
+# measures the three on Linux x86-64 (ubuntu-latest): allocators (mimalloc, System, talc,
+# rusty_alloc, numalloc, dlmalloc) on PrintReads and MarkDuplicates over NA12878 chr20; C zlib
+# against zlib-rs on BGZF blocks and GenomicsDB tiles; bwa-mem4's index of chr20 with the C libsais
+# against the pure-Rust one. Never merged: it runs on pushes to its own branch.
+
+on:
+  push:
+    branches: [claude/c-free-bench]
+  workflow_dispatch:
+
+jobs:
+  data:
+    name: chr20 data (speed-scale's, pinned by sha256)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - id: key
+        run: |
+          echo "key=scale-data-$(python3 -c "import json,hashlib;print(hashlib.sha256(json.dumps(json.load(open('tools/speed/scale.json'))['files'],sort_keys=True).encode()).hexdigest()[:16])")" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        with:
+          path: /tmp/scale-data
+          key: ${{ steps.key.outputs.key }}
+      - name: Derive the data and check every hash
+        run: python3 tools/speed/scale_data.py /tmp/scale-data
+      - name: Only what these benches read
+        run: |
+          mkdir -p /tmp/bench-data
+          for f in NA12878.chr20.bam NA12878.chr20.bam.bai chr20.fasta chr20.fasta.fai chr20.dict; do
+            ln /tmp/scale-data/$f /tmp/bench-data/$f
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bench-data
+          path: /tmp/bench-data
+          retention-days: 3
+          compression-level: 0
+
+  alloc:
+    name: Allocators, x86-64
+    needs: data
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: IPNP-BIPN/picard-rs
+          path: picard
+      - uses: actions/download-artifact@v8
+        with:
+          name: bench-data
+          path: /tmp/bench-data
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.0"
+      - name: One binary per allocator
+        run: |
+          python3 tools/speed/c-free/alloc_patch.py gatk .
+          python3 tools/speed/c-free/alloc_patch.py picard picard
+          mkdir -p /tmp/bins
+          for v in alloc-mi alloc-sys alloc-talc alloc-rusty alloc-numa alloc-dl; do
+            cargo build -q --release -p gatk-cli --features $v && cp target/release/gatk-rs /tmp/bins/gatk-rs.$v
+            (cd picard && cargo build -q --release -p picard-analysis --bin MarkDuplicates --features $v) && cp picard/target/release/MarkDuplicates /tmp/bins/MarkDuplicates.$v
+          done
+          ls -la /tmp/bins
+      - name: Interleaved, first round discarded, best of five
+        run: |
+          lscpu | grep -E "Model name|^CPU\(s\)"
+          python3 tools/speed/c-free/alloc_bench.py --bins /tmp/bins --data /tmp/bench-data --out /tmp/alloc.tsv | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: alloc-raw
+          path: /tmp/alloc.tsv
+
+  zlib:
+    name: C zlib against zlib-rs, x86-64
+    needs: data
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: bench-data
+          path: /tmp/bench-data
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.0"
+      - name: Bench
+        run: |
+          python3 tools/speed/c-free/extract_tiles.py crates/gatk-tools/tests/data/genomicsdb_import.txt.gz /tmp/tiles
+          cd tools/speed/c-free/zbench && cargo build -q --release
+          ldd target/release/zbench | grep -i libz || echo "C zlib linked statically"
+          lscpu | grep -E "Model name"
+          ./target/release/zbench /tmp/bench-data/NA12878.chr20.bam /tmp/tiles | tee -a "$GITHUB_STEP_SUMMARY"
+
+  libsais:
+    name: bwa-mem4 index of chr20, C libsais against pure Rust, x86-64
+    needs: data
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: IPNP-BIPN/bwa-mem4
+          ref: claude/pure-rust-sais
+      - uses: actions/download-artifact@v8
+        with:
+          name: bench-data
+          path: /tmp/bench-data
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.96.1"
+      - name: Two binaries
+        run: |
+          cargo build -q --release -p bwa-mem4 && cp target/release/bwa-mem4 /tmp/bwa-c
+          cargo build -q --release -p bwa-mem4 --no-default-features --features mimalloc && cp target/release/bwa-mem4 /tmp/bwa-rust
+          cargo tree -q -p bwa-mem4 --no-default-features --features mimalloc -e normal | grep -E "libsais" || true
+      - name: Index chr20, interleaved, first round discarded
+        run: |
+          sudo apt-get install -y -qq time >/dev/null
+          lscpu | grep -E "Model name|^CPU\(s\)"
+          mkdir -p /tmp/idx
+          for r in 0 1 2 3 4 5; do for v in c rust; do
+            cp /tmp/bench-data/chr20.fasta /tmp/idx/$v.fa
+            /usr/bin/time -f "$r\t$v\t%e\t%U\t%S\t%M" -a -o /tmp/idx.tsv /tmp/bwa-$v index /tmp/idx/$v.fa > /dev/null 2>&1
+          done; done
+          cat /tmp/idx.tsv
+          for f in bwt.2bit.64 0123 amb ann pac; do cmp /tmp/idx/c.fa.$f /tmp/idx/rust.fa.$f && echo "$f identical"; done || true
+          python3 -c "
+          rows=[l.split('\t') for l in open('/tmp/idx.tsv') if l.strip()]
+          for v in ('c','rust'):
+              k=[r for r in rows if r[1]==v and r[0]!='0']; b=min(k,key=lambda r:float(r[2]))
+              print(f'index chr20 {v}: best wall {b[2]} s, user {b[3]} s, peak RSS {int(b[5])//1024} MB, wall range {min(float(r[2]) for r in k)}-{max(float(r[2]) for r in k)}')
+          " | tee -a "$GITHUB_STEP_SUMMARY"
