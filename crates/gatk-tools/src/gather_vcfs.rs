@@ -53,6 +53,17 @@ pub struct Arguments {
     pub inputs_are_block_compressed: bool,
 }
 
+impl Arguments {
+    /// Whether the gather copies blocks: BLOCK, or AUTOMATIC with every input and the output
+    /// block compressed, which is `canBlockCopy`.
+    pub fn copies_blocks(&self) -> bool {
+        self.gather_type == GatherType::Block
+            || (self.gather_type == GatherType::Automatic
+                && self.inputs_are_block_compressed
+                && self.output_is_block_compressed)
+    }
+}
+
 impl Default for Arguments {
     fn default() -> Arguments {
         Arguments {
@@ -179,6 +190,12 @@ pub fn gather(shards: &[Shard], arguments: &Arguments) -> Result<Vec<(usize, usi
         .is_some_and(|first| first.dictionary.is_empty())
     {
         return Err(GatherError::NoDictionary);
+    }
+
+    // A block copy writes no record of its own, so the writer's check on the last record written
+    // is never made: "Will not be able to validate position non-overlap of files."
+    if arguments.copies_blocks() {
+        return Ok(Vec::new());
     }
 
     let mut written: Vec<(usize, usize)> = Vec::new();
