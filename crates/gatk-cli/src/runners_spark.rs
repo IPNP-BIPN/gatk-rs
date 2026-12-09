@@ -17,6 +17,7 @@
 //! * one input only, for the tools that do not merge, and `--read-index` names nothing: Disq finds
 //!   the index beside the BAM itself.
 use super::*;
+use gatk_engine::bgzf::WriterExt as _;
 use gatk_tools::{sv_breakpoints, sv_evidence};
 
 /// [`reference_dictionary`] for a Spark tool, whose `ReferenceFileSparkSource` refuses a missing
@@ -645,9 +646,9 @@ pub(super) fn write_spark_vcf(
             .map_err(|error| failed(error.to_string()))?;
         return Ok(None);
     }
-    let (level, deflater) = output_compression(parser);
+    let (level, _) = output_compression(parser);
     let part = |text: &str| -> Result<Vec<u8>, Thrown> {
-        let mut stream = htsjdk_bgzf::BgzfWriter::with_deflater(Vec::new(), level, deflater);
+        let mut stream = gatk_engine::bgzf::writer(Vec::new(), level);
         std::io::Write::write_all(&mut stream, text.as_bytes())
             .map_err(|error| failed(error.to_string()))?;
         stream
@@ -656,22 +657,16 @@ pub(super) fn write_spark_vcf(
     };
     let mut bytes = part(header_text)?;
     bytes.extend_from_slice(&part(records_text)?);
-    bytes.extend_from_slice(&htsjdk_bgzf::EMPTY_GZIP_BLOCK);
+    bytes.extend_from_slice(&gatk_engine::bgzf::EOF_BLOCK);
     std::fs::write(output, &bytes).map_err(|error| failed(error.to_string()))?;
 
     if flag(parser, "create-output-variant-index") {
         // Disq finalizes the index at the position the records end, BEFORE the terminator it
         // appends, where `IndexFeatureFile` reads the whole file and ends the last chunk after it.
         let source = index_feature_file::Source::new(output);
-        let records_end = bytes.len() - htsjdk_bgzf::EMPTY_GZIP_BLOCK.len();
-        let index = index_feature_file::build_tabix(
-            &bytes[..records_end],
-            &source,
-            output,
-            deflater,
-            level,
-        )
-        .map_err(|refusal| Thrown::user(refusal.message()))?;
+        let records_end = bytes.len() - gatk_engine::bgzf::EOF_BLOCK.len();
+        let index = index_feature_file::build_tabix(&bytes[..records_end], &source, output, level)
+            .map_err(|refusal| Thrown::user(refusal.message()))?;
         let name = format!("{output}.tbi");
         std::fs::write(&name, index).map_err(|error| failed(error.to_string()))?;
     }
@@ -2508,15 +2503,7 @@ pub fn pathseq_score_spark(parser: &Parser) -> Outcome {
                 }
             }
         }
-        let unpaired = scored.reads.len() - scored.paired;
-        write_pathseq_bam(
-            parser,
-            &header,
-            &scored.reads,
-            &output,
-            reducers,
-            &[scored.paired, unpaired],
-        )?;
+        write_pathseq_bam(parser, &header, &scored.reads, &output, reducers)?;
     }
     Ok(None)
 }
@@ -2538,7 +2525,6 @@ fn write_pathseq_bam(
     reads: &[BamRecord],
     output: &str,
     reducers: usize,
-    input_partitions: &[usize],
 ) -> Result<(), Thrown> {
     let sort_order = header.attributes.get("SO").map(str::to_string);
     let compare: Option<fn(&BamRecord, &BamRecord) -> std::cmp::Ordering> =
@@ -2548,7 +2534,7 @@ fn write_pathseq_bam(
             _ => None,
         };
     let partitions = match compare {
-        Some(compare) => range_partitions(reads, reducers, input_partitions, compare)?,
+        Some(compare) => range_partitions(reads, reducers, compare),
         None => vec![reads.to_vec()],
     };
     write_spark_indexed(
@@ -2776,7 +2762,7 @@ pub fn pathseq_pipeline_spark(parser: &Parser) -> Outcome {
         let reducers = (total / per_output).max(1);
         // The header went through a broadcast, and Kryo gives it a group order.
         let (microbe, _) = disq_header(&microbe);
-        write_pathseq_bam(parser, &microbe, &reads, &output, reducers, &[reads.len()])?;
+        write_pathseq_bam(parser, &microbe, &reads, &output, reducers)?;
     }
     Ok(None)
 }
@@ -3452,14 +3438,7 @@ pub fn pathseq_bwa_spark(parser: &Parser) -> Outcome {
         pathseq_used_sequences(&mut header, &mut aligned, 1);
         let output = argument(parser, output).ok_or_else(null_pathseq_output)?;
         let reducers = pathseq_reducers(parser, &path);
-        write_pathseq_bam(
-            parser,
-            &header,
-            &aligned,
-            &output,
-            reducers,
-            &[aligned.len()],
-        )?;
+        write_pathseq_bam(parser, &header, &aligned, &output, reducers)?;
     }
     if !loaded {
         return Err(bad_input(
@@ -5165,7 +5144,7 @@ fn write_spark_indexed(
         htsjdk_bam::writer::BamWriter::with_compression(Vec::new(), header, level, deflater)
             .and_then(|writer| writer.finish())
             .map_err(|error| failed(output, error.to_string()))?;
-    header_part.truncate(header_part.len() - htsjdk_bgzf::EMPTY_GZIP_BLOCK.len());
+    header_part.truncate(header_part.len() - gatk_engine::bgzf::EOF_BLOCK.len());
 
     // Each partition's records, whose offsets the splitting index records relative to the whole
     // file. `SBIIndexMerger` keeps every part's own offsets, counted from that part's first
@@ -5176,7 +5155,7 @@ fn write_spark_indexed(
     let mut encoded = Vec::new();
     for partition in partitions {
         let shift = (bam.len() as u64) << 16;
-        let mut stream = htsjdk_bgzf::BgzfWriter::with_deflater(Vec::new(), level, deflater);
+        let mut stream = gatk_engine::bgzf::writer(Vec::new(), level);
         for (index, record) in partition.iter().enumerate() {
             encoded.clear();
             record
@@ -5197,7 +5176,7 @@ fn write_spark_indexed(
         bam.extend_from_slice(&part);
     }
     let terminator_offset = (bam.len() as u64) << 16;
-    bam.extend_from_slice(&htsjdk_bgzf::EMPTY_GZIP_BLOCK);
+    bam.extend_from_slice(&gatk_engine::bgzf::EOF_BLOCK);
     std::fs::write(output, &bam).map_err(|error| failed(output, error.to_string()))?;
 
     if write_bai && sort_order == Some("coordinate") {
@@ -5323,19 +5302,18 @@ fn sorted_partitions(
             .sum();
         reducers = 1 + (size / (10 * 1024 * 1024)) as usize;
     }
-    range_partitions(records, reducers, &[records.len()], compare)
+    Ok(range_partitions(records, reducers, compare))
 }
 
-/// The sort itself: `reducers` partitions over input partitions of the sizes given.
+/// The sort itself, into `reducers` partitions.
 fn range_partitions(
     records: &[BamRecord],
     reducers: usize,
-    input_partitions: &[usize],
     compare: fn(&BamRecord, &BamRecord) -> std::cmp::Ordering,
-) -> Result<Vec<Vec<BamRecord>>, Thrown> {
+) -> Vec<Vec<BamRecord>> {
     let mut sorted = records.to_vec();
     sorted.sort_by(compare);
-    let bounds = range_bounds(&sorted, reducers, input_partitions, compare)?;
+    let bounds = range_bounds(&sorted, reducers, compare);
     let mut partitions: Vec<Vec<BamRecord>> = vec![Vec::new(); bounds.len() + 1];
     for record in sorted {
         // `getPartition`: the first bound the key is not greater than.
@@ -5345,34 +5323,24 @@ fn range_partitions(
             .unwrap_or(bounds.len());
         partitions[partition].push(record);
     }
-    Ok(partitions)
+    partitions
 }
 
-/// `RangePartitioner`'s bounds, the sketch taking every key: weight one each, then
+/// `RangePartitioner`'s bounds as the sketch takes every key: weight one each, then
 /// `determineBounds(candidates, min(partitions, candidates))`.
 ///
-/// shortcut: input partitions each holding at most `sampleSizePerPartition` keys, where the sketch
-/// is the whole partition; more is a reservoir sample the port does not draw, and is refused by name.
+/// Past `sampleSizePerPartition` keys an input partition, Spark draws a reservoir sample instead,
+/// and its bounds differ. They are not reproduced, by decision: the bounds only decide where one
+/// part's BGZF stream ends and the next begins, so they change the compressed bytes and the `.bai`
+/// and `.sbi` offsets into them, never the decompressed reads. Splitting by count keeps the output
+/// a function of the reads alone, whatever the threads or the hardware.
 fn range_bounds(
     sorted: &[BamRecord],
     partitions: usize,
-    input_partitions: &[usize],
     compare: fn(&BamRecord, &BamRecord) -> std::cmp::Ordering,
-) -> Result<Vec<BamRecord>, Thrown> {
+) -> Vec<BamRecord> {
     if partitions <= 1 || sorted.is_empty() {
-        return Ok(Vec::new());
-    }
-    let sample_size = (20.0 * partitions as f64).min(1e6);
-    let per_partition = (3.0 * sample_size / input_partitions.len() as f64).ceil() as usize;
-    if input_partitions.iter().any(|size| *size > per_partition) {
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            format!(
-                "Sorting {} reads into {partitions} partitions samples them, which this port does \
-                 not reproduce yet. This message is the port's own and not GATK's.",
-                sorted.len()
-            ),
-        ));
+        return Vec::new();
     }
     let partitions = partitions.min(sorted.len());
     let step = sorted.len() as f64 / partitions as f64;
@@ -5393,7 +5361,7 @@ fn range_bounds(
             target += step;
         }
     }
-    Ok(bounds)
+    bounds
 }
 
 /// `-O`, written with `print`: the text and no newline after it.
