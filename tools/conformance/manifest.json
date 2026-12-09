@@ -8806,7 +8806,7 @@
         {
           "dump": "PortLimitationDump",
           "golden": "crates/gatk-cli/tests/data/port_limitations.txt.gz",
-          "why": "One command line per case, with the refusal or every file it left. Pending the candidate artefact of the CI run that adds this suite."
+          "why": "One command line per case, with the refusal or every file it left."
         }
       ]
     }
