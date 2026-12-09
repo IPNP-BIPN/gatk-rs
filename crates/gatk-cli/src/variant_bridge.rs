@@ -176,6 +176,15 @@ pub fn to_engine_for(vc: &VariantContext, jexl: bool) -> Bridged {
         } else {
             Vec::new()
         },
+        // Only `vc.getGenotype("S")` in an expression reads them, beside `genotype_fields`.
+        samples: if jexl {
+            vc.genotypes
+                .iter()
+                .map(|genotype| genotype.sample_name.clone())
+                .collect()
+        } else {
+            Vec::new()
+        },
     };
     Bridged {
         record: Record {
