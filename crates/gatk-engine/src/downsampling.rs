@@ -203,19 +203,6 @@ pub fn positional_downsample_refs<'a>(
     out
 }
 
-/// Where each of `kept`, which are elements of `reads`, sits in `reads`.
-pub fn indices_in<T>(reads: &[T], kept: &[&T]) -> Vec<usize> {
-    let base = reads.as_ptr() as usize;
-    let size = std::mem::size_of::<T>().max(1);
-    kept.iter()
-        .map(|read| {
-            let index = (*read as *const T as usize - base) / size;
-            debug_assert!(std::ptr::eq(&reads[index], *read));
-            index
-        })
-        .collect()
-}
-
 /// `MutectDownsampler` over a coordinate-sorted stream, run to exhaustion.
 ///
 /// Reads are grouped in strides of `stride` bases from the first read of each; a stride holding
