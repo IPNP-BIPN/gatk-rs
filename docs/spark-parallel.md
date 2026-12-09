@@ -119,8 +119,9 @@ RDD `rdd.map(_._1)` that the partitioner builds, so it counts the RDDs the tool 
 The reference logs it, plus one, as the `MapPartitionsRDD` of the `sortByKey` result stage.
 
 `spark_range_partitioner.rs` ports the sketch and `determineBounds`. The port knows `shift` where it
-was measured in the image, and there it samples; elsewhere it refuses by name when the sample would be
-drawn, as it did before for every tool.
+was measured in the image, and there it samples; elsewhere, where the sample would be drawn, it splits
+the sorted reads by count. Those bounds change only where one part's BGZF stream ends, so the
+compressed bytes and the `.bai` and `.sbi` offsets, never the decompressed reads.
 
 | Tool | The sort | `shift` | Measured stable over |
 | --- | --- | --- | --- |
@@ -135,7 +136,7 @@ records and write the same decompressed bytes. The compressed bytes there differ
 zlib. The `sort-sam-sampled*`, `apply-bqsr-sampled` and `bqsr-pipeline-sampled` runs of `spark-walkers`
 hold this against the x86-64 oracle.
 
-Still refused: an imbalanced input partition (`fraction * n > sampleSizePerPartition`, which Spark
+Split by count instead: an imbalanced input partition (`fraction * n > sampleSizePerPartition`, which Spark
 samples again with a `BernoulliSampler`), and the sorts of `MarkDuplicatesSpark`,
 `BwaAndMarkDuplicatesPipelineSpark`, `ReadsPipelineSpark`, `RevertSamSpark --sanitize`,
 `CompareDuplicatesSpark`, the aligners and PathSeq, whose `shift` and input partitions are not
@@ -143,11 +144,10 @@ measured.
 
 ## The gaps left in `runners_spark.rs`
 
-13 `PORT_LIMITATION` refusals: cluster masters, CRAM input, `PileupSpark --metadata`, an evidence
+12 `PORT_LIMITATION` refusals: cluster masters, CRAM input, `PileupSpark --metadata`, an evidence
 limit and an input larger than one partition in the SV tools, `ParallelCopyGCSDirectoryIntoHDFSSpark`,
 a short `TableFeature` row, an invalid read attribute, an unknown read group in an output map, Disq's
-CRAM writer, R for `--chart` and for `--produce-plot`, and a sampled sort where `shift` is not
-measured (above).
+CRAM writer, and R for `--chart` and for `--produce-plot`.
 
 3 `shortcut` comments: the Tribble index bin of 8000, the lost executor's message, and the whole-file
 index where Disq merges parts.
