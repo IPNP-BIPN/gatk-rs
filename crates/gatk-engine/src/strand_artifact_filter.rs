@@ -301,13 +301,13 @@ pub fn learn_parameters(e_steps: &[EStep]) -> LearnedParameters {
         .collect();
 
     let total_artifacts = double_stream_sum(
-        &potential_artifacts
+        potential_artifacts
             .iter()
             .map(|step| step.artifact_probability())
             .collect::<Vec<f64>>(),
     );
     let total_non_artifacts = double_stream_sum(
-        &e_steps
+        e_steps
             .iter()
             .map(|step| 1.0 - step.artifact_probability())
             .collect::<Vec<f64>>(),
@@ -316,7 +316,7 @@ pub fn learn_parameters(e_steps: &[EStep]) -> LearnedParameters {
         / (total_artifacts + ARTIFACT_PSEUDOCOUNT + total_non_artifacts + NON_ARTIFACT_PSEUDOCOUNT);
 
     let artifact_alt_count = double_stream_sum(
-        &potential_artifacts
+        potential_artifacts
             .iter()
             .map(|step| {
                 step.forward_artifact_responsibility * f64::from(step.forward_alt_count)
@@ -325,7 +325,7 @@ pub fn learn_parameters(e_steps: &[EStep]) -> LearnedParameters {
             .collect::<Vec<f64>>(),
     );
     let artifact_depth = double_stream_sum(
-        &potential_artifacts
+        potential_artifacts
             .iter()
             .map(|step| {
                 step.forward_artifact_responsibility * f64::from(step.forward_count)
@@ -339,7 +339,7 @@ pub fn learn_parameters(e_steps: &[EStep]) -> LearnedParameters {
     let objective = |alpha: f64| {
         let beta = (1.0 / artifact_beta_mean - 1.0) * alpha;
         double_stream_sum(
-            &potential_artifacts
+            potential_artifacts
                 .iter()
                 .map(|step| {
                     step.forward_artifact_responsibility
