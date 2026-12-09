@@ -105,7 +105,7 @@ fn run_limited(arguments: &str, paths: &[&std::path::Path]) -> std::process::Out
     std::process::Command::new("sh")
         .arg("-c")
         .arg(format!("ulimit -v {LIMIT_KIB} && exec \"$0\" {arguments}"))
-        .arg(env!("CARGO_BIN_EXE_gatk"))
+        .arg(env!("CARGO_BIN_EXE_gatk-rs"))
         .args(paths)
         // Each glibc arena reserves 64 MiB of address space and a thread pool makes one per
         // thread, which is address space and not memory.
@@ -154,7 +154,7 @@ fn sort_sam_spark_spills_a_bam_larger_than_its_address_space() {
     write_bam(&bam, SORTED_FILE_BYTES);
     assert!(std::fs::metadata(&bam).expect("the file").len() > 2 * (LIMIT_KIB << 10));
 
-    // One reducer: more would sample the keys, which the port refuses. The sorted file goes to
+    // One reducer, so one part and no sketch of the keys. The sorted file goes to
     // the null device, where it is written in place, so the disk holds only the input and the runs;
     // no `.sbi`, which would be written beside it.
     let output = run_limited(

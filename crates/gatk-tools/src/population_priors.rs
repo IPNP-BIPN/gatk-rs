@@ -122,6 +122,12 @@ pub fn chromosome_counts(vc: &mut VariantContext) {
     let allele_number: i32 = called()
         .map(|g| g.alleles.iter().filter(|a| !a.is_no_call()).count() as i32)
         .sum();
+    // Everyone a no-call: the stale counts are removed rather than recomputed.
+    if allele_number == 0 {
+        vc.attributes
+            .retain(|(name, _)| name != "AC" && name != "AF" && name != "AN");
+        return;
+    }
     let mut counts = Vec::new();
     let mut frequencies = Vec::new();
     for allele in &vc.alleles[1..] {

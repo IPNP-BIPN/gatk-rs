@@ -71,7 +71,7 @@ fn reads(text: &str) -> Vec<BamRecord> {
         .expect("the pooled bam")[1]
         .to_string();
     let bytes = corpus::decode_base64(&encoded);
-    let decompressed = htsjdk_bgzf::read::decompress_all(&bytes).expect("the fixture is BGZF");
+    let decompressed = gatk_engine::bgzf::decompress_all(&bytes).expect("the fixture is BGZF");
     let reader = htsjdk_bam::reader::BamReader::new(&decompressed).expect("the fixture opens");
     reader.map(|record| record.expect("a record")).collect()
 }
