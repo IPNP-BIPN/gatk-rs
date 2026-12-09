@@ -6137,8 +6137,13 @@ fn left_align_and_trim_streamed(parser: &Parser) -> Option<()> {
     let keep = variant_output_filter(parser, start.intervals.as_deref()).ok()?;
 
     let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&header);
-    let mut writer = VariantStreamWriter::create(parser, &output, &header.write()).ok()?;
-    writer.index_dictionary = driving_index_dictionary(&file.header);
+    let mut writer = VariantStreamWriter::create(
+        parser,
+        &output,
+        &header.write(),
+        driving_index_dictionary(&file.header),
+    )
+    .ok()?;
     let mut aligner = LeftAligner::new(&arguments, keep_original_counts);
     let records = crate::vcf_stream::Records::new(
         crate::vcf_stream::Body::Stream(lines),
@@ -19414,7 +19419,7 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
             htsjdk_vcf::encoder::MissingFields::Refuse
         };
         let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&header).with_missing_fields(missing);
-        let mut writer = VariantStreamWriter::create(parser, &output, &header.write())?;
+        let mut writer = VariantStreamWriter::create(parser, &output, &header.write(), None)?;
         // A plain reference block line is an inert block, which calls nothing: it is not decoded,
         // and a workspace query does not write it at all.
         let samples = file.header.samples.len();
@@ -19710,7 +19715,7 @@ fn remove_nearby_indels_streamed(
     let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&header);
     // shortcut: an output that cannot be created is refused before the records' own refusals,
     // where the whole-text path wrote last; read them first if such a run is ever compared.
-    let mut writer = match VariantStreamWriter::create(parser, &output, &header.write()) {
+    let mut writer = match VariantStreamWriter::create(parser, &output, &header.write(), None) {
         Ok(writer) => writer,
         Err(thrown) => return Err(settle(&mut records, thrown)),
     };
@@ -20183,7 +20188,7 @@ fn update_vcf_sequence_dictionary_streamed(
     let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&header);
     // shortcut: an output that cannot be created is refused before the records' own refusals,
     // where the whole-text path wrote last; read them first if such a run is ever compared.
-    let mut writer = match VariantStreamWriter::create(parser, &output, &header.write()) {
+    let mut writer = match VariantStreamWriter::create(parser, &output, &header.write(), None) {
         Ok(writer) => writer,
         Err(thrown) => return Err(settle(&mut records, thrown)),
     };
@@ -20432,8 +20437,7 @@ pub fn select_variants(parser: &Parser) -> Outcome {
     // write a VCF: the traversal reached the record and the writer decides whether it lands.
     let keep = variant_output_filter(parser, intervals.as_deref())?;
     let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&header);
-    let mut writer = VariantStreamWriter::create(parser, &output, &header.write())?;
-    writer.index_dictionary = driving;
+    let mut writer = VariantStreamWriter::create(parser, &output, &header.write(), driving)?;
     let mut emit = |mut vc: htsjdk_vcf::variant::VariantContext| -> Result<(), Thrown> {
         if !keep(&vc) {
             return Ok(());
@@ -21356,14 +21360,21 @@ impl TabixStream {
 }
 
 impl VariantStreamWriter {
-    fn create(parser: &Parser, output: &str, header: &str) -> Result<Self, Thrown> {
-        Self::create_as(
+    fn create(
+        parser: &Parser,
+        output: &str,
+        header: &str,
+        index_dictionary: Option<Vec<(String, i32)>>,
+    ) -> Result<Self, Thrown> {
+        let mut writer = Self::create_as(
             parser,
             output,
             header,
             flag(parser, "create-output-variant-index"),
             flag(parser, "create-output-variant-md5"),
-        )
+        )?;
+        writer.index_dictionary = index_dictionary;
+        Ok(writer)
     }
 
     /// [`create`](Self::create) with the index and the digest asked for by the caller, as a Picard
