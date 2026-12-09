@@ -1,7 +1,12 @@
-//! The CUDA host side of [`super`], on Linux: compiles `kernels.cu` (generated from
-//! `kernels.metal`, so the device arithmetic is the Metal backend's line for line) with NVRTC, once
-//! per process, packs the inputs and reads the bits back. The driver and NVRTC are loaded at run
-//! time, so a host without them answers `None` and the CPU path runs.
+//! The CUDA host side of [`super`], on Linux: loads `kernels.ptx` once per process, packs the
+//! inputs and reads the bits back. The driver is loaded at run time, so a host without one
+//! answers `None` and the CPU path runs.
+//!
+//! `kernels.ptx` is `crates/gatk-gpu-kernels` compiled for NVIDIA devices by Rust-CUDA
+//! (`tools/gpu/build_ptx.sh`), so the device runs the Rust the host tests hold to the CPU path
+//! through `kernels_on_host`, not a second transcription. It is compiled ahead of time and
+//! versioned: nothing is compiled on the user's machine, and CI refuses a PTX that is not what
+//! the source gives.
 
 use std::io::Write;
 use std::sync::{Arc, OnceLock};
@@ -10,13 +15,11 @@ use cudarc::driver::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, DeviceRepr, LaunchConfig, PushKernelArg,
     ValidAsZeroBits,
 };
-use cudarc::nvrtc::{compile_ptx_with_opts, CompileOptions};
+use cudarc::nvrtc::Ptx;
 
-use super::{ConvShape, ReadInputs};
+use super::ConvShape;
 
-const SOURCE: &str = include_str!("kernels.cu");
-/// The scratch one launch may hold. A batch past it is split rather than refused.
-const SCRATCH_BYTES: usize = 256 << 20;
+const PTX: &str = include_str!("kernels.ptx");
 /// Threads per block: each thread holds a whole software binary64, so fewer than the maximum.
 const BLOCK: u32 = 128;
 
@@ -24,7 +27,6 @@ struct Context {
     context: Arc<CudaContext>,
     stream: Arc<CudaStream>,
     f64_ops: CudaFunction,
-    pair_hmm: CudaFunction,
     f32_ops: CudaFunction,
     conv2d_fused: CudaFunction,
 }
@@ -33,20 +35,15 @@ static CONTEXT: OnceLock<Option<Context>> = OnceLock::new();
 
 fn build() -> Option<Context> {
     let context = CudaContext::new(0).ok()?;
-    // No contraction and no fast math. The kernels hold no floating point for either to touch,
-    // and tools/audit/gpu_kernels.py keeps both facts true.
-    let options = CompileOptions {
-        fmad: Some(false),
-        use_fast_math: Some(false),
-        ..Default::default()
-    };
-    let ptx = compile_ptx_with_opts(SOURCE, options)
-        .map_err(|e| writeln!(std::io::stderr(), "kernels.cu does not compile: {e:?}"))
+    // Already PTX, so the driver only assembles it for this device: no compiler option is left to
+    // set here. tools/audit/gpu_kernels.py holds the PTX to "no floating-point instruction" and
+    // the build that produced it to "no contraction, no fast math".
+    let module = context
+        .load_module(Ptx::from_src(PTX))
+        .map_err(|e| writeln!(std::io::stderr(), "kernels.ptx does not load: {e:?}"))
         .ok()?;
-    let module = context.load_module(ptx).ok()?;
     Some(Context {
         f64_ops: module.load_function("f64_ops").ok()?,
-        pair_hmm: module.load_function("pair_hmm").ok()?,
         f32_ops: module.load_function("f32_ops").ok()?,
         conv2d_fused: module.load_function("conv2d_fused").ok()?,
         stream: context.default_stream(),
@@ -57,7 +54,7 @@ fn build() -> Option<Context> {
 fn with_context<T>(
     run: impl FnOnce(&Context) -> Result<T, cudarc::driver::DriverError>,
 ) -> Option<T> {
-    // cudarc panics when it cannot load libcuda or libnvrtc; that host has no device path.
+    // cudarc panics when it cannot load libcuda; that host has no device path.
     let context = CONTEXT.get_or_init(|| std::panic::catch_unwind(build).ok().flatten());
     let result = run(context.as_ref()?);
     // A failed launch would leave the output as allocated, zeros, which would read back as
@@ -131,45 +128,6 @@ pub fn f64_ops(operation: u32, a: &[u64], b: &[u64]) -> Option<Vec<u64>> {
             unsafe { launch.launch(grid(n)) }?;
         }
         read_back(c, &out, n)
-    })
-}
-
-pub fn pair_hmm_log10(haplotypes: &[Vec<u8>], reads: &[ReadInputs]) -> Option<Vec<f64>> {
-    let p = super::PairHmmBatch::pack(haplotypes, reads);
-    let per_dispatch = (SCRATCH_BYTES / 8 / p.stride).max(1);
-    let flat = |spans: &[[u32; 2]]| spans.iter().flatten().copied().collect::<Vec<u32>>();
-    with_context(|c| {
-        let read_bases = upload(c, &p.read_bases)?;
-        let read_spans = upload(c, &flat(&p.read_spans))?;
-        let read_rows = upload(c, &p.read_rows)?;
-        let haplotype_bases = upload(c, &p.haplotype_bases)?;
-        let haplotype_spans = upload(c, &flat(&p.haplotype_spans))?;
-        let haplotype_initial = upload(c, &p.haplotype_initial)?;
-        let mut totals = Vec::with_capacity(p.jobs.len());
-        for chunk in p.jobs.chunks(per_dispatch) {
-            let jobs = upload(c, &flat(chunk))?;
-            let mut scratch = zeros::<u64>(c, chunk.len() * p.stride)?;
-            let mut out = zeros::<u64>(c, chunk.len())?;
-            let (count, stride) = (chunk.len() as u32, p.stride as u32);
-            let mut launch = c.stream.launch_builder(&c.pair_hmm);
-            launch
-                .arg(&read_bases)
-                .arg(&read_spans)
-                .arg(&read_rows)
-                .arg(&haplotype_bases)
-                .arg(&haplotype_spans)
-                .arg(&haplotype_initial)
-                .arg(&jobs)
-                .arg(&mut scratch)
-                .arg(&mut out)
-                .arg(&count)
-                .arg(&stride);
-            // SAFETY: the arguments are the kernel's, in order; `uint2` and `PairJob` are pairs
-            // of `u32`, which is how the spans and jobs are flattened.
-            unsafe { launch.launch(grid(chunk.len())) }?;
-            totals.extend(read_back(c, &out, chunk.len())?);
-        }
-        Ok(super::PairHmmBatch::log10(totals))
     })
 }
 
