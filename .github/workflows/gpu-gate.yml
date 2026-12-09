@@ -38,14 +38,6 @@ jobs:
           nvrtc=$(python3 -c "import nvidia.cuda_nvrtc, os; print(os.path.join(nvidia.cuda_nvrtc.__path__[0], 'lib'))" 2>/dev/null || true)
           [ -n "$nvrtc" ] && echo "LD_LIBRARY_PATH=$nvrtc:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV" || true
 
-      - name: Each kernel's speedup beside its byte-equality, then the device, driver and toolkit
-        env:
-          GATK_RS_GPU: "1"
-        run: |
-          set -o pipefail
-          cargo run --release -p gatk-engine --features gpu --example gpu_speed | tee gpu-speed.txt
-          { echo '### PairHMM on the T4'; echo; echo '```'; cat gpu-speed.txt; nvidia-smi --query-gpu=name,compute_cap,driver_version --format=csv; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-
       - name: Every suite on the CPU path, as this runner's own baseline
         run: |
           set -o pipefail

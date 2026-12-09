@@ -28,8 +28,10 @@
 //! `waitingReadGroups` is a `PriorityQueue`, whose poll order for **equal** elements is decided by
 //! the shape of its binary heap rather than by anything in the comparator. The class's own comment
 //! says it does not guarantee coordinate order, so a port that used a stable sort would produce a
-//! different, equally valid file, and no golden could hold. [`JavaPriorityQueue`] is therefore the
-//! reference's `siftUp`/`siftDown` transcribed, so the two poll the same reads in the same order.
+//! different, equally valid file, and no golden could hold. The queue is therefore the shared
+//! [`PriorityQueue`], whose tie rules are recorded in
+//! `docs/jdk-derived-code-rewritten-from-behaviour.md`, so the two poll the same reads in the same
+//! order.
 //!
 //! # The mate key is deliberately asymmetric
 //!
@@ -46,6 +48,7 @@ use htsjdk_bam::tag::{Tag, TagValue};
 
 use crate::clipping::{self, ClipError};
 use crate::interval::SimpleInterval;
+use crate::priority_queue::PriorityQueue;
 use crate::read;
 use crate::read_utils;
 use crate::sa_tag;
@@ -177,7 +180,7 @@ pub struct OverhangFixingManager {
     header: SamHeader,
     arguments: OverhangArguments,
     splices: Vec<Splice>,
-    waiting_read_groups: JavaPriorityQueue,
+    waiting_read_groups: PriorityQueue<Vec<SplitRead>, GroupOrder>,
     waiting_reads: usize,
     output_to_file: bool,
     mate_changed_reads: HashMap<String, (i32, String)>,
@@ -191,7 +194,7 @@ impl OverhangFixingManager {
             header: header.clone(),
             arguments,
             splices: Vec::new(),
-            waiting_read_groups: JavaPriorityQueue::new(),
+            waiting_read_groups: PriorityQueue::new(compare),
             waiting_reads: 0,
             output_to_file: false,
             mate_changed_reads: HashMap::new(),
@@ -342,7 +345,7 @@ impl OverhangFixingManager {
         }
 
         self.waiting_reads += new_group.len();
-        self.waiting_read_groups.push(new_group, &self.header);
+        self.waiting_read_groups.push(new_group);
         Ok(())
     }
 
@@ -357,7 +360,7 @@ impl OverhangFixingManager {
     /// whose **first** read is not secondary and has actually been clipped.
     fn write_reads(&mut self, target: usize) -> Result<(), OverhangError> {
         while self.waiting_reads > target {
-            let Some(group) = self.waiting_read_groups.poll(&self.header) else {
+            let Some(group) = self.waiting_read_groups.pop() else {
                 break;
             };
             self.waiting_reads -= group.len();
@@ -613,92 +616,12 @@ fn contig_of<'a>(record: &BamRecord, header: &'a SamHeader) -> Option<&'a str> {
         .map(|sequence| sequence.name.as_str())
 }
 
-/// `java.util.PriorityQueue`, transcribed for the one element type this holds.
-///
-/// The order two equal elements come out in is a property of the heap's shape and not of the
-/// comparator, and the manager's own documentation says its output is not guaranteed to be sorted.
-/// Reproducing `siftUp` and `siftDown` is therefore the only way the two implementations write the
-/// same file.
-pub struct JavaPriorityQueue {
-    queue: Vec<Vec<SplitRead>>,
-}
-
-impl JavaPriorityQueue {
-    pub fn new() -> JavaPriorityQueue {
-        JavaPriorityQueue { queue: Vec::new() }
-    }
-
-    pub fn len(&self) -> usize {
-        self.queue.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.queue.is_empty()
-    }
-
-    pub fn peek(&self) -> Option<&Vec<SplitRead>> {
-        self.queue.first()
-    }
-
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut Vec<SplitRead>> {
-        self.queue.iter_mut()
-    }
-
-    /// `offer(e)`: append, then sift it up.
-    pub fn push(&mut self, element: Vec<SplitRead>, header: &SamHeader) {
-        let mut k = self.queue.len();
-        self.queue.push(element);
-        while k > 0 {
-            let parent = (k - 1) >> 1;
-            if compare(&self.queue[k], &self.queue[parent], header) >= std::cmp::Ordering::Equal {
-                break;
-            }
-            self.queue.swap(k, parent);
-            k = parent;
-        }
-    }
-
-    /// `poll()`: take the head, move the last element to the root and sift it down.
-    pub fn poll(&mut self, header: &SamHeader) -> Option<Vec<SplitRead>> {
-        if self.queue.is_empty() {
-            return None;
-        }
-        let result = self.queue.swap_remove(0);
-        if self.queue.len() > 1 {
-            self.sift_down(0, header);
-        }
-        Some(result)
-    }
-
-    fn sift_down(&mut self, mut k: usize, header: &SamHeader) {
-        let size = self.queue.len();
-        let half = size >> 1;
-        while k < half {
-            let mut child = 2 * k + 1;
-            let right = child + 1;
-            if right < size
-                && compare(&self.queue[child], &self.queue[right], header)
-                    == std::cmp::Ordering::Greater
-            {
-                child = right;
-            }
-            if compare(&self.queue[k], &self.queue[child], header) <= std::cmp::Ordering::Equal {
-                break;
-            }
-            self.queue.swap(k, child);
-            k = child;
-        }
-    }
-}
-
-impl Default for JavaPriorityQueue {
-    fn default() -> Self {
-        JavaPriorityQueue::new()
-    }
-}
+/// The queue's comparator as a plain function pointer, so the field's type can be written down.
+type GroupOrder = fn(&Vec<SplitRead>, &Vec<SplitRead>) -> std::cmp::Ordering;
 
 /// `SplitReadComparator`: the first read of each family, through `ReadCoordinateComparator`.
-fn compare(first: &[SplitRead], second: &[SplitRead], _header: &SamHeader) -> std::cmp::Ordering {
+#[allow(clippy::ptr_arg)]
+fn compare(first: &Vec<SplitRead>, second: &Vec<SplitRead>) -> std::cmp::Ordering {
     read_utils::compare_read_coordinate(&first[0].read, &second[0].read)
 }
 
