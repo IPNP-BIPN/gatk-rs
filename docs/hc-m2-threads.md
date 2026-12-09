@@ -40,8 +40,14 @@ and how each item stays deterministic.
 No item needed a change of output. A region whose result could depend on a neighbour is called
 again where the one-thread run would have called it, from the same state.
 
-**How often a region is called again** is printed under `GATK_RS_REGION_CHECK` (see below). See
-the measurements section for the rates on the chr20 window.
+**How often a region is called again** is printed under `GATK_RS_REGION_CHECK`. On the chr20
+window it is rare:
+
+| Run | Regions | Called again |
+| --- | --- | --- |
+| HaplotypeCaller | 19,595 | 339 (1.7 %) |
+| HaplotypeCaller `-ERC GVCF` | 19,595 | 72 (0.4 %) |
+| Mutect2 | 19,751 | 0 |
 
 ## Threads
 
@@ -61,6 +67,54 @@ the measurements section for the rates on the chr20 window.
 At most `2 × threads` regions are out at once: being called, or called and waiting for an earlier
 one. Each holds its reads and one copy of them (kept for a call again). The traversal's memory does
 not change with the thread count. See the measurements for peak RSS.
+
+## Measurements
+
+All runs are on a 16-core Apple M-series Mac, with the `dist` profile and NA12878 (1000 Genomes high
+coverage, GRCh38). Outputs are byte-identical at every thread count. The VCF, `.tbi` and Mutect2's
+`.stats` all match, run with `--add-output-vcf-command-line false`.
+
+**Full chr20 (64 Mb)**
+
+| Tool | Threads | Wall s | User s | Peak RSS MiB |
+| --- | --- | --- | --- | --- |
+| HaplotypeCaller | GATK 4.7.0.0, OpenJDK 17 | 5,892 | 5,883 | 2,614 |
+| HaplotypeCaller | before (#1734) | 401 | 405 | 680 |
+| HaplotypeCaller | 1 | 401 | 406 | 695 |
+| HaplotypeCaller | 4 | 290 | 523 | 850 |
+| HaplotypeCaller | 8 | 240 | 521 | 927 |
+| HaplotypeCaller | 16 | 227 | 554 | 1,141 |
+| Mutect2 | GATK 4.7.0.0, OpenJDK 17 | 4,240 | 4,249 | 1,201 |
+| Mutect2 | before (#1734), two runs | 578, 579 | 580, 583 | 15,243 |
+| Mutect2 | 1, two runs | 592, 566 | 595, 570 | 15,241 |
+| Mutect2 | 4 | 341 | 631 | 15,261 |
+| Mutect2 | 8 | 287 | 641 | 15,340 |
+| Mutect2 | 16 | 258 | 673 | 15,463 |
+
+Mutect2's 15 GiB peak was there before this change, at one thread too.
+
+**One thread against before.** HaplotypeCaller `-ERC GVCF` on the window, five interleaved pairs:
+32.32 s before and 32.33 s after, on average. The chr20 rows above agree within run-to-run noise.
+
+**The chr20:10-14 Mb window, from the gate (wall s)**
+
+| Tool | 1 | 2 | 4 | 16 |
+| --- | --- | --- | --- | --- |
+| HaplotypeCaller | 16.8 | 13.9 | 11.5 | 8.7 |
+| HaplotypeCaller `-ERC GVCF` | 32.1 | 23.9 | 16.0 | 10.9 |
+| Mutect2 | 25.1 | 21.2 | 17.1 | 14.1 |
+
+**The ceiling is the traversal.** It stays on one thread: walking every locus, the activity
+profile, downsampling and filling the regions. HaplotypeCaller's traversal alone
+(`--just-determine-active-regions`) takes 6.7 s of the window's 16.8 s, so no thread count takes
+the window under about 7 s. A sample of a 16-thread gVCF run finds the calling thread in
+`traverse_with_pileups` for three quarters of its samples while the workers wait.
+
+Two ways past it, not in this change:
+- **Overlap the traversal with the calls.** Today each contig's traversal ends before its first
+  region is called.
+- **Walk shards speculatively**, as regions are called now: a shard whose downsampler drew from the
+  generator is walked again in order.
 
 ## The gate
 
