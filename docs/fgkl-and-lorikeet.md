@@ -141,6 +141,33 @@ On an x86 host with AVX, Java GATK's `FASTEST_AVAILABLE` resolves to GKL's kerne
 nor the new default reproduces it byte for byte there; `AVX_LOGLESS_CACHING` does. GATK's own two
 kernels disagree on PLs (broadinstitute/gatk#9612).
 
+### The cross-CPU gate
+
+`.github/workflows/pairhmm-cross-cpu.yml` checks that the default kernel writes the same VCF whatever
+the backend and CPU. It runs HaplotypeCaller and Mutect2 on the validation-data-v1 window
+(chr20:10-14 Mb) once per double backend, forced through `GATK_RS_FGKL_PAIRHMM`:
+
+- on x86-64, scalar, AVX2 and AVX-512, on two runners;
+- on arm64, scalar and NEON.
+
+`tools/validation/backend_identity.py` then compares every output with the first, byte for byte
+once decompressed. Only the header lines that name the command line or a path are left aside:
+`##GATKCommandLine`, `##source` and `##reference`. Any difference fails the gate and prints the first
+differing records. A difference is listed for judgment under decision 0056, never masked.
+
+The workflow runs on a pull request that touches the kernel or `Cargo.lock`, and on main.
+
+What the gate does not cover:
+
+- **Full genomes.** The window is 4 Mb. Full chr20 was compared on the Mac only, for NEON and scalar
+  double against the Java-order kernel.
+- **libm elsewhere in the pipeline.** Other code paths take `exp`, `log` and `log10` from the
+  platform. Where those differ between CPUs, they can move bits that this gate attributes to no
+  kernel (known-limits.md, section 3).
+- **AVX-512 on every run.** Hosted x86 runners are a mix of CPUs. AVX-512 runs only where the
+  runner has it; the two x86 jobs make that likelier, and a run where neither has it says so.
+- **Float.** Float is opt-in and is not gated.
+
 ## The table
 
 | | fgkl | Lorikeet |
