@@ -85,8 +85,59 @@ pub fn f32_ops(operation: u32, a: &[u32], b: &[u32], c: &[u32]) -> Option<Vec<u3
     None
 }
 
+/// The Rust kernels of `gatk-gpu-kernels`, run on the host one thread after another: what a CUDA
+/// device computes from the same source (`kernels.ptx` is that crate compiled by Rust-CUDA),
+/// without a device. The inputs are packed and the outputs unpacked exactly as a backend does, so
+/// a test holds the kernels, the packing and the word order to the CPU path on every run, on
+/// hosts that have no GPU at all. Nothing in the tools calls this.
+#[doc(hidden)]
+pub mod kernels_on_host {
+    use super::{conv_outputs, conv_words, ConvShape};
+    use gatk_gpu_kernels as kernels;
+
+    /// [`super::f64_ops`], on the host.
+    pub fn f64_ops(operation: u32, a: &[u64], b: &[u64]) -> Vec<u64> {
+        assert_eq!(a.len(), b.len());
+        // `zip` walks the two operand arrays together, as the kernel's thread index does.
+        a.iter()
+            .zip(b)
+            .map(|(&x, &y)| kernels::f64_op(operation, x, y))
+            .collect()
+    }
+
+    /// [`super::f32_ops`], on the host.
+    pub fn f32_ops(operation: u32, a: &[u32], b: &[u32], c: &[u32]) -> Vec<u32> {
+        assert!(a.len() == b.len() && a.len() == c.len());
+        (0..a.len())
+            .map(|i| kernels::f32_op(operation, a[i], b[i], c[i]))
+            .collect()
+    }
+
+    /// [`super::conv2d_fused`], on the host.
+    pub fn conv2d_fused(src: &[f32], weight: &[f32], bias: &[f32], shape: &ConvShape) -> Vec<f32> {
+        let count = conv_outputs(shape);
+        let (words, count_word) = conv_words(shape, 0, count);
+        (0..count_word)
+            .map(|thread_id| {
+                // SAFETY: the tensors are the ones `shape` describes, a float and the word holding
+                // its bits have one layout, the eleven words are `ConvShape`'s, and `thread_id`
+                // is below the number of outputs.
+                let bits = unsafe {
+                    kernels::conv2d_fused(
+                        src.as_ptr().cast(),
+                        weight.as_ptr().cast(),
+                        bias.as_ptr().cast(),
+                        words.as_ptr().cast(),
+                        thread_id,
+                    )
+                };
+                f32::from_bits(bits)
+            })
+            .collect()
+    }
+}
+
 /// How many outputs a [`conv2d_fused`] writes.
-#[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "linux")))]
 fn conv_outputs(shape: &ConvShape) -> usize {
     shape.batch
         * shape.outputs
@@ -95,7 +146,6 @@ fn conv_outputs(shape: &ConvShape) -> usize {
 }
 
 /// The kernel's `ConvShape` words for the `count` outputs from `first`, and `count` as a word.
-#[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "linux")))]
 fn conv_words(shape: &ConvShape, first: usize, count: usize) -> ([u32; 11], u32) {
     let word = |v: usize| u32::try_from(v).expect("a convolution past 2^32 elements");
     let words = [
