@@ -56,6 +56,184 @@ now STATUS.md's cost column; the baseline stays in `baseline.json`):
 both directions, which is what an unchanged path does. The other 131 tools moved a median 7% cold
 and 10% steady, at most 45%, the same spread two runs of one commit showed in the baseline.
 
+## Every tool at scale: the ranked table
+
+Every tool of the inventory (`tools/coverage/arrays/*.t2.json`, the Picard arrays and
+`MarkDuplicates`, 209 in all) is either a step of `tools/speed/scale.json` (164 steps, 159 tools)
+or carries a written reason under its `not_measured` key (50 tools). `bench.py --check` fails on any
+tool that is neither. Each step runs both sides in the pinned container under one memory limit
+and one thread count, sides alternating (`timer.py`, wait4 rusage: CPU is user plus system, RSS
+the peak). The bar is the milestone's: CPU at most 0.5x GATK's and peak RSS at most 0.25x.
+
+**These rows are a local pass, not the measurement.** Apple M4 Max, linux/arm64 in
+`gatk-rs-oracle-arm64:4.7.0.0`, 6 GiB, 4 threads, one run per side, GATK heap `-Xmx3584m`, the port
+at `c/streaming-guard` (f0498420, the streaming reads stack that main does not have yet). The
+`Speed at scale` workflow regenerates this table on x86-64 and arm64 runners (14 GiB, three runs per
+side) with `bench.py --rank`.
+
+Gaps in this pass: the local Docker daemon went down mid-run, which lost `MarkDuplicatesSpark` and
+with it every step after it in the germline, joint and somatic chains ("no reference output");
+`BwaMemIndexImageCreator` has no BWA library on arm64, so the BWA and SV chains cannot run here;
+the CRAM steps ran before `--disable-sequence-dictionary-validation` was added (the CRAM carries
+the full 3366-contig header, the reference only chr20); and five GATK command lines were wrong and
+are fixed in `scale.json` (`CompareIntervalLists`, `LocalAssembler`, `CollectInsertSizeMetricsSpark`,
+`CollectMultipleMetricsSpark`, `GetPileupSummaries`).
+
+The fixes the table has led to so far, each with its own entry here, its profile and its proof of
+unchanged bytes: #1553 (`CheckReferenceCompatibility`, a reads input read whole for its
+dictionary), #1555 (`FlagStat`), #1556 (`UnmarkDuplicates`, with `sam_output::rewrite_to`), #1557
+(`AddOriginalAlignmentTags`), #1558 (`VariantsToTable`), #1559 (`GatherVcfs`), #1560 (every
+variant walker: a quadratic index scan), #1561 (`UpdateVCFSequenceDictionary`) and the
+`RemoveNearbyIndels` change.
+
+| step | host | GATK CPU | port CPU | CPU ratio | GATK peak RSS | port peak RSS | RSS ratio | reps | CPU ≤ 0.5x and RSS ≤ 0.25x |
+|---|---|---:|---:|---:|---:|---:|---:|---:|:-:|
+| CollectAllelicCountsSpark | aarch64 - | 249 s | 9 s | 0.04 | 4.04 GiB | 0.05 GiB | 0.01 | 1 | exit 2 |
+| BQSRPipelineSpark | aarch64 - | 670 s | 12 s | 0.02 | 3.83 GiB | 0.08 GiB | 0.02 | 1 | exit 2 |
+| SortSamSpark | aarch64 - | 146 s | 18 s | 0.12 | 3.75 GiB | 5.98 GiB | 1.59 | 1 | killed: out of memory |
+| SortVcf | aarch64 - | 34 s | 4 s | 0.13 | 3.57 GiB | 5.98 GiB | 1.68 | 1 | killed: out of memory |
+| BaseRecalibratorSpark | aarch64 - | 192 s | 11 s | 0.06 | 2.90 GiB | 0.08 GiB | 0.03 | 1 | exit 2 |
+| PileupSpark | aarch64 - | 83 s | 26 s | 0.31 | 2.90 GiB | 5.98 GiB | 2.06 | 1 | killed: out of memory |
+| PrintReadsSpark | aarch64 - | 71 s | 24 s | 0.33 | 2.22 GiB | 5.94 GiB | 2.68 | 1 | killed: out of memory |
+| ExtractOriginalAlignmentRecordsByNameSpark | aarch64 - | 27 s | 21 s | 0.80 | 2.19 GiB | 4.66 GiB | 2.13 | 1 | killed: out of memory |
+| CalcMetadataSpark | aarch64 - | 45 s | 16 s | 0.37 | 1.85 GiB | 0.05 GiB | 0.03 | 1 | exit 2 |
+| CollectF1R2Counts | aarch64 - | 271 s | 18 s | 0.07 | 1.77 GiB | 4.76 GiB | 2.69 | 1 | killed: out of memory |
+| FlagStatSpark | aarch64 - | 28 s | 19 s | 0.67 | 1.59 GiB | 5.98 GiB | 3.76 | 1 | killed: out of memory |
+| QualityScoreDistributionSpark | aarch64 - | 34 s | 30 s | 0.90 | 1.58 GiB | 5.98 GiB | 3.79 | 1 | killed: out of memory |
+| CollectQualityYieldMetricsSpark | aarch64 - | 28 s | 19 s | 0.68 | 1.49 GiB | 5.98 GiB | 4.00 | 1 | killed: out of memory |
+| MeanQualityByCycleSpark | aarch64 - | 24 s | 19 s | 0.76 | 1.45 GiB | 5.98 GiB | 4.13 | 1 | killed: out of memory |
+| CollectBaseDistributionByCycleSpark | aarch64 - | 31 s | 21 s | 0.68 | 1.29 GiB | 5.98 GiB | 4.63 | 1 | killed: out of memory |
+| VcfFormatConverter | aarch64 - | 24 s | 5 s | 0.23 | 1.27 GiB | 3.54 GiB | 2.78 | 1 | killed: out of memory |
+| RevertSamSpark | aarch64 - | 82 s | 18 s | 0.22 | 1.13 GiB | 5.98 GiB | 5.27 | 1 | killed: out of memory |
+| CollectAllelicCounts | aarch64 - | 42 s | 9 s | 0.22 | 1.12 GiB | 0.05 GiB | 0.04 | 1 | exit 2 |
+| CallableLoci | aarch64 - | 135 s | 15 s | 0.11 | 1.04 GiB | 4.01 GiB | 3.86 | 1 | killed: out of memory |
+| FixVcfHeader | aarch64 - | 18 s | 8 s | 0.43 | 0.98 GiB | 3.82 GiB | 3.89 | 1 | killed: out of memory |
+| LeftAlignAndTrimVariants | aarch64 - | 15 s | 7 s | 0.49 | 0.86 GiB | 4.51 GiB | 5.27 | 1 | killed: out of memory |
+| DepthOfCoverage | aarch64 - | 688 s | 6 s | 0.01 | 0.77 GiB | 0.05 GiB | 0.07 | 1 | exit 3 |
+| AddOriginalAlignmentTags | aarch64 - | 113 s | 17 s | 0.15 | 0.74 GiB | 5.98 GiB | 8.03 | 1 | killed: out of memory |
+| FlagStat | aarch64 - | 20 s | 14 s | 0.67 | 0.64 GiB | 5.98 GiB | 9.34 | 1 | killed: out of memory |
+| UpdateVcfSequenceDictionary | aarch64 - | 18 s | 4 s | 0.23 | 0.63 GiB | 4.08 GiB | 6.48 | 1 | killed: out of memory |
+| UnmarkDuplicates | aarch64 - | 88 s | 17 s | 0.19 | 0.59 GiB | 5.98 GiB | 10.20 | 1 | killed: out of memory |
+| ASEReadCounter | aarch64 - | 128 s | 17 s | 0.13 | 0.58 GiB | 3.62 GiB | 6.29 | 1 | killed: out of memory |
+| SelectVariants.gnomad | aarch64 - | 13 s | 7 s | 0.58 | 0.56 GiB | 5.68 GiB | 10.18 | 1 | killed: out of memory |
+| LearnReadOrientationModel | aarch64 - | 10 s | 0 s | 0.00 | 0.56 GiB | 0.04 GiB | 0.07 | 1 | exit 101 |
+| SplitVcfs | aarch64 - | 13 s | 5 s | 0.40 | 0.55 GiB | 3.99 GiB | 7.23 | 1 | killed: out of memory |
+| UpdateVCFSequenceDictionary | aarch64 - | 13 s | 4 s | 0.33 | 0.53 GiB | 4.13 GiB | 7.75 | 1 | killed: out of memory |
+| RemoveNearbyIndels | aarch64 - | 15 s | 58 s | 3.77 | 0.53 GiB | 5.31 GiB | 10.04 | 1 | killed: out of memory |
+| MergeVcfs | aarch64 - | 17 s | 7 s | 0.43 | 0.51 GiB | 4.51 GiB | 8.78 | 1 | killed: out of memory |
+| VcfToIntervalList | aarch64 - | 7 s | 8 s | 1.06 | 0.51 GiB | 4.79 GiB | 9.40 | 1 | killed: out of memory |
+| MakeSitesOnlyVcf | aarch64 - | 8 s | 5 s | 0.65 | 0.50 GiB | 3.80 GiB | 7.68 | 1 | killed: out of memory |
+| Pileup | aarch64 - | 122 s | 17 s | 0.14 | 0.46 GiB | 5.15 GiB | 11.08 | 1 | killed: out of memory |
+| SplitCRAM | aarch64 - | 4 s | 10 s | 2.79 | 0.45 GiB | 2.64 GiB | 5.81 | 1 | killed: out of memory |
+| VariantsToTable | aarch64 - | 75 s | 32 s | 0.43 | 0.28 GiB | 5.12 GiB | 18.19 | 1 | killed: out of memory |
+| PrintFileDiagnostics | aarch64 - | 8 s | 0 s | 0.02 | 0.28 GiB | 0.29 GiB | 1.04 | 1 | exit 3 |
+| CheckReferenceCompatibility | aarch64 - | 2 s | 50 s | 20.82 | 0.28 GiB | 5.98 GiB | 21.43 | 1 | killed: out of memory |
+| GatherVcfsCloud | aarch64 - | 3 s | 1 s | 0.33 | 0.27 GiB | 0.70 GiB | 2.60 | 1 | exit 3 |
+| GatherVcfs | aarch64 - | 2 s | 5 s | 2.28 | 0.27 GiB | 4.26 GiB | 15.98 | 1 | killed: out of memory |
+| ValidateVariants | aarch64 - | 9 s | 8 s | 0.92 | 1.19 GiB | 5.36 GiB | 4.49 | 1 | ❌ neither |
+| IndexFeatureFile | aarch64 - | 6 s | 7 s | 1.13 | 0.67 GiB | 1.37 GiB | 2.05 | 1 | ❌ neither |
+| CountVariants | aarch64 - | 7 s | 2 s | 0.29 | 0.61 GiB | 0.73 GiB | 1.19 | 1 | 🔴 CPU only |
+| PrintDistantMates | aarch64 - | 36 s | 37 s | 1.05 | 1.81 GiB | 1.46 GiB | 0.81 | 1 | ❌ neither |
+| CountVariantsSpark | aarch64 - | 10 s | 2 s | 0.17 | 1.28 GiB | 0.72 GiB | 0.57 | 1 | 🔴 CPU only |
+| PreprocessIntervals | aarch64 - | 2 s | 153 s | 65.06 | 0.34 GiB | 0.14 GiB | 0.40 | 1 | ❌ neither |
+| PrintBGZFBlockInformation | aarch64 - | 3 s | 0 s | 0.01 | 0.30 GiB | 0.07 GiB | 0.22 | 1 | ✅ met |
+| PrintReadsHeader | aarch64 - | 2 s | 7 s | 3.10 | 0.29 GiB | 0.05 GiB | 0.18 | 1 | 🔴 RSS only |
+| GetSampleName | aarch64 - | 2 s | 6 s | 2.87 | 0.30 GiB | 0.05 GiB | 0.16 | 1 | 🔴 RSS only |
+| CountBases | aarch64 - | 24 s | 32 s | 1.32 | 0.53 GiB | 0.05 GiB | 0.09 | 1 | 🔴 RSS only |
+| DumpTabixIndex | aarch64 - | 3 s | 0 s | 0.00 | 0.27 GiB | 0.02 GiB | 0.07 | 1 | ✅ met |
+| PrintReads | aarch64 - | 78 s | 81 s | 1.03 | 0.73 GiB | 0.05 GiB | 0.07 | 1 | 🔴 RSS only |
+| CountReads | aarch64 - | 24 s | 31 s | 1.26 | 0.81 GiB | 0.05 GiB | 0.06 | 1 | 🔴 RSS only |
+| FilterIntervals | aarch64 - | 3 s | 4 s | 1.04 | 0.53 GiB | 0.03 GiB | 0.06 | 1 | 🔴 RSS only |
+| CountReadsSpark | aarch64 - | 21 s | 33 s | 1.60 | 1.35 GiB | 0.05 GiB | 0.04 | 1 | 🔴 RSS only |
+| AnnotateIntervals | aarch64 - | 4 s | 0 s | 0.11 | 0.47 GiB | 0.02 GiB | 0.04 | 1 | ✅ met |
+| CountBasesSpark | aarch64 - | 30 s | 33 s | 1.10 | 1.61 GiB | 0.05 GiB | 0.03 | 1 | 🔴 RSS only |
+| BaseRecalibrator.cram | aarch64 - | GATK did not finish (exit 2) |
+| BwaMemIndexImageCreator | aarch64 - | GATK did not finish (exit 3) |
+| CRAMIssue8768Detector | aarch64 - | GATK did not finish (exit 1) |
+| CollectInsertSizeMetricsSpark | aarch64 - | GATK did not finish (exit 1) |
+| CollectMultipleMetricsSpark | aarch64 - | GATK did not finish (exit 52) |
+| CompareIntervalLists | aarch64 - | GATK did not finish (exit 3) |
+| CountReads.cram | aarch64 - | GATK did not finish (exit 2) |
+| FlagStat.cram | aarch64 - | GATK did not finish (exit 2) |
+| GetPileupSummaries | aarch64 - | GATK did not finish (exit 137) |
+| LocalAssembler | aarch64 - | GATK did not finish (exit 1) |
+| PrintReads.cram | aarch64 - | GATK did not finish (exit 2) |
+| AlleleFrequencyQC | ? | not run: no reference output from GenotypeGVCFs to run on |
+| AnalyzeCovariates | ? | not run: no reference output from BaseRecalibrator to run on |
+| AnnotateVcfWithBamDepth | ? | not run: no reference output from GenotypeGVCFs to run on |
+| AnnotateVcfWithExpectedAlleleFraction | ? | not run: no reference output from GenotypeGVCFs, CalculateMixingFractions to run on |
+| ApplyBQSR | ? | not run: no reference output from MarkDuplicatesSpark, BaseRecalibrator to run on |
+| ApplyBQSRSpark | ? | not run: no reference output from BaseRecalibrator to run on |
+| ApplyVQSR | ? | not run: no reference output from GenotypeGVCFs, VariantRecalibrator to run on |
+| BaseRecalibrator | ? | not run: no reference output from MarkDuplicatesSpark to run on |
+| BwaAndMarkDuplicatesPipelineSpark | aarch64 - | not run: no reference output from BwaMemIndexImageCreator to run on |
+| BwaSpark | aarch64 - | not run: no reference output from BwaMemIndexImageCreator to run on |
+| CalculateContamination | aarch64 - | not run: no reference output from GetPileupSummaries to run on |
+| CalculateGenotypePosteriors | ? | not run: no reference output from GenotypeGVCFs to run on |
+| CalculateMixingFractions | ? | not run: no reference output from GenotypeGVCFs to run on |
+| CallCopyRatioSegments | aarch64 - | not run: no reference output from ModelSegments to run on |
+| CollectReadCounts | aarch64 - | not run: no reference output from ApplyBQSR to run on |
+| CollectSVEvidence | ? | not run: timer failed: failed to connect to the docker API at unix:///Users/benjamin/.docker/run/docker.sock; check if the path is correct and if the daemon is running: dial unix /Users/benjamin/.docker/run/docker.sock: connect: no such file or directory |
+| CombineGVCFs | ? | not run: no reference output from HaplotypeCaller to run on |
+| CombineSegmentBreakpoints | aarch64 - | not run: no reference output from ModelSegments, CallCopyRatioSegments to run on |
+| CompareBaseQualities | ? | not run: no reference output from MarkDuplicatesSpark, ApplyBQSR to run on |
+| CompareDuplicatesSpark | ? | not run: no reference output from MarkDuplicatesSpark to run on |
+| Concordance | ? | not run: no reference output from GenotypeGVCFs, FilterMutectCalls to run on |
+| CondenseDepthEvidence | ? | not run: no reference output from CollectSVEvidence to run on |
+| ConvertCountsToDepthFile | aarch64 - | not run: no reference output from CollectReadCounts to run on |
+| CountFalsePositives | ? | not run: no reference output from FilterMutectCalls to run on |
+| DenoiseReadCounts | aarch64 - | not run: no reference output from CollectReadCounts to run on |
+| DiscoverVariantsFromContigAlignmentsSAMSpark | ? | not run: no reference output from FindBreakpointEvidenceSpark to run on |
+| EvaluateInfoFieldConcordance | ? | not run: no reference output from GenotypeGVCFs, ApplyVQSR to run on |
+| ExampleMultiFeatureWalker | ? | not run: no reference output from CollectSVEvidence to run on |
+| ExtractSVEvidenceSpark | ? | not run: timer failed: failed to connect to the docker API at unix:///Users/benjamin/.docker/run/docker.sock; check if the path is correct and if the daemon is running: dial unix /Users/benjamin/.docker/run/docker.sock: connect: no such file or directory |
+| ExtractVariantAnnotations | ? | not run: no reference output from GenotypeGVCFs to run on |
+| FastaAlternateReferenceMaker | ? | not run: no reference output from GenotypeGVCFs to run on |
+| FilterAlignmentArtifacts | ? | not run: no reference output from ApplyBQSR, FilterMutectCalls, BwaMemIndexImageCreator to run on |
+| FilterMutectCalls | ? | not run: no reference output from Mutect2 to run on |
+| FilterVariantTranches | ? | not run: no reference output from ApplyVQSR to run on |
+| FilterVcf | ? | not run: no reference output from GenotypeGVCFs to run on |
+| FindBadGenomicKmersSpark | aarch64 - | not run: timer failed: time="2026-11-25T13:22:20+01:00" level=error msg="error waiting for container: unexpected EOF" |
+| FindBreakpointEvidenceSpark | ? | not run: no reference output from BwaMemIndexImageCreator, FindBadGenomicKmersSpark to run on |
+| GatherBQSRReports | ? | not run: no reference output from BaseRecalibrator to run on |
+| GatherPileupSummaries | aarch64 - | not run: no reference output from GetPileupSummaries to run on |
+| GatherTranches | ? | not run: no reference output from VariantRecalibrator to run on |
+| GenomicsDBImport | ? | not run: no reference output from HaplotypeCaller to run on |
+| GenotypeGVCFs | ? | not run: no reference output from HaplotypeCaller to run on |
+| GnarlyGenotyper | ? | not run: no reference output from ReblockGVCF to run on |
+| HaplotypeCaller | ? | not run: no reference output from ApplyBQSR to run on |
+| HaplotypeCallerSpark | ? | not run: no reference output from ApplyBQSR to run on |
+| MarkDuplicates | ? | not run: timer failed: failed to connect to the docker API at unix:///Users/benjamin/.docker/run/docker.sock; check if the path is correct and if the daemon is running: dial unix /Users/benjamin/.docker/run/docker.sock: connect: no such file or directory |
+| MarkDuplicatesSpark | ? | not run: timer failed: failed to connect to the docker API at unix:///Users/benjamin/.docker/run/docker.sock; check if the path is correct and if the daemon is running: dial unix /Users/benjamin/.docker/run/docker.sock: connect: no such file or directory |
+| MergeAnnotatedRegions | aarch64 - | not run: no reference output from ModelSegments to run on |
+| MergeAnnotatedRegionsByAnnotation | aarch64 - | not run: no reference output from CallCopyRatioSegments to run on |
+| MergeMutectStats | ? | not run: no reference output from Mutect2 to run on |
+| ModelSegments | aarch64 - | not run: no reference output from DenoiseReadCounts to run on |
+| Mutect2 | ? | not run: no reference output from ApplyBQSR to run on |
+| PathSeqBuildKmers | ? | not run: timer failed: failed to connect to the docker API at unix:///Users/benjamin/.docker/run/docker.sock; check if the path is correct and if the daemon is running: dial unix /Users/benjamin/.docker/run/docker.sock: connect: no such file or directory |
+| PathSeqFilterSpark | ? | not run: no reference output from PathSeqBuildKmers to run on |
+| PrintReadCounts | aarch64 - | not run: no reference output from CollectReadCounts to run on |
+| PrintSVEvidence | ? | not run: no reference output from CollectSVEvidence to run on |
+| PrintVariantsSpark | aarch64 - | not run: timer failed:  |
+| ReadsPipelineSpark | ? | not run: timer failed: time="2026-11-25T13:23:10+01:00" level=error msg="Error waiting for container: Canceled: grpc: the client connection is closing: context canceled" |
+| ReblockGVCF | ? | not run: no reference output from HaplotypeCaller to run on |
+| ReferenceBlockConcordance | ? | not run: no reference output from HaplotypeCaller, ReblockGVCF to run on |
+| RenameSampleInVcf | ? | not run: no reference output from GenotypeGVCFs to run on |
+| ScoreVariantAnnotations | ? | not run: no reference output from GenotypeGVCFs, TrainVariantAnnotationsModel to run on |
+| SelectVariants | ? | not run: no reference output from ApplyVQSR to run on |
+| SiteDepthtoBAF | ? | not run: no reference output from CollectSVEvidence to run on |
+| StructuralVariantDiscoverer | ? | not run: no reference output from FindBreakpointEvidenceSpark to run on |
+| StructuralVariationDiscoveryPipelineSpark | ? | not run: no reference output from BwaMemIndexImageCreator, FindBadGenomicKmersSpark to run on |
+| SvDiscoverFromLocalAssemblyContigAlignmentsSpark | ? | not run: no reference output from FindBreakpointEvidenceSpark to run on |
+| TagGermlineEvents | aarch64 - | not run: no reference output from CallCopyRatioSegments to run on |
+| TrainVariantAnnotationsModel | ? | not run: no reference output from ExtractVariantAnnotations to run on |
+| VCFComparator | ? | not run: no reference output from HaplotypeCaller, ReblockGVCF to run on |
+| ValidateBasicSomaticShortMutations | ? | not run: no reference output from FilterMutectCalls to run on |
+| VariantAnnotator | ? | not run: no reference output from GenotypeGVCFs to run on |
+| VariantEval | ? | not run: no reference output from GenotypeGVCFs to run on |
+| VariantFiltration | ? | not run: no reference output from GenotypeGVCFs to run on |
+| VariantRecalibrator | ? | not run: no reference output from GenotypeGVCFs to run on |
+
 ## 2. The shipped binary's profile, `dist` (W12, P0)
 
 **Profile.** Not one tool: the whole binary. The default `release` profile compiles each crate in
@@ -73,7 +251,7 @@ folded at compile time once its argument becomes a constant across crates, is ex
 arrays check, because they run the `dist` binary.
 
 **The suites that prove it.** Every covering array, `thread_independence.py` and the end-to-end
-`Speed` rows, all on `target/dist/gatk`; the in-process suites unchanged on `release`.
+`Speed` rows, all on `target/dist/gatk-rs`; the in-process suites unchanged on `release`.
 
 **Result.** Section "P0 and P3, measured" below.
 
@@ -159,9 +337,215 @@ ran for more than ten minutes with nearly all its CPU in `memmove`. The runner's
 clones the whole contig (64 MB for chr20) for every read the palindrome clip sees. #1474 shares the
 bases through an `Rc`.
 
+## 6. The four fixture losers, again (W12 §3b)
+
+**Ratio.** After entry 1, on x86-64 (`tools/speed/current.json`): `FlowPairHMMAlignReadsToHaplotypes`
+2.83 steady, `ModelSegments` 1.51, `VariantRecalibrator` 1.01, `HaplotypeBasedVariantRecaller` 0.97;
+peak RSS 0.04x to 0.09x the reference's on all four, so only CPU is at stake.
+
+**Where the time goes, and the optimisation.** Profiles by macOS `sample`, on longer runs of the
+same rows where the fixture is too short to sample (more MCMC samples, or the input repeated):
+
+| Tool | profile | change |
+|---|---|---|
+| `FlowPairHMMAlignReadsToHaplotypes` | `jmath::math::log10` per cell, on a few hundred distinct inputs | a per-thread direct-mapped cache of `log10` by the input's bits |
+| `ModelSegments` | `hetLogLikelihood`'s logarithms and log-gammas, a dozen per het per sampler evaluation | three per-thread caches keyed by their inputs' bits: the whole answer (a segment's hets repeat counts), the terms the outlier probability does not enter (its sampler moves `pi` alone), the outlier term's count-only parts |
+| `VariantRecalibrator` | every resource scanned whole per variant; then `Math.log(10)` per datum per Gaussian, an array per evaluation, a temporary matrix per scatter term | the resources indexed by contig and start, in file order; `log(10)` once; the cross terms and scatter terms summed in place |
+| `HaplotypeBasedVariantRecaller` | the one-read PairHMM | the engine's batched recursion, several reads side by side |
+
+**Why it cannot move a byte.** Each cache holds the value of a pure function of exactly the bits it
+is keyed by, so a hit returns the bits the computation returns, and a collision only recomputes.
+The `ModelSegments` terms are cached as the operands they were, so every sum keeps its order.
+The resource index returns the scan's records in the scan's order, filtered by the same
+predicate. The EM's in-place sums are the same multiplies and adds in the same order (a term
+added as formed is what `plusEquals` of the term matrix does element by element). The batched
+PairHMM does each lane's own unfused operations.
+
+**The suites that prove it.** `pair_hmm_port` (batched against one-read, bit for bit); new unit
+tests: the flow `log10` cache against `jmath`, the `ModelSegments` likelihood against the
+uncached body kept under `cfg(test)` over more keys than slots (a planted reordering fails it),
+the resource index against the scan. The tools' suites, and locally every output file of the four
+fixture rows, and of `ModelSegments` at 2000 samples, identical to main's. `ModelSegments`' sampler
+is otherwise covered only by the x86 conformance job: its outputs differ from an **arm64** JVM's
+on main already (its `Math.exp` is not x86's), so a local oracle run cannot vouch for it.
+
+**Result, natively (M-series, one binary each side, minimum CPU of five, alternated twice,
+identical outputs).** x86-64 pending: the `Speed` run on this branch.
+
+| Tool | main | this change | |
+|---|---:|---:|---:|
+| `FlowPairHMMAlignReadsToHaplotypes` | 169 ms | 21 ms | 8.0x |
+| `ModelSegments` | 490 ms | 216 ms | 2.3x |
+| `ModelSegments`, 2000 samples | 10.04 s | 4.16 s | 2.4x |
+| `VariantRecalibrator` | 110 ms | 56 ms | 2.0x |
+| `HaplotypeBasedVariantRecaller` | 20 ms (340M instructions) | 16.5 ms (242M) | 1.2x |
+
+## 7. The allocator, measured against glibc (W12, P0)
+
+**Profile.** Entry 3 (#1541) measured mimalloc against Apple's allocator only: 3 to 13% less CPU,
+and PrintReads' peak RSS 8% higher. Its own criterion is against glibc, which is what the shipped
+Linux binary links.
+
+**The optimisation.** The same `#[global_allocator]` line in `crates/gatk-cli/src/main.rs`.
+
+**Why it cannot move a byte.** Entry 3's argument: an allocator chooses addresses, and no address
+reaches an output the suites check.
+
+**The suites that prove it.** Entry 3's. The decision rule, written before measuring: kept only if,
+on Linux against glibc, no measured tool's peak RSS rises and the CPU of each falls or holds.
+
+**Result: refused.** Linux arm64 (Docker, `rust:1.97.1-bookworm`, glibc 2.36), the streaming base
+`c/streaming-guard` (f0498420) since main holds whole inputs, the same build with and without the
+line, three rounds alternated, GNU `time`. PrintReads, chr20:30-32 Mb of NA12878 30x:
+
+| | user + sys | peak RSS |
+|---|---:|---:|
+| glibc | 13.0 to 13.5 s | 32 to 37 MB |
+| mimalloc | 13.1 to 13.7 s | 81 to 102 MB |
+
+The reads are the same; the headers differ only by the output path in `@PG`. CPU holds and peak RSS
+rises 2.5x, so the rule above refuses it. HaplotypeCaller and Mutect2 on the same slice were killed
+by the shared Docker VM before finishing on both allocators, so they were not measured there.
+
+**The others, and the threaded callers.** The same PrintReads row with jemalloc (`tikv-jemallocator`
+0.6) and with both allocators told to return memory at once (`MIMALLOC_PURGE_DELAY=0
+MIMALLOC_ARENA_EAGER_COMMIT=0`, `_RJEM_MALLOC_CONF=dirty_decay_ms:0,muzzy_decay_ms:0`): mimalloc so
+tuned holds glibc's 34 to 41 MB at the same CPU; jemalloc takes 74 to 110 MB either way, at no less
+CPU. Then HaplotypeCaller and Mutect2 on #1474's branch (`c/hc-multicore`, e8ed8e2f, which streams
+its output), 4 threads, its `#[global_allocator]` line against the same build without it:
+
+| Row | allocator | user + sys | peak RSS | wall |
+|---|---|---:|---:|---:|
+| HaplotypeCaller, 1 Mb | glibc | 8.2 to 9.8 s | 99 to 103 MB | 6.3 to 7.4 s |
+| | mimalloc | 7.8 to 8.6 s | 156 to 171 MB | 5.2 to 5.7 s |
+| | mimalloc, tuned | 6.9 to 8.9 s | 116 to 124 MB | 4.7 to 5.8 s |
+| HaplotypeCaller, 1 Mb, `-ERC GVCF` | glibc | 16.7 to 20.3 s | 103 MB | 11.7 to 12.1 s |
+| | mimalloc | 13.2 to 15.2 s | 169 to 172 MB | 6.5 to 7.6 s |
+| | mimalloc, tuned | 14.6 to 22.1 s | 121 to 135 MB | 6.9 to 10.7 s |
+| Mutect2, 200 kb | glibc | 2.8 to 2.9 s | 154 to 157 MB | 2.1 to 2.2 s |
+| | mimalloc | 2.3 to 2.4 s | 212 to 238 MB | 1.6 to 1.8 s |
+| | mimalloc, tuned | 2.4 to 2.5 s | 183 to 188 MB | 1.7 to 1.8 s |
+
+Every VCF, GVCF and stats file is the same across allocators (the `.idx` differs by its file
+timestamp only). Under threads mimalloc buys 10 to 20% of CPU and a third of the wall clock for 45 to
+65% more peak RSS, 20% when tuned: the trade the rule refuses. So glibc stays, and #1474's
+`#[global_allocator]` line should not land. What would let it back is an allocator that keeps the
+threaded gain without the resident growth, measured against this table.
+
+## 8. Profile-guided optimisation of the shipped binary (W12, P0)
+
+**Profile.** The binary's hot paths (the PairHMM, BGZF, the VCF and BAM codecs, the read
+walkers) are a small part of a 28 MB binary built without knowing which branches are taken.
+
+**The optimisation.** `-Cprofile-generate`, a training run over the speed rows and the chr20 smoke
+slice, `llvm-profdata merge`, `-Cprofile-use`. Only the build changes.
+
+**Why it cannot move a byte.** A profile steers inlining, block layout and branch weights, never the
+meaning of an operation. Rust has no fast-math, so LLVM may not reassociate, contract or otherwise
+change a floating-point result whatever it inlines; integer and memory semantics are the language's.
+What could move bytes is a miscompile, and the suites run the PGO binary to catch one, as they would
+any compiler change.
+
+**The suites that prove it.** Every end-to-end test and covering array, run on the PGO binary, and
+the smoke slice's outputs compared with the non-PGO binary's. Kept only if CPU falls with no RSS rise.
+
+**Result: promising, not landed.** Linux arm64 (Docker, `rust:1.97.1-bookworm`), main, trained on
+the 139 fixture rows of `current.json`, three rounds alternated, user + sys from GNU `time`, on a
+machine other jobs shared. Every output of the 139 rows (215 files) is the same as the non-PGO
+binary's, apart from one `# Started on` timestamp that also differs between two non-PGO runs.
+
+| Run | base | PGO |
+|---|---:|---:|
+| the 139 fixture rows, total | 1.20 s | 0.93 s |
+| `ModelSegments`, 2000 samples | 10.6 to 14.6 s | 9.0 to 12.1 s |
+| `VariantRecalibrator`, the fixture repeated 40x | 222 to 254 s | 232 to 271 s |
+
+Peak RSS moved by a median of 3% down. The fixture rows are the training set, so their total is
+optimistic; `ModelSegments` gains about 14% by the best of three. `VariantRecalibrator` on main is
+the quadratic resource scan of entry 6, which no profile can shorten. The spread between rounds of
+one binary is as large as the gain, so landing it waits on x86-64 numbers from a CI job. The release
+build then needs a training step: three builds rather than one, and training inputs it can reach.
+
+## 11. `VariantRecalibrator`'s resident set: each resource kept as what the lookup reads
+
+**Ratio.** On the 40x input (`vrbig4`: 104,000 calls and 140,120 resource records, 25 MB of
+text), with #1554's index, macOS: 1.82 s of CPU against GATK's 9.8-12.5 s (0.15-0.19), but
+502 MB of peak RSS against a 1.48 GB cgroup peak for GATK (its page cache is the 25 MB of input):
+0.34, above the programme's 0.25 bound for memory, the priority.
+
+**Where the memory goes.** A heap snapshot at the plateau: 4.19 million live blocks averaging
+73 bytes, about seventeen per record. Every resource is read whole and kept as
+`VariantContext`s: contig, ID, alleles and their bases, filters, INFO keys and values, a genotype
+with its sample name and allele copies. Clearing only the INFO and the ID, after each read,
+brought the peak to 458 MB: the rest of the record is the bulk.
+
+**The optimisation.** Each resource is reduced, right after it is read, to what the lookup reads
+of a training record, none of which depends on the variant looking it up: its start and stop, its
+reference bases and alternates' display strings (`isAlleleInList`), the class its type asks
+(`checkVariationClass(evalVC, trainVC)`), whether it is unfiltered with more than one allele, and
+whether it has no genotype or is polymorphic in its samples (`isValidVariant`). The records are
+then dropped.
+
+**Why it cannot move a byte.** Every one of those values is a pure function of the training record
+alone, computed with the functions the lookup called, and the lookup combines them in the order
+it did: `!filtered && alleles > 1 && sameClass && (trust || untyped || polymorphic)` with each
+operand already known, and pure operands make short-circuiting invisible. The one message that
+names a training record prints the variant's contig, which the index matched, and the record's
+start, which is kept. The calls are untouched, and so are the recal file and the tranches made
+from them.
+
+**The suites that prove it.** `VariantRecalibrator`'s array; the index test, now comparing each
+slim entry to the one built from the record the scan finds; locally, the 40x row's recal file and
+tranches identical before and after.
+
+**Result** (the 40x row, recal file and tranches identical, the fixture row identical too; CPU
+user + sys, RAM peak RSS; the port on macOS, min and max of three runs; GATK 4.7.0.0 in its arm64
+image, one run, its RAM the cgroup `memory.peak`):
+
+| | CPU | RAM | CPU / GATK | RAM / GATK |
+|---|---:|---:|---:|---:|
+| #1554 without this entry | 1.82 s | 462-502 MiB | 0.19 | 0.40-0.43 |
+| with it | 1.92-1.99 s | 420-435 MiB | 0.20 | 0.36-0.37 |
+| GATK | 9.77 s | 1,163 MiB | | |
+
+Still above the 0.25 bound for memory: what remains is the calls, which `multi_variant::open`
+reads whole for every walker over several VCFs, about 3.6 million live blocks at the plateau.
+Streaming them is the scale session's multi-variant work (`scale-fix/multi-variant-stream`).
+
+Since main began keeping only a resource's records at a driving site (`read_feature_vcf_at`), the
+reduction applies to those records; the numbers above predate that and were not re-measured.
+
+## Scale G. Every variant walker that traverses with `variants_in_traversal` finds each kept record by a scan
+
+**Ratio.** Measured at scale (the every-tool pass of `tools/speed/scale.json`, gnomAD chr20 sites,
+linux/arm64 in the pinned container): `RemoveNearbyIndels` 58 s CPU for the port against GATK's
+15 s (3.77x).
+
+**Where the time goes.** `variants_in_traversal` (fifteen tools: `RemoveNearbyIndels`,
+`UpdateVCFSequenceDictionary`, `GenotypeGVCFs`, `FilterMutectCalls`, `VariantAnnotator`, ...) and
+`VariantsToTable` map each span `traverse` returns back to its record with
+`spans.iter().position(|other| ptr::eq(other, span))`: a scan of the whole list per record, so
+quadratic. On 5.6 million gnomAD records the old binary had not finished after ten minutes natively.
+
+**The optimisation.** `index_in`: the span's address, in elements past the slice's start, checked
+with `ptr::eq` on the element it names.
+
+**Why it cannot move a byte.** `traverse` returns references into `spans`, so the address names the
+element the scan found, and the assert proves it on every call. The records kept, their order and
+everything downstream are unchanged.
+
+**The suites that prove it.** The covering arrays of `RemoveNearbyIndels` and
+`UpdateVCFSequenceDictionary` on linux/amd64, and every suite of the fifteen tools in CI.
+
+**Result.** `RemoveNearbyIndels` on gnomAD chr20 natively: 14.1 s CPU (from more than ten minutes),
+against GATK's 15 s in its container, and the inflated output is GATK's byte for byte (md5
+8546ba19). Its peak RSS (11.7 GB natively, the whole VCF held) is the variant walkers' and not
+this change's.
+
 ## Not targets yet
 
-`HaplotypeBasedVariantRecaller` (1.30 steady) and `FlowPairHMMAlignReadsToHaplotypes` (1.05) are
+Superseded by entry 6 for these two, kept for the record. `HaplotypeBasedVariantRecaller` (1.30
+steady) and `FlowPairHMMAlignReadsToHaplotypes` (1.05) are
 at or near one, and the baseline's own noise says a single tool can move by up to half between two
 runs on different runners. Neither is "slow" by a margin that survives that. Their rows take 60 to
 90 ms natively, too short for a sampling profiler to attribute, so there is also no profile to

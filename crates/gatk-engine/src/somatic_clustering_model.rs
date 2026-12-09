@@ -431,7 +431,7 @@ impl SomaticClusteringModel {
         }
         fractions_and_probs.sort_by(|a, b| a.0.total_cmp(&b.0));
         let total_somatic_prob: f64 = double_stream_sum(
-            &fractions_and_probs
+            fractions_and_probs
                 .iter()
                 .map(|p| p.1)
                 .collect::<Vec<f64>>(),
@@ -557,7 +557,7 @@ impl SomaticClusteringModel {
             if biggest_peak < quantiles[floor_index] {
                 break;
             }
-            let total_mass = double_stream_sum(&peaks.iter().map(|p| p.1).collect::<Vec<f64>>());
+            let total_mass = double_stream_sum(peaks.iter().map(|p| p.1).collect::<Vec<f64>>());
             let fraction_of_background_to_split =
                 MAX_FRACTION_OF_BACKGROUND_TO_SPLIT_OFF.min(biggest_mass / total_mass);
             let new_cluster_log_weight =
@@ -649,13 +649,12 @@ impl SomaticClusteringModel {
             .collect();
         let technical_artifact_count = self.obvious_artifact_count as f64
             + double_stream_sum(
-                &data
-                    .iter()
+                data.iter()
                     .map(|datum| datum.artifact_prob())
                     .collect::<Vec<f64>>(),
             );
         // The map's values in the HashMap's own iteration order, summed the compensated way.
-        let variant_count = double_stream_sum(&Self::hash_map_values(&counts));
+        let variant_count = double_stream_sum(Self::hash_map_values(&counts));
 
         if update_somatic_priors {
             self.log_variant_vs_artifact_prior = ((variant_count + REGULARIZING_PSEUDOCOUNT)
@@ -758,7 +757,10 @@ impl SomaticClusteringModel {
             "Background beta-binomial cluster".to_string(),
             format!(
                 "weight = {}, {}",
-                format_decimals(self.log_cluster_weights[0].exp(), 4),
+                format_decimals(
+                    crate::natural_log_utils::host_exp(self.log_cluster_weights[0]),
+                    4
+                ),
                 Self::describe(&self.clusters[0])
             ),
         ));
@@ -766,7 +768,10 @@ impl SomaticClusteringModel {
             "High-AF beta-binomial cluster".to_string(),
             format!(
                 "weight = {}, {}",
-                format_decimals(self.log_cluster_weights[1].exp(), 4),
+                format_decimals(
+                    crate::natural_log_utils::host_exp(self.log_cluster_weights[1]),
+                    4
+                ),
                 Self::describe(&self.clusters[1])
             ),
         ));
@@ -780,7 +785,10 @@ impl SomaticClusteringModel {
                 "Binomial cluster".to_string(),
                 format!(
                     "weight = {}, {}",
-                    format_decimals(self.log_cluster_weights[index].exp(), 4),
+                    format_decimals(
+                        crate::natural_log_utils::host_exp(self.log_cluster_weights[index]),
+                        4
+                    ),
                     Self::describe(&self.clusters[index])
                 ),
             ));
