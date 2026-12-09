@@ -1,5 +1,5 @@
 //! C zlib (libz-sys) against zlib-rs (libz-rs-sys), single thread, best of 5 after one warm-up.
-//!   zbench BAM [TILES_DIR]
+//!   zbench [--tiles DIR] BGZF_FILE...   (BAM, VCF.gz: any BGZF file)
 use std::mem::MaybeUninit;
 use std::time::Instant;
 
@@ -26,8 +26,11 @@ fn best<F: FnMut()>(mut f: F) -> f64 {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let bam = std::fs::read(&args[1]).unwrap();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let tiles_dir = args.iter().position(|a| a == "--tiles").map(|i| { let d = args.remove(i + 1); args.remove(i); d });
+    let mut out = Vec::new();
+    for path in &args {
+    let bam = std::fs::read(path).unwrap();
     // BGZF blocks: BSIZE at bytes 16..18, deflate payload between the 18-byte header and the 8-byte footer.
     let mut blocks: Vec<(&[u8], usize)> = Vec::new();
     let mut at = 0;
@@ -38,20 +41,20 @@ fn main() {
         at += bsize;
     }
     let raw: u64 = blocks.iter().map(|b| b.1 as u64).sum();
-    println!("BGZF: {} blocks, {:.0} MB inflated", blocks.len(), raw as f64 / 1e6);
-    let mut out = Vec::new();
+    println!("{path}: {} blocks, {:.0} MB inflated", blocks.len(), raw as f64 / 1e6);
     let c = best(|| for (d, n) in &blocks { c_inf(d, -15, &mut out, *n); });
     let r = best(|| for (d, n) in &blocks { r_inf(d, -15, &mut out, *n); });
-    println!("inflate  BGZF   C {:.3}s  zlib-rs {:.3}s  ratio {:.3}", c, r, r / c);
-    // Deflate: the payloads of the first 2,000 blocks (~130 MB), at the levels BGZF writers use.
+    println!("inflate  C {:.3}s  zlib-rs {:.3}s  time ratio {:.3}", c, r, r / c);
+    // Deflate: the payloads of the first 2,000 blocks (~130 MB of BAM), at the levels the tools use.
     let payloads: Vec<Vec<u8>> = blocks.iter().take(2000).map(|(d, n)| { let mut o = Vec::new(); c_inf(d, -15, &mut o, *n); o }).collect();
     for level in [1, 2, 5, 6] {
         let (mut cs, mut rs) = (0usize, 0usize);
         let c = best(|| { cs = 0; for p in &payloads { c_def(p, -15, level, &mut out); cs += out.len(); } });
         let r = best(|| { rs = 0; for p in &payloads { r_def(p, -15, level, &mut out); rs += out.len(); } });
-        println!("deflate  BGZF L{level} C {:.3}s {} B  zlib-rs {:.3}s {} B  time ratio {:.3}  size ratio {:.4}", c, cs, r, rs, r / c, rs as f64 / cs as f64);
+        println!("deflate  L{level} C {:.3}s {} B  zlib-rs {:.3}s {} B  time ratio {:.3}  size ratio {:.4}", c, cs, r, rs, r / c, rs as f64 / cs as f64);
     }
-    if let Some(dir) = args.get(2) {
+    }
+    if let Some(dir) = tiles_dir {
         let mut tiles = Vec::new();
         for e in std::fs::read_dir(dir).unwrap() {
             let p = e.unwrap().path();

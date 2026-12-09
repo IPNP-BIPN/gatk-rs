@@ -5,6 +5,8 @@ edition = "2021"
 [dependencies]
 libz-sys = "=1.1.33"
 libz-rs-sys = "=0.6.8"
+# The shipped `dist` profile, no target-cpu: zlib-rs picks its SIMD at run time.
 [profile.release]
-debug = false
+lto = "fat"
+codegen-units = 1
 [workspace]

@@ -29,7 +29,7 @@ jobs:
       - name: Only what these benches read
         run: |
           mkdir -p /tmp/bench-data
-          for f in NA12878.chr20.bam NA12878.chr20.bam.bai chr20.fasta chr20.fasta.fai chr20.dict; do
+          for f in NA12878.chr20.bam NA12878.chr20.bam.bai chr20.fasta chr20.fasta.fai chr20.dict dbsnp138.chr20.vcf.gz; do
             ln /tmp/scale-data/$f /tmp/bench-data/$f
           done
       - uses: actions/upload-artifact@v7
@@ -96,7 +96,7 @@ jobs:
           cd tools/speed/c-free/zbench && cargo build -q --release
           ldd target/release/zbench | grep -i libz || echo "C zlib linked statically"
           lscpu | grep -E "Model name"
-          ./target/release/zbench /tmp/bench-data/NA12878.chr20.bam /tmp/tiles | tee -a "$GITHUB_STEP_SUMMARY"
+          ./target/release/zbench --tiles /tmp/tiles /tmp/bench-data/NA12878.chr20.bam /tmp/bench-data/dbsnp138.chr20.vcf.gz | tee -a "$GITHUB_STEP_SUMMARY"
 
   libsais:
     name: bwa-mem4 index of chr20, C libsais against pure Rust, x86-64
