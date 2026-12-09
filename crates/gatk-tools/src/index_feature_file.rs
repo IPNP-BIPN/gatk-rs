@@ -221,13 +221,10 @@ impl BlockMap {
             return pointer(self.end_address, 0) as i64;
         }
         // The last block whose text begins at or before this offset, which is the one holding it.
-        let (address, start) = self
-            .blocks
-            .iter()
-            .rev()
-            .find(|(_, start)| *start <= offset)
-            .copied()
-            .expect("a block for every offset of the text");
+        let holding = self.blocks.partition_point(|(_, start)| *start <= offset);
+        let (address, start) = self.blocks[holding
+            .checked_sub(1)
+            .expect("a block for every offset of the text")];
         pointer(address, (offset - start) as u32) as i64
     }
 }
@@ -371,23 +368,36 @@ impl TabixStream {
         if let Some(refusal) = self.ordering.or(self.creating) {
             return Err(refusal);
         }
-        let index = self
-            .creator
-            .finish(end)
-            .map_err(|error| Refusal::CouldNotIndexFile {
-                path: self.path.clone(),
-                detail: format!("{}: {}", error.java_class(), error.message()),
-            })?;
-        // `TabixIndex.write` composes the body and hands it to a `BlockCompressedOutputStream`;
-        // the framing is done here rather than through `write_with` because the level is the
-        // RUN's and not htsjdk's, and htsjdk's own writer answers for htsjdk's default.
-        let mut writer = gatk_engine::bgzf::writer(Vec::new(), level);
-        std::io::Write::write_all(&mut writer, &index.write_body())
-            .expect("a vector never fails to be written to");
-        Ok(writer
-            .finish()
-            .expect("a vector never fails to be written to"))
+        let source = Source {
+            path: self.path,
+            timestamp: 0,
+        };
+        write_tabix(self.creator, end, &source, level)
     }
+}
+
+/// A tabix creator finished at `end` and its index written, block compressed at the run's level.
+pub fn write_tabix(
+    creator: TabixIndexCreator,
+    end: i64,
+    source: &Source,
+    level: u32,
+) -> Result<Vec<u8>, Refusal> {
+    let index = creator
+        .finish(end)
+        .map_err(|error| Refusal::CouldNotIndexFile {
+            path: source.path.clone(),
+            detail: format!("{}: {}", error.java_class(), error.message()),
+        })?;
+    // `TabixIndex.write` composes the body and hands it to a `BlockCompressedOutputStream`; the
+    // framing is done here rather than through `write_with` because the level is the RUN's and not
+    // htsjdk's, and htsjdk's own writer answers for htsjdk's default.
+    let mut writer = gatk_engine::bgzf::writer(Vec::new(), level);
+    std::io::Write::write_all(&mut writer, &index.write_body())
+        .expect("a vector never fails to be written to");
+    Ok(writer
+        .finish()
+        .expect("a vector never fails to be written to"))
 }
 
 /// `IndexFactory.createIndex` for the two branches that write a `.idx`, then `index.write(path)`.

@@ -1104,9 +1104,9 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "gatk-engine",
- "htsjdk-bam 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=65b303cb2d7e27626a6f4de63f26dd4fc7c548ca)",
+ "htsjdk-bam 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=306f739b74b9330ab67ff6ad703c5441da6938b7)",
  "htsjdk-vcf",
- "jmath 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=65b303cb2d7e27626a6f4de63f26dd4fc7c548ca)",
+ "jmath 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=306f739b74b9330ab67ff6ad703c5441da6938b7)",
 ]
 
 [[package]]
@@ -1114,7 +1114,7 @@ name = "gatk-barclay"
 version = "0.1.0"
 dependencies = [
  "gatk-corpus",
- "jmath 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=65b303cb2d7e27626a6f4de63f26dd4fc7c548ca)",
+ "jmath 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=306f739b74b9330ab67ff6ad703c5441da6938b7)",
 ]
 
 [[package]]
@@ -1128,12 +1128,12 @@ dependencies = [
  "gatk-engine",
  "gatk-readfilter",
  "gatk-tools",
- "htsjdk-bam 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=65b303cb2d7e27626a6f4de63f26dd4fc7c548ca)",
- "htsjdk-bgzf 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=65b303cb2d7e27626a6f4de63f26dd4fc7c548ca)",
+ "htsjdk-bam 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=306f739b74b9330ab67ff6ad703c5441da6938b7)",
+ "htsjdk-bgzf 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=306f739b74b9330ab67ff6ad703c5441da6938b7)",
  "htsjdk-cram",
  "htsjdk-tribble",
  "htsjdk-vcf",
- "jmath 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=65b303cb2d7e27626a6f4de63f26dd4fc7c548ca)",
+ "jmath 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=306f739b74b9330ab67ff6ad703c5441da6938b7)",
  "md-5",
  "mimalloc",
  "picard-markduplicates",
@@ -1149,8 +1149,8 @@ name = "gatk-corpus"
 version = "0.1.0"
 dependencies = [
  "flate2",
- "htsjdk-bam 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=65b303cb2d7e27626a6f4de63f26dd4fc7c548ca)",
- "htsjdk-bgzf 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=65b303cb2d7e27626a6f4de63f26dd4fc7c548ca)",
+ "htsjdk-bam 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=306f739b74b9330ab67ff6ad703c5441da6938b7)",
+ "htsjdk-bgzf 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=306f739b74b9330ab67ff6ad703c5441da6938b7)",
  "htsjdk-vcf",
  "noodles",
 ]
@@ -1164,11 +1164,11 @@ dependencies = [
  "flate2",
  "gatk-corpus",
  "gatk-gpu-kernels",
- "htsjdk-bam 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=65b303cb2d7e27626a6f4de63f26dd4fc7c548ca)",
- "htsjdk-bgzf 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=65b303cb2d7e27626a6f4de63f26dd4fc7c548ca)",
+ "htsjdk-bam 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=306f739b74b9330ab67ff6ad703c5441da6938b7)",
+ "htsjdk-bgzf 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=306f739b74b9330ab67ff6ad703c5441da6938b7)",
  "htsjdk-tribble",
  "htsjdk-vcf",
- "jmath 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=65b303cb2d7e27626a6f4de63f26dd4fc7c548ca)",
+ "jmath 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=306f739b74b9330ab67ff6ad703c5441da6938b7)",
  "metal",
  "noodles-bgzf",
 ]
@@ -1190,8 +1190,8 @@ dependencies = [
  "gatk-engine",
  "gatk-fermilite",
  "gatk-tools",
- "gkl-deflate 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=65b303cb2d7e27626a6f4de63f26dd4fc7c548ca)",
- "htsjdk-bam 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=65b303cb2d7e27626a6f4de63f26dd4fc7c548ca)",
+ "gkl-deflate 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=306f739b74b9330ab67ff6ad703c5441da6938b7)",
+ "htsjdk-bam 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=306f739b74b9330ab67ff6ad703c5441da6938b7)",
  "jni",
  "miniz_oxide",
  "tempfile",
@@ -1203,7 +1203,7 @@ version = "0.1.0"
 dependencies = [
  "gatk-corpus",
  "gatk-engine",
- "htsjdk-bam 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=65b303cb2d7e27626a6f4de63f26dd4fc7c548ca)",
+ "htsjdk-bam 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=306f739b74b9330ab67ff6ad703c5441da6938b7)",
 ]
 
 [[package]]
@@ -1222,12 +1222,12 @@ dependencies = [
  "gatk-fermilite",
  "gatk-readfilter",
  "hdf5-pure",
- "htsjdk-bam 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=65b303cb2d7e27626a6f4de63f26dd4fc7c548ca)",
- "htsjdk-bgzf 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=65b303cb2d7e27626a6f4de63f26dd4fc7c548ca)",
- "htsjdk-metrics 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=65b303cb2d7e27626a6f4de63f26dd4fc7c548ca)",
+ "htsjdk-bam 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=306f739b74b9330ab67ff6ad703c5441da6938b7)",
+ "htsjdk-bgzf 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=306f739b74b9330ab67ff6ad703c5441da6938b7)",
+ "htsjdk-metrics 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=306f739b74b9330ab67ff6ad703c5441da6938b7)",
  "htsjdk-tribble",
  "htsjdk-vcf",
- "jmath 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=65b303cb2d7e27626a6f4de63f26dd4fc7c548ca)",
+ "jmath 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=306f739b74b9330ab67ff6ad703c5441da6938b7)",
  "libz-sys",
  "md-5",
  "regex",
@@ -1270,7 +1270,7 @@ source = "git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=2116a3326fc8f5b2000c0a5
 [[package]]
 name = "gkl-deflate"
 version = "0.4.0"
-source = "git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=65b303cb2d7e27626a6f4de63f26dd4fc7c548ca#65b303cb2d7e27626a6f4de63f26dd4fc7c548ca"
+source = "git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=306f739b74b9330ab67ff6ad703c5441da6938b7#306f739b74b9330ab67ff6ad703c5441da6938b7"
 
 [[package]]
 name = "hashbrown"
@@ -1366,11 +1366,12 @@ dependencies = [
 [[package]]
 name = "htsjdk-bam"
 version = "0.4.0"
-source = "git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=65b303cb2d7e27626a6f4de63f26dd4fc7c548ca#65b303cb2d7e27626a6f4de63f26dd4fc7c548ca"
+source = "git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=306f739b74b9330ab67ff6ad703c5441da6938b7#306f739b74b9330ab67ff6ad703c5441da6938b7"
 dependencies = [
- "htsjdk-bgzf 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=65b303cb2d7e27626a6f4de63f26dd4fc7c548ca)",
- "jmath 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=65b303cb2d7e27626a6f4de63f26dd4fc7c548ca)",
+ "htsjdk-bgzf 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=306f739b74b9330ab67ff6ad703c5441da6938b7)",
+ "jmath 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=306f739b74b9330ab67ff6ad703c5441da6938b7)",
  "md-5",
+ "rayon",
 ]
 
 [[package]]
@@ -1389,10 +1390,10 @@ dependencies = [
 [[package]]
 name = "htsjdk-bgzf"
 version = "0.4.0"
-source = "git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=65b303cb2d7e27626a6f4de63f26dd4fc7c548ca#65b303cb2d7e27626a6f4de63f26dd4fc7c548ca"
+source = "git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=306f739b74b9330ab67ff6ad703c5441da6938b7#306f739b74b9330ab67ff6ad703c5441da6938b7"
 dependencies = [
  "flate2",
- "gkl-deflate 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=65b303cb2d7e27626a6f4de63f26dd4fc7c548ca)",
+ "gkl-deflate 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=306f739b74b9330ab67ff6ad703c5441da6938b7)",
  "libdeflate-sys",
  "libz-sys",
  "md-5",
@@ -1402,13 +1403,13 @@ dependencies = [
 [[package]]
 name = "htsjdk-cram"
 version = "0.4.0"
-source = "git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=65b303cb2d7e27626a6f4de63f26dd4fc7c548ca#65b303cb2d7e27626a6f4de63f26dd4fc7c548ca"
+source = "git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=306f739b74b9330ab67ff6ad703c5441da6938b7#306f739b74b9330ab67ff6ad703c5441da6938b7"
 dependencies = [
  "bzip2 0.6.1",
  "flate2",
- "gkl-deflate 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=65b303cb2d7e27626a6f4de63f26dd4fc7c548ca)",
- "htsjdk-bam 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=65b303cb2d7e27626a6f4de63f26dd4fc7c548ca)",
- "jmath 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=65b303cb2d7e27626a6f4de63f26dd4fc7c548ca)",
+ "gkl-deflate 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=306f739b74b9330ab67ff6ad703c5441da6938b7)",
+ "htsjdk-bam 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=306f739b74b9330ab67ff6ad703c5441da6938b7)",
+ "jmath 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=306f739b74b9330ab67ff6ad703c5441da6938b7)",
  "libdeflate-sys",
  "md-5",
  "rayon",
@@ -1425,30 +1426,30 @@ dependencies = [
 [[package]]
 name = "htsjdk-metrics"
 version = "0.4.0"
-source = "git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=65b303cb2d7e27626a6f4de63f26dd4fc7c548ca#65b303cb2d7e27626a6f4de63f26dd4fc7c548ca"
+source = "git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=306f739b74b9330ab67ff6ad703c5441da6938b7#306f739b74b9330ab67ff6ad703c5441da6938b7"
 dependencies = [
- "jmath 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=65b303cb2d7e27626a6f4de63f26dd4fc7c548ca)",
+ "jmath 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=306f739b74b9330ab67ff6ad703c5441da6938b7)",
 ]
 
 [[package]]
 name = "htsjdk-tribble"
 version = "0.4.0"
-source = "git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=65b303cb2d7e27626a6f4de63f26dd4fc7c548ca#65b303cb2d7e27626a6f4de63f26dd4fc7c548ca"
+source = "git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=306f739b74b9330ab67ff6ad703c5441da6938b7#306f739b74b9330ab67ff6ad703c5441da6938b7"
 dependencies = [
  "flate2",
- "htsjdk-bam 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=65b303cb2d7e27626a6f4de63f26dd4fc7c548ca)",
- "htsjdk-bgzf 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=65b303cb2d7e27626a6f4de63f26dd4fc7c548ca)",
- "jmath 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=65b303cb2d7e27626a6f4de63f26dd4fc7c548ca)",
+ "htsjdk-bam 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=306f739b74b9330ab67ff6ad703c5441da6938b7)",
+ "htsjdk-bgzf 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=306f739b74b9330ab67ff6ad703c5441da6938b7)",
+ "jmath 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=306f739b74b9330ab67ff6ad703c5441da6938b7)",
 ]
 
 [[package]]
 name = "htsjdk-vcf"
 version = "0.4.0"
-source = "git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=65b303cb2d7e27626a6f4de63f26dd4fc7c548ca#65b303cb2d7e27626a6f4de63f26dd4fc7c548ca"
+source = "git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=306f739b74b9330ab67ff6ad703c5441da6938b7#306f739b74b9330ab67ff6ad703c5441da6938b7"
 dependencies = [
- "htsjdk-bgzf 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=65b303cb2d7e27626a6f4de63f26dd4fc7c548ca)",
+ "htsjdk-bgzf 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=306f739b74b9330ab67ff6ad703c5441da6938b7)",
  "htsjdk-tribble",
- "jmath 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=65b303cb2d7e27626a6f4de63f26dd4fc7c548ca)",
+ "jmath 0.4.0 (git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=306f739b74b9330ab67ff6ad703c5441da6938b7)",
 ]
 
 [[package]]
@@ -1611,7 +1612,7 @@ source = "git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=2116a3326fc8f5b2000c0a5
 [[package]]
 name = "jmath"
 version = "0.4.0"
-source = "git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=65b303cb2d7e27626a6f4de63f26dd4fc7c548ca#65b303cb2d7e27626a6f4de63f26dd4fc7c548ca"
+source = "git+https://github.com/IPNP-BIPN/htsjdk-rs?rev=306f739b74b9330ab67ff6ad703c5441da6938b7#306f739b74b9330ab67ff6ad703c5441da6938b7"
 
 [[package]]
 name = "jni"
