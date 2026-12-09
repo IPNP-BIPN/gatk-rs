@@ -48,7 +48,7 @@ jobs:
           nproc | tee -a host.txt; free -g | tee -a host.txt
           tools/fgkl-bench/kernels.sh list | tee -a host.txt
       - name: Every kernel, interleaved, 6 rounds
-        run: tools/fgkl-bench/speed.sh ${{ matrix.tool }} "$PWD/target/dist/gatk" "$DATA" "out/${{ matrix.tool }}" 6
+        run: tools/fgkl-bench/speed.sh ${{ matrix.tool }} "$PWD/target/dist/gatk-rs" "$DATA" "out/${{ matrix.tool }}" 6
       - name: GATK 4.7.0.0, FASTEST_AVAILABLE and LOGLESS_CACHING, once each
         if: ${{ !cancelled() && matrix.tool == 'HaplotypeCaller' }}
         run: |
