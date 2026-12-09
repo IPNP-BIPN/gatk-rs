@@ -664,7 +664,7 @@
       "tools": [
         "CollectMultipleMetrics"
       ],
-      "cases": 1
+      "cases": 2
     },
     {
       "id": "rrbsmetrics",
@@ -1098,7 +1098,7 @@
     }
   ],
   "source": "picard-rs origin/main",
-  "commit": "7d740c8f25d4dca9e968e01df2769f2c6edd5954",
+  "commit": "3a2921df16b8227b5a911b65d2d00405e2f949f3",
   "coverage": {
     "AccumulateQualityYieldMetrics": {
       "rows": 6,
