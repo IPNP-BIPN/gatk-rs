@@ -104,7 +104,7 @@ pub fn apply_bqsr(
         arguments,
         options,
         filter,
-        htsjdk_bgzf::DEFAULT_COMPRESSION_LEVEL,
+        gatk_engine::bgzf::HTSJDK_COMPRESSION_LEVEL,
         htsjdk_bgzf::Deflater::Jdk,
     )
 }

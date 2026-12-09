@@ -65,7 +65,7 @@ fn header_for(label: &str, donor: &[u8]) -> SamHeader {
     match label {
         "plain" | "emptyshard" => {
             let decompressed =
-                htsjdk_bgzf::read::decompress_all(donor).expect("the donor decompresses");
+                gatk_engine::bgzf::decompress_all(donor).expect("the donor decompresses");
             BamReader::new(&decompressed)
                 .expect("the donor is a BAM")
                 .header

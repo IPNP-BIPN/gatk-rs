@@ -26,35 +26,137 @@ use gatk_tools::variant_recalibrator as tranches;
 use gatk_tools::variant_recalibrator_model as model;
 use htsjdk_vcf::variant::VariantContext;
 
-/// A resource, its tags, and its records.
-struct Resource {
-    set: model::TrainingSet,
-    records: Vec<VariantContext>,
+/// What the lookup reads of a training record, none of it depending on the variant looking it
+/// up, computed once with the functions the lookup called: the records themselves are not kept.
+struct Training {
+    contig: String,
+    start: i64,
+    stop: i64,
+    /// `bases(train.reference())` and the alternates' display strings, for `isAlleleInList`.
+    reference: String,
+    alternates: Vec<String>,
+    /// The class `checkVariationClass(evalVC, trainVC)` asks of the variant; `None` for no
+    /// variation, which no variant matches.
+    class: Option<tranches::Mode>,
+    /// `!isFiltered() && getAlleles().size() > 1`.
+    unfiltered_variant: bool,
+    /// No genotype, or polymorphic in its samples: `isValidVariant` when not trusting.
+    untyped_or_polymorphic: bool,
 }
 
-impl Resource {
-    /// `featureContext.getValues(source, start)`: the records overlapping the variant that start
-    /// where it starts, in file order.
-    fn at<'a>(&'a self, contig: &str, start: i64, stop: i64) -> Vec<&'a VariantContext> {
-        records_at(&self.records, contig, start, stop)
+impl Training {
+    fn of(record: &VariantContext) -> Training {
+        use gatk_tools::remove_nearby_indels::{variant_type, VariantType};
+        Training {
+            contig: record.contig.clone(),
+            start: record.start,
+            stop: record.stop,
+            reference: bases(record.reference()),
+            alternates: record
+                .alternate_alleles()
+                .iter()
+                .map(|allele| allele.display_string())
+                .collect(),
+            class: match variant_type(record) {
+                VariantType::Snp | VariantType::Mnp => Some(tranches::Mode::Snp),
+                VariantType::Indel | VariantType::Mixed | VariantType::Symbolic => {
+                    Some(tranches::Mode::Indel)
+                }
+                VariantType::NoVariation => None,
+            },
+            unfiltered_variant: !record.is_filtered() && record.alleles.len() > 1,
+            untyped_or_polymorphic: record.genotypes.iter().next().is_none()
+                || is_polymorphic_in_samples(record),
+        }
     }
 }
 
-fn records_at<'a>(
-    records: &'a [VariantContext],
-    contig: &str,
-    start: i64,
-    stop: i64,
-) -> Vec<&'a VariantContext> {
-    records
-        .iter()
-        .filter(|record| {
-            record.contig == contig
-                && record.start == start
-                && record.start <= stop
-                && record.stop >= start
-        })
-        .collect()
+fn training_entries(records: Vec<VariantContext>) -> Vec<Training> {
+    records.iter().map(Training::of).collect()
+}
+
+/// A resource, its tags, and its records.
+struct Resource {
+    set: model::TrainingSet,
+    records: Vec<Training>,
+    /// The records' indices by contig and start, in file order: every variant looks its resources
+    /// up, and a scan of each resource per variant was most of the run.
+    by_start: std::collections::HashMap<(String, i64), Vec<usize>>,
+}
+
+impl Resource {
+    fn new(set: model::TrainingSet, records: Vec<Training>) -> Resource {
+        let mut by_start: std::collections::HashMap<(String, i64), Vec<usize>> =
+            std::collections::HashMap::new();
+        for (index, record) in records.iter().enumerate() {
+            by_start
+                .entry((record.contig.clone(), record.start))
+                .or_default()
+                .push(index);
+        }
+        Resource {
+            set,
+            records,
+            by_start,
+        }
+    }
+
+    /// `featureContext.getValues(source, start)`: the records overlapping the variant that start
+    /// where it starts, in file order. The same records as a scan of the whole file.
+    fn at<'a>(&'a self, contig: &str, start: i64, stop: i64) -> Vec<&'a Training> {
+        self.by_start
+            .get(&(contig.to_string(), start))
+            .map(|indices| {
+                indices
+                    .iter()
+                    .map(|&index| &self.records[index])
+                    .filter(|record| record.start <= stop && record.stop >= start)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// Where the driving variants start, by contig: the only places a feature input is ever asked
+/// about, since every query is `getValues(source, start)` at a driving record's start.
+type Sites = std::collections::HashMap<String, std::collections::HashSet<i64>>;
+
+/// A feature input's records at the driving sites, in file order, found by their start.
+///
+/// Java reads a resource through its index, one query per site; holding the whole file decoded
+/// cost 5.6 GiB on chr20's dbsnp and a linear scan per site.
+struct AtSites {
+    records: Vec<VariantContext>,
+    by_start: std::collections::HashMap<String, std::collections::HashMap<i64, Vec<usize>>>,
+}
+
+impl AtSites {
+    fn new(records: Vec<VariantContext>) -> AtSites {
+        let mut by_start: std::collections::HashMap<
+            String,
+            std::collections::HashMap<i64, Vec<usize>>,
+        > = std::collections::HashMap::new();
+        for (index, record) in records.iter().enumerate() {
+            by_start
+                .entry(record.contig.clone())
+                .or_default()
+                .entry(record.start)
+                .or_default()
+                .push(index);
+        }
+        AtSites { records, by_start }
+    }
+
+    fn at<'a>(&'a self, contig: &str, start: i64, stop: i64) -> Vec<&'a VariantContext> {
+        self.by_start
+            .get(contig)
+            .and_then(|starts| starts.get(&start))
+            .into_iter()
+            .flatten()
+            .map(|index| &self.records[*index])
+            .filter(|record| record.start <= stop && record.stop >= start)
+            .collect()
+    }
 }
 
 fn thrown(error: model::ModelError) -> Thrown {
@@ -106,15 +208,8 @@ fn allele_of_mode(
 }
 
 /// `checkVariationClass(evalVC, trainVC)`: the training record's type decides the class asked.
-fn same_class(eval: &VariantContext, train: &VariantContext) -> bool {
-    use gatk_tools::remove_nearby_indels::{variant_type, VariantType};
-    match variant_type(train) {
-        VariantType::Snp | VariantType::Mnp => of_mode(eval, tranches::Mode::Snp),
-        VariantType::Indel | VariantType::Mixed | VariantType::Symbolic => {
-            of_mode(eval, tranches::Mode::Indel)
-        }
-        VariantType::NoVariation => false,
-    }
+fn same_class(eval: &VariantContext, train: &Training) -> bool {
+    train.class.is_some_and(|mode| of_mode(eval, mode))
 }
 
 /// `isPolymorphicInSamples`: some called allele is not the reference.
@@ -135,11 +230,8 @@ fn is_polymorphic_in_samples(record: &VariantContext) -> bool {
 }
 
 /// `isValidVariant`.
-fn is_valid_training_variant(eval: &VariantContext, train: &VariantContext, trust: bool) -> bool {
-    !train.is_filtered()
-        && train.alleles.len() > 1
-        && same_class(eval, train)
-        && (trust || train.genotypes.iter().next().is_none() || is_polymorphic_in_samples(train))
+fn is_valid_training_variant(eval: &VariantContext, train: &Training, trust: bool) -> bool {
+    train.unfiltered_variant && same_class(eval, train) && (trust || train.untyped_or_polymorphic)
 }
 
 /// `Allele.getBaseString`, which a reference allele carries without its star.
@@ -291,12 +383,8 @@ fn add_datum(
     for resource in context.resources {
         for train in resource.at(&site.contig, site.start, site.stop) {
             if let Some(alternate) = &alternate {
-                let others: Vec<String> = train
-                    .alternate_alleles()
-                    .iter()
-                    .map(|allele| allele.display_string())
-                    .collect();
-                match is_allele_in_list(&reference, alternate, &bases(train.reference()), &others) {
+                match is_allele_in_list(&reference, alternate, &train.reference, &train.alternates)
+                {
                     Ok(true) => {}
                     Ok(false) => continue,
                     Err(()) => {
@@ -326,6 +414,61 @@ fn add_datum(
 }
 
 /// The input's text read as a VCF, the way the port reads every driving file.
+/// A feature input streamed, keeping its header and the records that start at a driving site.
+///
+/// A record elsewhere is never queried, so it is never decoded, as with Java's indexed query.
+/// Anything the stream cannot read goes through [`read_feature_vcf`], whose refusal is the
+/// reference's.
+fn read_feature_vcf_at(path: &str, sites: &Sites) -> Result<AtSites, Thrown> {
+    use std::io::{BufRead, BufReader};
+    let filtered = (|| -> Option<String> {
+        gatk_tools::feature_codec::codec_for(path)?;
+        let mut file = BufReader::new(std::fs::File::open(path).ok()?);
+        let mut stream: Box<dyn BufRead> =
+            if gatk_tools::read_walker_refusal::is_block_compressed(file.fill_buf().ok()?) {
+                Box::new(BufReader::new(gatk_engine::bgzf::Reader::new(file)))
+            } else {
+                Box::new(file)
+            };
+        let mut text = String::new();
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            if stream.read_until(b'\n', &mut line).ok()? == 0 {
+                break;
+            }
+            let keep = line.first() == Some(&b'#') || {
+                let mut fields = line.splitn(3, |byte| *byte == b'\t');
+                let contig = std::str::from_utf8(fields.next()?).ok()?;
+                let start = fields
+                    .next()
+                    .and_then(|field| std::str::from_utf8(field).ok());
+                start
+                    .and_then(|start| start.parse::<i64>().ok())
+                    .is_some_and(|start| {
+                        sites
+                            .get(contig)
+                            .is_some_and(|starts| starts.contains(&start))
+                    })
+            };
+            if keep {
+                text.push_str(std::str::from_utf8(&line).ok()?);
+            }
+        }
+        // Bytes that are not UTF-8 return None: `open_feature_input` decides what they mean.
+        Some(text)
+    })();
+    let file = match filtered {
+        Some(text) => htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
+            failure: Failure::User,
+            exception: "htsjdk.tribble.TribbleException",
+            message: Some(failure.error.message()),
+        })?,
+        None => read_feature_vcf(path)?,
+    };
+    Ok(AtSites::new(file.records))
+}
+
 fn read_feature_vcf(path: &str) -> Result<htsjdk_vcf::reader::VcfFile, Thrown> {
     let (_, text) = open_feature_input(path)?;
     htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
@@ -517,13 +660,29 @@ pub fn variant_recalibrator(parser: &Parser) -> Outcome {
             }
         })
         .unwrap_or_default();
+    let mut sites = Sites::new();
+    for input in &driving.inputs {
+        for record in &input.file.records {
+            sites
+                .entry(record.contig.clone())
+                .or_default()
+                .insert(record.start);
+        }
+    }
     let mut resource_files = Vec::new();
     for (path, attributes) in &resource_values {
-        resource_files.push((path.clone(), attributes.clone(), read_feature_vcf(path)?));
+        // Only the records at a driving site, reduced as soon as they are read, so the next
+        // resource is parsed beside slim entries.
+        let file = read_feature_vcf_at(path, &sites)?;
+        resource_files.push((
+            path.clone(),
+            attributes.clone(),
+            training_entries(file.records),
+        ));
     }
     let mut aggregates = Vec::new();
     for path in arguments(parser, "aggregate") {
-        aggregates.push((path.clone(), read_feature_vcf(&path)?));
+        aggregates.push((path.clone(), read_feature_vcf_at(&path, &sites)?));
     }
     // The end of `onStartup`: a `--variant-output-filtering` mode with no `-L` is refused.
     // shortcut: the recal records are not passed through the filter itself; wire `keep` into
@@ -555,10 +714,7 @@ pub fn variant_recalibrator(parser: &Parser) -> Outcome {
     let mut resources = Vec::new();
     for (_, attributes, file) in resource_files {
         let set = model::TrainingSet::from_attributes(&attributes).map_err(thrown)?;
-        resources.push(Resource {
-            set,
-            records: file.records,
-        });
+        resources.push(Resource::new(set, file));
     }
     if !resources.iter().any(|resource| resource.set.is_training) {
         return Err(Thrown::command_line(
@@ -577,6 +733,18 @@ pub fn variant_recalibrator(parser: &Parser) -> Outcome {
     let loaded = match argument(parser, "input-model") {
         None => None,
         Some(path) => {
+            // `GATKPath.getInputStream` on a file that is not there.
+            if !std::path::Path::new(&path).exists() {
+                let absolute = std::path::absolute(&path)
+                    .map(|absolute| absolute.display().to_string())
+                    .unwrap_or_else(|_| path.clone());
+                return Err(Thrown::non_user(
+                    "java.lang.RuntimeException",
+                    format!(
+                        "Could not create open input stream for {path} (as URI file://{absolute})"
+                    ),
+                ));
+            }
             let text = std::fs::read_to_string(&path).map_err(|_| {
                 Thrown::user(format!(
                     "Couldn't read file. Error was: File: ({path}) with exception: {path}"
@@ -658,7 +826,7 @@ pub fn variant_recalibrator(parser: &Parser) -> Outcome {
         if let Some(first) = queue.first() {
             // Every aggregate input's records at the first queued variant's start, input by input.
             for (_, file) in &aggregates {
-                for record in records_at(&file.records, &first.contig, first.start, first.stop) {
+                for record in file.at(&first.contig, first.start, first.stop) {
                     add_variant_datum(data, record, first, false, &context, random)?;
                 }
             }
@@ -666,7 +834,10 @@ pub fn variant_recalibrator(parser: &Parser) -> Outcome {
         queue.clear();
         Ok(())
     };
-    for (input, record) in order {
+    // `apply` keeps every `--sample-every-Nth-variant`-th record, counting from the first, but
+    // tests the locus change against the queue before deciding.
+    let sample_mod = i64::from(number_or(parser, "sample-every-Nth-variant", 1));
+    for (counter, (input, record)) in (0_i64..).zip(order) {
         let changed = queue
             .first()
             .is_some_and(|first| first.start != record.start || first.contig != record.contig);
@@ -674,7 +845,15 @@ pub fn variant_recalibrator(parser: &Parser) -> Outcome {
             consume(&mut queue, &mut data, &mut random)
                 .map_err(|_| driving.apply_failure(input, record))?;
         }
-        queue.push(record);
+        if sample_mod == 0 {
+            return Err(Thrown::non_user(
+                "java.lang.ArithmeticException",
+                "/ by zero",
+            ));
+        }
+        if counter % sample_mod == 0 {
+            queue.push(record);
+        }
     }
     if let Some(failure) = failure {
         return Err(failure);
@@ -889,9 +1068,10 @@ fn train_and_write(
             .map_or(i64::MAX, |index| index as i64)
     };
     let data = &manager.data;
-    active.sort_by_key(|i| {
-        let (contig, start, end) = data[*i].loc.clone().unwrap_or_default();
-        (contig_index(&contig), start, end)
+    // Stable as well, and each key computed once rather than per comparison.
+    active.sort_by_cached_key(|i| match &data[*i].loc {
+        Some((contig, start, end)) => (contig_index(contig), *start, *end),
+        None => (contig_index(""), 0, 0),
     });
     manager.active = active;
     let recal = recal_file(parser, manager, contigs)?;
@@ -1201,4 +1381,75 @@ fn visualization_script(
     s.push_str("compactPDF(outputPDF)\n");
     s.push_str("}\n");
     Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The scan the index replaced.
+    fn records_at<'a>(
+        records: &'a [VariantContext],
+        contig: &str,
+        start: i64,
+        stop: i64,
+    ) -> Vec<&'a VariantContext> {
+        records
+            .iter()
+            .filter(|record| {
+                record.contig == contig
+                    && record.start == start
+                    && record.start <= stop
+                    && record.stop >= start
+            })
+            .collect()
+    }
+
+    /// The index answers what the scan over the whole file answers, in the same order: records
+    /// sharing a start, a start on two contigs, a deletion spanning later starts, a start nothing has.
+    #[test]
+    fn the_index_finds_what_the_scan_finds() {
+        let text = "##fileformat=VCFv4.2\n\
+            ##contig=<ID=chr1,length=1000>\n##contig=<ID=chr2,length=1000>\n\
+            #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+            chr1\t10\t.\tA\tG\t.\t.\t.\nchr1\t10\t.\tA\tT\t.\t.\t.\n\
+            chr1\t12\t.\tACGT\tA\t.\t.\t.\nchr1\t13\t.\tC\tG\t.\t.\t.\n\
+            chr2\t10\t.\tA\tC\t.\t.\t.\n";
+        let file = htsjdk_vcf::reader::read_vcf(text).expect("the vcf");
+        let records = file.records;
+        let resource = Resource::new(
+            model::TrainingSet::from_attributes(&[]).expect("a set"),
+            training_entries(records.clone()),
+        );
+        // An entry, as what the lookup reads of it.
+        let key = |t: &Training| {
+            (
+                t.contig.clone(),
+                t.start,
+                t.stop,
+                t.reference.clone(),
+                t.alternates.clone(),
+                t.class,
+                t.unfiltered_variant,
+                t.untyped_or_polymorphic,
+            )
+        };
+        for contig in ["chr1", "chr2", "chr3"] {
+            for start in 8..16 {
+                for stop in start..start + 4 {
+                    let ours: Vec<_> = resource
+                        .at(contig, start, stop)
+                        .into_iter()
+                        .map(key)
+                        .collect();
+                    let scanned: Vec<_> = records_at(&records, contig, start, stop)
+                        .into_iter()
+                        .map(|r| key(&Training::of(r)))
+                        .collect();
+                    assert_eq!(ours, scanned, "{contig}:{start}-{stop}");
+                }
+            }
+        }
+        assert_eq!(resource.at("chr1", 10, 10).len(), 2);
+    }
 }

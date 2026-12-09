@@ -195,14 +195,27 @@ fn same(left: u8, right: u8) -> bool {
     decode(left).is_some() && decode(left) == decode(right)
 }
 
+/// `decode` for every byte, zero where it is `None`: the scan asks once per base and period.
+const DECODED: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let letters = b"ACGTUMRWSYKVHDBN";
+    let mut i = 0;
+    while i < letters.len() {
+        let upper = letters[i];
+        // U decodes to the same value as T.
+        let decoded = if upper == b'U' { b'T' } else { upper };
+        table[upper as usize] = decoded;
+        table[upper.to_ascii_lowercase() as usize] = decoded;
+        i += 1;
+    }
+    table
+};
+
 /// The IUPAC letters the reference decodes, upper or lower case.
 fn decode(base: u8) -> Option<u8> {
-    let upper = base.to_ascii_uppercase();
-    if b"ACGTUMRWSYKVHDBN".contains(&upper) {
-        // U decodes to the same value as T.
-        Some(if upper == b'U' { b'T' } else { upper })
-    } else {
-        None
+    match DECODED[base as usize] {
+        0 => None,
+        decoded => Some(decoded),
     }
 }
 
@@ -270,7 +283,7 @@ pub fn find_best(bases: &[u8], pos: i64, max_period: usize) -> Option<Best> {
     let mut best = Best::new(1, beg, end);
 
     for period in 2..=max_period_at_pos {
-        let unit: Vec<u8> = (0..period).map(|offset| at(pos + offset as i64)).collect();
+        let unit = &bases[(pos - 1) as usize..(pos - 1) as usize + period];
         // The search stops at the first period whose unit reaches a base that is not ACGT.
         if !is_standard(unit[period - 1]) {
             break;
@@ -339,8 +352,9 @@ impl Masks {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Scan {
     pub emitted: Vec<Locus>,
-    /// The period and repeat of every site decimation removed, in the order they were found.
-    pub decimated: Vec<(usize, usize)>,
+    /// How many sites decimation removed, by period and repeat: only the summary's totals read
+    /// them, and a list of every one was most of a chr20 run's memory.
+    pub decimated: std::collections::HashMap<(usize, usize), i64>,
 }
 
 /// The settings one scan runs under.
@@ -375,7 +389,10 @@ pub fn scan_contig(
                 let effective = std::cmp::min(max_repeat, best.repeats);
                 let mask = i64::from(masks.next(contig_index, best.period, effective));
                 if table.decimate(mask, best.period, best.repeats) {
-                    into.decimated.push((best.period, best.repeats));
+                    *into
+                        .decimated
+                        .entry((best.period, best.repeats))
+                        .or_default() += 1;
                 } else {
                     into.emitted.push(Locus {
                         contig_index,
@@ -393,18 +410,28 @@ pub fn scan_contig(
 }
 
 /// The whole traversal, contig by contig in the dictionary's order.
-pub fn scan(
-    contigs: &[(String, Vec<u8>)],
+///
+/// `bases_of` hands over a contig's bases by its index, asked once per contig the scan visits, so
+/// only one contig is held at a time.
+pub fn scan<E>(
+    contigs: &[String],
     intervals: &[(String, i64, i64)],
     settings: Settings,
     table: &DecimationTable,
-) -> Scan {
+    mut bases_of: impl FnMut(usize) -> Result<Vec<u8>, E>,
+) -> Result<Scan, E> {
     let mut masks = Masks::new(contigs.len(), settings.max_period, settings.max_repeat);
     let mut scan = Scan::default();
-    for (index, (name, bases)) in contigs.iter().enumerate() {
-        let chosen: Vec<(i64, i64)> = if intervals.is_empty() {
-            vec![(1, bases.len() as i64)]
-        } else {
+    for (index, name) in contigs.iter().enumerate() {
+        if intervals.is_empty() {
+            let bases = bases_of(index)?;
+            let whole = [(1, bases.len() as i64)];
+            scan_contig(
+                &bases, index, &whole, settings, table, &mut masks, &mut scan,
+            );
+            continue;
+        }
+        let chosen: Vec<(i64, i64)> = {
             intervals
                 .iter()
                 .filter(|(contig, _, _)| contig == name)
@@ -414,11 +441,12 @@ pub fn scan(
         if chosen.is_empty() {
             continue;
         }
+        let bases = bases_of(index)?;
         scan_contig(
-            bases, index, &chosen, settings, table, &mut masks, &mut scan,
+            &bases, index, &chosen, settings, table, &mut masks, &mut scan,
         );
     }
-    scan
+    Ok(scan)
 }
 
 /// `DragstrLocusUtils.INDEX_BYTE_INTERVAL`: an index entry at least every 64 KB of sites.
@@ -510,8 +538,8 @@ pub fn summary(
         total[period][repeats] += 1;
         emitted[period][repeats] += 1;
     }
-    for (period, repeats) in &scan.decimated {
-        total[(*period).min(max_period)][(*repeats).min(max_repeat)] += 1;
+    for ((period, repeats), count) in &scan.decimated {
+        total[(*period).min(max_period)][(*repeats).min(max_repeat)] += count;
     }
     let rule = "##########################################################################################\n";
     let mut out = String::new();
@@ -561,5 +589,20 @@ fn java_round(value: f64) -> i64 {
         i64::MIN
     } else {
         floored as i64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The table is the scan of the sixteen letters it replaced, byte for byte.
+    #[test]
+    fn the_decode_table_is_the_letter_scan() {
+        for byte in 0..=255u8 {
+            let upper = byte.to_ascii_uppercase();
+            let scanned = b"ACGTUMRWSYKVHDBN"
+                .contains(&upper)
+                .then_some(if upper == b'U' { b'T' } else { upper });
+            assert_eq!(super::decode(byte), scanned, "{byte}");
+        }
     }
 }

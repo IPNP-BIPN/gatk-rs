@@ -39,7 +39,7 @@ fn log1mexp(a: f64) -> f64 {
         return f64::NEG_INFINITY;
     }
     if a < 0.5f64.ln() {
-        (-a.exp()).ln_1p()
+        (-gatk_engine::natural_log_utils::host_exp(a)).ln_1p()
     } else {
         (-a.exp_m1()).ln()
     }
@@ -114,7 +114,8 @@ pub struct Precomputed {
 /// The per-position correct probability is `log10(1 - 10^(-log10(0.5) + log10Gp))`, and a repeat's
 /// is that raised to its length IN BASES, which is the repeat count times the period. The error
 /// probability is one less that, so the two always sum to one.
-pub fn precompute(parameters: &HyperParameters) -> Precomputed {
+/// `Err((index, length))` is the reference's `ArrayIndexOutOfBoundsException` from `min_gp_index`.
+pub fn precompute(parameters: &HyperParameters) -> Result<Precomputed, (usize, usize)> {
     let log10_gp: Vec<f64> = parameters
         .phred_gp_values
         .iter()
@@ -134,13 +135,13 @@ pub fn precompute(parameters: &HyperParameters) -> Precomputed {
             }
         }
     }
-    Precomputed {
+    Ok(Precomputed {
         log10_p_error,
         log10_p_correct,
         min_gp_index_by_period: (0..parameters.max_period)
             .map(|i| min_gp_index(parameters, i + 1))
-            .collect(),
-    }
+            .collect::<Result<_, _>>()?,
+    })
 }
 
 /// The first GP index a period's search may start at.
@@ -149,22 +150,25 @@ pub fn precompute(parameters: &HyperParameters) -> Precomputed {
 /// the DEFAULT maximum repeat length rather than a constant, so changing `--max-repeats` moves
 /// every period's floor. The search for the value then falls back on the insertion point, and the
 /// tolerance it applies is read from the API values rather than the GP ones.
-pub fn min_gp_index(parameters: &HyperParameters, period: usize) -> usize {
+pub fn min_gp_index(parameters: &HyperParameters, period: usize) -> Result<usize, (usize, usize)> {
     let gp_min = (-10.0
         * (1.0 - 0.5f64.powf((1.0 / (parameters.max_repeat_length * period) as f64) / 2.0))
             .log10())
     .ceil();
-    match binary_search(&parameters.phred_gp_values, gp_min) {
+    let api = &parameters.phred_api_values;
+    Ok(match binary_search(&parameters.phred_gp_values, gp_min) {
         Ok(index) => index,
-        Err(insertion) => {
-            if insertion >= 2 && (gp_min - parameters.phred_api_values[insertion - 2]).abs() < 0.001
-            {
+        Err(insertion) if insertion >= 2 => {
+            // An index past the API values, which a GP grid longer than them reaches.
+            let tolerance = api.get(insertion - 2).ok_or((insertion - 2, api.len()))?;
+            if (gp_min - tolerance).abs() < 0.001 {
                 insertion - 2
             } else {
                 insertion
             }
         }
-    }
+        Err(insertion) => insertion,
+    })
 }
 
 /// `Arrays.binarySearch` over a sorted array of doubles, as its two outcomes.
@@ -239,6 +243,9 @@ pub struct Estimate {
     pub api: f64,
 }
 
+/// One repeat length's distinct (depth, indels) pairs, and each case's slot among them.
+type DistinctTerms = (Vec<(i32, i32)>, Vec<usize>);
+
 /// `estimatePeriodRepeatInterval`: the GP and API that maximise the likelihood over a group.
 ///
 /// The inner loop ABORTS a GP as soon as its running total falls below the best found so far,
@@ -260,6 +267,34 @@ pub fn estimate_interval(
     let period_index = period - 1;
     let log10_het_over_hom_var = parameters.het_to_hom_ratio.log10();
     let max_log10_p_het = log10_het_over_hom_var - (1.0 + parameters.het_to_hom_ratio).log10();
+    // A case's term depends only on its depth and indel count, and most cases share both, so each
+    // repeat length's distinct pairs are listed once and a term is computed once per pair for each
+    // GP and API. The terms are still added case by case, in the same order.
+    let shapes: Vec<DistinctTerms> = repeats
+        .clone()
+        .map(|r| {
+            let mut distinct: Vec<(i32, i32)> = Vec::new();
+            let mut seen: std::collections::HashMap<(i32, i32), usize> =
+                std::collections::HashMap::new();
+            let slots = cases
+                .get(period, r)
+                .iter()
+                .map(|case| {
+                    *seen.entry((case.depth, case.indels)).or_insert_with(|| {
+                        distinct.push((case.depth, case.indels));
+                        distinct.len() - 1
+                    })
+                })
+                .collect();
+            (distinct, slots)
+        })
+        .collect();
+    let widest = shapes
+        .iter()
+        .map(|(distinct, _)| distinct.len())
+        .max()
+        .unwrap_or(0);
+    let mut terms: Vec<Option<f64>> = vec![None; widest];
     for i in 0..parameters.phred_api_values.len() {
         let log10_api = -0.1 * parameters.phred_api_values[i];
         let log10_p_het = log10_api.min(max_log10_p_het);
@@ -270,19 +305,23 @@ pub fn estimate_interval(
             precomputed.min_gp_index_by_period[period_index]..parameters.phred_gp_values.len()
         {
             let mut accumulator = 0.0;
-            for r in repeats.clone() {
+            for (r, (distinct, slots)) in repeats.clone().zip(&shapes) {
                 let log10_p_error = precomputed.log10_p_error[j][period_index][r - 1];
                 let log10_p_correct = precomputed.log10_p_correct[j][period_index][r - 1];
-                for case in cases.get(period, r) {
-                    accumulator += log10_prob(
-                        case.depth,
-                        case.indels,
-                        log10_p_error,
-                        log10_p_correct,
-                        log10_p_hom_ref,
-                        log10_p_het,
-                        log10_p_hom_var,
-                    );
+                terms[..distinct.len()].fill(None);
+                for &slot in slots {
+                    accumulator += *terms[slot].get_or_insert_with(|| {
+                        let (depth, indels) = distinct[slot];
+                        log10_prob(
+                            depth,
+                            indels,
+                            log10_p_error,
+                            log10_p_correct,
+                            log10_p_hom_ref,
+                            log10_p_het,
+                            log10_p_hom_var,
+                        )
+                    });
                     if accumulator < max_log10_prob {
                         continue 'gp;
                     }
@@ -333,6 +372,9 @@ pub fn flanks(period: usize, parameters: &HyperParameters, cases: &Cases) -> (us
 /// When the two flanks have not crossed the groups are `[1..left]`, then every single repeat
 /// length up to the right flank, then `[right+1..max]`. When they HAVE crossed there is too
 /// little data to split at all and the whole range is one group.
+// One range per group, starting with a single group: the lint reads `vec![a..=b]` as a mistyped
+// range collect, which it is not here.
+#[allow(clippy::single_range_in_vec_init)]
 pub fn initial_groups(
     parameters: &HyperParameters,
     left: usize,
@@ -612,7 +654,9 @@ impl Site {
 /// `sites.bin`, 23 big-endian bytes a site.
 pub fn read_sites(bytes: &[u8]) -> Vec<Site> {
     bytes
-        .chunks_exact(23)
+        .as_chunks::<23>()
+        .0
+        .iter()
         .map(|chunk| Site {
             contig: i32::from_be_bytes(chunk[0..4].try_into().expect("four bytes")),
             start: i64::from_be_bytes(chunk[4..12].try_into().expect("eight bytes")),
@@ -901,13 +945,16 @@ fn gop_calculation(gp: f64, gcp: f64, period: usize, max_gop: f64, step: f64) ->
     best_gop
 }
 
+/// One period's GOP, GCP and API columns, one value per repeat length.
+pub type GopGcpApi = (Vec<f64>, Vec<f64>, Vec<f64>);
+
 /// `DragstrParametersEstimator.estimate`, then `DragstrParamsBuilder.make(gopValues)`: every
 /// period's groups, and GOP derived from each cell's GP by the grid over the GOP values.
 pub fn estimate(
     parameters: &HyperParameters,
     cases: &Cases,
-) -> Vec<(Vec<f64>, Vec<f64>, Vec<f64>)> {
-    let precomputed = precompute(parameters);
+) -> Result<Vec<GopGcpApi>, (usize, usize)> {
+    let precomputed = precompute(parameters)?;
     let values = &parameters.phred_gop_values;
     let (min_gop, max_gop) = match values.len() {
         0 => (f64::NAN, f64::NAN),
@@ -919,7 +966,7 @@ pub fn estimate(
     } else {
         values[1] - values[0]
     };
-    (1..=parameters.max_period)
+    Ok((1..=parameters.max_period)
         .map(|period| {
             let mut gp = vec![0.0; parameters.max_repeat_length];
             let mut gcp = vec![0.0; parameters.max_repeat_length];
@@ -938,7 +985,7 @@ pub fn estimate(
                 .collect();
             (gop, gcp, api)
         })
-        .collect()
+        .collect())
 }
 
 /// `DragstrParamUtils.print`: a banner with the annotations, then the table.

@@ -2,20 +2,17 @@
 //! only while it produces the CPU path's bytes. docs/gpu/eligibility.md says what may run here.
 //!
 //! The device path is taken when the crate is built with the `gpu` feature, the host has a Metal
-//! device, and `GATK_RS_GPU` is set to anything but `0`. Otherwise every entry point answers
+//! device (macOS) or a CUDA one (Linux), and `GATK_RS_GPU` is set to anything but `0`. Otherwise every entry point answers
 //! `None` and the caller runs its CPU code, which is the reference either way.
 
+#[cfg(all(feature = "gpu", target_os = "linux"))]
+mod cuda;
 #[cfg(all(feature = "gpu", target_os = "macos"))]
 mod metal;
-
-/// What `read_likelihood_given_haplotype_log10` reads off one read.
-pub struct ReadInputs<'a> {
-    pub bases: &'a [u8],
-    pub qualities: &'a [u8],
-    pub insertion: &'a [u8],
-    pub deletion: &'a [u8],
-    pub gap_continuation: &'a [u8],
-}
+#[cfg(all(feature = "gpu", target_os = "linux"))]
+use cuda as backend;
+#[cfg(all(feature = "gpu", target_os = "macos"))]
+use metal as backend;
 
 /// Whether the environment asks for the device path.
 pub fn requested() -> bool {
@@ -24,21 +21,10 @@ pub fn requested() -> bool {
 
 /// The device the path would run on, when it is requested and present.
 pub fn device_name() -> Option<String> {
-    #[cfg(all(feature = "gpu", target_os = "macos"))]
+    #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "linux")))]
     if requested() {
-        return metal::device_name();
+        return backend::device_name();
     }
-    None
-}
-
-/// `read_likelihood_given_haplotype_log10` for every read against every haplotype, read-major
-/// (`reads.len() * haplotypes.len()` values), or `None` when the device path is not taken.
-pub fn pair_hmm_log10(haplotypes: &[Vec<u8>], reads: &[ReadInputs]) -> Option<Vec<f64>> {
-    #[cfg(all(feature = "gpu", target_os = "macos"))]
-    if requested() {
-        return metal::pair_hmm_log10(haplotypes, reads);
-    }
-    let _ = (haplotypes, reads);
     None
 }
 
@@ -46,9 +32,9 @@ pub fn pair_hmm_log10(haplotypes: &[Vec<u8>], reads: &[ReadInputs]) -> Option<Ve
 /// patterns, so a test can hold it to the host's. `None` when the device path is not taken.
 #[doc(hidden)]
 pub fn f64_ops(operation: u32, a: &[u64], b: &[u64]) -> Option<Vec<u64>> {
-    #[cfg(all(feature = "gpu", target_os = "macos"))]
+    #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "linux")))]
     if requested() {
-        return metal::f64_ops(operation, a, b);
+        return backend::f64_ops(operation, a, b);
     }
     let _ = (operation, a, b);
     None
@@ -79,9 +65,9 @@ pub fn conv2d_fused(
     bias: &[f32],
     shape: &ConvShape,
 ) -> Option<Vec<f32>> {
-    #[cfg(all(feature = "gpu", target_os = "macos"))]
+    #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "linux")))]
     if requested() {
-        return metal::conv2d_fused(src, weight, bias, shape);
+        return backend::conv2d_fused(src, weight, bias, shape);
     }
     let _ = (src, weight, bias, shape);
     None
@@ -91,10 +77,90 @@ pub fn conv2d_fused(
 /// IEEE bit patterns, so a test can hold it to the host's. `None` when the device path is not taken.
 #[doc(hidden)]
 pub fn f32_ops(operation: u32, a: &[u32], b: &[u32], c: &[u32]) -> Option<Vec<u32>> {
-    #[cfg(all(feature = "gpu", target_os = "macos"))]
+    #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "linux")))]
     if requested() {
-        return metal::f32_ops(operation, a, b, c);
+        return backend::f32_ops(operation, a, b, c);
     }
     let _ = (operation, a, b, c);
     None
+}
+
+/// The Rust kernels of `gatk-gpu-kernels`, run on the host one thread after another: what a CUDA
+/// device computes from the same source (`kernels.ptx` is that crate compiled by Rust-CUDA),
+/// without a device. The inputs are packed and the outputs unpacked exactly as a backend does, so
+/// a test holds the kernels, the packing and the word order to the CPU path on every run, on
+/// hosts that have no GPU at all. Nothing in the tools calls this.
+#[doc(hidden)]
+pub mod kernels_on_host {
+    use super::{conv_outputs, conv_words, ConvShape};
+    use gatk_gpu_kernels as kernels;
+
+    /// [`super::f64_ops`], on the host.
+    pub fn f64_ops(operation: u32, a: &[u64], b: &[u64]) -> Vec<u64> {
+        assert_eq!(a.len(), b.len());
+        // `zip` walks the two operand arrays together, as the kernel's thread index does.
+        a.iter()
+            .zip(b)
+            .map(|(&x, &y)| kernels::f64_op(operation, x, y))
+            .collect()
+    }
+
+    /// [`super::f32_ops`], on the host.
+    pub fn f32_ops(operation: u32, a: &[u32], b: &[u32], c: &[u32]) -> Vec<u32> {
+        assert!(a.len() == b.len() && a.len() == c.len());
+        (0..a.len())
+            .map(|i| kernels::f32_op(operation, a[i], b[i], c[i]))
+            .collect()
+    }
+
+    /// [`super::conv2d_fused`], on the host.
+    pub fn conv2d_fused(src: &[f32], weight: &[f32], bias: &[f32], shape: &ConvShape) -> Vec<f32> {
+        let count = conv_outputs(shape);
+        let (words, count_word) = conv_words(shape, 0, count);
+        (0..count_word)
+            .map(|thread_id| {
+                // SAFETY: the tensors are the ones `shape` describes, a float and the word holding
+                // its bits have one layout, the eleven words are `ConvShape`'s, and `thread_id`
+                // is below the number of outputs.
+                let bits = unsafe {
+                    kernels::conv2d_fused(
+                        src.as_ptr().cast(),
+                        weight.as_ptr().cast(),
+                        bias.as_ptr().cast(),
+                        words.as_ptr().cast(),
+                        thread_id,
+                    )
+                };
+                f32::from_bits(bits)
+            })
+            .collect()
+    }
+}
+
+/// How many outputs a [`conv2d_fused`] writes.
+fn conv_outputs(shape: &ConvShape) -> usize {
+    shape.batch
+        * shape.outputs
+        * (shape.height + 1 - shape.kernel_height)
+        * (shape.width + 1 - shape.kernel_width)
+}
+
+/// The kernel's `ConvShape` words for the `count` outputs from `first`, and `count` as a word.
+fn conv_words(shape: &ConvShape, first: usize, count: usize) -> ([u32; 11], u32) {
+    let word = |v: usize| u32::try_from(v).expect("a convolution past 2^32 elements");
+    let words = [
+        shape.batch,
+        shape.inputs,
+        shape.height,
+        shape.width,
+        shape.outputs,
+        shape.kernel_height,
+        shape.kernel_width,
+        shape.block,
+        usize::from(shape.bias_last),
+        usize::from(shape.padded),
+        first,
+    ]
+    .map(word);
+    (words, word(count))
 }
