@@ -474,7 +474,9 @@ Every VCF, GVCF and stats file is the same across allocators (the `.idx` differs
 timestamp only). Under threads mimalloc buys 10 to 20% of CPU and a third of the wall clock for 45 to
 65% more peak RSS, 20% when tuned: the trade the rule refuses. So glibc stays, and #1474's
 `#[global_allocator]` line should not land. What would let it back is an allocator that keeps the
-threaded gain without the resident growth, measured against this table.
+threaded gain without the resident growth, measured against this table, and written in Rust: the
+optional `mimalloc` feature this entry measured with is gone, since mimalloc is C and the default
+binary is meant to build without a C compiler.
 
 ## 8. Profile-guided optimisation of the shipped binary (W12, P0)
 
