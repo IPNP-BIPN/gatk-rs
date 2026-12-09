@@ -144,7 +144,7 @@ fn reads(reference: &[u8], samples: &[&str]) -> Vec<Read> {
 
 /// The pileup at one locus: every read that covers it, with the deletion block's two deleted
 /// positions and the element just before them marked as the walker marks them.
-fn pileup(reads: &[Read], locus: usize) -> Vec<Element> {
+fn pileup(reads: &[Read], locus: usize) -> Vec<Element<'_>> {
     let mut elements = Vec::new();
     for read in reads {
         let span = READ_LENGTH + if read.deletion { 2 } else { 0 };
@@ -165,7 +165,7 @@ fn pileup(reads: &[Read], locus: usize) -> Vec<Element> {
             (read.bases[index], read.quals[index], false)
         };
         elements.push(Element {
-            sample: read.sample.clone(),
+            sample: &read.sample,
             base,
             qual,
             reverse_strand: read.reverse,
