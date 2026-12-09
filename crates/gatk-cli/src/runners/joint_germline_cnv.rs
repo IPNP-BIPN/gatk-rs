@@ -643,15 +643,14 @@ pub fn joint_germline_cnv_segmentation(parser: &Parser) -> Outcome {
     let pedigree_path = argument(parser, "pedigree").ok_or_else(|| {
         Thrown::command_line("Argument pedigree was missing: Argument 'pedigree' is required")
     })?;
-    let Some(reference_path) = argument(parser, "reference") else {
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            "A walker without --reference is refused by the engine before it starts, which this port does not word yet. This message is the port's own and not GATK's.",
-        ));
-    };
+    let reference_path = argument(parser, "reference").ok_or_else(|| {
+        Thrown::command_line("Argument reference was missing: Argument 'reference' is required")
+    })?;
     let Some(dictionary) = reference_dictionary(parser)? else {
         return Err(Thrown::user("Reference sequence dictionary required"));
     };
+    // The end of `onStartup`: the writer is wrapped by `--variant-output-filtering`.
+    let keep = variant_output_filter(parser, intervals.as_deref())?;
     let reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
@@ -831,6 +830,7 @@ pub fn joint_germline_cnv_segmentation(parser: &Parser) -> Outcome {
 
     // `closeTool`: whatever was written before a refusal stays written.
     let mut written = std::mem::take(&mut traversal.written);
+    written.retain(|record| keep(record));
     apply_sites_only(parser, &mut header, &mut written);
     let out = write_vcf_honouring_lenient(parser, &header, &written)?;
     write_variant_output(parser, &output, &out)?;

@@ -23,6 +23,7 @@
  "crates/gatk-engine/tests/pair_hmm_port.rs": 1,
  "crates/gatk-engine/tests/somatic_validation_power.rs": 1,
  "crates/gatk-engine/tests/variant_getters.rs": 1,
+ "crates/gatk-native/src/bwa.rs": 1,
  "crates/gatk-tools/src/add_flow_snv_quality.rs": 1,
  "crates/gatk-tools/src/calibrate_dragstr_model.rs": 3,
  "crates/gatk-tools/src/denoise_read_counts.rs": 1,

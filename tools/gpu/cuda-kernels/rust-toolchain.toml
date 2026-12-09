@@ -1,0 +1,6 @@
+# Rust-CUDA's own pin (rust-toolchain.toml at the revision Cargo.toml names): its backend links the
+# compiler's internals, so it builds with this nightly and no other. Only the device build uses
+# it; the same kernels are built for the host by the workspace's toolchain.
+[toolchain]
+channel = "nightly-2026-04-02"
+components = ["llvm-tools-preview", "rust-src", "rustc-dev"]
