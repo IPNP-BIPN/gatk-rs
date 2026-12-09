@@ -6055,7 +6055,7 @@ impl Sketching {
                 .collect()
         };
         let compare = self.compare;
-        range::bounds(sketches, self.partitions, |a, b| compare(a, b)).ok()
+        range::bounds(sketches, self.partitions, compare).ok()
     }
 }
 
