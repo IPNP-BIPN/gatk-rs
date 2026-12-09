@@ -16,7 +16,7 @@ AVX2 and FMA and no AVX-512, against 4.6.2.0. CI has since re-derived them on re
 | --- | --- | --- |
 | `TrainVariantAnnotationsModel` | **Byte-identical reachable, and landed**, for `PYTHON_IFOREST` with a seed | h5py score files identical; scorer identical but for its random script name |
 | `ScoreVariantAnnotations` | **Byte-identical reachable, and landed**, for `PYTHON_IFOREST` | VCF identical; `.scores.hdf5` doubles identical (the reference's file holds the time) |
-| `DetermineGermlineContigPloidy` | **Runs GATK's scripts, as GATK does**; its arguments measured past the interpreter under `gcnv_frozen_env.sh`. A native port of cohort mode is kept as a library ([gcnv-ploidy.md](gcnv-ploidy.md)): all 38 golden files byte-identical | The six compiled graphs reproduced op by op under `gcnv_frozen_env.sh`, checked call by call against a trace |
+| `DetermineGermlineContigPloidy` | **Native, no Python** ([gcnv-native.md](gcnv-native.md), [gcnv-ploidy.md](gcnv-ploidy.md)): cohort and case modes, every argument; all 38 `gcnv-frozen` files and the 86 of `gcnv_ploidy_paths.txt` byte-identical | The six compiled graphs reproduced op by op under `gcnv_frozen_env.sh`, checked call by call against a trace |
 | `GermlineCNVCaller` | **Runs GATK's scripts, as GATK does**; its arguments measured past the interpreter under `gcnv_frozen_env.sh` | Same |
 | `PostprocessGermlineCNVCalls` | **Runs GATK's script, as GATK does**; its arguments measured past the interpreter under `gcnv_frozen_env.sh`. The segmenter's native port is kept as a library ([gcnv-postprocess.md](gcnv-postprocess.md)): all three outputs byte-identical | Stable on fixed shards; the segmenter's compiled C reproduced op by op under `gcnv_frozen_env.sh` |
 

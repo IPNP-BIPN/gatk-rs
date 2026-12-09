@@ -22,76 +22,17 @@ fn find(dir: &Path, prefix: &str) -> String {
 }
 
 fn settings(argv: &str) -> Settings {
-    let get = |name: &str| -> String {
-        argv.lines()
-            .find_map(|l| l.strip_prefix(&format!("--{name}=")))
-            .unwrap_or_else(|| panic!("--{name}"))
-            .to_string()
-    };
-    let f = |name: &str| get(name).parse::<f64>().expect("a float");
-    let i = |name: &str| get(name).parse::<i64>().expect("an integer");
-    Settings {
-        mapping_error_rate: f("mapping_error_rate"),
-        psi_s_scale: f("psi_s_scale"),
-        mean_bias_sd: f("mean_bias_sd"),
-        psi_j_scale: f("psi_j_scale"),
-        learning_rate: f("learning_rate"),
-        adamax_beta1: f("adamax_beta1"),
-        adamax_beta2: f("adamax_beta2"),
-        log_emission_samples_per_round: i("log_emission_samples_per_round"),
-        log_emission_sampling_rounds: i("log_emission_sampling_rounds"),
-        log_emission_sampling_median_rel_error: f("log_emission_sampling_median_rel_error"),
-        max_advi_iter_first_epoch: i("max_advi_iter_first_epoch"),
-        max_advi_iter_subsequent_epochs: i("max_advi_iter_subsequent_epochs"),
-        min_training_epochs: i("min_training_epochs"),
-        max_training_epochs: i("max_training_epochs"),
-        initial_temperature: f("initial_temperature"),
-        num_thermal_advi_iters: i("num_thermal_advi_iters"),
-        convergence_snr_averaging_window: i("convergence_snr_averaging_window"),
-        convergence_snr_trigger_threshold: f("convergence_snr_trigger_threshold"),
-        convergence_snr_countdown_window: i("convergence_snr_countdown_window"),
-        max_calling_iters: i("max_calling_iters"),
-        caller_update_convergence_threshold: f("caller_update_convergence_threshold"),
-        caller_external_admixing_rate: f("caller_external_admixing_rate"),
-        disable_annealing: get("disable_annealing") == "true",
-        disable_caller: get("disable_caller") == "true",
-        disable_sampler: get("disable_sampler") == "true",
-    }
+    let args: Vec<String> = argv.lines().map(String::from).collect();
+    Settings::from_arguments(&args).expect("the script's arguments")
 }
 
 fn cohort(dir: &Path) -> Cohort {
-    let coverage = find(dir, "in.samples-by-coverage");
-    let mut lines = coverage.lines().filter(|l| !l.starts_with('@'));
-    let contigs: Vec<String> = lines
-        .next()
-        .expect("a header")
-        .split('\t')
-        .skip(1)
-        .map(String::from)
-        .collect();
-    let samples = lines
-        .map(|l| {
-            let mut f = l.split('\t');
-            let name = f.next().expect("a name").to_string();
-            (name, f.map(|c| c.parse().expect("a count")).collect())
-        })
-        .collect();
-    let intervals = find(dir, "in.intervals");
-    let intervals_per_contig = contigs
-        .iter()
-        .map(|c| {
-            intervals
-                .lines()
-                .filter(|l| !l.starts_with('@') && l.split('\t').next() == Some(c.as_str()))
-                .count() as u64
-        })
-        .collect();
-    Cohort {
-        contigs,
-        intervals_per_contig,
-        samples,
-        priors_text: find(dir, "in.priors"),
-    }
+    Cohort::from_tables(
+        &find(dir, "in.samples-by-coverage"),
+        &find(dir, "in.intervals"),
+        find(dir, "in.priors"),
+    )
+    .expect("the tables")
 }
 
 fn bits(values: &[f64]) -> Vec<u64> {
