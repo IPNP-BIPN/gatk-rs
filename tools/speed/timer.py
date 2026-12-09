@@ -141,18 +141,24 @@ def main(spec_path):
     runs = {"oracle": [], "port": []}
     if spec.get("scale"):
         # At scale, `reps` runs per side, the sides alternating (oracle first on even repetitions).
-        # The first run of each side writes into its kept directory, the later ones into a
-        # scratch directory emptied every time. The inputs are read once first so neither side
-        # pays the page cache for the other.
+        # The first run of each side writes into its kept directory, which is what is compared and
+        # what later steps read; the later ones write into a scratch directory emptied every time.
+        # The inputs are read once first so neither side pays the page cache for the other. A
+        # further pair starts only if, at the pace so far, it ends within `budget` seconds.
         for path in spec.get("warm", []):
             subprocess.run(["cat", path], stdout=subprocess.DEVNULL, check=False)
+        started, budget = time.perf_counter(), spec.get("budget")
         for rep in range(max(1, reps)):
+            if rep and budget and (time.perf_counter() - started) / rep * (rep + 1) > budget:
+                break
             order = ("oracle", "port") if rep % 2 == 0 else ("port", "oracle")
             for side in order:
                 # Both sides write to the same path, /work/out, which points at the side's own
                 # directory: an output records the path it was written to (a BAM's @PG CL).
                 kept = Path(spec["out"][side])
                 out = kept if rep == 0 else kept.with_name(f"{side}-scratch")
+                if rep:
+                    shutil.rmtree(out, ignore_errors=True)
                 out.mkdir(parents=True, exist_ok=True)
                 if OUT.is_symlink() or OUT.exists():
                     OUT.unlink() if OUT.is_symlink() else shutil.rmtree(OUT)
