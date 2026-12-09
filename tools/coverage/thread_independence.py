@@ -33,6 +33,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -153,6 +154,7 @@ def window_run(binary, data, tool, extra, threads, out, check=False):
     env = {**os.environ, "RAYON_NUM_THREADS": str(threads)}
     if check:
         env["GATK_RS_REGION_CHECK"] = "1"
+    started = time.monotonic()
     result = subprocess.run(
         [
             str(binary), tool, "-R", str(data / "chr20.fasta"), "-I", str(data / "NA12878.bam"),
@@ -165,6 +167,7 @@ def window_run(binary, data, tool, extra, threads, out, check=False):
     )
     if result.returncode != 0:
         print(result.stderr[-3000:], file=sys.stderr)
+    print(f"{tool} {' '.join(extra[:-2])} at {threads}: {time.monotonic() - started:.1f} s", flush=True)
     checked = [line for line in result.stderr.splitlines() if line.startswith("region check:")]
     return result.returncode, tree(out), checked
 
