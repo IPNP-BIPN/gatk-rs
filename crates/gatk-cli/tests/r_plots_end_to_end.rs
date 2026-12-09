@@ -556,6 +556,8 @@ fn without_r(text: &str, root: &Path, failures: &mut Vec<String>) {
             ran.status, ran.stderr
         ));
     }
+    std::fs::create_dir_all(root.join("r-plots-dump/out/denoised-default-without-r"))
+        .expect("an output directory");
     let ran = gatk_cli::run(&argv("denoised-default"));
     if ran.status != 2
         || !ran.stderr.contains("Unable to execute Rscript command")
