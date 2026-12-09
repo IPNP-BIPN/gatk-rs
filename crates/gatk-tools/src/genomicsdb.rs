@@ -1829,10 +1829,11 @@ impl Loader {
 
 /// TileDB's `CodecGzip`: `deflateInit` at the default level, one `deflate(Z_FINISH)`.
 ///
-/// This is the C zlib on purpose: the workspace's flate2 is built on a different deflate whose
-/// output differs from the library the reference links.
+/// zlib-rs through its zlib API. Its streams differ from the C zlib the reference links, so the
+/// tile files and the offsets into them differ too; what they inflate to is the same, and that is
+/// what the conformance compares.
 fn zlib_deflate(data: &[u8], window_bits: i32) -> Vec<u8> {
-    use libz_sys::*;
+    use libz_rs_sys::*;
     use std::mem::MaybeUninit;
 
     let mut stream = MaybeUninit::<z_stream>::zeroed();

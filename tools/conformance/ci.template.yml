@@ -990,9 +990,8 @@ jobs:
 
       - name: Build the shipped binary with no C compiler; only the listed crates may need C
         # The exceptions, each with what removes it:
-        #   libz-sys        htsjdk-bgzf turns on flate2's C zlib; the GenomicsDB tile writer keeps C
-        #                   zlib because zlib-rs's output differs from the Java golden tiles
-        #   libdeflate-sys  htsjdk-bgzf's libdeflate deflater; both leave with the noodles migration
+        #   libz-sys        htsjdk-bgzf turns on flate2's C zlib; it leaves with the noodles migration
+        #   libdeflate-sys  htsjdk-bgzf's libdeflate deflater; it leaves with the noodles migration
         #   libsais-sys     bwa-mem4's C suffix array; a pure-Rust one replaces it if as fast
         #   bzip2-sys, zstd-sys  needletail's formats in bwa-mem4; bwa-mem4#158 drops them
         #   ring            TLS, waiting on Benjamin's decision

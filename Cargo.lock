@@ -1227,7 +1227,6 @@ dependencies = [
  "htsjdk-vcf",
  "jmath",
  "libz-rs-sys",
- "libz-sys",
  "md-5",
  "regex",
  "serde_json",
@@ -1785,7 +1784,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fee3f59f4321dab0c78d828942e7aa09d0bd8ad6e78a501977e6bf3d02938045"
 dependencies = [
  "cc",
- "libc",
  "pkg-config",
  "vcpkg",
 ]
