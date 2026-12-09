@@ -719,6 +719,11 @@ impl ReadsDataSource {
         Ok(())
     }
 
+    /// Whether an index was loaded, so that an interval query can be answered.
+    pub fn has_index(&self) -> bool {
+        !self.index.is_empty()
+    }
+
     /// The header the tool sees, in place of the one the BAM bytes carry: a source transcoded
     /// from SAM text or CRAM keeps its file's header rather than the one a BAM writer stamps.
     pub fn with_header(mut self, header: SamHeader) -> Self {
@@ -755,11 +760,6 @@ impl ReadsDataSource {
 
     pub fn header(&self) -> &SamHeader {
         &self.header
-    }
-
-    /// Whether an index was loaded, without which every query answers nothing.
-    pub fn has_index(&self) -> bool {
-        !self.index.is_empty()
     }
 
     /// Fill in the file a `RuntimeEOFException` names, which the cursor cannot know.
