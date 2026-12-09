@@ -264,15 +264,13 @@ pub fn learn_binomial(
     responsibilities: &[f64],
 ) -> Result<BetaDistributionShape, ShapeError> {
     let alt_count = double_stream_sum(
-        &data
-            .iter()
+        data.iter()
             .enumerate()
             .map(|(index, datum)| datum.alt_count() as f64 * responsibilities[index])
             .collect::<Vec<f64>>(),
     ) + 0.0001;
     let total_count = double_stream_sum(
-        &data
-            .iter()
+        data.iter()
             .enumerate()
             .map(|(index, datum)| datum.total_count() as f64 * responsibilities[index])
             .collect::<Vec<f64>>(),
@@ -280,38 +278,7 @@ pub fn learn_binomial(
     fuzzy_binomial(alt_count / total_count)
 }
 
-/// `DoubleStream.sum()`, which is Kahan summation with a simple sum kept beside it.
-///
-/// ```java
-/// double tmp = summands[0] - summands[1];
-/// double simpleSum = summands[summands.length - 1];
-/// if (Double.isNaN(tmp) && Double.isInfinite(simpleSum)) { return simpleSum; } else { return tmp; }
-/// ```
-///
-/// A plain loop is a different double on almost any list of more than two values, which is why this
-/// is not `MathUtils.sum`.
-pub fn double_stream_sum(values: &[f64]) -> f64 {
-    let mut sum = 0.0;
-    let mut compensation = 0.0;
-    let mut simple = 0.0;
-    for value in values {
-        let tmp = value - compensation;
-        let velvel = sum + tmp;
-        compensation = (velvel - sum) - tmp;
-        sum = velvel;
-        simple += value;
-    }
-    // The compensation is SUBTRACTED. JDK 17 as first released added it ("better error bounds to
-    // add both terms as the final sum"), which is JDK-8214761; the oracle's 17.0.19 carries the
-    // fix, and a probe of twenty thousand random lists in the pinned image found 65 on which the
-    // two finishes differ, every one of them agreeing with the subtraction.
-    let total = sum - compensation;
-    if total.is_nan() && simple.is_infinite() {
-        simple
-    } else {
-        total
-    }
-}
+pub use crate::stream_sum::double_stream_sum;
 
 /// The two clusters, which differ only in where their shape comes from.
 #[derive(Debug, Clone, Copy, PartialEq)]
