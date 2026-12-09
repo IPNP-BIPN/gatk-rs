@@ -64,7 +64,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | CheckReferenceCompatibility | gatk-rs | oracle-backed | 25 suite | 0 suite | 20/20 (100.0%) | 2 | 2065 probes (+18), 0/10 diverge | 7 | 0 | none | tests, masks unmeasured |
 | CheckTerminatorBlock | gatk-rs | oracle-backed | 27 suite | 0 suite | 12/12 (100.0%) | 2 | not measured | 5 | 0 | none | tests, fuzzer, masks unmeasured |
 | CleanSam | picard-rs | oracle-backed | not vendored | not vendored | 9/9 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
-| ClipReads | gatk-rs | oracle-backed | 170 suite | 0 suite | 24/24 (100.0%) | 2 | 2506 probes (+2), 0/13 diverge | 5 | 0 | none | tests, masks unmeasured |
+| ClipReads | gatk-rs | oracle-backed | 179 suite | 0 suite | 24/24 (100.0%) | 2 | 2506 probes (+2), 0/13 diverge | 5 | 0 | none | tests, masks unmeasured |
 | ClusterCrosscheckMetrics | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | CollectAlignmentSummaryMetrics | picard-rs | oracle-backed | not vendored | not vendored | 20/20 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | CollectAllelicCounts | gatk-rs | oracle-backed | 6 suite | 0 suite | 19/19 (100.0%) | 2 | 3007 probes (+2), 0/11 diverge | 6 | 0 | none | tests, masks unmeasured |
@@ -123,7 +123,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | CountBasesInReference | gatk-rs | oracle-backed | 191 suite | 0 suite | 19/19 (100.0%) | 2 | 2046 probes (+0), 0/6 diverge | 4 | 0 | none | tests, masks unmeasured |
 | CountBasesSpark | gatk-rs | oracle-backed | 6 | 0 | 19/19 (100.0%) | 2 | 1989 probes (+4), 0/11 diverge | 5 | 0 | none | tests, masks unmeasured |
 | CountFalsePositives | gatk-rs | oracle-backed | 14 suite | 0 suite | 24/24 (100.0%) | 2 | 2273 probes (+30), 0/7 diverge | 2 | 2 | none | tests, held-out, masks unmeasured |
-| CountReads | gatk-rs | oracle-backed | 36418 suite | 6 suite | 21/21 (100.0%) | 2 | 2110 probes (+25), 0/12 diverge | 5 | 0 | none | tests, masks unmeasured |
+| CountReads | gatk-rs | oracle-backed | 36427 suite | 6 suite | 21/21 (100.0%) | 2 | 2110 probes (+25), 0/12 diverge | 5 | 0 | none | tests, masks unmeasured |
 | CountReadsSpark | gatk-rs | oracle-backed | 9 | 1 | 19/19 (100.0%) | 2 | 2017 probes (+4), 0/11 diverge | 5 | 0 | none | tests, masks unmeasured |
 | CountVariants | gatk-rs | oracle-backed | 36417 suite | 12 suite | 23/23 (100.0%) | 2 | 2356 probes (+4), 0/10 diverge | 4 | 0 | none | tests, masks unmeasured |
 | CountVariantsSpark | gatk-rs | oracle-backed | 7 | 0 | 19/19 (100.0%) | 2 | 1682 probes (+8), 0/11 diverge | 7 | 0 | none | tests, masks unmeasured |
@@ -726,7 +726,7 @@ picard-rs's fixtures for this tool, under the corpus's picard/ directory (MakeFi
 
 ### ClipReads
 
-Suites: `clip-reads`.
+Suites: `clip-reads`, `multi-input-reads`.
 
 Inputs: `clip.fasta`, `groups.bai`, `groups.bam`, `reads.bai`, `reads.bam`.
 
@@ -966,7 +966,7 @@ indexed.vcf and duo.vcf, whose records are all unfiltered SNPs, so what the two 
 
 ### CountReads
 
-Suites: `count-reads-and-bases`, `counting-walkers`, `interval-arguments`, `filter-resolution`, `tool-argument-declarations`, `tool-argument-enums`, `count-reads-plumbing`, `read-walker-refusals`.
+Suites: `count-reads-and-bases`, `counting-walkers`, `interval-arguments`, `filter-resolution`, `tool-argument-declarations`, `tool-argument-enums`, `count-reads-plumbing`, `read-walker-refusals`, `multi-input-reads`.
 
 Inputs: `reads.bai`, `reads.bam`, `reads.vcf`, `reads2.bai`, `reads2.bam`.
 
