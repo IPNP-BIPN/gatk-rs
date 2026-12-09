@@ -77,6 +77,60 @@ FORBIDDEN = {
 }
 
 CLAIM = re.compile(r"Ported from\s+`?([^\s`,]+)")
+# Every backticked name in a claim's sentence, not only the first: "Ported from `htsjdk.X` ..., and
+# from `java.util.Y`'s small-array path" names two sources, and the second is the one that matters.
+NAMED = re.compile(r"`([^`\s]+)`")
+SENTENCE_END = re.compile(r"\.(?:\s|$)")
+# A comment that says it copies an implementation, rather than ports a specification or a measured
+# behaviour. Next to a JDK name, that is a transcription of GPL2 code whatever the claim line says.
+# "cannot be transcribed" and "may not be transcribed" are the opposite claim, so "be" is excluded.
+COPIED = re.compile(
+    r"(?<!be )\btranscribed\b|step for step|comparison for comparison|this is that code", re.I
+)
+# JDK-private names, which only reading the JDK's source can put in a comment.
+JDK_PRIVATE = re.compile(
+    r"\b(siftUp\w*|siftDown\w*|TimSort|countRunAndMakeAscending|binarySort|DoubleConsts|"
+    r"computeFinalSum|tableSizeFor|treeifyBin|velvel|JDK-\d+)\b"
+)
+COMMENT = re.compile(r"^\s*//[/!]?\s?(.*)$")
+
+
+def paragraphs(text):
+    """Comment paragraphs as (first line number, the lines joined), split at blank lines and code."""
+    para, start = [], 0
+    for line_no, line in enumerate(text.splitlines(), 1):
+        m = COMMENT.match(line)
+        body = m.group(1).strip() if m else ""
+        if body:
+            start = start if para else line_no
+            para.append(body)
+        elif para:
+            yield start, " ".join(para)
+            para = []
+    if para:
+        yield start, " ".join(para)
+
+
+def copied_from_the_jdk(text):
+    """(line, why) for each claim naming a JDK source after its first, and each comment that says
+    it copies code beside a JDK name."""
+    found = []
+    for start, para in paragraphs(text):
+        for claim in CLAIM.finditer(para):
+            sentence = SENTENCE_END.split(para[claim.start():], 1)[0]
+            # What follows ", which" or ", that" describes a source rather than naming one:
+            # "Ported from `fdlibm/e_exp.c`, which is what `java.lang.StrictMath.exp` is specified to be".
+            sentence = re.split(r",\s+(?:which|that)\b", sentence, maxsplit=1)[0]
+            for name in NAMED.findall(sentence):
+                bad = next((w for w in FORBIDDEN if w in name.lower()), None)
+                if bad:
+                    found.append((start, name, FORBIDDEN[bad] + ", named in a Ported-from claim"))
+        if COPIED.search(para):
+            jdk = [n for n in NAMED.findall(para) if n.startswith("java.")]
+            jdk += JDK_PRIVATE.findall(para)
+            if jdk:
+                found.append((start, jdk[0], "a comment says it copies code, beside a JDK name"))
+    return found
 
 
 def main(roots) -> int:
@@ -110,6 +164,8 @@ def main(roots) -> int:
                          "or FORBIDDEN in this script after checking its licence")
                     )
 
+            for line_no, source, why in copied_from_the_jdk(text):
+                violations.append((path, line_no, source, why))
     print(f"checked {checked} `Ported from` claims")
     for path, line_no, source, why in violations:
         print(f"  {path}:{line_no}: {source}\n      -> {why}")
