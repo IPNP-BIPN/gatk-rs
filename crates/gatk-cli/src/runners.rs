@@ -1780,6 +1780,15 @@ fn reads_dictionary(
     Ok(source.header().sequences.clone())
 }
 
+/// Where `span`, a reference `traverse` returned into `spans`, sits in it: its address, in
+/// elements past the slice's start. A scan for it was quadratic over a chromosome's records.
+fn index_in(spans: &[Locus], span: &Locus) -> usize {
+    let index =
+        (span as *const Locus as usize - spans.as_ptr() as usize) / std::mem::size_of::<Locus>();
+    assert!(std::ptr::eq(&spans[index], span), "a span of this list");
+    index
+}
+
 /// One decoded locus, which is all the traversal looks at.
 struct Locus {
     contig: String,
@@ -9970,7 +9979,13 @@ pub fn calibrate_dragstr_model(parser: &Parser) -> Outcome {
     let text = if using_defaults {
         cdm::params_file(&annotations, 20, &cdm::default_rows())
     } else {
-        let rows = cdm::estimate(&parameters, &final_sites.as_cases());
+        let rows =
+            cdm::estimate(&parameters, &final_sites.as_cases()).map_err(|(index, length)| {
+                Thrown::non_user(
+                    "java.lang.ArrayIndexOutOfBoundsException",
+                    format!("Index {index} out of bounds for length {length}"),
+                )
+            })?;
         cdm::params_file(&annotations, parameters.max_repeat_length, &rows)
     };
     if let Some(path) = &sites_output {
@@ -11716,22 +11731,48 @@ pub fn revert_base_quality_scores(parser: &Parser) -> Outcome {
         version: crate::TOOLKIT_VERSION,
     };
     let (level, deflater) = output_compression(parser);
+    // Two exceptions, two handlers: the tool's own `UserException` is decorated and exits at
+    // two, while `fastqToPhred`'s `IllegalArgumentException` is a bug rather than a refusal and
+    // prints its class before the message at three.
+    let refused = |refusal: gatk_tools::revert_base_quality_scores::RevertError| {
+        if refusal.class() == gatk_tools::main_entry::USER_EXCEPTION {
+            Thrown::user(refusal.message())
+        } else {
+            Thrown::non_user(refusal.class(), refusal.message())
+        }
+    };
+    if !output.ends_with(".sam") && !output.ends_with(".cram") {
+        // A BAM is written as the reads come; text and CRAM still go through the finished bytes.
+        // `createSAMWriter` reads `--output-cram-version` for a BAM too, before the file exists.
+        reads_output::cram_minor_version(parser)?;
+        let written = match gatk_tools::revert_base_quality_scores::revert_base_quality_scores_to(
+            std::path::Path::new(&output),
+            &source,
+            &options,
+            &filter,
+            level,
+            deflater,
+        ) {
+            Ok(written) => written,
+            Err(gatk_tools::sam_output::RewriteError::Traversal(error)) => {
+                return Err(reads_traversal_error(error))
+            }
+            Err(gatk_tools::sam_output::RewriteError::Refusal(refusal)) => {
+                return Err(refused(refusal))
+            }
+            Err(gatk_tools::sam_output::RewriteError::Io(error)) => {
+                return Err(could_not_write(&output, error))
+            }
+        };
+        return write_bam_companions(parser, &output, written);
+    }
     let run = gatk_tools::revert_base_quality_scores::revert_base_quality_scores_with(
         &source, &options, &filter, level, deflater,
     )
     .map_err(reads_traversal_error)?;
     match run {
         Ok((bytes, bai)) => write_bam(parser, &output, &bytes, bai),
-        // Two exceptions, two handlers: the tool's own `UserException` is decorated and exits at
-        // two, while `fastqToPhred`'s `IllegalArgumentException` is a bug rather than a refusal and
-        // prints its class before the message at three.
-        Err(refusal) => Err(
-            if refusal.class() == gatk_tools::main_entry::USER_EXCEPTION {
-                Thrown::user(refusal.message())
-            } else {
-                Thrown::non_user(refusal.class(), refusal.message())
-            },
-        ),
+        Err(refusal) => Err(refused(refusal)),
     }
 }
 
@@ -13108,6 +13149,46 @@ pub fn left_align_indels(parser: &Parser) -> Outcome {
     };
     let (level, deflater) = output_compression(parser);
     let dictionary = gatk_tools::reference_walker::dictionary(&reference);
+    // `MissingContigInSequenceDictionary`, raised by the per-read reference query: the
+    // dictionary it prints is the REFERENCE's, which is why this is formatted here. Measured on
+    // row 6 of this tool's array, where the reads are on `chr1` and `--reference` is the fasta
+    // that carries `chrOther`; the port answered a `SAMFormatException` at three.
+    let traversal_failure = |error| match error {
+        gatk_engine::reads::ReadsError::ContigNotInDictionary(contig) => Thrown::user(format!(
+            "Contig {contig} not present in the sequence dictionary {}\n",
+            gatk_tools::sequence_dictionary::pretty_print(&dictionary.sequences)
+        )),
+        other => reads_traversal_error(other),
+    };
+    if !output.ends_with(".sam") && !output.ends_with(".cram") {
+        // A BAM is written as the reads come; text and CRAM still go through the finished bytes.
+        // `createSAMWriter` reads `--output-cram-version` for a BAM too, before the file exists.
+        reads_output::cram_minor_version(parser)?;
+        let written = match gatk_tools::left_align_indels::left_align_indels_to(
+            std::path::Path::new(&output),
+            &source,
+            &mut reference,
+            &options,
+            &filter,
+            level,
+            deflater,
+        ) {
+            Ok(written) => written,
+            Err(gatk_tools::sam_output::RewriteError::Traversal(error)) => {
+                return Err(traversal_failure(error))
+            }
+            Err(gatk_tools::sam_output::RewriteError::Refusal(error)) => {
+                return Err(Thrown::non_user(
+                    "java.lang.IllegalArgumentException",
+                    format!("{error:?}"),
+                ))
+            }
+            Err(gatk_tools::sam_output::RewriteError::Io(error)) => {
+                return Err(could_not_write(&output, error))
+            }
+        };
+        return write_bam_companions(parser, &output, written);
+    }
     let run = gatk_tools::left_align_indels::left_align_indels_with(
         &source,
         &mut reference,
@@ -13116,17 +13197,7 @@ pub fn left_align_indels(parser: &Parser) -> Outcome {
         level,
         deflater,
     )
-    .map_err(|error| match error {
-        // `MissingContigInSequenceDictionary`, raised by the per-read reference query: the
-        // dictionary it prints is the REFERENCE's, which is why this is formatted here. Measured on
-        // row 6 of this tool's array, where the reads are on `chr1` and `--reference` is the fasta
-        // that carries `chrOther`; the port answered a `SAMFormatException` at three.
-        gatk_engine::reads::ReadsError::ContigNotInDictionary(contig) => Thrown::user(format!(
-            "Contig {contig} not present in the sequence dictionary {}\n",
-            gatk_tools::sequence_dictionary::pretty_print(&dictionary.sequences)
-        )),
-        other => reads_traversal_error(other),
-    })?;
+    .map_err(traversal_failure)?;
     match run {
         Ok((bytes, bai)) => write_bam(parser, &output, &bytes, bai),
         Err(error) => Err(Thrown::non_user(
@@ -13334,23 +13405,33 @@ pub fn split_reads(parser: &Parser) -> Outcome {
         version: crate::TOOLKIT_VERSION,
     };
     let (level, deflater) = output_compression(parser);
-    let run = gatk_tools::split_reads::split_reads_with(
-        &source, &options, &splitters, &base_name, &extension, &filter, level, deflater,
-    )
-    .map_err(reads_traversal_error)?;
-    let files = match run {
+    let files = match gatk_tools::split_reads::split_reads_to(
+        std::path::Path::new(&directory),
+        &source,
+        &options,
+        &splitters,
+        &base_name,
+        &extension,
+        &filter,
+        level,
+        deflater,
+    ) {
         Ok(files) => files,
-        Err(refusal) => return Err(Thrown::non_user(refusal.class(), refusal.message())),
-    };
-    for file in &files {
-        let path = std::path::Path::new(&directory).join(&file.name);
-        std::fs::write(&path, &file.bam).map_err(|error| {
-            Thrown::non_user(
+        Err(gatk_tools::sam_output::RewriteError::Traversal(error)) => {
+            return Err(reads_traversal_error(error))
+        }
+        Err(gatk_tools::sam_output::RewriteError::Refusal(refusal)) => {
+            return Err(Thrown::non_user(refusal.class(), refusal.message()))
+        }
+        Err(gatk_tools::sam_output::RewriteError::Io(error)) => {
+            return Err(Thrown::non_user(
                 PORT_FAILURE,
-                format!("could not write {}: {error}", path.display()),
-            )
-        })?;
-        if let Some(index) = &file.index {
+                format!("could not write into {directory}: {error}"),
+            ))
+        }
+    };
+    for (path, index) in &files {
+        if let Some(index) = index {
             let companion =
                 std::path::PathBuf::from(reads_output::bam_index_path(&path.to_string_lossy()));
             std::fs::write(&companion, index).map_err(|error| {
@@ -13364,7 +13445,10 @@ pub fn split_reads(parser: &Parser) -> Outcome {
         // asks for md5s leaves six of them, each APPENDED to its own name.
         if flag(parser, "create-output-bam-md5") {
             let digest = format!("{}.md5", path.display());
-            std::fs::write(&digest, gatk_tools::gather_bam_files::md5_file(&file.bam)).map_err(
+            let bytes = std::fs::read(path).map_err(|error| {
+                Thrown::non_user(PORT_FAILURE, format!("{}: {error}", path.display()))
+            })?;
+            std::fs::write(&digest, gatk_tools::gather_bam_files::md5_file(&bytes)).map_err(
                 |error| {
                     Thrown::non_user(PORT_FAILURE, format!("could not write {digest}: {error}"))
                 },
@@ -13430,6 +13514,50 @@ pub fn clip_reads(parser: &Parser) -> Outcome {
         version: crate::TOOLKIT_VERSION,
     };
     let (level, deflater) = output_compression(parser);
+    let clip_failure = |error| match error {
+        // Both of these are `RuntimeException`s rather than the tool's own refusal, so the class is
+        // printed and the run ends at three.
+        gatk_tools::clip_reads::ClipReadsError::BadlyFormattedCycles(argument) => Thrown::non_user(
+            "java.lang.RuntimeException",
+            format!("Badly formatted cyclesToClip argument: {argument}"),
+        ),
+        gatk_tools::clip_reads::ClipReadsError::Clip(error) => {
+            Thrown::non_user("java.lang.IllegalArgumentException", format!("{error:?}"))
+        }
+    };
+    if !output.ends_with(".sam") && !output.ends_with(".cram") {
+        // A BAM is written as the reads come; text and CRAM still go through the finished bytes.
+        // `createSAMWriter` reads `--output-cram-version` for a BAM too, before the file exists.
+        reads_output::cram_minor_version(parser)?;
+        let run = gatk_tools::clip_reads::clip_reads_to(
+            std::path::Path::new(&output),
+            &source,
+            &options,
+            &arguments_for_clip,
+            &filter,
+            level,
+            deflater,
+        );
+        let (written, statistics) = match run {
+            Ok(run) => run,
+            Err(gatk_tools::sam_output::RewriteError::Traversal(error)) => {
+                return Err(reads_traversal_error(error))
+            }
+            Err(gatk_tools::sam_output::RewriteError::Refusal(error)) => {
+                return Err(clip_failure(error))
+            }
+            Err(gatk_tools::sam_output::RewriteError::Io(error)) => {
+                return Err(could_not_write(&output, error))
+            }
+        };
+        if let Some(path) = argument(parser, "output-statistics") {
+            std::fs::write(&path, &statistics).map_err(|error| {
+                Thrown::non_user(PORT_FAILURE, format!("could not write {path}: {error}"))
+            })?;
+        }
+        write_bam_companions(parser, &output, written)?;
+        return Ok(Some(statistics));
+    }
     let run = gatk_tools::clip_reads::clip_reads_with(
         &source,
         &options,
@@ -13439,25 +13567,7 @@ pub fn clip_reads(parser: &Parser) -> Outcome {
         deflater,
     )
     .map_err(reads_traversal_error)?;
-    let (bytes, bai, statistics) = match run {
-        Ok(produced) => produced,
-        // Both of these are `RuntimeException`s rather than the tool's own refusal, so the class is
-        // printed and the run ends at three. The cycles message is the reference's own; a clip the
-        // `ReadClipper` refuses is not reached by any row of this tool's array, and the corpus is
-        // where that would show.
-        Err(gatk_tools::clip_reads::ClipReadsError::BadlyFormattedCycles(argument)) => {
-            return Err(Thrown::non_user(
-                "java.lang.RuntimeException",
-                format!("Badly formatted cyclesToClip argument: {argument}"),
-            ))
-        }
-        Err(gatk_tools::clip_reads::ClipReadsError::Clip(error)) => {
-            return Err(Thrown::non_user(
-                "java.lang.IllegalArgumentException",
-                format!("{error:?}"),
-            ))
-        }
-    };
+    let (bytes, bai, statistics) = run.map_err(clip_failure)?;
     if let Some(path) = argument(parser, "output-statistics") {
         std::fs::write(&path, &statistics).map_err(|error| {
             Thrown::non_user(PORT_FAILURE, format!("could not write {path}: {error}"))
@@ -14050,6 +14160,27 @@ fn write_bam(
     reads_output::write_reads(parser, output, bytes, bai)
 }
 
+/// [`write_bam`]'s companions for a BAM already written a read at a time: its `.bai` when the
+/// writer built one (only for a `SO:coordinate` header, as there), and its `.md5` when asked for.
+fn write_bam_companions(
+    parser: &Parser,
+    output: &str,
+    written: gatk_tools::sam_output::Written,
+) -> Result<Option<String>, Thrown> {
+    if let Some(bai) = written.index {
+        reads_output::write_file(&reads_output::bam_index_path(output), &bai)?;
+    }
+    if flag(parser, "create-output-bam-md5") {
+        reads_output::write_file(&format!("{output}.md5"), written.md5.as_bytes())?;
+    }
+    Ok(None)
+}
+
+/// A BAM written a read at a time that could not be, in [`reads_output::write_file`]'s words.
+fn could_not_write(output: &str, error: std::io::Error) -> Thrown {
+    Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
+}
+
 /// `GetPileupSummaries.apply`, which writes one row per biallelic SNP the population VCF carries.
 ///
 /// The first tool here whose traversal drives a FEATURE source: `-V` is not an input the tool reads
@@ -14075,9 +14206,16 @@ pub fn get_pileup_summaries(parser: &Parser) -> Outcome {
     })?;
 
     // `read_vcf` takes the file's TEXT and not its path: the reader is the thing being compared,
-    // so the filesystem stays out of it and the runner does the reading.
-    let text = std::fs::read_to_string(&variants)
-        .map_err(|error| Thrown::user(format!("{variants}: {error}")))?;
+    // so the filesystem stays out of it and the runner does the reading. A `.vcf.gz`, which the
+    // Broad contamination workflow passes, is inflated first.
+    let mut bytes =
+        std::fs::read(&variants).map_err(|error| Thrown::user(format!("{variants}: {error}")))?;
+    if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
+        bytes = htsjdk_bgzf::read::decompress_all(&bytes)
+            .map_err(|error| Thrown::user(format!("{variants}: {error}")))?;
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|_| Thrown::user(format!("{variants}: stream did not contain valid UTF-8")))?;
     let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
         failure: Failure::User,
         exception: failure.error.class(),
@@ -14897,12 +15035,7 @@ pub fn variants_to_table(parser: &Parser) -> Outcome {
     }
     let kept: Vec<usize> = gatk_engine::variant_source::traverse(&spans, intervals.as_deref())
         .into_iter()
-        .map(|span| {
-            spans
-                .iter()
-                .position(|other| std::ptr::eq(other, span))
-                .expect("a span of this list")
-        })
+        .map(|span| index_in(&spans, span))
         .collect();
     let records: Vec<&(gatk_tools::variants_to_table::Record, String)> =
         kept.into_iter().map(|index| &all[index]).collect();
@@ -15256,10 +15389,7 @@ fn traversal_indices(
     }
     Ok(gatk_engine::variant_source::traverse(&spans, intervals)
         .into_iter()
-        // `traverse` hands back references into `spans`; the offset is the index, without a scan.
-        .map(|span| {
-            (span as *const Locus as usize - spans.as_ptr() as usize) / std::mem::size_of::<Locus>()
-        })
+        .map(|span| index_in(&spans, span))
         .collect())
 }
 

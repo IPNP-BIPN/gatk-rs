@@ -1,0 +1,38 @@
+// The gatk-rs-native jar: the Java side of the gatk-native kernels and the native library for each
+// platform, as GKL's jar is. The libraries are built by cargo and dropped under
+// build/natives/io/github/ipnpbipn/gatkrs/native/<os>-<arch>/ before `jar` runs (see README.md).
+plugins {
+    id 'java-library'
+    id 'maven-publish'
+}
+
+group = 'io.github.ipnp-bipn'
+version = '0.1.0'
+
+java {
+    toolchain { languageVersion = JavaLanguageVersion.of(17) }
+    withSourcesJar()
+}
+
+repositories { mavenCentral() }
+
+dependencies {
+    // What GATK already puts on the classpath; the jar adds nothing to it.
+    compileOnly 'org.broadinstitute:gatk-native-bindings:1.1.0'
+    compileOnly 'com.github.samtools:htsjdk:5.0.0'
+    testImplementation 'org.broadinstitute:gatk-native-bindings:1.1.0'
+    testImplementation 'com.github.samtools:htsjdk:5.0.0'
+    testImplementation 'org.testng:testng:7.7.0'
+}
+
+sourceSets.main.resources.srcDir layout.buildDirectory.dir('natives')
+
+test {
+    useTestNG()
+    // The library cargo just built, when the jar's resources do not carry one for this platform yet.
+    systemProperty 'gatkrs.native.library', System.getProperty('gatkrs.native.library', '')
+}
+
+publishing {
+    publications { maven(MavenPublication) { from components.java } }
+}
