@@ -31,13 +31,18 @@ fn unescape(text: &str) -> String {
         .replace("\\\\", "\\")
 }
 
+/// The binary, since a skipped chart's warning is a log line that goes to the process's stderr
+/// and not into `Outcome::stderr`. It inherits the working directory and the `PATH` set here.
 fn run(args: &[&str]) -> gatk_cli::Outcome {
-    gatk_cli::run(
-        &args
-            .iter()
-            .map(|arg| (*arg).to_string())
-            .collect::<Vec<_>>(),
-    )
+    let ran = std::process::Command::new(env!("CARGO_BIN_EXE_gatk-rs"))
+        .args(args)
+        .output()
+        .expect("gatk-rs");
+    gatk_cli::Outcome {
+        stdout: String::from_utf8_lossy(&ran.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&ran.stderr).into_owned(),
+        status: ran.status.code().unwrap_or(-1),
+    }
 }
 
 /// `/Type /Page` and not `/Type /Pages`: a page of a PDF.
