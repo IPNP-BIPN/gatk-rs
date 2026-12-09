@@ -299,7 +299,7 @@ pub fn post_process_reads_for_rsem(source: &ReadsDataSource, options: &Options) 
         source,
         options,
         &default_read_filter,
-        htsjdk_bgzf::DEFAULT_COMPRESSION_LEVEL,
+        gatk_engine::bgzf::HTSJDK_COMPRESSION_LEVEL,
         htsjdk_bgzf::Deflater::Jdk,
     )
 }

@@ -206,7 +206,7 @@ fn every_run_matches_the_golden_in_the_dumps_order() {
         assert_eq!(body, section(&text, "out", case), "{case}");
         // The bamout, as SAM text, and its index.
         let bytes = std::fs::read(&bamout).expect("the bamout");
-        let raw = htsjdk_bgzf::read::decompress_all(&bytes).expect("a BGZF file");
+        let raw = gatk_engine::bgzf::decompress_all(&bytes).expect("a BGZF file");
         let mut reader = htsjdk_bam::reader::BamReader::new(&raw).expect("a BAM");
         let header = reader.header.text.clone();
         let records: Vec<_> = reader.by_ref().map(|r| r.expect("a record")).collect();

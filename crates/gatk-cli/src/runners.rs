@@ -104,15 +104,9 @@ pub fn index_feature_file(parser: &Parser) -> Outcome {
     // reports rather than offsets into the text, so it is handed the FILE and not what is in it.
     let index = match index_feature_file::index_kind(&input) {
         index_feature_file::IndexKind::Tabix => {
-            // A `.tbi` is a BGZF file, and GATK replaces htsjdk's static deflater factory: the
-            // reference's bytes are Intel's GKL unless `--use-jdk-deflater` says otherwise, which
-            // is the argument the tool declares for exactly this.
-            let deflater = if flag(parser, "use-jdk-deflater") {
-                htsjdk_bgzf::Deflater::Jdk
-            } else {
-                htsjdk_bgzf::Deflater::Gkl
-            };
-            // And the LEVEL is GATKConfig's, which is two rather than htsjdk's five: `Main`
+            // A `.tbi` is a BGZF file deflated by flate2 whatever `--use-jdk-deflater` says: the
+            // deflater decides only the compressed bytes, not what the index holds.
+            // The LEVEL is GATKConfig's, which is two rather than htsjdk's five: `Main`
             // installs it as a system property before any tool runs, so every block-compressed
             // file a real invocation writes uses it (#1032).
             let level = gatk_tools::gatk_config::compression_level(
@@ -120,8 +114,7 @@ pub fn index_feature_file(parser: &Parser) -> Outcome {
                     .ok()
                     .as_deref(),
             );
-            index_feature_file::build_tabix(&bytes, &source, &input, deflater, level)
-                .map_err(refused)?
+            index_feature_file::build_tabix(&bytes, &source, &input, level).map_err(refused)?
         }
         _ => index_feature_file::build(&text, &source, &input).map_err(refused)?,
     };
@@ -171,7 +164,7 @@ pub fn print_bgzf_block_information(parser: &Parser) -> Outcome {
 /// The file's text, decompressed when the name says it is block compressed.
 fn decode(bytes: &[u8], path: &str) -> Result<String, Refusal> {
     let raw = if path.ends_with(".gz") {
-        htsjdk_bgzf::read::decompress_all(bytes).map_err(|_| Refusal::NoSuitableCodecs {
+        gatk_engine::bgzf::decompress_all(bytes).map_err(|_| Refusal::NoSuitableCodecs {
             path: path.to_string(),
         })?
     } else {
@@ -1091,7 +1084,7 @@ fn read_walker_startup_with(
         (None, _) => None,
         (Some(bytes), false) => Some(bytes.clone()),
         (Some(bytes), true) if transcoded.is_some() => {
-            htsjdk_bgzf::read::decompress_all(bytes).ok()
+            gatk_engine::bgzf::decompress_all(bytes).ok()
         }
         (Some(_), true) => gatk_engine::reads::inflated_start(path).ok(),
     };
@@ -1557,7 +1550,7 @@ fn open_feature_input(input: &str) -> Result<(gatk_tools::feature_codec::Codec, 
     // A block compressed feature file is read through its own decompression, and its index is a
     // `.tbi` rather than a `.idx`; neither changes what the traversal counts.
     let text = if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-        htsjdk_bgzf::read::decompress_all(&bytes)
+        gatk_engine::bgzf::decompress_all(&bytes)
             .ok()
             .and_then(|bytes| String::from_utf8(bytes).ok())
             .ok_or_else(|| {
@@ -1851,7 +1844,7 @@ fn reads_dictionary(
     })?;
     let compressed = gatk_tools::read_walker_refusal::is_block_compressed(&bytes);
     let decompressed = if compressed {
-        htsjdk_bgzf::read::decompress_all(&bytes).unwrap_or_default()
+        gatk_engine::bgzf::decompress_all(&bytes).unwrap_or_default()
     } else {
         bytes
     };
@@ -1906,7 +1899,7 @@ fn bad_input(message: String) -> Thrown {
 
 /// Whether a BAM's header says `SO:coordinate`, which is what a `.bai` needs.
 pub(crate) fn is_coordinate_sorted(bam: &[u8]) -> bool {
-    htsjdk_bgzf::read::decompress_all(bam)
+    gatk_engine::bgzf::decompress_all(bam)
         .ok()
         .map(|bytes| {
             // The header text starts at byte 8, after the magic and its length.
@@ -1932,7 +1925,7 @@ fn record_offsets(bam: &[u8]) -> Result<(Vec<u64>, u64), Thrown> {
     use std::io::Read;
 
     let truncated = || Thrown::user("The BAM ends inside a record".to_string());
-    let mut reader = htsjdk_bgzf::BgzfReader::new(bam);
+    let mut reader = gatk_engine::bgzf::Reader::new(bam);
 
     // The header, which is skipped whole: its text and its reference names decide nothing here.
     let mut magic = [0u8; 4];
@@ -1940,7 +1933,7 @@ fn record_offsets(bam: &[u8]) -> Result<(Vec<u64>, u64), Thrown> {
     if magic != htsjdk_bam::writer::BAM_MAGIC {
         return Err(Thrown::user("The file is not a BAM".to_string()));
     }
-    let read_i32 = |reader: &mut htsjdk_bgzf::BgzfReader<&[u8]>| -> Result<i32, Thrown> {
+    let read_i32 = |reader: &mut gatk_engine::bgzf::Reader<&[u8]>| -> Result<i32, Thrown> {
         let mut bytes = [0u8; 4];
         reader.read_exact(&mut bytes).map_err(|_| truncated())?;
         Ok(i32::from_le_bytes(bytes))
@@ -1963,9 +1956,9 @@ fn record_offsets(bam: &[u8]) -> Result<(Vec<u64>, u64), Thrown> {
     }
 
     let mut offsets = Vec::new();
-    let mut next_start = reader.virtual_pos();
+    let mut next_start = u64::from(reader.virtual_position());
     loop {
-        let start = reader.virtual_pos();
+        let start = u64::from(reader.virtual_position());
         let mut size_bytes = [0u8; 4];
         match reader.read_exact(&mut size_bytes) {
             Ok(()) => {}
@@ -1978,7 +1971,7 @@ fn record_offsets(bam: &[u8]) -> Result<(Vec<u64>, u64), Thrown> {
         )
         .map_err(|_| truncated())?;
         offsets.push(start);
-        next_start = reader.virtual_pos();
+        next_start = u64::from(reader.virtual_position());
     }
     Ok((offsets, next_start))
 }
@@ -2405,10 +2398,16 @@ fn gather_shard(
     };
     let (text, compressed) = if leading {
         let file = std::fs::File::open(name).map_err(|_| unreadable())?;
-        let mut reader = htsjdk_bgzf::BgzfReader::new(std::io::BufReader::new(file));
+        let mut reader = gatk_engine::bgzf::Reader::new(std::io::BufReader::new(file));
         let mut text = Vec::new();
-        while let Some(block) = reader.next_block().map_err(|_| not_bgzf())? {
-            text.extend_from_slice(&block.data);
+        loop {
+            let block = std::io::BufRead::fill_buf(&mut reader).map_err(|_| not_bgzf())?;
+            if block.is_empty() {
+                break;
+            }
+            let length = block.len();
+            text.extend_from_slice(block);
+            std::io::BufRead::consume(&mut reader, length);
             if let Some(end) = first_record_end(&text) {
                 text.truncate(end);
                 break;
@@ -2419,7 +2418,7 @@ fn gather_shard(
         let bytes = std::fs::read(name).map_err(|_| unreadable())?;
         let compressed = gatk_tools::read_walker_refusal::is_block_compressed(&bytes);
         let text = if compressed {
-            htsjdk_bgzf::read::decompress_all(&bytes)
+            gatk_engine::bgzf::decompress_all(&bytes)
                 .ok()
                 .and_then(|bytes| String::from_utf8(bytes).ok())
                 .ok_or_else(not_bgzf)?
@@ -2719,7 +2718,7 @@ pub fn gather_vcfs_cloud(parser: &Parser) -> Outcome {
                 .ok()
                 .map(|bytes| {
                     let text = if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-                        htsjdk_bgzf::read::decompress_all(&bytes).unwrap_or_default()
+                        gatk_engine::bgzf::decompress_all(&bytes).unwrap_or_default()
                     } else {
                         bytes
                     };
@@ -2740,12 +2739,12 @@ pub fn gather_vcfs_cloud(parser: &Parser) -> Outcome {
     // The bytes on disk, which for a plain output are the text itself and for a `.gz` are that
     // text block compressed.
     let bytes = if output_is_block_compressed {
-        let (level, deflater) = output_compression(parser);
-        let mut writer = htsjdk_bgzf::BgzfWriter::with_deflater(Vec::new(), level, deflater);
+        let (level, _) = output_compression(parser);
+        let mut writer = gatk_engine::bgzf::writer(Vec::new(), level);
         std::io::Write::write_all(&mut writer, text.as_bytes())
             .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error}")))?;
         writer
-            .into_inner()
+            .finish()
             .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error}")))?
     } else {
         text.clone().into_bytes()
@@ -2765,8 +2764,8 @@ pub fn gather_vcfs_cloud(parser: &Parser) -> Outcome {
         source.timestamp = modified_millis(&output);
         let index = match index_feature_file::index_kind(&output) {
             index_feature_file::IndexKind::Tabix => {
-                let (level, deflater) = output_compression(parser);
-                index_feature_file::build_tabix(&bytes, &source, &output, deflater, level)
+                let (level, _) = output_compression(parser);
+                index_feature_file::build_tabix(&bytes, &source, &output, level)
                     .map_err(|refusal| Thrown::user(refusal.message()))?
             }
             // A writer's `.idx` is not the one `IndexFeatureFile` builds from the same file.
@@ -2821,7 +2820,7 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
         .map_err(|_| Thrown::user(gatk_tools::read_walker_refusal::cannot_read(&input, false)))?;
     let compressed = gatk_tools::read_walker_refusal::is_block_compressed(&bytes);
     let is_binary = if compressed {
-        htsjdk_bgzf::read::decompress_all(&bytes)
+        gatk_engine::bgzf::decompress_all(&bytes)
             .map(|inflated| inflated.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC))
             .unwrap_or(false)
     } else {
@@ -3889,7 +3888,7 @@ fn feature_text(path: &str) -> Result<String, Thrown> {
         )
     })?;
     if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-        htsjdk_bgzf::read::decompress_all(&bytes)
+        gatk_engine::bgzf::decompress_all(&bytes)
             .ok()
             .and_then(|bytes| String::from_utf8(bytes).ok())
             .ok_or_else(|| {
@@ -5951,7 +5950,7 @@ pub fn concordance(parser: &Parser) -> Outcome {
             )
         })?;
         let text = if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-            htsjdk_bgzf::read::decompress_all(&bytes)
+            gatk_engine::bgzf::decompress_all(&bytes)
                 .ok()
                 .and_then(|bytes| String::from_utf8(bytes).ok())
                 .ok_or_else(|| {
@@ -6545,7 +6544,7 @@ pub fn calculate_genotype_posteriors(parser: &Parser) -> Outcome {
             )
         })?;
         let support_text = if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-            htsjdk_bgzf::read::decompress_all(&bytes)
+            gatk_engine::bgzf::decompress_all(&bytes)
                 .ok()
                 .and_then(|bytes| String::from_utf8(bytes).ok())
                 .unwrap_or_default()
@@ -11195,7 +11194,7 @@ fn feature_variants(
         )
     })?;
     let text = if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-        htsjdk_bgzf::read::decompress_all(&bytes)
+        gatk_engine::bgzf::decompress_all(&bytes)
             .ok()
             .and_then(|bytes| String::from_utf8(bytes).ok())
             .ok_or_else(|| {
@@ -13312,7 +13311,7 @@ pub fn dump_tabix_index(parser: &Parser) -> Outcome {
     }
     let bytes = std::fs::read(&input)
         .map_err(|error| Thrown::user(format!("Couldn't read {input}: {error}")))?;
-    let decompressed = htsjdk_bgzf::read::decompress_all(&bytes)
+    let decompressed = gatk_engine::bgzf::decompress_all(&bytes)
         .map_err(|_| Thrown::user("Trouble reading index."))?;
     let text = gatk_tools::dump_tabix_index::dump_tabix_index(&decompressed)
         .map_err(|error| Thrown::user(error.message()))?;
@@ -19161,12 +19160,12 @@ pub(crate) fn write_variant_file(
 ) -> Result<(), Thrown> {
     let block_compressed = output.ends_with(".gz") || output.ends_with(".bgz");
     let bytes = if block_compressed {
-        let (level, deflater) = output_compression(parser);
-        let mut writer = htsjdk_bgzf::BgzfWriter::with_deflater(Vec::new(), level, deflater);
+        let (level, _) = output_compression(parser);
+        let mut writer = gatk_engine::bgzf::writer(Vec::new(), level);
         std::io::Write::write_all(&mut writer, text.as_bytes())
             .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error}")))?;
         writer
-            .into_inner()
+            .finish()
             .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error}")))?
     } else {
         text.as_bytes().to_vec()
@@ -19213,25 +19212,26 @@ fn write_variant_companions(
     source.timestamp = modified_millis(output);
     let index = match index_feature_file::index_kind(output) {
         index_feature_file::IndexKind::Tabix => {
-            let (level, deflater) = output_compression(parser);
+            let (level, _) = output_compression(parser);
             // The writer's index is finalised at the stream's position BEFORE the empty block
             // that ends a BGZF file is written, so the index's end offset is that block's start;
             // `IndexFeatureFile`, reading a finished file, ends after it. Measured on
             // ExtractVariantAnnotations' `.vcf.gz.tbi`, 28 bytes apart.
             const EOF_BLOCK: usize = 28;
             let body = if bytes.len() >= EOF_BLOCK
-                && bytes[bytes.len() - EOF_BLOCK..] == htsjdk_bgzf::EMPTY_GZIP_BLOCK[..]
+                && bytes[bytes.len() - EOF_BLOCK..] == gatk_engine::bgzf::EOF_BLOCK[..]
             {
                 &bytes[..bytes.len() - EOF_BLOCK]
             } else {
                 bytes
             };
-            gatk_tools::index_feature_file::build_tabix(body, &source, output, deflater, level)
-                .map_err(|refusal| Thrown {
+            gatk_tools::index_feature_file::build_tabix(body, &source, output, level).map_err(
+                |refusal| Thrown {
                     failure: Failure::User,
                     exception: refusal.java_class(),
                     message: Some(refusal.message()),
-                })?
+                },
+            )?
         }
         _ => on_the_fly_index(
             text,
@@ -19464,14 +19464,13 @@ impl VariantStreamWriter {
             )?;
         }
         if let Some(tabix) = streamed {
-            let (level, deflater) = output_compression(parser);
-            let index =
-                index_feature_file::write_tabix(tabix.creator, end, &tabix.source, deflater, level)
-                    .map_err(|refusal| Thrown {
-                        failure: Failure::User,
-                        exception: refusal.java_class(),
-                        message: Some(refusal.message()),
-                    })?;
+            let (level, _) = output_compression(parser);
+            let index = index_feature_file::write_tabix(tabix.creator, end, &tabix.source, level)
+                .map_err(|refusal| Thrown {
+                failure: Failure::User,
+                exception: refusal.java_class(),
+                message: Some(refusal.message()),
+            })?;
             write_file(&index_feature_file::default_output(output), &index)?;
         }
         Ok(())
@@ -20147,14 +20146,13 @@ pub fn convert_counts_to_depth_file(parser: &Parser) -> Outcome {
             // `new BlockCompressedOutputStream(path, compressionLevel)`: the tool's level and
             // GATK's deflater; the index takes the static level, which a real run sets from
             // GATKConfig.
-            let (index_level, deflater) = output_compression(parser);
+            let (index_level, _) = output_compression(parser);
             let (data, index) = convert::write_block_compressed(
                 &sample,
                 &records,
                 &counts.header.sequences,
                 number_or(parser, "compression-level", 4) as u32,
                 index_level,
-                deflater,
             )
             .map_err(|error| match error {
                 convert::BlockError::Tabix(error) => {
@@ -22983,7 +22981,7 @@ pub fn sv_concordance(parser: &Parser) -> Outcome {
             )
         })?;
         let text = if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-            htsjdk_bgzf::read::decompress_all(&bytes)
+            gatk_engine::bgzf::decompress_all(&bytes)
                 .ok()
                 .and_then(|bytes| String::from_utf8(bytes).ok())
                 .ok_or_else(|| {
@@ -23761,8 +23759,8 @@ pub fn convert_headerless_hadoop_bam_shard_to_bam(parser: &Parser) -> Outcome {
 
     let writing = || Thrown::user(format!("Error writing to {}", java_absolute_path(&output)));
     let mut out = std::fs::File::create(&output).map_err(|_| writing())?;
-    let (level, deflater) = output_compression(parser);
-    let block = header_block(&header, level, deflater)
+    let (level, _) = output_compression(parser);
+    let block = header_block(&header, level)
         .map_err(|error| Thrown::non_user(PORT_FAILURE, error.to_string()))?;
     out.write_all(&block).map_err(|_| writing())?;
     // `FileUtils.copyFile(File, OutputStream)` opens the shard only now, so a missing one leaves
@@ -24212,12 +24210,9 @@ impl<'p> SvClusterWalker<'p> {
         };
 
         // `onTraversalStart`: the reference and its dictionary, then the ploidy table.
-        let Some(reference_path) = argument(parser, "reference") else {
-            return Err(Thrown::non_user(
-                PORT_LIMITATION,
-                "A cluster walker without --reference is refused by the engine before it starts, which this port does not word yet. This message is the port's own and not GATK's.",
-            ));
-        };
+        let reference_path = argument(parser, "reference").ok_or_else(|| {
+            Thrown::command_line("Argument reference was missing: Argument 'reference' is required")
+        })?;
         let Some(dictionary) = reference_dictionary(parser)? else {
             return Err(Thrown::user("Reference sequence dictionary required"));
         };
@@ -25144,7 +25139,7 @@ pub fn reference_block_concordance(parser: &Parser) -> Outcome {
             )
         })?;
         let text = if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-            htsjdk_bgzf::read::decompress_all(&bytes)
+            gatk_engine::bgzf::decompress_all(&bytes)
                 .ok()
                 .and_then(|bytes| String::from_utf8(bytes).ok())
                 .ok_or_else(|| {
@@ -25490,7 +25485,7 @@ pub fn merge_mutect2_calls_with_mc3(parser: &Parser) -> Outcome {
             )
         })?;
         let text = if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-            htsjdk_bgzf::read::decompress_all(&bytes)
+            gatk_engine::bgzf::decompress_all(&bytes)
                 .ok()
                 .and_then(|bytes| String::from_utf8(bytes).ok())
                 .ok_or_else(|| {
