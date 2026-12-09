@@ -282,6 +282,62 @@ pub(super) enum PlotRole {
     Extra,
 }
 
+/// What GATK's metrics chart scripts share: the metrics file's histogram, the title, the spikes.
+const METRICS_CHART_LIBRARY: RScript = RScript {
+    name: "MetricsChartLibrary.R",
+    text: include_str!("r/MetricsChartLibrary.R"),
+};
+/// `MeanQualityByCycleSpark`'s chart.
+pub(super) const MEAN_QUALITY_BY_CYCLE: RScript = RScript {
+    name: "meanQualityByCycle.R",
+    text: include_str!("r/meanQualityByCycle.R"),
+};
+/// `QualityScoreDistributionSpark`'s chart.
+pub(super) const QUALITY_SCORE_DISTRIBUTION: RScript = RScript {
+    name: "qualityScoreDistribution.R",
+    text: include_str!("r/qualityScoreDistribution.R"),
+};
+/// `InsertSizeMetricsCollector`'s histograms, a page per level.
+pub(super) const INSERT_SIZE_HISTOGRAM: RScript = RScript {
+    name: "insertSizeHistogram.R",
+    text: include_str!("r/insertSizeHistogram.R"),
+};
+/// `RecalUtils.generatePlots`' five pages.
+const BQSR: RScript = RScript {
+    name: "BQSR.R",
+    text: include_str!("r/BQSR.R"),
+};
+
+/// A metrics tool's chart, from the metrics file it has just written: the script's arguments are
+/// the reference's, the metrics file first and the chart second. The metrics are the tool's
+/// output, so without R the chart is skipped.
+pub(super) fn draw_metrics_chart(script: RScript, args: &[String]) -> Result<(), Thrown> {
+    run_r_scripts(
+        &[R_BOOTSTRAP, METRICS_CHART_LIBRARY, script],
+        args,
+        PlotRole::Extra,
+    )
+}
+
+/// `RecalUtils.generatePlots`: the csv, the first report as the example its arguments come from,
+/// and the PDF.
+pub(super) fn draw_recalibration_plots(
+    csv: &str,
+    report: &str,
+    pdf: &str,
+    role: PlotRole,
+) -> Result<(), Thrown> {
+    run_r_scripts(
+        &[R_BOOTSTRAP, BQSR],
+        &[
+            java_absolute_path(csv),
+            java_absolute_path(report),
+            java_absolute_path(pdf),
+        ],
+        role,
+    )
+}
+
 /// What `ProcessSettings.setBufferSize` keeps of each stream of a script.
 const SCRIPT_OUTPUT_BUFFER: usize = 8192;
 
@@ -309,7 +365,7 @@ fn canonical_path(path: &str) -> String {
 }
 
 /// The directory `RScriptExecutor.exec` writes a script's resources into, gone when it drops.
-struct ScriptDirectory(std::path::PathBuf);
+pub(super) struct ScriptDirectory(pub(super) std::path::PathBuf);
 
 impl ScriptDirectory {
     fn new() -> Result<Self, Thrown> {
@@ -317,7 +373,7 @@ impl ScriptDirectory {
     }
 
     /// `IOUtils.createTempDir(prefix)`, in `tmp_dir`.
-    fn under(tmp_dir: &str, prefix: &str) -> Result<Self, Thrown> {
+    pub(super) fn under(tmp_dir: &str, prefix: &str) -> Result<Self, Thrown> {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let directory = std::path::Path::new(tmp_dir).join(format!(
             "{prefix}{}.{}",

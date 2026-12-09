@@ -1340,7 +1340,7 @@ jobs:
         env:
           GATK_RS_REQUIRE_R: "1"
           GATK_RS_R_PLOTS_DUMP: ${{ github.workspace }}/tools/conformance/pending/r-plots.RPlotsDump.txt
-        run: cargo test --release -p gatk-cli --test r_plots_end_to_end --test interpreter_tools_end_to_end
+        run: cargo test --release -p gatk-cli --test r_plots_end_to_end --test interpreter_tools_end_to_end --test metric_charts_end_to_end
 
       - name: Publish what the container produced
         if: always()

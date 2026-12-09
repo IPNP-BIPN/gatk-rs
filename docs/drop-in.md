@@ -139,7 +139,9 @@ The first two are bugs, reported for fixing; they are listed here until they are
 - Block-compressed and `.bci` SV evidence (PrintSVEvidence, SiteDepthtoBAF).
 
 **Plots, scripts and Python.**
-- `--chart`, `--produce-plot` and AnalyzeCovariates `--plots-report-file` need R.
+- `--chart`, `--produce-plot` and AnalyzeCovariates `--plots-report-file` draw with R, ggplot2 and
+  cowplot, which the image has. Without them the metrics are written and the chart is skipped with
+  a warning (docs/plots.md).
 - FilterVcf's JavaScript needs Nashorn.
 - The Python-backed tools (the gCNV tools, CNNScoreVariants and others) need their Python
   environment, which the image does not carry.

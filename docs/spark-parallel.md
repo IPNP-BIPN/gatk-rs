@@ -144,10 +144,10 @@ measured.
 
 ## The gaps left in `runners_spark.rs`
 
-12 `PORT_LIMITATION` refusals: cluster masters, CRAM input, `PileupSpark --metadata`, an evidence
+10 `PORT_LIMITATION` refusals: cluster masters, CRAM input, `PileupSpark --metadata`, an evidence
 limit and an input larger than one partition in the SV tools, `ParallelCopyGCSDirectoryIntoHDFSSpark`,
-a short `TableFeature` row, an invalid read attribute, an unknown read group in an output map, Disq's
-CRAM writer, and R for `--chart` and for `--produce-plot`.
+a short `TableFeature` row, an invalid read attribute, an unknown read group in an output map, and
+Disq's CRAM writer. `--chart` and `--produce-plot` draw with R (docs/plots.md).
 
 3 `shortcut` comments: the Tribble index bin of 8000, the lost executor's message, and the whole-file
 index where Disq merges parts.
