@@ -38,6 +38,15 @@
 
 use gatk_barclay::{Parser, Value};
 
+/// Local copy, remote path: the paths `remote::run_staged` put on the command line, which the
+/// recorded line names as the user gave them, as GATK records a `gs://` path it read through NIO.
+static STAGED: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+
+/// Set once, by `remote::run_staged`, before the tool runs.
+pub fn set_staged_paths(paths: Vec<(String, String)>) {
+    let _ = STAGED.set(paths);
+}
+
 /// `NULL_ARGUMENT_STRING`, which is what a default has to differ from to be printed.
 pub const NULL_ARGUMENT_STRING: &str = "null";
 
@@ -198,6 +207,9 @@ pub fn expanded(class_name: &str, parser: &Parser) -> String {
         } else {
             push(&mut line, definition.long_name(), values);
         }
+    }
+    for (local, remote) in STAGED.get().into_iter().flatten() {
+        line = line.replace(local.as_str(), remote);
     }
     line
 }

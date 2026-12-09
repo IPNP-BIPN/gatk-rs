@@ -36,9 +36,7 @@
 //! are this programme's own ports, because what a record *is* is htsjdk's decision.
 
 use std::collections::VecDeque;
-use std::fs::File;
 use std::io::{BufReader, Read};
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::Arc;
@@ -382,13 +380,13 @@ pub fn minimum_offset(linear_index: &[u64], start_pos: i32) -> u64 {
 /// open file, which an inflating thread reads from.
 #[derive(Clone)]
 struct CompressedFile {
-    file: Arc<File>,
+    file: Arc<htsjdk_nio::Input>,
     len: u64,
 }
 
 /// What `BufReader` sits on: the file from a position, read forward.
 struct At<'a> {
-    file: &'a File,
+    file: &'a htsjdk_nio::Input,
     pos: u64,
 }
 
@@ -415,9 +413,9 @@ impl CompressedFile {
     /// directory is refused.
     fn open(path: &Path) -> Result<CompressedFile, ReadsError> {
         let io = |error: std::io::Error| ReadsError::Io(error.to_string());
-        let file = File::open(path).map_err(io)?;
+        let file = open_path(path).map_err(io)?;
         file.read_at(&mut [0u8; 1], 0).map_err(io)?;
-        let len = file.metadata().map_err(io)?.len();
+        let len = file.len().map_err(io)?;
         Ok(CompressedFile {
             file: Arc::new(file),
             len,
@@ -569,7 +567,7 @@ fn decides(start: &[u8]) -> bool {
 /// The start of a file, as `std::fs::read` would have begun it: up to the end of its first line
 /// and at least four bytes, or the whole of a shorter file. `None` where the read is refused.
 pub fn file_start(path: &Path) -> Option<Vec<u8>> {
-    let mut file = File::open(path).ok()?;
+    let mut file = open_path(path).ok()?;
     let mut start = Vec::new();
     let mut buffer = [0u8; 1 << 16];
     while !decides(&start) {
@@ -581,6 +579,35 @@ pub fn file_start(path: &Path) -> Option<Vec<u8>> {
         }
     }
     Some(start)
+}
+
+/// A local path, or a `gs://`, `s3://` or `http(s)://` URL read by ranges, as GATK's
+/// `IOUtils.getPath` hands either to htsjdk.
+pub fn open_path(path: &Path) -> std::io::Result<htsjdk_nio::Input> {
+    htsjdk_nio::open(&path.to_string_lossy())
+}
+
+/// `std::fs::read`, for a local path or a remote URL.
+pub fn read_path(path: &Path) -> std::io::Result<Vec<u8>> {
+    htsjdk_nio::read(&path.to_string_lossy())
+}
+
+/// `Path::exists`, for a local path or a remote URL; a remote error reads as absent.
+pub fn path_exists(path: &Path) -> bool {
+    htsjdk_nio::exists(&path.to_string_lossy()).unwrap_or(false)
+}
+
+/// `SamFiles.findIndex` for a local path or a remote URL: `x.bai`, then `x.bam.bai`.
+pub fn find_index(path: &Path) -> Option<std::path::PathBuf> {
+    let text = path.to_string_lossy();
+    if !htsjdk_nio::is_remote(&text) {
+        return htsjdk_bam::sam_files::find_index(path);
+    }
+    let stem = text.strip_suffix(".bam").map(|stem| format!("{stem}.bai"));
+    stem.into_iter()
+        .chain([format!("{text}.bai")])
+        .map(std::path::PathBuf::from)
+        .find(|candidate| path_exists(candidate))
 }
 
 /// [`file_start`] of the inflated stream: a block it cannot inflate is refused.
@@ -644,7 +671,7 @@ impl ReadsDataSource {
     }
 
     fn read_reference_indexes(bai: &Path) -> Result<Vec<ReferenceIndex>, ReadsError> {
-        let bai_bytes = std::fs::read(bai).map_err(|e| ReadsError::Io(e.to_string()))?;
+        let bai_bytes = read_path(bai).map_err(|e| ReadsError::Io(e.to_string()))?;
         Self::parse_reference_indexes(&bai_bytes)
     }
 

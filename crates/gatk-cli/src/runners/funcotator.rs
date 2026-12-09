@@ -42,8 +42,7 @@ pub(super) fn java_file_uri(path: &str) -> String {
 /// * **`--extract-after-download` unpacks into the destination's PARENT**, refusing any entry whose
 ///   path exists unless overwriting.
 ///
-/// The bucket itself (gs://) is not reachable from this port: a run that gets past the existing
-/// destination with a bucket source is refused as the port's limitation.
+/// The bucket (gs://) is read through htsjdk-nio, as GATK reads it through NIO.
 pub fn funcotator_data_source_downloader(parser: &Parser) -> Outcome {
     use gatk_tools::funcotator_data_source_downloader as dl;
 
@@ -86,12 +85,6 @@ pub fn funcotator_data_source_downloader(parser: &Parser) -> Outcome {
         )
     };
     let in_bucket = |path: &str| path.starts_with("gs://");
-    let bucket_refusal = || {
-        Thrown::non_user(
-            PORT_LIMITATION,
-            "The Broad bucket (gs://) is not reachable from this port. This message is the port's own and not GATK's.",
-        )
-    };
 
     // `getOutputLocation`: the given file, or the source's own file name in the working directory.
     let output = argument(parser, "output");
@@ -110,11 +103,12 @@ pub fn funcotator_data_source_downloader(parser: &Parser) -> Outcome {
 
     // `readSha256SumFromPath`, before the copy.
     let expected = if validate {
-        if in_bucket(&checksum_source) {
-            return Err(bucket_refusal());
-        }
-        let checksum_uri = java_file_uri(&checksum_source);
-        let contents = std::fs::read(&checksum_source).map_err(|_| {
+        let checksum_uri = if in_bucket(&checksum_source) {
+            checksum_source.clone()
+        } else {
+            java_file_uri(&checksum_source)
+        };
+        let contents = htsjdk_nio::read(&checksum_source).map_err(|_| {
             Thrown::user(format!(
                 "Could not read in sha256sum from file: {checksum_uri}"
             ))
@@ -144,25 +138,10 @@ pub fn funcotator_data_source_downloader(parser: &Parser) -> Outcome {
             "Could not copy file: {source_uri} -> {destination_uri}"
         ))
     };
-    if in_bucket(&source) {
-        // `doCopy` opens the source and then the destination, and either failure is this one
-        // refusal. A destination this port cannot open is refused the same way whether or not the
-        // reference could reach the bucket. The probe neither truncates an existing file nor leaves
-        // a new one behind.
-        let existed = std::path::Path::new(&destination).exists();
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&destination)
-            .map_err(|_| copy_refusal())?;
-        if !existed {
-            let _ = std::fs::remove_file(&destination);
-        }
-        return Err(bucket_refusal());
-    }
     // The source is opened before the destination, so a missing source leaves nothing behind.
-    let bytes = std::fs::read(&source).map_err(|_| copy_refusal())?;
+    // shortcut: the archive is held in memory, as the local copy above always was; stream it to the
+    // destination and hash it as it goes if a data-source archive outgrows the task's memory.
+    let bytes = htsjdk_nio::read(&source).map_err(|_| copy_refusal())?;
     std::fs::write(&destination, &bytes).map_err(|_| copy_refusal())?;
 
     if let Some(expected) = expected {
