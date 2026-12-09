@@ -116,6 +116,28 @@ are the same biologically but not bit for bit across CPU architectures: Java's
 Picard's QC tools aiming at functional equivalence. This programme aims at the same outputs as the
 existing tools, bugs included. It is checked against Picard itself and never ports from riker.
 
+## Citing
+
+The methods are GATK's, so cite GATK, not this repository. In your methods, say that you ran
+gatk-rs and which GATK version it reproduces (4.7.0.0), so readers can tell the two apart.
+
+- McKenna A, et al. The Genome Analysis Toolkit: a MapReduce framework for analyzing
+  next-generation DNA sequencing data. *Genome Research* 20:1297-1303 (2010).
+  [doi:10.1101/gr.107524.110](https://doi.org/10.1101/gr.107524.110)
+- DePristo MA, et al. A framework for variation discovery and genotyping using next-generation DNA
+  sequencing data. *Nature Genetics* 43:491-498 (2011).
+  [doi:10.1038/ng.806](https://doi.org/10.1038/ng.806)
+- Van der Auwera GA, et al. From FastQ data to high-confidence variant calls: the Genome Analysis
+  Toolkit best practices pipeline. *Current Protocols in Bioinformatics* 43 (2013).
+  [doi:10.1002/0471250953.bi1110s43](https://doi.org/10.1002/0471250953.bi1110s43)
+- For HaplotypeCaller and joint genotyping, also: Poplin R, et al. Scaling accurate genetic variant
+  discovery to tens of thousands of samples. *bioRxiv* (2017).
+  [doi:10.1101/201178](https://doi.org/10.1101/201178)
+
+For the Picard tools, cite Picard as its maintainers ask: "Picard Toolkit." 2019. Broad Institute,
+GitHub Repository. https://broadinstitute.github.io/picard/. The GATK team's own guidance is in
+the [GATK FAQ](https://gatk.broadinstitute.org/hc/en-us/sections/360007226611-FAQ).
+
 ## License
 
 Apache License 2.0, matching GATK (GATK is Apache 2.0, not BSD-3-Clause, whatever some third-party
