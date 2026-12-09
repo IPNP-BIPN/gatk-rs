@@ -56,6 +56,82 @@ now STATUS.md's cost column; the baseline stays in `baseline.json`):
 both directions, which is what an unchanged path does. The other 131 tools moved a median 7% cold
 and 10% steady, at most 45%, the same spread two runs of one commit showed in the baseline.
 
+## Scale I. `RemoveNearbyIndels` holds the whole VCF
+
+**Ratio.** Measured at scale (the every-tool pass of `tools/speed/scale.json`, gnomAD chr20 sites,
+linux/arm64 in the pinned container, 6 GiB limit): GATK 15 s CPU and 0.53 GiB peak RSS; the port
+58 s (3.77x) and 5.31 GiB (10.04x).
+
+**Where the time and memory go.** The quadratic index scan of `variants_in_traversal` (#1560, Scale
+G) for the time. For the memory, `variant_walker_startup` reads the file whole, `read_vcf` decodes
+every record, they are cloned twice, and `write_vcf` builds the whole output text: 11.7 GB natively.
+
+**The optimisation.** `VariantBuffer` becomes `IndelSpacing`, fed one `Site` (index, indel or not,
+contig, start, stop) at a time, which emits increasing indices. `remove_nearby_indels` is that loop
+over a slice, so its unit tests now test the streaming core. Without `-L`, the runner reads records
+from #1500's `vcf_stream`, holds each one only while the buffer can still emit it, and writes it
+through `VariantStreamWriter` when it does.
+
+**Why it cannot move a byte.** The buffer makes the same decisions over the same sites, in the same
+order. The emitted indices increase, so writing each record when it is emitted gives the order the
+whole list gave. Records are encoded by `write_vcf`'s own `VcfEncoder` after `header.write()`. Every
+refusal first reads the rest of the file, so an unreadable file and then a malformed record are
+still refused first, before any output, as on the whole-text path.
+
+**The suites that prove it.** `remove-nearby-indels`' unit tests, its covering array on
+linux/amd64, and old against new natively on gnomAD chr20 (spacing 1 and 50) and on twelve small
+cases (malformed record, `--variant-output-filtering` without `-L`, `--sites-only-vcf-output`,
+spacings).
+
+**Result.** gnomAD chr20 natively: 22 MB peak RSS and 7.8 s CPU (0.04x GATK's RSS, 0.52x its CPU),
+from 11.7 GB and 14.9 s on the whole-text path with #1560. The `.vcf.gz` and its `.tbi` are
+identical byte for byte at spacing 1 and at spacing 50, and the inflated VCF is GATK's (md5
+8546ba19).
+
+## Scale N. `VcfToIntervalList` held the VCF
+
+**Ratio.** At scale (gnomAD chr20 sites, 61 MB `.vcf.gz`, linux/arm64, 6 GiB container): GATK
+7.4 s CPU, 0.51 GiB peak RSS; the port killed at the limit (9.4x).
+
+**Where the memory goes.** `vcf_text` inflated the whole file into one string, `read_vcf` decoded
+every record of it, and the intervals, the merged intervals and the output text were each a
+whole list on top.
+
+**The optimisation.** The header is read alone and the records after it one at a time
+(`vcf_stream`, #1500). Each is named, merged and written as it comes, to a file beside `OUTPUT`
+that is renamed onto it at the end. The merger is `IntervalMergerIterator` a step at a time
+(`Merger`), which the whole-list `merge_intervals` now drains too. It keeps the group's least
+start and names rather than the group, and writes each line without a string of its own.
+
+**Why it cannot move a byte.** The text is the one `vcf_text` reads. A file that starts with the
+gzip magic is inflated by `BgzfReader`, which is what `decompress_all` runs serially and refuses
+the same files with. Both are decoded lossily, line by line here, which is the same text because
+a newline is never part of a multi-byte sequence. The records are `read_vcf`'s, in its order. On
+any refusal (a record, the inflater, no contig lines, an output that cannot be created) nothing is
+written, the scratch file is removed, and the whole-text path runs and refuses as before.
+
+**The suites that prove it.** `vcf-to-interval-list` and its golden, plus a new test for the one
+case the golden leaves out: a group overlapping backwards, where `CONCAT_ALL` takes the least
+start and `USE_FIRST` the first member's. Natively, old against new, the same list, exit and
+message were checked:
+- on gnomAD chr20 by default, with `INCLUDE_FILTERED` and with `USE_FIRST`;
+- on small files: an unsorted file with touching groups and repeated names, CRLF lines, a
+  malformed record in the middle, no contig lines, no `#CHROM` line, no records, a Latin-1 byte
+  in plain text and in BGZF;
+- on BGZF with trailing garbage, truncated BGZF, and plain gzip;
+- on an output in a missing directory.
+
+**Result.** macOS native, gnomAD chr20 (4.5 million intervals):
+
+| | main | this | GATK |
+|---|---:|---:|---:|
+| RSS | 6.22 GB | 16 MB | 0.51 GiB |
+| CPU | 4.85 s | 3.87 s | 7.4 s |
+
+The RSS is 0.03x GATK's and the CPU 0.52x. Of what is left, 80% is `htsjdk-vcf`'s
+`decode_line` (`parse_alleles` growing its `Vec`, the INFO split) and the single-threaded
+inflater, both of which belong to the decoder (htsjdk-io).
+
 ## Every tool at scale: the ranked table
 
 Every tool of the inventory (`tools/coverage/arrays/*.t2.json`, the Picard arrays and
@@ -544,6 +620,38 @@ of the tools that reach it.
 93 MB after (0.33x GATK's 0.28 GiB), and the table is GATK's byte for byte. CPU was 6.6 s
 against GATK's 2 s, measured while `check` still inflated the whole file; with it gone the open
 reads the header only, and the CPU is not yet measured again.
+## Scale E. `VariantsToTable` holds the whole VCF, and finds each kept record by a linear scan
+
+**Ratio.** Measured at scale (the every-tool pass of `tools/speed/scale.json`, gnomAD chr20
+sites, five fields, linux/arm64 in the pinned container, 6 GiB limit): GATK 75 s CPU and 0.28 GiB
+peak RSS; the port 5.12 GiB (18.19x) after 32 s, then killed at the limit.
+
+**Where the time and memory go.** The runner reads the file whole (`variant_walker_startup`),
+projects every record (`vcf_records`), then maps each record `traverse` keeps back to its index
+with `position(ptr::eq)`, a scan of the whole list per record: quadratic, so on 5.6 million
+records the old binary did not finish natively after seven minutes at 4.4 GB.
+
+**The optimisation.** Without `-L`, #1500's `variant_walker_startup_streamed`: the header is read,
+and the record lines come one at a time from the `LineReader`, each projected by `vcf_record` (the
+body of `vcf_records`, now per line) and turned into rows at once. With `-L`, the rest of the file
+is read into the text and the old path runs as it was. The table, which was built whole in a
+`String`, goes to `<output>.partial` a megabyte at a time and is renamed onto `-O` at the end.
+
+**Why it cannot move a byte.** Without intervals `traverse` keeps every record in file order, so
+the rows come in the same order from the same projection of the same line. The table reaches
+`-O` only by the final rename, so a refusal still leaves no output (the partial file is removed
+when it is dropped). A `-O` whose sibling cannot be created, and stdout, keep the old single
+write, so their failures and their messages are unchanged. A refusal raised before or among the
+records (no samples and no fields, a missing field) first reads the rest of the file, so a file
+that cannot be decompressed is still refused as `not_block_compressed`, as the whole-text startup
+did before anything else.
+
+**The suites that prove it.** `variants-to-table`, the `VariantsToTable` covering array (23 of 23
+rows match on linux/amd64), and the chr20 table itself.
+
+**Result.** On gnomAD chr20 natively: 15 MB peak RSS and 5.4 s CPU (0.05x GATK's RSS in its
+container, 0.07x its CPU), and the table is GATK's byte for byte (md5 f5a62ccd, 5 622 160 lines).
+Streaming the records alone left 0.19 GB, which was the table in memory.
 
 ## Scale G. Every variant walker that traverses with `variants_in_traversal` finds each kept record by a scan
 
@@ -571,6 +679,34 @@ everything downstream are unchanged.
 against GATK's 15 s in its container, and the inflated output is GATK's byte for byte (md5
 8546ba19). Its peak RSS (11.7 GB natively, the whole VCF held) is the variant walkers' and not
 this change's.
+
+## Scale L. `CompareBaseQualities` held both BAMs
+
+**Ratio.** At scale (`MarkDuplicatesSpark`'s BAM against `ApplyBQSR`'s, chr20 30x, linux/arm64,
+6 GiB container): GATK 44 s CPU and 0.40 GiB; the port killed at the limit (14.9x).
+
+**Where the memory goes.** Both files are read whole (`iter_all`) before the first pair is
+compared.
+
+**The optimisation.** `compare_base_qualities_of` takes the two files' reads as iterators, and the
+runner hands it both `records_all` streams at once.
+
+**Why it cannot move a byte.** The same reads are compared in the same pairs into the same
+matrices. The whole-list path read the first file whole, then the second, then compared, so a
+refusal there (an open, a read, the comparison's own, `--throw-on-diff`) is the first one of that
+order. The streamed run answers only when nothing refused; on any refusal it writes nothing and
+runs the whole-list path, which refuses as before.
+
+**The suites that prove it.** `compare-base-qualities` and its covering array. Natively, old against
+new, on chr20 data: two identical files, two with different qualities (with and without
+`--static-quantized-quals` and `--throw-on-diff`), `--round-down-quantized` alone, a read whose
+qualities are one shorter, two reads swapped, files of different lengths, a malformed record in
+either file, a missing file: the same exit, message and report.
+
+**Result.** 5 Mb of chr20 against itself: 3.26 GB to 76 MB. The whole chr20 BAM against itself:
+104 MB (0.25x GATK), 67 s CPU (1.5x). The CPU is the reader's: `open_unindexed` inflates each whole
+file to check it before the stream inflates it again, and two streams side by side spin waiting on
+their inflating threads. That is the engine's (W12).
 
 ## Not targets yet
 
