@@ -120,7 +120,11 @@ fn a_repeated_name_keeps_its_last_expression() {
     assert!(run
         .header
         .contains(&"##FILTER=<ID=lowgq,Description=\"GQ < 4\">".to_string()));
-    assert!(!run.header.iter().any(|line| line.contains("GQ < 10")));
+    // `##GATKCommandLine` repeats both expressions; only the FILTER line must drop the first.
+    assert!(!run
+        .header
+        .iter()
+        .any(|line| line.starts_with("##FILTER=") && line.contains("GQ < 10")));
     assert_eq!(
         run.records,
         [
