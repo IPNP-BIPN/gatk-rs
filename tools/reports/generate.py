@@ -17,7 +17,8 @@ Every number is read from a committed source, and a number that no source holds 
   is counted as unreasoned;
 * quarantined fields, from each suite's `compare` rules, less those `tools/reports/limits.json`
   proves the reference itself does not reproduce; its entries are the known limits;
-* fuzzer coverage, from `tools/fuzz/measured.json`: the reference's JaCoCo probes the covering
+* fuzzer coverage, from each port's `tools/fuzz/measured.json` (a sibling's as the dashboard
+  vendors it): the reference's JaCoCo probes the covering
   array's rows reach, how many more the fuzzer's mutants reach, and on how many kept cases the
   port diverged;
 * the reference's own integration tests, from `tools/coverage/test_resources/measured.json` once a
@@ -143,6 +144,9 @@ def gather():
         for name, value in port.get("coverage", {}).items():
             if name in tools and tools[name]["port"] == path.stem:
                 tools[name]["coverage"] = value
+        for name, value in port.get("fuzz", {}).items():
+            if name in tools and tools[name]["port"] == path.stem:
+                tools[name]["fuzz"] = value
     for name, value in measured.items():
         if name in tools and tools[name]["coverage"] is None:
             tools[name]["coverage"] = value

@@ -2578,13 +2578,11 @@
         "that survive rather than the file back again. reads.bam is coordinate-sorted, which this tool",
         "refuses outright, so the argument has a row that traverses and a row that refuses. --read-index is",
         "reads.bai or unset, and never beside qname.bam, which cannot have one. --inverted-read-filter is",
-        "held out, and the first measurement is why: all nineteen rows were REFUSED and not one of them",
-        "reached the reordering. Inverting either filter the corpus offers leaves a query-name group with no",
-        "PRIMARY first-of-pair in it -- FirstOfPairReadFilter keeps the second reads and",
-        "PrimaryLineReadFilter keeps the secondary ones -- and the reference then dereferences null inside",
-        "the guard that exists because read1 may be null. That exception is the tool's behaviour and is",
-        "measured, in the module's own tests and against the golden; what an array of nineteen refusals",
-        "cannot measure is the argument surface it is for."
+        "absent or SecondOfPairReadFilter. Inverting FirstOfPairReadFilter or PrimaryLineReadFilter leaves a",
+        "query-name group with no PRIMARY first-of-pair, and the reference then dereferences null inside the",
+        "guard that exists because read1 may be null; that refusal is measured by the module's own tests.",
+        "Inverting SecondOfPairReadFilter keeps the first reads and the unpaired ones, so every group the",
+        "filter passes has its read1 and the rows reach the reordering."
       ],
       "--input": [
         "/work/fixtures/qname.bam",
@@ -2598,7 +2596,10 @@
         "<unset>",
         "/work/fixtures/reads.bai"
       ],
-      "--inverted-read-filter": []
+      "--inverted-read-filter": [
+        "<unset>",
+        "SecondOfPairReadFilter"
+      ]
     },
     "VariantsToTable": {
       "$why": [
