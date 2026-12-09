@@ -232,14 +232,30 @@ pub fn genotypes_in_canonical_order(ploidy: usize, allele_count: usize) -> Vec<V
 
 /// [`genotypes_in_canonical_order`], built once per shape on each thread: a shape of up to
 /// 65,536 genotypes is kept, a larger one built for the caller alone.
+///
+/// What: the same list, in the same order, as [`genotypes_in_canonical_order`] returns for this
+/// ploidy and allele count.
+///
+/// How and why: the list depends on the two numbers alone, and a joint-calling run asks for the
+/// same few shapes at every site, so it is built the first time and handed out again after. The
+/// reference keeps the same kind of cache, `GenotypeLikelihoodCalculators`' per-ploidy tables.
+/// `Rc<[...]>` is a shared, read-only list counted by reference: a copy of the handle is a
+/// counter increment, not a copy of the genotypes. The cap keeps a pathological shape (many alt
+/// alleles at a high ploidy) from staying in memory for the rest of the run.
 pub fn canonical_genotypes(ploidy: usize, allele_count: usize) -> std::rc::Rc<[Vec<usize>]> {
     type Shapes = std::collections::HashMap<(usize, usize), std::rc::Rc<[Vec<usize>]>>;
+    // One cache per thread, so no lock is taken: `thread_local!` is Java's `ThreadLocal`, and
+    // `RefCell` lets the closure below change the map through a shared borrow.
     thread_local! {
         static SHAPES: std::cell::RefCell<Shapes> = std::cell::RefCell::default();
     }
+    // A shape whose count is refused or too large is built for this call only; the refusal
+    // itself is left to the callers, which ask `genotype_count` on their own.
     if !genotype_count(ploidy, allele_count).is_ok_and(|count| count <= 1 << 16) {
         return genotypes_in_canonical_order(ploidy, allele_count).into();
     }
+    // `entry(..).or_insert_with(..)` builds the list only when the shape is not there yet, Java's
+    // `computeIfAbsent`, and `.clone()` hands out another handle to the shared list.
     SHAPES.with(|shapes| {
         shapes
             .borrow_mut()

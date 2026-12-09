@@ -95,7 +95,7 @@ fn ln(x: f64) -> f64 {
     jmath::math::log(x)
 }
 
-/// `Math.log(10.0)`, which the reference evaluates at every use: the same value, computed once.
+/// `Math.log` of 10.0, which the reference evaluates at every use: the same value, computed once.
 fn ln10() -> f64 {
     static LN10: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     *LN10.get_or_init(|| ln(10.0))
