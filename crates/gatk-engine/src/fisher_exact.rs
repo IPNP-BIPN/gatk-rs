@@ -191,7 +191,7 @@ pub fn sum_log10(values: &[f64]) -> f64 {
 /// `Math.pow`, unbounded per call, and the bounded `strict_math::pow` (decision 0027) measured
 /// worse at that site.
 fn pow10(x: f64) -> f64 {
-    10.0f64.powf(x)
+    crate::math_utils::java_math_pow(10.0, x)
 }
 
 /// `FisherExactTest.twoSidedPValue(normalizedTable)`.

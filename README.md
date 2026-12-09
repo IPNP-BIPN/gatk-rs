@@ -64,6 +64,18 @@ cargo build --profile dist -p gatk-cli     # target/dist/gatk-rs
 **Docker:** `docker build -f packaging/Dockerfile -t gatk-rs .` builds an image with `gatk-rs` and
 picard-rs's Picard tools on `PATH`; `--build-arg GATK_ALIAS=1` adds `gatk` as a symlink to it.
 
+**R, optional, for the plots:** PlotDenoisedCopyRatios, PlotModeledSegments and AlleleFrequencyQC
+draw with `Rscript` and two packages, ggplot2 and cowplot. When one is missing, the first plot
+installs it into your R library (`R_LIBS_USER`) from a dated Posit Package Manager snapshot, so
+every machine gets the same versions; set `GATK_RS_NO_R_INSTALL=1` to turn that off (offline or
+locked-down hosts). If R is absent or the install fails, a tool whose output is a plot refuses with
+what to install, and any other tool writes everything else and skips its plot with a warning
+(`docs/plots.md`). The Docker image has both packages, so it never installs.
+
+```bash
+Rscript -e 'install.packages(c("ggplot2", "cowplot"))'
+```
+
 **Bioconda:** a draft recipe is in `packaging/bioconda/`. It has not been submitted.
 
 The crates are not on crates.io: htsjdk-rs, bwa-mem4 and fgkl are git dependencies pinned by

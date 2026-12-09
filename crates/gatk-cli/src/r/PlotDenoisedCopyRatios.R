@@ -1,32 +1,19 @@
 #NOTE: the port first sources RPlotBootstrap.R and CNVPlottingLibrary.R
 options(error = quote({dump.frames(dumpto = "plotting_dump", to.file = TRUE); q(status = 1)}))    # Useful for debugging
 
-EnsurePackages(c("optparse", "data.table", "ggplot2", "cowplot"))
+RequirePackages(c("ggplot2", "cowplot"))
 
-library(optparse)
-library(data.table)
 library(ggplot2)
 
-option_list = list(
-    make_option(c("--sample_name"), dest="sample_name", action="store"),
-    make_option(c("--standardized_copy_ratios_file"), dest="standardized_copy_ratios_file", action="store"),
-    make_option(c("--denoised_copy_ratios_file"), dest="denoised_copy_ratios_file", action="store"),
-    make_option(c("--contig_names"), dest="contig_names", action="store"),      #string with elements separated by "CONTIG_DELIMITER"
-    make_option(c("--contig_lengths"), dest="contig_lengths", action="store"),  #string with elements separated by "CONTIG_DELIMITER"
-    make_option(c("--maximum_copy_ratio"), dest="maximum_copy_ratio", action="store", type="double"),
-    make_option(c("--point_size_copy_ratio"), dest="point_size_copy_ratio", action="store", type="double"),
-    make_option(c("--output_dir"), dest="output_dir", action="store"),
-    make_option(c("--output_prefix"), dest="output_prefix", action="store"))
-
-opt = parse_args(OptionParser(option_list=option_list))
+opt = CommandOptions()
 
 sample_name = opt[["sample_name"]]
 standardized_copy_ratios_file = opt[["standardized_copy_ratios_file"]]
 denoised_copy_ratios_file = opt[["denoised_copy_ratios_file"]]
 contig_names_string = opt[["contig_names"]]
 contig_lengths_string = opt[["contig_lengths"]]
-maximum_copy_ratio = opt[["maximum_copy_ratio"]]
-point_size_copy_ratio = opt[["point_size_copy_ratio"]]
+maximum_copy_ratio = NumericOption(opt, "maximum_copy_ratio")
+point_size_copy_ratio = NumericOption(opt, "point_size_copy_ratio")
 output_dir = opt[["output_dir"]]
 output_prefix = opt[["output_prefix"]]
 

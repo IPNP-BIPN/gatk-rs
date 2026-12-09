@@ -658,13 +658,13 @@ pub fn mutect2(parser: &Parser) -> Outcome {
         filter_alleles: super::haplotype_caller::allele_filter_arguments(parser),
         default_af,
         germline_resource: match argument(parser, "germline-resource") {
-            Some(path) => resource_records(&path)?,
-            None => Vec::new(),
+            Some(path) => gatk_tools::mutect2::Resource::new(resource_records(&path)?),
+            None => Default::default(),
         },
         max_population_af: double_or(parser, "max-population-af", 0.01),
         panel_of_normals: match argument(parser, "panel-of-normals") {
-            Some(path) => resource_records(&path)?,
-            None => Vec::new(),
+            Some(path) => gatk_tools::mutect2::Resource::new(resource_records(&path)?),
+            None => Default::default(),
         },
         genotype_pon_sites: flag(parser, "genotype-pon-sites"),
         permutect: permutect_datasets(parser, &header, &normal_samples)?
@@ -889,15 +889,7 @@ pub fn mutect2(parser: &Parser) -> Outcome {
             "Log 10 likelihood ratio score of variant existing versus not existing",
         ));
     }
-    for (index, sequence) in header.sequences.iter().enumerate() {
-        lines.push(HeaderLine::Contig {
-            index: index as i32,
-            fields: vec![
-                ("ID".to_string(), sequence.name.clone()),
-                ("length".to_string(), sequence.length.to_string()),
-            ],
-        });
-    }
+    lines.extend(contig_lines(&header.sequences));
     let mut vcf_header = VcfHeader { lines, samples };
     let mut written = called_calls;
     // `SomaticGVCFWriter`: the reference records combined into blocks by TLOD band.
