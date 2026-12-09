@@ -106,7 +106,7 @@ pub struct Records<'a> {
     line: String,
     header: &'a VcfHeader,
     /// The header's INFO types, built once: `decode_line` rebuilds them for every line.
-    info_types: InfoTypes<'a>,
+    info_types: InfoTypes,
     version: VcfVersion,
     line_number: usize,
     samples: Arc<[String]>,
