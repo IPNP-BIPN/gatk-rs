@@ -445,7 +445,9 @@
     "ApplyBQSR": {
       "--input": [
         "/work/fixtures/reads.bam",
-        "/work/fixtures/reads2.bam"
+        "/work/fixtures/reads2.bam",
+        "/work/fixtures/reads.sam",
+        "/work/fixtures/reads.cram"
       ],
       "--output": [
         "/work/out/recalibrated.bam",
@@ -453,7 +455,8 @@
       ],
       "--read-index": [
         "/work/fixtures/reads.bai",
-        "/work/fixtures/reads2.bai"
+        "/work/fixtures/reads2.bai",
+        "/work/fixtures/reads.cram.bai"
       ],
       "--bqsr-recal-file": [
         "/work/fixtures/recal.table",
@@ -2549,7 +2552,9 @@
       ],
       "--unmapped-sam": [
         "/work/fixtures/umi.bam",
-        "/work/fixtures/reads.bam"
+        "/work/fixtures/reads.bam",
+        "/work/fixtures/reads.sam",
+        "/work/fixtures/reads.cram"
       ],
       "--read-tags": [
         "RX",
@@ -23113,6 +23118,46 @@
         "--read-index": "/work/fixtures/reads.bai"
       },
       "why": "Disq queries -L through the index --read-index names, so a BAM given another file's index starts its traversal at that file's offsets, which is not a behaviour of the reads; each BAM is paired with its own index."
+    },
+    {
+      "tools": [
+        "ApplyBQSR"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/reads.cram",
+        "--read-index": "/work/fixtures/reads.bai"
+      },
+      "why": "An index of another file: GATK reads the CRAM's containers at the BAM's offsets, or the reverse, which measures the fixture pairing rather than the reads."
+    },
+    {
+      "tools": [
+        "ApplyBQSR"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/reads.cram",
+        "--read-index": "/work/fixtures/reads2.bai"
+      },
+      "why": "An index of another file: GATK reads the CRAM's containers at the BAM's offsets, or the reverse, which measures the fixture pairing rather than the reads."
+    },
+    {
+      "tools": [
+        "ApplyBQSR"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/reads.bam",
+        "--read-index": "/work/fixtures/reads.cram.bai"
+      },
+      "why": "An index of another file: GATK reads the CRAM's containers at the BAM's offsets, or the reverse, which measures the fixture pairing rather than the reads."
+    },
+    {
+      "tools": [
+        "ApplyBQSR"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/reads2.bam",
+        "--read-index": "/work/fixtures/reads.cram.bai"
+      },
+      "why": "An index of another file: GATK reads the CRAM's containers at the BAM's offsets, or the reverse, which measures the fixture pairing rather than the reads."
     },
     {
       "tools": [
