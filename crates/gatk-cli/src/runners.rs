@@ -19361,7 +19361,7 @@ fn update_vcf_sequence_dictionary_streamed(
     let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&header);
     // shortcut: an output that cannot be created is refused before the records' own refusals,
     // where the whole-text path wrote last; read them first if such a run is ever compared.
-    let mut writer = match VariantStreamWriter::create(parser, &output, &header.write()) {
+    let mut writer = match VariantStreamWriter::create(parser, &output, &header.write(), None) {
         Ok(writer) => writer,
         Err(thrown) => return Err(settle(&mut records, thrown)),
     };
