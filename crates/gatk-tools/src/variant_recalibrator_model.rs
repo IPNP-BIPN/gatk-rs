@@ -2,7 +2,7 @@
 //! variational Bayes, and every variant scored against both.
 //!
 //! [`crate::variant_recalibrator`] holds the tranche arithmetic that reads the scores; this holds
-//! what produces them, transcribed so that the ORDER of the floating-point operations and of the
+//! what produces them, ported so that the ORDER of the floating-point operations and of the
 //! draws from GATK's shared `java.util.Random` is the reference's:
 //!
 //! * **one random stream serves the whole run**: the replicate draws at startup, the jitter each
@@ -177,24 +177,7 @@ pub fn double_compare(a: f64, b: f64) -> std::cmp::Ordering {
     bits(a).cmp(&bits(b))
 }
 
-/// `DoubleStream.sum()`: Kahan summation, with the plain sum kept beside it for the one case the
-/// compensated one answers NaN and the plain one an infinity.
-pub fn stream_sum(values: impl IntoIterator<Item = f64>) -> f64 {
-    let (mut sum, mut compensation, mut simple) = (0.0f64, 0.0f64, 0.0f64);
-    for value in values {
-        let tmp = value - compensation;
-        let velvel = sum + tmp;
-        compensation = (velvel - sum) - tmp;
-        sum = velvel;
-        simple += value;
-    }
-    let total = sum - compensation;
-    if total.is_nan() && simple.is_infinite() {
-        simple
-    } else {
-        total
-    }
-}
+pub use gatk_engine::stream_sum::double_stream_sum as stream_sum;
 
 /// `MathUtils.maxElementIndex`: the FIRST of equal maxima.
 fn max_element_index(array: &[f64]) -> usize {

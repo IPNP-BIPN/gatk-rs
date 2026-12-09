@@ -41,9 +41,12 @@
 //! are subset allele by allele there, which is not ported, and a record carrying one is
 //! [`Failure::Limitation`].
 
+use std::cell::RefCell;
+
 use gatk_engine::interval::SimpleInterval;
 use gatk_engine::java_format::format_decimals;
 use gatk_engine::java_hash::JavaHashMap;
+use gatk_engine::priority_queue::PriorityQueue;
 use gatk_engine::subset_alleles::{subset_alleles, AssignmentMethod, Genotype as EngineGenotype};
 use gatk_engine::tsv_table::java_double_to_string;
 use htsjdk_vcf::allele::Allele;
@@ -212,6 +215,9 @@ pub struct Stopped {
     /// `(input, record)`: the record whose `apply` threw, which the walker names when it wraps the
     /// failure. `None` for a failure after the traversal, which reaches the user unwrapped.
     pub at: Option<(usize, usize)>,
+    /// What `throwOrWarn` printed to `--output-warnings` before the run stopped, which the stream
+    /// keeps when `closeTool` closes it.
+    pub thrown: Vec<String>,
 }
 
 /// What a run that did not stop leaves behind.
@@ -219,6 +225,8 @@ pub struct Stopped {
 pub struct Finished {
     /// The warnings, in order, as the log prints them.
     pub warnings: Vec<String>,
+    /// The messages `throwOrWarn` prints to `--output-warnings`, one per line.
+    pub thrown: Vec<String>,
 }
 
 /// One input: the name its tag gave it, which every record carries as its source, the samples of
@@ -802,6 +810,7 @@ struct Comparator<'a> {
     inbreeding_coeff_is_different: bool,
     fail_on_completion: bool,
     warnings: Vec<String>,
+    thrown: Vec<String>,
 }
 
 impl Comparator<'_> {
@@ -821,6 +830,7 @@ impl Comparator<'_> {
         }
         if self.options.warn_on_errors || self.options.finish_before_failing {
             self.warn(format!("***** {message} *****"));
+            self.thrown.push(message);
             if self.options.finish_before_failing {
                 self.fail_on_completion = true;
             }
@@ -2103,7 +2113,10 @@ fn reverse_trim(vc: &VariantContext) -> Result<VariantContext, Failure> {
 /// The merge of the two inputs: `(input, record)` in the order the priority queue hands them out.
 ///
 /// Ordered by contig, in the merged dictionary's order, then by start. On a tie the input already
-/// waiting goes first, and at the start the input named first does.
+/// waiting goes first, and at the start the input named first does. Which of two equal entries
+/// leaves first is the heap's doing, so the queue is the shared
+/// `gatk_engine::priority_queue::PriorityQueue`, whose tie rules are recorded in
+/// `docs/jdk-derived-code-rewritten-from-behaviour.md`.
 pub fn merged_order(inputs: &[Input], contigs: &[String]) -> Result<Vec<(usize, usize)>, Failure> {
     let key = |input: usize, record: usize| -> Result<(usize, i64), Failure> {
         let vc = &inputs[input].records[record];
@@ -2113,52 +2126,31 @@ pub fn merged_order(inputs: &[Input], contigs: &[String]) -> Result<Vec<(usize, 
             .ok_or_else(null_pointer)?;
         Ok((contig, vc.start))
     };
-    // The queue: `(input, next record)`, root first.
-    let mut queue: Vec<(usize, usize)> = Vec::new();
-    let offer = |queue: &mut Vec<(usize, usize)>, entry: (usize, usize)| -> Result<(), Failure> {
-        // A binary heap's sift-up: the new entry moves above a parent only when strictly smaller.
-        queue.push(entry);
-        let mut child = queue.len() - 1;
-        while child > 0 {
-            let parent = (child - 1) / 2;
-            if key(queue[child].0, queue[child].1)? < key(queue[parent].0, queue[parent].1)? {
-                queue.swap(child, parent);
-                child = parent;
-            } else {
-                break;
+    // The queue holds `(input, next record)`. Its comparator cannot fail, so a contig the
+    // dictionary does not name is kept in `failure` (a `RefCell`: a slot writable through a shared
+    // borrow) and raised after the offer or poll whose comparison met it, where the reference throws.
+    let failure: RefCell<Option<Failure>> = RefCell::new(None);
+    let mut queue = PriorityQueue::new(|a: &(usize, usize), b: &(usize, usize)| {
+        match (key(a.0, a.1), key(b.0, b.1)) {
+            (Ok(first), Ok(second)) => first.cmp(&second),
+            (Err(error), _) | (_, Err(error)) => {
+                failure.borrow_mut().get_or_insert(error);
+                std::cmp::Ordering::Equal
             }
         }
-        Ok(())
-    };
-    for (index, input) in inputs.iter().enumerate() {
-        if !input.records.is_empty() {
-            offer(&mut queue, (index, 0))?;
+    });
+    let raised = || failure.borrow_mut().take().map_or(Ok(()), Err);
+    for (input, entry) in inputs.iter().enumerate() {
+        if !entry.records.is_empty() {
+            queue.push((input, 0));
+            raised()?;
         }
     }
+
     let mut order = Vec::new();
     let mut last: Option<(usize, i64)> = None;
-    while !queue.is_empty() {
-        // Poll: the root leaves, the last entry takes its place and sifts down.
-        let (input, record) = queue.swap_remove(0);
-        let mut parent = 0;
-        loop {
-            let (left, right) = (2 * parent + 1, 2 * parent + 2);
-            if left >= queue.len() {
-                break;
-            }
-            let mut smallest = left;
-            if right < queue.len()
-                && key(queue[right].0, queue[right].1)? < key(queue[left].0, queue[left].1)?
-            {
-                smallest = right;
-            }
-            if key(queue[smallest].0, queue[smallest].1)? < key(queue[parent].0, queue[parent].1)? {
-                queue.swap(parent, smallest);
-                parent = smallest;
-            } else {
-                break;
-            }
-        }
+    while let Some((input, record)) = queue.pop() {
+        raised()?;
         let this = key(input, record)?;
         if last.is_some_and(|previous| previous > this) {
             return Err(Failure::Runtime {
@@ -2171,7 +2163,8 @@ pub fn merged_order(inputs: &[Input], contigs: &[String]) -> Result<Vec<(usize, 
         last = Some(this);
         order.push((input, record));
         if record + 1 < inputs[input].records.len() {
-            offer(&mut queue, (input, record + 1))?;
+            queue.push((input, record + 1));
+            raised()?;
         }
     }
     Ok(order)
@@ -2225,9 +2218,41 @@ pub fn compare(
         inbreeding_coeff_is_different: false,
         fail_on_completion: false,
         warnings: Vec::new(),
+        thrown: Vec::new(),
     };
+    match traverse(
+        &mut comparator,
+        inputs,
+        contigs,
+        start_intervals,
+        reference,
+        options,
+    ) {
+        Ok(()) => Ok(Finished {
+            warnings: comparator.warnings,
+            thrown: comparator.thrown,
+        }),
+        Err(stopped) => Err(Stopped {
+            thrown: comparator.thrown,
+            ..stopped
+        }),
+    }
+}
 
-    let order = merged_order(inputs, contigs).map_err(|failure| Stopped { failure, at: None })?;
+/// `apply` over every group of overlapping records, then `onTraversalSuccess`.
+fn traverse(
+    comparator: &mut Comparator,
+    inputs: &[Input],
+    contigs: &[String],
+    start_intervals: Option<&[SimpleInterval]>,
+    reference: Option<&[String]>,
+    options: &Options,
+) -> Result<(), Stopped> {
+    let order = merged_order(inputs, contigs).map_err(|failure| Stopped {
+        failure,
+        at: None,
+        thrown: Vec::new(),
+    })?;
     let mut current: Vec<Record> = Vec::new();
     let mut last_contig = String::new();
     let mut last_end: i64 = 0;
@@ -2236,6 +2261,7 @@ pub fn compare(
         let stop = |failure: Failure| Stopped {
             failure,
             at: Some((input, index)),
+            thrown: Vec::new(),
         };
         if options.ignore_variants_starting_outside_interval {
             if let Some(intervals) = start_intervals {
@@ -2272,7 +2298,11 @@ pub fn compare(
     } else {
         spanning_reference(&current, reference, options.reference_padding)
             .and_then(|()| comparator.apply(&current))
-            .map_err(|failure| Stopped { failure, at: None })?;
+            .map_err(|failure| Stopped {
+                failure,
+                at: None,
+                thrown: Vec::new(),
+            })?;
     }
     if comparator.fail_on_completion {
         return Err(Stopped {
@@ -2280,9 +2310,8 @@ pub fn compare(
                 "Some comparisons failed.  See stderr log for details.".to_string(),
             ),
             at: None,
+            thrown: Vec::new(),
         });
     }
-    Ok(Finished {
-        warnings: comparator.warnings,
-    })
+    Ok(())
 }

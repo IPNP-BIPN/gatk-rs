@@ -189,12 +189,17 @@ impl ClippingOp {
         let mut bases = record.read_bases.clone();
         self.overwrite(&mut bases, b'N');
         record.read_bases = bases;
+        // `setBases` leaves htsjdk's record stale even when no base changed, so its tags are
+        // written again from the sorted list rather than from the bytes read.
+        record.tags.forget_raw();
     }
 
     fn write_q0s(&self, record: &mut BamRecord) {
         let mut quals = record.base_qualities.clone();
         self.overwrite(&mut quals, 0);
         record.base_qualities = quals;
+        // `setBaseQualities`, stale whatever it set, as `setBases` in `write_ns`.
+        record.tags.forget_raw();
     }
 
     /// `applySoftClipBases`.

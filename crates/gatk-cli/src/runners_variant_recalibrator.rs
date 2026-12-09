@@ -462,7 +462,7 @@ fn read_feature_vcf_at(
         let mut file = BufReader::new(std::fs::File::open(path).ok()?);
         let mut stream: Box<dyn BufRead> =
             if gatk_tools::read_walker_refusal::is_block_compressed(file.fill_buf().ok()?) {
-                Box::new(BufReader::new(htsjdk_bgzf::read::BgzfReader::new(file)))
+                Box::new(BufReader::new(gatk_engine::bgzf::Reader::new(file)))
             } else {
                 Box::new(file)
             };
@@ -1201,10 +1201,10 @@ fn train_and_write(
             .map_or(i64::MAX, |index| index as i64)
     };
     let data = &manager.data;
-    // Stable, as `sort_by_key` is, with each key made once rather than at every comparison.
-    active.sort_by_cached_key(|i| {
-        let (contig, start, end) = data[*i].loc.clone().unwrap_or_default();
-        (contig_index(&contig), start, end)
+    // Stable as well, and each key computed once rather than per comparison.
+    active.sort_by_cached_key(|i| match &data[*i].loc {
+        Some((contig, start, end)) => (contig_index(contig), *start, *end),
+        None => (contig_index(""), 0, 0),
     });
     manager.active = active;
     let recal = recal_file(parser, manager, contigs)?;

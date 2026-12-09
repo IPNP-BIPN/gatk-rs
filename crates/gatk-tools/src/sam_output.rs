@@ -108,7 +108,7 @@ pub fn write_records(
         header,
         records,
         create_index,
-        htsjdk_bgzf::DEFAULT_COMPRESSION_LEVEL,
+        gatk_engine::bgzf::HTSJDK_COMPRESSION_LEVEL,
         htsjdk_bgzf::Deflater::Jdk,
     )
 }
@@ -151,9 +151,7 @@ pub fn write_stream<W: std::io::Write>(
     level: u32,
     deflater: htsjdk_bgzf::Deflater,
 ) -> Result<(W, Option<Vec<u8>>), ReadsError> {
-    // `SAMFileWriterFactory.initializeBAMWriter` indexes only a writer whose sort order is
-    // `coordinate`, whatever was asked: a queryname or unsorted BAM gets no `.bai`.
-    let create_index = create_index && header.attributes.get("SO") == Some("coordinate");
+    let create_index = create_index && indexes(header);
     let writer = BamWriter::with_compression(out, header, level, deflater)
         .map_err(|e| ReadsError::Io(e.to_string()))?;
     let mut writer = if create_index {
@@ -262,15 +260,6 @@ pub fn write_file<T, E>(
     Ok(Ok(value))
 }
 
-/// Why a [`rewrite_to`] run stopped: the traversal refused a read, the tool's own `apply` refused
-/// one, or the file could not be written.
-#[derive(Debug)]
-pub enum RewriteError<E> {
-    Traversal(ReadsError),
-    Refusal(E),
-    Io(std::io::Error),
-}
-
 /// A read walker whose `apply` rewrites a read and hands it to the writer: each read of `records`
 /// through `rewrite`, then to `path` through [`write_bam_file`], so neither the reads nor the BAM
 /// are held. The first refusal, the traversal's or `rewrite`'s, ends the run and leaves `path` as
@@ -307,18 +296,24 @@ pub fn rewrite_to<E>(
     }
 }
 
-/// Whether htsjdk's writer indexes a BAM with this header: only a `SO:coordinate` one, whatever
-/// `--create-output-bam-index` says. The test is the runners' own, on the `@HD` line as written.
+/// Why a read-at-a-time rewrite stopped: the traversal refused a read, the tool's own `apply`
+/// refused one, or the file could not be written.
+#[derive(Debug)]
+pub enum RewriteError<E> {
+    Traversal(ReadsError),
+    Refusal(E),
+    Io(std::io::Error),
+}
+
+/// Whether htsjdk's writer indexes a BAM with this header: `SAMFileWriterFactory.initializeBAMWriter`
+/// indexes only a writer whose sort order is `coordinate`, whatever was asked, so a queryname or
+/// unsorted BAM gets no `.bai`.
 pub fn indexes(header: &SamHeader) -> bool {
-    let mut line = String::from("@HD");
-    for (key, value) in header.attributes.iter() {
-        line.push_str(&format!("\t{key}:{value}"));
-    }
-    line.contains("SO:coordinate")
+    header.attributes.get("SO") == Some("coordinate")
 }
 
 /// A name in `path`'s directory that no other writer uses.
-fn scratch_beside(path: &std::path::Path) -> std::path::PathBuf {
+pub fn scratch_beside(path: &std::path::Path) -> std::path::PathBuf {
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())

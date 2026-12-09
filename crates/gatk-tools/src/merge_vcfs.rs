@@ -16,11 +16,12 @@
 //! rather than out of the input order: both orders of the same pair write the same file, which the
 //! golden's `two-files` and `reversed` pin.
 //!
-//! Reproducing that needs the heap itself, not a stable merge. This port carries a small
-//! `java.util.PriorityQueue`: an array-backed binary heap whose `offer` sifts up while the new
-//! element is STRICTLY smaller than its parent and whose `poll` moves the last element to the root
-//! and sifts down. On a tie the element already nearer the root stays there, which is why the
-//! stream that reached the root first keeps winning whatever order the files were given in.
+//! Reproducing that needs the heap itself, not a stable merge. The merge runs through the shared
+//! `gatk_engine::priority_queue::PriorityQueue`, the array-backed binary heap `java.util.PriorityQueue`
+//! documents, with the tie rules recorded in `docs/jdk-derived-code-rewritten-from-behaviour.md`:
+//! an offered element moves up only past a parent it is STRICTLY smaller than. On a tie the element
+//! already nearer the root stays there, which is why the stream that reached the root first keeps
+//! winning whatever order the files were given in.
 //!
 //! # Two comments collapse into one
 //!
@@ -33,6 +34,10 @@
 //! first. A file declaring a subset therefore fails as surely as one declaring a reordering: the
 //! subset shifts the index of everything after what it dropped.
 
+use std::cell::{Cell, RefCell};
+use std::cmp::Ordering;
+
+use gatk_engine::priority_queue::PriorityQueue;
 use htsjdk_vcf::comparator::VariantContextComparator;
 use htsjdk_vcf::header::{HeaderLine, VcfHeader};
 use htsjdk_vcf::merge::{smart_merge_headers, Source};
@@ -263,9 +268,10 @@ impl HeaderChecks {
     }
 }
 
-/// `new MergingIterator<>(comparator, iterators)`, drained into `emit`: a PriorityQueue of
-/// iterators, ordered by their peeked head. The queue is Java's, and so is the tie-breaking,
-/// which is why it is written out rather than replaced by a stable merge.
+/// `new MergingIterator<>(comparator, iterators)`, drained into `emit`: a `java.util.PriorityQueue`
+/// of iterators, ordered by their peeked head. Equal heads leave in the order the heap's shape
+/// decides, so this is the shared heap (`gatk_engine::priority_queue`, behaviour in
+/// `docs/jdk-derived-code-rewritten-from-behaviour.md`) rather than a stable merge.
 ///
 /// A stream whose next record sorts before the one it last gave, or cannot be compared with it,
 /// is [`MergeError::UnsortedInput`], as the whole-list check before the merge refuses it.
@@ -274,42 +280,45 @@ pub fn merge_sorted<E: From<MergeError>>(
     comparator: &VariantContextComparator,
     mut emit: impl FnMut(VariantContext) -> Result<(), E>,
 ) -> Result<(), E> {
-    let mut heads: Vec<Option<VariantContext>> = Vec::with_capacity(streams.len());
+    // Each stream's peeked head. A `RefCell` because the queue's comparator reads the heads while
+    // the loop below replaces them; a comparison that fails is recorded in `failure` and checked
+    // after each queue operation, which is where the reference would throw.
+    let heads: RefCell<Vec<Option<VariantContext>>> =
+        RefCell::new(Vec::with_capacity(streams.len()));
     for stream in &mut streams {
-        heads.push(stream.next().transpose()?);
+        let head = stream.next().transpose()?;
+        heads.borrow_mut().push(head);
     }
-    let mut heap: Vec<usize> = Vec::new();
-    let order = |left: usize, right: usize, heads: &[Option<VariantContext>]| {
-        let first = heads[left].as_ref().expect("a live stream");
-        let second = heads[right].as_ref().expect("a live stream");
-        comparator
-            .compare(first, second)
-            .map_err(|_| MergeError::UnsortedInput)
-    };
-    // `offer`, which sifts up while the new element is strictly less than its parent.
-    let offer = |heap: &mut Vec<usize>, stream: usize, heads: &[Option<VariantContext>]| {
-        heap.push(stream);
-        let mut child = heap.len() - 1;
-        while child > 0 {
-            let parent = (child - 1) / 2;
-            if order(heap[child], heap[parent], heads)? >= 0 {
-                break;
+    let failure = Cell::new(false);
+    let mut queue = PriorityQueue::new(|left: &usize, right: &usize| {
+        let heads = heads.borrow();
+        let first = heads[*left].as_ref().expect("a live stream");
+        let second = heads[*right].as_ref().expect("a live stream");
+        match comparator.compare(first, second) {
+            Ok(order) => order.cmp(&0),
+            Err(_) => {
+                failure.set(true);
+                Ordering::Equal
             }
-            heap.swap(child, parent);
-            child = parent;
         }
-        Ok::<_, MergeError>(())
+    });
+    let checked = || {
+        if failure.get() {
+            Err(MergeError::UnsortedInput)
+        } else {
+            Ok(())
+        }
     };
-
     for stream in 0..streams.len() {
-        if heads[stream].is_some() {
-            offer(&mut heap, stream, &heads)?;
+        if heads.borrow()[stream].is_some() {
+            queue.push(stream);
+            checked()?;
         }
     }
 
-    while !heap.is_empty() {
-        let stream = heap[0];
-        let record = heads[stream].take().expect("a live stream");
+    while let Some(stream) = queue.pop() {
+        checked()?;
+        let record = heads.borrow_mut()[stream].take().expect("a live stream");
         let next = streams[stream].next().transpose()?;
         if let Some(next) = &next {
             let sorted = comparator
@@ -319,34 +328,13 @@ pub fn merge_sorted<E: From<MergeError>>(
                 return Err(MergeError::UnsortedInput.into());
             }
         }
-        heads[stream] = next;
+        let more = next.is_some();
+        heads.borrow_mut()[stream] = next;
         emit(record)?;
-
-        // `poll` then `add`: the root leaves, the last element takes its place and sifts down, and
-        // the advanced iterator is offered again if it still has a record.
-        let last = heap.pop().expect("a non-empty heap");
-        if !heap.is_empty() {
-            heap[0] = last;
-            let mut parent = 0;
-            loop {
-                let left = 2 * parent + 1;
-                if left >= heap.len() {
-                    break;
-                }
-                let right = left + 1;
-                let mut smallest = left;
-                if right < heap.len() && order(heap[right], heap[left], &heads)? < 0 {
-                    smallest = right;
-                }
-                if order(heap[smallest], heap[parent], &heads)? >= 0 {
-                    break;
-                }
-                heap.swap(parent, smallest);
-                parent = smallest;
-            }
-        }
-        if heads[stream].is_some() {
-            offer(&mut heap, stream, &heads)?;
+        // `add`: the advanced iterator is offered again if it still has a record.
+        if more {
+            queue.push(stream);
+            checked()?;
         }
     }
     Ok(())

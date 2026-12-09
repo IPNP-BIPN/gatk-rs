@@ -10,6 +10,7 @@
 //! copied as they are. No index is written on that path, whatever `CREATE_INDEX` says.
 
 use gatk_barclay::Parser;
+use gatk_engine::bgzf::WriterExt as _;
 use gatk_tools::main_entry::{Thrown, PORT_FAILURE};
 use gatk_tools::picard_gather_vcfs::{
     assert_same_dictionary, checked_order, dictionary, gather, Arguments, Failure, Input,
@@ -170,8 +171,8 @@ fn gather_blocks(
     paths: &[String],
     out: &mut dyn std::io::Write,
 ) -> Result<(), Thrown> {
+    use gatk_engine::bgzf::FileTermination;
     use gatk_tools::check_terminator_block::check;
-    use htsjdk_bgzf::termination::FileTermination;
     use std::io::{Read, Seek};
 
     let unreadable = |path: &str, error: std::io::Error| {
@@ -209,7 +210,7 @@ fn gather_blocks(
             while let Some(size) = next_block(&mut file, position, length, &mut block)
                 .map_err(|error| unreadable(path, error))?
             {
-                let block = htsjdk_bgzf::read::decompress_all(&block).map_err(|error| {
+                let block = gatk_engine::bgzf::decompress_all(&block).map_err(|error| {
                     Thrown::non_user(PORT_FAILURE, format!("{path}: {error:?}"))
                 })?;
                 position += size;
@@ -228,9 +229,8 @@ fn gather_blocks(
                 if let Some(at) = first_record {
                     // `new BlockCompressedOutputStream(out, null)`, written and flushed, never
                     // closed: the default level and deflater, and no terminator.
-                    let (level, deflater) = output_compression(parser);
-                    let mut writer =
-                        htsjdk_bgzf::BgzfWriter::with_deflater(Vec::new(), level, deflater);
+                    let (level, _) = output_compression(parser);
+                    let mut writer = gatk_engine::bgzf::writer(Vec::new(), level);
                     std::io::Write::write_all(&mut writer, &block[at..]).map_err(unwritable)?;
                     out.write_all(&writer.into_inner_without_terminator().map_err(unwritable)?)
                         .map_err(unwritable)?;
@@ -239,7 +239,7 @@ fn gather_blocks(
             }
         }
         let skip = if termination == FileTermination::HasTerminatorBlock {
-            htsjdk_bgzf::EMPTY_GZIP_BLOCK.len()
+            gatk_engine::bgzf::EOF_BLOCK.len()
         } else {
             0
         };
@@ -255,7 +255,7 @@ fn gather_blocks(
             }
         }
     }
-    out.write_all(&htsjdk_bgzf::EMPTY_GZIP_BLOCK)
+    out.write_all(&gatk_engine::bgzf::EOF_BLOCK)
         .map_err(unwritable)
 }
 
