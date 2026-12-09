@@ -234,9 +234,11 @@ fn the_charts_are_fed_the_tables_the_tools_wrote() {
     ];
     args.extend(spark);
     let ran = run(&args);
-    assert_eq!(ran.status, 3, "{}", ran.stderr);
+    // `histogramPlotFile` has no default, so the parser refuses before any chart.
+    assert_eq!(ran.status, 1, "{}", ran.stderr);
     assert!(
-        ran.stderr.contains("java.lang.NullPointerException"),
+        ran.stderr
+            .contains("Argument 'histogram-plot-file' is required"),
         "{}",
         ran.stderr
     );
