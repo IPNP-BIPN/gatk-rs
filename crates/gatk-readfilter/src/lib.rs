@@ -707,7 +707,6 @@ impl Parameterized {
                     && !read::is_supplementary_alignment(read),
             ),
             Parameterized::ReadTagValue { tag, op, value } => {
-                use htsjdk_bam::tag::TagValue;
                 let name = tag.as_bytes();
                 match attribute_as_float(read, &[name[0], name[1]]) {
                     // `hasAttribute` first: an absent tag is filtered out, not an error.

@@ -8165,7 +8165,7 @@
       "compare": {
         "mode": "lines"
       },
-      "expect_rows": 228,
+      "expect_rows": 226,
       "expect_contains": [
         "case\tOverclippedReadFilter\t--read-filter\tOverclippedReadFilter\t--filter-too-short\t9\t",
         "tool\tHaplotypeCaller"
@@ -8174,7 +8174,7 @@
         {
           "dump": "ReadFilterArgumentsDump",
           "golden": "crates/gatk-tools/tests/data/read_filter_arguments.txt.gz",
-          "why": "From GATK 4.7.0.0 locally."
+          "why": "From GATK 4.7.0.0 in the oracle image, which cannot build the two Python executor examples, so they are not listed."
         }
       ]
     },
