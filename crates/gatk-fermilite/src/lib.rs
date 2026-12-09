@@ -388,9 +388,19 @@ fn read_buffer(buf: &[u8], n: usize) -> Result<Vec<Bseq>, FmlError> {
 
 /// `FermiLiteAssembler.createAssembly(reads)`, each read its `getBases()` and `getQuals()`.
 pub fn assemble(opt: &FmlOpt, reads: &[(&[u8], &[u8])]) -> Result<Vec<Contig>, FmlError> {
-    let buf = make_read_data(reads)?;
-    let seqs = read_buffer(&buf, reads.len())?;
-    drop(buf);
+    assemble_read_data(opt, &make_read_data(reads)?)
+}
+
+/// `createAssemblyData` over the buffer `makeReadData` wrote: the read count as a native-order
+/// `int`, then each read's bases and quals, each followed by a NUL. This is what a JNI caller holds.
+pub fn assemble_read_data(opt: &FmlOpt, buf: &[u8]) -> Result<Vec<Contig>, FmlError> {
+    let n = buf
+        .get(0..4)
+        .map(|b| i32::from_ne_bytes(b.try_into().expect("four bytes")))
+        .ok_or_else(|| FmlError::Undefined("the read buffer has no count".to_string()))?;
+    let n = usize::try_from(n)
+        .map_err(|_| FmlError::Undefined(format!("a read count of {n}, which calloc refuses")))?;
+    let seqs = read_buffer(buf, n)?;
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         misc::fml_assemble(opt, seqs)
     })) {
