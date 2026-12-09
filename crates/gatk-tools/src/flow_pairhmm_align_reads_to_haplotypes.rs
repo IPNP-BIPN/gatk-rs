@@ -304,26 +304,43 @@ pub fn clipped_score(
     let mut best = f64::NEG_INFINITY;
     let mut s = starting_point;
     let mut locations = vec![0i32; read_key_length];
+    // The term of each (hmer, flow) cell, logged the first time a start reaches it: every start
+    // reads the same cells, and the logarithm is most of the cost (a whole-haplotype score
+    // logged each cell about a thousand times).
+    let rows = read.max_hmer.max(0) as usize + 1;
+    let mut terms: Vec<Option<f64>> = vec![None; rows * read_key_length];
+    let term = |prob: f64| {
+        if optimized {
+            if within_one_ulp(prob, COMMON_PROB_VALUE_1) {
+                log10(COMMON_PROB_VALUE_1)
+            } else if within_one_ulp(prob, COMMON_PROB_VALUE_2) {
+                log10(COMMON_PROB_VALUE_2)
+            } else {
+                log10(prob)
+            }
+        } else {
+            log10(prob)
+        }
+    };
     while s + read_key_length <= key_length {
         for i in s..s + read_key_length {
             locations[i - s] = (key[i] & 0xff).min(cap);
         }
         let mut result = 0.0;
         for (i, location) in locations.iter().enumerate() {
-            let prob = read.prob(i, *location);
-            if optimized {
-                result += if within_one_ulp(prob, COMMON_PROB_VALUE_1) {
-                    log10(COMMON_PROB_VALUE_1)
-                } else if within_one_ulp(prob, COMMON_PROB_VALUE_2) {
-                    log10(COMMON_PROB_VALUE_2)
-                } else {
-                    log10(prob)
-                };
-                if result < best {
-                    break;
+            // `prob` reads row `min(location, max_hmer)`, the row the cell is kept under.
+            let cell = (*location).min(read.max_hmer).max(0) as usize * read_key_length + i;
+            let value = match terms[cell] {
+                Some(value) => value,
+                None => {
+                    let value = term(read.prob(i, *location));
+                    terms[cell] = Some(value);
+                    value
                 }
-            } else {
-                result += log10(prob);
+            };
+            result += value;
+            if optimized && result < best {
+                break;
             }
         }
         if result > best {

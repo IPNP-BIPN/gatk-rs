@@ -155,7 +155,9 @@ struct BgzfFile {
     /// `(compressed, uncompressed)` start of every block, the implicit first one included.
     blocks: Vec<(u64, u64)>,
     position: u64,
-    reader: Option<BgzfReader<File>>,
+    /// In a `Mutex` only so the source stays `Sync`: the reader holds its inflater's channel, which
+    /// is not. `get_mut` reaches it without locking.
+    reader: Option<std::sync::Mutex<BgzfReader<File>>>,
 }
 
 impl BgzfFile {
@@ -206,9 +208,13 @@ impl Read for BgzfFile {
             if io::copy(&mut (&mut reader).take(skip), &mut io::sink())? != skip {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
-            self.reader = Some(reader);
+            self.reader = Some(std::sync::Mutex::new(reader));
         }
-        let n = self.reader.as_mut().expect("opened above").read(buf)?;
+        let reader = self.reader.as_mut().expect("opened above");
+        let n = reader
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .read(buf)?;
         self.position += n as u64;
         Ok(n)
     }
