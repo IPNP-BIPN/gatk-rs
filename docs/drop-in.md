@@ -10,7 +10,7 @@ IPNP-BIPN/picard-rs#544 are merged. Each section says which one it depends on.
 ## The image
 
 `packaging/Dockerfile` builds an image with `gatk-rs` and picard-rs's 121 Picard tools on `PATH`, on
-`debian:bookworm-slim`, with bash. It has no JVM, Python or R.
+`debian:bookworm-slim`, with bash and R (ggplot2, cowplot) for the plots. It has no JVM or Python.
 
 The binary is not called `gatk`, so that it never stands in for GATK by accident. A pipeline whose
 tasks call `gatk` by name opts in when it builds the image, which adds `gatk` as a symlink to
