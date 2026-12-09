@@ -31,9 +31,10 @@ and outputs):
   log density, `-(1/sd)²` in its gradient, and the normalizing constant
   `(0.9189385332046727 + log sd) + log1p(-erfc((1/sd) / f32(√2)) / 2)`, where `√2` is pytensor's
   float32 autocast and `erfc` is glibc's (`glibc_libm::erfc`, 600,000 points identical to the
-  image's); checked against the folded graph for nine deviations;
+  image's); checked against gcnvkernel's folded graph for deviations 1 and 0.5, and against a
+  standalone pymc model of the same truncated normal for eight more (0.1 to 3);
 * `CAReduce` sums in index order from zero; the contig exclusion `dot` with its inner index
-  ascending (with three contigs every order gives the same bits);
+  ascending (run e of `ploidy_paths.sh`, 24 contigs, is where an order would show);
 * glibc 2.35's SSE2 `exp`, `log`, `log1p`, `expm1` (`glibc_libm`) and its fdlibm `lgamma`
   (positive arguments only, checked bit for bit against the image), pytensor's own `_psi`;
 * the RNGs: `RandomState(1984)` hands out three seeds; the step draws its noise from
@@ -47,17 +48,21 @@ and outputs):
   and Adamax on the samples' coordinates only (`inc_subtensor` of `-step`, which is `mu - step`);
 * Python's `repr` of floats, `write_ndarray_to_tsv`, `json.dump(indent=1)`.
 
-Two pieces of the tracker are not the reference's operations, only the same mathematics: numpy's
-`pow` for `λ^k` (glibc's, within 0.52 ULP; the port rounds a double-double power once) and
-`np.linalg.inv`, which the frozen environment leaves on MKL's LAPACK (the port follows reference
-LAPACK's `dgesv`). They decide only *when* ADVI stops. On `ploidy_paths.sh`'s runs the reference
-stops at 43, 27, 5 and 17 steps (cohort) and 50, 21, 17 and 5 (case), and the golden below checks
-that the port's files, which depend on every step, are the same.
+The tracker's `λ^k` is numpy's scalar `pow`, glibc's, which is not correctly rounded; the port is
+glibc 2.35's non-FMA `pow` (`glibc_libm::pow`, its table read from the image's `libm`), identical to
+numpy on 309,669 image cases. `np.linalg.inv` stays on MKL's LAPACK in the frozen environment; the
+port follows reference LAPACK's `dgesv`, which gave MKL's bits on the 43 windows measured. With
+both, gcnvkernel's tracker and the port's give the same SNR bits on a synthetic loss sequence
+(`gcnv_ploidy`'s unit test). On `ploidy_paths.sh`'s runs the reference stops at 43, 27, 5 and 17
+steps (cohort) and 50, 21, 17 and 5 (case), and the golden below checks that the port's files,
+which depend on every step, are the same.
 
 ## Out of the library's reach
 
-Nothing the tool's arguments can reach. `--disable-caller` and `--disable-sampler` are accepted and,
-as in gcnvkernel's ploidy task, change nothing; `--disable-annealing` keeps the initial temperature.
+No argument is refused that the reference accepts; whether every one gives the reference's bytes
+waits for the covering array to pass on CI. `--disable-caller` and `--disable-sampler` are accepted
+and, as in gcnvkernel's ploidy task, change nothing; `--disable-annealing` keeps the initial
+temperature.
 
 ## What is proven, and where
 
@@ -65,8 +70,9 @@ as in gcnvkernel's ploidy task, change nothing; `--disable-annealing` keeps the 
   runs the CLI with nothing on `PATH`, and compares:
   * all 38 `ploidy/` files of the `gcnv-frozen` golden, byte for byte (`measure_gcnv.sh`'s command
     line: GATK's defaults but the iteration counts, so the tracker never reaches its window);
-  * the 86 files of `gcnv_ploidy_paths.txt` (`ploidy_paths.sh`: a window of 20 so that the tracker
-    stops ADVI, a deviation of 0.5 and of 1, and case mode on the first run's model).
+  * the 162 files of `gcnv_ploidy_paths.txt` (`ploidy_paths.sh`: a window of 20 so that the tracker
+    stops ADVI, a deviation of 0.5 and of 1, case mode on the first run's model, a fixture of 24
+    contigs, and GATK's defaults throughout, where the window of 5000 decides).
 * `crates/gatk-tools/tests/gcnv_ploidy_trace.rs` replays a cohort trace of the reference
   (`GCNV_PLOIDY_TRACE=<ploidy_trace.sh or ploidy_paths.sh output>/trace`) call by call: every
   step's loss, `mu` and `rho`, every draw, every caller update. It is a debugging aid and skips

@@ -5,7 +5,8 @@ and the intervals annotated with a GC content.
 Seeded, and free of numpy, so the host and the image write the same bytes. Sample 0 carries a
 duplication on chr1 and sample 1 a deletion on chr2, so that the calls have something to say.
 
-Usage: make_gcnv_fixture.py <directory> [samples] [intervals per contig]
+Usage: make_gcnv_fixture.py <directory> [samples] [intervals per contig] [extra autosomes]
+Extra autosomes (chr3, chr4, ...) go between chr2 and chrX; with none the bytes are the original's.
 """
 import math
 import random
@@ -40,13 +41,15 @@ def main():
     directory = sys.argv[1]
     samples = int(sys.argv[2]) if len(sys.argv) > 2 else 6
     per_contig = int(sys.argv[3]) if len(sys.argv) > 3 else 60
+    extra = int(sys.argv[4]) if len(sys.argv) > 4 else 0
+    contigs = CONTIGS[:2] + [("chr%d" % (3 + i), 1000000) for i in range(extra)] + CONTIGS[2:]
     rng = random.Random(20261102)
     dictionary = "@HD\tVN:1.6\n" + "".join(
-        "@SQ\tSN:%s\tLN:%d\n" % contig for contig in CONTIGS
+        "@SQ\tSN:%s\tLN:%d\n" % contig for contig in contigs
     )
     intervals = [
         (contig, 1000 + i * 10000, 1000 + i * 10000 + 999)
-        for contig, _ in CONTIGS
+        for contig, _ in contigs
         for i in range(per_contig)
     ]
     with open(directory + "/intervals.interval_list", "w") as f:
@@ -79,6 +82,8 @@ def main():
         f.write("CONTIG_NAME\tPLOIDY_PRIOR_0\tPLOIDY_PRIOR_1\tPLOIDY_PRIOR_2\tPLOIDY_PRIOR_3\n")
         f.write("chr1\t0.01\t0.01\t0.97\t0.01\n")
         f.write("chr2\t0.01\t0.01\t0.97\t0.01\n")
+        for contig, _ in contigs[2:-1]:
+            f.write("%s\t0.01\t0.01\t0.97\t0.01\n" % contig)
         f.write("chrX\t0.01\t0.49\t0.49\t0.01\n")
     # Annotated intervals for GermlineCNVCaller's GC-bias model, from a generator of their own so the
     # counts above stay what they were.

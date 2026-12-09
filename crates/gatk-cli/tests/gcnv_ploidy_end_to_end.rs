@@ -3,7 +3,7 @@
 //! `measure_gcnv.sh`, and every `ploidy/` file of the `gcnv-frozen` golden, byte for byte. Then the
 //! paths that golden does not reach, against `gcnv_ploidy_paths.txt` (`ploidy_paths.sh`): a
 //! convergence window short enough for the ELBO tracker to stop ADVI, a mean-bias deviation of 0.5,
-//! and case mode on the first run's model.
+//! case mode on the first run's model, 24 contigs, and GATK's defaults throughout.
 //!
 //! The CLI runs the ploidy scripts natively (`gatk_tools::gcnv_ploidy::run_script`), so the run
 //! has nothing on `PATH`: no python is there to reach. `PATH` is process-wide, so this file holds
@@ -65,21 +65,22 @@ fn sha256(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// `ploidy_paths.sh`'s three command lines, in its order.
-fn paths(fixture: &Path) -> Result<(), String> {
+/// `ploidy_paths.sh`'s five command lines, in its order; `wide` is its 24-contig fixture.
+fn paths(fixture: &Path, wide: &Path) -> Result<(), String> {
     let f = |name: &str| fixture.join(name).display().to_string();
     let common = "--max-advi-iter-first-epoch 60 --max-advi-iter-subsequent-epochs 30 \
                   --num-thermal-advi-iters 30 --max-training-epochs 4 --min-training-epochs 1 \
                   --max-calling-iters 3 --convergence-snr-averaging-window 20 \
                   --convergence-snr-countdown-window 5 --convergence-snr-trigger-threshold 0.5";
-    let cohort = |output: &str, extra: &str| {
+    let cohort = |fixture: &Path, output: &str, extra: &str| {
+        let f = |name: &str| fixture.join(name).display().to_string();
         let mut argv = vec!["DetermineGermlineContigPloidy".to_string()];
         for i in 0..6 {
             argv.extend(["-I".to_string(), f(&format!("sample{i}.counts.tsv"))]);
         }
         let rest = format!(
             "-L {} --interval-merging-rule OVERLAPPING_ONLY --contig-ploidy-priors {} \
-             --output {output} --output-prefix p {extra} {common}",
+             --output {output} --output-prefix p {extra}",
             f("intervals.interval_list"),
             f("priors.tsv")
         );
@@ -95,9 +96,15 @@ fn paths(fixture: &Path) -> Result<(), String> {
     .map(String::from)
     .collect();
     for argv in [
-        cohort("a", "--mean-bias-standard-deviation 0.5"),
-        cohort("c", ""),
+        cohort(
+            fixture,
+            "a",
+            &format!("--mean-bias-standard-deviation 0.5 {common}"),
+        ),
+        cohort(fixture, "c", common),
         case,
+        cohort(wide, "e", common),
+        cohort(fixture, "d", ""),
     ] {
         let ran = gatk_cli::run(&argv);
         if ran.status != 0 {
@@ -136,16 +143,20 @@ fn without_python() {
     let bin = scratch.join("bin");
     let root = scratch.join("work");
     let fixture = scratch.join("fixture");
-    for dir in [&bin, &root, &fixture] {
+    let wide = scratch.join("wide");
+    for dir in [&bin, &root, &fixture, &wide] {
         std::fs::create_dir_all(dir).expect("a directory");
     }
-    let made = std::process::Command::new("python3")
-        .arg(previous.join(FIXTURE))
-        .arg(&fixture)
-        .output();
-    if !made.as_ref().is_ok_and(|o| o.status.success()) {
-        eprintln!("no python3 to make the fixture with: {made:?}");
-        return;
+    for (dir, shape) in [(&fixture, &[][..]), (&wide, &["6", "20", "21"][..])] {
+        let made = std::process::Command::new("python3")
+            .arg(previous.join(FIXTURE))
+            .arg(dir)
+            .args(shape)
+            .output();
+        if !made.as_ref().is_ok_and(|o| o.status.success()) {
+            eprintln!("no python3 to make the fixture with: {made:?}");
+            return;
+        }
     }
 
     let bytes = std::fs::read(&golden).expect("the golden");
@@ -169,7 +180,7 @@ fn without_python() {
     std::env::set_current_dir(&root).expect("the scratch directory");
     // SAFETY: this file holds one test, so nothing else in the process reads the environment.
     unsafe { std::env::set_var("PATH", &bin) };
-    let ran = ploidy(&fixture).and_then(|()| paths(&fixture));
+    let ran = ploidy(&fixture).and_then(|()| paths(&fixture, &wide));
     std::env::set_current_dir(&previous).expect("the directory");
     ran.expect("the runs");
 
@@ -182,7 +193,7 @@ fn without_python() {
         }))
         .collect();
     let mut got = Vec::new();
-    for run in ["ploidy", "a", "b", "c"] {
+    for run in ["ploidy", "a", "b", "c", "d", "e"] {
         files(&root, &root.join(run), &mut got);
     }
     let _ = std::fs::remove_dir_all(&scratch);

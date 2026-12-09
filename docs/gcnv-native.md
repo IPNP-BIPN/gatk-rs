@@ -5,8 +5,8 @@ Part of #806 (X.5) and of the pure-Rust track of decision 0056. Reference: GATK 
 ([gcnv-reproducible-oracle.md](gcnv-reproducible-oracle.md)).
 
 The three gCNV tools run their arithmetic in gcnvkernel 0.9 (pymc 5.10.1, pytensor 2.18.3, numpy
-1.26.2). Today the CLI writes GATK's five scripts from `crates/gatk-cli/src/python/` to the temporary
-directory and runs them with `python` (#1466). This note says how the three tools stop doing that:
+1.26.2). Before this work the CLI wrote GATK's five scripts from `crates/gatk-cli/src/python/` to
+the temporary directory and ran them with `python` (#1466); the ploidy PR removes two of them. This note says how the three tools stop doing that:
 what the model is, how inference runs, which numbers have to be reproduced and how, and how the
 result is judged. It replaces the earlier choice to run the scripts "as GATK does", which was made
 before decision 0056 and before any tool had a native path the CLI could call.
@@ -15,7 +15,7 @@ before decision 0056 and before any tool had a native path the CLI could call.
 
 | Tool | Compiled functions (nodes) | Native today | What is left |
 | --- | --- | --- | --- |
-| `DetermineGermlineContigPloidy` | 11 (326) | `gatk_tools::gcnv_ploidy`, cohort mode, byte-identical on the `gcnv-frozen` golden; not called by the CLI | the ELBO convergence tracker and the epoch loop's convergence exit, case mode (`--model`), `--mean-bias-standard-deviation` other than 1, the three `--disable-*` switches; the CLI switch |
+| `DetermineGermlineContigPloidy` | 11 (326) | `gatk_tools::gcnv_ploidy::run_script`, called by the CLI, no Python; cohort and case mode, the convergence tracker, any `--mean-bias-standard-deviation` | CI's first run of the port against the goldens (see "The ploidy PR") |
 | `GermlineCNVCaller` | 24 (1124) | nothing | everything: the denoising model, its sampler, the HHMM caller, the writers |
 | `PostprocessGermlineCNVCalls` | 11 (390) | `gatk_tools::gcnv_segments`, byte-identical on the golden; not called by the CLI | the CLI switch |
 
@@ -102,14 +102,17 @@ environment", the #806 promise, and it is listed in each PR under decision 0056.
 graphs in numpy code paths whose library is not pinned by the frozen environment:
 
 * `np.linalg.inv` of the tracker's 2×2 matrix goes to LAPACK, which `gcnv_frozen_env.sh` leaves on
-  MKL (only `libblas` is preloaded). The port solves it with the textbook partial-pivoting LU that
-  `dgesv` performs. The tracker only decides *when* ADVI stops; a last-bit difference matters only
-  if it moves a signal-to-noise ratio across the threshold.
-* `lam ** (n - i)` is numpy's scalar `pow`, glibc's. The port uses the same function family the
-  isolation-forest port reproduced.
+  MKL (only `libblas` is preloaded). The port solves it with the partial-pivoting LU of reference
+  LAPACK's `dgesv`; in the image that gave MKL's bits for all 43 windows measured (2 to 40, 100,
+  500, 1000, 5000). A different LAPACK could order it otherwise.
+* `lam ** (n - i)` is numpy's scalar `pow`, glibc's, which is not correctly rounded (9 of the
+  tracker's weights between windows 2 and 5000 differ from the correctly rounded power). The port
+  is glibc 2.35's non-FMA `pow` (`glibc_libm::pow`, its table read from the image's `libm`), which
+  gave numpy's bits on 309,669 of 309,669 image cases.
 
 Each such piece is named in the PR that ports it, with the measurement that shows whether it
-reaches the output.
+reaches the output. With both measured, gcnvkernel's tracker and the port's agree bit for bit on
+the SNR in `gcnv_ploidy`'s unit test.
 
 ## Validation, and the declared tolerance
 
@@ -165,13 +168,14 @@ Three layers, strongest first.
    scripts leave `crates/gatk-cli/src/python/`; the import check goes, and the three
    `interpreter-tools` rows where the reference stops at the missing python are listed divergences.
 5. Proof: `gcnv_ploidy_end_to_end.rs` drives the CLI with nothing on `PATH` against the 38
-   `gcnv-frozen` files and the 86 of `gcnv_ploidy_paths.txt` (`ploidy_paths.sh`: the tracker
-   stopping ADVI, a deviation of 0.5, case mode); the covering array runs past the interpreter on
-   CI.
+   `gcnv-frozen` files and the 162 of `gcnv_ploidy_paths.txt` (`ploidy_paths.sh`: the tracker
+   stopping ADVI, a deviation of 0.5, case mode, 24 contigs, GATK's defaults throughout); the
+   covering array runs past the interpreter on CI. None of this has run before CI: locally only
+   `cargo check` and the libm and tracker vectors in a scratch build.
 
-Left for later: a fixture with more than three contigs (the contig exclusion `dot` is in index
-order, which the reference BLAS also uses, but no golden shows it), and `gcnv_ploidy_paths.txt`'s
-runs added to the `gcnv-frozen` suite so that CI, not one emulated run, stands behind them.
+Left for later: `gcnv_ploidy_paths.txt`'s runs added to the `gcnv-frozen` suite so that CI, not one
+emulated run, stands behind them (the file is plain text, so `audit_goldens.py`, which audits the
+gzipped goldens, does not see it).
 
 ## Upstream
 
