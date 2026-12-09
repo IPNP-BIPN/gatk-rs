@@ -11,6 +11,10 @@ on:
     branches: [claude/c-free-bench]
     paths: [.github/workflows/c-free-bench.yml, tools/speed/c-free/**]
   workflow_dispatch:
+    inputs:
+      only:
+        description: run only this job (alloc, zlib or libsais); empty runs all
+        default: ""
 
 jobs:
   data:
@@ -52,6 +56,7 @@ jobs:
 
   alloc:
     name: Allocators, x86-64
+    if: inputs.only == '' || inputs.only == 'alloc'
     needs: data
     runs-on: ubuntu-latest
     timeout-minutes: 330
@@ -90,6 +95,7 @@ jobs:
 
   zlib:
     name: Deflate codecs on BGZF blocks and GenomicsDB tiles, x86-64
+    if: inputs.only == '' || inputs.only == 'zlib'
     needs: data
     runs-on: ubuntu-latest
     steps:
@@ -111,6 +117,7 @@ jobs:
 
   libsais:
     name: bwa-mem4 index of chr20, C libsais against libsais-rs and caps-sa, x86-64
+    if: inputs.only == '' || inputs.only == 'libsais'
     needs: data
     runs-on: ubuntu-latest
     steps:
@@ -146,6 +153,7 @@ jobs:
           lscpu | grep -E "Model name|^CPU\(s\)"
           mkdir -p /tmp/idx
           for r in 0 1 2 3 4 5; do for v in c rust capsa; do
+            rm -f /tmp/idx/$v.fa.*  # bwa-mem4 refuses to overwrite an index
             cp /tmp/bench-data/chr20.fasta /tmp/idx/$v.fa
             /usr/bin/time -f "$r\t$v\t%e\t%U\t%S\t%M" -a -o /tmp/idx.tsv /tmp/bwa-$v index /tmp/idx/$v.fa > /dev/null 2>&1
           done; done
