@@ -1,4 +1,5 @@
-//! Conformance for `PostProcessReadsForRSEM` against GATK 4.6.2.0, compared as **bytes**.
+//! Conformance for `PostProcessReadsForRSEM` against GATK 4.6.2.0, compared as the BAM's **content**:
+//! what it inflates to, not its deflate bytes (htsjdk-rs decision 0055).
 //!
 //! Golden from `tools/readfilter-conformance/PostProcessReadsForRSEMDump.java`. One run finishes and
 //! four crash or refuse, so most of this suite is messages rather than bytes: the tool's two null
@@ -88,7 +89,7 @@ fn run(
 }
 
 #[test]
-fn the_output_file_is_byte_identical() {
+fn the_output_file_holds_the_references_content() {
     let text = golden();
     let dir = std::env::temp_dir().join(format!("gatk-rs-rsem-{}", std::process::id()));
     install(&text, &dir);
@@ -100,22 +101,14 @@ fn the_output_file_is_byte_identical() {
     let (ours, our_index) = run(&text, &dir, label).expect("this label does not refuse");
 
     let expected = corpus::decode_base64(expected_base64);
-    assert_eq!(ours.len(), expected.len(), "{label}: output length differs");
-    if ours != expected {
-        let at = ours
-            .iter()
-            .zip(&expected)
-            .position(|(a, b)| a != b)
-            .unwrap_or(0);
-        panic!("{label}: first byte difference at offset {at}");
-    }
+    corpus::assert_same_bgzf_content(label, &ours, &expected);
     assert!(our_index.is_none(), "a queryname output has no index");
     assert_eq!(
         of_run(&text, "index", label).first().map(|row| row[1]),
         Some("absent")
     );
 
-    println!("post-process-reads-for-rsem: the output is byte-identical");
+    println!("post-process-reads-for-rsem: the output has the reference's content");
 }
 
 /// The finding: two guards written to handle null dereference it.

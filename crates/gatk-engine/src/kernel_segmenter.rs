@@ -447,7 +447,7 @@ fn select_changepoints(
     // `segments.stream().mapToDouble(s -> s.cost).sum()`, compensated like every stream sum.
     let total_cost = |segments: &[Segment]| {
         crate::copy_number_mcmc::double_stream_sum(
-            &segments.iter().map(|s| s.cost).collect::<Vec<f64>>(),
+            segments.iter().map(|s| s.cost).collect::<Vec<f64>>(),
         )
     };
     let mut total_costs: Vec<f64> = vec![total_cost(&segments)];
