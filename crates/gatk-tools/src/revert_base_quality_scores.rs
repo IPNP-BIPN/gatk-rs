@@ -206,6 +206,7 @@ pub fn revert_base_quality_scores_to(
     filter: &dyn Fn(&BamRecord) -> bool,
     level: u32,
     deflater: htsjdk_bgzf::Deflater,
+    md5: bool,
 ) -> Result<crate::sam_output::Written, crate::sam_output::RewriteError<RevertError>> {
     use crate::sam_output::RewriteError;
     let records = crate::read_walker::traverse_iter(source, &options.intervals, false, filter)
@@ -228,6 +229,7 @@ pub fn revert_base_quality_scores_to(
         options.create_output_bam_index,
         level,
         deflater,
+        md5,
     );
     match (written, refusal) {
         (Err(_), Some(error)) => Err(RewriteError::Refusal(error)),
