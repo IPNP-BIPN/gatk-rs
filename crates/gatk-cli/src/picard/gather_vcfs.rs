@@ -10,6 +10,7 @@
 //! copied as they are. No index is written on that path, whatever `CREATE_INDEX` says.
 
 use gatk_barclay::Parser;
+use gatk_engine::bgzf::WriterExt as _;
 use gatk_tools::main_entry::{Thrown, PORT_FAILURE};
 use gatk_tools::picard_gather_vcfs::{
     assert_same_dictionary, checked_order, dictionary, gather, Arguments, Failure, Input,
@@ -124,8 +125,8 @@ fn log(level: &str, message: &str) -> String {
 /// `gatherWithBlockCopying`: the output's bytes, which the caller writes. `Some` always; the
 /// `Option` is the conventional path's, which writes its own file.
 fn block_copied(parser: &Parser, paths: &[String]) -> Result<Option<Vec<u8>>, Thrown> {
+    use gatk_engine::bgzf::FileTermination;
     use gatk_tools::check_terminator_block::check;
-    use htsjdk_bgzf::termination::FileTermination;
 
     let mut out = Vec::new();
     for (index, path) in paths.iter().enumerate() {
@@ -145,7 +146,7 @@ fn block_copied(parser: &Parser, paths: &[String]) -> Result<Option<Vec<u8>>, Th
         if index > 0 {
             let mut last_byte_newline = true;
             while let Some(size) = block_size(&bytes, position) {
-                let block = htsjdk_bgzf::read::decompress_all(&bytes[position..position + size])
+                let block = gatk_engine::bgzf::decompress_all(&bytes[position..position + size])
                     .map_err(|error| {
                         Thrown::non_user(PORT_FAILURE, format!("{path}: {error:?}"))
                     })?;
@@ -165,9 +166,8 @@ fn block_copied(parser: &Parser, paths: &[String]) -> Result<Option<Vec<u8>>, Th
                 if let Some(at) = first_record {
                     // `new BlockCompressedOutputStream(out, null)`, written and flushed, never
                     // closed: the default level and deflater, and no terminator.
-                    let (level, deflater) = output_compression(parser);
-                    let mut writer =
-                        htsjdk_bgzf::BgzfWriter::with_deflater(Vec::new(), level, deflater);
+                    let (level, _) = output_compression(parser);
+                    let mut writer = gatk_engine::bgzf::writer(Vec::new(), level);
                     std::io::Write::write_all(&mut writer, &block[at..])
                         .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error}")))?;
                     out.extend(
@@ -180,7 +180,7 @@ fn block_copied(parser: &Parser, paths: &[String]) -> Result<Option<Vec<u8>>, Th
             }
         }
         let skip = if termination == FileTermination::HasTerminatorBlock {
-            htsjdk_bgzf::EMPTY_GZIP_BLOCK.len()
+            gatk_engine::bgzf::EOF_BLOCK.len()
         } else {
             0
         };
@@ -189,7 +189,7 @@ fn block_copied(parser: &Parser, paths: &[String]) -> Result<Option<Vec<u8>>, Th
             out.extend_from_slice(&bytes[position..end]);
         }
     }
-    out.extend_from_slice(&htsjdk_bgzf::EMPTY_GZIP_BLOCK);
+    out.extend_from_slice(&gatk_engine::bgzf::EOF_BLOCK);
     Ok(Some(out))
 }
 
