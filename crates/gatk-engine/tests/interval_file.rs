@@ -264,3 +264,52 @@ fn every_argument_resolves_the_way_the_reference_resolves_it() {
     assert!(compared > 0, "the golden carries no case rows");
     println!("{compared} -L arguments resolved identically, none pending");
 }
+
+/// A block compressed Feature file is read through Tribble's `BlockCompressedInputStream`, so a
+/// `.bed.gz` or `.vcf.gz` resolves to what its plain form resolves to; the plain forms are the
+/// golden's `bed` and `vcf` rows. SelectVariants `-L x.vcf.gz` / `-L x.bed.gz` (with their `.tbi`)
+/// were checked against GATK 4.7.0.0 on chr20, record for record.
+#[test]
+fn a_block_compressed_feature_file_resolves_as_its_plain_form() {
+    let header = header();
+    let dir = std::env::temp_dir().join(format!("gatk-rs-intervalgz-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let resolve = |name: &str| {
+        interval_args::parse_interval_arguments(
+            &dir.join(name).display().to_string(),
+            &header,
+            &gatk_engine::feature_intervals::RegisteredCodecs,
+        )
+        .map(|intervals| {
+            intervals
+                .iter()
+                .map(genome_loc_to_string)
+                .collect::<Vec<_>>()
+        })
+    };
+    for label in ["bed", "vcf"] {
+        let (name, contents) = fixture(label).expect("a fixture");
+        std::fs::write(dir.join(name), contents).unwrap();
+        let plain = resolve(name).expect("the plain form resolves");
+        for extension in [".gz", ".bgz"] {
+            let mut writer = htsjdk_bgzf::BgzfWriter::new(Vec::new());
+            std::io::Write::write_all(&mut writer, contents.as_bytes()).unwrap();
+            let compressed = format!("{name}{extension}");
+            std::fs::write(dir.join(&compressed), writer.into_inner().unwrap()).unwrap();
+            // Without its index it is refused, as `FeatureDataSource` refuses it.
+            assert!(matches!(
+                resolve(&compressed),
+                Err(IntervalArgumentError::MissingIndex(message))
+                    if message.starts_with("An index is required but was not found for file ")
+            ));
+            // The index is only looked for, not read.
+            std::fs::write(dir.join(format!("{compressed}.tbi")), b"").unwrap();
+            assert_eq!(
+                resolve(&compressed).expect("resolves"),
+                plain,
+                "{compressed}"
+            );
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}

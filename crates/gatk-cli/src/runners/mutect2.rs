@@ -231,7 +231,7 @@ const HONOURED: &[&str] = &[
     // Force-calling.
     "alleles",
     "force-call-filtered-alleles",
-    // Without a native PairHMM or a DRAGstr model these change nothing.
+    // Read by the native PairHMM; without a DRAGstr model the other changes nothing.
     "native-pair-hmm-use-double-precision",
     "dont-use-dragstr-pair-hmm-scores",
     // The implementations, refused below when they name a kernel this port does not carry.
@@ -345,11 +345,17 @@ pub fn mutect2(parser: &Parser) -> Outcome {
             )))
         }
     }
+    // AVX_LOGLESS_CACHING(_OMP) is GKL's native kernel, which `native_pair_hmm` hands the engine;
+    // FASTEST_AVAILABLE stays on the Java kernel.
     match scalar(parser, "pair-hmm-implementation").as_deref() {
-        None | Some("LOGLESS_CACHING") | Some("FASTEST_AVAILABLE") => {}
+        None
+        | Some("LOGLESS_CACHING")
+        | Some("FASTEST_AVAILABLE")
+        | Some("AVX_LOGLESS_CACHING")
+        | Some("AVX_LOGLESS_CACHING_OMP") => {}
         Some(other) => {
             return Err(limitation(&format!(
-                "the {other} PairHMM is not ported; only LOGLESS_CACHING is."
+                "the {other} PairHMM is not ported; only LOGLESS_CACHING and AVX_LOGLESS_CACHING(_OMP) are."
             )))
         }
     }
@@ -599,6 +605,7 @@ pub fn mutect2(parser: &Parser) -> Outcome {
             modify_soft_clipped_bases: true,
             dragstr_params: pair_hmm_dragstr.clone(),
             results_file: argument(parser, "pair-hmm-results-file").map(std::path::PathBuf::from),
+            native_pair_hmm: native_pair_hmm(parser),
         },
         normal_samples: normal_samples.clone(),
         initial_log_odds: if emit_reference_confidence {
@@ -1021,4 +1028,16 @@ fn permutect_datasets(
             .map(|s| s.name)
             .collect(),
     }))
+}
+
+/// `VectorLoglessPairHMM`, which `--pair-hmm-implementation AVX_LOGLESS_CACHING(_OMP)` names.
+fn native_pair_hmm(parser: &Parser) -> Option<gatk_engine::pairhmm_gkl::Native> {
+    matches!(
+        scalar(parser, "pair-hmm-implementation").as_deref(),
+        Some("AVX_LOGLESS_CACHING") | Some("AVX_LOGLESS_CACHING_OMP")
+    )
+    .then(|| gatk_engine::pairhmm_gkl::Native {
+        variant: gatk_engine::pairhmm_gkl::variant(),
+        use_double: flag(parser, "native-pair-hmm-use-double-precision"),
+    })
 }

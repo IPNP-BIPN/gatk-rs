@@ -112,6 +112,8 @@ pub enum IntervalArgumentError {
     /// own exception, so a malformed VCF **header** and a malformed VCF **record** in the same
     /// file surface as two different classes.
     FeatureSourceFailed(String),
+    /// `UserException.MissingIndex`: a block compressed Feature file with no index, whole message.
+    MissingIndex(String),
 }
 
 impl From<ParseError> for IntervalArgumentError {
