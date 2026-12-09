@@ -30,8 +30,7 @@ pub fn writer<W: Write>(inner: W, level: u32) -> Writer<W> {
     let level = u8::try_from(level.min(9)).unwrap_or(9);
     noodles_bgzf::io::writer::Builder::default()
         .set_compression_level(
-            noodles_bgzf::io::writer::CompressionLevel::new(level)
-                .unwrap_or(noodles_bgzf::io::writer::CompressionLevel::default()),
+            noodles_bgzf::io::writer::CompressionLevel::new(level).unwrap_or_default(),
         )
         .build_from_writer(inner)
 }
