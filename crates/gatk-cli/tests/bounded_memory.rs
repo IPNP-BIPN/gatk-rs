@@ -74,9 +74,10 @@ fn write_bam(path: &std::path::Path) -> u64 {
             .encode_into(&mut payload)
             .expect("the record");
     }
-    let mut unit = htsjdk_bgzf::BgzfWriter::new(Vec::new());
+    let mut unit =
+        gatk_engine::bgzf::writer(Vec::new(), gatk_engine::bgzf::HTSJDK_COMPRESSION_LEVEL);
     unit.write_all(&payload).expect("the unit");
-    let unit = unit.into_inner_without_terminator().expect("the unit");
+    let unit = gatk_engine::bgzf::WriterExt::into_inner_without_terminator(unit).expect("the unit");
 
     let mut file = std::io::BufWriter::new(std::fs::File::create(path).expect("the file"));
     file.write_all(&htsjdk_bam::writer::write_bam_header_block(&header).expect("the header"))
@@ -85,7 +86,7 @@ fn write_bam(path: &std::path::Path) -> u64 {
     for _ in 0..repeats {
         file.write_all(&unit).expect("a unit");
     }
-    file.write_all(&htsjdk_bgzf::EMPTY_GZIP_BLOCK)
+    file.write_all(&gatk_engine::bgzf::EOF_BLOCK)
         .expect("the terminator");
     file.flush().expect("the file");
     repeats * reads_per_unit
