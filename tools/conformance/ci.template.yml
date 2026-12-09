@@ -580,7 +580,7 @@ jobs:
             --tool HaplotypeCaller --tool RampedHaplotypeCaller --tool Mutect2 \
             --tool AddCommentsToBam --tool BuildBamIndex --tool CheckTerminatorBlock \
             --tool FilterVcf --tool FixVcfHeader --tool GatherBamFiles --tool GatherVcfs \
-            --tool MakeSitesOnlyVcf --tool MergeVcfs --tool RenameSampleInVcf \
+            --tool MakeSitesOnlyVcf --tool MarkDuplicates --tool MergeVcfs --tool RenameSampleInVcf \
             --tool SetNmAndUqTags --tool SetNmMdAndUqTags --tool SortVcf --tool SplitVcfs \
             --tool UpdateVcfSequenceDictionary --tool VcfFormatConverter --tool VcfToIntervalList \
             --port target/dist/gatk-rs --corpus-dir /tmp/coverage-corpus
@@ -901,8 +901,9 @@ jobs:
       - name: Build the port binary, in the shipped profile (as in `argument-coverage`)
         run: cargo build --profile dist -p gatk-cli
 
-      - name: Every Spark tool's rows, at RAYON_NUM_THREADS 1 and 4
+      - name: Every Spark tool's rows, and the region callers', at RAYON_NUM_THREADS 1 and 4
         # #72: a parallel path has to be proved byte-equal, not concordant. docs/spark-parallel.md.
+        # #1467: HaplotypeCaller and Mutect2 prepare assembly regions on that many threads.
         timeout-minutes: 60
         run: python3 tools/coverage/thread_independence.py --port target/dist/gatk-rs --threads 4
 
