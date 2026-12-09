@@ -471,6 +471,8 @@ fn bootstrap_refusal(failures: &mut Vec<String>) {
             "source('{}');RequirePackages(c('ggplot2', '{NO_SUCH_PACKAGE}'))",
             r_source("RPlotBootstrap.R")
         ))
+        // The opt-out: with the install allowed, the bootstrap would try the network first.
+        .env("GATK_RS_NO_R_INSTALL", "1")
         .output()
         .expect("Rscript");
     let stderr = String::from_utf8_lossy(&ran.stderr);
@@ -481,6 +483,37 @@ fn bootstrap_refusal(failures: &mut Vec<String>) {
         failures.push(format!(
             "the bootstrap: status {:?}, stderr {stderr}",
             ran.status.code()
+        ));
+    }
+}
+
+/// The bootstrap's install decision, with stand-ins for "is it installed" and "install it": present,
+/// missing and installed, missing with the opt-out, and an install that fails. No network.
+const INSTALL_DECISION: &str = r#"
+yes = function(p) TRUE; no = function(p) FALSE; never = function(p) stop("installed")
+stopifnot(identical(MissingPackages(c("a", "b"), present=yes, install=never, allowed=TRUE), character(0)))
+stopifnot(identical(MissingPackages(c("a", "b"), present=no, install=yes, allowed=TRUE), character(0)))
+stopifnot(identical(MissingPackages(c("a", "b"), present=function(p) p == "a", install=never, allowed=FALSE), "b"))
+stopifnot(identical(MissingPackages(c("a", "b"), present=no, install=function(p) p == "a", allowed=TRUE), "b"))
+Sys.setenv(GATK_RS_NO_R_INSTALL="1"); stopifnot(!RInstallAllowed())
+Sys.setenv(GATK_RS_NO_R_INSTALL="0"); stopifnot(RInstallAllowed())
+Sys.setenv(GATK_RS_NO_R_INSTALL="", PICARD_RS_NO_R_INSTALL="1"); stopifnot(!RInstallAllowed())
+Sys.setenv(R_LIBS_USER=""); stopifnot(!InstallFromSnapshot("ggplot2"))
+"#;
+
+fn install_decision(failures: &mut Vec<String>) {
+    let ran = Command::new("Rscript")
+        .arg("-e")
+        .arg(format!(
+            "source('{}');{INSTALL_DECISION}",
+            r_source("RPlotBootstrap.R")
+        ))
+        .output()
+        .expect("Rscript");
+    if !ran.status.success() {
+        failures.push(format!(
+            "the install decision: {}",
+            String::from_utf8_lossy(&ran.stderr)
         ));
     }
 }
@@ -575,6 +608,7 @@ fn the_plots_around_their_images_are_the_references() {
     replay(&text, &root, &mut failures);
     without_r(&text, &root, &mut failures);
     bootstrap_refusal(&mut failures);
+    install_decision(&mut failures);
     std::env::set_current_dir(manifest_path(".")).expect("the crate");
     let _ = std::fs::remove_dir_all(&root);
     assert!(failures.is_empty(), "{}", failures.join("\n"));

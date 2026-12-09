@@ -264,7 +264,8 @@ const MISSING_R_PACKAGES: i32 = 64;
 
 /// What R needs to draw the plots, said wherever it cannot.
 const R_INSTALL_HINT: &str = "R is optional: the plots need Rscript with the ggplot2 and cowplot \
-     packages (Rscript -e 'install.packages(c(\"ggplot2\", \"cowplot\"))').";
+     packages, which a plot installs into R_LIBS_USER unless GATK_RS_NO_R_INSTALL is set \
+     (Rscript -e 'install.packages(c(\"ggplot2\", \"cowplot\"))').";
 
 /// Whether a plot is all a run writes, and so whether a run that cannot draw it fails.
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -15,8 +15,15 @@ Rscript -e 'install.packages(c("ggplot2", "cowplot"))'
 ## When R cannot draw
 
 Every script first sources `RPlotBootstrap.R`, which checks that both packages load. A missing
-package is named on stderr with the line that installs it, and the script ends with status 64.
-Nothing is installed at run time.
+package is installed, with what it needs, into the user's library (`R_LIBS_USER`, created if
+absent, never the system library), from the Posit Package Manager snapshot of the date
+`R_PACKAGE_SNAPSHOT` names, so every machine gets the same versions; on Linux it takes the
+distribution's binaries when the manager has them. One line on stderr names the package, its
+version and the library. `GATK_RS_NO_R_INSTALL=1` (or `PICARD_RS_NO_R_INSTALL=1`; the bootstrap
+is shared with picard-rs) turns the install off, for offline and locked-down hosts.
+
+A package still missing after that (no `R_LIBS_USER`, no network, no compiler, or the opt-out)
+is named on stderr with the line that installs it, and the script ends with status 64.
 
 What the tool then does depends on whether the plot is its output:
 
@@ -43,6 +50,9 @@ No pixel is compared: cairo's rasterisation and the fonts differ between machine
   needs no R.
 - **Without R.** The R suite runs AlleleFrequencyQC and PlotDenoisedCopyRatios again with an empty
   `PATH`, and checks the skip and the refusal described above.
+- **The install decision.** The same suite runs `MissingPackages` with stand-ins for "installed"
+  and "install": present, missing and installed, missing with the opt-out, and a failed install.
+  No package is downloaded in CI.
 - **R in CI.** The `oracle-with-r` job installs only `r-base-core`, `r-cran-ggplot2` and
   `r-cran-cowplot`, which proves that the scripts need nothing else, and runs both suites with
   `GATK_RS_REQUIRE_R=1`.
