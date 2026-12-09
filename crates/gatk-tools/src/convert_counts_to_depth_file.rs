@@ -29,7 +29,7 @@ use crate::print_read_counts::{read_sample_name, PrintError, SimpleCount};
 use crate::sv_feature_codecs::{self as codecs, Encoding};
 use gatk_engine::bgzf::WriterExt as _;
 use htsjdk_bam::header::{SamHeader, SequenceRecord};
-use htsjdk_tribble::tabix::{FeatureRef, TabixError, TabixFormat, TabixIndexCreator, ZERO_BASED};
+use htsjdk_tribble::tabix::{FeatureRef, TabixFormat, TabixIndexCreator, ZERO_BASED};
 
 /// `SimpleCountCollection`'s column line, which ends the header.
 pub const COLUMN_HEADER: &str = "CONTIG\tSTART\tEND\tCOUNT";
@@ -212,21 +212,10 @@ pub fn write_text(sample: &str, records: &[DepthEvidence]) -> String {
     depth::write(&[sample.to_string()], records)
 }
 
-/// Why [`write_block_compressed`] stopped.
-#[derive(Debug)]
-pub enum BlockError {
-    /// The index creator's refusal, which the reference raises from `write`.
-    Tabix(TabixError),
-    /// The deflater, which fails only where GKL's ISA-L levels cannot be reached on this host.
-    Deflate(std::io::Error),
-}
+pub use crate::feature_output_stream::BlockError;
 
-/// The block-compressed output and its `.tbi`, as `FeatureOutputStream` writes them.
-///
-/// Each feature is indexed at the virtual offset BEFORE it is written, and the index is closed at
-/// the offset after `close()`, which is the end of the last data block: the terminator is written
-/// by the codec underneath and never moves `mBlockAddress`. The data is deflated at the tool's
-/// `--compression-level`, the index at the static default (`index_level`).
+/// The block-compressed output and its `.tbi`, as `FeatureOutputStream` writes them: the data at
+/// the tool's `--compression-level`, the index at the static default (`index_level`).
 pub fn write_block_compressed(
     sample: &str,
     records: &[DepthEvidence],
