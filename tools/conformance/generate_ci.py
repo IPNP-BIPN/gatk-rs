@@ -69,7 +69,7 @@ def oracle_jobs(manifest):
     # Every job that needs this image is skipped with it, and so is the image when the pull request
     # changes prose only (the `changes` job in ci.template.yml).
     needs: changes
-    if: needs.changes.outputs.code == 'true' && ({TOP_OF_STACK})
+    if: needs.changes.outputs.heavy == 'true' && ({TOP_OF_STACK})
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
