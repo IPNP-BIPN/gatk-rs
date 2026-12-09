@@ -328,6 +328,125 @@ pub fn split_reads_with(
     Ok(Ok(files))
 }
 
+/// A file [`split_reads_to`] left, and its `.bai` when one was written.
+pub type SplitFile = (std::path::PathBuf, Option<Vec<u8>>);
+
+/// [`split_reads_with`] into `directory` as the reads come, holding neither the reads nor the
+/// files: each file is written to a scratch file beside it, renamed once every read is written. The
+/// first refusal, the traversal's or a key's, removes the scratch files and leaves `directory` as it
+/// was. Returns each file in the order the files were opened.
+#[allow(clippy::too_many_arguments)]
+pub fn split_reads_to(
+    directory: &std::path::Path,
+    source: &ReadsDataSource,
+    options: &Options,
+    splitters: &[Splitter],
+    base_name: &str,
+    extension: &str,
+    filter: &dyn Fn(&BamRecord) -> bool,
+    level: u32,
+    deflater: htsjdk_bgzf::Deflater,
+) -> Result<Vec<SplitFile>, crate::sam_output::RewriteError<SplitError>> {
+    use crate::sam_output::RewriteError;
+    type Writer = htsjdk_bam::writer::BamWriter<std::io::BufWriter<std::fs::File>>;
+    let input_header = source.header();
+    let records = crate::read_walker::traverse_iter(source, &options.intervals, false, filter)
+        .map_err(RewriteError::Traversal)?;
+
+    // As in `split_reads_with`: a key put twice keeps its first place and the second header.
+    let mut keys: Vec<String> = Vec::new();
+    let mut headers: Vec<SamHeader> = Vec::new();
+    let mut growing = input_header.clone();
+    for key in keys_from_header(input_header, splitters) {
+        growing = header_for_sam_writer(&growing, TOOL_NAME, options);
+        match keys.iter().position(|existing| *existing == key) {
+            Some(at) => headers[at] = growing.clone(),
+            None => {
+                keys.push(key);
+                headers.push(growing.clone());
+            }
+        }
+    }
+
+    let mut files: Vec<(std::path::PathBuf, std::path::PathBuf, bool)> = Vec::new();
+    let mut writers: Vec<Writer> = Vec::new();
+    let open = |key: &str,
+                header: &SamHeader,
+                files: &mut Vec<(std::path::PathBuf, std::path::PathBuf, bool)>,
+                writers: &mut Vec<Writer>|
+     -> std::io::Result<()> {
+        let path = directory.join(file_name(base_name, key, extension));
+        let scratch = crate::sam_output::scratch_beside(&path);
+        let file = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&scratch)?);
+        files.push((path, scratch, false));
+        let writer =
+            htsjdk_bam::writer::BamWriter::with_compression(file, header, level, deflater)?;
+        let index = options.create_output_bam_index && crate::sam_output::indexes(header);
+        files.last_mut().expect("just pushed").2 = index;
+        writers.push(if index { writer.with_index() } else { writer });
+        Ok(())
+    };
+
+    let run = || -> Result<(), RewriteError<SplitError>> {
+        for (key, header) in keys.iter().zip(&headers) {
+            open(key, header, &mut files, &mut writers).map_err(RewriteError::Io)?;
+        }
+        for record in records {
+            let record = record.map_err(RewriteError::Traversal)?;
+            let key = key_for_read(&record, input_header, splitters)
+                .map_err(|error| RewriteError::Refusal(SplitError::NoReadGroup(error)))?;
+            let at = match keys.iter().position(|existing| *existing == key) {
+                Some(at) => at,
+                None => {
+                    // `createUnknownOutOnDemand` accepts exactly one string and refuses every other.
+                    if key != format!(".{UNKNOWN_OUT_PREFIX}") {
+                        return Err(RewriteError::Refusal(SplitError::UnrecognizedKey(key)));
+                    }
+                    growing = header_for_sam_writer(&growing, TOOL_NAME, options);
+                    open(&key, &growing, &mut files, &mut writers).map_err(RewriteError::Io)?;
+                    keys.push(key);
+                    keys.len() - 1
+                }
+            };
+            writers[at]
+                .write(&record)
+                .map_err(|error| RewriteError::Io(std::io::Error::other(format!("{error:?}"))))?;
+        }
+        Ok(())
+    };
+    let ended = run();
+    let mut done = Vec::with_capacity(files.len());
+    let mut finished = ended.and_then(|()| {
+        for (writer, (path, scratch, index)) in writers.into_iter().zip(&files) {
+            let (out, bai) = if *index {
+                let (out, bai) = writer.finish_with_index().map_err(RewriteError::Io)?;
+                (out, Some(bai))
+            } else {
+                (writer.finish().map_err(RewriteError::Io)?, None)
+            };
+            out.into_inner()
+                .map_err(|error| RewriteError::Io(error.into_error()))?;
+            done.push((path.clone(), scratch.clone(), bai));
+        }
+        Ok(())
+    });
+    if finished.is_ok() {
+        for (path, scratch, _) in &done {
+            if let Err(error) = std::fs::rename(scratch, path) {
+                finished = Err(RewriteError::Io(error));
+                break;
+            }
+        }
+    }
+    if let Err(error) = finished {
+        for (_, scratch, _) in &files {
+            let _ = std::fs::remove_file(scratch);
+        }
+        return Err(error);
+    }
+    Ok(done.into_iter().map(|(path, _, bai)| (path, bai)).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
