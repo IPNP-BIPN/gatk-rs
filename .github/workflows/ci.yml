@@ -1349,6 +1349,38 @@ jobs:
           path: tools/conformance/pending/
           if-no-files-found: ignore
 
+  pure-rust:
+    name: The shipped binary builds without a C compiler
+    # Decision 0056 (htsjdk-rs#352): the default binary needs no C, Python, R or JVM. This builds it
+    # as release.yml does (`--profile dist`, default features) in a container whose C compiler is
+    # `false`: the `cc` and `cmake` crates read CC and CXX, so a build script that compiles C fails
+    # and the log names its crate. rustc still links through `cc`, which is the linker driver and
+    # not a compiler a build script can reach; the second step checks what the binary links.
+    #
+    # Allowed to fail, and kept out of `CI complete`, until two things leave the graph: the
+    # htsjdk-rs crates (htsjdk-bgzf turns on flate2's C zlib and links libdeflate; the noodles
+    # migration removes them) and ring, which compiles C and waits on the TLS decision. Then drop
+    # `continue-on-error` and add this job to `ci`'s needs.
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    container: rust:1.98.0-slim-bookworm
+    env:
+      CC: "false"
+      CXX: "false"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build the shipped binary with no C compiler
+        run: cargo build --profile dist --locked -p gatk-cli
+
+      - name: It links nothing beyond the C runtime
+        run: |
+          ldd target/dist/gatk-rs
+          extra=$(ldd target/dist/gatk-rs | grep -v -E 'linux-vdso|ld-linux|lib(c|m|gcc_s|pthread|dl|rt)\.so' || true)
+          if [ -n "$extra" ]; then echo "linked beyond the C runtime:"; echo "$extra"; exit 1; fi
+
   inventory:
     name: Inventory is internally consistent
     runs-on: ubuntu-latest
@@ -1505,6 +1537,7 @@ jobs:
       - nvscorevariants
       - spark-threads
       - oracle-with-r
+      - pure-rust
       - inventory
       - dashboard
       - coverage
