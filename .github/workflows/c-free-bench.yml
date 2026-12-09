@@ -40,7 +40,7 @@ jobs:
           PY
           mkdir -p /tmp/bench-data
           for f in NA12878.chr20.bam NA12878.chr20.bam.bai chr20.fasta chr20.fasta.fai chr20.dict dbsnp138.chr20.vcf.gz; do
-            ln /tmp/scale-data/$f /tmp/bench-data/$f
+            cp /tmp/scale-data/$f /tmp/bench-data/$f
           done
       - uses: actions/upload-artifact@v7
         with:
@@ -129,6 +129,15 @@ jobs:
           cargo build -q --release -p bwa-mem4 && cp target/release/bwa-mem4 /tmp/bwa-c
           cargo build -q --release -p bwa-mem4 --no-default-features --features mimalloc && cp target/release/bwa-mem4 /tmp/bwa-rust
           cargo tree -q -p bwa-mem4 --no-default-features --features mimalloc -e normal | grep -E "libsais" || true
+      - name: Suffix array alone, serial and threaded, C against the Rust translation
+        # libsais_parity asserts every array identical and times each backend; 2L of chr20 is ~129 M.
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq libomp-dev >/dev/null
+          cargo build -q --release -p bwa-mem4-index --no-default-features --features libsais-omp,libsais-c-omp --example libsais_parity
+          for t in 1 $(nproc); do
+            echo "threads $t" | tee -a "$GITHUB_STEP_SUMMARY"
+            BWA4_SA_THREADS=$t ./target/release/examples/libsais_parity 129000000 | tee -a "$GITHUB_STEP_SUMMARY"
+          done
       - name: Index chr20, interleaved, first round discarded
         run: |
           sudo apt-get install -y -qq time >/dev/null
