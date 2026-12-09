@@ -31,10 +31,10 @@ use htsjdk_bam::record::BamRecord;
 
 use crate::allele_likelihoods::{AlleleLikelihoods, LikelihoodsError};
 use crate::allele_list::{AlleleList, SampleList};
-use crate::clipping::{hard_clip_soft_clipped_bases, ClipError};
+use crate::clipping::{hard_clip_soft_clipped_bases_cow, ClipError};
 use crate::dragstr::{dragstr_impute, DragstrError, DragstrParams};
 use crate::haplotype::Haplotype;
-use crate::pair_hmm::{fast_round, reads_likelihoods_given_haplotype_log10, HmmRead};
+use crate::pair_hmm::{fast_round, reads_likelihoods_given_haplotypes_log10, HmmRead};
 use crate::read_utils::{base_deletion_qualities, base_insertion_qualities};
 use crate::tsv_table::java_double_to_string;
 
@@ -209,9 +209,9 @@ impl PairHmmLikelihoodEngine {
             let maybe_unclipped = if self.arguments.modify_soft_clipped_bases {
                 read
             } else {
-                clipped = hard_clip_soft_clipped_bases(read, None, 0)
+                clipped = hard_clip_soft_clipped_bases_cow(read, None, 0)
                     .map_err(LikelihoodEngineError::Clip)?;
-                &clipped
+                &*clipped
             };
             let bases = maybe_unclipped.read_bases.clone();
             let mut qualities = maybe_unclipped.base_qualities.clone();
@@ -281,6 +281,17 @@ impl PairHmmLikelihoodEngine {
         samples: &[String],
         reads: &[Vec<BamRecord>],
     ) -> Result<AlleleLikelihoods<BamRecord, Haplotype>, LikelihoodEngineError> {
+        self.compute_read_likelihoods_owned(haplotypes, samples, reads.to_vec())
+    }
+
+    /// [`Self::compute_read_likelihoods`], the result keeping the reads it is given rather than
+    /// copies of them.
+    pub fn compute_read_likelihoods_owned(
+        &self,
+        haplotypes: &[Haplotype],
+        samples: &[String],
+        reads: Vec<Vec<BamRecord>>,
+    ) -> Result<AlleleLikelihoods<BamRecord, Haplotype>, LikelihoodEngineError> {
         // `initializePairHMM`: refused for haplotypes with no bases, before any read is looked at.
         let haplotype_max_length = haplotypes
             .iter()
@@ -296,7 +307,7 @@ impl PairHmmLikelihoodEngine {
         // The length of each read's `HMMQuals`, which the fixed threshold reads, and the qualities,
         // which the dynamic one reads.
         let mut hmm_qualities: Vec<Vec<Vec<u8>>> = Vec::with_capacity(samples.len());
-        for sample_reads in reads {
+        for sample_reads in &reads {
             let processed = self.modify_read_qualities(sample_reads)?;
             Self::print_processed(&processed, sample_reads, None);
             let mut sample_values = vec![vec![0.0; processed.len()]; haplotypes.len()];
@@ -333,31 +344,25 @@ impl PairHmmLikelihoodEngine {
                     gap_continuation,
                 })
                 .collect();
-            // GKL's kernel takes every haplotype at once, the Java kernel one at a time; either
-            // gives the same bits as one pair at a time.
-            if let Some(native) = self.arguments.native_pair_hmm {
+            // GKL's kernel and the Java kernel each take every haplotype at once; either gives
+            // the same bits as one pair at a time.
+            if !hmm_reads.is_empty() {
                 let views: Vec<&[u8]> = haplotype_bases.iter().map(Vec::as_slice).collect();
                 let mut flat = vec![0.0; views.len() * hmm_reads.len()];
-                crate::pairhmm_gkl::reads_likelihoods_given_haplotypes_log10(
-                    native.variant,
-                    native.use_double,
-                    &views,
-                    &hmm_reads,
-                    &mut flat,
-                );
-                for (values, answers) in sample_values
-                    .iter_mut()
-                    .zip(flat.chunks(hmm_reads.len().max(1)))
+                if let Some(native) = self.arguments.native_pair_hmm {
+                    crate::pairhmm_gkl::reads_likelihoods_given_haplotypes_log10(
+                        native.variant,
+                        native.use_double,
+                        &views,
+                        &hmm_reads,
+                        &mut flat,
+                    );
+                } else {
+                    reads_likelihoods_given_haplotypes_log10(&views, &hmm_reads, &mut flat);
+                }
+                for (values, answers) in sample_values.iter_mut().zip(flat.chunks(hmm_reads.len()))
                 {
                     values[..hmm_reads.len()].copy_from_slice(answers);
-                }
-            } else {
-                for (a, haplotype) in haplotype_bases.iter().enumerate() {
-                    reads_likelihoods_given_haplotype_log10(
-                        haplotype,
-                        &hmm_reads,
-                        &mut sample_values[a][..hmm_reads.len()],
-                    );
                 }
             }
             // The checks and the results file in the reference's order: read by read.
@@ -398,7 +403,7 @@ impl PairHmmLikelihoodEngine {
         let mut result = AlleleLikelihoods::new(
             SampleList::new(samples),
             AlleleList::new(haplotypes),
-            reads.to_vec(),
+            reads,
             values,
         )
         .map_err(LikelihoodEngineError::Likelihoods)?;
@@ -710,9 +715,9 @@ fn find_number_of_repetitions(
 
 /// `ReadLikelihoodCalculationEngine.findTandemRepeatUnits(readBases, offset)`: the repeat unit
 /// around `offset` and its length in units, capped at `MAX_REPEAT_LENGTH`.
-pub fn find_tandem_repeat_units(bases: &[u8], offset: usize) -> (Vec<u8>, i32) {
+pub fn find_tandem_repeat_units(bases: &[u8], offset: usize) -> (&[u8], i32) {
     let mut max_bw = 0;
-    let mut best_bw_unit = vec![bases[offset]];
+    let mut best_bw_unit = &bases[offset..=offset];
     for str_len in 1..=MAX_STR_UNIT_LENGTH {
         if offset + 1 < str_len {
             break;
@@ -720,14 +725,14 @@ pub fn find_tandem_repeat_units(bases: &[u8], offset: usize) -> (Vec<u8>, i32) {
         let unit = &bases[offset + 1 - str_len..offset + 1];
         max_bw = find_number_of_repetitions(unit, &bases[..offset + 1], false);
         if max_bw > 1 {
-            best_bw_unit = unit.to_vec();
+            best_bw_unit = unit;
             break;
         }
     }
-    let mut best_unit = best_bw_unit.clone();
+    let mut best_unit = best_bw_unit;
     let mut max_rl = max_bw;
     if offset < bases.len() - 1 {
-        let mut best_fw_unit = vec![bases[offset + 1]];
+        let mut best_fw_unit = &bases[offset + 1..offset + 2];
         let mut max_fw = 0;
         for str_len in 1..=MAX_STR_UNIT_LENGTH {
             if offset + str_len + 1 > bases.len() {
@@ -736,7 +741,7 @@ pub fn find_tandem_repeat_units(bases: &[u8], offset: usize) -> (Vec<u8>, i32) {
             let unit = &bases[offset + 1..offset + str_len + 1];
             max_fw = find_number_of_repetitions(unit, &bases[offset + 1..], true);
             if max_fw > 1 {
-                best_fw_unit = unit.to_vec();
+                best_fw_unit = unit;
                 break;
             }
         }
@@ -745,7 +750,7 @@ pub fn find_tandem_repeat_units(bases: &[u8], offset: usize) -> (Vec<u8>, i32) {
         } else {
             // The backward unit may still be part of the forward one: `TTCTT(C) CCC` at (C) is
             // `(TTC)2` backwards and `(C)3` forwards, and is `(C)4`.
-            let backwards = find_number_of_repetitions(&best_fw_unit, &bases[..offset + 1], false);
+            let backwards = find_number_of_repetitions(best_fw_unit, &bases[..offset + 1], false);
             max_rl = max_fw + backwards;
         }
         best_unit = best_fw_unit;

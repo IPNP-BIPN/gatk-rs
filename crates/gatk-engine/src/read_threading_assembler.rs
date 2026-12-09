@@ -37,7 +37,7 @@ use crate::assembly_result_set::{
     AssemblyResult, AssemblyResultSet, AssemblyStatus, ResultSetError,
 };
 use crate::cigar_utils::calculate_cigar;
-use crate::clipping::{hard_clip_soft_clipped_bases, ClipError};
+use crate::clipping::{hard_clip_soft_clipped_bases_cow, ClipError};
 use crate::graph_dot;
 use crate::haplotype::Haplotype;
 use crate::haplotype_alignment::HaplotypeCigarError;
@@ -50,6 +50,7 @@ use crate::read_threading_graph::{
 };
 use crate::seq_graph::{SeqGraph, SeqGraphError};
 use crate::smith_waterman::{SmithWatermanAligner, SwOverhangStrategy, SwParameters};
+use std::borrow::Cow;
 
 /// `DEFAULT_NUM_PATHS_PER_GRAPH`.
 pub const DEFAULT_NUM_PATHS_PER_GRAPH: usize = 128;
@@ -411,7 +412,8 @@ impl ReadThreadingAssembler {
         let reads = self.hard_clipped_reads(region, header)?;
 
         let mut result_set = AssemblyResultSet::new();
-        result_set.set_region_for_genotyping(region.clone());
+        // Only its spans are read before `trimTo` sets the region the reads are genotyped in.
+        result_set.set_region_for_genotyping(region.without_reads());
         result_set.set_full_reference_with_padding(full_reference_with_padding.to_vec());
         result_set.set_padded_reference_loc(ref_loc.clone());
         let active_region_extended_location = region.padded_span().clone();
@@ -487,12 +489,20 @@ impl ReadThreadingAssembler {
         reads
             .iter()
             .map(|read| {
-                let clipped = hard_clip_soft_clipped_bases(read, Some(header), 0)
-                    .map_err(AssemblerError::Clip)?;
+                // Only the bases and qualities are kept: a read with no soft clip is not copied.
+                let (bases, qualities) =
+                    match hard_clip_soft_clipped_bases_cow(read, Some(header), 0)
+                        .map_err(AssemblerError::Clip)?
+                    {
+                        Cow::Borrowed(read) => {
+                            (read.read_bases.clone(), read.base_qualities.clone())
+                        }
+                        Cow::Owned(clipped) => (clipped.read_bases, clipped.base_qualities),
+                    };
                 Ok(SampleRead {
                     sample: sample_name(read, header).unwrap_or_else(|| NULL_SAMPLE.to_string()),
-                    bases: clipped.read_bases,
-                    qualities: clipped.base_qualities,
+                    bases,
+                    qualities,
                 })
             })
             .collect()

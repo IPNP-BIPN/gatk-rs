@@ -21,11 +21,11 @@ use htsjdk_bam::tag::{Tag, TagValue};
 
 use crate::assembly_region::{AssemblyRegion, RegionError};
 use crate::clipping::{
-    clip_low_qual_ends, hard_clip_adaptor_sequence, hard_clip_soft_clipped_bases,
-    hard_clip_to_region, revert_soft_clipped_bases, ClipError, ClippingRepresentation,
+    changed, clip_low_qual_ends_cow, hard_clip_adaptor_sequence_owned,
+    hard_clip_soft_clipped_bases_cow, hard_clip_to_region_owned, revert_soft_clipped_bases_owned,
+    ClipError, ClippingRepresentation,
 };
 use crate::read;
-use crate::read_pileup::sample_name;
 use crate::read_utils::{self, READ_INDEX_NOT_FOUND};
 
 /// `HaplotypeCallerEngine.MIN_TAIL_QUALITY_WITH_ERROR_CORRECTION`.
@@ -48,6 +48,9 @@ pub struct FinalizeArguments {
     pub soft_clip_low_quality_ends: bool,
     pub override_softclip_fragment_check: bool,
     pub track_hardclipped_reads: bool,
+    /// Whether a reverted read records its soft span in `os` and `oe`. Off only where the reads go
+    /// to a reference model that does not ask for that span, and are never written.
+    pub record_softclip_span: bool,
 }
 
 /// What `finalizeRegion` refuses.
@@ -91,27 +94,50 @@ pub fn finalize_region(
     };
     let mut reads_to_use = Vec::new();
     let mut hard_clipped_reads_to_use = Vec::new();
-    for original in region.reads() {
-        let unclipped = if arguments.dont_use_soft_clipped_bases
-            || !(arguments.override_softclip_fragment_check
-                || read_utils::has_well_defined_fragment_size(original))
-        {
-            hard_clip_soft_clipped_bases(original, Some(header), 0)?
-        } else {
-            revert_soft_clipped_bases_keeping_span(original, header)?
-        };
-        let read = clip_low_qual_ends(&unclipped, Some(header), min_tail_quality, tail)?;
-        if let Some(kept) = hard_clip_and_possibly_keep(region, &read, header)? {
-            reads_to_use.push(kept);
-        }
-        if arguments.track_hardclipped_reads {
-            let hard = clip_low_qual_ends(
-                &hard_clip_soft_clipped_bases(original, Some(header), 0)?,
+    // Each read is moved through the clips, and a clip that leaves it as it was hands it on
+    // instead of a copy; the region's reads are replaced below anyway.
+    for original in region.take_reads() {
+        // The tracked copy, made from the original before it moves on: one copy at most, and its
+        // error raised after the main clips', where the reference raises it.
+        let hard = arguments.track_hardclipped_reads.then(|| {
+            let soft = hard_clip_soft_clipped_bases_cow(&original, Some(header), 0)?;
+            let low = clip_low_qual_ends_cow(
+                &soft,
                 Some(header),
                 min_tail_quality,
                 ClippingRepresentation::HardclipBases,
             )?;
-            if let Some(kept) = hard_clip_and_possibly_keep(region, &hard, header)? {
+            Ok::<_, ClipError>(changed(low).unwrap_or_else(|| soft.into_owned()))
+        });
+        let unclipped = if arguments.dont_use_soft_clipped_bases
+            || !(arguments.override_softclip_fragment_check
+                || read_utils::has_well_defined_fragment_size(&original))
+        {
+            changed(hard_clip_soft_clipped_bases_cow(
+                &original,
+                Some(header),
+                0,
+            )?)
+            .unwrap_or(original)
+        } else {
+            revert_soft_clipped_bases_keeping_span(
+                original,
+                header,
+                arguments.record_softclip_span,
+            )?
+        };
+        let read = changed(clip_low_qual_ends_cow(
+            &unclipped,
+            Some(header),
+            min_tail_quality,
+            tail,
+        )?)
+        .unwrap_or(unclipped);
+        if let Some(kept) = hard_clip_and_possibly_keep(region, read, header)? {
+            reads_to_use.push(kept);
+        }
+        if let Some(hard) = hard {
+            if let Some(kept) = hard_clip_and_possibly_keep(region, hard?, header)? {
                 hard_clipped_reads_to_use.push(kept);
             }
         }
@@ -136,12 +162,16 @@ pub fn finalize_region(
 /// `AssemblyBasedCallerUtils.revertSoftClippedBases`: the reverted read, with the soft span it had
 /// in `os` and `oe`.
 fn revert_soft_clipped_bases_keeping_span(
-    read: &BamRecord,
+    read: BamRecord,
     header: &SamHeader,
+    record_span: bool,
 ) -> Result<BamRecord, FinalizeError> {
-    let soft_start = read_utils::start(read);
-    let soft_end = read_utils::end(read);
-    let mut result = revert_soft_clipped_bases(read, Some(header))?;
+    let soft_start = read_utils::start(&read);
+    let soft_end = read_utils::end(&read);
+    let mut result = revert_soft_clipped_bases_owned(read, Some(header))?;
+    if !record_span {
+        return Ok(result);
+    }
     result.tags.insert(
         Tag::new(ORIGINAL_SOFTCLIP_START_TAG),
         TagValue::Int(soft_start.into()),
@@ -157,18 +187,17 @@ fn revert_soft_clipped_bases_keeping_span(
 /// if anything of it is left there.
 fn hard_clip_and_possibly_keep(
     region: &AssemblyRegion,
-    read: &BamRecord,
+    read: BamRecord,
     header: &SamHeader,
 ) -> Result<Option<BamRecord>, FinalizeError> {
-    if read_utils::start(read) > read_utils::end(read) || read::is_unmapped(read) {
+    if read_utils::start(&read) > read_utils::end(&read) || read::is_unmapped(&read) {
         return Ok(None);
     }
-    let adaptor_clipped = hard_clip_adaptor_sequence(read, Some(header))?;
+    let adaptor_clipped = hard_clip_adaptor_sequence_owned(read, Some(header))?;
     if adaptor_clipped.read_bases.is_empty() || adaptor_clipped.cigar.read_length() == 0 {
         return Ok(None);
     }
     let padded = region.padded_span();
-    let clipped = hard_clip_to_region(&adaptor_clipped, Some(header), padded.start, padded.end)?;
     let contig = header
         .sequences
         .get(adaptor_clipped.reference_index as usize)
@@ -179,6 +208,8 @@ fn hard_clip_and_possibly_keep(
         read_utils::start(&adaptor_clipped),
         read_utils::end(&adaptor_clipped),
     );
+    let clipped =
+        hard_clip_to_region_owned(adaptor_clipped, Some(header), padded.start, padded.end)?;
     if read_utils::start(&clipped) <= read_utils::end(&clipped)
         && !clipped.read_bases.is_empty()
         && overlaps
@@ -220,11 +251,11 @@ pub fn clean_overlapping_read_pairs_with_indels(
 ) -> Result<(), FinalizeError> {
     let mut by_sample: Vec<Vec<usize>> = vec![Vec::new(); samples.len()];
     for (index, read) in reads.iter().enumerate() {
-        let sample = sample_name(read, header);
+        let sample = crate::read_group::attribute(read, header, "SM");
         let slot = samples
             .iter()
-            .position(|s| Some(s) == sample.as_ref())
-            .ok_or(FinalizeError::UnknownSample(sample))?;
+            .position(|s| Some(s.as_str()) == sample)
+            .ok_or_else(|| FinalizeError::UnknownSample(sample.map(str::to_string)))?;
         by_sample[slot].push(index);
     }
     for indices in by_sample {
@@ -249,7 +280,8 @@ fn overlapping_pairs(
     indices: &[usize],
 ) -> Result<Vec<(usize, usize)>, FinalizeError> {
     let mut pairs = Vec::new();
-    let mut waiting: Vec<(String, usize)> = Vec::new();
+    // Keyed by name: a name waits at most once, since its second read pairs with it at once.
+    let mut waiting: crate::fx_hash::FxHashMap<&str, usize> = Default::default();
     let mut last_start = -1;
     for &i in indices {
         let read = &reads[i];
@@ -265,12 +297,11 @@ fn overlapping_pairs(
         if singleton {
             continue;
         }
-        match waiting.iter().position(|(name, _)| name == &read.read_name) {
-            Some(position) => {
-                let (_, first) = waiting.remove(position);
-                pairs.push((first, i));
+        match waiting.remove(read.read_name.as_str()) {
+            Some(first) => pairs.push((first, i)),
+            None => {
+                waiting.insert(&read.read_name, i);
             }
-            None => waiting.push((read.read_name.clone(), i)),
         }
     }
     Ok(pairs)

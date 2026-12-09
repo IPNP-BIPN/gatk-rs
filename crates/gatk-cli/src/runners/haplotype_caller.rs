@@ -1532,7 +1532,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
                     .collect();
                 let held =
                     gatk_engine::assembly_region_walker::WalkerReads::held(&shard_reads, &header);
-                match hc::call_variants(
+                match hc::call_variant_records(
                     &held,
                     &header,
                     std::slice::from_ref(&shard),
@@ -1569,7 +1569,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         } else {
             gatk_engine::assembly_region_walker::WalkerReads::held(&reads, &header)
         };
-        hc::call_variants(
+        hc::call_variant_records(
             &walker_reads,
             &header,
             &traversal,
@@ -1583,7 +1583,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
     drop(random);
     // A failure mid-traversal still writes what came before it, and the writer's own refusal of
     // those records, raised as it closes, is what the run reports.
-    let (mut written, failure) = match called {
+    let (written, failure) = match called {
         Ok(calls) => (calls, None),
         // Before the VCF writer exists: the run ends with nothing more written.
         Err(error) if error.at_startup && !spark_task_failure(spark, &error.message) => {
@@ -1811,7 +1811,8 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         )?;
     }
     // `GVCFWriter`: the reference records combined into GQ-band blocks.
-    if emit_mode == "GVCF" {
+    use gatk_tools::reference_confidence_model::RefRecord;
+    let mut written: Vec<htsjdk_vcf::variant::VariantContext> = if emit_mode == "GVCF" {
         let bands: Vec<i32> = arguments_or_default_bands(parser);
         let partitions = gatk_tools::gvcf_blocks::parse_partitions(&bands).map_err(|message| {
             Thrown::command_line(format!(
@@ -1826,16 +1827,23 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
             None,
         );
         let mut combined = Vec::new();
-        for vc in written {
-            combiner
-                .submit(vc)
-                .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?;
+        for record in written {
+            match record {
+                RefRecord::Site(site) => combiner.submit_site(site),
+                RefRecord::Call(vc) => combiner.submit(vc),
+            }
+            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?;
             combined.extend(combiner.drain());
         }
         combiner.end_of_input();
         combined.extend(combiner.drain());
-        written = combined;
-    }
+        combined
+    } else {
+        written
+            .into_iter()
+            .map(RefRecord::into_variant_context)
+            .collect()
+    };
     apply_sites_only(parser, &mut vcf_header, &mut written);
     // `HaplotypeCallerEngine.makeVCFWriter`, which never allows a key the header lacks.
     let text = write_vcf_strict_or_lenient(false, &vcf_header, &written)?;

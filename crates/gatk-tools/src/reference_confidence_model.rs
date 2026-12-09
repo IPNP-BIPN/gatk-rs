@@ -16,7 +16,8 @@
 //! array that counts soft clips but never fills them, so a read with both a soft clip and an
 //! indel ends in zero bytes.
 
-use std::collections::HashMap;
+use gatk_engine::fx_hash::FxHashMap;
+use std::borrow::Cow;
 
 use gatk_engine::genotype_likelihood_calculator::gls_to_pls;
 use gatk_engine::interval::SimpleInterval;
@@ -24,7 +25,7 @@ use gatk_engine::locus_iterator::{self, LocusIteratorOptions};
 use gatk_engine::pair_hmm::approximate_log10_sum_log10;
 use gatk_engine::pileup::PileupElement;
 use gatk_engine::qual_quantizer::qual_to_prob_log10;
-use gatk_engine::read_states::{DownsamplingInfo, ReadStateManager};
+use gatk_engine::read_states::{DownsamplingInfo, ReadStateError, ReadStateManager};
 use gatk_engine::read_utils;
 use htsjdk_bam::cigar::Op;
 use htsjdk_bam::header::SamHeader;
@@ -37,6 +38,58 @@ use htsjdk_vcf::variant::{Genotype, VariantContext};
 use crate::calculate_genotype_posteriors::gq_log10_from_likelihoods;
 use crate::genotyping_engine::EngineError;
 use crate::gvcf_blocks::calculate_gq_from_pls;
+
+/// One base's hom-ref record over `<NON_REF>`, before it is made a `VariantContext`: the GVCF
+/// block combiner folds most of them into a block and needs only these values, so the eight
+/// allocations of a record are made only for a base that is written as one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefSite {
+    pub contig: std::sync::Arc<str>,
+    pub position: i64,
+    pub sample: std::sync::Arc<str>,
+    pub ref_allele: Allele,
+    pub non_ref: Allele,
+    pub ploidy: usize,
+    pub ref_depth: i32,
+    pub non_ref_depth: i32,
+    pub gq: i32,
+    pub pl: Vec<i32>,
+}
+
+impl RefSite {
+    /// The record `makeReferenceConfidenceVariantContext` builds.
+    pub fn into_variant_context(self) -> VariantContext {
+        let mut vc = VariantContext::new(
+            &self.contig,
+            self.position,
+            vec![self.ref_allele.clone(), self.non_ref],
+        );
+        vc.stop = self.position;
+        let mut genotype = Genotype::new(&self.sample, vec![self.ref_allele; self.ploidy]);
+        genotype.ad = Some(vec![self.ref_depth, self.non_ref_depth]);
+        genotype.dp = Some(self.ref_depth + self.non_ref_depth);
+        genotype.gq = Some(self.gq);
+        genotype.pl = Some(self.pl);
+        vc.genotypes = GenotypesContext::new(vec![genotype]);
+        vc
+    }
+}
+
+/// What the reference model hands on for a base: a call, or a hom-ref site.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RefRecord {
+    Call(VariantContext),
+    Site(RefSite),
+}
+
+impl RefRecord {
+    pub fn into_variant_context(self) -> VariantContext {
+        match self {
+            RefRecord::Call(vc) => vc,
+            RefRecord::Site(site) => site.into_variant_context(),
+        }
+    }
+}
 
 /// `ReferenceConfidenceModel.BASE_QUAL_THRESHOLD`.
 const BASE_QUAL_THRESHOLD: u8 = 6;
@@ -98,7 +151,7 @@ pub fn calculate_ref_confidence(
     ref_bases: &[u8],
     span: &SimpleInterval,
     padded_start: i32,
-    evidence: &[BamRecord],
+    evidence: Vec<&BamRecord>,
     sample: &str,
     ploidy: usize,
     variant_calls: &[VariantContext],
@@ -107,13 +160,50 @@ pub fn calculate_ref_confidence(
     somatic: Option<&SomaticRefConfidence>,
     population: Option<&crate::population_priors::PopulationPriors>,
 ) -> Result<Vec<VariantContext>, EngineError> {
-    let mut reads: Vec<BamRecord> = evidence.to_vec();
-    reads.sort_by(read_utils::compare_read_coordinate);
+    Ok(calculate_ref_confidence_records(
+        ref_bases,
+        span,
+        padded_start,
+        evidence,
+        sample,
+        ploidy,
+        variant_calls,
+        header,
+        arguments,
+        somatic,
+        population,
+    )?
+    .into_iter()
+    .map(RefRecord::into_variant_context)
+    .collect())
+}
+
+/// [`calculate_ref_confidence`], each hom-ref base left a [`RefSite`].
+#[allow(clippy::too_many_arguments)]
+pub fn calculate_ref_confidence_records(
+    ref_bases: &[u8],
+    span: &SimpleInterval,
+    padded_start: i32,
+    evidence: Vec<&BamRecord>,
+    sample: &str,
+    ploidy: usize,
+    variant_calls: &[VariantContext],
+    header: &SamHeader,
+    arguments: &RefConfidenceArguments,
+    somatic: Option<&SomaticRefConfidence>,
+    population: Option<&crate::population_priors::PopulationPriors>,
+) -> Result<Vec<RefRecord>, EngineError> {
+    // Sorted as references, not copies: the same stable sort with the same comparator.
+    let mut reads = evidence;
+    reads.sort_by(|a, b| read_utils::compare_read_coordinate(a, b));
+    let informative = InformativeCache::for_reads(&reads);
     let partition = vec![Some(sample.to_string())];
     let states = ReadStateManager::new(partition.clone(), DownsamplingInfo::NONE)
         .map_err(|e| runtime(format!("{e:?}")))?;
-    let contexts = locus_iterator::contexts(
-        &reads,
+    // `getPileupsOverReference`: the iterator is walked lazily, in step with the span's positions,
+    // and left where the span ends.
+    let mut contexts = locus_iterator::Contexts::new(
+        reads,
         partition,
         header,
         LocusIteratorOptions {
@@ -121,36 +211,43 @@ pub fn calculate_ref_confidence(
             include_ns: false,
         },
         states,
-    )
-    .map_err(|e| runtime(format!("{e:?}")))?;
-    let by_position: HashMap<i32, usize> = contexts
-        .iter()
-        .enumerate()
-        .filter(|(_, context)| context.contig == span.contig)
-        .map(|(index, context)| (context.position, index))
-        .collect();
+        &|_| true,
+    );
+    let failed = |e: ReadStateError| runtime(format!("{e:?}"));
+    let mut next = contexts.next().transpose().map_err(failed)?;
 
     let global_ref_offset = span.start - padded_start;
-    let mut cache: HashMap<usize, Vec<bool>> = HashMap::new();
+    let mut memo = Memo::new(ploidy, informative);
+    let (contig, sample_name): (std::sync::Arc<str>, std::sync::Arc<str>) =
+        (span.contig.as_str().into(), sample.into());
     let mut results = Vec::with_capacity(span.end as usize - span.start as usize + 1);
     let empty: Vec<PileupElement<'_>> = Vec::new();
     for position in span.start..=span.end {
         let offset = position - span.start;
         let overlapping = overlapping_variant_context(&span.contig, position, variant_calls);
         if let Some(site) = overlapping.filter(|site| site.start == i64::from(position)) {
-            results.push(match population {
+            results.push(RefRecord::Call(match population {
                 Some(priors) => priors.apply(site).map_err(runtime)?,
                 None => site.clone(),
-            });
+            }));
             continue;
         }
-        let pileup = by_position
-            .get(&position)
-            .map(|&index| &contexts[index].pileup.elements)
-            .unwrap_or(&empty);
+        while next
+            .as_ref()
+            .is_some_and(|context| context.contig != span.contig || context.position < position)
+        {
+            if let Some(done) = next.take() {
+                contexts.recycle(done);
+            }
+            next = contexts.next().transpose().map_err(failed)?;
+        }
+        let pileup = next
+            .as_ref()
+            .filter(|context| context.position == position)
+            .map_or(&empty, |context| &context.pileup.elements);
         if let Some(somatic) = somatic {
             let ref_base = ref_bases[(offset + global_ref_offset) as usize];
-            results.push(somatic_reference_confidence_context(
+            results.push(RefRecord::Call(somatic_reference_confidence_context(
                 ploidy,
                 ref_base,
                 sample,
@@ -158,24 +255,28 @@ pub fn calculate_ref_confidence(
                 &span.contig,
                 position,
                 somatic,
-            )?);
+            )?));
             continue;
         }
-        let block = reference_confidence_context(
+        let site = reference_confidence_context(
             ploidy,
             ref_bases,
-            sample,
+            &sample_name,
             global_ref_offset,
             pileup,
-            &span.contig,
+            &contig,
             position,
             offset,
             arguments,
-            &mut cache,
+            &mut memo,
         )?;
         results.push(match population {
-            Some(priors) => priors.apply(&block).map_err(runtime)?,
-            None => block,
+            Some(priors) => RefRecord::Call(
+                priors
+                    .apply(&site.into_variant_context())
+                    .map_err(runtime)?,
+            ),
+            None => RefRecord::Site(site),
         });
     }
     Ok(results)
@@ -214,56 +315,67 @@ fn overlapping_variant_context<'v>(
 fn reference_confidence_context(
     ploidy: usize,
     ref_bases: &[u8],
-    sample: &str,
+    sample: &std::sync::Arc<str>,
     global_ref_offset: i32,
     pileup: &[PileupElement<'_>],
-    contig: &str,
+    contig: &std::sync::Arc<str>,
     position: i32,
     offset: i32,
     arguments: &RefConfidenceArguments,
-    cache: &mut HashMap<usize, Vec<bool>>,
-) -> Result<VariantContext, EngineError> {
+    memo: &mut Memo,
+) -> Result<RefSite, EngineError> {
     let ref_offset = (offset + global_ref_offset) as usize;
     let ref_base = ref_bases[ref_offset];
-    let result = ref_vs_any(ploidy, pileup, position, ref_base, arguments)?;
+    let result = ref_vs_any(ploidy, pileup, position, ref_base, arguments, &mut *memo)?;
 
-    let ref_allele = Allele::create(&[ref_base], true).map_err(|e| runtime(e.to_string()))?;
-    let non_ref = Allele::from_str("<NON_REF>", false).expect("a symbolic allele");
-    let mut vc = VariantContext::new(
-        contig,
-        i64::from(position),
-        vec![ref_allele.clone(), non_ref],
-    );
-    vc.stop = i64::from(position);
-    let mut genotype = Genotype::new(sample, vec![ref_allele; ploidy]);
-    genotype.ad = Some(vec![result.ref_depth, result.non_ref_depth]);
-    genotype.dp = Some(result.ref_depth + result.non_ref_depth);
+    let ref_allele = match &memo.ref_alleles[usize::from(ref_base)] {
+        Some(allele) => allele.clone(),
+        None => {
+            let allele = Allele::create(&[ref_base], true).map_err(|e| runtime(e.to_string()))?;
+            memo.ref_alleles[usize::from(ref_base)] = Some(allele.clone());
+            allele
+        }
+    };
+    let non_ref = memo.non_ref.clone();
 
     // `doIndelRefConfCalc`: the SNP likelihoods capped by the hom-ref one, against the indel
     // likelihoods of the informative reads, and the less confident of the two.
-    let capped: Vec<f64> = result
-        .likelihoods
-        .iter()
-        .map(|&l| l.min(result.likelihoods[0]))
-        .collect();
+    let mut capped = result.likelihoods;
+    let hom_ref = capped[0];
+    for l in &mut capped {
+        *l = l.min(hom_ref);
+    }
     let informative = reads_with_no_plausible_indels(
         pileup,
         ref_offset,
         ref_bases,
         arguments.indel_informative_depth_indel_size,
-        cache,
+        &mut memo.informative,
     );
-    let indel = indel_likelihoods(ploidy, informative.min(MAX_N_INDEL_INFORMATIVE_READS));
-    let worst = if gq_log10_from_likelihoods(0, &indel) > gq_log10_from_likelihoods(0, &capped) {
-        indel
+    let (indel, indel_gq) = memo.indel[informative.min(MAX_N_INDEL_INFORMATIVE_READS)]
+        .get_or_insert_with(|| {
+            let indel = indel_likelihoods(ploidy, informative.min(MAX_N_INDEL_INFORMATIVE_READS));
+            let gq = gq_log10_from_likelihoods(0, &indel);
+            (indel, gq)
+        });
+    let worst = if *indel_gq > gq_log10_from_likelihoods(0, &capped) {
+        &indel[..]
     } else {
-        capped
+        &capped[..]
     };
-    let pls = gls_to_pls(&worst);
-    genotype.gq = Some(calculate_gq_from_pls(&pls)?);
-    genotype.pl = Some(pls);
-    vc.genotypes = GenotypesContext::new(vec![genotype]);
-    Ok(vc)
+    let pls = gls_to_pls(worst);
+    Ok(RefSite {
+        contig: contig.clone(),
+        position: i64::from(position),
+        sample: sample.clone(),
+        ref_allele,
+        non_ref,
+        ploidy,
+        ref_depth: result.ref_depth,
+        non_ref_depth: result.non_ref_depth,
+        gq: calculate_gq_from_pls(&pls)?,
+        pl: pls,
+    })
 }
 
 /// `makeReferenceConfidenceVariantContext` under `SomaticReferenceConfidenceModel`: the depths and
@@ -320,6 +432,139 @@ fn somatic_reference_confidence_context(
     Ok(vc)
 }
 
+/// What every base of one `calculateRefConfidence` call shares: the per-read indel bitsets, the
+/// constants `calcGenotypeLikelihoodsOfRefVsAny` recomputes per base, and `getIndelPLs` per read
+/// count, each computed once by the reference's own functions, so with the same bits.
+struct Memo {
+    informative: InformativeCache,
+    terms: RefVsAnyTerms,
+    // Per informative read count, `getIndelPLs` and its GQ.
+    indel: Vec<Option<(Vec<f64>, f64)>>,
+    non_ref: Allele,
+    ref_alleles: Vec<Option<Allele>>,
+}
+
+impl Memo {
+    fn new(ploidy: usize, informative: InformativeCache) -> Self {
+        Memo {
+            informative,
+            terms: RefVsAnyTerms::new(ploidy),
+            indel: vec![None; MAX_N_INDEL_INFORMATIVE_READS + 1],
+            non_ref: Allele::from_str("<NON_REF>", false).expect("a symbolic allele"),
+            ref_alleles: vec![None; 256],
+        }
+    }
+}
+
+/// Each read's informative bases, made the first time the read is in a pileup: by the read's slot
+/// when the reads lie side by side in one array, as a region's evidence does, else by its address.
+enum InformativeCache {
+    Slots {
+        base: usize,
+        slots: Vec<Option<Vec<bool>>>,
+    },
+    Map(FxHashMap<usize, Vec<bool>>),
+}
+
+impl InformativeCache {
+    const SIZE: usize = std::mem::size_of::<BamRecord>();
+
+    fn for_reads(reads: &[&BamRecord]) -> Self {
+        let addresses = || reads.iter().map(|r| *r as *const BamRecord as usize);
+        let (Some(low), Some(high)) = (addresses().min(), addresses().max()) else {
+            return InformativeCache::Map(FxHashMap::default());
+        };
+        let span = (high - low) / Self::SIZE + 1;
+        if span <= 2 * reads.len() && addresses().all(|a| (a - low) % Self::SIZE == 0) {
+            InformativeCache::Slots {
+                base: low,
+                slots: vec![None; span],
+            }
+        } else {
+            InformativeCache::Map(FxHashMap::default())
+        }
+    }
+
+    fn get_or_insert_with(
+        &mut self,
+        read: &BamRecord,
+        make: impl FnOnce() -> Vec<bool>,
+    ) -> &Vec<bool> {
+        let address = read as *const BamRecord as usize;
+        match self {
+            InformativeCache::Slots { base, slots } => {
+                // A read that is not one of the slotted ones has no slot, and is a bug upstream.
+                let slot = (address - *base) / Self::SIZE;
+                slots[slot].get_or_insert_with(make)
+            }
+            InformativeCache::Map(map) => map.entry(address).or_insert_with(make),
+        }
+    }
+}
+
+/// What one pileup element adds to each genotype's likelihood in
+/// `calcGenotypeLikelihoodsOfRefVsAny`: `refLikelihood + log10(ploidy)` to hom-ref,
+/// `approximateLog10SumLog10(refLikelihood + log10(j), nonRefLikelihood + log10(i))` to each mixed
+/// genotype and `nonRefLikelihood + log10(ploidy)` to hom-non-ref. Those depend on the element's
+/// quality and on whether it is an alternate only, so each is computed once, by the reference's
+/// own expressions, the first time it is asked for.
+pub(crate) struct RefVsAnyTerms {
+    count: usize,
+    pub(crate) log10_ploidy: f64,
+    log10_one_third: f64,
+    // `log10(i)` and `log10(j)` per element in the reference.
+    log10_counts: Vec<f64>,
+    /// `count` terms per (quality, alternate), and whether they are filled yet.
+    values: Vec<f64>,
+    filled: Vec<bool>,
+}
+
+impl RefVsAnyTerms {
+    pub(crate) fn new(ploidy: usize) -> Self {
+        let count = ploidy + 1;
+        RefVsAnyTerms {
+            count,
+            log10_ploidy: jmath::math::log10(ploidy as f64),
+            log10_one_third: -jmath::math::log10(3.0),
+            log10_counts: (0..count).map(|k| jmath::math::log10(k as f64)).collect(),
+            values: vec![0.0; 512 * count],
+            filled: vec![false; 512],
+        }
+    }
+
+    pub(crate) fn get(&mut self, qual: u8, is_alt: bool) -> &[f64] {
+        let key = usize::from(qual) * 2 + usize::from(is_alt);
+        let count = self.count;
+        let terms = &mut self.values[key * count..(key + 1) * count];
+        if !self.filled[key] {
+            self.filled[key] = true;
+            let qual_to_error_log10 = f64::from(qual) * -0.1;
+            let (reference, non_ref) = if is_alt {
+                (
+                    qual_to_error_log10 + self.log10_one_third,
+                    qual_to_prob_log10(qual),
+                )
+            } else {
+                (
+                    qual_to_prob_log10(qual),
+                    qual_to_error_log10 + self.log10_one_third,
+                )
+            };
+            terms[0] = reference + self.log10_ploidy;
+            terms[count - 1] = non_ref + self.log10_ploidy;
+            let mut j = count as i64 - 2;
+            for (i, slot) in terms.iter_mut().enumerate().take(count - 1).skip(1) {
+                *slot = approximate_log10_sum_log10(
+                    reference + self.log10_counts[j as usize],
+                    non_ref + self.log10_counts[i],
+                );
+                j -= 1;
+            }
+        }
+        terms
+    }
+}
+
 /// `RefVsAnyResult`: the likelihoods and the two depths.
 struct RefVsAny {
     likelihoods: Vec<f64>,
@@ -334,12 +579,10 @@ fn ref_vs_any(
     position: i32,
     ref_base: u8,
     arguments: &RefConfidenceArguments,
+    memo: &mut Memo,
 ) -> Result<RefVsAny, EngineError> {
     let count = ploidy + 1;
-    let log10_ploidy = jmath::math::log10(ploidy as f64);
-    let log10_one_third = -jmath::math::log10(3.0);
-    // `log10(i)` and `log10(j)` per element in the reference; the same values, computed once.
-    let log10_counts: Vec<f64> = (0..count).map(|k| jmath::math::log10(k as f64)).collect();
+    let log10_ploidy = memo.terms.log10_ploidy;
     let mut result = RefVsAny {
         likelihoods: vec![0.0; count],
         ref_depth: 0,
@@ -373,35 +616,17 @@ fn ref_vs_any(
         read_count += 1;
         // `isAltAfterAssembly`.
         let is_alt = element.base() != ref_base || element.is_deletion();
-        let qual_to_error_log10 = f64::from(qual) * -0.1;
-        let (reference, non_ref) = if is_alt {
+        if is_alt {
             result.non_ref_depth += 1;
-            (
-                qual_to_error_log10 + log10_one_third,
-                qual_to_prob_log10(qual),
-            )
         } else {
             result.ref_depth += 1;
-            (
-                qual_to_prob_log10(qual),
-                qual_to_error_log10 + log10_one_third,
-            )
-        };
-        result.likelihoods[0] += reference + log10_ploidy;
-        result.likelihoods[count - 1] += non_ref + log10_ploidy;
-        let mut j = count as i64 - 2;
-        for (i, slot) in result
+        }
+        for (slot, term) in result
             .likelihoods
             .iter_mut()
-            .enumerate()
-            .take(count - 1)
-            .skip(1)
+            .zip(memo.terms.get(qual, is_alt))
         {
-            *slot += approximate_log10_sum_log10(
-                reference + log10_counts[j as usize],
-                non_ref + log10_counts[i],
-            );
-            j -= 1;
+            *slot += term;
         }
     }
     let denominator = read_count as f64 * log10_ploidy;
@@ -452,7 +677,7 @@ fn reads_with_no_plausible_indels(
     ref_offset: usize,
     ref_bases: &[u8],
     max_indel_size: usize,
-    cache: &mut HashMap<usize, Vec<bool>>,
+    cache: &mut InformativeCache,
 ) -> usize {
     let mut informative = 0usize;
     for element in pileup {
@@ -463,8 +688,7 @@ fn reads_with_no_plausible_indels(
             continue;
         }
         let offset = cigar_modified_offset(element);
-        let key = element.read as *const BamRecord as usize;
-        let bits = cache.entry(key).or_insert_with(|| {
+        let bits = cache.get_or_insert_with(element.read, || {
             informative_bases(element.read, offset, ref_bases, ref_offset, max_indel_size)
         });
         if bits.get(offset).copied().unwrap_or(false) {
@@ -503,6 +727,21 @@ fn cigar_modified_offset(element: &PileupElement<'_>) -> usize {
 /// `Nucleotide`'s one-bit-per-base mask: the four bases, the IUPAC codes as their unions, and
 /// zero for anything else.
 fn nucleotide_mask(base: u8) -> u8 {
+    NUCLEOTIDE_MASKS[usize::from(base)]
+}
+
+/// [`nucleotide_mask`] of every byte, built once at compile time.
+const NUCLEOTIDE_MASKS: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = nucleotide_mask_of(i as u8);
+        i += 1;
+    }
+    table
+};
+
+const fn nucleotide_mask_of(base: u8) -> u8 {
     match base.to_ascii_uppercase() {
         b'A' => 0b0001,
         b'C' => 0b0010,
@@ -531,10 +770,13 @@ fn is_mismatch(read_base: u8, ref_base: u8) -> bool {
 /// `AlignmentUtils.getBasesAndBaseQualitiesAlignedOneToOne`: the read untouched when it has no
 /// indel; otherwise an array as long as its reference bases and soft clips, deletions as gaps of
 /// quality zero, insertions and soft clips skipped.
-fn aligned_one_to_one(read: &BamRecord) -> (Vec<u8>, Vec<u8>) {
+fn aligned_one_to_one(read: &BamRecord) -> (Cow<'_, [u8]>, Cow<'_, [u8]>) {
     let elements = &read.cigar.elements;
     if !elements.iter().any(|e| matches!(e.op, Op::I | Op::D)) {
-        return (read.read_bases.clone(), read.base_qualities.clone());
+        return (
+            Cow::Borrowed(&read.read_bases),
+            Cow::Borrowed(&read.base_qualities),
+        );
     }
     let length: usize = elements
         .iter()
@@ -563,7 +805,7 @@ fn aligned_one_to_one(read: &BamRecord) -> (Vec<u8>, Vec<u8>) {
             }
         }
     }
-    (bases, quals)
+    (Cow::Owned(bases), Cow::Owned(quals))
 }
 
 /// `readHasNoPlausibleIdealsOfSize`'s bitset, computed at `read_start` against the reference from

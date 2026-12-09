@@ -39,8 +39,8 @@ use crate::genotyping_engine::{Configuration, GenotypePriors, GenotypingEngine};
 use crate::haplotype_caller_engine::{ActiveRegionEvaluator, ActivityType, IsActiveArguments};
 use crate::hc_genotyping::{CallAnnotator, HcGenotypingArguments};
 use crate::hc_region::{
-    assembler_from, call_region, AssemblerArguments, CallRegionContext, RegionAssemblyArguments,
-    RegionAssemblyError,
+    assembler_from, call_region_records, AssemblerArguments, CallRegionContext,
+    RegionAssemblyArguments, RegionAssemblyError,
 };
 use crate::variant_annotator_engine::Engine as AnnotatorEngine;
 
@@ -125,7 +125,7 @@ pub struct HaplotypeCallerError {
     /// The calls of the regions before the failing one. The reference has already handed them to
     /// its writer, and closes it in a `finally`, so an error the writer raises over them is the
     /// one the run reports.
-    pub calls_before: Vec<VariantContext>,
+    pub calls_before: Vec<crate::reference_confidence_model::RefRecord>,
     /// Raised as the engine is built, before the VCF writer exists: nothing is written.
     pub at_startup: bool,
 }
@@ -238,6 +238,37 @@ pub fn call_variants(
         &std::cell::RefCell<crate::assembly_variants_out::AssemblyVariantsOut>,
     >,
 ) -> Result<Vec<VariantContext>, HaplotypeCallerError> {
+    Ok(call_variant_records(
+        reads,
+        header,
+        intervals,
+        arguments,
+        annotator,
+        contig_bases,
+        random,
+        assembly_variants,
+    )?
+    .into_iter()
+    .map(crate::reference_confidence_model::RefRecord::into_variant_context)
+    .collect())
+}
+
+/// [`call_variants`], its hom-ref sites left as
+/// [`RefRecord::Site`](crate::reference_confidence_model::RefRecord::Site) for the GVCF block
+/// combiner.
+#[allow(clippy::too_many_arguments)]
+pub fn call_variant_records(
+    reads: &WalkerReads<'_>,
+    header: &SamHeader,
+    intervals: &[SimpleInterval],
+    arguments: &HaplotypeCallerArguments,
+    annotator: &AnnotatorEngine,
+    contig_bases: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
+    random: &mut JavaRandom,
+    assembly_variants: Option<
+        &std::cell::RefCell<crate::assembly_variants_out::AssemblyVariantsOut>,
+    >,
+) -> Result<Vec<crate::reference_confidence_model::RefRecord>, HaplotypeCallerError> {
     // `HaplotypeCallerGenotypingDebugger.initialize`, as the engine starts: its stream is never
     // closed, but writes through, so the file holds what was printed before any failure.
     let _genotyper_debug = arguments
@@ -372,7 +403,7 @@ fn call_variants_into(
     >,
     alm: Option<&std::cell::RefCell<crate::allele_likelihood_writer::AlleleLikelihoodWriter>>,
     assembly_state: Option<&std::cell::RefCell<String>>,
-    calls: &mut Vec<VariantContext>,
+    calls: &mut Vec<crate::reference_confidence_model::RefRecord>,
 ) -> Result<(), HaplotypeCallerError> {
     let header_samples = samples_from_header(header);
     let partition: Vec<Option<String>> = header_samples.iter().cloned().map(Some).collect();
@@ -741,7 +772,7 @@ fn call_variants_into(
                     .expect("an engine per custom ploidy"),
                 None => &mut engine,
             };
-            let region_calls = call_region(
+            let region_calls = call_region_records(
                 traversed.region,
                 &context,
                 local_engine,
@@ -780,21 +811,41 @@ fn call_variants_into(
 /// Java concatenates.
 pub fn iupac_to_n(read: &mut BamRecord) -> Result<(), String> {
     for base in read.read_bases.iter_mut() {
-        match *base {
-            b'A' | b'a' | b'C' | b'c' | b'G' | b'g' | b'T' | b't' => {}
-            b'N' | b'n' | b'R' | b'r' | b'Y' | b'y' | b'M' | b'm' | b'K' | b'k' | b'W' | b'w'
-            | b'S' | b's' | b'B' | b'b' | b'D' | b'd' | b'H' | b'h' | b'V' | b'v' => *base = b'N',
-            other => {
+        match IUPAC_CLASS[usize::from(*base)] {
+            IUPAC_KEPT => {}
+            IUPAC_TO_N => *base = b'N',
+            _ => {
                 return Err(format!(
                     "Bad input: We encountered a non-standard non-IUPAC base in the provided \
                      input sequence: '{}'",
-                    other as i8
+                    *base as i8
                 ))
             }
         }
     }
     Ok(())
 }
+
+const IUPAC_KEPT: u8 = 0;
+const IUPAC_TO_N: u8 = 1;
+
+/// [`iupac_to_n`]'s verdict on each byte: kept, made `N`, or refused.
+const IUPAC_CLASS: [u8; 256] = {
+    let mut table = [2u8; 256];
+    let kept = b"ACGTacgt";
+    let mut i = 0;
+    while i < kept.len() {
+        table[kept[i] as usize] = IUPAC_KEPT;
+        i += 1;
+    }
+    let to_n = b"NnRrYyMmKkWwSsBbDdHhVv";
+    let mut i = 0;
+    while i < to_n.len() {
+        table[to_n[i] as usize] = IUPAC_TO_N;
+        i += 1;
+    }
+    table
+};
 
 /// The `--debug-genotyper-output` file, written with what was printed when the run ends.
 struct GenotyperDebugFile(std::path::PathBuf);
@@ -854,4 +905,32 @@ fn genotyping_engine_for(arguments: &HaplotypeCallerArguments, ploidy: usize) ->
     ));
     engine.set_use_posteriors_to_calculate_qual(arguments.use_posteriors_to_calculate_qual);
     engine
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_byte_is_kept_made_n_or_refused_as_the_reference_does() {
+        for byte in 0..=255u8 {
+            let expected = match byte {
+                b'A' | b'a' | b'C' | b'c' | b'G' | b'g' | b'T' | b't' => Ok(byte),
+                b'N' | b'n' | b'R' | b'r' | b'Y' | b'y' | b'M' | b'm' | b'K' | b'k' | b'W'
+                | b'w' | b'S' | b's' | b'B' | b'b' | b'D' | b'd' | b'H' | b'h' | b'V' | b'v' => {
+                    Ok(b'N')
+                }
+                _ => Err(byte as i8),
+            };
+            let mut read = BamRecord {
+                read_bases: vec![b'A', byte],
+                ..BamRecord::default()
+            };
+            let got = iupac_to_n(&mut read).map(|()| read.read_bases[1]);
+            match expected {
+                Ok(base) => assert_eq!(got, Ok(base), "byte {byte}"),
+                Err(signed) => assert!(got.unwrap_err().ends_with(&format!("'{signed}'"))),
+            }
+        }
+    }
 }
