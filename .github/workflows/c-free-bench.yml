@@ -109,7 +109,7 @@ jobs:
           ./target/release/zbench --tiles /tmp/tiles /tmp/bench-data/NA12878.chr20.bam /tmp/bench-data/dbsnp138.chr20.vcf.gz | tee -a "$GITHUB_STEP_SUMMARY"
 
   libsais:
-    name: bwa-mem4 index of chr20, C libsais against pure Rust, x86-64
+    name: bwa-mem4 index of chr20, C libsais against libsais-rs and caps-sa, x86-64
     needs: data
     runs-on: ubuntu-latest
     steps:
@@ -129,6 +129,7 @@ jobs:
           cargo build -q --release -p bwa-mem4 && cp target/release/bwa-mem4 /tmp/bwa-c
           cargo build -q --release -p bwa-mem4 --no-default-features --features mimalloc && cp target/release/bwa-mem4 /tmp/bwa-rust
           cargo tree -q -p bwa-mem4 --no-default-features --features mimalloc -e normal | grep -E "libsais" || true
+          cargo build -q --release -p bwa-mem4 --no-default-features --features mimalloc,capsa && cp target/release/bwa-mem4 /tmp/bwa-capsa
       - name: Suffix array alone, serial and threaded, C against the Rust translation
         # libsais_parity asserts every array identical and times each backend; 2L of chr20 is ~129 M.
         run: |
@@ -143,15 +144,15 @@ jobs:
           sudo apt-get install -y -qq time >/dev/null
           lscpu | grep -E "Model name|^CPU\(s\)"
           mkdir -p /tmp/idx
-          for r in 0 1 2 3 4 5; do for v in c rust; do
+          for r in 0 1 2 3 4 5; do for v in c rust capsa; do
             cp /tmp/bench-data/chr20.fasta /tmp/idx/$v.fa
             /usr/bin/time -f "$r\t$v\t%e\t%U\t%S\t%M" -a -o /tmp/idx.tsv /tmp/bwa-$v index /tmp/idx/$v.fa > /dev/null 2>&1
           done; done
           cat /tmp/idx.tsv
-          for f in bwt.2bit.64 0123 amb ann pac; do cmp /tmp/idx/c.fa.$f /tmp/idx/rust.fa.$f && echo "$f identical"; done || true
+          for v in rust capsa; do for f in bwt.2bit.64 0123 amb ann pac; do cmp /tmp/idx/c.fa.$f /tmp/idx/$v.fa.$f && echo "$v $f identical to C" | tee -a "$GITHUB_STEP_SUMMARY"; done; done || true
           python3 -c "
           rows=[l.split('\t') for l in open('/tmp/idx.tsv') if l.strip()]
-          for v in ('c','rust'):
+          for v in ('c','rust','capsa'):
               k=[r for r in rows if r[1]==v and r[0]!='0']; b=min(k,key=lambda r:float(r[2]))
               print(f'index chr20 {v}: best wall {b[2]} s, user {b[3]} s, peak RSS {int(b[5])//1024} MB, wall range {min(float(r[2]) for r in k)}-{max(float(r[2]) for r in k)}')
           " | tee -a "$GITHUB_STEP_SUMMARY"
