@@ -27,8 +27,8 @@
 //! An empty shard contributes no blocks, and an input that is a list of paths is unrolled before
 //! anything else happens, so both runs produce the same bytes as naming the files directly.
 
+use gatk_engine::bgzf::decompress_all;
 use htsjdk_bam::gather::gather_bam_files as block_copy_gather;
-use htsjdk_bgzf::read::decompress_all;
 
 /// What the run refuses before it gathers anything.
 #[derive(Debug, Clone, PartialEq, Eq)]

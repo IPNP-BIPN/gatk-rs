@@ -4,8 +4,8 @@
   "t": 2,
   "numeric_policy": "strict",
   "arguments_total": 71,
-  "arguments_in_array": 50,
-  "arguments_excluded": 21,
+  "arguments_in_array": 52,
+  "arguments_excluded": 19,
   "excluded": [
     {
       "argument": "--reference",
@@ -106,13 +106,6 @@
       "source": "none"
     },
     {
-      "argument": "--sequence-dictionary",
-      "type": "GATKPath",
-      "reason": "excluded by the repository: no value is declared for this tool",
-      "held_at": null,
-      "source": "none"
-    },
-    {
       "argument": "--use-jdk-inflater",
       "type": "Boolean",
       "reason": "excluded by the repository: chooses an inflater, and the input is read the same way either way",
@@ -146,19 +139,12 @@
       "reason": "excluded by the repository: changes the usage text only",
       "held_at": null,
       "source": "none"
-    },
-    {
-      "argument": "--variant-output-filtering",
-      "type": "Mode",
-      "reason": "excluded by the repository: no value is declared for this tool",
-      "held_at": null,
-      "source": "none"
     }
   ],
   "rows": 32,
-  "tuples_total": 6030,
-  "tuples_covered": 6030,
-  "tuples_forbidden": 0,
+  "tuples_total": 6589,
+  "tuples_covered": 6589,
+  "tuples_forbidden": 2,
   "constraint_notes": [],
   "coverage": 1.0,
   "array": [
@@ -209,12 +195,14 @@
         "--seconds-between-progress-updates": "fixture[0]",
         "--selectExps": "fixture[0]",
         "--selectNames": "fixture[0]",
+        "--sequence-dictionary": "fixture[0]",
         "--sites-only-vcf-output": "true",
         "--strat-intervals": "fixture[0]",
         "--stratification-module": "fixture[0]",
         "--threshold": "fixture[0]",
         "--tmp-dir": "fixture[0]",
-        "--use-jdk-deflater": "true"
+        "--use-jdk-deflater": "true",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -261,12 +249,14 @@
         "--seconds-between-progress-updates=10.0",
         "--selectExps=QD > 5.0",
         "--selectNames=hq",
+        "--sequence-dictionary=<unset>",
         "--sites-only-vcf-output=true",
         "--strat-intervals=null",
         "--stratification-module=null",
         "--threshold=0.05",
         "--tmp-dir=/work/tmp",
-        "--use-jdk-deflater=true"
+        "--use-jdk-deflater=true",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -316,12 +306,14 @@
         "--seconds-between-progress-updates": "fixture[1]",
         "--selectExps": "fixture[1]",
         "--selectNames": "fixture[1]",
+        "--sequence-dictionary": "fixture[1]",
         "--sites-only-vcf-output": "false",
         "--strat-intervals": "fixture[1]",
         "--stratification-module": "fixture[1]",
         "--threshold": "fixture[1]",
         "--tmp-dir": "fixture[1]",
-        "--use-jdk-deflater": "false"
+        "--use-jdk-deflater": "false",
+        "--variant-output-filtering": "fixture[1]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -368,12 +360,14 @@
         "--seconds-between-progress-updates=60.0",
         "--selectExps=DP < 30",
         "--selectNames=lowdp",
+        "--sequence-dictionary=/work/fixtures/cgv_ref.dict",
         "--sites-only-vcf-output=false",
         "--strat-intervals=/work/fixtures/ve_strat.bed",
         "--stratification-module=Sample",
         "--threshold=0.99",
         "--tmp-dir=/work/tmp2",
-        "--use-jdk-deflater=false"
+        "--use-jdk-deflater=false",
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -423,12 +417,14 @@
         "--seconds-between-progress-updates": "fixture[0]",
         "--selectExps": "fixture[1]",
         "--selectNames": "fixture[0]",
-        "--sites-only-vcf-output": "false",
-        "--strat-intervals": "fixture[0]",
+        "--sequence-dictionary": "fixture[1]",
+        "--sites-only-vcf-output": "true",
+        "--strat-intervals": "fixture[1]",
         "--stratification-module": "fixture[2]",
-        "--threshold": "fixture[1]",
-        "--tmp-dir": "fixture[0]",
-        "--use-jdk-deflater": "false"
+        "--threshold": "fixture[0]",
+        "--tmp-dir": "fixture[1]",
+        "--use-jdk-deflater": "true",
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -475,12 +471,14 @@
         "--seconds-between-progress-updates=10.0",
         "--selectExps=DP < 30",
         "--selectNames=hq",
-        "--sites-only-vcf-output=false",
-        "--strat-intervals=null",
+        "--sequence-dictionary=/work/fixtures/cgv_ref.dict",
+        "--sites-only-vcf-output=true",
+        "--strat-intervals=/work/fixtures/ve_strat.bed",
         "--stratification-module=IntervalStratification",
-        "--threshold=0.99",
-        "--tmp-dir=/work/tmp",
-        "--use-jdk-deflater=false"
+        "--threshold=0.05",
+        "--tmp-dir=/work/tmp2",
+        "--use-jdk-deflater=true",
+        "--variant-output-filtering=OVERLAPS"
       ]
     },
     {
@@ -530,12 +528,14 @@
         "--seconds-between-progress-updates": "fixture[1]",
         "--selectExps": "fixture[0]",
         "--selectNames": "fixture[1]",
-        "--sites-only-vcf-output": "true",
-        "--strat-intervals": "fixture[1]",
+        "--sequence-dictionary": "fixture[0]",
+        "--sites-only-vcf-output": "false",
+        "--strat-intervals": "fixture[0]",
         "--stratification-module": "fixture[2]",
-        "--threshold": "fixture[0]",
-        "--tmp-dir": "fixture[1]",
-        "--use-jdk-deflater": "true"
+        "--threshold": "fixture[1]",
+        "--tmp-dir": "fixture[0]",
+        "--use-jdk-deflater": "false",
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=false",
@@ -582,12 +582,14 @@
         "--seconds-between-progress-updates=60.0",
         "--selectExps=QD > 5.0",
         "--selectNames=lowdp",
-        "--sites-only-vcf-output=true",
-        "--strat-intervals=/work/fixtures/ve_strat.bed",
+        "--sequence-dictionary=<unset>",
+        "--sites-only-vcf-output=false",
+        "--strat-intervals=null",
         "--stratification-module=IntervalStratification",
-        "--threshold=0.05",
-        "--tmp-dir=/work/tmp2",
-        "--use-jdk-deflater=true"
+        "--threshold=0.99",
+        "--tmp-dir=/work/tmp",
+        "--use-jdk-deflater=false",
+        "--variant-output-filtering=OVERLAPS"
       ]
     },
     {
@@ -637,12 +639,14 @@
         "--seconds-between-progress-updates": "fixture[0]",
         "--selectExps": "fixture[1]",
         "--selectNames": "fixture[1]",
+        "--sequence-dictionary": "fixture[0]",
         "--sites-only-vcf-output": "true",
-        "--strat-intervals": "fixture[0]",
+        "--strat-intervals": "fixture[1]",
         "--stratification-module": "fixture[1]",
         "--threshold": "fixture[0]",
         "--tmp-dir": "fixture[0]",
-        "--use-jdk-deflater": "false"
+        "--use-jdk-deflater": "false",
+        "--variant-output-filtering": "fixture[1]"
       },
       "arguments": [
         "--add-output-sam-program-record=false",
@@ -689,12 +693,14 @@
         "--seconds-between-progress-updates=10.0",
         "--selectExps=DP < 30",
         "--selectNames=lowdp",
+        "--sequence-dictionary=<unset>",
         "--sites-only-vcf-output=true",
-        "--strat-intervals=null",
+        "--strat-intervals=/work/fixtures/ve_strat.bed",
         "--stratification-module=Sample",
         "--threshold=0.05",
         "--tmp-dir=/work/tmp",
-        "--use-jdk-deflater=false"
+        "--use-jdk-deflater=false",
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -744,12 +750,14 @@
         "--seconds-between-progress-updates": "fixture[1]",
         "--selectExps": "fixture[0]",
         "--selectNames": "fixture[0]",
+        "--sequence-dictionary": "fixture[1]",
         "--sites-only-vcf-output": "false",
-        "--strat-intervals": "fixture[1]",
+        "--strat-intervals": "fixture[0]",
         "--stratification-module": "fixture[0]",
         "--threshold": "fixture[1]",
         "--tmp-dir": "fixture[1]",
-        "--use-jdk-deflater": "true"
+        "--use-jdk-deflater": "true",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=false",
@@ -796,12 +804,14 @@
         "--seconds-between-progress-updates=60.0",
         "--selectExps=QD > 5.0",
         "--selectNames=hq",
+        "--sequence-dictionary=/work/fixtures/cgv_ref.dict",
         "--sites-only-vcf-output=false",
-        "--strat-intervals=/work/fixtures/ve_strat.bed",
+        "--strat-intervals=null",
         "--stratification-module=null",
         "--threshold=0.99",
         "--tmp-dir=/work/tmp2",
-        "--use-jdk-deflater=true"
+        "--use-jdk-deflater=true",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -851,12 +861,14 @@
         "--seconds-between-progress-updates": "fixture[1]",
         "--selectExps": "fixture[0]",
         "--selectNames": "fixture[0]",
+        "--sequence-dictionary": "fixture[0]",
         "--sites-only-vcf-output": "true",
         "--strat-intervals": "fixture[0]",
         "--stratification-module": "fixture[1]",
         "--threshold": "fixture[1]",
         "--tmp-dir": "fixture[1]",
-        "--use-jdk-deflater": "true"
+        "--use-jdk-deflater": "true",
+        "--variant-output-filtering": "fixture[1]"
       },
       "arguments": [
         "--add-output-sam-program-record=false",
@@ -903,12 +915,14 @@
         "--seconds-between-progress-updates=60.0",
         "--selectExps=QD > 5.0",
         "--selectNames=hq",
+        "--sequence-dictionary=<unset>",
         "--sites-only-vcf-output=true",
         "--strat-intervals=null",
         "--stratification-module=Sample",
         "--threshold=0.99",
         "--tmp-dir=/work/tmp2",
-        "--use-jdk-deflater=true"
+        "--use-jdk-deflater=true",
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -958,12 +972,14 @@
         "--seconds-between-progress-updates": "fixture[0]",
         "--selectExps": "fixture[1]",
         "--selectNames": "fixture[1]",
+        "--sequence-dictionary": "fixture[1]",
         "--sites-only-vcf-output": "false",
         "--strat-intervals": "fixture[1]",
         "--stratification-module": "fixture[0]",
         "--threshold": "fixture[0]",
         "--tmp-dir": "fixture[0]",
-        "--use-jdk-deflater": "false"
+        "--use-jdk-deflater": "false",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=false",
@@ -1010,12 +1026,14 @@
         "--seconds-between-progress-updates=10.0",
         "--selectExps=DP < 30",
         "--selectNames=lowdp",
+        "--sequence-dictionary=/work/fixtures/cgv_ref.dict",
         "--sites-only-vcf-output=false",
         "--strat-intervals=/work/fixtures/ve_strat.bed",
         "--stratification-module=null",
         "--threshold=0.05",
         "--tmp-dir=/work/tmp",
-        "--use-jdk-deflater=false"
+        "--use-jdk-deflater=false",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -1065,12 +1083,14 @@
         "--seconds-between-progress-updates": "fixture[1]",
         "--selectExps": "fixture[0]",
         "--selectNames": "fixture[0]",
+        "--sequence-dictionary": "fixture[1]",
         "--sites-only-vcf-output": "false",
         "--strat-intervals": "fixture[1]",
         "--stratification-module": "fixture[1]",
         "--threshold": "fixture[0]",
         "--tmp-dir": "fixture[0]",
-        "--use-jdk-deflater": "false"
+        "--use-jdk-deflater": "false",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -1117,12 +1137,14 @@
         "--seconds-between-progress-updates=60.0",
         "--selectExps=QD > 5.0",
         "--selectNames=hq",
+        "--sequence-dictionary=/work/fixtures/cgv_ref.dict",
         "--sites-only-vcf-output=false",
         "--strat-intervals=/work/fixtures/ve_strat.bed",
         "--stratification-module=Sample",
         "--threshold=0.05",
         "--tmp-dir=/work/tmp",
-        "--use-jdk-deflater=false"
+        "--use-jdk-deflater=false",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -1172,12 +1194,14 @@
         "--seconds-between-progress-updates": "fixture[0]",
         "--selectExps": "fixture[1]",
         "--selectNames": "fixture[1]",
+        "--sequence-dictionary": "fixture[0]",
         "--sites-only-vcf-output": "true",
         "--strat-intervals": "fixture[0]",
         "--stratification-module": "fixture[0]",
         "--threshold": "fixture[1]",
         "--tmp-dir": "fixture[1]",
-        "--use-jdk-deflater": "true"
+        "--use-jdk-deflater": "true",
+        "--variant-output-filtering": "fixture[1]"
       },
       "arguments": [
         "--add-output-sam-program-record=false",
@@ -1224,12 +1248,14 @@
         "--seconds-between-progress-updates=10.0",
         "--selectExps=DP < 30",
         "--selectNames=lowdp",
+        "--sequence-dictionary=<unset>",
         "--sites-only-vcf-output=true",
         "--strat-intervals=null",
         "--stratification-module=null",
         "--threshold=0.99",
         "--tmp-dir=/work/tmp2",
-        "--use-jdk-deflater=true"
+        "--use-jdk-deflater=true",
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -1279,12 +1305,14 @@
         "--seconds-between-progress-updates": "fixture[0]",
         "--selectExps": "fixture[1]",
         "--selectNames": "fixture[0]",
+        "--sequence-dictionary": "fixture[1]",
         "--sites-only-vcf-output": "false",
         "--strat-intervals": "fixture[1]",
         "--stratification-module": "fixture[0]",
-        "--threshold": "fixture[0]",
-        "--tmp-dir": "fixture[1]",
-        "--use-jdk-deflater": "false"
+        "--threshold": "fixture[1]",
+        "--tmp-dir": "fixture[0]",
+        "--use-jdk-deflater": "true",
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -1331,12 +1359,14 @@
         "--seconds-between-progress-updates=10.0",
         "--selectExps=DP < 30",
         "--selectNames=hq",
+        "--sequence-dictionary=/work/fixtures/cgv_ref.dict",
         "--sites-only-vcf-output=false",
         "--strat-intervals=/work/fixtures/ve_strat.bed",
         "--stratification-module=null",
-        "--threshold=0.05",
-        "--tmp-dir=/work/tmp2",
-        "--use-jdk-deflater=false"
+        "--threshold=0.99",
+        "--tmp-dir=/work/tmp",
+        "--use-jdk-deflater=true",
+        "--variant-output-filtering=OVERLAPS"
       ]
     },
     {
@@ -1386,12 +1416,14 @@
         "--seconds-between-progress-updates": "fixture[1]",
         "--selectExps": "fixture[0]",
         "--selectNames": "fixture[1]",
+        "--sequence-dictionary": "fixture[0]",
         "--sites-only-vcf-output": "true",
         "--strat-intervals": "fixture[0]",
         "--stratification-module": "fixture[2]",
-        "--threshold": "fixture[1]",
-        "--tmp-dir": "fixture[0]",
-        "--use-jdk-deflater": "true"
+        "--threshold": "fixture[0]",
+        "--tmp-dir": "fixture[1]",
+        "--use-jdk-deflater": "true",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -1438,12 +1470,14 @@
         "--seconds-between-progress-updates=60.0",
         "--selectExps=QD > 5.0",
         "--selectNames=lowdp",
+        "--sequence-dictionary=<unset>",
         "--sites-only-vcf-output=true",
         "--strat-intervals=null",
         "--stratification-module=IntervalStratification",
-        "--threshold=0.99",
-        "--tmp-dir=/work/tmp",
-        "--use-jdk-deflater=true"
+        "--threshold=0.05",
+        "--tmp-dir=/work/tmp2",
+        "--use-jdk-deflater=true",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -1455,7 +1489,7 @@
         "--cloud-index-prefetch-buffer": "fixture[0]",
         "--cloud-prefetch-buffer": "fixture[0]",
         "--combine-variants-distance": "fixture[0]",
-        "--comparison": "fixture[0]",
+        "--comparison": "fixture[2]",
         "--create-output-bam-index": "true",
         "--create-output-bam-md5": "true",
         "--create-output-variant-md5": "true",
@@ -1493,12 +1527,14 @@
         "--seconds-between-progress-updates": "fixture[0]",
         "--selectExps": "fixture[0]",
         "--selectNames": "fixture[0]",
+        "--sequence-dictionary": "fixture[0]",
         "--sites-only-vcf-output": "true",
         "--strat-intervals": "fixture[0]",
         "--stratification-module": "fixture[2]",
         "--threshold": "fixture[0]",
         "--tmp-dir": "fixture[0]",
-        "--use-jdk-deflater": "true"
+        "--use-jdk-deflater": "false",
+        "--variant-output-filtering": "fixture[1]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -1507,7 +1543,7 @@
         "--cloud-index-prefetch-buffer=-1",
         "--cloud-prefetch-buffer=40",
         "--combine-variants-distance=0",
-        "--comparison=/work/fixtures/afqc_1kg.vcf",
+        "--comparison=null",
         "--create-output-bam-index=true",
         "--create-output-bam-md5=true",
         "--create-output-variant-md5=true",
@@ -1545,12 +1581,14 @@
         "--seconds-between-progress-updates=10.0",
         "--selectExps=QD > 5.0",
         "--selectNames=hq",
+        "--sequence-dictionary=<unset>",
         "--sites-only-vcf-output=true",
         "--strat-intervals=null",
         "--stratification-module=IntervalStratification",
         "--threshold=0.05",
         "--tmp-dir=/work/tmp",
-        "--use-jdk-deflater=true"
+        "--use-jdk-deflater=false",
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -1600,12 +1638,14 @@
         "--seconds-between-progress-updates": "fixture[0]",
         "--selectExps": "fixture[0]",
         "--selectNames": "fixture[0]",
+        "--sequence-dictionary": "fixture[0]",
         "--sites-only-vcf-output": "true",
-        "--strat-intervals": "fixture[0]",
+        "--strat-intervals": "fixture[1]",
         "--stratification-module": "fixture[1]",
         "--threshold": "fixture[0]",
         "--tmp-dir": "fixture[0]",
-        "--use-jdk-deflater": "false"
+        "--use-jdk-deflater": "true",
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -1652,12 +1692,14 @@
         "--seconds-between-progress-updates=10.0",
         "--selectExps=QD > 5.0",
         "--selectNames=hq",
+        "--sequence-dictionary=<unset>",
         "--sites-only-vcf-output=true",
-        "--strat-intervals=null",
+        "--strat-intervals=/work/fixtures/ve_strat.bed",
         "--stratification-module=Sample",
         "--threshold=0.05",
         "--tmp-dir=/work/tmp",
-        "--use-jdk-deflater=false"
+        "--use-jdk-deflater=true",
+        "--variant-output-filtering=OVERLAPS"
       ]
     },
     {
@@ -1707,12 +1749,14 @@
         "--seconds-between-progress-updates": "fixture[0]",
         "--selectExps": "fixture[0]",
         "--selectNames": "fixture[0]",
+        "--sequence-dictionary": "fixture[0]",
         "--sites-only-vcf-output": "true",
         "--strat-intervals": "fixture[0]",
         "--stratification-module": "fixture[1]",
         "--threshold": "fixture[0]",
         "--tmp-dir": "fixture[0]",
-        "--use-jdk-deflater": "true"
+        "--use-jdk-deflater": "true",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -1759,12 +1803,14 @@
         "--seconds-between-progress-updates=10.0",
         "--selectExps=QD > 5.0",
         "--selectNames=hq",
+        "--sequence-dictionary=<unset>",
         "--sites-only-vcf-output=true",
         "--strat-intervals=null",
         "--stratification-module=Sample",
         "--threshold=0.05",
         "--tmp-dir=/work/tmp",
-        "--use-jdk-deflater=true"
+        "--use-jdk-deflater=true",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -1814,12 +1860,14 @@
         "--seconds-between-progress-updates": "fixture[0]",
         "--selectExps": "fixture[0]",
         "--selectNames": "fixture[0]",
-        "--sites-only-vcf-output": "false",
+        "--sequence-dictionary": "fixture[1]",
+        "--sites-only-vcf-output": "true",
         "--strat-intervals": "fixture[0]",
         "--stratification-module": "fixture[1]",
         "--threshold": "fixture[0]",
         "--tmp-dir": "fixture[0]",
-        "--use-jdk-deflater": "true"
+        "--use-jdk-deflater": "true",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -1866,12 +1914,14 @@
         "--seconds-between-progress-updates=10.0",
         "--selectExps=QD > 5.0",
         "--selectNames=hq",
-        "--sites-only-vcf-output=false",
+        "--sequence-dictionary=/work/fixtures/cgv_ref.dict",
+        "--sites-only-vcf-output=true",
         "--strat-intervals=null",
         "--stratification-module=Sample",
         "--threshold=0.05",
         "--tmp-dir=/work/tmp",
-        "--use-jdk-deflater=true"
+        "--use-jdk-deflater=true",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -1921,12 +1971,14 @@
         "--seconds-between-progress-updates": "fixture[0]",
         "--selectExps": "fixture[0]",
         "--selectNames": "fixture[0]",
+        "--sequence-dictionary": "fixture[0]",
         "--sites-only-vcf-output": "true",
         "--strat-intervals": "fixture[0]",
         "--stratification-module": "fixture[2]",
         "--threshold": "fixture[0]",
         "--tmp-dir": "fixture[0]",
-        "--use-jdk-deflater": "true"
+        "--use-jdk-deflater": "true",
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -1973,12 +2025,14 @@
         "--seconds-between-progress-updates=10.0",
         "--selectExps=QD > 5.0",
         "--selectNames=hq",
+        "--sequence-dictionary=<unset>",
         "--sites-only-vcf-output=true",
         "--strat-intervals=null",
         "--stratification-module=IntervalStratification",
         "--threshold=0.05",
         "--tmp-dir=/work/tmp",
-        "--use-jdk-deflater=true"
+        "--use-jdk-deflater=true",
+        "--variant-output-filtering=OVERLAPS"
       ]
     },
     {
@@ -2028,12 +2082,14 @@
         "--seconds-between-progress-updates": "fixture[0]",
         "--selectExps": "fixture[0]",
         "--selectNames": "fixture[0]",
+        "--sequence-dictionary": "fixture[0]",
         "--sites-only-vcf-output": "true",
         "--strat-intervals": "fixture[0]",
         "--stratification-module": "fixture[2]",
         "--threshold": "fixture[0]",
         "--tmp-dir": "fixture[0]",
-        "--use-jdk-deflater": "true"
+        "--use-jdk-deflater": "false",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -2080,12 +2136,14 @@
         "--seconds-between-progress-updates=10.0",
         "--selectExps=QD > 5.0",
         "--selectNames=hq",
+        "--sequence-dictionary=<unset>",
         "--sites-only-vcf-output=true",
         "--strat-intervals=null",
         "--stratification-module=IntervalStratification",
         "--threshold=0.05",
         "--tmp-dir=/work/tmp",
-        "--use-jdk-deflater=true"
+        "--use-jdk-deflater=false",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -2135,12 +2193,14 @@
         "--seconds-between-progress-updates": "fixture[0]",
         "--selectExps": "fixture[0]",
         "--selectNames": "fixture[0]",
+        "--sequence-dictionary": "fixture[0]",
         "--sites-only-vcf-output": "true",
         "--strat-intervals": "fixture[0]",
         "--stratification-module": "fixture[0]",
         "--threshold": "fixture[0]",
         "--tmp-dir": "fixture[0]",
-        "--use-jdk-deflater": "true"
+        "--use-jdk-deflater": "true",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -2187,12 +2247,14 @@
         "--seconds-between-progress-updates=10.0",
         "--selectExps=QD > 5.0",
         "--selectNames=hq",
+        "--sequence-dictionary=<unset>",
         "--sites-only-vcf-output=true",
         "--strat-intervals=null",
         "--stratification-module=null",
         "--threshold=0.05",
         "--tmp-dir=/work/tmp",
-        "--use-jdk-deflater=true"
+        "--use-jdk-deflater=true",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -2242,12 +2304,14 @@
         "--seconds-between-progress-updates": "fixture[0]",
         "--selectExps": "fixture[0]",
         "--selectNames": "fixture[0]",
+        "--sequence-dictionary": "fixture[0]",
         "--sites-only-vcf-output": "true",
         "--strat-intervals": "fixture[0]",
         "--stratification-module": "fixture[1]",
         "--threshold": "fixture[0]",
         "--tmp-dir": "fixture[0]",
-        "--use-jdk-deflater": "true"
+        "--use-jdk-deflater": "true",
+        "--variant-output-filtering": "fixture[1]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -2294,12 +2358,14 @@
         "--seconds-between-progress-updates=10.0",
         "--selectExps=QD > 5.0",
         "--selectNames=hq",
+        "--sequence-dictionary=<unset>",
         "--sites-only-vcf-output=true",
         "--strat-intervals=null",
         "--stratification-module=Sample",
         "--threshold=0.05",
         "--tmp-dir=/work/tmp",
-        "--use-jdk-deflater=true"
+        "--use-jdk-deflater=true",
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -2349,12 +2415,14 @@
         "--seconds-between-progress-updates": "fixture[0]",
         "--selectExps": "fixture[0]",
         "--selectNames": "fixture[1]",
-        "--sites-only-vcf-output": "true",
-        "--strat-intervals": "fixture[1]",
+        "--sequence-dictionary": "fixture[0]",
+        "--sites-only-vcf-output": "false",
+        "--strat-intervals": "fixture[0]",
         "--stratification-module": "fixture[0]",
         "--threshold": "fixture[0]",
         "--tmp-dir": "fixture[0]",
-        "--use-jdk-deflater": "true"
+        "--use-jdk-deflater": "true",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -2401,12 +2469,14 @@
         "--seconds-between-progress-updates=10.0",
         "--selectExps=QD > 5.0",
         "--selectNames=lowdp",
-        "--sites-only-vcf-output=true",
-        "--strat-intervals=/work/fixtures/ve_strat.bed",
+        "--sequence-dictionary=<unset>",
+        "--sites-only-vcf-output=false",
+        "--strat-intervals=null",
         "--stratification-module=null",
         "--threshold=0.05",
         "--tmp-dir=/work/tmp",
-        "--use-jdk-deflater=true"
+        "--use-jdk-deflater=true",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -2456,12 +2526,14 @@
         "--seconds-between-progress-updates": "fixture[0]",
         "--selectExps": "fixture[0]",
         "--selectNames": "fixture[0]",
+        "--sequence-dictionary": "fixture[0]",
         "--sites-only-vcf-output": "true",
         "--strat-intervals": "fixture[0]",
         "--stratification-module": "fixture[0]",
         "--threshold": "fixture[0]",
         "--tmp-dir": "fixture[0]",
-        "--use-jdk-deflater": "true"
+        "--use-jdk-deflater": "true",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -2508,12 +2580,14 @@
         "--seconds-between-progress-updates=10.0",
         "--selectExps=QD > 5.0",
         "--selectNames=hq",
+        "--sequence-dictionary=<unset>",
         "--sites-only-vcf-output=true",
         "--strat-intervals=null",
         "--stratification-module=null",
         "--threshold=0.05",
         "--tmp-dir=/work/tmp",
-        "--use-jdk-deflater=true"
+        "--use-jdk-deflater=true",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -2563,12 +2637,14 @@
         "--seconds-between-progress-updates": "fixture[0]",
         "--selectExps": "fixture[0]",
         "--selectNames": "fixture[0]",
+        "--sequence-dictionary": "fixture[0]",
         "--sites-only-vcf-output": "true",
         "--strat-intervals": "fixture[0]",
         "--stratification-module": "fixture[2]",
         "--threshold": "fixture[0]",
         "--tmp-dir": "fixture[0]",
-        "--use-jdk-deflater": "true"
+        "--use-jdk-deflater": "true",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -2615,12 +2691,14 @@
         "--seconds-between-progress-updates=10.0",
         "--selectExps=QD > 5.0",
         "--selectNames=hq",
+        "--sequence-dictionary=<unset>",
         "--sites-only-vcf-output=true",
         "--strat-intervals=null",
         "--stratification-module=IntervalStratification",
         "--threshold=0.05",
         "--tmp-dir=/work/tmp",
-        "--use-jdk-deflater=true"
+        "--use-jdk-deflater=true",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -2670,12 +2748,14 @@
         "--seconds-between-progress-updates": "fixture[0]",
         "--selectExps": "fixture[0]",
         "--selectNames": "fixture[0]",
+        "--sequence-dictionary": "fixture[0]",
         "--sites-only-vcf-output": "true",
         "--strat-intervals": "fixture[0]",
         "--stratification-module": "fixture[0]",
         "--threshold": "fixture[0]",
         "--tmp-dir": "fixture[0]",
-        "--use-jdk-deflater": "true"
+        "--use-jdk-deflater": "true",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -2722,12 +2802,14 @@
         "--seconds-between-progress-updates=10.0",
         "--selectExps=QD > 5.0",
         "--selectNames=hq",
+        "--sequence-dictionary=<unset>",
         "--sites-only-vcf-output=true",
         "--strat-intervals=null",
         "--stratification-module=null",
         "--threshold=0.05",
         "--tmp-dir=/work/tmp",
-        "--use-jdk-deflater=true"
+        "--use-jdk-deflater=true",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -2777,12 +2859,14 @@
         "--seconds-between-progress-updates": "fixture[0]",
         "--selectExps": "fixture[0]",
         "--selectNames": "fixture[0]",
+        "--sequence-dictionary": "fixture[0]",
         "--sites-only-vcf-output": "true",
         "--strat-intervals": "fixture[0]",
         "--stratification-module": "fixture[0]",
         "--threshold": "fixture[0]",
         "--tmp-dir": "fixture[0]",
-        "--use-jdk-deflater": "true"
+        "--use-jdk-deflater": "true",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -2829,12 +2913,14 @@
         "--seconds-between-progress-updates=10.0",
         "--selectExps=QD > 5.0",
         "--selectNames=hq",
+        "--sequence-dictionary=<unset>",
         "--sites-only-vcf-output=true",
         "--strat-intervals=null",
         "--stratification-module=null",
         "--threshold=0.05",
         "--tmp-dir=/work/tmp",
-        "--use-jdk-deflater=true"
+        "--use-jdk-deflater=true",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -2846,7 +2932,7 @@
         "--cloud-index-prefetch-buffer": "fixture[0]",
         "--cloud-prefetch-buffer": "fixture[0]",
         "--combine-variants-distance": "fixture[0]",
-        "--comparison": "fixture[0]",
+        "--comparison": "fixture[1]",
         "--create-output-bam-index": "true",
         "--create-output-bam-md5": "true",
         "--create-output-variant-md5": "true",
@@ -2884,12 +2970,14 @@
         "--seconds-between-progress-updates": "fixture[0]",
         "--selectExps": "fixture[0]",
         "--selectNames": "fixture[0]",
+        "--sequence-dictionary": "fixture[0]",
         "--sites-only-vcf-output": "true",
         "--strat-intervals": "fixture[0]",
         "--stratification-module": "fixture[0]",
         "--threshold": "fixture[0]",
         "--tmp-dir": "fixture[0]",
-        "--use-jdk-deflater": "true"
+        "--use-jdk-deflater": "true",
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -2898,7 +2986,7 @@
         "--cloud-index-prefetch-buffer=-1",
         "--cloud-prefetch-buffer=40",
         "--combine-variants-distance=0",
-        "--comparison=/work/fixtures/afqc_1kg.vcf",
+        "--comparison=/work/fixtures/afqc_1kg2.vcf",
         "--create-output-bam-index=true",
         "--create-output-bam-md5=true",
         "--create-output-variant-md5=true",
@@ -2936,12 +3024,14 @@
         "--seconds-between-progress-updates=10.0",
         "--selectExps=QD > 5.0",
         "--selectNames=hq",
+        "--sequence-dictionary=<unset>",
         "--sites-only-vcf-output=true",
         "--strat-intervals=null",
         "--stratification-module=null",
         "--threshold=0.05",
         "--tmp-dir=/work/tmp",
-        "--use-jdk-deflater=true"
+        "--use-jdk-deflater=true",
+        "--variant-output-filtering=OVERLAPS"
       ]
     },
     {
@@ -2991,12 +3081,14 @@
         "--seconds-between-progress-updates": "fixture[0]",
         "--selectExps": "fixture[0]",
         "--selectNames": "fixture[0]",
+        "--sequence-dictionary": "fixture[0]",
         "--sites-only-vcf-output": "true",
         "--strat-intervals": "fixture[0]",
         "--stratification-module": "fixture[0]",
         "--threshold": "fixture[0]",
         "--tmp-dir": "fixture[0]",
-        "--use-jdk-deflater": "true"
+        "--use-jdk-deflater": "true",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -3043,12 +3135,14 @@
         "--seconds-between-progress-updates=10.0",
         "--selectExps=QD > 5.0",
         "--selectNames=hq",
+        "--sequence-dictionary=<unset>",
         "--sites-only-vcf-output=true",
         "--strat-intervals=null",
         "--stratification-module=null",
         "--threshold=0.05",
         "--tmp-dir=/work/tmp",
-        "--use-jdk-deflater=true"
+        "--use-jdk-deflater=true",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -3079,7 +3173,7 @@
         "--interval-merging-rule": "ALL",
         "--interval-padding": "fixture[0]",
         "--interval-set-rule": "UNION",
-        "--intervals": "fixture[0]",
+        "--intervals": "fixture[1]",
         "--keep-ac0": "true",
         "--known-cnvs": "fixture[0]",
         "--knownNames": "fixture[0]",
@@ -3098,12 +3192,14 @@
         "--seconds-between-progress-updates": "fixture[0]",
         "--selectExps": "fixture[0]",
         "--selectNames": "fixture[0]",
+        "--sequence-dictionary": "fixture[0]",
         "--sites-only-vcf-output": "true",
         "--strat-intervals": "fixture[0]",
         "--stratification-module": "fixture[0]",
         "--threshold": "fixture[0]",
         "--tmp-dir": "fixture[0]",
-        "--use-jdk-deflater": "true"
+        "--use-jdk-deflater": "true",
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -3131,7 +3227,7 @@
         "--interval-merging-rule=ALL",
         "--interval-padding=0",
         "--interval-set-rule=UNION",
-        "--intervals=null",
+        "--intervals=chr1:395-445",
         "--keep-ac0=true",
         "--known-cnvs=null",
         "--knownNames=null",
@@ -3150,12 +3246,14 @@
         "--seconds-between-progress-updates=10.0",
         "--selectExps=QD > 5.0",
         "--selectNames=hq",
+        "--sequence-dictionary=<unset>",
         "--sites-only-vcf-output=true",
         "--strat-intervals=null",
         "--stratification-module=null",
         "--threshold=0.05",
         "--tmp-dir=/work/tmp",
-        "--use-jdk-deflater=true"
+        "--use-jdk-deflater=true",
+        "--variant-output-filtering=OVERLAPS"
       ]
     },
     {
@@ -3205,12 +3303,14 @@
         "--seconds-between-progress-updates": "fixture[0]",
         "--selectExps": "fixture[0]",
         "--selectNames": "fixture[0]",
+        "--sequence-dictionary": "fixture[0]",
         "--sites-only-vcf-output": "true",
         "--strat-intervals": "fixture[0]",
         "--stratification-module": "fixture[0]",
         "--threshold": "fixture[0]",
         "--tmp-dir": "fixture[0]",
-        "--use-jdk-deflater": "true"
+        "--use-jdk-deflater": "true",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -3257,12 +3357,14 @@
         "--seconds-between-progress-updates=10.0",
         "--selectExps=QD > 5.0",
         "--selectNames=hq",
+        "--sequence-dictionary=<unset>",
         "--sites-only-vcf-output=true",
         "--strat-intervals=null",
         "--stratification-module=null",
         "--threshold=0.05",
         "--tmp-dir=/work/tmp",
-        "--use-jdk-deflater=true"
+        "--use-jdk-deflater=true",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -3312,12 +3414,14 @@
         "--seconds-between-progress-updates": "fixture[0]",
         "--selectExps": "fixture[0]",
         "--selectNames": "fixture[0]",
+        "--sequence-dictionary": "fixture[0]",
         "--sites-only-vcf-output": "true",
         "--strat-intervals": "fixture[0]",
         "--stratification-module": "fixture[0]",
         "--threshold": "fixture[0]",
         "--tmp-dir": "fixture[0]",
-        "--use-jdk-deflater": "true"
+        "--use-jdk-deflater": "true",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -3364,12 +3468,14 @@
         "--seconds-between-progress-updates=10.0",
         "--selectExps=QD > 5.0",
         "--selectNames=hq",
+        "--sequence-dictionary=<unset>",
         "--sites-only-vcf-output=true",
         "--strat-intervals=null",
         "--stratification-module=null",
         "--threshold=0.05",
         "--tmp-dir=/work/tmp",
-        "--use-jdk-deflater=true"
+        "--use-jdk-deflater=true",
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -3400,7 +3506,7 @@
         "--interval-merging-rule": "ALL",
         "--interval-padding": "fixture[0]",
         "--interval-set-rule": "UNION",
-        "--intervals": "fixture[0]",
+        "--intervals": "fixture[1]",
         "--keep-ac0": "true",
         "--known-cnvs": "fixture[0]",
         "--knownNames": "fixture[0]",
@@ -3419,12 +3525,14 @@
         "--seconds-between-progress-updates": "fixture[0]",
         "--selectExps": "fixture[1]",
         "--selectNames": "fixture[0]",
+        "--sequence-dictionary": "fixture[0]",
         "--sites-only-vcf-output": "true",
         "--strat-intervals": "fixture[0]",
         "--stratification-module": "fixture[0]",
-        "--threshold": "fixture[1]",
-        "--tmp-dir": "fixture[0]",
-        "--use-jdk-deflater": "true"
+        "--threshold": "fixture[0]",
+        "--tmp-dir": "fixture[1]",
+        "--use-jdk-deflater": "true",
+        "--variant-output-filtering": "fixture[1]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -3452,7 +3560,7 @@
         "--interval-merging-rule=ALL",
         "--interval-padding=0",
         "--interval-set-rule=UNION",
-        "--intervals=null",
+        "--intervals=chr1:395-445",
         "--keep-ac0=true",
         "--known-cnvs=null",
         "--knownNames=null",
@@ -3471,12 +3579,14 @@
         "--seconds-between-progress-updates=10.0",
         "--selectExps=DP < 30",
         "--selectNames=hq",
+        "--sequence-dictionary=<unset>",
         "--sites-only-vcf-output=true",
         "--strat-intervals=null",
         "--stratification-module=null",
-        "--threshold=0.99",
-        "--tmp-dir=/work/tmp",
-        "--use-jdk-deflater=true"
+        "--threshold=0.05",
+        "--tmp-dir=/work/tmp2",
+        "--use-jdk-deflater=true",
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -3526,12 +3636,14 @@
         "--seconds-between-progress-updates": "fixture[0]",
         "--selectExps": "fixture[0]",
         "--selectNames": "fixture[0]",
+        "--sequence-dictionary": "fixture[0]",
         "--sites-only-vcf-output": "true",
         "--strat-intervals": "fixture[0]",
         "--stratification-module": "fixture[0]",
-        "--threshold": "fixture[0]",
-        "--tmp-dir": "fixture[1]",
-        "--use-jdk-deflater": "true"
+        "--threshold": "fixture[1]",
+        "--tmp-dir": "fixture[0]",
+        "--use-jdk-deflater": "true",
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -3578,12 +3690,14 @@
         "--seconds-between-progress-updates=10.0",
         "--selectExps=QD > 5.0",
         "--selectNames=hq",
+        "--sequence-dictionary=<unset>",
         "--sites-only-vcf-output=true",
         "--strat-intervals=null",
         "--stratification-module=null",
-        "--threshold=0.05",
-        "--tmp-dir=/work/tmp2",
-        "--use-jdk-deflater=true"
+        "--threshold=0.99",
+        "--tmp-dir=/work/tmp",
+        "--use-jdk-deflater=true",
+        "--variant-output-filtering=<unset>"
       ]
     }
   ]
