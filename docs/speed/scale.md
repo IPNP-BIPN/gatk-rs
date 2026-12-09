@@ -14,7 +14,8 @@ requests and written as BAM. That gives 17.7 M reads (about 41x on chr20), 923 M
 Broad's GRCh38 chr20, and chr20 of dbSNP 138, Mills, known indels, HapMap 3.3, Omni 2.5, 1000G
 phase 1, af-only gnomAD and the 1000G panel of normals. Each file is the output of a stated
 command in a stated image (samtools 1.24, bcftools 1.24, both by digest), and is pinned by its
-sha256. CI derives the data again and refuses to run if any hash differs.
+sha256. CI derives the data again and refuses to run if any hash differs. The CRAM is written on
+one thread: samtools' multi-threaded CRAM 3.1 output gave a different sha256 on every CI run.
 
 **Chain.** MarkDuplicatesSpark, BaseRecalibrator, ApplyBQSR, HaplotypeCaller `-ERC GVCF`,
 GenotypeGVCFs, VariantRecalibrator (SNP), ApplyVQSR, SelectVariants, VariantFiltration, Mutect2

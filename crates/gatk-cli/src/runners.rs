@@ -91,7 +91,12 @@ pub fn index_feature_file(parser: &Parser) -> Outcome {
             path: input.clone(),
         })
     })?;
-    let text = decode(&bytes, &input).map_err(refused)?;
+    // A BCF's records are read by its own codec below, and its bytes are no text.
+    let text = if crate::bcf::is_bcf(&input) {
+        String::new()
+    } else {
+        decode(&bytes, &input).map_err(refused)?
+    };
     let name = output
         .clone()
         .unwrap_or_else(|| index_feature_file::default_output(&input));
@@ -116,6 +121,13 @@ pub fn index_feature_file(parser: &Parser) -> Outcome {
             );
             index_feature_file::build_tabix(&bytes, &source, &input, level).map_err(refused)?
         }
+        _ if crate::bcf::is_bcf(&input) => index_feature_file::build_from(
+            &crate::bcf::features(&input, &bytes)?,
+            bytes.len() as i64,
+            &source,
+            &input,
+        )
+        .map_err(refused)?,
         _ => index_feature_file::build(&text, &source, &input).map_err(refused)?,
     };
     // `index.write(indexPath)`, whose `IOException` becomes this user error.
@@ -1635,7 +1647,12 @@ fn open_feature_input(input: &str) -> Result<(gatk_tools::feature_codec::Codec, 
     })?;
     // A block compressed feature file is read through its own decompression, and its index is a
     // `.tbi` rather than a `.idx`; neither changes what the traversal counts.
-    let text = if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
+    if !crate::bcf::is_bcf(&input) {
+        crate::bcf::note_vcf(&input);
+    }
+    let text = if crate::bcf::is_bcf(&input) {
+        crate::bcf::read_as_text(&input)?
+    } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
         gatk_engine::bgzf::decompress_all(&bytes)
             .ok()
             .and_then(|bytes| String::from_utf8(bytes).ok())
@@ -1674,6 +1691,11 @@ fn variant_walker_startup_streamed(
             None,
         ));
     }
+    // A BCF's records are decoded whole by its own codec, never read as lines.
+    if crate::bcf::is_bcf(&input) {
+        return Ok((variant_walker_startup_over(parser, input)?, None));
+    }
+    crate::bcf::note_vcf(&input);
     let (codec, mut reader) = open_feature_stream(&input)?;
     let (header, lines) = reader
         .read_header()
@@ -2468,6 +2490,24 @@ impl OnTheFlyIndex {
     }
 }
 
+/// [`on_the_fly_index`] over features already placed: each at the stream position before it, and
+/// the stream's position at `close()` as `end`, which is how a BCF output is indexed.
+pub(crate) fn tribble_on_the_fly(
+    features: &[(htsjdk_tribble::index_write::Feature, i64)],
+    end: i64,
+    dictionary: &[(String, i32)],
+    path: &str,
+    size: i64,
+    timestamp: i64,
+) -> Vec<u8> {
+    let mut index = OnTheFlyIndex::new();
+    for (feature, at) in features {
+        index.creator.add_feature(feature, *at);
+    }
+    index.at = end;
+    index.finish(dictionary, path, size, timestamp)
+}
+
 /// One input VCF, read as far as the gather looks at it.
 ///
 /// The gather compares dictionaries, sample lists and record positions, and copies lines: nothing
@@ -2486,7 +2526,12 @@ fn gather_shard(
             format!("{name} is not a block compressed file"),
         )
     };
-    let (text, compressed) = if leading {
+    let (text, compressed) = if crate::bcf::is_bcf(name) {
+        // A BCF is decoded whole, never read as text a block at a time.
+        let bytes = std::fs::read(name).map_err(|_| unreadable())?;
+        let compressed = gatk_tools::read_walker_refusal::is_block_compressed(&bytes);
+        (crate::bcf::read_as_text(name)?, compressed)
+    } else if leading {
         let file = std::fs::File::open(name).map_err(|_| unreadable())?;
         let mut reader = gatk_engine::bgzf::Reader::new(std::io::BufReader::new(file));
         let mut text = Vec::new();
@@ -2807,7 +2852,11 @@ pub fn gather_vcfs_cloud(parser: &Parser) -> Outcome {
             std::fs::read(input)
                 .ok()
                 .map(|bytes| {
-                    let text = if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
+                    let text = if crate::bcf::is_bcf(input) {
+                        crate::bcf::read_as_text(input)
+                            .map(String::into_bytes)
+                            .unwrap_or_default()
+                    } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
                         gatk_engine::bgzf::decompress_all(&bytes).unwrap_or_default()
                     } else {
                         bytes
@@ -4124,6 +4173,10 @@ fn feature_text(path: &str) -> Result<String, Thrown> {
             .message(),
         )
     })?;
+    if crate::bcf::is_bcf(path) {
+        return crate::bcf::read_as_text(path);
+    }
+    crate::bcf::note_vcf(path);
     if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
         gatk_engine::bgzf::decompress_all(&bytes)
             .ok()
@@ -6324,7 +6377,9 @@ pub fn concordance(parser: &Parser) -> Outcome {
                 .message(),
             )
         })?;
-        let text = if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
+        let text = if crate::bcf::is_bcf(path) {
+            crate::bcf::read_as_text(path)?
+        } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
             gatk_engine::bgzf::decompress_all(&bytes)
                 .ok()
                 .and_then(|bytes| String::from_utf8(bytes).ok())
@@ -6919,7 +6974,9 @@ pub fn calculate_genotype_posteriors(parser: &Parser) -> Outcome {
                 index_feature_file::Refusal::CouldNotReadInputFile { path: path.clone() }.message(),
             )
         })?;
-        let support_text = if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
+        let support_text = if crate::bcf::is_bcf(&path) {
+            crate::bcf::read_as_text(&path)?
+        } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
             gatk_engine::bgzf::decompress_all(&bytes)
                 .ok()
                 .and_then(|bytes| String::from_utf8(bytes).ok())
@@ -11821,7 +11878,12 @@ fn feature_variants(
             .message(),
         )
     })?;
-    let text = if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
+    if !crate::bcf::is_bcf(path) {
+        crate::bcf::note_vcf(path);
+    }
+    let text = if crate::bcf::is_bcf(path) {
+        crate::bcf::read_as_text(path)?
+    } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
         gatk_engine::bgzf::decompress_all(&bytes)
             .ok()
             .and_then(|bytes| String::from_utf8(bytes).ok())
@@ -19414,21 +19476,43 @@ pub fn select_variants(parser: &Parser) -> Outcome {
     // `--variant-output-filtering` wraps the writer here as it does on the other two tools that
     // write a VCF: the traversal reached the record and the writer decides whether it lands.
     let keep = variant_output_filter(parser, intervals.as_deref())?;
+    // A BCF is written from records, whose INFO is in the order of the maps the tool built them in.
+    let to_bcf = crate::bcf::is_bcf(&output);
+    type Written = (
+        htsjdk_vcf::variant::VariantContext,
+        Option<(
+            htsjdk_vcf::variant::VariantContext,
+            htsjdk_vcf::bcf2::writer::Origin,
+        )>,
+    );
     let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&header);
-    let mut writer = VariantStreamWriter::create(parser, &output, &header.write(), driving)?;
-    let mut emit = |mut vc: htsjdk_vcf::variant::VariantContext| -> Result<(), Thrown> {
+    // A BCF is encoded from the whole text at the end, so nothing streams to it.
+    let mut writer = (!to_bcf)
+        .then(|| VariantStreamWriter::create(parser, &output, &header.write(), driving.clone()))
+        .transpose()?;
+    let mut to_encode: Vec<htsjdk_vcf::variant::VariantContext> = Vec::new();
+    let mut emit = |(mut vc, rebuilt): Written| -> Result<(), Thrown> {
         if !keep(&vc) {
             return Ok(());
         }
         if sites_only {
             vc.genotypes.clear();
         }
+        let Some(writer) = writer.as_mut() else {
+            if let Some((mut rebuilt, read_by)) = rebuilt {
+                if sites_only {
+                    rebuilt.genotypes.clear();
+                }
+                crate::bcf::keep_rebuilt(&header, rebuilt, read_by, &vc);
+            }
+            to_encode.push(vc);
+            return Ok(());
+        };
         writer.write(&encoder, &vc)
     };
 
-    let mut pending: gatk_tools::select_variants::PendingWriter<
-        htsjdk_vcf::variant::VariantContext,
-    > = gatk_tools::select_variants::PendingWriter::new();
+    let mut pending: gatk_tools::select_variants::PendingWriter<Written> =
+        gatk_tools::select_variants::PendingWriter::new();
     let mut select = |original: &htsjdk_vcf::variant::VariantContext| -> Result<(), Thrown> {
         // The genotype text the record was READ with, taken before anything decodes it: the first
         // accessor drops it, and this port has to decode to decide what to keep.
@@ -19470,6 +19554,8 @@ pub fn select_variants(parser: &Parser) -> Outcome {
             return Ok(());
         }
 
+        // Only a BCF asks whether the subset changed the record, so only a BCF keeps the one read.
+        let read = to_bcf.then(|| bridged.record.clone());
         let subset =
             gatk_tools::select_variants::into_subset(bridged.record, &selection, &subset_arguments)
                 .map_err(|error| Thrown {
@@ -19494,9 +19580,13 @@ pub fn select_variants(parser: &Parser) -> Outcome {
             return Ok(());
         }
 
+        let subset_happened = read.is_some_and(|read| read != subset);
         let mut record = subset;
+        let mut no_called = false;
         if output_arguments.set_filtered_genotypes_to_no_call {
+            let before = to_bcf.then(|| record.clone());
             gatk_tools::select_variants::set_filtered_genotypes_to_no_call(&mut record);
+            no_called = before.is_some_and(|before| before != record);
         }
         gatk_tools::select_variants::drop_annotations(&mut record, &output_arguments);
         // The file's own record is built HERE and carried through the queue: the queue reorders,
@@ -19515,7 +19605,27 @@ pub fn select_variants(parser: &Parser) -> Outcome {
                 );
             }
         }
-        pending.add(record, vc);
+        // A record no builder touched is the one that was read; any builder copies its map.
+        let rebuilt = (to_bcf
+            && (subset_happened
+                || output_arguments.set_filtered_genotypes_to_no_call
+                || !output_arguments.info_annotations_to_drop.is_empty()
+                || !output_arguments.genotype_annotations_to_drop.is_empty()))
+        .then(|| {
+            let source = crate::bcf::source_of(&file.header, original);
+            let rebuilt = select_variants_rebuilt(
+                &header,
+                &source,
+                &vc,
+                subset_happened,
+                no_called,
+                &subset_arguments,
+                &output_arguments,
+            );
+            rebuilt.map(|rebuilt| (rebuilt, source.1))
+        })
+        .flatten();
+        pending.add(record, (vc, rebuilt));
         Ok(())
     };
 
@@ -19548,8 +19658,133 @@ pub fn select_variants(parser: &Parser) -> Outcome {
     for (_, vc) in pending.drain() {
         emit(vc)?;
     }
-    writer.finish(parser)?;
+    match writer {
+        Some(writer) => writer.finish(parser)?,
+        // `BCF2Writer` refuses an undeclared key in its own words whatever `--lenient` says.
+        None => {
+            let text = write_vcf_strict_or_lenient(true, &header, &to_encode)?;
+            write_variant_output_indexed_by(parser, &output, &text, driving)?;
+        }
+    }
     Ok(None)
+}
+
+/// What `BCF2Writer` is handed for a record `SelectVariants` changed: its INFO map rebuilt as
+/// `apply` rebuilds it.
+///
+/// Every `new VariantContextBuilder(vc)` copies the map, presized for it. A subset builds two:
+/// `subContextFromSamples`' and the one `rmAttributes` drops the MLE tags from, which the `*_Orig`
+/// keys go into. `calculateChromosomeCounts(builder, false)` copies that for AN, AC and AF and
+/// hands the copy to `builder.attributes`, a third, which the depths go into. `trimAlleles` builds
+/// one more where it trims, `--set-filtered-gt-to-nocall` one on every record, and a recount into a
+/// `LinkedHashMap` where it no-calls a genotype; `dropAnnotations` builds one when anything is
+/// dropped. AF is `(double) AC / AN`, which the text keeps three decimals of.
+/// shortcut: a `*_Orig` key reordered to fewer alleles carries the text's value rather than
+/// `getReorderedAttributes`' list; upgrade if a row measures one.
+fn select_variants_rebuilt(
+    header: &htsjdk_vcf::header::VcfHeader,
+    source: &(
+        htsjdk_vcf::variant::VariantContext,
+        htsjdk_vcf::bcf2::writer::Origin,
+    ),
+    written: &htsjdk_vcf::variant::VariantContext,
+    subset_happened: bool,
+    no_called: bool,
+    arguments: &gatk_tools::select_variants::SubsetArguments,
+    output: &gatk_tools::select_variants::OutputArguments,
+) -> Option<htsjdk_vcf::variant::VariantContext> {
+    use crate::bcf::Step::{Copy, Linked, Put, Remove};
+    use htsjdk_vcf::variant::Value;
+    let mut steps = Vec::new();
+    if subset_happened {
+        // `subContextFromSamples`' builder, then the one `rmAttributes` works on.
+        steps.extend([Copy, Copy, Remove("MLEAC"), Remove("MLEAF")]);
+        if arguments.keep_original_chr_counts {
+            steps.extend([Put("AC_Orig"), Put("AF_Orig"), Put("AN_Orig")]);
+        }
+        steps.extend([
+            Copy,
+            Put("AN"),
+            Put("AC"),
+            Put("AF"),
+            Remove("AC"),
+            Remove("AF"),
+            Copy,
+        ]);
+        if arguments.keep_original_depth {
+            steps.push(Put("DP_Orig"));
+        }
+        steps.push(Put("DP"));
+        // `trimAlleles` builds a new record only where it trims.
+        let reference =
+            |record: &htsjdk_vcf::variant::VariantContext| record.alleles.first().cloned();
+        if !arguments.preserve_alleles
+            && (written.start != source.0.start || reference(written) != reference(&source.0))
+        {
+            steps.push(Copy);
+        }
+    }
+    if output.set_filtered_genotypes_to_no_call {
+        steps.push(Copy);
+        if no_called {
+            // `setFilteredGenotypeToNocall` recounts into a `LinkedHashMap` copy, with stale
+            // values removed, and hands it to `builder.attributes`.
+            steps.extend([Linked, Put("AN"), Put("AC"), Put("AF")]);
+            steps.extend([Remove("AN"), Remove("AC"), Remove("AF"), Copy]);
+        }
+    }
+    if !output.info_annotations_to_drop.is_empty()
+        || !output.genotype_annotations_to_drop.is_empty()
+    {
+        steps.push(Copy);
+        steps.extend(
+            output
+                .info_annotations_to_drop
+                .iter()
+                .map(|key| Remove(key.as_str())),
+        );
+    }
+    let text = |key: &str| {
+        written
+            .attributes
+            .iter()
+            .find(|(name, _)| name == key)
+            .and_then(|(_, value)| value.format())
+    };
+    let original = |key: &str| {
+        source
+            .0
+            .attributes
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.clone())
+    };
+    let same_alleles = source.0.alleles.len() == written.alleles.len();
+    crate::bcf::rebuilt(header, source, written, &steps, |key| match key {
+        "AF" if subset_happened || no_called => {
+            let number: f64 = text("AN")?.parse().ok()?;
+            let frequencies: Vec<Value> = text("AC")?
+                .split(',')
+                .map(|count| {
+                    let count: f64 = count.parse().ok()?;
+                    Some(Value::Double(if number == 0.0 {
+                        0.0
+                    } else {
+                        count / number
+                    }))
+                })
+                .collect::<Option<_>>()?;
+            Some(match <[Value; 1]>::try_from(frequencies) {
+                Ok([single]) => single,
+                Err(list) => Value::List(list),
+            })
+        }
+        "AC_Orig" if same_alleles => original("AC"),
+        "AF_Orig" if same_alleles => original("AF"),
+        "AN_Orig" => original("AN"),
+        "DP_Orig" => original("DP"),
+        _ => None,
+    })
 }
 
 /// `VCFHeader.setSequenceDictionary`: one contig line per sequence, the `AS`
@@ -20147,6 +20382,11 @@ pub(crate) fn write_variant_file(
     create_md5: bool,
     index_dictionary: Option<Vec<(String, i32)>>,
 ) -> Result<(), Thrown> {
+    if crate::bcf::is_bcf(output) {
+        let dictionary =
+            create_index.then(|| index_dictionary.unwrap_or_else(|| header_dictionary(text)));
+        return crate::bcf::write_text(output, text, dictionary.as_deref(), create_md5);
+    }
     let block_compressed = output.ends_with(".gz") || output.ends_with(".bgz");
     let bytes = if block_compressed {
         let (level, _) = output_compression(parser);
@@ -20341,37 +20581,39 @@ impl VariantStreamWriter {
         let create_index = flag(parser, "create-output-variant-index");
         let partial = PartialFile(format!("{output}.partial"));
         let mut tabix = None;
-        let sink = if number_or(parser, "max-variants-per-shard", 0) > 0 {
-            VariantSink::Text(String::new())
-        } else {
-            let file = std::fs::File::create(&partial.0).map_err(|error| {
-                Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
-            })?;
-            let file = std::io::BufWriter::new(file);
-            if output.ends_with(".gz") || output.ends_with(".bgz") {
-                let (level, deflater) = output_compression(parser);
-                let mut writer = htsjdk_bgzf::BgzfWriter::with_deflater(file, level, deflater);
-                if create_index
-                    && index_feature_file::codec_for(output)
-                        == Some(gatk_tools::feature_codec::Codec::Vcf)
-                {
-                    // A pointer per record drains the deflate queue, so the queue would only cost.
-                    writer = writer.parallel(false);
-                    tabix = Some(TabixStream {
-                        creator: htsjdk_tribble::tabix::TabixIndexCreator::new(
-                            htsjdk_tribble::tabix::TabixFormat::VCF,
-                        ),
-                        source: index_feature_file::Source::new(&java_absolute_path(output)),
-                        visited: std::collections::HashSet::new(),
-                        last: None,
-                        failed: false,
-                    });
-                }
-                VariantSink::Bgzf(Box::new(writer))
+        // A BCF is encoded from the whole text, as `write_variant_file` does it.
+        let sink =
+            if number_or(parser, "max-variants-per-shard", 0) > 0 || crate::bcf::is_bcf(output) {
+                VariantSink::Text(String::new())
             } else {
-                VariantSink::Plain(file)
-            }
-        };
+                let file = std::fs::File::create(&partial.0).map_err(|error| {
+                    Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
+                })?;
+                let file = std::io::BufWriter::new(file);
+                if output.ends_with(".gz") || output.ends_with(".bgz") {
+                    let (level, deflater) = output_compression(parser);
+                    let mut writer = htsjdk_bgzf::BgzfWriter::with_deflater(file, level, deflater);
+                    if create_index
+                        && index_feature_file::codec_for(output)
+                            == Some(gatk_tools::feature_codec::Codec::Vcf)
+                    {
+                        // A pointer per record drains the deflate queue, so the queue would only cost.
+                        writer = writer.parallel(false);
+                        tabix = Some(TabixStream {
+                            creator: htsjdk_tribble::tabix::TabixIndexCreator::new(
+                                htsjdk_tribble::tabix::TabixFormat::VCF,
+                            ),
+                            source: index_feature_file::Source::new(&java_absolute_path(output)),
+                            visited: std::collections::HashSet::new(),
+                            last: None,
+                            failed: false,
+                        });
+                    }
+                    VariantSink::Bgzf(Box::new(writer))
+                } else {
+                    VariantSink::Plain(file)
+                }
+            };
         let mut writer = VariantStreamWriter {
             output: output.to_string(),
             sink,
@@ -22707,7 +22949,9 @@ pub fn filter_variant_tranches(parser: &Parser) -> Outcome {
                 .message(),
             )
         })?;
-        let text = if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
+        let text = if crate::bcf::is_bcf(&path) {
+            crate::bcf::read_as_text(&path)?
+        } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
             let mut inflated = String::new();
             std::io::Read::read_to_string(
                 &mut flate2::read::MultiGzDecoder::new(bytes.as_slice()),
@@ -24058,7 +24302,9 @@ pub fn sv_concordance(parser: &Parser) -> Outcome {
                 .message(),
             )
         })?;
-        let text = if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
+        let text = if crate::bcf::is_bcf(path) {
+            crate::bcf::read_as_text(path)?
+        } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
             gatk_engine::bgzf::decompress_all(&bytes)
                 .ok()
                 .and_then(|bytes| String::from_utf8(bytes).ok())
@@ -26280,7 +26526,9 @@ pub fn reference_block_concordance(parser: &Parser) -> Outcome {
                 .message(),
             )
         })?;
-        let text = if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
+        let text = if crate::bcf::is_bcf(path) {
+            crate::bcf::read_as_text(path)?
+        } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
             gatk_engine::bgzf::decompress_all(&bytes)
                 .ok()
                 .and_then(|bytes| String::from_utf8(bytes).ok())
@@ -26628,7 +26876,9 @@ pub fn merge_mutect2_calls_with_mc3(parser: &Parser) -> Outcome {
                 .message(),
             )
         })?;
-        let text = if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
+        let text = if crate::bcf::is_bcf(path) {
+            crate::bcf::read_as_text(path)?
+        } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
             gatk_engine::bgzf::decompress_all(&bytes)
                 .ok()
                 .and_then(|bytes| String::from_utf8(bytes).ok())

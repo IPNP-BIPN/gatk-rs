@@ -55,11 +55,14 @@ jobs:
         with:
           pattern: scale-oracle-${{ inputs.arch }}-*
           path: /tmp/upstream
+          # One folder per step either way: unmerged, a single matching artifact lands without its
+          # own folder, and the loop below then found no step (run 48054355963).
+          merge-multiple: true
 
       - name: Place them where the steps read them
         run: |
           mkdir -p scale-results
-          for dir in /tmp/upstream/scale-oracle-*/*; do
+          for dir in /tmp/upstream/*; do
             [ -d "$dir" ] || continue
             step="${dir##*/}"
             mkdir -p "scale-results/$step"
