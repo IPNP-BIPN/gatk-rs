@@ -29,9 +29,9 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | AnalyzeCovariates | gatk-rs | oracle-backed | 15 suite | 0 suite | 11/11 (100.0%) | 2 | 1760 probes (+1), 0/7 diverge | 2 | 1 | none | tests, held-out, masks unmeasured |
 | AnalyzeSaturationMutagenesis | gatk-rs | oracle-backed | 30 suite | 0 suite | 21/21 (100.0%) | 2 | 3013 probes (+10), 0/13 diverge | 6 | 1 | none; limit [asm-rejected-reads](#asm-rejected-reads) | tests, held-out, masks unmeasured |
 | AnnotateIntervals | gatk-rs | oracle-backed | 8 suite | 0 suite | 19/19 (100.0%) | 2 | 2268 probes (+54), 0/11 diverge | 4 | 0 | none | tests, masks unmeasured |
-| AnnotateVcfWithBamDepth | gatk-rs | oracle-backed | 54 suite | 0 suite | 23/23 (100.0%) | 2 | 2535 probes (+5), 0/11 diverge | 6 | 0 | none | tests, masks unmeasured |
+| AnnotateVcfWithBamDepth | gatk-rs | oracle-backed | 54 suite | 0 suite | 23/23 (100.0%) | 2 | 2535 probes (+5), 0/11 diverge | 9 | 0 | none | tests, masks unmeasured |
 | AnnotateVcfWithExpectedAlleleFraction | gatk-rs | oracle-backed | 30 suite | 0 suite | 23/23 (100.0%) | 2 | 2436 probes (+2), 0/13 diverge | 4 | 2 | none | tests, held-out, masks unmeasured |
-| ApplyBQSR | gatk-rs | oracle-backed | 36306 suite | 0 suite | 21/21 (100.0%) | 2 | 3123 probes (+8), 0/12 diverge | 6 | 0 | none | tests, t=3, masks unmeasured |
+| ApplyBQSR | gatk-rs | oracle-backed | 36306 suite | 0 suite | 21/21 (100.0%) | 2 | 3123 probes (+8), 0/12 diverge | 9 | 0 | none | tests, t=3, masks unmeasured |
 | ApplyBQSRSpark | gatk-rs | oracle-backed | 8 | 3 | 20/20 (100.0%) | 2 | 3051 probes (+7), 0/12 diverge | 6 | 0 | none | tests, masks unmeasured |
 | ApplyVQSR | gatk-rs | oracle-backed | 395 suite | 0 suite | 25/25 (100.0%) | 2 | 2638 probes (+13), 0/17 diverge | 7 | 4 | none | tests, held-out, t=3, masks unmeasured |
 | BQSRPipelineSpark | gatk-rs | oracle-backed | 8 | 3 | 23/23 (100.0%) | 2 | 4150 probes (+0), 0/14 diverge | 8 | 0 | none | tests, masks unmeasured |
@@ -52,7 +52,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | CalculateContamination | gatk-rs | oracle-backed | 42 suite | 0 suite | 8/8 (100.0%) | 2 | 1304 probes (+5), 0/6 diverge | 2 | 0 | none | tests, masks unmeasured |
 | CalculateFingerprintMetrics | picard-rs | oracle-backed | not vendored | not vendored | 19/19 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | CalculateGenotypePosteriors | gatk-rs | oracle-backed | 38 suite | 0 suite | 23/23 (100.0%) | 2 | 2930 probes (+7), 0/12 diverge | 8 | 0 | none | tests, masks unmeasured |
-| CalculateMixingFractions | gatk-rs | oracle-backed | 11 suite | 0 suite | 23/23 (100.0%) | 2 | 2699 probes (+4), 0/10 diverge | 6 | 0 | none | tests, masks unmeasured |
+| CalculateMixingFractions | gatk-rs | oracle-backed | 11 suite | 0 suite | 23/23 (100.0%) | 2 | 2699 probes (+4), 0/10 diverge | 9 | 0 | none | tests, masks unmeasured |
 | CalculateReadGroupChecksum | picard-rs | oracle-backed | not vendored | not vendored | 6/6 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | CalibrateDragstrModel | gatk-rs | oracle-backed | 132 suite | 0 suite | 20/20 (100.0%) | 2 | 2662 probes (+0), 0/8 diverge | 8 | 0 | none | tests, masks unmeasured |
 | CallCopyRatioSegments | gatk-rs | oracle-backed | 14 suite | 0 suite | 8/8 (100.0%) | 2 | 1508 probes (+17), 0/7 diverge | 1 | 0 | none | tests, masks unmeasured |
@@ -117,7 +117,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | CondenseDepthEvidence | gatk-rs | oracle-backed | 18 suite | 0 suite | 18/18 (100.0%) | 2 | 2047 probes (+35), 0/9 diverge | 2 | 4 | none | tests, held-out, masks unmeasured |
 | ConvertCountsToDepthFile | gatk-rs | oracle-backed | 55 suite | 0 suite | 21/21 (100.0%) | 2 | not measured | 2 | 4 | none | tests, held-out, fuzzer, masks unmeasured |
 | ConvertHaplotypeDatabaseToVcf | picard-rs | oracle-backed | not vendored | not vendored | 12/12 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
-| ConvertHeaderlessHadoopBamShardToBam | gatk-rs | oracle-backed | 21 suite | 0 suite | 12/12 (100.0%) | 2 | 985 probes (+2), 0/6 diverge | 5 | 0 | none | tests, masks unmeasured |
+| ConvertHeaderlessHadoopBamShardToBam | gatk-rs | oracle-backed | 21 suite | 0 suite | 12/12 (100.0%) | 2 | 985 probes (+2), 0/6 diverge | 6 | 0 | none | tests, masks unmeasured |
 | ConvertSequencingArtifactToOxoG | picard-rs | oracle-backed | not vendored | not vendored | 13/13 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | CountBases | gatk-rs | oracle-backed | 50 suite | 0 suite | 21/21 (100.0%) | 2 | 2111 probes (+25), 0/12 diverge | 5 | 0 | none | tests, masks unmeasured |
 | CountBasesInReference | gatk-rs | oracle-backed | 191 suite | 0 suite | 19/19 (100.0%) | 2 | 2046 probes (+0), 0/6 diverge | 4 | 0 | none | tests, masks unmeasured |
@@ -125,7 +125,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | CountFalsePositives | gatk-rs | oracle-backed | 14 suite | 0 suite | 24/24 (100.0%) | 2 | 2273 probes (+30), 0/7 diverge | 2 | 2 | none | tests, held-out, masks unmeasured |
 | CountReads | gatk-rs | oracle-backed | 36418 suite | 6 suite | 21/21 (100.0%) | 2 | 2110 probes (+25), 0/12 diverge | 5 | 0 | none | tests, masks unmeasured |
 | CountReadsSpark | gatk-rs | oracle-backed | 9 | 1 | 19/19 (100.0%) | 2 | 2017 probes (+4), 0/11 diverge | 5 | 0 | none | tests, masks unmeasured |
-| CountVariants | gatk-rs | oracle-backed | 36417 suite | 12 suite | 23/23 (100.0%) | 2 | 2356 probes (+4), 0/10 diverge | 4 | 0 | none | tests, masks unmeasured |
+| CountVariants | gatk-rs | oracle-backed | 36417 suite | 12 suite | 23/23 (100.0%) | 2 | 2356 probes (+4), 0/10 diverge | 6 | 0 | none | tests, masks unmeasured |
 | CountVariantsSpark | gatk-rs | oracle-backed | 7 | 0 | 19/19 (100.0%) | 2 | 1682 probes (+8), 0/11 diverge | 7 | 0 | none | tests, masks unmeasured |
 | CpxVariantReInterpreterSpark | gatk-rs | oracle-backed | 81 | 24 | 19/19 (100.0%) | 2 | 3828 probes (+5), 0/12 diverge | 10 | 0 | none | tests, masks unmeasured |
 | CreateBafRegressMetricsFile | picard-rs | oracle-backed | not vendored | not vendored | 9/9 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
@@ -157,7 +157,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | FastaReferenceMaker | gatk-rs | oracle-backed | 28 suite | 0 suite | 21/21 (100.0%) | 2 | 2069 probes (+2), 0/11 diverge | 4 | 0 | none | tests, masks unmeasured |
 | FastqToSam | picard-rs | oracle-backed | not vendored | not vendored | 21/21 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | FifoBuffer | picard-rs | oracle-backed | not vendored | not vendored | 10/10 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
-| FilterAlignmentArtifacts | gatk-rs | oracle-backed | 271 suite | 0 suite | 21/21 (100.0%) | 2 | 4865 probes (+2), 0/7 diverge | 9 | 0 | none | tests, masks unmeasured |
+| FilterAlignmentArtifacts | gatk-rs | oracle-backed | 271 suite | 0 suite | 21/21 (100.0%) | 2 | 4865 probes (+2), 0/7 diverge | 11 | 0 | none | tests, masks unmeasured |
 | FilterFuncotations | gatk-rs | oracle-backed | 10 suite | 0 suite | 16/16 (100.0%) | 2 | 2477 probes (+0), 0/6 diverge | 4 | 4 | none | tests, held-out, masks unmeasured |
 | FilterIntervals | gatk-rs | oracle-backed | 11 suite | 0 suite | 11/11 (100.0%) | 2 | 2309 probes (+3), 0/7 diverge | 5 | 0 | none | tests, masks unmeasured |
 | FilterMutectCalls | gatk-rs | oracle-backed | 320 suite | 0 suite | 24/24 (100.0%) | 2 | 3736 probes (+5), 0/13 diverge | 12 | 0 | none | tests, t=3, masks unmeasured |
@@ -198,7 +198,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | GroupedSVCluster | gatk-rs | oracle-backed | 257 suite | 0 suite | 23/23 (100.0%) | 2 | 3860 probes (+0), 0/13 diverge | 10 | 4 | none | tests, held-out, masks unmeasured |
 | GtcToVcf | picard-rs | oracle-backed | not vendored | not vendored | 18/18 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | GtfToBed | gatk-rs | oracle-backed | 9 suite | 0 suite | 20/20 (100.0%) | 2 | 2184 probes (+4), 0/10 diverge | 3 | 4 | none | tests, held-out, masks unmeasured |
-| HaplotypeBasedVariantRecaller | gatk-rs | oracle-backed | 7 suite | 0 suite | 48/48 (100.0%) | 2 | 4112 probes (+2), 0/12 diverge | 7 | 0 | none | tests, masks unmeasured |
+| HaplotypeBasedVariantRecaller | gatk-rs | oracle-backed | 7 suite | 0 suite | 48/48 (100.0%) | 2 | 4112 probes (+2), 0/12 diverge | 9 | 0 | none | tests, masks unmeasured |
 | HaplotypeCaller | gatk-rs | oracle-backed | 587 suite | 50 suite | 50/50 (100.0%) | 2 | 12968 probes (+2), 0/32 diverge | 14 | 0 | none; limit [identity-hashes](#identity-hashes) | tests, t=3, masks unmeasured |
 | HaplotypeCallerSpark | gatk-rs | oracle-backed | 64 | 15 | 49/49 (100.0%) | 2 | 11894 probes (+2), 0/27 diverge | 14 | 12 | none | tests, held-out, masks unmeasured |
 | HtsgetReader | gatk-rs | oracle-backed | 865 | 41 | 12/12 (100.0%) | 2 | 1084 probes (+2), 0/5 diverge | 0 | 0 | none | tests, masks unmeasured |
@@ -310,16 +310,16 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | SvDiscoverFromLocalAssemblyContigAlignmentsSpark | gatk-rs | oracle-backed | 161 | 88 | 17/17 (100.0%) | 2 | 5831 probes (+5), 0/9 diverge | 7 | 0 | none | tests, masks unmeasured |
 | TagGermlineEvents | gatk-rs | oracle-backed | 15 suite | 0 suite | 17/17 (100.0%) | 2 | 2085 probes (+5), 0/8 diverge | 6 | 5 | none | tests, held-out, masks unmeasured |
 | TrainVariantAnnotationsModel | gatk-rs | oracle-backed | 131 suite | 10 suite | 11/11 (100.0%) | 2 | 1224 probes (+1), 0/10 diverge | 5 | 0 | none; limit [hdf5-clock](#hdf5-clock) | tests, masks unmeasured |
-| TransferReadTags | gatk-rs | oracle-backed | 65 suite | 0 suite | 19/19 (100.0%) | 2 | 1947 probes (+2), 0/10 diverge | 3 | 1 | none | tests, held-out, masks unmeasured |
+| TransferReadTags | gatk-rs | oracle-backed | 65 suite | 0 suite | 19/19 (100.0%) | 2 | 1947 probes (+2), 0/10 diverge | 5 | 1 | none | tests, held-out, masks unmeasured |
 | UmiAwareMarkDuplicatesWithMateCigar | picard-rs | oracle-backed | not vendored | not vendored | 26/26 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | UnmarkDuplicates | gatk-rs | oracle-backed | 49 suite | 0 suite | 19/19 (100.0%) | 2 | 2171 probes (+0), 0/8 diverge | 4 | 0 | none | tests, masks unmeasured |
 | UpdateVCFSequenceDictionary | gatk-rs | oracle-backed | 71 suite | 0 suite | 24/24 (100.0%) | 2 | 2247 probes (+0), 0/9 diverge | 4 | 3 | none | tests, held-out, masks unmeasured |
 | UpdateVcfSequenceDictionary | gatk-rs | oracle-backed | 24 suite | 0 suite | 18/18 (100.0%) | 2 | not measured | 7 | 0 | none | tests, fuzzer, masks unmeasured |
 | VCFComparator | gatk-rs | oracle-backed | 279 suite | 0 suite | 40/40 (100.0%) | 2 | 3370 probes (+6), 0/17 diverge | 1 | 7 | none | tests, held-out, masks unmeasured |
-| ValidateBasicSomaticShortMutations | gatk-rs | oracle-backed | 171 suite | 0 suite | 22/22 (100.0%) | 2 | 3108 probes (+3), 0/11 diverge | 3 | 0 | none | tests, masks unmeasured |
+| ValidateBasicSomaticShortMutations | gatk-rs | oracle-backed | 171 suite | 0 suite | 22/22 (100.0%) | 2 | 3108 probes (+3), 0/11 diverge | 6 | 0 | none | tests, masks unmeasured |
 | ValidateSamFile | picard-rs | oracle-backed | not vendored | not vendored | 15/15 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | ValidateVariants | gatk-rs | oracle-backed | 25 suite | 0 suite | 40/40 (100.0%) | 2 | 2618 probes (+12), 0/15 diverge | 4 | 2 | none | tests, held-out, masks unmeasured |
-| VariantAnnotator | gatk-rs | oracle-backed | 13 suite | 0 suite | 83/83 (100.0%) | 2 | 5219 probes (+4), 0/21 diverge | 9 | 8 | none | tests, held-out, masks unmeasured |
+| VariantAnnotator | gatk-rs | oracle-backed | 13 suite | 0 suite | 83/83 (100.0%) | 2 | 5219 probes (+4), 0/21 diverge | 11 | 8 | none | tests, held-out, masks unmeasured |
 | VariantEval | gatk-rs | oracle-backed | 258 suite | 0 suite | 68/68 (100.0%) | 2 | 4051 probes (+2), 0/33 diverge | 12 | 4 | none | tests, held-out, masks unmeasured |
 | VariantFiltration | gatk-rs | oracle-backed | 227 suite | 0 suite | 24/24 (100.0%) | 2 | 2470 probes (+0), 0/9 diverge | 3 | 2 | none | tests, held-out, t=3, masks unmeasured |
 | VariantRecalibrator | gatk-rs | oracle-backed | 270 suite | 0 suite | 26/26 (100.0%) | 2 | 4076 probes (+2), 0/14 diverge | 5 | 3 | none | tests, held-out, t=3, masks unmeasured |
@@ -492,7 +492,7 @@ Held out: none.
 
 Suites: `annotate-vcf-with-bam-depth`.
 
-Inputs: `duo.vcf`, `reads.bai`, `reads.bam`, `reads.vcf`, `reads2.bai`, `reads2.bam`.
+Inputs: `duo.vcf`, `reads.bai`, `reads.bam`, `reads.cram`, `reads.cram.bai`, `reads.sam`, `reads.vcf`, `reads2.bai`, `reads2.bam`.
 
 Held out: none.
 
@@ -512,7 +512,7 @@ The other half of the chain: --mixing-fractions takes the table CalculateMixingF
 
 Suites: `apply-bqsr`, `tool-argument-declarations`, `tool-argument-enums`.
 
-Inputs: `reads.bai`, `reads.bam`, `reads2.bai`, `reads2.bam`, `recal.table`, `recal2.table`.
+Inputs: `reads.bai`, `reads.bam`, `reads.cram`, `reads.cram.bai`, `reads.sam`, `reads2.bai`, `reads2.bam`, `recal.table`, `recal2.table`.
 
 Held out: none.
 
@@ -658,7 +658,7 @@ duo.vcf is the driving callset and population.vcf the supporting one: the corpus
 
 Suites: `calculate-mixing-fractions`.
 
-Inputs: `duo.vcf`, `reads.bai`, `reads.bam`, `reads.vcf`, `reads2.bai`, `reads2.bam`.
+Inputs: `duo.vcf`, `reads.bai`, `reads.bam`, `reads.cram`, `reads.cram.bai`, `reads.sam`, `reads.vcf`, `reads2.bai`, `reads2.bam`.
 
 Held out: none.
 
@@ -924,11 +924,11 @@ sv.counts.tsv is the table the REFERENCE's own CollectReadCounts wrote, under th
 
 Suites: `convert-headerless-shard`.
 
-Inputs: `donor.sam`, `missing.bam`, `reads.bam`, `reads.vcf`, `reads.vcf.gz`.
+Inputs: `donor.sam`, `missing.bam`, `reads.bam`, `reads.cram`, `reads.vcf`, `reads.vcf.gz`.
 
 Held out: none.
 
---bam-shard is copied byte for byte and never parsed, so any file is a shard: reads.bam, a text file, and the fixtures DIRECTORY, which FileUtils.copyFile refuses inside the same try as the output and therefore as `Error writing to` the output. --bam-with-header is the donor SamReaderFactory opens: a coordinate BAM, a SAM text donor.sam whose VN:1.5 the tool keeps, a BGZF VCF read as SAM text (an empty header), and a missing file, the RuntimeIOException. --output carries two names. --use-jdk-deflater is what decides the header block's deflate stream, the one part the tool writes.
+--bam-shard is copied byte for byte and never parsed, so any file is a shard: reads.bam, a text file, and the fixtures DIRECTORY, which FileUtils.copyFile refuses inside the same try as the output and therefore as `Error writing to` the output. --bam-with-header is the donor SamReaderFactory opens: a coordinate BAM, the same reads as CRAM (its header needs no reference), a SAM text donor.sam whose VN:1.5 the tool keeps, a BGZF VCF read as SAM text (an empty header), and a missing file, the RuntimeIOException. --output carries two names. --use-jdk-deflater is what decides the header block's deflate stream, the one part the tool writes.
 
 ### CountBases
 
@@ -984,7 +984,7 @@ Held out: none.
 
 Suites: `count-variants`, `sequence-dictionary-validation`, `interval-arguments`, `tool-argument-declarations`, `tool-argument-enums`.
 
-Inputs: `reads.bai`, `reads.bam`, `reads2.bai`, `reads2.bam`.
+Inputs: `reads.bai`, `reads.bam`, `reads.cram`, `reads.sam`, `reads2.bai`, `reads2.bam`.
 
 Held out: none.
 
@@ -1168,7 +1168,7 @@ Held out: none.
 
 Suites: `multi-variant-walker`, `filter-alignment-artifacts`.
 
-Inputs: `faa.bai`, `faa.bam`, `faa.img`, `faa.vcf`, `faa2.bai`, `faa2.bam`, `faa2.vcf`, `faa_ref.dict`, `faa_ref.fasta`.
+Inputs: `faa.bai`, `faa.bam`, `faa.cram`, `faa.img`, `faa.sam`, `faa.vcf`, `faa2.bai`, `faa2.bam`, `faa2.vcf`, `faa_ref.dict`, `faa_ref.fasta`.
 
 Held out: none.
 
@@ -1516,7 +1516,7 @@ annotation.gtf is the gtf-to-bed golden's own annotation. The reference's Gencod
 
 Suites: `haplotype-based-variant-recaller`.
 
-Inputs: `hbvr_alleles.vcf`, `hbvr_alleles_noidx.vcf`, `hbvr_haps.bam`, `hbvr_reads.bai`, `hbvr_reads.bam`, `mutect_ref.dict`, `mutect_ref.fasta`.
+Inputs: `hbvr_alleles.vcf`, `hbvr_alleles_noidx.vcf`, `hbvr_haps.bam`, `hbvr_haps.cram`, `hbvr_haps.sam`, `hbvr_reads.bai`, `hbvr_reads.bam`, `mutect_ref.dict`, `mutect_ref.fasta`.
 
 Held out: none.
 
@@ -2276,7 +2276,7 @@ The reference runs in the Broad's image, whose python gets it past the import, a
 
 Suites: `transfer-read-tags`.
 
-Inputs: `qname.bam`, `reads.bam`, `umi.bam`.
+Inputs: `qname.bam`, `reads.bam`, `reads.cram`, `reads.sam`, `umi.bam`.
 
 Held out: `--read-index`.
 
@@ -2324,7 +2324,7 @@ Two pairs of inputs, each actual one difference away from its expected per site,
 
 Suites: `validate-basic-somatic-short-mutations`.
 
-Inputs: `somatic.vcf`, `tumor_normal.bai`, `tumor_normal.bam`.
+Inputs: `somatic.vcf`, `tumor_normal.bai`, `tumor_normal.bam`, `tumor_normal.cram`, `tumor_normal.cram.bai`, `tumor_normal.sam`.
 
 Held out: none.
 
@@ -2344,7 +2344,7 @@ blocks.g.vcf, a GVCF of two reference blocks and a variant between them, all car
 
 Suites: `variant-annotator`.
 
-Inputs: `va.bam`, `va.vcf`, `va2.bam`, `va_comp.vcf`, `va_dbsnp.vcf`, `va_dbsnp_noidx.vcf`, `va_noidx.vcf`, `va_ref.fasta`, `va_trio.ped`.
+Inputs: `va.bam`, `va.cram`, `va.sam`, `va.vcf`, `va2.bam`, `va_comp.vcf`, `va_dbsnp.vcf`, `va_dbsnp_noidx.vcf`, `va_noidx.vcf`, `va_ref.fasta`, `va_trio.ped`.
 
 Held out: `--allow-old-rms-mapping-quality-annotation-data`, `--assembly-complexity-reference-mode`, `--dirichlet-keep-prior-in-count`, `--flow-order-for-annotations`, `--read-index`, `--read-validation-stringency`, `--sequence-dictionary`, `--variant-output-filtering`.
 

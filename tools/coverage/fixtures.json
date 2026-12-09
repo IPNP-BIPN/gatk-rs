@@ -445,7 +445,9 @@
     "ApplyBQSR": {
       "--input": [
         "/work/fixtures/reads.bam",
-        "/work/fixtures/reads2.bam"
+        "/work/fixtures/reads2.bam",
+        "/work/fixtures/reads.sam",
+        "/work/fixtures/reads.cram"
       ],
       "--output": [
         "/work/out/recalibrated.bam",
@@ -453,7 +455,8 @@
       ],
       "--read-index": [
         "/work/fixtures/reads.bai",
-        "/work/fixtures/reads2.bai"
+        "/work/fixtures/reads2.bai",
+        "/work/fixtures/reads.cram.bai"
       ],
       "--bqsr-recal-file": [
         "/work/fixtures/recal.table",
@@ -516,7 +519,9 @@
       ],
       "--input": [
         "/work/fixtures/reads.bam",
-        "/work/fixtures/reads2.bam"
+        "/work/fixtures/reads2.bam",
+        "/work/fixtures/reads.sam",
+        "/work/fixtures/reads.cram"
       ],
       "--read-index": [
         "/work/fixtures/reads.bai",
@@ -867,11 +872,14 @@
       ],
       "--input": [
         "/work/fixtures/reads.bam",
-        "/work/fixtures/reads2.bam"
+        "/work/fixtures/reads2.bam",
+        "/work/fixtures/reads.sam",
+        "/work/fixtures/reads.cram"
       ],
       "--read-index": [
         "/work/fixtures/reads.bai",
-        "/work/fixtures/reads2.bai"
+        "/work/fixtures/reads2.bai",
+        "/work/fixtures/reads.cram.bai"
       ],
       "--output": [
         "/work/out/depth.vcf",
@@ -1243,10 +1251,13 @@
         "/work/fixtures/somatic.vcf"
       ],
       "--input": [
-        "/work/fixtures/tumor_normal.bam"
+        "/work/fixtures/tumor_normal.bam",
+        "/work/fixtures/tumor_normal.sam",
+        "/work/fixtures/tumor_normal.cram"
       ],
       "--read-index": [
-        "/work/fixtures/tumor_normal.bai"
+        "/work/fixtures/tumor_normal.bai",
+        "/work/fixtures/tumor_normal.cram.bai"
       ],
       "--discovery-sample-name": [
         "tumor"
@@ -1861,11 +1872,14 @@
       ],
       "--input": [
         "/work/fixtures/reads.bam",
-        "/work/fixtures/reads2.bam"
+        "/work/fixtures/reads2.bam",
+        "/work/fixtures/reads.sam",
+        "/work/fixtures/reads.cram"
       ],
       "--read-index": [
         "/work/fixtures/reads.bai",
-        "/work/fixtures/reads2.bai"
+        "/work/fixtures/reads2.bai",
+        "/work/fixtures/reads.cram.bai"
       ],
       "--output": [
         "/work/out/fractions.table",
@@ -2549,7 +2563,9 @@
       ],
       "--unmapped-sam": [
         "/work/fixtures/umi.bam",
-        "/work/fixtures/reads.bam"
+        "/work/fixtures/reads.bam",
+        "/work/fixtures/reads.sam",
+        "/work/fixtures/reads.cram"
       ],
       "--read-tags": [
         "RX",
@@ -4177,7 +4193,7 @@
         "--bam-shard is copied byte for byte and never parsed, so any file is a shard: reads.bam, a text",
         "file, and the fixtures DIRECTORY, which FileUtils.copyFile refuses inside the same try as the output",
         "and therefore as `Error writing to` the output. --bam-with-header is the donor SamReaderFactory opens:",
-        "a coordinate BAM, a SAM text donor.sam whose VN:1.5 the tool keeps, a BGZF VCF read as SAM text",
+        "a coordinate BAM, the same reads as CRAM (its header needs no reference), a SAM text donor.sam whose VN:1.5 the tool keeps, a BGZF VCF read as SAM text",
         "(an empty header), and a missing file, the RuntimeIOException. --output carries two names.",
         "--use-jdk-deflater is what decides the header block's deflate stream, the one part the tool writes."
       ],
@@ -4189,6 +4205,7 @@
       "--bam-with-header": [
         "/work/fixtures/reads.bam",
         "/work/fixtures/donor.sam",
+        "/work/fixtures/reads.cram",
         "/work/fixtures/reads.vcf.gz",
         "/work/fixtures/missing.bam"
       ],
@@ -6935,7 +6952,9 @@
       "--input": [
         "/work/fixtures/va.bam",
         "null",
-        "/work/fixtures/va2.bam"
+        "/work/fixtures/va2.bam",
+        "/work/fixtures/va.sam",
+        "/work/fixtures/va.cram"
       ],
       "--intervals": [
         "null",
@@ -8612,7 +8631,9 @@
         "/work/fixtures/hbvr_alleles_noidx.vcf"
       ],
       "--haplotypes-file-bam": [
-        "/work/fixtures/hbvr_haps.bam"
+        "/work/fixtures/hbvr_haps.bam",
+        "/work/fixtures/hbvr_haps.sam",
+        "/work/fixtures/hbvr_haps.cram"
       ],
       "--matrix-file-csv": [
         "/work/out/matrix.csv"
@@ -8869,7 +8890,9 @@
       ],
       "--input": [
         "/work/fixtures/faa.bam",
-        "/work/fixtures/faa2.bam"
+        "/work/fixtures/faa2.bam",
+        "/work/fixtures/faa.sam",
+        "/work/fixtures/faa.cram"
       ],
       "--reference": [
         "/work/fixtures/faa_ref.fasta"
@@ -21674,6 +21697,74 @@
         "--exclude-intervals": "null"
       },
       "why": "A filtering mode with no -L or -XL is the one MissingArgument at the end of onStartup, on every such row."
+    },
+    {
+      "tools": [
+        "ApplyBQSR",
+        "CalculateMixingFractions",
+        "AnnotateVcfWithBamDepth"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/reads.cram",
+        "--read-index": "/work/fixtures/reads.bai"
+      },
+      "why": "An index of another file: GATK reads the CRAM's containers at the BAM's offsets, or the reverse, which measures the fixture pairing rather than the reads."
+    },
+    {
+      "tools": [
+        "ApplyBQSR",
+        "CalculateMixingFractions",
+        "AnnotateVcfWithBamDepth"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/reads.cram",
+        "--read-index": "/work/fixtures/reads2.bai"
+      },
+      "why": "An index of another file: GATK reads the CRAM's containers at the BAM's offsets, or the reverse, which measures the fixture pairing rather than the reads."
+    },
+    {
+      "tools": [
+        "ApplyBQSR",
+        "CalculateMixingFractions",
+        "AnnotateVcfWithBamDepth"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/reads.bam",
+        "--read-index": "/work/fixtures/reads.cram.bai"
+      },
+      "why": "An index of another file: GATK reads the CRAM's containers at the BAM's offsets, or the reverse, which measures the fixture pairing rather than the reads."
+    },
+    {
+      "tools": [
+        "ApplyBQSR",
+        "CalculateMixingFractions",
+        "AnnotateVcfWithBamDepth"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/reads2.bam",
+        "--read-index": "/work/fixtures/reads.cram.bai"
+      },
+      "why": "An index of another file: GATK reads the CRAM's containers at the BAM's offsets, or the reverse, which measures the fixture pairing rather than the reads."
+    },
+    {
+      "tools": [
+        "ValidateBasicSomaticShortMutations"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/tumor_normal.cram",
+        "--read-index": "/work/fixtures/tumor_normal.bai"
+      },
+      "why": "An index of another file: GATK reads the CRAM's containers at the BAM's offsets, or the reverse, which measures the fixture pairing rather than the reads."
+    },
+    {
+      "tools": [
+        "ValidateBasicSomaticShortMutations"
+      ],
+      "forbid": {
+        "--input": "/work/fixtures/tumor_normal.bam",
+        "--read-index": "/work/fixtures/tumor_normal.cram.bai"
+      },
+      "why": "An index of another file: GATK reads the CRAM's containers at the BAM's offsets, or the reverse, which measures the fixture pairing rather than the reads."
     },
     {
       "tools": [
