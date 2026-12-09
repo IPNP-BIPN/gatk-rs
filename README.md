@@ -2,7 +2,7 @@
 
 A reimplementation in Rust of the Broad Institute's [GATK](https://github.com/broadinstitute/gatk).
 The reference it is checked against is **GATK 4.7.0.0**, with Picard 3.5.0, htsjdk 5.0.0 and Intel
-GKL 0.9.1 underneath. The `gatk` binary takes GATK's tool names and arguments, and its outputs are
+GKL 0.9.1 underneath. The `gatk-rs` binary takes GATK's tool names and arguments, and its outputs are
 meant to have the same content as GATK's: the same records, headers and metrics once decompressed.
 Compressed BGZF and BAM bytes may differ.
 
@@ -17,12 +17,12 @@ Compressed BGZF and BAM bytes may differ.
 ## State
 
 - **Tools.** The reference's inventory has 312 documented tools.
-  - `gatk` runs 208 of them itself: the 191 GATK tools and 17 of the Picard tools GATK bundles.
+  - `gatk-rs` runs 208 of them itself: the 191 GATK tools and 17 of the Picard tools GATK bundles.
   - The other 104 bundled Picard tools run through [picard-rs](https://github.com/IPNP-BIPN/picard-rs)'s
-    binaries, which `gatk` finds beside itself or on `PATH`.
+    binaries, which `gatk-rs` finds beside itself or on `PATH`.
   - GATK's 20 `Example*` tools are not ported.
 - **Evidence.** All 312 tools are oracle-backed ([docs/STATUS.md](docs/STATUS.md)). The tools
-  `gatk` runs itself are covered by this repository's 366 conformance suites (371 cases); the
+  `gatk-rs` runs itself are covered by this repository's 366 conformance suites (371 cases); the
   Picard tools by picard-rs's suites.
   - On every CI run, each suite's golden is regenerated in a pinned GATK 4.7.0.0 container on
     x86-64 and compared with the committed one, and the port's output is compared with the golden.
@@ -58,11 +58,11 @@ Linux arm64 or macOS arm64, each with its `.sha256`. The release notes give the 
 miscompile a release build.
 
 ```bash
-cargo build --profile dist -p gatk-cli     # target/dist/gatk
+cargo build --profile dist -p gatk-cli     # target/dist/gatk-rs
 ```
 
-**Docker:** `docker build -f packaging/Dockerfile -t gatk-rs .` builds an image with `gatk` and
-picard-rs's Picard tools on `PATH`.
+**Docker:** `docker build -f packaging/Dockerfile -t gatk-rs .` builds an image with `gatk-rs` and
+picard-rs's Picard tools on `PATH`; `--build-arg GATK_ALIAS=1` adds `gatk` as a symlink to it.
 
 **Bioconda:** a draft recipe is in `packaging/bioconda/`. It has not been submitted.
 
@@ -72,9 +72,13 @@ revision.
 ## Usage
 
 ```bash
-gatk HaplotypeCaller -R ref.fasta -I sample.bam -O sample.g.vcf.gz -ERC GVCF
-gatk --java-options "-Xmx4g" GenotypeGVCFs -R ref.fasta -V sample.g.vcf.gz -O sample.vcf.gz
+gatk-rs HaplotypeCaller -R ref.fasta -I sample.bam -O sample.g.vcf.gz -ERC GVCF
+gatk-rs --java-options "-Xmx4g" GenotypeGVCFs -R ref.fasta -V sample.g.vcf.gz -O sample.vcf.gz
 ```
+
+The binary is deliberately not called `gatk`. Running it under that name, for a pipeline that calls
+`gatk`, is an explicit opt-in: a symlink (`ln -s gatk-rs gatk`), the Docker build argument above, or
+the `gatk-rs-as-gatk` Bioconda package.
 
 The launcher's own options, such as `--java-options` and `--spark-runner`, are accepted and
 ignored, with a note on stderr. There is no JVM, and no memory cap.
@@ -111,6 +115,28 @@ are the same biologically but not bit for bit across CPU architectures: Java's
 [riker](https://github.com/fulcrumgenomics/riker) is an independent Rust reimplementation of
 Picard's QC tools aiming at functional equivalence. This programme aims at the same outputs as the
 existing tools, bugs included. It is checked against Picard itself and never ports from riker.
+
+## Citing
+
+The methods are GATK's, so cite GATK, not this repository. In your methods, say that you ran
+gatk-rs and which GATK version it reproduces (4.7.0.0), so readers can tell the two apart.
+
+- McKenna A, et al. The Genome Analysis Toolkit: a MapReduce framework for analyzing
+  next-generation DNA sequencing data. *Genome Research* 20:1297-1303 (2010).
+  [doi:10.1101/gr.107524.110](https://doi.org/10.1101/gr.107524.110)
+- DePristo MA, et al. A framework for variation discovery and genotyping using next-generation DNA
+  sequencing data. *Nature Genetics* 43:491-498 (2011).
+  [doi:10.1038/ng.806](https://doi.org/10.1038/ng.806)
+- Van der Auwera GA, et al. From FastQ data to high-confidence variant calls: the Genome Analysis
+  Toolkit best practices pipeline. *Current Protocols in Bioinformatics* 43 (2013).
+  [doi:10.1002/0471250953.bi1110s43](https://doi.org/10.1002/0471250953.bi1110s43)
+- For HaplotypeCaller and joint genotyping, also: Poplin R, et al. Scaling accurate genetic variant
+  discovery to tens of thousands of samples. *bioRxiv* (2017).
+  [doi:10.1101/201178](https://doi.org/10.1101/201178)
+
+For the Picard tools, cite Picard as its maintainers ask: "Picard Toolkit." 2019. Broad Institute,
+GitHub Repository. https://broadinstitute.github.io/picard/. The GATK team's own guidance is in
+the [GATK FAQ](https://gatk.broadinstitute.org/hc/en-us/sections/360007226611-FAQ).
 
 ## License
 

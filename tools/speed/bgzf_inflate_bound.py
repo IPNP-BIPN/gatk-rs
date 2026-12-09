@@ -2,7 +2,7 @@
 """The most a device inflater could save a read-bound tool: the tool on a BAM, then on the same
 BAM with stored blocks, whose inflate is a copy. Milestone GPU, GPU.2 (docs/gpu/targets.md, §3).
 
-    python3 tools/speed/bgzf_inflate_bound.py --port target/release/gatk --bam in.bam --work DIR
+    python3 tools/speed/bgzf_inflate_bound.py --port target/release/gatk-rs --bam in.bam --work DIR
 
 From one BAM it writes `deflated.bam` (its records `--copies` times behind one header, level 5 as
 htsjdk writes) and `stored.bam` (the same bytes, level 0), checks the tool counts the same reads on
