@@ -36,6 +36,8 @@ use std::collections::{BinaryHeap, HashSet};
 
 use crate::fx_hash::{FxHashMap, FxHashSet};
 
+use crate::priority_queue::PriorityQueue;
+
 mod dangling_ends;
 pub mod junction_trees;
 
@@ -1046,76 +1048,6 @@ fn java_double_bits(value: f64) -> i64 {
     }
 }
 
-/// `java.util.PriorityQueue` with a comparator: the same binary heap, `siftUp` on `offer` and
-/// `siftDown` on `poll`, so that elements the comparator calls equal come out in the reference's
-/// order and not merely in some order.
-pub(crate) struct JavaPriorityQueue<T, F: Fn(&T, &T) -> std::cmp::Ordering> {
-    heap: Vec<T>,
-    compare: F,
-}
-
-impl<T: Clone, F: Fn(&T, &T) -> std::cmp::Ordering> JavaPriorityQueue<T, F> {
-    pub(crate) fn new(compare: F) -> Self {
-        JavaPriorityQueue {
-            heap: Vec::new(),
-            compare,
-        }
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.heap.is_empty()
-    }
-
-    /// `size()`.
-    pub(crate) fn len(&self) -> usize {
-        self.heap.len()
-    }
-
-    /// `offer` / `siftUpUsingComparator`.
-    pub(crate) fn add(&mut self, item: T) {
-        let mut k = self.heap.len();
-        self.heap.push(item.clone());
-        while k > 0 {
-            let parent = (k - 1) >> 1;
-            if (self.compare)(&item, &self.heap[parent]) != std::cmp::Ordering::Less {
-                break;
-            }
-            self.heap[k] = self.heap[parent].clone();
-            k = parent;
-        }
-        self.heap[k] = item;
-    }
-
-    /// `poll` / `siftDownUsingComparator`.
-    pub(crate) fn poll(&mut self) -> Option<T> {
-        let last = self.heap.pop()?;
-        if self.heap.is_empty() {
-            return Some(last);
-        }
-        let result = self.heap[0].clone();
-        let n = self.heap.len();
-        let mut k = 0;
-        let half = n >> 1;
-        while k < half {
-            let mut child = 2 * k + 1;
-            let right = child + 1;
-            if right < n
-                && (self.compare)(&self.heap[child], &self.heap[right])
-                    == std::cmp::Ordering::Greater
-            {
-                child = right;
-            }
-            if (self.compare)(&last, &self.heap[child]) != std::cmp::Ordering::Greater {
-                break;
-            }
-            self.heap[k] = self.heap[child].clone();
-            k = child;
-        }
-        self.heap[k] = last;
-        Some(result)
-    }
-}
-
 /// The parameters of `AdaptiveChainPruner`.
 #[derive(Debug, Clone, Copy)]
 pub struct AdaptivePruning {
@@ -1199,7 +1131,7 @@ pub fn likely_error_chains(
         .iter()
         .map(|chain| chain_bases(graph, chain))
         .collect();
-    let mut queue = JavaPriorityQueue::new(|a: &(usize, f64), b: &(usize, f64)| {
+    let mut queue = PriorityQueue::new(|a: &(usize, f64), b: &(usize, f64)| {
         java_double_compare(-a.1, -b.1)
             .then_with(|| {
                 compare_bases(
@@ -1210,17 +1142,17 @@ pub fn likely_error_chains(
             .then_with(|| compare_bases(&bases[a.0], &bases[b.0]))
     });
 
-    queue.add((max_weight_chain(graph, chains), f64::INFINITY));
+    queue.push((max_weight_chain(graph, chains), f64::INFINITY));
     // The seeding loop walks the multimap's keys in hash order; it only offers chains to the
     // queue and marks vertices processed, and neither depends on the order of the offers.
     let mut processed = vec![false; n];
     for vertex in graph.vertex_ids() {
         if seedable[vertex].len() > 2 {
             for &c in &good_outgoing[vertex] {
-                queue.add((c, odds[c].0));
+                queue.push((c, odds[c].0));
             }
             for &c in &good_incoming[vertex] {
-                queue.add((c, odds[c].1));
+                queue.push((c, odds[c].1));
             }
             processed[vertex] = true;
         }
@@ -1230,7 +1162,7 @@ pub fn likely_error_chains(
     let mut has_good_outgoing = vec![false; n];
     let mut variant_count = 0;
     while !queue.is_empty() && variant_count <= params.max_unpruned_variants {
-        let (c, _) = queue.poll().expect("not empty");
+        let (c, _) = queue.pop().expect("not empty");
         if good[c] {
             continue;
         }
@@ -1247,10 +1179,10 @@ pub fn likely_error_chains(
         for vertex in [first, chains[c].last_vertex] {
             if !processed[vertex] {
                 for &other in &good_outgoing[vertex] {
-                    queue.add((other, odds[other].0));
+                    queue.push((other, odds[other].0));
                 }
                 for &other in &good_incoming[vertex] {
-                    queue.add((other, odds[other].1));
+                    queue.push((other, odds[other].1));
                 }
                 processed[vertex] = true;
             }

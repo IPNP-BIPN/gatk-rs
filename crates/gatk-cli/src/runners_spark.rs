@@ -2508,15 +2508,7 @@ pub fn pathseq_score_spark(parser: &Parser) -> Outcome {
                 }
             }
         }
-        let unpaired = scored.reads.len() - scored.paired;
-        write_pathseq_bam(
-            parser,
-            &header,
-            &scored.reads,
-            &output,
-            reducers,
-            &[scored.paired, unpaired],
-        )?;
+        write_pathseq_bam(parser, &header, &scored.reads, &output, reducers)?;
     }
     Ok(None)
 }
@@ -2538,7 +2530,6 @@ fn write_pathseq_bam(
     reads: &[BamRecord],
     output: &str,
     reducers: usize,
-    input_partitions: &[usize],
 ) -> Result<(), Thrown> {
     let sort_order = header.attributes.get("SO").map(str::to_string);
     let compare: Option<fn(&BamRecord, &BamRecord) -> std::cmp::Ordering> =
@@ -2548,7 +2539,7 @@ fn write_pathseq_bam(
             _ => None,
         };
     let partitions = match compare {
-        Some(compare) => range_partitions(reads, reducers, input_partitions, compare)?,
+        Some(compare) => range_partitions(reads, reducers, compare),
         None => vec![reads.to_vec()],
     };
     write_spark_indexed(
@@ -2776,7 +2767,7 @@ pub fn pathseq_pipeline_spark(parser: &Parser) -> Outcome {
         let reducers = (total / per_output).max(1);
         // The header went through a broadcast, and Kryo gives it a group order.
         let (microbe, _) = disq_header(&microbe);
-        write_pathseq_bam(parser, &microbe, &reads, &output, reducers, &[reads.len()])?;
+        write_pathseq_bam(parser, &microbe, &reads, &output, reducers)?;
     }
     Ok(None)
 }
@@ -3112,7 +3103,9 @@ pub fn collect_allelic_counts_spark(parser: &Parser) -> Outcome {
                     },
                     &|_| true,
                 )
-                .map_err(|error| Thrown::user(format!("{error:?}")))?,
+                // A malformed read (a leading deletion, once WellformedReadFilter is disabled)
+                // fails the task that piles it up, so Spark reports the task, not a user error.
+                .map_err(|error| pathseq_task_failure(format!("{error:?}")))?,
             );
         }
     }
@@ -3450,14 +3443,7 @@ pub fn pathseq_bwa_spark(parser: &Parser) -> Outcome {
         pathseq_used_sequences(&mut header, &mut aligned, 1);
         let output = argument(parser, output).ok_or_else(null_pathseq_output)?;
         let reducers = pathseq_reducers(parser, &path);
-        write_pathseq_bam(
-            parser,
-            &header,
-            &aligned,
-            &output,
-            reducers,
-            &[aligned.len()],
-        )?;
+        write_pathseq_bam(parser, &header, &aligned, &output, reducers)?;
     }
     if !loaded {
         return Err(bad_input(
@@ -5321,19 +5307,18 @@ fn sorted_partitions(
             .sum();
         reducers = 1 + (size / (10 * 1024 * 1024)) as usize;
     }
-    range_partitions(records, reducers, &[records.len()], compare)
+    Ok(range_partitions(records, reducers, compare))
 }
 
-/// The sort itself: `reducers` partitions over input partitions of the sizes given.
+/// The sort itself, into `reducers` partitions.
 fn range_partitions(
     records: &[BamRecord],
     reducers: usize,
-    input_partitions: &[usize],
     compare: fn(&BamRecord, &BamRecord) -> std::cmp::Ordering,
-) -> Result<Vec<Vec<BamRecord>>, Thrown> {
+) -> Vec<Vec<BamRecord>> {
     let mut sorted = records.to_vec();
     sorted.sort_by(compare);
-    let bounds = range_bounds(&sorted, reducers, input_partitions, compare)?;
+    let bounds = range_bounds(&sorted, reducers, compare);
     let mut partitions: Vec<Vec<BamRecord>> = vec![Vec::new(); bounds.len() + 1];
     for record in sorted {
         // `getPartition`: the first bound the key is not greater than.
@@ -5343,34 +5328,24 @@ fn range_partitions(
             .unwrap_or(bounds.len());
         partitions[partition].push(record);
     }
-    Ok(partitions)
+    partitions
 }
 
-/// `RangePartitioner`'s bounds, the sketch taking every key: weight one each, then
+/// `RangePartitioner`'s bounds as the sketch takes every key: weight one each, then
 /// `determineBounds(candidates, min(partitions, candidates))`.
 ///
-/// shortcut: input partitions each holding at most `sampleSizePerPartition` keys, where the sketch
-/// is the whole partition; more is a reservoir sample the port does not draw, and is refused by name.
+/// Past `sampleSizePerPartition` keys an input partition, Spark draws a reservoir sample instead,
+/// and its bounds differ. They are not reproduced, by decision: the bounds only decide where one
+/// part's BGZF stream ends and the next begins, so they change the compressed bytes and the `.bai`
+/// and `.sbi` offsets into them, never the decompressed reads. Splitting by count keeps the output
+/// a function of the reads alone, whatever the threads or the hardware.
 fn range_bounds(
     sorted: &[BamRecord],
     partitions: usize,
-    input_partitions: &[usize],
     compare: fn(&BamRecord, &BamRecord) -> std::cmp::Ordering,
-) -> Result<Vec<BamRecord>, Thrown> {
+) -> Vec<BamRecord> {
     if partitions <= 1 || sorted.is_empty() {
-        return Ok(Vec::new());
-    }
-    let sample_size = (20.0 * partitions as f64).min(1e6);
-    let per_partition = (3.0 * sample_size / input_partitions.len() as f64).ceil() as usize;
-    if input_partitions.iter().any(|size| *size > per_partition) {
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            format!(
-                "Sorting {} reads into {partitions} partitions samples them, which this port does \
-                 not reproduce yet. This message is the port's own and not GATK's.",
-                sorted.len()
-            ),
-        ));
+        return Vec::new();
     }
     let partitions = partitions.min(sorted.len());
     let step = sorted.len() as f64 / partitions as f64;
@@ -5391,7 +5366,7 @@ fn range_bounds(
             target += step;
         }
     }
-    Ok(bounds)
+    bounds
 }
 
 /// `-O`, written with `print`: the text and no newline after it.
