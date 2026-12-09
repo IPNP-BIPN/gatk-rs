@@ -2,9 +2,13 @@
 # (tools/oracle), which runs GATK itself.
 #
 #   docker build -f packaging/Dockerfile -t gatk-rs .
-#   docker run --rm -v "$PWD":/data -w /data gatk-rs gatk HaplotypeCaller -R ref.fa -I in.bam -O out.g.vcf.gz -ERC GVCF
+#   docker run --rm -v "$PWD":/data -w /data gatk-rs gatk-rs HaplotypeCaller -R ref.fa -I in.bam -O out.g.vcf.gz -ERC GVCF
 #
-# It carries `gatk` and, beside it, picard-rs's 121 Picard tools, so `gatk MarkDuplicates ...` runs
+# `gatk` is opt-in, for a WDL task that calls `gatk` by name (docs/drop-in.md):
+#
+#   docker build -f packaging/Dockerfile --build-arg GATK_ALIAS=1 -t gatk-rs-as-gatk .
+#
+# It carries `gatk-rs` and, beside it, picard-rs's 121 Picard tools, so `gatk-rs MarkDuplicates ...` runs
 # as it does in broadinstitute/gatk, where Picard is in the jar. The image has bash, because
 # Cromwell runs a task's script with it, and no JVM, Python or R: the gCNV tools and the plotting
 # options that need those refuse with a message (docs/drop-in.md).
@@ -21,7 +25,7 @@ RUN apt-get update -qq \
 WORKDIR /src/gatk-rs
 COPY . .
 RUN cargo build --profile dist --locked -p gatk-cli \
- && install -D target/dist/gatk /out/gatk
+ && install -D target/dist/gatk-rs /out/gatk-rs
 # --build-arg CARGO_BUILD_JOBS=4 where 121 fat-LTO links at once run out of memory (8 GB Docker).
 ARG CARGO_BUILD_JOBS
 RUN git clone -q https://github.com/IPNP-BIPN/picard-rs /src/picard-rs \
@@ -32,12 +36,14 @@ RUN git clone -q https://github.com/IPNP-BIPN/picard-rs /src/picard-rs \
     done
 
 FROM debian:bookworm-slim
+ARG GATK_ALIAS=0
 RUN apt-get update -qq \
  && apt-get install -y -qq --no-install-recommends bash ca-certificates procps \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=build /out/ /usr/local/bin/
-# broadinstitute/gatk keeps its launcher at /gatk/gatk, and some WDLs call it by that path.
-RUN mkdir -p /gatk && ln -s /usr/local/bin/gatk /gatk/gatk
 COPY LICENSE NOTICE THIRD-PARTY-NOTICES /usr/share/doc/gatk-rs/
-RUN gatk --version
+# broadinstitute/gatk keeps its launcher at /gatk/gatk, and some WDLs call it by that path.
+RUN gatk-rs --version \
+ && if [ "$GATK_ALIAS" = 1 ]; then ln -s gatk-rs /usr/local/bin/gatk && gatk --version \
+      && mkdir -p /gatk && ln -s /usr/local/bin/gatk /gatk/gatk; fi
 CMD ["bash"]

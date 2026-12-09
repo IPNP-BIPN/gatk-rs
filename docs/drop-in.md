@@ -9,12 +9,19 @@ IPNP-BIPN/picard-rs#544 are merged. Each section says which one it depends on.
 
 ## The image
 
-`packaging/Dockerfile` builds an image with `gatk` and picard-rs's 121 Picard tools on `PATH`, on
+`packaging/Dockerfile` builds an image with `gatk-rs` and picard-rs's 121 Picard tools on `PATH`, on
 `debian:bookworm-slim`, with bash. It has no JVM, Python or R.
 
+The binary is not called `gatk`, so that it never stands in for GATK by accident. A pipeline whose
+tasks call `gatk` by name opts in when it builds the image, which adds `gatk` as a symlink to
+`gatk-rs`; the tables below say `gatk` for that case:
+
 ```sh
-docker build -f packaging/Dockerfile -t gatk-rs .
+docker build -f packaging/Dockerfile --build-arg GATK_ALIAS=1 -t gatk-rs-as-gatk .
 ```
+
+Outside Docker the opt-in is the same symlink (`ln -s gatk-rs gatk`), or the `gatk-rs-as-gatk`
+Bioconda package, which conflicts with `gatk4` so the two are never installed together.
 
 Point a task's `runtime { docker: ... }` at it; in the Broad's WARP pipelines that is the
 `gatk_docker` input. No image has been pushed to a registry yet, so for Terra you have to push it to

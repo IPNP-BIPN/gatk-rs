@@ -1,0 +1,25 @@
+[package]
+name = "gatk-native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The kernels GATK loads from GKL, gatk-bwamem-jni and gatk-fermilite-jni, as one JNI library"
+
+# A cdylib for the JVM, and an rlib so `cargo test` can call the same functions without one.
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jni = "0.21"
+bwa-mem4.workspace = true
+clap.workspace = true
+tempfile = "3"
+gatk-engine = { path = "../gatk-engine" }
+gatk-fermilite = { path = "../gatk-fermilite" }
+gatk-tools = { path = "../gatk-tools" }
+gkl-deflate.workspace = true
+htsjdk-bam.workspace = true
+# Inflating has one right answer, so any correct inflater will do; this one is pure Rust and needs no
+# C toolchain on the three targets.
+miniz_oxide = "0.9"

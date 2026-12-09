@@ -1,6 +1,6 @@
 name: Release
 
-# A `v*` tag gets a DRAFT GitHub release carrying `gatk` for three platforms, each archive with its
+# A `v*` tag gets a DRAFT GitHub release carrying `gatk-rs` for three platforms, each archive with its
 # sha256, a SHA256SUMS over all three, and install notes. Nothing is published until a person
 # reviews the draft and presses Publish.
 #
@@ -50,7 +50,7 @@ jobs:
             target: aarch64-apple-darwin
     env:
       NAME: gatk-rs-${{ github.ref_type == 'tag' && github.ref_name || 'dryrun' }}-${{ matrix.target }}
-      BIN: target/${{ matrix.target }}/dist/gatk
+      BIN: target/${{ matrix.target }}/dist/gatk-rs
     steps:
       - uses: actions/checkout@v7
 
@@ -59,12 +59,20 @@ jobs:
           # Pinned; must match rust-toolchain.toml. 1.99 and 1.100 miscompile SplitVcfs in release.
           toolchain: "1.98.0"
           targets: ${{ matrix.target }}
+          # The components rust-toolchain.toml names, installed here at once: left out, rustup adds
+          # them on the first cargo call and fails on the `cargo-fmt` this step already placed.
+          components: rustfmt, clippy
 
       - name: Build (Linux, against glibc 2.17)
         if: runner.os == 'Linux'
+        env:
+          # zig's clang 18 cannot select libdeflate's SHA3 `eor3` intrinsic for aarch64 and aborts
+          # in the backend. libdeflate's own switch drops that one CRC32 variant at build time;
+          # the PMULL and CRC variants still run, and the checksum is the same either way.
+          CFLAGS_aarch64_unknown_linux_gnu: -DLIBDEFLATE_ASSEMBLER_DOES_NOT_SUPPORT_SHA3
         run: |
           python3 -m venv /tmp/zigbuild
-          /tmp/zigbuild/bin/pip install -q ziglang==0.13.0 cargo-zigbuild==0.19.8
+          /tmp/zigbuild/bin/pip install -q ziglang==0.13.0 cargo-zigbuild==0.24.1
           export PATH=/tmp/zigbuild/bin:$PATH
           cargo zigbuild --profile dist --locked -p gatk-cli --target ${{ matrix.target }}.2.17
 
@@ -121,7 +129,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true

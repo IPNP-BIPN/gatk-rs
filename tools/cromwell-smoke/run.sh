@@ -25,7 +25,7 @@ run() {
     || { tail -50 "$name.log"; exit 1; }
 }
 
-run port "{\"RemoteInputs.docker\": \"$port\", \"RemoteInputs.picard\": \"\"}"
+run port "{\"RemoteInputs.docker\": \"$port\", \"RemoteInputs.gatk\": \"gatk-rs\", \"RemoteInputs.picard\": \"\"}"
 run oracle "{\"RemoteInputs.docker\": \"$oracle\", \"RemoteInputs.gatk\": \"python3 /opt/gatk/gatk\", \"RemoteInputs.picard\": \"python3 /opt/gatk/gatk\"}"
 python3 "$here/compare.py" port.metadata.json oracle.metadata.json
 echo "work directory: $work"

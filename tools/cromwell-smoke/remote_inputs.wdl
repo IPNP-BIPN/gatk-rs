@@ -13,7 +13,8 @@ version 1.0
 workflow RemoteInputs {
   input {
     String docker
-    # `gatk` in both images; the oracle image's wrapper needs `python3 /opt/gatk/gatk`.
+    # `gatk`; run.sh passes `gatk-rs` for the port's image (`gatk` there is opt-in, GATK_ALIAS=1)
+    # and `python3 /opt/gatk/gatk` for the oracle image's wrapper.
     String gatk = "gatk"
     # GATK runs Picard tools as `gatk <Tool>`; the port's image has each as its own binary.
     String picard = "gatk"
