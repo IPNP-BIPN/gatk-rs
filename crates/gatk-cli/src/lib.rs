@@ -24,6 +24,7 @@ pub mod definitions;
 pub mod picard;
 pub mod runners;
 pub mod variant_bridge;
+pub mod vcf_stream;
 
 use gatk_tools::main_entry::{self, Failure, Route, Stream, Thrown};
 
@@ -122,6 +123,9 @@ pub fn run(args: &[String]) -> Outcome {
         }
         Route::Tool { name } => {
             if let Some(outcome) = picard::run(&name, main_entry::tool_arguments(args)) {
+                return outcome;
+            }
+            if let Some(outcome) = picard::run_external(&name, main_entry::tool_arguments(args)) {
                 return outcome;
             }
             // The parse comes before the run, and it only happens for a tool whose whole argument

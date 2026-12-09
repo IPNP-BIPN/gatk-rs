@@ -231,7 +231,7 @@ const HONOURED: &[&str] = &[
     // Force-calling.
     "alleles",
     "force-call-filtered-alleles",
-    // Without a native PairHMM or a DRAGstr model these change nothing.
+    // Read by the native PairHMM; without a DRAGstr model the other changes nothing.
     "native-pair-hmm-use-double-precision",
     "dont-use-dragstr-pair-hmm-scores",
     // The implementations, refused below when they name a kernel this port does not carry.
@@ -345,11 +345,17 @@ pub fn mutect2(parser: &Parser) -> Outcome {
             )))
         }
     }
+    // AVX_LOGLESS_CACHING(_OMP) is GKL's native kernel, which `native_pair_hmm` hands the engine;
+    // FASTEST_AVAILABLE stays on the Java kernel.
     match scalar(parser, "pair-hmm-implementation").as_deref() {
-        None | Some("LOGLESS_CACHING") | Some("FASTEST_AVAILABLE") => {}
+        None
+        | Some("LOGLESS_CACHING")
+        | Some("FASTEST_AVAILABLE")
+        | Some("AVX_LOGLESS_CACHING")
+        | Some("AVX_LOGLESS_CACHING_OMP") => {}
         Some(other) => {
             return Err(limitation(&format!(
-                "the {other} PairHMM is not ported; only LOGLESS_CACHING is."
+                "the {other} PairHMM is not ported; only LOGLESS_CACHING and AVX_LOGLESS_CACHING(_OMP) are."
             )))
         }
     }
@@ -388,7 +394,7 @@ pub fn mutect2(parser: &Parser) -> Outcome {
     let reference_path = argument(parser, "reference").ok_or_else(|| {
         Thrown::command_line("Argument reference was missing: Argument 'reference' is required")
     })?;
-    let mut reference =
+    let reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
     let samples = gatk_tools::haplotype_caller::samples_from_header(&header);
@@ -402,63 +408,87 @@ pub fn mutect2(parser: &Parser) -> Outcome {
         }
     }
 
-    let traversal: Vec<gatk_engine::interval::SimpleInterval> = if intervals.is_empty() {
-        header
-            .sequences
-            .iter()
-            .filter_map(|sequence| {
-                gatk_engine::interval::SimpleInterval::new(&sequence.name, 1, sequence.length)
-            })
-            .collect()
-    } else {
-        intervals
-    };
+    // `-L unmapped` alone leaves an EMPTY list of user intervals, not none.
+    let traversal: Vec<gatk_engine::interval::SimpleInterval> =
+        if intervals.is_empty() && !source.traverses_unmapped() {
+            header
+                .sequences
+                .iter()
+                .filter_map(|sequence| {
+                    gatk_engine::interval::SimpleInterval::new(&sequence.name, 1, sequence.length)
+                })
+                .collect()
+        } else {
+            intervals
+        };
 
-    let mut bases_of: std::collections::HashMap<String, Vec<u8>> = Default::default();
-    let mut contig_bases = |contig: &str| -> Result<Vec<u8>, String> {
-        if let Some(bases) = bases_of.get(contig) {
+    // Each contig read once and shared: the clipper asks for one per read.
+    let reference = std::cell::RefCell::new(reference);
+    let bases_of: std::cell::RefCell<std::collections::HashMap<String, std::rc::Rc<Vec<u8>>>> =
+        Default::default();
+    let shared_bases = |contig: &str| -> Result<std::rc::Rc<Vec<u8>>, String> {
+        if let Some(bases) = bases_of.borrow().get(contig) {
             return Ok(bases.clone());
         }
+        let mut reference = reference.borrow_mut();
         let length = reference
             .sequences()
             .iter()
             .find(|(name, _)| name == contig)
             .map(|(_, length)| *length as i32)
             .ok_or_else(|| format!("contig {contig} is not in the reference"))?;
-        let bases = reference
-            .query(contig, 1, length)
-            .map_err(|error| format!("{error:?}"))?;
-        bases_of.insert(contig.to_string(), bases.clone());
+        let bases = std::rc::Rc::new(
+            reference
+                .query(contig, 1, length)
+                .map_err(|error| format!("{error:?}"))?,
+        );
+        bases_of
+            .borrow_mut()
+            .insert(contig.to_string(), bases.clone());
         Ok(bases)
     };
+    let mut contig_bases = |contig: &str| shared_bases(contig).map(|bases| (*bases).clone());
 
     // The filters, then `makePostReadFilterTransformer`'s palindrome clipper.
     let filter = read_filter(parser, &filters, &header)?;
     let clip_itr = !flag(parser, "ignore-itr-artifacts");
-    let mut reads = Vec::new();
-    for read in source
-        .iter_all()
-        .map_err(|error| Thrown::user(format!("{error:?}")))?
-    {
-        if !filter(&read) {
-            continue;
+    let in_a_shard = shard_reach(
+        &traversal,
+        number_or(parser, "assembly-region-padding", 100),
+        &header,
+    );
+    let prepare = |read: BamRecord| -> Result<Option<BamRecord>, Thrown> {
+        // A read no shard reaches is never filtered or clipped, nor held without an index.
+        if !in_a_shard(&read) || !filter(&read) {
+            return Ok(None);
         }
-        let read = if clip_itr {
-            let contig = usize::try_from(read.reference_index)
-                .ok()
-                .and_then(|i| header.sequences.get(i))
-                .map(|s| s.name.clone());
-            let bases = match &contig {
-                Some(name) => contig_bases(name).ok(),
-                None => None,
-            };
-            m2::palindrome_artifact_clip(&read, &header, bases.as_deref())
-                .map_err(|e| Thrown::non_user(PORT_FAILURE, e))?
-        } else {
-            read
-        };
-        reads.push(read);
-    }
+        if !clip_itr {
+            return Ok(Some(read));
+        }
+        let bases = usize::try_from(read.reference_index)
+            .ok()
+            .and_then(|i| header.sequences.get(i))
+            .and_then(|sequence| shared_bases(&sequence.name).ok());
+        m2::palindrome_artifact_clip(&read, &header, bases.as_ref().map(|bases| bases.as_slice()))
+            .map(Some)
+            .map_err(|e| Thrown::non_user(PORT_FAILURE, e))
+    };
+    // With an index each shard is queried, and a read the filters or the clipper refuse refuses
+    // when the traversal reaches it. The clipper can move a read's start past the next one's, and
+    // a window needs the reads in order, so with it a shard is walked whole.
+    let refused = std::cell::RefCell::new(None);
+    let (reads, queried) = super::assembly_region_reads(&source, &prepare)?;
+    let walker_reads = if queried {
+        super::queried_reads(
+            &source,
+            &header,
+            &prepare,
+            &refused,
+            (!clip_itr).then_some(gatk_engine::assembly_region_walker::WINDOW),
+        )
+    } else {
+        gatk_engine::assembly_region_walker::WalkerReads::held(&reads, &header)
+    };
 
     let region = AssemblyRegionArgs {
         min_assembly_region_size: number_or(parser, "min-assembly-region-size", 50),
@@ -593,6 +623,7 @@ pub fn mutect2(parser: &Parser) -> Outcome {
             modify_soft_clipped_bases: true,
             dragstr_params: pair_hmm_dragstr.clone(),
             results_file: argument(parser, "pair-hmm-results-file").map(std::path::PathBuf::from),
+            native_pair_hmm: native_pair_hmm(parser),
         },
         normal_samples: normal_samples.clone(),
         initial_log_odds: if emit_reference_confidence {
@@ -710,11 +741,12 @@ pub fn mutect2(parser: &Parser) -> Outcome {
         )
     });
     let called = m2::call_variants(
-        &reads,
+        &walker_reads,
         &header,
         &traversal,
         &arguments,
         &annotator,
+        // Once per contig, so the one copy is not the per-read one.
         &mut contig_bases,
         &mut random,
         assembly_variants.as_ref().map(|(_, queue)| queue),
@@ -754,7 +786,9 @@ pub fn mutect2(parser: &Parser) -> Outcome {
             error.calls_before,
             0,
             // A `UserException` is reported as a user error, by its message alone.
-            Some(if error.class.contains("UserException") {
+            Some(if let Some(thrown) = refused.take() {
+                thrown
+            } else if error.class.contains("UserException") {
                 Thrown::user(error.message)
             } else {
                 Thrown::non_user(java_class_name(&error.class), error.message)
@@ -955,6 +989,73 @@ pub fn mutect2(parser: &Parser) -> Outcome {
     Ok(Some("SUCCESS".to_string()))
 }
 
+/// Whether a read overlaps a shard's padded intervals, which is all `ReadShard`'s query hands the
+/// walker. A read none of them reaches is never seen, filtered or clipped by the reference, and
+/// holding it held the whole BAM, which `traverse_with_pileups` then scanned once per shard. A
+/// padding `validate()` will refuse keeps every read, as before.
+fn shard_reach(
+    traversal: &[gatk_engine::interval::SimpleInterval],
+    padding: i32,
+    header: &htsjdk_bam::header::SamHeader,
+) -> impl Fn(&htsjdk_bam::record::BamRecord) -> bool {
+    let shards = gatk_engine::assembly_region_walker::make_read_shards(traversal, padding, header);
+    // Each contig's padded spans, sorted and merged, so a read is one binary search.
+    let mut spans: std::collections::HashMap<String, Vec<(i32, i32)>> = Default::default();
+    for interval in shards
+        .iter()
+        .flatten()
+        .flat_map(|shard| &shard.padded_intervals)
+    {
+        spans
+            .entry(interval.contig.clone())
+            .or_default()
+            .push((interval.start, interval.end));
+    }
+    let by_index: Vec<Vec<(i32, i32)>> = header
+        .sequences
+        .iter()
+        .map(|sequence| merged_spans(spans.remove(&sequence.name).unwrap_or_default()))
+        .collect();
+    let every_read = shards.is_none();
+    move |read: &htsjdk_bam::record::BamRecord| {
+        if every_read {
+            return true;
+        }
+        let Some(contig) = usize::try_from(read.reference_index)
+            .ok()
+            .and_then(|index| by_index.get(index))
+        else {
+            return false;
+        };
+        reaches(
+            contig,
+            gatk_engine::read_utils::start(read),
+            gatk_engine::read_utils::end(read),
+        )
+    }
+}
+
+/// Closed spans sorted and merged where they overlap.
+fn merged_spans(mut spans: Vec<(i32, i32)>) -> Vec<(i32, i32)> {
+    spans.sort_unstable();
+    let mut merged: Vec<(i32, i32)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
+}
+
+/// Whether `start..=end` overlaps one of `merged_spans`' spans, as `SimpleInterval.overlaps`.
+fn reaches(spans: &[(i32, i32)], start: i32, end: i32) -> bool {
+    let at = spans.partition_point(|&(_, span_end)| span_end < start);
+    spans
+        .get(at)
+        .is_some_and(|&(span_start, _)| span_start <= end)
+}
+
 /// A feature input the engine queries, read whole: a path that is not there is refused as
 /// `GATKTool` refuses it, by its URI.
 fn resource_records(path: &str) -> Result<Vec<htsjdk_vcf::variant::VariantContext>, Thrown> {
@@ -1022,4 +1123,33 @@ fn permutect_datasets(
             .map(|s| s.name)
             .collect(),
     }))
+}
+
+/// `VectorLoglessPairHMM`, which `--pair-hmm-implementation AVX_LOGLESS_CACHING(_OMP)` names.
+fn native_pair_hmm(parser: &Parser) -> Option<gatk_engine::pairhmm_gkl::Native> {
+    matches!(
+        scalar(parser, "pair-hmm-implementation").as_deref(),
+        Some("AVX_LOGLESS_CACHING") | Some("AVX_LOGLESS_CACHING_OMP")
+    )
+    .then(|| gatk_engine::pairhmm_gkl::Native {
+        variant: gatk_engine::pairhmm_gkl::variant(),
+        use_double: flag(parser, "native-pair-hmm-use-double-precision"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_read_reaches_a_shard_when_it_overlaps_a_merged_span() {
+        let spans = super::merged_spans(vec![(500, 600), (1, 100), (90, 200)]);
+        assert_eq!(spans, [(1, 200), (500, 600)]);
+        assert!(super::reaches(&spans, 150, 160));
+        assert!(super::reaches(&spans, 200, 300));
+        assert!(super::reaches(&spans, 300, 500));
+        assert!(!super::reaches(&spans, 201, 499));
+        assert!(!super::reaches(&spans, 601, 700));
+        // An unmapped read's start and end are 0, before every span.
+        assert!(!super::reaches(&spans, 0, 0));
+        assert!(!super::reaches(&[], 1, 10));
+    }
 }

@@ -33,10 +33,8 @@ crates/gatk-annotation/src/site_statistics.rs 0.787
 crates/gatk-annotation/src/strand_bias.rs 0.656
 crates/gatk-annotation/src/tandem_repeat.rs 0.789
 crates/gatk-barclay/src/lib.rs 0.466
-crates/gatk-corpus/src/lib.rs 0.667
 crates/gatk-engine/src/allele_likelihoods.rs 0.700
 crates/gatk-engine/src/allele_list.rs 0.797
-crates/gatk-engine/src/feature_intervals.rs 1.279
 crates/gatk-engine/src/features.rs 0.813
 crates/gatk-engine/src/fisher_exact.rs 2.035
 crates/gatk-engine/src/fragment.rs 1.149
@@ -56,6 +54,8 @@ crates/gatk-engine/src/sam_pileup.rs 0.707
 crates/gatk-engine/src/tsv_table.rs 0.647
 crates/gatk-engine/src/variant_getters.rs 1.345
 crates/gatk-engine/src/variant_source.rs 1.593
+crates/gatk-engine/src/priority_queue.rs 0.294
+crates/gatk-engine/src/stream_sum.rs 0.393
 crates/gatk-engine/src/well19937c.rs 1.115
 crates/gatk-tools/src/allele_likelihood_writer.rs 0.850
 crates/gatk-tools/src/gcnv_ploidy_io.rs 0.673

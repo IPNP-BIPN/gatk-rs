@@ -150,7 +150,7 @@ fn log1mexp_with_host_exp(a: f64) -> f64 {
         return f64::NEG_INFINITY;
     }
     if a < jmath::math::log(0.5) {
-        (-std::hint::black_box(a).exp()).ln_1p()
+        (-crate::natural_log_utils::host_exp(std::hint::black_box(a))).ln_1p()
     } else {
         jmath::math::log(-(a.exp_m1()))
     }
@@ -420,7 +420,9 @@ impl AlleleFrequencyCalculator {
             .map(|a| {
                 if a.is_reference() {
                     self.ref_pseudocount
-                } else if a.len() == ref_length {
+                } else if !a.is_symbolic() && a.len() == ref_length {
+                    // `Allele.length()` is 0 for a symbolic allele, so `<NON_REF>` is never a SNP
+                    // even against a nine-base reference.
                     self.snp_pseudocount
                 } else {
                     self.indel_pseudocount
