@@ -9,6 +9,7 @@ repository.workspace = true
 fgkl-smithwaterman.workspace = true
 htsjdk-bam.workspace = true
 htsjdk-bgzf.workspace = true
+noodles-bgzf.workspace = true
 # The allele and sample axes of a likelihood matrix are defined over htsjdk alleles.
 htsjdk-tribble.workspace = true
 htsjdk-vcf.workspace = true

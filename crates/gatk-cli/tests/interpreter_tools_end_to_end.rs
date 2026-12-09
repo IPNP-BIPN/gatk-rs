@@ -130,6 +130,30 @@ fn annotations(bytes: &[u8]) -> String {
     text
 }
 
+/// Files compared by what they hold, not by their deflate bytes (htsjdk-rs decision 0055).
+fn by_content(files: Vec<(String, String)>) -> Vec<(String, String)> {
+    let unhex = |text: &str| -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&text[at..at + 2], 16).expect("hex"))
+            .collect()
+    };
+    let raw: Vec<(String, Vec<u8>)> = files
+        .iter()
+        .filter_map(|(name, value)| Some((name.clone(), unhex(value.strip_prefix("file:")?))))
+        .collect();
+    let judged = corpus::by_content(&raw);
+    files
+        .into_iter()
+        .map(
+            |(name, value)| match judged.iter().find(|(other, _)| *other == name) {
+                Some((_, content)) => (name, format!("file:{}", hex(content))),
+                None => (name, value),
+            },
+        )
+        .collect()
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -285,6 +309,7 @@ fn replay(text: &str, root: &std::path::Path) {
                 (name, value)
             })
             .collect();
+        let (produced, reference) = (by_content(produced), by_content(reference));
         let names = |files: &[(String, String)]| -> Vec<String> {
             files.iter().map(|(name, _)| name.clone()).collect()
         };
