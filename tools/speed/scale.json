@@ -204,16 +204,17 @@
   {
    "name": "NA12878.chr20.cram",
    "image": "samtools",
-   "derive": "samtools view -@ 4 -T chr20.fasta -C --output-fmt-option version=3.1 -o NA12878.chr20.cram NA12878.chr20.bam",
-   "sha256": "36a826303dfcfd6b9d5c3ba42d896714a41d57d2e9816074766ddac53b4016af",
-   "bytes": 302381318
+   "derive_comment": "One thread: with -@ 4 the CRAM 3.1 bytes differed on every CI run (five hashes on 2026-12-08 and 09).",
+   "derive": "samtools view -T chr20.fasta -C --output-fmt-option version=3.1 -o NA12878.chr20.cram NA12878.chr20.bam",
+   "sha256": "fa1068da02f2ccf17ae48826bed9c32b4c7fd10e3435ba9983322593636b8562",
+   "bytes": 302655574
   },
   {
    "name": "NA12878.chr20.cram.crai",
    "image": "samtools",
    "derive": "samtools index NA12878.chr20.cram",
-   "sha256": "58ebb585a610df84d43ef97e79ab137cca86ff858752a2c7a3d40c88a2487550",
-   "bytes": 30956
+   "sha256": "f10efb6bf42ad0bd3237c54e0d0ab6e6a609be5734495383e05ea2de4ef80119",
+   "bytes": 30957
   },
   {
    "name": "read_names.txt",
