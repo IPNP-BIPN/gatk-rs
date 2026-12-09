@@ -65,7 +65,7 @@ jobs:
             mkdir -p "scale-results/$step"
             mv "$dir" "scale-results/$step/oracle"
           done
-          chmod +x /tmp/port/gatk
+          chmod +x /tmp/port/gatk-rs
 
       - name: Record the host CPU and memory
         run: lscpu | grep -E 'Model name|Architecture|Flags' | cut -c1-200; nproc; free -g
@@ -76,7 +76,7 @@ jobs:
 
       - name: Measure the group
         run: |
-          python3 tools/speed/bench.py --scale --platform ${{ inputs.platform }} --port /tmp/port/gatk --data /tmp/scale-data \
+          python3 tools/speed/bench.py --scale --platform ${{ inputs.platform }} --port /tmp/port/gatk-rs --data /tmp/scale-data \
             --results scale-results ${{ steps.steps.outputs.args }} \
             --out /tmp/scale-${{ inputs.group }}.json | tee /tmp/scale-${{ inputs.group }}.txt
           cat /tmp/scale-${{ inputs.group }}.txt >> "$GITHUB_STEP_SUMMARY"

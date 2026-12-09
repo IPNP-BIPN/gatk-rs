@@ -259,3 +259,35 @@ fn a_missing_dictionary_is_the_indexers_refusal() {
     let error = gather(&shards, &arguments).unwrap_err();
     assert_eq!(error, GatherError::NoDictionary);
 }
+
+/// A block copy never makes the writer's check, so the files whose records overlap, which the
+/// conventional gather refuses, are copied; the first-record validation still runs.
+#[test]
+fn a_block_copy_does_not_check_the_records_it_copies() {
+    let text = golden();
+    let shards: Vec<Shard> = ["first", "overlapping"]
+        .iter()
+        .map(|label| shard(&text, label))
+        .collect();
+    let block = Arguments {
+        gather_type: GatherType::Block,
+        output_is_block_compressed: true,
+        inputs_are_block_compressed: true,
+        ..Arguments::default()
+    };
+    assert_eq!(gather(&shards, &block), Ok(Vec::new()));
+    let automatic = Arguments {
+        gather_type: GatherType::Automatic,
+        ..block
+    };
+    assert!(automatic.copies_blocks());
+    assert!(matches!(
+        gather(&shards, &Arguments::default()),
+        Err(GatherError::RecordsOverlap { .. })
+    ));
+    let reversed: Vec<Shard> = shards.into_iter().rev().collect();
+    assert!(matches!(
+        gather(&reversed, &block),
+        Err(GatherError::FirstRecordNotAfter { .. })
+    ));
+}
