@@ -409,7 +409,9 @@ fn compare_bam(
         }
     }
     report.count("bam records");
-    *report.read.entry("bam records").or_default() += ours.len() - 1;
+    // `count` added one already; a BAM with no record adds none.
+    let read = report.read.entry("bam records").or_default();
+    *read = *read + ours.len() - 1;
     Some((header, ours))
 }
 

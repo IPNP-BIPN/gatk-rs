@@ -219,6 +219,151 @@ pub fn assert_same_bgzf_content(label: &str, ours: &[u8], expected: &[u8]) {
     }
 }
 
+/// Where each data block of a BGZF file starts in its inflated text, the end address of the last
+/// data block and the file's end both mapping to the text's length.
+fn inflated_starts(bgzf: &[u8]) -> std::collections::HashMap<u64, u64> {
+    use std::io::BufRead;
+    let mut reader = noodles::bgzf::io::Reader::new(bgzf);
+    let mut starts = std::collections::HashMap::new();
+    let mut text = 0u64;
+    loop {
+        let length = reader.fill_buf().expect("a BGZF stream").len();
+        if length == 0 {
+            break;
+        }
+        starts.insert(reader.virtual_position().compressed(), text);
+        text += length as u64;
+        reader.consume(length);
+        // Where this block ends, which is also where the terminator starts.
+        starts.insert(reader.position(), text);
+    }
+    starts.insert(reader.virtual_position().compressed(), text);
+    starts.insert(reader.position(), text);
+    starts.insert(bgzf.len() as u64, text);
+    starts
+}
+
+/// A tabix index as what it points at: every virtual offset resolved to a position in the text of
+/// the file it indexes, so two indexes of the same text deflated differently compare equal
+/// (htsjdk-rs decision 0055). `indexed` is the BGZF file the index was built over.
+pub fn tabix_content(tbi: &[u8], indexed: &[u8]) -> String {
+    let index = noodles::tabix::io::Reader::new(tbi)
+        .read_index()
+        .expect("a tabix index");
+    binning_content(&index, indexed)
+}
+
+/// [`tabix_content`] for a BAM's `.bai`.
+pub fn bai_content(bai: &[u8], bam: &[u8]) -> String {
+    let index = noodles::bam::bai::io::Reader::new(bai)
+        .read_index()
+        .expect("a BAI index");
+    binning_content(&index, bam)
+}
+
+/// [`tabix_content`] for a Disq `.sbi`: its record offsets resolved, the BAM's length left out
+/// because it is a property of the deflate bytes.
+pub fn sbi_content(sbi: &[u8], bam: &[u8]) -> String {
+    let starts = inflated_starts(bam);
+    let word = |at: usize| u64::from_le_bytes(sbi[at..at + 8].try_into().expect("an SBI field"));
+    assert_eq!(&sbi[..4], b"SBI\x01", "an SBI magic");
+    // magic, file length, md5 (16), uuid (16), records, granularity, then the offsets.
+    let (records, granularity, count) = (word(44), word(52), word(60) as usize);
+    let offsets: Vec<String> = (0..count)
+        .map(|n| {
+            resolve(
+                &starts,
+                noodles::bgzf::VirtualPosition::from(word(68 + 8 * n)),
+            )
+        })
+        .collect();
+    format!(
+        "md5 {:?} uuid {:?} records {records} granularity {granularity} offsets {}",
+        &sbi[12..28],
+        &sbi[28..44],
+        offsets.join(" ")
+    )
+}
+
+fn resolve(
+    starts: &std::collections::HashMap<u64, u64>,
+    position: noodles::bgzf::VirtualPosition,
+) -> String {
+    let start = starts
+        .get(&position.compressed())
+        .unwrap_or_else(|| panic!("{position:?} is not a block start of the indexed file"));
+    (start + u64::from(position.uncompressed())).to_string()
+}
+
+fn binning_content(index: &noodles::tabix::Index, indexed: &[u8]) -> String {
+    use noodles::csi::{binning_index::ReferenceSequence as _, BinningIndex as _};
+    use std::fmt::Write;
+    let starts = inflated_starts(indexed);
+    let at = |position| resolve(&starts, position);
+    let mut out = format!("{:?}\n", index.header());
+    for (n, reference) in index.reference_sequences().iter().enumerate() {
+        let mut bins: Vec<_> = reference.bins().iter().collect();
+        bins.sort_by_key(|(id, _)| **id);
+        for (id, bin) in bins {
+            let chunks: Vec<String> = bin
+                .chunks()
+                .iter()
+                .map(|chunk| format!("{}-{}", at(chunk.start()), at(chunk.end())))
+                .collect();
+            writeln!(out, "{n} bin {id}: {}", chunks.join(" ")).unwrap();
+        }
+        let linear: Vec<String> = reference.index().iter().map(|p| at(*p)).collect();
+        writeln!(out, "{n} linear: {}", linear.join(" ")).unwrap();
+        if let Some(metadata) = reference.metadata() {
+            writeln!(
+                out,
+                "{n} metadata: {}-{} mapped {} unmapped {}",
+                at(metadata.start_position()),
+                at(metadata.end_position()),
+                metadata.mapped_record_count(),
+                metadata.unmapped_record_count()
+            )
+            .unwrap();
+        }
+    }
+    writeln!(out, "unplaced {:?}", index.unplaced_unmapped_record_count()).unwrap();
+    out
+}
+
+/// Output files as what they hold (htsjdk-rs decision 0055): a BGZF file (`.bam`, `.gz`, `.bgz`)
+/// by its inflated bytes, a `.bai`, `.tbi` or `.sbi` by what it points at in the file it indexes
+/// (`x.bam.bai` or `x.bai` beside `x.bam`). Every other file is left as it is.
+pub fn by_content(files: &[(String, Vec<u8>)]) -> Vec<(String, Vec<u8>)> {
+    let bytes = |name: &str| {
+        files
+            .iter()
+            .find(|(other, _)| other == name)
+            .map(|(_, bytes)| bytes.as_slice())
+    };
+    let is_bgzf = |bytes: &[u8]| bytes.starts_with(&[0x1f, 0x8b, 0x08, 0x04]);
+    files
+        .iter()
+        .map(|(name, content)| {
+            let indexed = |extension: &str| {
+                let stem = name.strip_suffix(extension)?;
+                bytes(stem).or_else(|| bytes(&format!("{stem}.bam")))
+            };
+            let judged = if let Some(bam) = indexed(".bai") {
+                bai_content(content, bam).into_bytes()
+            } else if let Some(gz) = indexed(".tbi") {
+                tabix_content(content, gz).into_bytes()
+            } else if let Some(bam) = indexed(".sbi") {
+                sbi_content(content, bam).into_bytes()
+            } else if is_bgzf(content) {
+                inflate_bgzf(content)
+            } else {
+                content.clone()
+            };
+            (name.clone(), judged)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

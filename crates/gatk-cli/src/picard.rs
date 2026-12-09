@@ -323,7 +323,7 @@ pub(crate) fn vcf_text(path: &str) -> Result<String, Thrown> {
     let bytes = std::fs::read(path)
         .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))?;
     if bytes.starts_with(&[0x1f, 0x8b]) {
-        let inflated = htsjdk_bgzf::read::decompress_all(&bytes).map_err(|error| {
+        let inflated = gatk_engine::bgzf::decompress_all(&bytes).map_err(|error| {
             Thrown::non_user(
                 "htsjdk.tribble.TribbleException",
                 format!("{path}: {error:?}"),
@@ -388,12 +388,12 @@ pub(crate) fn write_vcf_with_dictionary(
         ));
     }
     if index && block_compressed {
-        let (level, deflater) = crate::runners::output_compression(parser);
-        let mut writer = htsjdk_bgzf::BgzfWriter::with_deflater(Vec::new(), level, deflater);
+        let (level, _) = crate::runners::output_compression(parser);
+        let mut writer = gatk_engine::bgzf::writer(Vec::new(), level);
         std::io::Write::write_all(&mut writer, text.as_bytes())
             .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error}")))?;
         let compressed = writer
-            .into_inner()
+            .finish()
             .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error}")))?;
         if let Some(refusal) = tabix_order_refusal(text, &compressed) {
             return Err(refusal);
