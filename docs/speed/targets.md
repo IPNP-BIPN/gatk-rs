@@ -88,6 +88,40 @@ same output, and the same `.idx` but for the output's modification time it recor
 linear index; the scan made it quadratic), 22 MB and 8.0 s streamed (0.04x GATK's RSS, 0.62x its
 CPU). The `.vcf.gz` and its `.tbi` are the whole-text path's byte for byte, and the inflated VCF
 is GATK's (md5 5329d093).
+## Scale F. `GatherVcfs` decodes every record of every input to read each one's first
+
+**Ratio.** Measured at scale (the every-tool pass of `tools/speed/scale.json`, gnomAD chr20
+sites, linux/arm64 in the pinned container, 6 GiB limit): GATK 2 s CPU and 0.27 GiB peak RSS;
+the port 5 s and 4.26 GiB (15.98x), then killed at the limit.
+
+**Where the memory goes.** `picard/gather_vcfs.rs` reads every input whole with `vcf_text` and
+`read_shard` decodes all its records, on the block-copying path too, where only each file's header
+and first record are looked at (`assertSameSamplesAndValidOrdering`) before the bytes are copied.
+
+**The optimisation.** On the block-copying path, `vcf_prefix(path, 2)`: the header and the first two
+record lines, read through a `BgzfReader` and no further. Two, because `VCFFileReader.iterator()`
+decodes one record ahead. The block copy then reads each input a block at a time (the terminator
+check reads only the last 64 KiB, which is all `check_termination` looks at) and writes to
+`<output>.partial`, renamed onto the output at the end, instead of holding every input and the
+output in memory.
+
+**Why it cannot move a byte.** The output is the files' compressed blocks, which the text never
+fed. The checks see the same header and the same first record. The second record is decoded as
+the reference decodes it: a malformed second record still fails, with the same line number.
+Measured against the oracle on a malformed third record: GATK gathers it (exit 0) and the port
+used to refuse it (exit 4). It now gathers it, as GATK does. A non-BGZF gzip input gives the same
+message as before (`decompress_all`'s error, unwrapped from the reader's `io::Error`). The copied
+bytes are the same slices of the same files. A refusal still leaves no output, because the partial
+file is removed when it is dropped; if `<output>.partial` cannot be created, the bytes are gathered in
+memory and written as before, so the output's own failure keeps its place after the inputs'.
+
+**The suites that prove it.** `gather-vcfs`, `picard-gather-vcfs`, the `GatherVcfs` covering array
+(34 of 34 rows match on linux/amd64), and a unit test of `vcf_prefix`.
+
+**Result.** On gnomAD chr20 natively: 4.94 GB and 3.77 s before, 17 MB and 0.07 s after (0.06x
+GATK's RSS), and the same md5 (13bea3ff). Reading only the first records left 0.14 GB, which was
+the compressed input and the output held whole.
+
 ## Scale I. `RemoveNearbyIndels` holds the whole VCF
 
 **Ratio.** Measured at scale (the every-tool pass of `tools/speed/scale.json`, gnomAD chr20 sites,
@@ -623,6 +657,35 @@ Streaming them is the scale session's multi-variant work (`scale-fix/multi-varia
 Since main began keeping only a resource's records at a driving site (`read_feature_vcf_at`), the
 reduction applies to those records; the numbers above predate that and were not re-measured.
 
+## Scale A. A reads input read whole for its dictionary (`CheckReferenceCompatibility`, the variant walkers given `-I`, `GenomicsDBImport`, the interpreter tools)
+
+**Ratio.** Measured at scale (the every-tool pass of `tools/speed/scale.json`, NA12878 chr20 30x,
+968 MB BAM, linux/arm64 in the pinned container, 6 GiB limit, port at `c/streaming-guard`):
+`CheckReferenceCompatibility` peak RSS 0.28 GiB for GATK, the port killed at the 6 GiB limit.
+
+**Where the memory goes.** `runners.rs`'s `reads_dictionary` reads the whole BAM with `fs::read`
+and inflates all of it with `decompress_all`, to answer two questions that need its first bytes:
+is it block-compressed, and does it start with the BAM magic. The file is then opened again for
+its header. Every tool that only wants a reads input's dictionary goes through it.
+
+**The optimisation.** The sniff of `read_walker_startup_with`: `file_start` for the raw start,
+`inflated_start` for the inflated start, and `open_unindexed`, which reads the header only (main's
+`d1b9e4d0` dropped the whole-file `check` from every reads open).
+
+**Why it cannot move a byte.** The dictionary is the header's `@SQ` records, read by the same
+`read_header`. The two questions get the same answers: the start is a prefix of the bytes read
+before. A file damaged past its header gives its header's dictionary rather than an empty one, as
+GATK's `SamReaderFactory.open`, which reads the header only, does. A file that cannot be read is
+refused with the same `cannot_read` message.
+
+**The suites that prove it.** `check-reference-compatibility`, `multi-variant-walker`,
+`annotate-vcf-with-bam-depth`, `genomicsdb-import`, `interpreter-tools`, and the covering arrays
+of the tools that reach it.
+
+**Result.** `CheckReferenceCompatibility` on the chr20 BAM: peak RSS killed at 6 GiB before,
+93 MB after (0.33x GATK's 0.28 GiB), and the table is GATK's byte for byte. CPU was 6.6 s
+against GATK's 2 s, measured while `check` still inflated the whole file; with it gone the open
+reads the header only, and the CPU is not yet measured again.
 ## Scale E. `VariantsToTable` holds the whole VCF, and finds each kept record by a linear scan
 
 **Ratio.** Measured at scale (the every-tool pass of `tools/speed/scale.json`, gnomAD chr20
@@ -683,6 +746,81 @@ against GATK's 15 s in its container, and the inflated output is GATK's byte for
 8546ba19). Its peak RSS (11.7 GB natively, the whole VCF held) is the variant walkers' and not
 this change's.
 
+## Scale K. The locus walkers held every read (`Pileup`, `PileupSpark`, `CallableLoci`, `CollectF1R2Counts`, `ASEReadCounter`, `GetPileupSummaries`)
+
+**Ratio.** At scale (chr20 30x BAM, the arguments of `tools/speed/scale.json`, linux/arm64, 6 GiB
+container):
+
+| Tool | GATK CPU | GATK RSS | port |
+|---|---:|---:|---|
+| `CollectF1R2Counts` | 271 s | 1.77 GiB | killed at 4.76 GiB |
+| `CallableLoci` | 135 s | 1.04 GiB | killed at 4.01 GiB |
+| `ASEReadCounter` | 128 s | 0.58 GiB | killed at 3.62 GiB |
+| `Pileup` (10 Mb) | 122 s | 0.46 GiB | killed at 5.15 GiB |
+| `GetPileupSummaries` | 30 s | 3.80 GiB | refused `-V` and `-L` `.vcf.gz` |
+| `PileupSpark` (10 Mb) | 83 s | 2.90 GiB | killed at 5.98 GiB |
+
+**Where the memory goes.** `read_walker::traverse` collects every read, and
+`locus_walker::traverse` every alignment context over them, before the tool looks at one;
+`Pileup` and `CallableLoci` also held each contig's whole reference. Natively, on 5 Mb of chr20,
+main holds 3 to 27 GB. `ASEReadCounter` and `GetPileupSummaries` also scanned every variant at
+every locus, which never finished on the whole contig, and `PileupSpark` ran the locus traversal
+over every read once per 10 kb shard.
+
+**The optimisation.** `locus_walker::for_each_streamed`: the reads come from `traverse_iter` and
+are cut into segments of 4096 at a strictly increasing start. A read that reaches a segment's cut
+is carried into the next one, the contexts at or past the cut wait for it, and those below the
+previous cut were already given. `OverlapCursor` and `EmptyLociCursor` are `-L`'s overlap and the
+empty loci over the same stream. It holds only without downsampling (`--max-depth-per-sample 0`,
+every tool's default); with it, the whole-list path runs as before. The reference is read a
+megabase at a time (`BaseWindow`), the sites are indexed by start, with each contig's longest span,
+and `CallableLoci`'s writer takes a locus at a time. `PileupSpark` streams over its shards as one
+interval list, and still refuses no read or a read longer than a shard through the whole list.
+`GetPileupSummaries` inflates a `.vcf.gz` given to `-V`, as `ASEReadCounter` already did (`-L`'s
+is #1564), and `CollectF1R2Counts` resolves each read group's sample once, where it compared the
+header's twelve 40-character ids for every pileup element (40% of its samples).
+
+**Why it cannot move a byte.** A segment's contexts are the whole traversal's at the same loci:
+every read that covers a locus below the cut started before it, so it is in this segment or carried
+into it, and the pileup at that locus is built from the same reads in the same order. The window's
+bases are the contig query's. Any refusal of the streamed path (a read, a locus, an unsorted input,
+a tool's own) drops its output and runs the whole-list path, which refuses exactly as before.
+
+**The suites that prove it.** The locus walker's suites and the six tools' covering arrays, and
+two tests that compare the segmented traversal with the whole one: the fixture configurations
+for every segment size from 1 to 1000, and a synthetic BAM whose cigars (deletions, insertions,
+clips, skips) reach across the cuts, with and without empty loci. Natively, old against new, on
+5 Mb of chr20 and on edge inputs (a malformed record, an unsorted BAM, a reference without the
+contig, no reference, `-L`, an output in a missing directory): the same exit, message and output.
+
+**Result.** macOS native, chr20, this branch against main:
+
+| Tool | input | main RSS | RSS | main CPU | CPU |
+|---|---|---:|---:|---:|---:|
+| `Pileup` | 5 Mb | 11.6 GB | 146 MB | 9.5 s | 8.8 s |
+| `CallableLoci` | 5 Mb | 26.7 GB | 145 MB | 21.9 s | 12.4 s |
+| `CollectF1R2Counts` | 5 Mb | 11.0 GB | 85 MB | 23.6 s | 15.8 s |
+| `ASEReadCounter` (a het VCF) | 100 kb | 365 MB | 148 MB | 25.0 s | 0.2 s |
+| `GetPileupSummaries` (`-L` hapmap) | 5 Mb | 3.24 GB | 84 MB | 3.7 s | 3.2 s |
+| `PileupSpark` | 200 kb | 2.50 GB | 131 MB | 4.5 s | 1.7 s |
+| `PileupSpark` | 100 kb of reads, whole contig | 870 MB | 103 MB | 416 s | 0.2 s |
+
+Every output is main's byte for byte (`CollectF1R2Counts`' archive by its inflated files, which
+are also identical on the whole contig before and after the sample lookup). On the whole contig,
+against GATK at scale (the GATK column of the first table):
+
+| Tool | RSS | CPU | RSS ratio | CPU ratio |
+|---|---:|---:|---:|---:|
+| `Pileup` (10 Mb) | 192 MB | 24.2 s | 0.41 | 0.20 |
+| `CallableLoci` | 157 MB | 85.0 s | 0.15 | 0.63 |
+| `CollectF1R2Counts` | 117 MB | 214.7 s | 0.06 | 0.79 |
+| `ASEReadCounter` (hapmap) | 212 MB | 88.0 s | 0.36 | 0.69 |
+| `GetPileupSummaries` | 304 MB | 37.4 s | 0.08 | 1.25 |
+| `PileupSpark` (10 Mb) | 144 MB | 33.3 s | 0.05 | 0.40 |
+
+The RSS left is the reader's (about 100 MB on this base, a third of that with #1482) and, for
+`ASEReadCounter` and `GetPileupSummaries`, the whole variant file decoded. The CPU left is decoding and the pileup itself, the
+engine's (W12).
 ## Scale L. `CompareBaseQualities` held both BAMs
 
 **Ratio.** At scale (`MarkDuplicatesSpark`'s BAM against `ApplyBQSR`'s, chr20 30x, linux/arm64,

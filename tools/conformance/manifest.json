@@ -8161,11 +8161,11 @@
       "tools": [
         "Mutect2"
       ],
-      "why": "--germline-resource, --max-population-af, --panel-of-normals and --genotype-pon-sites (G3.2r, #1352). POPAF is minus log10 of the AF of the resource record whose alleles match the call's once both are against the longer reference (alleleIndices), the default allele frequency otherwise, a record whose AF is not one value per alternate skipped and a same-length reference with other bases refused. In tumour-only calling a locus with a resource allele of AF at least --max-population-af is inactive when that allele is an indel and the likeliest tumour allele is one, or a substitution and the likeliest tumour base is the resource reference's first base, unless --genotype-germline-sites; the panel's loci are inactive unless --genotype-pon-sites, and a call starting on one is flagged PON. Resources written from a first plain run's calls over HcDragenEndToEndDump's reads: common, rare and missing AFs, a multiallelic record, a longer representation, a wrong-length AF, tumour-normal, GVCF mode, and the refusals.",
+      "why": "--germline-resource, --max-population-af, --panel-of-normals and --genotype-pon-sites (G3.2r, #1352). POPAF is minus log10 of the AF of the resource record whose alleles match the call's once both are against the longer reference (alleleIndices), the default allele frequency otherwise, a record whose AF is not one value per alternate skipped and a same-length reference with other bases refused. In tumour-only calling a locus with a resource allele of AF at least --max-population-af is inactive when that allele is an indel and the likeliest tumour allele is one, or a substitution and the likeliest tumour base is the resource reference's first base, unless --genotype-germline-sites; the panel's loci are inactive unless --genotype-pon-sites, and a call starting on one is flagged PON. Resources written from a first plain run's calls over HcDragenEndToEndDump's reads: common, rare and missing AFs, a multiallelic record, a longer representation, a wrong-length AF, tumour-normal, GVCF mode, deletions overlapping two calls but starting a base before them (genotyping reads only the records starting at the call: no POPAF, no PON flag, no refusal of a same-length reference at another position; isActive still sees the overlap), and the refusals.",
       "compare": {
         "mode": "lines"
       },
-      "expect_rows": 21,
+      "expect_rows": 25,
       "expect_contains": [
         "out\tgermline=",
         "out\tpon-genotyped="
@@ -8174,7 +8174,7 @@
         {
           "dump": "Mutect2ResourcesDump",
           "golden": "crates/gatk-tools/tests/data/mutect2_resources.txt.gz",
-          "why": "From the pinned container on a real x86-64 runner, the candidate artefact of run 38563323883, byte for byte the local dump."
+          "why": "From the pinned container on a real x86-64 runner, the candidate artefact of run 38563323883, byte for byte the local dump; the overlap rows added from the local dump against the 4.7.0.0 jar, every earlier row unchanged."
         }
       ]
     },
