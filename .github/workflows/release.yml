@@ -65,9 +65,14 @@ jobs:
 
       - name: Build (Linux, against glibc 2.17)
         if: runner.os == 'Linux'
+        env:
+          # zig's clang 18 cannot select libdeflate's SHA3 `eor3` intrinsic for aarch64 and aborts
+          # in the backend. libdeflate's own switch drops that one CRC32 variant at build time;
+          # the PMULL and CRC variants still run, and the checksum is the same either way.
+          CFLAGS_aarch64_unknown_linux_gnu: -DLIBDEFLATE_ASSEMBLER_DOES_NOT_SUPPORT_SHA3
         run: |
           python3 -m venv /tmp/zigbuild
-          /tmp/zigbuild/bin/pip install -q ziglang==0.13.0 cargo-zigbuild==0.19.8
+          /tmp/zigbuild/bin/pip install -q ziglang==0.13.0 cargo-zigbuild==0.24.1
           export PATH=/tmp/zigbuild/bin:$PATH
           cargo zigbuild --profile dist --locked -p gatk-cli --target ${{ matrix.target }}.2.17
 
@@ -124,7 +129,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
