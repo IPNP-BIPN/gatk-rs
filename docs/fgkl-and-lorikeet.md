@@ -7,16 +7,16 @@ Issue #1391.
 - **fgkl Smith-Waterman: adopt.** Its aligner gives the golden's offset and CIGAR on all 704
   alignments, on both scalar and NEON. It agrees with the port on 32,000 synthetic alignments, and
   it is **14× faster**.
-- **fgkl PairHMM: wired as an opt-in kernel; becoming the default is Benjamin's decision.**
-  Re-measured on 2026-12-09 under decision 0056 (calls, not bytes; see
+- **fgkl PairHMM: adopt, in double precision, as the default kernel** (Benjamin's decision,
+  2026-12-09, PR #1734). Measured under decision 0056 (calls, not bytes; see
   [below](#pairhmm-under-decision-0056)). In double precision, scalar or vector, it gives the same
   HaplotypeCaller and Mutect2 records as the Java-order kernel in every golden, on the 4 Mb GIAB
   window and on full chr20 of NA12878, and the same GIAB metrics; only debug likelihood dumps differ,
   in their last digits. With it HaplotypeCaller runs **1.30×** faster on the window on x86-64
   (Mutect2 **1.43×**) and **2.45×** on full chr20 on an Apple M4 Max, where the PairHMM is a larger
   share of the work. Single precision is a little faster but moves some QUAL, PL and AD values and
-  Mutect2's `ECNTH`, as GKL's kernel does. The earlier verdict, kept below, was "don't adopt", on
-  bit-identity alone: it is never 0 ULP on x86-64 Linux.
+  Mutect2's `ECNTH`, as GKL's kernel does, so it stays opt-in. The earlier verdict, kept below, was
+  "don't adopt", on bit-identity alone: it is never 0 ULP on x86-64 Linux.
 - **Lorikeet: leave.** It is AGPL-3.0, has had no commit since 2024-01, and makes no byte claim.
 
 The rule from the issue was that a kernel differing by one ULP is not adopted. Smith-Waterman
@@ -26,12 +26,15 @@ speed regression.
 
 ## PairHMM under decision 0056
 
-`GATK_RS_FGKL_PAIRHMM=<widest|scalar|neon|avx2|avx512>-<float|double>` makes `--pair-hmm-implementation
-FASTEST_AVAILABLE` (the default) run fgkl's kernel (`gatk_engine::pairhmm_fgkl`, fgkl at b31732c, the
-same rev as `fgkl-smithwaterman`). An implementation named outright keeps its own kernel, and with the
-variable unset nothing changes. Measured against the port's two kernels: the Java-order kernel
-(`LOGLESS_CACHING`, today's default and `FASTEST_AVAILABLE`) and the GKL port (`AVX_LOGLESS_CACHING`,
-#1662). Everything below is from the release build as shipped (`--profile dist`). Data, scripts and raw
+`--pair-hmm-implementation FASTEST_AVAILABLE` (the default) runs fgkl's kernel
+(`gatk_engine::pairhmm_fgkl`, fgkl at b31732c, the same rev as `fgkl-smithwaterman`) in double
+precision, on the widest backend the CPU has, chosen at run time: AVX-512, then AVX2, then NEON, then
+scalar. `LOGLESS_CACHING` names the Java-order kernel and `AVX_LOGLESS_CACHING` the GKL port (#1662),
+which gives GATK's own `FASTEST_AVAILABLE` records on an AVX host.
+`GATK_RS_FGKL_PAIRHMM=<widest|scalar|neon|avx2|avx512>-<float|double>` picks another fgkl
+configuration; `float` moves QUAL, PL and AD at some sites (below). The measurements were taken before
+the switch, with fgkl behind that variable, against the Java-order kernel (then the default) and the
+GKL port. Everything below is from the release build as shipped (`--profile dist`). Data, scripts and raw
 results: the throwaway branch `claude/fgkl-pairhmm-bench`, CI runs 48333943907 and 48341100350.
 
 ### Calls
@@ -124,18 +127,19 @@ Apple M4 Max (shared with other sessions; user time tracks wall):
 The PairHMM is about 30 % of HaplotypeCaller's time on the window and about 70 % on full chr20, where
 deep regions dominate, so the gain for the whole tool grows with the data.
 
-### Recommendation
+### Decision
 
-Resolve `FASTEST_AVAILABLE` to fgkl at the widest backend in **double** precision. It gives the
-Java-order kernel's calls on everything measured, so no oracle divergence beyond last-digit debug
-dumps, and the same GIAB numbers, at 2.45× on full chr20. Single precision buys little more (373 s
-against 429 s on full chr20) and changes records, as GKL's kernel does. This is Benjamin's decision;
-the default is not changed here. Making it the default would also move the goldens' debug dumps, which
-would then name `LOGLESS_CACHING` explicitly to stay on the oracle's kernel.
+Adopted: `FASTEST_AVAILABLE` resolves to fgkl at the widest backend in **double** precision (Benjamin,
+2026-12-09). It gives the Java-order kernel's calls on everything measured, so no oracle divergence
+beyond last-digit debug dumps, and the same GIAB numbers, at 2.45× on full chr20. Single precision buys
+little more (373 s against 429 s on full chr20) and changes records, as GKL's kernel does, so it is
+opt-in only. The goldens that print raw likelihoods (`hc_debug_outputs`' `--alm-path`,
+`--pair-hmm-results-file` and `--debug-genotyper-output` cases, `ramps_end_to_end`'s
+`PRE_FILTER_OFF` zip) name `LOGLESS_CACHING`, to stay on the oracle's kernel.
 
-Pre-existing, not changed here: on an x86 host with AVX, Java GATK's `FASTEST_AVAILABLE` resolves to
-GKL's kernel, while the port resolves it to the Java-order kernel; the port's GKL kernel exists, behind
-`AVX_LOGLESS_CACHING`.
+On an x86 host with AVX, Java GATK's `FASTEST_AVAILABLE` resolves to GKL's kernel, so neither the old
+nor the new default reproduces it byte for byte there; `AVX_LOGLESS_CACHING` does. GATK's own two
+kernels disagree on PLs (broadinstitute/gatk#9612).
 
 ## The table
 

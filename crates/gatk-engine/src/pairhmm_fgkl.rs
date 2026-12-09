@@ -1,30 +1,36 @@
-//! Fulcrum Genomics' PairHMM (`fgkl-pairhmm`, MIT, pure Rust), opt-in for measurement.
+//! Fulcrum Genomics' PairHMM (`fgkl-pairhmm`, MIT, pure Rust): the kernel
+//! `--pair-hmm-implementation FASTEST_AVAILABLE` (the default) runs. `LOGLESS_CACHING` (the
+//! Java-order kernel) and `AVX_LOGLESS_CACHING` (GKL's) stay selectable by name.
 //!
-//! `GATK_RS_FGKL_PAIRHMM=<backend>-<precision>` makes `--pair-hmm-implementation
-//! FASTEST_AVAILABLE` (the default) run it; an implementation named outright keeps its own kernel.
-//! `<backend>` is `widest` (the widest the CPU has), `scalar`, `neon`, `avx2` or `avx512`;
-//! `<precision>` is `float` (GKL's policy: f32, f64 for pairs that underflow) or `double`.
-//! It is not bit-identical to `LoglessPairHMM` (docs/fgkl-and-lorikeet.md): its results are judged
-//! by the calls they give.
+//! By default it runs in double precision on the widest backend the CPU has, chosen at run time:
+//! AVX-512, then AVX2, then NEON, then scalar. It is not bit-identical to `LoglessPairHMM`: on the
+//! goldens, the 4 Mb GIAB window and full chr20 it gave the same records and GIAB metrics, and only
+//! debug likelihood dumps differ, in their last digits (docs/fgkl-and-lorikeet.md).
+//!
+//! `GATK_RS_FGKL_PAIRHMM=<backend>-<precision>` picks another configuration. `<backend>` is
+//! `widest`, `scalar`, `neon`, `avx2` or `avx512`; `<precision>` is `double` or `float`. **Float**
+//! (GKL's policy: f32, f64 for pairs that underflow) is a little faster but moves QUAL, PL and AD
+//! at some sites, and Mutect2's `ECNTH` and so FilterMutectCalls' `clustered_events`.
 
 use crate::pair_hmm::HmmRead;
 use fgkl_pairhmm::{Backend, Config, PairHmm, Precision, ReadRef};
 use std::sync::LazyLock;
 
-/// The kernel `GATK_RS_FGKL_PAIRHMM` names, or `None` when it is unset.
+/// The kernel `GATK_RS_FGKL_PAIRHMM` names, or `widest-double` when it is unset.
 ///
 /// # Panics
 ///
 /// On a value it cannot parse, or a backend this CPU lacks: a misspelt setting would silently
-/// measure the wrong kernel.
-pub fn kernel() -> Option<&'static PairHmm> {
-    static KERNEL: LazyLock<Option<PairHmm>> = LazyLock::new(|| {
+/// run another kernel.
+pub fn kernel() -> &'static PairHmm {
+    static KERNEL: LazyLock<PairHmm> = LazyLock::new(|| {
         let value = std::env::var("GATK_RS_FGKL_PAIRHMM")
             .ok()
-            .filter(|v| !v.is_empty())?;
-        Some(parse(&value).unwrap_or_else(|e| panic!("GATK_RS_FGKL_PAIRHMM={value}: {e}")))
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "widest-double".to_string());
+        parse(&value).unwrap_or_else(|e| panic!("GATK_RS_FGKL_PAIRHMM={value}: {e}"))
     });
-    KERNEL.as_ref()
+    &KERNEL
 }
 
 fn parse(value: &str) -> Result<PairHmm, String> {
@@ -80,6 +86,7 @@ mod tests {
     #[test]
     fn parses_the_documented_settings_and_refuses_others() {
         assert!(super::parse("widest-float").is_ok());
+        assert!(super::parse("widest-double").is_ok());
         assert!(super::parse("scalar-double").is_ok());
         assert!(super::parse("widest").is_err());
         assert!(super::parse("scalar-half").is_err());
