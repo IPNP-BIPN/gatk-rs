@@ -11,17 +11,14 @@ use metal::{
     MTLCommandBufferStatus, MTLResourceOptions, MTLSize,
 };
 
-use super::{ConvShape, ReadInputs};
+use super::ConvShape;
 
 const SOURCE: &str = include_str!("kernels.metal");
-/// The scratch one dispatch may hold. A batch past it is split rather than refused.
-const SCRATCH_BYTES: usize = 256 << 20;
 
 struct Context {
     device: Device,
     queue: CommandQueue,
     f64_ops: ComputePipelineState,
-    pair_hmm: ComputePipelineState,
     f32_ops: ComputePipelineState,
     conv2d_fused: ComputePipelineState,
 }
@@ -49,7 +46,6 @@ fn build() -> Option<Context> {
     };
     Some(Context {
         f64_ops: pipeline("f64_ops")?,
-        pair_hmm: pipeline("pair_hmm")?,
         f32_ops: pipeline("f32_ops")?,
         conv2d_fused: pipeline("conv2d_fused")?,
         queue: device.new_command_queue(),
@@ -157,42 +153,6 @@ pub fn f64_ops(operation: u32, a: &[u64], b: &[u64]) -> Option<Vec<u64>> {
             run(c, &c.f64_ops, &[&a, &b, &out], &[operation, n as u32], n)?;
         }
         Some(read_back(&out, n))
-    })
-}
-
-pub fn pair_hmm_log10(haplotypes: &[Vec<u8>], reads: &[ReadInputs]) -> Option<Vec<f64>> {
-    let p = super::PairHmmBatch::pack(haplotypes, reads);
-    let per_dispatch = (SCRATCH_BYTES / 8 / p.stride).max(1);
-    with_context(|c| {
-        let d = &c.device;
-        let inputs = [
-            buffer(d, &p.read_bases),
-            buffer(d, &p.read_spans),
-            buffer(d, &p.read_rows),
-            buffer(d, &p.haplotype_bases),
-            buffer(d, &p.haplotype_spans),
-            buffer(d, &p.haplotype_initial),
-        ];
-        let mut totals = Vec::with_capacity(p.jobs.len());
-        for chunk in p.jobs.chunks(per_dispatch) {
-            let jobs = buffer(d, chunk);
-            let scratch = d.new_buffer(
-                (chunk.len() * p.stride * 8) as u64,
-                MTLResourceOptions::StorageModePrivate,
-            );
-            let out = buffer(d, &vec![0u64; chunk.len()]);
-            let mut bound: Vec<&Buffer> = inputs.iter().collect();
-            bound.extend([&jobs, &scratch, &out]);
-            run(
-                c,
-                &c.pair_hmm,
-                &bound,
-                &[chunk.len() as u32, p.stride as u32],
-                chunk.len(),
-            )?;
-            totals.extend(read_back::<u64>(&out, chunk.len()));
-        }
-        Some(super::PairHmmBatch::log10(totals))
     })
 }
 
