@@ -18,7 +18,7 @@
 
 use crate::gcnv_ploidy_io::{json_floats, ndarray_tsv, python_repr};
 use crate::gcnv_segments::{np_sum, precise_xstrtod};
-use crate::glibc_libm::{erfc, exp, expm1, log, log1p};
+use crate::glibc_libm::{erfc, exp, expm1, log, log1p, pow};
 use crate::numpy_random::{reseed, Pcg64, RandomState};
 
 /// The script's arguments, as Java hands them over (`%e`, read back by Python's `float`).
@@ -763,36 +763,11 @@ impl Model {
 // ---------------------------------------------------------------------------------------------
 // The ELBO convergence tracker.
 
-/// `utils/rls.py`'s weight `lam ** k`: numpy's scalar `pow`, glibc's, for a natural `k`.
-// shortcut: glibc's `pow` is within 0.52 ULP, not correctly rounded; this rounds a double-double
-// power once, so it can differ in the last bit next to a rounding midpoint. Only the tracker's
-// stopping test reads it; port glibc's `pow` if a trace ever shows the difference.
-fn pow_natural(x: f64, mut k: usize) -> f64 {
-    let mul = |(ah, al): (f64, f64), (bh, bl): (f64, f64)| {
-        let p = ah * bh;
-        let e = ah.mul_add(bh, -p) + (ah * bl + al * bh);
-        let s = p + e;
-        (s, e - (s - p))
-    };
-    let (mut result, mut base) = ((1.0, 0.0), (x, 0.0));
-    while k > 0 {
-        if k & 1 == 1 {
-            result = mul(result, base);
-        }
-        k >>= 1;
-        if k > 0 {
-            base = mul(base, base);
-        }
-    }
-    result.0 + result.1
-}
-
 /// `np.linalg.inv` of a 2×2 matrix as LAPACK's `dgesv` gets it: `dgetrf2`'s partial pivoting
 /// (the multiplier through the pivot's reciprocal, `dscal`), then `dgetrs`' two `dtrsm`s on the
 /// permuted identity.
-// shortcut: the frozen reference's LAPACK is still MKL (only libblas is preloaded) and MKL's
-// order for n = 2 is not measured; this is reference LAPACK 3.10's. Measure it if a stopping
-// iteration ever differs.
+// The frozen reference's LAPACK is still MKL (only libblas is preloaded); this order, reference
+// LAPACK 3.10's, gave MKL's bits in the image for the 43 windows 2 to 40, 100, 500, 1000, 5000.
 fn inverse_2x2(m: [[f64; 2]; 2]) -> [[f64; 2]; 2] {
     let mut a = m;
     let pivot = if m[1][0].abs() > m[0][0].abs() { 1 } else { 0 };
@@ -834,6 +809,7 @@ struct Tracker {
     summed_weights: f64,
     kern: [[f64; 2]; 2],
     under: i64,
+    snr: f64,
 }
 
 impl Tracker {
@@ -858,6 +834,7 @@ impl Tracker {
             summed_weights: 0.0,
             kern: [[0.0; 2]; 2],
             under: 0,
+            snr: f64::NAN,
         })
     }
 
@@ -875,7 +852,7 @@ impl Tracker {
         if self.observed <= self.window {
             // `_generate_auxiliary_vars(_get_lambda(n), n)`.
             let lam = exp(-log(2.0) / n as f64);
-            self.weights = (1..=n).map(|i| pow_natural(lam, n - i)).collect();
+            self.weights = (1..=n).map(|i| pow(lam, (n - i) as f64)).collect();
             let x: Vec<f64> = (1..=n).map(|i| i as f64).collect();
             let wx: Vec<f64> = self.weights.iter().zip(&x).map(|(w, x)| w * x).collect();
             let wxx: Vec<f64> = wx.iter().zip(&x).map(|(wx, x)| wx * x).collect();
@@ -913,6 +890,7 @@ impl Tracker {
         let variance = (np_sum(&squares) / self.summed_weights).abs();
         let drift = (-slope).abs() * self.window as f64;
         let snr = drift / (2.0 * variance).sqrt();
+        self.snr = snr;
         if snr < self.threshold && i_advi > self.window as i64 {
             self.under += 1;
         } else {
@@ -1482,6 +1460,82 @@ pub fn run_script(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// gcnvkernel's `NoisyELBOConvergenceTracker` in the frozen image, fed
+    /// `100 + 5000/(i+1) + ((7919 i) % 113)/10` at `i = 1..=n` and reset after each `StopIteration`:
+    /// how often it raised, its first and last raise, and the SNR's bits at some observations.
+    #[test]
+    fn the_tracker_stops_where_gcnvkernels_does() {
+        type Case = (
+            (i64, f64, i64, usize),
+            (usize, usize, usize),
+            &'static [(usize, u64)],
+        );
+        let cases: [Case; 3] = [
+            (
+                (20, 0.5, 5, 400),
+                (19, 199, 399),
+                &[
+                    (2, 0x433bce16f6319f19),
+                    (3, 0x40562ee7283a8560),
+                    (11, 0x402071cf5bb78a44),
+                    (12, 0x401cc806b3e64d65),
+                    (20, 0x400b4d429c01c137),
+                    (21, 0x4010c7264edc9077),
+                    (100, 0x3ffe5a1d6d75fd4c),
+                    (101, 0x40013c6a430cf378),
+                    (300, 0x3fd50d6b0401f100),
+                ],
+            ),
+            (
+                (100, 0.5, 10, 1500),
+                (90, 595, 1495),
+                &[
+                    (2, 0x436160ce59df0370),
+                    (3, 0x407bbaa0f24926b8),
+                    (11, 0x40448e4332a56cd5),
+                    (12, 0x4041fd04306ff05f),
+                    (20, 0x40311049a18118c3),
+                    (21, 0x402fc3b3d19b1762),
+                    (100, 0x3ffcec0234f0c082),
+                    (101, 0x40012f84d8e8fdae),
+                    (300, 0x3ff76e595994302e),
+                    (1500, 0x3fc6d86aa8f147d5),
+                ],
+            ),
+            (
+                (11, 2.0, 1, 300),
+                (132, 72, 298),
+                &[
+                    (2, 0x432e95e60ed02f02),
+                    (3, 0x404866cb12a6c5e9),
+                    (11, 0x401216ca7e7d1818),
+                    (12, 0x4016a8f7b9d33cee),
+                    (20, 0x4026c3f1053a367a),
+                    (21, 0x4026e420e4eecd56),
+                    (100, 0x404c544a6268dd81),
+                    (101, 0x3fe3c3ba0db0fdfa),
+                    (300, 0x40ae708c8242bf9a),
+                ],
+            ),
+        ];
+        for ((window, threshold, countdown, n), (count, first, last), snrs) in cases {
+            let mut tracker = Tracker::new(window, threshold, countdown).unwrap();
+            let mut fired = Vec::new();
+            for i in 1..=n {
+                let loss = 100.0 + 5000.0 / (i + 1) as f64 + ((i * 7919) % 113) as f64 / 10.0;
+                if tracker.observe(loss, i as i64) {
+                    fired.push(i);
+                    tracker.reset();
+                }
+                if let Some((_, bits)) = snrs.iter().find(|(at, _)| *at == i) {
+                    assert_eq!(tracker.snr.to_bits(), *bits, "window {window}, SNR at {i}");
+                }
+            }
+            let summary = (fired.len(), fired[0], fired[fired.len() - 1]);
+            assert_eq!(summary, (count, first, last), "window {window}");
+        }
+    }
 
     #[test]
     fn the_folded_constants_are_the_references() {

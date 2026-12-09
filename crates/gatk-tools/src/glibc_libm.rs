@@ -162,6 +162,108 @@ pub fn log(x: f64) -> f64 {
     lo + r2 * a(0) + r * r2 * (a(1) + r * a(2) + r2 * (a(3) + r * a(4))) + hi
 }
 
+include!("glibc_pow_log_data.rs");
+
+/// `__pow`, `e_pow.c` without `__FP_FAST_FMA`: `log_inline` splits `z` and `y` Dekker-style, then
+/// `exp_inline` adds the log's tail. Exact for `y == 0`.
+// shortcut: only a positive normal `x` with `y == 0` or `2^-65 <= |y| < 2^63` is ported (the
+// tracker's `lam ** k`); the rest of `__pow`'s special-case branch panics. Port it for a caller
+// that needs it.
+pub fn pow(x: f64, y: f64) -> f64 {
+    if y == 0.0 {
+        return 1.0;
+    }
+    assert!(
+        top12(x).wrapping_sub(1) < 0x7ff - 1
+            && (top12(y) & 0x7ff).wrapping_sub(0x3be) < 0x43e - 0x3be,
+        "pow({x:e}, {y:e}) is outside the ported domain"
+    );
+    const OFF: u64 = 0x3fe6955500000000;
+    let d = |i: usize| f64::from_bits(POW_LOG_DATA[i]);
+    let a = |i: usize| d(2 + i);
+    let (ix, iy) = (x.to_bits(), y.to_bits());
+
+    // log_inline
+    let tmp = ix.wrapping_sub(OFF);
+    let i = ((tmp >> 45) % 128) as usize;
+    let k = (tmp as i64) >> 52;
+    let iz = ix.wrapping_sub(tmp & (0xfffu64 << 52));
+    let z = f64::from_bits(iz);
+    let kd = k as f64;
+    let (invc, logc, logctail) = (d(9 + 4 * i), d(9 + 4 * i + 2), d(9 + 4 * i + 3));
+    let zhi = f64::from_bits(iz.wrapping_add(1 << 31) & (u64::MAX << 32));
+    let zlo = z - zhi;
+    let rhi = zhi * invc - 1.0;
+    let rlo = zlo * invc;
+    let r = rhi + rlo;
+    let t1 = kd * d(0) + logc;
+    let t2 = t1 + r;
+    let lo1 = kd * d(1) + logctail;
+    let lo2 = t1 - t2 + r;
+    let ar = a(0) * r;
+    let ar2 = r * ar;
+    let ar3 = r * ar2;
+    let arhi = a(0) * rhi;
+    let arhi2 = rhi * arhi;
+    let hi = t2 + arhi2;
+    let lo3 = rlo * (ar + arhi);
+    let lo4 = t2 - hi + arhi2;
+    let p = ar3 * (a(1) + r * a(2) + ar2 * (a(3) + r * a(4) + ar2 * (a(5) + r * a(6))));
+    let lo = lo1 + lo2 + lo3 + lo4 + p;
+    let log_hi = hi + lo;
+    let log_lo = hi - log_hi + lo;
+
+    // y * log(x) as ehi + elo
+    let yhi = f64::from_bits(iy & (u64::MAX << 27));
+    let ylo = y - yhi;
+    let lhi = f64::from_bits(log_hi.to_bits() & (u64::MAX << 27));
+    let llo = log_hi - lhi + log_lo;
+    let ehi = yhi * lhi;
+    let elo = ylo * lhi + y * llo;
+
+    // exp_inline(ehi, elo, 0)
+    const INV_LN2_N: f64 = f64::from_bits(0x40671547652b82fe);
+    const NEG_LN2_HI_N: f64 = f64::from_bits(0xbf762e42fefa0000);
+    const NEG_LN2_LO_N: f64 = f64::from_bits(0xbd0cf79abc9e3b3a);
+    const SHIFT: f64 = f64::from_bits(0x4338000000000000);
+    const C2: f64 = f64::from_bits(0x3fdffffffffffdbd);
+    const C3: f64 = f64::from_bits(0x3fc555555555543c);
+    const C4: f64 = f64::from_bits(0x3fa55555cf172b91);
+    const C5: f64 = f64::from_bits(0x3f81111167a4d017);
+    let tiny = top12(f64::from_bits(0x3c90000000000000));
+    let mut abstop = top12(ehi) & 0x7ff;
+    if abstop.wrapping_sub(tiny) >= top12(512.0) - tiny {
+        if abstop.wrapping_sub(tiny) >= 0x8000_0000 {
+            return 1.0 + ehi;
+        }
+        if abstop >= top12(1024.0) {
+            return if ehi.to_bits() >> 63 != 0 {
+                0.0
+            } else {
+                f64::INFINITY
+            };
+        }
+        abstop = 0;
+    }
+    let z = INV_LN2_N * ehi;
+    let kd = z + SHIFT;
+    let ki = kd.to_bits();
+    let kd = kd - SHIFT;
+    let mut r = ehi + kd * NEG_LN2_HI_N + kd * NEG_LN2_LO_N;
+    r += elo;
+    let idx = 2 * (ki % 128) as usize;
+    let top = ki << 45;
+    let tail = f64::from_bits(EXP_TABLE[idx]);
+    let sbits = EXP_TABLE[idx + 1].wrapping_add(top);
+    let r2 = r * r;
+    let tmp = tail + r + r2 * (C2 + r * C3) + r2 * r2 * (C4 + r * C5);
+    if abstop == 0 {
+        return exp_special_case(tmp, sbits, ki);
+    }
+    let scale = f64::from_bits(sbits);
+    scale + scale * tmp
+}
+
 fn high_word(x: f64) -> u32 {
     (x.to_bits() >> 32) as u32
 }
@@ -557,6 +659,66 @@ mod tests {
             "{name}: {} points, first {wrong:?}",
             inputs.len()
         );
+    }
+
+    /// `(x, y, x ** y)` from numpy in the frozen image: the tracker's `lam ** k` wherever it is not
+    /// the correctly rounded power, then random bases and exponents, subnormal results included.
+    #[test]
+    fn pow_is_glibcs() {
+        let cases: [(u64, u64, u64); 17] = [
+            (0x3fef6bed38cd377d, 0x4034000000000000, 0x3fe637ea42b153e2),
+            (0x3feff4a6be86b754, 0x4043000000000000, 0x3fee5b9f35783472),
+            (0x3feffa52de61c11f, 0x406cc00000000000, 0x3feb48c8f7f24cae),
+            (0x3feffd294ef59e0a, 0x407eb00000000000, 0x3feafe24ca68fc28),
+            (0x3feffd294ef59e0a, 0x409a7c0000000000, 0x3fe1c8adcd88e77e),
+            (0x3feffedd4b0bfa80, 0x4085a80000000000, 0x3fed119d63e80ea6),
+            (0x3feffedd4b0bfa80, 0x4087700000000000, 0x3fecd70b35cd6306),
+            (0x3feffedd4b0bfa80, 0x4093380000000000, 0x3feafbbfcf2fce42),
+            (0x3feffedd4b0bfa80, 0x40b0d80000000000, 0x3fe199e6bc3a8bea),
+            (0x42227b56b3a647d8, 0x3fe915d46e149150, 0x41a840cac768f166),
+            (0x40654f3fb7be3af6, 0x404b800000000000, 0x596ab2760071ab68),
+            (0x40a1c8d46654b30c, 0x4000c06a237e980a, 0x41646f1f3309b4a7),
+            (0x40005e8e78122e6c, 0xbfee5345e45a3500, 0x3fe03c700f89b8df),
+            (0x3fcb2499a405a577, 0xbfb253d481530400, 0x3ff1e0ff65087f49),
+            (0x40e18b38221d213a, 0xc051608917a7aa78, 0x000000000046655e),
+            (0x3ee190bdb6b3e3bf, 0x404f7ad9e207fc00, 0x00000000000011e8),
+            (0x3dd9c5481cc4dc59, 0xc058e24b9b1ae22a, 0x7ff0000000000000),
+        ];
+        for (x, y, want) in cases {
+            let (x, y) = (f64::from_bits(x), f64::from_bits(y));
+            assert_eq!(pow(x, y).to_bits(), want, "pow({x:e}, {y:e})");
+        }
+        assert_eq!(pow(0.5, 0.0), 1.0);
+    }
+
+    /// `(x, erfc(x))` from the image's libm, through each of `s_erf.c`'s branches.
+    #[test]
+    fn erfc_is_glibcs() {
+        let cases: [(u64, u64); 19] = [
+            (0x0000000000000000, 0x3ff0000000000000),
+            (0x01a56e1fc2f8f359, 0x3ff0000000000000),
+            (0x3e20000000000000, 0x3feffffffedf228b),
+            (0x3fd3333333333333, 0x3fe57be3bbf10af8),
+            (0xbfe6666666666666, 0x3ffad846108b8b23),
+            (0x3fe6a09e60000000, 0x3fd44ed0c4615176),
+            (0x3feb000000000000, 0x3fcdcb8cae2d747e),
+            (0x3ff0000000000000, 0x3fc4226162fbddd5),
+            (0xbff3333333333333, 0x3ffe90a563d96834),
+            (0x3ff4000000000000, 0x3fb3bcd133aa0ffc),
+            (0x4000000000000000, 0x3f7328f5ec350e66),
+            (0xc004000000000000, 0x3ffffe5547a64df5),
+            (0x4006db22d0e56042, 0x3f0bf99fdb3a2132),
+            (0x4008000000000000, 0x3ef729df65034229),
+            (0x4016000000000000, 0x3d009182b326b229),
+            (0x4024000000000000, 0x36a7d8a7f2a8a2d0),
+            (0x403be66666666666, 0x0000000000000000),
+            (0x403c000000000000, 0x0000000000000000),
+            (0xc03e000000000000, 0x4000000000000000),
+        ];
+        for (x, want) in cases {
+            let x = f64::from_bits(x);
+            assert_eq!(erfc(x).to_bits(), want, "erfc({x:e})");
+        }
     }
 
     #[test]
