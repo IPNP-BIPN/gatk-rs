@@ -105,7 +105,11 @@ fn count_reads_walks_a_bam_larger_than_its_address_space() {
         .arg(format!(
             "ulimit -v {LIMIT_KIB} && exec \"$0\" CountReads --input \"$1\""
         ))
-        .arg(env!("CARGO_BIN_EXE_gatk"))
+        // Cargo sets it at compile time for `cargo test`, and only at run time under `cargo clippy`.
+        .arg(option_env!("CARGO_BIN_EXE_gatk").map_or_else(
+            || std::env::var("CARGO_BIN_EXE_gatk").expect("cargo names the gatk binary"),
+            String::from,
+        ))
         .arg(&bam)
         // Each glibc arena reserves 64 MiB of address space and a thread pool makes one per
         // thread, which is address space and not memory.
