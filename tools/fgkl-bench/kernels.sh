@@ -10,9 +10,9 @@ gklv=avx2; [ $avx512 = yes ] && gklv=avx512
 case $1 in
   list)
     if [ "$(uname -m)" = x86_64 ]; then
-      echo java gkl fgkl-avx2-float $([ $avx512 = yes ] && echo fgkl-avx512-float) fgkl-scalar-double
+      echo java gkl fgkl-avx2-float fgkl-avx2-double $([ $avx512 = yes ] && echo fgkl-avx512-float fgkl-avx512-double) fgkl-scalar-double
     else
-      echo java gkl fgkl-neon-float fgkl-scalar-double
+      echo java gkl fgkl-neon-float fgkl-neon-double fgkl-scalar-double
     fi ;;
   env)
     case $2 in
