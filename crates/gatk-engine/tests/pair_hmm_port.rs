@@ -293,7 +293,7 @@ fn transcription(
     for j in 1..m {
         total += matches[n - 1][j] + insertions[n - 1][j];
     }
-    jmath::math::log10(total) - initial_condition_log10()
+    gatk_engine::natural_log_utils::strict_math_log10(total) - initial_condition_log10()
 }
 
 /// The kernel gives the transcription's bits on seeded pairs that reach every quality, `N` on
@@ -344,10 +344,16 @@ fn the_kernel_gives_the_transcriptions_bits() {
 }
 
 /// Many reads against one haplotype, lane by lane, give each read's own single-pair bits: groups
-/// of 0 to 40 reads of mixed lengths, including empty ones, at every quality.
+/// of 0 to 40 reads of mixed lengths, including empty ones, at every quality, on every kernel the
+/// host can run (each forced in turn, not only the one dispatch picks). This is the test
+/// `tools/audit/simd_kernels.json` names for `pair_hmm.rs`; it prints which kernels it ran, so a
+/// CI log says which paths that host held to the single pair.
 #[test]
 fn reads_side_by_side_give_each_reads_own_bits() {
-    use gatk_engine::pair_hmm::{reads_likelihoods_given_haplotype_log10, HmmRead};
+    use gatk_engine::pair_hmm::{reads_likelihoods_given_haplotype_log10_with, HmmRead, Kernel};
+    let kernels = Kernel::available();
+    // Time per kernel over the same groups, so the CI log also says what each width costs here.
+    let mut spent = vec![std::time::Duration::ZERO; kernels.len()];
     let mut state = 0x2026_u64;
     let mut next = move |bound: u64| {
         state ^= state << 13;
@@ -396,23 +402,53 @@ fn reads_side_by_side_give_each_reads_own_bits() {
                 gap_continuation: gap,
             })
             .collect();
-        let mut out = vec![0.0; views.len()];
-        reads_likelihoods_given_haplotype_log10(&haplotype, &views, &mut out);
-        for (read, ours) in views.iter().zip(&out) {
-            let alone = read_likelihood_given_haplotype_log10(
-                &haplotype,
-                read.bases,
-                read.quals,
-                read.insertion_quals,
-                read.deletion_quals,
-                read.gap_continuation,
-            );
-            assert_eq!(
-                ours.to_bits(),
-                alone.to_bits(),
-                "{haplotype:?} {:?}",
-                read.bases
-            );
+        for (k, &kernel) in kernels.iter().enumerate() {
+            let mut out = vec![0.0; views.len()];
+            let start = std::time::Instant::now();
+            reads_likelihoods_given_haplotype_log10_with(kernel, &haplotype, &views, &mut out);
+            spent[k] += start.elapsed();
+            for (read, ours) in views.iter().zip(&out) {
+                let alone = read_likelihood_given_haplotype_log10(
+                    &haplotype,
+                    read.bases,
+                    read.quals,
+                    read.insertion_quals,
+                    read.deletion_quals,
+                    read.gap_continuation,
+                );
+                assert_eq!(
+                    ours.to_bits(),
+                    alone.to_bits(),
+                    "{kernel:?} {haplotype:?} {:?}",
+                    read.bases
+                );
+            }
         }
+    }
+    for (kernel, time) in kernels.iter().zip(&spent) {
+        eprintln!("PairHMM kernel {kernel:?} held to the single pair, {time:?} over the groups");
+    }
+    eprintln!(
+        "PairHMM kernel dispatched on this host: {:?}",
+        Kernel::best()
+    );
+}
+
+/// `MathUtils.fastRound` is `(d > 0.0) ? (int) (d + 0.5d) : (int) (d - 0.5d)`: away from zero on
+/// both sides. PairHMM only hands it non-negative differences, so the negative branch went untested
+/// (cargo-mutants, docs/mutants.md), but the flow likelihood engine and
+/// HaplotypeBasedVariantRecaller round values that can be negative through it.
+#[test]
+fn fast_round_rounds_negatives_away_from_zero() {
+    use gatk_engine::pair_hmm::fast_round;
+    for (value, expected) in [
+        (-2.5, -3),
+        (-2.4, -2),
+        (-0.5, -1),
+        (-0.4, 0),
+        (0.0, 0),
+        (2.5, 3),
+    ] {
+        assert_eq!(fast_round(value), expected, "fastRound({value})");
     }
 }

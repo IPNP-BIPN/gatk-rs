@@ -24,42 +24,95 @@ from pathlib import Path
 OUT = Path("/work/out")
 
 
-def prepare():
+def prepare(out=OUT):
     """An empty output directory and the two temporary ones, as `run_array.py` gives every row."""
-    if OUT.exists():
-        for stale in OUT.iterdir():
-            if stale.is_dir() and not stale.is_symlink():
-                shutil.rmtree(stale, ignore_errors=True)
-            else:
-                stale.unlink(missing_ok=True)
-    for path in (OUT, Path("/work/tmp"), Path("/work/tmp2")):
+    for path in (out, Path("/work/tmp"), Path("/work/tmp2")):
+        if path.exists():
+            for stale in path.iterdir():
+                if stale.is_dir() and not stale.is_symlink():
+                    shutil.rmtree(stale, ignore_errors=True)
+                else:
+                    stale.unlink(missing_ok=True)
         path.mkdir(parents=True, exist_ok=True)
 
 
-def run(command, timeout):
-    """One run: wall seconds, CPU seconds (user + system), peak RSS in KiB, exit code."""
-    prepare()
+def oom_kills():
+    """How many processes the container's memory limit has killed so far (cgroup v2), or None."""
+    try:
+        for line in Path("/sys/fs/cgroup/memory.events").read_text().splitlines():
+            if line.startswith("oom_kill "):
+                return int(line.split()[1])
+    except OSError:
+        pass
+    return None
+
+
+def run(command, timeout, out=OUT, log=None):
+    """One run: wall seconds, CPU seconds (user + system), peak RSS in KiB, exit code.
+
+    A run the timeout kills says so (`timed_out`), and one the container's memory limit kills
+    says so too (`oom_killed`): at scale those are results, not errors to retry.
+    """
+    prepare(out)
+    kills = oom_kills()
+    expired = threading.Event()
     start = time.perf_counter()
+    sink = open(log, "w") if log else subprocess.DEVNULL
     child = subprocess.Popen(
         ["bash", "-c", f"exec {command}"],
         stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stdout=sink,
+        stderr=sink,
         start_new_session=True,
     )
-    timer = threading.Timer(timeout, lambda: os.killpg(child.pid, signal.SIGKILL))
+    def expire():
+        expired.set()
+        os.killpg(child.pid, signal.SIGKILL)
+
+    timer = threading.Timer(timeout, expire)
     timer.start()
+    # ru_maxrss is the largest single process; a tool that waits on an interpreter holds both.
+    done = threading.Event()
+    tree = [0]
+    sampler = threading.Thread(target=sample_tree, args=(child.pid, done, tree), daemon=True)
+    sampler.start()
     _, status, usage = os.wait4(child.pid, 0)
     wall = time.perf_counter() - start
+    done.set()
+    sampler.join()
     timer.cancel()
+    if log:
+        sink.close()
     # Popen still holds the pid; tell it the child is gone so it does not wait again.
     child.returncode = os.waitstatus_to_exitcode(status)
+    after = oom_kills()
     return {
         "wall": wall,
         "cpu": usage.ru_utime + usage.ru_stime,
         "rss_kib": usage.ru_maxrss,
+        "tree_rss_kib": max(tree[0], usage.ru_maxrss),
         "exit": child.returncode,
+        "timed_out": expired.is_set(),
+        "oom_killed": kills is not None and after is not None and after > kills,
     }
+
+
+def sample_tree(group, done, peak):
+    """The peak, every 10 ms, of the summed resident set of the child's process group."""
+    page_kib = os.sysconf("SC_PAGE_SIZE") // 1024
+    while not done.wait(0.01):
+        total = 0
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+            except (OSError, IndexError):
+                continue
+            # fields[2] is the process group, fields[21] the resident set in pages.
+            if int(fields[2]) == group:
+                total += int(fields[21]) * page_kib
+        peak[0] = max(peak[0], total)
 
 
 def steady(command, iterations, timeout):
@@ -78,9 +131,42 @@ def steady(command, iterations, timeout):
 
 
 def main(spec_path):
+    """Run the spec at `spec_path` and print the timings as one JSON object.
+
+    The object holds the cold runs of both sides (repetition zero included), the steady-state
+    loop when the spec names one, and the host's CPU model and core count.
+    """
     spec = json.loads(Path(spec_path).read_text())
     reps, timeout = spec["reps"], spec["timeout"]
     runs = {"oracle": [], "port": []}
+    if spec.get("scale"):
+        # At scale, `reps` runs per side, the sides alternating (oracle first on even repetitions).
+        # The first run of each side writes into its kept directory, the later ones into a
+        # scratch directory emptied every time. The inputs are read once first so neither side
+        # pays the page cache for the other.
+        for path in spec.get("warm", []):
+            subprocess.run(["cat", path], stdout=subprocess.DEVNULL, check=False)
+        for rep in range(max(1, reps)):
+            order = ("oracle", "port") if rep % 2 == 0 else ("port", "oracle")
+            for side in order:
+                # Both sides write to the same path, /work/out, which points at the side's own
+                # directory: an output records the path it was written to (a BAM's @PG CL).
+                kept = Path(spec["out"][side])
+                out = kept if rep == 0 else kept.with_name(f"{side}-scratch")
+                out.mkdir(parents=True, exist_ok=True)
+                if OUT.is_symlink() or OUT.exists():
+                    OUT.unlink() if OUT.is_symlink() else shutil.rmtree(OUT)
+                OUT.symlink_to(out)
+                log = kept.with_name(f"{side}.log") if rep == 0 else None
+                runs[side].append(run(spec[side], timeout, out, log))
+                if rep and runs[side][-1]["exit"] != 0:
+                    break
+            if any(r["exit"] != 0 for side in runs for r in runs[side]):
+                # A side that failed once fails again; its time is not worth another hour.
+                break
+        for side in ("oracle", "port"):
+            shutil.rmtree(Path(spec["out"][side]).with_name(f"{side}-scratch"), ignore_errors=True)
+        reps = -1
     for rep in range(reps + 1):
         order = ("oracle", "port") if rep % 2 == 0 else ("port", "oracle")
         for side in order:
@@ -88,15 +174,24 @@ def main(spec_path):
     result = {"cold": runs}
     if spec.get("steady"):
         result["steady"] = steady(spec["steady"], spec["iterations"], timeout)
-    cpu = ""
+    cpu, flags = "", set()
     try:
-        for line in Path("/proc/cpuinfo").read_text().splitlines():
-            if line.startswith("model name"):
-                cpu = line.split(":", 1)[1].strip()
-                break
+        info = Path("/proc/cpuinfo").read_text()
     except OSError:
-        pass
-    result["host"] = {"cpu": cpu, "cores": os.cpu_count()}
+        info = ""
+    for line in info.splitlines():
+        key, _, value = line.partition(":")
+        if key.strip() == "model name" and not cpu:
+            cpu = value.strip()
+        if key.strip() in ("flags", "Features") and not flags:
+            flags = set(value.split())
+    if not cpu:
+        # An ARM /proc/cpuinfo names no model; lscpu decodes the part number (Neoverse-N2, ...).
+        lscpu = subprocess.run(["lscpu"], capture_output=True, text=True, check=False).stdout
+        cpu = next((l.split(":", 1)[1].strip() for l in lscpu.splitlines()
+                    if l.startswith("Model name")), "")
+    result["host"] = {"cpu": cpu, "cores": os.cpu_count(), "machine": os.uname().machine,
+                      "avx512": "avx512f" in flags}
     print(json.dumps(result))
 
 

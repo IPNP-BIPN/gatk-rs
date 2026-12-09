@@ -51,6 +51,77 @@ use jmath::strict_math::exp;
 
 use crate::math_utils::max_element_index;
 
+/// Java's `Math.exp`, chosen per target at compile time.
+///
+/// On aarch64 HotSpot has no `exp` intrinsic, so `Math.exp` is fdlibm, which
+/// [`jmath::strict_math::exp`] reproduces bit for bit (0 of 2,000,000 inputs differ). On x86-64
+/// it is the HotSpot `dexp` stub, which nothing here transcribes (decision 0014), so the host
+/// libm stays: it is ~1 ulp off on about 0.24% of inputs. Never dispatch on runtime CPU features.
+#[cfg(target_arch = "aarch64")]
+pub fn java_math_exp(x: f64) -> f64 {
+    exp(x)
+}
+
+/// Java's `Math.exp`, chosen per target at compile time: see the aarch64 definition.
+#[cfg(not(target_arch = "aarch64"))]
+pub fn java_math_exp(x: f64) -> f64 {
+    x.exp()
+}
+
+/// `StrictMath.log10`, ported from `fdlibm/e_log10.c` (FDLIBM 5.3) on
+/// [`jmath::strict_math::log`], its `__ieee754_log`; the port's `Math.log10` where a call site
+/// must not depend on the machine.
+///
+/// Java's `Math.log10` is not one function: on aarch64 HotSpot has no intrinsic, so it is fdlibm,
+/// bit for bit this (0 of 2,000,000 inputs differ, interpreted, C2 and `-Xcomp`); on x86-64 it is
+/// the HotSpot stub, measured correctly rounded ([`jmath::math::log10`]). The two differ by an ulp
+/// on 166 of the integers 1..=5000, enough to reorder tied k-best haplotypes. The k-best scores
+/// take fdlibm on every target so the port's output is the same on every machine: GATK's on ARM,
+/// and possibly not x86-64 GATK's where two haplotypes tie at the k cutoff.
+///
+/// ```text
+/// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+///
+/// Developed at SunPro, a Sun Microsystems, Inc. business.
+/// Permission to use, copy, modify, and distribute this software
+/// is freely granted, provided that this notice is preserved.
+/// ```
+///
+/// `log10(10**N) = N` for N = 0..22; `x = 2**k * m` with `m` in [1, 2), so
+/// `log10(x) = k*log10_2_lo + ivln10*log(m) + k*log10_2_hi`, the constants as FDLIBM's bits.
+pub fn strict_math_log10(x: f64) -> f64 {
+    const TWO54: f64 = f64::from_bits(0x4350_0000_0000_0000);
+    const IVLN10: f64 = f64::from_bits(0x3FDB_CB7B_1526_E50E);
+    const LOG10_2HI: f64 = f64::from_bits(0x3FD3_4413_509F_6000);
+    const LOG10_2LO: f64 = f64::from_bits(0x3D59_FEF3_11F1_2B36);
+    let mut x = x;
+    let mut hx = (x.to_bits() >> 32) as i32;
+    let lx = x.to_bits() as u32;
+    let mut k: i32 = 0;
+    if hx < 0x0010_0000 {
+        if ((hx & 0x7fff_ffff) as u32 | lx) == 0 {
+            return f64::NEG_INFINITY;
+        }
+        if hx < 0 {
+            return f64::NAN;
+        }
+        // Subnormal: scale up.
+        k -= 54;
+        x *= TWO54;
+        hx = (x.to_bits() >> 32) as i32;
+    }
+    if hx >= 0x7ff0_0000 {
+        return x + x;
+    }
+    k += (hx >> 20) - 1023;
+    let i = ((k as u32) & 0x8000_0000) >> 31;
+    hx = (hx & 0x000f_ffff) | ((0x3ff - i as i32) << 20);
+    let y = f64::from(k + i as i32);
+    let x = f64::from_bits((u64::from(hx as u32) << 32) | (x.to_bits() & 0xffff_ffff));
+    let z = y * LOG10_2LO + IVLN10 * jmath::strict_math::log(x);
+    z + y * LOG10_2HI
+}
+
 /// `LOG_ONE_HALF`, which is `Math.log(0.5)` and not a literal.
 pub fn log_one_half() -> f64 {
     log(0.5)
@@ -143,7 +214,9 @@ pub fn normalize_from_log_to_linear_space(array: &[f64]) -> Result<Vec<f64>, Non
     normalize_log(array, false)
 }
 
-/// [`normalize_from_log_to_linear_space`] through the **host** libm's `exp` instead of fdlibm's.
+/// [`normalize_from_log_to_linear_space`] through [`java_math_exp`] instead of fdlibm's `exp`.
+///
+/// That is fdlibm on aarch64 (exact against Java there) and the host libm on x86-64.
 ///
 /// The reference's `Math.exp` is a HotSpot intrinsic neither function reproduces (decisions 0014
 /// and 0025), so which stand-in a call site takes is a measurement, not a principle, exactly as
@@ -152,10 +225,25 @@ pub fn normalize_from_log_to_linear_space(array: &[f64]) -> Result<Vec<f64>, Non
 /// an ulp away from the oracle's; built on the host `exp`, all eight match. The same two rows
 /// match the fdlibm build exactly when the reference runs with `-XX:-UseLibmIntrinsic`, which is
 /// what pins the difference on the intrinsic and on nothing else in the EM.
+///
+/// The measurement is x86-64's, where the host is glibc. Elsewhere the host is another libm (Apple's
+/// on aarch64) that is no closer to the intrinsic, and `SomaticClusteringModel`'s `one-alt-learned`
+/// row drifts 136 ulps through it, past the 90 it stays within on fdlibm, which aarch64 takes here.
 pub fn normalize_from_log_to_linear_space_host_exp(
     array: &[f64],
 ) -> Result<Vec<f64>, NonFiniteSum> {
-    normalize_log_with(array, false, f64::exp)
+    normalize_log_with(array, false, java_math_exp)
+}
+
+/// The `exp` every "host `exp`" call site takes: glibc's on x86-64, where each was measured closer
+/// to `Math.exp` than fdlibm, and fdlibm's elsewhere, where the host libm (Apple's on aarch64) was
+/// never measured and drifts further.
+#[inline(always)]
+pub fn host_exp(x: f64) -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    return x.exp();
+    #[cfg(not(target_arch = "x86_64"))]
+    return exp(x);
 }
 
 /// `posteriors(logPriors, logLikelihoods)`, which is what the Dirichlet fixed point calls per read.

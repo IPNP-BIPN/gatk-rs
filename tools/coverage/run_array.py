@@ -17,7 +17,7 @@ Two modes, and the difference is the whole point of Milestone C:
   argument-coverage column has said `not measured` for since the arrays were generated.
 
     python3 tools/coverage/run_array.py --tool IndexFeatureFile
-    python3 tools/coverage/run_array.py --tool IndexFeatureFile --port target/release/gatk
+    python3 tools/coverage/run_array.py --tool IndexFeatureFile --port target/release/gatk-rs
 """
 
 import argparse
@@ -34,7 +34,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 ARRAYS = REPO / "tools" / "coverage" / "arrays"
-IMAGE = "gatk-rs-oracle:4.7.0.0"
+# tools/drift/drift.py points this at an oracle built from upstream source; nothing else should.
+IMAGE = os.environ.get("GATK_RS_ORACLE_IMAGE", "gatk-rs-oracle:4.7.0.0")
 PLATFORM = "linux/amd64"
 
 # The `Add-Opens` of the GATK jar's own manifest. `java -jar` applies them and `java -cp` does not,
@@ -170,6 +171,78 @@ def train_scorers(fixtures):
         raise SystemExit("could not train the scorers")
 
 
+def build_gcnv(fixtures):
+    """The gCNV corpus: read counts, then a ploidy model and calls and a denoising model and calls,
+    made by the reference in the Broad's image under the frozen environment.
+
+    The gCNV tools read one another's outputs, and a placeholder would measure nothing but the
+    refusal to read it. Done once, before the rows, like `train_scorers`; a corpus that already
+    holds the calls is left alone.
+    """
+    gcnv = fixtures / "gcnv"
+    if (gcnv / "g-calls").exists():
+        return
+    inputs = " ".join(f"-I /work/fixtures/gcnv/sample{i}.counts.tsv" for i in range(4))
+    small = (
+        "--max-advi-iter-first-epoch 50 --max-advi-iter-subsequent-epochs 20 --num-thermal-advi-iters 20 "
+        "--min-training-epochs 1 --max-training-epochs 2 --max-calling-iters 2 --output /work/fixtures/gcnv"
+    )
+    gatk = 'java -cp "$ORACLE_CP" org.broadinstitute.hellbender.Main'
+    command = (
+        "mkdir -p /work/fixtures/gcnv && python3 /harness/make_gcnv_fixture.py /work/fixtures/gcnv 4 10"
+        f" && {gatk} DetermineGermlineContigPloidy {inputs} --contig-ploidy-priors /work/fixtures/gcnv/priors.tsv"
+        f" --output-prefix p {small}"
+        f" && {gatk} GermlineCNVCaller --run-mode COHORT {inputs} --contig-ploidy-calls /work/fixtures/gcnv/p-calls"
+        f" --output-prefix g {small}"
+    )
+    result = subprocess.run(
+        [
+            "docker", "run", "--rm", "--platform", PLATFORM,
+            "-v", f"{fixtures}:/work/fixtures",
+            "-v", f"{REPO}/tools/python-tools:/harness:ro",
+            *frozen_environment("tools/python-tools/gcnv_frozen_env.sh", fixtures),
+            "-e", f"ORACLE_CP={BROAD['classpath']}",
+            "-w", "/work", "--entrypoint", "sh", BROAD["image"], "-c",
+            f"{ENVIRONMENT}{command}; rc=$?; chmod -R a+rwX /work/fixtures/gcnv; exit $rc",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        print(result.stdout[-2000:])
+        print(result.stderr[-2000:])
+        raise SystemExit("could not build the gCNV fixtures")
+
+
+def uses_gcnv(tool):
+    """Whether a tool's fixtures read the gCNV corpus `build_gcnv` makes."""
+    path = REPO / "tools" / "coverage" / "fixtures.json"
+    return path.exists() and "/work/fixtures/gcnv/" in json.dumps(json.loads(path.read_text()).get("per_tool", {}).get(tool, {}))
+
+
+# What a row under `$environment` runs first: the script, sourced, and pytensor's compile directory,
+# one for both sides and every row, so that the reference and the port compile the same modules once.
+# `umask 0` keeps what root writes there removable by the host.
+ENVIRONMENT = 'umask 0 && . /work/env.sh && export PYTENSOR_FLAGS="base_compiledir=/work/pytensor,$PYTENSOR_EXTRA" && '
+
+
+def environment(tool):
+    """The script a tool's both sides source, per tool under `$environment`; None for most."""
+    path = REPO / "tools" / "coverage" / "fixtures.json"
+    if not path.exists():
+        return None
+    return json.loads(path.read_text()).get("per_tool", {}).get(tool, {}).get("$environment")
+
+
+def frozen_environment(script, fixtures):
+    """The mounts `ENVIRONMENT` needs: the script, and the compile directory beside the corpus."""
+    if not script:
+        return []
+    compiled = fixtures.parent / "pytensor"
+    compiled.mkdir(exist_ok=True)
+    return ["-v", f"{REPO / script}:/work/env.sh:ro", "-v", f"{compiled}:/work/pytensor"]
+
+
 def row_arguments(row, held):
     """The row's own assignments, plus the fixture values it cannot run without.
 
@@ -270,7 +343,7 @@ def run_oracle(tool, row_args, workdir, positional=(), tagged=(), lists=()):
     # `gatk <Tool> <args>`: the tool name is the first token, which is the shape the bit-identity
     # claim is defined against, and the wrapper is what fixes the parser to Barclay.
     trust = f" {TRUST}" if SERVER else ""
-    command = f'rm -rf /work/out/* && mkdir -p /work/tmp /work/tmp2 /work/out && {copies}java {JAVA_OPENS}{trust} -cp "$ORACLE_CP" org.broadinstitute.hellbender.Main {tool} {cli}; rc=$?; chmod -R a+rwX /work/out; exit $rc'
+    command = f'{ENVIRONMENT if environment(tool) else ""}rm -rf /work/out/* && mkdir -p /work/tmp /work/tmp2 /work/out && {copies}java {JAVA_OPENS}{trust} -cp "$ORACLE_CP" org.broadinstitute.hellbender.Main {tool} {cli}; rc=$?; chmod -R a+rwX /work/out; exit $rc'
     image = [IMAGE, command]
     if past_the_interpreter(tool):
         image = [
@@ -282,6 +355,7 @@ def run_oracle(tool, row_args, workdir, positional=(), tagged=(), lists=()):
             "docker", "run", "--rm", "--platform", PLATFORM,
             "-v", f"{fixtures_of(workdir)}:/work/fixtures:ro",
             "-v", f"{out_dir}:/work/out",
+            *frozen_environment(environment(tool), fixtures_of(workdir)),
             *(SERVER or []),
             "-w", "/work", *image,
         ],
@@ -355,6 +429,10 @@ def read_output(out_dir, row_args=()):
                 digest = hashlib.sha256(masked).hexdigest()
                 parts.append(f"{name}: BWA IMAGE sha256={digest} bytes={len(raw)} (addresses masked)")
                 continue
+        judged = bgzf_content(path, raw)
+        if judged is not None:
+            parts.append(f"{name}: {judged}")
+            continue
         try:
             text = without_start_time(raw.decode("utf-8"))
             parts.append(f"{name}: {identity_hashes_masked(name, text)}")
@@ -362,6 +440,96 @@ def read_output(out_dir, row_args=()):
             digest = hashlib.sha256(raw).hexdigest()
             parts.append(f"{name}: BINARY sha256={digest} bytes={len(raw)}")
     return "\n".join(parts)
+
+
+BGZF_MAGIC = b"\x1f\x8b\x08\x04"
+
+
+def bgzf_block_starts(raw):
+    """Each BGZF block's address mapped to where its text starts once inflated, plus the end."""
+    starts, at, text = {}, 0, 0
+    while at + 18 <= len(raw) and raw[at:at + 4] == BGZF_MAGIC:
+        starts[at] = text
+        size = int.from_bytes(raw[at + 16:at + 18], "little") + 1
+        text += int.from_bytes(raw[at + size - 4:at + size], "little")
+        at += size
+    starts[at] = text
+    return starts
+
+
+def bgzf_content(path, raw):
+    """A BGZF file or an index of one judged by what it holds (htsjdk-rs decision 0055).
+
+    The port deflates with flate2 where GATK uses GKL, so the compressed bytes differ and nothing
+    else does: a `.bam`/`.gz` is its inflated bytes, and a `.bai`, `.tbi` or Disq `.sbi` has every
+    virtual offset resolved into a position in the text of the file beside it. An offset that is not
+    a block start of that file shows as UNRESOLVED and differs. `None` for any other file.
+    """
+    import gzip
+
+    stem = path.name
+    for extension in (".bai", ".tbi", ".sbi"):
+        if stem.endswith(extension):
+            stem = stem[: -len(extension)]
+            candidates = [path.with_name(stem), path.with_name(f"{stem}.bam")]
+            indexed = next((c for c in candidates if c.is_file()), None)
+            if indexed is None:
+                return None
+            body = gzip.decompress(raw) if raw[:4] == BGZF_MAGIC else raw
+            starts = bgzf_block_starts(indexed.read_bytes())
+            text = resolved_index(extension, body, starts)
+            return f"INDEX CONTENT sha256={hashlib.sha256(text.encode()).hexdigest()} (virtual offsets resolved)"
+    if raw[:4] == BGZF_MAGIC and raw[12:14] == b"BC":
+        inflated = gzip.decompress(raw)
+        digest = hashlib.sha256(inflated).hexdigest()
+        return f"BGZF CONTENT sha256={digest} bytes={len(inflated)} (inflated)"
+    return None
+
+
+def resolved_index(extension, body, starts):
+    """An index's fields as text, each virtual offset replaced by its position in the indexed text."""
+    at = 0
+
+    def take(fmt_size, signed=False):
+        nonlocal at
+        value = int.from_bytes(body[at:at + fmt_size], "little", signed=signed)
+        at += fmt_size
+        return value
+
+    def offset():
+        pointer = take(8)
+        address, within = pointer >> 16, pointer & 0xFFFF
+        return str(starts[address] + within) if address in starts else f"UNRESOLVED {pointer}"
+
+    if extension == ".sbi":
+        # magic, file length (the compressed size: left out), md5, uuid, records, granularity.
+        at = 12
+        header = body[12:44].hex()
+        at = 44
+        records, granularity, count = take(8), take(8), take(8)
+        return f"{header} {records} {granularity} " + " ".join(offset() for _ in range(count))
+    out = [body[:4].hex()]
+    at = 4
+    references = take(4, True)
+    if extension == ".tbi":
+        fields = [take(4, True) for _ in range(6)]
+        names = body[at + 4:at + 4 + int.from_bytes(body[at:at + 4], "little")]
+        at += 4 + len(names)
+        out.append(f"{fields} {names.hex()}")
+    for _ in range(references):
+        bins = []
+        for _ in range(take(4, True)):
+            bin_id, chunks = take(4), take(4, True)
+            if bin_id == 37450:
+                # The metadata pseudo-bin: two offsets, then two record counts.
+                bins.append(f"meta {offset()} {offset()} {take(8)} {take(8)}")
+                continue
+            bins.append(f"bin {bin_id} " + " ".join(f"{offset()}-{offset()}" for _ in range(chunks)))
+        # A bin's place in the file is the writer's hash order, not part of the index.
+        out.extend(sorted(bins))
+        out.append("linear " + " ".join(offset() for _ in range(take(4, True))))
+    out.append(body[at:].hex())
+    return "\n".join(out)
 
 
 def genomicsdb_names(produced, out_dir):
@@ -924,7 +1092,7 @@ def run_port(binary, tool, row_args, workdir, positional=(), tagged=(), lists=()
     cli = " ".join(as_cli(row_args, positional, tagged, lists))
     python = past_the_interpreter(tool) == "python"
     loader = "/work/glibc/ld-linux-x86-64.so.2 --library-path /work/glibc " if python else ""
-    command = f"rm -rf /work/out/* && mkdir -p /work/tmp /work/tmp2 /work/out && {copies}{loader}/work/port-binary/{binary.name} {tool} {cli}"
+    command = f"{ENVIRONMENT if environment(tool) else ''}rm -rf /work/out/* && mkdir -p /work/tmp /work/tmp2 /work/out && {copies}{loader}/work/port-binary/{binary.name} {tool} {cli}"
     broad, image = [], [PORT_WITH_R if past_the_interpreter(tool) == "Rscript" else IMAGE, command]
     if python:
         broad = [
@@ -938,6 +1106,7 @@ def run_port(binary, tool, row_args, workdir, positional=(), tagged=(), lists=()
             "-v", f"{fixtures_of(workdir)}:/work/fixtures:ro",
             "-v", f"{out_dir}:/work/out",
             "-v", f"{binary.parent}:/work/port-binary:ro",
+            *frozen_environment(environment(tool), fixtures_of(workdir)),
             *broad,
             *(SERVER or []),
             "-w", "/work", *image,
@@ -1167,6 +1336,8 @@ def run_rows(options, array, held, workdir):
             build_fixtures(workdir)
         if past_the_interpreter(options.tool) == "python":
             train_scorers(fixtures_of(workdir))
+        if uses_gcnv(options.tool):
+            build_gcnv(fixtures_of(workdir))
         if past_the_interpreter(options.tool) == "Rscript" and options.port:
             build_port_with_r()
         if htsget_files(options.tool):
