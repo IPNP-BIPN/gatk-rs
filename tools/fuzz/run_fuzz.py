@@ -306,7 +306,16 @@ def shard(options):
         f"shard {k}/{n}: {len(mine) - len(failed)} of {len(mine)} fuzzed; "
         f"failed: {' '.join(failed) or 'none'}"
     )
-    return 1 if mine and len(failed) == len(mine) else 0
+    # A divergence fails the shard, after its findings are written for the artefact to carry.
+    diverged = []
+    for tool in mine:
+        found = FINDINGS / f"{tool}.json"
+        summary = json.loads(found.read_text())["summary"] if found.exists() else {}
+        if summary.get("diverged"):
+            diverged.append(f"{tool} {summary['diverged']}/{summary.get('replayed')}")
+    for line in diverged:
+        print(f"::error::fuzzer divergence: {line}")
+    return 1 if diverged or (mine and len(failed) == len(mine)) else 0
 
 
 if __name__ == "__main__":
