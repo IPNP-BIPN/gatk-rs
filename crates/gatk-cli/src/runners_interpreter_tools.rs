@@ -7,10 +7,12 @@
 //! to run a script this port does not carry, and the port says so in its own words rather than
 //! writing anything that could pass for the answer.
 //!
-//! R stays R. A device-level raster of `png(type="cairo")` is the only thing the plots produce, so
-//! the Java side's arguments, file names and exit status are kept and the scripts behind them are
-//! rewritten on ggplot2, under `src/r/`, embedded here and run the way `RScriptExecutor` runs its
-//! own. `tools/readfilter-conformance/RPlotsDump.java` measures them against the reference's.
+//! R stays R, and is optional. A device-level raster of `png(type="cairo")` is the only thing the
+//! plots produce, so the Java side's arguments, file names and exit status are kept and the
+//! scripts behind them are rewritten on ggplot2 and cowplot, and nothing else, under `src/r/`,
+//! embedded here and run the way `RScriptExecutor` runs its own. Without R or a package, a plot
+//! that is the tool's output is refused and any other is skipped with a warning (docs/plots.md).
+//! `tools/readfilter-conformance/RPlotsDump.java` measures them against the reference's.
 //!
 //! * **the plots** check their arguments, read and cross-check every input, and only then does
 //!   `RScriptExecutor.exec` look for its executable;
@@ -234,8 +236,9 @@ fn require(parser: &Parser, name: &str) -> String {
     argument(parser, name).expect("a required argument")
 }
 
-/// The bootstrap every script starts from: it installs what is missing and names what it cannot.
-const R_BOOTSTRAP: RScript = RScript {
+/// The bootstrap every script starts from: it names a missing package and ends with
+/// [`MISSING_R_PACKAGES`], and reads the `--name=value` arguments.
+pub(super) const R_BOOTSTRAP: RScript = RScript {
     name: "RPlotBootstrap.R",
     text: include_str!("r/RPlotBootstrap.R"),
 };
@@ -256,11 +259,27 @@ const PLOT_ALLELE_FREQUENCY_QC: RScript = RScript {
     text: include_str!("r/plotAlleleFrequencyQC.R"),
 };
 
+/// The status `RPlotBootstrap.R` ends with when ggplot2 or cowplot is missing.
+const MISSING_R_PACKAGES: i32 = 64;
+
+/// What R needs to draw the plots, said wherever it cannot.
+const R_INSTALL_HINT: &str = "R is optional: the plots need Rscript with the ggplot2 and cowplot \
+     packages (Rscript -e 'install.packages(c(\"ggplot2\", \"cowplot\"))').";
+
+/// Whether a plot is all a run writes, and so whether a run that cannot draw it fails.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PlotRole {
+    /// The plot is the tool's output: no R, no result, and the run fails.
+    Output,
+    /// The plot is beside outputs already written: without R it is skipped with a warning.
+    Extra,
+}
+
 /// What `ProcessSettings.setBufferSize` keeps of each stream of a script.
 const SCRIPT_OUTPUT_BUFFER: usize = 8192;
 
 /// A script the binary carries.
-struct RScript {
+pub(super) struct RScript {
     name: &'static str,
     text: &'static str,
 }
@@ -316,16 +335,22 @@ fn captured(bytes: &[u8]) -> String {
 }
 
 /// `RScriptExecutor.exec`: the scripts into temporary files, one `source` each in an `-e`, and the
-/// arguments after it. The executable is looked for here and not when the tool starts, and a
-/// script that ends with a status other than nought is the executor's exception and nothing else:
-/// the status is the only thing the Java side reads, and its output only goes into the message.
-fn run_r_scripts(scripts: &[RScript], args: &[String]) -> Result<(), Thrown> {
+/// arguments after it. The executable is looked for here and not when the tool starts. R is
+/// optional: without `Rscript`, or with a package missing, an [`PlotRole::Extra`] plot is skipped
+/// with a warning and an [`PlotRole::Output`] one is the reference's refusal with the install line
+/// after it. Any other status than nought is the executor's exception: the status is the only
+/// thing the Java side reads, and the script's output only goes into the message.
+pub(super) fn run_r_scripts(
+    scripts: &[RScript],
+    args: &[String],
+    role: PlotRole,
+) -> Result<(), Thrown> {
     if !on_the_path("Rscript") {
-        return Err(Thrown::user(
+        return cannot_draw(
             "Unable to execute Rscript command: Please add the Rscript directory to your \
-             environment ${PATH}"
-                .to_string(),
-        ));
+             environment ${PATH}",
+            role,
+        );
     }
     let directory = ScriptDirectory::new()?;
     let mut expression = format!("tempLibDir = '{}';", directory.0.display());
@@ -347,11 +372,28 @@ fn run_r_scripts(scripts: &[RScript], args: &[String]) -> Result<(), Thrown> {
                 format!("Unable to run Rscript -e {expression}: {error}"),
             )
         })?;
+    if output.status.code() == Some(MISSING_R_PACKAGES) {
+        return cannot_draw(captured(&output.stderr).trim(), role);
+    }
     script_failure(
         R_SCRIPT_EXCEPTION,
         &format!("Rscript -e {expression} {}", args.join(" ")),
         &output,
     )
+}
+
+/// A plot R cannot draw here: the run's refusal, or a warning and nothing else.
+fn cannot_draw(reason: &str, role: PlotRole) -> Result<(), Thrown> {
+    match role {
+        PlotRole::Output => Err(Thrown::user(format!("{reason}\n{R_INSTALL_HINT}"))),
+        PlotRole::Extra => {
+            eprintln!(
+                "WARN  RScriptExecutor - {reason}\nThe plot is skipped; every other output is \
+                 written. {R_INSTALL_HINT}"
+            );
+            Ok(())
+        }
+    }
 }
 
 /// `ScriptExecutor.getExceptionMessageFromScriptError`, as the executor's exception, where the
@@ -513,6 +555,7 @@ pub(super) fn plot_allele_frequency_qc(
     run_r_scripts(
         &[R_BOOTSTRAP, PLOT_ALLELE_FREQUENCY_QC],
         &[report_path, java_absolute_path(metrics), sample.to_string()],
+        PlotRole::Extra,
     )
 }
 
@@ -585,6 +628,7 @@ pub fn plot_denoised_copy_ratios(parser: &Parser) -> Outcome {
     run_r_scripts(
         &[R_BOOTSTRAP, CNV_PLOTTING_LIBRARY, PLOT_DENOISED_COPY_RATIOS],
         &args,
+        PlotRole::Output,
     )?;
     Ok(None)
 }
@@ -750,6 +794,7 @@ pub fn plot_modeled_segments(parser: &Parser) -> Outcome {
     run_r_scripts(
         &[R_BOOTSTRAP, CNV_PLOTTING_LIBRARY, PLOT_MODELED_SEGMENTS],
         &args,
+        PlotRole::Output,
     )?;
     Ok(None)
 }

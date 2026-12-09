@@ -17213,7 +17213,8 @@ pub fn allele_frequency_qc(parser: &Parser) -> Outcome {
         qc::metrics_file(&sample, &bins, variance).as_bytes(),
     )?;
 
-    // `onTraversalSuccess`: the metrics are written by now, and the plot is what can still fail.
+    // `onTraversalSuccess`: the metrics are written by now. Without R the plot is skipped with a
+    // warning, where GATK fails (docs/plots.md); a script that fails still fails the run.
     interpreter_tools_runner::plot_allele_frequency_qc(
         &report,
         argument(parser, "debugFile").as_deref(),
