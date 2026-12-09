@@ -5677,8 +5677,9 @@ pub fn apply_bqsr_spark(parser: &Parser) -> Outcome {
     // The report is opened in `runTool`, after the reads are defined and before any is read.
     let recal = argument(parser, "bqsr-recal-file").unwrap_or_default();
     // `BucketUtils.openFile` wraps the `FileNotFoundException`'s own message, not htsjdk's.
-    let recal_text = std::fs::read_to_string(&recal)
+    std::fs::File::open(&recal)
         .map_err(|error| Thrown::user(format!("{recal} ({})", java_io_reason(&error))))?;
+    let recal_text = read_recalibration_table(&recal)?;
     let recalibrated = recalibrated(
         &header,
         &recal_text,
