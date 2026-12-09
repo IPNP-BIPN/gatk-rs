@@ -2,11 +2,19 @@
 name = "zbench"
 version = "0.1.0"
 edition = "2021"
+
 [dependencies]
 libz-sys = "=1.1.33"
 libz-rs-sys = "=0.6.8"
-# The shipped `dist` profile, no target-cpu: zlib-rs picks its SIMD at run time.
+miniz_oxide = "=0.8.9"
+fdeflate = "=0.3.7"
+zune-inflate = { version = "=0.2.54", default-features = false, features = ["std"] }
+libdeflater = "=1.26.1"
+gkl-deflate = { git = "https://github.com/IPNP-BIPN/htsjdk-rs", rev = "65b303cb2d7e27626a6f4de63f26dd4fc7c548ca" }
+
+# The shipped `dist` profile, no target-cpu: the crates pick their SIMD at run time.
 [profile.release]
 lto = "fat"
 codegen-units = 1
+
 [workspace]
