@@ -826,7 +826,7 @@ fn read_schema(path: &Path) -> Result<Vec<SchemaAttribute>, Reason> {
 }
 
 fn inflate_one(data: &[u8]) -> Result<(Vec<u8>, usize), Reason> {
-    use libz_sys::*;
+    use libz_rs_sys::*;
     use std::mem::MaybeUninit;
 
     let corrupt = || "an array tile is not a zlib stream.".to_string();
