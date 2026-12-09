@@ -105,11 +105,7 @@ fn count_reads_walks_a_bam_larger_than_its_address_space() {
         .arg(format!(
             "ulimit -v {LIMIT_KIB} && exec \"$0\" CountReads --input \"$1\""
         ))
-        // Cargo sets it at compile time for `cargo test`, and only at run time under `cargo clippy`.
-        .arg(option_env!("CARGO_BIN_EXE_gatk").map_or_else(
-            || std::env::var("CARGO_BIN_EXE_gatk").expect("cargo names the gatk binary"),
-            String::from,
-        ))
+        .arg(gatk_binary())
         .arg(&bam)
         // Each glibc arena reserves 64 MiB of address space and a thread pool makes one per
         // thread, which is address space and not memory.
@@ -127,4 +123,24 @@ fn count_reads_walks_a_bam_larger_than_its_address_space() {
     );
     // `handleResult` prints "Tool returned:" and the count on the line after it.
     assert_eq!(stdout.lines().last(), Some(reads.to_string().as_str()));
+}
+
+/// The `gatk` binary cargo built for this test. CI's cargo set `CARGO_BIN_EXE_gatk` neither at
+/// compile time nor at run time, so the last answer is where cargo puts binaries: `target/<profile>`,
+/// the parent of the `deps` directory this test runs from.
+fn gatk_binary() -> std::path::PathBuf {
+    if let Some(path) = option_env!("CARGO_BIN_EXE_gatk") {
+        return path.into();
+    }
+    if let Some(path) = std::env::var_os("CARGO_BIN_EXE_gatk") {
+        return path.into();
+    }
+    let test = std::env::current_exe().expect("the test's own path");
+    let binary = test
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("target/<profile>/deps")
+        .join("gatk");
+    assert!(binary.is_file(), "no gatk binary at {}", binary.display());
+    binary
 }
