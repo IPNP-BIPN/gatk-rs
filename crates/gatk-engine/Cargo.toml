@@ -9,6 +9,7 @@ repository.workspace = true
 # The device kernels as plain Rust: `gpu::kernels_on_host` runs them without a device, so every
 # test run holds what an NVIDIA device executes to the CPU path. No dependency of its own.
 gatk-gpu-kernels = { path = "../gatk-gpu-kernels" }
+fgkl-pairhmm.workspace = true
 fgkl-smithwaterman.workspace = true
 htsjdk-bam.workspace = true
 htsjdk-bgzf.workspace = true
