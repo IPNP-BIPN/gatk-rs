@@ -25,10 +25,10 @@
 //! own behaviour for a caller that is not the command line, and the golden records the parser's
 //! refusal instead.
 
+use gatk_engine::bgzf::decompress_all;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::reader::BamReader;
 use htsjdk_bam::reheader::reheader_bam;
-use htsjdk_bgzf::read::decompress_all;
 
 /// What the run refuses.
 #[derive(Debug, Clone, PartialEq, Eq)]
