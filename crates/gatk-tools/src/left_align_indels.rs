@@ -74,6 +74,9 @@ pub fn left_align(read: &mut BamRecord, reference_bases: &[u8]) -> Result<bool, 
     let result =
         alignment_utils::left_align_indels(&read.cigar, reference_bases, &read.read_bases, 0)?;
     read.cigar = result.cigar;
+    // `setCigar` leaves htsjdk's record stale even for the cigar it had, so every read that gets
+    // here is written with its tags in the sorted order, not in the order they were read.
+    read.tags.forget_raw();
     if result.leading_deletion_bases_removed > 0 {
         // `setPosition(read.getContig(), read.getStart() + removed)`: the contig does not change,
         // so only the start moves.
