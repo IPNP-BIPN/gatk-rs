@@ -164,8 +164,21 @@ pub fn print_bgzf_block_information(parser: &Parser) -> Outcome {
 /// The file's text, decompressed when the name says it is block compressed.
 fn decode(bytes: &[u8], path: &str) -> Result<String, Refusal> {
     let raw = if path.ends_with(".gz") {
-        gatk_engine::bgzf::decompress_all(bytes).map_err(|_| Refusal::NoSuitableCodecs {
-            path: path.to_string(),
+        gatk_engine::bgzf::decompress_all(bytes).map_err(|_| {
+            // A codec claimed the file (a plain gzip VCF), so the refusal is the tabix reader's.
+            if gatk_tools::feature_codec::codec_for(path).is_some() {
+                Refusal::CouldNotIndexFile {
+                    path: path.to_string(),
+                    detail: format!(
+                        "htsjdk.tribble.TribbleException.MalformedFeatureFile: Input file is not \
+                         in valid block compressed format., for input source: {path}"
+                    ),
+                }
+            } else {
+                Refusal::NoSuitableCodecs {
+                    path: path.to_string(),
+                }
+            }
         })?
     } else {
         bytes.to_vec()
@@ -751,7 +764,7 @@ fn reference_dictionary(parser: &Parser) -> Result<Option<SamHeader>, Thrown> {
             )),
         });
     }
-    let dictionary = std::path::Path::new(&path).with_extension("dict");
+    let dictionary = dictionary_path(&path);
     let text = std::fs::read_to_string(&dictionary)
         .map_err(|_| Thrown::user(gatk_tools::read_walker_refusal::cannot_read(&path, false)))?;
     Ok(Some(htsjdk_bam::reader::parse_header_text(&text)))
@@ -1614,20 +1627,36 @@ fn variant_walker_startup_over(
 /// it is block compressed.
 fn open_feature_input(input: &str) -> Result<(gatk_tools::feature_codec::Codec, String), Thrown> {
     let input = input.to_string();
-    let codec = gatk_tools::feature_codec::codec_for(&input).ok_or_else(|| {
-        Thrown::user(
-            index_feature_file::Refusal::NoSuitableCodecs {
-                path: input.clone(),
-            }
-            .message(),
-        )
-    })?;
-    let bytes = std::fs::read(&input).map_err(|_| {
+    // `IOUtils.assertFileIsReadable` runs before the codec is chosen. A directory is named by its
+    // URI, which ends in a slash.
+    let unreadable = |why: &str| {
+        let uri = java_absolute_path(&input);
+        let slash = if std::path::Path::new(&input).is_dir() && !uri.ends_with('/') {
+            "/"
+        } else {
+            ""
+        };
         Thrown::user(format!(
-            "Couldn't read file file://{}. Error was: It doesn't exist.",
-            java_absolute_path(&input)
+            "Couldn't read file file://{uri}{slash}. Error was: {why}"
         ))
-    })?;
+    };
+    match std::fs::metadata(&input) {
+        Err(_) => return Err(unreadable("It doesn't exist.")),
+        Ok(metadata) if !metadata.is_file() => return Err(unreadable("It isn't a regular file")),
+        Ok(_) => {}
+    }
+    let bytes = std::fs::read(&input).map_err(|_| unreadable("It doesn't exist."))?;
+    // Codec discovery reads the file's first bytes, so an empty file has no codec either.
+    let codec = gatk_tools::feature_codec::codec_for(&input)
+        .filter(|_| !bytes.is_empty())
+        .ok_or_else(|| {
+            Thrown::user(
+                index_feature_file::Refusal::NoSuitableCodecs {
+                    path: input.clone(),
+                }
+                .message(),
+            )
+        })?;
     // A block compressed feature file is read through its own decompression, and its index is a
     // `.tbi` rather than a `.idx`; neither changes what the traversal counts.
     let text = if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
@@ -3763,7 +3792,19 @@ fn write_outputs(
 /// `ReferenceSequenceFileFactory.getDefaultDictionaryForReferenceSequence`: the FASTA's extension
 /// replaced by `.dict`, and a name with no extension of that kind simply gains one.
 fn dictionary_path(output: &str) -> String {
-    for extension in [".fasta", ".fa", ".fna", ".fasta.gz", ".fa.gz", ".fna.gz"] {
+    // `FileExtensions.FASTA`, so `x.fasta.gz` reads `x.dict` and not `x.fasta.dict`.
+    for extension in [
+        ".fasta",
+        ".fa",
+        ".fna",
+        ".fas",
+        ".txt",
+        ".fasta.gz",
+        ".fa.gz",
+        ".fna.gz",
+        ".fas.gz",
+        ".txt.gz",
+    ] {
         if let Some(stem) = output.strip_suffix(extension) {
             return format!("{stem}.dict");
         }
@@ -3851,7 +3892,7 @@ pub fn check_reference_compatibility(parser: &Parser) -> Outcome {
 
     let mut dictionaries = Vec::new();
     for path in &references {
-        let dictionary = std::path::Path::new(path).with_extension("dict");
+        let dictionary = dictionary_path(path);
         let text = std::fs::read_to_string(&dictionary)
             .map_err(|_| Thrown::user(gatk_tools::read_walker_refusal::cannot_read(path, false)))?;
         dictionaries.push((
@@ -5147,7 +5188,7 @@ pub fn variant_filtration(parser: &Parser) -> Outcome {
                 .collect()
         })
     };
-    write_variant_output_indexed_by(parser, &output, &rendered, from_index)?;
+    write_variant_output_indexed_by(parser, &output, &rendered, from_index, true)?;
     match refusal {
         Some(refusal) => Err(refusal),
         None => Ok(None),
@@ -11751,7 +11792,7 @@ fn compare_references_read(
 
     let mut references = Vec::new();
     for path in paths {
-        let dictionary = std::path::Path::new(path).with_extension("dict");
+        let dictionary = dictionary_path(path);
         let text = std::fs::read_to_string(&dictionary)
             .map_err(|_| Thrown::user(gatk_tools::read_walker_refusal::cannot_read(path, false)))?;
         let header = htsjdk_bam::reader::parse_header_text(&text);
@@ -14189,7 +14230,7 @@ pub fn methylation_type_caller(parser: &Parser) -> Outcome {
     } else {
         None
     };
-    write_variant_output_indexed_by(parser, &output, &text, dictionary)?;
+    write_variant_output_indexed_by(parser, &output, &text, dictionary, true)?;
     Ok(None)
 }
 
@@ -15494,7 +15535,11 @@ pub fn variants_to_table(parser: &Parser) -> Outcome {
     }
     out.push('\n');
 
-    let in_file_order = samples_in_file_order(&text);
+    // The genotypes in the sorted order the columns are written in: the table reads sample `i`
+    // by NAME, so a file whose columns are not sorted still lines each value up with its column.
+    let in_file = samples_in_file_order(&text);
+    let mut sorted: Vec<usize> = (0..in_file.len()).collect();
+    sorted.sort_by(|a, b| in_file[*a].cmp(&in_file[*b]));
     let mut emitted = 0_usize;
     let mut emit =
         |record: &gatk_tools::variants_to_table::Record, raw: &str| -> Result<(), Thrown> {
@@ -15517,7 +15562,20 @@ pub fn variants_to_table(parser: &Parser) -> Outcome {
                 Thrown::user(format!(
                     "Missing field {} in vc Unknown at {}",
                     missing.field,
-                    variant_context_to_string(record, raw)
+                    variant_context_to_string(
+                        record,
+                        // A genotype field's refusal comes after the genotypes were DECODED, and a
+                        // decoded context prints its genotypes rather than the file's text.
+                        &if table_arguments.fields.contains(&missing.field)
+                            || table_arguments
+                                .allele_specific_fields
+                                .contains(&missing.field)
+                        {
+                            raw.to_string()
+                        } else {
+                            decoded_genotypes_to_string(record, &samples)
+                        }
+                    )
                 ))
             })?;
             for row in rows {
@@ -15566,14 +15624,14 @@ pub fn variants_to_table(parser: &Parser) -> Outcome {
                 if line.starts_with('#') || line.trim().is_empty() {
                     continue;
                 }
-                let (record, raw) = vcf_record(&line, &in_file_order, &declared);
+                let (record, raw) = vcf_record(&line, &sorted, &declared);
                 if let Err(thrown) = emit(&record, &raw) {
                     return Err(refuse(Some((reader, 0)), thrown));
                 }
             }
         }
         None => {
-            let all = vcf_records(&text, &in_file_order, &declared);
+            let all = vcf_records(&text, &sorted, &declared);
             // `-L` is the traversal and not a filter the tool applies: the driving variants are queried by
             // interval, which is why an input with no random access is refused before a record is read.
             // Measured on rows 0, 4 and 12 of this tool's array, where the reference emitted the ONE record
@@ -15620,7 +15678,14 @@ pub fn variants_to_table(parser: &Parser) -> Outcome {
                 .map_err(|error| failed(error.into_error()))?;
             std::fs::rename(&partial.0, path).map_err(failed)?;
         }
-        _ => write_report(&output, &out)?,
+        // An unwritable one is `CouldNotCreateOutputFile` whose message is the path alone, as
+        // CountVariants' is.
+        _ => write_report(&output, &out).map_err(|_| Thrown {
+            failure: Failure::User,
+            exception:
+                "org.broadinstitute.hellbender.exceptions.UserException$CouldNotCreateOutputFile",
+            message: output.clone(),
+        })?,
     }
     Ok(None)
 }
@@ -15677,7 +15742,9 @@ fn samples_in_file_order(text: &str) -> Vec<String> {
     text.lines()
         .find(|line| line.starts_with("#CHROM"))
         .map(|line| {
-            line.split('\t')
+            // `String.split`, which drops the empty names a trailing tab leaves.
+            line.trim_end_matches('\t')
+                .split('\t')
                 .skip(9)
                 .map(|name| name.to_string())
                 .collect()
@@ -15696,19 +15763,19 @@ fn vcf_samples(text: &str) -> Vec<String> {
 /// that happens to hold a comma.
 fn vcf_records(
     text: &str,
-    samples: &[String],
+    columns: &[usize],
     declared: &VcfDeclarations,
 ) -> Vec<(gatk_tools::variants_to_table::Record, String)> {
     text.lines()
         .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
-        .map(|line| vcf_record(line, samples, declared))
+        .map(|line| vcf_record(line, columns, declared))
         .collect()
 }
 
 /// One record line of [`vcf_records`].
 fn vcf_record(
     line: &str,
-    samples: &[String],
+    columns: &[usize],
     declared: &VcfDeclarations,
 ) -> (gatk_tools::variants_to_table::Record, String) {
     let value = |text: &str, key: &str| -> gatk_tools::variants_to_table::Value {
@@ -15727,8 +15794,15 @@ fn vcf_record(
             .map(|column| {
                 column
                     .split(';')
-                    .filter_map(|entry| entry.split_once('='))
-                    .map(|(key, text)| (key.to_string(), value(text, key)))
+                    .filter(|entry| !entry.is_empty() && *entry != ".")
+                    // A key with no value is a flag, which the codec holds as `Boolean.TRUE`.
+                    .map(|entry| match entry.split_once('=') {
+                        Some((key, text)) => (key.to_string(), value(text, key)),
+                        None => (
+                            entry.to_string(),
+                            gatk_tools::variants_to_table::Value::One("true".to_string()),
+                        ),
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -15736,7 +15810,8 @@ fn vcf_record(
             .get(8)
             .map(|f| f.split(':').collect())
             .unwrap_or_default();
-        let genotypes = (0..samples.len())
+        let genotypes = columns
+            .iter()
             .map(|index| {
                 field
                     .get(9 + index)
@@ -15745,8 +15820,25 @@ fn vcf_record(
                             .split(':')
                             .enumerate()
                             .filter_map(|(at, text)| {
-                                keys.get(at)
-                                    .map(|key| ((*key).to_string(), value(text, key)))
+                                // A FORMAT value the codec does not decode stays the String the
+                                // file wrote, so its `toString` is the text; AD and PL are int
+                                // arrays.
+                                keys.get(at).map(|key| {
+                                    let held = if matches!(*key, "AD" | "PL") {
+                                        value(text, key)
+                                    } else if *key == "GQ" && text != "." {
+                                        // The codec reads GQ as `(int) Math.round(double)`.
+                                        gatk_tools::variants_to_table::Value::One(
+                                            text.parse::<f64>().map_or_else(
+                                                |_| text.to_string(),
+                                                |gq| ((gq + 0.5).floor() as i64).to_string(),
+                                            ),
+                                        )
+                                    } else {
+                                        gatk_tools::variants_to_table::Value::One(text.to_string())
+                                    };
+                                    ((*key).to_string(), held)
+                                })
                             })
                             .collect()
                     })
@@ -15762,7 +15854,11 @@ fn vcf_record(
                 start: field[1].parse().unwrap_or(0),
                 id: field[2].to_string(),
                 reference: field[3].to_string(),
-                alternates: field[4].split(',').map(|alt| alt.to_string()).collect(),
+                // `.` is no alternate at all, not an allele spelled `.`.
+                alternates: match field[4] {
+                    "." => Vec::new(),
+                    alts => alts.split(',').map(|alt| alt.to_string()).collect(),
+                },
                 qual: field[5].parse().ok(),
                 filters: match field[6] {
                     "." | "PASS" => Vec::new(),
@@ -15887,12 +15983,14 @@ fn variant_context_to_string(
         .join(", ");
     // `ParsingUtils.sortedString(getAttributes())`: a `TreeMap`'s `toString`, so `{}` when empty and
     // `{k=v, k=v}` sorted by key otherwise.
-    let mut attributes: Vec<String> = record
-        .info
+    // By KEY, so `refseq.name` precedes `refseq.name2` whatever follows it.
+    let mut sorted: Vec<&(String, gatk_tools::variants_to_table::Value)> =
+        record.info.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    let attributes: Vec<String> = sorted
         .iter()
         .map(|(key, value)| format!("{key}={}", attribute_to_string(value)))
         .collect();
-    attributes.sort();
     let attributes = format!("{{{}}}", attributes.join(", "));
     format!(
         "[VC Unknown @ {position} Q{qual} of type={} alleles=[{alleles}] attr={attributes} GT={} filters={}",
@@ -15900,6 +15998,88 @@ fn variant_context_to_string(
         raw_genotypes,
         record.filters.join(",")
     )
+}
+
+/// `GenotypesContext.toString` once decoded: each `Genotype.toString` in sample-name order, which
+/// is the order the table's `samples` and the record's genotypes already have.
+fn decoded_genotypes_to_string(
+    record: &gatk_tools::variants_to_table::Record,
+    samples: &[String],
+) -> String {
+    use gatk_tools::variants_to_table::Value;
+    let text = |value: &Value| match value {
+        Value::One(one) => one.clone(),
+        Value::Many(many) => many.join(","),
+    };
+    let genotypes: Vec<String> = samples
+        .iter()
+        .zip(&record.genotypes)
+        .map(|(sample, fields)| {
+            let get = |key: &str| {
+                fields
+                    .iter()
+                    .find(|(name, value)| name == key && text(value) != ".")
+                    .map(|(_, value)| text(value))
+            };
+            // `getGenotypeString(false)`: the reference marked `*`, unphased calls sorted with the
+            // reference first and the rest by their bases.
+            let call = match get("GT") {
+                None => "NA".to_string(),
+                Some(gt) => {
+                    let phased = gt.contains('|');
+                    let mut alleles: Vec<(u8, String)> = gt
+                        .split(['/', '|'])
+                        .map(|allele| match allele.parse::<usize>() {
+                            Ok(0) => (0, format!("{}*", record.reference)),
+                            Ok(index) => (
+                                1,
+                                record
+                                    .alternates
+                                    .get(index - 1)
+                                    .cloned()
+                                    .unwrap_or_else(|| ".".to_string()),
+                            ),
+                            Err(_) => (1, ".".to_string()),
+                        })
+                        .collect();
+                    if !phased {
+                        alleles.sort();
+                    }
+                    let parts: Vec<String> =
+                        alleles.into_iter().map(|(_, allele)| allele).collect();
+                    parts.join(if phased { "|" } else { "/" })
+                }
+            };
+            let mut out = format!("[{sample} {call}");
+            for key in ["GQ", "DP", "AD", "PL"] {
+                if let Some(value) = get(key) {
+                    out.push_str(&format!(" {key} {value}"));
+                }
+            }
+            if let Some(filters) = get("FT").filter(|filters| filters != "PASS") {
+                out.push_str(&format!(" FT {filters}"));
+            }
+            let mut extended: Vec<(String, String)> = fields
+                .iter()
+                .filter(|(key, value)| {
+                    !matches!(key.as_str(), "GT" | "GQ" | "DP" | "AD" | "PL" | "FT")
+                        && text(value) != "."
+                })
+                .map(|(key, value)| (key.clone(), text(value)))
+                .collect();
+            extended.sort();
+            if !extended.is_empty() {
+                let pairs: Vec<String> = extended
+                    .iter()
+                    .map(|(key, value)| format!("{key}={value}"))
+                    .collect();
+                out.push_str(&format!(" {{{}}}", pairs.join(", ")));
+            }
+            out.push(']');
+            out
+        })
+        .collect();
+    format!("[{}]", genotypes.join(","))
 }
 
 /// An attribute's `toString`, which for a list is Java's `[a, b]` and not the comma join a column
@@ -18889,6 +19069,21 @@ pub fn select_variants(parser: &Parser) -> Outcome {
             Err(crate::vcf_stream::Failure::Read(_)) => Err(not_block_compressed(&input)),
         });
 
+    // `--fail-on-unsorted-genotype`: `ParsingUtils.isSorted` over the header's sample names.
+    if flag(parser, "fail-on-unsorted-genotype")
+        && file.header.samples.windows(2).any(|pair| pair[0] > pair[1])
+    {
+        return Err(Thrown {
+            failure: Failure::User,
+            exception: "org.broadinstitute.hellbender.exceptions.UserException$ValidationFailure",
+            message: Some(
+                "Input file genotypes are unsorted and we are in strict genotype ordering \
+                 validation mode."
+                    .to_string(),
+            ),
+        });
+    }
+
     // `createSampleNameInclusionList(vcfHeaders)`, over the driving variants' own samples.
     let sample_arguments = gatk_tools::select_variants::SampleArguments {
         sample_names: arguments(parser, "sample-name"),
@@ -19004,8 +19199,42 @@ pub fn select_variants(parser: &Parser) -> Outcome {
     // `--variant-output-filtering` wraps the writer here as it does on the other two tools that
     // write a VCF: the traversal reached the record and the writer decides whether it lands.
     let keep = variant_output_filter(parser, intervals.as_deref())?;
-    let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&header);
-    let mut writer = VariantStreamWriter::create(parser, &output, &header.write())?;
+    // `getBestAvailableSequenceDictionary`: the header's contigs (the reference's once -R has
+    // rewritten them), else the driving input's Tribble index, whose contigs have length zero;
+    // with neither there is no dictionary and so no index. Measured on the integration tests'
+    // vcfexample2.vcf (an .idx beside it, `DICT:1=0`) and vcf4.1.example.vcf (no .idx, no index).
+    let has_contigs = header
+        .lines
+        .iter()
+        .any(|line| matches!(line, htsjdk_vcf::header::HeaderLine::Contig { .. }));
+    let from_index: Option<Vec<(String, i32)>> = if has_contigs {
+        None
+    } else {
+        index_dictionary(&input).map(|dictionary| {
+            dictionary
+                .sequences
+                .iter()
+                .map(|sequence| (sequence.name.clone(), sequence.length))
+                .collect()
+        })
+    };
+    let has_dictionary = has_contigs || from_index.is_some();
+
+    // `--lenient` is `ALLOW_MISSING_FIELDS_IN_HEADER` on the writer, as `write_vcf_honouring_lenient`.
+    let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&header).with_missing_fields(
+        if flag(parser, "lenient") {
+            htsjdk_vcf::encoder::MissingFields::Allow
+        } else {
+            htsjdk_vcf::encoder::MissingFields::Refuse
+        },
+    );
+    let mut writer = VariantStreamWriter::create_indexed_by(
+        parser,
+        &output,
+        &header.write(),
+        from_index,
+        has_dictionary,
+    )?;
     let mut emit = |mut vc: htsjdk_vcf::variant::VariantContext| -> Result<(), Thrown> {
         if !keep(&vc) {
             return Ok(());
@@ -19060,13 +19289,16 @@ pub fn select_variants(parser: &Parser) -> Outcome {
             return Ok(());
         }
 
-        let subset =
-            gatk_tools::select_variants::into_subset(bridged.record, &selection, &subset_arguments)
-                .map_err(|error| Thrown {
-                    failure: Failure::User,
-                    exception: "org.broadinstitute.hellbender.exceptions.GATKException",
-                    message: Some(error.message()),
-                })?;
+        let subset = gatk_tools::select_variants::into_subset(
+            bridged.record,
+            &tracks.subset_selection(&selection),
+            &subset_arguments,
+        )
+        .map_err(|error| Thrown {
+            failure: Failure::User,
+            exception: "org.broadinstitute.hellbender.exceptions.GATKException",
+            message: Some(error.message()),
+        })?;
         // The second round of JEXL sees the record the subset produced, not the one that was read.
         // With no expression to evaluate nothing reads it, so it is not built.
         let after = jexl_after_subset.then(|| {
@@ -19281,6 +19513,23 @@ struct SelectTracks {
 }
 
 impl SelectTracks {
+    /// The selection `subsetGenotypesBySampleNames` acts on. `isConcordant` calls `retainAll` on
+    /// `vc.getSampleNames()`, which is the key set of the header's SHARED sample-to-offset map, so
+    /// from the first record it reaches every record's sample names are the selected ones and
+    /// `subContextFromSamples` takes its fast path: the record is written unsubset.
+    fn subset_selection<'a>(
+        &self,
+        selection: &'a gatk_tools::select_variants::SampleSelection,
+    ) -> std::borrow::Cow<'a, gatk_tools::select_variants::SampleSelection> {
+        if self.concordance.is_some() && !selection.no_samples_specified {
+            let mut unsubset = selection.clone();
+            unsubset.no_samples_specified = true;
+            std::borrow::Cow::Owned(unsubset)
+        } else {
+            std::borrow::Cow::Borrowed(selection)
+        }
+    }
+
     fn keeps(
         &self,
         record: &gatk_tools::select_variants::Record,
@@ -19426,6 +19675,7 @@ fn select_variants_filters(
     Ok(gatk_tools::select_variants::FilterArguments {
         types_to_include: types(parser, "select-type-to-include")?,
         types_to_exclude: types(parser, "select-type-to-exclude")?,
+        ignore_non_ref_in_types: flag(parser, "ignore-non-ref-in-types"),
         allele_restriction: restriction,
         max_indel_size: number_or(parser, "max-indel-size", i32::MAX),
         min_indel_size: number_or(parser, "min-indel-size", 0),
@@ -19554,7 +19804,7 @@ fn display_date_time() -> String {
 /// and a new shard is opened only when a record arrives for it, so a run with no record writes
 /// shard zero alone. Every shard gets its own index and MD5.
 fn write_variant_output(parser: &Parser, output: &str, text: &str) -> Result<(), Thrown> {
-    write_variant_output_indexed_by(parser, output, text, None)
+    write_variant_output_indexed_by(parser, output, text, None, true)
 }
 
 /// [`write_variant_output`] with the dictionary an on-the-fly index records, where the tool's
@@ -19564,8 +19814,10 @@ fn write_variant_output_indexed_by(
     output: &str,
     text: &str,
     dictionary: Option<Vec<(String, i32)>>,
+    has_dictionary: bool,
 ) -> Result<(), Thrown> {
-    let index = flag(parser, "create-output-variant-index");
+    // `createVCFWriter` drops INDEX_ON_THE_FLY, with a warning, when no dictionary is available.
+    let index = has_dictionary && flag(parser, "create-output-variant-index");
     let md5 = flag(parser, "create-output-variant-md5");
     let per_shard = number_or(parser, "max-variants-per-shard", 0);
     if per_shard <= 0 {
@@ -19819,6 +20071,9 @@ struct VariantStreamWriter {
     tabix: Option<TabixStream>,
     create_index: bool,
     create_md5: bool,
+    /// What [`write_variant_output_indexed_by`] takes: the `.idx`'s dictionary, and whether any.
+    index_dictionary: Option<Vec<(String, i32)>>,
+    has_dictionary: bool,
     line: String,
     _partial: PartialFile,
 }
@@ -19881,7 +20136,18 @@ impl TabixStream {
 
 impl VariantStreamWriter {
     fn create(parser: &Parser, output: &str, header: &str) -> Result<Self, Thrown> {
-        let create_index = flag(parser, "create-output-variant-index");
+        Self::create_indexed_by(parser, output, header, None, true)
+    }
+
+    fn create_indexed_by(
+        parser: &Parser,
+        output: &str,
+        header: &str,
+        index_dictionary: Option<Vec<(String, i32)>>,
+        has_dictionary: bool,
+    ) -> Result<Self, Thrown> {
+        // `createVCFWriter` drops INDEX_ON_THE_FLY, with a warning, when no dictionary is available.
+        let create_index = has_dictionary && flag(parser, "create-output-variant-index");
         let partial = PartialFile(format!("{output}.partial"));
         let mut tabix = None;
         let sink = if number_or(parser, "max-variants-per-shard", 0) > 0 {
@@ -19921,6 +20187,8 @@ impl VariantStreamWriter {
             tabix,
             create_index,
             create_md5: flag(parser, "create-output-variant-md5"),
+            index_dictionary,
+            has_dictionary,
             line: String::new(),
             _partial: partial,
         };
@@ -19949,11 +20217,7 @@ impl VariantStreamWriter {
         line.clear();
         encoder
             .encode_into(record, &mut line)
-            .map_err(|error| Thrown {
-                failure: Failure::User,
-                exception: "org.broadinstitute.hellbender.exceptions.UserException",
-                message: Some(format!("{error:?}")),
-            })?;
+            .map_err(encode_refusal)?;
         line.push('\n');
         if let (Some(tabix), VariantSink::Bgzf(writer)) = (&mut self.tabix, &mut self.sink) {
             if !tabix.failed {
@@ -19975,7 +20239,15 @@ impl VariantStreamWriter {
         };
         let mut end = 0;
         match self.sink {
-            VariantSink::Text(text) => return write_variant_output(parser, output, &text),
+            VariantSink::Text(text) => {
+                return write_variant_output_indexed_by(
+                    parser,
+                    output,
+                    &text,
+                    self.index_dictionary,
+                    self.has_dictionary,
+                )
+            }
             VariantSink::Plain(file) => {
                 file.into_inner()
                     .map_err(|error| failed(error.into_error()))?;
@@ -20015,7 +20287,7 @@ impl VariantStreamWriter {
                 &bytes,
                 index_from_file,
                 self.create_md5,
-                None,
+                self.index_dictionary,
             )?;
         }
         if let Some(tabix) = streamed {
@@ -25242,7 +25514,7 @@ pub(crate) fn encode_vcf_until_refused(
     header: &htsjdk_vcf::header::VcfHeader,
     records: &[htsjdk_vcf::variant::VariantContext],
 ) -> (String, Option<Thrown>) {
-    use htsjdk_vcf::encoder::{EncodeError, MissingFields, VcfEncoder};
+    use htsjdk_vcf::encoder::{MissingFields, VcfEncoder};
     let missing = if lenient {
         MissingFields::Allow
     } else {
@@ -25254,22 +25526,7 @@ pub(crate) fn encode_vcf_until_refused(
         let written = out.len();
         let encoded = encoder
             .encode_into(record, &mut out)
-            .map_err(|error| match error {
-                EncodeError::MissingFromHeader {
-                    key,
-                    field,
-                    contig,
-                    start,
-                } => Thrown::non_user(
-                    "java.lang.IllegalStateException",
-                    format!(
-                    "Key {key} found in VariantContext field {field} at {contig}:{start} but this \
-                     key isn't defined in the VCFHeader.  We require all VCFs to have complete VCF \
-                     headers by default."
-                ),
-                ),
-                other => Thrown::user(format!("{other:?}")),
-            });
+            .map_err(encode_refusal);
         if let Err(refusal) = encoded {
             out.truncate(written);
             return (out, Some(refusal));
@@ -25277,6 +25534,26 @@ pub(crate) fn encode_vcf_until_refused(
         out.push('\n');
     }
     (out, None)
+}
+
+/// What `VCFEncoder` throws for a record it cannot write.
+fn encode_refusal(error: htsjdk_vcf::encoder::EncodeError) -> Thrown {
+    match error {
+        htsjdk_vcf::encoder::EncodeError::MissingFromHeader {
+            key,
+            field,
+            contig,
+            start,
+        } => Thrown::non_user(
+            "java.lang.IllegalStateException",
+            format!(
+                "Key {key} found in VariantContext field {field} at {contig}:{start} but this \
+                 key isn't defined in the VCFHeader.  We require all VCFs to have complete VCF \
+                 headers by default."
+            ),
+        ),
+        other => Thrown::user(format!("{other:?}")),
+    }
 }
 
 /// [`java_variant_context_string`] once the genotypes have been decoded, which is
@@ -27615,6 +27892,19 @@ pub fn structural_variant_discoverer(parser: &Parser) -> Outcome {
         )
     })?;
     Ok(None)
+}
+
+#[cfg(test)]
+mod dictionary_path_tests {
+    #[test]
+    fn a_compressed_fasta_reads_the_dictionary_htsjdk_does() {
+        assert_eq!(
+            super::dictionary_path("/r/Homo_sapiens_assembly19.fasta.gz"),
+            "/r/Homo_sapiens_assembly19.dict"
+        );
+        assert_eq!(super::dictionary_path("/r/ref.fa"), "/r/ref.dict");
+        assert_eq!(super::dictionary_path("/r/out"), "/r/out.dict");
+    }
 }
 
 #[cfg(test)]
