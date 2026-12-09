@@ -42,6 +42,7 @@
 //! shard appended. Garbage in, valid BAM out. That is the reference's behaviour and this port does
 //! not improve on it: the caller decides what header to hand over.
 
+use gatk_engine::bgzf::WriterExt as _;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::writer::write_bam_header_block;
 
@@ -61,18 +62,15 @@ pub const EMPTY_GZIP_BLOCK: [u8; 28] = [
 /// `new BlockCompressedOutputStream(outputStream, (File) null)` takes htsjdk's STATIC defaults, and
 /// `CommandLineProgram` sets both before `doWork`: the level from `GATKConfig` and the deflater from
 /// `--use-jdk-deflater`. [`write_bam_header_block`] writes at htsjdk's own level five, so its block
-/// is inflated and deflated again here. The uncompressed bytes decide where a block ends, so the
-/// second pass cuts the header exactly where the first one did.
-pub fn header_block(
-    header: &SamHeader,
-    level: u32,
-    deflater: htsjdk_bgzf::Deflater,
-) -> std::io::Result<Vec<u8>> {
+/// is inflated and deflated again here, by noodles-bgzf and flate2. The header still ends on a
+/// block boundary, which is what lets the shard follow it verbatim; where the blocks inside it are
+/// cut is noodles-bgzf's choice and not htsjdk's.
+pub fn header_block(header: &SamHeader, level: u32) -> std::io::Result<Vec<u8>> {
     use std::io::Write;
     let block = write_bam_header_block(header)?;
-    let plain = htsjdk_bgzf::read::decompress_all(&block)
+    let plain = gatk_engine::bgzf::decompress_all(&block)
         .map_err(|error| std::io::Error::other(format!("{error:?}")))?;
-    let mut bgzf = htsjdk_bgzf::BgzfWriter::with_deflater(Vec::new(), level, deflater);
+    let mut bgzf = gatk_engine::bgzf::writer(Vec::new(), level);
     bgzf.write_all(&plain)?;
     bgzf.into_inner_without_terminator()
 }
@@ -145,18 +143,16 @@ mod tests {
     }
 
     #[test]
-    fn the_header_block_at_htsjdk_level_is_the_plain_one() {
-        let at_five = header_block(
-            &header(),
-            htsjdk_bgzf::DEFAULT_COMPRESSION_LEVEL,
-            htsjdk_bgzf::Deflater::Jdk,
-        )
-        .unwrap();
-        assert_eq!(at_five, write_bam_header_block(&header()).unwrap());
-        let at_two = header_block(&header(), 2, htsjdk_bgzf::Deflater::Jdk).unwrap();
+    fn the_header_block_carries_the_plain_header_at_any_level() {
+        let at_five = header_block(&header(), gatk_engine::bgzf::HTSJDK_COMPRESSION_LEVEL).unwrap();
         assert_eq!(
-            htsjdk_bgzf::read::decompress_all(&at_two).unwrap(),
-            htsjdk_bgzf::read::decompress_all(&at_five).unwrap(),
+            gatk_engine::bgzf::decompress_all(&at_five).unwrap(),
+            gatk_engine::bgzf::decompress_all(&write_bam_header_block(&header()).unwrap()).unwrap()
+        );
+        let at_two = header_block(&header(), 2).unwrap();
+        assert_eq!(
+            gatk_engine::bgzf::decompress_all(&at_two).unwrap(),
+            gatk_engine::bgzf::decompress_all(&at_five).unwrap(),
             "the level changes the deflate stream and not what it carries"
         );
     }
