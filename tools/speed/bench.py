@@ -420,7 +420,7 @@ def check_catalogue():
     return len(tools), len(reasons)
 
 
-def time_step(step, options):
+def time_step(step, options, budget=None):
     """Both sides of one step in the pinned container, under the memory limit, kept on disk."""
     results = Path(options.results).resolve()
     missing = [n for n in step["needs"] if not any((results / n / "oracle").glob("*"))]
@@ -433,6 +433,7 @@ def time_step(step, options):
     spec = {
         "scale": True,
         "reps": options.scale_reps or step.get("reps", 3),
+        "budget": budget,
         "timeout": options.timeout or step.get("timeout", 10800),
         "out": {side: f"/work/result/{side}" for side in ("oracle", "port")},
         "warm": [f"/work/in/{n}/{f.name}" for n in step["needs"] for f in (results / n / "oracle").iterdir()
@@ -551,10 +552,16 @@ def scale(options):
     measured, reasons = check_catalogue()
     print(f"scale.json: {measured} tools as steps, {reasons} with a reason", flush=True)
     needed = {n for s in json.loads(SCALE.read_text())["steps"] for n in s["needs"]}
-    for step in scale_steps(options.step):
+    steps = scale_steps(options.step)
+    started = time.perf_counter()
+    for index, step in enumerate(steps):
         name = step["name"]
         print(f"{name}: running", flush=True)
-        raw, reason = time_step(step, options)
+        # The job's remaining time shared among the steps still to run, which caps the repeats.
+        budget = None
+        if options.job_budget:
+            budget = max(0.0, (options.job_budget - (time.perf_counter() - started)) / (len(steps) - index))
+        raw, reason = time_step(step, options, budget)
         if raw is None:
             document["steps"][name] = {"reason": reason}
             print(f"{name}: not measured, {reason}", flush=True)
@@ -562,6 +569,7 @@ def scale(options):
         here = results / name
         entry = {"tool": step.get("tool", name), "oracle": median_run(raw["cold"]["oracle"]),
                  "port": median_run(raw["cold"]["port"]), "runs": raw["cold"], "host": raw["host"]}
+        entry["repeat_failures"] = {side: sum(r["exit"] != 0 for r in raw["cold"][side][1:]) for side in ("oracle", "port")}
         for side, run in (("oracle", entry["oracle"]), ("port", entry["port"])):
             if run["exit"] != 0:
                 run["log_tail"] = log_tail(here / f"{side}.log")
@@ -589,11 +597,13 @@ def scale(options):
 
 def median_run(runs):
     """One side's repetitions as one run: the median of each number, the worst exit."""
-    failed = [r for r in runs if r["exit"] != 0]
-    if failed:
-        return dict(failed[0], reps=len(runs))
-    return {"wall": median([r["wall"] for r in runs]), "cpu": median([r["cpu"] for r in runs]),
-            "rss_kib": median([r["rss_kib"] for r in runs]), "exit": 0, "timed_out": False,
+    # The first run's output is the one kept and compared, so a failed first run stands for its
+    # side; a repeat that failed is counted in `repeat_failures`, never put in the first run's place.
+    if runs[0]["exit"] != 0:
+        return dict(runs[0], reps=len(runs))
+    done = [r for r in runs if r["exit"] == 0]
+    return {"wall": median([r["wall"] for r in done]), "cpu": median([r["cpu"] for r in done]),
+            "rss_kib": median([r["rss_kib"] for r in done]), "exit": 0, "timed_out": False,
             "oom_killed": False, "reps": len(runs)}
 
 
@@ -618,6 +628,11 @@ def scale_row(name, entry):
             value = f"{run[key] / 1048576:.2f} GiB"
         else:
             value = f"{run[key]:.0f} s"
+        side = "oracle" if run is o else "port"
+        spread = [r[key] for r in entry.get("runs", {}).get(side, [])]
+        if len(spread) > 1:
+            scale = 1048576 if key == "rss_kib" else 1
+            value += f" (n={len(spread)}, {min(spread) / scale:.{2 if scale > 1 else 0}f}–{max(spread) / scale:.{2 if scale > 1 else 0}f})"
         return f"{value}{' (' + state + ')' if state and key == 'wall' else ''}"
 
     ratio_wall = p["wall"] / o["wall"] if o["wall"] and not side_state(o) and not side_state(p) else None
@@ -762,6 +777,8 @@ def main(argv):
     parser.add_argument("--memory", default="14g", help="with --scale: the container's memory limit")
     parser.add_argument("--keep-port-output", action="store_true", help="with --scale: keep the port's files")
     parser.add_argument("--platform", help="with --scale: the container platform (default linux/amd64)")
+    parser.add_argument("--job-budget", type=float,
+                        help="with --scale: seconds the whole job may take; repeats stop to fit it")
     parser.add_argument("--spec", help="with --scale: another chain in scale.json's form (default scale.json)")
     parser.add_argument("--across", nargs="+", help="scale measurements from other CPUs: do the bytes agree?")
     parser.add_argument("--image", help="with --scale: the oracle image (default gatk-rs-oracle:4.7.0.0)")
