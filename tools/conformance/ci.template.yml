@@ -40,9 +40,10 @@ jobs:
     outputs:
       code: ${{ steps.diff.outputs.code }}
       packages: ${{ steps.diff.outputs.packages }}
-      # The oracle-backed jobs (determinism, the oracle, NVScoreVariants, R): everywhere but on a pull
-      # request, where `test` and the repository checks are what gates entry to the merge queue.
-      heavy: ${{ steps.diff.outputs.code == 'true' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) }}
+      # The oracle-backed jobs (determinism, the oracle, NVScoreVariants, R): nightly, on a dispatch, or
+      # on a pull request labelled `full-ci`. They are about 85 jobs, so on every queue entry and every
+      # push to main they held 20 runners for days; `test` and the repository checks gate the queue.
+      heavy: ${{ steps.diff.outputs.code == 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'full-ci')) }}
       # The hours-long jobs (covering arrays, t=3, the fuzzer, the device) stay nightly, off the queue.
       full: ${{ github.event_name != 'pull_request' && github.event_name != 'push' && github.event_name != 'merge_group' || contains(github.event.pull_request.labels.*.name, 'full-ci') }}
     steps:
