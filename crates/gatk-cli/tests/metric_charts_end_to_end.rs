@@ -75,7 +75,7 @@ fn fake_rscript(bin: &Path, calls: &Path) {
     std::fs::write(
         &rscript,
         format!(
-            "#!/bin/sh\nn=$(ls '{calls}' | wc -l | tr -d ' ')\nprintf '%s\\n' \"$@\" > '{calls}/'$n.args\n\
+            "#!/bin/sh\nn=$(( $(ls '{calls}' | wc -l) / 2 ))\nprintf '%s\\n' \"$@\" > '{calls}/'$n.args\n\
              cp \"$3\" '{calls}/'$n.fed\nexit 0\n",
             calls = calls.display()
         ),
