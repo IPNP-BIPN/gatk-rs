@@ -8609,7 +8609,7 @@ pub fn collect_f1r2_counts(parser: &Parser) -> Outcome {
         };
         let mut elements = Vec::new();
         for element in &one.context.pileup.elements {
-            let sample = gatk_engine::read_pileup::sample_name(element.read, &header);
+            let sample = gatk_engine::read_group::attribute(element.read, &header, "SM");
             // `splitBySample(header, null)`: a read with no sample is refused, but only on the
             // path that splits, which is every sample count but one.
             if sample.is_none() && !one_sample {
