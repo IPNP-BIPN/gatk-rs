@@ -204,7 +204,7 @@
   {
    "name": "NA12878.chr20.cram",
    "image": "samtools",
-   "derive_comment": "One thread: with -@ 4 the CRAM 3.1 bytes differed on every CI run (five hashes on 2026-12-08 and 09).",
+   "derive_comment": "One thread: with -@ 4 samtools picks a different compression method per block from run to run, so the CRAM 3.1 bytes differ (samtools/samtools#2445; the records are the same). The CRAM file ID comes from the output name: always write NA12878.chr20.cram.",
    "derive": "samtools view -T chr20.fasta -C --output-fmt-option version=3.1 -o NA12878.chr20.cram NA12878.chr20.bam",
    "sha256": "fa1068da02f2ccf17ae48826bed9c32b4c7fd10e3435ba9983322593636b8562",
    "bytes": 302655574
