@@ -346,7 +346,8 @@ pub fn mutect2(parser: &Parser) -> Outcome {
         }
     }
     // AVX_LOGLESS_CACHING(_OMP) is GKL's native kernel, which `native_pair_hmm` hands the engine;
-    // FASTEST_AVAILABLE stays on the Java kernel, or runs fgkl's with GATK_RS_FGKL_PAIRHMM set.
+    // FASTEST_AVAILABLE (the default) runs fgkl's kernel in double precision (`pairhmm_fgkl`);
+    // LOGLESS_CACHING is the Java-order kernel.
     match scalar(parser, "pair-hmm-implementation").as_deref() {
         None
         | Some("LOGLESS_CACHING")
@@ -1129,12 +1130,12 @@ fn permutect_datasets(
     }))
 }
 
-/// fgkl's kernel: `FASTEST_AVAILABLE` (the default) with `GATK_RS_FGKL_PAIRHMM` set.
+/// fgkl's kernel: `FASTEST_AVAILABLE`, the default.
 fn fgkl_pair_hmm(parser: &Parser) -> bool {
     matches!(
         scalar(parser, "pair-hmm-implementation").as_deref(),
         None | Some("FASTEST_AVAILABLE")
-    ) && gatk_engine::pairhmm_fgkl::kernel().is_some()
+    )
 }
 
 /// `VectorLoglessPairHMM`, which `--pair-hmm-implementation AVX_LOGLESS_CACHING(_OMP)` names.

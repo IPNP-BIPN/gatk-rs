@@ -876,9 +876,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
     let pipeline = tool == "ReadsPipelineSpark";
     let spark = pipeline || tool == "HaplotypeCallerSpark";
     refuse_unported(parser, tool)?;
-    // The kernels this port carries: the Java LOGLESS_CACHING PairHMM behind the PairHMM engine.
-    // FASTEST_AVAILABLE resolves to it wherever GKL's native kernel does not load, which is the
-    // reference container; a kernel named outright is refused.
+    // The likelihood engines this port carries; the PairHMM kernels are below.
     match scalar(parser, "likelihood-calculation-engine").as_deref() {
         None | Some("PairHMM") | Some("FlowBased") | Some("FlowBasedHMM") => {}
         Some(other) => {
@@ -888,7 +886,8 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         }
     }
     // AVX_LOGLESS_CACHING(_OMP) is GKL's native kernel, which `native_pair_hmm` hands the engine;
-    // FASTEST_AVAILABLE stays on the Java kernel, or runs fgkl's with GATK_RS_FGKL_PAIRHMM set.
+    // FASTEST_AVAILABLE (the default) runs fgkl's kernel in double precision (`pairhmm_fgkl`);
+    // LOGLESS_CACHING is the Java-order kernel.
     match scalar(parser, "pair-hmm-implementation").as_deref() {
         None
         | Some("LOGLESS_CACHING")
@@ -2224,12 +2223,12 @@ pub(crate) fn dragstr_params(
     ))
 }
 
-/// fgkl's kernel: `FASTEST_AVAILABLE` (the default) with `GATK_RS_FGKL_PAIRHMM` set.
+/// fgkl's kernel: `FASTEST_AVAILABLE`, the default.
 fn fgkl_pair_hmm(parser: &Parser) -> bool {
     matches!(
         scalar(parser, "pair-hmm-implementation").as_deref(),
         None | Some("FASTEST_AVAILABLE")
-    ) && gatk_engine::pairhmm_fgkl::kernel().is_some()
+    )
 }
 
 /// `VectorLoglessPairHMM`, which `--pair-hmm-implementation AVX_LOGLESS_CACHING(_OMP)` names.
