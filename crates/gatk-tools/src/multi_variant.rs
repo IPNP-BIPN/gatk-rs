@@ -40,7 +40,11 @@
 //! it, and an input that goes backwards is an `IllegalStateException` when the record that went
 //! backwards is handed out. Both arrive after whatever was handed out before them.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::rc::Rc;
+
+use gatk_engine::priority_queue::PriorityQueue;
 
 use htsjdk_vcf::header::{HeaderLine, VcfHeader};
 
@@ -426,14 +430,26 @@ pub fn merging_order(keys: &[Vec<Key>]) -> Merge {
 
 fn merge_into(keys: &[Vec<Key>], order: &mut Vec<(usize, usize)>) -> Result<(), Refusal> {
     let mut cursors = vec![0usize; keys.len()];
-    let mut queue = JavaQueue::default();
+    // The shared heap takes a comparator that cannot fail, so a refusal is kept in `failure` (a
+    // `RefCell`: a slot writable through a shared borrow) and raised after the offer or poll whose
+    // comparison met it, which is the call the reference throws from.
+    let failure: RefCell<Option<Refusal>> = RefCell::new(None);
+    let mut queue = PriorityQueue::new(|a: &(Key, usize), b: &(Key, usize)| {
+        compare(a.0, b.0).unwrap_or_else(|refusal| {
+            failure.borrow_mut().get_or_insert(refusal);
+            std::cmp::Ordering::Equal
+        })
+    });
+    let raised = || failure.borrow_mut().take().map_or(Ok(()), Err);
     for (input, list) in keys.iter().enumerate() {
         if let Some(key) = list.first() {
-            queue.offer((*key, input))?;
+            queue.push((*key, input));
+            raised()?;
         }
     }
     let mut last: Option<Key> = None;
-    while let Some((key, input)) = queue.poll()? {
+    while let Some((key, input)) = queue.pop() {
+        raised()?;
         let index = cursors[input];
         cursors[input] += 1;
         if let Some(previous) = last {
@@ -447,7 +463,8 @@ fn merge_into(keys: &[Vec<Key>], order: &mut Vec<(usize, usize)>) -> Result<(), 
             }
         }
         if let Some(next) = keys[input].get(cursors[input]) {
-            queue.offer((*next, input))?;
+            queue.push((*next, input));
+            raised()?;
         }
         last = Some(key);
         order.push((input, index));
@@ -464,11 +481,16 @@ fn merge_into(keys: &[Vec<Key>], order: &mut Vec<(usize, usize)>) -> Result<(), 
 pub struct Merging<T, E, I: Iterator<Item = Result<(Key, T), E>>> {
     inputs: Vec<I>,
     heads: Vec<Option<T>>,
-    queue: JavaQueue,
+    queue: PriorityQueue<(Key, usize), KeyOrder>,
+    // A refusal met inside the queue's comparator, raised after that offer or poll (see
+    // `merge_into`).
+    failure: Rc<RefCell<Option<Refusal>>>,
     last: Option<Key>,
     started: bool,
     done: bool,
 }
+
+type KeyOrder = Box<dyn Fn(&(Key, usize), &(Key, usize)) -> std::cmp::Ordering>;
 
 /// Why a [`Merging`] stopped early.
 #[derive(Debug)]
@@ -480,14 +502,30 @@ pub enum MergeStop<E> {
 impl<T, E, I: Iterator<Item = Result<(Key, T), E>>> Merging<T, E, I> {
     pub fn new(inputs: Vec<I>) -> Self {
         let heads = inputs.iter().map(|_| None).collect();
+        let failure: Rc<RefCell<Option<Refusal>>> = Rc::default();
+        let slot = Rc::clone(&failure);
+        let queue = PriorityQueue::new(Box::new(move |a: &(Key, usize), b: &(Key, usize)| {
+            compare(a.0, b.0).unwrap_or_else(|refusal| {
+                slot.borrow_mut().get_or_insert(refusal);
+                std::cmp::Ordering::Equal
+            })
+        }) as KeyOrder);
         Merging {
             inputs,
             heads,
-            queue: JavaQueue::default(),
+            queue,
+            failure,
             last: None,
             started: false,
             done: false,
         }
+    }
+
+    fn raised(&self) -> Result<(), MergeStop<E>> {
+        self.failure
+            .borrow_mut()
+            .take()
+            .map_or(Ok(()), |refusal| Err(MergeStop::Refusal(refusal)))
     }
 
     /// The input's next record into the queue.
@@ -497,7 +535,8 @@ impl<T, E, I: Iterator<Item = Result<(Key, T), E>>> Merging<T, E, I> {
             Some(Err(error)) => Err(MergeStop::Input(error)),
             Some(Ok((key, record))) => {
                 self.heads[input] = Some(record);
-                self.queue.offer((key, input)).map_err(MergeStop::Refusal)
+                self.queue.push((key, input));
+                self.raised()
             }
         }
     }
@@ -517,7 +556,9 @@ impl<T, E, I: Iterator<Item = Result<(Key, T), E>>> Merging<T, E, I> {
                 self.pull(input)?;
             }
         }
-        let Some((key, input)) = self.queue.poll().map_err(MergeStop::Refusal)? else {
+        let polled = self.queue.pop();
+        self.raised()?;
+        let Some((key, input)) = polled else {
             return Ok(None);
         };
         if let Some(previous) = self.last {
@@ -555,63 +596,6 @@ impl<T, E, I: Iterator<Item = Result<(Key, T), E>>> Iterator for Merging<T, E, I
                 Some(Err(stop))
             }
         }
-    }
-}
-
-/// `java.util.PriorityQueue` of iterators, ordered by the key alone: `siftUp` and `siftDown`
-/// transcribed, since the order of equal keys is the heap's shape.
-#[derive(Default)]
-struct JavaQueue {
-    queue: Vec<(Key, usize)>,
-}
-
-impl JavaQueue {
-    /// `offer`: append, then `siftUp`, which stops at an equal parent.
-    fn offer(&mut self, element: (Key, usize)) -> Result<(), Refusal> {
-        let mut k = self.queue.len();
-        self.queue.push(element);
-        while k > 0 {
-            let parent = (k - 1) >> 1;
-            if compare(element.0, self.queue[parent].0)? != std::cmp::Ordering::Less {
-                break;
-            }
-            self.queue[k] = self.queue[parent];
-            k = parent;
-        }
-        self.queue[k] = element;
-        Ok(())
-    }
-
-    /// `poll`: take the head, move the last element to the root, then `siftDown`, which prefers
-    /// the left child on a tie and stops at an equal child.
-    fn poll(&mut self) -> Result<Option<(Key, usize)>, Refusal> {
-        if self.queue.is_empty() {
-            return Ok(None);
-        }
-        let result = self.queue[0];
-        let last = self.queue.pop().expect("a non-empty queue");
-        let size = self.queue.len();
-        if size > 0 {
-            let mut k = 0;
-            let half = size >> 1;
-            while k < half {
-                let mut child = 2 * k + 1;
-                let right = child + 1;
-                if right < size
-                    && compare(self.queue[child].0, self.queue[right].0)?
-                        == std::cmp::Ordering::Greater
-                {
-                    child = right;
-                }
-                if compare(last.0, self.queue[child].0)? != std::cmp::Ordering::Greater {
-                    break;
-                }
-                self.queue[k] = self.queue[child];
-                k = child;
-            }
-            self.queue[k] = last;
-        }
-        Ok(Some(result))
     }
 }
 
