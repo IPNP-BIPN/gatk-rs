@@ -5,8 +5,9 @@
 //! §1 says "Zero length fields are not allowed, a dot (.) must be used instead", and §1.6.1.8
 //! gives INFO as `key[=value[,...,value]]`. noodles refuses the line and keeps refusing it
 //! (zaeleus/noodles#514); bcftools 1.25 reads the empty element as missing. Reading goes through
-//! [`fill_empty_list_elements`] first, so `57.52,` is read as `57.52,.`. Writing is unchanged: the
-//! port still writes the reference's bytes, trailing comma included.
+//! [`fill_empty_list_elements`] first, so `57.52,` is read as `57.52,.`, and so does writing: the
+//! port writes `AS_MQ=57.52,.` where GATK 4.7.0.0 writes `AS_MQ=57.52,`, a deliberate divergence
+//! (decision 0056, Benjamin, 2026-12-09) with the same value, both meaning missing.
 
 use std::borrow::Cow;
 
