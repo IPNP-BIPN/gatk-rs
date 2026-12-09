@@ -17,11 +17,9 @@ use cudarc::driver::{
 };
 use cudarc::nvrtc::Ptx;
 
-use super::{ConvShape, ReadInputs};
+use super::ConvShape;
 
 const PTX: &str = include_str!("kernels.ptx");
-/// The scratch one launch may hold. A batch past it is split rather than refused.
-const SCRATCH_BYTES: usize = 256 << 20;
 /// Threads per block: each thread holds a whole software binary64, so fewer than the maximum.
 const BLOCK: u32 = 128;
 
@@ -29,7 +27,6 @@ struct Context {
     context: Arc<CudaContext>,
     stream: Arc<CudaStream>,
     f64_ops: CudaFunction,
-    pair_hmm: CudaFunction,
     f32_ops: CudaFunction,
     conv2d_fused: CudaFunction,
 }
@@ -47,7 +44,6 @@ fn build() -> Option<Context> {
         .ok()?;
     Some(Context {
         f64_ops: module.load_function("f64_ops").ok()?,
-        pair_hmm: module.load_function("pair_hmm").ok()?,
         f32_ops: module.load_function("f32_ops").ok()?,
         conv2d_fused: module.load_function("conv2d_fused").ok()?,
         stream: context.default_stream(),
@@ -132,45 +128,6 @@ pub fn f64_ops(operation: u32, a: &[u64], b: &[u64]) -> Option<Vec<u64>> {
             unsafe { launch.launch(grid(n)) }?;
         }
         read_back(c, &out, n)
-    })
-}
-
-pub fn pair_hmm_log10(haplotypes: &[Vec<u8>], reads: &[ReadInputs]) -> Option<Vec<f64>> {
-    let p = super::PairHmmBatch::pack(haplotypes, reads);
-    let per_dispatch = (SCRATCH_BYTES / 8 / p.stride).max(1);
-    let flat = |spans: &[[u32; 2]]| spans.iter().flatten().copied().collect::<Vec<u32>>();
-    with_context(|c| {
-        let read_bases = upload(c, &p.read_bases)?;
-        let read_spans = upload(c, &flat(&p.read_spans))?;
-        let read_rows = upload(c, &p.read_rows)?;
-        let haplotype_bases = upload(c, &p.haplotype_bases)?;
-        let haplotype_spans = upload(c, &flat(&p.haplotype_spans))?;
-        let haplotype_initial = upload(c, &p.haplotype_initial)?;
-        let mut totals = Vec::with_capacity(p.jobs.len());
-        for chunk in p.jobs.chunks(per_dispatch) {
-            let jobs = upload(c, &flat(chunk))?;
-            let mut scratch = zeros::<u64>(c, chunk.len() * p.stride)?;
-            let mut out = zeros::<u64>(c, chunk.len())?;
-            let (count, stride) = (chunk.len() as u32, p.stride as u32);
-            let mut launch = c.stream.launch_builder(&c.pair_hmm);
-            launch
-                .arg(&read_bases)
-                .arg(&read_spans)
-                .arg(&read_rows)
-                .arg(&haplotype_bases)
-                .arg(&haplotype_spans)
-                .arg(&haplotype_initial)
-                .arg(&jobs)
-                .arg(&mut scratch)
-                .arg(&mut out)
-                .arg(&count)
-                .arg(&stride);
-            // SAFETY: the arguments are the kernel's, in order; `uint2` and `PairJob` are pairs
-            // of `u32`, which is how the spans and jobs are flattened.
-            unsafe { launch.launch(grid(chunk.len())) }?;
-            totals.extend(read_back(c, &out, chunk.len())?);
-        }
-        Ok(super::PairHmmBatch::log10(totals))
     })
 }
 

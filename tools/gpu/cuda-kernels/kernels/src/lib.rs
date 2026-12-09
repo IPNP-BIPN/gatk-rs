@@ -20,46 +20,6 @@ pub unsafe fn f64_ops(a: *const u64, b: *const u64, out: *mut u64, operation: u3
     unsafe { *out.add(i) = kernels::f64_op(operation, *a.add(i), *b.add(i)) };
 }
 
-/// One read/haplotype pair per thread.
-#[kernel]
-#[allow(
-    improper_ctypes_definitions,
-    clippy::missing_safety_doc,
-    clippy::too_many_arguments
-)]
-pub unsafe fn pair_hmm(
-    read_bases: *const u8,
-    read_spans: *const [u32; 2],
-    read_rows: *const u64,
-    haplotype_bases: *const u8,
-    haplotype_spans: *const [u32; 2],
-    haplotype_initial: *const u64,
-    jobs: *const kernels::PairJob,
-    scratch: *mut u64,
-    out: *mut u64,
-    job_count: u32,
-    stride: u32,
-) {
-    let id = thread::index_1d();
-    if id >= job_count {
-        return;
-    }
-    unsafe {
-        *out.add(id as usize) = kernels::pair_hmm(
-            read_bases,
-            read_spans,
-            read_rows,
-            haplotype_bases,
-            haplotype_spans,
-            haplotype_initial,
-            jobs,
-            scratch,
-            stride,
-            id,
-        )
-    };
-}
-
 /// One binary32 operation per thread: 0 is `fused(a, b, c)`, 1 is `a + b`.
 #[kernel]
 #[allow(improper_ctypes_definitions, clippy::missing_safety_doc)]

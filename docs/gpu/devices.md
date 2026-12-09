@@ -60,7 +60,7 @@ CPU path. Which driver is the oldest that loads it is not known until one is tri
 NVIDIA's libNVVM; the image it is built in is under the NVIDIA Deep Learning Container License.
 A release that ships the PTX lists `cuda_std` in its third-party notices.
 
-`.github/workflows/gpu-gate.yml` runs `gpu_speed`, then every suite on the CPU and the CUDA path
+`.github/workflows/gpu-gate.yml` runs every suite on the CPU and the CUDA path
 on the organisation's T4 runner, as the `gpu` job does on macOS. It runs when a kernel, its host or
 the workflow changes, and by hand, because that runner is billed per minute. Setting it up is an
 organisation setting with billing, so it is done by an owner:
