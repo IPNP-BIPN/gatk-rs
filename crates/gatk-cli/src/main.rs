@@ -1,4 +1,4 @@
-//! `gatk <Tool> <args>`.
+//! `gatk-rs <Tool> <args>`, which takes GATK's own command line.
 //!
 //! `mainEntry` ends in `System.exit`, and so does this: the status is the whole of what a caller
 //! downstream of it can see.
