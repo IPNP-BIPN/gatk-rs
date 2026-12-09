@@ -717,18 +717,19 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
 
     let filter = read_filter(parser, &filters, &header)?;
     let shard_size = number_or(parser, "read-shard-size", 10000).max(1);
-    let whole: Vec<gatk_engine::interval::SimpleInterval> = if intervals.is_empty() && !source.traverses_unmapped() {
-        dictionary
-            .iter()
-            .map(|(name, length)| gatk_engine::interval::SimpleInterval {
-                contig: name.clone(),
-                start: 1,
-                end: *length as i32,
-            })
-            .collect()
-    } else {
-        intervals.clone()
-    };
+    let whole: Vec<gatk_engine::interval::SimpleInterval> =
+        if intervals.is_empty() && !source.traverses_unmapped() {
+            dictionary
+                .iter()
+                .map(|(name, length)| gatk_engine::interval::SimpleInterval {
+                    contig: name.clone(),
+                    start: 1,
+                    end: *length as i32,
+                })
+                .collect()
+        } else {
+            intervals.clone()
+        };
     let options = gatk_tools::locus_walker::Options {
         max_depth_per_sample: number_or(parser, "max-depth-per-sample", 0),
         ..gatk_tools::locus_walker::Options::default()

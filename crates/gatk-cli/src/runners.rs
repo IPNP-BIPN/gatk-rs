@@ -15051,18 +15051,19 @@ pub fn callable_loci(parser: &Parser) -> Outcome {
 
     let filter = read_filter(parser, &filters, &header)?;
     // `getTraversalIntervals()`: the user's intervals, or every interval of the reference.
-    let requested: Vec<gatk_engine::interval::SimpleInterval> = if intervals.is_empty() && !source.traverses_unmapped() {
-        known
-            .sequences
-            .iter()
-            .map(|sequence| {
-                gatk_engine::interval::SimpleInterval::new(&sequence.name, 1, sequence.length)
-                    .expect("a contig length is at least one")
-            })
-            .collect()
-    } else {
-        intervals.clone()
-    };
+    let requested: Vec<gatk_engine::interval::SimpleInterval> =
+        if intervals.is_empty() && !source.traverses_unmapped() {
+            known
+                .sequences
+                .iter()
+                .map(|sequence| {
+                    gatk_engine::interval::SimpleInterval::new(&sequence.name, 1, sequence.length)
+                        .expect("a contig length is at least one")
+                })
+                .collect()
+        } else {
+            intervals.clone()
+        };
     let thresholds = gatk_tools::callable_loci::Arguments {
         max_low_mapq: number_or(parser, "max-low-mapq", 1),
         min_mapping_quality: number_or(parser, "min-mapping-quality", 10),
