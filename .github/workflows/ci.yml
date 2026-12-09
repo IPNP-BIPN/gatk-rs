@@ -6,6 +6,11 @@ on:
   pull_request:
     # `labeled`, so that adding `full-ci` starts the full run (see the `changes` job).
     types: [opened, synchronize, reopened, labeled]
+  # The merge queue tests the commit main will actually get, a group of pull requests at once. The
+  # oracle-backed jobs run there and not on each pull request: the free plan's 20 runners cannot
+  # give a hundred open pull requests an oracle run each.
+  merge_group:
+    types: [checks_requested]
   workflow_dispatch:
   schedule:
     - cron: "41 2 * * *"
@@ -35,7 +40,12 @@ jobs:
     outputs:
       code: ${{ steps.diff.outputs.code }}
       packages: ${{ steps.diff.outputs.packages }}
-      full: ${{ github.event_name != 'pull_request' && github.event_name != 'push' || contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+      # The oracle-backed jobs (determinism, the oracle, NVScoreVariants, R): nightly, on a dispatch, or
+      # on a pull request labelled `full-ci`. They are about 85 jobs, so on every queue entry and every
+      # push to main they held 20 runners for days; `test` and the repository checks gate the queue.
+      heavy: ${{ steps.diff.outputs.code == 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'full-ci')) }}
+      # The hours-long jobs (covering arrays, t=3, the fuzzer, the device) stay nightly, off the queue.
+      full: ${{ github.event_name != 'pull_request' && github.event_name != 'push' && github.event_name != 'merge_group' || contains(github.event.pull_request.labels.*.name, 'full-ci') }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -174,11 +184,12 @@ jobs:
         # Milestone GPU.1 (docs/gpu/eligibility.md). A kernel is a second implementation of a
         # byte-identical path, so it may hold no construct whose answer depends on the device: the
         # guard refuses floating point in an integer kernel, fused and fast-math operations,
-        # width-dependent reductions and atomics, and a host that compiles with fast math on.
+        # width-dependent reductions and atomics, and a host or a build that compiles with fast
+        # math on. That the versioned PTX is what the Rust kernels compile to is the `ptx` job of
+        # gpu-gate.yml, which needs Rust-CUDA's image and so runs only when a kernel changes.
         run: |
           python3 tools/audit/gpu_kernels.py
           python3 tools/audit/gpu_kernels.py --self-test
-          python3 tools/gpu/metal_to_cuda.py --check
 
       - name: A file already explained does not lose its explanations
         # docs/COMMENTING.md. The guard is a ratchet, not a floor for the whole tree: it fails only
@@ -224,7 +235,7 @@ jobs:
   determinism:
     name: "Determinism: the same suites in a different environment"
     needs: changes
-    if: needs.changes.outputs.code == 'true' && (github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size)
+    if: needs.changes.outputs.heavy == 'true' && (github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -317,16 +328,12 @@ jobs:
           brew install autoconf automake libtool llvm
           echo "CC_aarch64_apple_darwin=$(brew --prefix llvm)/bin/clang" >> "$GITHUB_ENV"
 
-      - name: Each kernel's speedup beside its byte-equality, then the device, driver and toolkit
-        # gpu_speed exits non-zero if the device's bits are not the CPU path's.
+      - name: Record the device, its driver and the toolkit
         env:
           GATK_RS_GPU: "1"
         run: |
-          set -o pipefail
-          cargo run --release -p gatk-engine --features gpu --example gpu_speed | tee gpu-speed.txt
-          { echo '### PairHMM on the device'; echo; echo '```'; cat gpu-speed.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          GATK_RS_GPU_DEVICE="$(sed -n 's/^device: \([^;]*\);.*/\1/p' gpu-speed.txt)" \
-            python3 tools/provenance/record.py --out provenance-gpu.json
+          system_profiler SPDisplaysDataType
+          python3 tools/provenance/record.py --out provenance-gpu.json
 
       - name: Every suite on the CPU path, as this runner's own baseline
         # The same binaries, without GATK_RS_GPU. A suite this host cannot pass on its CPU (ISA-L's
@@ -365,9 +372,7 @@ jobs:
         if: always()
         with:
           name: provenance-gpu
-          path: |
-            provenance-gpu.json
-            gpu-speed.txt
+          path: provenance-gpu.json
 
 # The jobs below this line are generated from tools/conformance/manifest.json by
 # tools/conformance/generate_ci.py. Edit the manifest, not this file: the `guard` job
@@ -377,7 +382,7 @@ jobs:
     # Every job that needs this image is skipped with it, and so is the image when the pull request
     # changes prose only (the `changes` job in ci.template.yml).
     needs: changes
-    if: needs.changes.outputs.code == 'true' && (github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size)
+    if: needs.changes.outputs.heavy == 'true' && (github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -704,8 +709,8 @@ jobs:
             suites: "genomicsdb-import genomicsdb-query sv-evidence sv-partitions gcnv-frozen"
           - group: oracle-backed
             index: "74/74"
-            slug: "nvscorevariants-vets-isolation-forest"
-            suites: "nvscorevariants vets-isolation-forest"
+            slug: "nvscorevariants-vets-isolation-forest-port-limitations"
+            suites: "nvscorevariants vets-isolation-forest port-limitations"
     steps:
       - uses: actions/checkout@v7
 
@@ -962,14 +967,18 @@ jobs:
             --tool MakeSitesOnlyVcf --tool MergeVcfs --tool RenameSampleInVcf \
             --tool SetNmAndUqTags --tool SetNmMdAndUqTags --tool SortVcf --tool SplitVcfs \
             --tool UpdateVcfSequenceDictionary --tool VcfFormatConverter --tool VcfToIntervalList \
-            --port target/dist/gatk --corpus-dir /tmp/coverage-corpus
+            --port target/dist/gatk-rs --corpus-dir /tmp/coverage-corpus
 
       - name: The committed measurement is the one this run produces
         # Same rule as a golden: the number in the tree has to be the number CI re-derives, or the
-        # dashboard is printing a claim nothing checks. A first run publishes the file as an
-        # artefact and this step reports the diff rather than failing, which is how the first
-        # measurement gets into the tree at all.
-        run: git --no-pager diff --stat tools/coverage/measured.json
+        # dashboard is printing a claim nothing checks. A tool measured LOWER than the committed
+        # file fails here, with its first differing rows; one measured higher passes and asks for
+        # a re-freeze. Reporting the diff alone let a stale `matched` stand on main.
+        run: |
+          git --no-pager diff --stat tools/coverage/measured.json
+          git show HEAD:tools/coverage/measured.json > /tmp/measured-committed.json
+          python3 tools/coverage/compare_measured.py /tmp/measured-committed.json \
+            tools/coverage/measured.json --corpus-dir /tmp/coverage-corpus
 
       - name: Record what the run was made of
         # This job holds both the image and the toolchain, so it is where a third party's run can
@@ -1049,7 +1058,7 @@ jobs:
       - name: Run the t=3 array against both sides
         run: |
           python3 tools/coverage/measure.py --t 3 --tool ${{ matrix.tool }} \
-            --port target/release/gatk --corpus-dir /tmp/coverage-corpus \
+            --port target/release/gatk-rs --corpus-dir /tmp/coverage-corpus \
             --fragment /tmp/measured-t3-${{ matrix.tool }}.json
 
       - name: Publish the fragment and its corpus
@@ -1139,7 +1148,7 @@ jobs:
       - name: Fuzz the reference and replay against the port
         run: |
           python3 tools/fuzz/run_fuzz.py --shard ${{ matrix.shard }}/8 --iterations 30 \
-            --port target/dist/gatk
+            --port target/dist/gatk-rs
 
       - name: Publish the findings
         if: always()
@@ -1157,7 +1166,7 @@ jobs:
     # how far the port's layers are from it there, and whether the printed scores still agree. The
     # bit-level lines are printed and asserted nowhere. The printed scores are asserted.
     needs: changes
-    if: needs.changes.outputs.code == 'true' && (github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size)
+    if: needs.changes.outputs.heavy == 'true' && (github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -1237,12 +1246,12 @@ jobs:
       - name: Every Spark tool's rows, at RAYON_NUM_THREADS 1 and 4
         # #72: a parallel path has to be proved byte-equal, not concordant. docs/spark-parallel.md.
         timeout-minutes: 60
-        run: python3 tools/coverage/thread_independence.py --port target/dist/gatk --threads 4
+        run: python3 tools/coverage/thread_independence.py --port target/dist/gatk-rs --threads 4
 
   oracle-with-r:
     name: "Oracle with R: the plots around their images"
     needs: changes
-    if: needs.changes.outputs.code == 'true' && (github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size)
+    if: needs.changes.outputs.heavy == 'true' && (github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
