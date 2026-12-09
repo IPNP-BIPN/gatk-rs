@@ -1357,7 +1357,15 @@ fn isolation_forest_scores(
         ))
     })?;
     let kept: Vec<Vec<f64>> = subset(names, rows, is_type)?.into_iter().cloned().collect();
-    isolation_forest::score_samples(&scorer, names, &kept).map_err(port_limit)
+    // The script raises these, and `executeScriptAndGetOutput` refuses its status 1. shortcut: the
+    // message carries the error but not the script's command line or traceback, which a refusal's
+    // first line, all the comparison reads, does not show; upgrade if a caller parses it.
+    isolation_forest::score_samples(&scorer, names, &kept).map_err(|error| {
+        Thrown::non_user(
+            PYTHON_SCRIPT_EXCEPTION,
+            format!("\npython exited with 1\nStdout: \nStderr: {error}"),
+        )
+    })
 }
 
 /// `String.format(doubleFormat, x)`, for the formats whose rules the port carries.
