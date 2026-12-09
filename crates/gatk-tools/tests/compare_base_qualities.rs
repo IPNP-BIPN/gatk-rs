@@ -49,7 +49,7 @@ fn fixture(text: &str, label: &str) -> Vec<BamRecord> {
         .unwrap_or_else(|| panic!("no fixture {label}"))[1]
         .to_string();
     let bytes = corpus::decode_base64(&encoded);
-    let decompressed = htsjdk_bgzf::read::decompress_all(&bytes).expect("the fixture is BGZF");
+    let decompressed = gatk_engine::bgzf::decompress_all(&bytes).expect("the fixture is BGZF");
     let reader = htsjdk_bam::reader::BamReader::new(&decompressed).expect("the fixture opens");
     reader.map(|record| record.expect("a record")).collect()
 }
