@@ -1,25 +1,11 @@
 #NOTE: the port first sources RPlotBootstrap.R and CNVPlottingLibrary.R
 options(error = quote({dump.frames(dumpto = "plotting_dump", to.file = TRUE); q(status = 1)}))    # Useful for debugging
 
-EnsurePackages(c("optparse", "data.table", "ggplot2", "cowplot"))
+RequirePackages(c("ggplot2", "cowplot"))
 
-library(optparse)
-library(data.table)
 library(ggplot2)
 
-option_list = list(
-    make_option(c("--sample_name"), dest="sample_name", action="store"),
-    make_option(c("--denoised_copy_ratios_file"), dest="denoised_copy_ratios_file", action="store"),
-    make_option(c("--allelic_counts_file"), dest="allelic_counts_file", action="store"),
-    make_option(c("--modeled_segments_file"), dest="modeled_segments_file", action="store"),
-    make_option(c("--contig_names"), dest="contig_names", action="store"),      #string with elements separated by "CONTIG_DELIMITER"
-    make_option(c("--contig_lengths"), dest="contig_lengths", action="store"),  #string with elements separated by "CONTIG_DELIMITER"
-    make_option(c("--maximum_copy_ratio"), dest="maximum_copy_ratio", action="store", type="double"),
-    make_option(c("--point_size_copy_ratio"), dest="point_size_copy_ratio", action="store", type="double"),
-    make_option(c("--point_size_allele_fraction"), dest="point_size_allele_fraction", action="store", type="double"),
-    make_option(c("--output_file"), dest="output_file", action="store"))
-
-opt = parse_args(OptionParser(option_list=option_list))
+opt = CommandOptions()
 
 sample_name = opt[["sample_name"]]
 denoised_copy_ratios_file = opt[["denoised_copy_ratios_file"]]
@@ -27,9 +13,9 @@ allelic_counts_file = opt[["allelic_counts_file"]]
 modeled_segments_file = opt[["modeled_segments_file"]]
 contig_names_string = opt[["contig_names"]]
 contig_lengths_string = opt[["contig_lengths"]]
-maximum_copy_ratio = opt[["maximum_copy_ratio"]]
-point_size_copy_ratio = opt[["point_size_copy_ratio"]]
-point_size_allele_fraction = opt[["point_size_allele_fraction"]]
+maximum_copy_ratio = NumericOption(opt, "maximum_copy_ratio")
+point_size_copy_ratio = NumericOption(opt, "point_size_copy_ratio")
+point_size_allele_fraction = NumericOption(opt, "point_size_allele_fraction")
 output_file = opt[["output_file"]]
 
 #check that required input files exist; if not, quit with error code that GATK will pick up

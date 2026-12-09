@@ -10,8 +10,9 @@
 #
 # It carries `gatk-rs` and, beside it, picard-rs's 121 Picard tools, so `gatk-rs MarkDuplicates ...` runs
 # as it does in broadinstitute/gatk, where Picard is in the jar. The image has bash, because
-# Cromwell runs a task's script with it, and no JVM, Python or R: the gCNV tools and the plotting
-# options that need those refuse with a message (docs/drop-in.md).
+# Cromwell runs a task's script with it, and R with ggplot2 and cowplot, which draw the plots
+# (docs/plots.md). It has no JVM or Python: the tools that need those refuse with a message
+# (docs/drop-in.md).
 
 # Pinned toolchain: 1.99 and 1.100 miscompile SplitVcfs in release.
 FROM rust:1.98.0-bookworm AS build
@@ -37,7 +38,9 @@ FROM debian:bookworm-slim
 ARG GATK_ALIAS=0
 RUN apt-get update -qq \
  && apt-get install -y -qq --no-install-recommends bash ca-certificates procps \
- && rm -rf /var/lib/apt/lists/*
+      r-base-core r-cran-ggplot2 r-cran-cowplot \
+ && rm -rf /var/lib/apt/lists/* \
+ && Rscript -e 'for (p in c("ggplot2", "cowplot")) library(p, character.only=TRUE)'
 COPY --from=build /out/ /usr/local/bin/
 COPY LICENSE NOTICE THIRD-PARTY-NOTICES /usr/share/doc/gatk-rs/
 RUN gatk-rs --version \

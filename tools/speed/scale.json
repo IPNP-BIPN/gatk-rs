@@ -1600,7 +1600,7 @@
   "DetermineGermlineContigPloidy": "its reference needs GATK's conda environment (gatkpythonpackages, gcnvkernel, PyTorch or scikit-learn), which the pinned timing image does not carry; it is measured on fixtures by Speed (#1494) and needs the broadinstitute/gatk image to time at scale; it also needs a cohort or a ploidy model",
   "GermlineCNVCaller": "its reference needs GATK's conda environment (gatkpythonpackages, gcnvkernel, PyTorch or scikit-learn), which the pinned timing image does not carry; it is measured on fixtures by Speed (#1494) and needs the broadinstitute/gatk image to time at scale",
   "PostprocessGermlineCNVCalls": "its reference needs GATK's conda environment (gatkpythonpackages, gcnvkernel, PyTorch or scikit-learn), which the pinned timing image does not carry; it is measured on fixtures by Speed (#1494) and needs the broadinstitute/gatk image to time at scale; it reads GermlineCNVCaller's shards",
-  "PlotDenoisedCopyRatios": "it draws with R (optparse, data.table); the pinned timing image has no R",
+  "PlotDenoisedCopyRatios": "it draws with R (ggplot2, cowplot); the pinned timing image has no R",
   "PlotModeledSegments": "it draws with R; the pinned timing image has no R"
  },
  "java_options": "-Xmx3584m",
