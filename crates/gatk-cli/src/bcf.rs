@@ -82,7 +82,7 @@ fn keep_noted(kept: &mut HashMap<String, Vec<Kept>>) {
             continue;
         };
         let bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
-            htsjdk_bgzf::read::decompress_all(&bytes).unwrap_or_default()
+            gatk_engine::bgzf::decompress_all(&bytes).unwrap_or_default()
         } else {
             bytes
         };

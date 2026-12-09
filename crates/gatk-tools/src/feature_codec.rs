@@ -89,7 +89,7 @@ fn file_head(path: &str) -> Option<Vec<u8>> {
     let limit = VCF4_MAGIC_HEADER.len() as u64;
     let mut head = Vec::new();
     if compressed {
-        htsjdk_bgzf::read::BgzfReader::new(file)
+        gatk_engine::bgzf::Reader::new(file)
             .take(limit)
             .read_to_end(&mut head)
             .ok()?;
