@@ -98,6 +98,10 @@ pub enum WalkerError {
     /// The reads source failing under a shard's query: a read that does not decode, or that the
     /// tool's transformers refuse, met when the traversal reaches it.
     Reads(String),
+    /// A windowed walk with [`WalkerReads::strict_order`] met a read starting before the one
+    /// before it: a window cannot give the pileups the whole shard does, so the caller walks the
+    /// shard whole instead.
+    Unsorted,
 }
 
 impl From<RegionError> for WalkerError {
@@ -135,6 +139,7 @@ impl WalkerError {
             WalkerError::Region(error) => error.message(),
             WalkerError::ReadState(other) => format!("{other:?}"),
             WalkerError::Reads(message) => message.clone(),
+            WalkerError::Unsorted => "reads out of coordinate order under a window".to_string(),
         }
     }
 }
@@ -268,6 +273,9 @@ pub struct WalkerReads<'r> {
     /// `Some(width)` when every stream is coordinate sorted: the loci are then walked `width` at a
     /// time and only the reads overlapping the window are held. `None` holds a whole shard.
     pub window: Option<i32>,
+    /// With a window, check that the stream is coordinate sorted and end the walk with
+    /// [`WalkerError::Unsorted`] where it is not, rather than trust it.
+    pub strict_order: bool,
 }
 
 /// How wide [`WalkerReads::window`] walks: the reads held are the depth times this plus a read.
@@ -288,6 +296,7 @@ impl<'r> WalkerReads<'r> {
                 )
             }),
             window: None,
+            strict_order: false,
         }
     }
 }
@@ -700,6 +709,9 @@ pub struct ShardWalk<'a, 'h, 'r: 's, 's> {
     windows: std::collections::VecDeque<Window>,
     stream: Gated<'r>,
     held: Vec<BamRecord>,
+    /// Under [`WalkerReads::strict_order`], the last place the stream reached and whether a read
+    /// came in before it.
+    order: Rc<std::cell::Cell<((i32, i32), bool)>>,
     cutter: Option<RegionCutter<'a>>,
     /// For each region ready so far, the first covered locus after the one it was readied at.
     covered_after: Vec<Option<i32>>,
@@ -751,10 +763,22 @@ impl<'a, 'h: 'a, 'r: 's, 's> ShardWalk<'a, 'h, 'r, 's> {
         };
         let log = (reads.window.is_some() || stop_at_draws)
             .then(|| Rc::new(RefCell::new(PileLog::default())));
+        let order = Rc::new(std::cell::Cell::new(((i32::MIN, i32::MIN), false)));
+        let mut input = (reads.query)(&shard);
+        if reads.strict_order && reads.window.is_some() {
+            let order = order.clone();
+            input = Box::new(input.inspect(move |read| {
+                if let Ok(read) = read {
+                    let (last, unsorted) = order.get();
+                    let here = (read.reference_index, read.alignment_start);
+                    order.set((here.max(last), unsorted || here < last));
+                }
+            }));
+        }
         ShardWalk {
             reads,
             stream: Gated {
-                input: (reads.query)(&shard).peekable(),
+                input: input.peekable(),
                 out: Default::default(),
                 held_back: None,
                 last: [None, None],
@@ -769,6 +793,7 @@ impl<'a, 'h: 'a, 'r: 's, 's> ShardWalk<'a, 'h, 'r, 's> {
             stop_at_draws,
             windows: windows.into(),
             held: Vec::new(),
+            order,
             covered_after: Vec::new(),
             released: 0,
             replay: log.is_none().then(|| random.clone()),
@@ -808,6 +833,9 @@ impl<'a, 'h: 'a, 'r: 's, 's> ShardWalk<'a, 'h, 'r, 's> {
                         }
                     }
                 }
+                if self.order.get().1 {
+                    return Err(WalkerError::Unsorted);
+                }
                 let regions = self.cutter.take().expect("not done").finish()?;
                 self.release(regions, needs_reads);
                 self.held = Vec::new();
@@ -828,6 +856,9 @@ impl<'a, 'h: 'a, 'r: 's, 's> ShardWalk<'a, 'h, 'r, 's> {
                         break;
                     }
                 }
+            }
+            if self.order.get().1 {
+                return Err(WalkerError::Unsorted);
             }
             // A batch that draws ends the window before its start: its reads are needed only
             // from there, and the rest of the window is walked once it has been drawn.

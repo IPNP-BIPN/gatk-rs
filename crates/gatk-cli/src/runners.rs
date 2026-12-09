@@ -538,6 +538,7 @@ fn queried_reads<'a>(
             )
         }),
         window,
+        strict_order: false,
     }
 }
 
