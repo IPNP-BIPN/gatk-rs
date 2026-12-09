@@ -9,6 +9,7 @@ name: C-free bench (throwaway)
 on:
   push:
     branches: [claude/c-free-bench]
+    paths: [.github/workflows/c-free-bench.yml, tools/speed/c-free/**]
   workflow_dispatch:
 
 jobs:

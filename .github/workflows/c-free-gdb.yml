@@ -1,0 +1,52 @@
+name: GenomicsDB tile writer, C zlib against zlib-rs (throwaway)
+
+# GenomicsDBImport of GATK's three test GVCFs (HG00096, HG00268, NA19625; chr20 and chr21) with the
+# C-zlib writer (claude/no-c-deps) and the zlib-rs one (claude/genomicsdb-zlib-rs), dist profile,
+# interleaved, six rounds with the first discarded. Prints wall, user, peak RSS, workspace bytes and
+# a hash of the tile files' bytes, to compare with the same run on macOS arm64.
+
+on:
+  push:
+    branches: [claude/c-free-bench]
+    paths: [.github/workflows/c-free-gdb.yml]
+  workflow_dispatch:
+
+jobs:
+  gdb:
+    name: GenomicsDBImport, C zlib against zlib-rs tiles, x86-64
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.0"
+      - name: Build both writers
+        run: |
+          for v in czlib:claude/no-c-deps zlibrs:claude/genomicsdb-zlib-rs; do
+            git clone -q --depth 1 -b "${v#*:}" https://github.com/IPNP-BIPN/gatk-rs "/tmp/src-${v%%:*}"
+            (cd "/tmp/src-${v%%:*}" && grep -n "use libz" crates/gatk-tools/src/genomicsdb.rs \
+              && cargo build -q --profile dist --locked -p gatk-cli && cp target/dist/gatk-rs "/tmp/gatk-rs.${v%%:*}")
+          done
+      - name: Fetch GATK's test GVCFs
+        run: |
+          mkdir -p /tmp/in && cd /tmp/in
+          for f in HG00096 HG00268 NA19625; do for e in g.vcf.gz g.vcf.gz.tbi; do
+            curl -sSfL -o "$f.$e" "https://media.githubusercontent.com/media/broadinstitute/gatk/4.7.0.0/src/test/resources/large/gvcfs/$f.$e"
+          done; done
+          sha256sum *
+      - name: Import, interleaved
+        run: |
+          lscpu | grep "Model name"
+          for r in 0 1 2 3 4 5; do for v in czlib zlibrs; do
+            rm -rf "/tmp/ws-$v"
+            /usr/bin/time -f "$r $v %e %U %S %M" -a -o /tmp/times.txt "/tmp/gatk-rs.$v" GenomicsDBImport \
+              --genomicsdb-workspace-path "/tmp/ws-$v" -L chr20 -L chr21 \
+              -V /tmp/in/HG00096.g.vcf.gz -V /tmp/in/HG00268.g.vcf.gz -V /tmp/in/NA19625.g.vcf.gz > /dev/null
+          done; done
+          cat /tmp/times.txt
+          awk '$1>0{k=$2; if(!(k in b)||$3<b[k]){b[k]=$3;u[k]=$4;s[k]=$5;m[k]=$6}; if(!(k in lo)||$3<lo[k])lo[k]=$3; if($3>hi[k])hi[k]=$3} END{for(k in b) printf "%s best wall %s user %s sys %s rss_kb %s range %s-%s\n", k,b[k],u[k],s[k],m[k],lo[k],hi[k]}' /tmp/times.txt | tee -a "$GITHUB_STEP_SUMMARY"
+          for v in czlib zlibrs; do
+            bytes=$(find "/tmp/ws-$v" -type f -printf '%s\n' | awk '{t+=$1} END{print t}')
+            tiles=$(find "/tmp/ws-$v" -path '*/__*/*' -type f \( -name '*.tdb' -o -name '*.tdb.gz' \) -exec sha256sum {} + | awk '{print $1}' | sort | sha256sum | cut -c1-16)
+            echo "$v workspace bytes $bytes tile hash $tiles" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
