@@ -27070,9 +27070,11 @@ pub fn filter_funcotations(parser: &Parser) -> Outcome {
 ///
 /// The csv is [`gatk_tools::analyze_covariates`]; the runner is `checkArgumentsValues` in its order
 /// (each report checked as a file, then that there is one, then each output's location, then that
-/// an output was asked for) and the write. The plots are R's and the reference only draws them when
-/// `--plots-report-file` is given, which this port does not do: asking for them is the port's
-/// limitation. The tool returns `Optional.empty()`, which `handleResult` prints.
+/// an output was asked for), the write and the plots. The plots are R's, drawn when
+/// `--plots-report-file` is given from the csv, or from a temporary one when no `--csv` was asked
+/// for, as `resolveCsvFile` makes. Without R, a run that asked for the csv as well writes it and
+/// skips the plots with a warning, and a run that asked for the plots alone fails
+/// (docs/plots.md). The tool returns `Optional.empty()`, which `handleResult` prints.
 pub fn analyze_covariates(parser: &Parser) -> Outcome {
     use gatk_tools::analyze_covariates as ac;
 
@@ -27158,7 +27160,7 @@ pub fn analyze_covariates(parser: &Parser) -> Outcome {
         .iter()
         .map(|(role, report)| ac::RoleReport { role, report })
         .collect();
-    let text = ac::analyze_covariates(&roles, csv.is_some()).map_err(|error| Thrown {
+    let text = ac::analyze_covariates(&roles, true).map_err(|error| Thrown {
         failure: Failure::User,
         exception: error.java_class(),
         message: Some(error.message()),
@@ -27166,11 +27168,44 @@ pub fn analyze_covariates(parser: &Parser) -> Outcome {
     if let Some(path) = &csv {
         write_file(path, text.as_bytes())?;
     }
-    if plots.is_some() {
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            "--plots-report-file draws the plots through R, which this port does not carry. This message is the port's own and not GATK's.",
-        ));
+    if let Some(pdf) = &plots {
+        // `generatePlots`: the first report of `buildReportFileMap`'s order, gunzipped if need be.
+        let example = [&bqsr, &before, &after]
+            .into_iter()
+            .find_map(|path| path.as_deref())
+            .expect("a report, checked above");
+        let temporary = interpreter_tools_runner::ScriptDirectory::under(
+            &std::env::temp_dir().display().to_string(),
+            "AnalyzeCovariates.",
+        )?;
+        let csv_path = match &csv {
+            Some(path) => path.clone(),
+            None => {
+                let path = temporary.0.join("AnalyzeCovariates.csv");
+                write_file(&path.display().to_string(), text.as_bytes())?;
+                path.display().to_string()
+            }
+        };
+        let example = match std::fs::read(example) {
+            Ok(bytes) if bytes.starts_with(&[0x1f, 0x8b]) => {
+                let path = temporary.0.join("example.table");
+                let mut text = Vec::new();
+                std::io::Read::read_to_end(
+                    &mut flate2::read::MultiGzDecoder::new(&bytes[..]),
+                    &mut text,
+                )
+                .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{example}: {error}")))?;
+                write_file(&path.display().to_string(), &text)?;
+                path.display().to_string()
+            }
+            _ => example.to_string(),
+        };
+        let role = if csv.is_some() {
+            interpreter_tools_runner::PlotRole::Extra
+        } else {
+            interpreter_tools_runner::PlotRole::Output
+        };
+        interpreter_tools_runner::draw_recalibration_plots(&csv_path, &example, pdf, role)?;
     }
     Ok(Some("Optional.empty".to_string()))
 }

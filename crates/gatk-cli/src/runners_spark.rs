@@ -4485,8 +4485,7 @@ fn spark_metric_reads_of(
 }
 
 /// `MetricsUtils.saveMetrics`. `-O` is optional and nothing checks it: without one,
-/// `BucketUtils.createFile(null)` fails after the job has run. A `--chart` needs R, which the
-/// pinned container does not have, and the port does not draw.
+/// `BucketUtils.createFile(null)` fails after the job has run.
 fn save_spark_metrics(parser: &Parser, text: &str) -> Result<(), Thrown> {
     let Some(output) = argument(parser, "output") else {
         return Err(Thrown::non_user(
@@ -4499,20 +4498,42 @@ fn save_spark_metrics(parser: &Parser, text: &str) -> Result<(), Thrown> {
     })
 }
 
-fn refuse_spark_chart(parser: &Parser) -> Result<(), Thrown> {
-    if argument(parser, "chart").is_some() {
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            "--chart runs R, which the port does not. This message is the port's own and not GATK's.",
-        ));
+/// The `saveResults` of the three Spark metrics tools with a `--chart`: the metrics, then the
+/// chart where the file holds a histogram, its title the input and the library of a single read
+/// group. `CollectBaseDistributionByCycleSpark` writes metrics and no histogram, so the reference
+/// never draws its chart, and neither does this.
+fn save_spark_metrics_and_chart(
+    parser: &Parser,
+    text: &str,
+    header: &SamHeader,
+    script: interpreter_tools_runner::RScript,
+) -> Result<(), Thrown> {
+    save_spark_metrics(parser, text)?;
+    let Some(chart) = argument(parser, "chart") else {
+        return Ok(());
+    };
+    if !text.contains("\n## HISTOGRAM") {
+        return Ok(());
     }
-    Ok(())
+    let subtitle = match &header.read_groups[..] {
+        [group] => group.attributes.get("LB").unwrap_or_default().to_string(),
+        _ => String::new(),
+    };
+    interpreter_tools_runner::draw_metrics_chart(
+        script,
+        &[
+            argument(parser, "output").unwrap_or_default(),
+            java_absolute_path(&chart),
+            arguments(parser, "input").join(","),
+            subtitle,
+        ],
+    )
 }
 
 /// `MeanQualityByCycleSpark.runTool`.
 pub fn mean_quality_by_cycle_spark(parser: &Parser) -> Outcome {
-    let (records, headers) = spark_metric_reads(parser, "MeanQualityByCycleSpark")?;
-    refuse_spark_chart(parser)?;
+    let start = spark_startup(parser, "MeanQualityByCycleSpark")?;
+    let (records, headers) = spark_metric_reads_of(parser, "MeanQualityByCycleSpark", &start)?;
     let (pf, aligned) = (
         flag(parser, "pfReadsOnly"),
         flag(parser, "alignedReadsOnly"),
@@ -4521,14 +4542,20 @@ pub fn mean_quality_by_cycle_spark(parser: &Parser) -> Outcome {
         .iter()
         .filter(|record| gatk_tools::spark_metrics::metrics_read_filter(record, pf, aligned));
     let text = gatk_tools::spark_metrics::mean_quality_by_cycle(kept, &headers);
-    save_spark_metrics(parser, &text)?;
+    save_spark_metrics_and_chart(
+        parser,
+        &text,
+        &start.header,
+        interpreter_tools_runner::MEAN_QUALITY_BY_CYCLE,
+    )?;
     Ok(None)
 }
 
 /// `QualityScoreDistributionSpark.runTool`.
 pub fn quality_score_distribution_spark(parser: &Parser) -> Outcome {
-    let (records, headers) = spark_metric_reads(parser, "QualityScoreDistributionSpark")?;
-    refuse_spark_chart(parser)?;
+    let start = spark_startup(parser, "QualityScoreDistributionSpark")?;
+    let (records, headers) =
+        spark_metric_reads_of(parser, "QualityScoreDistributionSpark", &start)?;
     let (pf, aligned) = (
         flag(parser, "pfReadsOnly"),
         flag(parser, "alignedReadsOnly"),
@@ -4541,14 +4568,18 @@ pub fn quality_score_distribution_spark(parser: &Parser) -> Outcome {
         flag(parser, "includeNoCalls"),
         &headers,
     );
-    save_spark_metrics(parser, &text)?;
+    save_spark_metrics_and_chart(
+        parser,
+        &text,
+        &start.header,
+        interpreter_tools_runner::QUALITY_SCORE_DISTRIBUTION,
+    )?;
     Ok(None)
 }
 
 /// `CollectBaseDistributionByCycleSpark.runTool`.
 pub fn collect_base_distribution_by_cycle_spark(parser: &Parser) -> Outcome {
     let (records, headers) = spark_metric_reads(parser, "CollectBaseDistributionByCycleSpark")?;
-    refuse_spark_chart(parser)?;
     let (pf, aligned) = (
         flag(parser, "pf-reads-only"),
         flag(parser, "aligned-reads-only"),
@@ -4557,6 +4588,7 @@ pub fn collect_base_distribution_by_cycle_spark(parser: &Parser) -> Outcome {
         .iter()
         .filter(|record| gatk_tools::spark_metrics::metrics_read_filter(record, pf, aligned));
     let text = gatk_tools::spark_metrics::base_distribution_by_cycle(kept, &headers);
+    // No histogram, so no chart: see `save_spark_metrics_and_chart`.
     save_spark_metrics(parser, &text)?;
     Ok(None)
 }
@@ -4725,12 +4757,25 @@ pub fn collect_insert_size_metrics_spark(parser: &Parser) -> Outcome {
         })?;
     if let Some(text) = text {
         save_spark_metrics(parser, &text)?;
+        // `writeHistogramPDF`: `new File(histogramPlotFile)`, then the script on the metrics.
         if flag(parser, "produce-plot") {
-            return Err(Thrown::non_user(
-                PORT_LIMITATION,
-                "--produce-plot runs R, which the port does not. This message is the port's own \
-                 and not GATK's.",
-            ));
+            let Some(pdf) = argument(parser, "histogram-plot-file") else {
+                return Err(Thrown {
+                    failure: Failure::Other,
+                    exception: "java.lang.NullPointerException",
+                    message: None,
+                });
+            };
+            let mut args = vec![
+                argument(parser, "output").unwrap_or_default(),
+                java_absolute_path(&pdf),
+                arguments(parser, "input").join(","),
+            ];
+            args.extend(settings.width.map(|width| width.to_string()));
+            interpreter_tools_runner::draw_metrics_chart(
+                interpreter_tools_runner::INSERT_SIZE_HISTOGRAM,
+                &args,
+            )?;
         }
     }
     Ok(None)
