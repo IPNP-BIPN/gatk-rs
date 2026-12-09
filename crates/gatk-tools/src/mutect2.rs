@@ -276,7 +276,7 @@ fn call_variants_with(
     let mut tumor_buffer = PileupQualBuffer::default();
     let mut normal_buffer = PileupQualBuffer::default();
     let mut callable_sites = 0u64;
-    let mut active_error: Option<Mutect2Error> = None;
+    let mut active_error: Option<Mutect2Error>;
     // `new F1R2CountsCollector(f1r2Args, header, f1r2TarGz, tumorSamples)`.
     let mut f1r2 = arguments.f1r2.map(|args| {
         let tumor: Vec<String> = samples
@@ -333,78 +333,110 @@ fn call_variants_with(
         // The reads `isActive` gives `MZ`: every read of a non-empty pileup it examines.
         let mut seen: std::collections::HashSet<crate::pileup_based_alleles::ReadKey> =
             std::collections::HashSet::new();
-        let regions = traverse_with_pileups(
-            reads,
-            &group,
-            &partition,
-            &arguments.region,
-            header,
-            downsampler,
-            random,
-            &mut |locus, context| {
-                // A locus a usable given record overlaps is active, and nothing else is counted.
-                let forced = arguments
-                    .given_alleles
-                    .as_ref()
-                    .is_some_and(|(records, force)| {
-                        crate::given_alleles::forced_at(records, &locus.contig, locus.start, *force)
-                    });
-                if detection.use_pileup_detection {
-                    let ref_base = bases[locus.start as usize - 1];
-                    loci.push(match context {
-                        Some(context) => crate::pileup_based_alleles::LocusSummary::new(
-                            context,
-                            0.0,
-                            ref_base,
-                            &bases,
-                            i32::from(arguments.assembly.min_base_quality_score),
-                            detection,
-                        ),
-                        None => crate::pileup_based_alleles::LocusSummary::empty(
-                            &locus.contig,
-                            locus.start,
-                            0.0,
-                            ref_base,
-                        ),
-                    });
-                }
-                if forced {
-                    return (1.0, None);
-                }
-                if let Some(context) = context.filter(|_| detection.use_pileup_detection) {
-                    for element in &context.pileup.elements {
-                        seen.insert(crate::pileup_based_alleles::read_key(element.read));
+        // A windowed walk the clipper's order breaks is undone, `isActive`'s counts with it, and
+        // the shard walked whole, as the reference's lazy iterator takes the reads.
+        let windowed = WalkerReads {
+            query: Box::new(|shard| (reads.query)(shard)),
+            window: reads.window,
+            strict_order: reads.strict_order,
+        };
+        let whole = WalkerReads {
+            query: Box::new(|shard| (reads.query)(shard)),
+            window: None,
+            strict_order: false,
+        };
+        let before = (random.clone(), f1r2.clone(), callable_sites);
+        let mut attempt = &windowed;
+        let regions = loop {
+            loci.clear();
+            seen.clear();
+            active_error = None;
+            let walked = traverse_with_pileups(
+                attempt,
+                &group,
+                &partition,
+                &arguments.region,
+                header,
+                downsampler,
+                random,
+                &mut |locus, context| {
+                    // A locus a usable given record overlaps is active, and nothing else is counted.
+                    let forced =
+                        arguments
+                            .given_alleles
+                            .as_ref()
+                            .is_some_and(|(records, force)| {
+                                crate::given_alleles::forced_at(
+                                    records,
+                                    &locus.contig,
+                                    locus.start,
+                                    *force,
+                                )
+                            });
+                    if detection.use_pileup_detection {
+                        let ref_base = bases[locus.start as usize - 1];
+                        loci.push(match context {
+                            Some(context) => crate::pileup_based_alleles::LocusSummary::new(
+                                context,
+                                0.0,
+                                ref_base,
+                                &bases,
+                                i32::from(arguments.assembly.min_base_quality_score),
+                                detection,
+                            ),
+                            None => crate::pileup_based_alleles::LocusSummary::empty(
+                                &locus.contig,
+                                locus.start,
+                                0.0,
+                                ref_base,
+                            ),
+                        });
                     }
-                }
-                if active_error.is_some() {
-                    return (0.0, None);
-                }
-                let prob = match is_active(
-                    context,
-                    bases[locus.start as usize - 1],
-                    header,
-                    arguments,
-                    &mut tumor_buffer,
-                    &mut normal_buffer,
-                    &mut callable_sites,
-                    f1r2.as_mut().map(|collector| (collector, &bases[..])),
-                ) {
-                    Ok(prob) => prob,
-                    Err(error) => {
-                        active_error = Some(error);
-                        0.0
+                    if forced {
+                        return (1.0, None);
                     }
-                };
-                (prob, None)
-            },
-            // An inactive region is read only for its reference model, its rows or its pileups.
-            &|active| {
-                active
-                    || arguments.emit_reference_confidence
-                    || region_out.is_some()
-                    || detection.use_pileup_detection
-            },
-        )
+                    if let Some(context) = context.filter(|_| detection.use_pileup_detection) {
+                        for element in &context.pileup.elements {
+                            seen.insert(crate::pileup_based_alleles::read_key(element.read));
+                        }
+                    }
+                    if active_error.is_some() {
+                        return (0.0, None);
+                    }
+                    let prob = match is_active(
+                        context,
+                        bases[locus.start as usize - 1],
+                        header,
+                        arguments,
+                        &mut tumor_buffer,
+                        &mut normal_buffer,
+                        &mut callable_sites,
+                        f1r2.as_mut().map(|collector| (collector, &bases[..])),
+                    ) {
+                        Ok(prob) => prob,
+                        Err(error) => {
+                            active_error = Some(error);
+                            0.0
+                        }
+                    };
+                    (prob, None)
+                },
+                // An inactive region is read only for its reference model, its rows or its pileups.
+                &|active| {
+                    active
+                        || arguments.emit_reference_confidence
+                        || region_out.is_some()
+                        || detection.use_pileup_detection
+                },
+            );
+            match walked {
+                Err(gatk_engine::assembly_region_walker::WalkerError::Unsorted) => {
+                    (*random, f1r2, callable_sites) = before.clone();
+                    attempt = &whole;
+                }
+                walked => break walked,
+            }
+        }
         .map_err(|error| failure(error.class(), error.message()))?;
         // `isActive`'s throw ends the traversal there.
         if let Some(error) = active_error {

@@ -6,7 +6,9 @@
 //! pileup, every active region with its reads in order, and the generator as the regions are drawn.
 
 use gatk_engine::assembly_region_iterator::AssemblyRegionArgs;
-use gatk_engine::assembly_region_walker::{traverse_with_pileups, Downsampler, WalkerReads};
+use gatk_engine::assembly_region_walker::{
+    traverse_with_pileups, Downsampler, WalkerError, WalkerReads,
+};
 use gatk_engine::downsampling::positional_downsample_with;
 use gatk_engine::interval::SimpleInterval;
 use gatk_engine::java_random::JavaRandom;
@@ -77,10 +79,19 @@ fn reads() -> Vec<BamRecord> {
 /// Everything the tool sees: the evaluator's calls, then each region and its reads, then the
 /// generator as the regions are drawn.
 fn run(window: Option<i32>, intervals: &[SimpleInterval]) -> Vec<String> {
+    walk(window, false, reads(), intervals).expect("a traversal")
+}
+
+fn walk(
+    window: Option<i32>,
+    strict_order: bool,
+    reads: Vec<BamRecord>,
+    intervals: &[SimpleInterval],
+) -> Result<Vec<String>, WalkerError> {
     let header = header();
-    let reads = reads();
     let mut walker = WalkerReads::held(&reads, &header);
     walker.window = window;
+    walker.strict_order = strict_order;
     let args = AssemblyRegionArgs {
         max_reads_per_alignment_start: 3,
         ..Default::default()
@@ -130,8 +141,7 @@ fn run(window: Option<i32>, intervals: &[SimpleInterval]) -> Vec<String> {
             },
             // Only an active region's reads are read: the windowed walk reads no other.
             &|active| active,
-        )
-        .expect("a traversal");
+        )?;
         for region in regions.into_iter().flatten() {
             let region = region.expect("a region");
             let names: Vec<&str> = if region.is_active {
@@ -155,7 +165,7 @@ fn run(window: Option<i32>, intervals: &[SimpleInterval]) -> Vec<String> {
             ));
         }
     }
-    seen
+    Ok(seen)
 }
 
 #[test]
@@ -177,4 +187,24 @@ fn windows_walk_what_the_whole_shard_walks() {
             assert_eq!(a, b, "window {window}");
         }
     }
+}
+
+/// A read a transformer moved past the next one's start: a window cannot walk it as the whole
+/// shard does, so a strict walk says so, and only a windowed one checks.
+#[test]
+fn a_strict_window_refuses_reads_out_of_order() {
+    let intervals = [SimpleInterval::new("chr1", 1, 5000).unwrap()];
+    let sorted = reads();
+    assert_eq!(
+        walk(Some(50), true, sorted.clone(), &intervals),
+        walk(None, false, sorted.clone(), &intervals),
+    );
+    let mut moved = sorted;
+    let at = moved.len() / 3;
+    moved[at].alignment_start += 30;
+    assert_eq!(
+        walk(Some(50), true, moved.clone(), &intervals),
+        Err(WalkerError::Unsorted)
+    );
+    assert!(walk(None, true, moved, &intervals).is_ok());
 }

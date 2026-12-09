@@ -98,6 +98,10 @@ pub enum WalkerError {
     /// The reads source failing under a shard's query: a read that does not decode, or that the
     /// tool's transformers refuse, met when the traversal reaches it.
     Reads(String),
+    /// A windowed walk with [`WalkerReads::strict_order`] met a read starting before the one
+    /// before it: a window cannot give the pileups the whole shard does, so the caller walks the
+    /// shard whole instead.
+    Unsorted,
 }
 
 impl From<RegionError> for WalkerError {
@@ -135,6 +139,7 @@ impl WalkerError {
             WalkerError::Region(error) => error.message(),
             WalkerError::ReadState(other) => format!("{other:?}"),
             WalkerError::Reads(message) => message.clone(),
+            WalkerError::Unsorted => "reads out of coordinate order under a window".to_string(),
         }
     }
 }
@@ -268,6 +273,9 @@ pub struct WalkerReads<'r> {
     /// `Some(width)` when every stream is coordinate sorted: the loci are then walked `width` at a
     /// time and only the reads overlapping the window are held. `None` holds a whole shard.
     pub window: Option<i32>,
+    /// With a window, check that the stream is coordinate sorted and end the walk with
+    /// [`WalkerError::Unsorted`] where it is not, rather than trust it.
+    pub strict_order: bool,
 }
 
 /// How wide [`WalkerReads::window`] walks: the reads held are the depth times this plus a read.
@@ -288,6 +296,7 @@ impl<'r> WalkerReads<'r> {
                 )
             }),
             window: None,
+            strict_order: false,
         }
     }
 }
@@ -660,8 +669,22 @@ fn walk_loci(
             .collect(),
     };
 
-    let mut stream =
-        Downsampled::new((reads.query)(shard), downsampler, &mut *random, log).peekable();
+    // The read before, as `(contig, start)`, and whether one came in before it.
+    let order = Rc::new(std::cell::Cell::new(((i32::MIN, i32::MIN), false)));
+    let input = (reads.query)(shard);
+    let input: ReadStream<'_> = if reads.strict_order && reads.window.is_some() {
+        let order = order.clone();
+        Box::new(input.inspect(move |read| {
+            if let Ok(read) = read {
+                let (last, unsorted) = order.get();
+                let here = (read.reference_index, read.alignment_start);
+                order.set((here.max(last), unsorted || here < last));
+            }
+        }))
+    } else {
+        input
+    };
+    let mut stream = Downsampled::new(input, downsampler, &mut *random, log).peekable();
     let mut held: Vec<BamRecord> = Vec::new();
     let mut cutter = RegionCutter::new(shard, args, header);
     for (loci, bounds) in &windows {
@@ -682,6 +705,9 @@ fn walk_loci(
                 _ => break,
             }
             held.push(stream.next().expect("just peeked").expect("just peeked"));
+        }
+        if order.get().1 {
+            return Err(WalkerError::Unsorted);
         }
 
         let states = ReadStateManager::new(samples.to_vec(), DownsamplingInfo::NONE)?;
@@ -710,6 +736,9 @@ fn walk_loci(
     // The rest of the shard still goes through the downsampler: its draws come before any region's.
     for read in stream {
         read.map_err(WalkerError::Reads)?;
+    }
+    if order.get().1 {
+        return Err(WalkerError::Unsorted);
     }
     Ok(cutter.finish()?)
 }
