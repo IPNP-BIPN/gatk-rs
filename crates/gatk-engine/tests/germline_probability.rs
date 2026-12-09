@@ -63,11 +63,10 @@ fn ours(normal: f64, het: f64, hom_alt: f64, af: f64, prior: f64) -> String {
 
 /// The inputs on which the port is one ulp from the reference rather than equal to it.
 ///
-/// Every entry of the normalisation goes through `exp`, whose bit-exact transcription is withdrawn
-/// under htsjdk-rs decision 0014, so a divergence in the last place is expected on some inputs and
-/// is bounded rather than absent. These are the ones in this suite, named so a third cannot appear
-/// without failing the test.
-const ONE_ULP_APART: [&str; 3] = ["af-1.0E-8", "normal--10.0", "normal--50.0"];
+/// Every entry of the normalisation goes through `Math.exp`. Under fdlibm three inputs here were an
+/// ulp off; with the correctly rounded `exp` (x86-64 HotSpot's, `java_math_exp`) none is. Kept so a
+/// divergence that appears is named, not tolerated.
+const ONE_ULP_APART: [&str; 0] = [];
 
 /// Compare, allowing exactly the named inputs to sit one ulp away.
 fn same(ours: &str, theirs: &str, label: &str) {

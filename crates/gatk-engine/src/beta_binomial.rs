@@ -101,10 +101,12 @@ impl BetaBinomialDistribution {
 
     /// `probability(k)`, which is `Math.exp` of the log.
     ///
-    /// Under decision 0014 `Math.exp` cannot be transcribed, so this is the platform's `exp` and is
-    /// not asserted bit-exact anywhere. `log_probability` is the one the clustering model uses.
+    /// `Math.exp` is [`crate::natural_log_utils::java_math_exp`], x86-64 Java's by correct rounding
+    /// except the measured `dexp` residual. `log_probability` is the one the clustering model uses.
     pub fn probability(&self, k: i32) -> Result<f64, BetaBinomialError> {
-        Ok(crate::natural_log_utils::host_exp(self.log_probability(k)?))
+        Ok(crate::natural_log_utils::java_math_exp(
+            self.log_probability(k)?,
+        ))
     }
 
     /// `cumulativeProbability(k)`: a PLAIN LOOP over `probability(i)`, summed with `+=`.

@@ -75,7 +75,7 @@ order of its own instead of the oracle's.
 |---|---|---|---|
 | `Double.toString` / `DecimalFormat` above 2^53 | Java 17's pre-Schubfach converter is not shortest there (JDK-4511638) | 68 values differ, all above 2^53; 0 of 903,121 below it | #115 |
 | gCNV (DetermineGermlineContigPloidy, GermlineCNVCaller, PostprocessGermlineCNVCalls) | MKL, `-march` native and ifunc libm: as shipped there is no single output to match | identical in content against a frozen environment with reference BLAS (`gcnv_frozen_env.sh`) | #545, #547, #549, #1505, [gcnv-reproducible-oracle.md](gcnv-reproducible-oracle.md) |
-| `Math.exp` (FilterMutectCalls, ActivityProfile) | HotSpot's intrinsic differs by host; aarch64 Java has no exp stub and runs fdlibm | `java_math_exp`: 0 of 2,000,000 differ against arm64 `Math.exp` (glibc: 192,457); aarch64 Java itself differs from the x86-64 goldens on 3 ActivityProfile lines and 1 Mutect line | #1475, #1499, [numeric-functions-a-ported-call-site-reaches.md](numeric-functions-a-ported-call-site-reaches.md) |
+| `Math.exp`, `Math.pow` (every caller) | x86-64 HotSpot's `dexp` and `dpow` stubs are not correctly rounded, and they are GPL-2-only Intel LIBM, not transcribable (htsjdk-rs decision 0014); aarch64 Java runs fdlibm instead | the port is correctly rounded on every target: `log`/`log10` equal x86-64 Java on all 400,000 oracle vectors; `exp`/`pow` differ by an ulp on 949 (~0.24%) and 138 (~0.035%). The port differs from arm64 Java by design | [math-is-x86-64-hotspot-by-correct-rounding.md](math-is-x86-64-hotspot-by-correct-rounding.md) |
 | NVScoreVariants after the dense layers | MKL SGEMM sums in an order set by thread count and batch size (4 threads vs 1: 2,047 of 2,840 values, up to 5 ulp) | the VCF text and its `%.3f` scores are identical; intermediate floats are not claimed | [nvscorevariants.md](nvscorevariants.md), #1510 |
 | CreateReadCountPanelOfNormals rank | the eigensample count is decided on rounding noise in Spark fold order (8, 6 and 7 on one fixture) | the rank is not claimed; see the doc | [a-rank-is-not-a-byte.md](a-rank-is-not-a-byte.md), #1270 |
 | HaplotypeCaller, RampedHaplotypeCaller, Mutect2 debug outputs | print `System.identityHashCode` | compared with those masked | #1477 |
@@ -114,8 +114,8 @@ field is refused at every validation stringency (5.0.0 goes by stringency).
 ## Platforms
 
 - Goldens come only from real x86-64. The port runs, and CI tests it, on x86-64 and arm64; a
-  difference between the two is a failure, except where the reference itself differs by
-  architecture (the `Math.exp` row above).
+  difference between the two is a failure. The reference itself differs by architecture on
+  `Math.exp`, `log`, `log10` and `pow`; the port follows x86-64 (the `Math.exp` row above).
 - The release binaries are built without `target-cpu=native` and are run on QEMU's baseline
   `qemu64` CPU before they are packaged. Linux binaries are linked against glibc 2.17
   (`cargo zigbuild`), and the release workflow checks that with `objdump` and runs them in a

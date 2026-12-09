@@ -130,30 +130,7 @@ pub fn log10_one_minus_pow10(a: f64) -> f64 {
         return f64::NEG_INFINITY;
     }
     let ln10 = jmath::math::log(10.0);
-    log1mexp_with_host_exp(a * ln10) * (1.0 / ln10)
-}
-
-/// `NaturalLogUtils.log1mexp`, with the host's `exp` standing in for `Math.exp`.
-///
-/// The shared [`crate::natural_log_utils::log1mexp`] calls fdlibm, which is what the somatic
-/// likelihood suites were measured against. Here the golden says otherwise: a no-variant posterior
-/// of about 1e-19 goes through `log1p(-exp(a))` with `log1p` returning its tiny argument
-/// unchanged, so `exp(a)` reaches the output as it is, and fdlibm's answer is two ulp from the
-/// reference's where the host libm's is identical. It is the same trade [`pow10`] makes for
-/// `Math.pow`: the intrinsic cannot be transcribed (htsjdk-rs decision 0014), and the host is the
-/// closer stand-in on the points measured.
-fn log1mexp_with_host_exp(a: f64) -> f64 {
-    if a > 0.0 {
-        return f64::NAN;
-    }
-    if a == 0.0 {
-        return f64::NEG_INFINITY;
-    }
-    if a < jmath::math::log(0.5) {
-        (-crate::natural_log_utils::host_exp(std::hint::black_box(a))).ln_1p()
-    } else {
-        jmath::math::log(-(a.exp_m1()))
-    }
+    crate::natural_log_utils::log1mexp(a * ln10) * (1.0 / ln10)
 }
 
 /// `MathUtils.log10SumLog10(a, b)`, the two-argument form, which is not the array one.

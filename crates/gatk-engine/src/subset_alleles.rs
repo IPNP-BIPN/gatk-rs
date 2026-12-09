@@ -317,9 +317,12 @@ fn gq_log10_from_likelihoods(chosen: usize, likelihoods: &[f64]) -> f64 {
     }
     let quality = likelihoods[chosen] - other;
     if quality < 0.0 {
-        let total: f64 = likelihoods.iter().map(|value| 10f64.powf(*value)).sum();
-        let normalised = 10f64.powf(likelihoods[chosen]) / total;
-        (1.0 - normalised).log10()
+        let total: f64 = likelihoods
+            .iter()
+            .map(|value| crate::math_utils::java_math_pow(10.0, *value))
+            .sum();
+        let normalised = crate::math_utils::java_math_pow(10.0, likelihoods[chosen]) / total;
+        crate::natural_log_utils::java_math_log10(1.0 - normalised)
     } else {
         -quality
     }

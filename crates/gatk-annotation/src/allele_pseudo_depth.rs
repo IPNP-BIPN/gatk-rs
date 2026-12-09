@@ -18,26 +18,14 @@
 //! twelve orders of magnitude coarser than a last bit. The rounding argument was meant to be the
 //! load-bearing one; after G1.9.2 it is belt and braces.
 //!
-//! # `Math.pow` enters here, and the port keeps the host's
+//! # `Math.pow` enters here
 //!
-//! `AllelePseudoDepth::calculate_weights` computes
-//! `result[i] = 1 - Math.pow(10, secondAdjusted);`. That is a **second** unported intrinsic.
-//! It now has a bound (htsjdk-rs decision 0027 measured fdlibm's
-//! `pow` at **1 ulp** from `Math.pow` over 404,964 points, the same figure 0025 got for `exp`),
-//! but this port does not use fdlibm here, and the reason is measured rather than assumed.
-//!
-//! Switching all three of gatk-rs's `pow` call sites to [`jmath::strict_math::pow`] was tried. It
-//! **broke a passing byte-identity claim**: `heterozygosity_and_mq` moved from `3.3333333333333335`
-//! to `3.3333333333333344`, two ulp on the emitted value, from one ulp in `pow` amplified by the
-//! arithmetic above it. The host's `powf` agrees with `Math.pow` on 99.9378% of the corpus where
-//! fdlibm agrees on 98.5317%, so on the points these suites reach, the libm is simply closer.
-//!
-//! What that trade buys and costs is worth stating plainly, because it is the opposite of the one
-//! `NaturalLogUtils` makes for `exp`. fdlibm is fixed and the host libm is whatever the machine
-//! ships, so fdlibm would make the port host-independent, at the price of a suite that passes
-//! today. The evidence that the libm is safe here is not an assumption: these suites pass on
-//! aarch64 locally and on x86-64 in CI, which is two platforms agreeing. If a third ever disagrees,
-//! the bounded alternative now exists and this is the note that says so.
+//! [`Self::calculate_weights`] ends on `Math.pow(10, secondAdjusted)`, through
+//! [`gatk_engine::math_utils::java_math_pow`]: x86-64 Java's `Math.pow` by correct rounding
+//! (`docs/math-is-x86-64-hotspot-by-correct-rounding.md`). History: fdlibm's `pow` was tried here
+//! once and moved `heterozygosity_and_mq` by two ulp (`3.3333333333333335` to
+//! `3.3333333333333344`), one ulp in `pow` amplified by the arithmetic above it, and the host `powf`
+//! that replaced it depended on the machine.
 //!
 //! Three settings of `weightDecay` reach three different sets of intrinsics, so the conformance
 //! suite has to carry all three:
@@ -368,9 +356,9 @@ impl AllelePseudoDepth {
             }
             let second_adjusted = second_best - best;
             // Base ten, on a difference of natural logs. Transcribed as written.
-            let mut weight = 1.0 - 10f64.powf(second_adjusted);
+            let mut weight = 1.0 - gatk_engine::math_utils::java_math_pow(10.0, second_adjusted);
             if self.weight_decay != 1.0 {
-                weight = weight.powf(self.weight_decay);
+                weight = gatk_engine::math_utils::java_math_pow(weight, self.weight_decay);
             }
             weights.push(weight);
         }

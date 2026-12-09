@@ -21,11 +21,9 @@ use htsjdk_bam::tag::{Tag, TagValue, Tags};
 
 const CONTIG: &str = "chr1";
 
-/// The same dump run on arm64 Java 17 (GATK 4.7.0.0 jar, 2026-11-29), on every target: the k-best
-/// scores use fdlibm's `log10` everywhere, which is arm64 Java's `Math.log10`. The x86-64 golden
-/// (`read_threading_assembler.txt.gz`, still the conformance suite's) differs from it on 99 rows,
-/// each a haplotype score an ulp apart.
-const GOLDEN: &str = "tests/data/read_threading_assembler.aarch64.txt.gz";
+/// x86-64 Java's dump: the k-best scores' `Math.log10` is correctly rounded there, as in the port
+/// on every target (arm64 Java's fdlibm `log10` differs on 99 score rows, by an ulp).
+const GOLDEN: &str = "tests/data/read_threading_assembler.txt.gz";
 
 /// The rows of one case, inputs and outputs.
 #[derive(Default)]

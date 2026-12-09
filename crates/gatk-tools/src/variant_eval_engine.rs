@@ -671,7 +671,10 @@ impl Stratifier {
                     ))],
                     AfScale::Logarithmic => {
                         vec![State::Str(
-                            logit_bucket(frequency + 10f64.powi(-6)).to_string(),
+                            logit_bucket(
+                                frequency + gatk_engine::math_utils::java_math_pow(10.0, -6.0),
+                            )
+                            .to_string(),
                         )]
                     }
                 }
@@ -821,7 +824,7 @@ fn max_of(values: &[f64]) -> Result<f64, String> {
 
 /// `MathUtils.roundToNDecimalPlaces`: `Math.round((in + Math.ulp(in)) * 10^n) / 10^n`.
 fn round_to_n_decimal_places(value: f64, places: i32) -> f64 {
-    let multiplier = 10f64.powi(places);
+    let multiplier = gatk_engine::math_utils::java_math_pow(10.0, f64::from(places));
     let ulp = if value == 0.0 {
         f64::from_bits(1)
     } else {

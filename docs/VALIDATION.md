@@ -397,6 +397,14 @@ Verdict: a decision, not an instability: the reference is stable here, and the p
 
 Above 2^53 Java 17's pre-Schubfach converter stops producing the shortest decimal form, and `DecimalFormat` keeps that converter until JDK 26, so 68 renderings across the two repositories' corpora differ. Below 2^53 nothing differs on 903,121 measured values. An oracle on JDK 26 takes the 68 to 0 for one golden regenerated in each repository, against a runtime GATK does not ship on: decision #115, open. The ROADMAP measures nothing a gatk-rs tool prints within eleven orders of magnitude of 2^53. `docs/licence-compatibility-risk.md`.
 
+### x86-math-exp-pow
+
+**Math.exp and Math.pow: an ulp from x86-64 HotSpot's stubs on ~0.24% / ~0.035% of inputs.** Tools: none named.
+
+Verdict: a decision, not an instability: the port is correctly rounded on every target, which x86-64 Java is for log and log10 and its exp and pow stubs nearly are.
+
+Of 400,000 vectors from the oracle JVM, x86-64 `Math.log` and `Math.log10` differ from the correctly rounded value on 0, `Math.exp` (the `dexp` stub) on 949 and `Math.pow` (`dpow`) on 138; the port is correctly rounded on all of them, so it equals x86-64 Java except on those. The stubs are GPL-2-only Intel LIBM and are not transcribed (htsjdk-rs decision 0014). aarch64 Java runs fdlibm, so the port differs from arm64 GATK by design. `docs/math-is-x86-64-hotspot-by-correct-rounding.md`, `crates/gatk-engine/tests/x86_math.rs`.
+
 
 ## What each array draws on and leaves out
 

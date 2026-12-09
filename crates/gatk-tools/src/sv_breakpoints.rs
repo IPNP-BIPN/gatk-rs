@@ -916,8 +916,9 @@ fn strict_log1p(x: f64) -> f64 {
 /// every one of 34310 points across K and mean qualities.
 fn accurate_kmer_coverage(metadata: &ReadMetadata, k: i32) -> f32 {
     let quality = f64::from(metadata.mean_base_quality);
-    let error = jmath::strict_math::pow(10.0, quality / -10.0);
-    let probability = jmath::strict_math::exp(f64::from(k) * strict_log1p(-error)) as f32;
+    let error = gatk_engine::math_utils::java_math_pow(10.0, quality / -10.0);
+    let probability =
+        gatk_engine::natural_log_utils::java_math_exp(f64::from(k) * strict_log1p(-error)) as f32;
     metadata.coverage * probability
 }
 

@@ -34,9 +34,7 @@
 //! leaves it NaN for the caller to deal with.
 
 use crate::allele_likelihoods::log10_to_log;
-use crate::natural_log_utils::{
-    log1mexp, normalize_from_log_to_linear_space_host_exp, NonFiniteSum,
-};
+use crate::natural_log_utils::{log1mexp, normalize_from_log_to_linear_space, NonFiniteSum};
 #[cfg(test)]
 use crate::tsv_table::java_double_to_string;
 
@@ -63,7 +61,7 @@ pub fn default_log_prior_of_variant_versus_artifact() -> f64 {
 
 /// `MathUtils.LOG_ONE_THIRD`, the three alternate bases a SNV could have been.
 pub fn log_one_third() -> f64 {
-    (1.0f64 / 3.0).ln()
+    -crate::natural_log_utils::java_math_log(3.0)
 }
 
 /// `isNormal`: the sample is named by a `##normal_sample=` line of the header.
@@ -122,8 +120,7 @@ pub fn posterior_probability_of_error(
         log_odds_of_real_versus_error + log_prior_of_real,
         log1mexp(log_prior_of_real),
     ];
-    // The host `exp`, chosen by measurement: see docs/numeric-functions-a-ported-call-site-reaches.md.
-    let posterior = normalize_from_log_to_linear_space_host_exp(&unweighted)?;
+    let posterior = normalize_from_log_to_linear_space(&unweighted)?;
     // The second entry: the error, not the truth.
     Ok(posterior[1])
 }

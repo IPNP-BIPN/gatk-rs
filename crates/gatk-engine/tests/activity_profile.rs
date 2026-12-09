@@ -125,13 +125,9 @@ fn every_kernel_matches_the_reference_bit_for_bit() {
     }
 
     assert!(rows > 0, "the golden carries no kernel rows");
-    // The golden is x86-64 Java's. On aarch64 `Math.exp` is fdlibm, which the port matches there
-    // exactly (measured against arm64 Java 17), and these two kernels differ from x86-64's by an ulp.
-    let expected: &[(i32, f64)] = if cfg!(target_arch = "aarch64") {
-        &[(25, 17.0), (50, 17.0)]
-    } else {
-        &[]
-    };
+    // Against x86-64 Java every kernel is bit-identical; arm64 Java's fdlibm differs at (25, 17.0) and
+    // (50, 17.0), by an ulp.
+    let expected: &[(i32, f64)] = &[];
     assert_eq!(differing, expected, "kernels differing from the golden");
     println!("{rows} kernels identical bit for bit");
 }
@@ -167,20 +163,11 @@ fn every_profile_produces_the_reference_regions() {
             .lines()
             .find_map(|line| line.strip_prefix(&format!("probs\t{label}\t")))
             .unwrap_or_else(|| panic!("{label}: no probs row"));
-        // On aarch64 this row's kernel is one of the two above that x86-64 Java computes differently.
-        if cfg!(target_arch = "aarch64") && *label == "bandpass-active-then-inactive" {
-            assert_ne!(
-                bits(&profile.probabilities()),
-                expected_probs,
-                "{label}: exemption stale"
-            );
-        } else {
-            assert_eq!(
-                bits(&profile.probabilities()),
-                expected_probs,
-                "{label}: the probabilities left in the profile"
-            );
-        }
+        assert_eq!(
+            bits(&profile.probabilities()),
+            expected_probs,
+            "{label}: the probabilities left in the profile"
+        );
 
         for region in profile.pop_ready_regions(0, 1, *max_region_size, true) {
             check(&text, label, index, &region);

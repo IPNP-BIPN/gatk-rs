@@ -34,7 +34,9 @@ fn golden() -> String {
 
 /// The dump's kernel: a Gaussian of the difference, through `Math.exp` rather than `FastMath.exp`.
 fn gaussian(variance: f64) -> impl Fn(f64, f64) -> f64 + Copy {
-    move |x: f64, y: f64| (-(x - y) * (x - y) / (2.0 * variance)).exp()
+    move |x: f64, y: f64| {
+        gatk_engine::natural_log_utils::java_math_exp(-(x - y) * (x - y) / (2.0 * variance))
+    }
 }
 
 /// The three series the dump decomposes, in its order.

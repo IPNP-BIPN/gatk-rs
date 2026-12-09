@@ -43,6 +43,7 @@ pub mod contamination_tables;
 pub mod context;
 pub mod context_iterator;
 pub mod copy_number_mcmc;
+pub mod correctly_rounded;
 pub mod covariates;
 pub mod downsampling;
 pub mod dragen_genotypes;

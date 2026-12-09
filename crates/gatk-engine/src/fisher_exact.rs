@@ -30,9 +30,8 @@
 //! ```
 //!
 //! The densities arrive as natural logs, are converted to base 10 one by one, summed in log space
-//! by a max-shifted `log10SumLog10`, and exponentiated back. `Math.pow` is the one function
-//! decision 0007 deferred, so this port reaches the platform's `powf` and the golden is what says
-//! whether that agrees. Reordering the conversion and the sum would change the result even if
+//! by a max-shifted `log10SumLog10`, and exponentiated back. `Math.pow` is
+//! [`crate::math_utils::java_math_pow`], x86-64 Java's by correct rounding. Reordering the conversion and the sum would change the result even if
 //! `pow` agreed.
 //!
 //! # A support of one point is exactly 1.0, without computing anything
@@ -177,21 +176,9 @@ pub fn sum_log10(values: &[f64]) -> f64 {
     pow10(log10_sum_log10(values))
 }
 
-/// `Math.pow(10.0, x)`.
-///
-/// Decision 0007 (htsjdk-rs) deferred `Math.pow` because HotSpot's intrinsic is seeded by the
-/// approximate `rcpps` instruction and is not correctly rounded, so no independent implementation
-/// is guaranteed to agree; and the intrinsic cannot be transcribed, the JDK being GPL2 (decision
-/// 0023). Decision 0027 later bounded it at 1 ulp, which is still not exact.
-/// This calls the platform's, and the conformance suite is what says whether that is the same
-/// double on the inputs the strand-bias annotations produce.
-///
-/// `docs/numeric-functions-a-ported-call-site-reaches.md` lists this function as one of the
-/// host-libm call sites, with the same status as `math_utils::pow10`: 99.9378% agreement with
-/// `Math.pow`, unbounded per call, and the bounded `strict_math::pow` (decision 0027) measured
-/// worse at that site.
+/// `Math.pow(10.0, x)`, through [`crate::math_utils::java_math_pow`].
 fn pow10(x: f64) -> f64 {
-    10.0f64.powf(x)
+    crate::math_utils::java_math_pow(10.0, x)
 }
 
 /// `FisherExactTest.twoSidedPValue(normalizedTable)`.

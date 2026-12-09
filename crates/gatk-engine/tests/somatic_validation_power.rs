@@ -16,9 +16,9 @@
 //!    distribution constructor's own refusals out of reach.
 //!
 //! Every row is reproduced, and every row but ten is bit-identical. Each term goes through
-//! `Math.exp(logProbability(k))`, which under decision 0014 is the platform's `exp` rather than a
-//! transcription, and the ten rows that need an allowance are the tail of one uniform distribution
-//! where an ulp in one term is carried by the uncompensated sum into every partial sum after it.
+//! `Math.exp(logProbability(k))`, correctly rounded in the port; the ten other rows are the tail of
+//! one uniform distribution where x86-64's `dexp` is an ulp off correct rounding on one term, which
+//! the uncompensated sum carries into every partial sum after it (`DEXP_ARGUMENT` below).
 
 use gatk_corpus as corpus;
 use gatk_engine::beta_binomial::{BetaBinomialDistribution, BetaBinomialError};
@@ -48,29 +48,30 @@ fn hex(value: f64) -> String {
     format!("{:016x}", value.to_bits())
 }
 
-/// The rows that need the decision 0014 allowance, and how many ulps each needs.
-///
-/// One family: the flat beta-binomial (`alpha = beta = 1`) over twenty trials, from `k = 12` on.
-/// Its twenty-one terms are all near `1/21` but not bit-identical to each other, and one of them
-/// comes back from the platform's `exp` an ulp below the reference's. The sum is a plain `+=` with
-/// no compensation, so that ulp is not absorbed: it stands in every partial sum after it, and a
-/// second term compounds it to two from `k = 15` before the last two rows round back to one.
-///
-/// Nothing else in the golden needs an allowance. The three deeper shapes agree bit for bit at
-/// every `k`, and every `power` row does too, because a power's cumulative sum stops at
-/// `minCount - 1`, which is four at the most.
-const ALLOWANCE: &[(&str, i64)] = &[
-    ("3ff0000000000000,3ff0000000000000,20,12", 1),
-    ("3ff0000000000000,3ff0000000000000,20,13", 1),
-    ("3ff0000000000000,3ff0000000000000,20,14", 1),
-    ("3ff0000000000000,3ff0000000000000,20,15", 2),
-    ("3ff0000000000000,3ff0000000000000,20,16", 2),
-    ("3ff0000000000000,3ff0000000000000,20,17", 2),
-    ("3ff0000000000000,3ff0000000000000,20,18", 2),
-    ("3ff0000000000000,3ff0000000000000,20,19", 2),
-    ("3ff0000000000000,3ff0000000000000,20,20", 1),
-    ("3ff0000000000000,3ff0000000000000,20,21", 1),
-];
+/// The one `exp` input in this golden where x86-64 HotSpot's `dexp` stub is not correctly rounded:
+/// the flat beta-binomial (`alpha = beta = 1`, `n = 20`) term at k = 5, 8, 12, 15. x86-64
+/// `Math.exp` answers `...628` (measured in `gatk-rs-oracle:4.7.0.0`), the correctly rounded value,
+/// which the port gives, is `...627` (`docs/math-is-x86-64-hotspot-by-correct-rounding.md`). The
+/// plain `+=` of the cumulative sum carries that ulp from k = 12 on.
+const DEXP_ARGUMENT: u64 = 0xc008_5b2e_946f_aeac;
+const DEXP_X86: u64 = 0x3fa8_6186_1861_8628;
+/// The cumulative rows that move because of it: n = 20, k = 12 to 21.
+const DEXP_ROWS: usize = 10;
+
+/// `cumulative_probability(k)` with x86-64's `Math.exp` answer for [`DEXP_ARGUMENT`].
+fn with_x86_dexp(it: &BetaBinomialDistribution, k: i32) -> f64 {
+    let mut result = 0.0;
+    for i in 0..=k {
+        let log = it.log_probability(i).expect("a count in range");
+        result += if log.to_bits() == DEXP_ARGUMENT {
+            assert_eq!(it.probability(i).unwrap().to_bits(), 0x3fa8_6186_1861_8627);
+            f64::from_bits(DEXP_X86)
+        } else {
+            it.probability(i).expect("a count in range")
+        };
+    }
+    result
+}
 
 fn distribution(alpha: &str, beta: &str, n: &str) -> BetaBinomialDistribution {
     BetaBinomialDistribution::new(bits(alpha), bits(beta), integer(n)).expect("shapes in range")
@@ -110,28 +111,11 @@ fn refusal(label: &str) -> String {
     format!("error\t{label}\t{text}")
 }
 
-/// One row's value against the golden's, exactly unless the allowance names it.
-fn agrees(kind: &str, label: &str, ours: f64, theirs: &str) -> bool {
-    if hex(ours) == theirs {
-        return true;
-    }
-    let Some((_, allowed)) = ALLOWANCE.iter().find(|(row, _)| *row == label) else {
-        return false;
-    };
-    assert_eq!(
-        kind, "cumulative",
-        "{label}: an allowance on the wrong kind"
-    );
-    let reference = bits(theirs);
-    let apart = ((ours.to_bits() as i64) - (reference.to_bits() as i64)).abs();
-    apart <= *allowed
-}
-
 #[test]
 fn every_row_matches_the_golden() {
     let text = golden();
     let mut rows = 0;
-    let mut allowed_rows = 0;
+    let mut dexp_rows = 0;
     for line in text.lines().filter(|line| !line.starts_with('#')) {
         let mut fields = line.splitn(3, '\t');
         let kind = fields.next().expect("a kind");
@@ -154,16 +138,18 @@ fn every_row_matches_the_golden() {
                 assert_eq!(ours, theirs, "moments {label}");
             }
             "cumulative" => {
-                let ours = distribution(parts[0], parts[1], parts[2])
+                let it = distribution(parts[0], parts[1], parts[2]);
+                let ours = it
                     .cumulative_probability(integer(parts[3]))
                     .expect("a count in range");
-                assert!(
-                    agrees(kind, label, ours, theirs),
-                    "cumulative {label}: {} against {theirs}",
-                    hex(ours)
-                );
                 if hex(ours) != theirs {
-                    allowed_rows += 1;
+                    // Only where x86-64 `Math.exp` is not correctly rounded, and exactly that.
+                    assert_eq!(
+                        hex(with_x86_dexp(&it, integer(parts[3]))),
+                        theirs,
+                        "cumulative {label}"
+                    );
+                    dexp_rows += 1;
                 }
             }
             "power" => {
@@ -186,5 +172,5 @@ fn every_row_matches_the_golden() {
         rows += 1;
     }
     assert_eq!(rows, 304, "the golden's row count");
-    assert_eq!(allowed_rows, ALLOWANCE.len(), "the rows that needed an ulp");
+    assert_eq!(dexp_rows, DEXP_ROWS, "rows that need x86-64's dexp answer");
 }

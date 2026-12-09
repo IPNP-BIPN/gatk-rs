@@ -22,7 +22,7 @@ pub fn initial_condition() -> f64 {
 /// transcribed decimal is a different double from `Math.log10(Math.pow(2, 1020))`, and the
 /// difference lands in the seventh digit of every likelihood.
 pub fn initial_condition_log10() -> f64 {
-    crate::natural_log_utils::strict_math_log10(initial_condition())
+    crate::natural_log_utils::java_math_log10(initial_condition())
 }
 /// `TRISTATE_CORRECTION`: a mismatch may be any of the three other bases, so the error probability
 /// is divided by three.
@@ -80,7 +80,9 @@ pub fn jacobian_log(difference: f64) -> f64 {
 /// rounded.
 fn jacobian_entry(index: i32) -> f64 {
     let quantised = f64::from(-index) * JACOBIAN_TABLE_STEP;
-    jmath::math::log10(1.0 + std::hint::black_box(10f64).powf(quantised))
+    crate::natural_log_utils::java_math_log10(
+        1.0 + crate::math_utils::java_math_pow(10.0, quantised),
+    )
 }
 
 /// `MathUtils.approximateLog10SumLog10`.
@@ -115,13 +117,13 @@ pub fn match_to_match_prob(insertion_qual: i32, deletion_qual: i32) -> f64 {
     let log10_sum =
         approximate_log10_sum_log10(-0.1 * f64::from(min_qual), -0.1 * f64::from(max_qual));
     if max_qual as usize > MAX_QUAL {
-        return 1.0 - 10f64.powf(log10_sum);
+        return 1.0 - crate::math_utils::java_math_pow(10.0, log10_sum);
     }
     // `Math.log1p(-Math.min(1, Math.pow(10, log10Sum))) * INV_LN10`, then `Math.pow(10, that)`.
     // `INV_LN10` is `1.0 / Math.log(10)`, which is one ulp below `LOG10_E`.
     let inv_ln10 = 1.0 / std::f64::consts::LN_10;
-    let log10 = (-(10f64.powf(log10_sum)).min(1.0)).ln_1p() * inv_ln10;
-    10f64.powf(log10)
+    let log10 = (-(crate::math_utils::java_math_pow(10.0, log10_sum)).min(1.0)).ln_1p() * inv_ln10;
+    crate::math_utils::java_math_pow(10.0, log10)
 }
 
 /// `PairHMMModel.qualToTransProbs` for one base.
@@ -262,7 +264,7 @@ pub fn read_likelihood_given_haplotype_log10(
     for j in 1..width {
         total += previous_m[j] + previous_x[j];
     }
-    crate::natural_log_utils::strict_math_log10(total) - initial_condition_log10()
+    crate::natural_log_utils::java_math_log10(total) - initial_condition_log10()
 }
 
 /// One read's bases and its four quality arrays, all of the same length, as
@@ -481,7 +483,7 @@ fn sweep<'a, const N: usize>(
         for cell in &row[1..] {
             total += cell.m[lane] + cell.x[lane];
         }
-        crate::natural_log_utils::strict_math_log10(total) - initial_condition_log10()
+        crate::natural_log_utils::java_math_log10(total) - initial_condition_log10()
     };
 
     for chunk in order.chunks(N) {
