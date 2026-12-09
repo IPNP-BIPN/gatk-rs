@@ -29,6 +29,7 @@ pub mod base_recalibration_engine;
 pub mod base_utils;
 pub mod basic_somatic_short_mutation_validator;
 pub mod beta_binomial;
+pub mod bgzf;
 pub mod bqsr_transformer;
 pub mod brent_optimizer;
 pub mod cigar_builder;
