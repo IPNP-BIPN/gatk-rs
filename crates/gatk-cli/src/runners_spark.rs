@@ -716,7 +716,6 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
 
     let filter = read_filter(parser, &filters, &header)?;
     let shard_size = number_or(parser, "read-shard-size", 10000).max(1);
-    // `hasUserSuppliedIntervals`: `-L unmapped` alone is an EMPTY list of intervals, not none.
     let whole: Vec<gatk_engine::interval::SimpleInterval> =
         if intervals.is_empty() && !source.traverses_unmapped() {
             dictionary
@@ -740,7 +739,7 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
     // A locus at a time over the shards, which are disjoint and in order, so their loci are each
     // shard's in turn. A run with no read, or with one longer than a shard, and any failure, drops
     // its scratch file and takes the whole-list path below, which refuses as it always did.
-    if gatk_tools::locus_walker::streams(&options) {
+    if gatk_tools::locus_walker::streams(&options) && !source.traverses_unmapped() {
         let scratch = format!("{output}.part-00000.partial");
         let reads = gatk_tools::read_walker::traverse_iter(
             &source,
@@ -3145,7 +3144,10 @@ pub fn collect_allelic_counts_spark(parser: &Parser) -> Outcome {
     // A locus at a time over the shards, as `PileupSpark` does: with `--shuffle`, no read, a read
     // longer than a shard, a sample refusal, a base the window cannot give, or any other refusal,
     // the whole-list path below answers.
-    if !flag(parser, "shuffle") && gatk_tools::locus_walker::streams(&options) {
+    if !flag(parser, "shuffle")
+        && gatk_tools::locus_walker::streams(&options)
+        && !source.traverses_unmapped()
+    {
         use gatk_tools::collect_allelic_counts as allelic;
         let reads = gatk_tools::read_walker::traverse_iter(
             &source,
@@ -6256,8 +6258,9 @@ pub fn apply_bqsr_spark(parser: &Parser) -> Outcome {
     // The report is opened in `runTool`, after the reads are defined and before any is read.
     let recal = argument(parser, "bqsr-recal-file").unwrap_or_default();
     // `BucketUtils.openFile` wraps the `FileNotFoundException`'s own message, not htsjdk's.
-    let recal_text = std::fs::read_to_string(&recal)
+    std::fs::File::open(&recal)
         .map_err(|error| Thrown::user(format!("{recal} ({})", java_io_reason(&error))))?;
+    let recal_text = read_recalibration_table(&recal)?;
     let recalibrated = recalibrated(
         &header,
         &recal_text,

@@ -921,16 +921,17 @@ jobs:
           sudo rm -rf /usr/local/lib/android
           df -h /
 
-      - name: nasm, R and the packages the rewritten scripts load
+      - name: nasm, R and the two packages the rewritten scripts load
         # The distribution's packages, so that the job does not depend on CRAN and does not spend
-        # its time compiling them. The scripts' own bootstrap would otherwise install them; what it
-        # does when it cannot is checked by the test below. The refresh may fail for the reason the
-        # `test` job gives, and the install is the gate.
+        # its time compiling them. ggplot2 and cowplot are all the scripts load; installing nothing
+        # else here is what proves it. What the bootstrap does when one is missing is checked by the
+        # test below. The refresh may fail for the reason the `test` job gives, and the install is
+        # the gate.
         run: |
           sudo apt-get update -qq || echo "apt refresh incomplete; the install below is the gate"
-          sudo apt-get install -o Acquire::Retries=5 -y -qq --no-install-recommends nasm r-base-core r-cran-optparse \
-            r-cran-data.table r-cran-ggplot2 r-cran-cowplot r-cran-dplyr
-          Rscript -e 'for (p in c("optparse", "data.table", "ggplot2", "cowplot", "dplyr")) cat(p, as.character(packageVersion(p)), "\n"); cat(R.version.string, capabilities("cairo"), "\n")'
+          sudo apt-get install -o Acquire::Retries=5 -y -qq --no-install-recommends nasm r-base-core \
+            r-cran-ggplot2 r-cran-cowplot
+          Rscript -e 'for (p in c("ggplot2", "cowplot")) cat(p, as.character(packageVersion(p)), "\n"); cat(R.version.string, capabilities("cairo"), "\n")'
 
       - uses: dtolnay/rust-toolchain@master
         with:

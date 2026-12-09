@@ -26,7 +26,7 @@
 //!
 //! # What it needs
 //!
-//! An `Rscript` with `optparse`, `data.table`, `ggplot2`, `cowplot` and `dplyr`, which the `test`
+//! An `Rscript` with `ggplot2` and `cowplot`, the only packages the scripts load, which the `test`
 //! job does not install, so a machine without one prints that and passes; `GATK_RS_REQUIRE_R` makes
 //! that a failure, and the `oracle-with-r` job sets it. The reference is the frozen golden, or
 //! `GATK_RS_R_PLOTS_DUMP`, the path of a dump just regenerated, which is how that job compares
@@ -461,29 +461,116 @@ fn replay(text: &str, root: &Path, failures: &mut Vec<String>) {
     }
 }
 
-/// A package that cannot be had is named on stderr and the run ends with status 1, since the
-/// status is the only channel the Java side reads.
-fn bootstrap_refusal(root: &Path, failures: &mut Vec<String>) {
-    let library = root.join("r-plots-dump/created-on-demand/library");
+/// A missing package is named on stderr with the line that installs it, nothing is installed, and
+/// the run ends with the status the port reads as "R cannot draw here", 64, apart from the 1 of
+/// any other R error.
+fn bootstrap_refusal(failures: &mut Vec<String>) {
     let ran = Command::new("Rscript")
         .arg("-e")
         .arg(format!(
-            "source('{}');EnsurePackages('{NO_SUCH_PACKAGE}')",
+            "source('{}');RequirePackages(c('ggplot2', '{NO_SUCH_PACKAGE}'))",
             r_source("RPlotBootstrap.R")
         ))
-        .env("GATK_R_REPOSITORY", "file:///nothing/here")
-        .env("GATK_R_LIBRARY", &library)
+        // The opt-out: with the install allowed, the bootstrap would try the network first.
+        .env("GATK_RS_NO_R_INSTALL", "1")
         .output()
         .expect("Rscript");
     let stderr = String::from_utf8_lossy(&ran.stderr);
-    if ran.status.code() != Some(1) || !stderr.contains(NO_SUCH_PACKAGE) {
+    if ran.status.code() != Some(64)
+        || !stderr.contains(&format!("The R package {NO_SUCH_PACKAGE} is not installed"))
+        || !stderr.contains(&format!("install.packages(c(\"{NO_SUCH_PACKAGE}\"))"))
+    {
         failures.push(format!(
             "the bootstrap: status {:?}, stderr {stderr}",
             ran.status.code()
         ));
     }
-    if !library.is_dir() {
-        failures.push("the bootstrap: the user library was not created".to_string());
+}
+
+/// The bootstrap's install decision, with stand-ins for "is it installed" and "install it": present,
+/// missing and installed, missing with the opt-out, and an install that fails. No network.
+const INSTALL_DECISION: &str = r#"
+yes = function(p) TRUE; no = function(p) FALSE; never = function(p) stop("installed")
+stopifnot(identical(MissingPackages(c("a", "b"), present=yes, install=never, allowed=TRUE), character(0)))
+stopifnot(identical(MissingPackages(c("a", "b"), present=no, install=yes, allowed=TRUE), character(0)))
+stopifnot(identical(MissingPackages(c("a", "b"), present=function(p) p == "a", install=never, allowed=FALSE), "b"))
+stopifnot(identical(MissingPackages(c("a", "b"), present=no, install=function(p) p == "a", allowed=TRUE), "b"))
+Sys.setenv(GATK_RS_NO_R_INSTALL="1"); stopifnot(!RInstallAllowed())
+Sys.setenv(GATK_RS_NO_R_INSTALL="0"); stopifnot(RInstallAllowed())
+Sys.setenv(GATK_RS_NO_R_INSTALL="", PICARD_RS_NO_R_INSTALL="1"); stopifnot(!RInstallAllowed())
+Sys.setenv(R_LIBS_USER=""); stopifnot(!InstallFromSnapshot("ggplot2"))
+"#;
+
+fn install_decision(failures: &mut Vec<String>) {
+    let ran = Command::new("Rscript")
+        .arg("-e")
+        .arg(format!(
+            "source('{}');{INSTALL_DECISION}",
+            r_source("RPlotBootstrap.R")
+        ))
+        .output()
+        .expect("Rscript");
+    if !ran.status.success() {
+        failures.push(format!(
+            "the install decision: {}",
+            String::from_utf8_lossy(&ran.stderr)
+        ));
+    }
+}
+
+/// With no `Rscript`, AlleleFrequencyQC still writes its metrics, warns and skips its plots, since
+/// the metrics are its output; PlotDenoisedCopyRatios, whose output is the plot, refuses as the
+/// reference does and adds what to install. Run after `replay`, whose fixtures and runs it reuses.
+fn without_r(text: &str, root: &Path, failures: &mut Vec<String>) {
+    let path = std::env::var_os("PATH");
+    // SAFETY: this file holds one test, so nothing else in the process reads the environment.
+    unsafe { std::env::set_var("PATH", "") };
+    let argv = |label: &str| -> Vec<String> {
+        unescape(rows(text, "argv", label)[0])
+            .replace(&format!("out/{label}/"), &format!("out/{label}-without-r/"))
+            .split('\t')
+            .map(str::to_string)
+            .collect()
+    };
+    let out = root.join("r-plots-dump/out/qc-without-r");
+    std::fs::create_dir_all(&out).expect("an output directory");
+    let ran = gatk_cli::run(&argv("qc"));
+    let metrics =
+        |dir: &str| std::fs::read(root.join(format!("r-plots-dump/out/{dir}/qc.metrics")));
+    let images = files_under(&out)
+        .into_iter()
+        .filter(|name| name.ends_with(".png"))
+        .count();
+    if ran.status != 0
+        || !ran
+            .stderr
+            .contains("WARN  RScriptExecutor - Unable to execute Rscript command")
+        || !ran
+            .stderr
+            .contains("install.packages(c(\"ggplot2\", \"cowplot\"))")
+        || metrics("qc").ok() != metrics("qc-without-r").ok()
+        || images != 0
+    {
+        failures.push(format!(
+            "qc without R: status {}, {images} images, stderr {}",
+            ran.status, ran.stderr
+        ));
+    }
+    let ran = gatk_cli::run(&argv("denoised-default"));
+    if ran.status != 2
+        || !ran.stderr.contains("Unable to execute Rscript command")
+        || !ran
+            .stderr
+            .contains("install.packages(c(\"ggplot2\", \"cowplot\"))")
+    {
+        failures.push(format!(
+            "denoised without R: status {}, stderr {}",
+            ran.status, ran.stderr
+        ));
+    }
+    if let Some(path) = path {
+        // SAFETY: as above.
+        unsafe { std::env::set_var("PATH", path) };
     }
 }
 
@@ -519,7 +606,9 @@ fn the_plots_around_their_images_are_the_references() {
 
     let mut failures = Vec::new();
     replay(&text, &root, &mut failures);
-    bootstrap_refusal(&root, &mut failures);
+    without_r(&text, &root, &mut failures);
+    bootstrap_refusal(&mut failures);
+    install_decision(&mut failures);
     std::env::set_current_dir(manifest_path(".")).expect("the crate");
     let _ = std::fs::remove_dir_all(&root);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
