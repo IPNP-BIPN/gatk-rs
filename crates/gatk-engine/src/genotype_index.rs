@@ -238,7 +238,8 @@ pub fn genotypes_in_canonical_order(ploidy: usize, allele_count: usize) -> Vec<V
 ///
 /// How and why: the list depends on the two numbers alone, and a joint-calling run asks for the
 /// same few shapes at every site, so it is built the first time and handed out again after. The
-/// reference keeps the same kind of cache, `GenotypeLikelihoodCalculators`' per-ploidy tables.
+/// reference keeps a cache of the same kind, `GenotypesCache`'s per-ploidy lists of
+/// `GenotypeAlleleCounts` (up to `MAX_CACHE_SIZE` of them each).
 /// `Rc<[...]>` is a shared, read-only list counted by reference: a copy of the handle is a
 /// counter increment, not a copy of the genotypes. The cap keeps a pathological shape (many alt
 /// alleles at a high ploidy) from staying in memory for the rest of the run.

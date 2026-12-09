@@ -14,6 +14,7 @@
 //! `org.broadinstitute.hellbender.tools.CountReads`.
 
 use gatk_barclay::{Parser, Value};
+use gatk_engine::bgzf::WriterExt as _;
 use gatk_engine::interval::MergingRule;
 use gatk_engine::interval_arguments::{SetRule, TraversalParameters};
 use gatk_engine::reads::ReadsDataSource;
@@ -20819,7 +20820,7 @@ pub(crate) struct VariantStreamWriter {
 
 enum VariantSink {
     Plain(std::io::BufWriter<std::fs::File>),
-    Bgzf(Box<htsjdk_bgzf::BgzfWriter<std::io::BufWriter<std::fs::File>>>),
+    Bgzf(Box<gatk_engine::bgzf::Writer<std::io::BufWriter<std::fs::File>>>),
     /// `--max-variants-per-shard`, which splits the whole text after the fact.
     Text(String),
 }
@@ -20903,14 +20904,12 @@ impl VariantStreamWriter {
             })?;
             let file = std::io::BufWriter::new(file);
             if output.ends_with(".gz") || output.ends_with(".bgz") {
-                let (level, deflater) = output_compression(parser);
-                let mut writer = htsjdk_bgzf::BgzfWriter::with_deflater(file, level, deflater);
+                let (level, _) = output_compression(parser);
+                let writer = gatk_engine::bgzf::writer(file, level);
                 if create_index
                     && index_feature_file::codec_for(output)
                         == Some(gatk_tools::feature_codec::Codec::Vcf)
                 {
-                    // A pointer per record drains the deflate queue, so the queue would only cost.
-                    writer = writer.parallel(false);
                     tabix = Some(TabixStream {
                         creator: htsjdk_tribble::tabix::TabixIndexCreator::new(
                             htsjdk_tribble::tabix::TabixFormat::VCF,
@@ -21019,7 +21018,7 @@ impl VariantStreamWriter {
                 std::io::Write::flush(&mut writer).map_err(failed)?;
                 end = writer.file_pointer().map_err(failed)? as i64;
                 (*writer)
-                    .into_inner()
+                    .finish()
                     .map_err(failed)?
                     .into_inner()
                     .map_err(|error| failed(error.into_error()))?;
@@ -21041,7 +21040,7 @@ impl VariantStreamWriter {
             let bytes = std::fs::read(output).map_err(failed)?;
             let text = if output.ends_with(".gz") || output.ends_with(".bgz") {
                 String::from_utf8_lossy(
-                    &htsjdk_bgzf::read::decompress_all(&bytes)
+                    &gatk_engine::bgzf::decompress_all(&bytes)
                         .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?,
                 )
                 .into_owned()

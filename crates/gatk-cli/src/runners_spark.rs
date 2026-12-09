@@ -17,7 +17,6 @@
 //! * one input only, for the tools that do not merge, and `--read-index` names nothing: Disq finds
 //!   the index beside the BAM itself.
 use super::*;
-use gatk_engine::bgzf::WriterExt as _;
 use gatk_tools::{sv_breakpoints, sv_evidence};
 
 /// [`reference_dictionary`] for a Spark tool, whose `ReferenceFileSparkSource` refuses a missing

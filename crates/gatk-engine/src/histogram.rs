@@ -594,8 +594,8 @@ mod tests {
             values.push(k as f64 * 0.01);
             values.push(k as f64 * 0.05);
         }
-        // A fixed linear congruential generator (Knuth's MMIX constants), so the run is the same on
-        // every machine; `wrapping_mul` and `wrapping_add` overflow as Java's `long` does instead
+        // A fixed linear congruential generator (Knuth's MMIX multiplier, increment 1), so the run
+        // is the same on every machine; `wrapping_mul` and `wrapping_add` overflow as Java's `long` does instead
         // of stopping the program.
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
         for _ in 0..200_000 {
