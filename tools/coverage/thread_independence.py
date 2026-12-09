@@ -11,6 +11,13 @@ run a sample, so that a thread added later cannot arrive unobserved.
 
     python3 tools/coverage/thread_independence.py --port target/release/gatk-rs
     python3 tools/coverage/thread_independence.py --port target/release/gatk-rs --host --fixtures DIR
+    python3 tools/coverage/thread_independence.py --port target/release/gatk-rs --window DATA
+
+`--window DATA` is the other gate, for the tools that call regions on threads
+(docs/hc-m2-threads.md): HaplotypeCaller, VCF and GVCF, and Mutect2 on NA12878 chr20:10-14 Mb
+(`tools/validation/fetch-data.sh` fills DATA), at 1, 2 and 4 threads and every core, every output
+file compared byte for byte, then once more at every core with `GATK_RS_REGION_CHECK=1`, under
+which each region a worker called is called again and must agree.
 
 By default both runs are in the container, at the array's paths, with the binary CI builds. `--host`
 runs the binary here with `/work` rewritten, for a laptop; a row that needs ISA-L refuses on both
@@ -130,6 +137,66 @@ def on_host(binary, tool, cli, threads, work, fixtures):
     return result.returncode, result.stdout.replace(str(root), "/work"), tree(root / "out")
 
 
+# The window's runs: each tool and its arguments beside the reference, the BAM and the region.
+WINDOW_RUNS = {
+    "HaplotypeCaller": ("HaplotypeCaller", ["-O", "out.vcf.gz"]),
+    "HaplotypeCaller GVCF": ("HaplotypeCaller", ["-ERC", "GVCF", "-O", "out.g.vcf.gz"]),
+    "Mutect2": ("Mutect2", ["-O", "out.vcf.gz"]),
+}
+WINDOW_REGION = "chr20:10000001-14000000"
+
+
+def window_run(binary, data, tool, extra, threads, out, check=False):
+    """One run of the window in a fresh `out`: its exit code and every file it wrote."""
+    shutil.rmtree(out, ignore_errors=True)
+    out.mkdir(parents=True)
+    env = {**os.environ, "RAYON_NUM_THREADS": str(threads)}
+    if check:
+        env["GATK_RS_REGION_CHECK"] = "1"
+    result = subprocess.run(
+        [
+            str(binary), tool, "-R", str(data / "chr20.fasta"), "-I", str(data / "NA12878.bam"),
+            "-L", WINDOW_REGION, "--add-output-vcf-command-line", "false", *extra,
+        ],
+        capture_output=True,
+        text=True,
+        cwd=out,
+        env=env,
+    )
+    if result.returncode != 0:
+        print(result.stderr[-3000:], file=sys.stderr)
+    checked = [line for line in result.stderr.splitlines() if line.startswith("region check:")]
+    return result.returncode, tree(out), checked
+
+
+def window(binary, data, counts):
+    """The window's runs at each thread count, against one thread. Returns the differing runs."""
+    differing = []
+    with tempfile.TemporaryDirectory() as scratch:
+        out = Path(scratch) / "out"
+        for name, (tool, extra) in WINDOW_RUNS.items():
+            one = window_run(binary, data, tool, extra, 1, out)[:2]
+            if one[0] != 0:
+                differing.append((name, 1, "failed at one thread"))
+                continue
+            for threads in counts[1:]:
+                many = window_run(binary, data, tool, extra, threads, out)[:2]
+                same = many == one
+                print(f"{name}: {threads} threads {'equal' if same else 'DIFFERENT'}", flush=True)
+                if not same:
+                    names = set(one[1]) | set(many[1])
+                    changed = sorted(f for f in names if one[1].get(f) != many[1].get(f))
+                    differing.append((name, threads, many[0], changed))
+            exit_code, files, checked = window_run(
+                binary, data, tool, extra, counts[-1], out, check=True
+            )
+            for line in checked:
+                print(f"{name}: {line}", flush=True)
+            if exit_code != 0 or files != one[1]:
+                differing.append((name, f"{counts[-1]} checked", exit_code))
+    return differing
+
+
 def main(argv):
     """Run each Spark tool's rows at one thread and at `--threads`, and report any difference.
 
@@ -143,8 +210,16 @@ def main(argv):
     parser.add_argument("--fixtures", help="a corpus already built; else one is built here")
     parser.add_argument("--host", action="store_true")
     parser.add_argument("--tool", action="append", help="only these tools")
+    parser.add_argument("--window", help="DATA: run the region-threads gate on the chr20 window")
     options = parser.parse_args(argv)
     binary = Path(options.port).resolve()
+    if options.window:
+        cores = os.cpu_count() or 1
+        counts = sorted({1, 2, 4, cores})
+        differing = window(binary, Path(options.window).resolve(), counts)
+        for run in differing:
+            print("DIFFERS", *run)
+        return 1 if differing else 0
     run = on_host if options.host else in_container
 
     differing = []

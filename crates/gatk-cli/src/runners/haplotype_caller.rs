@@ -1447,7 +1447,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         expressions: Vec::new(),
         allele_concordance: false,
         // The annotations' own arguments, which the plugin descriptor hands to their instances.
-        pseudo_depth: std::cell::RefCell::new(
+        pseudo_depth: std::sync::Mutex::new(
             gatk_annotation::allele_pseudo_depth::AllelePseudoDepth::new(
                 double_or(parser, "dirichlet-prior-pseudo-count", 1.0),
                 flag(parser, "dirichlet-keep-prior-in-count"),

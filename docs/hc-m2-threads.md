@@ -1,0 +1,70 @@
+# HaplotypeCaller and Mutect2 on several threads
+
+HaplotypeCaller and Mutect2 call their active regions on several threads, and their output is the
+same bytes as a one-thread run. This page lists what a region shares with the regions around it,
+and how each item stays deterministic.
+
+## The phases
+
+1. **Sequential: the traversal.** Reading, downsampling, the activity profile and cutting the
+   regions (`traverse_with_pileups`). Every downsampler draw from the run's `java.util.Random` is
+   taken here, in the order it was taken before. Filling each region with its reads stays on the
+   calling thread too: the filler is an `Rc` iterator.
+2. **Parallel: one region per task.** Assembly, PairHMM likelihoods, genotyping and annotation
+   (`hc_region::call_region`, `mutect2::call_region`). The calling thread hands out filled regions
+   and at most `2 × threads` are out and not yet taken back (`region_pool::ordered`).
+3. **Sequential: commit in region order.** Each result is taken in the order of the regions. The
+   VCF writer, gVCF reference-block merging (`gvcf_blocks`) and everything else after
+   `call_variants` returns are unchanged.
+
+## What reaches past a region, and how it stays deterministic
+
+| Item | Where | Handling |
+| --- | --- | --- |
+| The run's `java.util.Random`, downsampler draws | `traverse_with_pileups` | Sequential phase. Unchanged. |
+| The run's `java.util.Random`, `QualByDepth`'s `fixTooHighQD` Gaussian (QD over 35) and `AS_QualByDepth` | annotation, per call | **Speculate.** A worker calls the region with a generator that is not the run's. If the generator moved, the region is called again at commit with the run's generator, in region order. If it did not move, nothing drew, and the result stands. |
+| `upstreamDeletionsLoc`, which decides whether a spanning-deletion allele `*` is kept | `GenotypingEngine`, one per ploidy | **Speculate.** A worker uses a copy with an empty list that logs each `recordDeletions` and flags any `isVcCoveredByDeletion` query. If nothing queried the list, the result stands and the log is replayed into the run's engine at commit. Otherwise the region is called again at commit. Each `--ploidy-regions` engine keeps its own list, as before. |
+| Contamination downsampling (`Utils.getRandomDataGenerator()`, one Well19937c) | per event, while genotyping | **One thread.** It draws on every region and the draws change the reads genotyped. |
+| `AllelePseudoDepth`'s memo of prior pseudo-counts | annotation | **One thread** when the annotation is asked for. GATK's memo aliasing zeroes it from the first site with no evidence (see `allele_pseudo_depth.rs`), so later sites depend on earlier ones. |
+| Side outputs written as regions go: `--bam-output`, `--alm-path`, `--debug-assembly-region-state`, `--debug-assembly-variants-out`, `--pair-hmm-results-file`, `--pdhmm-results-file`, `--haplotype-debug-histogram-output`, ramps | `RefCell`s | **One thread.** |
+| Debug prints: `--debug-genotyper-output` and pileup detection's `debug_stdout` | `thread_local!` buffers | **One thread.** A worker's lines would land in its own thread's buffer and be lost. |
+| Permutect datasets (`--permutect-*-dataset`) | Mutect2, appended per call | **One thread.** |
+| `--assembly-region-out` rows, pileup-detection mismatch tags, `--sample-name` read filtering | before a region is called | Sequential phase, as before. |
+| Mutect2's callable-site count, F1R2 counts, pileup quality buffers | `isActive` | Sequential phase, as before. |
+| PairHMM row scratch, fgkl Smith-Waterman scratch | `thread_local!` | Per thread, and reset per call. Order-independent. |
+| fgkl PairHMM kernel choice, GKL variant, BAQ and recalibration tables | `LazyLock` / `OnceLock` | Read-only after first use. |
+| `ReadThreadingAssembler`'s debug histograms | `Arc<Mutex<…>>` (was `RefCell`) | Only with the histogram output, which keeps to one thread. |
+
+No item needed a change of output. A region whose result could depend on a neighbour is called
+again where the one-thread run would have called it, from the same state.
+
+**How often a region is called again** is printed under `GATK_RS_REGION_CHECK` (see below). See
+the measurements section for the rates on the chr20 window.
+
+## Threads
+
+- **The knob is `RAYON_NUM_THREADS`**, the variable that already sizes bwa-mem4's pool
+  (`docs/spark-parallel.md`). Without it, the tools use every core. One thread runs the same loop
+  as before this change.
+- **`--native-pair-hmm-threads`** is GATK's thread count for the native (GKL, OpenMP) PairHMM
+  inside one region, 4 by default. The port has no OpenMP kernel, so it still changes nothing, as
+  before.
+- **GATK's own HaplotypeCaller and Mutect2** call regions on one thread. GATK parallelises them only
+  as `HaplotypeCallerSpark`, over shards, or by scattering intervals.
+- **Default: every core.** The output does not depend on the thread count (the gate below), so
+  nothing is gained by defaulting to one.
+
+## Memory
+
+At most `2 × threads` regions are out at once: being called, or called and waiting for an earlier
+one. Each holds its reads and one copy of them (kept for a call again). The traversal's memory does
+not change with the thread count. See the measurements for peak RSS.
+
+## The gate
+
+`tools/coverage/thread_independence.py --window DATA` runs HaplotypeCaller (VCF and `-ERC GVCF`) and
+Mutect2 on NA12878 chr20:10-14 Mb (`tools/validation/fetch-data.sh`). It runs each at 1, 2 and 4
+threads and at every core, and compares every output file byte for byte. The runs pass
+`--add-output-vcf-command-line false`, so no command-line header line differs. It then runs once
+more at every core with `GATK_RS_REGION_CHECK=1`: each region a worker called is called again on the
+calling thread and must agree. The `hc-m2-threads` CI job runs it.

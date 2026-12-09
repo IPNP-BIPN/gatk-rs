@@ -146,7 +146,7 @@ pub struct Mutect2Arguments {
     pub f1r2: Option<crate::collect_f1r2_counts::Args>,
     /// `--permutect-training-dataset` and `--permutect-test-dataset`: the engines each annotated
     /// call feeds, whose text the caller writes once the run ends, a failed one too.
-    pub permutect: Option<std::cell::RefCell<crate::permutect_dataset::Datasets>>,
+    pub permutect: Option<std::sync::Arc<std::sync::Mutex<crate::permutect_dataset::Datasets>>>,
     pub informative_read_overlap_margin: i32,
     pub max_mnp_distance: i32,
     pub phred_scaled_global_read_mismapping_rate: f64,
@@ -287,6 +287,19 @@ fn call_variants_with(
         crate::collect_f1r2_counts::Collector::new(args, &tumor)
     });
     let mut calls = Vec::new();
+    // Contamination is HaplotypeCaller's; what reaches past a region here is a side output, a
+    // debug print or Permutect's datasets, which keep the run to one thread.
+    let threads = if bamout.is_some()
+        || assembly_variants.is_some()
+        || arguments.permutect.is_some()
+        || arguments.pileup_detection.debug_stdout
+        || arguments.likelihoods.results_file.is_some()
+        || crate::variant_annotator_engine::keeps_one_thread(annotator)
+    {
+        1
+    } else {
+        crate::region_pool::threads()
+    };
     // `MutectDownsampler` starts over at a new contig or a stride past the first read.
     let new_batch = |first: &BamRecord, _: &BamRecord, next: &BamRecord| {
         next.reference_index != first.reference_index
@@ -395,40 +408,98 @@ fn call_variants_with(
 
         let trimmer = AssemblyRegionTrimmer::new(arguments.trimmer.clone(), bases.len() as i32)
             .map_err(|e| failure("IllegalArgumentException", format!("{e:?}")))?;
-        let context = RegionContext {
+        let (samples, bases, assembler, trimmer) = (&samples, &bases, &assembler, &trimmer);
+        let (likelihood_engine, loci) = (&likelihood_engine, loci.as_slice());
+        // Without the side outputs, which only a one-thread run writes (docs/hc-m2-threads.md).
+        let context_without_outputs = move || RegionContext {
             header,
-            samples: &samples,
-            contig_bases: &bases,
+            samples,
+            contig_bases: bases,
             arguments,
-            assembler: &assembler,
-            trimmer: &trimmer,
-            likelihood_engine: &likelihood_engine,
+            assembler,
+            trimmer,
+            likelihood_engine,
             annotator,
-            pileup_loci: &loci,
+            pileup_loci: loci,
+            bamout: None,
+            assembly_variants: None,
+        };
+        let context = RegionContext {
             bamout,
             assembly_variants,
+            ..context_without_outputs()
         };
-        for traversed in regions.into_iter().flatten() {
+        // What the traversal hands a region before it is called, in region order. A failure
+        // here returns no calls, one while calling the calls before it.
+        let prepared = regions.into_iter().flatten().map(|traversed| {
             let mut traversed =
                 traversed.map_err(|error| failure(error.class(), error.message()))?;
             if detection.use_pileup_detection {
                 crate::pileup_based_alleles::tag_mismatch_percentage(
                     &mut traversed.region,
                     &seen,
-                    &bases,
+                    bases,
                 );
             }
             if let Some(out) = region_out {
                 out.borrow_mut()
                     .push_str(&crate::hc_region::assembly_region_rows(&traversed.region));
             }
-            match call_region(traversed.region, &context, random) {
-                Ok(region_calls) => calls.extend(region_calls),
-                Err(mut error) => {
-                    error.calls_before = calls;
-                    return Err(error);
-                }
+            Ok(traversed.region)
+        });
+        let prepared = prepared.map(|region| region.map_err(|error| (error, false)));
+        let outcome = if threads > 1 {
+            // Each region is called on a worker with a generator that is not the run's, and
+            // taken in region order if it drew nothing; otherwise it is called again here.
+            let unused = JavaRandom::new(0);
+            let checking = crate::region_pool::checking();
+            let (mut regions_called, mut regions_called_again) = (0usize, 0usize);
+            let outcome = crate::region_pool::ordered(
+                threads,
+                prepared,
+                |region: AssemblyRegion| {
+                    let kept = region.clone();
+                    let mut random = unused.clone();
+                    let called = call_region(region, &context_without_outputs(), &mut random);
+                    (kept, called, random == unused)
+                },
+                |(region, called, independent)| {
+                    regions_called += 1;
+                    let called = if independent && !checking {
+                        called
+                    } else {
+                        regions_called_again += usize::from(!independent);
+                        let again = call_region(region, &context, random);
+                        crate::region_pool::check(&called, &again, independent);
+                        again
+                    };
+                    calls.extend(called.map_err(|error| (error, true))?);
+                    Ok(())
+                },
+            );
+            if checking {
+                eprintln!(
+                    "region check: {contig}: {regions_called} regions on {threads} threads, \
+                     {regions_called_again} called again"
+                );
             }
+            outcome
+        } else {
+            prepared
+                .map(|region| {
+                    let called = call_region(region?, &context, random);
+                    calls.extend(called.map_err(|error| (error, true))?);
+                    Ok(())
+                })
+                .collect()
+        };
+        match outcome {
+            Err((mut error, true)) => {
+                error.calls_before = calls;
+                return Err(error);
+            }
+            Err((error, false)) => return Err(error),
+            Ok(()) => {}
         }
     }
     Ok(Mutect2Output {
@@ -602,11 +673,13 @@ fn is_active(
         return Ok(0.0);
     }
     // A training dataset wants every candidate, germline and panel sites included.
-    if arguments
-        .permutect
-        .as_ref()
-        .is_some_and(|p| p.borrow().engines.iter().any(|e| e.training))
-    {
+    if arguments.permutect.as_ref().is_some_and(|p| {
+        p.lock()
+            .expect("the Permutect datasets")
+            .engines
+            .iter()
+            .any(|e| e.training)
+    }) {
         return Ok(1.0);
     }
     if !arguments.normal_samples.is_empty() && !arguments.genotype_germline_sites {
@@ -1602,7 +1675,8 @@ fn call_mutations(
                 .unwrap_or(0);
             let haplotype_refs: Vec<&Haplotype> = haplotypes.iter().collect();
             permutect
-                .borrow_mut()
+                .lock()
+                .expect("the Permutect datasets")
                 .add_data(
                     reference_window,
                     &annotated,

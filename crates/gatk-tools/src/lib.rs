@@ -200,6 +200,7 @@ pub mod reference_block_concordance;
 pub mod reference_confidence_merger;
 pub mod reference_confidence_model;
 pub mod reference_walker;
+pub mod region_pool;
 pub mod remove_nearby_indels;
 pub mod rename_sample_in_vcf;
 pub mod revert_base_quality_scores;

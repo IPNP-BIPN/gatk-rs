@@ -670,7 +670,7 @@ pub fn mutect2(parser: &Parser) -> Outcome {
         },
         genotype_pon_sites: flag(parser, "genotype-pon-sites"),
         permutect: permutect_datasets(parser, &header, &normal_samples)?
-            .map(std::cell::RefCell::new),
+            .map(|datasets| std::sync::Arc::new(std::sync::Mutex::new(datasets))),
         f1r2: argument(parser, "f1r2-tar-gz").map(|_| gatk_tools::collect_f1r2_counts::Args {
             min_median_map_qual: number_or(parser, "f1r2-median-mq", 50),
             min_base_quality: number_or(parser, "f1r2-min-bq", 20),
@@ -712,7 +712,7 @@ pub fn mutect2(parser: &Parser) -> Outcome {
         expressions: Vec::new(),
         allele_concordance: false,
         // The annotations' own arguments, which the plugin descriptor hands to their instances.
-        pseudo_depth: std::cell::RefCell::new(
+        pseudo_depth: std::sync::Mutex::new(
             gatk_annotation::allele_pseudo_depth::AllelePseudoDepth::new(
                 double_or(parser, "dirichlet-prior-pseudo-count", 1.0),
                 flag(parser, "dirichlet-keep-prior-in-count"),
@@ -944,7 +944,7 @@ pub fn mutect2(parser: &Parser) -> Outcome {
     // `SomaticGenotypingEngine.close`, a failed run's too: each dataset as far as it got, and the
     // contig and read group tables beside it.
     if let Some(permutect) = &arguments.permutect {
-        let permutect = permutect.borrow();
+        let permutect = permutect.lock().expect("the Permutect datasets");
         let paths = [
             argument(parser, "permutect-training-dataset"),
             argument(parser, "permutect-test-dataset"),
