@@ -147,7 +147,10 @@ fn the_device_fuses_and_adds_as_the_host_does() {
                     x + y
                 }
                 .to_bits();
-                if host != device[i] {
+                // A NaN's sign and payload are the platform's (x86 answers 0xffc00000, the kernels
+                // 0x7fc00000) and print as `NaN` either way: any NaN matches any NaN.
+                let both_nan = f32::from_bits(host).is_nan() && f32::from_bits(device[i]).is_nan();
+                if host != device[i] && !both_nan {
                     if wrong < 10 {
                         eprintln!(
                             "{name}({:08x}, {:08x}, {:08x}): host {host:08x}, {path} {:08x}",
