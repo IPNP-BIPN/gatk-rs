@@ -602,6 +602,14 @@ fn every_run_matches_the_golden_in_the_dumps_order() {
                 arg.to_string()
             }
         }));
+        // These files print raw read likelihoods, which the default kernel (fgkl, double) gives a
+        // few last digits apart: they are compared on the oracle's kernel (PR #1734).
+        if extra
+            .iter()
+            .any(|arg| [alm, genotyper, hmm_results].contains(arg))
+        {
+            args.extend(["--pair-hmm-implementation".into(), "LOGLESS_CACHING".into()]);
+        }
         let outcome = gatk_cli::run(&args);
         compare_dot_files(&text, case, &dir);
         let refusal = text

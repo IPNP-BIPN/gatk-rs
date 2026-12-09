@@ -126,8 +126,8 @@ pub struct LikelihoodEngineArguments {
     /// `AVX_LOGLESS_CACHING(_OMP)`: GKL's native kernel ([`crate::pairhmm_gkl`]) instead of the
     /// Java one.
     pub native_pair_hmm: Option<crate::pairhmm_gkl::Native>,
-    /// `FASTEST_AVAILABLE` with `GATK_RS_FGKL_PAIRHMM` set: fgkl's kernel
-    /// ([`crate::pairhmm_fgkl`]) instead of the Java one.
+    /// `FASTEST_AVAILABLE`, the reference's default: fgkl's kernel ([`crate::pairhmm_fgkl`])
+    /// instead of the Java-order one.
     pub fgkl_pair_hmm: bool,
 }
 
@@ -356,15 +356,15 @@ impl PairHmmLikelihoodEngine {
                     values[..hmm_reads.len()].copy_from_slice(answers);
                 }
             } else if !self.arguments.fgkl_pair_hmm
-                || !crate::pairhmm_fgkl::kernel().is_some_and(|kernel| {
-                    let views: Vec<&[u8]> = haplotype_bases.iter().map(Vec::as_slice).collect();
-                    crate::pairhmm_fgkl::reads_likelihoods_given_haplotypes_log10(
-                        kernel,
-                        &views,
-                        &hmm_reads,
-                        &mut sample_values,
-                    )
-                })
+                || !crate::pairhmm_fgkl::reads_likelihoods_given_haplotypes_log10(
+                    crate::pairhmm_fgkl::kernel(),
+                    &haplotype_bases
+                        .iter()
+                        .map(Vec::as_slice)
+                        .collect::<Vec<_>>(),
+                    &hmm_reads,
+                    &mut sample_values,
+                )
             {
                 for (a, haplotype) in haplotype_bases.iter().enumerate() {
                     reads_likelihoods_given_haplotype_log10(
