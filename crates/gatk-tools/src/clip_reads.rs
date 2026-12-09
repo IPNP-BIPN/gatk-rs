@@ -672,7 +672,7 @@ pub fn clip_reads(
         options,
         arguments,
         filter,
-        htsjdk_bgzf::DEFAULT_COMPRESSION_LEVEL,
+        gatk_engine::bgzf::HTSJDK_COMPRESSION_LEVEL,
         htsjdk_bgzf::Deflater::Jdk,
     )
 }
@@ -754,6 +754,7 @@ pub fn clip_reads_to(
     filter: &dyn Fn(&BamRecord) -> bool,
     level: u32,
     deflater: htsjdk_bgzf::Deflater,
+    md5: bool,
 ) -> Result<(crate::sam_output::Written, String), crate::sam_output::RewriteError<ClipReadsError>> {
     use crate::sam_output::RewriteError;
     let cycles = arguments.cycles().map_err(RewriteError::Refusal)?;
@@ -801,7 +802,7 @@ pub fn clip_reads_to(
     let header = header_for_sam_writer(source_header, TOOL_NAME, options);
     let index = options.create_output_bam_index;
     let written = if presorted(arguments.clipping_representation) {
-        crate::sam_output::write_bam_file(path, &header, clipped, index, level, deflater)
+        crate::sam_output::write_bam_file(path, &header, clipped, index, level, deflater, md5)
     } else {
         // htsjdk's sorting collection, which is stable: two records that compare equal keep the
         // order they were written in.
@@ -809,7 +810,9 @@ pub fn clip_reads_to(
             Ok(mut records) => {
                 records.sort_by(coordinate::compare);
                 let records = records.into_iter().map(Ok);
-                crate::sam_output::write_bam_file(path, &header, records, index, level, deflater)
+                crate::sam_output::write_bam_file(
+                    path, &header, records, index, level, deflater, md5,
+                )
             }
             Err(error) => Err(error),
         }

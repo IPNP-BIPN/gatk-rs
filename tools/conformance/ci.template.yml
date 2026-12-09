@@ -184,11 +184,12 @@ jobs:
         # Milestone GPU.1 (docs/gpu/eligibility.md). A kernel is a second implementation of a
         # byte-identical path, so it may hold no construct whose answer depends on the device: the
         # guard refuses floating point in an integer kernel, fused and fast-math operations,
-        # width-dependent reductions and atomics, and a host that compiles with fast math on.
+        # width-dependent reductions and atomics, and a host or a build that compiles with fast
+        # math on. That the versioned PTX is what the Rust kernels compile to is the `ptx` job of
+        # gpu-gate.yml, which needs Rust-CUDA's image and so runs only when a kernel changes.
         run: |
           python3 tools/audit/gpu_kernels.py
           python3 tools/audit/gpu_kernels.py --self-test
-          python3 tools/gpu/metal_to_cuda.py --check
 
       - name: A file already explained does not lose its explanations
         # docs/COMMENTING.md. The guard is a ratchet, not a floor for the whole tree: it fails only
@@ -716,8 +717,9 @@ jobs:
     # V.6. The arrays cover pairs of argument values; this measures which of the reference's
     # branches those pairs reach, mutates one argument at a time to reach more, and replays every
     # case it keeps against the port. The number goes to tools/fuzz/measured.json, frozen from this
-    # job's artefacts like every other measurement; a divergence is evidence for a finding, not a
-    # red build, so the job fails only when the harness cannot fuzz anything at all.
+    # job's artefacts like every other measurement. A divergence fails the shard after its findings
+    # are written, as does a shard that cannot fuzz anything at all; the budget is a fixed number
+    # of iterations, and the probes reached are what measured.json reports.
     needs: [changes, oracle-image]
     if: needs.changes.outputs.full == 'true'
     runs-on: ubuntu-latest
@@ -773,13 +775,52 @@ jobs:
           path: tools/fuzz/findings/
           if-no-files-found: ignore
 
+  limit-proofs:
+    name: The known limits, re-proven on native x86-64
+    # Each limit in tools/reports/limits.json that lifts a suite's comparison rule rests on a proof
+    # that the reference does not reproduce itself there. Some of those proofs were measured under
+    # emulation on an arm64 laptop; this re-measures them on the runner: every suite concerned runs
+    # twice, and must differ with the rules off and agree with them on. On main and on demand only.
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    needs: oracle-image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/cache/restore@v6
+        with:
+          path: /tmp/oracle-image.tar
+          key: gatk-rs-oracle-${{ hashFiles('tools/oracle/**') }}
+
+      - name: Load the oracle image
+        run: |
+          if [ -f /tmp/oracle-image.tar ]; then
+            docker load -i /tmp/oracle-image.tar
+          else
+            docker build --platform linux/amd64 -t gatk-rs-oracle:4.7.0.0 tools/oracle
+          fi
+
+      - name: Run each limit's suites twice
+        run: |
+          lscpu | grep -E 'Model name|Architecture'
+          python3 tools/reports/prove_limits.py --out limit-proofs.json
+
+      - name: Publish the proofs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: limit-proofs
+          path: limit-proofs.json
+          if-no-files-found: ignore
+
   nvscorevariants:
     name: NVScoreVariants on real x86-64
     # The one job with broadinstitute/gatk:4.7.0.0, which is a second image next to the pinned oracle
     # because that one has no Python. Everything else about this tool is measured under Rosetta at
     # AVX2, so this is where those measurements get checked: which CPU dispatch the reference took,
     # how far the port's layers are from it there, and whether the printed scores still agree. The
-    # bit-level lines are printed and asserted nowhere. The printed scores are asserted.
+    # inputs, the batch norm and the convolutions under a dispatch measured exact are asserted, the
+    # dense layers on are printed only, and the printed scores are asserted.
     needs: changes
     if: needs.changes.outputs.heavy == 'true' && (github.event.pull_request.stack == null || github.event.pull_request.stack.position == github.event.pull_request.stack.size)
     runs-on: ubuntu-latest
@@ -802,8 +843,10 @@ jobs:
           run python3 /harness/extract_weights.py /nv
           run python3 /harness/make_fixture.py /nv/fixture
           run python3 /harness/NVScoreVariantsDump.py /nv/fixture > /tmp/nv/reference.dump
-          run env OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 ONEDNN_VERBOSE=1 python3 /harness/dump_layers.py reference /nv/fixture/variants.vcf /nv/fixture/reference.fasta - 64 /nv/d1d.bin /nv/d1d.scores | grep -m3 -E "onednn_verbose,(info,cpu,isa|exec,cpu,convolution)" || true
-          run env OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python3 /harness/dump_layers.py read_tensor /nv/fixture/variants.vcf /nv/fixture/reference.fasta /nv/fixture/reads.bam 64 /nv/d2d.bin /nv/d2d.scores
+          # The dispatch oneDNN chose decides the convolutions' order, so the layer test is told it.
+          run env OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 ONEDNN_VERBOSE=1 python3 /harness/dump_layers.py reference /nv/fixture/variants.vcf /nv/fixture/reference.fasta - 64 /nv/d1d.bin /nv/d1d.scores > /tmp/nv/verbose-1d.txt
+          run env OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 ONEDNN_VERBOSE=1 python3 /harness/dump_layers.py read_tensor /nv/fixture/variants.vcf /nv/fixture/reference.fasta /nv/fixture/reads.bam 64 /nv/d2d.bin /nv/d2d.scores > /tmp/nv/verbose-2d.txt
+          for model in 1d 2d; do grep -m3 -E "onednn_verbose,(info,cpu,isa|exec,cpu,convolution)" /tmp/nv/verbose-$model.txt | tee /tmp/nv/dispatch-$model.txt; done
 
       - name: nasm, which `gkl-igzip` needs to build ISA-L's assembly
         run: |
@@ -816,8 +859,8 @@ jobs:
           NVSCORE_LAYERS_1D: reference /tmp/nv/fixture/variants.vcf /tmp/nv/fixture/reference.fasta - 64 /tmp/nv/d1d.bin /tmp/nv
           NVSCORE_LAYERS_2D: read_tensor /tmp/nv/fixture/variants.vcf /tmp/nv/fixture/reference.fasta /tmp/nv/fixture/reads.bam 64 /tmp/nv/d2d.bin /tmp/nv
         run: |
-          NVSCORE_LAYERS="$NVSCORE_LAYERS_1D" cargo test --release -p gatk-tools --test nv_score_variants_layers -- --nocapture
-          NVSCORE_LAYERS="$NVSCORE_LAYERS_2D" cargo test --release -p gatk-tools --test nv_score_variants_layers -- --nocapture
+          NVSCORE_DISPATCH="$(cat /tmp/nv/dispatch-1d.txt)" NVSCORE_LAYERS="$NVSCORE_LAYERS_1D" cargo test --release -p gatk-tools --test nv_score_variants_layers -- --nocapture
+          NVSCORE_DISPATCH="$(cat /tmp/nv/dispatch-2d.txt)" NVSCORE_LAYERS="$NVSCORE_LAYERS_2D" cargo test --release -p gatk-tools --test nv_score_variants_layers -- --nocapture
 
       - name: The printed scores and every VCF against the reference
         env:
@@ -999,6 +1042,14 @@ jobs:
         # What each tool's state rests on, counted from the goldens and measurements committed
         # here, so a freeze that does not regenerate it fails.
         run: python3 tools/reports/generate.py --check
+
+      - name: The covering array's masks are the declared ones
+        # tools/coverage/run_array.py rewrites an output only through a rule it declares, so the
+        # set of masks a tool's 100% is judged against stays closed.
+        run: python3 tools/coverage/check_normalisations.py
+
+      - name: ROADMAP.md's counts are generated, not written
+        run: python3 tools/reports/roadmap_counts.py --check
 
   coverage:
     name: Covering arrays cover what they claim
