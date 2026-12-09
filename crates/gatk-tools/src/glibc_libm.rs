@@ -1,13 +1,15 @@
-//! glibc 2.35's `exp`, `log`, `log1p` and `expm1` as an x86-64 without FMA or AVX2 runs them: the
-//! SSE2 builds that `GLIBC_TUNABLES=glibc.cpu.hwcaps=-AVX2,-FMA,...` leaves the ifunc to pick, which
-//! is what the frozen gCNV reference runs (`docs/gcnv-reproducible-oracle.md`). numpy's float64
-//! `exp`, `log`, `log1p`, `expm1` and pytensor's generated C both call these.
+//! glibc 2.35's `exp`, `log`, `log1p`, `expm1`, `erfc` and `pow` as an x86-64 without FMA or AVX2
+//! runs them: the SSE2 builds that `GLIBC_TUNABLES=glibc.cpu.hwcaps=-AVX2,-FMA,...` leaves the
+//! ifunc to pick, which is what the frozen gCNV reference runs
+//! (`docs/gcnv-reproducible-oracle.md`). numpy's float64 `exp`, `log`, `log1p`, `expm1`, its scalar
+//! `**` and pytensor's generated C call these.
 //!
-//! `exp` and `log` are ARM's optimized-routines (MIT) as glibc compiles them without
-//! `__FP_FAST_FMA`; `log1p` and `expm1` are fdlibm's, which have no ifunc variant. None is
+//! `exp`, `log` and `pow` are ARM's optimized-routines (MIT) as glibc compiles them without
+//! `__FP_FAST_FMA`; `log1p`, `expm1` and `erfc` are fdlibm's, which have no ifunc variant. None is
 //! correctly rounded, so each is the algorithm, operation for operation, with the tables glibc
-//! carries. Checked against numpy in the image on 1.2 million points each
-//! (`tools/python-tools/probe_gcnv_libm.py`).
+//! carries. Checked against numpy in the image on 1.2 million points each for the first four
+//! (`tools/python-tools/probe_gcnv_libm.py`), `pow` on 309,669 cases and `erfc` (a transcription
+//! of this code) on 600,000; the tests keep vectors of the last two.
 
 // fdlibm's constants as glibc's source spells them.
 #![allow(clippy::excessive_precision)]

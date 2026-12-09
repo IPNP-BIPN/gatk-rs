@@ -72,7 +72,7 @@ temperature.
     line: GATK's defaults but the iteration counts, so the tracker never reaches its window);
   * the 162 files of `gcnv_ploidy_paths.txt` (`ploidy_paths.sh`: a window of 20 so that the tracker
     stops ADVI, a deviation of 0.5 and of 1, case mode on the first run's model, a fixture of 24
-    contigs, and GATK's defaults throughout, where the window of 5000 decides).
+    contigs, and GATK's defaults throughout).
 * `crates/gatk-tools/tests/gcnv_ploidy_trace.rs` replays a cohort trace of the reference
   (`GCNV_PLOIDY_TRACE=<ploidy_trace.sh or ploidy_paths.sh output>/trace`) call by call: every
   step's loss, `mu` and `rho`, every draw, every caller update. It is a debugging aid and skips

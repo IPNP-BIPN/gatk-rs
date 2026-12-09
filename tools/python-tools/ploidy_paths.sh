@@ -4,7 +4,7 @@
 #  a) cohort, --mean-bias-standard-deviation 0.5, a convergence window of 20 (the ELBO tracker stops ADVI);
 #  c) the same with a deviation of 1;  b) case mode (--model) on a's model, two of the samples;
 #  e) c's arguments on a fixture of 24 contigs (wide/, 21 extra autosomes, 20 intervals each);
-#  d) GATK's defaults throughout, untraced (the tracker's window of 5000 decides when ADVI stops).
+#  d) GATK's defaults throughout, untraced.
 # Inside broadinstitute/gatk:4.7.0.0 with tools/python-tools at /harness and the output at /out;
 # each run's trace (PLOIDY_TRACE) is under /out/<run>/trace, its files under /out/<run>/out.
 set -e
