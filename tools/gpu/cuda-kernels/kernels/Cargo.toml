@@ -1,0 +1,14 @@
+[package]
+name = "gatk-cuda-kernels"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+cuda_std = { git = "https://github.com/Rust-GPU/rust-cuda", rev = "3a82c35a7196731fb60eebdac2a40d2b1bf0ba95" }
+# The arithmetic and every kernel's per-thread body: the same source the host tests run.
+gatk-gpu-kernels = { path = "../../../../crates/gatk-gpu-kernels" }
+
+[lib]
+crate-type = ["cdylib", "rlib"]

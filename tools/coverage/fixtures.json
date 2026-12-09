@@ -2578,13 +2578,11 @@
         "that survive rather than the file back again. reads.bam is coordinate-sorted, which this tool",
         "refuses outright, so the argument has a row that traverses and a row that refuses. --read-index is",
         "reads.bai or unset, and never beside qname.bam, which cannot have one. --inverted-read-filter is",
-        "held out, and the first measurement is why: all nineteen rows were REFUSED and not one of them",
-        "reached the reordering. Inverting either filter the corpus offers leaves a query-name group with no",
-        "PRIMARY first-of-pair in it -- FirstOfPairReadFilter keeps the second reads and",
-        "PrimaryLineReadFilter keeps the secondary ones -- and the reference then dereferences null inside",
-        "the guard that exists because read1 may be null. That exception is the tool's behaviour and is",
-        "measured, in the module's own tests and against the golden; what an array of nineteen refusals",
-        "cannot measure is the argument surface it is for."
+        "absent or SecondOfPairReadFilter. Inverting FirstOfPairReadFilter or PrimaryLineReadFilter leaves",
+        "a query-name group with no PRIMARY first-of-pair, and the reference then dereferences null inside",
+        "the guard that exists because read1 may be null; that refusal is measured by the module's own",
+        "tests. Inverting SecondOfPairReadFilter keeps the first reads and the unpaired ones, so every",
+        "group the filter passes has its read1 and the rows reach the reordering."
       ],
       "--input": [
         "/work/fixtures/qname.bam",
@@ -2598,7 +2596,10 @@
         "<unset>",
         "/work/fixtures/reads.bai"
       ],
-      "--inverted-read-filter": []
+      "--inverted-read-filter": [
+        "<unset>",
+        "SecondOfPairReadFilter"
+      ]
     },
     "VariantsToTable": {
       "$why": [
@@ -17434,8 +17435,15 @@
         "<unset>"
       ],
       "$why": [
-        "An unaligned BAM with something for each transformer and a BAM with alignments and NM tags. --filter-bwa-image names a host image that holds nothing of those reads, so every read goes through BWA and the rows that drop some are the suite's. --sharded-output and the outputs' indexes are held out as for the other tools that write one BAM, and --ignore-alignment-contigs would refuse every row it fills over --is-host-aligned, so a suite row carries it.",
-        "STRICT is held out: these reads carry flags a validator refuses, and it refuses inside a task whatever else the row holds. --sharded-output, --num-reducers and the partition size are held out because the reference then writes one part per reducer with Hadoop checksums, which the port refuses or writes as one part."
+        "An unaligned BAM with something for each transformer and a BAM with alignments and NM tags.",
+        "--filter-bwa-image names a host image that holds nothing of those reads, so every read goes through",
+        "BWA and the rows that drop some are the suite's. --sharded-output and the outputs' indexes are held",
+        "out as for the other tools that write one BAM, and --ignore-alignment-contigs is `<unset>` or chr1,",
+        "which a constraint keeps to rows with --is-host-aligned true: without it the reference refuses the",
+        "argument, and a suite row measures that refusal. STRICT is held out: these reads carry flags a",
+        "validator refuses, and it refuses inside a task whatever else the row holds. --sharded-output,",
+        "--num-reducers and the partition size are held out because the reference then writes one part per",
+        "reducer with Hadoop checksums, which the port refuses or writes as one part."
       ],
       "--input": [
         "/work/fixtures/pathseq_filter.bam",
@@ -17510,7 +17518,10 @@
         "30",
         "70"
       ],
-      "--ignore-alignment-contigs": [],
+      "--ignore-alignment-contigs": [
+        "<unset>",
+        "chr1"
+      ],
       "--host-kmer-thresh": [
         "1",
         "30"
@@ -24309,6 +24320,16 @@
         "--sequence-dictionary": "/work/fixtures/funco_ref.dict"
       },
       "why": "A master dictionary that belongs to the other reference."
+    },
+    {
+      "tools": [
+        "PathSeqFilterSpark"
+      ],
+      "forbid": {
+        "--ignore-alignment-contigs": "chr1",
+        "--is-host-aligned": "false"
+      },
+      "why": "--ignore-alignment-contigs is refused without --is-host-aligned; the filter-ignored-unaligned run of the spark-walkers golden measures that refusal."
     }
   ],
   "exclude": {

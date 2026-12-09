@@ -12,12 +12,35 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  ptx:
+    name: "kernels.ptx is what the Rust kernels compile to"
+    # The CUDA host loads a versioned PTX, compiled ahead of time from crates/gatk-gpu-kernels by
+    # Rust-CUDA. This compiles it again from nothing, in the image and with the lockfile the
+    # versioned one came from, and refuses a single differing byte, so the device can only run
+    # the source the host tests hold to the CPU path. No GPU is needed to compile. It runs on
+    # arm64, where the versioned file was built: nothing says libNVVM's x86-64 build writes the
+    # same text.
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Room for Rust-CUDA's image, which is 17 GiB unpacked
+        # A hosted runner promises 14 GB free. These are toolchains the image preinstalls and
+        # this job never uses; whichever exist are removed.
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Compile the kernels again and compare
+        run: tools/gpu/build_ptx.sh --check
+
   gpu-cuda:
     name: "GPU: the same suites on a second architecture (NVIDIA T4, CUDA)"
-    # Milestone GPU.1's determinism gate (#76): the kernels of the `gpu` job, generated into CUDA
-    # by tools/gpu/metal_to_cuda.py, on a Turing GPU (sm_75) rather than an Apple one, held to the
-    # CPU path by the same tests and the same comparison. It runs on the organisation's GPU larger
-    # runner, whose label is `gpu-t4`; docs/gpu/devices.md says how that runner is set up.
+    # Milestone GPU.1's determinism gate (#76): the kernels of the `gpu` job, compiled to PTX from
+    # their Rust source (crates/gatk-gpu-kernels) by Rust-CUDA, on a Turing GPU (sm_75) rather
+    # than an Apple one, held to the CPU path by the same tests and the same comparison. It runs
+    # on the organisation's GPU larger runner, whose label is `gpu-t4`; docs/gpu/devices.md says
+    # how that runner is set up.
     runs-on: gpu-t4
     steps:
       - uses: actions/checkout@v7
@@ -25,18 +48,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           # Pinned; must match rust-toolchain.toml.
-          toolchain: "1.97.1"
+          toolchain: "1.98.0"
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: autotools and nasm, which isal-sys's build script runs, and NVRTC, which compiles the kernels
+      - name: autotools and nasm, which isal-sys's build script runs
+        # Nothing compiles a kernel here: the PTX is versioned, and the driver alone loads it.
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq autoconf automake libtool nasm
           nvidia-smi
-          ldconfig -p | grep -q libnvrtc || pip install --quiet nvidia-cuda-nvrtc-cu12
-          nvrtc=$(python3 -c "import nvidia.cuda_nvrtc, os; print(os.path.join(nvidia.cuda_nvrtc.__path__[0], 'lib'))" 2>/dev/null || true)
-          [ -n "$nvrtc" ] && echo "LD_LIBRARY_PATH=$nvrtc:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV" || true
 
       - name: Every suite on the CPU path, as this runner's own baseline
         run: |
