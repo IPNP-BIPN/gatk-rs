@@ -1,0 +1,113 @@
+name: fgkl PairHMM measurement (throwaway)
+
+# THROWAWAY, branch claude/fgkl-pairhmm-bench only: the three PairHMM kernels on x86-64, for the
+# fgkl PR. Speed on the validation-data-v1 window (HaplotypeCaller and Mutect2), each kernel's
+# calls for hap.py, the goldens with every assert_eq! softened so each lists all its differences,
+# and Java GATK's own calls on the window for the GIAB comparison.
+
+on:
+  push:
+    branches: ["claude/fgkl-pairhmm-bench"]
+
+# `contents: write` only to read the assets of the draft release validation-data-v1.
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BROAD_IMAGE: broadinstitute/gatk@sha256:7da5cf586e1c463f0c72908f9ac7dec8c29e37912c82d6e7b3c250f27fcb3891
+  CARGO_TERM_COLOR: never
+
+jobs:
+  speed:
+    name: Speed, ${{ matrix.tool }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        tool: [HaplotypeCaller, Mutect2]
+    env:
+      DATA: ${{ github.workspace }}/vdata
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.0"
+      - name: Build the port as shipped (dist)
+        run: cargo build --profile dist --locked -p gatk-cli
+      - name: Fetch the inputs
+        run: tools/validation/fetch-data.sh "$DATA"
+      - name: Record the host
+        run: |
+          lscpu | grep -E '^(Architecture|Model name|Flags)' | cut -c1-900 | tee host.txt
+          nproc | tee -a host.txt; free -g | tee -a host.txt
+          tools/fgkl-bench/kernels.sh list | tee -a host.txt
+      - name: Every kernel, interleaved, 6 rounds
+        run: tools/fgkl-bench/speed.sh ${{ matrix.tool }} "$PWD/target/dist/gatk" "$DATA" "out/${{ matrix.tool }}" 6
+      - name: GATK 4.7.0.0, FASTEST_AVAILABLE and LOGLESS_CACHING, once each
+        if: ${{ !cancelled() && matrix.tool == 'HaplotypeCaller' }}
+        run: |
+          docker pull -q "$BROAD_IMAGE"
+          for impl in FASTEST_AVAILABLE LOGLESS_CACHING; do
+            mkdir -p "out/gatk-java/$impl"
+            /usr/bin/time -v docker run --rm --memory 12g -v "$PWD:$PWD" -w "$PWD" "$BROAD_IMAGE" \
+              gatk --java-options -Xmx6g HaplotypeCaller -R "$DATA/chr20.fasta" -I "$DATA/NA12878.bam" \
+              -L chr20:10000001-14000000 -O "out/gatk-java/$impl/calls.vcf.gz" \
+              --add-output-vcf-command-line false --pair-hmm-implementation "$impl" \
+              > "out/gatk-java/$impl/out.txt" 2> "out/gatk-java/$impl/err.txt" || tail -30 "out/gatk-java/$impl/err.txt"
+            grep -E "Elapsed|Maximum resident|Using .*PairHMM|PairHMM" "out/gatk-java/$impl/err.txt" | head -8
+          done
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: |
+          python3 tools/fgkl-bench/summarize.py "out/${{ matrix.tool }}" | tee -a "$GITHUB_STEP_SUMMARY"
+          cat "out/${{ matrix.tool }}/summary.txt" >> "$GITHUB_STEP_SUMMARY"
+          cp host.txt out/
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: speed-${{ matrix.tool }}
+          path: out
+          retention-days: 14
+
+  goldens:
+    name: Goldens, every kernel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.0"
+      - name: Soften assert_eq! in the HaplotypeCaller and Mutect2 goldens
+        run: |
+          TESTS="callers_all_annotations haplotype_caller_dragen_end_to_end haplotype_caller_disable_optimizations haplotype_caller_end_to_end hc_allele_graphs hc_allele_filtering hc_alleles hc_debug_outputs hc_error_correction hc_contamination hc_pdhmm haplotype_caller_gvcf_end_to_end hc_linked_graph hc_pedigree hc_resources hc_bamout hc_ploidy hc_flow mutect2_dragstr mutect2_gvcf hc_pileup mutect2_mitochondria mutect2_f1r2 mutect2_end_to_end mutect2_resources mutect2_permutect spark_walkers_end_to_end ramps_end_to_end"
+          echo "TESTS=$TESTS" >> "$GITHUB_ENV"
+          python3 tools/fgkl-bench/soften.py $(for t in $TESTS; do echo crates/gatk-cli/tests/$t.rs; done)
+      - name: Build the test binaries
+        run: |
+          cargo test --release -p gatk-cli $(for t in $TESTS; do echo --test $t; done) --no-run
+          lscpu | grep -E '^(Model name|Flags)' | cut -c1-900
+      - name: Run them under every kernel
+        run: |
+          mkdir -p golden
+          for k in java gkl-forced $(tools/fgkl-bench/kernels.sh list | tr ' ' '\n' | grep fgkl); do
+            mkdir -p "golden/$k"
+            for t in $TESTS; do
+              env $(tools/fgkl-bench/kernels.sh env "$k") GATK_RS_PAIRHMM_TRACE="$PWD/golden/$k/$t.trace" GATK_RS_PAIRHMM_TRACE_PAIRS=1 \
+                cargo test --release -p gatk-cli --test "$t" -- --test-threads=1 --nocapture > "golden/$k/$t.log" 2>&1 || true
+            done
+            python3 tools/fgkl-bench/golden_diff.py golden/$k/*.log > "golden/$k.diff.md"
+            echo "$k: $(grep -c '^### ' "golden/$k.diff.md" || true) mismatching assertions, $(grep -c '^PANIC' "golden/$k.diff.md" || true) panics" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: goldens
+          path: golden
+          retention-days: 14
