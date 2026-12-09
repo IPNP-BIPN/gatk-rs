@@ -59,8 +59,6 @@
 // because a caller that indexes a file names this module, not the codec.
 pub use crate::feature_codec::{codec_for, feature_of_line, features, Codec};
 
-use htsjdk_bgzf::read::BgzfReader;
-use htsjdk_bgzf::{vfp, Deflater};
 use htsjdk_tribble::index::{IntervalChrIndex, TribbleIndex, INTERVAL_TREE, LINEAR, VERSION};
 use htsjdk_tribble::index_write::{
     BalanceApproach, BuiltIndex, DynamicIndexCreator, Feature, LinearIndexCreator,
@@ -194,6 +192,14 @@ pub fn default_output(file_name: &str) -> String {
     }
 }
 
+/// `BlockCompressedFilePointerUtil.makeFilePointer`, 0 where it would refuse.
+fn pointer(address: u64, offset: u32) -> u64 {
+    u16::try_from(offset)
+        .ok()
+        .and_then(|offset| gatk_engine::bgzf::VirtualPosition::try_from((address, offset)).ok())
+        .map_or(0, u64::from)
+}
+
 /// Where each block of a BGZF stream begins, on both sides of the decompression.
 ///
 /// `(block address in the file, offset of the block's first byte in the decompressed text)`, plus
@@ -212,7 +218,7 @@ impl BlockMap {
     /// NEXT block at offset zero. The end of the text is that same rule reached at the terminator.
     fn virtual_offset(&self, offset: usize) -> i64 {
         if offset >= self.text_length {
-            return vfp::make_file_pointer(self.end_address, 0).unwrap_or(0) as i64;
+            return pointer(self.end_address, 0) as i64;
         }
         // The last block whose text begins at or before this offset, which is the one holding it.
         let (address, start) = self
@@ -222,7 +228,7 @@ impl BlockMap {
             .find(|(_, start)| *start <= offset)
             .copied()
             .expect("a block for every offset of the text");
-        vfp::make_file_pointer(address, (offset - start) as u32).unwrap_or(0) as i64
+        pointer(address, (offset - start) as u32) as i64
     }
 }
 
@@ -232,22 +238,15 @@ fn block_map(compressed: &[u8], path: &str) -> Result<(String, BlockMap), Refusa
         path: path.to_string(),
         detail,
     };
-    let mut reader = BgzfReader::new(compressed);
+    // A terminator block carries no data, and it is where the file's end pointer lands rather
+    // than a block any offset falls inside: noodles hands out only the blocks that carry data.
+    let (found, end_address) =
+        gatk_engine::bgzf::blocks(compressed).map_err(|error| refused(format!("{error:?}")))?;
     let mut text = Vec::new();
     let mut blocks = Vec::new();
-    let mut end_address = 0u64;
-    loop {
-        let block = reader
-            .next_block()
-            .map_err(|error| refused(format!("{error:?}")))?;
-        let Some(block) = block else { break };
-        end_address = block.block_address + block.block_compressed_size as u64;
-        // A terminator block carries no data, and it is where the file's end pointer lands rather
-        // than a block any offset falls inside.
-        if !block.data.is_empty() {
-            blocks.push((block.block_address, text.len()));
-            text.extend_from_slice(&block.data);
-        }
+    for block in found {
+        blocks.push((block.address, text.len()));
+        text.extend_from_slice(&block.data);
     }
     if blocks.is_empty() && text.is_empty() && compressed.is_empty() {
         return Err(refused("the file is empty".to_string()));
@@ -273,7 +272,6 @@ pub fn build_tabix(
     compressed: &[u8],
     source: &Source,
     file_name: &str,
-    deflater: Deflater,
     level: u32,
 ) -> Result<Vec<u8>, Refusal> {
     let codec = codec_for(file_name).ok_or_else(|| Refusal::NoSuitableCodecs {
@@ -284,7 +282,7 @@ pub fn build_tabix(
     for (feature, offset) in features(&text, codec) {
         tabix.add(feature, map.virtual_offset(offset as usize));
     }
-    tabix.finish(map.virtual_offset(map.text_length), deflater, level)
+    tabix.finish(map.virtual_offset(map.text_length), level)
 }
 
 /// [`build_tabix`] a feature at a time, for a writer that knows each record's virtual offset as it
@@ -369,7 +367,7 @@ impl TabixStream {
     }
 
     /// The index, its end the virtual offset where the text ends.
-    pub fn finish(self, end: i64, deflater: Deflater, level: u32) -> Result<Vec<u8>, Refusal> {
+    pub fn finish(self, end: i64, level: u32) -> Result<Vec<u8>, Refusal> {
         if let Some(refusal) = self.ordering.or(self.creating) {
             return Err(refusal);
         }
@@ -383,11 +381,11 @@ impl TabixStream {
         // `TabixIndex.write` composes the body and hands it to a `BlockCompressedOutputStream`;
         // the framing is done here rather than through `write_with` because the level is the
         // RUN's and not htsjdk's, and htsjdk's own writer answers for htsjdk's default.
-        let mut writer = htsjdk_bgzf::BgzfWriter::with_deflater(Vec::new(), level, deflater);
+        let mut writer = gatk_engine::bgzf::writer(Vec::new(), level);
         std::io::Write::write_all(&mut writer, &index.write_body())
             .expect("a vector never fails to be written to");
         Ok(writer
-            .into_inner()
+            .finish()
             .expect("a vector never fails to be written to"))
     }
 }

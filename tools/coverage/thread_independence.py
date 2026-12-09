@@ -10,8 +10,8 @@ given. What is compared is the exit code, stdout and the sha256 of every file wr
 A tool with a parallel path runs every row of its array; the others, which spawn no thread to vary,
 run a sample, so that a thread added later cannot arrive unobserved.
 
-    python3 tools/coverage/thread_independence.py --port target/release/gatk
-    python3 tools/coverage/thread_independence.py --port target/release/gatk --host --fixtures DIR
+    python3 tools/coverage/thread_independence.py --port target/release/gatk-rs
+    python3 tools/coverage/thread_independence.py --port target/release/gatk-rs --host --fixtures DIR
 
 By default both runs are in the container, at the array's paths, with the binary CI builds. `--host`
 runs the binary here with `/work` rewritten, for a laptop; a row that needs ISA-L refuses on both
@@ -43,11 +43,13 @@ PARALLEL = {
 }
 
 
-# The tools that call assembly regions on `RAYON_NUM_THREADS` threads (#1467): every row, Spark or not.
+# The tools that call assembly regions on `RAYON_NUM_THREADS` threads (#1467): every row, Spark or
+# not.
 REGIONS = {"HaplotypeCaller", "HaplotypeCallerSpark", "RampedHaplotypeCaller", "Mutect2"}
 
 
-# The arrays' BWA fixtures hold a few reads, too few to fill a batch per thread: this holds thousands.
+# The arrays' BWA fixtures hold a few reads, too few to fill a batch per thread: this holds
+# thousands.
 LARGER = (
     "--input /work/fixtures/svbp_reads.bam --reference /work/fixtures/svbp_sv.fasta "
     "--bwa-mem-index-image /work/fixtures/svbp_sv.fasta.img --output /work/out/larger.bam "
@@ -56,7 +58,11 @@ LARGER = (
 
 
 def spark_arrays():
-    """Every array of a Spark tool (whose arguments name a Spark master) or of a region caller."""
+    """Every non-empty t=2 array of a Spark tool or of a region caller, as `(tool, array)` pairs.
+
+    A Spark tool is one whose arguments name a Spark master; it is recognised here by its array
+    file's name ending in `Spark`. A region caller is one of `REGIONS`.
+    """
     found = []
     for path in sorted(run_array.ARRAYS.glob("*.t2.json")):
         array = json.loads(path.read_text())
@@ -137,6 +143,11 @@ def on_host(binary, tool, cli, threads, work, fixtures):
 
 
 def main(argv):
+    """Run each Spark tool's and region caller's rows at one thread and at `--threads`, and report any difference.
+
+    Parallel tools run every row, the others a sample of `--rows`, and BwaSpark also runs the
+    larger input. Returns 1 when any run differs between the two thread counts, else 0.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", required=True)
     parser.add_argument("--threads", type=int, default=4, help="the N compared with one thread")

@@ -1,11 +1,11 @@
-//! `gatk <Tool> <args>`.
+//! `gatk-rs <Tool> <args>`, which takes GATK's own command line.
 //!
 //! `mainEntry` ends in `System.exit`, and so does this: the status is the whole of what a caller
 //! downstream of it can see.
 
 use std::io::Write;
 
-/// Where the run's allocations go: placement only, so no output changes with it.
+#[cfg(feature = "mimalloc")]
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 

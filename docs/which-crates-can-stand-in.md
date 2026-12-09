@@ -5,8 +5,9 @@ reason about which crates could replace ported code, each candidate was run agai
 container over a corpus and compared answer by answer. The probes live outside the tree; the numbers
 are below, and they are the reason each verdict is what it is.
 
-The rule they serve is `docs/when-a-dependency-is-cheaper-than-a-port.md`: depend where the bytes are
-unambiguous, port where the semantics are the reference's. This note is that rule's evidence.
+The rule they served was `when-a-dependency-is-cheaper-than-a-port.md`: depend where the bytes are
+unambiguous, port where the semantics are the reference's. `a-library-first-and-gatks-rules-on-top.md`
+replaces it; the measurements below stand.
 
 ## Regular expressions, which is what `-se`, `-xl-se` and ClipReads compile
 
@@ -72,7 +73,7 @@ And the port beats all of them: **`gkl-deflate` (htsjdk-rs) is 45/45** against `
 
 It compresses with libdeflater, and it compresses *better*: 1 MB of zeros at level 1 comes to 1666 bytes against htsjdk's 5067, the DNA text at level 5 to 55306 against 60588. Compressing better is writing other bytes, so the BAM is not the same BAM.
 
-**Where it is legitimate: reading.** What an inflate returns is defined by the stream and not by the implementation, so a third-party BGZF *reader* is plumbing under the rule in `docs/when-a-dependency-is-cheaper-than-a-port.md`. A writer never is.
+**Where it is legitimate: reading.** What an inflate returns is defined by the stream and not by the implementation, so a third-party BGZF *reader* is plumbing. Under the old rule a writer never was; under `docs/a-library-first-and-gatks-rules-on-top.md` the BGZF bytes are no longer a target, so a writer is too.
 
 ## Collections, which several ports emulate by hand
 

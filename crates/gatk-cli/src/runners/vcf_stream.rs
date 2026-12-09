@@ -9,6 +9,7 @@
 
 use std::io::Write;
 
+use gatk_engine::bgzf::WriterExt;
 use gatk_tools::index_feature_file::{self, TabixStream};
 use md5::{Digest, Md5};
 
@@ -39,7 +40,7 @@ impl Write for Counted {
 
 enum Body {
     Plain(Counted),
-    Block(Box<htsjdk_bgzf::BgzfWriter<Counted>>),
+    Block(Box<gatk_engine::bgzf::Writer<Counted>>),
 }
 
 enum Index {
@@ -59,7 +60,6 @@ pub(crate) struct VcfStream {
     index: Index,
     dictionary: Vec<(String, i32)>,
     level: u32,
-    deflater: htsjdk_bgzf::Deflater,
     /// The first write that failed, reported when the file is finished.
     failed: Option<std::io::Error>,
 }
@@ -69,7 +69,7 @@ impl VcfStream {
     pub(crate) fn open(parser: &Parser, output: &str, header_text: &str) -> VcfStream {
         let create_index = super::flag(parser, "create-output-variant-index");
         let create_md5 = super::flag(parser, "create-output-variant-md5");
-        let (level, deflater) = super::output_compression(parser);
+        let (level, _) = super::output_compression(parser);
         let special = std::fs::metadata(output).is_ok_and(|meta| !meta.is_file());
         let partial = if special {
             output.to_string()
@@ -113,7 +113,6 @@ impl VcfStream {
                 })
                 .collect(),
             level,
-            deflater,
             failed: None,
         };
         match std::fs::File::create(&stream.partial) {
@@ -124,9 +123,7 @@ impl VcfStream {
                     md5: create_md5.then(Md5::new),
                 };
                 stream.body = Some(if output.ends_with(".gz") || output.ends_with(".bgz") {
-                    Body::Block(Box::new(htsjdk_bgzf::BgzfWriter::with_deflater(
-                        counted, level, deflater,
-                    )))
+                    Body::Block(Box::new(gatk_engine::bgzf::writer(counted, level)))
                 } else {
                     Body::Plain(counted)
                 });
@@ -198,7 +195,7 @@ impl VcfStream {
                     .flush()
                     .and_then(|()| writer.file_pointer())
                     .map_err(|error| self.failed.get_or_insert(error).kind());
-                let counted = (*writer).into_inner();
+                let counted = (*writer).finish();
                 match (end, counted) {
                     (Ok(end), Ok(counted)) => (counted, Some(end as i64)),
                     (_, Err(error)) => {
@@ -244,7 +241,7 @@ impl VcfStream {
                 super::modified_millis(&output),
             ),
             Index::Tabix(index) => index
-                .finish(end.unwrap_or(0), self.deflater, self.level)
+                .finish(end.unwrap_or(0), self.level)
                 .map_err(refused)?,
             Index::Refused(refusal) => return Err(refused(refusal)),
         };

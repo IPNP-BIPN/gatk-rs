@@ -20,11 +20,11 @@
 //! record agrees. The text rows the dump carries are what the tags are read from.
 
 use gatk_corpus as corpus;
+use gatk_engine::bgzf::decompress_all;
 use gatk_tools::set_nm_md_and_uq_tags::{check_sort_order, fix_record, Arguments, SetTagsError};
 use htsjdk_bam::reader::BamReader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
-use htsjdk_bgzf::read::decompress_all;
 
 fn golden() -> String {
     corpus::read_golden(
