@@ -17,7 +17,7 @@ Two modes, and the difference is the whole point of Milestone C:
   argument-coverage column has said `not measured` for since the arrays were generated.
 
     python3 tools/coverage/run_array.py --tool IndexFeatureFile
-    python3 tools/coverage/run_array.py --tool IndexFeatureFile --port target/release/gatk
+    python3 tools/coverage/run_array.py --tool IndexFeatureFile --port target/release/gatk-rs
 """
 
 import argparse
@@ -34,7 +34,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 ARRAYS = REPO / "tools" / "coverage" / "arrays"
-IMAGE = "gatk-rs-oracle:4.7.0.0"
+# tools/drift/drift.py points this at an oracle built from upstream source; nothing else should.
+IMAGE = os.environ.get("GATK_RS_ORACLE_IMAGE", "gatk-rs-oracle:4.7.0.0")
 PLATFORM = "linux/amd64"
 
 # The `Add-Opens` of the GATK jar's own manifest. `java -jar` applies them and `java -cp` does not,
@@ -428,6 +429,10 @@ def read_output(out_dir, row_args=()):
                 digest = hashlib.sha256(masked).hexdigest()
                 parts.append(f"{name}: BWA IMAGE sha256={digest} bytes={len(raw)} (addresses masked)")
                 continue
+        judged = bgzf_content(path, raw)
+        if judged is not None:
+            parts.append(f"{name}: {judged}")
+            continue
         try:
             text = without_start_time(raw.decode("utf-8"))
             parts.append(f"{name}: {identity_hashes_masked(name, text)}")
@@ -435,6 +440,96 @@ def read_output(out_dir, row_args=()):
             digest = hashlib.sha256(raw).hexdigest()
             parts.append(f"{name}: BINARY sha256={digest} bytes={len(raw)}")
     return "\n".join(parts)
+
+
+BGZF_MAGIC = b"\x1f\x8b\x08\x04"
+
+
+def bgzf_block_starts(raw):
+    """Each BGZF block's address mapped to where its text starts once inflated, plus the end."""
+    starts, at, text = {}, 0, 0
+    while at + 18 <= len(raw) and raw[at:at + 4] == BGZF_MAGIC:
+        starts[at] = text
+        size = int.from_bytes(raw[at + 16:at + 18], "little") + 1
+        text += int.from_bytes(raw[at + size - 4:at + size], "little")
+        at += size
+    starts[at] = text
+    return starts
+
+
+def bgzf_content(path, raw):
+    """A BGZF file or an index of one judged by what it holds (htsjdk-rs decision 0055).
+
+    The port deflates with flate2 where GATK uses GKL, so the compressed bytes differ and nothing
+    else does: a `.bam`/`.gz` is its inflated bytes, and a `.bai`, `.tbi` or Disq `.sbi` has every
+    virtual offset resolved into a position in the text of the file beside it. An offset that is not
+    a block start of that file shows as UNRESOLVED and differs. `None` for any other file.
+    """
+    import gzip
+
+    stem = path.name
+    for extension in (".bai", ".tbi", ".sbi"):
+        if stem.endswith(extension):
+            stem = stem[: -len(extension)]
+            candidates = [path.with_name(stem), path.with_name(f"{stem}.bam")]
+            indexed = next((c for c in candidates if c.is_file()), None)
+            if indexed is None:
+                return None
+            body = gzip.decompress(raw) if raw[:4] == BGZF_MAGIC else raw
+            starts = bgzf_block_starts(indexed.read_bytes())
+            text = resolved_index(extension, body, starts)
+            return f"INDEX CONTENT sha256={hashlib.sha256(text.encode()).hexdigest()} (virtual offsets resolved)"
+    if raw[:4] == BGZF_MAGIC and raw[12:14] == b"BC":
+        inflated = gzip.decompress(raw)
+        digest = hashlib.sha256(inflated).hexdigest()
+        return f"BGZF CONTENT sha256={digest} bytes={len(inflated)} (inflated)"
+    return None
+
+
+def resolved_index(extension, body, starts):
+    """An index's fields as text, each virtual offset replaced by its position in the indexed text."""
+    at = 0
+
+    def take(fmt_size, signed=False):
+        nonlocal at
+        value = int.from_bytes(body[at:at + fmt_size], "little", signed=signed)
+        at += fmt_size
+        return value
+
+    def offset():
+        pointer = take(8)
+        address, within = pointer >> 16, pointer & 0xFFFF
+        return str(starts[address] + within) if address in starts else f"UNRESOLVED {pointer}"
+
+    if extension == ".sbi":
+        # magic, file length (the compressed size: left out), md5, uuid, records, granularity.
+        at = 12
+        header = body[12:44].hex()
+        at = 44
+        records, granularity, count = take(8), take(8), take(8)
+        return f"{header} {records} {granularity} " + " ".join(offset() for _ in range(count))
+    out = [body[:4].hex()]
+    at = 4
+    references = take(4, True)
+    if extension == ".tbi":
+        fields = [take(4, True) for _ in range(6)]
+        names = body[at + 4:at + 4 + int.from_bytes(body[at:at + 4], "little")]
+        at += 4 + len(names)
+        out.append(f"{fields} {names.hex()}")
+    for _ in range(references):
+        bins = []
+        for _ in range(take(4, True)):
+            bin_id, chunks = take(4), take(4, True)
+            if bin_id == 37450:
+                # The metadata pseudo-bin: two offsets, then two record counts.
+                bins.append(f"meta {offset()} {offset()} {take(8)} {take(8)}")
+                continue
+            bins.append(f"bin {bin_id} " + " ".join(f"{offset()}-{offset()}" for _ in range(chunks)))
+        # A bin's place in the file is the writer's hash order, not part of the index.
+        out.extend(sorted(bins))
+        out.append("linear " + " ".join(offset() for _ in range(take(4, True))))
+    out.append(body[at:].hex())
+    return "\n".join(out)
 
 
 def genomicsdb_names(produced, out_dir):

@@ -41,7 +41,9 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
     for (index, input) in inputs.iter().enumerate() {
         let bam = std::fs::read(input)
             .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{input}: {error}")))?;
-        if htsjdk_bgzf::check_termination(&bam) == htsjdk_bgzf::FileTermination::Defective {
+        if gatk_engine::bgzf::check_termination(&bam)
+            == gatk_engine::bgzf::FileTermination::Defective
+        {
             return Err(thrown(
                 "htsjdk.samtools.SAMException",
                 format!(
@@ -55,7 +57,7 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
                 .map_err(|error| Thrown::non_user(PORT_FAILURE, error))?,
         );
     }
-    out.extend_from_slice(&htsjdk_bgzf::EMPTY_GZIP_BLOCK);
+    out.extend_from_slice(&gatk_engine::bgzf::EOF_BLOCK);
     write(&output, &out)?;
     if create_md5 {
         write(
@@ -120,7 +122,7 @@ pub(super) fn read_reads(path: &str) -> Result<(SamHeader, Vec<BamRecord>), Thro
         return htsjdk_bam::sam_file::read_sam(&String::from_utf8_lossy(&raw))
             .map_err(|error| malformed(format!("{error:?}")));
     }
-    let plain = htsjdk_bgzf::read::decompress_all(&raw).map_err(|e| malformed(format!("{e:?}")))?;
+    let plain = gatk_engine::bgzf::decompress_all(&raw).map_err(|e| malformed(format!("{e:?}")))?;
     let reader =
         htsjdk_bam::reader::BamReader::new(&plain).map_err(|e| malformed(format!("{e:?}")))?;
     let header = reader.header.text.clone();

@@ -82,6 +82,58 @@ pub fn work(name: &str) -> Option<Work> {
     }
 }
 
+/// The Picard tools GATK bundles, one name per line (`picard_tools.txt` says where it comes from).
+pub fn bundled() -> impl Iterator<Item = &'static str> {
+    include_str!("picard_tools.txt")
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+}
+
+/// A bundled Picard tool that [`work`] does not run is run by picard-rs, whose binary of the same
+/// name takes the same arguments, as GATK hands a Picard tool to Picard's own `instanceMain`.
+///
+/// The binary is looked for in `$PICARD_RS_BIN`, then beside this one, then on `PATH`. It writes to
+/// the two streams itself. A non-zero status becomes 4, as `PicardNonZeroExitException` does in
+/// `mainEntry`; a binary that cannot be found is a user error naming what to install.
+pub fn run_external(name: &str, args: &[String]) -> Option<crate::Outcome> {
+    if work(name).is_some() || !bundled().any(|tool| tool == name) {
+        return None;
+    }
+    let beside = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(name)));
+    let named =
+        std::env::var_os("PICARD_RS_BIN").map(|dir| std::path::PathBuf::from(dir).join(name));
+    let program = [named, beside]
+        .into_iter()
+        .flatten()
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| name.into());
+    let outcome = |stderr: String, status| crate::Outcome {
+        stdout: String::new(),
+        stderr,
+        status,
+    };
+    Some(
+        match std::process::Command::new(&program).args(args).status() {
+            Ok(status) if status.success() => outcome(String::new(), 0),
+            Ok(_) => outcome(
+                String::new(),
+                main_entry::exit_status(Failure::PicardNonZero),
+            ),
+            Err(error) => outcome(
+                main_entry::user_exception_report(&format!(
+                "{name} is a Picard tool, which this port runs with picard-rs's `{name}` binary, \
+                 and that binary could not be started ({error}). Install picard-rs beside gatk, \
+                 on PATH, or in the directory PICARD_RS_BIN names. This message is the port's own \
+                 and not GATK's."
+            )),
+                main_entry::exit_status(Failure::User),
+            ),
+        },
+    )
+}
+
 /// `PicardCommandLineProgramExecutor.instanceMain` and what `mainEntry` makes of it, for a tool
 /// [`work`] knows; `None` for any other.
 pub fn run(name: &str, args: &[String]) -> Option<crate::Outcome> {
@@ -332,7 +384,7 @@ pub(crate) fn vcf_text(path: &str) -> Result<String, Thrown> {
     let bytes = std::fs::read(path)
         .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))?;
     if bytes.starts_with(&[0x1f, 0x8b]) {
-        let inflated = htsjdk_bgzf::read::decompress_all(&bytes).map_err(|error| {
+        let inflated = gatk_engine::bgzf::decompress_all(&bytes).map_err(|error| {
             Thrown::non_user(
                 "htsjdk.tribble.TribbleException",
                 format!("{path}: {error:?}"),
@@ -397,12 +449,12 @@ pub(crate) fn write_vcf_with_dictionary(
         ));
     }
     if index && block_compressed {
-        let (level, deflater) = crate::runners::output_compression(parser);
-        let mut writer = htsjdk_bgzf::BgzfWriter::with_deflater(Vec::new(), level, deflater);
+        let (level, _) = crate::runners::output_compression(parser);
+        let mut writer = gatk_engine::bgzf::writer(Vec::new(), level);
         std::io::Write::write_all(&mut writer, text.as_bytes())
             .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error}")))?;
         let compressed = writer
-            .into_inner()
+            .finish()
             .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error}")))?;
         if let Some(refusal) = tabix_order_refusal(text, &compressed) {
             return Err(refusal);
