@@ -337,6 +337,7 @@ impl PairHmmLikelihoodEngine {
                     gap_continuation,
                 })
                 .collect();
+            let bench_start = std::time::Instant::now();
             // GKL's kernel takes every haplotype at once, the Java kernel one at a time; either
             // gives the same bits as one pair at a time.
             if let Some(native) = self.arguments.native_pair_hmm {
@@ -374,6 +375,14 @@ impl PairHmmLikelihoodEngine {
                     );
                 }
             }
+            crate::pairhmm_bench::after(
+                bench_start,
+                self.arguments.fgkl_pair_hmm && crate::pairhmm_fgkl::kernel().is_some(),
+                &haplotype_bases,
+                &hmm_reads,
+                &sample_values,
+                &sample_reads[..],
+            );
             // The checks and the results file in the reference's order: read by read.
             for (r, read) in hmm_reads.iter().enumerate() {
                 for (a, haplotype) in haplotype_bases.iter().enumerate() {

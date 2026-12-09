@@ -1136,10 +1136,17 @@ fn fgkl_pair_hmm(parser: &Parser) -> bool {
 
 /// `VectorLoglessPairHMM`, which `--pair-hmm-implementation AVX_LOGLESS_CACHING(_OMP)` names.
 fn native_pair_hmm(parser: &Parser) -> Option<gatk_engine::pairhmm_gkl::Native> {
-    matches!(
-        scalar(parser, "pair-hmm-implementation").as_deref(),
-        Some("AVX_LOGLESS_CACHING") | Some("AVX_LOGLESS_CACHING_OMP")
-    )
+    // THROWAWAY (bench branch): GATK_RS_BENCH_FORCE_GKL makes FASTEST_AVAILABLE run GKL's kernel.
+    let forced = std::env::var_os("GATK_RS_BENCH_FORCE_GKL").is_some()
+        && matches!(
+            scalar(parser, "pair-hmm-implementation").as_deref(),
+            None | Some("FASTEST_AVAILABLE")
+        );
+    (forced
+        || matches!(
+            scalar(parser, "pair-hmm-implementation").as_deref(),
+            Some("AVX_LOGLESS_CACHING") | Some("AVX_LOGLESS_CACHING_OMP")
+        ))
     .then(|| gatk_engine::pairhmm_gkl::Native {
         variant: gatk_engine::pairhmm_gkl::variant(),
         use_double: flag(parser, "native-pair-hmm-use-double-precision"),

@@ -65,6 +65,8 @@ pub fn reads_likelihoods_given_haplotypes_log10(
         .compute_log10_likelihoods(&refs, haplotypes, &mut flat)
         .is_err()
     {
+        crate::pairhmm_bench::FGKL_REFUSED_BATCHES
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return false;
     }
     for (r, row) in flat.chunks(haplotypes.len().max(1)).enumerate() {
