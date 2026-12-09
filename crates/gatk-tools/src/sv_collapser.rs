@@ -522,43 +522,53 @@ fn genotype_key(genotype: &Genotype) -> (i64, i64, i32, i64, i32, i64, i32) {
     )
 }
 
-/// `collapseAllGenotypes` then `harmonizeAltAlleles`.
+/// The key [`genotype_key`] ranks genotypes by.
+type GenotypeKey = (i64, i64, i32, i64, i32, i64, i32);
+
+/// `collapseAllGenotypes` then `harmonizeAltAlleles`, the winning genotypes moved out of
+/// `members`.
 fn collapse_genotypes(
-    members: &[Member],
+    members: &mut [Member],
     reference: &Allele,
     alt_alleles: &[Allele],
 ) -> Result<Vec<Genotype>, CollapseError> {
-    let mut samples: Vec<String> = Vec::new();
-    for member in members {
-        for genotype in &member.genotypes {
-            if !samples.contains(&genotype.sample_name) {
-                samples.push(genotype.sample_name.clone());
+    // Each sample in the order it is first seen, with where the best of its genotypes so far is.
+    // One pass in member order then genotype order visits each sample's candidates in the order a
+    // pass per sample would. A sample with a single candidate is never ranked.
+    let mut slot: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut best: Vec<(usize, usize, Option<GenotypeKey>)> = Vec::new();
+    for (m, member) in members.iter().enumerate() {
+        for (g, genotype) in member.genotypes.iter().enumerate() {
+            match slot.entry(genotype.sample_name.as_str()) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(best.len());
+                    best.push((m, g, None));
+                }
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    let current = &mut best[*entry.get()];
+                    let current_key = *current.2.get_or_insert_with(|| {
+                        genotype_key(&members[current.0].genotypes[current.1])
+                    });
+                    let key = genotype_key(genotype);
+                    // `maxBy` keeps the first of equals, so a later one must be strictly greater.
+                    if key > current_key {
+                        *current = (m, g, Some(key));
+                    }
+                }
             }
         }
     }
-    let mut collapsed: Vec<Genotype> = Vec::new();
-    for sample in &samples {
-        let mut best: Option<&Genotype> = None;
-        for member in members {
-            for genotype in member.genotypes.iter().filter(|g| g.sample_name == *sample) {
-                // `maxBy` keeps the first of equals, so a later one must be strictly greater.
-                if best.is_none_or(|current| genotype_key(genotype) > genotype_key(current)) {
-                    best = Some(genotype);
-                }
+    drop(slot);
+    let mut collapsed: Vec<Genotype> = Vec::with_capacity(best.len());
+    for (m, g, _) in best {
+        // Each genotype wins for its own sample only, so it is moved out at most once.
+        let mut genotype =
+            std::mem::replace(&mut members[m].genotypes[g], Genotype::new("", Vec::new()));
+        for allele in &mut genotype.alleles {
+            if allele.is_reference() {
+                *allele = reference.clone();
             }
         }
-        let mut genotype = best.expect("a genotype for the sample").clone();
-        genotype.alleles = genotype
-            .alleles
-            .iter()
-            .map(|allele| {
-                if allele.is_reference() {
-                    reference.clone()
-                } else {
-                    allele.clone()
-                }
-            })
-            .collect();
         collapsed.push(genotype);
     }
     let genotype_alts: Vec<&Allele> = collapsed
@@ -614,7 +624,7 @@ fn breakend_allele(
 /// `reference_base` answers the base at a 1-based position, or `None` off the reference, which is
 /// `collapseRefAlleles`' refusal.
 pub fn collapse(
-    members: &[Member],
+    mut members: Vec<Member>,
     breakpoints: BreakpointSummary,
     alternates: AltAlleleSummary,
     flags: FlagFieldLogic,
@@ -637,14 +647,14 @@ pub fn collapse(
         .iter()
         .min_by_key(|m| distance(m))
         .expect("a precise member");
-    let sv_type = collapse_types(members)?;
+    let sv_type = collapse_types(&members)?;
     let length = match sv_type {
         SvType::Ins | SvType::Cpx => representative.call.length,
         SvType::Bnd | SvType::Ctx => None,
         _ => Some(end - start + 1),
     };
     let mut algorithms: Vec<String> = Vec::new();
-    for member in members {
+    for member in &members {
         for algorithm in &member.call.algorithms {
             if !algorithms.contains(algorithm) {
                 algorithms.push(algorithm.clone());
@@ -704,13 +714,12 @@ pub fn collapse(
             &reference,
         )?]
     } else {
-        collapse_alt_alleles(members, alternates)?
+        collapse_alt_alleles(&members, alternates)?
     };
-    let genotypes = collapse_genotypes(members, &reference, &alt_alleles)?;
     let mut alleles = vec![reference];
     alleles.extend(alt_alleles);
     let mut filters: Vec<String> = Vec::new();
-    for member in members {
+    for member in &members {
         for filter in &member.filters {
             if !filters.contains(filter) {
                 filters.push(filter.clone());
@@ -741,6 +750,7 @@ pub fn collapse(
         attributes,
         log10_p_error,
     };
+    let genotypes = collapse_genotypes(&mut members, &alleles[0], &alleles[1..])?;
     Ok(Collapsed {
         call,
         alleles,
@@ -801,7 +811,8 @@ mod tests {
         let mut high = member(call("b", 1000, 2000, &["manta"]), &["0", "0"]);
         high.genotypes[0].gq = Some(14);
         let reference = Allele::create(b"N", true).unwrap();
-        let collapsed = collapse_genotypes(&[low, high], &reference, &[symbolic("<DEL>")]).unwrap();
+        let collapsed =
+            collapse_genotypes(&mut [low, high], &reference, &[symbolic("<DEL>")]).unwrap();
         assert_eq!(collapsed[0].gq, Some(9));
     }
 
@@ -812,7 +823,7 @@ mod tests {
             member(call("a", 900, 2500, &["depth"]), &["0", "0"]),
         ];
         let collapsed = collapse(
-            &members,
+            members,
             BreakpointSummary::MedianStartMedianEnd,
             AltAlleleSummary::CommonSubtype,
             FlagFieldLogic::Or,
@@ -832,6 +843,43 @@ mod tests {
         );
         // The carrier genotype wins, and its reference allele is the new one.
         assert_eq!(collapsed.genotypes[0].alleles[1].display_string(), "<DEL>");
+    }
+
+    /// Per sample, the best genotype over the members in order, the first of equals kept, and the
+    /// samples in the order they are first seen.
+    #[test]
+    fn each_sample_keeps_its_first_best_genotype() {
+        let tagged = |id: &str, start: i32, gt: &[&str], dp: i32, second: Option<&str>| {
+            let mut member = member(call(id, start, 2000, &["manta"]), gt);
+            member.genotypes[0].dp = Some(dp);
+            if let Some(name) = second {
+                let mut other = member.genotypes[0].clone();
+                other.sample_name = name.to_string();
+                member.genotypes.insert(0, other);
+            }
+            member
+        };
+        let members = vec![
+            tagged("a", 1000, &["0", "0"], 1, None),
+            tagged("b", 1001, &["0", "1"], 2, Some("s0")),
+            tagged("c", 1002, &["0", "1"], 3, None),
+        ];
+        let collapsed = collapse(
+            members,
+            BreakpointSummary::MinStartMaxEnd,
+            AltAlleleSummary::CommonSubtype,
+            FlagFieldLogic::Or,
+            &mut |_, _| Some(b'a'),
+        )
+        .unwrap();
+        let chosen: Vec<(&str, Option<i32>)> = collapsed
+            .genotypes
+            .iter()
+            .map(|g| (g.sample_name.as_str(), g.dp))
+            .collect();
+        assert_eq!(chosen, vec![("s1", Some(2)), ("s0", Some(2))]);
+        assert!(collapsed.genotypes[0].alleles[0].is_reference());
+        assert_eq!(collapsed.genotypes[0].alleles[0].display_string(), "A");
     }
 
     #[test]
