@@ -30,10 +30,8 @@ htsjdk-tribble.workspace = true
 htsjdk-vcf.workspace = true
 # The coverage filter takes a median, which is commons-math's `Median` and therefore jmath's.
 jmath.workspace = true
-# GenomicsDBImport's tiles are C zlib's deflate, byte for byte, which no Rust deflate writes: zlib-rs
-# and miniz_oxide both choose other matches. Reading tiles needs no such thing (any inflate gives the
-# same bytes back), so GenomicsDBQuery's reader is on libz-rs-sys, the same API in Rust.
-libz-sys = "1"
+# GenomicsDB's tiles, written and read through zlib's API in Rust. Its deflate streams are not C
+# zlib's, so the conformance compares what the tiles inflate to (decision 0056: content, not bytes).
 libz-rs-sys = "0.6"
 md-5.workspace = true
 # NVScoreVariants refuses weights whose hash is not the one pinned.
