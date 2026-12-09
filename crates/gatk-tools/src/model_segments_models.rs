@@ -596,7 +596,7 @@ impl HetTerms {
 }
 
 /// The terms of `hetLogLikelihood` that depend only on the het's two counts:
-/// `Math.log(a + r + 1)` and the binomial coefficient's log.
+/// `Math.log` of `a + r + 1`, and the binomial coefficient's log.
 #[derive(Debug, Clone, Copy)]
 struct HetConstants {
     log_depth_plus_one: f64,
@@ -646,17 +646,50 @@ impl HetTermsCache {
 
 /// `AlleleFractionLikelihoods.hetLogLikelihood`.
 fn het_log_likelihood(terms: &HetTerms, het: &Het, constants: &HetConstants) -> f64 {
+    let [logc_alt, gamma_alt, tail_alt, logc_ref, gamma_ref, tail_ref] = bias_terms(terms, het);
+    let alt_minor = terms.log_not_pi + logc_alt + gamma_alt - tail_alt;
+    let ref_minor = terms.log_not_pi + logc_ref + gamma_ref - tail_ref;
+
+    let outlier = terms.log_pi - constants.log_depth_plus_one - constants.binomial;
+    log_sum_exp(&[alt_minor, ref_minor, outlier])
+}
+
+/// The terms of `hetLogLikelihood` the outlier probability does not enter: per hypothesis, `logc`,
+/// `logGamma(rho)` and `rho * log(tau)`, which the likelihood adds in that order after
+/// `log((1 - pi) / 2)`. The outlier probability's sampler varies `pi` alone, so these are remembered
+/// in a direct-mapped per-thread cache keyed by the other inputs' bits: a hit is the very bits.
+fn bias_terms(terms: &HetTerms, het: &Het) -> [f64; 6] {
+    const SLOTS: usize = 4096;
+    type Slot = Option<(([u64; 3], i32, i32), [f64; 6])>;
+    thread_local! {
+        static CACHE: std::cell::RefCell<Vec<Slot>> = std::cell::RefCell::new(vec![None; SLOTS]);
+    }
     let HetTerms {
         alpha,
         beta,
         minor_fraction,
         major_fraction,
-        log_pi,
-        log_not_pi,
         logc_common,
         log_minor,
         log_major,
+        ..
     } = *terms;
+    let key = (
+        [alpha.to_bits(), beta.to_bits(), minor_fraction.to_bits()],
+        het.alt_count,
+        het.ref_count,
+    );
+    let hash = key.0.iter().fold(0u64, |h, bits| {
+        (h ^ bits).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    }) ^ (key.1 as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+        ^ (key.2 as u64);
+    let slot = (hash ^ (hash >> 32)) as usize % SLOTS;
+    if let Some(terms) = CACHE.with_borrow(|cache| match cache[slot] {
+        Some((cached, terms)) if cached == key => Some(terms),
+        _ => None,
+    }) {
+        return terms;
+    }
 
     let a = het.alt_count;
     let r = het.ref_count;
@@ -673,8 +706,6 @@ fn het_log_likelihood(terms: &HetTerms, het: &Het, constants: &HetConstants) -> 
         + (rf + alpha - rho_alt) * af_log(lambda0_alt)
         + (tau_alt - beta) * lambda0_alt
         - nf * af_log(minor_fraction + major_fraction * lambda0_alt);
-    let alt_minor =
-        log_not_pi + logc_alt + jmath::gamma::log_gamma(rho_alt) - rho_alt * af_log(tau_alt);
 
     let lambda0_ref = bias_posterior_mode(alpha, beta, major_fraction, a, r);
     let kappa_ref = bias_posterior_curvature(alpha, major_fraction, r, n, lambda0_ref);
@@ -686,11 +717,17 @@ fn het_log_likelihood(terms: &HetTerms, het: &Het, constants: &HetConstants) -> 
         + (rf + alpha - rho_ref) * af_log(lambda0_ref)
         + (tau_ref - beta) * lambda0_ref
         - nf * af_log(major_fraction + minor_fraction * lambda0_ref);
-    let ref_minor =
-        log_not_pi + logc_ref + jmath::gamma::log_gamma(rho_ref) - rho_ref * af_log(tau_ref);
 
-    let outlier = log_pi - constants.log_depth_plus_one - constants.binomial;
-    log_sum_exp(&[alt_minor, ref_minor, outlier])
+    let terms = [
+        logc_alt,
+        jmath::gamma::log_gamma(rho_alt),
+        rho_alt * af_log(tau_alt),
+        logc_ref,
+        jmath::gamma::log_gamma(rho_ref),
+        rho_ref * af_log(tau_ref),
+    ];
+    CACHE.with_borrow_mut(|cache| cache[slot] = Some((key, terms)));
+    terms
 }
 
 /// `CombinatoricsUtils.binomialCoefficientLog(n, k)`.
@@ -741,7 +778,7 @@ fn log_sum_exp(values: &[f64]) -> f64 {
         if index == max_index || *value == f64::NEG_INFINITY {
             continue;
         }
-        sum += (value - max_value).exp();
+        sum += gatk_engine::natural_log_utils::host_exp(value - max_value);
     }
     if sum.is_nan() || sum == f64::INFINITY {
         return f64::NAN;
@@ -1486,5 +1523,99 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `hetLogLikelihood` as written before its terms were remembered, straight through.
+    fn uncached(parameters: &GlobalParameters, minor_fraction: f64, het: &Het) -> f64 {
+        let alpha = parameters.alpha();
+        let beta = parameters.beta();
+        let pi = parameters.outlier_probability;
+
+        let log_pi = af_log(pi);
+        let log_not_pi = af_log((1.0 - pi) / 2.0);
+        let logc_common = alpha * af_log(beta) - jmath::gamma::log_gamma(alpha);
+        let major_fraction = 1.0 - minor_fraction;
+        let log_minor = af_log(minor_fraction);
+        let log_major = af_log(major_fraction);
+
+        let a = het.alt_count;
+        let r = het.ref_count;
+        let n = a + r;
+        let (af, rf, nf) = (f64::from(a), f64::from(r), f64::from(n));
+
+        let lambda0_alt = bias_posterior_mode(alpha, beta, minor_fraction, a, r);
+        let kappa_alt = bias_posterior_curvature(alpha, minor_fraction, r, n, lambda0_alt);
+        let rho_alt = java_max(1.0 - kappa_alt * lambda0_alt * lambda0_alt, AF_EPSILON);
+        let tau_alt = java_max(-kappa_alt * lambda0_alt, AF_EPSILON);
+        let logc_alt = logc_common
+            + af * log_minor
+            + rf * log_major
+            + (rf + alpha - rho_alt) * af_log(lambda0_alt)
+            + (tau_alt - beta) * lambda0_alt
+            - nf * af_log(minor_fraction + major_fraction * lambda0_alt);
+        let alt_minor =
+            log_not_pi + logc_alt + jmath::gamma::log_gamma(rho_alt) - rho_alt * af_log(tau_alt);
+
+        let lambda0_ref = bias_posterior_mode(alpha, beta, major_fraction, a, r);
+        let kappa_ref = bias_posterior_curvature(alpha, major_fraction, r, n, lambda0_ref);
+        let rho_ref = java_max(1.0 - kappa_ref * lambda0_ref * lambda0_ref, AF_EPSILON);
+        let tau_ref = java_max(-kappa_ref * lambda0_ref, AF_EPSILON);
+        let logc_ref = logc_common
+            + af * log_major
+            + rf * log_minor
+            + (rf + alpha - rho_ref) * af_log(lambda0_ref)
+            + (tau_ref - beta) * lambda0_ref
+            - nf * af_log(major_fraction + minor_fraction * lambda0_ref);
+        let ref_minor =
+            log_not_pi + logc_ref + jmath::gamma::log_gamma(rho_ref) - rho_ref * af_log(tau_ref);
+
+        let binomial = binomial_coefficient_log(n, a);
+        let outlier = log_pi - jmath::math::log(f64::from(a + r + 1)) - binomial;
+        log_sum_exp(&[alt_minor, ref_minor, outlier])
+    }
+
+    /// The hoisted terms give the bits the straight computation gives: through the terms cache,
+    /// with keys seen again after others evicted them, and runs where only the outlier
+    /// probability moves, as its sampler does.
+    #[test]
+    fn the_remembered_likelihood_is_the_computed_one() {
+        let cache = HetTermsCache::new(1);
+        let hets: Vec<Het> = (0..90)
+            .map(|k| Het {
+                contig: "chr1".to_string(),
+                position: k,
+                ref_count: (k * 7) % 61,
+                alt_count: (k * 13) % 47 + (k % 3),
+            })
+            .collect();
+        let mut checked = 0;
+        for round in 0..2 {
+            for pi in [0.0, 1e-3, 0.02, 0.07, 0.1] {
+                for (b, mean_bias) in [0.7, 1.0, 1.13].iter().enumerate() {
+                    for minor_fraction in [0.0, 0.05, 0.31, 0.5] {
+                        let parameters = GlobalParameters {
+                            mean_bias: *mean_bias,
+                            bias_variance: 0.001 + 0.01 * (b + round) as f64,
+                            outlier_probability: pi,
+                        };
+                        for het in &hets {
+                            let ours = het_log_likelihood(
+                                &cache.get(0, &parameters, minor_fraction),
+                                het,
+                                &HetConstants::new(het),
+                            );
+                            let theirs = uncached(&parameters, minor_fraction, het);
+                            assert_eq!(
+                                ours.to_bits(),
+                                theirs.to_bits(),
+                                "{parameters:?} {minor_fraction} {het:?}"
+                            );
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 2 * 5 * 3 * 4 * 90);
     }
 }
