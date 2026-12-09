@@ -104,15 +104,9 @@ pub fn index_feature_file(parser: &Parser) -> Outcome {
     // reports rather than offsets into the text, so it is handed the FILE and not what is in it.
     let index = match index_feature_file::index_kind(&input) {
         index_feature_file::IndexKind::Tabix => {
-            // A `.tbi` is a BGZF file, and GATK replaces htsjdk's static deflater factory: the
-            // reference's bytes are Intel's GKL unless `--use-jdk-deflater` says otherwise, which
-            // is the argument the tool declares for exactly this.
-            let deflater = if flag(parser, "use-jdk-deflater") {
-                htsjdk_bgzf::Deflater::Jdk
-            } else {
-                htsjdk_bgzf::Deflater::Gkl
-            };
-            // And the LEVEL is GATKConfig's, which is two rather than htsjdk's five: `Main`
+            // A `.tbi` is a BGZF file deflated by flate2 whatever `--use-jdk-deflater` says: the
+            // deflater decides only the compressed bytes, not what the index holds.
+            // The LEVEL is GATKConfig's, which is two rather than htsjdk's five: `Main`
             // installs it as a system property before any tool runs, so every block-compressed
             // file a real invocation writes uses it (#1032).
             let level = gatk_tools::gatk_config::compression_level(
@@ -120,8 +114,7 @@ pub fn index_feature_file(parser: &Parser) -> Outcome {
                     .ok()
                     .as_deref(),
             );
-            index_feature_file::build_tabix(&bytes, &source, &input, deflater, level)
-                .map_err(refused)?
+            index_feature_file::build_tabix(&bytes, &source, &input, level).map_err(refused)?
         }
         _ => index_feature_file::build(&text, &source, &input).map_err(refused)?,
     };
@@ -171,7 +164,7 @@ pub fn print_bgzf_block_information(parser: &Parser) -> Outcome {
 /// The file's text, decompressed when the name says it is block compressed.
 fn decode(bytes: &[u8], path: &str) -> Result<String, Refusal> {
     let raw = if path.ends_with(".gz") {
-        htsjdk_bgzf::read::decompress_all(bytes).map_err(|_| Refusal::NoSuitableCodecs {
+        gatk_engine::bgzf::decompress_all(bytes).map_err(|_| Refusal::NoSuitableCodecs {
             path: path.to_string(),
         })?
     } else {
@@ -1091,7 +1084,7 @@ fn read_walker_startup_with(
         (None, _) => None,
         (Some(bytes), false) => Some(bytes.clone()),
         (Some(bytes), true) if transcoded.is_some() => {
-            htsjdk_bgzf::read::decompress_all(bytes).ok()
+            gatk_engine::bgzf::decompress_all(bytes).ok()
         }
         (Some(_), true) => gatk_engine::reads::inflated_start(path).ok(),
     };
@@ -1557,7 +1550,7 @@ fn open_feature_input(input: &str) -> Result<(gatk_tools::feature_codec::Codec, 
     // A block compressed feature file is read through its own decompression, and its index is a
     // `.tbi` rather than a `.idx`; neither changes what the traversal counts.
     let text = if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-        htsjdk_bgzf::read::decompress_all(&bytes)
+        gatk_engine::bgzf::decompress_all(&bytes)
             .ok()
             .and_then(|bytes| String::from_utf8(bytes).ok())
             .ok_or_else(|| {
@@ -1771,7 +1764,7 @@ fn reads_dictionary(
     })?;
     let compressed = gatk_tools::read_walker_refusal::is_block_compressed(&bytes);
     let decompressed = if compressed {
-        htsjdk_bgzf::read::decompress_all(&bytes).unwrap_or_default()
+        gatk_engine::bgzf::decompress_all(&bytes).unwrap_or_default()
     } else {
         bytes
     };
@@ -1826,7 +1819,7 @@ fn bad_input(message: String) -> Thrown {
 
 /// Whether a BAM's header says `SO:coordinate`, which is what a `.bai` needs.
 pub(crate) fn is_coordinate_sorted(bam: &[u8]) -> bool {
-    htsjdk_bgzf::read::decompress_all(bam)
+    gatk_engine::bgzf::decompress_all(bam)
         .ok()
         .map(|bytes| {
             // The header text starts at byte 8, after the magic and its length.
@@ -1852,7 +1845,7 @@ fn record_offsets(bam: &[u8]) -> Result<(Vec<u64>, u64), Thrown> {
     use std::io::Read;
 
     let truncated = || Thrown::user("The BAM ends inside a record".to_string());
-    let mut reader = htsjdk_bgzf::BgzfReader::new(bam);
+    let mut reader = gatk_engine::bgzf::Reader::new(bam);
 
     // The header, which is skipped whole: its text and its reference names decide nothing here.
     let mut magic = [0u8; 4];
@@ -1860,7 +1853,7 @@ fn record_offsets(bam: &[u8]) -> Result<(Vec<u64>, u64), Thrown> {
     if magic != htsjdk_bam::writer::BAM_MAGIC {
         return Err(Thrown::user("The file is not a BAM".to_string()));
     }
-    let read_i32 = |reader: &mut htsjdk_bgzf::BgzfReader<&[u8]>| -> Result<i32, Thrown> {
+    let read_i32 = |reader: &mut gatk_engine::bgzf::Reader<&[u8]>| -> Result<i32, Thrown> {
         let mut bytes = [0u8; 4];
         reader.read_exact(&mut bytes).map_err(|_| truncated())?;
         Ok(i32::from_le_bytes(bytes))
@@ -1883,9 +1876,9 @@ fn record_offsets(bam: &[u8]) -> Result<(Vec<u64>, u64), Thrown> {
     }
 
     let mut offsets = Vec::new();
-    let mut next_start = reader.virtual_pos();
+    let mut next_start = u64::from(reader.virtual_position());
     loop {
-        let start = reader.virtual_pos();
+        let start = u64::from(reader.virtual_position());
         let mut size_bytes = [0u8; 4];
         match reader.read_exact(&mut size_bytes) {
             Ok(()) => {}
@@ -1898,7 +1891,7 @@ fn record_offsets(bam: &[u8]) -> Result<(Vec<u64>, u64), Thrown> {
         )
         .map_err(|_| truncated())?;
         offsets.push(start);
-        next_start = reader.virtual_pos();
+        next_start = u64::from(reader.virtual_position());
     }
     Ok((offsets, next_start))
 }
@@ -2237,7 +2230,8 @@ impl OnTheFlyIndex {
         use htsjdk_tribble::index_write::Feature;
         let body = line.trim_end_matches('\n');
         if !body.starts_with('#') {
-            let columns: Vec<&str> = body.split('\t').collect();
+            // Up to INFO and the rest in one piece: `len() >= 8` and the first eight are the same.
+            let columns: Vec<&str> = body.splitn(9, '\t').collect();
             if columns.len() >= 8 {
                 if let Ok(start) = columns[1].parse::<i32>() {
                     let end = columns[7]
@@ -2324,10 +2318,16 @@ fn gather_shard(
     };
     let (text, compressed) = if leading {
         let file = std::fs::File::open(name).map_err(|_| unreadable())?;
-        let mut reader = htsjdk_bgzf::BgzfReader::new(std::io::BufReader::new(file));
+        let mut reader = gatk_engine::bgzf::Reader::new(std::io::BufReader::new(file));
         let mut text = Vec::new();
-        while let Some(block) = reader.next_block().map_err(|_| not_bgzf())? {
-            text.extend_from_slice(&block.data);
+        loop {
+            let block = std::io::BufRead::fill_buf(&mut reader).map_err(|_| not_bgzf())?;
+            if block.is_empty() {
+                break;
+            }
+            let length = block.len();
+            text.extend_from_slice(block);
+            std::io::BufRead::consume(&mut reader, length);
             if let Some(end) = first_record_end(&text) {
                 text.truncate(end);
                 break;
@@ -2338,7 +2338,7 @@ fn gather_shard(
         let bytes = std::fs::read(name).map_err(|_| unreadable())?;
         let compressed = gatk_tools::read_walker_refusal::is_block_compressed(&bytes);
         let text = if compressed {
-            htsjdk_bgzf::read::decompress_all(&bytes)
+            gatk_engine::bgzf::decompress_all(&bytes)
                 .ok()
                 .and_then(|bytes| String::from_utf8(bytes).ok())
                 .ok_or_else(not_bgzf)?
@@ -2638,7 +2638,7 @@ pub fn gather_vcfs_cloud(parser: &Parser) -> Outcome {
                 .ok()
                 .map(|bytes| {
                     let text = if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-                        htsjdk_bgzf::read::decompress_all(&bytes).unwrap_or_default()
+                        gatk_engine::bgzf::decompress_all(&bytes).unwrap_or_default()
                     } else {
                         bytes
                     };
@@ -2659,12 +2659,12 @@ pub fn gather_vcfs_cloud(parser: &Parser) -> Outcome {
     // The bytes on disk, which for a plain output are the text itself and for a `.gz` are that
     // text block compressed.
     let bytes = if output_is_block_compressed {
-        let (level, deflater) = output_compression(parser);
-        let mut writer = htsjdk_bgzf::BgzfWriter::with_deflater(Vec::new(), level, deflater);
+        let (level, _) = output_compression(parser);
+        let mut writer = gatk_engine::bgzf::writer(Vec::new(), level);
         std::io::Write::write_all(&mut writer, text.as_bytes())
             .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error}")))?;
         writer
-            .into_inner()
+            .finish()
             .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error}")))?
     } else {
         text.clone().into_bytes()
@@ -2684,8 +2684,8 @@ pub fn gather_vcfs_cloud(parser: &Parser) -> Outcome {
         source.timestamp = modified_millis(&output);
         let index = match index_feature_file::index_kind(&output) {
             index_feature_file::IndexKind::Tabix => {
-                let (level, deflater) = output_compression(parser);
-                index_feature_file::build_tabix(&bytes, &source, &output, deflater, level)
+                let (level, _) = output_compression(parser);
+                index_feature_file::build_tabix(&bytes, &source, &output, level)
                     .map_err(|refusal| Thrown::user(refusal.message()))?
             }
             // A writer's `.idx` is not the one `IndexFeatureFile` builds from the same file.
@@ -2740,7 +2740,7 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
         .map_err(|_| Thrown::user(gatk_tools::read_walker_refusal::cannot_read(&input, false)))?;
     let compressed = gatk_tools::read_walker_refusal::is_block_compressed(&bytes);
     let is_binary = if compressed {
-        htsjdk_bgzf::read::decompress_all(&bytes)
+        gatk_engine::bgzf::decompress_all(&bytes)
             .map(|inflated| inflated.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC))
             .unwrap_or(false)
     } else {
@@ -3808,7 +3808,7 @@ fn feature_text(path: &str) -> Result<String, Thrown> {
         )
     })?;
     if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-        htsjdk_bgzf::read::decompress_all(&bytes)
+        gatk_engine::bgzf::decompress_all(&bytes)
             .ok()
             .and_then(|bytes| String::from_utf8(bytes).ok())
             .ok_or_else(|| {
@@ -5870,7 +5870,7 @@ pub fn concordance(parser: &Parser) -> Outcome {
             )
         })?;
         let text = if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-            htsjdk_bgzf::read::decompress_all(&bytes)
+            gatk_engine::bgzf::decompress_all(&bytes)
                 .ok()
                 .and_then(|bytes| String::from_utf8(bytes).ok())
                 .ok_or_else(|| {
@@ -6464,7 +6464,7 @@ pub fn calculate_genotype_posteriors(parser: &Parser) -> Outcome {
             )
         })?;
         let support_text = if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-            htsjdk_bgzf::read::decompress_all(&bytes)
+            gatk_engine::bgzf::decompress_all(&bytes)
                 .ok()
                 .and_then(|bytes| String::from_utf8(bytes).ok())
                 .unwrap_or_default()
@@ -7794,36 +7794,55 @@ pub fn vcf_comparator(parser: &Parser) -> Outcome {
             .map(|sequence| sequence.name.clone())
             .collect()
     });
+    // `throwOrWarn` prints each message to `--output-warnings`, which `closeTool` closes on
+    // failure too, so the file keeps what was printed before the run stopped.
+    let write_thrown = |thrown: &[String]| -> Result<(), Thrown> {
+        match argument(parser, "output-warnings") {
+            Some(path) => std::fs::write(
+                &path,
+                thrown
+                    .iter()
+                    .map(|line| format!("{line}\n"))
+                    .collect::<String>(),
+            )
+            .map_err(|error| Thrown::user(format!("Couldn't write file {path} because {error}"))),
+            None => Ok(()),
+        }
+    };
     match comparator::compare(&inputs, &contigs, spans, reference.as_deref(), &options) {
         Ok(finished) => {
+            write_thrown(&finished.thrown)?;
             for warning in finished.warnings {
                 eprintln!("WARN  VCFComparator - {warning}");
             }
             Ok(None)
         }
-        Err(stopped) => Err(match (stopped.failure, stopped.at) {
-            (comparator::Failure::Limitation(message), _) => {
-                Thrown::non_user(PORT_LIMITATION, message)
-            }
-            // `MultiVariantWalker.traverse` wraps whatever `apply` throws, naming the record it
-            // was on, and the cause is not what prints.
-            (_, Some((input, index))) => {
-                let record = &inputs[input].records[index];
-                Thrown::non_user(
-                    "org.broadinstitute.hellbender.exceptions.GATKException",
-                    format!(
-                        "Exception thrown at {}:{} {}",
-                        record.contig,
-                        record.start,
-                        java_variant_context_string(record, &inputs[input].name)
-                    ),
-                )
-            }
-            (comparator::Failure::User(message), None) => Thrown::user(message),
-            (comparator::Failure::Runtime { class, message }, None) => {
-                Thrown::non_user(class, message)
-            }
-        }),
+        Err(stopped) => Err(
+            match (write_thrown(&stopped.thrown), stopped.failure, stopped.at) {
+                (Err(thrown), _, _) => thrown,
+                (Ok(()), comparator::Failure::Limitation(message), _) => {
+                    Thrown::non_user(PORT_LIMITATION, message)
+                }
+                // `MultiVariantWalker.traverse` wraps whatever `apply` throws, naming the record it
+                // was on, and the cause is not what prints.
+                (Ok(()), _, Some((input, index))) => {
+                    let record = &inputs[input].records[index];
+                    Thrown::non_user(
+                        "org.broadinstitute.hellbender.exceptions.GATKException",
+                        format!(
+                            "Exception thrown at {}:{} {}",
+                            record.contig,
+                            record.start,
+                            java_variant_context_string(record, &inputs[input].name)
+                        ),
+                    )
+                }
+                (Ok(()), comparator::Failure::User(message), None) => Thrown::user(message),
+                (Ok(()), comparator::Failure::Runtime { class, message }, None) => {
+                    Thrown::non_user(class, message)
+                }
+            },
+        ),
     }
 }
 
@@ -11095,7 +11114,7 @@ fn feature_variants(
         )
     })?;
     let text = if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-        htsjdk_bgzf::read::decompress_all(&bytes)
+        gatk_engine::bgzf::decompress_all(&bytes)
             .ok()
             .and_then(|bytes| String::from_utf8(bytes).ok())
             .ok_or_else(|| {
@@ -13212,7 +13231,7 @@ pub fn dump_tabix_index(parser: &Parser) -> Outcome {
     }
     let bytes = std::fs::read(&input)
         .map_err(|error| Thrown::user(format!("Couldn't read {input}: {error}")))?;
-    let decompressed = htsjdk_bgzf::read::decompress_all(&bytes)
+    let decompressed = gatk_engine::bgzf::decompress_all(&bytes)
         .map_err(|_| Thrown::user("Trouble reading index."))?;
     let text = gatk_tools::dump_tabix_index::dump_tabix_index(&decompressed)
         .map_err(|error| Thrown::user(error.message()))?;
@@ -18812,6 +18831,100 @@ fn write_unsharded_variant_output(parser: &Parser, output: &str, text: &str) -> 
     )
 }
 
+/// A plain `.vcf` written as its records come, as [`write_variant_file`] writes the same text with
+/// no md5: to a file beside the output, renamed into place by [`Self::finish`], so a run refused
+/// half way leaves the output as it was.
+pub(crate) struct StreamedVcf {
+    output: String,
+    partial: String,
+    file: std::io::BufWriter<std::fs::File>,
+    index: Option<OnTheFlyIndex>,
+    dictionary: Vec<(String, i32)>,
+    in_header: bool,
+    size: i64,
+}
+
+impl StreamedVcf {
+    pub(crate) fn create(output: &str, create_index: bool) -> Result<Self, Thrown> {
+        let partial = format!("{output}.partial");
+        let file = std::fs::File::create(&partial).map_err(|error| {
+            Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
+        })?;
+        Ok(StreamedVcf {
+            output: output.to_string(),
+            partial,
+            file: std::io::BufWriter::with_capacity(1 << 20, file),
+            index: create_index.then(OnTheFlyIndex::new),
+            dictionary: Vec::new(),
+            in_header: true,
+            size: 0,
+        })
+    }
+
+    /// Whole lines of the output, in order.
+    pub(crate) fn write(&mut self, text: &str) -> std::io::Result<()> {
+        std::io::Write::write_all(&mut self.file, text.as_bytes())?;
+        self.size += text.len() as i64;
+        if self.index.is_none() {
+            return Ok(());
+        }
+        for line in text.split_inclusive('\n') {
+            if self.in_header {
+                if !line.starts_with('#') {
+                    self.in_header = false;
+                } else if let Some(body) = line.trim_end_matches('\n').strip_prefix("##contig=<") {
+                    // The header's `##contig` lines, as `write_variant_file` reads them.
+                    let body = body.trim_end_matches('>');
+                    if let Some(name) = body.split(',').find_map(|f| f.strip_prefix("ID=")) {
+                        let length = body
+                            .split(',')
+                            .find_map(|f| f.strip_prefix("length="))
+                            .and_then(|value| value.parse().ok())
+                            .unwrap_or(0);
+                        self.dictionary.push((name.to_string(), length));
+                    }
+                }
+            }
+            if let Some(index) = &mut self.index {
+                index.add_line(line);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> Result<(), Thrown> {
+        let failed = |error: std::io::Error| {
+            Thrown::non_user(
+                PORT_FAILURE,
+                format!("could not write {}: {error}", self.output),
+            )
+        };
+        self.file
+            .into_inner()
+            .map_err(|error| failed(error.into_error()))?;
+        std::fs::rename(&self.partial, &self.output).map_err(failed)?;
+        let Some(index) = self.index else {
+            return Ok(());
+        };
+        let timestamp = modified_millis(&self.output);
+        // The path as given, as `write_variant_file` records it.
+        let index = index.finish(&self.dictionary, &self.output, self.size, timestamp);
+        let companion = index_feature_file::default_output(&self.output);
+        std::fs::write(&companion, index).map_err(|error| {
+            Thrown::non_user(
+                PORT_FAILURE,
+                format!("could not write {companion}: {error}"),
+            )
+        })
+    }
+
+    /// The run was refused: the partial file goes, and the output is left as it was.
+    pub(crate) fn abandon(self) {
+        drop(self.file);
+        let _ = std::fs::remove_file(&self.partial);
+    }
+}
+
 /// A VCF written as `createVCFWriter` writes it: indexed on the fly when asked, digested when
 /// asked, with the index's dictionary the header's `##contig` lines unless one is given.
 pub(crate) fn write_variant_file(
@@ -18824,12 +18937,12 @@ pub(crate) fn write_variant_file(
 ) -> Result<(), Thrown> {
     let block_compressed = output.ends_with(".gz") || output.ends_with(".bgz");
     let bytes = if block_compressed {
-        let (level, deflater) = output_compression(parser);
-        let mut writer = htsjdk_bgzf::BgzfWriter::with_deflater(Vec::new(), level, deflater);
+        let (level, _) = output_compression(parser);
+        let mut writer = gatk_engine::bgzf::writer(Vec::new(), level);
         std::io::Write::write_all(&mut writer, text.as_bytes())
             .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error}")))?;
         writer
-            .into_inner()
+            .finish()
             .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error}")))?
     } else {
         text.as_bytes().to_vec()
@@ -18856,25 +18969,26 @@ pub(crate) fn write_variant_file(
     source.timestamp = modified_millis(output);
     let index = match index_feature_file::index_kind(output) {
         index_feature_file::IndexKind::Tabix => {
-            let (level, deflater) = output_compression(parser);
+            let (level, _) = output_compression(parser);
             // The writer's index is finalised at the stream's position BEFORE the empty block
             // that ends a BGZF file is written, so the index's end offset is that block's start;
             // `IndexFeatureFile`, reading a finished file, ends after it. Measured on
             // ExtractVariantAnnotations' `.vcf.gz.tbi`, 28 bytes apart.
             const EOF_BLOCK: usize = 28;
             let body = if bytes.len() >= EOF_BLOCK
-                && bytes[bytes.len() - EOF_BLOCK..] == htsjdk_bgzf::EMPTY_GZIP_BLOCK[..]
+                && bytes[bytes.len() - EOF_BLOCK..] == gatk_engine::bgzf::EOF_BLOCK[..]
             {
                 &bytes[..bytes.len() - EOF_BLOCK]
             } else {
                 &bytes[..]
             };
-            gatk_tools::index_feature_file::build_tabix(body, &source, output, deflater, level)
-                .map_err(|refusal| Thrown {
+            gatk_tools::index_feature_file::build_tabix(body, &source, output, level).map_err(
+                |refusal| Thrown {
                     failure: Failure::User,
                     exception: refusal.java_class(),
                     message: Some(refusal.message()),
-                })?
+                },
+            )?
         }
         _ => on_the_fly_index(
             text,
@@ -19562,14 +19676,13 @@ pub fn convert_counts_to_depth_file(parser: &Parser) -> Outcome {
             // `new BlockCompressedOutputStream(path, compressionLevel)`: the tool's level and
             // GATK's deflater; the index takes the static level, which a real run sets from
             // GATKConfig.
-            let (index_level, deflater) = output_compression(parser);
+            let (index_level, _) = output_compression(parser);
             let (data, index) = convert::write_block_compressed(
                 &sample,
                 &records,
                 &counts.header.sequences,
                 number_or(parser, "compression-level", 4) as u32,
                 index_level,
-                deflater,
             )
             .map_err(|error| match error {
                 convert::BlockError::Tabix(error) => {
@@ -22398,7 +22511,7 @@ pub fn sv_concordance(parser: &Parser) -> Outcome {
             )
         })?;
         let text = if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-            htsjdk_bgzf::read::decompress_all(&bytes)
+            gatk_engine::bgzf::decompress_all(&bytes)
                 .ok()
                 .and_then(|bytes| String::from_utf8(bytes).ok())
                 .ok_or_else(|| {
@@ -23176,8 +23289,8 @@ pub fn convert_headerless_hadoop_bam_shard_to_bam(parser: &Parser) -> Outcome {
 
     let writing = || Thrown::user(format!("Error writing to {}", java_absolute_path(&output)));
     let mut out = std::fs::File::create(&output).map_err(|_| writing())?;
-    let (level, deflater) = output_compression(parser);
-    let block = header_block(&header, level, deflater)
+    let (level, _) = output_compression(parser);
+    let block = header_block(&header, level)
         .map_err(|error| Thrown::non_user(PORT_FAILURE, error.to_string()))?;
     out.write_all(&block).map_err(|_| writing())?;
     // `FileUtils.copyFile(File, OutputStream)` opens the shard only now, so a missing one leaves
@@ -23249,7 +23362,8 @@ fn donor_header(donor: &str) -> Result<SamHeader, Thrown> {
 
 /// `SVCluster`: SV records grouped by the canonical linkage and each group written as one record.
 ///
-/// Which records group is [`gatk_tools::sv_cluster`], what a group is written as
+/// Which records group is [`gatk_tools::sv_cluster_engine`] over [`gatk_tools::sv_cluster`]'s
+/// linkage, streamed as `SVClusterEngine` streams them, what a group is written as
 /// [`gatk_tools::sv_collapser`], and both conversions [`gatk_tools::sv_call_record`]. The runner is
 /// `SVClusterWalker` around them:
 ///
@@ -23260,37 +23374,32 @@ fn donor_header(donor: &str) -> Result<SamHeader, Thrown> {
 ///   alleles, or no-calls under `--default-no-call`;
 /// * **`--fast-mode` keeps only the carriers' genotypes** of a record that is not a CNV;
 /// * **`--flag-field-logic` is declared and never read**: the factory builds the collapser with `OR`;
-/// * **the output is sorted by contig and start**, stably, and each record renamed
-///   `<prefix><8 hex digits>` in the order it was built when `--variant-prefix` is given.
+/// * **each record is renamed `<prefix><8 hex digits>` in the order the engine finalized it**,
+///   when `--variant-prefix` is given: a cluster closes when a record starts past its reach, and
+///   the clusters closed together come out in the engine's `HashMap` order, not by position. The
+///   output is then sorted by contig and start, stably.
 ///
 /// `DEFRAGMENT_CNV` is another linkage and another collapser configuration, and is the port's
-/// limitation here. A failure inside `apply` is the walker's `GATKException`; a collapse is placed
-/// at the end of its contig rather than at the record that completed it, which only a refused
-/// collapse can observe.
+/// limitation here. A failure inside `apply` is the walker's `GATKException`.
 pub fn sv_cluster(parser: &Parser) -> Outcome {
     let mut walker = SvClusterWalker::start(parser, "SVCluster", Vec::new())?;
-    let linkage = sv_cluster_linkage(parser);
+    let mut clusterer = walker.engine(sv_cluster_linkage(parser));
     let records = walker.records.clone();
-    let mut members: Vec<gatk_tools::sv_collapser::Member> = Vec::new();
-    let mut current: Option<String> = None;
+    // `applyRecord` writes whatever `addAndFlush` finalized, and `onTraversalSuccess` the rest.
     for (input, record) in &records {
         walker.input.clone_from(input);
-        let member = match walker.member(record) {
-            Ok(member) => member,
-            Err(error) => return walker.refuse(error),
-        };
-        if current.as_deref() != Some(member.call.contig_a.as_str()) {
-            if let Err(error) = walker.cluster_and_build(&mut members, &linkage) {
-                return walker.refuse(error);
-            }
-            current = Some(member.call.contig_a.clone());
+        let emitted = walker
+            .member(record)
+            .and_then(|member| clusterer.add_and_flush(member).map_err(sv_engine_error))
+            .and_then(|groups| walker.emit(groups));
+        if let Err(error) = emitted {
+            return walker.refuse(error);
         }
-        members.push(member);
     }
     if let Some(failure) = walker.failure.take() {
         return walker.refuse(failure);
     }
-    if let Err(error) = walker.cluster_and_build(&mut members, &linkage) {
+    if let Err(error) = walker.emit(clusterer.flush()) {
         return walker.refuse(error);
     }
     walker.finish()?;
@@ -23358,18 +23467,16 @@ pub fn grouped_sv_cluster(parser: &Parser) -> Outcome {
         return walker.refuse(illegal_state(error.message()));
     }
     let enable_cnv = flag(parser, "enable-cnv");
-    let mut buckets: Vec<(
-        String,
-        Option<String>,
-        Vec<gatk_tools::sv_collapser::Member>,
-    )> = engine
+    // One engine per stratum, each flushing at a new contig of its own.
+    let mut clusterers: Vec<(String, _)> = engine
         .strata
         .iter()
-        .map(|stratum| (stratum.name.clone(), None, Vec::new()))
+        .map(|stratum| {
+            let parameters = engines.get(&stratum.name).expect("a validated group");
+            let clusterer = walker.engine(grouped::linkage_for(parameters, enable_cnv));
+            (stratum.name.clone(), clusterer)
+        })
         .collect();
-    let linkage_of = |name: &str| {
-        grouped::linkage_for(engines.get(name).expect("a validated group"), enable_cnv)
-    };
 
     let records = walker.records.clone();
     for (input, record) in &records {
@@ -23418,18 +23525,17 @@ pub fn grouped_sv_cluster(parser: &Parser) -> Outcome {
                     "STRAT",
                     Value::List(vec![Value::Str(name.clone())]),
                 );
-                let bucket = buckets
+                let (_, clusterer) = clusterers
                     .iter_mut()
-                    .find(|(stratum, _, _)| *stratum == name)
-                    .expect("a bucket per stratum");
-                if bucket.1.as_deref() != Some(member.call.contig_a.as_str()) {
-                    let flushed = walker.cluster_and_build(&mut bucket.2, &linkage_of(&name));
-                    if let Err(error) = flushed {
-                        return walker.refuse(error);
-                    }
-                    bucket.1 = Some(member.call.contig_a.clone());
+                    .find(|(stratum, _)| *stratum == name)
+                    .expect("an engine per stratum");
+                let emitted = clusterer
+                    .add_and_flush(member)
+                    .map_err(sv_engine_error)
+                    .and_then(|groups| walker.emit(groups));
+                if let Err(error) = emitted {
+                    return walker.refuse(error);
                 }
-                bucket.2.push(member);
             }
             _ => return walker.refuse(walker.wrapped(record, true)),
         }
@@ -23450,11 +23556,10 @@ pub fn grouped_sv_cluster(parser: &Parser) -> Outcome {
         .collect();
     let order = gatk_engine::java_hash::hash_map_order(&hashed).expect("a hashable stratum set");
     for flushed in order {
-        let Some((name, _, members)) = buckets.iter_mut().find(|(name, _, _)| *name == flushed)
-        else {
+        let Some((_, clusterer)) = clusterers.iter_mut().find(|(name, _)| *name == flushed) else {
             continue;
         };
-        if let Err(error) = walker.cluster_and_build(members, &linkage_of(name)) {
+        if let Err(error) = walker.emit(clusterer.flush()) {
             return walker.refuse(error);
         }
     }
@@ -23553,6 +23658,11 @@ fn sv_cluster_linkage(parser: &Parser) -> gatk_tools::sv_cluster::Linkage {
     }
 }
 
+/// An `SVClusterEngine` refusal, thrown as the class it names.
+fn sv_engine_error(error: gatk_tools::sv_cluster_engine::EngineError) -> Thrown {
+    Thrown::non_user(error.class, error.message)
+}
+
 /// `SVClusterWalker`: what `SVCluster` and `GroupedSVCluster` share, from `onTraversalStart` to the
 /// sorted write.
 struct SvClusterWalker<'p> {
@@ -23630,12 +23740,9 @@ impl<'p> SvClusterWalker<'p> {
         };
 
         // `onTraversalStart`: the reference and its dictionary, then the ploidy table.
-        let Some(reference_path) = argument(parser, "reference") else {
-            return Err(Thrown::non_user(
-                PORT_LIMITATION,
-                "A cluster walker without --reference is refused by the engine before it starts, which this port does not word yet. This message is the port's own and not GATK's.",
-            ));
-        };
+        let reference_path = argument(parser, "reference").ok_or_else(|| {
+            Thrown::command_line("Argument reference was missing: Argument 'reference' is required")
+        })?;
         let Some(dictionary) = reference_dictionary(parser)? else {
             return Err(Thrown::user("Reference sequence dictionary required"));
         };
@@ -23820,60 +23927,11 @@ impl<'p> SvClusterWalker<'p> {
         })
     }
 
-    /// One engine's items clustered and collapsed, each group built as it comes out.
-    ///
-    /// The engine flushes at a new contig; a collapse is placed there rather than at the record
-    /// that completed its cluster, which only a refused collapse can observe.
-    fn cluster_and_build(
-        &mut self,
-        members: &mut Vec<gatk_tools::sv_collapser::Member>,
-        linkage: &gatk_tools::sv_cluster::Linkage,
-    ) -> Result<(), Thrown> {
+    /// `write` for each call the engine finalized, collapsed in the order it came out: the order
+    /// that numbers it.
+    fn emit(&mut self, groups: Vec<Vec<gatk_tools::sv_collapser::Member>>) -> Result<(), Thrown> {
         use gatk_tools::sv_collapser as collapser;
-        let needs_carriers = linkage.depth.sample_overlap > 0.0
-            || linkage.mixed.sample_overlap > 0.0
-            || linkage.pesr.sample_overlap > 0.0;
-        let calls: Vec<gatk_tools::sv_cluster::CallRecord> = members
-            .iter()
-            .map(|member| {
-                let carriers = if needs_carriers {
-                    let has_alt = member
-                        .alleles
-                        .iter()
-                        .any(|a| !a.is_no_call() && !a.is_reference());
-                    member
-                        .genotypes
-                        .iter()
-                        .filter(|g| {
-                            collapser::is_carrier(member.call.sv_type, has_alt, g).unwrap_or(false)
-                        })
-                        .map(|g| g.sample_name.clone())
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                gatk_tools::sv_cluster::CallRecord {
-                    id: member.call.id.clone(),
-                    sv_type: member.call.sv_type,
-                    contig_a: member.call.contig_a.clone(),
-                    position_a: member.call.position_a,
-                    contig_b: member.call.contig_b.clone(),
-                    position_b: member.call.position_b,
-                    strand_a: member.call.strand_a,
-                    strand_b: member.call.strand_b,
-                    length: member.call.length,
-                    algorithms: member.call.algorithms.clone(),
-                    carriers,
-                    cpx_subtype: member.call.cpx_subtype.clone(),
-                    cpx_intervals: member.call.cpx_intervals.clone(),
-                }
-            })
-            .collect();
-        for cluster in gatk_tools::sv_cluster::cluster_indices(&calls, linkage, self.algorithm) {
-            let group: Vec<collapser::Member> = cluster
-                .iter()
-                .map(|index| members[*index].clone())
-                .collect();
+        for group in groups {
             let reference = &mut self.reference;
             let collapsed = collapser::collapse(
                 &group,
@@ -23895,8 +23953,29 @@ impl<'p> SvClusterWalker<'p> {
                 &collapsed.filters,
             )?;
         }
-        members.clear();
         Ok(())
+    }
+
+    /// `createCanonical`'s engine over this walker's dictionary.
+    fn engine(
+        &self,
+        linkage: gatk_tools::sv_cluster::Linkage,
+    ) -> gatk_tools::sv_cluster_engine::Engine<gatk_tools::sv_cluster_engine::CanonicalLinkage>
+    {
+        use gatk_tools::sv_cluster_engine as engine;
+        let clustering = match self.algorithm {
+            gatk_tools::sv_cluster::Algorithm::SingleLinkage => {
+                engine::ClusteringType::SingleLinkage
+            }
+            gatk_tools::sv_cluster::Algorithm::MaxClique => engine::ClusteringType::MaxClique,
+        };
+        engine::Engine::new(
+            clustering,
+            engine::CanonicalLinkage {
+                dictionary: self.sequences.clone(),
+                linkage,
+            },
+        )
     }
 
     /// `buildVariantContext`: every sample filled in from the ploidy table, the new name, the
@@ -24590,7 +24669,7 @@ pub fn reference_block_concordance(parser: &Parser) -> Outcome {
             )
         })?;
         let text = if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-            htsjdk_bgzf::read::decompress_all(&bytes)
+            gatk_engine::bgzf::decompress_all(&bytes)
                 .ok()
                 .and_then(|bytes| String::from_utf8(bytes).ok())
                 .ok_or_else(|| {
@@ -24936,7 +25015,7 @@ pub fn merge_mutect2_calls_with_mc3(parser: &Parser) -> Outcome {
             )
         })?;
         let text = if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-            htsjdk_bgzf::read::decompress_all(&bytes)
+            gatk_engine::bgzf::decompress_all(&bytes)
                 .ok()
                 .and_then(|bytes| String::from_utf8(bytes).ok())
                 .ok_or_else(|| {

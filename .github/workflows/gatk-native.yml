@@ -1,0 +1,121 @@
+name: gatk-native
+
+# The JNI library GATK loads in place of GKL, gatk-bwamem-jni and gatk-fermilite-jni, built for the
+# three platforms the gatk-rs-native jar carries, each tested from Rust and from Java, then put into
+# one jar. Free runners only: x86-64 and arm64 Linux, arm64 macOS.
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - crates/gatk-native/**
+      - crates/gatk-engine/src/pair_hmm.rs
+      - crates/gatk-engine/src/smith_waterman.rs
+      - crates/gatk-fermilite/**
+      - crates/gatk-tools/src/bwa_aligner.rs
+      - crates/gatk-tools/src/bwa_index_image.rs
+      - Cargo.lock
+      - .github/workflows/gatk-native.yml
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  native:
+    name: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+            library: libgatk_native.so
+          - platform: linux-aarch64
+            runner: ubuntu-24.04-arm
+            library: libgatk_native.so
+          - platform: macos-aarch64
+            runner: macos-15
+            library: libgatk_native.dylib
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build and test on Linux, against glibc 2.31
+        # Debian bullseye's glibc is older than the GATK image's (Ubuntu 22.04) and Spark's, so the
+        # library loads in both; a library built on the runner's own glibc would not.
+        if: runner.os == 'Linux'
+        run: |
+          docker run --rm -v "$PWD":/src -w /src -e CARGO_TARGET_DIR=/src/target/native \
+            rust:1.98-bullseye sh -c 'cargo test -p gatk-native && cargo build --release -p gatk-native'
+          sudo chown -R "$(id -u)" target
+          objdump -T target/native/release/${{ matrix.library }} | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1
+
+      - name: Build and test on macOS
+        if: runner.os == 'macOS'
+        env:
+          CARGO_TARGET_DIR: target/native
+        run: |
+          cargo test -p gatk-native
+          cargo build --release -p gatk-native
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: 8.10.2
+
+      - name: The jar's tests, through this library
+        working-directory: crates/gatk-native/java
+        run: gradle test -Dgatkrs.native.library="$GITHUB_WORKSPACE/target/native/release/${{ matrix.library }}"
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: native-${{ matrix.platform }}
+          path: target/native/release/${{ matrix.library }}
+          if-no-files-found: error
+
+  jar:
+    needs: native
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v6
+        with:
+          pattern: native-*
+          path: natives
+
+      - name: Put each library where RustNativeLibrary looks for it
+        run: |
+          for platform in linux-x86_64 linux-aarch64 macos-aarch64; do
+            mkdir -p crates/gatk-native/java/build/natives/io/github/ipnpbipn/gatkrs/native/$platform
+            cp natives/native-$platform/* crates/gatk-native/java/build/natives/io/github/ipnpbipn/gatkrs/native/$platform/
+          done
+          find crates/gatk-native/java/build/natives -type f
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: 8.10.2
+
+      - name: Test the jar as shipped, then publish it to a Maven directory
+        working-directory: crates/gatk-native/java
+        run: |
+          gradle test
+          gradle publishToMavenLocal -Dmaven.repo.local="$GITHUB_WORKSPACE/maven"
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: gatk-rs-native-maven
+          path: maven/io/github/ipnp-bipn/gatk-rs-native
+          if-no-files-found: error

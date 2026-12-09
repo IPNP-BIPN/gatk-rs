@@ -184,11 +184,12 @@ jobs:
         # Milestone GPU.1 (docs/gpu/eligibility.md). A kernel is a second implementation of a
         # byte-identical path, so it may hold no construct whose answer depends on the device: the
         # guard refuses floating point in an integer kernel, fused and fast-math operations,
-        # width-dependent reductions and atomics, and a host that compiles with fast math on.
+        # width-dependent reductions and atomics, and a host or a build that compiles with fast
+        # math on. That the versioned PTX is what the Rust kernels compile to is the `ptx` job of
+        # gpu-gate.yml, which needs Rust-CUDA's image and so runs only when a kernel changes.
         run: |
           python3 tools/audit/gpu_kernels.py
           python3 tools/audit/gpu_kernels.py --self-test
-          python3 tools/gpu/metal_to_cuda.py --check
 
       - name: A file already explained does not lose its explanations
         # docs/COMMENTING.md. The guard is a ratchet, not a floor for the whole tree: it fails only
@@ -708,8 +709,8 @@ jobs:
             suites: "genomicsdb-query sv-evidence sv-partitions gcnv-frozen nvscorevariants"
           - group: oracle-backed
             index: "74/74"
-            slug: "vets-isolation-forest"
-            suites: "vets-isolation-forest"
+            slug: "vets-isolation-forest-port-limitations"
+            suites: "vets-isolation-forest port-limitations"
     steps:
       - uses: actions/checkout@v7
 

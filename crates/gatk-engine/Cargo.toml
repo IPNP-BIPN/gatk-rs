@@ -6,9 +6,13 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+# The device kernels as plain Rust: `gpu::kernels_on_host` runs them without a device, so every
+# test run holds what an NVIDIA device executes to the CPU path. No dependency of its own.
+gatk-gpu-kernels = { path = "../gatk-gpu-kernels" }
 fgkl-smithwaterman.workspace = true
 htsjdk-bam.workspace = true
 htsjdk-bgzf.workspace = true
+noodles-bgzf.workspace = true
 # The allele and sample axes of a likelihood matrix are defined over htsjdk alleles.
 htsjdk-tribble.workspace = true
 htsjdk-vcf.workspace = true
@@ -20,6 +24,8 @@ jmath.workspace = true
 metal = { version = "=0.33.0", optional = true }
 
 # Loaded at run time, so the build needs no CUDA toolkit and a host without one answers `None`.
+# `nvrtc` stays for its `Ptx` type alone, which `load_module` takes: the kernels arrive compiled
+# (kernels.ptx), and nothing calls the run-time compiler.
 [target.'cfg(target_os = "linux")'.dependencies]
 cudarc = { version = "=0.19.10", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-12040"] }
 
