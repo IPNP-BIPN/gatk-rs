@@ -27,6 +27,8 @@ and how each item stays deterministic.
 | Contamination downsampling (`Utils.getRandomDataGenerator()`, one Well19937c) | per event, while genotyping | **One thread.** It draws on every region and the draws change the reads genotyped. |
 | `AllelePseudoDepth`'s memo of prior pseudo-counts | annotation | **One thread** when the annotation is asked for. GATK's memo aliasing zeroes it from the first site with no evidence (see `allele_pseudo_depth.rs`), so later sites depend on earlier ones. |
 | Side outputs written as regions go: `--bam-output`, `--alm-path`, `--debug-assembly-region-state`, `--debug-assembly-variants-out`, `--pair-hmm-results-file`, `--pdhmm-results-file`, `--haplotype-debug-histogram-output`, ramps | `RefCell`s | **One thread.** |
+| Files a region writes as it goes: `--graph-output`, `--debug-graph-transformations` (DOT files in the working directory), `--capture-assembly-failure-bam`, `--flow-filter-alleles-debug-graphs` | assembler, allele filter | **One thread** (`hc_region::writes_files`). |
+| `HaplotypeCallerSpark` without `--strict` | one `call_variants` per 5 kb shard | **One thread**: a pool per shard would cost more than it gives. |
 | Debug prints: `--debug-genotyper-output` and pileup detection's `debug_stdout` | `thread_local!` buffers | **One thread.** A worker's lines would land in its own thread's buffer and be lost. |
 | Permutect datasets (`--permutect-*-dataset`) | Mutect2, appended per call | **One thread.** |
 | `--assembly-region-out` rows, pileup-detection mismatch tags, `--sample-name` read filtering | before a region is called | Sequential phase, as before. |

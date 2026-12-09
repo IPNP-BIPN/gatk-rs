@@ -288,12 +288,17 @@ fn call_variants_with(
     });
     let mut calls = Vec::new();
     // Contamination is HaplotypeCaller's; what reaches past a region here is a side output, a
-    // debug print or Permutect's datasets, which keep the run to one thread.
+    // debug file or print, or Permutect's datasets, which keep the run to one thread.
     let threads = if bamout.is_some()
         || assembly_variants.is_some()
         || arguments.permutect.is_some()
         || arguments.pileup_detection.debug_stdout
         || arguments.likelihoods.results_file.is_some()
+        || crate::hc_region::writes_files(
+            &arguments.assembler,
+            &arguments.assembly,
+            arguments.filter_alleles.as_ref(),
+        )
         || crate::variant_annotator_engine::keeps_one_thread(annotator)
     {
         1

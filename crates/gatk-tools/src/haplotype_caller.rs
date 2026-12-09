@@ -47,6 +47,8 @@ use crate::variant_annotator_engine::Engine as AnnotatorEngine;
 /// Everything the command line decides for one run.
 #[derive(Debug, Clone)]
 pub struct HaplotypeCallerArguments {
+    /// The threads regions are called on (docs/hc-m2-threads.md); one keeps the old loop.
+    pub threads: usize,
     pub region: AssemblyRegionArgs,
     pub is_active: IsActiveArguments,
     /// `--ploidy-regions`: each interval with the ploidy its name gives.
@@ -385,7 +387,7 @@ fn call_variants_into(
     let threads = if keeps_one_thread(arguments, annotator) || assembly_variants.is_some() {
         1
     } else {
-        crate::region_pool::threads()
+        arguments.threads
     };
     let mut evaluator = ActiveRegionEvaluator::new(arguments.is_active.clone(), samples.clone());
     evaluator.configure_from_caller(
@@ -875,8 +877,8 @@ fn call_variants_into(
 }
 
 /// Whether a region's call reaches past it in an order the threads would change, so the run
-/// keeps to one thread: contamination downsampling draws from one generator, the side outputs
-/// and debug prints are written as regions go, and `AllelePseudoDepth`'s memo is changed by the
+/// keeps to one thread: contamination downsampling draws from one generator, the side outputs,
+/// debug files and debug prints are written as regions go, and `AllelePseudoDepth`'s memo is changed by the
 /// sites it annotates (docs/hc-m2-threads.md).
 fn keeps_one_thread(arguments: &HaplotypeCallerArguments, annotator: &AnnotatorEngine) -> bool {
     arguments.genotyping.contamination.is_some()
@@ -893,6 +895,11 @@ fn keeps_one_thread(arguments: &HaplotypeCallerArguments, annotator: &AnnotatorE
         || arguments.pileup_detection.debug_stdout
         || arguments.off_ramp.is_some()
         || arguments.on_ramp.is_some()
+        || crate::hc_region::writes_files(
+            &arguments.assembler,
+            &arguments.assembly,
+            arguments.genotyping.filter_alleles.as_ref(),
+        )
         || crate::variant_annotator_engine::keeps_one_thread(annotator)
 }
 

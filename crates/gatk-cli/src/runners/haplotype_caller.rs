@@ -1193,6 +1193,12 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         priors
     });
     let arguments = HaplotypeCallerArguments {
+        // The Spark path calls each 5 kb shard on its own, too small to share out.
+        threads: if spark {
+            1
+        } else {
+            gatk_tools::region_pool::threads()
+        },
         trimmer: TrimmerArguments {
             assembly_region_padding: region.assembly_region_padding,
             indel_padding_for_genotyping: region.indel_padding_for_genotyping,
