@@ -26,7 +26,7 @@ loaded with `dlopen`, so a host without them runs the CPU path. The kernels are 
 (the PTX for sm_75 holds no floating-point instruction, only integer `mad.lo.s32`), so they
 need nothing newer than Turing: a T4 (sm_75) is enough. sm_80 was cuda-oxide's floor, not theirs.
 
-`.github/workflows/gpu-gate.yml` runs `gpu_speed`, then every suite on the CPU and the CUDA path
+`.github/workflows/gpu-gate.yml` runs every suite on the CPU and the CUDA path
 on the organisation's T4 runner, as the `gpu` job does on macOS. It runs when a kernel, its host or
 the workflow changes, and by hand, because that runner is billed per minute. Setting it up is an
 organisation setting with billing, so it is done by an owner:

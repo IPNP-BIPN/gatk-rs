@@ -17,7 +17,7 @@ Two modes, and the difference is the whole point of Milestone C:
   argument-coverage column has said `not measured` for since the arrays were generated.
 
     python3 tools/coverage/run_array.py --tool IndexFeatureFile
-    python3 tools/coverage/run_array.py --tool IndexFeatureFile --port target/release/gatk
+    python3 tools/coverage/run_array.py --tool IndexFeatureFile --port target/release/gatk-rs
 """
 
 import argparse
@@ -34,7 +34,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 ARRAYS = REPO / "tools" / "coverage" / "arrays"
-IMAGE = "gatk-rs-oracle:4.7.0.0"
+# tools/drift/drift.py points this at an oracle built from upstream source; nothing else should.
+IMAGE = os.environ.get("GATK_RS_ORACLE_IMAGE", "gatk-rs-oracle:4.7.0.0")
 PLATFORM = "linux/amd64"
 
 # The `Add-Opens` of the GATK jar's own manifest. `java -jar` applies them and `java -cp` does not,
