@@ -225,6 +225,10 @@ pub fn normalize_from_log_to_linear_space(array: &[f64]) -> Result<Vec<f64>, Non
 /// an ulp away from the oracle's; built on the host `exp`, all eight match. The same two rows
 /// match the fdlibm build exactly when the reference runs with `-XX:-UseLibmIntrinsic`, which is
 /// what pins the difference on the intrinsic and on nothing else in the EM.
+///
+/// The measurement is x86-64's, where the host is glibc. Elsewhere the host is another libm (Apple's
+/// on aarch64) that is no closer to the intrinsic, and `SomaticClusteringModel`'s `one-alt-learned`
+/// row drifts 136 ulps through it, past the 90 it stays within on fdlibm, which aarch64 takes here.
 pub fn normalize_from_log_to_linear_space_host_exp(
     array: &[f64],
 ) -> Result<Vec<f64>, NonFiniteSum> {
