@@ -123,6 +123,6 @@ Not verified on 2026-11-30:
 1. Merge the release-prep PRs; set the version in `Cargo.toml` and the date in `CHANGELOG.md`.
 2. With the maintainer's OK: `git tag -s vX.Y.Z && git push origin vX.Y.Z`. The workflow builds,
    smoke-tests and attaches the archives to a **draft** release.
-3. Check the three archives (sha256, `bin/gatk --version`, THIRD-PARTY-LICENSES.txt), then publish
+3. Check the three archives (sha256, `bin/gatk-rs --version`, THIRD-PARTY-LICENSES.txt), then publish
    the `vX.Y.Z` draft by hand. Only that one: `validation-data-v1` is a draft too, and is never
    published.
