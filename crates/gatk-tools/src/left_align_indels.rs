@@ -74,6 +74,9 @@ pub fn left_align(read: &mut BamRecord, reference_bases: &[u8]) -> Result<bool, 
     let result =
         alignment_utils::left_align_indels(&read.cigar, reference_bases, &read.read_bases, 0)?;
     read.cigar = result.cigar;
+    // `setCigar` leaves htsjdk's record stale even for the cigar it had, so every read that gets
+    // here is written with its tags in the sorted order, not in the order they were read.
+    read.tags.forget_raw();
     if result.leading_deletion_bases_removed > 0 {
         // `setPosition(read.getContig(), read.getStart() + removed)`: the contig does not change,
         // so only the start moves.
@@ -95,7 +98,7 @@ pub fn left_align_indels(
         reference,
         options,
         filter,
-        htsjdk_bgzf::DEFAULT_COMPRESSION_LEVEL,
+        gatk_engine::bgzf::HTSJDK_COMPRESSION_LEVEL,
         htsjdk_bgzf::Deflater::Jdk,
     )
 }
@@ -149,6 +152,59 @@ pub fn left_align_indels_with(
         level,
         deflater,
     )?))
+}
+
+/// [`left_align_indels_with`] written to `path` as the reads come, holding neither the traversal
+/// nor the BAM. The first refusal, the traversal's or an alignment's, leaves `path` as it was.
+#[allow(clippy::too_many_arguments)]
+pub fn left_align_indels_to(
+    path: &std::path::Path,
+    source: &ReadsDataSource,
+    reference: &mut ReferenceFileSource,
+    options: &Options,
+    filter: &dyn Fn(&BamRecord) -> bool,
+    level: u32,
+    deflater: htsjdk_bgzf::Deflater,
+) -> Result<crate::sam_output::Written, crate::sam_output::RewriteError<AlignmentError>> {
+    use crate::sam_output::RewriteError;
+    let source_header = source.header();
+    let traversed = crate::read_walker::traverse_iter(source, &options.intervals, false, filter)
+        .map_err(RewriteError::Traversal)?;
+    let mut refusal = None;
+    let aligned = traversed.map(|record| {
+        let mut read = record?;
+        // `traverse_with_reference`'s windowless context: the read's own span.
+        let interval = crate::read_walker::read_interval(&read, source_header);
+        let mut context = gatk_engine::context::ReferenceContext::new(reference, interval, 0, 0)
+            .unwrap_or_else(|_| gatk_engine::context::ReferenceContext::empty());
+        let bases = context.bases(reference).map_err(|error| match error {
+            gatk_engine::context::ContextError::Reference(
+                gatk_engine::reference::ReferenceError::UnknownContig(contig),
+            ) => ReadsError::ContigNotInDictionary(contig),
+            other => ReadsError::Malformed(format!("{other:?}")),
+        })?;
+        if let Err(error) = left_align(&mut read, &bases) {
+            refusal = Some(error);
+            // Only stops the writer; the refusal itself is the one kept above.
+            return Err(ReadsError::Malformed(String::new()));
+        }
+        Ok(read)
+    });
+    let header = header_for_sam_writer(source_header, TOOL_NAME, options);
+    let written = crate::sam_output::write_bam_file(
+        path,
+        &header,
+        aligned,
+        options.create_output_bam_index,
+        level,
+        deflater,
+    );
+    match (written, refusal) {
+        (Err(_), Some(error)) => Err(RewriteError::Refusal(error)),
+        (Err(error), None) => Err(RewriteError::Traversal(error)),
+        (Ok(Err(error)), _) => Err(RewriteError::Io(error)),
+        (Ok(Ok(written)), _) => Ok(written),
+    }
 }
 
 #[cfg(test)]

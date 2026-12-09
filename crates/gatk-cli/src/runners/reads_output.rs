@@ -56,7 +56,7 @@ fn file_id(output: &str) -> String {
 /// The header and records of a finished BAM, which this port's writers have just encoded.
 fn decode_bam(bam: &[u8]) -> Result<(SamHeader, Vec<BamRecord>), Thrown> {
     let failed = |error: String| Thrown::non_user(PORT_FAILURE, error);
-    let plain = htsjdk_bgzf::read::decompress_all(bam).map_err(|e| failed(format!("{e:?}")))?;
+    let plain = gatk_engine::bgzf::decompress_all(bam).map_err(|e| failed(format!("{e:?}")))?;
     let reader =
         htsjdk_bam::reader::BamReader::new(&plain).map_err(|e| failed(format!("{e:?}")))?;
     let header = reader.header.text.clone();
