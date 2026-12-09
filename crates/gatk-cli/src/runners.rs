@@ -415,6 +415,87 @@ pub(crate) fn pedigree_arguments(
     Ok(out)
 }
 
+/// An `AssemblyRegionWalker`'s transformers and filters over one read: the read they keep, if any.
+type PrepareRead<'a> = dyn Fn(BamRecord) -> Result<Option<BamRecord>, Thrown> + 'a;
+
+/// Every read of the file through `prepare`, as a walker that read the file whole and then
+/// transformed it refuses: a read the file cannot decode first, wherever it is, then the first read
+/// `prepare` refuses. These are the reads a walker holds when no index lets it query a shard.
+fn prepare_reads(
+    source: &ReadsDataSource,
+    prepare: &PrepareRead<'_>,
+) -> Result<Vec<BamRecord>, Thrown> {
+    let reads_error = |error: gatk_engine::reads::ReadsError| Thrown::user(format!("{error:?}"));
+    let (mut kept, mut refused) = (Vec::new(), None);
+    for read in source.records_all().map_err(reads_error)? {
+        let read = read.map_err(reads_error)?;
+        if refused.is_some() {
+            continue;
+        }
+        match prepare(read) {
+            Err(thrown) => refused = Some(thrown),
+            Ok(None) => {}
+            Ok(Some(read)) => kept.push(read),
+        }
+    }
+    match refused {
+        Some(thrown) => Err(thrown),
+        None => Ok(kept),
+    }
+}
+
+/// The reads an `AssemblyRegionWalker` holds, and whether it holds none because each shard is
+/// queried instead, as `ReadsPathDataSource` does with an index: then only the reads a shard
+/// overlaps are read, and one that refuses refuses when the traversal reaches it.
+fn assembly_region_reads(
+    source: &ReadsDataSource,
+    prepare: &PrepareRead<'_>,
+) -> Result<(Vec<BamRecord>, bool), Thrown> {
+    if source.has_index() {
+        return Ok((Vec::new(), true));
+    }
+    Ok((prepare_reads(source, prepare)?, false))
+}
+
+/// [`assembly_region_reads`]' query: a shard's reads straight from the file, through `prepare`,
+/// walked `window` loci at a time. A read `prepare` refuses ends the shard's stream, and the
+/// refusal itself, with its class, is left in `refused` for the runner to report.
+fn queried_reads<'a>(
+    source: &'a ReadsDataSource,
+    header: &'a SamHeader,
+    prepare: &'a PrepareRead<'a>,
+    refused: &'a std::cell::RefCell<Option<Thrown>>,
+    window: Option<i32>,
+) -> gatk_engine::assembly_region_walker::WalkerReads<'a> {
+    use gatk_engine::assembly_region_walker::{overlaps_shard, ReadStream, WalkerReads};
+    WalkerReads {
+        query: Box::new(move |shard| -> ReadStream<'a> {
+            let records = match source.query_iter(&shard.padded_intervals) {
+                Ok(records) => records,
+                Err(error) => return Box::new(std::iter::once(Err(format!("{error:?}")))),
+            };
+            let shard = shard.clone();
+            Box::new(
+                records
+                    .map(move |read| {
+                        let read = read.map_err(|error| format!("{error:?}"))?;
+                        prepare(read).map_err(|thrown| {
+                            let message = thrown.message.clone().unwrap_or_default();
+                            refused.borrow_mut().get_or_insert(thrown);
+                            message
+                        })
+                    })
+                    .filter_map(Result::transpose)
+                    .filter(move |read| {
+                        read.as_ref()
+                            .map_or(true, |read| overlaps_shard(read, &shard, header))
+                    }),
+            )
+        }),
+        window,
+    }
+}
+
 /// `SampleDB.createSampleDBFromPedigree(file)`: the PED read with STRICT validation and no data
 /// sources, which never refuses anything the reader itself accepts.
 pub(crate) fn read_sample_db(path: &str) -> Result<gatk_engine::sample_db::SampleDb, Thrown> {
@@ -2152,6 +2233,7 @@ fn print_reads_from(
         &filter,
         level,
         deflater,
+        flag(parser, "create-output-bam-md5"),
     )
     .map_err(|error| Thrown::user(format!("{error:?}")))?
     .map_err(|error| {
@@ -2160,10 +2242,10 @@ fn print_reads_from(
     if let Some(bai) = written.index {
         reads_output::write_file(&reads_output::bam_index_path(output), &bai)?;
     }
-    if flag(parser, "create-output-bam-md5") {
+    if let Some(md5) = written.md5 {
         // The digest APPENDS where the index replaces: `out.bam` is checksummed by `out.bam.md5`,
         // and the file is the thirty-two hex characters and nothing else.
-        reads_output::write_file(&format!("{output}.md5"), written.md5.as_bytes())?;
+        reads_output::write_file(&format!("{output}.md5"), md5.as_bytes())?;
     }
     // The tool returns nothing, so `handleResult` prints nothing.
     Ok(None)
@@ -11748,6 +11830,7 @@ pub fn revert_base_quality_scores(parser: &Parser) -> Outcome {
             &filter,
             level,
             deflater,
+            flag(parser, "create-output-bam-md5"),
         ) {
             Ok(written) => written,
             Err(gatk_tools::sam_output::RewriteError::Traversal(error)) => {
@@ -11760,7 +11843,7 @@ pub fn revert_base_quality_scores(parser: &Parser) -> Outcome {
                 return Err(could_not_write(&output, error))
             }
         };
-        return write_bam_companions(parser, &output, written);
+        return write_bam_companions(&output, written);
     }
     let run = gatk_tools::revert_base_quality_scores::revert_base_quality_scores_with(
         &source, &options, &filter, level, deflater,
@@ -13168,6 +13251,7 @@ pub fn left_align_indels(parser: &Parser) -> Outcome {
             &filter,
             level,
             deflater,
+            flag(parser, "create-output-bam-md5"),
         ) {
             Ok(written) => written,
             Err(gatk_tools::sam_output::RewriteError::Traversal(error)) => {
@@ -13183,7 +13267,7 @@ pub fn left_align_indels(parser: &Parser) -> Outcome {
                 return Err(could_not_write(&output, error))
             }
         };
-        return write_bam_companions(parser, &output, written);
+        return write_bam_companions(&output, written);
     }
     let run = gatk_tools::left_align_indels::left_align_indels_with(
         &source,
@@ -13533,6 +13617,7 @@ pub fn clip_reads(parser: &Parser) -> Outcome {
             &filter,
             level,
             deflater,
+            flag(parser, "create-output-bam-md5"),
         );
         let (written, statistics) = match run {
             Ok(run) => run,
@@ -13551,7 +13636,7 @@ pub fn clip_reads(parser: &Parser) -> Outcome {
                 Thrown::non_user(PORT_FAILURE, format!("could not write {path}: {error}"))
             })?;
         }
-        write_bam_companions(parser, &output, written)?;
+        write_bam_companions(&output, written)?;
         return Ok(Some(statistics));
     }
     let run = gatk_tools::clip_reads::clip_reads_with(
@@ -14159,15 +14244,14 @@ fn write_bam(
 /// [`write_bam`]'s companions for a BAM already written a read at a time: its `.bai` when the
 /// writer built one (only for a `SO:coordinate` header, as there), and its `.md5` when asked for.
 fn write_bam_companions(
-    parser: &Parser,
     output: &str,
     written: gatk_tools::sam_output::Written,
 ) -> Result<Option<String>, Thrown> {
     if let Some(bai) = written.index {
         reads_output::write_file(&reads_output::bam_index_path(output), &bai)?;
     }
-    if flag(parser, "create-output-bam-md5") {
-        reads_output::write_file(&format!("{output}.md5"), written.md5.as_bytes())?;
+    if let Some(md5) = written.md5 {
+        reads_output::write_file(&format!("{output}.md5"), md5.as_bytes())?;
     }
     Ok(None)
 }
