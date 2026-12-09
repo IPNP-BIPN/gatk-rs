@@ -888,7 +888,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         }
     }
     // AVX_LOGLESS_CACHING(_OMP) is GKL's native kernel, which `native_pair_hmm` hands the engine;
-    // FASTEST_AVAILABLE stays on the Java kernel.
+    // FASTEST_AVAILABLE stays on the Java kernel, or runs fgkl's with GATK_RS_FGKL_PAIRHMM set.
     match scalar(parser, "pair-hmm-implementation").as_deref() {
         None
         | Some("LOGLESS_CACHING")
@@ -1345,6 +1345,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
             },
             results_file: argument(parser, "pair-hmm-results-file").map(std::path::PathBuf::from),
             native_pair_hmm: native_pair_hmm(parser),
+            fgkl_pair_hmm: fgkl_pair_hmm(parser),
         },
         genotyping: HcGenotypingArguments {
             contamination: contamination.clone(),
@@ -2221,6 +2222,14 @@ pub(crate) fn dragstr_params(
         gatk_engine::dragstr::parse(&text, &path)
             .map_err(|error| Thrown::user(format!("{error:?}")))?,
     ))
+}
+
+/// fgkl's kernel: `FASTEST_AVAILABLE` (the default) with `GATK_RS_FGKL_PAIRHMM` set.
+fn fgkl_pair_hmm(parser: &Parser) -> bool {
+    matches!(
+        scalar(parser, "pair-hmm-implementation").as_deref(),
+        None | Some("FASTEST_AVAILABLE")
+    ) && gatk_engine::pairhmm_fgkl::kernel().is_some()
 }
 
 /// `VectorLoglessPairHMM`, which `--pair-hmm-implementation AVX_LOGLESS_CACHING(_OMP)` names.
