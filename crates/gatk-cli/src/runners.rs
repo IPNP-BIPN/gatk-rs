@@ -2709,6 +2709,7 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
         &filter,
         level,
         deflater,
+        flag(parser, "create-output-bam-md5"),
     )
     .map_err(refused)?
     .map_err(|error| {

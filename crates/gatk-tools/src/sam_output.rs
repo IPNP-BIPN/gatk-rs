@@ -181,6 +181,7 @@ pub fn write_stream<W: std::io::Write>(
 /// taken as they were written rather than read back.
 pub struct Written {
     pub index: Option<Vec<u8>>,
+    /// Empty when [`write_bam_file_with`] was not asked for it.
     pub md5: String,
 }
 
@@ -194,6 +195,19 @@ pub fn write_bam_file(
     create_index: bool,
     level: u32,
     deflater: htsjdk_bgzf::Deflater,
+) -> Result<Result<Written, std::io::Error>, ReadsError> {
+    write_bam_file_with(path, header, records, create_index, level, deflater, true)
+}
+
+/// [`write_bam_file`], hashing the bytes only when `digest` asks.
+pub fn write_bam_file_with(
+    path: &std::path::Path,
+    header: &SamHeader,
+    records: impl IntoIterator<Item = Result<BamRecord, ReadsError>>,
+    create_index: bool,
+    level: u32,
+    deflater: htsjdk_bgzf::Deflater,
+    digest: bool,
 ) -> Result<Result<Written, std::io::Error>, ReadsError> {
     // A device, a pipe or a directory is written, or refused, where it is: there is nothing to
     // rename over it.
@@ -209,7 +223,7 @@ pub fn write_bam_file(
     };
     let out = Md5Writer {
         inner: std::io::BufWriter::with_capacity(1 << 20, file),
-        md5: <md5::Md5 as md5::Digest>::new(),
+        md5: digest.then(<md5::Md5 as md5::Digest>::new),
     };
     let written = write_stream(out, header, records, create_index, level, deflater);
     let (out, index) = match written {
@@ -221,10 +235,15 @@ pub fn write_bam_file(
             return Err(error);
         }
     };
-    let md5 = format!(
-        "{:032x}",
-        u128::from_be_bytes(md5::Digest::finalize(out.md5).into())
-    );
+    let md5 = out
+        .md5
+        .map(|md5| {
+            format!(
+                "{:032x}",
+                u128::from_be_bytes(md5::Digest::finalize(md5).into())
+            )
+        })
+        .unwrap_or_default();
     let finished = out
         .inner
         .into_inner()
@@ -254,16 +273,18 @@ fn scratch_beside(path: &std::path::Path) -> std::path::PathBuf {
     path.with_file_name(format!(".{name}.{}.partial", std::process::id()))
 }
 
-/// The bytes on their way to the file, hashed as they pass.
+/// The bytes on their way to the file, hashed as they pass when asked.
 struct Md5Writer<W> {
     inner: W,
-    md5: md5::Md5,
+    md5: Option<md5::Md5>,
 }
 
 impl<W: std::io::Write> std::io::Write for Md5Writer<W> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         let written = self.inner.write(bytes)?;
-        md5::Digest::update(&mut self.md5, &bytes[..written]);
+        if let Some(md5) = &mut self.md5 {
+            md5::Digest::update(md5, &bytes[..written]);
+        }
         Ok(written)
     }
 
