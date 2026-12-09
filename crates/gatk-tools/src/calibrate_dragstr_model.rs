@@ -247,6 +247,9 @@ pub struct Estimate {
     pub api: f64,
 }
 
+/// One repeat length's distinct (depth, indels) pairs, and each case's slot among them.
+type DistinctTerms = (Vec<(i32, i32)>, Vec<usize>);
+
 /// `estimatePeriodRepeatInterval`: the GP and API that maximise the likelihood over a group.
 ///
 /// The inner loop ABORTS a GP as soon as its running total falls below the best found so far,
@@ -270,6 +273,34 @@ pub fn estimate_interval(
         gatk_engine::natural_log_utils::java_math_log10(parameters.het_to_hom_ratio);
     let max_log10_p_het = log10_het_over_hom_var
         - gatk_engine::natural_log_utils::java_math_log10(1.0 + parameters.het_to_hom_ratio);
+    // A case's term depends only on its depth and indel count, and most cases share both, so each
+    // repeat length's distinct pairs are listed once and a term is computed once per pair for each
+    // GP and API. The terms are still added case by case, in the same order.
+    let shapes: Vec<DistinctTerms> = repeats
+        .clone()
+        .map(|r| {
+            let mut distinct: Vec<(i32, i32)> = Vec::new();
+            let mut seen: std::collections::HashMap<(i32, i32), usize> =
+                std::collections::HashMap::new();
+            let slots = cases
+                .get(period, r)
+                .iter()
+                .map(|case| {
+                    *seen.entry((case.depth, case.indels)).or_insert_with(|| {
+                        distinct.push((case.depth, case.indels));
+                        distinct.len() - 1
+                    })
+                })
+                .collect();
+            (distinct, slots)
+        })
+        .collect();
+    let widest = shapes
+        .iter()
+        .map(|(distinct, _)| distinct.len())
+        .max()
+        .unwrap_or(0);
+    let mut terms: Vec<Option<f64>> = vec![None; widest];
     for i in 0..parameters.phred_api_values.len() {
         let log10_api = -0.1 * parameters.phred_api_values[i];
         let log10_p_het = log10_api.min(max_log10_p_het);
@@ -280,19 +311,23 @@ pub fn estimate_interval(
             precomputed.min_gp_index_by_period[period_index]..parameters.phred_gp_values.len()
         {
             let mut accumulator = 0.0;
-            for r in repeats.clone() {
+            for (r, (distinct, slots)) in repeats.clone().zip(&shapes) {
                 let log10_p_error = precomputed.log10_p_error[j][period_index][r - 1];
                 let log10_p_correct = precomputed.log10_p_correct[j][period_index][r - 1];
-                for case in cases.get(period, r) {
-                    accumulator += log10_prob(
-                        case.depth,
-                        case.indels,
-                        log10_p_error,
-                        log10_p_correct,
-                        log10_p_hom_ref,
-                        log10_p_het,
-                        log10_p_hom_var,
-                    );
+                terms[..distinct.len()].fill(None);
+                for &slot in slots {
+                    accumulator += *terms[slot].get_or_insert_with(|| {
+                        let (depth, indels) = distinct[slot];
+                        log10_prob(
+                            depth,
+                            indels,
+                            log10_p_error,
+                            log10_p_correct,
+                            log10_p_hom_ref,
+                            log10_p_het,
+                            log10_p_hom_var,
+                        )
+                    });
                     if accumulator < max_log10_prob {
                         continue 'gp;
                     }
