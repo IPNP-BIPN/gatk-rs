@@ -41,6 +41,11 @@ htsjdk-bam = { git = "https://github.com/IPNP-BIPN/htsjdk-rs", rev = "1e7128392d
 # depends on where its stream struct lives: one hash bucket is derived from that address, so a linked
 # ISA-L wrote a different BAM from run to run (MarkDuplicatesSpark row 2). `gkl-igzip` is now a no-op.
 htsjdk-bgzf = { git = "https://github.com/IPNP-BIPN/htsjdk-rs", rev = "1e7128392d2e815dc4a1321d37941243523d3d6b", features = ["gkl-igzip"] }
+# BGZF for everything gatk-rs reads or writes itself; BAM still goes through htsjdk-bam until it moves
+# to noodles-bam (docs/a-library-first-and-gatks-rules-on-top.md).
+noodles-bgzf = "0.54.0"
+# `gatk-native` hands BGZF blocks to it through `RustDeflater`: GKL's bytes, level for level.
+gkl-deflate = { git = "https://github.com/IPNP-BIPN/htsjdk-rs", rev = "1e7128392d2e815dc4a1321d37941243523d3d6b" }
 # `SplitCRAM` walks containers and copies them, which is the only CRAM a ported tool touches.
 htsjdk-cram = { git = "https://github.com/IPNP-BIPN/htsjdk-rs", rev = "1e7128392d2e815dc4a1321d37941243523d3d6b" }
 htsjdk-metrics = { git = "https://github.com/IPNP-BIPN/htsjdk-rs", rev = "1e7128392d2e815dc4a1321d37941243523d3d6b" }
