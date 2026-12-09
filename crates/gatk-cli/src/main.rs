@@ -1,10 +1,14 @@
-//! `gatk <Tool> <args>`.
+//! `gatk-rs <Tool> <args>`, which takes GATK's own command line.
 //!
 //! `mainEntry` ends in `System.exit`, and so does this: the status is the whole of what a caller
 //! downstream of it can see. The launcher script's own options are taken out first
 //! ([`gatk_cli::wrapper`]), as GATK's `gatk` script takes them out before `java` starts.
 
 use std::io::Write;
+
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() {
     let launch = match gatk_cli::wrapper::launch(std::env::args().skip(1).collect()) {

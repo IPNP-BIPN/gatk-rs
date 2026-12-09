@@ -161,16 +161,16 @@ fn file_positions(
     if !block_compressed {
         return Ok((Box::new(|offset| offset as i64), text.len() as i64));
     }
-    let (level, deflater) = output_compression(parser);
-    let mut writer = htsjdk_bgzf::BgzfWriter::with_deflater(Vec::new(), level, deflater);
+    let (level, _) = output_compression(parser);
+    let mut writer = gatk_engine::bgzf::writer(Vec::new(), level);
     std::io::Write::write_all(&mut writer, text.as_bytes())
         .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error}")))?;
     let compressed = writer
-        .into_inner()
+        .finish()
         .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error}")))?;
     let end = compressed
         .len()
-        .saturating_sub(htsjdk_bgzf::EMPTY_GZIP_BLOCK.len());
+        .saturating_sub(gatk_engine::bgzf::EOF_BLOCK.len());
     Ok((Box::new(virtual_offsets(&compressed)), (end as i64) << 16))
 }
 
@@ -244,9 +244,12 @@ mod tests {
         let source = scratch.join("in.vcf");
         std::fs::write(&source, input()).unwrap();
         let compressed = scratch.join("in.vcf.gz");
-        let mut writer = htsjdk_bgzf::BgzfWriter::new(Vec::new());
-        std::io::Write::write_all(&mut writer, input().as_bytes()).unwrap();
-        std::fs::write(&compressed, writer.into_inner().unwrap()).unwrap();
+        let bytes = gatk_engine::bgzf::compress(
+            input().as_bytes(),
+            gatk_engine::bgzf::HTSJDK_COMPRESSION_LEVEL,
+        )
+        .unwrap();
+        std::fs::write(&compressed, bytes).unwrap();
 
         for input in [&source, &compressed] {
             for (snp, indel) in [("vcf.gz", "vcf.gz"), ("vcf", "vcf"), ("vcf", "vcf.gz")] {
