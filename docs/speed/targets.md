@@ -625,6 +625,35 @@ Streaming them is the scale session's multi-variant work (`scale-fix/multi-varia
 Since main began keeping only a resource's records at a driving site (`read_feature_vcf_at`), the
 reduction applies to those records; the numbers above predate that and were not re-measured.
 
+## Scale A. A reads input read whole for its dictionary (`CheckReferenceCompatibility`, the variant walkers given `-I`, `GenomicsDBImport`, the interpreter tools)
+
+**Ratio.** Measured at scale (the every-tool pass of `tools/speed/scale.json`, NA12878 chr20 30x,
+968 MB BAM, linux/arm64 in the pinned container, 6 GiB limit, port at `c/streaming-guard`):
+`CheckReferenceCompatibility` peak RSS 0.28 GiB for GATK, the port killed at the 6 GiB limit.
+
+**Where the memory goes.** `runners.rs`'s `reads_dictionary` reads the whole BAM with `fs::read`
+and inflates all of it with `decompress_all`, to answer two questions that need its first bytes:
+is it block-compressed, and does it start with the BAM magic. The file is then opened again for
+its header. Every tool that only wants a reads input's dictionary goes through it.
+
+**The optimisation.** The sniff of `read_walker_startup_with`: `file_start` for the raw start,
+`inflated_start` for the inflated start, and `open_unindexed`, which reads the header only (main's
+`d1b9e4d0` dropped the whole-file `check` from every reads open).
+
+**Why it cannot move a byte.** The dictionary is the header's `@SQ` records, read by the same
+`read_header`. The two questions get the same answers: the start is a prefix of the bytes read
+before. A file damaged past its header gives its header's dictionary rather than an empty one, as
+GATK's `SamReaderFactory.open`, which reads the header only, does. A file that cannot be read is
+refused with the same `cannot_read` message.
+
+**The suites that prove it.** `check-reference-compatibility`, `multi-variant-walker`,
+`annotate-vcf-with-bam-depth`, `genomicsdb-import`, `interpreter-tools`, and the covering arrays
+of the tools that reach it.
+
+**Result.** `CheckReferenceCompatibility` on the chr20 BAM: peak RSS killed at 6 GiB before,
+93 MB after (0.33x GATK's 0.28 GiB), and the table is GATK's byte for byte. CPU was 6.6 s
+against GATK's 2 s, measured while `check` still inflated the whole file; with it gone the open
+reads the header only, and the CPU is not yet measured again.
 ## Scale E. `VariantsToTable` holds the whole VCF, and finds each kept record by a linear scan
 
 **Ratio.** Measured at scale (the every-tool pass of `tools/speed/scale.json`, gnomAD chr20
