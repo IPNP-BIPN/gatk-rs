@@ -13,30 +13,28 @@ golden stays `[~]`.
 
 ---
 
-## Where we are (measured 2026-11-13)
+## Where we are
 
-Reference: **GATK 4.7.0.0, htsjdk 5.0.0, Picard 3.5.0** since #1420. Counts are read off each
-repository's `main` (htsjdk-rs `0730c93b`, picard-rs `bd199d29`, gatk-rs `09958061`).
+Reference: **GATK 4.7.0.0, htsjdk 5.0.0, Picard 3.5.0** since #1420. The counts below are generated
+from the committed manifests and measurements by `tools/reports/roadmap_counts.py`, and CI fails
+when they are stale.
 
+<!-- counts:begin -->
 | Repo | Scope | State |
 |---|---|---|
-| **htsjdk-rs** | the I/O and math foundation | 88 conformance suites, all oracle-backed. CRAM, GKL-exact deflate and full VCF remain |
-| **picard-rs** | 121 tools | 124 suites over 139 cases, 119 oracle-backed and 5 golden-pending; 115 tools carry a suite. Argument coverage is measured for 119 tools |
-| **gatk-rs** | 191 tools | 8 crates, **363 conformance suites over 368 cases, all 363 oracle-backed**, and all 54 annotations among them. A t=2 covering array is run against the reference and the port on every CI run for **208 tools, 205 of them at 1.000** (`tools/coverage/measured.json`; the three below are listed under Milestone V); the differential fuzzer has replayed its kept cases for 190 tools with no divergence. Cost against the reference is measured for 139 tools (Milestone S) |
+| **htsjdk-rs** (vendored at `a3c0cfa3`) | the I/O and math foundation | 103 conformance suites over 103 cases, 103 oracle-backed |
+| **picard-rs** (vendored at `3a2921df`) | 121 Picard-origin tools, 121 with a covering array | 124 suites over 140 cases, 119 oracle-backed and 5 golden-pending; t=2 arrays at 1.000: 121 of 121 |
+| **gatk-rs** | 208 tools declared (191 GATK-origin) | 368 conformance suites over 373 cases, 368 oracle-backed. t=2 arrays at 1.000: 208 of 208. t=3 arrays: 11 committed, none measured yet. Fuzzer: 190 tools, 0 divergences |
 
-Across the three repositories that is **570 oracle-backed suites**, and the generated dashboard
-([docs/STATUS.md](docs/STATUS.md)) puts **all 312 tools** in an oracle-backed state. What
-oracle-backed does not yet say is the whole argument surface: two tools have no covering array
-(`IlluminaBasecallsToFastq`, `MergeBamAlignment`, both picard-rs's), which is the G2 item on full
-parameter coverage.
+Across the three repositories: **590 oracle-backed suites**. Inventory: **312 tools** (191 GATK-origin, 121 Picard-origin), ~13,363 arguments.
+<!-- counts:end -->
+The generated dashboard ([docs/STATUS.md](docs/STATUS.md)) puts **all 312 tools** in an
+oracle-backed state. What oracle-backed does not yet say is the whole argument surface.
 
 **At 100%, by the definition below: 0 of 312 tools** ([docs/VALIDATION.md](docs/VALIDATION.md),
 column `100%`). The criterion every tool still misses is the reference's own integration tests,
-which no committed measurement covers yet (V.12); with #1478's frozen replay counted, 29 of
-gatk-rs's 208 would pass. No release is cut before this number is 312 (Milestone R).
-
-Totals from the generated inventory (`tools/inventory`): **312 tools** (191 GATK-origin,
-121 Picard-origin), **39 Spark**, ~13,360 arguments.
+which no measurement committed on `main` covers yet (V.12, #1478). No release is cut before this
+number is 312 (Milestone R).
 
 ### What "100% repro" means, per tool
 
@@ -45,8 +43,10 @@ byte-equal to the oracle for:
 
 1. every applicable input under the pinned clones' `src/test/resources/**`;
 2. a t-wise covering array over its arguments (t=2 everywhere, t=3 on the critical path);
-3. the coverage-guided differential fuzzer reaching its branch-coverage threshold with no
-   divergence;
+3. the coverage-guided differential fuzzer, run for its fixed budget (30 iterations per shard
+   over 8 shards, seed 20261105), with no divergence. There is no coverage threshold: the
+   budget is fixed, and the JaCoCo probes it reached are reported per tool in
+   `tools/fuzz/measured.json` and `docs/VALIDATION.md`;
 
 with **zero quarantined fields**. Any quarantined field downgrades it to **bio-identical** with
 the quarantine list attached. Everything ported so far reproduces the paths its suite covers,
@@ -508,7 +508,7 @@ copy, which is a worse position than reading the source rather than a better one
       oracle-backed in `docs/STATUS.md`
 - [~] full parameter coverage per tool (covering arrays plus fuzzing), not the default path. This
       is criteria 2 and 3 of "What 100% repro means", and the `100%` column of
-      `docs/VALIDATION.md` measures it per tool: 205 of 208 gatk-rs arrays at 1.000, 119 tools with
+      `docs/VALIDATION.md` measures it per tool (the counts are under "Where we are"), 119 tools with
       held-out arguments (V.11), and 18 gatk-rs and 104 picard-rs tools the fuzzer has not run on
       (V.12)
 - [x] the **usage text** (`CommandLineArgumentParser.usage`), moved here from G1.8: it is help
@@ -1320,8 +1320,8 @@ GATK, which targets concordance and says so.
       container digest, because a kernel's result is a property of all three
       (`tools/provenance/record.py`, format 2, `device` on a `GATK_RS_GPU` run)
 - [x] a measured speedup per kernel, published beside its byte-equality, so an accelerated path
-      that is not faster gets deleted rather than kept (`docs/gpu/targets.md`,
-      `crates/gatk-engine/examples/gpu_speed.rs`)
+      that is not faster gets deleted rather than kept (`docs/gpu/targets.md`; the PairHMM kernel
+      was deleted on that rule, §1)
 
 **Scope note.** This milestone is optional and runs in parallel: nothing in G1, G2, G3, H or P
 depends on it, and no tool's byte-identity claim may rest on a GPU path alone.
@@ -1475,7 +1475,7 @@ the CPU path that already exists, and no bit-identity claim may weaken to buy a 
       and the new arguments), and 5 by behaviour: SVConcordance, SVStratify, GroupedSVCluster's
       message order, one Spark exception class and CRAM 3.1 by default
 - [~] **V.11** (#1454) t=3 on the critical path, and every held-out argument back in its array or
-      kept for a reason the bar admits. No tool has a t=3 array on `main` yet (#1464 adds eleven);
+      kept for a reason the bar admits. Eleven t=3 arrays are committed (#1464); `measured.json` has no `t3` section until a CI run freezes one;
       VALIDATION.md counts 596 held-out arguments over 119 tools (196 on the #1529 stack)
 - [~] **V.12** (#1455) every applicable input under `src/test/resources`, and the fuzzer on every
       tool. #1478 replays GATK's integration tests on both sides: of 1,571 invocations replayed,

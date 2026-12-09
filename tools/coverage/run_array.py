@@ -17,7 +17,7 @@ Two modes, and the difference is the whole point of Milestone C:
   argument-coverage column has said `not measured` for since the arrays were generated.
 
     python3 tools/coverage/run_array.py --tool IndexFeatureFile
-    python3 tools/coverage/run_array.py --tool IndexFeatureFile --port target/release/gatk
+    python3 tools/coverage/run_array.py --tool IndexFeatureFile --port target/release/gatk-rs
 """
 
 import argparse
@@ -34,7 +34,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 ARRAYS = REPO / "tools" / "coverage" / "arrays"
-IMAGE = "gatk-rs-oracle:4.7.0.0"
+# tools/drift/drift.py points this at an oracle built from upstream source; nothing else should.
+IMAGE = os.environ.get("GATK_RS_ORACLE_IMAGE", "gatk-rs-oracle:4.7.0.0")
 PLATFORM = "linux/amd64"
 
 # The `Add-Opens` of the GATK jar's own manifest. `java -jar` applies them and `java -cp` does not,
@@ -71,6 +72,41 @@ ADD_OPENS = (
 # libdeflate and every BGZF output (BAM, BAI, VCF.GZ, TBI) differs from the JDK deflater's bytes.
 JAVA_PROPS = json.loads((REPO / "tools" / "conformance" / "manifest.json").read_text())["default_java_props"]
 JAVA_OPENS = " ".join([*(f"--add-opens={module}=ALL-UNNAMED" for module in ADD_OPENS), *JAVA_PROPS])
+
+# Every rewrite of an output or of a refusal's line before the two sides are compared, declared
+# here and nowhere else: `note` refuses a rule that is not in this table, so the set stays closed.
+# `decode` reads a container (an archive's members, an HDF5 file's tree) and compares all of what
+# it holds; `mask` sets something aside, and tools/reports/generate.py counts it against the tool's
+# 100% unless a limit in tools/reports/limits.json, with its proof, names it under `rules`.
+NORMALISATIONS = {
+    "tar-members": ("decode", "a tar.gz compared as its members by name; entry times and order dropped"),
+    "zip-members": ("decode", "a zip compared as its members by name; entry times, order and level dropped"),
+    "hdf5-tree": ("decode", "an HDF5 file compared as its groups and datasets; object-header times dropped"),
+    "genomicsdb-names": ("mask", "GenomicsDB fragment and metadata names, the header's Date, the schema's directory"),
+    "panel-solver": ("mask", "the panel of normals' singular values and eigensamples beyond their column count"),
+    "histogram-columns": ("mask", "a metrics histogram's columns put in label order"),
+    "unordered-traversals": ("mask", "LocalAssembler's GFA paths and traversal FASTA records sorted, one orientation"),
+    "tribble-mtime": ("mask", "a Tribble index's last-modified time of the indexed file"),
+    "r-exports-skipped": ("mask", "files the rewritten plot scripts add (#807) and the reference does not write"),
+    "png-shape": ("mask", "a PNG compared by pixel size and resolution only (#807)"),
+    "scorer-pickle": ("mask", "a scorer pickle's frames and its script's temporary-file digits"),
+    "bwa-image-addresses": ("mask", "a BWA-MEM index image's pointers and structure padding"),
+    "start-time": ("mask", "a metrics file's `# Started on` value and a MAF header's date"),
+    "identity-hashes": ("mask", "JVM identity hashes in HaplotypeCaller's debug files, and their line order"),
+    "error-log-time": ("mask", "the time stamp at the head of a refusal's log line"),
+    "error-spark-task": ("mask", "a Spark refusal's task, stage and TID numbers"),
+    "error-temp-file": ("mask", "the random digits of a temporary file named in a refusal"),
+}
+FIRED = set()
+
+
+def note(rule):
+    """Record that a declared normalisation changed something on this run."""
+    if rule not in NORMALISATIONS:
+        raise KeyError(f"undeclared normalisation {rule!r}: declare it in NORMALISATIONS")
+    FIRED.add(rule)
+    return True
+
 
 # The Broad's own image of the release, which has the `python` and the `Rscript` the pinned one
 # deliberately lacks. A tool under `$past_the_interpreter` runs its REFERENCE there, so the array
@@ -388,23 +424,26 @@ def read_output(out_dir, row_args=()):
         name = path.relative_to(out_dir).as_posix()
         if path in fragments:
             raw, name = fragments[path]
+            if name != path.relative_to(out_dir).as_posix() or path.name in ("vcfheader.vcf", "__array_schema.tdb"):
+                note("genomicsdb-names")
             parts.append(f"{name}: sha256={hashlib.sha256(raw).hexdigest()} bytes={len(raw)}")
             continue
-        if name.endswith(".tar.gz"):
+        if name.endswith(".tar.gz") and note("tar-members"):
             parts.append(f"{name}: {tar_gz_members(raw)}")
             continue
-        if name.endswith(".zip"):
+        if name.endswith(".zip") and note("zip-members"):
             parts.append(f"{name}: {zip_members(raw)}")
             continue
-        if name.endswith(".hdf5") or name.endswith(".h5"):
+        if (name.endswith(".hdf5") or name.endswith(".h5")) and note("hdf5-tree"):
             parts.append(f"{name}: {hdf5_members(path)}")
             continue
-        if unordered_traversals(name, row_args):
+        if unordered_traversals(name, row_args) and note("unordered-traversals"):
             parts.append(f"{name}: {traversals_unordered(raw)}")
             continue
         if name.endswith(".idx"):
             masked = tribble_index_masked(raw)
             if masked is not None:
+                note("tribble-mtime")
                 digest = hashlib.sha256(masked).hexdigest()
                 parts.append(f"{name}: TRIBBLE INDEX sha256={digest} bytes={len(raw)} (mtime masked)")
                 continue
@@ -412,22 +451,29 @@ def read_output(out_dir, row_args=()):
             # What the rewritten plot scripts add (#807), which the reference does not write: the
             # exports, whose numbers suite `r-plots` measures against the reference's own traced
             # ones, and AlleleFrequencyQC's combined figure. The same list as r_plots_end_to_end.rs.
+            note("r-exports-skipped")
             continue
-        if name.endswith(".png"):
+        if name.endswith(".png") and note("png-shape"):
             parts.append(f"{name}: {png_shape(raw)}")
             continue
         if name.endswith(".scorer.pkl"):
             # The masked length: the script's random digits are not always the same count.
             masked = scorer_masked(raw)
+            note("scorer-pickle")
             digest = hashlib.sha256(masked).hexdigest()
             parts.append(f"{name}: SCORER sha256={digest} bytes={len(masked)} (frames and the script's digits masked)")
             continue
         if name.endswith(".img"):
             masked = bwa_image_masked(raw)
             if masked is not None:
+                note("bwa-image-addresses")
                 digest = hashlib.sha256(masked).hexdigest()
                 parts.append(f"{name}: BWA IMAGE sha256={digest} bytes={len(raw)} (addresses masked)")
                 continue
+        judged = bgzf_content(path, raw)
+        if judged is not None:
+            parts.append(f"{name}: {judged}")
+            continue
         try:
             text = without_start_time(raw.decode("utf-8"))
             parts.append(f"{name}: {identity_hashes_masked(name, text)}")
@@ -435,6 +481,96 @@ def read_output(out_dir, row_args=()):
             digest = hashlib.sha256(raw).hexdigest()
             parts.append(f"{name}: BINARY sha256={digest} bytes={len(raw)}")
     return "\n".join(parts)
+
+
+BGZF_MAGIC = b"\x1f\x8b\x08\x04"
+
+
+def bgzf_block_starts(raw):
+    """Each BGZF block's address mapped to where its text starts once inflated, plus the end."""
+    starts, at, text = {}, 0, 0
+    while at + 18 <= len(raw) and raw[at:at + 4] == BGZF_MAGIC:
+        starts[at] = text
+        size = int.from_bytes(raw[at + 16:at + 18], "little") + 1
+        text += int.from_bytes(raw[at + size - 4:at + size], "little")
+        at += size
+    starts[at] = text
+    return starts
+
+
+def bgzf_content(path, raw):
+    """A BGZF file or an index of one judged by what it holds (htsjdk-rs decision 0055).
+
+    The port deflates with flate2 where GATK uses GKL, so the compressed bytes differ and nothing
+    else does: a `.bam`/`.gz` is its inflated bytes, and a `.bai`, `.tbi` or Disq `.sbi` has every
+    virtual offset resolved into a position in the text of the file beside it. An offset that is not
+    a block start of that file shows as UNRESOLVED and differs. `None` for any other file.
+    """
+    import gzip
+
+    stem = path.name
+    for extension in (".bai", ".tbi", ".sbi"):
+        if stem.endswith(extension):
+            stem = stem[: -len(extension)]
+            candidates = [path.with_name(stem), path.with_name(f"{stem}.bam")]
+            indexed = next((c for c in candidates if c.is_file()), None)
+            if indexed is None:
+                return None
+            body = gzip.decompress(raw) if raw[:4] == BGZF_MAGIC else raw
+            starts = bgzf_block_starts(indexed.read_bytes())
+            text = resolved_index(extension, body, starts)
+            return f"INDEX CONTENT sha256={hashlib.sha256(text.encode()).hexdigest()} (virtual offsets resolved)"
+    if raw[:4] == BGZF_MAGIC and raw[12:14] == b"BC":
+        inflated = gzip.decompress(raw)
+        digest = hashlib.sha256(inflated).hexdigest()
+        return f"BGZF CONTENT sha256={digest} bytes={len(inflated)} (inflated)"
+    return None
+
+
+def resolved_index(extension, body, starts):
+    """An index's fields as text, each virtual offset replaced by its position in the indexed text."""
+    at = 0
+
+    def take(fmt_size, signed=False):
+        nonlocal at
+        value = int.from_bytes(body[at:at + fmt_size], "little", signed=signed)
+        at += fmt_size
+        return value
+
+    def offset():
+        pointer = take(8)
+        address, within = pointer >> 16, pointer & 0xFFFF
+        return str(starts[address] + within) if address in starts else f"UNRESOLVED {pointer}"
+
+    if extension == ".sbi":
+        # magic, file length (the compressed size: left out), md5, uuid, records, granularity.
+        at = 12
+        header = body[12:44].hex()
+        at = 44
+        records, granularity, count = take(8), take(8), take(8)
+        return f"{header} {records} {granularity} " + " ".join(offset() for _ in range(count))
+    out = [body[:4].hex()]
+    at = 4
+    references = take(4, True)
+    if extension == ".tbi":
+        fields = [take(4, True) for _ in range(6)]
+        names = body[at + 4:at + 4 + int.from_bytes(body[at:at + 4], "little")]
+        at += 4 + len(names)
+        out.append(f"{fields} {names.hex()}")
+    for _ in range(references):
+        bins = []
+        for _ in range(take(4, True)):
+            bin_id, chunks = take(4), take(4, True)
+            if bin_id == 37450:
+                # The metadata pseudo-bin: two offsets, then two record counts.
+                bins.append(f"meta {offset()} {offset()} {take(8)} {take(8)}")
+                continue
+            bins.append(f"bin {bin_id} " + " ".join(f"{offset()}-{offset()}" for _ in range(chunks)))
+        # A bin's place in the file is the writer's hash order, not part of the index.
+        out.extend(sorted(bins))
+        out.append("linear " + " ".join(offset() for _ in range(take(4, True))))
+    out.append(body[at:].hex())
+    return "\n".join(out)
 
 
 def genomicsdb_names(produced, out_dir):
@@ -500,6 +636,13 @@ def tribble_index_masked(raw):
 
 
 def identity_hashes_masked(name, text):
+    masked = _identity_hashes_masked(name, text)
+    if masked != text:
+        note("identity-hashes")
+    return masked
+
+
+def _identity_hashes_masked(name, text):
     """HaplotypeCaller's debug files with the JVM's identity hashes masked.
 
     A dot file (`--graph-output`) names each vertex `..._id_<hash>_seq_...` and labels it
@@ -610,7 +753,10 @@ def tar_gz_members(raw):
         except UnicodeDecodeError:
             text = f"BINARY sha256={hashlib.sha256(content).hexdigest()} bytes={len(content)}"
         if member.name.endswith(".alt_histogram"):
-            text = histogram_columns_sorted(text)
+            sorted_text = histogram_columns_sorted(text)
+            if sorted_text != text:
+                note("histogram-columns")
+            text = sorted_text
         rendered.append(f"[{member.name}: {text}]")
     return "TAR.GZ " + " ".join(rendered)
 
@@ -850,7 +996,7 @@ def hdf5_members(path):
             rendered.append(f"[{name}/]")
             return
         solver = solver_dataset(name)
-        if solver is not None:
+        if solver is not None and note("panel-solver"):
             if solver:
                 rendered.append(f"[{name}: {solver}]")
             return
@@ -929,8 +1075,10 @@ def without_start_time(text):
     its value replaced, which still measures that both sides write it, where, and that everything
     around it is the same; only the time of day is not compared.
     """
-    text = STARTED_ON.sub("# Started on: <start time>", text)
-    return MAF_DATE.sub(r"\g<1><date>\g<2>", text)
+    masked = MAF_DATE.sub(r"\g<1><date>\g<2>", STARTED_ON.sub("# Started on: <start time>", text))
+    if masked != text:
+        note("start-time")
+    return masked
 
 
 # log4j's `%d{HH:mm:ss.SSS}` at the head of a GATK log line.
@@ -966,12 +1114,28 @@ def first_error(text):
     lines = text.split("\n")
     for line in lines:
         if "A USER ERROR" in line:
-            return LOG_TIME.sub("", line.strip())
+            return error_line_masked(line)
     for line in lines:
         if "Exception" in line or line.startswith("ERROR"):
-            line = PICARD_LOG_TIME.sub(r"\1\t<time>\t", LOG_TIME.sub("", line.strip()))
-            return TEMP_FILE.sub("/temp<n>.", SPARK_TASK.sub("Exception in a task", line))
+            return error_line_masked(line, picard=True)
     return text.strip().split("\n")[-1][:200] if text.strip() else ""
+
+
+def error_line_masked(line, picard=False):
+    """A refusal's line with the masks `first_error` explains applied, each noted when it changes it."""
+    line = line.strip()
+    for rule, pattern, replacement, applies in (
+        ("error-log-time", LOG_TIME, "", True),
+        ("error-log-time", PICARD_LOG_TIME, r"\1\t<time>\t", picard),
+        ("error-spark-task", SPARK_TASK, "Exception in a task", picard),
+        ("error-temp-file", TEMP_FILE, "/temp<n>.", picard),
+    ):
+        if applies:
+            masked = pattern.sub(replacement, line)
+            if masked != line:
+                note(rule)
+            line = masked
+    return line
 
 
 def run_port(binary, tool, row_args, workdir, positional=(), tagged=(), lists=()):
@@ -1285,6 +1449,7 @@ def run_rows(options, array, held, workdir):
         f"tool={options.tool} t={options.t} rows={len(rows)} rejected={rejected} "
         f"distinct_outputs={len(outputs)}"
         + (f" matched={matched} share={matched / len(rows):.3f}" if options.port else "")
+        + f" normalised={','.join(sorted(FIRED)) or 'none'}"
     )
     return 0
 

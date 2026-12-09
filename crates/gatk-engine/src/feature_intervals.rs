@@ -240,9 +240,24 @@ impl FeatureIntervals for RegisteredCodecs {
             }
             Claimed::Vcf
         };
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(_) => return Some(Err(IntervalArgumentError::IntervalFileMissing(name))),
+        // `FeatureDataSource` refuses a block compressed file with no tabix index beside it.
+        if has_block_compressed_extension(&name) && !Path::new(&format!("{name}.tbi")).exists() {
+            let absolute = if path.is_absolute() {
+                name.clone()
+            } else {
+                // `toAbsolutePath`, which keeps the argument's `.` and `..` as they were.
+                let cwd = std::env::current_dir().unwrap_or_default();
+                format!("{}/{name}", cwd.display())
+            };
+            return Some(Err(IntervalArgumentError::MissingIndex(format!(
+                "An index is required but was not found for file {name}:{absolute}. Support for \
+                 unindexed block-compressed files has been temporarily disabled. Try running \
+                 IndexFeatureFile on the input."
+            ))));
+        }
+        let text = match read_feature_text(path, &name) {
+            Some(text) => text,
+            None => return Some(Err(IntervalArgumentError::IntervalFileMissing(name))),
         };
         Some(match claimed {
             Claimed::Bed => self.bed_intervals(&text, header, &name),
@@ -250,4 +265,25 @@ impl FeatureIntervals for RegisteredCodecs {
             Claimed::Vcf => self.vcf_intervals(&text, header, &name),
         })
     }
+}
+
+/// The decompressed text of a Feature file, as Tribble's reader opens it: through a
+/// `BlockCompressedInputStream` when the path carries one of `IOUtil.BLOCK_COMPRESSED_EXTENSIONS`,
+/// and as it is otherwise. `None` for a file that cannot be read, or one the extension calls
+/// block compressed and that is not BGZF.
+fn read_feature_text(path: &Path, name: &str) -> Option<String> {
+    if !has_block_compressed_extension(name) {
+        return std::fs::read_to_string(path).ok();
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let inflated = htsjdk_bgzf::read::decompress_all(&bytes).ok()?;
+    String::from_utf8(inflated).ok()
+}
+
+/// `IOUtil.hasBlockCompressedExtension`.
+fn has_block_compressed_extension(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [".gz", ".gzip", ".bgz", ".bgzf"]
+        .iter()
+        .any(|extension| lower.ends_with(extension))
 }
