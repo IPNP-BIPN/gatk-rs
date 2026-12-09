@@ -137,10 +137,8 @@ fn sites_vcf(with_sites: bool) -> String {
 }
 
 fn bgzip(text: &str) -> Vec<u8> {
-    use std::io::Write;
-    let mut writer = htsjdk_bgzf::BgzfWriter::new(Vec::new());
-    writer.write_all(text.as_bytes()).expect("the text");
-    writer.into_inner().expect("the BGZF stream")
+    gatk_engine::bgzf::compress(text.as_bytes(), gatk_engine::bgzf::HTSJDK_COMPRESSION_LEVEL)
+        .expect("the BGZF stream")
 }
 
 /// The run's exit status, and its table, or what it printed when it failed.
