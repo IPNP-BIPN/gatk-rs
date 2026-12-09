@@ -2237,7 +2237,8 @@ impl OnTheFlyIndex {
         use htsjdk_tribble::index_write::Feature;
         let body = line.trim_end_matches('\n');
         if !body.starts_with('#') {
-            let columns: Vec<&str> = body.split('\t').collect();
+            // Up to INFO and the rest in one piece: `len() >= 8` and the first eight are the same.
+            let columns: Vec<&str> = body.splitn(9, '\t').collect();
             if columns.len() >= 8 {
                 if let Ok(start) = columns[1].parse::<i32>() {
                     let end = columns[7]
@@ -18829,6 +18830,100 @@ fn write_unsharded_variant_output(parser: &Parser, output: &str, text: &str) -> 
         flag(parser, "create-output-variant-md5"),
         None,
     )
+}
+
+/// A plain `.vcf` written as its records come, as [`write_variant_file`] writes the same text with
+/// no md5: to a file beside the output, renamed into place by [`Self::finish`], so a run refused
+/// half way leaves the output as it was.
+pub(crate) struct StreamedVcf {
+    output: String,
+    partial: String,
+    file: std::io::BufWriter<std::fs::File>,
+    index: Option<OnTheFlyIndex>,
+    dictionary: Vec<(String, i32)>,
+    in_header: bool,
+    size: i64,
+}
+
+impl StreamedVcf {
+    pub(crate) fn create(output: &str, create_index: bool) -> Result<Self, Thrown> {
+        let partial = format!("{output}.partial");
+        let file = std::fs::File::create(&partial).map_err(|error| {
+            Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
+        })?;
+        Ok(StreamedVcf {
+            output: output.to_string(),
+            partial,
+            file: std::io::BufWriter::with_capacity(1 << 20, file),
+            index: create_index.then(OnTheFlyIndex::new),
+            dictionary: Vec::new(),
+            in_header: true,
+            size: 0,
+        })
+    }
+
+    /// Whole lines of the output, in order.
+    pub(crate) fn write(&mut self, text: &str) -> std::io::Result<()> {
+        std::io::Write::write_all(&mut self.file, text.as_bytes())?;
+        self.size += text.len() as i64;
+        if self.index.is_none() {
+            return Ok(());
+        }
+        for line in text.split_inclusive('\n') {
+            if self.in_header {
+                if !line.starts_with('#') {
+                    self.in_header = false;
+                } else if let Some(body) = line.trim_end_matches('\n').strip_prefix("##contig=<") {
+                    // The header's `##contig` lines, as `write_variant_file` reads them.
+                    let body = body.trim_end_matches('>');
+                    if let Some(name) = body.split(',').find_map(|f| f.strip_prefix("ID=")) {
+                        let length = body
+                            .split(',')
+                            .find_map(|f| f.strip_prefix("length="))
+                            .and_then(|value| value.parse().ok())
+                            .unwrap_or(0);
+                        self.dictionary.push((name.to_string(), length));
+                    }
+                }
+            }
+            if let Some(index) = &mut self.index {
+                index.add_line(line);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> Result<(), Thrown> {
+        let failed = |error: std::io::Error| {
+            Thrown::non_user(
+                PORT_FAILURE,
+                format!("could not write {}: {error}", self.output),
+            )
+        };
+        self.file
+            .into_inner()
+            .map_err(|error| failed(error.into_error()))?;
+        std::fs::rename(&self.partial, &self.output).map_err(failed)?;
+        let Some(index) = self.index else {
+            return Ok(());
+        };
+        let timestamp = modified_millis(&self.output);
+        // The path as given, as `write_variant_file` records it.
+        let index = index.finish(&self.dictionary, &self.output, self.size, timestamp);
+        let companion = index_feature_file::default_output(&self.output);
+        std::fs::write(&companion, index).map_err(|error| {
+            Thrown::non_user(
+                PORT_FAILURE,
+                format!("could not write {companion}: {error}"),
+            )
+        })
+    }
+
+    /// The run was refused: the partial file goes, and the output is left as it was.
+    pub(crate) fn abandon(self) {
+        drop(self.file);
+        let _ = std::fs::remove_file(&self.partial);
+    }
 }
 
 /// A VCF written as `createVCFWriter` writes it: indexed on the fly when asked, digested when
