@@ -847,7 +847,7 @@
   },
   {
    "name": "SplitReads",
-   "group": "split-reads",
+   "group": "reads-c",
    "needs": [],
    "args": "-I {data}/NA12878.chr20.bam -O {out} --split-sample true",
    "timeout": 1800
