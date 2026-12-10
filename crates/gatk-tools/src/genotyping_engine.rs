@@ -116,6 +116,20 @@ pub struct GenotypingEngine {
     genotype_priors: Option<GenotypePriors>,
     /// `--use-posteriors-to-calculate-qual`.
     use_posteriors_to_calculate_qual: bool,
+    /// Set on a [`GenotypingEngine::speculative`] copy: what it did with the deletions.
+    speculation: Option<Speculation>,
+}
+
+/// One `recordDeletions`: the call's contig and start, which prune the list, and what it pushed.
+type DeletionRecord = (String, i64, Vec<(String, i64, i64)>);
+
+/// What a region called on a worker did with `upstreamDeletionsLoc` (docs/hc-m2-threads.md).
+#[derive(Debug, Default)]
+pub struct Speculation {
+    /// Whether a spanning deletion was weighed, the one read of the list that reaches a call.
+    pub consulted: std::sync::atomic::AtomicBool,
+    /// Each `recordDeletions`, in order, for [`GenotypingEngine::replay`].
+    pub records: Vec<DeletionRecord>,
 }
 
 fn is_span_del(allele: &Allele) -> bool {
@@ -851,6 +865,30 @@ impl GenotypingEngine {
             upstream_deletions: VecDeque::new(),
             genotype_priors: None,
             use_posteriors_to_calculate_qual: false,
+            speculation: None,
+        }
+    }
+
+    /// A copy for a region called away from the traversal: no upstream deletions, and a log of
+    /// what it does with them. Its calls are this engine's if it never weighed a spanning
+    /// deletion, and [`GenotypingEngine::replay`] then brings this engine's list up to date.
+    pub fn speculative(&self) -> GenotypingEngine {
+        GenotypingEngine {
+            upstream_deletions: VecDeque::new(),
+            speculation: Some(Speculation::default()),
+            ..*self
+        }
+    }
+
+    /// The log of a [`GenotypingEngine::speculative`] copy.
+    pub fn into_speculation(self) -> Speculation {
+        self.speculation.unwrap_or_default()
+    }
+
+    /// A speculative copy's `recordDeletions`, applied here in their order.
+    pub fn replay(&mut self, records: Vec<DeletionRecord>) {
+        for (contig, start, pushed) in records {
+            self.apply_deletions(&contig, start, pushed);
         }
     }
 
@@ -878,13 +916,7 @@ impl GenotypingEngine {
 
     /// `recordDeletions`.
     fn record_deletions(&mut self, vc: &VariantContext, emitted: &[Allele]) {
-        while let Some((contig, _, end)) = self.upstream_deletions.front() {
-            if *contig != vc.contig || *end < vc.start {
-                self.upstream_deletions.pop_front();
-            } else {
-                break;
-            }
-        }
+        let mut pushed = Vec::new();
         for allele in emitted {
             // `Allele.length()`, 0 for a symbolic allele: GATK records `<NON_REF>` as a deletion of
             // the whole reference, which keeps a downstream `*` inside it.
@@ -895,17 +927,36 @@ impl GenotypingEngine {
             };
             let deletion_size = vc.reference().len() as i64 - length as i64;
             if deletion_size > 0 {
-                self.upstream_deletions.push_back((
-                    vc.contig.clone(),
-                    vc.start,
-                    vc.start + deletion_size,
-                ));
+                pushed.push((vc.contig.clone(), vc.start, vc.start + deletion_size));
             }
         }
+        if let Some(speculation) = &mut self.speculation {
+            speculation
+                .records
+                .push((vc.contig.clone(), vc.start, pushed.clone()));
+        }
+        self.apply_deletions(&vc.contig, vc.start, pushed);
+    }
+
+    /// `recordDeletions`' list update: drop the deletions behind the call, then push its own.
+    fn apply_deletions(&mut self, contig: &str, start: i64, pushed: Vec<(String, i64, i64)>) {
+        while let Some((front, _, end)) = self.upstream_deletions.front() {
+            if front != contig || *end < start {
+                self.upstream_deletions.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.upstream_deletions.extend(pushed);
     }
 
     /// `isVcCoveredByDeletion`: an upstream deletion starting before the site and reaching it.
     fn is_covered_by_deletion(&self, vc: &VariantContext) -> bool {
+        if let Some(speculation) = &self.speculation {
+            speculation
+                .consulted
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self.upstream_deletions.iter().any(|(contig, start, end)| {
             *contig == vc.contig && *start < vc.start && vc.start <= *end
         })

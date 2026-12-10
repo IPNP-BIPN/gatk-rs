@@ -83,6 +83,21 @@ pub fn assembly_region_rows(region: &AssemblyRegion) -> String {
     )
 }
 
+/// Whether calling a region writes a file of its own as it goes: `--graph-output`,
+/// `--debug-graph-transformations`, `--capture-assembly-failure-bam` and the allele filter's
+/// `--flow-filter-alleles-debug-graphs`. The callers then keep to one thread
+/// (docs/hc-m2-threads.md).
+pub fn writes_files(
+    assembler: &AssemblerArguments,
+    assembly: &RegionAssemblyArguments,
+    filter_alleles: Option<&crate::allele_filtering::AlleleFilterArguments>,
+) -> bool {
+    assembler.graph_output.is_some()
+        || assembler.debug_graph_transformations
+        || assembly.capture_assembly_failure_bam.is_some()
+        || filter_alleles.is_some_and(|filter| filter.write_filtering_graphs)
+}
+
 /// What `callRegion` runs with, beside the region.
 pub struct CallRegionContext<'a> {
     pub header: &'a SamHeader,

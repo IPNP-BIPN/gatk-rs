@@ -906,6 +906,39 @@ jobs:
         timeout-minutes: 60
         run: python3 tools/coverage/thread_independence.py --port target/dist/gatk-rs --threads 4
 
+  hc-m2-threads:
+    name: HaplotypeCaller and Mutect2 at 1, 2, 4 and every core are the same bytes
+    runs-on: ubuntu-latest
+    # The window's inputs are assets of the draft release `validation-data-v1`, which only a token
+    # with `contents: write` can read (tools/validation/fetch-data.sh); a fork's token cannot.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: nasm, which is what makes GKL's igzip exact rather than merely valid
+        run: |
+          sudo apt-get update -qq || echo "apt refresh incomplete; the install below is the gate"
+          sudo apt-get install -o Acquire::Retries=5 -y -qq nasm
+          nasm -v
+
+      - name: Build the port binary
+        run: cargo build --release --locked -p gatk-cli
+
+      - name: Fetch the chr20 window
+        run: tools/validation/fetch-data.sh "$RUNNER_TEMP/vdata"
+
+      - name: The window at each thread count, then checked region by region
+        # docs/hc-m2-threads.md: a parallel path has to be proved byte-equal, not concordant.
+        timeout-minutes: 90
+        run: |
+          nproc
+          python3 tools/coverage/thread_independence.py --port target/release/gatk-rs \
+            --window "$RUNNER_TEMP/vdata"
+
   oracle-with-r:
     name: "Oracle with R: the plots around their images"
     needs: changes

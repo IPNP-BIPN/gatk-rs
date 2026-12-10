@@ -47,6 +47,8 @@ use crate::variant_annotator_engine::Engine as AnnotatorEngine;
 /// Everything the command line decides for one run.
 #[derive(Debug, Clone)]
 pub struct HaplotypeCallerArguments {
+    /// The threads regions are called on (docs/hc-m2-threads.md); one keeps the old loop.
+    pub threads: usize,
     pub region: AssemblyRegionArgs,
     pub is_active: IsActiveArguments,
     /// `--ploidy-regions`: each interval with the ploidy its name gives.
@@ -382,6 +384,11 @@ fn call_variants_into(
         Some(name) => vec![name.clone()],
         None => header_samples,
     };
+    let threads = if keeps_one_thread(arguments, annotator) || assembly_variants.is_some() {
+        1
+    } else {
+        arguments.threads
+    };
     let mut evaluator = ActiveRegionEvaluator::new(arguments.is_active.clone(), samples.clone());
     evaluator.configure_from_caller(
         arguments.calling.assignment_method,
@@ -644,20 +651,30 @@ fn call_variants_into(
         };
         let trimmer = AssemblyRegionTrimmer::new(arguments.trimmer.clone(), bases.len() as i32)
             .map_err(|e| HaplotypeCallerError::new("IllegalArgumentException", format!("{e:?}")))?;
-        let mut context = CallRegionContext {
+        // Everything a region is called with, at the ploidy of its span (`getLocalGenotypingEngine`),
+        // but the side outputs, which only a one-thread run writes (docs/hc-m2-threads.md).
+        let (custom_genotyping, genotyping_default) = (&custom_genotyping, &genotyping);
+        let (samples, bases, assembler, trimmer) = (&samples, &bases, &assembler, &trimmer);
+        let (likelihood_engine, stepwise_engine) = (&likelihood_engine, stepwise_engine.as_ref());
+        let on_ramp_ref = on_ramp.as_ref();
+        let loci = loci.as_slice();
+        let context_at = move |local: Option<usize>| CallRegionContext {
             header,
-            samples: &samples,
-            contig_bases: &bases,
+            samples,
+            contig_bases: bases,
             assembly: &arguments.assembly,
-            assembler: &assembler,
+            assembler,
             aligner: &SmithWatermanJavaAligner,
-            trimmer: &trimmer,
-            likelihood_engine: &likelihood_engine,
-            stepwise_engine: stepwise_engine.as_ref(),
-            genotyping: &genotyping,
+            trimmer,
+            likelihood_engine,
+            stepwise_engine,
+            genotyping: match local {
+                Some(ploidy) => &custom_genotyping[&ploidy],
+                None => genotyping_default,
+            },
             mapping_quality_threshold: arguments.mapping_quality_threshold,
-            off_ramp: off_ramp.as_ref(),
-            on_ramp: on_ramp.as_ref(),
+            off_ramp: None,
+            on_ramp: on_ramp_ref,
             disable_optimizations: arguments.disable_optimizations,
             collapse: crate::hc_region::CollapseSettings {
                 raw: arguments.flow_collapse_hmer_size,
@@ -666,22 +683,22 @@ fn call_variants_into(
             },
             ramps_debug_post_assembler_on: arguments.ramps_debug_post_assembler_on,
             // RampedHaplotypeCallerEngine reads no pileup events.
-            pileup: (detection.use_pileup_detection && !genotyping.ramped_engine)
-                .then_some((detection, loci.as_slice())),
-            // RampedHaplotypeCallerEngine makes no PD haplotypes.
-            bamout,
+            pileup: (detection.use_pileup_detection && !genotyping_default.ramped_engine)
+                .then_some((detection, loci)),
+            bamout: None,
             keep_rg: arguments.keep_rg.as_deref(),
             just_determine_active_regions: arguments.just_determine_active_regions,
             dont_genotype: arguments.dont_genotype,
-            assembly_variants,
-            alm,
-            assembly_state,
+            assembly_variants: None,
+            alm: None,
+            assembly_state: None,
             given_alleles: arguments
                 .given_alleles
                 .as_ref()
                 .map(|(records, force)| (records.as_slice(), *force)),
+            // RampedHaplotypeCallerEngine makes no PD haplotypes.
             pd: match (&arguments.pdhmm, pd_engine) {
-                (Some(pdhmm), Some(engine)) if !genotyping.ramped_engine => {
+                (Some(pdhmm), Some(engine)) if !genotyping_default.ramped_engine => {
                     Some(crate::hc_region::PdContext {
                         arguments: crate::pd_haplotypes::PdArguments {
                             use_determined_haplotypes: pdhmm.use_determined_haplotypes,
@@ -691,25 +708,38 @@ fn call_variants_into(
                         },
                         gga_fallback: pdhmm.gga_fallback,
                         overlap_range: if pdhmm.overlap_optimization {
-                            genotyping.informative_read_overlap_margin
+                            genotyping_default.informative_read_overlap_margin
                         } else {
                             -1
                         },
                         engine,
-                        results: pd_results,
+                        results: None,
                     })
                 }
                 _ => None,
             },
         };
-        for traversed in regions.into_iter().flatten() {
+        let context_with_outputs = |local: Option<usize>| {
+            let mut context = context_at(local);
+            context.off_ramp = off_ramp.as_ref();
+            context.bamout = bamout;
+            context.assembly_variants = assembly_variants;
+            context.alm = alm;
+            context.assembly_state = assembly_state;
+            if let Some(pd) = &mut context.pd {
+                pd.results = pd_results;
+            }
+            context
+        };
+        // What the traversal hands a region before it is called, in region order.
+        let prepared = regions.into_iter().flatten().map(|traversed| {
             let mut traversed = traversed
                 .map_err(|error| HaplotypeCallerError::new(error.class(), error.message()))?;
             if detection.use_pileup_detection {
                 crate::pileup_based_alleles::tag_mismatch_percentage(
                     &mut traversed.region,
                     &seen,
-                    &bases,
+                    bases,
                 );
             }
             if let Some(out) = region_out {
@@ -722,8 +752,6 @@ fn call_variants_into(
                     gatk_engine::read_pileup::sample_name(read, header).as_deref() == Some(name)
                 });
             }
-            // `getLocalGenotypingEngine(region)`: the engine, and the arguments, of the span's
-            // ploidy.
             let span = traversed.region.span().clone();
             let local = ploidy_at(
                 &arguments.ploidy_regions,
@@ -731,38 +759,112 @@ fn call_variants_into(
                 span.start,
                 span.end,
             );
-            context.genotyping = match local {
-                Some(ploidy) => &custom_genotyping[&ploidy],
-                None => &genotyping,
-            };
-            let local_engine = match local {
-                Some(ploidy) => custom_engines
+            Ok((traversed.region, local))
+        });
+        let region_error = |e| match e {
+            RegionAssemblyError::NoVariationPresent => HaplotypeCallerError::new(
+                "java.lang.IllegalStateException",
+                "There is no variation present.".to_string(),
+            ),
+            // A message the reference's own exception names, as `class: message`.
+            RegionAssemblyError::Calling(message) if thrown_class(&message).is_some() => {
+                let class = thrown_class(&message).expect("just matched");
+                HaplotypeCallerError::new(class, message[class.len() + 2..].to_string())
+            }
+            other => HaplotypeCallerError::new("GATKException", format!("{other:?}")),
+        };
+        // The engine of a ploidy, which carries `upstreamDeletionsLoc` from region to region.
+        fn engine_at<'e>(
+            engine: &'e mut GenotypingEngine,
+            custom: &'e mut std::collections::BTreeMap<usize, GenotypingEngine>,
+            local: Option<usize>,
+        ) -> &'e mut GenotypingEngine {
+            match local {
+                Some(ploidy) => custom
                     .get_mut(&ploidy)
                     .expect("an engine per custom ploidy"),
-                None => &mut engine,
-            };
-            let region_calls = call_region(
-                traversed.region,
-                &context,
-                local_engine,
-                Some(CallAnnotator {
-                    engine: annotator,
-                    random,
-                }),
-            )
-            .map_err(|e| match e {
-                RegionAssemblyError::NoVariationPresent => HaplotypeCallerError::new(
-                    "java.lang.IllegalStateException",
-                    "There is no variation present.".to_string(),
-                ),
-                // A message the reference's own exception names, as `class: message`.
-                RegionAssemblyError::Calling(message) if thrown_class(&message).is_some() => {
-                    let class = thrown_class(&message).expect("just matched");
-                    HaplotypeCallerError::new(class, message[class.len() + 2..].to_string())
-                }
-                other => HaplotypeCallerError::new("GATKException", format!("{other:?}")),
-            })?;
-            calls.extend(region_calls);
+                None => engine,
+            }
+        }
+        if threads > 1 {
+            // Each region is called on a worker from a copy of the engine with no upstream
+            // deletions and a generator that is not the run's, and taken in region order if it
+            // read neither; otherwise it is called again here, as one thread would have.
+            let engines: std::collections::BTreeMap<Option<usize>, GenotypingEngine> =
+                std::iter::once((None, engine.speculative()))
+                    .chain(
+                        custom_engines
+                            .iter()
+                            .map(|(ploidy, custom)| (Some(*ploidy), custom.speculative())),
+                    )
+                    .collect();
+            let unused = JavaRandom::new(0);
+            let checking = crate::region_pool::checking();
+            let (mut regions_called, mut regions_called_again) = (0usize, 0usize);
+            crate::region_pool::ordered(
+                threads,
+                prepared,
+                |(region, local): (gatk_engine::assembly_region::AssemblyRegion, Option<usize>)| {
+                    let kept = region.clone();
+                    let mut speculative = engines[&local].speculative();
+                    let mut random = unused.clone();
+                    let called = call_region(
+                        region,
+                        &context_at(local),
+                        &mut speculative,
+                        Some(CallAnnotator {
+                            engine: annotator,
+                            random: &mut random,
+                        }),
+                    );
+                    let speculation = speculative.into_speculation();
+                    let independent = random == unused && !speculation.consulted.into_inner();
+                    (kept, local, called, independent, speculation.records)
+                },
+                |(region, local, called, independent, records)| {
+                    regions_called += 1;
+                    let called = if independent && !checking {
+                        engine_at(&mut engine, &mut custom_engines, local).replay(records);
+                        called
+                    } else {
+                        regions_called_again += usize::from(!independent);
+                        let again = call_region(
+                            region,
+                            &context_with_outputs(local),
+                            engine_at(&mut engine, &mut custom_engines, local),
+                            Some(CallAnnotator {
+                                engine: annotator,
+                                random,
+                            }),
+                        );
+                        crate::region_pool::check(&called, &again, independent);
+                        again
+                    };
+                    calls.extend(called.map_err(region_error)?);
+                    Ok(())
+                },
+            )?;
+            if checking {
+                eprintln!(
+                    "region check: {contig}: {regions_called} regions on {threads} threads, \
+                     {regions_called_again} called again"
+                );
+            }
+        } else {
+            for prepared in prepared {
+                let (region, local) = prepared?;
+                let region_calls = call_region(
+                    region,
+                    &context_with_outputs(local),
+                    engine_at(&mut engine, &mut custom_engines, local),
+                    Some(CallAnnotator {
+                        engine: annotator,
+                        random,
+                    }),
+                )
+                .map_err(region_error)?;
+                calls.extend(region_calls);
+            }
         }
     }
     // `tearRamps`: the zip is written as the engine shuts down.
@@ -772,6 +874,33 @@ fn call_variants_into(
             .map_err(|message| HaplotypeCallerError::new("GATKException", message))?;
     }
     Ok(())
+}
+
+/// Whether a region's call reaches past it in an order the threads would change, so the run
+/// keeps to one thread: contamination downsampling draws from one generator, the side outputs,
+/// debug files and debug prints are written as regions go, and `AllelePseudoDepth`'s memo is changed by the
+/// sites it annotates (docs/hc-m2-threads.md).
+fn keeps_one_thread(arguments: &HaplotypeCallerArguments, annotator: &AnnotatorEngine) -> bool {
+    arguments.genotyping.contamination.is_some()
+        || arguments.bamout.is_some()
+        || arguments.alm.is_some()
+        || arguments.assembly_state_output.is_some()
+        || arguments.genotyper_debug_output.is_some()
+        || arguments.haplotype_histogram_output.is_some()
+        || arguments.likelihoods.results_file.is_some()
+        || arguments
+            .pdhmm
+            .as_ref()
+            .is_some_and(|pdhmm| pdhmm.results_file.is_some())
+        || arguments.pileup_detection.debug_stdout
+        || arguments.off_ramp.is_some()
+        || arguments.on_ramp.is_some()
+        || crate::hc_region::writes_files(
+            &arguments.assembler,
+            &arguments.assembly,
+            arguments.genotyping.filter_alleles.as_ref(),
+        )
+        || crate::variant_annotator_engine::keeps_one_thread(annotator)
 }
 
 /// `IUPACReadTransformer(true)`, HaplotypeCaller's pre-filter transformer: every IUPAC ambiguity
