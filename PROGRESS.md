@@ -16,6 +16,7 @@ and with what evidence is in [docs/STATUS.md](docs/STATUS.md). What the port sti
 |---|---|---|---:|
 | 2026-12-10 | DenoiseReadCounts: GC-bias correction without a panel | #1759 | 92 |
 | 2026-12-10 | LeftAlignAndTrimVariants: `--keep-original-ac` | #1761 | 91 |
+| 2026-12-10 | LeftAlignAndTrimVariants: the SOMATIC splitter | #1762 | 90 |
 
 ## Concordance with GATK
 
@@ -64,7 +65,6 @@ outputs are byte-identical before and after unless a row says otherwise.
 
 1. CountReads.cram on Linux: CRAM read-ahead threads cost more than they save (BLOCKERS.md).
 2. The port limitations with no open PR, from the most used:
-   - LeftAlignAndTrimVariants: the SOMATIC splitter;
    - CalibrateDragstrModel: parallel collection and reads out of coordinate order;
    - the `.bci` and block-compressed depth-evidence files (CondenseDepthEvidence, PrintSVEvidence, ConvertCountsToDepthFile);
    - AnnotateIntervals' mappability and segmental-duplication tracks;
