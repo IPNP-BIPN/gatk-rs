@@ -17,7 +17,8 @@ and with what evidence is in [docs/STATUS.md](docs/STATUS.md). What the port sti
 | 2026-12-10 | DenoiseReadCounts: GC-bias correction without a panel | #1759 | 92 |
 | 2026-12-10 | LeftAlignAndTrimVariants: `--keep-original-ac` | #1761 | 91 |
 | 2026-12-10 | LeftAlignAndTrimVariants: the SOMATIC splitter | #1762 | 90 |
-| 2026-12-10 | AnnotateIntervals: mappability and segmental-duplication tracks (and a GATK off-by-one found) | #1763 | 89 |
+| 2026-12-10 | AnnotateIntervals: mappability and segmental-duplication tracks (and a GATK off-by-one found) | #1763, broadinstitute/gatk#9623 | 89 |
+| 2026-12-11 | CalibrateDragstrModel: `--parallel` and `--threads`, output identical to sequential | #1766 | 88 |
 
 ## Concordance with GATK
 
@@ -61,6 +62,7 @@ outputs are byte-identical before and after unless a row says otherwise.
 | VariantFiltration `--cluster-window-size 35` | 50.6 s | 1.3 s | | #1757 |
 | LocalAssembler (CPU / RSS) | | 20 s / 0.99 GiB | 190 s / 3.58 GiB (`-Xss512m`) | #1758 |
 | CountReads.cram, Linux x86 (CPU) | | 135 s; 52 s on one core | 58 s | left to noodles-cram (A7), see BLOCKERS |
+| CalibrateDragstrModel chr20, 1 → 8 threads (wall) | 5.75 s | 1.64 s | | #1766 |
 | ExtractOriginalAlignmentRecordsByNameSpark (wall / CPU / RSS) | 9.6 s / 12.3 s / 11.42 GiB | 7.8 s / 10.6 s / 0.05 GiB | 1.9–2.4 GiB RSS | #1765 |
 | CRAMIssue8768Detector | output differed (unmapped reads compared) | byte-identical to GATK | | #1764 |
 
@@ -68,7 +70,7 @@ outputs are byte-identical before and after unless a row says otherwise.
 
 1. CountReads.cram on Linux: CRAM read-ahead threads cost more than they save (BLOCKERS.md).
 2. The port limitations with no open PR, from the most used:
-   - CalibrateDragstrModel: parallel collection and reads out of coordinate order;
+   - CalibrateDragstrModel: reads out of coordinate order (only reachable through a broken index);
    - the `.bci` and block-compressed depth-evidence files (CondenseDepthEvidence, PrintSVEvidence, ConvertCountsToDepthFile);
    - SVCluster `DEFRAGMENT_CNV`, CpxVariantInterpreter, FlowBasedHMM, the PathSeq Bloom filter.
 3. The DenoiseReadCounts covering array: let `--annotated-intervals` reach no-panel rows.
