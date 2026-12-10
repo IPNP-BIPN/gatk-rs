@@ -17034,17 +17034,82 @@ fn default_tool_vcf_header_lines(
 ///   arrival flushed the group, and one in the last group or the final flush is not.
 pub fn combine_gvcfs(parser: &Parser) -> Outcome {
     match combine_gvcfs_run(parser, true) {
-        Err(thrown) if thrown.exception == COMBINE_GVCFS_RESTART => {
-            combine_gvcfs_run(parser, false)
-        }
+        Err(thrown) if thrown.exception == STREAMED_RUN_RESTART => combine_gvcfs_run(parser, false),
         outcome => outcome,
     }
 }
 
-/// What [`combine_gvcfs_run`] answers when its streamed traversal stops for any reason: the run
-/// starts again with the inputs read whole, which refuses in the reference's order. The streamed
-/// output is abandoned first, so the file is as the run found it.
-const COMBINE_GVCFS_RESTART: &str = "gatk_rs::CombineGVCFsRestart";
+/// What a multi-variant walker run answers when its streamed traversal stops for any reason
+/// ([`combine_gvcfs_run`], [`reblock_gvcf_run`]): the run starts again with the inputs read whole,
+/// which refuses in the reference's order. The streamed output is abandoned first, so the file is
+/// as the run found it.
+const STREAMED_RUN_RESTART: &str = "gatk_rs::StreamedRunRestart";
+
+fn streamed_run_restart() -> Thrown {
+    Thrown::non_user(STREAMED_RUN_RESTART, "the streamed traversal stopped")
+}
+
+/// A walker's finished records written as they come, as [`write_vcf_honouring_lenient`] and
+/// [`write_variant_output`] write them all at the end: `--variant-output-filtering`, then
+/// `--sites-only-vcf-output`, then the encoder, `--lenient` or not.
+struct RecordSink<'h> {
+    encoder: htsjdk_vcf::encoder::VcfEncoder<'h>,
+    out: vcf_stream::VcfStream,
+    line: String,
+    sites_only: bool,
+}
+
+impl<'h> RecordSink<'h> {
+    /// `header` as [`apply_sites_only`] left it.
+    fn open(parser: &Parser, output: &str, header: &'h htsjdk_vcf::header::VcfHeader) -> Self {
+        use htsjdk_vcf::encoder::{MissingFields, VcfEncoder};
+        let missing = if flag(parser, "lenient") {
+            MissingFields::Allow
+        } else {
+            MissingFields::Refuse
+        };
+        RecordSink {
+            encoder: VcfEncoder::new(header).with_missing_fields(missing),
+            out: vcf_stream::VcfStream::open(parser, output, &header.write()),
+            line: String::new(),
+            sites_only: flag(parser, "sites-only-vcf-output"),
+        }
+    }
+
+    /// `records` drained and written; false at the first the encoder refuses.
+    fn write(
+        &mut self,
+        records: &mut Vec<htsjdk_vcf::variant::VariantContext>,
+        keep: &dyn Fn(&htsjdk_vcf::variant::VariantContext) -> bool,
+    ) -> bool {
+        for mut record in records.drain(..) {
+            if !keep(&record) {
+                continue;
+            }
+            if self.sites_only {
+                record.genotypes = Vec::new().into();
+            }
+            self.line.clear();
+            if self.encoder.encode_into(&record, &mut self.line).is_err() {
+                return false;
+            }
+            self.line.push('\n');
+            self.out.write_line(&self.line);
+        }
+        true
+    }
+
+    /// The run stops: nothing written stays, and the whole run is asked for.
+    fn restart(self) -> Outcome {
+        self.out.abandon();
+        Err(streamed_run_restart())
+    }
+
+    fn finish(self) -> Outcome {
+        self.out.finish()?;
+        Ok(None)
+    }
+}
 
 /// The tool, its inputs read as the merge needs them and its records written as they come when
 /// `stream` says so and nothing needs them whole (no `-L`, no `--max-variants-per-shard`).
@@ -17109,7 +17174,7 @@ fn combine_gvcfs_run(parser: &Parser, stream: bool) -> Outcome {
     )?;
     // The streamed merge knows no `-L`: the inputs are read whole instead.
     if readers.is_some() && intervals.is_some() {
-        return Err(Thrown::non_user(COMBINE_GVCFS_RESTART, "-L"));
+        return Err(streamed_run_restart());
     }
     // `--dbsnp` is a feature input like any other: opened at startup, and refused there when it
     // cannot be read. Its records are never consulted, since the merge annotates nothing.
@@ -17290,37 +17355,8 @@ fn combine_gvcfs_streamed(
     mut walker: gatk_tools::combine_gvcfs::Walker,
     keep: &dyn Fn(&htsjdk_vcf::variant::VariantContext) -> bool,
 ) -> Outcome {
-    use htsjdk_vcf::encoder::{MissingFields, VcfEncoder};
-    let restart = || Thrown::non_user(COMBINE_GVCFS_RESTART, "the streamed traversal stopped");
-    let sites_only = flag(parser, "sites-only-vcf-output");
     apply_sites_only(parser, &mut header, &mut []);
-    let missing = if flag(parser, "lenient") {
-        MissingFields::Allow
-    } else {
-        MissingFields::Refuse
-    };
-    let encoder = VcfEncoder::new(&header).with_missing_fields(missing);
-    let mut out = vcf_stream::VcfStream::open(parser, output, &header.write());
-    let mut line = String::new();
-    let mut emit = |written: &mut Vec<htsjdk_vcf::variant::VariantContext>,
-                    out: &mut vcf_stream::VcfStream|
-     -> bool {
-        for mut record in written.drain(..) {
-            if !keep(&record) {
-                continue;
-            }
-            if sites_only {
-                record.genotypes = Vec::new().into();
-            }
-            line.clear();
-            if encoder.encode_into(&record, &mut line).is_err() {
-                return false;
-            }
-            line.push('\n');
-            out.write_line(&line);
-        }
-        true
-    };
+    let mut sink = RecordSink::open(parser, output, &header);
     for item in driving.stream(readers) {
         let accepted = item.ok().is_some_and(|(input, record)| {
             walker
@@ -17330,14 +17366,12 @@ fn combine_gvcfs_streamed(
                 })
                 .is_ok()
         });
-        if !accepted || !emit(&mut walker.written, &mut out) {
-            out.abandon();
-            return Err(restart());
+        if !accepted || !sink.write(&mut walker.written, keep) {
+            return sink.restart();
         }
     }
-    if walker.finish().is_err() || !emit(&mut walker.written, &mut out) {
-        out.abandon();
-        return Err(restart());
+    if walker.finish().is_err() || !sink.write(&mut walker.written, keep) {
+        return sink.restart();
     }
     if walker.cut_blocks {
         eprintln!(
@@ -17346,8 +17380,7 @@ fn combine_gvcfs_streamed(
              within your interval."
         );
     }
-    out.finish()?;
-    Ok(None)
+    sink.finish()
 }
 
 /// `Utils.getRandomGenerator()`: ONE generator for the whole process, as the JVM's static one is.
@@ -17358,6 +17391,14 @@ fn combine_gvcfs_streamed(
 /// first. `GenotypeGVCFs` is the runner that draws from it, for `QD` above 35.
 /// `ReblockGVCF`, a multi-variant walker over the shards of one sample's GVCF.
 pub fn reblock_gvcf(parser: &Parser) -> Outcome {
+    match reblock_gvcf_run(parser, true) {
+        Err(thrown) if thrown.exception == STREAMED_RUN_RESTART => reblock_gvcf_run(parser, false),
+        outcome => outcome,
+    }
+}
+
+/// The tool, streamed as [`combine_gvcfs_run`] is when `stream` says so.
+fn reblock_gvcf_run(parser: &Parser, stream: bool) -> Outcome {
     use gatk_annotation::catalogue;
     use gatk_tools::genotyping_engine as genotyping;
     use gatk_tools::gvcf_blocks as blocks;
@@ -17410,10 +17451,15 @@ pub fn reblock_gvcf(parser: &Parser) -> Outcome {
     })?;
 
     // `initializeDrivingVariants` and the `MultiVariantDataSource` it builds.
-    let driving = multi_variant::open(
-        inputs,
-        !flag(parser, "disable-sequence-dictionary-validation"),
-    )?;
+    let cross_validate = !flag(parser, "disable-sequence-dictionary-validation");
+    let streamable = stream && number_or(parser, "max-variants-per-shard", 0) <= 0;
+    let (driving, mut readers) = match streamable
+        .then(|| multi_variant::open_streamed(inputs.clone(), cross_validate))
+        .flatten()
+    {
+        Some((driving, readers)) => (driving, Some(readers)),
+        None => (multi_variant::open(inputs, cross_validate)?, None),
+    };
     let first = &driving.inputs[0];
     let VariantWalkerStart { intervals, .. } = variant_walker_validation(
         parser,
@@ -17422,6 +17468,10 @@ pub fn reblock_gvcf(parser: &Parser) -> Outcome {
         first.codec,
         driving.dictionary(),
     )?;
+    // The streamed merge knows no `-L`: the inputs are read whole instead.
+    if readers.is_some() && intervals.is_some() {
+        return Err(streamed_run_restart());
+    }
     let dbsnp = argument(parser, "dbsnp");
     if let Some(path) = &dbsnp {
         open_feature_input(path)?;
@@ -17675,6 +17725,31 @@ pub fn reblock_gvcf(parser: &Parser) -> Outcome {
         writer,
     );
 
+    if let Some(readers) = readers.take() {
+        apply_sites_only(parser, &mut header, &mut []);
+        let mut sink = RecordSink::open(parser, &output, &header);
+        let mut source = ReferenceBases(&mut reference);
+        let drain = |written: &mut Vec<htsjdk_vcf::variant::VariantContext>,
+                     sink: &mut RecordSink|
+         -> bool {
+            for record in written.iter() {
+                record.genotypes.decode();
+            }
+            sink.write(written, &keep)
+        };
+        for item in driving.stream(readers) {
+            let applied = item
+                .ok()
+                .is_some_and(|(_, record)| reblocker.apply(record, &mut source).is_ok());
+            if !applied || !drain(&mut reblocker.writer.written, &mut sink) {
+                return sink.restart();
+            }
+        }
+        if reblocker.writer.close().is_err() || !drain(&mut reblocker.writer.written, &mut sink) {
+            return sink.restart();
+        }
+        return sink.finish();
+    }
     let (order, merge_failure) = driving.merged(intervals.as_deref())?;
     let mut source = ReferenceBases(&mut reference);
     let mut failure: Option<Thrown> = None;
