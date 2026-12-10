@@ -5143,6 +5143,7 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
     let filter_chunk = |kept: Vec<htsjdk_vcf::variant::VariantContext>|
      -> Result<Vec<htsjdk_vcf::variant::VariantContext>, Thrown> {
         let mut records: Vec<filtration::Record> = kept.iter().map(filtration_record).collect();
+        let clusters = filtration::ClusterIndex::new(&records, &tool_arguments);
         let filtered = filtration::filter_records(&records, &site, &genotype, &mask, &tool_arguments);
 
         let mut written = kept.clone();
@@ -5159,6 +5160,7 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
                     let saved = std::mem::replace(&mut records[index], split);
                     let one = filtration::filter_one(
                         &records,
+                        &clusters,
                         index,
                         &site,
                         &genotype,
