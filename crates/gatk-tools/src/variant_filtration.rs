@@ -144,12 +144,14 @@ pub fn filter_records(
     mask: &[(String, i32, i32)],
     arguments: &Arguments,
 ) -> Vec<Filtered> {
+    let clusters = ClusterIndex::new(records, arguments);
     records
         .iter()
         .enumerate()
         .map(|(index, _record)| {
             filter_one(
                 records,
+                &clusters,
                 index,
                 site_expressions,
                 genotype_expressions,
@@ -160,9 +162,43 @@ pub fn filter_records(
         .collect()
 }
 
-/// One record's filters, against its neighbours in `records`.
+/// The SNP starts of every contig, sorted, so the cluster test of one SNP reads only its window.
+pub struct ClusterIndex {
+    starts: std::collections::HashMap<String, Vec<i32>>,
+    /// The start each record was indexed under, `None` where it is not a SNP.
+    indexed: Vec<Option<i32>>,
+}
+
+impl ClusterIndex {
+    /// Empty when the window is closed, which is when no record is ever tested.
+    pub fn new(records: &[Record], arguments: &Arguments) -> Self {
+        let mut starts: std::collections::HashMap<String, Vec<i32>> = Default::default();
+        let mut indexed = Vec::new();
+        if arguments.cluster_window >= 1 {
+            indexed = records
+                .iter()
+                .map(|record| {
+                    record.is_snp.then(|| {
+                        starts
+                            .entry(record.contig.clone())
+                            .or_default()
+                            .push(record.start);
+                        record.start
+                    })
+                })
+                .collect();
+            starts.values_mut().for_each(|list| list.sort_unstable());
+        }
+        ClusterIndex { starts, indexed }
+    }
+}
+
+/// One record's filters, against its neighbours in `records`. `clusters` is built from `records`,
+/// whose `index`-th entry alone may since have been replaced by another on the same contig (an
+/// allele-specific split).
 pub fn filter_one(
     records: &[Record],
+    clusters: &ClusterIndex,
     index: usize,
     site_expressions: &[MatchExp],
     genotype_expressions: &[MatchExp],
@@ -192,7 +228,7 @@ pub fn filter_one(
         }
     }
 
-    if are_clustered_snps(records, index, arguments) {
+    if are_clustered_snps(records, clusters, index, arguments) {
         filters.push(CLUSTERED_SNP_FILTER_NAME.to_string());
     }
 
@@ -321,7 +357,12 @@ pub fn add_allele_and_site_filters(
 
 /// `areClusteredSNPs`: a window below 1 disables it, and only SNPs count, as candidate and as
 /// neighbour.
-fn are_clustered_snps(records: &[Record], index: usize, arguments: &Arguments) -> bool {
+fn are_clustered_snps(
+    records: &[Record],
+    clusters: &ClusterIndex,
+    index: usize,
+    arguments: &Arguments,
+) -> bool {
     if arguments.cluster_window < 1 {
         return false;
     }
@@ -329,16 +370,20 @@ fn are_clustered_snps(records: &[Record], index: usize, arguments: &Arguments) -
     if !current.is_snp {
         return false;
     }
-    let nearby: Vec<i32> = records
-        .iter()
-        .filter(|other| {
-            other.is_snp
-                && other.contig == current.contig
-                && other.start >= current.start - arguments.cluster_window
-                && other.start <= current.start + arguments.cluster_window
-        })
-        .map(|other| other.start)
-        .collect();
+    // Every SNP of the contig whose start is within the window, this one as it now is.
+    let all = clusters
+        .starts
+        .get(&current.contig)
+        .map_or(&[][..], Vec::as_slice);
+    let low = all.partition_point(|&start| start < current.start - arguments.cluster_window);
+    let high = all.partition_point(|&start| start <= current.start + arguments.cluster_window);
+    let mut nearby = all[low..high].to_vec();
+    if let Some(indexed) = clusters.indexed.get(index).copied().flatten() {
+        if let Some(at) = nearby.iter().position(|&start| start == indexed) {
+            nearby.swap_remove(at);
+        }
+    }
+    nearby.push(current.start);
     if (nearby.len() as i32) < arguments.cluster_size {
         return false;
     }
@@ -527,6 +572,85 @@ mod tests {
             Some(vec!["OldFilter".to_string(), "LowQD".to_string()])
         );
         assert_eq!(rendered_filters(&kept[0]), "LowQD;OldFilter");
+    }
+
+    /// The scan the index replaced: every record, for every SNP.
+    fn clustered_by_scan(records: &[Record], index: usize, arguments: &Arguments) -> bool {
+        let current = &records[index];
+        if arguments.cluster_window < 1 || !current.is_snp {
+            return false;
+        }
+        let mut sorted: Vec<i32> = records
+            .iter()
+            .filter(|other| {
+                other.is_snp
+                    && other.contig == current.contig
+                    && other.start >= current.start - arguments.cluster_window
+                    && other.start <= current.start + arguments.cluster_window
+            })
+            .map(|other| other.start)
+            .collect();
+        if (sorted.len() as i32) < arguments.cluster_size {
+            return false;
+        }
+        sorted.sort_unstable();
+        let size = arguments.cluster_size as usize;
+        sorted.windows(size).any(|run| {
+            run[0] <= current.start
+                && current.start <= run[size - 1]
+                && run[size - 1] - run[0] <= arguments.cluster_window
+        })
+    }
+
+    #[test]
+    fn the_cluster_index_answers_as_the_scan_did() {
+        // Three contigs, unsorted, with repeated starts, indels, and runs that sit exactly on the
+        // window's edges and exactly at the cluster size.
+        let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = |bound: u64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) % bound
+        };
+        let mut records = Vec::new();
+        for _ in 0..600 {
+            let mut one = record(1 + next(400) as i32, next(4) != 0, &[], None);
+            one.contig = ["chr1", "chr2", "chrX"][next(3) as usize].to_string();
+            records.push(one);
+        }
+        for start in [1000, 1010, 1020, 2000, 2010, 2011] {
+            records.push(record(start, true, &[], None));
+        }
+        for window in [1, 5, 10, 30] {
+            for size in [1, 2, 3, 4] {
+                let arguments = Arguments {
+                    cluster_size: size,
+                    cluster_window: window,
+                    ..Arguments::default()
+                };
+                let clusters = ClusterIndex::new(&records, &arguments);
+                for index in 0..records.len() {
+                    assert_eq!(
+                        are_clustered_snps(&records, &clusters, index, &arguments),
+                        clustered_by_scan(&records, index, &arguments),
+                        "window {window}, size {size}, record {index}"
+                    );
+                }
+                // An allele-specific split put in a record's place, as the runner does it.
+                let mut replaced = records.clone();
+                for index in (0..records.len()).step_by(7) {
+                    let saved = replaced[index].clone();
+                    replaced[index].is_snp = !saved.is_snp;
+                    assert_eq!(
+                        are_clustered_snps(&replaced, &clusters, index, &arguments),
+                        clustered_by_scan(&replaced, index, &arguments),
+                        "split, window {window}, size {size}, record {index}"
+                    );
+                    replaced[index] = saved;
+                }
+            }
+        }
     }
 
     #[test]
