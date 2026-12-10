@@ -1043,7 +1043,9 @@
    "needs": [],
    "args": "-R {data}/chr20.fasta -I {data}/NA12878.chr20.bam -L chr20:30000000-31000000 --fasta-file {out}/la.fa --gfa-file {out}/la.gfa --assembly-name chr20",
    "timeout": 1800,
-   "note": "1 Mb: the tool assembles one locus's reads, it is not meant for a whole contig"
+   "note": "1 Mb: the tool assembles one locus's reads, it is not meant for a whole contig",
+   "java_options": "-Xss512m",
+   "java_options_comment": "GATK 4.7.0.0's findCuts and markCyclesRecursion recurse once per contig and overflow the default stack on this interval (exit 1, StackOverflowError); with -Xss512m it completes, and its FASTA is the port's"
   },
   {
    "name": "ExtractOriginalAlignmentRecordsByNameSpark",
