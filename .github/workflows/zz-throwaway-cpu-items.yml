@@ -47,27 +47,35 @@ jobs:
         with:
           toolchain: "1.97.1"
       - uses: Swatinem/rust-cache@v2
-      - name: Build main and perf/cram-serial-decode
+      - name: Build main and deps/htsjdk-rs-no-cram-read-ahead
         run: |
-          git fetch -q origin main perf/cram-serial-decode
-          for ref in main perf/cram-serial-decode; do
-            dir=/tmp/src-${ref//\//-}; git worktree add -q $dir origin/$ref
-            (cd $dir && CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target cargo build -q --release -p gatk-cli && cp $GITHUB_WORKSPACE/target/release/gatk-rs /tmp/gatk-rs-${ref//\//-})
+          git fetch -q origin main deps/htsjdk-rs-no-cram-read-ahead
+          for ref in main deps/htsjdk-rs-no-cram-read-ahead; do
+            name=${ref##*/}; dir=/tmp/src-$name; git worktree add -q $dir origin/$ref
+            (cd $dir && CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target cargo build -q --release -p gatk-cli && cp $GITHUB_WORKSPACE/target/release/gatk-rs /tmp/gatk-rs-$name)
           done
           ls -la /tmp/gatk-rs-*
-      - name: CRAM tools, main against the branch
+      - name: Every CRAM step of scale.json, main against the revert
         run: |
-          D=/tmp/scale-data; mkdir -p /tmp/cr
-          run() { /usr/bin/time -f "$1 $2: wall=%e cpu=%U+%S rss=%MKiB exit=%x" /tmp/gatk-rs-$1 ${@:3} >/tmp/cr/$1.out 2>/tmp/cr/err || true; tail -1 /tmp/cr/err; }
-          R="-R $D/chr20.fasta -I $D/NA12878.chr20.cram --disable-sequence-dictionary-validation true"
-          for b in main perf-cram-serial-decode; do
-            run $b CountReads CountReads $R; mv /tmp/cr/$b.out /tmp/cr/count-$b
-            run $b FlagStat FlagStat $R -O /tmp/cr/flag-$b.txt
-            run $b PrintReads PrintReads $R -O /tmp/cr/pr-$b.bam
-            run $b BaseRecalibrator BaseRecalibrator $R --known-sites $D/dbsnp138.chr20.vcf.gz --known-sites $D/mills.chr20.vcf.gz --known-sites $D/known_indels.chr20.vcf.gz -O /tmp/cr/recal-$b.table
-            run $b CRAMIssue8768Detector CRAMIssue8768Detector $R -O /tmp/cr/c8768-$b.txt --output-tsv /tmp/cr/c8768-$b.tsv
+          python3 - > /tmp/cram-steps.tsv <<'EOF'
+          import json
+          for s in json.load(open("tools/speed/scale.json"))["steps"]:
+              if ".cram" in s["args"]:
+                  print(s["name"] + "\t" + s.get("tool", s["name"]) + "\t" + s["args"])
+          EOF
+          cat /tmp/cram-steps.tsv | cut -f1
+          for side in main no-cram-read-ahead; do
+            while IFS=$'\t' read -r name tool args; do
+              out=/tmp/cr/$side/$name; mkdir -p $out
+              cmd=$(echo "$args" | sed "s#{data}#/tmp/scale-data#g; s#{out}#$out#g")
+              /usr/bin/time -f "$side $name: wall=%e cpu=%U+%S rss=%MKiB exit=%x" /tmp/gatk-rs-$side $tool $cmd >$out/stdout 2>$out/stderr || true
+              tail -1 $out/stderr
+            done < /tmp/cram-steps.tsv
           done
-          for f in count flag-%.txt pr-%.bam recal-%.table c8768-%.txt c8768-%.tsv; do
-            a=/tmp/cr/${f//%/main}; b=/tmp/cr/${f//%/perf-cram-serial-decode}; [ "$f" = count ] && { a=/tmp/cr/count-main; b=/tmp/cr/count-perf-cram-serial-decode; }
-            cmp -s $a $b && echo "same: $f" || echo "DIFFERENT: $f"
+          for d in /tmp/cr/main/*; do
+            name=${d##*/}
+            for f in $(cd $d && ls); do
+              [ "$f" = stderr ] && continue
+              cmp -s $d/$f /tmp/cr/no-cram-read-ahead/$name/$f && echo "same: $name/$f" || echo "DIFFERENT: $name/$f"
+            done
           done
