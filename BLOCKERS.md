@@ -13,10 +13,8 @@ says what is blocked, why, and what unblocks it. Remove an entry when it is reso
   / 160 s on arm64.
 - **Decided (2026-12-10).** No fix in htsjdk-rs: decision 0056 retires it. The CRAM read path
   goes to noodles-cram at step A7 of the migration, and the threading is measured there, against
-  these numbers. No interim cap in gatk-rs. The throwaway branches (htsjdk-rs
-  `revert/cram-read-ahead`, `measure/cram-no-read-ahead-306f739`; gatk-rs
-  `deps/htsjdk-rs-no-cram-read-ahead`, `perf/cram-serial-decode`) wait for Benjamin's word to be
-  deleted.
+  these numbers. No interim cap in gatk-rs. The throwaway branches of the measurement were
+  deleted on Benjamin's word.
 
 ## GRCh38 for the bwa-mem4 index check
 
