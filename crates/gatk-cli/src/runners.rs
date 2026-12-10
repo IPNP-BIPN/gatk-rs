@@ -6956,15 +6956,26 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
 /// command line with a `--pedigree` is refused rather than answered without it.
 /// The POS of every record line of a VCF's text, or `None` (keep every supporting record) when
 /// one does not parse: the decoder, not this, decides what a malformed line means.
-fn driving_starts(text: &str) -> Option<std::collections::HashSet<i32>> {
+/// A driving record's (contig, start): `featureContext.getValues` asks a supporting callset at the
+/// driving record's own locus, contig included, and keeps the same start.
+type SupportingLocus = (String, i32);
+
+fn driving_starts(text: &str) -> Option<std::collections::HashSet<SupportingLocus>> {
     text.lines()
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(|line| line.split('\t').nth(1)?.parse::<i32>().ok())
+        .map(|line| {
+            let mut columns = line.split('\t');
+            let contig = columns.next()?;
+            Some((contig.to_string(), columns.next()?.parse::<i32>().ok()?))
+        })
         .collect()
 }
 
-fn wanted_start(wanted: Option<&std::collections::HashSet<i32>>, start: i32) -> bool {
-    wanted.is_none_or(|wanted| wanted.contains(&start))
+fn wanted_start(
+    wanted: Option<&std::collections::HashSet<SupportingLocus>>,
+    record: &htsjdk_vcf::variant::VariantContext,
+) -> bool {
+    wanted.is_none_or(|wanted| wanted.contains(&(record.contig.clone(), record.start as i32)))
 }
 
 /// A supporting callset's header lines and its records at the wanted starts, read a line at a
@@ -6972,10 +6983,10 @@ fn wanted_start(wanted: Option<&std::collections::HashSet<i32>>, start: i32) -> 
 /// exactly as before.
 fn streamed_supporting(
     path: &str,
-    wanted: Option<&std::collections::HashSet<i32>>,
+    wanted: Option<&std::collections::HashSet<SupportingLocus>>,
 ) -> Option<(
     Vec<htsjdk_vcf::header::HeaderLine>,
-    Vec<gatk_tools::calculate_genotype_posteriors::Record>,
+    Vec<(String, gatk_tools::calculate_genotype_posteriors::Record)>,
 )> {
     let mut file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
     let first = std::io::BufRead::fill_buf(&mut file).ok()?;
@@ -6996,9 +7007,10 @@ fn streamed_supporting(
         crate::vcf_stream::Records::new(crate::vcf_stream::Body::Stream(reader), &head, lines)
     {
         let record = record.ok()?;
-        if wanted_start(wanted, record.start as i32) {
-            records.push(gatk_tools::calculate_genotype_posteriors::record_from_vc(
-                &record,
+        if wanted_start(wanted, &record) {
+            records.push((
+                record.contig.clone(),
+                gatk_tools::calculate_genotype_posteriors::record_from_vc(&record),
             ));
         }
     }
@@ -7036,7 +7048,7 @@ pub fn calculate_genotype_posteriors(parser: &Parser) -> Outcome {
     })?;
     // Every supporting callset, read whole: `featureContext.getValues` asks each of them for the
     // records at the driving record's locus, and only those with the SAME START are used.
-    let mut supporting: Vec<posteriors::Record> = Vec::new();
+    let mut supporting: Vec<(String, posteriors::Record)> = Vec::new();
     let mut supporting_dictionaries: Vec<Vec<htsjdk_bam::header::SequenceRecord>> = Vec::new();
     // Only a supporting record at a driving record's start is ever used, so only those are kept:
     // a whole chr20 of gnomAD held decoded was 9 GiB.
@@ -7076,15 +7088,23 @@ pub fn calculate_genotype_posteriors(parser: &Parser) -> Outcome {
             support
                 .records
                 .iter()
-                .filter(|record| wanted_start(wanted.as_ref(), record.start as i32))
-                .map(gatk_tools::calculate_genotype_posteriors::record_from_vc),
+                .filter(|record| wanted_start(wanted.as_ref(), record))
+                .map(|record| {
+                    (
+                        record.contig.clone(),
+                        gatk_tools::calculate_genotype_posteriors::record_from_vc(record),
+                    )
+                }),
         );
     }
-    // The supporting records at each start, in the order the scan over all of them met them.
-    let mut supporting_at: std::collections::HashMap<i32, Vec<posteriors::Record>> =
+    // The supporting records at each (contig, start), in the order the callsets were read.
+    let mut supporting_at: std::collections::HashMap<SupportingLocus, Vec<posteriors::Record>> =
         std::collections::HashMap::new();
-    for record in supporting {
-        supporting_at.entry(record.start).or_default().push(record);
+    for (contig, record) in supporting {
+        supporting_at
+            .entry((contig, record.start))
+            .or_default()
+            .push(record);
     }
 
     // `validateSequenceDictionaries` over the supporting callsets, which are features too: each
@@ -7246,7 +7266,7 @@ pub fn calculate_genotype_posteriors(parser: &Parser) -> Outcome {
 
         let record = gatk_tools::calculate_genotype_posteriors::record_from_vc(&vc);
         let matching: Vec<posteriors::Record> = supporting_at
-            .get(&record.start)
+            .get(&(vc.contig.clone(), record.start))
             .cloned()
             .unwrap_or_default();
         let answer = posteriors::calculate_posterior_probs(
