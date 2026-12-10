@@ -5528,31 +5528,59 @@ pub fn collect_allelic_counts(parser: &Parser) -> Outcome {
         .unwrap_or_default();
 
     let filter = read_filter(parser, &filters, &header)?;
+    // `hasUserSuppliedIntervals`: `-L unmapped` alone is an EMPTY list of intervals, which the
+    // locus iterator refuses, rather than none.
+    let bounds = if intervals.is_empty() && !source.traverses_unmapped() {
+        None
+    } else {
+        Some(&intervals[..])
+    };
+    let options = gatk_tools::locus_walker::Options {
+        max_depth_per_sample: number_or(parser, "max-depth-per-sample", 0),
+        // `emitEmptyLoci()` is TRUE on this tool, which is what makes the table a row per
+        // POSITION of the interval rather than a row per pileup: a locus no read reaches is
+        // written with zero counts and an `N` alternate. Measured on this tool's array, where
+        // the reference wrote 5,505 rows over `chr1:501-6000` and the port wrote seventy-five.
+        emit_empty_loci: true,
+        ..gatk_tools::locus_walker::Options::default()
+    };
+    let minimum_base_quality = number_or(parser, "minimum-base-quality", 20).max(0) as u8;
+
+    // A locus at a time when the traversal allows it; any refusal is answered by the whole-list
+    // path below, which refuses as it always did.
+    if gatk_tools::locus_walker::streams(&options) && !source.traverses_unmapped() {
+        let mut counts = Vec::new();
+        let reads =
+            gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &|_: &BamRecord| {
+                true
+            })
+            .map_err(reads_traversal_error)?;
+        let done = gatk_tools::locus_walker::for_each_streamed(
+            reads,
+            &header,
+            None,
+            bounds,
+            options,
+            &filter,
+            gatk_tools::locus_walker::SEGMENT_READS,
+            |one| match allelic_count_at(&mut reference, minimum_base_quality, &one) {
+                Ok(count) => {
+                    counts.extend(count);
+                    true
+                }
+                Err(_) => false,
+            },
+        );
+        if done.is_ok() {
+            return write_allelic_counts(&header, &sample, &counts, &output);
+        }
+    }
+
     let records = gatk_tools::read_walker::traverse(&source, &intervals, &|_| true)
         .map_err(reads_traversal_error)?;
-    let applied = gatk_tools::locus_walker::traverse(
-        &records,
-        &header,
-        None,
-        // `hasUserSuppliedIntervals`: `-L unmapped` alone is an EMPTY list of intervals, which
-        // the locus iterator refuses, rather than none.
-        if intervals.is_empty() && !source.traverses_unmapped() {
-            None
-        } else {
-            Some(&intervals)
-        },
-        gatk_tools::locus_walker::Options {
-            max_depth_per_sample: number_or(parser, "max-depth-per-sample", 0),
-            // `emitEmptyLoci()` is TRUE on this tool, which is what makes the table a row per
-            // POSITION of the interval rather than a row per pileup: a locus no read reaches is
-            // written with zero counts and an `N` alternate. Measured on this tool's array, where
-            // the reference wrote 5,505 rows over `chr1:501-6000` and the port wrote seventy-five.
-            emit_empty_loci: true,
-            ..gatk_tools::locus_walker::Options::default()
-        },
-        &filter,
-    )
-    .map_err(locus_traversal_error)?;
+    let applied =
+        gatk_tools::locus_walker::traverse(&records, &header, None, bounds, options, &filter)
+            .map_err(locus_traversal_error)?;
 
     allelic_counts_table(parser, &header, &mut reference, &applied, &sample, &output)
 }
@@ -5566,52 +5594,66 @@ fn allelic_counts_table(
     sample: &str,
     output: &str,
 ) -> Outcome {
-    use gatk_tools::collect_allelic_counts as allelic;
-
-    // The reference's own dictionary, which is what its refusal prints.
-    let reference_sequences = gatk_tools::reference_walker::dictionary(reference).sequences;
     let minimum_base_quality = number_or(parser, "minimum-base-quality", 20).max(0) as u8;
     let mut counts = Vec::new();
     for one in applied {
-        // `referenceContext.getBase()`: the one base under the locus, upper-cased and with its
-        // IUPAC codes flattened like every other reference query in this engine.
-        let bases = reference
-            .query(
-                &one.context.contig,
-                one.context.position,
-                one.context.position,
-            )
-            .map_err(|error| match error {
-                // `MissingContigInSequenceDictionary`, raised by the reference query itself, and
-                // the dictionary it prints is the REFERENCE's. Measured on a row of this tool's
-                // array where the reads are on `chr1` and `--reference` carries `chrOther`.
-                gatk_engine::reference::ReferenceError::UnknownContig(contig) => {
-                    Thrown::user(format!(
-                        "Contig {contig} not present in the sequence dictionary {}\n",
-                        gatk_tools::sequence_dictionary::pretty_print(&reference_sequences)
-                    ))
-                }
-                other => Thrown::user(format!("{other:?}")),
-            })?;
-        let Some(base) = bases.first().copied() else {
-            continue;
-        };
-        if let Some(count) = allelic::collect_at_locus(
-            base,
-            &one.context.pileup,
+        counts.extend(allelic_count_at(reference, minimum_base_quality, one)?);
+    }
+    write_allelic_counts(header, sample, &counts, output)
+}
+
+/// `AllelicCountCollector.collectAtLocus` at one locus.
+fn allelic_count_at(
+    reference: &mut gatk_engine::reference::ReferenceFileSource,
+    minimum_base_quality: u8,
+    one: &gatk_tools::locus_walker::Applied<'_>,
+) -> Result<Option<gatk_tools::collect_allelic_counts::AllelicCount>, Thrown> {
+    // `referenceContext.getBase()`: the one base under the locus, upper-cased and with its
+    // IUPAC codes flattened like every other reference query in this engine.
+    let bases = reference
+        .query(
             &one.context.contig,
             one.context.position,
-            minimum_base_quality,
-        ) {
-            counts.push(count);
-        }
-    }
+            one.context.position,
+        )
+        .map_err(|error| match error {
+            // `MissingContigInSequenceDictionary`, raised by the reference query itself, and
+            // the dictionary it prints is the REFERENCE's. Measured on a row of this tool's
+            // array where the reads are on `chr1` and `--reference` carries `chrOther`.
+            gatk_engine::reference::ReferenceError::UnknownContig(contig) => {
+                // The reference's own dictionary, which is what its refusal prints.
+                let reference_sequences =
+                    gatk_tools::reference_walker::dictionary(reference).sequences;
+                Thrown::user(format!(
+                    "Contig {contig} not present in the sequence dictionary {}\n",
+                    gatk_tools::sequence_dictionary::pretty_print(&reference_sequences)
+                ))
+            }
+            other => Thrown::user(format!("{other:?}")),
+        })?;
+    let Some(base) = bases.first().copied() else {
+        return Ok(None);
+    };
+    Ok(gatk_tools::collect_allelic_counts::collect_at_locus(
+        base,
+        &one.context.pileup,
+        &one.context.contig,
+        one.context.position,
+        minimum_base_quality,
+    ))
+}
 
-    // The whole `@SQ` record, M5 and UR included: `metadata.toHeader()` keeps every attribute.
-    let sequences = &header.sequences;
+/// The table, with the whole `@SQ` record, M5 and UR included: `metadata.toHeader()` keeps every
+/// attribute.
+fn write_allelic_counts(
+    header: &SamHeader,
+    sample: &str,
+    counts: &[gatk_tools::collect_allelic_counts::AllelicCount],
+    output: &str,
+) -> Outcome {
     write_file(
         output,
-        allelic::write(sequences, sample, &counts).as_bytes(),
+        gatk_tools::collect_allelic_counts::write(&header.sequences, sample, counts).as_bytes(),
     )?;
     Ok(None)
 }
@@ -14054,22 +14096,43 @@ pub fn read_anonymizer(parser: &Parser) -> Outcome {
         use_simple_cigar: flag(parser, "use-simple-cigar"),
     };
     let dictionary = gatk_tools::reference_walker::dictionary(&reference);
+    let traversal_failure = |error| match error {
+        gatk_engine::reads::ReadsError::ContigNotInDictionary(contig) => Thrown::user(format!(
+            "Contig {contig} not present in the sequence dictionary {}\n",
+            gatk_tools::sequence_dictionary::pretty_print(&dictionary.sequences)
+        )),
+        other => reads_traversal_error(other),
+    };
+    let (level, deflater) = output_compression(parser);
+    if !output.ends_with(".sam") && !output.ends_with(".cram") {
+        // A BAM is written as the reads come; text and CRAM still go through the finished bytes.
+        // `createSAMWriter` reads `--output-cram-version` for a BAM too, before the file exists.
+        reads_output::cram_minor_version(parser)?;
+        let written = gatk_tools::read_anonymizer::read_anonymizer_to(
+            std::path::Path::new(&output),
+            &source,
+            &mut reference,
+            &arguments,
+            &options,
+            &filter,
+            level,
+            deflater,
+            flag(parser, "create-output-bam-md5"),
+        )
+        .map_err(traversal_failure)?
+        .map_err(|error| could_not_write(&output, error))?;
+        return write_bam_companions(&output, written);
+    }
     let (bytes, bai) = gatk_tools::read_anonymizer::read_anonymizer_with(
         &source,
         &mut reference,
         &arguments,
         &options,
         &filter,
-        output_compression(parser).0,
-        output_compression(parser).1,
+        level,
+        deflater,
     )
-    .map_err(|error| match error {
-        gatk_engine::reads::ReadsError::ContigNotInDictionary(contig) => Thrown::user(format!(
-            "Contig {contig} not present in the sequence dictionary {}\n",
-            gatk_tools::sequence_dictionary::pretty_print(&dictionary.sequences)
-        )),
-        other => reads_traversal_error(other),
-    })?;
+    .map_err(traversal_failure)?;
     write_bam(parser, &output, &bytes, bai)
 }
 
