@@ -52,27 +52,25 @@ jobs:
         run: lscpu | grep -E 'Model name|Architecture|^CPU\(s\)'; free -g; ldd target/release/gatk-rs | head
       - name: Measure
         run: |
-          D=/tmp/scale-data; P=$PWD/target/release/gatk-rs; mkdir -p /tmp/out; chmod -R a+rwx /tmp/out
-          port() { /usr/bin/time -f "port $1: wall=%e cpu=%U+%S rss=%MKiB" env $2 $P ${@:3} >/dev/null 2>/tmp/out/err; tail -1 /tmp/out/err; }
+          D=/tmp/scale-data; P=$PWD/target/release/gatk-rs; mkdir -p /tmp/out /tmp/pout; chmod -R a+rwx /tmp/out
+          port() { /usr/bin/time -f "port $1: wall=%e cpu=%U+%S rss=%MKiB exit=%x" env $2 $P ${@:3} >/dev/null 2>/tmp/pout/err || true; tail -1 /tmp/pout/err; }
           gatk() { docker run --rm -v $D:$D:ro -v /tmp/out:/tmp/out --entrypoint bash gatk-rs-oracle:4.7.0.0 -c "TIMEFORMAT='gatk $1: wall=%R cpu=%U+%S'; time java -Xmx3584m $2 -jar /opt/gatk/gatk-package-4.7.0.0-local.jar ${*:3} >/dev/null 2>/tmp/out/gerr; echo exit=\$?" 2>&1 | tr '\n' ' '; echo; }
           CR="CountReads -R $D/chr20.fasta -I $D/NA12878.chr20.cram --disable-sequence-dictionary-validation true"
-          LA="LocalAssembler -R $D/chr20.fasta -I $D/NA12878.chr20.bam -L chr20:30000000-31000000 --assembly-name chr20 --fasta-file /tmp/out/la.fa --gfa-file /tmp/out/la.gfa"
-          AS="ASEReadCounter -R $D/chr20.fasta -I $D/NA12878.chr20.bam -V $D/hapmap.chr20.vcf.gz -O /tmp/out/ase.table"
-          for rep in 1 2; do
-            gatk CountReads.cram "" $CR; port CountReads.cram "" $CR
-          done
-          /usr/bin/time -f "port CountReads.cram 1 core: wall=%e cpu=%U+%S rss=%MKiB" taskset -c 0 $P $CR >/dev/null 2>/tmp/out/err; tail -1 /tmp/out/err
-          port "CountReads.cram MALLOC_ARENA_MAX=2" "MALLOC_ARENA_MAX=2" $CR
-          gatk "LocalAssembler default stack" "" $LA
-          gatk "LocalAssembler -Xss512m" "-Xss512m" $LA
-          port LocalAssembler "" $LA
-          for rep in 1 2; do gatk ASEReadCounter "" $AS; port ASEReadCounter "" $AS; done
+          AS="ASEReadCounter -R $D/chr20.fasta -I $D/NA12878.chr20.bam -V $D/hapmap.chr20.vcf.gz"
+          LA="LocalAssembler -R $D/chr20.fasta -I $D/NA12878.chr20.bam -L chr20:30000000-31000000 --assembly-name chr20"
+          for t in 1 2 4; do port "CountReads.cram RAYON_NUM_THREADS=$t" "RAYON_NUM_THREADS=$t" $CR; done
+          port "CountReads.cram default" "" $CR
+          port LocalAssembler "" $LA --fasta-file /tmp/pout/la.fa --gfa-file /tmp/pout/la.gfa
+          for rep in 1 2; do gatk ASEReadCounter "" $AS -O /tmp/out/ase.table; port ASEReadCounter "" $AS -O /tmp/pout/ase.table; done
+          port "ASEReadCounter RAYON_NUM_THREADS=1" "RAYON_NUM_THREADS=1" $AS -O /tmp/pout/ase1.table
+          cmp /tmp/out/ase.table /tmp/pout/ase.table && echo ASE-IDENTICAL
       - name: Profile CountReads.cram
         run: |
-          sudo apt-get install -y -qq linux-tools-common linux-tools-$(uname -r) >/dev/null 2>&1 || sudo apt-get install -y -qq linux-tools-generic >/dev/null 2>&1
-          sudo sysctl -w kernel.perf_event_paranoid=-1 >/dev/null
+          sudo apt-get install -y -qq linux-tools-common "linux-tools-$(uname -r)" 2>&1 | tail -2 || true
+          sudo sysctl -w kernel.perf_event_paranoid=-1
           D=/tmp/scale-data; P=$PWD/target/release/gatk-rs
-          PERF=$(ls /usr/lib/linux-tools/*/perf 2>/dev/null | head -1); PERF=${PERF:-perf}
-          $PERF record -F 499 -g -o /tmp/perf.data $P CountReads -R $D/chr20.fasta -I $D/NA12878.chr20.cram --disable-sequence-dictionary-validation true >/dev/null 2>&1 || true
-          $PERF report -i /tmp/perf.data --no-children --sort symbol --stdio 2>/dev/null | grep -v "^#" | grep "%" | head -30 | cut -c1-160
-          $PERF report -i /tmp/perf.data --no-children --sort comm --stdio 2>/dev/null | grep "%" | head -10
+          PERF=$(ls /usr/lib/linux-tools/*/perf 2>/dev/null | head -1); PERF=${PERF:-perf}; echo "perf=$PERF"
+          $PERF record -F 499 -g -o /tmp/perf.data $P CountReads -R $D/chr20.fasta -I $D/NA12878.chr20.cram --disable-sequence-dictionary-validation true >/dev/null
+          echo "== by thread"; $PERF report -i /tmp/perf.data --no-children --sort comm --stdio 2>/dev/null | grep "%" | head -10
+          echo "== by symbol"; $PERF report -i /tmp/perf.data --no-children --sort symbol --stdio 2>/dev/null | grep -v "^#" | grep "%" | head -30 | cut -c1-160
+          echo "== by dso"; $PERF report -i /tmp/perf.data --no-children --sort dso --stdio 2>/dev/null | grep "%" | head -8
