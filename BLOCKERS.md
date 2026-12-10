@@ -11,9 +11,12 @@ says what is blocked, why, and what unblocks it. Remove an entry when it is reso
   decompression to the global rayon pool, while decoding stays on the reader's thread. Idle
   workers spin between the short jobs. Measured: 1 thread 53 s wall / 53 s CPU, 4 threads 103 s
   / 160 s on arm64.
-- **Blocked on.** The clean fix is inside htsjdk-rs, which decision 0056 retires. Benjamin
-  decides between a fix in htsjdk-rs (the branch `revert/cram-read-ahead` exists, unmerged)
-  and a cap from gatk-rs.
+- **Decided (2026-12-10).** No fix in htsjdk-rs: decision 0056 retires it. The CRAM read path
+  goes to noodles-cram at step A7 of the migration, and the threading is measured there, against
+  these numbers. No interim cap in gatk-rs. The throwaway branches (htsjdk-rs
+  `revert/cram-read-ahead`, `measure/cram-no-read-ahead-306f739`; gatk-rs
+  `deps/htsjdk-rs-no-cram-read-ahead`, `perf/cram-serial-decode`) wait for Benjamin's word to be
+  deleted.
 
 ## GRCh38 for the bwa-mem4 index check
 
