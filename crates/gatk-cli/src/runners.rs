@@ -9487,19 +9487,22 @@ pub fn split_cram(parser: &Parser) -> Outcome {
         ));
     }
 
-    let cram = std::fs::read(&input).map_err(|_| {
+    let missing = || {
         Thrown::user(format!(
             "Couldn't read file {}. Error was: It doesn't exist.",
             std::path::Path::new(&input).display()
         ))
-    })?;
-    if cram.len() < 4 || &cram[..4] != b"CRAM" {
+    };
+    let mut cram = CramFile::open(&input).ok_or_else(missing)?;
+    if cram.bytes(0, 4).ok_or_else(missing)? != b"CRAM" {
         return Err(Thrown::non_user(
             "java.lang.RuntimeException",
             "Input does not have a valid CRAM header.",
         ));
     }
-    let walk = htsjdk_cram::file::read_file(&cram)
+    let walk = cram
+        .walk()
+        .ok_or_else(missing)?
         .map_err(|error| Thrown::non_user(PORT_FAILURE, error.message()))?;
     let major = walk.definition.major;
 
@@ -9545,35 +9548,144 @@ pub fn split_cram(parser: &Parser) -> Outcome {
     preamble.extend_from_slice(&container);
     preamble.extend_from_slice(&block);
 
-    // The data containers, as bytes, stopping at the EOF container the iterator does not return.
-    let containers: Vec<(&[u8], i32)> = walk
+    // The data containers, as byte ranges, stopping at the EOF container the iterator does not
+    // return.
+    let containers: Vec<(std::ops::Range<usize>, i32)> = walk
         .containers
         .iter()
         .filter(|one| !one.header.is_eof())
-        .map(|one| {
-            let end =
-                one.offset + one.header.byte_length + one.header.blocks_byte_size.max(0) as usize;
-            (
-                &cram[one.offset..end.min(cram.len())],
-                one.header.record_count,
-            )
-        })
+        .map(|one| (one.range.clone(), one.header.record_count))
         .collect();
     let counts: Vec<i32> = containers.iter().map(|(_, count)| *count).collect();
     let shards = split::plan(&counts, shard_records, max_output_count, &template)
         .map_err(|error| Thrown::non_user("java.lang.IllegalArgumentException", error.message()))?;
 
+    // Each shard copied from the input a container at a time.
     let mut next = 0usize;
     for shard in &shards {
-        let mut out = preamble.clone();
+        let failed = |error: std::io::Error| {
+            Thrown::non_user(PORT_FAILURE, format!("{}: {error}", shard.name))
+        };
+        let mut out = std::io::BufWriter::with_capacity(
+            1 << 20,
+            std::fs::File::create(&shard.name).map_err(failed)?,
+        );
+        std::io::Write::write_all(&mut out, &preamble).map_err(failed)?;
         for _ in &shard.containers {
-            out.extend_from_slice(containers[next].0);
+            let range = containers[next].0.clone();
+            let bytes = cram.bytes(range.start, range.len()).ok_or_else(missing)?;
+            std::io::Write::write_all(&mut out, &bytes).map_err(failed)?;
             next += 1;
         }
-        out.extend_from_slice(&CRAM_V3_EOF);
-        write_file(&shard.name, &out)?;
+        std::io::Write::write_all(&mut out, &CRAM_V3_EOF).map_err(failed)?;
+        std::io::Write::flush(&mut out).map_err(failed)?;
     }
     Ok(None)
+}
+
+/// A CRAM read where it is needed rather than whole: [`htsjdk_cram::file::read_file`]'s walk, one
+/// container in memory at a time, each still decompressed so that it refuses what the whole walk
+/// refuses, in its words.
+struct CramFile {
+    file: std::fs::File,
+    length: usize,
+}
+
+/// The walk [`CramFile::walk`] gives: the definition, the header block and where each container
+/// lies.
+struct CramWalk {
+    definition: htsjdk_cram::container::FileDefinition,
+    sam_header: Vec<u8>,
+    containers: Vec<CramContainer>,
+}
+
+struct CramContainer {
+    header: htsjdk_cram::container::ContainerHeader,
+    /// The container's bytes, clipped to the file as the whole walk's slice was.
+    range: std::ops::Range<usize>,
+}
+
+impl CramFile {
+    fn open(path: &str) -> Option<Self> {
+        let file = std::fs::File::open(path).ok()?;
+        let length = file.metadata().ok()?.len() as usize;
+        Some(CramFile { file, length })
+    }
+
+    /// Up to `length` bytes from `at`, fewer where the file ends.
+    fn bytes(&mut self, at: usize, length: usize) -> Option<Vec<u8>> {
+        use std::io::{Read, Seek};
+        let length = length.min(self.length.saturating_sub(at));
+        let mut bytes = vec![0; length];
+        self.file.seek(std::io::SeekFrom::Start(at as u64)).ok()?;
+        self.file.read_exact(&mut bytes).ok()?;
+        Some(bytes)
+    }
+
+    /// `read` over the `length` bytes from `at`, given more of them while it finds them truncated
+    /// and the file has more: what it answers over the bytes to the end of the file.
+    fn grown<T>(
+        &mut self,
+        at: usize,
+        length: usize,
+        read: impl Fn(&[u8]) -> Result<T, htsjdk_cram::file::FileError>,
+    ) -> Option<Result<T, htsjdk_cram::file::FileError>> {
+        let mut length = length.max(1 << 16);
+        loop {
+            let bytes = self.bytes(at, length)?;
+            match read(&bytes) {
+                Err(htsjdk_cram::file::FileError::Truncated) if at + length < self.length => {
+                    length *= 2;
+                }
+                answer => return Some(answer),
+            }
+        }
+    }
+
+    /// [`htsjdk_cram::file::read_file`]'s walk and refusals, `None` where the file cannot be read.
+    fn walk(&mut self) -> Option<Result<CramWalk, htsjdk_cram::file::FileError>> {
+        use htsjdk_cram::container::ContainerHeader;
+        use htsjdk_cram::file::FileError;
+        let (definition, sam_header, mut at) =
+            match self.grown(0, 0, htsjdk_cram::file::read_preamble)? {
+                Ok(preamble) => preamble,
+                Err(error) => return Some(Err(error)),
+            };
+        let major = definition.major;
+        let mut containers = Vec::new();
+        while at < self.length {
+            let header = self.grown(at, 0, |bytes| {
+                ContainerHeader::read(bytes, major).map_err(FileError::from)
+            })?;
+            let header = match header {
+                Ok(header) => header,
+                Err(error) => return Some(Err(error)),
+            };
+            let size = header.byte_length + header.blocks_byte_size.max(0) as usize;
+            // Decompressed to be refused where the whole walk refuses, then dropped.
+            let end = match self.grown(at, size, |bytes| {
+                htsjdk_cram::file::read_container(bytes, 0, major).map(|(_, end)| end)
+            })? {
+                Ok(length) => at + length,
+                Err(error) => return Some(Err(error)),
+            };
+            let eof = header.is_eof();
+            let clipped = at..(at + size).min(self.length);
+            containers.push(CramContainer {
+                header,
+                range: clipped,
+            });
+            if eof {
+                break;
+            }
+            at = end;
+        }
+        Some(Ok(CramWalk {
+            definition,
+            sam_header,
+            containers,
+        }))
+    }
 }
 
 /// `CramIO.ZERO_F_EOF_MARKER`, the version 3 EOF container.
