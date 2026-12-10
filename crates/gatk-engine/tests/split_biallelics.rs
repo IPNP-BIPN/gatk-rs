@@ -276,3 +276,95 @@ fn the_counts_are_recomputed_and_a_record_without_genotypes_loses_them() {
     let ours = split_variant_context_to_biallelics(&no_genotypes, false).expect("two records");
     assert!(ours.iter().all(|record| record.attributes.is_empty()));
 }
+
+/// `--keep-original-ac`: each split record carries the original record's AC and AF for its own
+/// alternate, and the original AN, as the text the file had. Expected values are GATK 4.7.0.0's
+/// LeftAlignAndTrimVariants `--split-multi-allelics --keep-original-ac` on the same record.
+#[test]
+fn keeping_the_original_counts_copies_each_alternates_own() {
+    use gatk_engine::variant_context_utils::{
+        split_variant_context_to_biallelics_keeping_counts as split, SplitError,
+    };
+    let call = |alleles: [usize; 2]| Genotype {
+        alleles: alleles.iter().map(|allele| Some(*allele)).collect(),
+        pl: None,
+        gq: None,
+        ad: None,
+        dp: None,
+        attributes: Vec::new(),
+    };
+    let record = |attributes: &[(&str, &str)]| Variant {
+        contig: "chr1".to_string(),
+        start: 80,
+        stop: 80,
+        alleles: vec![
+            Allele::new(b"T", true),
+            Allele::new(b"A", false),
+            Allele::new(b"C", false),
+            Allele::new(b"G", false),
+        ],
+        genotypes: vec![call([1, 1]), call([0, 2])],
+        attributes: attributes
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect(),
+    };
+    let pairs = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect()
+    };
+
+    // GATK: AC=2;AC_Orig=2;AF=0.500;AN=4;AN_Orig=6 and so on for C and G. The recomputed AF is
+    // the writer's business; here it is the Double's text.
+    let ours = split(&record(&[("AC", "2,1,0"), ("AN", "6")]), false, true).expect("three records");
+    assert_eq!(
+        ours.iter()
+            .map(|r| r.attributes.clone())
+            .collect::<Vec<_>>(),
+        vec![
+            pairs(&[
+                ("AC", "2"),
+                ("AF", "0.5"),
+                ("AN", "4"),
+                ("AC_Orig", "2"),
+                ("AN_Orig", "6")
+            ]),
+            pairs(&[
+                ("AC", "1"),
+                ("AF", "0.25"),
+                ("AN", "4"),
+                ("AC_Orig", "1"),
+                ("AN_Orig", "6")
+            ]),
+            pairs(&[
+                ("AC", "0"),
+                ("AF", "0.0"),
+                ("AN", "4"),
+                ("AC_Orig", "0"),
+                ("AN_Orig", "6")
+            ]),
+        ]
+    );
+
+    // AF alone: only AF_Orig, its element as written (GATK: AF_Orig=0.1 and 0.3).
+    let ours = split(&record(&[("AF", "0.1,0.3,0.6")]), false, true).expect("three records");
+    assert_eq!(
+        ours[1].attributes.last(),
+        Some(&("AF_Orig".to_string(), "0.3".to_string()))
+    );
+
+    // Without the flag nothing is added.
+    let ours = split(&record(&[("AC", "2,1,0"), ("AN", "6")]), false, false).expect("three");
+    assert!(ours
+        .iter()
+        .all(|r| r.attributes.iter().all(|(key, _)| !key.ends_with("_Orig"))));
+
+    // An AC list shorter than the alternates: `List.get`'s refusal, as GATK throws it.
+    let error = split(&record(&[("AC", "1"), ("AN", "2")]), false, true).expect_err("short AC");
+    assert_eq!(
+        error,
+        SplitError::OriginalCounts("Index: 1, Size: 1".to_string())
+    );
+}

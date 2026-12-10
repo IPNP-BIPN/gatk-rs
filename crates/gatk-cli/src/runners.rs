@@ -6189,26 +6189,6 @@ pub fn left_align_and_trim_variants(parser: &Parser) -> Outcome {
         let original = &file.records[located.index];
         let bridged = crate::variant_bridge::to_engine(original);
 
-        // The counts the subsetter would carry over are only reachable on a record that HAS them;
-        // the corpus has none, so the flag is the header's business alone. A record that carries
-        // one and is split would need the allele subsetting this port does not have.
-        if keep_original_counts
-            && arguments.split_multiallelics
-            && bridged
-                .record
-                .variant
-                .attributes
-                .iter()
-                .any(|(key, _)| key == "AC" || key == "AF" || key == "AN")
-        {
-            return Err(Thrown::non_user(
-                PORT_LIMITATION,
-                "--keep-original-ac over a record that carries AC asks the subsetter for the \
-                 counts it had, which this port does not carry yet. This message is the port's \
-                 own and not GATK's.",
-            ));
-        }
-
         let pieces = if arguments.split_multiallelics {
             if original
                 .genotypes
@@ -6222,9 +6202,10 @@ pub fn left_align_and_trim_variants(parser: &Parser) -> Outcome {
                 ));
             }
             let mut pieces =
-                gatk_engine::variant_context_utils::split_variant_context_to_biallelics(
+                gatk_engine::variant_context_utils::split_variant_context_to_biallelics_keeping_counts(
                     &bridged.record.variant,
                     false,
+                    keep_original_counts,
                 )
                 .map_err(split_refusal)?;
             // A split's recomputed AF is a Double, which the writer formats: 0.25 is `0.250`. A
@@ -6354,10 +6335,13 @@ pub fn left_align_and_trim_variants(parser: &Parser) -> Outcome {
 /// Both are `GATKException`s in the reference rather than user errors, which is what makes them
 /// status three.
 fn split_refusal(error: gatk_engine::variant_context_utils::SplitError) -> Thrown {
-    Thrown::non_user(
-        "org.broadinstitute.hellbender.exceptions.GATKException",
-        error.message(),
-    )
+    let exception = match error {
+        gatk_engine::variant_context_utils::SplitError::OriginalCounts(_) => {
+            "java.lang.IndexOutOfBoundsException"
+        }
+        _ => "org.broadinstitute.hellbender.exceptions.GATKException",
+    };
+    Thrown::non_user(exception, error.message())
 }
 
 /// `GatherBQSRReports.doWork`: several recalibration reports summed into one.
