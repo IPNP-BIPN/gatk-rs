@@ -4232,13 +4232,10 @@ pub fn extract_original_alignment_records_by_name_spark(parser: &Parser) -> Outc
         })
         .collect();
     let invert = flag(parser, "invert-match");
-    let keep_all: Filter = Box::new(|_| true);
-    let records = gatk_tools::read_walker::traverse(&source, &intervals, &keep_all)
+    // The name test is the traversal's filter, so only the kept reads are ever held.
+    let by_name: Filter = Box::new(|record| names.contains(&record.read_name) != invert);
+    let kept = gatk_tools::read_walker::traverse(&source, &intervals, &by_name)
         .map_err(|error| Thrown::user(format!("{error:?}")))?;
-    let kept: Vec<BamRecord> = records
-        .into_iter()
-        .filter(|record| names.contains(&record.read_name) != invert)
-        .collect();
     write_spark_reads(parser, &header, &kept, &output, false, None)?;
     Ok(None)
 }
