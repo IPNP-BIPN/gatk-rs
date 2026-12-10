@@ -6,6 +6,7 @@
 //! differ from one run of the reference to the next and are masked on both sides: a fragment's
 //! name, a batch's row-bounds file's name, and the `Date` in `vcfheader.vcf`. The array's absolute
 //! path in `__array_schema.tdb` moves with the directory and is reduced to the array's own name.
+//! The tiles are compared as what they inflate to (decision 0056), see `inflated`.
 //!
 //! All of it is skipped until a CI run has produced the golden, and the suite that freezes the
 //! tool's argument declarations with it: the parser cannot read this tool's arguments before that.
@@ -75,6 +76,178 @@ fn stable_bytes(path: &std::path::Path) -> Vec<u8> {
         return out;
     }
     raw
+}
+
+/// A tile file's zlib streams, in order, with where each starts. Bytes after the last stream, or
+/// one that does not inflate, leave the file as it is, so it then differs from the reference.
+fn streams(raw: &[u8]) -> Option<Vec<(usize, Vec<u8>)>> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at < raw.len() {
+        let mut inflate = flate2::Decompress::new(true);
+        let mut out = Vec::with_capacity(1 << 16);
+        loop {
+            out.reserve(1 << 16);
+            let before = inflate.total_in() as usize;
+            let written = out.len();
+            let status = inflate
+                .decompress_vec(
+                    &raw[at + before..],
+                    &mut out,
+                    flate2::FlushDecompress::Finish,
+                )
+                .ok()?;
+            if status == flate2::Status::StreamEnd {
+                break;
+            }
+            if inflate.total_in() as usize == before && out.len() == written {
+                return None;
+            }
+        }
+        found.push((at, out));
+        at += inflate.total_in() as usize;
+    }
+    Some(found)
+}
+
+/// Decision 0056 compares what a workspace holds, not how its deflate chose matches: the port's
+/// zlib-rs writes other streams than the reference's C zlib. So each fragment's tile files become
+/// their inflated tiles, length-prefixed, and `__book_keeping.tdb.gz` its gunzipped bytes with each
+/// offset into a tile file (the one thing a different deflate moves) replaced by the number of the
+/// stream it points at. An offset is checked to fall on a stream start of a file of that fragment
+/// (or on its end, for an empty var tile); one that does not stays as it is and so differs.
+fn inflated(rows: Vec<(String, Option<Vec<u8>>)>) -> Vec<(String, Option<Vec<u8>>)> {
+    let in_fragment = |name: &str| {
+        name.rsplit('/')
+            .nth(1)
+            .is_some_and(|dir| dir.starts_with("fragment-"))
+    };
+    let leaf = |name: &str| name.rsplit('/').next().expect("a name").to_string();
+    let is_tiles = |name: &str| {
+        in_fragment(name) && name.ends_with(".tdb") && leaf(name) != "__tiledb_fragment.tdb"
+    };
+    // Per fragment: every tile file's stream starts and length, by name.
+    let mut starts: std::collections::BTreeMap<String, Vec<(String, Vec<usize>, usize)>> =
+        Default::default();
+    let mut out = Vec::with_capacity(rows.len());
+    for (name, bytes) in &rows {
+        let Some(raw) = bytes.as_ref().filter(|_| is_tiles(name)) else {
+            continue;
+        };
+        if let Some(found) = streams(raw) {
+            let fragment = name.rsplit_once('/').expect("a fragment").0.to_string();
+            let at = found.iter().map(|(at, _)| *at).collect();
+            starts
+                .entry(fragment)
+                .or_default()
+                .push((leaf(name), at, raw.len()));
+        }
+    }
+    for (name, bytes) in rows {
+        let Some(raw) = bytes.as_ref() else {
+            out.push((name, bytes));
+            continue;
+        };
+        if is_tiles(&name) {
+            let Some(found) = streams(raw) else {
+                out.push((name, bytes));
+                continue;
+            };
+            let mut flat = Vec::new();
+            for (_, tile) in found {
+                flat.extend_from_slice(&(tile.len() as u64).to_le_bytes());
+                flat.extend_from_slice(&tile);
+            }
+            out.push((name, Some(flat)));
+        } else if in_fragment(&name) && leaf(&name) == "__book_keeping.tdb.gz" {
+            let fragment = name.rsplit_once('/').expect("a fragment").0.to_string();
+            let files = starts.remove(&fragment).unwrap_or_default();
+            let mut plain = Vec::new();
+            let gunzipped =
+                std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&raw[..]), &mut plain);
+            match gunzipped.ok().and_then(|_| renumber(&plain, &files)) {
+                Some(stable) => out.push((name, Some(stable))),
+                None => out.push((name, bytes)),
+            }
+        } else {
+            out.push((name, bytes));
+        }
+    }
+    out
+}
+
+/// The book-keeping's tail, as the writer lays it out: a list of tile offsets per attribute and
+/// one for the coordinates, a list of var-tile offsets and one of var-tile sizes per attribute
+/// (empty for a fixed one), then the last tile's cell count. Its length follows from the counts of
+/// attributes, var attributes and tiles, which the fragment's files give.
+fn renumber(plain: &[u8], files: &[(String, Vec<usize>, usize)]) -> Option<Vec<u8>> {
+    let var = files
+        .iter()
+        .filter(|(name, ..)| name.ends_with("_var.tdb"))
+        .count();
+    let fixed = files
+        .iter()
+        .filter(|(name, ..)| !name.ends_with("_var.tdb") && name != "__coords.tdb")
+        .count();
+    let tiles = files
+        .iter()
+        .find(|(name, ..)| name == "__coords.tdb")?
+        .1
+        .len();
+    let words = (fixed + 1) * (1 + tiles) + 2 * fixed + 2 * var * tiles + 1;
+    let head = plain.len().checked_sub(words * 8)?;
+    let word = |index: usize| -> i64 {
+        i64::from_le_bytes(
+            plain[head + index * 8..head + index * 8 + 8]
+                .try_into()
+                .expect("8 bytes"),
+        )
+    };
+    let mut stable = plain[..head].to_vec();
+    let mut index = 0;
+    // Where `offset` falls among one file's stream starts, or None if it is no start nor its end.
+    let number = |offset: i64, at: &[usize], length: usize| -> Option<i64> {
+        let offset = usize::try_from(offset).ok()?;
+        match at.binary_search(&offset) {
+            Ok(found) => Some(found as i64),
+            Err(found) if offset == length => Some(found as i64),
+            Err(_) => None,
+        }
+    };
+    for section in 0..2 {
+        let lists = if section == 0 { fixed + 1 } else { fixed };
+        for _ in 0..lists {
+            let count = usize::try_from(word(index)).ok()?;
+            let offsets: Vec<i64> = (0..count).map(|at| word(index + 1 + at)).collect();
+            index += 1 + count;
+            stable.extend_from_slice(&(count as i64).to_le_bytes());
+            // The file whose every stream start, in order, these offsets can name.
+            let numbered = files.iter().find_map(|(name, at, length)| {
+                let wanted = if section == 0 {
+                    !name.ends_with("_var.tdb")
+                } else {
+                    name.ends_with("_var.tdb")
+                };
+                if !wanted {
+                    return None;
+                }
+                let renamed: Option<Vec<i64>> = offsets
+                    .iter()
+                    .map(|offset| number(*offset, at, *length))
+                    .collect();
+                renamed.filter(|renamed| section == 1 || renamed.len() == at.len())
+            });
+            match (count, numbered) {
+                (0, _) => {}
+                (_, Some(renamed)) => renamed
+                    .iter()
+                    .for_each(|value| stable.extend_from_slice(&value.to_le_bytes())),
+                (_, None) => return None,
+            }
+        }
+    }
+    stable.extend_from_slice(&plain[head + index * 8..]);
+    Some(stable)
 }
 
 /// The dump's `stableName` walk: each path under the workspace, fragments and row bounds numbered.
@@ -241,7 +414,8 @@ fn replay(text: &str, root: &std::path::Path) {
             }
         }
         reference.sort();
-        let produced = workspace_rows(&out_dir.join("ws"));
+        let reference = inflated(reference);
+        let produced = inflated(workspace_rows(&out_dir.join("ws")));
         let names = |rows: &[(String, Option<Vec<u8>>)]| -> Vec<String> {
             rows.iter().map(|(name, _)| name.clone()).collect()
         };

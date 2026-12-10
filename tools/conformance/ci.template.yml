@@ -966,6 +966,60 @@ jobs:
           path: tools/conformance/pending/
           if-no-files-found: ignore
 
+  pure-rust:
+    name: The shipped binary builds without a C compiler
+    # Decision 0056 (htsjdk-rs#352): the default binary needs no C, Python, R or JVM. This builds it
+    # as release.yml does (`--profile dist`, default features) in a container whose C compiler is
+    # `false`: the `cc` and `cmake` crates read CC and CXX, so a build script that compiles C fails
+    # and the log names its crate. rustc still links through `cc`, which is the linker driver and
+    # not a compiler a build script can reach; the second step checks what the binary links.
+    #
+    # Allowed to fail, and kept out of `CI complete`, until two things leave the graph: the
+    # htsjdk-rs crates (htsjdk-bgzf turns on flate2's C zlib and links libdeflate; the noodles
+    # migration removes them) and ring, which compiles C and waits on the TLS decision. Then drop
+    # `continue-on-error` and add this job to `ci`'s needs.
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    container: rust:1.98.0-slim-bookworm
+    env:
+      CC: "false"
+      CXX: "false"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build the shipped binary with no C compiler; only the listed crates may need C
+        # The exceptions, each with what removes it:
+        #   libz-sys        htsjdk-bgzf turns on flate2's C zlib; it leaves with the noodles migration
+        #   libdeflate-sys  htsjdk-bgzf's libdeflate deflater; it leaves with the noodles migration
+        #   libsais-sys     bwa-mem4's C suffix array; a pure-Rust one replaces it if as fast
+        #   bzip2-sys, zstd-sys  needletail's formats in bwa-mem4; bwa-mem4#158 drops them
+        #   ring            TLS, waiting on Benjamin's decision
+        # A crate not on the list fails the job; one on the list that no longer needs C is printed
+        # so the list can shrink.
+        run: |
+          set -o pipefail
+          allowed="bzip2-sys libdeflate-sys libsais-sys libz-sys ring zstd-sys"
+          status=0
+          cargo build --profile dist --locked -p gatk-cli --keep-going 2>&1 | tee build.log || status=1
+          needs_c=$(sed -n 's/.*failed to run custom build command for `\([^ ]*\) v.*/\1/p' build.log | sort -u)
+          echo "build scripts that need C: ${needs_c:-none}"
+          new=$(for c in $needs_c; do case " $allowed " in (*" $c "*) ;; (*) echo "$c";; esac; done)
+          gone=$(for c in $allowed; do echo "$needs_c" | grep -qx "$c" || echo "$c"; done)
+          [ -z "$gone" ] || echo "no longer need C, drop them from the list: $gone"
+          if [ -n "$new" ]; then echo "new crates that need C: $new"; exit 1; fi
+          if [ "$status" = 1 ] && [ -z "$needs_c" ]; then echo "the build failed for another reason"; exit 1; fi
+          echo "built=$([ "$status" = 0 ] && echo yes || echo no)" >> "$GITHUB_OUTPUT"
+        id: build
+
+      - name: It links nothing beyond the C runtime
+        if: steps.build.outputs.built == 'yes'
+        run: |
+          ldd target/dist/gatk-rs
+          extra=$(ldd target/dist/gatk-rs | grep -v -E 'linux-vdso|ld-linux|lib(c|m|gcc_s|pthread|dl|rt)\.so' || true)
+          if [ -n "$extra" ]; then echo "linked beyond the C runtime:"; echo "$extra"; exit 1; fi
+
   inventory:
     name: Inventory is internally consistent
     runs-on: ubuntu-latest
