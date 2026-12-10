@@ -91,7 +91,13 @@ coverage, GRCh38). Outputs are byte-identical at every thread count. The VCF, `.
 | Mutect2 | 8 | 287 | 641 | 15,340 |
 | Mutect2 | 16 | 258 | 673 | 15,463 |
 
-Mutect2's 15 GiB peak was there before this change, at one thread too.
+Mutect2's 15 GiB peak was there before this change, at one thread too. It came from the palindrome
+(ITR) clipper, on by default: it can move a read's start past the next one's, so each contig was
+walked whole with every read of it held. The walk now goes a window at a time and checks the order;
+a contig the order breaks is walked whole again, the generator, the F1R2 counts and the callable
+sites restored first. Full chr20 then peaks at 891 MiB at one thread and 1,517 MiB at 16 (15,240 and
+15,459 before), output
+byte-identical with and without `--f1r2-tar-gz`.
 
 **One thread against before.** HaplotypeCaller `-ERC GVCF` on the window, five interleaved pairs:
 32.32 s before and 32.33 s after, on average. The chr20 rows above agree within run-to-run noise.
