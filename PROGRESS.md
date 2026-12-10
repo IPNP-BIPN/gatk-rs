@@ -15,6 +15,7 @@ and with what evidence is in [docs/STATUS.md](docs/STATUS.md). What the port sti
 | Date | Change | PR | Limitations left |
 |---|---|---|---:|
 | 2026-12-10 | DenoiseReadCounts: GC-bias correction without a panel | #1759 | 92 |
+| 2026-12-10 | LeftAlignAndTrimVariants: `--keep-original-ac` | #1761 | 91 |
 
 ## Concordance with GATK
 
@@ -31,6 +32,7 @@ Judged by decision 0056:
 | 2026-12-10 | CalculateGenotypePosteriors | Supporting records matched on position only, ignoring the contig. Fixed. | #1743 |
 | 2026-12-10 | VCF writers | Same text as GATK; the noodles BGZF output is 1.5 % larger than GATK's GKL output on x86 and 2.6 % smaller than GATK's JDK output on arm64. Accepted. | #1756 |
 | 2026-12-10 | Mutect2 gVCF | `AS_MQ=57.52,` written as `57.52,.` (VCF 4.5 §1). Listed divergence. | #1737 |
+| 2026-12-10 | LeftAlignAndTrimVariants | With `--split-multi-allelics`, GATK keeps both the input's and its own AC/AF/AN header lines when their descriptions differ; the port writes one. Pre-existing, to judge. | #1761 |
 | 2026-12-10 | LocalAssembler | GATK itself overflows its stack at the default `-Xss`. Upstream: broadinstitute/gatk#9619, #9620. | #1758 |
 
 ## Benchmarks
@@ -62,7 +64,7 @@ outputs are byte-identical before and after unless a row says otherwise.
 
 1. CountReads.cram on Linux: CRAM read-ahead threads cost more than they save (BLOCKERS.md).
 2. The port limitations with no open PR, from the most used:
-   - LeftAlignAndTrimVariants: `--keep-original-ac` and the SOMATIC splitter;
+   - LeftAlignAndTrimVariants: the SOMATIC splitter;
    - CalibrateDragstrModel: parallel collection and reads out of coordinate order;
    - the `.bci` and block-compressed depth-evidence files (CondenseDepthEvidence, PrintSVEvidence, ConvertCountsToDepthFile);
    - AnnotateIntervals' mappability and segmental-duplication tracks;
