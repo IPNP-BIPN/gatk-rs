@@ -52,6 +52,12 @@ public class DenoiseReadCountsDump {
             + "@RG\tID:GATKCopyNumber\tSM:SAMPLE\n"
             + "CONTIG\tSTART\tEND\tCOUNT\n";
 
+    /** An annotated-intervals table: the same SAM header, then the GC column. */
+    static final String ANNOTATED_HEADER =
+            "@HD\tVN:1.6\n"
+            + "@SQ\tSN:chr1\tLN:1000\n"
+            + "CONTIG\tSTART\tEND\tGC_CONTENT\n";
+
     public static void main(final String[] args) throws Exception {
         final Path dir = Path.of("denoisereadcounts-dump");
         PrintReadsDump.emptyDirectory(dir);
@@ -102,6 +108,36 @@ public class DenoiseReadCountsDump {
         // One interval, where the median is the value itself.
         final String single = HEADER + "chr1\t1\t100\t42\n";
         run("single", dir, write(dir, "single.counts.tsv", single));
+
+        // GC-bias correction without a panel: ten intervals whose counts climb with their GC
+        // content, so the correction has a curve to flatten. Each fractional value is divided by
+        // the median of its GC bin, smoothed over the neighbouring bins, before the standardization.
+        final int[] gcCounts = {12, 15, 18, 22, 25, 30, 33, 37, 41, 46};
+        final double[] gcValues = {0.30, 0.33, 0.36, 0.39, 0.42, 0.45, 0.48, 0.51, 0.54, 0.57};
+        final StringBuilder gcCountsText = new StringBuilder(HEADER);
+        final StringBuilder gcAnnotations = new StringBuilder(ANNOTATED_HEADER);
+        for (int i = 0; i < gcCounts.length; i++) {
+            final int start = 1 + 100 * i;
+            gcCountsText.append(String.format("chr1\t%d\t%d\t%d%n", start, start + 99, gcCounts[i]));
+            gcAnnotations.append(String.format("chr1\t%d\t%d\t%.6f%n", start, start + 99, gcValues[i]));
+        }
+        final Path gcAnnotationsPath = write(dir, "gc.annotated.tsv", gcAnnotations.toString());
+        run("gc", dir, write(dir, "gc.counts.tsv", gcCountsText.toString()),
+                "--annotated-intervals", gcAnnotationsPath.toString());
+
+        // Every interval at the same GC content: one bin, so the correction divides every value
+        // by the same median, and the standardization's division makes that a no-op.
+        final StringBuilder flatGc = new StringBuilder(ANNOTATED_HEADER);
+        for (int i = 0; i < 5; i++) {
+            final int start = 1 + 100 * i;
+            flatGc.append(String.format("chr1\t%d\t%d\t0.400000%n", start, start + 99));
+        }
+        run("gc-flat", dir, write(dir, "gc-flat.counts.tsv", plain),
+                "--annotated-intervals", write(dir, "gc-flat.annotated.tsv", flatGc.toString()).toString());
+
+        // Annotations over other intervals than the counts': validateAnnotatedIntervals refuses.
+        run("gc-mismatch", dir, write(dir, "gc-mismatch.counts.tsv", plain),
+                "--annotated-intervals", gcAnnotationsPath.toString());
 
         // Every count zero. The fractional-coverage step divides by a sum of zero, so every value
         // is a NaN and the median is one too -- and `ParamUtils.isPositive` refuses a NaN, because
