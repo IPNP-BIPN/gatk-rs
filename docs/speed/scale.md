@@ -98,9 +98,10 @@ Mutect2 and RevertSamSpark on arm64: the memory limit took `timer.py` and not th
 now raises the tool's `oom_score_adj`, so the next run records them as the port's out-of-memory.
 
 **The lost groups were the harness.** Where the two sides' compressed bytes differ, the comparison
-inflated each output whole in Python: 7.4 GB per side for a chr20 BAM, on a 16 GiB runner. That is
+inflated each output whole in Python: 7.4 GB per side for a chr20 BAM, on a 16 GiB runner. That is most likely
 where arm64's PrintReads and PrintReads.cram, and x86-64's SplitReads, spent the rest of the
-6 hours. It now streams. `reads-a` is also split in two (`reads-c`), and a group the job limit
+6 hours: the same PrintReads took 2 minutes on x86-64, where its BAM has GATK's sha256 and the
+inflate is skipped. The next run checks it. It now streams. `reads-a` is also split in two (`reads-c`), and a group the job limit
 cuts still uploads the rows it measured. Of `reads-a`, the log shows on x86-64: CountReads,
 CountBases, PrintReads, PrintDistantMates and ClipReads below GATK on both; FlagStat at 11.6 GiB;
 UnmarkDuplicates and ReadAnonymizer killed at 14 GiB.
