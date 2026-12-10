@@ -73,7 +73,7 @@
     {
       "argument": "--mappability-track",
       "type": "FeatureInput[BEDFeature]",
-      "reason": "excluded by the repository: a feature file the AnnotateIntervals runner does not open: it refuses the argument rather than writing a table without the column it asks for, so a row carrying one measures the refusal",
+      "reason": "excluded by the repository: needs an indexed BED track without overlaps, which the fixtures do not carry; the annotate-intervals suite and the gatk-cli test annotate_intervals_tracks measure it against GATK",
       "held_at": null,
       "source": "none"
     },
@@ -94,7 +94,7 @@
     {
       "argument": "--segmental-duplication-track",
       "type": "FeatureInput[BEDFeature]",
-      "reason": "excluded by the repository: a feature file the AnnotateIntervals runner does not open: it refuses the argument rather than writing a table without the column it asks for, so a row carrying one measures the refusal",
+      "reason": "excluded by the repository: needs an indexed BED track without overlaps, which the fixtures do not carry; the annotate-intervals suite and the gatk-cli test annotate_intervals_tracks measure it against GATK",
       "held_at": null,
       "source": "none"
     },

@@ -15488,23 +15488,12 @@ fn validate_copy_number_intervals(parser: &Parser) -> Result<(), Thrown> {
 /// interval arguments it refuses are the same four `PreprocessIntervals` refuses, for the same
 /// reason.
 ///
-/// `--mappability-track` and `--segmental-duplication-track` are refused rather than ignored: each
-/// adds a COLUMN to the table from a feature file this runner does not open, and a table missing a
-/// column its arguments asked for is a different answer rather than a refusal.
+/// `--mappability-track` and `--segmental-duplication-track` each add a column, in that order: the
+/// score-weighted overlap of the BED track's features with the interval. Each track is read whole
+/// for `checkForOverlaps` at startup (no index needed there), then queried per interval, which is
+/// where an unindexed track is refused.
 pub fn annotate_intervals(parser: &Parser) -> Outcome {
     let _ = resolve_read_filters(parser, "AnnotateIntervals")?;
-    for track in ["mappability-track", "segmental-duplication-track"] {
-        if argument(parser, track).is_some() {
-            return Err(Thrown::non_user(
-                PORT_LIMITATION,
-                format!(
-                    "AnnotateIntervals' --{track} annotates each interval from a feature file this \
-                     port does not open yet, and a table without the column it asks for would be a \
-                     different answer. This message is the port's own and not GATK's."
-                ),
-            ));
-        }
-    }
     validate_copy_number_intervals(parser)?;
 
     let output = argument(parser, "output").ok_or_else(|| {
@@ -15550,17 +15539,76 @@ pub fn annotate_intervals(parser: &Parser) -> Outcome {
         }
         text.push('\n');
     }
-    text.push_str(&gatk_tools::annotate_intervals::columns(&["GC_CONTENT"]));
+    use gatk_tools::annotate_intervals as annotate;
+    let mut columns = vec![annotate::GC_CONTENT];
+    let mut tracks = Vec::new();
+    for (track, column) in [
+        ("mappability-track", annotate::MAPPABILITY),
+        (
+            "segmental-duplication-track",
+            annotate::SEGMENTAL_DUPLICATION_CONTENT,
+        ),
+    ] {
+        if let Some(path) = argument(parser, track) {
+            let features = read_annotation_track(&path)?;
+            if annotate::track_has_overlaps(&features) {
+                let shown = std::path::absolute(&path)
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .unwrap_or(path.clone());
+                return Err(bad_input(format!(
+                    "Feature track {shown} contains overlapping intervals; these should be merged."
+                )));
+            }
+            columns.push(column);
+            tracks.push((path, column, by_contig(features)));
+        }
+    }
+    // `FeatureDataSource` asks for the index at the first query, which is the first interval.
+    if !intervals.is_empty() {
+        if let Some((path, _, _)) = tracks.iter().find(|(path, _, _)| !has_feature_index(path)) {
+            return Err(Thrown::user(format!(
+                "Input {path} must support random access to enable queries by interval. If it's \
+                 a file, please index it using the bundled tool IndexFeatureFile"
+            )));
+        }
+    }
+
+    text.push_str(&annotate::columns(&columns));
     text.push('\n');
     for interval in &intervals {
         let bases = source
             .query(&interval.contig, interval.start, interval.end)
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
-        text.push_str(&gatk_tools::annotate_intervals::row(
+        let mut values = vec![annotate::gc_content(&bases)];
+        for (_, column, features) in &tracks {
+            // Non-overlapping features sorted by start have sorted ends too, so the query is the
+            // run from the first feature that ends at or after the interval's start.
+            let on_contig = features
+                .get(&interval.contig)
+                .map_or(&[][..], Vec::as_slice);
+            let first = on_contig.partition_point(|feature| feature.end < interval.start);
+            let hits: Vec<&annotate::BedFeature> = on_contig[first..]
+                .iter()
+                .take_while(|feature| feature.start < interval.end)
+                .collect();
+            let value = annotate::length_weighted_annotation(&hits, interval.start, interval.end);
+            // `AnnotationKey.validate`: within [0, 1] or NaN.
+            if !(value.is_nan() || (0.0..=1.0).contains(&value)) {
+                return Err(Thrown::non_user(
+                    "java.lang.IllegalArgumentException",
+                    format!(
+                        "Invalid value {} for annotation {column}.",
+                        gatk_barclay::java_double_to_string(value)
+                    ),
+                ));
+            }
+            values.push(value);
+        }
+        text.push_str(&annotate::row(
             &interval.contig,
             interval.start,
             interval.end,
-            &[gatk_tools::annotate_intervals::gc_content(&bases)],
+            &values,
         ));
         text.push('\n');
     }
@@ -15568,6 +15616,52 @@ pub fn annotate_intervals(parser: &Parser) -> Outcome {
     std::fs::write(&output, &text)
         .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
     Ok(None)
+}
+
+/// A BED track as `BEDCodec` decodes it, in file order, its starts put back to zero-based.
+///
+/// shortcut: a feature on a contig the dictionary lacks is kept rather than refused as
+/// `genomeLocsFromLocatables` would; add the check when a case needs it.
+fn read_annotation_track(
+    path: &str,
+) -> Result<Vec<gatk_tools::annotate_intervals::BedFeature>, Thrown> {
+    let file =
+        std::fs::File::open(path).map_err(|error| Thrown::user(format!("{path}: {error}")))?;
+    let mut text = String::new();
+    let read = if path.ends_with(".gz") {
+        std::io::Read::read_to_string(&mut flate2::read::MultiGzDecoder::new(file), &mut text)
+    } else {
+        std::io::Read::read_to_string(&mut std::io::BufReader::new(file), &mut text)
+    };
+    read.map_err(|error| Thrown::user(format!("{path}: {error}")))?;
+    Ok(text
+        .lines()
+        .filter_map(|line| {
+            htsjdk_tribble::bed::decode(line, htsjdk_tribble::bed::StartOffset::One)
+                .ok()
+                .flatten()
+        })
+        .map(|feature| gatk_tools::annotate_intervals::BedFeature {
+            contig: feature.contig,
+            start: feature.start - 1,
+            end: feature.end,
+            score: f64::from(feature.score),
+        })
+        .collect())
+}
+
+/// The features of each contig, sorted by start.
+fn by_contig(
+    features: Vec<gatk_tools::annotate_intervals::BedFeature>,
+) -> std::collections::HashMap<String, Vec<gatk_tools::annotate_intervals::BedFeature>> {
+    let mut map: std::collections::HashMap<String, Vec<_>> = std::collections::HashMap::new();
+    for feature in features {
+        map.entry(feature.contig.clone()).or_default().push(feature);
+    }
+    for features in map.values_mut() {
+        features.sort_by_key(|feature| feature.start);
+    }
+    map
 }
 
 /// `CallableLoci`, a locus walker whose two outputs are a BED and a summary of six counts.
