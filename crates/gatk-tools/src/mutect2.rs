@@ -452,7 +452,7 @@ fn call_variants_with(
             }
             Ok(traversed.region)
         });
-        let prepared = prepared.map(|region| region.map_err(|error| (error, false)));
+        let mut prepared = prepared.map(|region| region.map_err(|error| (error, false)));
         let outcome = if threads > 1 {
             // Each region is called on a worker with a generator that is not the run's, and
             // taken in region order if it drew nothing; otherwise it is called again here.
@@ -490,13 +490,11 @@ fn call_variants_with(
             }
             outcome
         } else {
-            prepared
-                .map(|region| {
-                    let called = call_region(region?, &context, random);
-                    calls.extend(called.map_err(|error| (error, true))?);
-                    Ok(())
-                })
-                .collect()
+            prepared.try_for_each(|region| {
+                let called = call_region(region?, &context, random);
+                calls.extend(called.map_err(|error| (error, true))?);
+                Ok(())
+            })
         };
         match outcome {
             Err((mut error, true)) => {
