@@ -17033,6 +17033,22 @@ fn default_tool_vcf_header_lines(
 /// * **a failure inside the traversal is wrapped** as a `GATKException` naming the record whose
 ///   arrival flushed the group, and one in the last group or the final flush is not.
 pub fn combine_gvcfs(parser: &Parser) -> Outcome {
+    match combine_gvcfs_run(parser, true) {
+        Err(thrown) if thrown.exception == COMBINE_GVCFS_RESTART => {
+            combine_gvcfs_run(parser, false)
+        }
+        outcome => outcome,
+    }
+}
+
+/// What [`combine_gvcfs_run`] answers when its streamed traversal stops for any reason: the run
+/// starts again with the inputs read whole, which refuses in the reference's order. The streamed
+/// output is abandoned first, so the file is as the run found it.
+const COMBINE_GVCFS_RESTART: &str = "gatk_rs::CombineGVCFsRestart";
+
+/// The tool, its inputs read as the merge needs them and its records written as they come when
+/// `stream` says so and nothing needs them whole (no `-L`, no `--max-variants-per-shard`).
+fn combine_gvcfs_run(parser: &Parser, stream: bool) -> Outcome {
     use gatk_annotation::catalogue;
     use gatk_tools::combine_gvcfs as combine;
     use gatk_tools::reference_confidence_merger as merger;
@@ -17074,10 +17090,15 @@ pub fn combine_gvcfs(parser: &Parser) -> Outcome {
     })?;
 
     // `initializeDrivingVariants` and the `MultiVariantDataSource` it builds.
-    let driving = multi_variant::open(
-        inputs,
-        !flag(parser, "disable-sequence-dictionary-validation"),
-    )?;
+    let cross_validate = !flag(parser, "disable-sequence-dictionary-validation");
+    let streamable = stream && number_or(parser, "max-variants-per-shard", 0) <= 0;
+    let (driving, mut readers) = match streamable
+        .then(|| multi_variant::open_streamed(inputs.clone(), cross_validate))
+        .flatten()
+    {
+        Some((driving, readers)) => (driving, Some(readers)),
+        None => (multi_variant::open(inputs, cross_validate)?, None),
+    };
     let first = &driving.inputs[0];
     let VariantWalkerStart { intervals, .. } = variant_walker_validation(
         parser,
@@ -17086,6 +17107,10 @@ pub fn combine_gvcfs(parser: &Parser) -> Outcome {
         first.codec,
         driving.dictionary(),
     )?;
+    // The streamed merge knows no `-L`: the inputs are read whole instead.
+    if readers.is_some() && intervals.is_some() {
+        return Err(Thrown::non_user(COMBINE_GVCFS_RESTART, "-L"));
+    }
     // `--dbsnp` is a feature input like any other: opened at startup, and refused there when it
     // cannot be read. Its records are never consulted, since the merge annotates nothing.
     let dbsnp = argument(parser, "dbsnp");
@@ -17221,6 +17246,9 @@ pub fn combine_gvcfs(parser: &Parser) -> Outcome {
             Thrown::non_user(java_class_name(&class), message)
         }
     };
+    if let Some(readers) = readers.take() {
+        return combine_gvcfs_streamed(parser, &output, header, &driving, readers, walker, &keep);
+    }
     let (order, failure) = driving.merged(intervals.as_deref())?;
     for (input, record) in order {
         walker
@@ -17247,6 +17275,78 @@ pub fn combine_gvcfs(parser: &Parser) -> Outcome {
     apply_sites_only(parser, &mut header, &mut written);
     let text = write_vcf_honouring_lenient(parser, &header, &written)?;
     write_variant_output(parser, &output, &text)?;
+    Ok(None)
+}
+
+/// [`combine_gvcfs_run`]'s traversal over inputs opened by `multi_variant::open_streamed`: each
+/// merged record handed to the walker as it is read, and what the walker finishes written at once.
+/// Anything that stops it abandons the output and asks for the whole run again.
+fn combine_gvcfs_streamed(
+    parser: &Parser,
+    output: &str,
+    mut header: htsjdk_vcf::header::VcfHeader,
+    driving: &multi_variant::DrivingVariants,
+    readers: Vec<(crate::vcf_stream::LineReader, usize)>,
+    mut walker: gatk_tools::combine_gvcfs::Walker,
+    keep: &dyn Fn(&htsjdk_vcf::variant::VariantContext) -> bool,
+) -> Outcome {
+    use htsjdk_vcf::encoder::{MissingFields, VcfEncoder};
+    let restart = || Thrown::non_user(COMBINE_GVCFS_RESTART, "the streamed traversal stopped");
+    let sites_only = flag(parser, "sites-only-vcf-output");
+    apply_sites_only(parser, &mut header, &mut []);
+    let missing = if flag(parser, "lenient") {
+        MissingFields::Allow
+    } else {
+        MissingFields::Refuse
+    };
+    let encoder = VcfEncoder::new(&header).with_missing_fields(missing);
+    let mut out = vcf_stream::VcfStream::open(parser, output, &header.write());
+    let mut line = String::new();
+    let mut emit = |written: &mut Vec<htsjdk_vcf::variant::VariantContext>,
+                    out: &mut vcf_stream::VcfStream|
+     -> bool {
+        for mut record in written.drain(..) {
+            if !keep(&record) {
+                continue;
+            }
+            if sites_only {
+                record.genotypes = Vec::new().into();
+            }
+            line.clear();
+            if encoder.encode_into(&record, &mut line).is_err() {
+                return false;
+            }
+            line.push('\n');
+            out.write_line(&line);
+        }
+        true
+    };
+    for item in driving.stream(readers) {
+        let accepted = item.ok().is_some_and(|(input, record)| {
+            walker
+                .accept(gatk_tools::combine_gvcfs::Sourced {
+                    record,
+                    source: driving.inputs[input].input.name().to_string(),
+                })
+                .is_ok()
+        });
+        if !accepted || !emit(&mut walker.written, &mut out) {
+            out.abandon();
+            return Err(restart());
+        }
+    }
+    if walker.finish().is_err() || !emit(&mut walker.written, &mut out) {
+        out.abandon();
+        return Err(restart());
+    }
+    if walker.cut_blocks {
+        eprintln!(
+            "WARN  CombineGVCFs - You have asked for an interval that cuts in the middle of one or \
+             more gVCF blocks. Please note that this will cause you to lose records that don't end \
+             within your interval."
+        );
+    }
+    out.finish()?;
     Ok(None)
 }
 
