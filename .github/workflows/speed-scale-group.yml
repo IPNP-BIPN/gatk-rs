@@ -88,8 +88,10 @@ jobs:
             --out /tmp/scale-${{ inputs.group }}.json | tee /tmp/scale-${{ inputs.group }}.txt
           cat /tmp/scale-${{ inputs.group }}.txt >> "$GITHUB_STEP_SUMMARY"
 
+      # always(): bench.py writes the JSON after each step, so a group the job's time limit cuts
+      # still hands on the rows it measured (run 48384417906 lost 13 of reads-a's).
       - uses: actions/upload-artifact@v7
-        if: ${{ !cancelled() }}
+        if: ${{ always() }}
         with:
           name: scale-json-${{ inputs.arch }}-${{ inputs.group }}
           path: /tmp/scale-${{ inputs.group }}.json

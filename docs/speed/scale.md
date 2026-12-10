@@ -69,7 +69,73 @@ describe the port as it is before that refactor.
    hundred reads does not. MarkDuplicatesSpark, whose covering array is at 0.963 and not 1.000, is
    the most likely one.
 
+## Where every tool stands, 2026-12-09
+
+**Source.** `Speed at scale` run 48384417906, on the merge of #1736 into main (2026-12-09, after the
+streaming stack #1515 and #1467 landed), on both CPUs: x86-64 (AMD EPYC 9V74, AVX-512) and arm64,
+4 cores each. 159 tools are steps. Full tables, one row per step:
+[x86-64](scale-runs/48384417906-x86-64.md), [arm64](scale-runs/48384417906-arm64.md). The class
+is at the target above (both ≤ GATK). The run's own table uses the stricter milestone bar of
+[targets.md](targets.md) (half GATK's CPU, a quarter of its RSS); 27 steps meet that bar on x86-64
+and 23 on arm64.
+
+| class | x86-64 | arm64 |
+|---|---:|---:|
+| ✅ CPU and RSS ≤ GATK | 40 | 35 |
+| 🔴 RSS still over GATK | 21 | 24 |
+| 🔴 CPU still over GATK | 4 | 2 |
+| ❌ both over, or the port did not finish | 38 | 28 |
+| GATK itself failed (no comparison) | 16 | 15 |
+| not run (an input missing, or the container was killed) | 16 | 24 |
+| lost: the `reads-a` group passed the 6 h job limit | 29 | 29 |
+| lost: the `cram` group passed the 6 h job limit | - | 7 |
+
+`reads-a` lost its rows because SplitReads ran for 5.6 h despite its 1800 s timeout; it now has a
+group of its own, and a group cut by the job limit keeps the rows it measured. Its first 13 steps
+did finish on x86-64 (from the log): CountReads, CountBases, PrintReads, PrintDistantMates and
+ClipReads ✅ or close; FlagStat at 11.6 GiB; UnmarkDuplicates and ReadAnonymizer killed at 14 GiB.
+
+**What the losers have in common.** Two causes cover nearly every ❌ and 🔴 row:
+
+1. **The port holds a whole input.** Its peak RSS sits at the input's decoded size, 4 to 14 GiB,
+   where GATK streams at 0.3 to 4 GiB: every read tool that is not yet streamed (ApplyBQSR,
+   MarkDuplicatesSpark, HaplotypeCaller at 14 GiB after 564 s on arm64, Mutect2, the Spark read
+   and metrics tools, FlagStat, the CRAM readers), and the VCF tools that rewrite a whole file
+   (MergeVcfs 13.5 GiB, ReblockGVCF 13.4, UpdateVCFSequenceDictionary 12.5, LeftAlignAndTrimVariants
+   9.6, FixVcfHeader 8.7, PrintVariantsSpark 8.7, SortVcf 5.6, MakeSitesOnlyVcf 5.5,
+   ValidateVariants 4.8, VcfFormatConverter 4.7, GenotypeGVCFs, CombineGVCFs and GenomicsDBImport
+   killed). Small VCF tools sit at 0.7 to 1.7 GiB where GATK needs 0.4 to 0.6.
+2. **CPU on a few hot paths.** BaseRecalibrator 538 s against 287 (1.9x; BaseRecalibratorSpark
+   1.0x on x86, 1.5x on arm64), ApplyVQSR 105 s against 11 (9.5x), FilterVariantTranches 169 s
+   against 15 (11x), CRAM decoding (CountReads.cram 2.4x, PrintReads.cram 2.3x), ASEReadCounter
+   1.2x, MergeVcfs 1.8x.
+
+**Bytes.** Twenty steps (19 on arm64) differ only in an index (`.tbi`): their VCF's inflated content is GATK's,
+and the index's offsets follow the port's BGZF blocks, which are flate2's, not GKL's (see
+[the BGZF section](../a-library-first-and-gatks-rules-on-top.md#bgzf)). The harness does not yet
+compare an index by content, as the goldens do, so these are listed and not counted as equal.
+Seven differ in content on each CPU, on both unless marked:
+
+| step | first difference |
+|---|---|
+| HaplotypeCallerSpark | `calls.vcf.gz` line 3484, chr20:88865, a multi-allelic indel |
+| Concordance | `summary.tsv` INDEL row: 739/361/20999 against 738/362/20985 |
+| CompareBaseQualities | `quals.txt` at byte 73 |
+| LearnReadOrientationModel | `priors.tar.gz` at byte 101 (inside the archive) |
+| ExtractOriginalAlignmentRecordsByNameSpark | `extract.bam` at inflated byte 629554 |
+| PileupSpark | the port writes one `part-` file, GATK 29 |
+| SplitCRAM (x86-64; arm64 lost) | each shard at byte 103359 |
+| FilterMutectCalls (arm64) | `filteringStats.tsv` line 1: a deletion prior's last digits (-15.42619237852844 against -15.426192378528315), the aarch64 `log`/`exp` of #1499 |
+
+**Fixture outliers, at scale.** ModelSegments: 3 s CPU against 19, 0.14 GiB against 0.56 (✅ on
+x86-64; on arm64 not run, its input missing). VariantRecalibrator: 6 s against 26, 0.67 GiB
+against 1.07 (✅). The fixtures' 1.51x and 1.01x are JVM-start and fixed-cost effects, not what a
+user sees. FlowPairHMMAlignReadsToHaplotypes and HaplotypeBasedVariantRecaller are not steps at
+scale (flow data).
+
 ## The end-to-end pass, step by step
+
+Written before the 2026-12-09 run; that section above supersedes the "state on main" column.
 
 The first release needs every step below to finish on chr20 30x, with the same sha256 as GATK, on
 x86-64 and on arm64. This is where each step stands and which PR moves it. "Smoke" is the 2 Mb
