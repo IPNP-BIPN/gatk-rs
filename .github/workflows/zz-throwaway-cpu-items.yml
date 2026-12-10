@@ -61,7 +61,7 @@ jobs:
           for rep in 1 2; do
             gatk CountReads.cram "" $CR; port CountReads.cram "" $CR
           done
-          port "CountReads.cram 1 core" "" taskset -c 0 $P $CR 2>/dev/null || /usr/bin/time -f "port CountReads.cram 1 core: wall=%e cpu=%U+%S rss=%MKiB" taskset -c 0 $P $CR >/dev/null
+          /usr/bin/time -f "port CountReads.cram 1 core: wall=%e cpu=%U+%S rss=%MKiB" taskset -c 0 $P $CR >/dev/null 2>/tmp/out/err; tail -1 /tmp/out/err
           port "CountReads.cram MALLOC_ARENA_MAX=2" "MALLOC_ARENA_MAX=2" $CR
           gatk "LocalAssembler default stack" "" $LA
           gatk "LocalAssembler -Xss512m" "-Xss512m" $LA
