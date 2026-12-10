@@ -68,6 +68,5 @@ outputs are byte-identical before and after unless a row says otherwise.
 2. The port limitations with no open PR, from the most used:
    - CalibrateDragstrModel: parallel collection and reads out of coordinate order;
    - the `.bci` and block-compressed depth-evidence files (CondenseDepthEvidence, PrintSVEvidence, ConvertCountsToDepthFile);
-   - AnnotateIntervals' mappability and segmental-duplication tracks;
    - SVCluster `DEFRAGMENT_CNV`, CpxVariantInterpreter, FlowBasedHMM, the PathSeq Bloom filter.
 3. The DenoiseReadCounts covering array: let `--annotated-intervals` reach no-panel rows.
