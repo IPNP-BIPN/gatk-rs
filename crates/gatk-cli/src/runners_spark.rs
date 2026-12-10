@@ -505,6 +505,16 @@ pub fn print_variants_spark(parser: &Parser) -> Outcome {
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
+    // With no `-L` every record is kept and the block question never arises; a plain-text output
+    // is the header and the records, which can go out as they are read.
+    let plain = [".gz", ".bgz", ".bcf"]
+        .iter()
+        .all(|extension| !output.ends_with(extension));
+    if intervals.is_none() && plain {
+        if let Some(outcome) = print_variants_streamed(&variant, &output) {
+            return outcome;
+        }
+    }
     // Block compressed or not, as `CountVariantsSpark` opens it.
     let (_, text) = open_feature_input(&variant)?;
     let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
@@ -627,6 +637,58 @@ pub fn print_variants_spark(parser: &Parser) -> Outcome {
     }
 
     write_spark_vcf(parser, &output, &header_text, &records_text)
+}
+
+/// [`print_variants_spark`] with no `-L` and a plain-text output: each record encoded and written
+/// as it is read, into a file beside the output renamed onto it at the end. `None`, with nothing
+/// left behind, wherever the whole path answers otherwise than with the file: a reader's refusal,
+/// samples (which the reference never writes), no record at all, the encoder's refusal or a file
+/// that cannot be created. The whole path then gives that answer in its own words.
+fn print_variants_streamed(variant: &str, output: &str) -> Option<Outcome> {
+    use std::io::Write;
+    let (codec, mut reader) = open_feature_stream(variant).ok()?;
+    if codec != gatk_tools::feature_codec::Codec::Vcf {
+        return None;
+    }
+    let (text, header_lines) = reader.read_header().ok()?;
+    let file = htsjdk_vcf::reader::read_vcf(&text).ok()?;
+    if !file.header.samples.is_empty() {
+        return None;
+    }
+    let partial = format!("{output}.partial-{}", std::process::id());
+    let mut out = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&partial).ok()?);
+    let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&file.header);
+    let mut line = String::new();
+    let mut any = false;
+    let write_all = || -> Option<()> {
+        out.write_all(file.header.write().as_bytes()).ok()?;
+        let records = crate::vcf_stream::Records::new(
+            crate::vcf_stream::Body::Stream(reader),
+            &file,
+            header_lines,
+        );
+        for record in records {
+            line.clear();
+            encoder.encode_into(&record.ok()?, &mut line).ok()?;
+            line.push('\n');
+            out.write_all(line.as_bytes()).ok()?;
+            any = true;
+        }
+        out.flush().ok()
+    };
+    let written = write_all();
+    drop(out);
+    if written.is_none() || !any {
+        let _ = std::fs::remove_file(&partial);
+        return None;
+    }
+    Some(
+        std::fs::rename(&partial, output)
+            .map(|()| None)
+            .map_err(|error| {
+                Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
+            }),
+    )
 }
 
 /// `VariantsSparkSink.writeVariants`: the header and the records as two parts, block compressed by
