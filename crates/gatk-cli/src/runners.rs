@@ -18192,6 +18192,24 @@ fn variant_eval_report(
     parser: &Parser,
     mut qc: Option<AlleleFrequencyQcPresets>,
 ) -> Result<(String, String), Thrown> {
+    let first = qc.as_mut().map(|presets| AlleleFrequencyQcPresets {
+        sample: &mut *presets.sample,
+    });
+    match variant_eval_report_run(parser, first, true) {
+        Err(thrown) if thrown.exception == STREAMED_RUN_RESTART => {
+            variant_eval_report_run(parser, qc, false)
+        }
+        outcome => outcome,
+    }
+}
+
+/// [`variant_eval_report`], the driving inputs read as the merge needs them when `stream` says so
+/// and there is no `-L`, which the streamed merge does not know.
+fn variant_eval_report_run(
+    parser: &Parser,
+    mut qc: Option<AlleleFrequencyQcPresets>,
+    stream: bool,
+) -> Result<(String, String), Thrown> {
     use gatk_tools::variant_eval_engine as ve;
 
     let limitation = |what: &str| {
@@ -18265,10 +18283,15 @@ fn variant_eval_report(
             },
         )
         .collect();
-    let opened = multi_variant::open_unchecked(
-        inputs,
-        !flag(parser, "disable-sequence-dictionary-validation"),
-    )?;
+    // A file given twice is refused by `open_streamed`, which leaves it to the merge below.
+    let cross_validate = !flag(parser, "disable-sequence-dictionary-validation");
+    let (opened, mut readers) = match stream
+        .then(|| multi_variant::open_streamed(inputs.clone(), cross_validate))
+        .flatten()
+    {
+        Some((opened, readers)) => (opened, Some(readers)),
+        None => (multi_variant::open_unchecked(inputs, cross_validate)?, None),
+    };
     let first = &opened.inputs[0];
     let VariantWalkerStart { intervals, .. } = variant_walker_validation(
         parser,
@@ -18277,6 +18300,9 @@ fn variant_eval_report(
         first.codec,
         opened.dictionary(),
     )?;
+    if readers.is_some() && intervals.is_some() {
+        return Err(streamed_run_restart());
+    }
     let mut reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
@@ -18539,13 +18565,35 @@ fn variant_eval_report(
         }));
     }
 
-    // The records of every driving input inside the traversal, merged by position.
-    let (order, failure) = opened.merged(intervals.as_deref())?;
-    let ignore_outside = flag(parser, "ignore-variants-starting-outside-interval");
     let distance = i64::from(number_or(parser, "combine-variants-distance", 0));
     let max_distance = i64::from(number_or(parser, "max-distance", i32::MAX));
     let mut source = ReferenceBases(&mut reference);
     let mut grouping = gatk_tools::multi_variant::GroupedOnStart::new(distance, max_distance);
+    // Streamed, with no interval to stay inside: anything that stops it asks for the whole run.
+    if let Some(readers) = readers.take() {
+        for item in opened.stream(readers) {
+            let (input, record) = item.map_err(|_| streamed_run_restart())?;
+            let variant = ve::Driving {
+                source: driving[input].1,
+                record,
+            };
+            if let Some(group) = grouping.accept(variant) {
+                engine
+                    .apply(&group, &mut source)
+                    .map_err(|_| streamed_run_restart())?;
+            }
+        }
+        if let Some(group) = grouping.finish() {
+            engine
+                .apply(&group, &mut source)
+                .map_err(|_| streamed_run_restart())?;
+        }
+        return Ok((output, engine.finalize_report()));
+    }
+
+    // The records of every driving input inside the traversal, merged by position.
+    let (order, failure) = opened.merged(intervals.as_deref())?;
+    let ignore_outside = flag(parser, "ignore-variants-starting-outside-interval");
     for (input, record) in order {
         if ignore_outside
             && !intervals.as_ref().is_none_or(|list| {
