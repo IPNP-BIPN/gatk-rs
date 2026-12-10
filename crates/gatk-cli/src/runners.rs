@@ -941,10 +941,13 @@ fn sets_traversal_bounds(tool: &str) -> bool {
     )
 }
 
-/// A SAM text or CRAM input as the in-memory BAM the reads source reads.
+/// A SAM text or CRAM input as the BAM the reads source reads, written to a scratch file a record
+/// or a container at a time and unlinked once open: neither the input nor the BAM is held.
 struct Transcoded {
-    /// BGZF BAM bytes.
-    bam: Vec<u8>,
+    /// The scratch BAM, open and named after the input.
+    source: ReadsDataSource,
+    /// The start of its inflated stream, which is all a refusal of the stream looks at.
+    inflated_start: Vec<u8>,
     /// Its `.bai`, built where the CRAM has an index of its own: a SAM text file has none.
     bai: Option<Vec<u8>>,
     /// The file's own header, not the one the BAM writer stamps a sort order onto.
@@ -952,14 +955,14 @@ struct Transcoded {
 }
 
 /// `SamReaderFactory.open` for the two formats that are not BAM: `None` for a BAM, a block
-/// compressed or empty file, and text that does not parse as SAM (whose refusal is
-/// `read_walker_refusal`'s). A CRAM with no `--reference` is refused as GATK refuses it.
-fn transcode_reads(
-    parser: &Parser,
-    path: &std::path::Path,
-    bytes: &[u8],
-) -> Result<Option<Transcoded>, Thrown> {
-    let (header, records, indexed) = if bytes.starts_with(b"CRAM") {
+/// compressed or empty file, a file that cannot be read, and text that does not parse as SAM
+/// (whose refusal is `read_walker_refusal`'s). A CRAM with no `--reference` is refused as GATK
+/// refuses it, and a CRAM that does not decode is refused here, before anything else is asked.
+fn transcode_reads(parser: &Parser, path: &std::path::Path) -> Result<Option<Transcoded>, Thrown> {
+    let Some(start) = gatk_engine::reads::file_start(path) else {
+        return Ok(None);
+    };
+    let (scratch, header, bai, pending) = if start.starts_with(b"CRAM") {
         let Some(reference) = argument(parser, "reference") else {
             // `GATKTool.initializeReads`, before the CRAM is opened.
             return Err(Thrown::user(
@@ -970,7 +973,14 @@ fn transcode_reads(
         let cram_refusal = |error: htsjdk_cram::reader::CramError| {
             Thrown::non_user(error.java_exception(), error.message())
         };
-        let mut reader = htsjdk_cram::reader::CramReader::new(bytes).map_err(cram_refusal)?;
+        let Ok(file) = std::fs::File::open(path) else {
+            return Ok(None);
+        };
+        // The header alone, read again by the transcode below.
+        let reads_header =
+            htsjdk_cram::reader::CramReader::from_read(std::io::BufReader::new(file))
+                .map_err(cram_refusal)?
+                .header;
         // `initializeReference` and then `validateCRAMDictionaryAgainstReference`, which asks the
         // reference to carry every contig the reads name, all before the traversal decodes a read.
         if let Some(dictionary) = reference_dictionary(parser)? {
@@ -979,7 +989,7 @@ fn transcode_reads(
                     "reference",
                     &dictionary.sequences,
                     "reads",
-                    &reader.header.sequences,
+                    &reads_header.sequences,
                     true,
                     false,
                 )
@@ -990,61 +1000,47 @@ fn transcode_reads(
                 })?;
             }
         }
-        let mut fasta = htsjdk_cram::reader::FastaReference::open(std::path::Path::new(&reference));
-        let records = reader.read_all(&mut fasta).map_err(cram_refusal)?;
         let indexed = htsjdk_bam::sam_files::find_index(path).is_some();
-        (reader.header, records, indexed)
-    } else if bytes.is_empty()
-        || bytes.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC)
-        || gatk_tools::read_walker_refusal::is_block_compressed(bytes)
+        reads_input::transcode_cram(path, Some(&reference), indexed)?
+    } else if start.is_empty()
+        || start.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC)
+        || gatk_tools::read_walker_refusal::is_block_compressed(&start)
     {
         return Ok(None);
     } else {
-        let Ok(text) = std::str::from_utf8(bytes) else {
-            return Ok(None);
-        };
-        let Ok((header, records)) = htsjdk_bam::sam_file::read_sam(text) else {
-            return Ok(None);
-        };
-        (header, records, false)
+        match reads_input::transcode_sam(path)? {
+            Some(transcoded) => transcoded,
+            None => return Ok(None),
+        }
     };
-    let failure = |error: String| Thrown::non_user(PORT_FAILURE, error);
-    let writer = htsjdk_bam::writer::BamWriter::new(Vec::new(), &header)
-        .map_err(|error| failure(error.to_string()))?;
-    let mut writer = if indexed { writer.with_index() } else { writer };
-    for record in &records {
-        writer
-            .write(record)
-            .map_err(|error| failure(format!("{error:?}")))?;
+    // The whole CRAM decoded before the traversal, as htsjdk's `read_all` did here.
+    if let Some(refusal) = pending {
+        return Err(refusal);
     }
-    let (bam, bai) = if indexed {
-        let (bam, bai) = writer
-            .finish_with_index()
-            .map_err(|error| failure(error.to_string()))?;
-        (bam, Some(bai))
-    } else {
-        (
-            writer
-                .finish()
-                .map_err(|error| failure(error.to_string()))?,
-            None,
-        )
+    let failure = |error: gatk_engine::reads::ReadsError| {
+        Thrown::non_user(PORT_FAILURE, format!("{error:?}"))
     };
-    Ok(Some(Transcoded { bam, bai, header }))
+    let inflated_start = gatk_engine::reads::inflated_start(&scratch.0).map_err(failure)?;
+    let source = ReadsDataSource::open_unindexed(&scratch.0)
+        .map_err(failure)?
+        .named(path);
+    drop(scratch);
+    Ok(Some(Transcoded {
+        source,
+        inflated_start,
+        bai,
+        header,
+    }))
 }
 
 /// The reads source over a [`Transcoded`] input: its BAM, its `.bai` when it has one, and the
 /// file's own header.
-fn transcoded_source(
-    path: &std::path::Path,
-    transcoded: Transcoded,
-) -> Result<ReadsDataSource, Thrown> {
-    let failure = |error: gatk_engine::reads::ReadsError| {
-        Thrown::non_user(PORT_FAILURE, format!("{error:?}"))
-    };
-    let mut source = ReadsDataSource::from_bam_bytes(path, &transcoded.bam).map_err(failure)?;
+fn transcoded_source(transcoded: Transcoded) -> Result<ReadsDataSource, Thrown> {
+    let mut source = transcoded.source;
     if let Some(bai) = &transcoded.bai {
-        source.load_index_bytes(bai).map_err(failure)?;
+        source
+            .load_index_bytes(bai)
+            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?;
     }
     Ok(source.with_header(transcoded.header))
 }
@@ -1138,36 +1134,39 @@ fn read_walker_startup_with(
     // Only the start of the stream decides a refusal, so only the start is kept: the file's own
     // bytes, or for BGZF the inflated ones.
     let bytes = gatk_engine::reads::file_start(path);
-    // SAM text and CRAM are read as the BAM they transcode to, which needs the whole file; a BAM,
-    // a block-compressed or an empty file goes on as before without it.
+    // SAM text and CRAM are read as the BAM they transcode to, a BGZF stream whose inflated
+    // start is what the checks below see; a BAM, a block-compressed or an empty file goes on as
+    // before.
     let transcoded = match &bytes {
         Some(start)
             if !start.is_empty()
                 && !start.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC)
                 && !gatk_tools::read_walker_refusal::is_block_compressed(start) =>
         {
-            match std::fs::read(path) {
-                Ok(whole) => transcode_reads(parser, path, &whole)?,
-                Err(_) => None,
-            }
+            transcode_reads(parser, path)?
         }
         _ => None,
     };
-    let bytes = match &transcoded {
-        Some(transcoded) => Some(transcoded.bam.clone()),
-        None => bytes,
+    // The open scratch BAM apart from what is asked of it later: its start, `.bai` and header.
+    let (mut transcoded_source, transcoded) = match transcoded {
+        Some(Transcoded {
+            source,
+            inflated_start,
+            bai,
+            header,
+        }) => (Some(source), Some((inflated_start, bai, header))),
+        None => (None, None),
     };
-    let compressed = bytes
-        .as_deref()
-        .map(gatk_tools::read_walker_refusal::is_block_compressed)
-        .unwrap_or(false);
-    let decompressed = match (&bytes, compressed) {
-        (None, _) => None,
-        (Some(bytes), false) => Some(bytes.clone()),
-        (Some(bytes), true) if transcoded.is_some() => {
-            gatk_engine::bgzf::decompress_all(bytes).ok()
-        }
-        (Some(_), true) => gatk_engine::reads::inflated_start(path).ok(),
+    let compressed = transcoded.is_some()
+        || bytes
+            .as_deref()
+            .map(gatk_tools::read_walker_refusal::is_block_compressed)
+            .unwrap_or(false);
+    let decompressed = match (&transcoded, &bytes, compressed) {
+        (Some((inflated_start, _, _)), _, _) => Some(inflated_start.clone()),
+        (None, None, _) => None,
+        (None, Some(bytes), false) => Some(bytes.clone()),
+        (None, Some(_), true) => gatk_engine::reads::inflated_start(path).ok(),
     };
     let reader_refusal = gatk_tools::read_walker_refusal::refusal(
         &input,
@@ -1217,9 +1216,7 @@ fn read_walker_startup_with(
     };
     let source = if deferred_parse_refusal.is_some() {
         None
-    } else if let (Some(transcoded), Some(_)) = (&transcoded, &decompressed) {
-        let mut source = ReadsDataSource::from_bam_bytes(path, &transcoded.bam)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+    } else if let (Some(mut source), Some(_)) = (transcoded_source.take(), &decompressed) {
         if let Some(index) = &index {
             let _ = source.load_index(index);
         }
@@ -1247,13 +1244,13 @@ fn read_walker_startup_with(
         })
     };
     let source = match (source, transcoded) {
-        (Some(mut source), Some(transcoded)) => {
-            if let Some(bai) = &transcoded.bai {
+        (Some(mut source), Some((_, bai, header))) => {
+            if let Some(bai) = &bai {
                 source
                     .load_index_bytes(bai)
                     .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?;
             }
-            Some(source.with_header(transcoded.header))
+            Some(source.with_header(header))
         }
         (source, _) => source,
     };
@@ -2183,13 +2180,15 @@ pub fn print_reads(parser: &Parser) -> Outcome {
         || bytes.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC)
         || gatk_tools::read_walker_refusal::is_block_compressed(&bytes))
     {
-        let whole = std::fs::read(path).map_err(|_| {
-            Thrown::user(gatk_tools::read_walker_refusal::cannot_read(&input, false))
-        })?;
-        if let Some(transcoded) = transcode_reads(parser, path, &whole)? {
-            read_index(parser, 1, whole.starts_with(b"CRAM"), false)?;
+        if std::fs::File::open(path).is_err() {
+            return Err(Thrown::user(gatk_tools::read_walker_refusal::cannot_read(
+                &input, false,
+            )));
+        }
+        if let Some(transcoded) = transcode_reads(parser, path)? {
+            read_index(parser, 1, bytes.starts_with(b"CRAM"), false)?;
             let indexed = transcoded.bai.is_some();
-            let source = transcoded_source(path, transcoded)?;
+            let source = transcoded_source(transcoded)?;
             return print_reads_from(parser, &resolved_filters, &output, source, indexed, None);
         }
     }
@@ -15788,12 +15787,8 @@ pub fn compare_base_qualities(parser: &Parser) -> Outcome {
 
     let read = |path: &str| -> Result<Vec<htsjdk_bam::record::BamRecord>, Thrown> {
         let path = std::path::Path::new(path);
-        let transcoded = match std::fs::read(path) {
-            Ok(bytes) => transcode_reads(parser, path, &bytes)?,
-            Err(_) => None,
-        };
-        let source = match transcoded {
-            Some(transcoded) => transcoded_source(path, transcoded)?,
+        let source = match transcode_reads(parser, path)? {
+            Some(transcoded) => transcoded_source(transcoded)?,
             None => gatk_engine::reads::ReadsDataSource::open_unindexed(path)
                 .map_err(|error| Thrown::user(format!("{error:?}")))?,
         };
