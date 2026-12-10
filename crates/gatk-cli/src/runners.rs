@@ -17825,6 +17825,20 @@ impl gatk_tools::gvcf_blocks::ReferenceBase for ReferenceBases<'_> {
 
 /// `GnarlyGenotyper`, a variant walker over a combined GVCF of reblocked samples.
 pub fn gnarly_genotyper(parser: &Parser) -> Outcome {
+    // The run's random stream is the process's: a restart begins where the first attempt began.
+    let random = gatk_random().clone();
+    match gnarly_genotyper_run(parser, true) {
+        Err(thrown) if thrown.exception == STREAMED_RUN_RESTART => {
+            *gatk_random() = random;
+            gnarly_genotyper_run(parser, false)
+        }
+        outcome => outcome,
+    }
+}
+
+/// The tool, its records read and written one at a time when `stream` says so and nothing needs
+/// them whole: no `-L`, no `--output-database-name`, no `--max-variants-per-shard`.
+fn gnarly_genotyper_run(parser: &Parser, stream: bool) -> Outcome {
     use gatk_tools::genotyping_engine as genotyping;
     use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType, VcfHeader};
 
@@ -17841,12 +17855,17 @@ pub fn gnarly_genotyper(parser: &Parser) -> Outcome {
     if let Some(path) = argument(parser, "population-callset") {
         open_feature_input(&path)?;
     }
+    let (start, mut streamed) = if stream {
+        variant_walker_startup_streamed(parser, "GnarlyGenotyper")?
+    } else {
+        (variant_walker_startup(parser, "GnarlyGenotyper")?, None)
+    };
     let VariantWalkerStart {
         input,
         text,
         intervals,
         ..
-    } = variant_walker_startup(parser, "GnarlyGenotyper")?;
+    } = start;
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
@@ -17889,8 +17908,19 @@ pub fn gnarly_genotyper(parser: &Parser) -> Outcome {
         } else {
             intervals.clone()
         };
-    let kept = variants_in_traversal(&file.records, traversal.as_deref(), &input)?;
-    let records: Vec<htsjdk_vcf::variant::VariantContext> = kept.into_iter().cloned().collect();
+    if streamed.is_some()
+        && (intervals.is_some()
+            || argument(parser, "output-database-name").is_some()
+            || number_or(parser, "max-variants-per-shard", 0) > 0)
+    {
+        return Err(streamed_run_restart());
+    }
+    let records: Vec<htsjdk_vcf::variant::VariantContext> = if streamed.is_some() {
+        Vec::new()
+    } else {
+        let kept = variants_in_traversal(&file.records, traversal.as_deref(), &input)?;
+        kept.into_iter().cloned().collect()
+    };
 
     // `setupVCFWriter`.
     let info = |id: &str, number: Cardinality, line_type: LineType, description: &str| {
@@ -18013,7 +18043,11 @@ pub fn gnarly_genotyper(parser: &Parser) -> Outcome {
     let mut database = Vec::new();
     let mut failure: Option<Thrown> = None;
     let mut random = gatk_random();
-    for record in &records {
+    let apply = |record: &htsjdk_vcf::variant::VariantContext,
+                 written: &mut Vec<htsjdk_vcf::variant::VariantContext>,
+                 database: &mut Vec<htsjdk_vcf::variant::VariantContext>,
+                 random: &mut gatk_engine::java_random::JavaRandom|
+     -> Result<(), genotyping::EngineError> {
         let depth = record
             .attributes
             .iter()
@@ -18021,34 +18055,55 @@ pub fn gnarly_genotyper(parser: &Parser) -> Outcome {
             .map(|(_, value)| gatk_tools::reference_confidence_merger::value_to_string(value))
             .and_then(|text| text.trim().parse::<i64>().ok())
             .unwrap_or(0);
-        let outcome = (|| -> Result<(), genotyping::EngineError> {
-            if !record.is_variant()
-                || !gatk_tools::genotype_gvcfs::is_properly_polymorphic(record)
-                || depth == 0
-            {
-                if engine.keep_all_sites {
-                    let mut kept = gatk_tools::gnarly_engine::finalize_raw_mq(record)?;
-                    kept.filters = Some(vec!["LowQual".to_string()]);
-                    kept.attributes.retain(|(key, _)| key != "AC_adj");
-                    kept.attributes
-                        .push(("AC_adj".to_string(), htsjdk_vcf::variant::Value::Int(0)));
-                    written.push(kept);
-                }
-                return Ok(());
+
+        if !record.is_variant()
+            || !gatk_tools::genotype_gvcfs::is_properly_polymorphic(record)
+            || depth == 0
+        {
+            if engine.keep_all_sites {
+                let mut kept = gatk_tools::gnarly_engine::finalize_raw_mq(record)?;
+                kept.filters = Some(vec!["LowQual".to_string()]);
+                kept.attributes.retain(|(key, _)| key != "AC_adj");
+                kept.attributes
+                    .push(("AC_adj".to_string(), htsjdk_vcf::variant::Value::Int(0)));
+                written.push(kept);
             }
-            if !record.attributes.iter().any(|(key, _)| key == "QUALapprox") {
-                return Ok(());
+            return Ok(());
+        }
+        if !record.attributes.iter().any(|(key, _)| key == "QUALapprox") {
+            return Ok(());
+        }
+        let (called, db) = engine.finalize_genotype(record, database_output.is_some(), random)?;
+        if let Some(db) = db {
+            database.push(db);
+        }
+        if let Some(called) = called {
+            written.push(called);
+        }
+        Ok(())
+    };
+    if let Some((reader, header_lines)) = streamed.take() {
+        apply_sites_only(parser, &mut header, &mut []);
+        let mut sink = RecordSink::open(parser, &output, &header);
+        let records = crate::vcf_stream::Records::new(
+            crate::vcf_stream::Body::Stream(reader),
+            &file,
+            header_lines,
+        );
+        for record in records {
+            let applied = record.ok().is_some_and(|record| {
+                apply(&record, &mut written, &mut database, &mut random).is_ok()
+            });
+            if !applied || !sink.write(&mut written, &keep) {
+                drop(random);
+                return sink.restart();
             }
-            let (called, db) =
-                engine.finalize_genotype(record, database_output.is_some(), &mut random)?;
-            if let Some(db) = db {
-                database.push(db);
-            }
-            if let Some(called) = called {
-                written.push(called);
-            }
-            Ok(())
-        })();
+        }
+        drop(random);
+        return sink.finish();
+    }
+    for record in &records {
+        let outcome = apply(record, &mut written, &mut database, &mut random);
         // `VariantWalker.traverse` calls `apply` with no wrapper, so the exception is its own.
         if let Err(error) = outcome {
             failure = Some(match error {
