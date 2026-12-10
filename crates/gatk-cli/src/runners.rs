@@ -11780,6 +11780,11 @@ pub fn cram_issue_8768_detector(parser: &Parser) -> Outcome {
                     .map_err(|error| Thrown::non_user(PORT_FAILURE, error.message()))?
                 };
                 bases += read_bases.len() as i64;
+                // `toSAMRecord` gives an unmapped record the cigar `*`: no alignment block, so its
+                // bases are counted and never compared, wherever it is placed.
+                if record.flags.bam & htsjdk_cram::record_flags::READ_UNMAPPED != 0 {
+                    continue;
+                }
                 let cigar = htsjdk_cram::read_features::cigar_for_read_features(
                     &record.read_features,
                     record.read_length,
@@ -11793,7 +11798,7 @@ pub fn cram_issue_8768_detector(parser: &Parser) -> Outcome {
                             reference_bases.get((block.reference_start - 1 + i) as usize);
                         if let (Some(read_base), Some(reference_base)) = (read_base, reference_base)
                         {
-                            if !read_base.eq_ignore_ascii_case(reference_base) {
+                            if !htsjdk_bam::sequence::bases_equal(*read_base, *reference_base) {
                                 mismatches += 1;
                             }
                         }
