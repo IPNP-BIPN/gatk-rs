@@ -4741,20 +4741,43 @@ pub fn collect_insert_size_metrics_spark(parser: &Parser) -> Outcome {
              believe the file to be sorted correctly, use assume-sorted=true"
         )));
     }
-    let (records, headers) = spark_metric_reads_of(parser, tool, &start)?;
-    if records.is_empty() {
+    // The reads a read at a time. The refusals keep their order: the traversal's first, then no
+    // read at all, then the fold's, so a fold that stops early reads the rest for a refusal.
+    let filter = read_filter(parser, &start.filters, &start.header)?;
+    let headers = vec![
+        crate::command_line::expanded(tool, parser),
+        format!("Started on: {}", java_display_now()),
+    ];
+    let mut failure = None;
+    let mut any = false;
+    let mut reads =
+        gatk_tools::read_walker::traverse_iter(&start.source, &start.intervals, false, &filter)
+            .map_err(|error| Thrown::user(format!("{error:?}")))?
+            .map_while(|record| {
+                record
+                    .map_err(|error| failure = Some(Thrown::user(format!("{error:?}"))))
+                    .ok()
+            })
+            .inspect(|_| any = true);
+    let settings = insert_size_settings(parser);
+    let folded =
+        gatk_tools::spark_metrics::insert_size(&mut reads, &start.header, &settings, &headers);
+    reads.by_ref().for_each(drop);
+    drop(reads);
+    if let Some(thrown) = failure {
+        return Err(thrown);
+    }
+    if !any {
         return Err(Thrown::non_user(
             "org.broadinstitute.hellbender.exceptions.GATKException",
             "No valid reads found in input file.",
         ));
     }
-    let settings = insert_size_settings(parser);
-    let text = gatk_tools::spark_metrics::insert_size(&records, &start.header, &settings, &headers)
-        .map_err(|message| {
-            // `isEmpty` is stage 0, and `mapPartitions` the stage after it.
-            eprintln!("ERROR Executor - Exception in task 0.0 in stage 1.0 (TID 1)");
-            Thrown::non_user("org.apache.spark.SparkException", message)
-        })?;
+    let text = folded.map_err(|message| {
+        // `isEmpty` is stage 0, and `mapPartitions` the stage after it.
+        eprintln!("ERROR Executor - Exception in task 0.0 in stage 1.0 (TID 1)");
+        Thrown::non_user("org.apache.spark.SparkException", message)
+    })?;
     if let Some(text) = text {
         save_spark_metrics(parser, &text)?;
         // `writeHistogramPDF`: `new File(histogramPlotFile)`, then the script on the metrics.
