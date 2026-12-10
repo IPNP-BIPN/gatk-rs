@@ -3149,9 +3149,67 @@ pub fn collect_allelic_counts_spark(parser: &Parser) -> Outcome {
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
 
     let filter = read_filter(parser, &filters, &header)?;
+    let shard_size = number_or(parser, "read-shard-size", 10000).max(1);
+    let options = gatk_tools::locus_walker::Options {
+        max_depth_per_sample: number_or(parser, "max-depth-per-sample", 0),
+        emit_empty_loci: true,
+        ..gatk_tools::locus_walker::Options::default()
+    };
+
+    // A locus at a time when nothing needs the shards themselves: no `--shuffle`, which asks
+    // each shard for its own reads, no downsampling and no unplaced reads. A pileup at a locus is
+    // the same whichever shard asks for it, so the shards' loci in order are the intervals'
+    // loci. The two refusals that look at the reads need only the first read and the first
+    // oversized one, kept as they pass; any other refusal is the whole-list path's below.
+    if !flag(parser, "shuffle")
+        && gatk_tools::locus_walker::streams(&options)
+        && !source.traverses_unmapped()
+    {
+        let minimum_base_quality = number_or(parser, "minimum-base-quality", 20).max(0) as u8;
+        let mut first: Option<BamRecord> = None;
+        let mut oversized: Option<BamRecord> = None;
+        let mut counts = Vec::new();
+        let reads = gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &filter)
+            .map_err(|error| Thrown::user(format!("{error:?}")))?
+            .inspect(|read| {
+                if let Ok(read) = read {
+                    if first.is_none() {
+                        first = Some(read.clone());
+                    }
+                    if oversized.is_none()
+                        && !read.read_unmapped()
+                        && read.alignment_end() - read.alignment_start + 1 > shard_size
+                    {
+                        oversized = Some(read.clone());
+                    }
+                }
+            });
+        let done = gatk_tools::locus_walker::for_each_streamed(
+            reads,
+            &header,
+            None,
+            Some(&intervals),
+            options,
+            &|_| true,
+            gatk_tools::locus_walker::SEGMENT_READS,
+            |one| match allelic_count_at(&mut reference, minimum_base_quality, &one) {
+                Ok(count) => {
+                    counts.extend(count);
+                    true
+                }
+                Err(_) => false,
+            },
+        );
+        if done.is_ok() {
+            no_reads_refusal(parser, first.as_slice(), &intervals, shard_size)?;
+            let sample = sample_name(&header)?;
+            oversized_read_refusal(parser, oversized.as_slice(), &header, shard_size)?;
+            return write_allelic_counts(&header, &sample, &counts, &output);
+        }
+    }
+
     let records = gatk_tools::read_walker::traverse(&source, &intervals, &filter)
         .map_err(|error| Thrown::user(format!("{error:?}")))?;
-    let shard_size = number_or(parser, "read-shard-size", 10000).max(1);
     no_reads_refusal(parser, &records, &intervals, shard_size)?;
     let sample = sample_name(&header)?;
     oversized_read_refusal(parser, &records, &header, shard_size)?;
@@ -3179,11 +3237,7 @@ pub fn collect_allelic_counts_spark(parser: &Parser) -> Outcome {
                     &header,
                     None,
                     Some(std::slice::from_ref(&shard)),
-                    gatk_tools::locus_walker::Options {
-                        max_depth_per_sample: number_or(parser, "max-depth-per-sample", 0),
-                        emit_empty_loci: true,
-                        ..gatk_tools::locus_walker::Options::default()
-                    },
+                    options,
                     &|_| true,
                 )
                 // A malformed read (a leading deletion, once WellformedReadFilter is disabled)
