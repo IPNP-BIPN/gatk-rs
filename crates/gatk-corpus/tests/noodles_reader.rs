@@ -44,6 +44,8 @@ struct Report {
     read: BTreeMap<&'static str, usize>,
     /// Every disagreement, as `kind: where: what`.
     disagreements: Vec<String>,
+    /// The golden files with a VCF that noodles read only once its empty list elements were filled.
+    filled: std::collections::BTreeSet<String>,
 }
 
 impl Report {
@@ -666,7 +668,18 @@ fn compare_vcf(found: &Found, text: &[u8], report: &mut Report) {
         return;
     };
     let ours = htsjdk_vcf::reader::read_vcf(text);
-    let mut reader = vcf::io::Reader::new(text.as_bytes());
+    // GATK's empty list elements (`AS_MQ=57.52,`) go to noodles as missing, as the port will read
+    // them; htsjdk-rs reads the reference's bytes.
+    let filled: Vec<_> = text
+        .split('\n')
+        .map(gatk_engine::vcf_text::fill_empty_list_elements)
+        .collect();
+    let filled = filled.join("\n");
+    if filled != text {
+        let file = found.at.split(':').next().unwrap_or_default().to_string();
+        report.filled.insert(file);
+    }
+    let mut reader = vcf::io::Reader::new(filled.as_bytes());
     let header = reader.read_header();
     let (ours, header) = match (ours, header) {
         (Ok(o), Ok(h)) => (o, h),
@@ -752,7 +765,8 @@ fn same_values(ours: &[String], theirs: &[Option<String>], floats: bool) -> bool
         .collect();
     ours.len() == theirs.len()
         && ours.iter().zip(&theirs).all(|(a, b)| match b {
-            None => *a == ".",
+            // htsjdk keeps an empty element as an empty string; noodles reads it, filled, as missing.
+            None => *a == "." || a.is_empty(),
             Some(b) if floats => {
                 a.parse::<f32>().map(f32::to_bits) == b.parse::<f32>().map(f32::to_bits)
                     || (a.parse::<f32>().is_ok_and(f32::is_nan) && *b == "NaN")
@@ -1038,13 +1052,6 @@ const KNOWN: &[(&str, &str, &str)] = &[
         "an input made malformed on purpose (VQSLOD=nonsense); htsjdk decodes INFO lazily and \
          the reference's answer to it is what the golden holds",
     ),
-    (
-        "vcf: mutect2_gvcf.txt.gz:",
-        "InvalidValue(\"AS_MQ\", EmptyValue)",
-        "the specification's ambiguity, written by GATK: an allele-specific value per allele with \
-         the <NON_REF> one empty (`AS_MQ=57.52,`); the specification has no empty element and \
-         noodles refuses it, the port writes the reference's bytes",
-    ),
 ];
 
 #[test]
@@ -1136,6 +1143,14 @@ fn noodles_reads_what_htsjdk_rs_reads() {
         unknown.is_empty(),
         "{} disagreements nobody has judged",
         unknown.len()
+    );
+    // Every other VCF, the port's output included (it is these bytes, but for this rule), is read
+    // by noodles strictly, with nothing filled. mutect2_gvcf is GATK's `AS_MQ=57.52,`, which the
+    // port writes `AS_MQ=57.52,.` (decision 0056): its filled text is the port's output.
+    assert_eq!(
+        report.filled.iter().map(String::as_str).collect::<Vec<_>>(),
+        ["mutect2_gvcf.txt.gz"],
+        "VCFs noodles reads only with empty list elements filled"
     );
     let gone: Vec<&str> = (0..KNOWN.len())
         .filter(|i| !known.contains_key(i))

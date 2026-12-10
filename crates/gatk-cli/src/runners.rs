@@ -26454,6 +26454,15 @@ pub(crate) fn encode_vcf_until_refused(
             out.truncate(written);
             return (out, Some(refusal));
         }
+        // Deliberate divergence from GATK 4.7.0.0 (decision 0056, Benjamin, 2026-12-09): an empty
+        // list element (`AS_MQ=57.52,`) is written `.`, as VCF 4.5 §1 and §1.6.1.8 require
+        // (zaeleus/noodles#514). Same value: both mean missing.
+        if let std::borrow::Cow::Owned(filled) =
+            gatk_engine::vcf_text::fill_empty_list_elements(&out[written..])
+        {
+            out.truncate(written);
+            out.push_str(&filled);
+        }
         out.push('\n');
     }
     (out, None)

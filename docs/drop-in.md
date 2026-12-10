@@ -64,7 +64,9 @@ a registry your workspace can pull from.
 - **Output.** The records, headers and metrics are the same. Compressed BGZF and BAM bytes may
   differ, and so may the lines that record a command line (`##GATKCommandLine`, `@PG CL:`): the
   conformance suites mask them. A picard-rs tool writes its own command line in `NAME=value`
-  form.
+  form. An empty INFO list element that GATK writes (`AS_MQ=57.52,`) is written `.`
+  (`AS_MQ=57.52,.`), as the VCF specification requires: see
+  [known-limits.md](known-limits.md) §5.
 - **x86-64 last digits.** The port's output matches arm64 GATK. On x86-64, GATK's own output
   depends on the CPU's PairHMM kernel. [x86-validation.md](x86-validation.md) measures the
   difference.
