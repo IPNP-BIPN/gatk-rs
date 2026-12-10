@@ -601,7 +601,7 @@ fn insert_size_orientation(
 /// under `--min-category-reads-percentage` and the tool writes nothing. `Err` is what
 /// `getPairOrientation` says of a read that the filter chain, disabled, let through.
 pub fn insert_size(
-    records: &[BamRecord],
+    records: impl IntoIterator<Item = impl std::borrow::Borrow<BamRecord>>,
     header: &htsjdk_bam::header::SamHeader,
     arguments: &InsertSizeArguments,
     headers: &[String],
@@ -631,6 +631,7 @@ pub fn insert_size(
         distributors.push((level, units));
     }
     for record in records {
+        let record = record.borrow();
         let insert_size = f64::from(record.inferred_insert_size.unsigned_abs() as i32);
         let orientation = insert_size_orientation(record, header)?;
         let group = match record.tags.get(Tag::new(b"RG")) {
