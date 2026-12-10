@@ -1,0 +1,78 @@
+name: Throwaway - CPU items on Linux
+
+# Temporary (delete with the branch): CountReads.cram, LocalAssembler and ASEReadCounter, port
+# against GATK 4.7.0.0, on the scale run's pinned data, x86-64 and arm64.
+
+on:
+  push:
+    branches: [throwaway/cpu-items-x86]
+  workflow_dispatch:
+
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86-64
+            runner: ubuntu-latest
+            image_key_prefix: gatk-rs-oracle-
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            image_key_prefix: gatk-rs-oracle-arm64-
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v7
+      - name: Room on the disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - id: key
+        run: |
+          echo "data=scale-data-$(python3 -c "import json,hashlib;print(hashlib.sha256(json.dumps(json.load(open('tools/speed/scale.json'))['files'],sort_keys=True).encode()).hexdigest()[:16])")" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v6
+        with:
+          path: /tmp/scale-data
+          key: ${{ steps.key.outputs.data }}
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@v6
+        with:
+          path: /tmp/oracle-image.tar
+          key: ${{ matrix.image_key_prefix }}${{ hashFiles('tools/oracle/**') }}
+          fail-on-cache-miss: true
+      - run: docker load -i /tmp/oracle-image.tar && rm /tmp/oracle-image.tar
+      - name: nasm
+        if: matrix.arch == 'x86-64'
+        run: sudo apt-get update -qq; sudo apt-get install -y -qq nasm
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97.1"
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p gatk-cli
+      - name: Host
+        run: lscpu | grep -E 'Model name|Architecture|^CPU\(s\)'; free -g; ldd target/release/gatk-rs | head
+      - name: Measure
+        run: |
+          D=/tmp/scale-data; P=$PWD/target/release/gatk-rs; mkdir -p /tmp/out; chmod -R a+rwx /tmp/out
+          port() { /usr/bin/time -f "port $1: wall=%e cpu=%U+%S rss=%MKiB" env $2 $P ${@:3} >/dev/null 2>/tmp/out/err; tail -1 /tmp/out/err; }
+          gatk() { docker run --rm -v $D:$D:ro -v /tmp/out:/tmp/out --entrypoint bash gatk-rs-oracle:4.7.0.0 -c "TIMEFORMAT='gatk $1: wall=%R cpu=%U+%S'; time java -Xmx3584m $2 -jar /opt/gatk/gatk-package-4.7.0.0-local.jar ${*:3} >/dev/null 2>/tmp/out/gerr; echo exit=\$?" 2>&1 | tr '\n' ' '; echo; }
+          CR="CountReads -R $D/chr20.fasta -I $D/NA12878.chr20.cram --disable-sequence-dictionary-validation true"
+          LA="LocalAssembler -R $D/chr20.fasta -I $D/NA12878.chr20.bam -L chr20:30000000-31000000 --assembly-name chr20 --fasta-file /tmp/out/la.fa --gfa-file /tmp/out/la.gfa"
+          AS="ASEReadCounter -R $D/chr20.fasta -I $D/NA12878.chr20.bam -V $D/hapmap.chr20.vcf.gz -O /tmp/out/ase.table"
+          for rep in 1 2; do
+            gatk CountReads.cram "" $CR; port CountReads.cram "" $CR
+          done
+          port "CountReads.cram 1 core" "" taskset -c 0 $P $CR 2>/dev/null || /usr/bin/time -f "port CountReads.cram 1 core: wall=%e cpu=%U+%S rss=%MKiB" taskset -c 0 $P $CR >/dev/null
+          port "CountReads.cram MALLOC_ARENA_MAX=2" "MALLOC_ARENA_MAX=2" $CR
+          gatk "LocalAssembler default stack" "" $LA
+          gatk "LocalAssembler -Xss512m" "-Xss512m" $LA
+          port LocalAssembler "" $LA
+          for rep in 1 2; do gatk ASEReadCounter "" $AS; port ASEReadCounter "" $AS; done
+      - name: Profile CountReads.cram
+        run: |
+          sudo apt-get install -y -qq linux-tools-common linux-tools-$(uname -r) >/dev/null 2>&1 || sudo apt-get install -y -qq linux-tools-generic >/dev/null 2>&1
+          sudo sysctl -w kernel.perf_event_paranoid=-1 >/dev/null
+          D=/tmp/scale-data; P=$PWD/target/release/gatk-rs
+          PERF=$(ls /usr/lib/linux-tools/*/perf 2>/dev/null | head -1); PERF=${PERF:-perf}
+          $PERF record -F 499 -g -o /tmp/perf.data $P CountReads -R $D/chr20.fasta -I $D/NA12878.chr20.cram --disable-sequence-dictionary-validation true >/dev/null 2>&1 || true
+          $PERF report -i /tmp/perf.data --no-children --sort symbol --stdio 2>/dev/null | grep -v "^#" | grep "%" | head -30 | cut -c1-160
+          $PERF report -i /tmp/perf.data --no-children --sort comm --stdio 2>/dev/null | grep "%" | head -10
