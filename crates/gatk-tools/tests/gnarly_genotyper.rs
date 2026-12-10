@@ -121,7 +121,7 @@ fn which_floor_applies_turns_on_the_alternates() {
     let mixed = vec!["G".to_string(), "AT".to_string(), NON_REF.to_string()];
     assert!(has_snp_allele("A", &mixed));
     assert_eq!(site_prior("A", &mixed), SNP_HETEROZYGOSITY);
-    // `<NON_REF>` is longer than one base, so it never makes a site a SNP on its own.
+    // `<NON_REF>` is symbolic, whose `Allele.length()` is 0, so it never makes a site a SNP.
     assert!(!has_snp_allele("A", &[NON_REF.to_string()]));
     assert_eq!(
         site_prior("A", &[NON_REF.to_string()]),
@@ -131,6 +131,31 @@ fn which_floor_applies_turns_on_the_alternates() {
     let mixed_site = site(&text, "out", "mixed-site").expect("a kept site");
     assert_eq!(mixed_site.filter, LOW_QUAL_FILTER_NAME);
     assert!(mixed_site.alternates.contains(&"AT".to_string()));
+}
+
+/// `<NON_REF>` is nine characters long, and a nine-base reference beside it is still an indel:
+/// htsjdk measures a symbolic allele as 0. Judged by its text, every 8-base deletion took the SNP
+/// prior (QUAL 9.03 too high on chr20) and cleared the SNP floor between 60 and 69.03.
+#[test]
+fn non_ref_is_not_as_long_as_a_nine_base_reference() {
+    let nine = "AGAAGGAAG";
+    let alternates = vec!["A".to_string(), NON_REF.to_string()];
+    assert_eq!(nine.len(), NON_REF.len());
+    assert!(!has_snp_allele(nine, &alternates));
+    assert_eq!(site_prior(nine, &alternates), INDEL_HETEROZYGOSITY);
+    assert!(!clears_the_floor(64.0, nine, &alternates));
+    let text = golden();
+    let between = site(&text, "out", "nine-base-deletion-between-floors").expect("a kept site");
+    assert_eq!(between.filter, LOW_QUAL_FILTER_NAME);
+    let called = site(&text, "out", "nine-base-deletion-called").expect("a called site");
+    assert_eq!(called.qual, "1646.9691");
+    assert_eq!(
+        format!(
+            "{:.4}",
+            phred_quality(1686.0, site_prior(nine, &alternates))
+        ),
+        called.qual
+    );
 }
 
 /// However long the reference is.
@@ -315,8 +340,37 @@ fn every_case_is_dropped_stubbed_or_called() {
         dropped, 1,
         "one site under its floor with no --keep-all-sites"
     );
-    assert_eq!(stubbed, 6, "six kept as LowQual");
-    assert_eq!(called, 6, "six called");
+    assert_eq!(stubbed, 7, "seven kept as LowQual");
+    assert_eq!(called, 7, "seven called");
     assert_eq!(refused, 1, "one allele-specific list of the wrong length");
-    assert_eq!(dropped + stubbed + called + refused, 14);
+    assert_eq!(dropped + stubbed + called + refused, 16);
+}
+
+/// The engine the tool runs drops the same nine-base deletion at QUALapprox 64: it is under the
+/// indel floor of 69.03, which it would clear only if `<NON_REF>` counted as nine bases long.
+#[test]
+fn the_engine_drops_a_nine_base_deletion_between_the_floors() {
+    use gatk_engine::java_random::JavaRandom;
+    use gatk_tools::gnarly_engine::GnarlyEngine;
+    use htsjdk_vcf::allele::Allele;
+    use htsjdk_vcf::variant::{Value, VariantContext};
+
+    let alleles = vec![
+        Allele::create(b"AGAAGGAAG", true).expect("a reference"),
+        Allele::create(b"A", false).expect("an alternate"),
+        Allele::create(NON_REF.as_bytes(), false).expect("<NON_REF>"),
+    ];
+    let mut variant = VariantContext::new("chr20", 40460250, alleles);
+    variant
+        .attributes
+        .push(("QUALapprox".to_string(), Value::Int(64)));
+    let engine = GnarlyEngine {
+        keep_all_sites: false,
+        max_alt_alleles_to_output: 6,
+        strip_as_annotations: false,
+    };
+    let (called, _) = engine
+        .finalize_genotype(&variant, false, &mut JavaRandom::new(0))
+        .expect("no error under the floor");
+    assert!(called.is_none(), "dropped under the indel floor");
 }

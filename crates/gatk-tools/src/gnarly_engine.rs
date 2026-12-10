@@ -247,11 +247,12 @@ impl GnarlyEngine {
         } else {
             0.0
         };
-        // "don't count a '*' as a SNP"
+        // "don't count a '*' as a SNP"; htsjdk's `Allele.length()` is 0 for a symbolic allele, so
+        // `<NON_REF>` (nine characters) never matches a nine-base reference.
         let reference_length = variant.alleles[0].len();
-        let has_snp = variant.alleles[1..]
-            .iter()
-            .any(|allele| !is_span_del(allele) && allele.len() == reference_length);
+        let has_snp = variant.alleles[1..].iter().any(|allele| {
+            !is_span_del(allele) && !allele.is_symbolic() && allele.len() == reference_length
+        });
         let is_indel = !has_snp;
         let prior = if is_indel {
             INDEL_HETEROZYGOSITY
