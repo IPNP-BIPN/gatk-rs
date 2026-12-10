@@ -47,30 +47,27 @@ jobs:
         with:
           toolchain: "1.97.1"
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -p gatk-cli
-      - name: Host
-        run: lscpu | grep -E 'Model name|Architecture|^CPU\(s\)'; free -g; ldd target/release/gatk-rs | head
-      - name: Measure
+      - name: Build main and perf/cram-serial-decode
         run: |
-          D=/tmp/scale-data; P=$PWD/target/release/gatk-rs; mkdir -p /tmp/out /tmp/pout; chmod -R a+rwx /tmp/out
-          port() { /usr/bin/time -f "port $1: wall=%e cpu=%U+%S rss=%MKiB exit=%x" env $2 $P ${@:3} >/dev/null 2>/tmp/pout/err || true; tail -1 /tmp/pout/err; }
-          gatk() { docker run --rm -v $D:$D:ro -v /tmp/out:/tmp/out --entrypoint bash gatk-rs-oracle:4.7.0.0 -c "TIMEFORMAT='gatk $1: wall=%R cpu=%U+%S'; time java -Xmx3584m $2 -jar /opt/gatk/gatk-package-4.7.0.0-local.jar ${*:3} >/dev/null 2>/tmp/out/gerr; echo exit=\$?" 2>&1 | tr '\n' ' '; echo; }
-          CR="CountReads -R $D/chr20.fasta -I $D/NA12878.chr20.cram --disable-sequence-dictionary-validation true"
-          AS="ASEReadCounter -R $D/chr20.fasta -I $D/NA12878.chr20.bam -V $D/hapmap.chr20.vcf.gz"
-          LA="LocalAssembler -R $D/chr20.fasta -I $D/NA12878.chr20.bam -L chr20:30000000-31000000 --assembly-name chr20"
-          for t in 1 2 4; do port "CountReads.cram RAYON_NUM_THREADS=$t" "RAYON_NUM_THREADS=$t" $CR; done
-          port "CountReads.cram default" "" $CR
-          port LocalAssembler "" $LA --fasta-file /tmp/pout/la.fa --gfa-file /tmp/pout/la.gfa
-          for rep in 1 2; do gatk ASEReadCounter "" $AS -O /tmp/out/ase.table; port ASEReadCounter "" $AS -O /tmp/pout/ase.table; done
-          port "ASEReadCounter RAYON_NUM_THREADS=1" "RAYON_NUM_THREADS=1" $AS -O /tmp/pout/ase1.table
-          cmp /tmp/out/ase.table /tmp/pout/ase.table && echo ASE-IDENTICAL
-      - name: Profile CountReads.cram
+          git fetch -q origin main perf/cram-serial-decode
+          for ref in main perf/cram-serial-decode; do
+            dir=/tmp/src-${ref//\//-}; git worktree add -q $dir origin/$ref
+            (cd $dir && CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target cargo build -q --release -p gatk-cli && cp $GITHUB_WORKSPACE/target/release/gatk-rs /tmp/gatk-rs-${ref//\//-})
+          done
+          ls -la /tmp/gatk-rs-*
+      - name: CRAM tools, main against the branch
         run: |
-          sudo apt-get install -y -qq linux-tools-common "linux-tools-$(uname -r)" 2>&1 | tail -2 || true
-          sudo sysctl -w kernel.perf_event_paranoid=-1
-          D=/tmp/scale-data; P=$PWD/target/release/gatk-rs
-          PERF=$(ls /usr/lib/linux-tools/*/perf 2>/dev/null | head -1); PERF=${PERF:-perf}; echo "perf=$PERF"
-          $PERF record -F 499 -g -o /tmp/perf.data $P CountReads -R $D/chr20.fasta -I $D/NA12878.chr20.cram --disable-sequence-dictionary-validation true >/dev/null
-          echo "== by thread"; $PERF report -i /tmp/perf.data --no-children --sort comm --stdio 2>/dev/null | grep "%" | head -10
-          echo "== by symbol"; $PERF report -i /tmp/perf.data --no-children --sort symbol --stdio 2>/dev/null | grep -v "^#" | grep "%" | head -30 | cut -c1-160
-          echo "== by dso"; $PERF report -i /tmp/perf.data --no-children --sort dso --stdio 2>/dev/null | grep "%" | head -8
+          D=/tmp/scale-data; mkdir -p /tmp/cr
+          run() { /usr/bin/time -f "$1 $2: wall=%e cpu=%U+%S rss=%MKiB exit=%x" /tmp/gatk-rs-$1 ${@:3} >/tmp/cr/$1.out 2>/tmp/cr/err || true; tail -1 /tmp/cr/err; }
+          R="-R $D/chr20.fasta -I $D/NA12878.chr20.cram --disable-sequence-dictionary-validation true"
+          for b in main perf-cram-serial-decode; do
+            run $b CountReads CountReads $R; mv /tmp/cr/$b.out /tmp/cr/count-$b
+            run $b FlagStat FlagStat $R -O /tmp/cr/flag-$b.txt
+            run $b PrintReads PrintReads $R -O /tmp/cr/pr-$b.bam
+            run $b BaseRecalibrator BaseRecalibrator $R --known-sites $D/dbsnp138.chr20.vcf.gz --known-sites $D/mills.chr20.vcf.gz --known-sites $D/known_indels.chr20.vcf.gz -O /tmp/cr/recal-$b.table
+            run $b CRAMIssue8768Detector CRAMIssue8768Detector $R -O /tmp/cr/c8768-$b.txt --output-tsv /tmp/cr/c8768-$b.tsv
+          done
+          for f in count flag-%.txt pr-%.bam recal-%.table c8768-%.txt c8768-%.tsv; do
+            a=/tmp/cr/${f//%/main}; b=/tmp/cr/${f//%/perf-cram-serial-decode}; [ "$f" = count ] && { a=/tmp/cr/count-main; b=/tmp/cr/count-perf-cram-serial-decode; }
+            cmp -s $a $b && echo "same: $f" || echo "DIFFERENT: $f"
+          done
