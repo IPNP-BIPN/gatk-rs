@@ -4966,14 +4966,40 @@ fn legacy_segments_path(output: &str) -> String {
 /// the record has an FT column at all, and the cluster window looks at the SNPs around a record
 /// rather than at the record.
 pub fn variant_filtration(parser: &Parser) -> Outcome {
+    match variant_filtration_run(parser, true) {
+        Err(thrown) if thrown.exception == STREAMED_RUN_RESTART => {
+            variant_filtration_run(parser, false)
+        }
+        outcome => outcome,
+    }
+}
+
+/// The tool, its records read, filtered and written a chunk at a time when `stream` says so and
+/// no record's filters depend on another's or on what the whole path checks first: no `-L`, no
+/// `--mask`, no `--cluster-window-size`, no `--max-variants-per-shard`, and a header declaring its
+/// contigs (the index's dictionary is the whole path's).
+fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
     use gatk_tools::variant_filtration as filtration;
 
+    let (start, mut streamed) = if stream {
+        variant_walker_startup_streamed(parser, "VariantFiltration")?
+    } else {
+        (variant_walker_startup(parser, "VariantFiltration")?, None)
+    };
     let VariantWalkerStart {
         input,
         text,
         intervals,
         ..
-    } = variant_walker_startup(parser, "VariantFiltration")?;
+    } = start;
+    if streamed.is_some()
+        && (intervals.is_some()
+            || argument(parser, "mask").is_some()
+            || number_or(parser, "cluster-window-size", 0) >= 1
+            || number_or(parser, "max-variants-per-shard", 0) > 0)
+    {
+        return Err(streamed_run_restart());
+    }
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
@@ -5111,80 +5137,87 @@ pub fn variant_filtration(parser: &Parser) -> Outcome {
         }
     };
 
-    let mut records: Vec<filtration::Record> = kept.iter().map(filtration_record).collect();
-    let filtered = filtration::filter_records(&records, &site, &genotype, &mask, &tool_arguments);
-
-    let mut written = kept.clone();
     let allele_specific = flag(parser, "apply-allele-specific-filters");
-    if allele_specific {
-        // `apply` with `applyForAllele`: each alternate is filtered as a record of its own, the
-        // results are merged by `addAlleleAndSiteFilters`, and the record's genotypes are never
-        // filtered at all, because the split carries none.
-        for (index, record) in written.iter_mut().enumerate() {
-            let original = &kept[index];
-            let mut allele_filters = Vec::new();
-            for alternate in original.alleles.iter().skip(1) {
-                let split = filtration_record(&simple_split(original, alternate)?);
-                // The neighbours a cluster test reads are the file's, around the split.
-                let saved = std::mem::replace(&mut records[index], split);
-                let one = filtration::filter_one(
-                    &records,
-                    index,
-                    &site,
-                    &genotype,
-                    &mask,
-                    &tool_arguments,
-                );
-                records[index] = saved;
-                allele_filters.push(one.filters.unwrap_or_default());
-            }
-            if let Some((status, filters)) = filtration::add_allele_and_site_filters(
-                as_filter_status(original).as_deref(),
-                original.filters.clone(),
-                &allele_filters,
-                tool_arguments.invalidate_previous_filters,
-            ) {
-                record.filters = filters;
-                apply_allele_filter(record, false, "", Some(status));
-            }
-        }
-    }
-    for (index, record) in written.iter_mut().enumerate() {
+    // The records' filters and genotypes, a chunk of them at a time when streamed: with no cluster
+    // window, a record's filters read no other record.
+    let filter_chunk = |kept: Vec<htsjdk_vcf::variant::VariantContext>|
+     -> Result<Vec<htsjdk_vcf::variant::VariantContext>, Thrown> {
+        let mut records: Vec<filtration::Record> = kept.iter().map(filtration_record).collect();
+        let filtered = filtration::filter_records(&records, &site, &genotype, &mask, &tool_arguments);
+
+        let mut written = kept.clone();
         if allele_specific {
-            // Written above, from the split records.
-            continue;
-        }
-        let rendered = filtration::rendered_filters(&filtered[index]);
-        record.filters = match rendered.as_str() {
-            "." => None,
-            "PASS" => Some(Vec::new()),
-            names => Some(names.split(';').map(str::to_string).collect()),
-        };
-        let mut no_calls = false;
-        for sample in 0..record.genotypes.len() {
-            if let Some(ft) = filtration::rendered_genotype_filter(&filtered[index], sample) {
-                // An unfiltered genotype is held as `Some("")`, which writes PASS and which
-                // `isFiltered()`, and so the chromosome counts below, read as unfiltered.
-                record.genotypes[sample].filters =
-                    Some(if ft == "PASS" { String::new() } else { ft });
+            // `apply` with `applyForAllele`: each alternate is filtered as a record of its own, the
+            // results are merged by `addAlleleAndSiteFilters`, and the record's genotypes are never
+            // filtered at all, because the split carries none.
+            for (index, record) in written.iter_mut().enumerate() {
+                let original = &kept[index];
+                let mut allele_filters = Vec::new();
+                for alternate in original.alleles.iter().skip(1) {
+                    let split = filtration_record(&simple_split(original, alternate)?);
+                    // The neighbours a cluster test reads are the file's, around the split.
+                    let saved = std::mem::replace(&mut records[index], split);
+                    let one = filtration::filter_one(
+                        &records,
+                        index,
+                        &site,
+                        &genotype,
+                        &mask,
+                        &tool_arguments,
+                    );
+                    records[index] = saved;
+                    allele_filters.push(one.filters.unwrap_or_default());
+                }
+                if let Some((status, filters)) = filtration::add_allele_and_site_filters(
+                    as_filter_status(original).as_deref(),
+                    original.filters.clone(),
+                    &allele_filters,
+                    tool_arguments.invalidate_previous_filters,
+                ) {
+                    record.filters = filters;
+                    apply_allele_filter(record, false, "", Some(status));
+                }
             }
-            if filtered[index]
-                .no_called
-                .get(sample)
-                .copied()
-                .unwrap_or(false)
-            {
-                // `noCallAlleles(getPloidy())`: as many no-calls as it had alleles, phasing kept.
-                let ploidy = record.genotypes[sample].alleles.len();
-                record.genotypes[sample].alleles =
-                    vec![htsjdk_vcf::allele::Allele::no_call(); ploidy];
-                no_calls = true;
+        }
+        for (index, record) in written.iter_mut().enumerate() {
+            if allele_specific {
+                // Written above, from the split records.
+                continue;
+            }
+            let rendered = filtration::rendered_filters(&filtered[index]);
+            record.filters = match rendered.as_str() {
+                "." => None,
+                "PASS" => Some(Vec::new()),
+                names => Some(names.split(';').map(str::to_string).collect()),
+            };
+            let mut no_calls = false;
+            for sample in 0..record.genotypes.len() {
+                if let Some(ft) = filtration::rendered_genotype_filter(&filtered[index], sample) {
+                    // An unfiltered genotype is held as `Some("")`, which writes PASS and which
+                    // `isFiltered()`, and so the chromosome counts below, read as unfiltered.
+                    record.genotypes[sample].filters =
+                        Some(if ft == "PASS" { String::new() } else { ft });
+                }
+                if filtered[index]
+                    .no_called
+                    .get(sample)
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    // `noCallAlleles(getPloidy())`: as many no-calls as it had alleles, phasing kept.
+                    let ploidy = record.genotypes[sample].alleles.len();
+                    record.genotypes[sample].alleles =
+                        vec![htsjdk_vcf::allele::Allele::no_call(); ploidy];
+                    no_calls = true;
+                }
+            }
+            if no_calls {
+                recount_chromosomes(record);
             }
         }
-        if no_calls {
-            recount_chromosomes(record);
-        }
-    }
+        Ok(written)
+    };
+    let mut written = filter_chunk(kept)?;
 
     // The header gains one `##FILTER` line per filter this run can apply, in the reference's own
     // order: the clustered-SNP name first when the window is open, then the site expressions, then
@@ -5336,6 +5369,42 @@ pub fn variant_filtration(parser: &Parser) -> Outcome {
         .extend(default_tool_vcf_header_lines(parser, "VariantFiltration"));
 
     let keep = variant_output_filter(parser, intervals.as_deref())?;
+    if let Some((reader, header_lines)) = streamed.take() {
+        let declares_contigs = file
+            .header
+            .lines
+            .iter()
+            .any(|line| matches!(line, htsjdk_vcf::header::HeaderLine::Contig { .. }));
+        if !declares_contigs {
+            return Err(streamed_run_restart());
+        }
+        // The records are read under the input's own header, before this run added to it.
+        let source = htsjdk_vcf::reader::read_vcf(&text).map_err(|_| streamed_run_restart())?;
+        apply_sites_only(parser, &mut file.header, &mut []);
+        let mut sink = RecordSink::open(parser, &output, &file.header);
+        let mut records = crate::vcf_stream::Records::new(
+            crate::vcf_stream::Body::Stream(reader),
+            &source,
+            header_lines,
+        );
+        loop {
+            let mut chunk = Vec::with_capacity(4096);
+            for record in records.by_ref().take(4096) {
+                match record {
+                    Ok(record) => chunk.push(record),
+                    Err(_) => return sink.restart(),
+                }
+            }
+            if chunk.is_empty() {
+                break;
+            }
+            let written = filter_chunk(chunk).map(|mut filtered| sink.write(&mut filtered, &keep));
+            if written != Ok(true) {
+                return sink.restart();
+            }
+        }
+        return sink.finish();
+    }
     written.retain(|record| keep(record));
     apply_sites_only(parser, &mut file.header, &mut written);
     // A genotype rebuilt with an FT the header does not declare is the writer's
