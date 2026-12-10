@@ -66,10 +66,11 @@ jobs:
           cat /tmp/cram-steps.tsv | cut -f1
           for side in main no-cram-read-ahead; do
             while IFS=$'\t' read -r name tool args; do
-              out=/tmp/cr/$side/$name; mkdir -p $out
+              out=/tmp/cr/run/$name; rm -rf $out; mkdir -p $out /tmp/cr/$side
               cmd=$(echo "$args" | sed "s#{data}#/tmp/scale-data#g; s#{out}#$out#g")
               /usr/bin/time -f "$side $name: wall=%e cpu=%U+%S rss=%MKiB exit=%x" /tmp/gatk-rs-$side $tool $cmd >$out/stdout 2>$out/stderr || true
               tail -1 $out/stderr
+              mv $out /tmp/cr/$side/$name
             done < /tmp/cram-steps.tsv
           done
           for d in /tmp/cr/main/*; do
