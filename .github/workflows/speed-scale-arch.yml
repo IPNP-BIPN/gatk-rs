@@ -159,7 +159,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [reads-a, reads-b, reads-c, split-reads, spark-a, spark-b, cram, variants]
+        group: [reads-a, reads-b, reads-c, spark-a, spark-b, cram, variants]
     uses: ./.github/workflows/speed-scale-group.yml
     with: {group: "${{ matrix.group }}", arch: "${{ inputs.arch }}", runner: "${{ inputs.runner }}", platform: "${{ inputs.platform }}"}
 

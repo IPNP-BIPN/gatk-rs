@@ -471,6 +471,12 @@ def time_step(step, options, budget=None):
 
 def one_file(path):
     """`run_array.read_output` on one file alone: the conformance masks, file by file."""
+    if path.name.endswith(INDEXES):
+        # Judged where it lies, so the file beside it resolves its virtual offsets; alone, an index
+        # compared by its raw bytes, and every flate2-written VCF's .tbi read as a divergence.
+        judged = run_array.bgzf_content(path, path.read_bytes())
+        if judged is not None:
+            return judged
     with tempfile.TemporaryDirectory() as tmp:
         (Path(tmp) / path.name).symlink_to(path.resolve())
         return run_array.read_output(Path(tmp))

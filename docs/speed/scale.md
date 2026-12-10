@@ -71,29 +71,39 @@ describe the port as it is before that refactor.
 
 ## Where every tool stands, 2026-12-09
 
-**Source.** `Speed at scale` run 48384417906, on the merge of #1736 into main (2026-12-09, after the
-streaming stack #1515 and #1467 landed), on both CPUs: x86-64 (AMD EPYC 9V74, AVX-512) and arm64,
-4 cores each. 159 tools are steps. Full tables, one row per step:
+**Source.** `Speed at scale` run 48384417906, on 39895d7b: #1736 merged into main at cf30024c
+(2026-12-09, after the streaming stack #1515 and #1467 landed), on both CPUs: x86-64 (AMD EPYC
+9V74, AVX-512) and arm64, 4 cores each. 159 tools are steps. Full tables, one row per step:
 [x86-64](scale-runs/48384417906-x86-64.md), [arm64](scale-runs/48384417906-arm64.md). The class
-is at the target above (both ≤ GATK). The run's own table uses the stricter milestone bar of
-[targets.md](targets.md) (half GATK's CPU, a quarter of its RSS); 27 steps meet that bar on x86-64
-and 23 on arm64.
+is at the target above: CPU and peak RSS both ≤ GATK, and GATK's bytes. The run's own table uses
+the stricter milestone bar of [targets.md](targets.md) (half GATK's CPU, a quarter of its RSS).
 
 | class | x86-64 | arm64 |
 |---|---:|---:|
-| ✅ CPU and RSS ≤ GATK | 40 | 35 |
+| ✅ CPU and RSS ≤ GATK, bytes equal | 30 | 26 |
+| ✅ on CPU and RSS, bytes equal but for an index (content check pending, see below) | 7 | 5 |
+| CPU and RSS ≤ GATK, content differs | 3 | 4 |
 | 🔴 RSS still over GATK | 21 | 24 |
 | 🔴 CPU still over GATK | 4 | 2 |
-| ❌ both over, or the port did not finish | 38 | 28 |
-| GATK itself failed (no comparison) | 16 | 15 |
-| not run (an input missing, or the container was killed) | 16 | 24 |
+| ❌ both over, or the port killed or failed | 38 | 28 |
+| ❌ the container was killed and the row lost ("timer failed: Killed"; cause unverified) | 5 | 4 |
+| GATK itself exits non-zero: a step definition to fix, no comparison | 16 | 15 |
+| not run: an upstream reference output missing | 11 | 20 |
 | lost: the `reads-a` group passed the 6 h job limit | 29 | 29 |
 | lost: the `cram` group passed the 6 h job limit | - | 7 |
 
-`reads-a` lost its rows because SplitReads ran for 5.6 h despite its 1800 s timeout; it now has a
-group of its own, and a group cut by the job limit keeps the rows it measured. Its first 13 steps
-did finish on x86-64 (from the log): CountReads, CountBases, PrintReads, PrintDistantMates and
-ClipReads ✅ or close; FlagStat at 11.6 GiB; UnmarkDuplicates and ReadAnonymizer killed at 14 GiB.
+The killed-container rows are ApplyBQSR, HaplotypeCaller, ReadsPipelineSpark,
+CompareDuplicatesSpark and ReferenceBlockConcordance on x86-64, and GenotypeGVCFs, CombineGVCFs,
+Mutect2 and RevertSamSpark on arm64: the memory limit took `timer.py` and not the tool. The timer
+now raises the tool's `oom_score_adj`, so the next run records them as the port's out-of-memory.
+
+**The lost groups were the harness.** Where the two sides' compressed bytes differ, the comparison
+inflated each output whole in Python: 7.4 GB per side for a chr20 BAM, on a 16 GiB runner. That is
+where arm64's PrintReads and PrintReads.cram, and x86-64's SplitReads, spent the rest of the
+6 hours. It now streams. `reads-a` is also split in two (`reads-c`), and a group the job limit
+cuts still uploads the rows it measured. Of `reads-a`, the log shows on x86-64: CountReads,
+CountBases, PrintReads, PrintDistantMates and ClipReads below GATK on both; FlagStat at 11.6 GiB;
+UnmarkDuplicates and ReadAnonymizer killed at 14 GiB.
 
 **What the losers have in common.** Two causes cover nearly every ❌ and 🔴 row:
 
@@ -103,18 +113,23 @@ ClipReads ✅ or close; FlagStat at 11.6 GiB; UnmarkDuplicates and ReadAnonymize
    and metrics tools, FlagStat, the CRAM readers), and the VCF tools that rewrite a whole file
    (MergeVcfs 13.5 GiB, ReblockGVCF 13.4, UpdateVCFSequenceDictionary 12.5, LeftAlignAndTrimVariants
    9.6, FixVcfHeader 8.7, PrintVariantsSpark 8.7, SortVcf 5.6, MakeSitesOnlyVcf 5.5,
-   ValidateVariants 4.8, VcfFormatConverter 4.7, GenotypeGVCFs, CombineGVCFs and GenomicsDBImport
+   ValidateVariants 4.8, VcfFormatConverter 4.7; GenotypeGVCFs, CombineGVCFs and GenomicsDBImport
    killed). Small VCF tools sit at 0.7 to 1.7 GiB where GATK needs 0.4 to 0.6.
 2. **CPU on a few hot paths.** BaseRecalibrator 538 s against 287 (1.9x; BaseRecalibratorSpark
-   1.0x on x86, 1.5x on arm64), ApplyVQSR 105 s against 11 (9.5x), FilterVariantTranches 169 s
+   1.0x on x86-64, 1.5x on arm64), ApplyVQSR 105 s against 11 (9.5x), FilterVariantTranches 169 s
    against 15 (11x), CRAM decoding (CountReads.cram 2.4x, PrintReads.cram 2.3x), ASEReadCounter
    1.2x, MergeVcfs 1.8x.
 
-**Bytes.** Twenty steps (19 on arm64) differ only in an index (`.tbi`): their VCF's inflated content is GATK's,
-and the index's offsets follow the port's BGZF blocks, which are flate2's, not GKL's (see
-[the BGZF section](../a-library-first-and-gatks-rules-on-top.md#bgzf)). The harness does not yet
-compare an index by content, as the goldens do, so these are listed and not counted as equal.
-Seven differ in content on each CPU, on both unless marked:
+**Bytes: index only.** Twenty steps (19 on arm64) differ only in a `.tbi`. In sixteen, the
+`.vcf.gz` beside it has GATK's inflated content but other compressed blocks, on x86-64 too (the
+port's VCF writer does not reproduce GKL's blocks, while its BAM writer does: PrintReads' BAM has
+GATK's sha256), so the index's virtual offsets differ. In the other four (GnarlyGenotyper,
+IndexFeatureFile, RemoveNearbyIndels, SelectVariants on x86-64) the `.tbi` inflates to GATK's bytes
+and only its own compression differs. The harness compared each index alone, by its raw bytes; it
+now resolves the offsets against the file beside it, as the goldens do (`run_array.bgzf_content`),
+so the next run says which of these are equal in content.
+
+**Bytes: content.** These differ in what they hold, on both CPUs unless marked:
 
 | step | first difference |
 |---|---|
@@ -129,9 +144,10 @@ Seven differ in content on each CPU, on both unless marked:
 
 **Fixture outliers, at scale.** ModelSegments: 3 s CPU against 19, 0.14 GiB against 0.56 (✅ on
 x86-64; on arm64 not run, its input missing). VariantRecalibrator: 6 s against 26, 0.67 GiB
-against 1.07 (✅). The fixtures' 1.51x and 1.01x are JVM-start and fixed-cost effects, not what a
-user sees. FlowPairHMMAlignReadsToHaplotypes and HaplotypeBasedVariantRecaller are not steps at
-scale (flow data).
+against 1.07 (✅). Both stay on the backlog: the fixture ratios are against a warm JVM, and
+[known-costs.md](known-costs.md) puts 94 % of ModelSegments in `jmath::log::ln_dd`.
+FlowPairHMMAlignReadsToHaplotypes and HaplotypeBasedVariantRecaller are not steps at scale: they
+read flow-based reads, and no such run is pinned.
 
 ## The end-to-end pass, step by step
 
