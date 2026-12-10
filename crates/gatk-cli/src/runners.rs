@@ -4268,36 +4268,25 @@ pub fn calculate_mixing_fractions(parser: &Parser) -> Outcome {
     // The reads, read once. The reference asks a `ReadsContext` at every site, which is the same
     // set of records for a corpus this size; what it is not is the same WORK, and that difference
     // is a speed question rather than an answer question.
-    let reads_paths = arguments(parser, "input");
     // A variant walker's reads go through the READ FILTERS like any walker's, and the tool counts
     // what survives them. Measured on two rows of this tool's array, where an inverted
     // `PrimaryLineReadFilter` left the reference with no read to count and every fraction NaN
     // while the port counted the lot.
     let resolved = resolve_read_filters(parser, "CalculateMixingFractions")?;
-    // The records with the contig each one is on, because a read is filtered to the variant's
-    // contig by its reference INDEX and the index is the reads header's, not the VCF's.
-    let mut records: Vec<(String, htsjdk_bam::record::BamRecord)> = Vec::new();
-    for path in &reads_paths {
-        let source =
-            gatk_engine::reads::ReadsDataSource::open_unindexed(std::path::Path::new(path))
-                .map_err(|error| Thrown::user(format!("{error:?}")))?;
-        let sequences = source.header().sequences.clone();
-        let header = source.header().clone();
-        let filter = read_filter(parser, &resolved, &header)?;
-        for read in gatk_tools::read_walker::traverse(&source, &[], &filter)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?
-        {
-            let contig = sequences
-                .get(read.reference_index as usize)
-                .map(|sequence| sequence.name.clone())
-                .unwrap_or_default();
-            records.push((contig, read));
-        }
-    }
 
+    // The sites first, then each read counted at the sites it can land on, a read at a time: a
+    // read is filtered to the variant's contig by its reference INDEX, the index being the reads
+    // header's, not the VCF's.
+    struct Site<'a> {
+        sample: String,
+        contig: &'a str,
+        start: i32,
+        alt_base: u8,
+    }
     let mut counts: std::collections::HashMap<String, mixing::AltAndTotalReadCounts> =
         std::collections::HashMap::new();
     let spans = gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref());
+    let mut sites: Vec<Site> = Vec::new();
     for variant in &file.records {
         // `-L` bounds the traversal, so a site outside it is never applied and its reads never
         // counted -- which is one of the ways every row of the table becomes NaN.
@@ -4324,16 +4313,32 @@ pub fn calculate_mixing_fractions(parser: &Parser) -> Outcome {
         else {
             continue;
         };
-        let at_site: Vec<htsjdk_bam::record::BamRecord> = records
-            .iter()
-            .filter(|(contig, _)| contig == &variant.contig)
-            .map(|(_, read)| read.clone())
-            .collect();
-        let site = mixing::site_counts(&at_site, variant.start as i32, alt_base);
-        let bucket = counts.entry(sample).or_default();
-        bucket.alt += site.alt;
-        bucket.total += site.total;
+        counts.entry(sample.clone()).or_default();
+        sites.push(Site {
+            sample,
+            contig: &variant.contig,
+            start: variant.start as i32,
+            alt_base,
+        });
     }
+    let index = gatk_tools::site_index::SiteIndex::new(
+        sites
+            .iter()
+            .enumerate()
+            .map(|(i, site)| (site.contig, site.start, i)),
+    );
+    each_input_read(parser, &resolved, |contig, read| {
+        let (low, high) = mixing::reachable_starts(read);
+        for i in index.starting_in(contig, low, high) {
+            let site = &sites[i];
+            let found = mixing::site_counts(std::slice::from_ref(read), site.start, site.alt_base);
+            let bucket = counts
+                .get_mut(&site.sample)
+                .expect("every site's sample has a bucket");
+            bucket.alt += found.alt;
+            bucket.total += found.total;
+        }
+    })?;
 
     let rows = mixing::mixing_fractions(&file.header.samples, &counts)
         .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?;
@@ -4481,6 +4486,34 @@ pub fn annotate_vcf_with_expected_allele_fraction(parser: &Parser) -> Outcome {
     Ok(None)
 }
 
+/// Every read of every `-I`, in order, through the tool's read filters, with the name of the
+/// contig its reference index points at (empty when none): what a variant walker that counts the
+/// reads at its sites walks, a read at a time.
+fn each_input_read(
+    parser: &Parser,
+    resolved: &[gatk_tools::filter_resolution::ResolvedFilter],
+    mut each: impl FnMut(&str, &htsjdk_bam::record::BamRecord),
+) -> Result<(), Thrown> {
+    for path in arguments(parser, "input") {
+        let source =
+            gatk_engine::reads::ReadsDataSource::open_unindexed(std::path::Path::new(&path))
+                .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        let header = source.header().clone();
+        let filter = read_filter(parser, resolved, &header)?;
+        for read in gatk_tools::read_walker::traverse_iter(&source, &[], false, &filter)
+            .map_err(|error| Thrown::user(format!("{error:?}")))?
+        {
+            let read = read.map_err(|error| Thrown::user(format!("{error:?}")))?;
+            let contig = header
+                .sequences
+                .get(read.reference_index as usize)
+                .map_or("", |sequence| sequence.name.as_str());
+            each(contig, &read);
+        }
+    }
+    Ok(())
+}
+
 /// `AnnotateVcfWithBamDepth.apply`: one Integer INFO field per record, counted off the reads.
 ///
 /// The sibling of [`annotate_vcf_with_expected_allele_fraction`], and the difference between them
@@ -4515,55 +4548,65 @@ pub fn annotate_vcf_with_bam_depth(parser: &Parser) -> Outcome {
     }
 
     let resolved = resolve_read_filters(parser, "AnnotateVcfWithBamDepth")?;
-    let mut reads: Vec<(String, htsjdk_bam::record::BamRecord)> = Vec::new();
-    for path in arguments(parser, "input") {
-        let source =
-            gatk_engine::reads::ReadsDataSource::open_unindexed(std::path::Path::new(&path))
-                .map_err(|error| Thrown::user(format!("{error:?}")))?;
-        let sequences = source.header().sequences.clone();
-        let header = source.header().clone();
-        let filter = read_filter(parser, &resolved, &header)?;
-        for read in gatk_tools::read_walker::traverse(&source, &[], &filter)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?
-        {
-            let contig = sequences
-                .get(read.reference_index as usize)
-                .map(|sequence| sequence.name.clone())
-                .unwrap_or_default();
-            reads.push((contig, read));
-        }
-    }
-
-    let mut file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
-        failure: Failure::User,
-        exception: failure.error.class(),
-        message: Some(failure.error.message()),
-    })?;
-    let spans = gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref());
-    let mut written: Vec<htsjdk_vcf::variant::VariantContext> = Vec::new();
-    for record in &file.records {
-        if let Some(spans) = spans {
-            let inside = spans.iter().any(|interval| {
-                interval.contig == record.contig
-                    && record.stop as i32 >= interval.start
-                    && record.start as i32 <= interval.end
+    // The reads were read whole before the VCF was parsed, so a refusal of theirs comes first.
+    let mut file = match htsjdk_vcf::reader::read_vcf(&text) {
+        Ok(file) => file,
+        Err(failure) => {
+            each_input_read(parser, &resolved, |_, _| {})?;
+            return Err(Thrown {
+                failure: Failure::User,
+                exception: failure.error.class(),
+                message: Some(failure.error.message()),
             });
-            if !inside {
-                continue;
-            }
         }
-        let at_site: Vec<depth::Read> = reads
-            .iter()
-            .map(|(contig, read)| depth::Read {
+    };
+    let spans = gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref());
+    let inside: Vec<bool> = file
+        .records
+        .iter()
+        .map(|record| {
+            spans.is_none_or(|spans| {
+                spans.iter().any(|interval| {
+                    interval.contig == record.contig
+                        && record.stop as i32 >= interval.start
+                        && record.start as i32 <= interval.end
+                })
+            })
+        })
+        .collect();
+    // Each read counted at the sites it can contain, a read at a time: a site it contains starts
+    // inside it, and `counts_towards_depth` decides as it did over every read.
+    let mut depths = vec![0i32; file.records.len()];
+    {
+        let records = &file.records;
+        let sites = gatk_tools::site_index::SiteIndex::new(
+            records
+                .iter()
+                .enumerate()
+                .filter(|&(index, _)| inside[index])
+                .map(|(index, record)| (record.contig.as_str(), record.start as i32, index)),
+        );
+        each_input_read(parser, &resolved, |contig, read| {
+            let read = depth::Read {
                 contig,
                 start: read.alignment_start,
                 // `getEnd()`: the start plus the cigar's reference length, less one.
                 end: read.alignment_start + read.cigar.reference_length() as i32 - 1,
                 flags: read.flags,
-            })
-            .collect();
-        written.push(depth::annotate(record, depth::bam_depth(&at_site, record)));
+            };
+            for index in sites.starting_in(contig, read.start, read.end) {
+                if depth::counts_towards_depth(&read, &records[index]) {
+                    depths[index] += 1;
+                }
+            }
+        })?;
     }
+    let mut written: Vec<htsjdk_vcf::variant::VariantContext> = std::mem::take(&mut file.records)
+        .into_iter()
+        .enumerate()
+        .filter(|&(index, _)| inside[index])
+        .map(|(index, record)| depth::annotate(record, depths[index]))
+        .collect();
 
     let declares = file.header.lines.iter().any(|line| {
         matches!(line, htsjdk_vcf::header::HeaderLine::Compound { key, id, .. }
