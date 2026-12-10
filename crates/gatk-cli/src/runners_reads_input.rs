@@ -161,7 +161,7 @@ pub(crate) fn validate_reads_dictionaries(
 
 /// A scratch BAM in the temporary directory, removed when dropped. The source has opened it by
 /// then, and holds what it needs of it.
-struct Scratch(std::path::PathBuf);
+pub(crate) struct Scratch(pub(crate) std::path::PathBuf);
 
 impl Drop for Scratch {
     fn drop(&mut self) {
@@ -170,7 +170,7 @@ impl Drop for Scratch {
 }
 
 /// The scratch BAM, the file's header, the `.bai` asked for, and a refusal held back.
-type Transcoded = (Scratch, SamHeader, Option<Vec<u8>>, Option<Thrown>);
+pub(crate) type Transcoded = (Scratch, SamHeader, Option<Vec<u8>>, Option<Thrown>);
 
 /// The writer of the scratch BAM. Level one: it is read once, right away, so time beats size.
 fn scratch_writer(
@@ -231,7 +231,7 @@ fn write_record(
 }
 
 /// A CRAM decoded against `reference` one container at a time.
-fn transcode_cram(
+pub(crate) fn transcode_cram(
     path: &Path,
     reference: Option<&str>,
     indexed: bool,
@@ -275,7 +275,7 @@ fn transcode_cram(
 
 /// SAM text read a line at a time, as `read_sam` reads it whole: the header is the leading `@`
 /// lines, blank lines are skipped. `None` for text that is not SAM.
-fn transcode_sam(path: &Path) -> Result<Option<Transcoded>, Thrown> {
+pub(crate) fn transcode_sam(path: &Path) -> Result<Option<Transcoded>, Thrown> {
     let file = std::fs::File::open(path).map_err(|error| Thrown::user(format!("{error}")))?;
     let mut reader = std::io::BufReader::with_capacity(1 << 20, file);
     let mut line = Vec::new();

@@ -731,6 +731,13 @@ impl ReadsDataSource {
         self
     }
 
+    /// The source named after `path`, which a `RuntimeEOFException` prints: a BAM transcoded to
+    /// a scratch file is still the input the user named.
+    pub fn named(mut self, path: &Path) -> Self {
+        self.path = path.display().to_string();
+        self
+    }
+
     /// A BAM built in memory, as SAM text and CRAM are transcoded, read like a file: it is written
     /// to the temporary directory and unlinked once open, so the source holds a descriptor and the
     /// file is gone when the source is.
