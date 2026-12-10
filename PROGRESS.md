@@ -17,6 +17,7 @@ and with what evidence is in [docs/STATUS.md](docs/STATUS.md). What the port sti
 | 2026-12-10 | DenoiseReadCounts: GC-bias correction without a panel | #1759 | 92 |
 | 2026-12-10 | LeftAlignAndTrimVariants: `--keep-original-ac` | #1761 | 91 |
 | 2026-12-10 | LeftAlignAndTrimVariants: the SOMATIC splitter | #1762 | 90 |
+| 2026-12-10 | AnnotateIntervals: mappability and segmental-duplication tracks (and a GATK off-by-one found) | #1763 | 89 |
 
 ## Concordance with GATK
 
