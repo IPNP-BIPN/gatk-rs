@@ -111,6 +111,27 @@ Already htsjdk 6.0.0's behaviour rather than 5.0.0's in htsjdk-rs main (not chec
 gatk-rs's pin): an interior empty BGZF block does not end the file; ReferenceSource is keyed by contig name; `@RG DT` is copied as written. An empty interior SAM
 field is refused at every validation stringency (5.0.0 goes by stringency).
 
+## Compressed size of block-compressed VCFs
+
+VCFs written through `gatk_engine::bgzf` (noodles-bgzf, deflate by zlib-rs) are text-identical
+to GATK's, at GATK's own level (`samjdk.compression_level`, 2), but the deflate stream is
+zlib-rs's, not GKL's. Measured on chr20 (2026-12-10). GKL bytes are from the reference image on
+linux/amd64. The JDK row is GATK run natively on arm64, where GKL has no build and htsjdk falls
+back to the JDK deflater. The port writes the same bytes on both architectures; the nightly scale
+run has the same sha256 on both.
+
+| Output | Port | GATK, GKL (x86-64) | GATK, JDK deflater (arm64) |
+|---|---:|---:|---:|
+| CombineGVCFs `.g.vcf.gz` | 147,277,359 B | 145,057,565 B (port +1.53 %) | 151,179,098 B (port −2.58 %) |
+| VariantFiltration `.vcf.gz` | 6,162,673 B | 6,158,403 B (port +0.07 %) | 6,470,442 B (port −4.76 %) |
+
+Deflate is about 2.3 s of CombineGVCFs' 40 s CPU on that gVCF (6.6 % of profile samples, macOS
+arm64). Both tools' total CPU is below GATK's: VariantFiltration in the nightly x86-64 run takes
+3.7 s against 11.8 s. Benjamin accepted this gap on 2026-12-10: up to about 1.5 % larger than GKL,
+with no write-time regression. `VariantStreamWriter` (htsjdk_bgzf with the GKL deflater, used by
+SelectVariants) writes GKL's bytes until the noodles migration moves it. Goldens and the scale
+run compare decompressed content, not compressed bytes.
+
 ## Platforms
 
 - Goldens come only from real x86-64. The port runs, and CI tests it, on x86-64 and arm64; a
