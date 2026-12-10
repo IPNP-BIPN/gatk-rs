@@ -60,7 +60,9 @@ outputs are byte-identical before and after unless a row says otherwise.
 | VariantFiltration | 1.8 s / 1.50 GiB | 1.3 s / 0.07 GiB | | #1754 |
 | VariantFiltration `--cluster-window-size 35` | 50.6 s | 1.3 s | | #1757 |
 | LocalAssembler (CPU / RSS) | | 20 s / 0.99 GiB | 190 s / 3.58 GiB (`-Xss512m`) | #1758 |
-| CountReads.cram, Linux x86 (CPU) | | 135 s; 52 s on one core | 58 s | open, see BLOCKERS |
+| CountReads.cram, Linux x86 (CPU) | | 135 s; 52 s on one core | 58 s | left to noodles-cram (A7), see BLOCKERS |
+| ExtractOriginalAlignmentRecordsByNameSpark (wall / CPU / RSS) | 9.6 s / 12.3 s / 11.42 GiB | 7.8 s / 10.6 s / 0.05 GiB | 1.9–2.4 GiB RSS | #1765 |
+| CRAMIssue8768Detector | output differed (unmapped reads compared) | byte-identical to GATK | | #1764 |
 
 ## Next
 
