@@ -1,4 +1,4 @@
-//! Conformance for `DenoiseReadCounts` with no panel of normals, against GATK 4.6.2.0.
+//! Conformance for `DenoiseReadCounts` with no panel of normals, with and without GC annotations.
 //!
 //! Golden from `tools/readfilter-conformance/DenoiseReadCountsDump.java`.
 //!
@@ -142,4 +142,32 @@ fn an_all_zero_row_is_refused() {
     // The median really is a NaN, so the test that catches it has to be the negated `>`.
     let fractional = denoise_read_counts::transform_to_fractional_coverage(&[0.0, 0.0, 0.0]);
     assert!(denoise_read_counts::median(&fractional).is_nan());
+}
+
+/// `--annotated-intervals` without a panel: the GC-bias correction runs between the fractional
+/// coverage and the standardization. Ten intervals whose counts climb with GC, and five intervals
+/// all at one GC content, where the correction is a no-op.
+#[test]
+fn gc_corrected_tables_match_the_golden() {
+    let text = golden();
+    for (label, counts, gc) in [
+        (
+            "gc",
+            vec![12.0, 15.0, 18.0, 22.0, 25.0, 30.0, 33.0, 37.0, 41.0, 46.0],
+            vec![0.30, 0.33, 0.36, 0.39, 0.42, 0.45, 0.48, 0.51, 0.54, 0.57],
+        ),
+        ("gc-flat", vec![10.0, 20.0, 30.0, 40.0, 50.0], vec![0.4; 5]),
+    ] {
+        let values = denoise_read_counts::standardize_with_gc(&counts, Some(&gc))
+            .expect("a positive median");
+        let mine =
+            denoise_read_counts::write(&sequences(), "SAMPLE", &intervals(counts.len()), &values);
+        assert_eq!(mine, file(&text, "standardized", label), "{label}");
+        assert_eq!(mine, file(&text, "denoised", label), "{label}: denoised");
+    }
+    // One GC bin divides every value by the same median, which the standardization undoes.
+    assert_eq!(
+        file(&text, "standardized", "gc-flat"),
+        file(&text, "standardized", "plain")
+    );
 }

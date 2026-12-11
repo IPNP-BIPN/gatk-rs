@@ -7659,7 +7659,7 @@ pub fn calculate_genotype_posteriors(parser: &Parser) -> Outcome {
 /// and the second file has the projection onto the panel's eigensamples subtracted.
 ///
 /// With a panel, `--annotated-intervals` is ignored, as the reference ignores it with a warning.
-/// Without one it turns on a GC correction this runner does not carry, and is refused.
+/// Without one its GC column corrects the fractional coverage before the standardization.
 pub fn denoise_read_counts(parser: &Parser) -> Outcome {
     use gatk_tools::denoise_read_counts as denoise;
 
@@ -7771,17 +7771,17 @@ pub fn denoise_read_counts(parser: &Parser) -> Outcome {
         )?;
         return Ok(None);
     }
-    if annotated.is_some() {
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            "--annotated-intervals turns on the GC-bias correction, which this port does not \
-             carry yet. This message is the port's own and not GATK's.",
-        ));
-    }
+    // `validateAnnotatedIntervals`, then `preprocessAndStandardizeSample` with the GC column.
+    let gc_content = match &annotated {
+        Some(path) => Some(create_read_count_panel_of_normals_runner::read_gc_content(
+            path, &intervals,
+        )?),
+        None => None,
+    };
 
     // `ParamUtils.isPositive` throws an `IllegalArgumentException`, which is no `UserException`:
     // status three, as the panel branch above reports the same refusal.
-    let values = denoise::standardize(&counts)
+    let values = denoise::standardize_with_gc(&counts, gc_content.as_deref())
         .map_err(|error| Thrown::non_user(error.java_class(), error.message()))?;
     let table = denoise::write(sequences, &sample, &rows(&intervals), &values);
     // The same bytes twice: with no panel the denoised result IS the standardised one.
