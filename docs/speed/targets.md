@@ -909,6 +909,26 @@ way, with nothing written before it.
 **Result.** macOS native, chr20: 19.19 GiB to 0.10 GiB peak RSS, report identical (md5
 `5434284f...`). CPU 35 s against GATK's 20 s: decoding, the engine's (W12), not this change's.
 
+## Scale C. `UnmarkDuplicates` held the reads and the BAM it wrote
+
+**Ratio.** Nightly scale run (x86-64, 4 cores, chr20 NA12878): GATK 0.5 GB peak RSS and 19 s, the
+port OOM-killed at 14.6 GB. Natively on macOS arm64: 17.97 GB.
+
+**Where the memory goes.** `unmark_duplicates_with` collected the traversal, cleared 0x400 on each
+read, and encoded the whole BAM into a `Vec<u8>` before writing it.
+
+**The optimisation.** `unmark_duplicates_to`: `traverse_iter`, the bit cleared, into
+`sam_output::write_bam_file` (scratch file renamed on success), the path `ReadAnonymizer` already
+takes. SAM and CRAM outputs keep the old path.
+
+**Why it cannot move a byte.** The same reads reach the same `BamWriter` in the same order with the
+same level and deflater; a refusal partway leaves no file, as before.
+
+**Result.** macOS arm64, chr20, `RAYON_NUM_THREADS=4`: 11.1 s wall / 31.7 s CPU / 17.97 GB to
+6.7 s / 19.6 s / 0.05 GB. BAM and BAI identical to main, and identical to GATK 4.7.0.0 in the
+linux/amd64 oracle image (`--add-output-sam-program-record false` on both, so the paths in `@PG`
+do not differ).
+
 ## Not targets yet
 
 Superseded by entry 6 for these two, kept for the record. `HaplotypeBasedVariantRecaller` (1.30

@@ -93,6 +93,34 @@ pub fn unmark_duplicates_with(
     )
 }
 
+/// The same, written to `path` a read at a time: neither the reads nor the BAM are held.
+pub fn unmark_duplicates_to(
+    path: &std::path::Path,
+    source: &ReadsDataSource,
+    options: &Options,
+    filter: &dyn Fn(&BamRecord) -> bool,
+    level: u32,
+    deflater: htsjdk_bgzf::Deflater,
+    md5: bool,
+) -> Result<Result<crate::sam_output::Written, std::io::Error>, ReadsError> {
+    let unmarked = crate::read_walker::traverse_iter(source, &options.intervals, false, filter)?
+        .map(|record| {
+            let mut read = record?;
+            unmark(&mut read);
+            Ok(read)
+        });
+    let header = header_for_sam_writer(source.header(), TOOL_NAME, options);
+    crate::sam_output::write_bam_file(
+        path,
+        &header,
+        unmarked,
+        options.create_output_bam_index,
+        level,
+        deflater,
+        md5,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

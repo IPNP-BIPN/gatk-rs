@@ -12655,6 +12655,22 @@ pub fn unmark_duplicates(parser: &Parser) -> Outcome {
         version: crate::TOOLKIT_VERSION,
     };
     let (level, deflater) = output_compression(parser);
+    if !output.ends_with(".sam") && !output.ends_with(".cram") {
+        // A BAM is written as the reads come; text and CRAM still go through the finished bytes.
+        reads_output::cram_minor_version(parser)?;
+        let written = gatk_tools::unmark_duplicates::unmark_duplicates_to(
+            std::path::Path::new(&output),
+            &source,
+            &options,
+            &filter,
+            level,
+            deflater,
+            flag(parser, "create-output-bam-md5"),
+        )
+        .map_err(reads_traversal_error)?
+        .map_err(|error| could_not_write(&output, error))?;
+        return write_bam_companions(&output, written);
+    }
     let (bytes, bai) = gatk_tools::unmark_duplicates::unmark_duplicates_with(
         &source, &options, &filter, level, deflater,
     )
