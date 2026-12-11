@@ -5597,10 +5597,10 @@ pub fn concordance(parser: &Parser) -> Outcome {
 ///
 /// The first tool here that writes a FAMILY of files, and which of them appear is a function of the
 /// four `omit` arguments alone: no omission depends on whether the data would have filled the file.
-/// This port writes the per-base table, the interval tables of every partition and, with
-/// `--calculate-coverage-over-genes`, the sample partition's gene tables. It refuses a command
-/// line that asks for the cumulative tables or the per-sample summaries, which are not ported, and
-/// a file of plausible numbers would be worse than a refusal.
+/// Every file is written: the per-base table, and per partition the interval tables, the per-sample
+/// histogram and summary, and the cumulative counts and proportions; with
+/// `--calculate-coverage-over-genes`, the sample partition's gene tables. A locus whose reference
+/// base is not A, C, G or T is traversed but not counted, unless `--include-ref-n-sites`.
 ///
 /// What IS ported is what a row of that table holds: every base of the interval is a row whether a
 /// read reaches it or not, the partition is the SAMPLE rather than the read group, and
@@ -5630,23 +5630,6 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
         per_sample_statistics: flag(parser, "omit-per-sample-statistics"),
         interval_statistics: flag(parser, "omit-interval-statistics"),
     };
-    // The per-base file's suffix is the EMPTY one, and the interval tables are ported; the
-    // cumulative tables and the per-sample summaries are not.
-    let unported: Vec<&str> = coverage::written_suffixes(&omissions)
-        .into_iter()
-        .filter(|suffix| !suffix.is_empty() && !suffix.contains("_interval_"))
-        .collect();
-    if !unported.is_empty() {
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            format!(
-                "This run asks for {}, which this port does not write yet. Pass \
-                 --omit-locus-table and --omit-per-sample-statistics. This message is the port's own and not GATK's.",
-                unported.join(", ")
-            ),
-        ));
-    }
-
     // `makeGlobalIdentifierMap`: the partitions in their enum's order, each with the distinct ids
     // the header's read groups give it, sorted. The columns are written in that order.
     //
@@ -5687,6 +5670,84 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
         }
     };
 
+    // `writeCoverageOutputHeaders`, which `SimpleCSVWriterWrapperWithHeader` refuses when a header
+    // repeats a column: two partitions naming one id (a sample and its library both `NA12878`), or
+    // a threshold given twice. The writer has opened every file by then, and each is left empty.
+    // shortcut: the per-sample summary's header is written at the END, so a threshold repeated
+    // under `--omit-interval-statistics` fails there in GATK and is not refused here; upgrade if
+    // a command line ever repeats one.
+    {
+        let thresholds: Vec<i32> = match arguments(parser, "summary-coverage-threshold") {
+            given if given.is_empty() => vec![15],
+            given => given
+                .iter()
+                .filter_map(|value| value.parse().ok())
+                .collect(),
+        };
+        let mut headers = Vec::new();
+        if !omissions.depth_output_at_each_base {
+            headers.push(coverage::per_locus_header_for(
+                &partitions,
+                flag(parser, "print-base-counts"),
+                separator,
+            ));
+        }
+        let genes_too = !arguments(parser, "calculate-coverage-over-genes").is_empty();
+        for (partition, ids) in &partitions {
+            if genes_too && *partition == "sample" {
+                headers.push(coverage::summary_header(
+                    "Gene",
+                    ids,
+                    &thresholds,
+                    separator,
+                ));
+            }
+            if !omissions.interval_statistics {
+                headers.push(coverage::summary_header(
+                    "Target",
+                    ids,
+                    &thresholds,
+                    separator,
+                ));
+            }
+        }
+        let repeats = |header: &String| {
+            let mut seen = std::collections::HashSet::new();
+            !header.split(separator).all(|column| seen.insert(column))
+        };
+        if headers.iter().any(repeats) {
+            if !omissions.depth_output_at_each_base {
+                write_file(&output, b"")?;
+            }
+            for (partition, _) in &partitions {
+                let base = format!("{output}.{}", file_partition(partition));
+                let mut empty = Vec::new();
+                if genes_too && *partition == "sample" {
+                    empty.extend(["_gene_summary", "_gene_statistics"]);
+                }
+                if !omissions.interval_statistics {
+                    empty.extend(["_interval_summary", "_interval_statistics"]);
+                }
+                if !omissions.per_sample_statistics {
+                    empty.extend(["_summary", "_statistics"]);
+                }
+                if !omissions.locus_table {
+                    empty.extend([
+                        "_cumulative_coverage_counts",
+                        "_cumulative_coverage_proportions",
+                    ]);
+                }
+                for suffix in empty {
+                    write_file(&format!("{base}{suffix}"), b"")?;
+                }
+            }
+            return Err(Thrown::non_user(
+                "org.broadinstitute.hellbender.exceptions.GATKException",
+                "Only allow unique column headings",
+            ));
+        }
+    }
+
     // `calculateCoverageHistogramBinEndpoints`, which runs at startup and refuses the three
     // binning arguments together rather than one at a time.
     let (start, stop, bins) = (
@@ -5716,8 +5777,6 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
     }
 
     let filter = read_filter(parser, &filters, &header)?;
-    let records = gatk_tools::read_walker::traverse(&source, &intervals, &filter)
-        .map_err(reads_traversal_error)?;
 
     let widths: Vec<usize> = partitions.iter().map(|(_, ids)| ids.len()).collect();
     let width = widths.iter().sum();
@@ -5749,33 +5808,6 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
         include_ns: true,
         ..Default::default()
     };
-    // The reads are the traversal's already, so the walker's own filter has run.
-    let applied =
-        gatk_tools::locus_walker::traverse(&records, &header, None, None, options, &|_| true)
-            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?;
-    let mut pileups = std::collections::HashMap::new();
-    for applied in &applied {
-        let context = &applied.context;
-        let elements = context
-            .pileup
-            .elements
-            .iter()
-            .map(|element| coverage::Element {
-                columns: columns_of(element.read),
-                base: element.base(),
-                quality: i32::from(element.qual()),
-                deletion: element.is_deletion(),
-            });
-        let locus = coverage::count_pileup(
-            &context.contig,
-            context.position,
-            width,
-            elements,
-            minimum as i32,
-            maximum as i32,
-        );
-        pileups.insert((context.contig.clone(), context.position), locus);
-    }
 
     // The traversal still runs when no file will be written, and two refusals live inside it.
     //
@@ -5817,18 +5849,25 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
             "Fragment based counting is currently unsupported",
         ));
     }
-    // Every base of every traversal interval is a locus, covered or not.
-    let loci = || {
-        intervals.iter().flat_map(|interval| {
-            (interval.start..=interval.end).map(|position| {
-                pileups
-                    .get(&(interval.contig.clone(), position))
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        coverage::count_pileup(&interval.contig, position, width, [], 0, 0)
-                    })
-            })
-        })
+    // `apply` counts a locus only where the reference base is A, C, G or T, unless
+    // `--include-ref-n-sites`. The reference is required, so it is there.
+    // shortcut: an interval the reference cannot answer for (validation off, contig absent) counts
+    // every locus, as the port did before; upgrade if a row measures GATK there.
+    let reference_bases: Vec<Option<Vec<u8>>> = match argument(parser, "reference") {
+        Some(path) if !flag(parser, "include-ref-n-sites") => {
+            let mut reference =
+                gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&path))
+                    .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            intervals
+                .iter()
+                .map(|interval| {
+                    reference
+                        .query(&interval.contig, interval.start, interval.end)
+                        .ok()
+                })
+                .collect()
+        }
+        _ => vec![None; intervals.len()],
     };
     let endpoints = coverage::bin_endpoints(start, stop, bins);
     let thresholds: Vec<i32> = match arguments(parser, "summary-coverage-threshold") {
@@ -5862,17 +5901,190 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
             message: Some(message),
         })?);
     }
-    let mut closed_genes = coverage::track(loci(), &genes, width, &endpoints);
+    // The `-L` intervals, unmerged, which `onIntervalEnd` reports on.
+    let spans: Vec<coverage::Span> = if omissions.interval_statistics {
+        Vec::new()
+    } else {
+        let unmerged = gatk_engine::interval_arguments::intervals_without_merging(
+            &arguments(parser, "intervals"),
+            &header,
+            number(parser, "interval-padding"),
+        )
+        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?;
+        unmerged
+            .iter()
+            .map(|interval| coverage::Span {
+                name: format!("{}:{}-{}", interval.contig, interval.start, interval.end),
+                contig: interval.contig.clone(),
+                start: interval.start,
+                end: interval.end,
+                exons: Vec::new(),
+            })
+            .collect()
+    };
+
+    // ONE pass over the loci, a pileup at a time, feeding every table at once: the genes, the
+    // intervals, the whole run and the per-base file, which is written as it goes. Every base of
+    // every traversal interval is a locus, covered or not, and `apply` counts it only where the
+    // reference base is regular.
+    let mut gene_tracker = coverage::Tracker::new(&genes, width, &endpoints);
+    let mut interval_tracker = coverage::Tracker::new(&spans, width, &endpoints);
+    let cumulative = !omissions.per_sample_statistics || !omissions.locus_table;
+    let mut whole = coverage::Stats::new(width, &endpoints);
+    let mut locus_counts: Vec<Vec<Vec<i64>>> = ranges
+        .iter()
+        .map(|(_, ids, _)| vec![vec![0; endpoints.len() + 1]; ids.len()])
+        .collect();
+    let print_base_counts = flag(parser, "print-base-counts");
+    let mut per_base = if omissions.depth_output_at_each_base {
+        None
+    } else {
+        let file = std::fs::File::create(&output)
+            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
+        let mut writer = std::io::BufWriter::with_capacity(1 << 20, file);
+        let mut header_line =
+            coverage::per_locus_header_for(&partitions, print_base_counts, separator);
+        header_line.push('\n');
+        std::io::Write::write_all(&mut writer, header_line.as_bytes())
+            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
+        Some(writer)
+    };
+    let contig_index = |name: &str| {
+        header
+            .sequences
+            .iter()
+            .position(|sequence| sequence.name == name)
+            .unwrap_or(usize::MAX)
+    };
+    for (interval, bases) in intervals.iter().zip(&reference_bases) {
+        let here = contig_index(&interval.contig);
+        // A shard of the interval at a time, with only the reads that overlap it: a read across
+        // two shards is in both, and each shard reports only its own loci, so every pileup is
+        // whole and the run never holds more than a shard's reads.
+        let mut shard_start = interval.start;
+        while shard_start <= interval.end {
+            let shard_end = shard_start
+                .saturating_add(DEPTH_SHARD - 1)
+                .min(interval.end);
+            let shard = gatk_engine::interval::SimpleInterval {
+                contig: interval.contig.clone(),
+                start: shard_start,
+                end: shard_end,
+            };
+            let records =
+                gatk_tools::read_walker::traverse(&source, std::slice::from_ref(&shard), &filter)
+                    .map_err(reads_traversal_error)?;
+            // The reads are the traversal's already, so the walker's own filter has run.
+            let mut contexts =
+                gatk_tools::locus_walker::stream(&records, &header, options, &|_| true)
+                    .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?
+                    .peekable();
+            for position in shard_start..=shard_end {
+                // Contexts before this locus (reads hanging past an interval) are not loci of the run.
+                while let Some(Ok(context)) = contexts.peek() {
+                    if (contig_index(&context.contig), context.position) < (here, position) {
+                        contexts.next();
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(Err(error)) = contexts.peek() {
+                    return Err(Thrown::non_user(PORT_FAILURE, format!("{error:?}")));
+                }
+                let covered = matches!(
+                    contexts.peek(),
+                    Some(Ok(context)) if context.contig == interval.contig && context.position == position
+                );
+                let locus = if covered {
+                    let context = contexts.next().expect("peeked").expect("peeked");
+                    let elements =
+                        context
+                            .pileup
+                            .elements
+                            .iter()
+                            .map(|element| coverage::Element {
+                                columns: columns_of(element.read),
+                                base: element.base(),
+                                quality: i32::from(element.qual()),
+                                deletion: element.is_deletion(),
+                            });
+                    coverage::count_pileup(
+                        &interval.contig,
+                        position,
+                        width,
+                        elements,
+                        minimum as i32,
+                        maximum as i32,
+                    )
+                } else {
+                    coverage::count_pileup(&interval.contig, position, width, [], 0, 0)
+                };
+                let counted = bases.as_ref().is_none_or(|bases| {
+                    coverage::is_regular_base(bases[(position - interval.start) as usize])
+                });
+                gene_tracker.push(&locus, counted);
+                interval_tracker.push(&locus, counted);
+                if !counted {
+                    continue;
+                }
+                if cumulative {
+                    whole.update(&locus.depths, &endpoints);
+                    if !omissions.locus_table {
+                        for (counts, (_, _, columns)) in locus_counts.iter_mut().zip(&ranges) {
+                            coverage::update_locus_counts(
+                                counts,
+                                &locus.depths[columns.clone()],
+                                &endpoints,
+                            );
+                        }
+                    }
+                }
+                if let Some(writer) = per_base.as_mut() {
+                    let mut row = coverage::per_locus_row_for(
+                        &locus,
+                        &widths,
+                        print_base_counts,
+                        include_deletions,
+                        separator,
+                    );
+                    row.push('\n');
+                    std::io::Write::write_all(writer, row.as_bytes()).map_err(|error| {
+                        Thrown::non_user(PORT_FAILURE, format!("{output}: {error}"))
+                    })?;
+                }
+            }
+            shard_start = shard_end + 1;
+        }
+    }
+    if let Some(mut writer) = per_base {
+        std::io::Write::flush(&mut writer)
+            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
+    }
+    let mut closed_genes = gene_tracker.finish();
+    let closed_intervals = interval_tracker.finish();
+
     if sample.is_none() && !closed_genes.is_empty() {
         // The writer opened its files at startup and never closes them, so each is left empty.
         if !omissions.depth_output_at_each_base {
             write_file(&output, b"")?;
         }
-        if !omissions.interval_statistics {
-            for (partition, _, _) in &ranges {
-                let base = format!("{output}.{}_interval", file_partition(partition));
-                write_file(&format!("{base}_summary"), b"")?;
-                write_file(&format!("{base}_statistics"), b"")?;
+        for (partition, _, _) in &ranges {
+            let base = format!("{output}.{}", file_partition(partition));
+            let mut empty = Vec::new();
+            if !omissions.interval_statistics {
+                empty.extend(["_interval_summary", "_interval_statistics"]);
+            }
+            if !omissions.per_sample_statistics {
+                empty.extend(["_summary", "_statistics"]);
+            }
+            if !omissions.locus_table {
+                empty.extend([
+                    "_cumulative_coverage_counts",
+                    "_cumulative_coverage_proportions",
+                ]);
+            }
+            for suffix in empty {
+                write_file(&format!("{base}{suffix}"), b"")?;
             }
         }
         // `--omit-genes-not-entirely-covered-by-traversal` reads the missing stats first.
@@ -5896,23 +6108,7 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
     // `onIntervalEnd` over the unmerged `-L` intervals: a summary row per interval the traversal
     // reached, per partition, and the table of medians once the traversal is over.
     if !omissions.interval_statistics {
-        let unmerged = gatk_engine::interval_arguments::intervals_without_merging(
-            &arguments(parser, "intervals"),
-            &header,
-            number(parser, "interval-padding"),
-        )
-        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?;
-        let spans: Vec<coverage::Span> = unmerged
-            .iter()
-            .map(|interval| coverage::Span {
-                name: format!("{}:{}-{}", interval.contig, interval.start, interval.end),
-                contig: interval.contig.clone(),
-                start: interval.start,
-                end: interval.end,
-                exons: Vec::new(),
-            })
-            .collect();
-        let closed = coverage::track(loci(), &spans, width, &endpoints);
+        let closed = closed_intervals;
         for (partition, ids, columns) in &ranges {
             write_target_files(
                 &format!("{output}.{}_interval", file_partition(partition)),
@@ -5958,28 +6154,59 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
         )?;
     }
 
-    // `--omit-depth-output-at-each-base` removes the per-base file.
-    if omissions.depth_output_at_each_base {
-        return Ok(Some("success".to_string()));
+    // `coverageTotalsForEntireTraversal`: every counted locus of the run, per partition, for the
+    // per-sample summaries and, unless `--omit-locus-table`, the cumulative tables.
+    if cumulative {
+        for ((partition, ids, columns), counts) in ranges.iter().zip(&locus_counts) {
+            let base = format!("{output}.{}", file_partition(partition));
+            if !omissions.per_sample_statistics {
+                let statistics = coverage::sample_statistics(
+                    ids,
+                    &whole,
+                    columns.clone(),
+                    &endpoints,
+                    separator,
+                );
+                write_file(&format!("{base}_statistics"), statistics.as_bytes())?;
+                let summary = coverage::sample_summary(
+                    ids,
+                    &whole,
+                    columns.clone(),
+                    &endpoints,
+                    &thresholds,
+                    separator,
+                );
+                write_file(&format!("{base}_summary"), summary.as_bytes())?;
+            }
+            if !omissions.locus_table {
+                let (table, proportions) = coverage::cumulative_tables(
+                    file_partition(partition),
+                    counts,
+                    ids,
+                    &whole,
+                    columns.clone(),
+                    &endpoints,
+                    separator,
+                );
+                write_file(
+                    &format!("{base}_cumulative_coverage_counts"),
+                    table.as_bytes(),
+                )?;
+                write_file(
+                    &format!("{base}_cumulative_coverage_proportions"),
+                    proportions.as_bytes(),
+                )?;
+            }
+        }
     }
 
-    let print_base_counts = flag(parser, "print-base-counts");
-    let mut text = coverage::per_locus_header_for(&partitions, print_base_counts, separator);
-    text.push('\n');
-    for locus in loci() {
-        text.push_str(&coverage::per_locus_row_for(
-            &locus,
-            &widths,
-            print_base_counts,
-            include_deletions,
-            separator,
-        ));
-        text.push('\n');
-    }
-    write_file(&output, text.as_bytes())?;
     // `onTraversalSuccess` returns the word, lower case, which `handleResult` prints.
     Ok(Some("success".to_string()))
 }
+
+/// The width of the windows DepthOfCoverage reads its reads in: a megabase of 30x short reads is
+/// some 200,000 of them.
+const DEPTH_SHARD: i32 = 1_000_000;
 
 /// `DoCOutputType.getFilePath`'s name for a partition.
 fn file_partition(partition: &str) -> &str {

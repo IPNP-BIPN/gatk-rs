@@ -109,7 +109,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | ComposeSTRTableFile | gatk-rs | oracle-backed | 12 suite | 0 suite | 22/22 (100.0%) | 2 | 2071 probes (+0), 0/5 diverge | 3 | 8 | none |
 | Concordance | gatk-rs | oracle-backed | 84 suite | 0 suite | 16/16 (100.0%) | 2 | 2516 probes (+17), 0/7 diverge | 4 | 0 | none |
 | CondenseDepthEvidence | gatk-rs | oracle-backed | 18 suite | 0 suite | 18/18 (100.0%) | 2 | 2047 probes (+35), 0/9 diverge | 2 | 7 | none |
-| ConvertCountsToDepthFile | gatk-rs | oracle-backed | 55 suite | 0 suite | 21/21 (100.0%) | 2 | not measured | 2 | 4 | none |
+| ConvertCountsToDepthFile | gatk-rs | oracle-backed | 75 suite | 5 suite | 21/21 (100.0%) | 2 | not measured | 2 | 4 | none |
 | ConvertHaplotypeDatabaseToVcf | picard-rs | oracle-backed | not vendored | not vendored | 12/12 (100.0%) | 2 | not measured | 0 | 0 | none |
 | ConvertHeaderlessHadoopBamShardToBam | gatk-rs | oracle-backed | 21 suite | 0 suite | 12/12 (100.0%) | 2 | 985 probes (+2), 0/6 diverge | 5 | 0 | none |
 | ConvertSequencingArtifactToOxoG | picard-rs | oracle-backed | not vendored | not vendored | 13/13 (100.0%) | 2 | not measured | 0 | 0 | none |
@@ -132,10 +132,10 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | CrosscheckFingerprints | picard-rs | oracle-backed | not vendored | not vendored | 24/24 (100.0%) | 2 | not measured | 0 | 0 | none |
 | CrosscheckReadGroupFingerprints | picard-rs | oracle-backed | not vendored | not vendored | 20/20 (100.0%) | 2 | not measured | 0 | 0 | none |
 | DenoiseReadCounts | gatk-rs | oracle-backed | 13 suite | 0 suite | 6/6 (100.0%) | 2 | 1458 probes (+0), 0/3 diverge | 1 | 3 | none |
-| DepthOfCoverage | gatk-rs | oracle-backed | 60 suite | 0 suite | 20/20 (100.0%) | 2 | 3023 probes (+74), 0/14 diverge | 3 | 0 | none |
+| DepthOfCoverage | gatk-rs | oracle-backed | 82 suite | 0 suite | 20/20 (100.0%) | 2 | 3023 probes (+74), 0/14 diverge | 3 | 0 | none |
 | DetermineGermlineContigPloidy | gatk-rs | oracle-backed | 306 suite | 150 suite | 32/32 (100.0%) | 2 | 1046 probes (+2), 0/4 diverge | 2 | 0 | none |
 | DiscoverVariantsFromContigAlignmentsSAMSpark | gatk-rs | oracle-backed | 96 | 12 | 19/19 (100.0%) | 2 | 3995 probes (+6), 0/12 diverge | 5 | 5 | none |
-| DownsampleByDuplicateSet | gatk-rs | oracle-backed | 23 suite | 0 suite | 18/18 (100.0%) | 2 | 1955 probes (+0), 0/9 diverge | 2 | 6 | none |
+| DownsampleByDuplicateSet | gatk-rs | oracle-backed | 76 suite | 22 suite | 18/18 (100.0%) | 2 | 1955 probes (+0), 0/9 diverge | 2 | 6 | none |
 | DownsampleSam | picard-rs | oracle-backed | not vendored | not vendored | 13/13 (100.0%) | 2 | not measured | 0 | 0 | none |
 | DumpTabixIndex | gatk-rs | oracle-backed | 11 suite | 0 suite | 7/7 (100.0%) | 2 | 1015 probes (+2), 0/5 diverge | 3 | 0 | none |
 | EstimateLibraryComplexity | picard-rs | oracle-backed | not vendored | not vendored | 14/14 (100.0%) | 2 | not measured | 0 | 0 | none |
@@ -174,7 +174,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | GatherBQSRReports | gatk-rs | oracle-backed | 9 suite | 0 suite | 6/6 (100.0%) | 2 | 1907 probes (+0), 0/3 diverge | 2 | 0 | none |
 | GatherBamFiles | gatk-rs | oracle-backed | 28 suite | 0 suite | 11/11 (100.0%) | 2 | not measured | 4 | 0 | none |
 | GatherNormalArtifactData | gatk-rs | oracle-backed | 11 suite | 0 suite | 6/6 (100.0%) | 2 | 1106 probes (+0), 0/3 diverge | 2 | 0 | none |
-| GatherPileupSummaries | gatk-rs | oracle-backed | 11 suite | 0 suite | 6/6 (100.0%) | 2 | 1199 probes (+2), 0/6 diverge | 5 | 0 | none |
+| GatherPileupSummaries | gatk-rs | oracle-backed | 17 suite | 0 suite | 6/6 (100.0%) | 2 | 1199 probes (+2), 0/6 diverge | 5 | 0 | none |
 | GatherTranches | gatk-rs | oracle-backed | 11 suite | 0 suite | 8/8 (100.0%) | 2 | 1113 probes (+2), 0/7 diverge | 4 | 0 | none |
 | GatherVcfs | gatk-rs | oracle-backed | 28 suite | 0 suite | 34/34 (100.0%) | 2 | not measured | 8 | 0 | none |
 | GatherVcfsCloud | gatk-rs | oracle-backed | 36309 suite | 0 suite | 11/11 (100.0%) | 2 | 1047 probes (+2), 0/5 diverge | 2 | 0 | none |
@@ -202,7 +202,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | IndexFeatureFile | gatk-rs | oracle-backed | 36278 suite | 0 suite | 8/8 (100.0%) | 2 | 1219 probes (+10), 0/9 diverge | 0 | 0 | none |
 | IntervalListToBed | picard-rs | oracle-backed | not vendored | not vendored | 8/8 (100.0%) | 2 | not measured | 0 | 0 | none |
 | IntervalListTools | picard-rs | oracle-backed | not vendored | not vendored | 34/34 (100.0%) | 2 | not measured | 0 | 0 | none |
-| JointGermlineCNVSegmentation | gatk-rs | oracle-backed | 255 suite | 0 suite | 22/22 (100.0%) | 2 | 4190 probes (+0), 0/10 diverge | 6 | 8 | none |
+| JointGermlineCNVSegmentation | gatk-rs | oracle-backed | 258 suite | 0 suite | 22/22 (100.0%) | 2 | 4190 probes (+0), 0/10 diverge | 6 | 8 | none |
 | LearnReadOrientationModel | gatk-rs | oracle-backed | 22 suite | 0 suite | 12/12 (100.0%) | 2 | 1836 probes (+2), 0/6 diverge | 2 | 0 | none |
 | LeftAlignAndTrimVariants | gatk-rs | oracle-backed | 128 suite | 0 suite | 22/22 (100.0%) | 2 | 2810 probes (+3), 0/15 diverge | 4 | 0 | none |
 | LeftAlignIndels | gatk-rs | oracle-backed | 40 suite | 0 suite | 19/19 (100.0%) | 2 | 2385 probes (+0), 0/7 diverge | 6 | 0 | none |
@@ -272,9 +272,9 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | RevertBaseQualityScores | gatk-rs | oracle-backed | 49 suite | 0 suite | 19/19 (100.0%) | 2 | 2187 probes (+0), 0/7 diverge | 4 | 0 | none |
 | RevertOriginalBaseQualitiesAndAddMateCigar | picard-rs | oracle-backed | not vendored | not vendored | 15/15 (100.0%) | 2 | not measured | 0 | 0 | none |
 | RevertSam | picard-rs | oracle-backed | not vendored | not vendored | 21/21 (100.0%) | 2 | not measured | 0 | 0 | none |
-| RevertSamSpark | gatk-rs | oracle-backed | 67 | 21 | 28/28 (100.0%) | 2 | 2632 probes (+8), 0/18 diverge | 4 | 3 | none |
+| RevertSamSpark | gatk-rs | oracle-backed | 84 | 21 | 28/28 (100.0%) | 2 | 2632 probes (+8), 0/18 diverge | 4 | 3 | none |
 | SVAnnotate | gatk-rs | oracle-backed | 15 suite | 0 suite | 18/18 (100.0%) | 2 | 2777 probes (+2), 0/9 diverge | 4 | 9 | none |
-| SVCluster | gatk-rs | oracle-backed | 254 suite | 0 suite | 24/24 (100.0%) | 2 | 3563 probes (+0), 0/11 diverge | 5 | 8 | none |
+| SVCluster | gatk-rs | oracle-backed | 257 suite | 0 suite | 24/24 (100.0%) | 2 | 3563 probes (+0), 0/11 diverge | 5 | 8 | none |
 | SVConcordance | gatk-rs | oracle-backed | 10 suite | 0 suite | 40/40 (100.0%) | 2 | 3011 probes (+3), 0/8 diverge | 6 | 9 | none |
 | SVStratify | gatk-rs | oracle-backed | 286 suite | 0 suite | 16/16 (100.0%) | 2 | 2739 probes (+1), 0/9 diverge | 8 | 8 | none |
 | SamFormatConverter | picard-rs | oracle-backed | not vendored | not vendored | 9/9 (100.0%) | 2 | not measured | 0 | 0 | none |
@@ -979,7 +979,7 @@ Inputs: `doc_genes.refseq`, `reads.bai`, `reads.bam`.
 
 Held out: none.
 
-A SMALL window, chr1:101-200, because every base of the interval is a row whether a read reaches it or not: the corpus's usual chr1:1-6000 would make a corpus file of six thousand rows per accepted row of the array. --omit-locus-table and --omit-per-sample-statistics are held at TRUE: the cumulative tables and the per-sample summaries are not written by this port, which refuses a run that asks for them, and holding them true is what makes the array measure the run rather than that refusal. --omit-interval-statistics is held at FALSE, because every row carries --calculate-coverage-over-genes and the parser refuses the two together. --output-format is held at CSV and --partition-type at `sample` for the same reason: the other format is a padded table and the other partitions are the read group, the library and the centre, none of which this port writes. --calculate-coverage-over-genes is doc_genes.refseq, whose genes the fixture places around both windows and the exclusion. The array compares the per-base file and the run; the gene and interval tables themselves are measured by the depth-of-coverage suite. --min-base-quality and --max-base-quality carry values INSIDE the byte range. Outside it the parser refuses two different ways, which the tool's own golden measures. --include-deletions is held at FALSE: it adds a sixth column, D, to every base-count field, and the ported counter has the five bases and no deletion slot, so the port refuses the run rather than writing a table a column short. --start, --stop and --nBins carry values inside their declared ranges, and --exclude-intervals a window OFF the reads as well as one inside them. The generator steps each numeric argument below its minimum and the shared exclusion covers the whole window, so twenty-two of twenty-three rows measured a parser refusal rather than the counting.
+A SMALL window, chr1:101-200, because every base of the interval is a row whether a read reaches it or not: the corpus's usual chr1:1-6000 would make a corpus file of six thousand rows per accepted row of the array. --omit-locus-table and --omit-per-sample-statistics are held at TRUE: the array compares the per-base file, and the cumulative tables and per-sample summaries are measured by the depth-of-coverage suite. --omit-interval-statistics is held at FALSE, because every row carries --calculate-coverage-over-genes and the parser refuses the two together. --output-format is held at CSV and --partition-type at `sample` for the same reason: the other format is a padded table and the other partitions are the read group, the library and the centre, none of which this port writes. --calculate-coverage-over-genes is doc_genes.refseq, whose genes the fixture places around both windows and the exclusion. The array compares the per-base file and the run; the gene and interval tables themselves are measured by the depth-of-coverage suite. --min-base-quality and --max-base-quality carry values INSIDE the byte range. Outside it the parser refuses two different ways, which the tool's own golden measures. --include-deletions is held at FALSE: it adds a sixth column, D, to every base-count field, and the ported counter has the five bases and no deletion slot, so the port refuses the run rather than writing a table a column short. --start, --stop and --nBins carry values inside their declared ranges, and --exclude-intervals a window OFF the reads as well as one inside them. The generator steps each numeric argument below its minimum and the shared exclusion covers the whole window, so twenty-two of twenty-three rows measured a parser refusal rather than the counting.
 
 ### DetermineGermlineContigPloidy
 

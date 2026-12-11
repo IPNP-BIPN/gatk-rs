@@ -118,6 +118,31 @@ pub fn samples_in_iteration_order(header: &SamHeader) -> Vec<Option<String>> {
     }
 }
 
+/// `LocusWalker.traverse` without intervals, as the iterator it is upstream: one context at a time,
+/// so the caller holds one pileup rather than every pileup of the run. The reference context is
+/// left to the caller, which asks for it only where it needs one.
+pub fn stream<'a, 'h>(
+    reads: &'a [BamRecord],
+    header: &'h SamHeader,
+    options: Options,
+    filter: &dyn Fn(&BamRecord) -> bool,
+) -> Result<locus_iterator::Contexts<'a, 'h>, LocusWalkerError> {
+    let samples = samples_in_iteration_order(header);
+    let states = ReadStateManager::new(samples.clone(), options.downsampling_info()?)
+        .map_err(LocusWalkerError::States)?;
+    Ok(locus_iterator::Contexts::new(
+        reads,
+        samples,
+        header,
+        LocusIteratorOptions {
+            include_deletions: options.include_deletions,
+            include_ns: options.include_ns,
+        },
+        states,
+        filter,
+    ))
+}
+
 /// `LocusWalker.traverse`, collected.
 pub fn traverse<'a>(
     reads: &'a [BamRecord],

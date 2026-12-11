@@ -3,9 +3,8 @@
 //!
 //! Golden from `tools/readfilter-conformance/DepthOfCoverageDump.java`.
 //!
-//! The cumulative tables and the per-sample summaries are reported by the golden but not
-//! recomputed here, because they are not ported. The interval and gene tables are, and one case of
-//! them is recomputed below from the oracle's lines.
+//! The cumulative tables and the per-sample summaries are recomputed from the run's own per-locus
+//! table. The interval and gene tables are too, in one case from the oracle's lines.
 //!
 //! # What this suite is for
 //!
@@ -322,7 +321,12 @@ fn gene_and_interval_tables_match_the_reference() {
     assert_eq!(endpoints, [1, 2, 3, 4, 10]);
     let thresholds = [2, 4];
 
-    let closed = track(loci.clone(), &genes, 2, &endpoints);
+    let closed = track(
+        loci.iter().cloned().map(|locus| (locus, true)),
+        &genes,
+        2,
+        &endpoints,
+    );
     let lines: Vec<String> = closed
         .iter()
         .map(|(at, stats)| {
@@ -350,7 +354,12 @@ fn gene_and_interval_tables_match_the_reference() {
         })
         .collect();
     let mut table = vec![vec![0i64; endpoints.len() + 1]; 2];
-    for (_, stats) in track(loci, &spans, 2, &endpoints) {
+    for (_, stats) in track(
+        loci.into_iter().map(|locus| (locus, true)),
+        &spans,
+        2,
+        &endpoints,
+    ) {
         update_target_table(&mut table, &stats, 0..2);
     }
     assert_eq!(
@@ -359,4 +368,55 @@ fn gene_and_interval_tables_match_the_reference() {
          At_least_1_samples,2,1,1,0,0,0\n\
          At_least_2_samples,2,1,1,0,0,0\n"
     );
+}
+
+/// The whole run's tables: the per-sample histograms and summaries and, with the locus table, the
+/// cumulative counts and proportions, over the default binning (1..500 in 499) and threshold (15).
+#[test]
+fn the_cumulative_tables_and_per_sample_summaries_match_the_golden() {
+    use gatk_tools::depth_of_coverage::{
+        bin_endpoints, cumulative_tables, sample_statistics, sample_summary, update_locus_counts,
+        Stats,
+    };
+    let text = golden();
+    let samples = samples();
+    let endpoints = bin_endpoints(1, 500, 499);
+    let mut stats = Stats::new(2, &endpoints);
+    let mut counts = vec![vec![0i64; endpoints.len() + 1]; 2];
+    for locus in per_locus(&reads(), &samples, "chr1", 995, 1015, 0, 127) {
+        stats.update(&locus.depths, &endpoints);
+        update_locus_counts(&mut counts, &locus.depths, &endpoints);
+    }
+    let (table, proportions) =
+        cumulative_tables("sample", &counts, &samples, &stats, 0..2, &endpoints, ',');
+    let mut compared = 0;
+    for label in [
+        "default",
+        "omit-per-base",
+        "omit-locus-table",
+        "omit-per-sample",
+        "omit-intervals",
+    ] {
+        let mut expect = |suffix: &str, ours: &str| {
+            let name = format!("{label}.sample_{suffix}");
+            if text
+                .lines()
+                .any(|line| line.starts_with(&format!("out\t{name}=")))
+            {
+                assert_eq!(ours, unescape(&line(&text, "out", &name)), "{name}");
+                compared += 1;
+            }
+        };
+        expect("cumulative_coverage_counts", &table);
+        expect("cumulative_coverage_proportions", &proportions);
+        expect(
+            "statistics",
+            &sample_statistics(&samples, &stats, 0..2, &endpoints, ','),
+        );
+        expect(
+            "summary",
+            &sample_summary(&samples, &stats, 0..2, &endpoints, &[15], ','),
+        );
+    }
+    assert!(compared >= 12, "{compared} tables compared");
 }

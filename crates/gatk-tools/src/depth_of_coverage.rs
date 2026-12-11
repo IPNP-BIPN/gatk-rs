@@ -528,7 +528,7 @@ pub fn summary_line(
     thresholds: &[i32],
     sep: char,
 ) -> String {
-    use gatk_engine::java_format::format_decimals;
+    let format_decimals = decimal;
     let loci = stats.loci as f64;
     let total: i64 = stats.totals[columns.clone()].iter().sum();
     let mut out = format!(
@@ -589,6 +589,169 @@ pub fn target_table(table: &[Vec<i64>], endpoints: &[i32], sep: char) -> String 
     out
 }
 
+/// `isRegularBase` on the reference base, which is what `apply` asks before it counts a locus
+/// (unless `--include-ref-n-sites`): the reference source has already turned IUPAC codes into N.
+pub fn is_regular_base(base: u8) -> bool {
+    matches!(
+        base,
+        b'A' | b'C' | b'G' | b'T' | b'a' | b'c' | b'g' | b't' | b'*'
+    )
+}
+
+/// `DecimalFormat("0.00")` and `("0.0")`: HALF_EVEN on the shortest decimal form.
+fn decimal(value: f64, places: usize) -> String {
+    crate::analyze_saturation_mutagenesis_engine::decimal_format(value, places)
+}
+
+/// `DepthOfCoverageStats.updateLocusCounts` over one partition's depths at one locus: row `n - 1`
+/// of a bin counts the loci at which at least `n` of the partition's samples reach that bin.
+pub fn update_locus_counts(counts: &mut [Vec<i64>], depths: &[i32], endpoints: &[i32]) {
+    let mut at_least = vec![0usize; endpoints.len() + 1];
+    for depth in depths {
+        let bin = endpoints
+            .iter()
+            .position(|end| depth < end)
+            .unwrap_or(endpoints.len());
+        for count in &mut at_least[..=bin] {
+            *count += 1;
+        }
+    }
+    for (bin, samples) in at_least.into_iter().enumerate() {
+        for row in &mut counts[..samples] {
+            row[bin] += 1;
+        }
+    }
+}
+
+/// `outputPerLocusCumulativeSummaryAndStatistics`: the `_cumulative_coverage_counts` and
+/// `_cumulative_coverage_proportions` pair. `title` is the partition's name, `read_group` for
+/// read groups.
+pub fn cumulative_tables(
+    title: &str,
+    counts: &[Vec<i64>],
+    ids: &[String],
+    stats: &Stats,
+    columns: std::ops::Range<usize>,
+    endpoints: &[i32],
+    sep: char,
+) -> (String, String) {
+    let mut header = format!("{title}{sep}gte_0");
+    for end in endpoints {
+        header.push_str(&format!("{sep}gte_{end}"));
+    }
+    header.push('\n');
+    let mut table = header.clone();
+    for (row, values) in counts.iter().enumerate() {
+        table.push_str(&format!("NSamples_{}", row + 1));
+        for value in values {
+            table.push_str(&format!("{sep}{value}"));
+        }
+        table.push('\n');
+    }
+    // `getCoverageProportions`: the share of loci at or above each bin, summed from the top.
+    let mut proportions = header;
+    for (id, column) in ids.iter().zip(columns) {
+        let histogram = &stats.histograms[column];
+        let mut above = 0i64;
+        let mut cells = vec![String::new(); histogram.len()];
+        for bin in (0..histogram.len()).rev() {
+            above += histogram[bin];
+            cells[bin] = decimal(above as f64 / stats.loci as f64, 2);
+        }
+        proportions.push_str(id);
+        for cell in cells {
+            proportions.push_str(&format!("{sep}{cell}"));
+        }
+        proportions.push('\n');
+    }
+    (table, proportions)
+}
+
+/// `outputPerSampleCumulativeStatisticsForPartition`, the `_statistics` file: each sample's
+/// histogram.
+pub fn sample_statistics(
+    ids: &[String],
+    stats: &Stats,
+    columns: std::ops::Range<usize>,
+    endpoints: &[i32],
+    sep: char,
+) -> String {
+    let mut out = format!("Source_of_reads{sep}from_0_to_{})", endpoints[0]);
+    for pair in endpoints.windows(2) {
+        out.push_str(&format!("{sep}from_{}_to_{})", pair[0], pair[1]));
+    }
+    out.push_str(&format!(
+        "{sep}from_{}_to_inf\n",
+        endpoints[endpoints.len() - 1]
+    ));
+    for (id, column) in ids.iter().zip(columns) {
+        out.push_str(&format!("sample_{id}"));
+        for count in &stats.histograms[column] {
+            out.push_str(&format!("{sep}{count}"));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// `outputCumulativeSummaryForPartition`, the `_summary` file: a row per sample, then `Total`.
+pub fn sample_summary(
+    ids: &[String],
+    stats: &Stats,
+    columns: std::ops::Range<usize>,
+    endpoints: &[i32],
+    thresholds: &[i32],
+    sep: char,
+) -> String {
+    let mut out = ["sample_id", "total", "mean", "granular_third_quartile"]
+        .into_iter()
+        .chain(["granular_median", "granular_first_quartile"])
+        .collect::<Vec<_>>()
+        .join(&sep.to_string());
+    for threshold in thresholds {
+        out.push_str(&format!("{sep}%_bases_above_{threshold}"));
+    }
+    out.push('\n');
+    let loci = stats.loci as f64;
+    let mut total = 0i64;
+    for (id, column) in ids.iter().zip(columns) {
+        let histogram = &stats.histograms[column];
+        total += stats.totals[column];
+        // A quartile in the open-ended last bin is reported as the bin before it.
+        let quartile = |prop: f64| {
+            let bin = quantile(histogram, prop);
+            endpoints[if bin == histogram.len() - 1 {
+                bin - 1
+            } else {
+                bin
+            }]
+        };
+        out.push_str(&format!(
+            "{id}{sep}{}{sep}{}{sep}{}{sep}{}{sep}{}",
+            stats.totals[column],
+            decimal(stats.totals[column] as f64 / loci, 2),
+            quartile(0.75),
+            quartile(0.5),
+            quartile(0.25),
+        ));
+        for threshold in thresholds {
+            let above = percent_above(histogram, value_to_bin(endpoints, *threshold));
+            out.push_str(&format!("{sep}{}", decimal(above, 1)));
+        }
+        out.push('\n');
+    }
+    // `getTotalCoverage` is the partition's own samples summed, as `totalLocusDepth` is.
+    out.push_str(&format!(
+        "Total{sep}{total}{sep}{}",
+        decimal(total as f64 / loci, 2)
+    ));
+    for _ in 0..3 + thresholds.len() {
+        out.push_str(&format!("{sep}N/A"));
+    }
+    out.push('\n');
+    out
+}
+
 /// A span `LocusWalkerByInterval` tracks: a `-L` interval, or a RefSeq gene with its exons.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Span {
@@ -622,48 +785,87 @@ impl Span {
 /// shortcut: spans closing at the same locus come out in start order, where the reference's
 /// `HashSet` gives an identity-hash order of its own; a fixture keeps them apart.
 pub fn track(
-    loci: impl IntoIterator<Item = Locus>,
+    loci: impl IntoIterator<Item = (Locus, bool)>,
     spans: &[Span],
     width: usize,
     endpoints: &[i32],
 ) -> Vec<(usize, Stats)> {
-    let mut by_contig: std::collections::HashMap<&str, Vec<usize>> = Default::default();
-    for (at, span) in spans.iter().enumerate() {
-        by_contig.entry(&span.contig).or_default().push(at);
+    let mut tracker = Tracker::new(spans, width, endpoints);
+    for (locus, counted) in loci {
+        tracker.push(&locus, counted);
     }
-    for list in by_contig.values_mut() {
-        list.sort_by_key(|at| spans[*at].start);
-    }
-    let mut closed = Vec::new();
-    let mut open: Vec<(usize, Stats)> = Vec::new();
-    let (mut contig, mut cursor): (Option<String>, usize) = (None, 0);
-    let empty = Vec::new();
-    for locus in loci {
-        if contig.as_deref() != Some(locus.contig.as_str()) {
-            closed.append(&mut open);
-            contig = Some(locus.contig.clone());
-            cursor = 0;
+    tracker.finish()
+}
+
+/// [`track`] a locus at a time, for a traversal that feeds several consumers in one pass.
+pub struct Tracker<'s> {
+    spans: &'s [Span],
+    width: usize,
+    endpoints: &'s [i32],
+    /// Per contig, the spans in start order.
+    by_contig: std::collections::HashMap<&'s str, Vec<usize>>,
+    closed: Vec<(usize, Stats)>,
+    open: Vec<(usize, Stats)>,
+    contig: Option<String>,
+    cursor: usize,
+}
+
+impl<'s> Tracker<'s> {
+    pub fn new(spans: &'s [Span], width: usize, endpoints: &'s [i32]) -> Tracker<'s> {
+        let mut by_contig: std::collections::HashMap<&str, Vec<usize>> = Default::default();
+        for (at, span) in spans.iter().enumerate() {
+            by_contig.entry(&span.contig).or_default().push(at);
         }
-        let list = by_contig.get(locus.contig.as_str()).unwrap_or(&empty);
-        let (passed, kept): (Vec<_>, Vec<_>) = open
+        for list in by_contig.values_mut() {
+            list.sort_by_key(|at| spans[*at].start);
+        }
+        Tracker {
+            spans,
+            width,
+            endpoints,
+            by_contig,
+            closed: Vec::new(),
+            open: Vec::new(),
+            contig: None,
+            cursor: 0,
+        }
+    }
+
+    pub fn push(&mut self, locus: &Locus, counted: bool) {
+        let spans = self.spans;
+        if self.contig.as_deref() != Some(locus.contig.as_str()) {
+            self.closed.append(&mut self.open);
+            self.contig = Some(locus.contig.clone());
+            self.cursor = 0;
+        }
+        let (passed, kept): (Vec<_>, Vec<_>) = self
+            .open
             .drain(..)
             .partition(|(at, _)| spans[*at].end < locus.position);
-        closed.extend(passed);
-        open = kept;
-        while cursor < list.len() && spans[list[cursor]].start <= locus.position {
-            if spans[list[cursor]].end >= locus.position {
-                open.push((list[cursor], Stats::new(width, endpoints)));
+        self.closed.extend(passed);
+        self.open = kept;
+        if let Some(list) = self.by_contig.get(locus.contig.as_str()) {
+            while self.cursor < list.len() && spans[list[self.cursor]].start <= locus.position {
+                if spans[list[self.cursor]].end >= locus.position {
+                    self.open
+                        .push((list[self.cursor], Stats::new(self.width, self.endpoints)));
+                }
+                self.cursor += 1;
             }
-            cursor += 1;
         }
-        for (at, stats) in &mut open {
-            if spans[*at].counts(locus.position) {
-                stats.update(&locus.depths, endpoints);
+        // A locus `apply` skips (a reference N) still opens and closes spans, as the traversal
+        // visits it, but counts toward none.
+        for (at, stats) in &mut self.open {
+            if counted && spans[*at].counts(locus.position) {
+                stats.update(&locus.depths, self.endpoints);
             }
         }
     }
-    closed.append(&mut open);
-    closed
+
+    pub fn finish(mut self) -> Vec<(usize, Stats)> {
+        self.closed.append(&mut self.open);
+        self.closed
+    }
 }
 
 /// `RefSeqCodec.decode` over a whole file: the genes in file order, one-based and closed, with
