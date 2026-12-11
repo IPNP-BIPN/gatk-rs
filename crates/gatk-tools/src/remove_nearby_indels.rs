@@ -96,6 +96,24 @@ pub fn is_indel(variant: &VariantContext) -> bool {
     variant_type(variant) == VariantType::Indel
 }
 
+/// `isSymbolicOrSV()`: the type is `SYMBOLIC`, or it is `INDEL` and some alternate is more than
+/// `MAX_ALLELE_SIZE_FOR_NON_SV` (150) bases longer than the reference (`isStructuralIndel`).
+///
+/// A symbolic alternate beside a base one is `MIXED`, so neither; a deletion never counts.
+pub fn is_symbolic_or_sv(variant: &VariantContext) -> bool {
+    match variant_type(variant) {
+        VariantType::Symbolic => true,
+        VariantType::Indel => {
+            let reference = variant.reference().len() as i64;
+            variant
+                .alternate_alleles()
+                .iter()
+                .any(|allele| allele.len() as i64 - reference > 150)
+        }
+        _ => false,
+    }
+}
+
 /// What the buffer needs of a record: where it is and whether it is an indel. The records
 /// themselves stay with the caller, which [`IndelSpacing`] names by their index in the traversal.
 #[derive(Debug, Clone)]
@@ -223,6 +241,32 @@ mod tests {
             alleles.push(Allele::create(alternate.as_bytes(), false).expect("an alternate"));
         }
         VariantContext::new(contig, start, alleles)
+    }
+
+    #[test]
+    fn symbolic_or_sv_follows_the_record_type() {
+        let long = |n: usize| format!("A{}", "C".repeat(n));
+        assert!(is_symbolic_or_sv(&variant("chr1", 1, "A", &["<DEL>"])));
+        assert!(
+            !is_symbolic_or_sv(&variant("chr1", 1, "A", &["C", "<NON_REF>"])),
+            "MIXED"
+        );
+        assert!(is_symbolic_or_sv(&variant("chr1", 1, "A", &[&long(151)])));
+        assert!(!is_symbolic_or_sv(&variant("chr1", 1, "A", &[&long(150)])));
+        assert!(
+            !is_symbolic_or_sv(&variant("chr1", 1, &long(300), &["A"])),
+            "a deletion"
+        );
+        assert!(is_symbolic_or_sv(&variant(
+            "chr1",
+            1,
+            "A",
+            &["AC", &long(160)]
+        )));
+        assert!(
+            !is_symbolic_or_sv(&variant("chr1", 1, "A", &["C", &long(160)])),
+            "MIXED"
+        );
     }
 
     #[test]
