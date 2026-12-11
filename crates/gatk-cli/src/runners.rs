@@ -2010,21 +2010,25 @@ fn bad_input(message: String) -> Thrown {
 
 /// Whether a BAM's header says `SO:coordinate`, which is what a `.bai` needs.
 pub(crate) fn is_coordinate_sorted(bam: &[u8]) -> bool {
-    gatk_engine::bgzf::decompress_all(bam)
-        .ok()
-        .map(|bytes| {
-            // The header text starts at byte 8, after the magic and its length.
-            let length = bytes
-                .get(4..8)
-                .map(|four| i32::from_le_bytes(four.try_into().unwrap_or_default()) as usize)
-                .unwrap_or(0);
-            String::from_utf8_lossy(bytes.get(8..8 + length).unwrap_or_default()).into_owned()
-        })
-        .is_some_and(|text| {
-            text.lines()
-                .find(|line| line.starts_with("@HD"))
-                .is_some_and(|line| line.contains("SO:coordinate"))
-        })
+    use std::io::Read;
+    // Only the header text is inflated, not the records after it.
+    let mut reader = gatk_engine::bgzf::Reader::new(bam);
+    let mut lead = [0u8; 8];
+    if reader.read_exact(&mut lead).is_err() {
+        return false;
+    }
+    // The header text starts at byte 8, after the magic and its length.
+    let Ok(length) = u64::try_from(i32::from_le_bytes([lead[4], lead[5], lead[6], lead[7]])) else {
+        return false;
+    };
+    let mut text = Vec::new();
+    if (&mut reader).take(length).read_to_end(&mut text).is_err() || text.len() as u64 != length {
+        return false;
+    }
+    String::from_utf8_lossy(&text)
+        .lines()
+        .find(|line| line.starts_with("@HD"))
+        .is_some_and(|line| line.contains("SO:coordinate"))
 }
 
 /// Every record's virtual offset in a BAM, plus the offset after the last one and the file's size.
