@@ -311,22 +311,6 @@ fn refusals(root: &std::path::Path) {
             ]),
         ),
         (
-            "consolidate-batches",
-            to(&[
-                "--genomicsdb-workspace-path",
-                "ws-consolidate",
-                "-V",
-                "a.g.vcf",
-                "-V",
-                "b.g.vcf",
-                "-L",
-                "chr1",
-                "--consolidate",
-                "--batch-size",
-                "1",
-            ]),
-        ),
-        (
             "undeclared-field",
             to(&[
                 "--genomicsdb-workspace-path",

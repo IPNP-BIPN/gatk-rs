@@ -40,7 +40,7 @@ There are 107 construction sites over 20 files, and about 45 more reasons reach 
 | unmeasured hash order | HashMap order in PathSeqBuildReferenceTaxonomy; HashSet layout in ModelSegments |
 | JVM error text | IOException, native-loader and Spark task-failure messages are not reproduced |
 | remote storage | `gs://`, HDFS, remote GenomicsDB workspaces |
-| GenomicsDBImport | 20 options, among them `--bypass-feature-reader`, `--consolidate` over several batches, `--merge-contigs-into-num-partitions` |
+| GenomicsDBImport | 19 options, among them `--bypass-feature-reader`, `--merge-contigs-into-num-partitions`, and `--consolidate` over an update |
 | Python-backed tools | a missing Python package, `--python-script`, gcnvkernel's host-compiled C |
 
 `grep -rn PORT_LIMITATION crates/` lists every site with its message.
