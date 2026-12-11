@@ -7245,6 +7245,86 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
 ///
 /// The family half is a second algorithm (`FamilyLikelihoods`) that this port does not carry, so a
 /// command line with a `--pedigree` is refused rather than answered without it.
+/// The POS of every record line of a VCF's text, or `None` (keep every supporting record) when
+/// one does not parse: the decoder, not this, decides what a malformed line means.
+/// A driving record's (contig, start): `featureContext.getValues` asks a supporting callset at the
+/// driving record's own locus, contig included, and keeps the same start.
+type SupportingLocus = (String, i32);
+
+fn driving_starts(text: &str) -> Option<std::collections::HashSet<SupportingLocus>> {
+    text.lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| {
+            let mut columns = line.split('\t');
+            let contig = columns.next()?;
+            Some((contig.to_string(), columns.next()?.parse::<i32>().ok()?))
+        })
+        .collect()
+}
+
+fn wanted_start(
+    wanted: Option<&std::collections::HashSet<SupportingLocus>>,
+    record: &htsjdk_vcf::variant::VariantContext,
+) -> bool {
+    wanted.is_none_or(|wanted| wanted.contains(&(record.contig.clone(), record.start as i32)))
+}
+
+/// A supporting callset's header lines and its records at the wanted starts, read a line at a
+/// time. `None` on anything but a clean read, so the caller reads the file whole and refuses it
+/// exactly as before.
+fn streamed_supporting(
+    path: &str,
+    wanted: Option<&std::collections::HashSet<SupportingLocus>>,
+) -> Option<(
+    Vec<htsjdk_vcf::header::HeaderLine>,
+    Vec<(String, gatk_tools::calculate_genotype_posteriors::Record)>,
+)> {
+    let mut file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let first = std::io::BufRead::fill_buf(&mut file).ok()?;
+    let mut reader = if gatk_tools::read_walker_refusal::is_block_compressed(first) {
+        crate::vcf_stream::LineReader::new(
+            Box::new(std::io::BufReader::new(htsjdk_bgzf::read::BgzfReader::new(
+                file,
+            ))),
+            true,
+        )
+    } else {
+        crate::vcf_stream::LineReader::new(Box::new(file), false)
+    };
+    let (header, lines) = reader.read_header().ok()?;
+    let head = htsjdk_vcf::reader::read_vcf(&header).ok()?;
+    let mut records = Vec::new();
+    for record in
+        crate::vcf_stream::Records::new(crate::vcf_stream::Body::Stream(reader), &head, lines)
+    {
+        let record = record.ok()?;
+        if wanted_start(wanted, &record) {
+            records.push((
+                record.contig.clone(),
+                gatk_tools::calculate_genotype_posteriors::record_from_vc(&record),
+            ));
+        }
+    }
+    Some((head.header.lines, records))
+}
+
+/// A supporting callset's dictionary: its `##contig` lines, else its index's.
+fn push_supporting_dictionary(
+    dictionaries: &mut Vec<Vec<htsjdk_bam::header::SequenceRecord>>,
+    lines: &[htsjdk_vcf::header::HeaderLine],
+    path: &str,
+) {
+    let own: Vec<_> = gatk_tools::multi_variant::dictionary_of(lines)
+        .iter()
+        .map(|contig| htsjdk_bam::header::SequenceRecord::new(&contig.name, contig.length as i32))
+        .collect();
+    if !own.is_empty() {
+        dictionaries.push(own);
+    } else if let Some(index) = index_dictionary(path) {
+        dictionaries.push(index.sequences);
+    }
+}
+
 pub fn calculate_genotype_posteriors(parser: &Parser) -> Outcome {
     use gatk_tools::calculate_genotype_posteriors as posteriors;
 
@@ -7259,9 +7339,21 @@ pub fn calculate_genotype_posteriors(parser: &Parser) -> Outcome {
     })?;
     // Every supporting callset, read whole: `featureContext.getValues` asks each of them for the
     // records at the driving record's locus, and only those with the SAME START are used.
-    let mut supporting: Vec<posteriors::Record> = Vec::new();
+    let mut supporting: Vec<(String, posteriors::Record)> = Vec::new();
     let mut supporting_dictionaries: Vec<Vec<htsjdk_bam::header::SequenceRecord>> = Vec::new();
+    // Only a supporting record at a driving record's start is ever used, so only those are kept:
+    // a whole chr20 of gnomAD held decoded was 9 GiB.
+    let wanted = driving_starts(&text);
     for path in arguments(parser, "supporting-callsets") {
+        if let Some((lines, records)) = (!crate::bcf::is_bcf(&path))
+            .then(|| streamed_supporting(&path, wanted.as_ref()))
+            .flatten()
+        {
+            push_supporting_dictionary(&mut supporting_dictionaries, &lines, &path);
+            supporting.extend(records);
+            continue;
+        }
+        // The whole file, as before: the path every refusal takes, with its own message.
         let bytes = std::fs::read(&path).map_err(|_| {
             Thrown::user(
                 index_feature_file::Refusal::CouldNotReadInputFile { path: path.clone() }.message(),
@@ -7282,26 +7374,28 @@ pub fn calculate_genotype_posteriors(parser: &Parser) -> Outcome {
             exception: "htsjdk.tribble.TribbleException",
             message: Some(failure.error.message()),
         })?;
-        supporting_dictionaries.push(
-            gatk_tools::multi_variant::dictionary_of(&support.header.lines)
-                .iter()
-                .map(|contig| {
-                    htsjdk_bam::header::SequenceRecord::new(&contig.name, contig.length as i32)
-                })
-                .collect::<Vec<_>>(),
-        );
-        if supporting_dictionaries.last().is_some_and(Vec::is_empty) {
-            supporting_dictionaries.pop();
-            if let Some(index) = index_dictionary(&path) {
-                supporting_dictionaries.push(index.sequences);
-            }
-        }
+        push_supporting_dictionary(&mut supporting_dictionaries, &support.header.lines, &path);
         supporting.extend(
             support
                 .records
                 .iter()
-                .map(gatk_tools::calculate_genotype_posteriors::record_from_vc),
+                .filter(|record| wanted_start(wanted.as_ref(), record))
+                .map(|record| {
+                    (
+                        record.contig.clone(),
+                        gatk_tools::calculate_genotype_posteriors::record_from_vc(record),
+                    )
+                }),
         );
+    }
+    // The supporting records at each (contig, start), in the order the callsets were read.
+    let mut supporting_at: std::collections::HashMap<SupportingLocus, Vec<posteriors::Record>> =
+        std::collections::HashMap::new();
+    for (contig, record) in supporting {
+        supporting_at
+            .entry((contig, record.start))
+            .or_default()
+            .push(record);
     }
 
     // `validateSequenceDictionaries` over the supporting callsets, which are features too: each
@@ -7462,11 +7556,10 @@ pub fn calculate_genotype_posteriors(parser: &Parser) -> Outcome {
         }
 
         let record = gatk_tools::calculate_genotype_posteriors::record_from_vc(&vc);
-        let matching: Vec<posteriors::Record> = supporting
-            .iter()
-            .filter(|resource| resource.start == record.start)
+        let matching: Vec<posteriors::Record> = supporting_at
+            .get(&(vc.contig.clone(), record.start))
             .cloned()
-            .collect();
+            .unwrap_or_default();
         let answer = posteriors::calculate_posterior_probs(
             &record,
             &matching,
