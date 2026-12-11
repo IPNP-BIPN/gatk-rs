@@ -79,6 +79,8 @@ impl MultiSample {
 #[derive(Debug, Clone, Default)]
 pub struct StringHistogram {
     bins: Vec<(String, f64)>,
+    /// Where each key's bin is, so an increment is a lookup rather than a scan of every bin.
+    index: std::collections::HashMap<String, usize>,
 }
 
 impl StringHistogram {
@@ -91,9 +93,12 @@ impl StringHistogram {
     }
 
     pub fn increment_by(&mut self, key: &str, amount: f64) {
-        match self.bins.iter_mut().find(|(bin, _)| bin == key) {
-            Some((_, value)) => *value += amount,
-            None => self.bins.push((key.to_string(), amount)),
+        match self.index.get(key) {
+            Some(&at) => self.bins[at].1 += amount,
+            None => {
+                self.index.insert(key.to_string(), self.bins.len());
+                self.bins.push((key.to_string(), amount));
+            }
         }
     }
 
