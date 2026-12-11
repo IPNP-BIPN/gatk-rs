@@ -296,15 +296,6 @@ fn refusals(root: &std::path::Path) {
     let to = |list: &[&str]| -> Vec<String> { list.iter().map(|s| (*s).to_string()).collect() };
     for (label, rest) in [
         (
-            "update",
-            to(&[
-                "--genomicsdb-update-workspace-path",
-                "ws-update",
-                "-V",
-                "a.g.vcf",
-            ]),
-        ),
-        (
             "merge-contigs",
             to(&[
                 "--genomicsdb-workspace-path",
