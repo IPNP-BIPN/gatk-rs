@@ -1832,6 +1832,34 @@ way, with nothing written before it.
 **Result.** macOS native, chr20: 19.19 GiB to 0.10 GiB peak RSS, report identical (md5
 `5434284f...`). CPU 35 s against GATK's 20 s: decoding, the engine's (W12), not this change's.
 
+## Scale M. `CompareDuplicatesSpark` held both BAMs, and every read twice more in its groups
+
+**Ratio.** Nightly scale run (x86-64, 4 cores, chr20 NA12878 against `MarkDuplicatesSpark`'s BAM):
+GATK 4.2 GB peak RSS and 131 s, the port OOM-killed at 14.6 GB. Natively on macOS arm64: 48.4 GB.
+
+**Where the memory goes.** Both traversals were collected, every read was cloned again into a
+`BTreeMap` of groups, and `getDupes` cloned and sorted each group once more. Each read also looked
+its contig up by name across the whole dictionary.
+
+**The optimisation.** One 48-byte summary per read: its key and start, the fields
+`ReadCoordinateComparator` reads, an offset into a name arena, and an MD5 of the read after
+`removeNonReadGroupAttributes`, for a duplicate only. The summaries are sorted by key, then start,
+stably, and the two lists are merged. A group is sorted by `compare_read_coordinate` over skeleton
+records rebuilt from its summaries. For `-O/-O2`, the two BAMs are read again, and only the reads of
+the differing groups go to the external sort. The contig translation is one table per BAM.
+
+**Why it cannot move a byte.** The same groups, in the same order, are compared with the same
+comparator, and a group's reads keep their traversal order. Two duplicates count as the same read
+when their MD5s match, where the reference compares every field (`shortcut:` comment in the code).
+The refusals come in the same order: the first traversal, the second, the count, the libraries,
+then the read groups at stages 4 and 5, then a key the second BAM lacks.
+
+**Result.** macOS arm64, chr20, `RAYON_NUM_THREADS=4`, `-I2` GATK's own `md.bam`: 72.5 s wall /
+75.0 s CPU / 48.7 GB to 35.1 s / 40.8 s / 3.55 GB (GATK 4.7.0.0 natively: 54.0 s / 258.5 s /
+28.9 GB). The summary is identical to main's, and its counts are identical to GATK's. With
+`-O/-O2`: 78.9 s / 83.5 s / 46.7 GB to 44.5 s / 56.8 s / 3.73 GB, the BAMs, BAIs and SBIs
+identical to main's, and the records and headers identical to GATK's.
+
 ## Not targets yet
 
 Superseded by entry 6 for these two, kept for the record. `HaplotypeBasedVariantRecaller` (1.30

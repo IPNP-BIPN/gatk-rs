@@ -4349,9 +4349,26 @@ const MATCH_TYPES: [(MatchType, &str); 5] = [
     ),
 ];
 
+/// For each contig of a BAM's own dictionary, its index in the first BAM's, found by name.
+fn contig_map(own: &SamHeader, first: &SamHeader) -> Vec<i32> {
+    let mut by_name: std::collections::HashMap<&str, i32> = Default::default();
+    for (index, contig) in first.sequences.iter().enumerate() {
+        by_name.entry(contig.name.as_str()).or_insert(index as i32);
+    }
+    own.sequences
+        .iter()
+        .map(|contig| {
+            by_name
+                .get(contig.name.as_str())
+                .copied()
+                .unwrap_or(gatk_engine::read::NO_ALIGNMENT_REFERENCE_INDEX)
+        })
+        .collect()
+}
+
 /// `removeNonReadGroupAttributes`, then the read as the first BAM's header sees it: the tool
-/// looks a read's contig up there by name, whichever BAM the read came from.
-fn compared_read(mut record: BamRecord, own: &SamHeader, first: &SamHeader) -> BamRecord {
+/// looks a read's contig up there by name, whichever BAM the read came from ([`contig_map`]).
+fn compared_read(mut record: BamRecord, contigs: &[i32]) -> BamRecord {
     let group = htsjdk_bam::tag::Tag::new(b"RG");
     let kept = record.tags.get(group).cloned();
     record.tags = htsjdk_bam::tag::Tags::new();
@@ -4361,11 +4378,8 @@ fn compared_read(mut record: BamRecord, own: &SamHeader, first: &SamHeader) -> B
     let reindexed = |index: i32| {
         usize::try_from(index)
             .ok()
-            .and_then(|index| own.sequences.get(index))
-            .and_then(|contig| first.sequences.iter().position(|s| s.name == contig.name))
-            .map_or(gatk_engine::read::NO_ALIGNMENT_REFERENCE_INDEX, |index| {
-                index as i32
-            })
+            .and_then(|index| contigs.get(index).copied())
+            .unwrap_or(gatk_engine::read::NO_ALIGNMENT_REFERENCE_INDEX)
     };
     record.reference_index = reindexed(record.reference_index);
     record.mate_reference_index = reindexed(record.mate_reference_index);
@@ -4390,93 +4404,189 @@ fn fragment_key(start: i32, reverse: bool, reference_index: i32, library: u8) ->
         | i64::from(reverse)
 }
 
+/// One read of a compared BAM, as much of it as `getDupes` looks at: its group, the fields
+/// `ReadCoordinateComparator` orders a group by, its name, and for a duplicate a digest of the
+/// whole read. The reads themselves are not kept: on chr20 they did not fit in 14.6 GB.
+struct Compared {
+    /// Where the name starts in [`ComparedBam::names`].
+    name: u64,
+    key: i64,
+    start: i32,
+    reference_index: i32,
+    alignment_start: i32,
+    mate_reference_index: i32,
+    mate_alignment_start: i32,
+    inferred_insert_size: i32,
+    /// Index into [`ComparedBam::digests`], or `u32::MAX` for a read that is not a duplicate.
+    digest: u32,
+    flags: u16,
+    mapping_quality: u8,
+    /// A BAM read name is at most 254 bytes.
+    name_length: u8,
+}
+
+/// One BAM's reads as [`Compared`], sorted by group: the key, then the start, a group's reads in
+/// the order the traversal gave them, which is the order `cogroup` hands them to `getDupes`.
+#[derive(Default)]
+struct ComparedBam {
+    reads: Vec<Compared>,
+    names: Vec<u8>,
+    digests: Vec<[u8; 16]>,
+    /// Every read the traversal gave, and how many of them are duplicates.
+    count: usize,
+    duplicates: usize,
+    /// The first read whose group the first header cannot answer for: its name and its `RG`.
+    refusal: Option<(String, Option<String>)>,
+}
+
+impl ComparedBam {
+    fn name(&self, read: &Compared) -> &[u8] {
+        &self.names[read.name as usize..][..usize::from(read.name_length)]
+    }
+
+    /// The read as `ReadCoordinateComparator` sees it: every field it reads, and nothing else.
+    fn skeleton(&self, read: &Compared) -> BamRecord {
+        BamRecord {
+            read_name: String::from_utf8_lossy(self.name(read)).into_owned(),
+            flags: read.flags,
+            reference_index: read.reference_index,
+            alignment_start: read.alignment_start,
+            mapping_quality: read.mapping_quality,
+            mate_reference_index: read.mate_reference_index,
+            mate_alignment_start: read.mate_alignment_start,
+            inferred_insert_size: read.inferred_insert_size,
+            ..BamRecord::default()
+        }
+    }
+
+    /// `cogroup`'s groups, in key order.
+    fn groups(&self) -> impl Iterator<Item = &[Compared]> {
+        self.reads
+            .chunk_by(|one, other| (one.key, one.start) == (other.key, other.start))
+    }
+}
+
 /// The reads of one BAM by the MarkDuplicates key, then by start: `splitByStart` under `cogroup`.
 ///
-/// A read whose group the first header cannot answer for fails `mapToPair`, inside `stage`.
-fn duplicate_groups(
-    records: &[BamRecord],
+/// A read whose group the first header cannot answer for fails `mapToPair` later, once the counts
+/// are printed: the first such read is kept, and every read is still counted.
+fn compared_bam(
+    reads: impl Iterator<Item = Result<BamRecord, gatk_engine::reads::ReadsError>>,
+    contigs: &[i32],
     header: &SamHeader,
     libraries: &[String],
-    stage: u32,
-) -> Result<std::collections::BTreeMap<(i64, i32), Vec<BamRecord>>, Thrown> {
-    let mut groups: std::collections::BTreeMap<(i64, i32), Vec<BamRecord>> = Default::default();
-    for record in records {
-        let name = &record.read_name;
-        let group = read_group_of(record);
+) -> Result<ComparedBam, gatk_engine::reads::ReadsError> {
+    use md5::Digest;
+    let mut bam = ComparedBam::default();
+    let mut encoded = Vec::new();
+    for record in reads {
+        let record = compared_read(record?, contigs);
+        let duplicate = gatk_engine::read::is_duplicate(&record);
+        bam.count += 1;
+        bam.duplicates += usize::from(duplicate);
+        if bam.refusal.is_some() {
+            continue;
+        }
+        let group = read_group_of(&record);
         let known = group.and_then(|id| header.read_groups.iter().find(|rg| rg.id == id));
         let Some(known) = known else {
-            eprintln!("ERROR Executor - Exception in task 0.0 in stage {stage}.0 (TID {stage})");
-            return Err(Thrown::non_user(
-                "org.apache.spark.SparkException",
-                match group {
-                    None => format!(
-                        "SAM/BAM/CRAM file (unknown) is malformed: Read {name} is missing the read \
-                         group (RG) tag, which is required by the GATK.  Please use \
-                         http://gatkforums.broadinstitute.org/discussion/59/\
-                         companion-utilities-replacereadgroups to fix this problem"
-                    ),
-                    Some(id) => format!(
-                        "SAM/BAM/CRAM file (unknown) is malformed: Read {name} contains an (RG) \
-                         tag with the group {id} which is not found in the file header."
-                    ),
-                },
-            ));
+            bam.refusal = Some((record.read_name.clone(), group.map(str::to_string)));
+            continue;
         };
         let library = known.attributes.get("LB").unwrap_or(UNKNOWN_LIBRARY);
         let index = libraries.iter().position(|l| l == library).unwrap_or(0);
-        let start = stranded_unclipped_start(record);
-        let reference = if gatk_engine::read::is_unmapped(record) {
+        let start = stranded_unclipped_start(&record);
+        let reference = if gatk_engine::read::is_unmapped(&record) {
             gatk_engine::read::NO_ALIGNMENT_REFERENCE_INDEX
         } else {
             record.reference_index
         };
         let key = fragment_key(
             start,
-            gatk_engine::read::is_reverse_strand(record),
+            gatk_engine::read::is_reverse_strand(&record),
             reference,
             index as u8,
         );
-        groups.entry((key, start)).or_default().push(record.clone());
+        // shortcut: two duplicates are the same read when their MD5s are, where the reference
+        // compares every field; a collision would need two different reads at one key.
+        let digest = if duplicate {
+            encoded.clear();
+            record
+                .encode_into(&mut encoded)
+                .map_err(|error| gatk_engine::reads::ReadsError::Malformed(format!("{error:?}")))?;
+            bam.digests.push(md5::Md5::digest(&encoded).into());
+            (bam.digests.len() - 1) as u32
+        } else {
+            u32::MAX
+        };
+        bam.reads.push(Compared {
+            name: bam.names.len() as u64,
+            key,
+            start,
+            reference_index: record.reference_index,
+            alignment_start: record.alignment_start,
+            mate_reference_index: record.mate_reference_index,
+            mate_alignment_start: record.mate_alignment_start,
+            inferred_insert_size: record.inferred_insert_size,
+            digest,
+            flags: record.flags,
+            mapping_quality: record.mapping_quality,
+            name_length: record.read_name.len() as u8,
+        });
+        bam.names.extend_from_slice(record.read_name.as_bytes());
     }
-    Ok(groups)
+    // Stable, so a group's reads stay in traversal order.
+    bam.reads.sort_by_key(|read| (read.key, read.start));
+    Ok(bam)
 }
 
 /// `CompareDuplicatesSpark.getDupes`.
-fn match_type(first: &[BamRecord], second: &[BamRecord]) -> MatchType {
-    if first.len() != second.len() {
+fn match_type(
+    first: &ComparedBam,
+    one: &[Compared],
+    second: &ComparedBam,
+    other: &[Compared],
+) -> MatchType {
+    if one.len() != other.len() {
         return MatchType::SizeUnequal;
     }
-    let sorted = |reads: &[BamRecord]| {
-        let mut reads = reads.to_vec();
-        reads.sort_by(gatk_engine::read_utils::compare_read_coordinate);
-        reads
+    let sorted = |bam: &ComparedBam, reads: &[Compared]| -> Vec<usize> {
+        let mut order: Vec<usize> = (0..reads.len()).collect();
+        if reads.len() > 1 {
+            let skeletons: Vec<BamRecord> = reads.iter().map(|read| bam.skeleton(read)).collect();
+            order.sort_by(|&a, &b| {
+                gatk_engine::read_utils::compare_read_coordinate(&skeletons[a], &skeletons[b])
+            });
+        }
+        order
     };
-    let (first, second) = (sorted(first), sorted(second));
-    if first
+    let (first_order, second_order) = (sorted(first, one), sorted(second, other));
+    if first_order
         .iter()
-        .zip(&second)
-        .any(|(one, other)| one.read_name != other.read_name)
+        .zip(&second_order)
+        .any(|(&a, &b)| first.name(&one[a]) != second.name(&other[b]))
     {
         return MatchType::ReadMismatch;
     }
     // Sets, so a read marked twice over counts once.
-    let marked = |reads: &[BamRecord]| {
-        let mut dupes: Vec<BamRecord> = Vec::new();
-        for record in reads
+    let marked = |bam: &ComparedBam, reads: &[Compared]| {
+        let mut dupes: Vec<[u8; 16]> = reads
             .iter()
-            .filter(|record| gatk_engine::read::is_duplicate(record))
-        {
-            if !dupes.contains(record) {
-                dupes.push(record.clone());
-            }
-        }
+            .filter(|read| read.digest != u32::MAX)
+            .map(|read| bam.digests[read.digest as usize])
+            .collect();
+        dupes.sort_unstable();
+        dupes.dedup();
         dupes
     };
-    let (first, second) = (marked(&first), marked(&second));
-    if first.len() != second.len() {
+    let (first_dupes, second_dupes) = (marked(first, one), marked(second, other));
+    if first_dupes.len() != second_dupes.len() {
         return MatchType::DiffNumDupes;
     }
-    if first.iter().any(|record| !second.contains(record)) {
+    if first_dupes
+        .iter()
+        .any(|digest| second_dupes.binary_search(digest).is_err())
+    {
         return MatchType::DifferentRepresentativeRead;
     }
     MatchType::Equal
@@ -4510,44 +4620,8 @@ pub fn compare_duplicates_spark(parser: &Parser) -> Outcome {
 
     let filter = read_filter(parser, &filters, &header)?;
     let keep_all: Filter = Box::new(|_| true);
-    let traverse = |source, own: &SamHeader, filter| {
-        gatk_tools::read_walker::traverse(source, &intervals, filter)
-            .map(|records| {
-                records
-                    .into_iter()
-                    .map(|record| compared_read(record, own, &header))
-                    .collect::<Vec<_>>()
-            })
-            .map_err(|error| Thrown::user(format!("{error:?}")))
-    };
-    let first = traverse(&source, &header, &filter)?;
-    let second = traverse(&second_source, &second_header, &keep_all)?;
-    if first.len() != second.len() {
-        return Err(Thrown::user(format!(
-            "input bams have different numbers of mapped reads: {},{}",
-            first.len(),
-            second.len()
-        )));
-    }
-    gatk_tools::tool_stdout::println(&format!(
-        "processing bams with {} mapped reads",
-        first.len()
-    ));
-    let duplicates = |reads: &[BamRecord]| {
-        reads
-            .iter()
-            .filter(|r| gatk_engine::read::is_duplicate(r))
-            .count()
-    };
-    let (first_dupes, second_dupes) = (duplicates(&first), duplicates(&second));
-    if first_dupes != second_dupes {
-        gatk_tools::tool_stdout::println(&format!(
-            "BAMs have different number of total duplicates: {first_dupes},{second_dupes}"
-        ));
-    }
-    gatk_tools::tool_stdout::println(&format!("first and second: {first_dupes},{second_dupes}"));
 
-    // `constructLibraryIndex`.
+    // `constructLibraryIndex`; refused further down, where the reference gets to it.
     let mut libraries: Vec<String> = Vec::new();
     for group in &header.read_groups {
         let library = group.attributes.get("LB").unwrap_or(UNKNOWN_LIBRARY);
@@ -4555,6 +4629,36 @@ pub fn compare_duplicates_spark(parser: &Parser) -> Outcome {
             libraries.push(library.to_string());
         }
     }
+    let traversal = |error| Thrown::user(format!("{error:?}"));
+    let compared = |source, filter: &Filter, own: &SamHeader| {
+        let contigs = contig_map(own, &header);
+        let reads =
+            gatk_tools::read_walker::traverse_iter(source, &intervals, false, |r: &BamRecord| {
+                filter(r)
+            })
+            .map_err(traversal)?;
+        compared_bam(reads, &contigs, &header, &libraries).map_err(traversal)
+    };
+    let first = compared(&source, &filter, &header)?;
+    let second = compared(&second_source, &keep_all, &second_header)?;
+    if first.count != second.count {
+        return Err(Thrown::user(format!(
+            "input bams have different numbers of mapped reads: {},{}",
+            first.count, second.count
+        )));
+    }
+    gatk_tools::tool_stdout::println(&format!(
+        "processing bams with {} mapped reads",
+        first.count
+    ));
+    let (first_dupes, second_dupes) = (first.duplicates, second.duplicates);
+    if first_dupes != second_dupes {
+        gatk_tools::tool_stdout::println(&format!(
+            "BAMs have different number of total duplicates: {first_dupes},{second_dupes}"
+        ));
+    }
+    gatk_tools::tool_stdout::println(&format!("first and second: {first_dupes},{second_dupes}"));
+
     if libraries.len() > 255 {
         return Err(Thrown::non_user(
             "org.broadinstitute.hellbender.exceptions.GATKException",
@@ -4566,21 +4670,61 @@ pub fn compare_duplicates_spark(parser: &Parser) -> Outcome {
             ),
         ));
     }
-    let first_groups = duplicate_groups(&first, &header, &libraries, 4)?;
-    let second_groups = duplicate_groups(&second, &header, &libraries, 5)?;
+    for (bam, stage) in [(&first, 4), (&second, 5)] {
+        let Some((name, group)) = &bam.refusal else {
+            continue;
+        };
+        eprintln!("ERROR Executor - Exception in task 0.0 in stage {stage}.0 (TID {stage})");
+        return Err(Thrown::non_user(
+            "org.apache.spark.SparkException",
+            match group {
+                None => format!(
+                    "SAM/BAM/CRAM file (unknown) is malformed: Read {name} is missing the read \
+                     group (RG) tag, which is required by the GATK.  Please use \
+                     http://gatkforums.broadinstitute.org/discussion/59/\
+                     companion-utilities-replacereadgroups to fix this problem"
+                ),
+                Some(id) => format!(
+                    "SAM/BAM/CRAM file (unknown) is malformed: Read {name} contains an (RG) \
+                     tag with the group {id} which is not found in the file header."
+                ),
+            },
+        ));
+    }
 
-    // A key the second BAM lacks hands `getDupes` a null, the first thing the cogroup's own stage
-    // does with it. With no `--num-reducers` there is one partition, and otherwise `HashPartitioner`
-    // says which task fails first: `Objects.hash` of the long key.
+    // The cogroup, as a merge of the two key-ordered group lists. A key the second BAM lacks hands
+    // `getDupes` a null, the first thing the cogroup's own stage does with it. With no
+    // `--num-reducers` there is one partition, and otherwise `HashPartitioner` says which task
+    // fails first: `Objects.hash` of the long key.
     let reducers = number_or(parser, "num-reducers", 0).max(1);
-    let lost = first_groups
-        .keys()
-        .filter(|key| !second_groups.contains_key(*key))
-        .map(|(key, _)| {
-            let hash = 31i32.wrapping_add((*key ^ ((*key as u64) >> 32) as i64) as i32);
-            i64::from(hash).rem_euclid(reducers as i64)
-        })
-        .min();
+    let mut counts = [0usize; MATCH_TYPES.len()];
+    let mut differing: Vec<(&[Compared], &[Compared])> = Vec::new();
+    let mut lost: Option<i64> = None;
+    let mut others = second.groups().peekable();
+    for one in first.groups() {
+        let at = (one[0].key, one[0].start);
+        while others
+            .peek()
+            .is_some_and(|other| (other[0].key, other[0].start) < at)
+        {
+            others.next();
+        }
+        match others.peek() {
+            Some(other) if (other[0].key, other[0].start) == at => {
+                let kind = match_type(&first, one, &second, other);
+                counts[kind as usize] += 1;
+                if kind != MatchType::Equal {
+                    differing.push((one, other));
+                }
+            }
+            _ => {
+                let key = at.0;
+                let hash = 31i32.wrapping_add((key ^ ((key as u64) >> 32) as i64) as i32);
+                let task = i64::from(hash).rem_euclid(reducers as i64);
+                lost = Some(lost.map_or(task, |known| known.min(task)));
+            }
+        }
+    }
     if let Some(task) = lost {
         eprintln!(
             "ERROR Executor - Exception in task {task}.0 in stage 6.0 (TID {})",
@@ -4592,35 +4736,42 @@ pub fn compare_duplicates_spark(parser: &Parser) -> Outcome {
             message: None,
         });
     }
-    let tagged: Vec<(MatchType, &[BamRecord], &[BamRecord])> = first_groups
-        .iter()
-        .map(|(key, one)| {
-            let other = second_groups[key].as_slice();
-            (match_type(one, other), one.as_slice(), other)
-        })
-        .collect();
 
     if let (Some(output), Some(output2)) = (&output, &output2) {
-        let mut names = std::collections::HashSet::new();
-        for (_, one, other) in tagged.iter().filter(|(kind, ..)| *kind != MatchType::Equal) {
-            names.extend(one.iter().chain(*other).map(|r| r.read_name.as_str()));
+        let mut names: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
+        for (one, other) in &differing {
+            names.extend(one.iter().map(|read| first.name(read)));
+            names.extend(other.iter().map(|read| second.name(read)));
         }
         // `setAttribute("in", ...)` lands on the `@HD` the reads were read under, behind `SO`.
         let (mut written, sort_order) = disq_header(&header);
         written.attributes.set("in", "original read file source");
-        for (reads, path) in [(&first, output), (&second, output2)] {
-            let kept: Vec<BamRecord> = reads
-                .iter()
-                .filter(|record| names.contains(record.read_name.as_str()))
-                .cloned()
-                .collect();
-            let records = kept.into_iter().map(Ok);
-            let parts = sorted_partitions(parser, sort_order.as_deref(), records, path)?;
+        // The differing reads are few: each BAM is read again for them alone.
+        for ((source, filter, own), path) in [
+            ((&source, &filter, &header), output),
+            ((&second_source, &keep_all, &second_header), output2),
+        ] {
+            let contigs = contig_map(own, &header);
+            let kept = gatk_tools::read_walker::traverse_iter(
+                source,
+                &intervals,
+                false,
+                |r: &BamRecord| filter(r),
+            )
+            .map_err(traversal)?
+            .filter_map(|read| match read {
+                Ok(read) if !names.contains(read.read_name.as_bytes()) => None,
+                read => Some(
+                    read.map(|read| compared_read(read, &contigs))
+                        .map_err(traversal),
+                ),
+            });
+            let parts = sorted_partitions(parser, sort_order.as_deref(), kept, path)?;
             write_spark_partitions(parser, &written, sort_order.as_deref(), parts, path)?;
         }
     }
 
-    let count = |kind: MatchType| tagged.iter().filter(|(found, ..)| *found == kind).count();
+    let count = |kind: MatchType| counts[kind as usize];
     if count(MatchType::SizeUnequal) != 0 {
         return Err(Thrown::user(
             "The number of reads by the MarkDuplicates key were unequal, indicating that the BAMs \
