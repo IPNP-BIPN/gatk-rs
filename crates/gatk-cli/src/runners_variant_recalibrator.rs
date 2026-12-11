@@ -27,29 +27,75 @@ use gatk_tools::variant_recalibrator_model as model;
 use htsjdk_vcf::variant::VariantContext;
 use std::borrow::Cow;
 
-/// What the lookup reads of a training record, none of it depending on the variant looking it
-/// up, computed once with the functions the lookup called: the records themselves are not kept.
-struct Training {
-    contig: String,
-    start: i64,
-    stop: i64,
-    /// `bases(train.reference())` and the alternates' display strings, for `isAlleleInList`.
-    reference: String,
-    alternates: Vec<String>,
-    /// The class `checkVariationClass(evalVC, trainVC)` asks of the variant; `None` for no
-    /// variation, which no variant matches.
-    class: Option<tranches::Mode>,
-    /// `!isFiltered() && getAlleles().size() > 1`.
-    unfiltered_variant: bool,
-    /// No genotype, or polymorphic in its samples: `isValidVariant` when not trusting.
-    untyped_or_polymorphic: bool,
+/// A resource, its tags, and its records at the driving sites.
+struct Resource {
+    set: model::TrainingSet,
+    records: Trains,
 }
 
-impl Training {
-    fn of(record: &VariantContext) -> Training {
+/// A resource's records at the driving sites, sorted by contig and start, file order kept within
+/// a start; one allocation, where a map of a vector per start cost four records' room for one.
+#[derive(Default)]
+struct Trains {
+    contigs: Vec<String>,
+    records: Vec<(usize, Train)>,
+}
+
+impl Trains {
+    fn push(&mut self, record: &VariantContext) {
+        let contig = match self.contigs.iter().position(|name| *name == record.contig) {
+            Some(index) => index,
+            None => {
+                self.contigs.push(record.contig.clone());
+                self.contigs.len() - 1
+            }
+        };
+        self.records.push((contig, Train::new(record)));
+    }
+
+    fn sorted(mut self) -> Trains {
+        // Stable, so that the records at one start stay in file order.
+        self.records
+            .sort_by_key(|(contig, train)| (*contig, train.start));
+        self.records.shrink_to_fit();
+        self
+    }
+
+    /// `featureContext.getValues(source, start)`: the records overlapping the variant that start
+    /// where it starts, in file order.
+    fn at(&self, contig: &str, start: i64, stop: i64) -> impl Iterator<Item = &Train> {
+        let contig = self.contigs.iter().position(|name| name == contig);
+        let from = self.records.partition_point(|(at, train)| {
+            Some(*at) < contig || (Some(*at) == contig && train.start < start)
+        });
+        self.records[from..]
+            .iter()
+            .take_while(move |(at, train)| Some(*at) == contig && train.start == start)
+            .map(|(_, train)| train)
+            .filter(move |train| train.start <= stop && train.stop >= start)
+    }
+}
+
+/// What `addDatum` reads of a resource record, kept instead of the record: dbSNP and 1000G at a
+/// cohort's sites held as records were most of the SNP run's memory.
+struct Train {
+    start: i64,
+    stop: i64,
+    reference: String,
+    alternates: Box<[String]>,
+    /// The mode `checkVariationClass(evalVC, trainVC)` asks of the evaluated record, from the
+    /// training record's type; `None` for no variation.
+    class: Option<tranches::Mode>,
+    /// Unfiltered, with an alternate.
+    usable: bool,
+    /// No genotypes, or polymorphic in them.
+    polymorphic: bool,
+}
+
+impl Train {
+    fn new(record: &VariantContext) -> Train {
         use gatk_tools::remove_nearby_indels::{variant_type, VariantType};
-        Training {
-            contig: record.contig.clone(),
+        Train {
             start: record.start,
             stop: record.stop,
             reference: bases(record.reference()),
@@ -57,7 +103,8 @@ impl Training {
                 .alternate_alleles()
                 .iter()
                 .map(|allele| allele.display_string())
-                .collect(),
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
             class: match variant_type(record) {
                 VariantType::Snp | VariantType::Mnp => Some(tranches::Mode::Snp),
                 VariantType::Indel | VariantType::Mixed | VariantType::Symbolic => {
@@ -65,56 +112,17 @@ impl Training {
                 }
                 VariantType::NoVariation => None,
             },
-            unfiltered_variant: !record.is_filtered() && record.alleles.len() > 1,
-            untyped_or_polymorphic: record.genotypes.iter().next().is_none()
+            usable: !record.is_filtered() && record.alleles.len() > 1,
+            polymorphic: record.genotypes.iter().next().is_none()
                 || is_polymorphic_in_samples(record),
         }
     }
-}
 
-fn training_entries(records: Vec<VariantContext>) -> Vec<Training> {
-    records.iter().map(Training::of).collect()
-}
-
-/// A resource, its tags, and its records.
-struct Resource {
-    set: model::TrainingSet,
-    records: Vec<Training>,
-    /// The records' indices by contig and start, in file order: every variant looks its resources
-    /// up, and a scan of each resource per variant was most of the run.
-    by_start: std::collections::HashMap<(String, i64), Vec<usize>>,
-}
-
-impl Resource {
-    fn new(set: model::TrainingSet, records: Vec<Training>) -> Resource {
-        let mut by_start: std::collections::HashMap<(String, i64), Vec<usize>> =
-            std::collections::HashMap::new();
-        for (index, record) in records.iter().enumerate() {
-            by_start
-                .entry((record.contig.clone(), record.start))
-                .or_default()
-                .push(index);
-        }
-        Resource {
-            set,
-            records,
-            by_start,
-        }
-    }
-
-    /// `featureContext.getValues(source, start)`: the records overlapping the variant that start
-    /// where it starts, in file order. The same records as a scan of the whole file.
-    fn at<'a>(&'a self, contig: &str, start: i64, stop: i64) -> Vec<&'a Training> {
-        self.by_start
-            .get(&(contig.to_string(), start))
-            .map(|indices| {
-                indices
-                    .iter()
-                    .map(|&index| &self.records[index])
-                    .filter(|record| record.start <= stop && record.stop >= start)
-                    .collect()
-            })
-            .unwrap_or_default()
+    /// `isValidVariant`.
+    fn is_valid_for(&self, eval: &VariantContext, trust: bool) -> bool {
+        self.usable
+            && self.class.is_some_and(|mode| of_mode(eval, mode))
+            && (trust || self.polymorphic)
     }
 }
 
@@ -208,11 +216,6 @@ fn allele_of_mode(
     }
 }
 
-/// `checkVariationClass(evalVC, trainVC)`: the training record's type decides the class asked.
-fn same_class(eval: &VariantContext, train: &Training) -> bool {
-    train.class.is_some_and(|mode| of_mode(eval, mode))
-}
-
 /// `isPolymorphicInSamples`: some called allele is not the reference.
 fn is_polymorphic_in_samples(record: &VariantContext) -> bool {
     let (mut called, mut reference) = (0, 0);
@@ -228,11 +231,6 @@ fn is_polymorphic_in_samples(record: &VariantContext) -> bool {
         }
     }
     record.alleles.len() > 1 && called != reference
-}
-
-/// `isValidVariant`.
-fn is_valid_training_variant(eval: &VariantContext, train: &Training, trust: bool) -> bool {
-    train.unfiltered_variant && same_class(eval, train) && (trust || train.untyped_or_polymorphic)
 }
 
 /// `Allele.getBaseString`, which a reference allele carries without its star.
@@ -382,7 +380,7 @@ fn add_datum(
     // variant starts.
     datum.prior = 2.0;
     for resource in context.resources {
-        for train in resource.at(&site.contig, site.start, site.stop) {
+        for train in resource.records.at(&site.contig, site.start, site.stop) {
             if let Some(alternate) = &alternate {
                 match is_allele_in_list(&reference, alternate, &train.reference, &train.alternates)
                 {
@@ -393,13 +391,13 @@ fn add_datum(
                             "java.lang.IllegalStateException",
                             format!(
                                 "Reference allele mismatch at position {}:{} : ",
-                                train.contig, train.start
+                                site.contig, train.start
                             ),
                         ))
                     }
                 }
             }
-            if is_valid_training_variant(record, train, context.trust_all_polymorphic) {
+            if train.is_valid_for(record, context.trust_all_polymorphic) {
                 datum.is_known = datum.is_known || resource.set.is_known;
                 datum.at_truth_site = datum.at_truth_site || resource.set.is_truth;
                 datum.at_training_site = datum.at_training_site || resource.set.is_training;
@@ -414,13 +412,50 @@ fn add_datum(
     Ok(())
 }
 
+/// Every record's `CHROM` and `POS` in a VCF, read from its lines without decoding them: the sites
+/// of a driving input the traversal will stream. `None` when the file cannot be read that way.
+fn add_streamed_sites(path: &str, sites: &mut Sites) -> Option<()> {
+    let (_, mut reader) = super::open_feature_stream(path).ok()?;
+    reader.read_header().ok()?;
+    let mut line = String::new();
+    while reader.next_line(&mut line).ok()? {
+        if line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.splitn(3, '\t');
+        let contig = fields.next()?;
+        // A POS the codec would refuse refuses the streamed traversal too, which restarts.
+        let Some(start) = fields.next().and_then(|start| start.parse::<i64>().ok()) else {
+            continue;
+        };
+        match sites.get_mut(contig) {
+            Some(starts) => {
+                starts.insert(start);
+            }
+            None => {
+                sites.entry(contig.to_string()).or_default().insert(start);
+            }
+        }
+    }
+    Some(())
+}
+
 /// The input's text read as a VCF, the way the port reads every driving file.
 /// A feature input streamed, keeping its header and the records that start at a driving site.
 ///
 /// A record elsewhere is never queried, so it is never decoded, as with Java's indexed query.
 /// Anything the stream cannot read goes through [`read_feature_vcf`], whose refusal is the
 /// reference's.
-fn read_feature_vcf_at(path: &str, sites: &Sites) -> Result<AtSites, Thrown> {
+///
+/// A resource's INFO is never read (its labels come from its alleles, filters and genotypes, and
+/// its END is already its `stop`), so with `keep_info` false each record drops its attributes once
+/// decoded: dbSNP's at the driving sites were most of the run's memory.
+fn read_feature_vcf_at(
+    path: &str,
+    sites: &Sites,
+    keep_info: bool,
+    keep: &mut dyn FnMut(VariantContext),
+) -> Result<(), Thrown> {
     use std::io::{BufRead, BufReader};
     let filtered = (|| -> Option<String> {
         gatk_tools::feature_codec::codec_for(path)?;
@@ -459,15 +494,30 @@ fn read_feature_vcf_at(path: &str, sites: &Sites) -> Result<AtSites, Thrown> {
         // Bytes that are not UTF-8 return None: `open_feature_input` decides what they mean.
         Some(text)
     })();
-    let file = match filtered {
-        Some(text) => htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
+    let Some(text) = filtered else {
+        read_feature_vcf(path)?.records.into_iter().for_each(keep);
+        return Ok(());
+    };
+    let refused = |text: &str| match htsjdk_vcf::reader::read_vcf(text) {
+        Err(failure) => Thrown {
             failure: Failure::User,
             exception: "htsjdk.tribble.TribbleException",
             message: Some(failure.error.message()),
-        })?,
-        None => read_feature_vcf(path)?,
+        },
+        Ok(_) => Thrown::non_user(PORT_FAILURE, "a record the whole read accepts was refused"),
     };
-    Ok(AtSites::new(file.records))
+    // The records one at a time, as `read_vcf` decodes them; any refusal is the whole read's.
+    let (header, body) = text.split_at(crate::vcf_stream::header_end(&text).unwrap_or(text.len()));
+    let file = htsjdk_vcf::reader::read_vcf(header).map_err(|_| refused(&text))?;
+    let body = crate::vcf_stream::Body::Text(body.lines());
+    for record in crate::vcf_stream::Records::new(body, &file, header.lines().count()) {
+        let mut record = record.map_err(|_| refused(&text))?;
+        if !keep_info {
+            record.attributes = Vec::new();
+        }
+        keep(record);
+    }
+    Ok(())
 }
 
 fn read_feature_vcf(path: &str) -> Result<htsjdk_vcf::reader::VcfFile, Thrown> {
@@ -718,20 +768,24 @@ fn recalibrate(parser: &Parser, stream: bool) -> Outcome {
                 .insert(record.start);
         }
     }
-    let mut resource_files = Vec::new();
-    for (path, attributes) in &resource_values {
-        // Only the records at a driving site, reduced as soon as they are read, so the next
-        // resource is parsed beside slim entries.
-        let file = read_feature_vcf_at(path, &sites)?;
-        resource_files.push((
-            path.clone(),
-            attributes.clone(),
-            training_entries(file.records),
-        ));
+    // A streamed input holds no records yet: its sites come from a first pass over its lines.
+    if readers.is_some() {
+        for input in &driving.inputs {
+            add_streamed_sites(&input.path, &mut sites).ok_or_else(restart)?;
+        }
+    }
+    // Each resource kept as the little `addDatum` reads of it; its tags are checked below.
+    let mut resource_records = Vec::new();
+    for (path, _) in &resource_values {
+        let mut records = Trains::default();
+        read_feature_vcf_at(path, &sites, false, &mut |record| records.push(&record))?;
+        resource_records.push(records.sorted());
     }
     let mut aggregates = Vec::new();
     for path in arguments(parser, "aggregate") {
-        aggregates.push((path.clone(), read_feature_vcf_at(&path, &sites)?));
+        let mut records = Vec::new();
+        read_feature_vcf_at(&path, &sites, true, &mut |record| records.push(record))?;
+        aggregates.push((path.clone(), AtSites::new(records)));
     }
     // The end of `onStartup`: a `--variant-output-filtering` mode with no `-L` is refused.
     // shortcut: the recal records are not passed through the filter itself; wire `keep` into
@@ -765,9 +819,9 @@ fn recalibrate(parser: &Parser, stream: bool) -> Outcome {
         ))
     })?;
     let mut resources = Vec::new();
-    for (_, attributes, file) in resource_files {
-        let set = model::TrainingSet::from_attributes(&attributes).map_err(thrown)?;
-        resources.push(Resource::new(set, file));
+    for ((_, attributes), records) in resource_values.iter().zip(resource_records) {
+        let set = model::TrainingSet::from_attributes(attributes).map_err(thrown)?;
+        resources.push(Resource { set, records });
     }
     if !resources.iter().any(|resource| resource.set.is_training) {
         return Err(Thrown::command_line(
@@ -1265,7 +1319,10 @@ fn recal_file(
             Allele::from_str("<VQSR>", false).expect("a symbolic allele"),
         ]
     };
-    let mut records = Vec::with_capacity(manager.data.len());
+    // Each record encoded as it is made (`write_vcf`'s loop): held whole, a cohort's records were
+    // the SNP run's peak.
+    let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&header);
+    let mut out = header.write();
     for datum in manager.active.iter().map(|i| &manager.data[*i]) {
         let Some((contig, start, end)) = &datum.loc else {
             continue;
@@ -1304,10 +1361,12 @@ fn recal_file(
                 .attributes
                 .push(("NEGATIVE_TRAIN_SITE".to_string(), Value::Bool(true)));
         }
-        records.push(record);
+        encoder
+            .encode_into(&record, &mut out)
+            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        out.push('\n');
     }
-    htsjdk_vcf::vcf_file::write_vcf(&header, &records)
-        .map_err(|error| Thrown::user(format!("{error:?}")))
+    Ok(out)
 }
 
 /// Whether the data are allele-specific, which every datum's alternate answers alike.
@@ -1465,70 +1524,46 @@ fn visualization_script(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use htsjdk_vcf::allele::Allele;
 
-    /// The scan the index replaced.
-    fn records_at<'a>(
-        records: &'a [VariantContext],
-        contig: &str,
-        start: i64,
-        stop: i64,
-    ) -> Vec<&'a VariantContext> {
-        records
-            .iter()
-            .filter(|record| {
-                record.contig == contig
-                    && record.start == start
-                    && record.start <= stop
-                    && record.stop >= start
-            })
-            .collect()
+    fn record(contig: &str, start: i64, reference: &str, alternate: &str) -> VariantContext {
+        let mut record = VariantContext::new(
+            contig,
+            start,
+            vec![
+                Allele::from_str(reference, true).unwrap(),
+                Allele::from_str(alternate, false).unwrap(),
+            ],
+        );
+        record.stop = start + reference.len() as i64 - 1;
+        record
     }
 
-    /// The index answers what the scan over the whole file answers, in the same order: records
-    /// sharing a start, a start on two contigs, a deletion spanning later starts, a start nothing has.
+    /// The records at a start come back in file order, whatever order the file's starts were in,
+    /// and only those overlapping the variant.
     #[test]
-    fn the_index_finds_what_the_scan_finds() {
-        let text = "##fileformat=VCFv4.2\n\
-            ##contig=<ID=chr1,length=1000>\n##contig=<ID=chr2,length=1000>\n\
-            #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
-            chr1\t10\t.\tA\tG\t.\t.\t.\nchr1\t10\t.\tA\tT\t.\t.\t.\n\
-            chr1\t12\t.\tACGT\tA\t.\t.\t.\nchr1\t13\t.\tC\tG\t.\t.\t.\n\
-            chr2\t10\t.\tA\tC\t.\t.\t.\n";
-        let file = htsjdk_vcf::reader::read_vcf(text).expect("the vcf");
-        let records = file.records;
-        let resource = Resource::new(
-            model::TrainingSet::from_attributes(&[]).expect("a set"),
-            training_entries(records.clone()),
-        );
-        // An entry, as what the lookup reads of it.
-        let key = |t: &Training| {
-            (
-                t.contig.clone(),
-                t.start,
-                t.stop,
-                t.reference.clone(),
-                t.alternates.clone(),
-                t.class,
-                t.unfiltered_variant,
-                t.untyped_or_polymorphic,
-            )
-        };
-        for contig in ["chr1", "chr2", "chr3"] {
-            for start in 8..16 {
-                for stop in start..start + 4 {
-                    let ours: Vec<_> = resource
-                        .at(contig, start, stop)
-                        .into_iter()
-                        .map(key)
-                        .collect();
-                    let scanned: Vec<_> = records_at(&records, contig, start, stop)
-                        .into_iter()
-                        .map(|r| key(&Training::of(r)))
-                        .collect();
-                    assert_eq!(ours, scanned, "{contig}:{start}-{stop}");
-                }
-            }
+    fn trains_are_found_by_contig_and_start_in_file_order() {
+        let mut trains = Trains::default();
+        for (contig, start, alternate) in [
+            ("chr2", 10, "C"),
+            ("chr1", 10, "G"),
+            ("chr1", 5, "T"),
+            ("chr1", 10, "T"),
+            ("chr2", 10, "G"),
+        ] {
+            trains.push(&record(contig, start, "A", alternate));
         }
-        assert_eq!(resource.at("chr1", 10, 10).len(), 2);
+        let trains = trains.sorted();
+        let at = |contig: &str, start: i64, stop: i64| -> Vec<String> {
+            trains
+                .at(contig, start, stop)
+                .map(|train| format!("{}{}", train.start, train.alternates.join(",")))
+                .collect()
+        };
+        assert_eq!(at("chr1", 10, 10), ["10G", "10T"]);
+        assert_eq!(at("chr2", 10, 12), ["10C", "10G"]);
+        assert_eq!(at("chr1", 5, 5), ["5T"]);
+        assert!(at("chr1", 6, 6).is_empty());
+        assert!(at("chr3", 10, 10).is_empty());
     }
 }

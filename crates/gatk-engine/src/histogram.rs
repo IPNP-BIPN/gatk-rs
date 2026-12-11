@@ -452,6 +452,86 @@ fn format_fixed(value: f64, places: usize) -> String {
     if value.is_infinite() {
         return if value > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
     }
+    // Two ways to the same digits: the integer one first, which is quick, and the text one when it
+    // declines. `unwrap_or_else` runs its closure only on `None`, so the 30-digit text is built
+    // only for a value too large for the integers, which no bin value is. Both are kept so that
+    // the test below can hold the quick one to the one documented above.
+    format_fixed_exact(value, places).unwrap_or_else(|| format_fixed_text(value, places))
+}
+
+/// [`format_fixed`]'s digits in integers: the magnitude is `mantissa * 2^shift` exactly, so
+/// `floor(|value| * 10^(places + 1))` is a shift of `mantissa * 10^(places + 1)`, whose last digit
+/// is the first dropped one. `None` when that does not fit in a `u128`, which a bin value never
+/// is; the 30-digit text, which this skips, was most of an AS GenotypeGVCFs site's formatting.
+///
+/// What: the same string [`format_fixed_text`] builds, the magnitude cut to `places` decimals and
+/// rounded half-up on the first digit cut off.
+///
+/// How: a `double` is an integer mantissa times a power of two, with no rounding anywhere in that
+/// statement. Multiplying the mantissa by `10^(places + 1)` keeps every decimal digit the text
+/// would have shown up to and including the first dropped one, and the power of two is then a
+/// plain bit shift, left for a large value and right (which truncates, the `floor`) for a small
+/// one. The last decimal digit of that integer is the digit the text rounds on.
+///
+/// Why not the obvious `value * 10^places` and a round: that product is itself a `double` and
+/// rounds before the decision is made, so `-38.15` (stored just under -38.15) would round the
+/// wrong way. The text and these integers see the exact binary value; the product does not.
+fn format_fixed_exact(value: f64, places: usize) -> Option<String> {
+    // The IEEE 754 fields of the magnitude: `to_bits` reinterprets the `double` as its 64 bits,
+    // Java's `Double.doubleToRawLongBits`. The top 11 bits past the sign are the biased exponent
+    // and the low 52 the stored fraction.
+    let bits = value.abs().to_bits();
+    let (exponent, fraction) = ((bits >> 52) as i32, bits & ((1 << 52) - 1));
+    // A subnormal (exponent field 0) has no implicit leading one and the smallest scale, 2^-1074;
+    // a normal number has the leading one put back and the bias (1023, plus the 52 fraction bits)
+    // taken off, so `mantissa * 2^shift` is the magnitude exactly in both cases.
+    let (mantissa, shift) = if exponent == 0 {
+        (fraction, -1074)
+    } else {
+        (fraction | (1 << 52), exponent - 1075)
+    };
+    // `checked_mul` and `checked_pow` answer `None` on overflow instead of wrapping, and `?` hands
+    // that `None` straight back to the caller, who then falls back to the text.
+    let scaled = u128::from(mantissa).checked_mul(10u128.checked_pow(places as u32 + 1)?)?;
+    let digits = if shift >= 0 {
+        // A left shift that would push a set bit out of the 128 bits is a value too large here.
+        if scaled.leading_zeros() as i32 <= shift {
+            return None;
+        }
+        scaled << shift
+    } else if shift > -128 {
+        // A right shift drops the fraction below the last kept decimal: the truncation the text's
+        // digit-by-digit cut makes.
+        scaled >> -shift
+    } else {
+        // Shifted past every bit: a magnitude below the first dropped digit, which prints as zero.
+        0
+    };
+    // Half-up on the first dropped digit; a carry through nines is the integer's own.
+    let kept = digits / 10 + u128::from(digits % 10 >= 5);
+    let sign = if value.is_sign_negative() { "-" } else { "" };
+    // `%.0f` prints no point at all.
+    if places == 0 {
+        return Some(format!("{sign}{kept}"));
+    }
+    // The kept integer split back into whole and fraction digits; `{:0places$}` pads the
+    // fraction with leading zeros to `places` digits, so 5 at two places prints as `05`.
+    let unit = 10u128.pow(places as u32);
+    Some(format!("{sign}{}.{:0places$}", kept / unit, kept % unit))
+}
+
+/// [`format_fixed`] from the magnitude's first 30 fraction digits as text.
+///
+/// What: the decimal text of the magnitude cut to `places` digits, rounded half-up on the first
+/// digit cut off, with the sign put back in front.
+///
+/// How: Rust's `{:.30}` prints the exact binary value to 30 decimals (it does not round to the
+/// shortest representation first, as Java's `Double.toString` does), and the digits are then
+/// rounded by hand, so the decision is made on the true value rather than on a rounded product.
+///
+/// Why it is kept beside [`format_fixed_exact`]: it is the reading of the reference this file
+/// documents, and the slower one; the integer path is checked against it, not the other way round.
+fn format_fixed_text(value: f64, places: usize) -> String {
     // `{:.*}` takes its precision from the argument list: the magnitude with 30 fraction digits.
     let text = format!("{:.*}", 30, value.abs());
     // `split_once` cuts at the first point into the two halves, and `expect` stops the program
@@ -497,6 +577,57 @@ fn format_fixed(value: f64, places: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The integer path prints what the 30-digit text prints, wherever it answers at all.
+    ///
+    /// The inputs are the cases each path could get wrong: the documented ones (`-38.15`, which
+    /// sits just under its decimal, `9.96` and `0.09996`, which carry through nines, both zeros,
+    /// the smallest normal and subnormal magnitudes), every bin value of the tenth, hundredth and
+    /// twentieth-wide histograms over a wide range, and a spread of arbitrary bit patterns.
+    #[test]
+    fn integer_fixed_digits_are_the_thirty_digit_texts() {
+        let mut values: Vec<f64> = vec![-38.15, 0.05, 0.0, -0.0, 9.96, 0.09996, 1e-300, 5e-324];
+        // `k as f64 * 0.1` is how a bin's value is formed (`bin * binSize`), so these are the
+        // values the production formatting sees.
+        for k in -200_000i64..200_000 {
+            values.push(k as f64 * 0.1);
+            values.push(k as f64 * 0.01);
+            values.push(k as f64 * 0.05);
+        }
+        // A fixed linear congruential generator (Knuth's MMIX multiplier, increment 1), so the run
+        // is the same on every machine; `wrapping_mul` and `wrapping_add` overflow as Java's `long` does instead
+        // of stopping the program.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..200_000 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            // Magnitudes from 1e-20 to 1e12, bits otherwise arbitrary.
+            let value = f64::from_bits(state >> 1);
+            let exponent = (state % 32) as i32 - 20;
+            // The power of ten parsed from its text, which is exact to the last bit, rather than
+            // `powi`, which is the platform's own and not the JVM's (tools/audit/arithmetic.py).
+            values.push(value.fract() * format!("1e{exponent}").parse::<f64>().unwrap());
+        }
+        // Every value at every precision the histograms use and a few more. The integer path may
+        // decline (`None`) where its `u128` would overflow; the text then answers, so only the
+        // answers it does give are compared.
+        for value in values {
+            for places in 0..=5 {
+                if let Some(fast) = format_fixed_exact(value, places) {
+                    assert_eq!(
+                        fast,
+                        format_fixed_text(value, places),
+                        "{value:e} at {places}"
+                    );
+                }
+            }
+        }
+        // The two documented cases through the public entry: -38.15 is stored just under itself,
+        // so its first dropped digit is a 4 and it rounds down; 0.09996 carries through the nines.
+        assert_eq!(format_fixed(-38.15, 1), "-38.1");
+        assert_eq!(format_fixed(0.09996, 1), "0.1");
+    }
 
     #[test]
     fn an_empty_histogram_has_no_median_and_prints_as_nan() {

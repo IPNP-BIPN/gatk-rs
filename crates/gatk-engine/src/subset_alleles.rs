@@ -285,9 +285,9 @@ fn genotype_of_index(ploidy: usize, count: usize, index: usize) -> Vec<usize> {
             .unwrap_or(false)
     });
     let alleles = alleles.unwrap_or(1);
-    crate::genotype_index::genotypes_in_canonical_order(ploidy, alleles)
-        .into_iter()
-        .nth(index)
+    crate::genotype_index::canonical_genotypes(ploidy, alleles)
+        .get(index)
+        .cloned()
         .unwrap_or_default()
 }
 

@@ -26,7 +26,8 @@
 
 use gatk_corpus as corpus;
 use gatk_tools::index_feature_file::{
-    build, build_tabix, codec_for, default_output, index_kind, IndexKind, Refusal, Source,
+    build, build_tabix, build_tabix_streamed, codec_for, default_output, index_kind, IndexKind,
+    Refusal, Source,
 };
 
 fn golden() -> String {
@@ -149,6 +150,21 @@ fn a_block_compressed_input_gets_the_reference_tabix_index() {
         gatk_engine::bgzf::HTSJDK_COMPRESSION_LEVEL,
     )
     .expect("the tabix index");
+    // The one-pass build writes the same bytes, and declines what the whole one refuses.
+    let streamed = build_tabix_streamed(
+        &compressed,
+        &source("compressed"),
+        name("compressed"),
+        gatk_engine::bgzf::HTSJDK_COMPRESSION_LEVEL,
+    );
+    assert_eq!(streamed.as_deref(), Some(ours.as_slice()));
+    assert!(build_tabix_streamed(
+        b"not a bgzf stream at all",
+        &source("compressed"),
+        name("compressed"),
+        gatk_engine::bgzf::HTSJDK_COMPRESSION_LEVEL,
+    )
+    .is_none());
     // What the index points at, not how it is deflated (htsjdk-rs decision 0055).
     let ours = gatk_corpus::tabix_content(&ours, &compressed);
     assert_eq!(
