@@ -697,20 +697,20 @@ jobs:
             suites: "hc-bamout hc-debug-outputs hc-error-correction hc-resources hc-ploidy"
           - group: oracle-backed
             index: "71/74"
-            slug: "hc-contamination-mutect2-resources-mutect2-f1r2-mutect2-permutect-hc-allele-graphs"
-            suites: "hc-contamination mutect2-resources mutect2-f1r2 mutect2-permutect hc-allele-graphs"
+            slug: "hc-contamination-read-filter-arguments-mutect2-resources-mutect2-f1r2-mutect2-permutect"
+            suites: "hc-contamination read-filter-arguments mutect2-resources mutect2-f1r2 mutect2-permutect"
           - group: oracle-backed
             index: "72/74"
-            slug: "mutect2-dragstr-spark-walkers-htsget-reader-interpreter-tools-genomicsdb-import"
-            suites: "mutect2-dragstr spark-walkers htsget-reader interpreter-tools genomicsdb-import"
+            slug: "hc-allele-graphs-mutect2-dragstr-spark-walkers-htsget-reader-interpreter-tools"
+            suites: "hc-allele-graphs mutect2-dragstr spark-walkers htsget-reader interpreter-tools"
           - group: oracle-backed
             index: "73/74"
-            slug: "genomicsdb-query-sv-evidence-sv-partitions-gcnv-frozen-nvscorevariants"
-            suites: "genomicsdb-query sv-evidence sv-partitions gcnv-frozen nvscorevariants"
+            slug: "genomicsdb-import-genomicsdb-query-sv-evidence-sv-partitions-gcnv-frozen"
+            suites: "genomicsdb-import genomicsdb-query sv-evidence sv-partitions gcnv-frozen"
           - group: oracle-backed
             index: "74/74"
-            slug: "vets-isolation-forest-port-limitations"
-            suites: "vets-isolation-forest port-limitations"
+            slug: "nvscorevariants-vets-isolation-forest-port-limitations"
+            suites: "nvscorevariants vets-isolation-forest port-limitations"
     steps:
       - uses: actions/checkout@v7
 

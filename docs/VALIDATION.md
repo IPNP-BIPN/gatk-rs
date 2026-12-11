@@ -123,7 +123,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | CountBasesInReference | gatk-rs | oracle-backed | 191 suite | 0 suite | 19/19 (100.0%) | 2 | 2046 probes (+0), 0/6 diverge | 4 | 0 | none | tests, masks unmeasured |
 | CountBasesSpark | gatk-rs | oracle-backed | 6 | 0 | 19/19 (100.0%) | 2 | 1989 probes (+4), 0/11 diverge | 5 | 0 | none | tests, masks unmeasured |
 | CountFalsePositives | gatk-rs | oracle-backed | 14 suite | 0 suite | 24/24 (100.0%) | 2 | 2273 probes (+30), 0/7 diverge | 2 | 2 | none | tests, held-out, masks unmeasured |
-| CountReads | gatk-rs | oracle-backed | 36418 suite | 6 suite | 21/21 (100.0%) | 2 | 2110 probes (+25), 0/12 diverge | 5 | 0 | none | tests, masks unmeasured |
+| CountReads | gatk-rs | oracle-backed | 36644 suite | 6 suite | 21/21 (100.0%) | 2 | 2110 probes (+25), 0/12 diverge | 5 | 0 | none | tests, masks unmeasured |
 | CountReadsSpark | gatk-rs | oracle-backed | 9 | 1 | 19/19 (100.0%) | 2 | 2017 probes (+4), 0/11 diverge | 5 | 0 | none | tests, masks unmeasured |
 | CountVariants | gatk-rs | oracle-backed | 36417 suite | 12 suite | 23/23 (100.0%) | 2 | 2356 probes (+4), 0/10 diverge | 7 | 0 | none | tests, masks unmeasured |
 | CountVariantsSpark | gatk-rs | oracle-backed | 7 | 0 | 19/19 (100.0%) | 2 | 1682 probes (+8), 0/11 diverge | 7 | 0 | none | tests, masks unmeasured |
@@ -396,6 +396,14 @@ Two reference runs on the same input wrote 134 files of which 133 are identical;
 Verdict: a decision, not an instability: the reference is stable here, and the port follows the specification where Java 17 departs from it.
 
 Above 2^53 Java 17's pre-Schubfach converter stops producing the shortest decimal form, and `DecimalFormat` keeps that converter until JDK 26, so 68 renderings across the two repositories' corpora differ. Below 2^53 nothing differs on 903,121 measured values. An oracle on JDK 26 takes the 68 to 0 for one golden regenerated in each repository, against a runtime GATK does not ship on: decision #115, open. The ROADMAP measures nothing a gatk-rs tool prints within eleven orders of magnitude of 2^53. `docs/licence-compatibility-risk.md`.
+
+### jexl-read-filter
+
+**--read-filter JexlExpressionReadTagValueFilter is refused.** Tools: none named.
+
+Verdict: a refusal, not a divergence: every tool that takes --read-filter exits 3 (PortLimitation) on this one filter rather than answer differently.
+
+The filter is ported over a JEXL context, but building that context from a read (`getAttributeAsString` of every tag) is not, and GATK throws mid-traversal on a read that lacks a tag the expression names (`JexlException$Variable`), which the port's infallible read filter cannot report (#1392). The other 55 filters and every argument they declare count what GATK counts: suite `read-filter-arguments`, which lists this filter as the one refused.
 
 
 ## What each array draws on and leaves out
@@ -966,7 +974,7 @@ indexed.vcf and duo.vcf, whose records are all unfiltered SNPs, so what the two 
 
 ### CountReads
 
-Suites: `count-reads-and-bases`, `counting-walkers`, `interval-arguments`, `filter-resolution`, `tool-argument-declarations`, `tool-argument-enums`, `count-reads-plumbing`, `read-walker-refusals`.
+Suites: `count-reads-and-bases`, `counting-walkers`, `interval-arguments`, `filter-resolution`, `tool-argument-declarations`, `tool-argument-enums`, `count-reads-plumbing`, `read-walker-refusals`, `read-filter-arguments`.
 
 Inputs: `reads.bai`, `reads.bam`, `reads.vcf`, `reads2.bai`, `reads2.bam`.
 
