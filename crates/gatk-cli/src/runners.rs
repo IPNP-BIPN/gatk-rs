@@ -4740,17 +4740,21 @@ pub fn evaluate_info_field_concordance(parser: &Parser) -> Outcome {
         )
     })?;
 
+    // A missing file stays this tool's user error; a block-compressed one is read as VCFFileReader
+    // reads it, which `read_to_string` could not (the nightly's `.vcf.gz` inputs failed as UTF-8).
+    let text_of = |path: &str| -> Result<String, Thrown> {
+        std::fs::metadata(path).map_err(|error| Thrown::user(format!("{path}: {error}")))?;
+        crate::picard::vcf_text(path)
+    };
     let read = |path: &str| -> Result<htsjdk_vcf::reader::VcfFile, Thrown> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|error| Thrown::user(format!("{path}: {error}")))?;
+        let text = text_of(path)?;
         htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
             failure: Failure::User,
             exception: failure.error.class(),
             message: Some(failure.error.message()),
         })
     };
-    let eval_text = std::fs::read_to_string(&eval_path)
-        .map_err(|error| Thrown::user(format!("{eval_path}: {error}")))?;
+    let eval_text = text_of(&eval_path)?;
     let eval_file = read(&eval_path)?;
     let truth_file = read(&truth_path)?;
 
@@ -4804,37 +4808,52 @@ pub fn evaluate_info_field_concordance(parser: &Parser) -> Outcome {
             }),
         }
     };
+    // `makeTruthVariantFilter` and `makeEvalVariantFilter`, the same on both sides here.
+    let kept = |record: &htsjdk_vcf::variant::VariantContext| {
+        !record.is_filtered() && !gatk_tools::remove_nearby_indels::is_symbolic_or_sv(record)
+    };
     let truth_kept: Vec<htsjdk_vcf::variant::VariantContext> = truth_file
         .records
         .iter()
-        .filter(|record| inside(record))
+        .filter(|record| inside(record) && kept(record))
         .cloned()
         .collect();
     let eval_kept: Vec<htsjdk_vcf::variant::VariantContext> = eval_file
         .records
         .iter()
-        .filter(|record| inside(record))
+        .filter(|record| inside(record) && kept(record))
         .cloned()
         .collect();
     let as_records = |records: &[htsjdk_vcf::variant::VariantContext]| -> Vec<ConcordanceVariant> {
         records
             .iter()
-            .map(|record| ConcordanceVariant {
+            .enumerate()
+            .map(|(index, record)| ConcordanceVariant {
                 contig: record.contig.clone(),
                 start: record.start as i32,
                 filtered: record.is_filtered(),
+                index,
             })
             .collect()
     };
     let truth_records = as_records(&truth_kept);
     let eval_records = as_records(&eval_kept);
-    // `areVariantsAtSameLocusConcordant` is allele equality on this tool: two records at one locus
-    // are concordant when their alternates match.
+    // `areVariantsAtSameLocusConcordant`: the same reference, and eval's alternates hold truth's
+    // first one.
+    // shortcut: a truth record with no alternate is not concordant here, where GATK throws from
+    // `getAlternateAllele(0)`; upgrade if a caller ever writes monomorphic truth records.
     let steps = gatk_engine::concordance_walker::concordance(
         &truth_records,
         &eval_records,
         &dictionary,
-        |_, _| true,
+        |truth, eval| {
+            let (truth, eval) = (&truth_kept[truth.index], &eval_kept[eval.index]);
+            truth.alleles[0] == eval.alleles[0]
+                && truth
+                    .alleles
+                    .get(1)
+                    .is_some_and(|first| eval.alleles[1..].contains(first))
+        },
     );
 
     let mut totals = concordance::Concordance::default();
@@ -4871,6 +4890,8 @@ struct ConcordanceVariant {
     contig: String,
     start: i32,
     filtered: bool,
+    /// Where the record is in the kept records, for the allele test.
+    index: usize,
 }
 
 impl gatk_engine::concordance_walker::ConcordanceRecord for ConcordanceVariant {
@@ -6575,11 +6596,6 @@ pub fn concordance(parser: &Parser) -> Outcome {
         }
     };
 
-    let is_symbolic_or_sv = |record: &htsjdk_vcf::variant::VariantContext| {
-        record.alleles[1..]
-            .iter()
-            .any(|allele| allele.is_symbolic() || allele.display_string().starts_with('<'))
-    };
     // `makeTruthVariantFilter`, which the base class applies before the iterator sees a record.
     let truth: Vec<ConcordanceLocus> = truth_file
         .records
@@ -6587,7 +6603,10 @@ pub fn concordance(parser: &Parser) -> Outcome {
         .enumerate()
         .filter(|(_, record)| {
             in_traversal(&record.contig, record.start as i32, record.stop as i32)
-                && conc::truth_variant_filter(record.is_filtered(), is_symbolic_or_sv(record))
+                && conc::truth_variant_filter(
+                    record.is_filtered(),
+                    gatk_tools::remove_nearby_indels::is_symbolic_or_sv(record),
+                )
         })
         .map(|(index, record)| ConcordanceLocus {
             index,
