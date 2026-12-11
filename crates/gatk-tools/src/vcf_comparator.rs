@@ -2104,7 +2104,7 @@ fn vcf_genotype(original: &Genotype, subset: &EngineGenotype, alleles: &[Allele]
 
 /// `GATKVariantContextUtils.reverseTrimAlleles`, shared with GenotypeGVCFs.
 fn reverse_trim(vc: &VariantContext) -> Result<VariantContext, Failure> {
-    crate::variant_trim::reverse_trim_alleles(vc).map_err(|message| Failure::Runtime {
+    crate::variant_trim::reverse_trim_alleles(vc.clone()).map_err(|message| Failure::Runtime {
         class: "java.lang.IllegalStateException",
         message,
     })

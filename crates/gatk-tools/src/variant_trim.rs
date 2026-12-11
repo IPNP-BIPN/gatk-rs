@@ -18,7 +18,7 @@ fn is_span_del(allele: &Allele) -> bool {
 
 /// `GATKVariantContextUtils.reverseTrimAlleles`: the bases every allele shares at its end, cut.
 /// Genotypes hold alleles by value, so each is replaced by the allele at its index.
-pub fn reverse_trim_alleles(vc: &VariantContext) -> Result<VariantContext, String> {
+pub fn reverse_trim_alleles(vc: VariantContext) -> Result<VariantContext, String> {
     let engine = EngineVariant {
         contig: vc.contig.clone(),
         start: vc.start as i32,
@@ -35,7 +35,7 @@ pub fn reverse_trim_alleles(vc: &VariantContext) -> Result<VariantContext, Strin
     };
     let trimmed = trim_alleles(&engine, false, true).map_err(|error| format!("{error:?}"))?;
     if trimmed.alleles == engine.alleles && trimmed.stop == engine.stop {
-        return Ok(vc.clone());
+        return Ok(vc);
     }
     let alleles: Vec<Allele> = vc
         .alleles
@@ -66,7 +66,7 @@ pub fn reverse_trim_alleles(vc: &VariantContext) -> Result<VariantContext, Strin
             genotype
         })
         .collect();
-    let mut out = vc.clone();
+    let mut out = vc;
     out.stop = i64::from(trimmed.stop);
     out.alleles = alleles;
     out.genotypes = GenotypesContext::new(genotypes);
