@@ -153,6 +153,28 @@ pub fn recalibrate(
     recalibrate_with(report, header, arguments, records)
 }
 
+/// [`recalibrate`] a read at a time: `run` is handed the transformer once the report is read and
+/// the transformer built, which is where `recalibrate` would refuse before any read.
+pub fn with_transformer<T>(
+    header: &htsjdk_bam::header::SamHeader,
+    recal_text: &str,
+    arguments: &ApplyBqsrArguments,
+    run: impl FnOnce(&mut dyn FnMut(&BamRecord) -> Result<BamRecord, ApplyBqsrError>) -> T,
+) -> Result<T, ApplyBqsrError> {
+    let mut report = RecalibrationReport::parse(recal_text).map_err(ApplyBqsrError::Report)?;
+    let mut transformer = BqsrReadTransformer::new(
+        header,
+        &mut report.tables,
+        &mut report.quantization_info,
+        &report.covariates,
+        arguments,
+    )
+    .map_err(ApplyBqsrError::Transform)?;
+    Ok(run(&mut |record| {
+        transformer.apply(record).map_err(ApplyBqsrError::Transform)
+    }))
+}
+
 fn recalibrate_with(
     mut report: RecalibrationReport,
     header: &htsjdk_bam::header::SamHeader,
