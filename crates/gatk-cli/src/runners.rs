@@ -2707,13 +2707,13 @@ fn gather_blocks(inputs: &[String], output: &str) -> Result<(), Thrown> {
     for (index, input) in inputs.iter().enumerate() {
         let mut file = std::fs::File::open(input).map_err(io)?;
         let length = file.metadata().map_err(io)?.len();
-        let tail_length = length.min(htsjdk_bgzf::MAX_COMPRESSED_BLOCK_SIZE as u64);
+        let tail_length = length.min(1 << 16);
         file.seek(SeekFrom::Start(length - tail_length))
             .map_err(io)?;
         let mut tail = vec![0; tail_length as usize];
         file.read_exact(&mut tail).map_err(io)?;
-        let termination = htsjdk_bgzf::check_termination(&tail);
-        if termination == htsjdk_bgzf::FileTermination::Defective {
+        let termination = gatk_engine::bgzf::check_termination(&tail);
+        if termination == gatk_engine::bgzf::FileTermination::Defective {
             return Err(Thrown {
                 failure: Failure::User,
                 exception: "org.broadinstitute.hellbender.exceptions.UserException$MalformedFile",
@@ -2729,29 +2729,43 @@ fn gather_blocks(inputs: &[String], output: &str) -> Result<(), Thrown> {
 
         let mut position = 0;
         if index > 0 {
-            let mut reader = htsjdk_bgzf::BgzfReader::new(std::io::BufReader::new(&file));
+            let mut reader = gatk_engine::bgzf::Reader::new(std::io::BufReader::new(&file));
             let mut last_newline = true;
             let mut found = false;
-            while let Some(block) = reader.next_block().map_err(|error| {
-                Thrown::non_user(
-                    gatk_tools::read_walker_refusal::SAM_FORMAT,
-                    format!("{error}"),
-                )
-            })? {
-                position = block.block_address + block.block_compressed_size as u64;
-                if block.data.is_empty() {
+            loop {
+                let refuse = |error: std::io::Error| {
+                    Thrown::non_user(
+                        gatk_tools::read_walker_refusal::SAM_FORMAT,
+                        format!("{error}"),
+                    )
+                };
+                let data = std::io::BufRead::fill_buf(&mut reader)
+                    .map_err(refuse)?
+                    .to_vec();
+                let address = reader.virtual_position().compressed();
+                // noodles skips blocks that carry no data; htsjdk's walk stops at the first one.
+                if data.is_empty() || address != position {
+                    if position < length {
+                        position += empty_block_size(input, position).map_err(io)?;
+                    }
                     break;
                 }
-                let first = block.data.iter().enumerate().position(|(_, &byte)| {
+                position = reader.position();
+                std::io::BufRead::consume(&mut reader, data.len());
+                let first = data.iter().position(|&byte| {
                     let newline = byte == b'\n' || byte == b'\r';
                     let starts = last_newline && !newline && byte != b'#';
                     last_newline = newline;
                     starts
                 });
                 if let Some(first) = first {
-                    let mut blocks = htsjdk_bgzf::BgzfWriter::new(&mut out);
-                    blocks.write_all(&block.data[first..]).map_err(io)?;
-                    blocks.into_inner_without_terminator().map_err(io)?;
+                    let mut blocks = gatk_engine::bgzf::writer(
+                        &mut out,
+                        gatk_engine::bgzf::HTSJDK_COMPRESSION_LEVEL,
+                    );
+                    blocks.write_all(&data[first..]).map_err(io)?;
+                    gatk_engine::bgzf::WriterExt::into_inner_without_terminator(blocks)
+                        .map_err(io)?;
                     found = true;
                     break;
                 }
@@ -2764,8 +2778,8 @@ fn gather_blocks(inputs: &[String], output: &str) -> Result<(), Thrown> {
             }
         }
         let terminator = match termination {
-            htsjdk_bgzf::FileTermination::HasTerminatorBlock => {
-                htsjdk_bgzf::EMPTY_GZIP_BLOCK.len() as u64
+            gatk_engine::bgzf::FileTermination::HasTerminatorBlock => {
+                gatk_engine::bgzf::EOF_BLOCK.len() as u64
             }
             _ => 0,
         };
@@ -2774,8 +2788,18 @@ fn gather_blocks(inputs: &[String], output: &str) -> Result<(), Thrown> {
         file.seek(SeekFrom::Start(position)).map_err(io)?;
         std::io::copy(&mut (&file).take(count), &mut out).map_err(io)?;
     }
-    out.write_all(&htsjdk_bgzf::EMPTY_GZIP_BLOCK).map_err(io)?;
+    out.write_all(&gatk_engine::bgzf::EOF_BLOCK).map_err(io)?;
     out.flush().map_err(io)
+}
+
+/// Compressed size of the block at `address` of `path`, read from its `BSIZE` field.
+fn empty_block_size(path: &str, address: u64) -> std::io::Result<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    file.seek(SeekFrom::Start(address))?;
+    let mut header = [0; 18];
+    file.read_exact(&mut header)?;
+    Ok(u64::from(u16::from_le_bytes([header[16], header[17]])) + 1)
 }
 
 /// `GatherVcfsCloud.doWork`: the shards' records, in order, under the first shard's header.
@@ -29918,13 +29942,14 @@ mod gather_blocks_tests {
             "y".repeat(70_000)
         );
         let write = |name: &str, parts: &[&str]| {
-            let mut writer = htsjdk_bgzf::BgzfWriter::new(Vec::new());
+            let mut writer =
+                gatk_engine::bgzf::writer(Vec::new(), gatk_engine::bgzf::HTSJDK_COMPRESSION_LEVEL);
             for part in parts {
                 std::io::Write::write_all(&mut writer, part.as_bytes()).unwrap();
                 std::io::Write::flush(&mut writer).unwrap();
             }
             let path = dir.join(name).display().to_string();
-            std::fs::write(&path, writer.into_inner().unwrap()).unwrap();
+            std::fs::write(&path, writer.finish().unwrap()).unwrap();
             path
         };
         let shards = [
@@ -29936,14 +29961,42 @@ mod gather_blocks_tests {
         let output = dir.join("out.vcf.gz").display().to_string();
         gather_blocks(&shards, &output).unwrap();
         let bytes = std::fs::read(&output).unwrap();
-        assert!(bytes.ends_with(&htsjdk_bgzf::EMPTY_GZIP_BLOCK));
-        let text = htsjdk_bgzf::read::decompress_all(&bytes).unwrap();
+        assert!(bytes.ends_with(&gatk_engine::bgzf::EOF_BLOCK));
+        let text = gatk_engine::bgzf::decompress_all(&bytes).unwrap();
         assert_eq!(
             String::from_utf8(text).unwrap(),
             format!("{header}chr1\t1\nchr1\t2\nchr1\t3\nchr1\t4\n")
         );
         assert_eq!(first_record_end(b"#a\n\nchr1\t1\nchr1"), Some(11));
         assert_eq!(first_record_end(b"#a\nchr1\t1"), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_walk_stops_at_an_empty_block_as_htsjdks_does() {
+        use gatk_engine::bgzf::{compress, EOF_BLOCK, HTSJDK_COMPRESSION_LEVEL};
+        let dir = std::env::temp_dir().join(format!("gatk-rs-gatherempty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let block = |text: &str| {
+            let bytes = compress(text.as_bytes(), HTSJDK_COMPRESSION_LEVEL).unwrap();
+            bytes[..bytes.len() - EOF_BLOCK.len()].to_vec()
+        };
+        let first = dir.join("a.vcf.gz").display().to_string();
+        std::fs::write(&first, compress(b"#CHROM\tPOS\nchr1\t1\n", 5).unwrap()).unwrap();
+        // The empty block ends the walk, so the second shard is copied from the block after it,
+        // header line included.
+        let second = dir.join("b.vcf.gz").display().to_string();
+        let mut bytes = block("##x=y\n");
+        bytes.extend_from_slice(&EOF_BLOCK);
+        bytes.extend(compress(b"#CHROM\tPOS\nchr1\t2\n", 5).unwrap());
+        std::fs::write(&second, bytes).unwrap();
+        let output = dir.join("out.vcf.gz").display().to_string();
+        gather_blocks(&[first, second], &output).unwrap();
+        let text = gatk_engine::bgzf::decompress_all(&std::fs::read(&output).unwrap()).unwrap();
+        assert_eq!(
+            String::from_utf8(text).unwrap(),
+            "#CHROM\tPOS\nchr1\t1\n#CHROM\tPOS\nchr1\t2\n"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }
