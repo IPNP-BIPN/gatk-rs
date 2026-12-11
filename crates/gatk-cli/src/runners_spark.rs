@@ -5856,25 +5856,26 @@ pub fn apply_bqsr_spark(parser: &Parser) -> Outcome {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
     let filter = read_filter(parser, &filters, &header)?;
-    let records = gatk_tools::read_walker::traverse(&source, &intervals, &filter)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+    let filter: &dyn Fn(&BamRecord) -> bool = &filter;
     // The report is opened in `runTool`, after the reads are defined and before any is read.
     let recal = argument(parser, "bqsr-recal-file").unwrap_or_default();
     // `BucketUtils.openFile` wraps the `FileNotFoundException`'s own message, not htsjdk's.
     let recal_text = std::fs::read_to_string(&recal)
-        .map_err(|error| Thrown::user(format!("{recal} ({})", java_io_reason(&error))))?;
-    let recalibrated = recalibrated(
-        &header,
-        &recal_text,
-        &super::apply_bqsr_arguments(parser),
-        &records,
-    )?;
-    let sizes = || disq_partition_sizes(parser, &source, &intervals, &filter);
+        .map_err(|error| Thrown::user(format!("{recal} ({})", java_io_reason(&error))));
+    let recal_text = after_traversal(&source, &intervals, filter, recal_text)?;
+    let sizes = || disq_partition_sizes(parser, &source, &intervals, filter);
     let sketch = Sketch {
         shift: 16,
         input_partitions: &sizes,
     };
-    write_spark_reads(parser, &header, &recalibrated, &output, true, Some(sketch))?;
+    write_recalibrated(
+        parser,
+        &header,
+        (&source, &intervals, filter),
+        &recal_text,
+        &output,
+        sketch,
+    )?;
     Ok(None)
 }
 
@@ -5912,22 +5913,22 @@ pub fn bqsr_pipeline_spark(parser: &Parser) -> Outcome {
         .map_err(table_task_failure)?;
     tables_combine(&header)?;
     let filter = read_filter(parser, &filters, &header)?;
-    let records = gatk_tools::read_walker::traverse(&source, &intervals, &filter)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+    let filter: &dyn Fn(&BamRecord) -> bool = &filter;
     // `ApplyBQSRUniqueArgumentCollection.toApplyBQSRArgumentCollection(bqsrArgs)`: the
     // preserve threshold and the original-qualities switch are the table's own arguments.
-    let recalibrated = recalibrated(
-        &header,
-        &table,
-        &super::apply_bqsr_arguments(parser),
-        &records,
-    )?;
-    let sizes = || disq_partition_sizes(parser, &source, &intervals, &filter);
+    let sizes = || disq_partition_sizes(parser, &source, &intervals, filter);
     let sketch = Sketch {
         shift: 20,
         input_partitions: &sizes,
     };
-    write_spark_reads(parser, &header, &recalibrated, &output, true, Some(sketch))?;
+    write_recalibrated(
+        parser,
+        &header,
+        (&source, &intervals, filter),
+        &table,
+        &output,
+        sketch,
+    )?;
     Ok(None)
 }
 
@@ -5985,21 +5986,100 @@ fn tables_combine(header: &SamHeader) -> Result<(), Thrown> {
 
 /// The transformer's refusals keep their class: a read group the table lacks is a
 /// `GATKException`, exit 3.
+/// The traversal and its filter, which the reads are drawn from again where a refusal needs it.
+type Traversal<'a> = (
+    &'a ReadsDataSource,
+    &'a [gatk_engine::interval::SimpleInterval],
+    &'a dyn Fn(&BamRecord) -> bool,
+);
+
+/// The tool's reads, a read at a time.
+fn traversed<'a>(
+    (source, intervals, filter): Traversal<'a>,
+) -> Result<impl Iterator<Item = Result<BamRecord, Thrown>> + 'a, Thrown> {
+    Ok(
+        gatk_tools::read_walker::traverse_iter(source, intervals, false, filter)
+            .map_err(|error| Thrown::user(format!("{error:?}")))?
+            .map(|record| record.map_err(|error| Thrown::user(format!("{error:?}")))),
+    )
+}
+
+/// `result`, unless the traversal refuses a read: the port read every read before it looked at
+/// anything else, so that refusal comes first.
+fn after_traversal<T>(
+    source: &ReadsDataSource,
+    intervals: &[gatk_engine::interval::SimpleInterval],
+    filter: &dyn Fn(&BamRecord) -> bool,
+    result: Result<T, Thrown>,
+) -> Result<T, Thrown> {
+    if result.is_err() {
+        for record in traversed((source, intervals, filter))? {
+            record?;
+        }
+    }
+    result
+}
+
+/// The reads through one `BQSRReadTransformer` as they are read, sorted to the header by
+/// `writeReads`.
+///
+/// The refusals keep the order of the run that read every read first: a traversal refusal
+/// anywhere, then the report's or the transformer's, then the first read the transformer refuses.
+fn write_recalibrated(
+    parser: &Parser,
+    header: &SamHeader,
+    traversal: Traversal,
+    recal_text: &str,
+    output: &str,
+    sketch: Sketch,
+) -> Result<(), Thrown> {
+    let (source, intervals, filter) = traversal;
+    let written = gatk_tools::apply_bqsr::with_transformer(
+        header,
+        recal_text,
+        &super::apply_bqsr_arguments(parser),
+        |apply| {
+            let mut records = traversed(traversal)?;
+            let recalibrated = std::iter::from_fn(|| {
+                let record = match records.next()? {
+                    Ok(record) => record,
+                    Err(error) => return Some(Err(error)),
+                };
+                Some(apply(&record).map_err(|error| {
+                    // A later traversal refusal is the one the whole run met first.
+                    records
+                        .by_ref()
+                        .find_map(Result::err)
+                        .unwrap_or_else(|| apply_bqsr_thrown(error))
+                }))
+            });
+            write_spark_sorted(parser, header, recalibrated, output, Some(sketch))
+        },
+    );
+    match written {
+        Ok(written) => written,
+        Err(error) => after_traversal(source, intervals, filter, Err(apply_bqsr_thrown(error))),
+    }
+}
+
+fn apply_bqsr_thrown(error: gatk_tools::apply_bqsr::ApplyBqsrError) -> Thrown {
+    Thrown {
+        failure: if error.is_user() {
+            Failure::User
+        } else {
+            Failure::Other
+        },
+        exception: error.java_class(),
+        message: Some(error.message()),
+    }
+}
+
 fn recalibrated(
     header: &SamHeader,
     recal_text: &str,
     arguments: &gatk_engine::bqsr_transformer::ApplyBqsrArguments,
     records: &[BamRecord],
 ) -> Result<Vec<BamRecord>, Thrown> {
-    gatk_tools::apply_bqsr::recalibrate(header, recal_text, arguments, records).map_err(|error| {
-        Thrown {
-            failure: if error.is_user() {
-                Failure::User
-            } else {
-                Failure::Other
-            },
-            exception: error.java_class(),
-            message: Some(error.message()),
-        }
-    })
+    gatk_tools::apply_bqsr::recalibrate(header, recal_text, arguments, records)
+        .map_err(apply_bqsr_thrown)
 }
