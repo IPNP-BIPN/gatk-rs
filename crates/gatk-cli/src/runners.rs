@@ -24238,6 +24238,52 @@ fn is_allele_in_list(
 /// refusal after the header leaves the file with the header alone, since `closeTool` closes the
 /// writer in a `finally`. A score written as a list is a `ClassCastException` in the reference and
 /// a refusal of the port's own here.
+/// A VCF's records by contig, sorted by start, answering "which overlap [start, stop]" in the
+/// records' file order, as a scan over all of them does.
+struct OverlapIndex<'a> {
+    /// Per contig: (start, file index) sorted, and the longest record on it.
+    contigs: std::collections::HashMap<&'a str, (Vec<(i64, usize)>, i64)>,
+    records: &'a [htsjdk_vcf::variant::VariantContext],
+}
+
+impl<'a> OverlapIndex<'a> {
+    fn new(records: &'a [htsjdk_vcf::variant::VariantContext]) -> Self {
+        let mut contigs: std::collections::HashMap<&str, (Vec<(i64, usize)>, i64)> =
+            std::collections::HashMap::new();
+        for (index, record) in records.iter().enumerate() {
+            let entry = contigs.entry(record.contig.as_str()).or_default();
+            entry.0.push((record.start as i64, index));
+            entry.1 = entry.1.max(record.stop as i64 - record.start as i64);
+        }
+        for (starts, _) in contigs.values_mut() {
+            starts.sort_unstable();
+        }
+        OverlapIndex { contigs, records }
+    }
+
+    fn query(
+        &self,
+        contig: &str,
+        start: impl Into<i64>,
+        stop: impl Into<i64>,
+    ) -> Vec<&'a htsjdk_vcf::variant::VariantContext> {
+        let (start, stop) = (start.into(), stop.into());
+        let Some((starts, longest)) = self.contigs.get(contig) else {
+            return Vec::new();
+        };
+        // A record that overlaps starts at most `longest` before `start`, and at most at `stop`.
+        let from = starts.partition_point(|(other, _)| *other < start - longest);
+        let mut hits: Vec<usize> = starts[from..]
+            .iter()
+            .take_while(|(other, _)| *other <= stop)
+            .map(|(_, index)| *index)
+            .filter(|index| self.records[*index].stop as i64 >= start)
+            .collect();
+        hits.sort_unstable();
+        hits.into_iter().map(|index| &self.records[index]).collect()
+    }
+}
+
 pub fn filter_variant_tranches(parser: &Parser) -> Outcome {
     use gatk_tools::filter_variant_tranches as tranches;
     use gatk_tools::remove_nearby_indels::{variant_type, VariantType};
@@ -24385,6 +24431,12 @@ pub fn filter_variant_tranches(parser: &Parser) -> Outcome {
     // The first pass.
     let (mut scored_snps, mut scored_indels) = (0usize, 0usize);
     let (mut snp_scores, mut indel_scores): (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
+    // Each resource by locus, and whether it is indexed, worked out once: every scored record
+    // scanned every resource record, and asked the file system for its index each time.
+    let lookups: Vec<(bool, OverlapIndex)> = resources
+        .iter()
+        .map(|(path, records)| (has_feature_index(path), OverlapIndex::new(records)))
+        .collect();
     for record in &kept {
         let has_score = record.attributes.iter().any(|(key, _)| *key == info_key);
         if !has_score {
@@ -24397,21 +24449,17 @@ pub fn filter_variant_tranches(parser: &Parser) -> Outcome {
             _ => {}
         }
         let reference = record.reference().display_string();
-        'resources: for (path, resource) in &resources {
+        'resources: for ((path, _), (indexed, overlaps)) in resources.iter().zip(&lookups) {
             // `FeatureDataSource` asks for the index at a source's FIRST query, which is the first
             // scored record that reaches this resource.
-            if !has_feature_index(path) {
+            if !*indexed {
                 header_only(&header)?;
                 return Err(Thrown::user(format!(
                     "Input {path} must support random access to enable queries by interval. If \
                      it's a file, please index it using the bundled tool IndexFeatureFile"
                 )));
             }
-            for other in resource.iter().filter(|other| {
-                other.contig == record.contig
-                    && other.start <= record.stop
-                    && other.stop >= record.start
-            }) {
+            for other in overlaps.query(&record.contig, record.start, record.stop) {
                 let other_reference = other.reference().display_string();
                 let other_alternates: Vec<String> = other
                     .alternate_alleles()
@@ -25241,6 +25289,17 @@ pub fn apply_vqsr(parser: &Parser) -> Outcome {
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
         write_variant_output(parser, &output, &out)
     };
+    // The recal records at each (contig, start), in file order: every record scanned all of them.
+    let mut recal_at: std::collections::HashMap<
+        (&str, _),
+        Vec<&htsjdk_vcf::variant::VariantContext>,
+    > = std::collections::HashMap::new();
+    for other in &recal_file.records {
+        recal_at
+            .entry((other.contig.as_str(), other.start))
+            .or_default()
+            .push(other);
+    }
     for (source, record) in kept_records {
         let input = driving.inputs[source].input.name();
         // `MultiVariantWalker.traverse` catches whatever `apply` throws and rethrows it as a
@@ -25261,15 +25320,12 @@ pub fn apply_vqsr(parser: &Parser) -> Outcome {
             finish(&written)?;
             return Err(wrapped());
         }
-        let recals: Vec<RecalVariant> = recal_file
-            .records
-            .iter()
-            .filter(|other| {
-                other.contig == record.contig
-                    && other.start == record.start
-                    && other.start <= record.stop
-                    && other.stop >= record.start
-            })
+        let recals: Vec<RecalVariant> = recal_at
+            .get(&(record.contig.as_str(), record.start))
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|other| other.start <= record.stop && other.stop >= record.start)
             .map(RecalVariant)
             .collect();
         let kind = variant_type(record);
@@ -29843,5 +29899,44 @@ mod gather_blocks_tests {
         assert_eq!(first_record_end(b"#a\n\nchr1\t1\nchr1"), Some(11));
         assert_eq!(first_record_end(b"#a\nchr1\t1"), None);
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod overlap_index_tests {
+    use super::OverlapIndex;
+
+    /// The index answers what the scan over every record answered, in the same order.
+    #[test]
+    fn overlap_index_is_the_scan() {
+        let text = "##fileformat=VCFv4.2\n\
+                    #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+                    1\t10\t.\tACGTACGTAC\tA\t.\t.\t.\n\
+                    1\t12\t.\tG\tT\t.\t.\t.\n\
+                    1\t12\t.\tG\tC\t.\t.\t.\n\
+                    2\t12\t.\tG\tC\t.\t.\t.\n\
+                    1\t5\t.\tA\tT\t.\t.\t.\n\
+                    1\t30\t.\tA\tT\t.\t.\t.\n";
+        let records = htsjdk_vcf::reader::read_vcf(text).unwrap().records;
+        let index = OverlapIndex::new(&records);
+        for contig in ["1", "2", "3"] {
+            for start in 1..35i64 {
+                for stop in start..start + 3 {
+                    let scan: Vec<_> = records
+                        .iter()
+                        .filter(|other| {
+                            other.contig == contig
+                                && (other.start as i64) <= stop
+                                && (other.stop as i64) >= start
+                        })
+                        .collect();
+                    assert_eq!(
+                        index.query(contig, start, stop),
+                        scan,
+                        "{contig}:{start}-{stop}"
+                    );
+                }
+            }
+        }
     }
 }
