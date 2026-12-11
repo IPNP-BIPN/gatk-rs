@@ -19,6 +19,8 @@ and with what evidence is in [docs/STATUS.md](docs/STATUS.md). What the port sti
 | 2026-12-10 | LeftAlignAndTrimVariants: the SOMATIC splitter | #1762 | 90 |
 | 2026-12-10 | AnnotateIntervals: mappability and segmental-duplication tracks (and a GATK off-by-one found) | #1763, broadinstitute/gatk#9623 | 89 |
 | 2026-12-11 | CalibrateDragstrModel: `--parallel` and `--threads`, output identical to sequential | #1766 | 88 |
+| 2026-12-11 | DepthOfCoverage: per-sample summaries and cumulative tables, the last refusal; chr20 61.1 → 1.64 GB, 536 → 319 s | #1776 | 87 |
+| 2026-12-11 | CalcMetadataSpark: every Disq partition, chr20 identical to GATK | #1775 | 86 |
 
 ## Concordance with GATK
 
@@ -37,6 +39,12 @@ Judged by decision 0056:
 | 2026-12-10 | Mutect2 gVCF | `AS_MQ=57.52,` written as `57.52,.` (VCF 4.5 §1). Listed divergence. | #1737 |
 | 2026-12-10 | LeftAlignAndTrimVariants | With `--split-multi-allelics`, GATK keeps both the input's and its own AC/AF/AN header lines when their descriptions differ; the port writes one. Pre-existing, to judge. | #1761 |
 | 2026-12-10 | LocalAssembler | GATK itself overflows its stack at the default `-Xss`. Upstream: broadinstitute/gatk#9619, #9620. | #1758 |
+| 2026-12-11 | Concordance | `isSymbolicOrSV` also drops insertions over 150 bases; the port kept them. chr20 INDEL row 739/361/20999 → GATK's 738/362/20985. Fixed. | #1771 |
+| 2026-12-11 | EvaluateInfoFieldConcordance | Failed on `.vcf.gz`; kept filtered and SV records; paired any two records at a locus. Fixed, chr20 identical. | #1771 |
+| 2026-12-11 | DepthOfCoverage | Counted and wrote reference-N loci (chr20's first 60 kb); accepted repeated column headings GATK refuses. Fixed. | #1776 |
+| 2026-12-11 | HaplotypeCallerSpark | QD above 35 is redrawn from one static `Random` shared by Spark's threads, so GATK's own QD there changes with thread scheduling. Explained, not a port defect. | — |
+| 2026-12-11 | SortVcf, FixVcfHeader, ReblockGVCF, IndexFeatureFile | VCF text identical; only the `.tbi` bytes differ, following the BGZF block layout. Judged on query answers (0056). | — |
+| 2026-12-11 | MarkDuplicates (nightly) | The scale harness shipped no picard-rs binary, so the step failed before running. Fixed in the workflow. | #1767 |
 
 ## Benchmarks
 
