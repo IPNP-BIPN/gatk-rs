@@ -4565,21 +4565,26 @@ pub fn compare_duplicates_spark(parser: &Parser) -> Outcome {
     Ok(None)
 }
 
-/// The reads and headers a Spark metrics tool aggregates, and the `-O` it saves to.
-fn spark_metric_reads(
+/// The reads a Spark metrics tool aggregates, handed to `aggregate` with the metrics headers.
+fn spark_metric_reads<T>(
     parser: &Parser,
     tool: &str,
-) -> Result<(Vec<BamRecord>, Vec<String>), Thrown> {
+    aggregate: impl FnOnce(&mut dyn Iterator<Item = BamRecord>, &[String]) -> T,
+) -> Result<T, Thrown> {
     let start = spark_startup(parser, tool)?;
-    spark_metric_reads_of(parser, tool, &start)
+    spark_metric_reads_of(parser, tool, &start, aggregate)
 }
 
 /// [`spark_metric_reads`] past the startup, for a tool with a check of its own between the two.
-fn spark_metric_reads_of(
+///
+/// The reads stream through `aggregate` a read at a time. A read the source refuses ends the
+/// stream, and its error is returned in place of what `aggregate` made, so nothing is saved.
+fn spark_metric_reads_of<T>(
     parser: &Parser,
     tool: &str,
     start: &SparkStart,
-) -> Result<(Vec<BamRecord>, Vec<String>), Thrown> {
+    aggregate: impl FnOnce(&mut dyn Iterator<Item = BamRecord>, &[String]) -> T,
+) -> Result<T, Thrown> {
     let SparkStart {
         source,
         header,
@@ -4587,14 +4592,22 @@ fn spark_metric_reads_of(
         filters,
     } = start;
     let filter = read_filter(parser, filters, header)?;
-    let records = gatk_tools::read_walker::traverse(source, intervals, &filter)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
-    // `getMetricsFile`: the command line, then the time the run started.
-    let headers = vec![
-        crate::command_line::expanded(tool, parser),
-        format!("Started on: {}", java_display_now()),
-    ];
-    Ok((records, headers))
+    let mut failed = None;
+    let aggregated = {
+        let mut reads = gatk_tools::read_walker::traverse_iter(source, intervals, false, &filter)
+            .map_err(|error| Thrown::user(format!("{error:?}")))?
+            .map_while(|read| read.map_err(|error| failed = Some(error)).ok());
+        // `getMetricsFile`: the command line, then the time the run started.
+        let headers = vec![
+            crate::command_line::expanded(tool, parser),
+            format!("Started on: {}", java_display_now()),
+        ];
+        aggregate(&mut reads, &headers)
+    };
+    match failed {
+        Some(error) => Err(Thrown::user(format!("{error:?}"))),
+        None => Ok(aggregated),
+    }
 }
 
 /// `MetricsUtils.saveMetrics`. `-O` is optional and nothing checks it: without one,
@@ -4646,15 +4659,21 @@ fn save_spark_metrics_and_chart(
 /// `MeanQualityByCycleSpark.runTool`.
 pub fn mean_quality_by_cycle_spark(parser: &Parser) -> Outcome {
     let start = spark_startup(parser, "MeanQualityByCycleSpark")?;
-    let (records, headers) = spark_metric_reads_of(parser, "MeanQualityByCycleSpark", &start)?;
     let (pf, aligned) = (
         flag(parser, "pfReadsOnly"),
         flag(parser, "alignedReadsOnly"),
     );
-    let kept = records
-        .iter()
-        .filter(|record| gatk_tools::spark_metrics::metrics_read_filter(record, pf, aligned));
-    let text = gatk_tools::spark_metrics::mean_quality_by_cycle(kept, &headers);
+    let text = spark_metric_reads_of(
+        parser,
+        "MeanQualityByCycleSpark",
+        &start,
+        |reads, headers| {
+            let kept = reads.filter(|record| {
+                gatk_tools::spark_metrics::metrics_read_filter(record, pf, aligned)
+            });
+            gatk_tools::spark_metrics::mean_quality_by_cycle(kept, headers)
+        },
+    )?;
     save_spark_metrics_and_chart(
         parser,
         &text,
@@ -4667,20 +4686,22 @@ pub fn mean_quality_by_cycle_spark(parser: &Parser) -> Outcome {
 /// `QualityScoreDistributionSpark.runTool`.
 pub fn quality_score_distribution_spark(parser: &Parser) -> Outcome {
     let start = spark_startup(parser, "QualityScoreDistributionSpark")?;
-    let (records, headers) =
-        spark_metric_reads_of(parser, "QualityScoreDistributionSpark", &start)?;
     let (pf, aligned) = (
         flag(parser, "pfReadsOnly"),
         flag(parser, "alignedReadsOnly"),
     );
-    let kept = records
-        .iter()
-        .filter(|record| gatk_tools::spark_metrics::metrics_read_filter(record, pf, aligned));
-    let text = gatk_tools::spark_metrics::quality_score_distribution(
-        kept,
-        flag(parser, "includeNoCalls"),
-        &headers,
-    );
+    let include_no_calls = flag(parser, "includeNoCalls");
+    let text = spark_metric_reads_of(
+        parser,
+        "QualityScoreDistributionSpark",
+        &start,
+        |reads, headers| {
+            let kept = reads.filter(|record| {
+                gatk_tools::spark_metrics::metrics_read_filter(record, pf, aligned)
+            });
+            gatk_tools::spark_metrics::quality_score_distribution(kept, include_no_calls, headers)
+        },
+    )?;
     save_spark_metrics_and_chart(
         parser,
         &text,
@@ -4692,15 +4713,20 @@ pub fn quality_score_distribution_spark(parser: &Parser) -> Outcome {
 
 /// `CollectBaseDistributionByCycleSpark.runTool`.
 pub fn collect_base_distribution_by_cycle_spark(parser: &Parser) -> Outcome {
-    let (records, headers) = spark_metric_reads(parser, "CollectBaseDistributionByCycleSpark")?;
     let (pf, aligned) = (
         flag(parser, "pf-reads-only"),
         flag(parser, "aligned-reads-only"),
     );
-    let kept = records
-        .iter()
-        .filter(|record| gatk_tools::spark_metrics::metrics_read_filter(record, pf, aligned));
-    let text = gatk_tools::spark_metrics::base_distribution_by_cycle(kept, &headers);
+    let text = spark_metric_reads(
+        parser,
+        "CollectBaseDistributionByCycleSpark",
+        |reads, headers| {
+            let kept = reads.filter(|record| {
+                gatk_tools::spark_metrics::metrics_read_filter(record, pf, aligned)
+            });
+            gatk_tools::spark_metrics::base_distribution_by_cycle(kept, headers)
+        },
+    )?;
     // No histogram, so no chart: see `save_spark_metrics_and_chart`.
     save_spark_metrics(parser, &text)?;
     Ok(None)
@@ -4710,12 +4736,12 @@ pub fn collect_base_distribution_by_cycle_spark(parser: &Parser) -> Outcome {
 /// a coordinate-sorted input because the default `getExpectedSortOrder` says so and nothing it
 /// computes depends on it.
 pub fn collect_quality_yield_metrics_spark(parser: &Parser) -> Outcome {
-    let (records, headers) = spark_metric_reads(parser, "CollectQualityYieldMetricsSpark")?;
-    let text = gatk_tools::spark_metrics::quality_yield(
-        records.iter(),
-        flag(parser, "use-original-qualities"),
-        &headers,
-    );
+    let use_original = flag(parser, "use-original-qualities");
+    let text = spark_metric_reads(
+        parser,
+        "CollectQualityYieldMetricsSpark",
+        |reads, headers| gatk_tools::spark_metrics::quality_yield(reads, use_original, headers),
+    )?;
     save_spark_metrics(parser, &text)?;
     Ok(None)
 }
