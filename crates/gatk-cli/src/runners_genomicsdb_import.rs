@@ -627,16 +627,21 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
         ));
     }
     let batch_size = number(parser, "batch-size");
-    let batch_size = if batch_size == 0 {
+    let mut batch_size = if batch_size == 0 {
         samples.len()
     } else {
         batch_size as usize
     };
-    if batch_size < samples.len() && flag(parser, "consolidate") {
-        return Err(limitation(
-            "--consolidate over several batches rewrites the fragments through TileDB's \
-             consolidation, which this port does not carry.",
-        ));
+    if flag(parser, "consolidate") {
+        if incremental {
+            return Err(limitation(
+                "--consolidate over an updated workspace rewrites the fragments already there, \
+                 which this port does not read back.",
+            ));
+        }
+        // TileDB's consolidation of the batches' fragments, and of their row-bounds files, leaves
+        // what one batch of every sample writes: measured equal, file for file, on GATK 4.7.0.0.
+        batch_size = samples.len();
     }
 
     // An update: `overwriteCreateOrCheckWorkspace` wants the workspace there, the interval list
