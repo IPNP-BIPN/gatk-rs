@@ -1017,9 +1017,10 @@ pub(super) fn oversized_read_refusal(
     Ok(())
 }
 
-/// `CalcMetadataSpark.runTool`: every read, with no read filter, into one partition's statistics.
+/// `CalcMetadataSpark.runTool`: every read, with no read filter, into one statistics block per
+/// partition Disq cut.
 pub fn calc_metadata_spark(parser: &Parser) -> Outcome {
-    use gatk_tools::read_metadata::{MetadataFailure, ReadMetadata};
+    use gatk_tools::read_metadata::{MetadataArguments, MetadataBuilder, ReadPartitions};
     let SparkStart {
         source,
         header,
@@ -1029,32 +1030,19 @@ pub fn calc_metadata_spark(parser: &Parser) -> Outcome {
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
-    // Disq cuts a BAM at the split size, where the port has one partition to report.
-    let input = arguments(parser, "input").remove(0);
-    let split = match number_or(parser, "bam-partition-size", 0) {
-        0 => 32 * 1024 * 1024,
-        size => i64::from(size),
-    };
-    if std::fs::metadata(&input).is_ok_and(|file| file.len() as i64 > split) {
-        return Err(Thrown::user(format!(
-            "{input} is larger than one partition, and this port reports a single partition's \
-             statistics."
-        )));
+    // `new ReadMetadata(emptySet(), header, 10000, getUnfilteredReads(), new SVReadFilter(...))`:
+    // one statistics block per partition Disq cut, a partition at a time.
+    let reads = disq_reads(parser, &source, &intervals)?;
+    let mut builder = MetadataBuilder::new(&header, MetadataArguments::default(), Vec::new());
+    for partition in 0..reads.count() {
+        let records = reads
+            .reads(partition)
+            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        builder
+            .add_partition(&records)
+            .map_err(sv_metadata_failure)?;
     }
-    let records = gatk_tools::read_walker::traverse(&source, &intervals, &|_| true)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
-    let metadata = ReadMetadata::new(&header, &records).map_err(|failure| match failure {
-        MetadataFailure::Unpaired => {
-            eprintln!("ERROR Executor - Exception in task 0.0 in stage 0.0 (TID 0)");
-            Thrown::non_user(
-                "org.apache.spark.SparkException",
-                "Job aborted due to stage failure: Task 0 in stage 0.0 failed 1 times: \
-                 java.lang.IllegalStateException: Cannot get mate information for an unpaired read",
-            )
-        }
-        MetadataFailure::NoReads => Thrown::non_user("java.lang.ArithmeticException", "/ by zero"),
-        MetadataFailure::Order(error) => Thrown::user(format!("{error:?}")),
-    })?;
+    let metadata = builder.finish().map_err(sv_metadata_failure)?;
     let bytes = if flag(parser, "write-as-binary") {
         metadata.flushed_binary()
     } else {
