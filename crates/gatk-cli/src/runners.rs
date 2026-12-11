@@ -11046,6 +11046,19 @@ fn stored_zip(members: &[(String, Vec<u8>)]) -> Vec<u8> {
     out
 }
 
+/// A piece of `interval` from `start` to `end`.
+fn shard_of(
+    interval: &gatk_engine::interval::SimpleInterval,
+    start: i64,
+    end: i64,
+) -> gatk_engine::interval::SimpleInterval {
+    gatk_engine::interval::SimpleInterval {
+        contig: interval.contig.clone(),
+        start: start as i32,
+        end: end as i32,
+    }
+}
+
 /// `CalibrateDragstrModel`, a `GATKTool` that piles the reads up over the STR table's sites and
 /// estimates the DRAGstr parameters from them.
 ///
@@ -11056,18 +11069,16 @@ fn stored_zip(members: &[(String, Vec<u8>)]) -> Vec<u8> {
 /// the table's decimation bits, the qualifying filter, and either the estimate or Illumina's
 /// defaults, which is decided by a minimum count per period and repeat length.
 ///
-/// `--parallel` and `--threads` are refused: the parallel collection merges shards in an order the
-/// sequential one does not, and that order reaches both the estimate and the sites file.
+/// `--parallel` (or `--threads` above one) collects the cases shard by shard on several threads,
+/// then puts them back in the sequential order, so the output is the sequential run's. GATK's
+/// parallel run writes the same table, and the same `--debug-sites-output` lines in an order set
+/// by the host's core count (its stream splitting follows the common pool's parallelism).
 pub fn calibrate_dragstr_model(parser: &Parser) -> Outcome {
     use gatk_tools::calibrate_dragstr_model as cdm;
 
-    if flag(parser, "parallel") || number_or(parser, "threads", 0) > 1 {
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            "CalibrateDragstrModel's parallel collection is not ported. This message is the \
-             port's own and not GATK's.",
-        ));
-    }
+    let threads = number_or(parser, "threads", 0);
+    let parallel = flag(parser, "parallel") || threads > 1;
+    let shard_size = number_or(parser, "shard-size", 1_000_000).max(1);
     let bad_value = |name: &str, message: String| {
         Thrown::command_line(format!("Argument {name} has a bad value: {message}"))
     };
@@ -11255,13 +11266,17 @@ pub fn calibrate_dragstr_model(parser: &Parser) -> Outcome {
         } else {
             intervals
         };
-    let mut all = cdm::Stratified::new(parameters.max_period, parameters.max_repeat_length);
-    for interval in &traversal {
+    // One unit of work: the sites of `interval` that start in `shard`, with the reads the
+    // sequential run would have seen for them (the query runs from the shard's start to the end of
+    // its interval, lazily). Each case comes with its site's index in the table.
+    let collect_shard = |interval: &gatk_engine::interval::SimpleInterval,
+                         shard: &gatk_engine::interval::SimpleInterval|
+     -> Result<Vec<(usize, cdm::SiteCase)>, Thrown> {
         let Some(contig_index) = table_dictionary
             .iter()
             .position(|s| s.name == interval.contig)
         else {
-            continue;
+            return Ok(Vec::new());
         };
         let contig_length = dictionary
             .iter()
@@ -11289,14 +11304,16 @@ pub fn calibrate_dragstr_model(parser: &Parser) -> Outcome {
         let kept = |read: &BamRecord| {
             read.flags & (0x4 | 0x100 | 0x200) == 0 && read.alignment_start <= read.alignment_end()
         };
-        let in_interval: Vec<&cdm::Site> = sites
+        let (in_interval, table_index): (Vec<&cdm::Site>, Vec<usize>) = sites
             .iter()
-            .filter(|site| {
+            .enumerate()
+            .filter(|(_, site)| {
                 site.contig == contig_index as i32
-                    && site.start >= i64::from(interval.start)
-                    && site.start <= i64::from(interval.end)
+                    && site.start >= i64::from(shard.start)
+                    && site.start <= i64::from(shard.end)
             })
-            .collect();
+            .map(|(index, site)| (site, index))
+            .unzip();
         // Sites in start order over reads in start order (an interval query's): a window of the
         // reads that can still reach a site, instead of every read of the contig held and scanned
         // for every site, which on chr20 never finished. The table does not list a contig's sites
@@ -11314,7 +11331,11 @@ pub fn calibrate_dragstr_model(parser: &Parser) -> Outcome {
         }
         let records = gatk_tools::read_walker::traverse_iter(
             &source,
-            std::slice::from_ref(interval),
+            &[gatk_engine::interval::SimpleInterval {
+                contig: interval.contig.clone(),
+                start: shard.start,
+                end: interval.end,
+            }],
             false,
             |_: &BamRecord| true,
         )
@@ -11361,13 +11382,94 @@ pub fn calibrate_dragstr_model(parser: &Parser) -> Outcome {
                 .collect();
             cases[index] = Some(cdm::collect(site, &overlapping, padding, contig_length));
         }
-        for case in cases.into_iter().flatten() {
+        Ok(table_index
+            .into_iter()
+            .zip(cases)
+            .filter_map(|(index, case)| case.map(|case| (index, case)))
+            .collect())
+    };
+
+    // `shardIntervals`: pieces of `shard_size`, the last one absorbing a remainder under half a
+    // shard. Sequentially, each interval is its own single shard.
+    let mut units: Vec<(usize, gatk_engine::interval::SimpleInterval)> = Vec::new();
+    for (position, interval) in traversal.iter().enumerate() {
+        let threshold = (f64::from(shard_size) * 1.5).round() as i64;
+        if !parallel || i64::from(interval.end) - i64::from(interval.start) + 1 < threshold {
+            units.push((position, interval.clone()));
+            continue;
+        }
+        let mut start = i64::from(interval.start);
+        let stop = i64::from(interval.end) - threshold + 1;
+        while start < stop {
+            let end = start + i64::from(shard_size) - 1;
+            units.push((position, shard_of(interval, start, end)));
+            start = end + 1;
+        }
+        if start <= i64::from(interval.end) {
+            units.push((position, shard_of(interval, start, i64::from(interval.end))));
+        }
+    }
+    let workers = if !parallel {
+        1
+    } else if threads > 0 {
+        threads as usize
+    } else {
+        std::thread::available_parallelism().map_or(1, usize::from)
+    }
+    .min(units.len().max(1));
+    // Each worker's cases, by site index, once it has run.
+    type Cases = Result<Vec<(usize, cdm::SiteCase)>, Thrown>;
+    let mut results: Vec<Option<Cases>> = (0..units.len()).map(|_| None).collect();
+    if workers <= 1 {
+        for (slot, (position, shard)) in results.iter_mut().zip(&units) {
+            let result = collect_shard(&traversal[*position], shard);
+            let failed = result.is_err();
+            *slot = Some(result);
+            if failed {
+                break;
+            }
+        }
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let done = std::sync::Mutex::new(&mut results);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let unit = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((position, shard)) = units.get(unit) else {
+                        break;
+                    };
+                    let result = collect_shard(&traversal[*position], shard);
+                    done.lock().expect("no worker panicked")[unit] = Some(result);
+                });
+            }
+        });
+    }
+    // Back in the sequential order: interval by interval, each interval's cases in table order. The
+    // first failure in that order is the one the sequential run reports.
+    let mut all = cdm::Stratified::new(parameters.max_period, parameters.max_repeat_length);
+    let mut unit = 0;
+    while unit < units.len() {
+        let position = units[unit].0;
+        let mut cases = Vec::new();
+        while unit < units.len() && units[unit].0 == position {
+            match results[unit].take() {
+                Some(result) => cases.extend(result?),
+                None => break,
+            }
+            unit += 1;
+        }
+        cases.sort_by_key(|(index, _)| *index);
+        for (_, case) in cases {
             all.add(case).map_err(|(index, length)| {
                 Thrown::non_user(
                     "java.lang.ArrayIndexOutOfBoundsException",
                     format!("Index {index} out of bounds for length {length}"),
                 )
             })?;
+        }
+        if unit < units.len() && units[unit].0 == position {
+            break;
         }
     }
 
