@@ -40,8 +40,9 @@ Judged by decision 0056:
 
 ## Benchmarks
 
-chr20 at 30x, NA12878 (`tools/speed/scale.json`). The figures before and after are the port's own;
-outputs are byte-identical before and after unless a row says otherwise.
+**Against GATK:** [BENCHMARKS.md](BENCHMARKS.md), every tool on chr20 from the nightly x86-64 run on `main` (wall, CPU, peak RSS for both, and whether the outputs are byte-identical). On 2026-12-10: 64 tools at or under GATK in both CPU and RSS, 37 above it in one of them, 27 where only the port failed (mostly out of memory at the 14 GiB cap), 20 where both failed on a harness argument, 15 not run.
+
+**Open PRs, port before → after** (not yet in the nightly; the machine and measure vary by row, see each PR):
 
 | Tool | Before | After | GATK | PR |
 |---|---|---|---|---|
