@@ -6162,7 +6162,7 @@ pub fn left_align_and_trim_variants(parser: &Parser) -> Outcome {
         });
     }
 
-    let mut aligner = LeftAligner::new(&arguments, keep_original_counts);
+    let mut aligner = LeftAligner::new(&arguments, keep_original_counts, &file.header);
     let mut written: Vec<htsjdk_vcf::variant::VariantContext> = Vec::new();
     for located in gatk_engine::variant_source::traverse(&located, intervals.as_deref()) {
         aligner.align(
@@ -6241,7 +6241,7 @@ fn left_align_and_trim_streamed(parser: &Parser) -> Option<()> {
         driving_index_dictionary(&file.header),
     )
     .ok()?;
-    let mut aligner = LeftAligner::new(&arguments, keep_original_counts);
+    let mut aligner = LeftAligner::new(&arguments, keep_original_counts, &file.header);
     let records = crate::vcf_stream::Records::new(
         crate::vcf_stream::Body::Stream(lines),
         &file,
@@ -6363,6 +6363,8 @@ fn left_align_header(
 struct LeftAligner<'a> {
     arguments: &'a gatk_tools::left_align_and_trim_variants::Arguments,
     keep_original_counts: bool,
+    /// The input's header, which the SOMATIC splitter reads its FORMAT definitions from.
+    header: &'a htsjdk_vcf::header::VcfHeader,
     contigs: std::collections::HashMap<String, Vec<u8>>,
     last: Option<gatk_engine::variant_context_utils::Variant>,
 }
@@ -6371,10 +6373,12 @@ impl<'a> LeftAligner<'a> {
     fn new(
         arguments: &'a gatk_tools::left_align_and_trim_variants::Arguments,
         keep_original_counts: bool,
+        header: &'a htsjdk_vcf::header::VcfHeader,
     ) -> Self {
         LeftAligner {
             arguments,
             keep_original_counts,
+            header,
             contigs: std::collections::HashMap::new(),
             last: None,
         }
@@ -6429,18 +6433,34 @@ impl<'a> LeftAligner<'a> {
         // No JEXL expression reads the record here.
         let bridged = crate::variant_bridge::to_engine_for(original, false);
 
-        let pieces = if arguments.split_multiallelics {
-            if original
+        // Each piece with the record it is written from: the original, or for the SOMATIC
+        // splitter the split record itself, which carries its own filters and FORMAT fields.
+        let somatic = arguments.split_multiallelics
+            && original
                 .genotypes
                 .iter()
-                .any(|genotype| genotype.extended.iter().any(|(key, _)| key == "AF"))
-            {
-                return Err(Thrown::non_user(
-                    PORT_LIMITATION,
-                    "A record whose genotypes carry AF is split by the SOMATIC splitter, which \
-                 this port does not carry yet. This message is the port's own and not GATK's.",
-                ));
+                .any(|genotype| genotype.extended.iter().any(|(key, _)| key == "AF"));
+        let pieces: Vec<(std::borrow::Cow<htsjdk_vcf::variant::VariantContext>, _)> = if somatic {
+            let mut pieces = Vec::new();
+            for split in split_somatic(original, self.header)? {
+                let engine = crate::variant_bridge::to_engine(&split).record.variant;
+                // `trimAlleles(builder.make(), false, true)` on each split record; the record
+                // that comes back whole was never rebuilt.
+                let trimmed = if split.alleles.len() == original.alleles.len() {
+                    engine
+                } else {
+                    gatk_engine::variant_context_utils::trim_alleles(&engine, false, true).map_err(
+                        |error| {
+                            split_refusal(
+                                gatk_engine::variant_context_utils::SplitError::Alignment(error),
+                            )
+                        },
+                    )?
+                };
+                pieces.push((std::borrow::Cow::Owned(split), trimmed));
             }
+            pieces
+        } else if arguments.split_multiallelics {
             let mut pieces =
                 gatk_engine::variant_context_utils::split_variant_context_to_biallelics_keeping_counts(
                     &bridged.record.variant,
@@ -6461,15 +6481,21 @@ impl<'a> LeftAligner<'a> {
                 }
             }
             pieces
+                .into_iter()
+                .map(|piece| (std::borrow::Cow::Borrowed(original), piece))
+                .collect()
         } else {
-            vec![bridged.record.variant.clone()]
+            vec![(
+                std::borrow::Cow::Borrowed(original),
+                bridged.record.variant.clone(),
+            )]
         };
 
-        for piece in pieces {
+        for (owner, piece) in pieces {
             if align::largest_indel_length(&piece) > arguments.max_indel_size {
                 // Written untouched, and it is still the record the next one is measured against.
                 emit(crate::variant_bridge::from_engine(
-                    original,
+                    &owner,
                     &gatk_tools::select_variants::Record {
                         variant: piece.clone(),
                         samples: samples.to_vec(),
@@ -6540,7 +6566,7 @@ impl<'a> LeftAligner<'a> {
             )
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
             emit(crate::variant_bridge::from_engine(
-                original,
+                &owner,
                 &gatk_tools::select_variants::Record {
                     variant: aligned.clone(),
                     samples: samples.to_vec(),
@@ -6556,6 +6582,232 @@ impl<'a> LeftAligner<'a> {
 ///
 /// Both are `GATKException`s in the reference rather than user errors, which is what makes them
 /// status three.
+/// `GATKVariantContextUtils.splitSomaticVariantContextToBiallelics`, untrimmed: what
+/// LeftAlignAndTrimVariants splits a record into when a genotype carries FORMAT AF.
+///
+/// Per alternate: each INFO attribute cut by its header count (A: its element, R: the reference's
+/// and its own, anything else whole), `AS_SB_TABLE` as the reference's table and its own,
+/// `AS_FilterStatus` as its own entry and its filters added to the record's, and each genotype
+/// subset by `subsetSomaticAlleles`: the dropped alleles no-called, AD and every FORMAT field cut
+/// by its header count, GQ, DP, PL and FT kept as they were.
+fn split_somatic(
+    vc: &htsjdk_vcf::variant::VariantContext,
+    header: &htsjdk_vcf::header::VcfHeader,
+) -> Result<Vec<htsjdk_vcf::variant::VariantContext>, Thrown> {
+    use htsjdk_vcf::header::{Cardinality, HeaderLine};
+    use htsjdk_vcf::variant::Value as V;
+
+    if vc.alleles.len() <= 2 {
+        return Ok(vec![vc.clone()]);
+    }
+    let count = |kind: &str, id: &str| {
+        header.lines.iter().find_map(|line| match line {
+            HeaderLine::Compound {
+                key,
+                id: line_id,
+                number,
+                ..
+            } if key == kind && line_id == id => Some(*number),
+            _ => None,
+        })
+    };
+    let illegal = |message: String| Thrown::non_user("java.lang.IllegalArgumentException", message);
+    let alternates = vc.alleles.len() - 1;
+    let list = |value: &V| -> Vec<V> {
+        match value {
+            V::List(items) => items.clone(),
+            other => vec![other.clone()],
+        }
+    };
+    // `AnnotationUtils.decodeAnyASList*`: brackets dropped, split on the whole separator, every
+    // token kept. `splitByWholeSeparatorPreserveAllTokens` answers an empty string with no token.
+    let decode = |text: &str, separator: char| -> Vec<String> {
+        let text = text.replace(['[', ']'], "");
+        if text.is_empty() {
+            return Vec::new();
+        }
+        text.split(separator).map(str::to_string).collect()
+    };
+    let text = |value: &V| -> String {
+        match value {
+            V::List(items) => items
+                .iter()
+                .map(|item| item.format().unwrap_or_default())
+                .collect::<Vec<_>>()
+                .join(","),
+            other => other.format().unwrap_or_default(),
+        }
+    };
+
+    // `splitAttributesIntoPerAlleleLists`.
+    let mut per_allele: Vec<Vec<(String, V)>> = vec![Vec::new(); alternates];
+    for (key, value) in &vc.attributes {
+        if key == "AS_FilterStatus" || key == "AS_SB_TABLE" {
+            continue;
+        }
+        let mut number = count("INFO", key).unwrap_or(Cardinality::Unbounded);
+        if key == "RPA" {
+            number = Cardinality::R;
+        }
+        match number {
+            Cardinality::A => {
+                let values = list(value);
+                if values.len() != alternates {
+                    return Err(illegal(format!("Incorrect attribute size for {key}")));
+                }
+                for (slot, value) in per_allele.iter_mut().zip(values) {
+                    slot.push((key.clone(), value));
+                }
+            }
+            Cardinality::R => {
+                let values = list(value);
+                if values.len() != vc.alleles.len() {
+                    return Err(illegal(format!("Incorrect attribute size for {key}")));
+                }
+                for (index, slot) in per_allele.iter_mut().enumerate() {
+                    slot.push((
+                        key.clone(),
+                        V::List(vec![values[0].clone(), values[index + 1].clone()]),
+                    ));
+                }
+            }
+            _ => {
+                for slot in per_allele.iter_mut() {
+                    slot.push((key.clone(), value.clone()));
+                }
+            }
+        }
+    }
+
+    // `splitASSBTable`: `new IndexRange(1, sbs.size())` refuses an absent table.
+    let tables: Vec<String> = vc
+        .attributes
+        .iter()
+        .find(|(key, _)| key == "AS_SB_TABLE")
+        .map(|(_, value)| text(value))
+        .filter(|table| !table.is_empty())
+        .map(|table| {
+            decode(&table, '|')
+                .iter()
+                .map(|pair| {
+                    decode(pair, ',')
+                        .iter()
+                        .map(|count| count.trim().to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if tables.is_empty() {
+        return Err(illegal("the range size cannot be negative".to_string()));
+    }
+    for index in 1..tables.len() {
+        let slot = per_allele.get_mut(index - 1).ok_or_else(|| {
+            Thrown::non_user(
+                "java.lang.IndexOutOfBoundsException",
+                format!("Index {} out of bounds for length {alternates}", index - 1),
+            )
+        })?;
+        slot.push((
+            "AS_SB_TABLE".to_string(),
+            V::Str(format!("{}|{}", tables[0], tables[index])),
+        ));
+    }
+
+    // `splitASFilters`: `getAttributeAsStringList(key, "SITE")` is empty for an absent key, so
+    // the joined text is empty and no allele gets a status.
+    let statuses = vc
+        .attributes
+        .iter()
+        .find(|(key, _)| key == "AS_FilterStatus")
+        .map(|(_, value)| text(value))
+        .unwrap_or_default();
+    for (index, status) in decode(&statuses, '|').into_iter().enumerate() {
+        let slot = per_allele.get_mut(index).ok_or_else(|| {
+            Thrown::non_user(
+                "java.lang.IndexOutOfBoundsException",
+                format!("Index {index} out of bounds for length {alternates}"),
+            )
+        })?;
+        slot.push(("AS_FilterStatus".to_string(), V::Str(status)));
+    }
+
+    let mut pieces = Vec::with_capacity(alternates);
+    for (offset, attributes) in per_allele.into_iter().enumerate() {
+        let alternate = offset + 1;
+        let mut piece = vc.clone();
+        piece.alleles = vec![vc.alleles[0].clone(), vc.alleles[alternate].clone()];
+        let status = attributes
+            .iter()
+            .find(|(key, _)| key == "AS_FilterStatus")
+            .map(|(_, value)| text(value));
+        if let Some(status) =
+            status.filter(|s| !s.is_empty() && s != "." && s != "SITE" && s != "PASS")
+        {
+            let filters = piece.filters.get_or_insert_with(Vec::new);
+            for filter in decode(&status, ',') {
+                if !filters.contains(&filter) {
+                    filters.push(filter);
+                }
+            }
+        }
+        piece.attributes = attributes;
+
+        // `subsetSomaticAlleles`, with the relevant indices `{0, alternate}`.
+        let relevant = [0usize, alternate];
+        for genotype in piece.genotypes.iter_mut() {
+            for allele in genotype.alleles.iter_mut() {
+                if !piece.alleles.contains(allele) {
+                    *allele = htsjdk_vcf::allele::Allele::no_call();
+                }
+            }
+            // `generateAD`: `Arrays.stream(null)` is a NullPointerException.
+            let ad = genotype
+                .ad
+                .as_ref()
+                .ok_or_else(|| Thrown::non_user("java.lang.NullPointerException", String::new()))?;
+            genotype.ad = Some(
+                relevant
+                    .iter()
+                    .map(|index| ad.get(*index).copied().unwrap_or(0))
+                    .collect(),
+            );
+            let mut extended = Vec::with_capacity(genotype.extended.len());
+            for (key, value) in &genotype.extended {
+                let number = count("FORMAT", key).ok_or_else(|| {
+                    Thrown::non_user("java.lang.NullPointerException", String::new())
+                })?;
+                // `attributeToList`: a String is split on commas.
+                let values: Vec<String> = match value {
+                    V::List(items) => items.iter().map(&text).collect(),
+                    other => text(other).split(',').map(str::to_string).collect(),
+                };
+                let cut: Vec<String> = match number {
+                    Cardinality::A => vec![values
+                        .get(alternate - 1)
+                        .cloned()
+                        .unwrap_or_else(|| ".".to_string())],
+                    Cardinality::R => relevant
+                        .iter()
+                        .map(|index| {
+                            values
+                                .get(*index)
+                                .cloned()
+                                .unwrap_or_else(|| ".".to_string())
+                        })
+                        .collect(),
+                    _ => values,
+                };
+                extended.push((key.clone(), V::Str(cut.join(","))));
+            }
+            genotype.extended = extended;
+        }
+        pieces.push(piece);
+    }
+    Ok(pieces)
+}
+
 fn split_refusal(error: gatk_engine::variant_context_utils::SplitError) -> Thrown {
     let exception = match error {
         gatk_engine::variant_context_utils::SplitError::OriginalCounts(_) => {
