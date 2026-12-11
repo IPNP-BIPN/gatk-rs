@@ -21,6 +21,7 @@ and with what evidence is in [docs/STATUS.md](docs/STATUS.md). What the port sti
 | 2026-12-11 | CalibrateDragstrModel: `--parallel` and `--threads`, output identical to sequential | #1766 | 88 |
 | 2026-12-11 | DepthOfCoverage: per-sample summaries and cumulative tables, the last refusal; chr20 61.1 → 1.64 GB, 536 → 319 s | #1776 | 87 |
 | 2026-12-11 | CalcMetadataSpark: every Disq partition, chr20 identical to GATK | #1775 | 86 |
+| 2026-12-11 | VariantRecalibrator: a streamed input's sites read from its lines (main stopped on every run without -L); chr20 identical to GATK, 27 s | #1778 | 86 |
 
 ## Concordance with GATK
 
