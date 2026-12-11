@@ -23974,8 +23974,8 @@
     "--arguments_file": "expands into the command line itself, which is measured by the barclay-arguments-file suite instead",
     "--quantize-quals": "mutually exclusive with BOTH static-quantized-quals and round-down-quantized, and a covering array assigns every argument in every row: Barclay's mutex fires on an argument being SET, so even --round-down-quantized false refuses the row. Holding this one at its default is what lets the other two be varied, which is two covered arguments rather than one. The mutex message is measured by the mutex-target-names suite",
     "--metadata": "a feature source the Pileup runner does not open: it refuses the argument rather than answering without the column it asks for, so a row carrying one would measure the refusal",
-    "--mappability-track": "a feature file the AnnotateIntervals runner does not open: it refuses the argument rather than writing a table without the column it asks for, so a row carrying one measures the refusal",
-    "--segmental-duplication-track": "a feature file the AnnotateIntervals runner does not open: it refuses the argument rather than writing a table without the column it asks for, so a row carrying one measures the refusal",
+    "--mappability-track": "needs an indexed BED track without overlaps, which the fixtures do not carry; the annotate-intervals suite and the gatk-cli test annotate_intervals_tracks measure it against GATK",
+    "--segmental-duplication-track": "needs an indexed BED track without overlaps, which the fixtures do not carry; the annotate-intervals suite and the gatk-cli test annotate_intervals_tracks measure it against GATK",
     "--VERBOSITY": "log level on stderr, same reason",
     "--USE_JDK_INFLATER": "chooses an inflater, and the input is read the same way either way"
   }

@@ -462,6 +462,30 @@ fn malformed(error: impl std::fmt::Debug) -> ReadsError {
     ReadsError::Malformed(format!("{error:?}"))
 }
 
+/// Where up to `count` blocks from `address` end, walking only frames `BgzfReader::next_block`
+/// would accept: `address` itself where it cannot vouch for the first.
+fn frames(compressed: &CompressedFile, address: u64, count: usize) -> Result<u64, ReadsError> {
+    let mut end = address;
+    for _ in 0..count {
+        let Some(head) = compressed.get(end, 18)? else {
+            break;
+        };
+        if head[..4] != [0x1f, 0x8b, 8, 4] || u16::from_le_bytes([head[10], head[11]]) != 6 {
+            break;
+        }
+        let length = u64::from(u16::from_le_bytes([head[16], head[17]])) + 1;
+        if length < 18 || end + length > compressed.len() {
+            break;
+        }
+        end += length;
+    }
+    Ok(end)
+}
+
+/// How many blocks a tail cursor inflates at once where it has no prefetch: at most 4 MiB either
+/// side of the inflate.
+const STREAM_BLOCKS: usize = 64;
+
 /// How many inflated blocks a reader is handed at once, and how many such handfuls wait ready:
 /// at most a few MiB ahead of the record being decoded.
 const AHEAD_BLOCKS: usize = 16;
@@ -928,7 +952,8 @@ impl ReadsDataSource {
     /// [`Self::iter_all`], a record at a time.
     pub fn records_all(&self) -> Result<Records<'_>, ReadsError> {
         if self.split_start != 0 {
-            let cursor = BlockCursor::seek(&self.compressed, self.split_start, u64::MAX)?;
+            let mut cursor = BlockCursor::seek(&self.compressed, self.split_start, u64::MAX)?;
+            cursor.batched = true;
             return Ok(self.records(Kind::Tail(cursor)));
         }
         Ok(self.records(Kind::Stream(Stream::new(
@@ -1797,6 +1822,9 @@ struct BlockCursor<'a> {
     next_address: u64,
     block: Vec<u8>,
     offset: usize,
+    /// Reading on, the blocks after the first inflate a batch at a time, as [`Inflating`] does;
+    /// `block` is then the batch, so the pointer is only right for a cursor nobody asks it of.
+    batched: bool,
     /// A record that crosses blocks, gathered here; kept between records so that it is
     /// allocated once.
     scratch: Vec<u8>,
@@ -1824,6 +1852,7 @@ impl<'a> BlockCursor<'a> {
             next_address: address,
             block: Vec::new(),
             offset: 0,
+            batched: false,
             scratch: Vec::new(),
         };
         cursor.load_block(address)?;
@@ -1845,6 +1874,28 @@ impl<'a> BlockCursor<'a> {
                     return Ok(true);
                 }
                 None => self.ahead = None,
+            }
+        }
+        // Where the prefetch has no block for this address, a tail cursor inflates a batch at a time.
+        if self.batched && address == self.next_address && address != self.block_address {
+            let end = frames(self.data, address, STREAM_BLOCKS).unwrap_or(address);
+            let bytes = match end > address {
+                true => self
+                    .data
+                    .get(address, (end - address) as usize)
+                    .ok()
+                    .flatten(),
+                false => None,
+            };
+            if let Some(Ok(inflated)) = bytes.map(|bytes| htsjdk_bgzf::read::decompress_all(&bytes))
+            {
+                self.block_address = address;
+                self.next_address = end;
+                self.block = inflated;
+                self.offset = 0;
+                // The serial reader is behind the batch now.
+                self.reader = None;
+                return Ok(true);
             }
         }
         // The reader carries on from the block before; anywhere else is a new one.
