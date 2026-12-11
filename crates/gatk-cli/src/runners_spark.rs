@@ -4405,8 +4405,8 @@ fn fragment_key(start: i32, reverse: bool, reference_index: i32, library: u8) ->
 }
 
 /// One read of a compared BAM, as much of it as `getDupes` looks at: its group, the fields
-/// `ReadCoordinateComparator` orders a group by, its name, and for a duplicate a digest of the
-/// whole read. The reads themselves are not kept: on chr20 they did not fit in 14.6 GB.
+/// `ReadCoordinateComparator` orders a group by and its name. Only duplicates are kept whole,
+/// encoded: every read on chr20 did not fit in 14.6 GB.
 struct Compared {
     /// Where the name starts in [`ComparedBam::names`].
     name: u64,
@@ -4417,8 +4417,8 @@ struct Compared {
     mate_reference_index: i32,
     mate_alignment_start: i32,
     inferred_insert_size: i32,
-    /// Index into [`ComparedBam::digests`], or `u32::MAX` for a read that is not a duplicate.
-    digest: u32,
+    /// Index into [`ComparedBam::duplicate_at`], or `u32::MAX` for a read that is not a duplicate.
+    duplicate: u32,
     flags: u16,
     mapping_quality: u8,
     /// A BAM read name is at most 254 bytes.
@@ -4431,7 +4431,9 @@ struct Compared {
 struct ComparedBam {
     reads: Vec<Compared>,
     names: Vec<u8>,
-    digests: Vec<[u8; 16]>,
+    /// The duplicates, each as its BAM record, and where each starts.
+    duplicate_bytes: Vec<u8>,
+    duplicate_at: Vec<u64>,
     /// Every read the traversal gave, and how many of them are duplicates.
     count: usize,
     duplicates: usize,
@@ -4459,6 +4461,17 @@ impl ComparedBam {
         }
     }
 
+    /// A duplicate as `getDupes` sees it. Spark's shuffle hands it every read through
+    /// `SAMRecordSparkCodec`, BAM encoding then decoding, and this is the same round trip.
+    fn duplicate(&self, read: &Compared) -> BamRecord {
+        let at = self.duplicate_at[read.duplicate as usize] as usize;
+        let (record, _) = BamRecord::decode(&self.duplicate_bytes[at..])
+            .ok()
+            .flatten()
+            .expect("a duplicate this run encoded decodes");
+        record
+    }
+
     /// `cogroup`'s groups, in key order.
     fn groups(&self) -> impl Iterator<Item = &[Compared]> {
         self.reads
@@ -4476,9 +4489,7 @@ fn compared_bam(
     header: &SamHeader,
     libraries: &[String],
 ) -> Result<ComparedBam, gatk_engine::reads::ReadsError> {
-    use md5::Digest;
     let mut bam = ComparedBam::default();
-    let mut encoded = Vec::new();
     for record in reads {
         let record = compared_read(record?, contigs);
         let duplicate = gatk_engine::read::is_duplicate(&record);
@@ -4507,15 +4518,12 @@ fn compared_bam(
             reference,
             index as u8,
         );
-        // shortcut: two duplicates are the same read when their MD5s are, where the reference
-        // compares every field; a collision would need two different reads at one key.
-        let digest = if duplicate {
-            encoded.clear();
+        let duplicate = if duplicate {
+            bam.duplicate_at.push(bam.duplicate_bytes.len() as u64);
             record
-                .encode_into(&mut encoded)
+                .encode_into(&mut bam.duplicate_bytes)
                 .map_err(|error| gatk_engine::reads::ReadsError::Malformed(format!("{error:?}")))?;
-            bam.digests.push(md5::Md5::digest(&encoded).into());
-            (bam.digests.len() - 1) as u32
+            (bam.duplicate_at.len() - 1) as u32
         } else {
             u32::MAX
         };
@@ -4528,7 +4536,7 @@ fn compared_bam(
             mate_reference_index: record.mate_reference_index,
             mate_alignment_start: record.mate_alignment_start,
             inferred_insert_size: record.inferred_insert_size,
-            digest,
+            duplicate,
             flags: record.flags,
             mapping_quality: record.mapping_quality,
             name_length: record.read_name.len() as u8,
@@ -4568,24 +4576,27 @@ fn match_type(
     {
         return MatchType::ReadMismatch;
     }
-    // Sets, so a read marked twice over counts once.
-    let marked = |bam: &ComparedBam, reads: &[Compared]| {
-        let mut dupes: Vec<[u8; 16]> = reads
-            .iter()
-            .filter(|read| read.digest != u32::MAX)
-            .map(|read| bam.digests[read.digest as usize])
-            .collect();
-        dupes.sort_unstable();
-        dupes.dedup();
+    // Sets, so a read marked twice over counts once; equal is every field equal, as in `getDupes`.
+    let marked = |bam: &ComparedBam, reads: &[Compared], order: &[usize]| {
+        let mut dupes: Vec<BamRecord> = Vec::new();
+        for read in order.iter().map(|&i| &reads[i]) {
+            if read.duplicate != u32::MAX {
+                let record = bam.duplicate(read);
+                if !dupes.contains(&record) {
+                    dupes.push(record);
+                }
+            }
+        }
         dupes
     };
-    let (first_dupes, second_dupes) = (marked(first, one), marked(second, other));
+    let first_dupes = marked(first, one, &first_order);
+    let second_dupes = marked(second, other, &second_order);
     if first_dupes.len() != second_dupes.len() {
         return MatchType::DiffNumDupes;
     }
     if first_dupes
         .iter()
-        .any(|digest| second_dupes.binary_search(digest).is_err())
+        .any(|record| !second_dupes.contains(record))
     {
         return MatchType::DifferentRepresentativeRead;
     }

@@ -1842,23 +1842,26 @@ GATK 4.2 GB peak RSS and 131 s, the port OOM-killed at 14.6 GB. Natively on macO
 its contig up by name across the whole dictionary.
 
 **The optimisation.** One 48-byte summary per read: its key and start, the fields
-`ReadCoordinateComparator` reads, an offset into a name arena, and an MD5 of the read after
-`removeNonReadGroupAttributes`, for a duplicate only. The summaries are sorted by key, then start,
+`ReadCoordinateComparator` reads, and an offset into a name arena. A duplicate is also kept whole,
+after `removeNonReadGroupAttributes`, as its BAM record in an arena of its own. The summaries are sorted by key, then start,
 stably, and the two lists are merged. A group is sorted by `compare_read_coordinate` over skeleton
 records rebuilt from its summaries. For `-O/-O2`, the two BAMs are read again, and only the reads of
 the differing groups go to the external sort. The contig translation is one table per BAM.
 
 **Why it cannot move a byte.** The same groups, in the same order, are compared with the same
-comparator, and a group's reads keep their traversal order. Two duplicates count as the same read
-when their MD5s match, where the reference compares every field (`shortcut:` comment in the code).
+comparator, and a group's reads keep their traversal order. Two duplicates are compared field by
+field, decoded back from the arena. That decoding is the round trip GATK's own shuffle puts every
+read through (`SAMRecordSparkCodec`), so `getDupes` compares the same records.
 The refusals come in the same order: the first traversal, the second, the count, the libraries,
 then the read groups at stages 4 and 5, then a key the second BAM lacks.
 
 **Result.** macOS arm64, chr20, `RAYON_NUM_THREADS=4`, `-I2` GATK's own `md.bam`: 72.5 s wall /
-75.0 s CPU / 48.7 GB to 35.1 s / 40.8 s / 3.55 GB (GATK 4.7.0.0 natively: 54.0 s / 258.5 s /
+75.0 s CPU / 48.7 GB to 31.1 s / 37.4 s / 4.72 GB (GATK 4.7.0.0 natively: 54.0 s / 258.5 s /
 28.9 GB). The summary is identical to main's, and its counts are identical to GATK's. With
-`-O/-O2`: 78.9 s / 83.5 s / 46.7 GB to 44.5 s / 56.8 s / 3.73 GB, the BAMs, BAIs and SBIs
-identical to main's, and the records and headers identical to GATK's.
+`-O/-O2`: 78.9 s / 83.5 s / 46.7 GB to 40.8 s / 54.3 s / 4.90 GB, the BAMs, BAIs and SBIs
+identical to main's, and the records and headers identical to GATK's. The duplicate arena costs
+1.2 GB over an MD5 per duplicate. On a 3 Mb slice, against six of `MarkDuplicatesSpark`'s outputs
+under different options, the summaries, the `-O/-O2` files and the refusals are main's.
 
 ## Not targets yet
 
