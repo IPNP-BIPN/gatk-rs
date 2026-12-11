@@ -60,8 +60,13 @@ fn export_options(parser: &Parser, tool: &str) -> Result<ExportOptions, Thrown> 
         produce_gt,
         max_diploid_alt_alleles: max_diploid.max(0) as u32,
         max_genotype_count: max_genotype_count.max(0) as u32,
+        drop_plain_reference_blocks: None,
     })
 }
+
+/// Whether the streamed query drops plain reference block lines, and for how many samples: the
+/// reader says so once, before it reads; a reader that never does keeps every line.
+pub(super) type PlainDecision = std::sync::mpsc::SyncSender<Option<usize>>;
 
 /// A variant walker's startup over a GenomicsDB workspace: the header and dictionary the reader
 /// reports, the usual validation, and the text of every query the traversal makes.
@@ -70,12 +75,218 @@ pub(super) fn genomicsdb_startup(
     tool: &str,
     input: String,
 ) -> Result<VariantWalkerStart, Thrown> {
-    let limitation = |what: String| {
-        Thrown::non_user(
-            PORT_LIMITATION,
-            format!("{what} This message is the port's own and not GATK's."),
-        )
+    let Opened {
+        workspace,
+        mut start,
+        traversal,
+        options,
+        mut source,
+    } = genomicsdb_open(parser, tool, input)?;
+    let mut bases = ReferenceBases(&mut source);
+    let mut records = String::new();
+    query_all(
+        &workspace,
+        traversal.as_deref(),
+        &options,
+        &mut bases,
+        &mut records,
+        &mut |_| Ok(()),
+    )
+    .map_err(limitation)?;
+    start.text.push_str(&records);
+    Ok(start)
+}
+
+/// [`genomicsdb_startup`] with the records read as the traversal reaches them: the query runs on
+/// its own thread, and its text comes through a reader of its lines, the header's line count
+/// beside it. A refusal of the query is a read error of that reader, at the point it was met.
+pub(super) fn genomicsdb_startup_streamed(
+    parser: &Parser,
+    tool: &str,
+    input: String,
+) -> Result<
+    (
+        VariantWalkerStart,
+        (crate::vcf_stream::LineReader, usize),
+        PlainDecision,
+    ),
+    Thrown,
+> {
+    let Opened {
+        workspace,
+        start,
+        traversal,
+        mut options,
+        source,
+    } = genomicsdb_open(parser, tool, input)?;
+    drop(source);
+    let reference = argument(parser, "reference").expect("a reference, checked at the open");
+    let header_lines = start.text.lines().count();
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<Message>(4);
+    let (decide, decision) = std::sync::mpsc::sync_channel::<Option<usize>>(1);
+    std::thread::spawn(move || {
+        options.drop_plain_reference_blocks = decision.recv().ok().flatten();
+        let run = || -> Result<(), String> {
+            let mut source =
+                gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference))
+                    .map_err(|error| format!("{error:?}"))?;
+            let mut bases = ReferenceBases(&mut source);
+            let mut records = String::new();
+            query_all(
+                &workspace,
+                traversal.as_deref(),
+                &options,
+                &mut bases,
+                &mut records,
+                &mut |text| {
+                    let capacity = text.capacity();
+                    sender
+                        .send(Message::Text(std::mem::replace(
+                            text,
+                            String::with_capacity(capacity),
+                        )))
+                        .map_err(|_| "the reader of the query stopped.".to_string())
+                },
+            )
+        };
+        let _ = sender.send(match run() {
+            Ok(()) => Message::Done,
+            Err(reason) => Message::Refused(reason),
+        });
+    });
+    let reader = QueryReader {
+        receiver,
+        text: Vec::new(),
+        at: 0,
+        done: false,
     };
+    Ok((
+        start,
+        (
+            crate::vcf_stream::LineReader::new(Box::new(reader), true),
+            header_lines,
+        ),
+        decide,
+    ))
+}
+
+/// What the query thread hands the reader.
+enum Message {
+    Text(String),
+    Refused(String),
+    Done,
+}
+
+/// The query's text as it is made. A thread that ends without saying it is done is an error, not
+/// the end of the records.
+struct QueryReader {
+    receiver: std::sync::mpsc::Receiver<Message>,
+    text: Vec<u8>,
+    at: usize,
+    done: bool,
+}
+
+impl std::io::Read for QueryReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let available = std::io::BufRead::fill_buf(self)?;
+        let count = available.len().min(buf.len());
+        buf[..count].copy_from_slice(&available[..count]);
+        std::io::BufRead::consume(self, count);
+        Ok(count)
+    }
+}
+
+impl std::io::BufRead for QueryReader {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        while self.at == self.text.len() && !self.done {
+            match self.receiver.recv() {
+                Ok(Message::Text(text)) => {
+                    self.text = text.into_bytes();
+                    self.at = 0;
+                }
+                Ok(Message::Done) => self.done = true,
+                Ok(Message::Refused(reason)) => return Err(std::io::Error::other(reason)),
+                Err(_) => {
+                    return Err(std::io::Error::other(
+                        "the GenomicsDB query ended without finishing.",
+                    ))
+                }
+            }
+        }
+        Ok(&self.text[self.at..])
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.at += amount;
+    }
+}
+
+fn limitation(what: String) -> Thrown {
+    Thrown::non_user(
+        PORT_LIMITATION,
+        format!("{what} This message is the port's own and not GATK's."),
+    )
+}
+
+/// The workspace opened and its header through the walker's validation, the traversal and the
+/// export options resolved, and the reference open: everything before the query.
+struct Opened {
+    workspace: Workspace,
+    start: VariantWalkerStart,
+    traversal: Option<Vec<gatk_engine::interval::SimpleInterval>>,
+    options: ExportOptions,
+    source: gatk_engine::reference::ReferenceFileSource,
+}
+
+/// The query: every array over its whole span, or each interval's arrays clipped to it.
+fn query_all(
+    workspace: &Workspace,
+    traversal: Option<&[gatk_engine::interval::SimpleInterval]>,
+    options: &ExportOptions,
+    bases: &mut dyn gatk_tools::gvcf_blocks::ReferenceBase,
+    records: &mut String,
+    flush: &mut dyn FnMut(&mut String) -> Result<(), String>,
+) -> Result<(), String> {
+    match traversal {
+        // `GenomicsDBFeatureReader.iterator`: every array over its whole span.
+        None => {
+            for array in workspace.arrays() {
+                workspace.stream_with(
+                    array,
+                    array.start,
+                    array.end,
+                    options,
+                    bases,
+                    records,
+                    flush,
+                )?;
+            }
+        }
+        // `GenomicsDBFeatureReader.query`: each array of the contig the interval overlaps,
+        // clipped to it.
+        Some(list) => {
+            for interval in list {
+                let (begin, end) = (interval.start as i64, interval.end as i64);
+                for array in workspace.arrays().iter().filter(|array| {
+                    array.contig == interval.contig && begin <= array.end && end >= array.start
+                }) {
+                    workspace.stream_with(
+                        array,
+                        begin.max(array.start),
+                        end.min(array.end),
+                        options,
+                        bases,
+                        records,
+                        flush,
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn genomicsdb_open(parser: &Parser, tool: &str, input: String) -> Result<Opened, Thrown> {
     let path = genomicsdb_path(&input).expect("a GenomicsDB URI");
     if path.contains("://") {
         return Err(limitation(format!(
@@ -112,7 +323,7 @@ pub(super) fn genomicsdb_startup(
     let workspace = Workspace::open(std::path::Path::new(&directory)).map_err(limitation)?;
     let header = workspace.header().map_err(limitation)?;
     let dictionary = vcf_dictionary(&header);
-    let mut start = variant_walker_validation(
+    let start = variant_walker_validation(
         parser,
         input,
         header,
@@ -141,43 +352,16 @@ pub(super) fn genomicsdb_startup(
             }
             spanning
         });
-    let mut source =
+    let source =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference))
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
-    let mut bases = ReferenceBases(&mut source);
-    let mut records = String::new();
-    let mut query = |array, begin, end, records: &mut String| {
-        workspace
-            .stream(array, begin, end, &options, &mut bases, records)
-            .map_err(limitation)
-    };
-    match &traversal {
-        // `GenomicsDBFeatureReader.iterator`: every array over its whole span.
-        None => {
-            for array in workspace.arrays() {
-                query(array, array.start, array.end, &mut records)?;
-            }
-        }
-        // `GenomicsDBFeatureReader.query`: each array of the contig the interval overlaps,
-        // clipped to it.
-        Some(list) => {
-            for interval in list {
-                let (begin, end) = (interval.start as i64, interval.end as i64);
-                for array in workspace.arrays().iter().filter(|array| {
-                    array.contig == interval.contig && begin <= array.end && end >= array.start
-                }) {
-                    query(
-                        array,
-                        begin.max(array.start),
-                        end.min(array.end),
-                        &mut records,
-                    )?;
-                }
-            }
-        }
-    }
-    start.text.push_str(&records);
-    Ok(start)
+    Ok(Opened {
+        workspace,
+        start,
+        traversal,
+        options,
+        source,
+    })
 }
 
 #[cfg(test)]

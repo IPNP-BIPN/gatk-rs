@@ -42,7 +42,6 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
-use std::rc::Rc;
 
 use gatk_engine::priority_queue::PriorityQueue;
 
@@ -482,15 +481,13 @@ pub struct Merging<T, E, I: Iterator<Item = Result<(Key, T), E>>> {
     inputs: Vec<I>,
     heads: Vec<Option<T>>,
     queue: PriorityQueue<(Key, usize), KeyOrder>,
-    // A refusal met inside the queue's comparator, raised after that offer or poll (see
-    // `merge_into`).
-    failure: Rc<RefCell<Option<Refusal>>>,
+    /// A refusal met by the queue's comparator, raised after the push or pop that met it, as in
+    /// [`merge_into`].
+    failure: std::sync::Arc<std::sync::Mutex<Option<Refusal>>>,
     last: Option<Key>,
     started: bool,
     done: bool,
 }
-
-type KeyOrder = Box<dyn Fn(&(Key, usize), &(Key, usize)) -> std::cmp::Ordering>;
 
 /// Why a [`Merging`] stopped early.
 #[derive(Debug)]
@@ -502,18 +499,20 @@ pub enum MergeStop<E> {
 impl<T, E, I: Iterator<Item = Result<(Key, T), E>>> Merging<T, E, I> {
     pub fn new(inputs: Vec<I>) -> Self {
         let heads = inputs.iter().map(|_| None).collect();
-        let failure: Rc<RefCell<Option<Refusal>>> = Rc::default();
-        let slot = Rc::clone(&failure);
-        let queue = PriorityQueue::new(Box::new(move |a: &(Key, usize), b: &(Key, usize)| {
+        let failure = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let met = failure.clone();
+        let order: KeyOrder = Box::new(move |a: &(Key, usize), b: &(Key, usize)| {
             compare(a.0, b.0).unwrap_or_else(|refusal| {
-                slot.borrow_mut().get_or_insert(refusal);
+                met.lock()
+                    .expect("an unpoisoned lock")
+                    .get_or_insert(refusal);
                 std::cmp::Ordering::Equal
             })
-        }) as KeyOrder);
+        });
         Merging {
             inputs,
             heads,
-            queue,
+            queue: PriorityQueue::new(order),
             failure,
             last: None,
             started: false,
@@ -522,10 +521,8 @@ impl<T, E, I: Iterator<Item = Result<(Key, T), E>>> Merging<T, E, I> {
     }
 
     fn raised(&self) -> Result<(), MergeStop<E>> {
-        self.failure
-            .borrow_mut()
-            .take()
-            .map_or(Ok(()), |refusal| Err(MergeStop::Refusal(refusal)))
+        let refusal = self.failure.lock().expect("an unpoisoned lock").take();
+        refusal.map_or(Ok(()), |refusal| Err(MergeStop::Refusal(refusal)))
     }
 
     /// The input's next record into the queue.
@@ -556,9 +553,9 @@ impl<T, E, I: Iterator<Item = Result<(Key, T), E>>> Merging<T, E, I> {
                 self.pull(input)?;
             }
         }
-        let polled = self.queue.pop();
+        let popped = self.queue.pop();
         self.raised()?;
-        let Some((key, input)) = polled else {
+        let Some((key, input)) = popped else {
             return Ok(None);
         };
         if let Some(previous) = self.last {
@@ -598,6 +595,9 @@ impl<T, E, I: Iterator<Item = Result<(Key, T), E>>> Iterator for Merging<T, E, I
         }
     }
 }
+
+/// The order of the [`Merging`] queue: the key alone, a refusal kept aside.
+type KeyOrder = Box<dyn Fn(&(Key, usize), &(Key, usize)) -> std::cmp::Ordering + Send + Sync>;
 
 /// The key of a record under a merged dictionary.
 pub fn key_of(contigs: &[String], contig: &str, start: i64) -> Key {
