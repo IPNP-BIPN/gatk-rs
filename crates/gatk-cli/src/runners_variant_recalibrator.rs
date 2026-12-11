@@ -414,6 +414,47 @@ fn add_datum(
     Ok(())
 }
 
+/// Each line of a plain or block-compressed text file, as bytes with its newline, until `each`
+/// says stop. `None` if the file cannot be read or `each` stopped.
+fn scan_raw_lines(path: &str, mut each: impl FnMut(&[u8]) -> bool) -> Option<()> {
+    use std::io::{BufRead, BufReader};
+    gatk_tools::feature_codec::codec_for(path)?;
+    let mut file = BufReader::new(std::fs::File::open(path).ok()?);
+    let mut stream: Box<dyn BufRead> =
+        if gatk_tools::read_walker_refusal::is_block_compressed(file.fill_buf().ok()?) {
+            Box::new(BufReader::new(gatk_engine::bgzf::Reader::new(file)))
+        } else {
+            Box::new(file)
+        };
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if stream.read_until(b'\n', &mut line).ok()? == 0 {
+            return Some(());
+        }
+        if !each(&line) {
+            return None;
+        }
+    }
+}
+
+/// A data line's CHROM and POS, if they read as text and a number.
+fn data_line_site(line: &[u8]) -> Option<(&str, i64)> {
+    let mut fields = line.splitn(3, |byte| *byte == b'\t');
+    let contig = std::str::from_utf8(fields.next()?).ok()?;
+    let start = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
+    Some((contig, start))
+}
+
+/// The sites of a VCF's data lines, `#` lines skipped. `None` on a line it cannot read.
+fn scan_lines(path: &str, mut each: impl FnMut(&str, i64) -> bool) -> Option<()> {
+    scan_raw_lines(path, |line| {
+        line.first() == Some(&b'#')
+            || line.iter().all(|byte| byte.is_ascii_whitespace())
+            || data_line_site(line).is_some_and(|(contig, start)| each(contig, start))
+    })
+}
+
 /// The input's text read as a VCF, the way the port reads every driving file.
 /// A feature input streamed, keeping its header and the records that start at a driving site.
 ///
@@ -421,41 +462,28 @@ fn add_datum(
 /// Anything the stream cannot read goes through [`read_feature_vcf`], whose refusal is the
 /// reference's.
 fn read_feature_vcf_at(path: &str, sites: &Sites) -> Result<AtSites, Thrown> {
-    use std::io::{BufRead, BufReader};
     let filtered = (|| -> Option<String> {
-        gatk_tools::feature_codec::codec_for(path)?;
-        let mut file = BufReader::new(std::fs::File::open(path).ok()?);
-        let mut stream: Box<dyn BufRead> =
-            if gatk_tools::read_walker_refusal::is_block_compressed(file.fill_buf().ok()?) {
-                Box::new(BufReader::new(gatk_engine::bgzf::Reader::new(file)))
-            } else {
-                Box::new(file)
-            };
         let mut text = String::new();
-        let mut line = Vec::new();
-        loop {
-            line.clear();
-            if stream.read_until(b'\n', &mut line).ok()? == 0 {
-                break;
+        scan_raw_lines(path, |line| {
+            // A CHROM that is not UTF-8 leaves the reading to `read_feature_vcf`, as before.
+            let contig = line.split(|byte| *byte == b'\t').next().unwrap_or_default();
+            if line.first() != Some(&b'#') && std::str::from_utf8(contig).is_err() {
+                return false;
             }
-            let keep = line.first() == Some(&b'#') || {
-                let mut fields = line.splitn(3, |byte| *byte == b'\t');
-                let contig = std::str::from_utf8(fields.next()?).ok()?;
-                let start = fields
-                    .next()
-                    .and_then(|field| std::str::from_utf8(field).ok());
-                start
-                    .and_then(|start| start.parse::<i64>().ok())
-                    .is_some_and(|start| {
-                        sites
-                            .get(contig)
-                            .is_some_and(|starts| starts.contains(&start))
-                    })
-            };
+            let keep = line.first() == Some(&b'#')
+                || data_line_site(line).is_some_and(|(contig, start)| {
+                    sites
+                        .get(contig)
+                        .is_some_and(|starts| starts.contains(&start))
+                });
             if keep {
-                text.push_str(std::str::from_utf8(&line).ok()?);
+                match std::str::from_utf8(line) {
+                    Ok(line) => text.push_str(line),
+                    Err(_) => return false,
+                }
             }
-        }
+            true
+        })?;
         // Bytes that are not UTF-8 return None: `open_feature_input` decides what they mean.
         Some(text)
     })();
@@ -716,6 +744,19 @@ fn recalibrate(parser: &Parser, stream: bool) -> Outcome {
                 .entry(record.contig.clone())
                 .or_default()
                 .insert(record.start);
+        }
+    }
+    // A streamed input holds its header only: its sites come from a pass over its lines, or the
+    // run starts again with every input read whole.
+    if readers.is_some() {
+        for input in &driving.inputs {
+            let scanned = scan_lines(&input.path, |contig, start| {
+                sites.entry(contig.to_string()).or_default().insert(start);
+                true
+            });
+            if scanned.is_none() {
+                return Err(restart());
+            }
         }
     }
     let mut resource_files = Vec::new();
@@ -1486,6 +1527,26 @@ mod tests {
 
     /// The index answers what the scan over the whole file answers, in the same order: records
     /// sharing a start, a start on two contigs, a deletion spanning later starts, a start nothing has.
+    /// A streamed input holds no records, so its sites come from its lines: every data line's
+    /// CHROM and POS, `#` lines and a trailing blank line skipped, in a plain or compressed file.
+    #[test]
+    fn the_sites_of_a_streamed_input_are_its_data_lines() {
+        let text = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+            chr1\t10\t.\tA\tG\t.\t.\tQD=2.0\nchr2\t7\t.\tC\tT\t.\t.\t.\n\n";
+        let directory = std::env::temp_dir().join(format!("vr-sites-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("a directory");
+        let path = directory.join("input.vcf");
+        std::fs::write(&path, text).expect("the input");
+        let mut sites = Vec::new();
+        let read = scan_lines(path.to_str().expect("a path"), |contig, start| {
+            sites.push((contig.to_string(), start));
+            true
+        });
+        std::fs::remove_dir_all(&directory).ok();
+        assert_eq!(read, Some(()));
+        assert_eq!(sites, [("chr1".to_string(), 10), ("chr2".to_string(), 7)]);
+    }
+
     #[test]
     fn the_index_finds_what_the_scan_finds() {
         let text = "##fileformat=VCFv4.2\n\
