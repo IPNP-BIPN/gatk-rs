@@ -1832,6 +1832,39 @@ way, with nothing written before it.
 **Result.** macOS native, chr20: 19.19 GiB to 0.10 GiB peak RSS, report identical (md5
 `5434284f...`). CPU 35 s against GATK's 20 s: decoding, the engine's (W12), not this change's.
 
+## Scale Y. `MarkDuplicatesSpark`'s grouping held a map of per-key lists and a name per read
+
+**Ratio.** Nightly scale run (x86-64, 4 cores, chr20 NA12878): the timer was killed, so there is
+no measurement. Natively on macOS arm64, GATK 4.7.0.0 (`local[4]`) takes 188 s wall, 769 s CPU
+and 32.4 GB. Main (55871840, after #1642's per-read summaries) takes 10.17 GB.
+
+**Where the memory goes.** At the peak, during the grouping:
+- 17.7 M summaries, each holding its name in a `Box<str>`;
+- a `HashMap<Key, KeyGroup>` with two `Vec`s for every key;
+- a `String` cloned for every non-duplicate name;
+- a `HashMap<String, i32>` of those names, kept through the second pass.
+
+**The optimisation.** A compact table instead of maps:
+- the names live in one arena per partition;
+- the grouping uses three sorted lists: empty-fragment keys, fragments, and pairs. A key's entries
+  keep the order they came in, through a stable sort or with the insertion index as the last key;
+- the summaries are freed as soon as the pairs are found;
+- the non-duplicate names go into a table sorted by FNV-1a hash over a name arena. The second
+  pass finds a read's name there by binary search.
+
+**Why it cannot move a byte.** `best()` and the optical finder see a key's entries in the same
+order. A name given twice is refused under the name a map filled in that order would find first.
+
+**Result.** macOS arm64, chr20, `RAYON_NUM_THREADS=4`, the nightly arguments: 83.8 s wall /
+87.5 s CPU / 10.17 GB to 79.2 s / 86.0 s / 4.95 GB.
+- The BAM, BAI, SBI and metrics are identical to main's.
+- The records (`samtools view` md5) and metrics are identical to GATK's.
+- On a 3 Mb slice, the outputs are identical to main's under `--remove-all-duplicates`,
+  `--remove-sequencing-duplicates`, `--duplicate-tagging-policy All`, `OpticalOnly` with
+  `--do-not-mark-unmapped-mates`, a queryname-sorted input, `-L`, `--read-name-regex null` and
+  `--num-reducers 1`.
+- Both rewritten refusals (more than two primaries, a name given twice) give main's stderr.
+
 ## Not targets yet
 
 Superseded by entry 6 for these two, kept for the record. `HaplotypeBasedVariantRecaller` (1.30

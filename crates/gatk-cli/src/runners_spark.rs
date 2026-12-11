@@ -5164,19 +5164,18 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
     // The first pass: what the grouping reads off each mapped read. A refusal of the traversal
     // comes before the refusals of the arguments, as when the reads were gathered first.
     let libraries = md::library_index(&header);
-    let mut summaries: Vec<Vec<md::Summary>> = Vec::new();
+    let mut summaries: Vec<md::Summaries> = Vec::new();
     let mut ordinal = 0u64;
     let mut hit_indices = false;
     for at in 0..sources.len() {
         let partition = if grouped { at } else { 0 };
-        summaries.resize_with(partition + 1, Vec::new);
+        summaries.resize_with(partition + 1, Default::default);
         for record in traversal(at)? {
             let record = record?;
             hit_indices |= md::hit_index(&record).is_some();
             if let Ok(settings) = &settings {
                 if !gatk_engine::read::is_unmapped(&record) {
-                    let summary = md::summarize(&record, ordinal, &header, settings, &libraries);
-                    summaries[partition].push(summary);
+                    summaries[partition].push(&record, ordinal, &header, settings, &libraries);
                 }
             }
             ordinal += 1;
@@ -5194,7 +5193,7 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
     }
     if !grouped {
         // The sort is stable, as Spark's `TimSort` is.
-        summaries[0].sort_by(md::query_name_order);
+        summaries[0].sort_by_query_name();
     }
     // A refusal that prints the reads of a name finds them by a third traversal.
     let mut render = |_: usize, ordinals: &[u64]| -> Vec<String> {
@@ -5224,8 +5223,7 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
         eprintln!("ERROR Executor - Exception in task 0.0 in stage {stage}.0 (TID {task})");
         Thrown::non_user("org.apache.spark.SparkException", failure.message)
     };
-    let mut answers = md::answers(&summaries, &settings, &mut render).map_err(failure)?;
-    drop(summaries);
+    let mut answers = md::answers(summaries, &settings, &mut render).map_err(failure)?;
 
     // The second pass: each read marked, counted for the metrics, and kept unless removed.
     let mut metrics = md::Metrics::default();
