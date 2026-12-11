@@ -1,0 +1,119 @@
+# The default PairHMM (fgkl's kernel, double precision) must give the same VCF on every backend and
+# every CPU: HaplotypeCaller and Mutect2 on the validation-data-v1 window, chr20:10-14 Mb, with each
+# double backend forced in turn through GATK_RS_FGKL_PAIRHMM (scalar, AVX2 and AVX-512 on x86-64;
+# NEON and scalar on arm64), then every output compared byte for byte, the command line and paths
+# in the header aside (tools/validation/backend_identity.py). A gate: any difference fails it, with
+# the first differing records, and is listed for judgment under decision 0056, never masked.
+#
+# Not covered: full genomes, and libm differences elsewhere in the pipeline
+# (docs/fgkl-and-lorikeet.md, "The cross-CPU gate"). Hosted x86 runners are a mix of CPUs; AVX-512 is
+# run where the runner has it, and the two x86 jobs make that likelier. A run where neither has it
+# says so in its summary.
+name: PairHMM cross-CPU identity
+
+on:
+  pull_request:
+    paths:
+      - "Cargo.lock"
+      - "crates/gatk-engine/src/pairhmm_fgkl.rs"
+      - "crates/gatk-engine/src/pair_hmm*.rs"
+      - "tools/validation/backend_identity.py"
+      - ".github/workflows/pairhmm-cross-cpu.yml"
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.lock"
+      - "crates/gatk-engine/src/pairhmm_fgkl.rs"
+      - "crates/gatk-engine/src/pair_hmm*.rs"
+  workflow_dispatch:
+
+# `contents: write` only to read the assets of the draft release `validation-data-v1`, which is a
+# data store: a draft's assets are invisible to a read-only token.
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  REGION: chr20:10000001-14000000
+
+jobs:
+  run:
+    name: ${{ matrix.job }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { job: x86-1, runner: ubuntu-24.04, backends: "scalar avx2 avx512" }
+          - { job: x86-2, runner: ubuntu-22.04, backends: "scalar avx2 avx512" }
+          - { job: arm64, runner: ubuntu-24.04-arm, backends: "scalar neon" }
+    env:
+      DATA: ${{ github.workspace }}/vdata
+      OUT: ${{ github.workspace }}/out/${{ matrix.job }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.0"
+
+      - name: Build the port as shipped (dist)
+        run: cargo build --profile dist --locked -p gatk-cli
+
+      - name: Fetch the inputs
+        run: tools/validation/fetch-data.sh "$DATA"
+
+      - name: Every double backend this CPU has, HaplotypeCaller and Mutect2
+        run: |
+          mkdir -p "$OUT"
+          lscpu | grep -E '^(Architecture|Model name)' | tee "$OUT/host.txt"
+          for backend in ${{ matrix.backends }}; do
+            # AVX-512 only where the runner has it; the comparison job reports what was not run.
+            if [ "$backend" = avx512 ] && ! grep -qw avx512f /proc/cpuinfo; then
+              echo "skipped avx512: not on this CPU" | tee -a "$OUT/host.txt"
+              continue
+            fi
+            for tool in HaplotypeCaller Mutect2; do
+              GATK_RS_FGKL_PAIRHMM="$backend-double" target/dist/gatk-rs "$tool" \
+                -R "$DATA/chr20.fasta" -I "$DATA/NA12878.bam" -L "$REGION" \
+                -O "$OUT/$tool.$backend.vcf.gz" --add-output-vcf-command-line false \
+                > "$OUT/$tool.$backend.log" 2>&1 || { tail -30 "$OUT/$tool.$backend.log"; exit 1; }
+              echo "ran $tool $backend-double"
+            done
+          done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pairhmm-${{ matrix.job }}
+          path: out/${{ matrix.job }}/*.vcf.gz
+          retention-days: 14
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: pairhmm-${{ matrix.job }}-host
+          path: |
+            out/${{ matrix.job }}/host.txt
+            out/${{ matrix.job }}/*.log
+          retention-days: 14
+
+  compare:
+    name: Every backend and both CPUs give the same VCF
+    needs: run
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          path: out
+      - name: Compare byte for byte
+        run: |
+          cat out/*-host/host.txt | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 tools/validation/backend_identity.py out/pairhmm-x86-1 out/pairhmm-x86-2 out/pairhmm-arm64 \
+            | tee -a "$GITHUB_STEP_SUMMARY"
