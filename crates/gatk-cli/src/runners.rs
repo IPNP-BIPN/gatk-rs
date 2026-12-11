@@ -27045,42 +27045,64 @@ pub fn reference_block_concordance(parser: &Parser) -> Outcome {
             message: Some(failure.error.message()),
         })
     };
-    let truth_file = read_vcf(&truth_path)?;
-    let eval_file = read_vcf(&eval_path)?;
+    // Both walker filters: the first genotype hom-ref.
+    // The concordance walker's own `FeatureDataSource`s name their records `Unknown`, where a
+    // `MultiVariantDataSource` names them by path.
+    let block_of = |record: &htsjdk_vcf::variant::VariantContext| -> Option<(rbc::Block, bool)> {
+        let first = record.genotypes.first()?;
+        let hom_ref = !first.alleles.is_empty() && first.alleles.iter().all(|a| a.is_reference());
+        hom_ref.then(|| {
+            (
+                rbc::Block {
+                    contig: record.contig.clone(),
+                    start: record.start as i32,
+                    end: record.stop as i32,
+                    gq: first.gq.unwrap_or(-1),
+                    is_hom_ref: true,
+                    genotypes: record.genotypes.len(),
+                    // Only the multisample refusal quotes it.
+                    rendered: if record.genotypes.len() == 1 {
+                        String::new()
+                    } else {
+                        java_variant_context_string_decoded(record, "Unknown")
+                    },
+                },
+                record.is_filtered(),
+            )
+        })
+    };
+    // The blocks read a record at a time; any file the stream does not take is read whole, which
+    // is where its refusal comes from.
+    let streamed = |path: &str| -> Option<(htsjdk_vcf::reader::VcfFile, Vec<(rbc::Block, bool)>)> {
+        let (codec, mut reader) = open_feature_stream(path).ok()?;
+        if codec != gatk_tools::feature_codec::Codec::Vcf {
+            return None;
+        }
+        let (text, header_lines) = reader.read_header().ok()?;
+        let file = htsjdk_vcf::reader::read_vcf(&text).ok()?;
+        let mut blocks = Vec::new();
+        for record in crate::vcf_stream::Records::new(
+            crate::vcf_stream::Body::Stream(reader),
+            &file,
+            header_lines,
+        ) {
+            blocks.extend(block_of(&record.ok()?));
+        }
+        Some((file, blocks))
+    };
+    let blocks_of = |path: &str| match streamed(path) {
+        Some(read) => Ok(read),
+        None => read_vcf(path).map(|file| {
+            let blocks = file.records.iter().filter_map(block_of).collect();
+            (file, blocks)
+        }),
+    };
+    let (truth_file, truth) = blocks_of(&truth_path)?;
+    let (_, eval) = blocks_of(&eval_path)?;
     let dictionary: Vec<String> = sequence_dictionary_of(&truth_file.header)
         .into_iter()
         .map(|(name, _)| name)
         .collect();
-
-    // Both walker filters: the first genotype hom-ref.
-    // The concordance walker's own `FeatureDataSource`s name their records `Unknown`, where a
-    // `MultiVariantDataSource` names them by path.
-    let blocks = |file: &htsjdk_vcf::reader::VcfFile| -> Vec<(rbc::Block, bool)> {
-        file.records
-            .iter()
-            .filter_map(|record| {
-                let first = record.genotypes.first()?;
-                let hom_ref =
-                    !first.alleles.is_empty() && first.alleles.iter().all(|a| a.is_reference());
-                hom_ref.then(|| {
-                    (
-                        rbc::Block {
-                            contig: record.contig.clone(),
-                            start: record.start as i32,
-                            end: record.stop as i32,
-                            gq: first.gq.unwrap_or(-1),
-                            is_hom_ref: true,
-                            genotypes: record.genotypes.len(),
-                            rendered: java_variant_context_string_decoded(record, "Unknown"),
-                        },
-                        record.is_filtered(),
-                    )
-                })
-            })
-            .collect()
-    };
-    let truth = blocks(&truth_file);
-    let eval = blocks(&eval_file);
     let loci = |blocks: &[(rbc::Block, bool)]| -> Vec<ConcordanceLocus> {
         blocks
             .iter()
