@@ -68,7 +68,7 @@ jobs:
             mkdir -p "scale-results/$step"
             mv "$dir" "scale-results/$step/oracle"
           done
-          chmod +x /tmp/port/gatk-rs
+          chmod +x /tmp/port/gatk-rs /tmp/port/MarkDuplicates
 
       - name: Record the host CPU and memory
         run: lscpu | grep -E 'Model name|Architecture|Flags' | cut -c1-200; nproc; free -g
