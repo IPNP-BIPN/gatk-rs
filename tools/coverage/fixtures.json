@@ -18671,9 +18671,9 @@
         "--input"
       ],
       "$why": [
-        "Past the interpreter: both sides run in the Broad's image, the port through the pinned image's glibc, and hand",
-        "gcnvkernel GATK's own cohort or case script, under gcnv_frozen_env.sh with one pytensor compile directory between",
-        "them ($environment). Four samples of make_gcnv_fixture.py (three contigs, ten intervals each) and the case-mode",
+        "Past the interpreter: both sides run in the Broad's image, the port through the pinned image's glibc, under",
+        "gcnv_frozen_env.sh with one pytensor compile directory ($environment); the reference hands gcnvkernel its cohort or",
+        "case script, the port runs both natively (docs/gcnv-native.md). Four samples of make_gcnv_fixture.py (three contigs, ten intervals each) and the case-mode",
         "model under gcnv/ are made once by the reference before the rows (run_array.build_gcnv). Every numeric argument has",
         "two in-range values, the iteration, epoch and sampling counts small ones so that a row takes seconds: the parser's",
         "bounds are measured on every other tool, and a third, out-of-range value would refuse all but a row or two before",
