@@ -790,45 +790,82 @@ pub fn track(
     width: usize,
     endpoints: &[i32],
 ) -> Vec<(usize, Stats)> {
-    let mut by_contig: std::collections::HashMap<&str, Vec<usize>> = Default::default();
-    for (at, span) in spans.iter().enumerate() {
-        by_contig.entry(&span.contig).or_default().push(at);
-    }
-    for list in by_contig.values_mut() {
-        list.sort_by_key(|at| spans[*at].start);
-    }
-    let mut closed = Vec::new();
-    let mut open: Vec<(usize, Stats)> = Vec::new();
-    let (mut contig, mut cursor): (Option<String>, usize) = (None, 0);
-    let empty = Vec::new();
+    let mut tracker = Tracker::new(spans, width, endpoints);
     for (locus, counted) in loci {
-        if contig.as_deref() != Some(locus.contig.as_str()) {
-            closed.append(&mut open);
-            contig = Some(locus.contig.clone());
-            cursor = 0;
+        tracker.push(&locus, counted);
+    }
+    tracker.finish()
+}
+
+/// [`track`] a locus at a time, for a traversal that feeds several consumers in one pass.
+pub struct Tracker<'s> {
+    spans: &'s [Span],
+    width: usize,
+    endpoints: &'s [i32],
+    /// Per contig, the spans in start order.
+    by_contig: std::collections::HashMap<&'s str, Vec<usize>>,
+    closed: Vec<(usize, Stats)>,
+    open: Vec<(usize, Stats)>,
+    contig: Option<String>,
+    cursor: usize,
+}
+
+impl<'s> Tracker<'s> {
+    pub fn new(spans: &'s [Span], width: usize, endpoints: &'s [i32]) -> Tracker<'s> {
+        let mut by_contig: std::collections::HashMap<&str, Vec<usize>> = Default::default();
+        for (at, span) in spans.iter().enumerate() {
+            by_contig.entry(&span.contig).or_default().push(at);
         }
-        let list = by_contig.get(locus.contig.as_str()).unwrap_or(&empty);
-        let (passed, kept): (Vec<_>, Vec<_>) = open
+        for list in by_contig.values_mut() {
+            list.sort_by_key(|at| spans[*at].start);
+        }
+        Tracker {
+            spans,
+            width,
+            endpoints,
+            by_contig,
+            closed: Vec::new(),
+            open: Vec::new(),
+            contig: None,
+            cursor: 0,
+        }
+    }
+
+    pub fn push(&mut self, locus: &Locus, counted: bool) {
+        let spans = self.spans;
+        if self.contig.as_deref() != Some(locus.contig.as_str()) {
+            self.closed.append(&mut self.open);
+            self.contig = Some(locus.contig.clone());
+            self.cursor = 0;
+        }
+        let (passed, kept): (Vec<_>, Vec<_>) = self
+            .open
             .drain(..)
             .partition(|(at, _)| spans[*at].end < locus.position);
-        closed.extend(passed);
-        open = kept;
-        while cursor < list.len() && spans[list[cursor]].start <= locus.position {
-            if spans[list[cursor]].end >= locus.position {
-                open.push((list[cursor], Stats::new(width, endpoints)));
+        self.closed.extend(passed);
+        self.open = kept;
+        if let Some(list) = self.by_contig.get(locus.contig.as_str()) {
+            while self.cursor < list.len() && spans[list[self.cursor]].start <= locus.position {
+                if spans[list[self.cursor]].end >= locus.position {
+                    self.open
+                        .push((list[self.cursor], Stats::new(self.width, self.endpoints)));
+                }
+                self.cursor += 1;
             }
-            cursor += 1;
         }
         // A locus `apply` skips (a reference N) still opens and closes spans, as the traversal
         // visits it, but counts toward none.
-        for (at, stats) in &mut open {
+        for (at, stats) in &mut self.open {
             if counted && spans[*at].counts(locus.position) {
-                stats.update(&locus.depths, endpoints);
+                stats.update(&locus.depths, self.endpoints);
             }
         }
     }
-    closed.append(&mut open);
-    closed
+
+    pub fn finish(mut self) -> Vec<(usize, Stats)> {
+        self.closed.append(&mut self.open);
+        self.closed
+    }
 }
 
 /// `RefSeqCodec.decode` over a whole file: the genes in file order, one-based and closed, with
