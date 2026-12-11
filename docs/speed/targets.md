@@ -56,6 +56,113 @@ now STATUS.md's cost column; the baseline stays in `baseline.json`):
 both directions, which is what an unchanged path does. The other 131 tools moved a median 7% cold
 and 10% steady, at most 45%, the same spread two runs of one commit showed in the baseline.
 
+## Scale H. `UpdateVCFSequenceDictionary` holds the whole VCF
+
+**Ratio.** Measured at scale (the every-tool pass of `tools/speed/scale.json`, gnomAD chr20 sites,
+`--source-dictionary chr20.dict --replace true`, linux/arm64 in the pinned container, 6 GiB limit):
+GATK 13 s CPU and 0.53 GiB peak RSS; the port 4.13 GiB (7.75x) and killed at the limit.
+
+**Where the memory goes.** `variant_walker_startup` reads the file whole, `read_vcf` decodes every
+record, the kept records are cloned twice (`records`, `emitted`), and `write_vcf` builds the whole
+output text before it is compressed: 11.8 GB natively.
+
+**The optimisation.** Without `-L` (and outside a GenomicsDB workspace), #1500's
+`variant_walker_startup_streamed` and `vcf_stream::Records`: each record is checked against the
+dictionary (`check_variant`, the body of `update_dictionary`), filtered, and written by
+`VariantStreamWriter`, which tabix-indexes a `.vcf.gz` as it goes.
+
+**Why it cannot move a byte.** The header is built by the same lines in the same order, and the
+records are encoded by the same `VcfEncoder` that `write_vcf` uses, after `header.write()`. The
+records before the first one the dictionary refuses are written, then the refusal, as
+`update_dictionary` did. The whole-text path refused an unreadable file first and a malformed
+record next, before any other check. So every refusal here first reads the rest of the file and
+answers with the earliest of those if there is one, and a dictionary refusal followed by a
+malformed record leaves no output, as before.
+
+**The suites that prove it.** The `UpdateVCFSequenceDictionary` covering array on linux/amd64, and
+old against new natively on eight edge cases (malformed record, `--replace false`, a contig
+missing from the dictionary with and without a later malformed record): same exit, same message,
+same output, and the same `.idx` but for the output's modification time it records.
+
+**Result.** On gnomAD chr20 natively: 11.8 GB and 14.9 s CPU on the whole-text path (with #1560's
+linear index; the scan made it quadratic), 22 MB and 8.0 s streamed (0.04x GATK's RSS, 0.62x its
+CPU). The `.vcf.gz` and its `.tbi` are the whole-text path's byte for byte, and the inflated VCF
+is GATK's (md5 5329d093).
+## Scale W. `VariantRecalibrator` held its driving VCFs whole
+
+**Ratio.** W12's 40x row (104k calls, 86k training sites, 54k known sites, allele-specific QD, MQ,
+FS and SOR, no `-L`): GATK arm64 takes 9.8 to 12.5 s CPU and 1.48 GB at its cgroup peak; the port
+on this base, macOS native, 110.6 s CPU and 487 MB (0.33x RSS, about 10x CPU).
+
+**Where the memory goes.** `multi_variant::open` read every `--variant` file into a `Vec` of
+records before the traversal looked at the first one, then merged references into that `Vec`.
+
+**The optimisation.** With no `-L`/`-XL` and VCF inputs, the driving files are opened for their
+headers only and merged as they are read (`Merging`, the same queue as `merge_into`; one input
+passes through), so a record is held only while its start is the queue's. Anything that stops
+the streamed traversal (a reader's refusal, a datum's, an unwritable tranches file) starts the
+whole run again with the inputs read whole, so it refuses in its own words and order. Two
+things are put back first: the process's random stream, which the first attempt has drawn from,
+and the tranches file, which it has emptied.
+
+**Why it cannot move a byte.** The streamed merge pops the same records in the same order as the
+whole merge (`merging_is_merging_order`, 2000 random cases), the datum loop is the same, and every
+other path is the whole run, from the same random state and the same files.
+
+**The suites that prove it.** `variant-recalibrator`, `apply-vqsr-two-modes`. Natively, old against
+new: the 26 rows of the covering array, and 66 runs over a malformed record mid-file, an unsorted
+file, a truncated file, no records, BGZF, a bad `QD`, two inputs, the same input twice, a missing
+input and a good input with a bad one, each with and without `-L chr1` and with the tranches file
+absent, already there, or in a directory that is not. The first version failed 6 of the 26 rows
+(the restart reused the advanced random stream) and 6 of the edge runs (a tranches file left
+behind); both are fixed and covered by those runs.
+
+**Result.** macOS native, the 40x row: 487 MB to 329 MB peak RSS, 0.22x GATK's. CPU measured
+110.6 s before and 51.0 s after, but a `sample` of both is the same: `records_at`, the resources
+scanned for every record (and `memcmp` on its contig names), which this change does not touch, so
+the difference is not credited to it. #1554 (W12) takes that CPU to 1.85 s. Same `vr.recal`
+(73fa4dc355a0642ead8e76ac98a09011, GATK's too) and `vr.tranches`
+(755319ca15df339fcd4cd8db4ce0990f) as #1554.
+
+**Not met yet.** The resources (`--resource`, `--aggregate`) are still read whole. With
+phase1 chr20 driving (637k sites) and hapmap, omni and dbsnp chr20 as resources, the old binary
+passed 3.3 GB within two minutes; how much of that is the resources was not measured. A forward cursor
+over a side VCF, shared with `GetPileupSummaries`' `-V`, is the next step; `VariantRecalibrator`
+stays on the list until then.
+## Scale F. `GatherVcfs` decodes every record of every input to read each one's first
+
+**Ratio.** Measured at scale (the every-tool pass of `tools/speed/scale.json`, gnomAD chr20
+sites, linux/arm64 in the pinned container, 6 GiB limit): GATK 2 s CPU and 0.27 GiB peak RSS;
+the port 5 s and 4.26 GiB (15.98x), then killed at the limit.
+
+**Where the memory goes.** `picard/gather_vcfs.rs` reads every input whole with `vcf_text` and
+`read_shard` decodes all its records, on the block-copying path too, where only each file's header
+and first record are looked at (`assertSameSamplesAndValidOrdering`) before the bytes are copied.
+
+**The optimisation.** On the block-copying path, `vcf_prefix(path, 2)`: the header and the first two
+record lines, read through a `BgzfReader` and no further. Two, because `VCFFileReader.iterator()`
+decodes one record ahead. The block copy then reads each input a block at a time (the terminator
+check reads only the last 64 KiB, which is all `check_termination` looks at) and writes to
+`<output>.partial`, renamed onto the output at the end, instead of holding every input and the
+output in memory.
+
+**Why it cannot move a byte.** The output is the files' compressed blocks, which the text never
+fed. The checks see the same header and the same first record. The second record is decoded as
+the reference decodes it: a malformed second record still fails, with the same line number.
+Measured against the oracle on a malformed third record: GATK gathers it (exit 0) and the port
+used to refuse it (exit 4). It now gathers it, as GATK does. A non-BGZF gzip input gives the same
+message as before (`decompress_all`'s error, unwrapped from the reader's `io::Error`). The copied
+bytes are the same slices of the same files. A refusal still leaves no output, because the partial
+file is removed when it is dropped; if `<output>.partial` cannot be created, the bytes are gathered in
+memory and written as before, so the output's own failure keeps its place after the inputs'.
+
+**The suites that prove it.** `gather-vcfs`, `picard-gather-vcfs`, the `GatherVcfs` covering array
+(34 of 34 rows match on linux/amd64), and a unit test of `vcf_prefix`.
+
+**Result.** On gnomAD chr20 natively: 4.94 GB and 3.77 s before, 17 MB and 0.07 s after (0.06x
+GATK's RSS), and the same md5 (13bea3ff). Reading only the first records left 0.14 GB, which was
+the compressed input and the output held whole.
+
 ## Scale I. `RemoveNearbyIndels` holds the whole VCF
 
 **Ratio.** Measured at scale (the every-tool pass of `tools/speed/scale.json`, gnomAD chr20 sites,
@@ -1705,6 +1812,25 @@ either file, a missing file: the same exit, message and report.
 104 MB (0.25x GATK), 67 s CPU (1.5x). The CPU is the reader's: `open_unindexed` inflates each whole
 file to check it before the stream inflates it again, and two streams side by side spin waiting on
 their inflating threads. That is the engine's (W12).
+
+## Scale B. `FlagStat` collected every read before counting one
+
+**Ratio.** At scale (chr20 30x BAM, linux/arm64, 6 GiB container): GATK 0.64 GiB peak RSS and
+20 s CPU, the port killed at the limit. Natively on macOS, with no limit: 19.19 GiB.
+
+**Where the memory goes.** `flag_stat` called `read_walker::traverse`, which collects the whole
+traversal into a `Vec<BamRecord>`, then folded it into `FlagStatus`.
+
+**The optimisation.** `traverse_iter`, the same traversal a read at a time, folded as it comes.
+
+**Why it cannot move a byte.** `FlagStatus::add` sees the same reads in the same order; the report
+is written only after the last one, so a refusal partway is the same `ReadsError`, printed the same
+way, with nothing written before it.
+
+**The suites that prove it.** `counting-walkers`, and `FlagStat`'s covering array.
+
+**Result.** macOS native, chr20: 19.19 GiB to 0.10 GiB peak RSS, report identical (md5
+`5434284f...`). CPU 35 s against GATK's 20 s: decoding, the engine's (W12), not this change's.
 
 ## Not targets yet
 

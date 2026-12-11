@@ -109,8 +109,8 @@ pub fn bam_depth(reads: &[Read], variant: &VariantContext) -> i32 {
 
 /// `new VariantContextBuilder(vc).attribute(BAM_DEPTH, depth)`: the annotation replaces whatever
 /// the record carried, and is written even when it is zero.
-pub fn annotate(variant: &VariantContext, depth: i32) -> VariantContext {
-    let mut annotated = variant.clone();
+pub fn annotate(variant: VariantContext, depth: i32) -> VariantContext {
+    let mut annotated = variant;
     annotated.attributes.retain(|(key, _)| key != BAM_DEPTH);
     annotated.attributes.push((
         BAM_DEPTH.to_string(),
@@ -211,7 +211,7 @@ mod tests {
         carried
             .attributes
             .push((BAM_DEPTH.to_string(), htsjdk_vcf::variant::Value::Int(99)));
-        let annotated = annotate(&carried, 0);
+        let annotated = annotate(carried.clone(), 0);
         assert_eq!(
             annotated.attributes,
             vec![(BAM_DEPTH.to_string(), htsjdk_vcf::variant::Value::Int(0))]

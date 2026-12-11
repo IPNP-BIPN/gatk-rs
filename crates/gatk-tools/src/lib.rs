@@ -217,6 +217,7 @@ pub mod series_stats;
 pub mod set_nm_md_and_uq_tags;
 pub mod shift_fasta;
 pub mod site_depth_to_baf;
+pub mod site_index;
 pub mod sort_vcf;
 pub mod spark_metrics;
 pub mod spark_range_partitioner;

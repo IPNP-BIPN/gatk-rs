@@ -504,6 +504,16 @@ pub fn print_variants_spark(parser: &Parser) -> Outcome {
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
+    // With no `-L` every record is kept and the block question never arises; a plain-text output
+    // is the header and the records, which can go out as they are read.
+    let plain = [".gz", ".bgz", ".bcf"]
+        .iter()
+        .all(|extension| !output.ends_with(extension));
+    if intervals.is_none() && plain {
+        if let Some(outcome) = print_variants_streamed(&variant, &output) {
+            return outcome;
+        }
+    }
     // Block compressed or not, as `CountVariantsSpark` opens it.
     let (_, text) = open_feature_input(&variant)?;
     let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
@@ -626,6 +636,58 @@ pub fn print_variants_spark(parser: &Parser) -> Outcome {
     }
 
     write_spark_vcf(parser, &output, &header_text, &records_text)
+}
+
+/// [`print_variants_spark`] with no `-L` and a plain-text output: each record encoded and written
+/// as it is read, into a file beside the output renamed onto it at the end. `None`, with nothing
+/// left behind, wherever the whole path answers otherwise than with the file: a reader's refusal,
+/// samples (which the reference never writes), no record at all, the encoder's refusal or a file
+/// that cannot be created. The whole path then gives that answer in its own words.
+fn print_variants_streamed(variant: &str, output: &str) -> Option<Outcome> {
+    use std::io::Write;
+    let (codec, mut reader) = open_feature_stream(variant).ok()?;
+    if codec != gatk_tools::feature_codec::Codec::Vcf {
+        return None;
+    }
+    let (text, header_lines) = reader.read_header().ok()?;
+    let file = htsjdk_vcf::reader::read_vcf(&text).ok()?;
+    if !file.header.samples.is_empty() {
+        return None;
+    }
+    let partial = format!("{output}.partial-{}", std::process::id());
+    let mut out = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&partial).ok()?);
+    let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&file.header);
+    let mut line = String::new();
+    let mut any = false;
+    let write_all = || -> Option<()> {
+        out.write_all(file.header.write().as_bytes()).ok()?;
+        let records = crate::vcf_stream::Records::new(
+            crate::vcf_stream::Body::Stream(reader),
+            &file,
+            header_lines,
+        );
+        for record in records {
+            line.clear();
+            encoder.encode_into(&record.ok()?, &mut line).ok()?;
+            line.push('\n');
+            out.write_all(line.as_bytes()).ok()?;
+            any = true;
+        }
+        out.flush().ok()
+    };
+    let written = write_all();
+    drop(out);
+    if written.is_none() || !any {
+        let _ = std::fs::remove_file(&partial);
+        return None;
+    }
+    Some(
+        std::fs::rename(&partial, output)
+            .map(|()| None)
+            .map_err(|error| {
+                Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
+            }),
+    )
 }
 
 /// `VariantsSparkSink.writeVariants`: the header and the records as two parts, block compressed by
@@ -3141,68 +3203,55 @@ pub fn collect_allelic_counts_spark(parser: &Parser) -> Outcome {
         ..gatk_tools::locus_walker::Options::default()
     };
 
-    // A locus at a time over the shards, as `PileupSpark` does: with `--shuffle`, no read, a read
-    // longer than a shard, a sample refusal, a base the window cannot give, or any other refusal,
-    // the whole-list path below answers.
+    // A locus at a time when nothing needs the shards themselves: no `--shuffle`, which asks
+    // each shard for its own reads, no downsampling and no unplaced reads. A pileup at a locus is
+    // the same whichever shard asks for it, so the shards' loci in order are the intervals'
+    // loci. The two refusals that look at the reads need only the first read and the first
+    // oversized one, kept as they pass; any other refusal is the whole-list path's below.
     if !flag(parser, "shuffle")
         && gatk_tools::locus_walker::streams(&options)
         && !source.traverses_unmapped()
     {
-        use gatk_tools::collect_allelic_counts as allelic;
-        let reads = gatk_tools::read_walker::traverse_iter(
-            &source,
-            &intervals,
-            false,
-            |record: &BamRecord| filter(record),
-        );
-        if let (Ok(reads), Ok(sample)) = (reads, sample_name(&header)) {
-            let shards: Vec<gatk_engine::interval::SimpleInterval> =
-                shards_of(&intervals, shard_size).collect();
-            let minimum_base_quality = number_or(parser, "minimum-base-quality", 20).max(0) as u8;
-            let (any, oversized) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
-            let reads = reads.take_while(|read| {
-                if let Ok(record) = read {
-                    any.set(true);
-                    let size = record.alignment_end() - record.alignment_start + 1;
-                    if !record.read_unmapped() && size > shard_size {
-                        oversized.set(true);
+        let minimum_base_quality = number_or(parser, "minimum-base-quality", 20).max(0) as u8;
+        let mut first: Option<BamRecord> = None;
+        let mut oversized: Option<BamRecord> = None;
+        let mut counts = Vec::new();
+        let reads = gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &filter)
+            .map_err(|error| Thrown::user(format!("{error:?}")))?
+            .inspect(|read| {
+                if let Ok(read) = read {
+                    if first.is_none() {
+                        first = Some(read.clone());
+                    }
+                    if oversized.is_none()
+                        && !read.read_unmapped()
+                        && read.alignment_end() - read.alignment_start + 1 > shard_size
+                    {
+                        oversized = Some(read.clone());
                     }
                 }
-                !oversized.get()
             });
-            let mut window = BaseWindow::default();
-            let mut counts = Vec::new();
-            let done = gatk_tools::locus_walker::for_each_streamed(
-                reads,
-                &header,
-                None,
-                Some(&shards),
-                options,
-                &|_| true,
-                gatk_tools::locus_walker::SEGMENT_READS,
-                |one| {
-                    let Ok(Some(base)) =
-                        window.base_at(&mut reference, &one.context.contig, one.context.position)
-                    else {
-                        return false;
-                    };
-                    counts.extend(allelic::collect_at_locus(
-                        base,
-                        &one.context.pileup,
-                        &one.context.contig,
-                        one.context.position,
-                        minimum_base_quality,
-                    ));
+        let done = gatk_tools::locus_walker::for_each_streamed(
+            reads,
+            &header,
+            None,
+            Some(&intervals),
+            options,
+            &|_| true,
+            gatk_tools::locus_walker::SEGMENT_READS,
+            |one| match allelic_count_at(&mut reference, minimum_base_quality, &one) {
+                Ok(count) => {
+                    counts.extend(count);
                     true
-                },
-            );
-            if done.is_ok() && any.get() && !oversized.get() {
-                write_file(
-                    &output,
-                    allelic::write(&header.sequences, &sample, &counts).as_bytes(),
-                )?;
-                return Ok(None);
-            }
+                }
+                Err(_) => false,
+            },
+        );
+        if done.is_ok() {
+            no_reads_refusal(parser, first.as_slice(), &intervals, shard_size)?;
+            let sample = sample_name(&header)?;
+            oversized_read_refusal(parser, oversized.as_slice(), &header, shard_size)?;
+            return write_allelic_counts(&header, &sample, &counts, &output);
         }
     }
 
@@ -4271,25 +4320,10 @@ pub fn extract_original_alignment_records_by_name_spark(parser: &Parser) -> Outc
         })
         .collect();
     let invert = flag(parser, "invert-match");
-    let keep_all: Filter = Box::new(|_| true);
-    if streams_spark_output(parser, &output) {
-        let kept = gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &keep_all)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?
-            .map(|record| record.map_err(|error| Thrown::user(format!("{error:?}"))))
-            .filter(|record| {
-                record
-                    .as_ref()
-                    .map_or(true, |record| names.contains(&record.read_name) != invert)
-            });
-        write_spark_streamed(parser, &header, kept, &output)?;
-        return Ok(None);
-    }
-    let records = gatk_tools::read_walker::traverse(&source, &intervals, &keep_all)
+    // The name test is the traversal's filter, so only the kept reads are ever held.
+    let by_name: Filter = Box::new(|record| names.contains(&record.read_name) != invert);
+    let kept = gatk_tools::read_walker::traverse(&source, &intervals, &by_name)
         .map_err(|error| Thrown::user(format!("{error:?}")))?;
-    let kept: Vec<BamRecord> = records
-        .into_iter()
-        .filter(|record| names.contains(&record.read_name) != invert)
-        .collect();
     write_spark_reads(parser, &header, &kept, &output, false, None)?;
     Ok(None)
 }
@@ -4620,36 +4654,13 @@ pub fn compare_duplicates_spark(parser: &Parser) -> Outcome {
     Ok(None)
 }
 
-/// The reads and headers a Spark metrics tool aggregates, past a startup the tool checks itself.
-fn spark_metric_reads_of(
-    parser: &Parser,
-    tool: &str,
-    start: &SparkStart,
-) -> Result<(Vec<BamRecord>, Vec<String>), Thrown> {
-    let SparkStart {
-        source,
-        header,
-        intervals,
-        filters,
-    } = start;
-    let filter = read_filter(parser, filters, header)?;
-    let records = gatk_tools::read_walker::traverse(source, intervals, &filter)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
-    // `getMetricsFile`: the command line, then the time the run started.
-    let headers = vec![
-        crate::command_line::expanded(tool, parser),
-        format!("Started on: {}", java_display_now()),
-    ];
-    Ok((records, headers))
-}
-
 /// [`spark_metric_reads_of`] fed to `compute` a read at a time rather than held: the first refusal
 /// of the traversal, as before, or the text `compute` made of every read.
 fn spark_metric_text(
     parser: &Parser,
     tool: &str,
     compute: impl FnOnce(&mut dyn Iterator<Item = BamRecord>, &[String]) -> String,
-) -> Result<String, Thrown> {
+) -> Result<(String, SamHeader), Thrown> {
     let SparkStart {
         source,
         header,
@@ -4673,13 +4684,12 @@ fn spark_metric_text(
     drop(reads);
     match failure {
         Some(thrown) => Err(thrown),
-        None => Ok(text),
+        None => Ok((text, header.clone())),
     }
 }
 
 /// `MetricsUtils.saveMetrics`. `-O` is optional and nothing checks it: without one,
-/// `BucketUtils.createFile(null)` fails after the job has run. A `--chart` needs R, which the
-/// pinned container does not have, and the port does not draw.
+/// `BucketUtils.createFile(null)` fails after the job has run.
 fn save_spark_metrics(parser: &Parser, text: &str) -> Result<(), Thrown> {
     let Some(output) = argument(parser, "output") else {
         return Err(Thrown::non_user(
@@ -4692,14 +4702,36 @@ fn save_spark_metrics(parser: &Parser, text: &str) -> Result<(), Thrown> {
     })
 }
 
-fn refuse_spark_chart(parser: &Parser) -> Result<(), Thrown> {
-    if argument(parser, "chart").is_some() {
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            "--chart runs R, which the port does not. This message is the port's own and not GATK's.",
-        ));
+/// The `saveResults` of the three Spark metrics tools with a `--chart`: the metrics, then the
+/// chart where the file holds a histogram, its title the input and the library of a single read
+/// group. `CollectBaseDistributionByCycleSpark` writes metrics and no histogram, so the reference
+/// never draws its chart, and neither does this.
+fn save_spark_metrics_and_chart(
+    parser: &Parser,
+    text: &str,
+    header: &SamHeader,
+    script: interpreter_tools_runner::RScript,
+) -> Result<(), Thrown> {
+    save_spark_metrics(parser, text)?;
+    let Some(chart) = argument(parser, "chart") else {
+        return Ok(());
+    };
+    if !text.contains("\n## HISTOGRAM") {
+        return Ok(());
     }
-    Ok(())
+    let subtitle = match &header.read_groups[..] {
+        [group] => group.attributes.get("LB").unwrap_or_default().to_string(),
+        _ => String::new(),
+    };
+    interpreter_tools_runner::draw_metrics_chart(
+        script,
+        &[
+            argument(parser, "output").unwrap_or_default(),
+            java_absolute_path(&chart),
+            arguments(parser, "input").join(","),
+            subtitle,
+        ],
+    )
 }
 
 /// `MeanQualityByCycleSpark.runTool`.
@@ -4713,8 +4745,12 @@ pub fn mean_quality_by_cycle_spark(parser: &Parser) -> Outcome {
             .filter(|record| gatk_tools::spark_metrics::metrics_read_filter(record, pf, aligned));
         gatk_tools::spark_metrics::mean_quality_by_cycle(kept, headers)
     })?;
-    refuse_spark_chart(parser)?;
-    save_spark_metrics(parser, &text)?;
+    save_spark_metrics_and_chart(
+        parser,
+        &text.0,
+        &text.1,
+        interpreter_tools_runner::MEAN_QUALITY_BY_CYCLE,
+    )?;
     Ok(None)
 }
 
@@ -4730,8 +4766,12 @@ pub fn quality_score_distribution_spark(parser: &Parser) -> Outcome {
             .filter(|record| gatk_tools::spark_metrics::metrics_read_filter(record, pf, aligned));
         gatk_tools::spark_metrics::quality_score_distribution(kept, no_calls, headers)
     })?;
-    refuse_spark_chart(parser)?;
-    save_spark_metrics(parser, &text)?;
+    save_spark_metrics_and_chart(
+        parser,
+        &text.0,
+        &text.1,
+        interpreter_tools_runner::QUALITY_SCORE_DISTRIBUTION,
+    )?;
     Ok(None)
 }
 
@@ -4751,8 +4791,8 @@ pub fn collect_base_distribution_by_cycle_spark(parser: &Parser) -> Outcome {
             gatk_tools::spark_metrics::base_distribution_by_cycle(kept, headers)
         },
     )?;
-    refuse_spark_chart(parser)?;
-    save_spark_metrics(parser, &text)?;
+    // No histogram, so no chart: see `save_spark_metrics_and_chart`.
+    save_spark_metrics(parser, &text.0)?;
     Ok(None)
 }
 
@@ -4766,7 +4806,7 @@ pub fn collect_quality_yield_metrics_spark(parser: &Parser) -> Outcome {
         "CollectQualityYieldMetricsSpark",
         |reads, headers| gatk_tools::spark_metrics::quality_yield(reads, original, headers),
     )?;
-    save_spark_metrics(parser, &text)?;
+    save_spark_metrics(parser, &text.0)?;
     Ok(None)
 }
 
@@ -4904,28 +4944,64 @@ pub fn collect_insert_size_metrics_spark(parser: &Parser) -> Outcome {
              believe the file to be sorted correctly, use assume-sorted=true"
         )));
     }
-    let (records, headers) = spark_metric_reads_of(parser, tool, &start)?;
-    if records.is_empty() {
+    // The reads a read at a time. The refusals keep their order: the traversal's first, then no
+    // read at all, then the fold's, so a fold that stops early reads the rest for a refusal.
+    let filter = read_filter(parser, &start.filters, &start.header)?;
+    let headers = vec![
+        crate::command_line::expanded(tool, parser),
+        format!("Started on: {}", java_display_now()),
+    ];
+    let mut failure = None;
+    let mut any = false;
+    let mut reads =
+        gatk_tools::read_walker::traverse_iter(&start.source, &start.intervals, false, &filter)
+            .map_err(|error| Thrown::user(format!("{error:?}")))?
+            .map_while(|record| {
+                record
+                    .map_err(|error| failure = Some(Thrown::user(format!("{error:?}"))))
+                    .ok()
+            })
+            .inspect(|_| any = true);
+    let settings = insert_size_settings(parser);
+    let folded =
+        gatk_tools::spark_metrics::insert_size(&mut reads, &start.header, &settings, &headers);
+    reads.by_ref().for_each(drop);
+    drop(reads);
+    if let Some(thrown) = failure {
+        return Err(thrown);
+    }
+    if !any {
         return Err(Thrown::non_user(
             "org.broadinstitute.hellbender.exceptions.GATKException",
             "No valid reads found in input file.",
         ));
     }
-    let settings = insert_size_settings(parser);
-    let text = gatk_tools::spark_metrics::insert_size(&records, &start.header, &settings, &headers)
-        .map_err(|message| {
-            // `isEmpty` is stage 0, and `mapPartitions` the stage after it.
-            eprintln!("ERROR Executor - Exception in task 0.0 in stage 1.0 (TID 1)");
-            Thrown::non_user("org.apache.spark.SparkException", message)
-        })?;
+    let text = folded.map_err(|message| {
+        // `isEmpty` is stage 0, and `mapPartitions` the stage after it.
+        eprintln!("ERROR Executor - Exception in task 0.0 in stage 1.0 (TID 1)");
+        Thrown::non_user("org.apache.spark.SparkException", message)
+    })?;
     if let Some(text) = text {
         save_spark_metrics(parser, &text)?;
+        // `writeHistogramPDF`: `new File(histogramPlotFile)`, then the script on the metrics.
         if flag(parser, "produce-plot") {
-            return Err(Thrown::non_user(
-                PORT_LIMITATION,
-                "--produce-plot runs R, which the port does not. This message is the port's own \
-                 and not GATK's.",
-            ));
+            let Some(pdf) = argument(parser, "histogram-plot-file") else {
+                return Err(Thrown {
+                    failure: Failure::Other,
+                    exception: "java.lang.NullPointerException",
+                    message: None,
+                });
+            };
+            let mut args = vec![
+                argument(parser, "output").unwrap_or_default(),
+                java_absolute_path(&pdf),
+                arguments(parser, "input").join(","),
+            ];
+            args.extend(settings.width.map(|width| width.to_string()));
+            interpreter_tools_runner::draw_metrics_chart(
+                interpreter_tools_runner::INSERT_SIZE_HISTOGRAM,
+                &args,
+            )?;
         }
     }
     Ok(None)
