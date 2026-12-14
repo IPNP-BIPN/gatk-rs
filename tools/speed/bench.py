@@ -544,6 +544,21 @@ def log_tail(path, lines=5):
     return path.read_text(errors="replace").strip().splitlines()[-lines:] if path.exists() else []
 
 
+KERNEL_LINE = re.compile(r"PairHMM|Smith-?Waterman|\bGKL\b|libgkl|fgkl|NativeLibraryLoader", re.IGNORECASE)
+
+
+def kernel_lines(path, limit=12):
+    """The log lines that say which PairHMM and Smith-Waterman a side ran: GKL's AVX code, fgkl, or a Java fallback."""
+    if not path.exists():
+        return []
+    seen = []
+    for line in path.read_text(errors="replace").splitlines():
+        line = re.sub(r"^\d{2}:\d{2}:\d{2}\.\d+\s+", "", line.strip())  # GATK's time stamp, so repeats collapse
+        if KERNEL_LINE.search(line) and line not in seen:
+            seen.append(line)
+    return seen[:limit]
+
+
 def scale(options):
     """Milestone D, D2: the best-practices chain on chr20, step by step, both sides at scale."""
     results = Path(options.results)
@@ -579,6 +594,9 @@ def scale(options):
         for side, run in (("oracle", entry["oracle"]), ("port", entry["port"])):
             if run["exit"] != 0:
                 run["log_tail"] = log_tail(here / f"{side}.log")
+            # A CPU ratio means little without the kernels each side ran (GKL AVX, fgkl or Java).
+            if kernels := kernel_lines(here / f"{side}.log"):
+                run["kernels"] = kernels
         if entry["oracle"]["exit"] != 0:
             # Nothing below may run on a reference output that did not finish.
             shutil.rmtree(here / "oracle", ignore_errors=True)
