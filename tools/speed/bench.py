@@ -547,13 +547,14 @@ def log_tail(path, lines=5):
 KERNEL_LINE = re.compile(r"PairHMM|Smith-?Waterman|\bGKL\b|libgkl|fgkl|NativeLibraryLoader", re.IGNORECASE)
 
 
-def kernel_lines(path, limit=12):
+def kernel_lines(path, limit=30):
     """The log lines that say which PairHMM and Smith-Waterman a side ran: GKL's AVX code, fgkl, or a Java fallback."""
     if not path.exists():
         return []
     seen = []
     for line in path.read_text(errors="replace").splitlines():
         line = re.sub(r"^\d{2}:\d{2}:\d{2}\.\d+\s+", "", line.strip())  # GATK's time stamp, so repeats collapse
+        line = re.sub(r"(lib\w+?)\d{6,}\.so", r"\1N.so", line)  # the random temp-file name of each load attempt
         if KERNEL_LINE.search(line) and line not in seen:
             seen.append(line)
     return seen[:limit]

@@ -31,13 +31,16 @@ ARG GATK_SHA256=d093d2693b1626361a413ca59d6d4a0bf968717f280a8fd9ce060b25eb2ed1db
 # python3 is not optional: the `gatk` wrapper is a Python script, so without it the entry point the
 # claim is defined against cannot run at all.
 #
+# libgomp1 because GKL's libgkl_utils.so (PairHMM, Smith-Waterman) links OpenMP: without it GATK
+# silently falls back to its Java kernels on x86 (run 49417608207).
+#
 # R is deliberately *not* installed yet. picard-rs needs it because ten of its metrics tools
 # declare a chart argument as REQUIRED and shell out to Rscript; the GATK tools that plot are
 # fewer, and none is on the critical path. It is a build-time cost of several minutes, so it goes
 # in when the first tool needs it rather than on the chance that one might.
 RUN for attempt in 1 2 3; do \
       apt-get update \
-      && apt-get install -y --no-install-recommends curl ca-certificates unzip python3 \
+      && apt-get install -y --no-install-recommends curl ca-certificates unzip python3 libgomp1 \
       && break; \
       echo "apt attempt $attempt failed; retrying"; sleep 10; \
     done \
