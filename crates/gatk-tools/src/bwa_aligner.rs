@@ -531,6 +531,9 @@ pub struct ContigAlignment {
 /// the matrix says, 4, while `b` is 9 for what reads it directly, the MAPQ's identity and the
 /// near-tie window. `bwa mem -B 9` refills the matrix and could not give this, which is why this is
 /// the library and not the command.
+///
+/// This is the one aligner still on bwa-mem4: `bwa-mem3-rs` 0.6.3 has no setter for the Z-dropoff,
+/// and no way to set `b` without refilling the matrix (`docs/bwa-mem3.md`).
 pub struct ContigAligner {
     fm: bwa_index::FmIndex,
     bns: bwa_index::BntSeq,
