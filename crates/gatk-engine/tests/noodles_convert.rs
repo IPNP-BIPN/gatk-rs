@@ -151,3 +151,94 @@ fn noodles_then_the_conversion_reads_what_htsjdk_rs_reads() {
     assert!(compared > 0);
     assert!(differences.is_empty(), "differences");
 }
+
+/// Every `GATKRead` answer [`gatk_engine::read`] gives, for one record.
+fn adapter<R: gatk_engine::read::Record + ?Sized>(read: &R) -> String {
+    use gatk_engine::read::*;
+    format!(
+        "{:?}",
+        (
+            (is_paired(read), is_unmapped(read), mate_is_unmapped(read)),
+            (
+                is_first_of_pair(read),
+                is_second_of_pair(read),
+                is_proper_pair(read)
+            ),
+            (is_duplicate(read), is_secondary_alignment(read)),
+            (
+                is_supplementary_alignment(read),
+                fails_vendor_quality_check(read)
+            ),
+            (is_reverse_strand(read), mate_is_reverse_strand(read)),
+            (
+                fragment_length(read),
+                length(read),
+                base_quality_count(read)
+            ),
+            (mapping_quality(read), has_read_group(read)),
+            (read.reference_sequence_id(), read.alignment_start()),
+            (
+                read.mate_reference_sequence_id(),
+                read.mate_alignment_start()
+            ),
+        )
+    )
+}
+
+/// Step 2c's gate (IPNP-BIPN/gatk-rs#1727): the adapter reads a noodles `RecordBuf` as it reads
+/// the htsjdk-rs `BamRecord` of the same bytes, on every record of every golden BAM.
+#[test]
+fn the_adapter_reads_a_noodles_record_as_it_reads_an_htsjdk_one() {
+    let (mut compared, mut records) = (0usize, 0usize);
+    let mut differences = Vec::new();
+    for golden in goldens() {
+        for (at, compressed) in bams(&golden) {
+            let inflated = gatk_corpus::inflate_bgzf(&compressed);
+            let Ok(ours) = BamReader::new(&inflated) else {
+                continue;
+            };
+            let Ok(ours) = ours.collect::<Result<Vec<_>, _>>() else {
+                continue;
+            };
+            let mut reader = noodles::bam::io::Reader::from(inflated.as_slice());
+            let Ok(header) = reader.read_header() else {
+                continue;
+            };
+            let mut theirs = Vec::new();
+            let mut record = noodles::sam::alignment::RecordBuf::default();
+            while let Ok(n) = reader.read_record_buf(&header, &mut record) {
+                if n == 0 {
+                    break;
+                }
+                theirs.push(record.clone());
+            }
+            if theirs.len() != ours.len() {
+                continue; // refused by noodles: the reading gate above counts those
+            }
+            compared += 1;
+            records += ours.len();
+            for (n, (a, b)) in ours.iter().zip(&theirs).enumerate() {
+                let (a, b) = (adapter(a), adapter(b));
+                if a != b {
+                    differences.push(format!("{at} record {n}\n    htsjdk {a}\n    noodles {b}"));
+                }
+            }
+        }
+    }
+    println!(
+        "adapter: {compared} BAMs, {records} records, {} differences",
+        differences.len()
+    );
+    assert!(compared > 500, "the goldens carry over 500 BAMs");
+    assert!(
+        differences.is_empty(),
+        "{} records differ:\n{}",
+        differences.len(),
+        differences
+            .iter()
+            .take(20)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
