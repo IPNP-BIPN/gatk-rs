@@ -217,14 +217,41 @@ fn every_output_file_is_byte_identical() {
         );
 
         let run = apply_bqsr::apply_bqsr(&source, &recal, &config.arguments, &options, &filter);
+        // The streamed run writes the same file, or refuses the same way and leaves none.
+        let path = dir.join(format!("{label}.streamed.bam"));
+        let streamed = apply_bqsr::apply_bqsr_to(
+            &path,
+            &source,
+            &recal,
+            &config.arguments,
+            &options,
+            &filter,
+            gatk_engine::bgzf::HTSJDK_COMPRESSION_LEVEL,
+            htsjdk_bgzf::Deflater::Jdk,
+            false,
+        );
         if *label == "filters-disabled" {
             // docs/known-limits.md: GATK writes `malformed`, whose CIGAR and SEQ lengths differ.
             let error = run.expect_err("refused");
             corpus::assert_refused_by_the_spec(label, &error.message(), "malformed");
+            assert_eq!(
+                streamed.err().expect("refused streamed").message(),
+                error.message()
+            );
+            assert!(!path.exists(), "{label}: a refused stream leaves no file");
             compared += 1;
             continue;
         }
         let (out, index) = run.unwrap_or_else(|error| panic!("{label}: {}", error.message()));
+        let streamed = streamed
+            .unwrap_or_else(|error| panic!("{label}: {}", error.message()))
+            .expect("the streamed file is written");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            out,
+            "{label}: streamed bytes"
+        );
+        assert_eq!(streamed.index, index, "{label}: streamed .bai");
 
         let expected = corpus::decode_base64(expected_base64);
         corpus::assert_same_bam(label, &out, &expected);
@@ -279,6 +306,23 @@ fn a_read_group_the_table_does_not_name_aborts_the_run() {
     .unwrap_err();
     assert!(matches!(error, ApplyBqsrError::Transform(_)), "{error:?}");
     assert_eq!(error.message(), message);
+
+    let path = dir.join("refused.streamed.bam");
+    let streamed = apply_bqsr::apply_bqsr_to(
+        &path,
+        &source,
+        &recal,
+        &config.arguments,
+        &Options::default(),
+        &filter,
+        gatk_engine::bgzf::HTSJDK_COMPRESSION_LEVEL,
+        htsjdk_bgzf::Deflater::Jdk,
+        false,
+    )
+    .err()
+    .expect("refused streamed");
+    assert_eq!(streamed, error, "the streamed run refuses the same way");
+    assert!(!path.exists(), "and leaves no file");
 }
 
 /// The filters run before the transformer, so a dropped read is not in the output at all.
