@@ -504,19 +504,29 @@ def bgzf_content(path, raw):
     The port deflates with flate2 where GATK uses GKL, so the compressed bytes differ and nothing
     else does: a `.bam`/`.gz` is its inflated bytes, and a `.bai`, `.tbi` or Disq `.sbi` has every
     virtual offset resolved into a position in the text of the file beside it. An offset that is not
-    a block start of that file shows as UNRESOLVED and differs. `None` for any other file.
+    a block start of that file shows as UNRESOLVED and differs. An index of a file that is not an
+    output (IndexFeatureFile's) points into the same input on both sides, so it is its inflated
+    bytes. A `.md5` beside a BGZF output digests that side's compressed bytes, so it is checked
+    against them and judged by whether it is that file's digest. `None` for any other file.
     """
     import gzip
 
     stem = path.name
+    if stem.endswith(".md5"):
+        digested = path.with_name(stem[: -len(".md5")])
+        if not digested.is_file() or digested.read_bytes()[:4] != BGZF_MAGIC:
+            return None
+        if raw.decode("ascii", "replace").strip() == hashlib.md5(digested.read_bytes()).hexdigest():
+            return "MD5 of the compressed file beside it"
+        return None
     for extension in (".bai", ".tbi", ".sbi"):
         if stem.endswith(extension):
             stem = stem[: -len(extension)]
             candidates = [path.with_name(stem), path.with_name(f"{stem}.bam")]
             indexed = next((c for c in candidates if c.is_file()), None)
-            if indexed is None:
-                return None
             body = gzip.decompress(raw) if raw[:4] == BGZF_MAGIC else raw
+            if indexed is None:
+                return f"INDEX CONTENT sha256={hashlib.sha256(body).hexdigest()} (inflated; indexes an input)"
             starts = bgzf_block_starts(indexed.read_bytes())
             text = resolved_index(extension, body, starts)
             return f"INDEX CONTENT sha256={hashlib.sha256(text.encode()).hexdigest()} (virtual offsets resolved)"

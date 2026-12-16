@@ -10697,13 +10697,39 @@ pub fn compose_str_table_file(parser: &Parser) -> Outcome {
     let scan = if intervals.is_some() && chosen.is_empty() {
         str_table::Scan::default()
     } else {
+        // `BufferedReferenceBases.of`: the bases, and how far they go, are the reference's own
+        // dictionary's, which is not the master one when its validation is turned off.
+        let own = reference_dictionary(parser)?.unwrap_or_default();
+        let lengths: Vec<i64> = dictionary
+            .sequences
+            .iter()
+            .map(|s| i64::from(s.length))
+            .collect();
         // One contig's bases at a time, as the reference walker holds them.
-        str_table::scan(&contigs, &chosen, settings, &table, |index| {
-            let sequence = &dictionary.sequences[index];
-            reference
-                .query(&sequence.name, 1, sequence.length)
-                .map_err(|error| Thrown::user(format!("{error:?}")))
-        })?
+        str_table::scan(
+            &contigs,
+            &lengths,
+            &chosen,
+            settings,
+            &table,
+            |index| {
+                let name = &dictionary.sequences[index].name;
+                let sequence =
+                    own.sequences
+                        .iter()
+                        .find(|s| &s.name == name)
+                        .ok_or_else(|| {
+                            Thrown::non_user(
+                        "java.lang.IllegalArgumentException",
+                        format!("there is not such sequence/contig id {name} in input data-source"),
+                    )
+                        })?;
+                reference
+                    .query(name, 1, sequence.length)
+                    .map_err(|error| Thrown::user(format!("{error:?}")))
+            },
+            |_| Thrown::non_user("java.lang.IllegalArgumentException", "invalid location"),
+        )?
     };
 
     let names: Vec<String> = dictionary

@@ -364,10 +364,39 @@ pub struct Settings {
     pub max_repeat: usize,
 }
 
+/// `BufferedReferenceBases.byteAt` past the reference's own length, which only a master
+/// dictionary longer than the reference reaches (`IllegalArgumentException: invalid location`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidLocation;
+
+/// `findBestPeriodRepeatCombination` at a position past the end of `bases`. `copyBytesAt` copies
+/// nothing there, so the unit buffer still holds the last base copied in this interval (zero, not
+/// a base, in a fresh one): a standard base runs upstream from the end as a period-one site that
+/// ends at `pos`, and a position further out reads past the end, which `byteAt` refuses.
+fn find_best_past_the_end(
+    bases: &[u8],
+    pos: i64,
+    stale: u8,
+) -> Result<Option<Best>, InvalidLocation> {
+    let length = bases.len() as i64;
+    if !is_standard(stale) {
+        return Ok(None);
+    }
+    if pos - 1 > length {
+        return Err(InvalidLocation);
+    }
+    let mut beg = pos - 1;
+    while beg >= 1 && same(bases[(beg - 1) as usize], stale) {
+        beg -= 1;
+    }
+    Ok(Some(Best::new(1, beg + 1, pos)))
+}
+
 /// `traverseInterval` plus `emitOrDecimateSTR`, over one contig.
 ///
 /// `intervals` are one-based and closed. They decide where the scan STARTS, not how far a site may
-/// reach, so a site can begin before an interval and end after it.
+/// reach, so a site can begin before an interval and end after it. `bases` are the reference's own
+/// contig, and an interval may run past them when the master dictionary says the contig is longer.
 pub fn scan_contig(
     bases: &[u8],
     contig_index: usize,
@@ -376,15 +405,25 @@ pub fn scan_contig(
     table: &DecimationTable,
     masks: &mut Masks,
     into: &mut Scan,
-) {
+) -> Result<(), InvalidLocation> {
     let Settings {
         max_period,
         max_repeat,
     } = settings;
+    let length = bases.len() as i64;
     for (start, stop) in intervals {
         let mut pos = *start;
+        // `traverseInterval`'s unit buffer, new per interval: its first byte is all a position
+        // past the end reads.
+        let mut stale = 0u8;
         while pos <= *stop {
-            if let Some(best) = find_best(bases, pos, max_period) {
+            let found = if pos <= length {
+                stale = bases[(pos - 1) as usize];
+                find_best(bases, pos, max_period)
+            } else {
+                find_best_past_the_end(bases, pos, stale)?
+            };
+            if let Some(best) = found {
                 pos = best.end;
                 let effective = std::cmp::min(max_repeat, best.repeats);
                 let mask = i64::from(masks.next(contig_index, best.period, effective));
@@ -407,28 +446,33 @@ pub fn scan_contig(
             pos += 1;
         }
     }
+    Ok(())
 }
 
 /// The whole traversal, contig by contig in the dictionary's order.
 ///
 /// `bases_of` hands over a contig's bases by its index, asked once per contig the scan visits, so
-/// only one contig is held at a time.
+/// only one contig is held at a time. `lengths` are the dictionary's, which a whole contig is
+/// traversed over; the bases are the reference's own, which may be longer or shorter.
 pub fn scan<E>(
     contigs: &[String],
+    lengths: &[i64],
     intervals: &[(String, i64, i64)],
     settings: Settings,
     table: &DecimationTable,
     mut bases_of: impl FnMut(usize) -> Result<Vec<u8>, E>,
+    invalid: impl Fn(InvalidLocation) -> E,
 ) -> Result<Scan, E> {
     let mut masks = Masks::new(contigs.len(), settings.max_period, settings.max_repeat);
     let mut scan = Scan::default();
     for (index, name) in contigs.iter().enumerate() {
         if intervals.is_empty() {
             let bases = bases_of(index)?;
-            let whole = [(1, bases.len() as i64)];
+            let whole = [(1, lengths[index])];
             scan_contig(
                 &bases, index, &whole, settings, table, &mut masks, &mut scan,
-            );
+            )
+            .map_err(&invalid)?;
             continue;
         }
         let chosen: Vec<(i64, i64)> = {
@@ -444,7 +488,8 @@ pub fn scan<E>(
         let bases = bases_of(index)?;
         scan_contig(
             &bases, index, &chosen, settings, table, &mut masks, &mut scan,
-        );
+        )
+        .map_err(&invalid)?;
     }
     Ok(scan)
 }
@@ -595,6 +640,51 @@ fn java_round(value: f64) -> i64 {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn scanned(
+        bases: &[u8],
+        interval: (i64, i64),
+    ) -> Result<Vec<(i64, i64, usize)>, InvalidLocation> {
+        let settings = Settings {
+            max_period: 8,
+            max_repeat: 20,
+        };
+        let mut masks = Masks::new(1, 8, 20);
+        let mut scan = Scan::default();
+        scan_contig(
+            bases,
+            0,
+            &[interval],
+            settings,
+            &DecimationTable::none(),
+            &mut masks,
+            &mut scan,
+        )?;
+        Ok(scan
+            .emitted
+            .iter()
+            .map(|l| (l.start, l.end, l.period))
+            .collect())
+    }
+
+    /// A master dictionary longer than the reference, as `BufferedReferenceBases` reads it: one
+    /// position past the end is a period-one site of the last base copied, two is a refusal, and
+    /// a last base that is not ACGT reads nothing at all.
+    #[test]
+    fn past_the_reference_end() {
+        let inside = scanned(b"ACGTTT", (1, 6)).unwrap();
+        let one_past = scanned(b"ACGTTT", (1, 7)).unwrap();
+        assert_eq!(&one_past[..inside.len()], &inside[..]);
+        assert_eq!(one_past.last(), Some(&(4, 7, 1)));
+        assert_eq!(scanned(b"ACGTTT", (1, 8)), Err(InvalidLocation));
+        assert_eq!(
+            scanned(b"ACGTNN", (1, 9)).unwrap(),
+            scanned(b"ACGTNN", (1, 6)).unwrap()
+        );
+        // An interval that starts past the end has copied nothing: its unit buffer is zeros.
+        assert_eq!(scanned(b"ACGTTT", (8, 12)).unwrap(), vec![]);
+    }
     /// The table is the scan of the sixteen letters it replaced, byte for byte.
     #[test]
     fn the_decode_table_is_the_letter_scan() {
