@@ -171,6 +171,19 @@ class PicardInterpreter(tr.Interpreter):
             return moved
         return re.sub(rf"{re.escape(tr.ROOT)}/[^\s,:;=]+", move, token)
 
+    def dispatch(self, name, args, super_call=False):
+        try:
+            return super().dispatch(name, args, super_call)
+        except Unresolved:
+            # `import static java.util.Arrays.asList;` then `asList(a, b)` (CompareMetricsTest).
+            for _, owner, member in self.this.static_imports:
+                if member in (name, "*"):
+                    try:
+                        return self.static(tr.ClassRef(owner), name, args)
+                    except Unresolved:
+                        continue
+            raise
+
     def member(self, target, name, args, arg_nodes, env):
         if isinstance(target, Obj) and name in ("doWork", "instanceMain") and is_program(self.sources, target.info):
             # The fields a test set from Java, as the arguments Picard's parser would set them from.
@@ -187,6 +200,9 @@ class PicardInterpreter(tr.Interpreter):
         if isinstance(target, Obj) and name == "setReferenceSequence" and is_program(self.sources, target.info):
             # `FilterSamReads.setReferenceSequence`: `this.REFERENCE_SEQUENCE = referenceSequence`.
             target.__dict__.setdefault("assigned", {})["REFERENCE_SEQUENCE"] = args[0]
+            return None
+        if isinstance(target, Obj) and name == "customCommandLineValidation" and is_program(self.sources, target.info):
+            # Called before `instanceMain`, which runs it again on the same fields (CompareMetricsTest).
             return None
         if isinstance(target, Obj) and name != "instanceMain" and is_program(self.sources, target.info):
             raise Unresolved(f"calls {target.info.name}.{name} from Java")

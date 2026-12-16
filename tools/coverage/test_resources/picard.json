@@ -3097,10 +3097,304 @@
    "expected_exit": 0
   },
   {
+   "id": "CompareMetricsTest#testCompareMetrics[0]",
+   "source": "src/test/java/picard/analysis/CompareMetricsTest.java",
+   "tool": "CompareMetrics",
+   "args": [
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test1.wgs_metrics",
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test2.wgs_metrics"
+   ],
+   "touch": [],
+   "mkdir": [],
+   "expected_exit": 1
+  },
+  {
+   "id": "CompareMetricsTest#testCompareMetrics[1]",
+   "source": "src/test/java/picard/analysis/CompareMetricsTest.java",
+   "tool": "CompareMetrics",
+   "args": [
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test1.wgs_metrics",
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test2.wgs_metrics",
+    "METRICS_TO_IGNORE=GENOME_TERRITORY",
+    "METRIC_ALLOWABLE_RELATIVE_CHANGE=SD_COVERAGE:0.00002",
+    "IGNORE_HISTOGRAM_DIFFERENCES=true"
+   ],
+   "touch": [],
+   "mkdir": [],
+   "expected_exit": 0
+  },
+  {
+   "id": "CompareMetricsTest#testCompareMetrics[2]",
+   "source": "src/test/java/picard/analysis/CompareMetricsTest.java",
+   "tool": "CompareMetrics",
+   "args": [
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test1.wgs_metrics",
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test2.wgs_metrics",
+    "METRICS_TO_IGNORE=GENOME_TERRITORY",
+    "METRIC_ALLOWABLE_RELATIVE_CHANGE=SD_COVERAGE:0.00002",
+    "IGNORE_HISTOGRAM_DIFFERENCES=false"
+   ],
+   "touch": [],
+   "mkdir": [],
+   "expected_exit": 1
+  },
+  {
+   "id": "CompareMetricsTest#testCompareMetrics[3]",
+   "source": "src/test/java/picard/analysis/CompareMetricsTest.java",
+   "tool": "CompareMetrics",
+   "args": [
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test1.wgs_metrics",
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test2.wgs_metrics",
+    "METRICS_TO_IGNORE=GENOME_TERRITORY",
+    "METRIC_ALLOWABLE_RELATIVE_CHANGE=SD_COVERAGE:0.00002"
+   ],
+   "touch": [],
+   "mkdir": [],
+   "expected_exit": 1
+  },
+  {
+   "id": "CompareMetricsTest#testCompareMetrics[4]",
+   "source": "src/test/java/picard/analysis/CompareMetricsTest.java",
+   "tool": "CompareMetrics",
+   "args": [
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test1.wgs_metrics",
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test2.wgs_metrics",
+    "METRICS_TO_IGNORE=GENOME_TERRITORY",
+    "METRIC_ALLOWABLE_RELATIVE_CHANGE=SD_COVERAGE:0.00001"
+   ],
+   "touch": [],
+   "mkdir": [],
+   "expected_exit": 1
+  },
+  {
+   "id": "CompareMetricsTest#testCompareMetrics[5]",
+   "source": "src/test/java/picard/analysis/CompareMetricsTest.java",
+   "tool": "CompareMetrics",
+   "args": [
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test1.wgs_metrics",
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test2.wgs_metrics",
+    "METRIC_ALLOWABLE_RELATIVE_CHANGE=GENOME_TERRITORY:0.0001",
+    "METRIC_ALLOWABLE_RELATIVE_CHANGE=SD_COVERAGE:0.00002",
+    "IGNORE_HISTOGRAM_DIFFERENCES=true"
+   ],
+   "touch": [],
+   "mkdir": [],
+   "expected_exit": 0
+  },
+  {
+   "id": "CompareMetricsTest#testCompareMetrics[6]",
+   "source": "src/test/java/picard/analysis/CompareMetricsTest.java",
+   "tool": "CompareMetrics",
+   "args": [
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test1.wgs_metrics",
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test2.wgs_metrics",
+    "METRIC_ALLOWABLE_RELATIVE_CHANGE=GENOME_TERRITORY:0.0001",
+    "METRIC_ALLOWABLE_RELATIVE_CHANGE=SD_COVERAGE:0.00002",
+    "IGNORE_HISTOGRAM_DIFFERENCES=false"
+   ],
+   "touch": [],
+   "mkdir": [],
+   "expected_exit": 1
+  },
+  {
+   "id": "CompareMetricsTest#testCompareMetrics[7]",
+   "source": "src/test/java/picard/analysis/CompareMetricsTest.java",
+   "tool": "CompareMetrics",
+   "args": [
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test1.wgs_metrics",
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test2.wgs_metrics",
+    "METRIC_ALLOWABLE_RELATIVE_CHANGE=GENOME_TERRITORY:0.0001",
+    "METRIC_ALLOWABLE_RELATIVE_CHANGE=SD_COVERAGE:0.00002"
+   ],
+   "touch": [],
+   "mkdir": [],
+   "expected_exit": 1
+  },
+  {
+   "id": "CompareMetricsTest#testCompareMetrics[8]",
+   "source": "src/test/java/picard/analysis/CompareMetricsTest.java",
+   "tool": "CompareMetrics",
+   "args": [
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test1.wgs_metrics",
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test2.wgs_metrics",
+    "METRIC_ALLOWABLE_RELATIVE_CHANGE=GENOME_TERRITORY:0.0001",
+    "METRIC_ALLOWABLE_RELATIVE_CHANGE=SD_COVERAGE:0.00001"
+   ],
+   "touch": [],
+   "mkdir": [],
+   "expected_exit": 1
+  },
+  {
+   "id": "CompareMetricsTest#testCompareMetrics[9]",
+   "source": "src/test/java/picard/analysis/CompareMetricsTest.java",
+   "tool": "CompareMetrics",
+   "args": [
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test1.wgs_metrics",
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test1.wgs_metrics"
+   ],
+   "touch": [],
+   "mkdir": [],
+   "expected_exit": 0
+  },
+  {
+   "id": "CompareMetricsTest#testCompareMetrics[10]",
+   "source": "src/test/java/picard/analysis/CompareMetricsTest.java",
+   "tool": "CompareMetrics",
+   "args": [
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test1.raw_wgs_metrics",
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test2.raw_wgs_metrics"
+   ],
+   "touch": [],
+   "mkdir": [],
+   "expected_exit": 1
+  },
+  {
+   "id": "CompareMetricsTest#testCompareMetrics[11]",
+   "source": "src/test/java/picard/analysis/CompareMetricsTest.java",
+   "tool": "CompareMetrics",
+   "args": [
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test1.2rows.raw_wgs_metrics",
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test1.2rows.raw_wgs_metrics"
+   ],
+   "touch": [],
+   "mkdir": [],
+   "expected_exit": 0
+  },
+  {
+   "id": "CompareMetricsTest#testCompareMetrics[12]",
+   "source": "src/test/java/picard/analysis/CompareMetricsTest.java",
+   "tool": "CompareMetrics",
+   "args": [
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test1.2rows.raw_wgs_metrics",
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test2.2rows.raw_wgs_metrics"
+   ],
+   "touch": [],
+   "mkdir": [],
+   "expected_exit": 1
+  },
+  {
+   "id": "CompareMetricsTest#testCompareMetrics[13]",
+   "source": "src/test/java/picard/analysis/CompareMetricsTest.java",
+   "tool": "CompareMetrics",
+   "args": [
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test1.raw_wgs_metrics",
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test2.2rows.raw_wgs_metrics"
+   ],
+   "touch": [],
+   "mkdir": [],
+   "expected_exit": 1
+  },
+  {
+   "id": "CompareMetricsTest#testCompareMetrics[14]",
+   "source": "src/test/java/picard/analysis/CompareMetricsTest.java",
+   "tool": "CompareMetrics",
+   "args": [
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test1.fingerprinting_summary_metrics",
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test2.fingerprinting_summary_metrics"
+   ],
+   "touch": [],
+   "mkdir": [],
+   "expected_exit": 1
+  },
+  {
+   "id": "CompareMetricsTest#testCompareMetrics[15]",
+   "source": "src/test/java/picard/analysis/CompareMetricsTest.java",
+   "tool": "CompareMetrics",
+   "args": [
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/test1.arrays_variant_calling_detail_metrics",
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/test2.arrays_variant_calling_detail_metrics"
+   ],
+   "touch": [],
+   "mkdir": [],
+   "expected_exit": 1
+  },
+  {
+   "id": "CompareMetricsTest#testCompareMetrics[16]",
+   "source": "src/test/java/picard/analysis/CompareMetricsTest.java",
+   "tool": "CompareMetrics",
+   "args": [
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/test1.arrays_variant_calling_detail_metrics",
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/test2.arrays_variant_calling_detail_metrics",
+    "METRICS_TO_IGNORE=AUTOCALL_DATE"
+   ],
+   "touch": [],
+   "mkdir": [],
+   "expected_exit": 0
+  },
+  {
+   "id": "CompareMetricsTest#testCompareMetrics[17]",
+   "source": "src/test/java/picard/analysis/CompareMetricsTest.java",
+   "tool": "CompareMetrics",
+   "args": [
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/test1.arrays_variant_calling_summary_metrics",
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/test2.arrays_variant_calling_summary_metrics"
+   ],
+   "touch": [],
+   "mkdir": [],
+   "expected_exit": 0
+  },
+  {
+   "id": "CompareMetricsTest#testCompareMetrics[18]",
+   "source": "src/test/java/picard/analysis/CompareMetricsTest.java",
+   "tool": "CompareMetrics",
+   "args": [
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test1.2rows.fingerprinting_summary_metrics",
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test2.2rows.fingerprinting_summary_metrics",
+    "IGNORE_HISTOGRAM_DIFFERENCES=false"
+   ],
+   "touch": [],
+   "mkdir": [],
+   "expected_exit": 1
+  },
+  {
+   "id": "CompareMetricsTest#testCompareMetrics[19]",
+   "source": "src/test/java/picard/analysis/CompareMetricsTest.java",
+   "tool": "CompareMetrics",
+   "args": [
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test1.2rows.fingerprinting_summary_metrics",
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test2.2rows.fingerprinting_summary_metrics",
+    "IGNORE_HISTOGRAM_DIFFERENCES=false",
+    "KEY=SAMPLE"
+   ],
+   "touch": [],
+   "mkdir": [],
+   "expected_exit": 0
+  },
+  {
+   "id": "CompareMetricsTest#testCompareMetrics[20]",
+   "source": "src/test/java/picard/analysis/CompareMetricsTest.java",
+   "tool": "CompareMetrics",
+   "args": [
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test1.missing_metric.wgs_metrics",
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test1.wgs_metrics",
+    "IGNORE_HISTOGRAM_DIFFERENCES=false"
+   ],
+   "touch": [],
+   "mkdir": [],
+   "expected_exit": 1
+  },
+  {
+   "id": "CompareMetricsTest#testCompareMetrics[21]",
+   "source": "src/test/java/picard/analysis/CompareMetricsTest.java",
+   "tool": "CompareMetrics",
+   "args": [
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test1.missing_metric.wgs_metrics",
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test1.wgs_metrics",
+    "IGNORE_HISTOGRAM_DIFFERENCES=false",
+    "METRICS_NOT_REQUIRED=HET_SNP_SENSITIVITY"
+   ],
+   "touch": [],
+   "mkdir": [],
+   "expected_exit": 0
+  },
+  {
    "id": "CompareMetricsTest#testFailCompareMetricsOnDifferentClasses",
    "source": "src/test/java/picard/analysis/CompareMetricsTest.java",
    "tool": "CompareMetrics",
-   "args": [],
+   "args": [
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test1.wgs_metrics",
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/wgs_test1.raw_wgs_metrics"
+   ],
    "touch": [],
    "mkdir": [],
    "expected_exit": 1,
@@ -3111,6 +3405,8 @@
    "source": "src/test/java/picard/analysis/CompareMetricsTest.java",
    "tool": "CompareMetrics",
    "args": [
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/test1.arrays_variant_calling_detail_metrics",
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/test2.arrays_variant_calling_detail_metrics",
     "METRICS_TO_IGNORE=NONEXISTENT_METRIC"
    ],
    "touch": [],
@@ -3123,6 +3419,8 @@
    "source": "src/test/java/picard/analysis/CompareMetricsTest.java",
    "tool": "CompareMetrics",
    "args": [
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/test1.arrays_variant_calling_detail_metrics",
+    "INPUT=/work/fixtures/testdata/picard/analysis/metrics/test2.arrays_variant_calling_detail_metrics",
     "METRIC_ALLOWABLE_RELATIVE_CHANGE=NONEXISTENT_METRIC:0.3"
    ],
    "touch": [],
@@ -4448,7 +4746,8 @@
    "touch": [
     "/work/out/testFingerprintMetric1fingerprint_metric"
    ],
-   "mkdir": []
+   "mkdir": [],
+   "expected_exit": 0
   },
   {
    "id": "CalculateFingerprintMetricsTest#testFingerprintMetric[1]",
@@ -4462,7 +4761,8 @@
    "touch": [
     "/work/out/testFingerprintMetric1fingerprint_metric"
    ],
-   "mkdir": []
+   "mkdir": [],
+   "expected_exit": 0
   },
   {
    "id": "CalculateFingerprintMetricsTest#testFingerprintMetric[2]",
@@ -4476,7 +4776,8 @@
    "touch": [
     "/work/out/testFingerprintMetric1fingerprint_metric"
    ],
-   "mkdir": []
+   "mkdir": [],
+   "expected_exit": 0
   },
   {
    "id": "CalculateFingerprintMetricsTest#testFingerprintMetric[3]",
@@ -4490,7 +4791,8 @@
    "touch": [
     "/work/out/testFingerprintMetric1fingerprint_metric"
    ],
-   "mkdir": []
+   "mkdir": [],
+   "expected_exit": 0
   },
   {
    "id": "CalculateFingerprintMetricsTest#testFingerprintMetric[4]",
@@ -4504,7 +4806,8 @@
    "touch": [
     "/work/out/testFingerprintMetric1fingerprint_metric"
    ],
-   "mkdir": []
+   "mkdir": [],
+   "expected_exit": 0
   },
   {
    "id": "CheckFingerprintTest#testBaseOutput",
@@ -56159,7 +56462,8 @@
    "touch": [
     "/work/out/SamFormatConverterTest.unmapped.sam1.bam"
    ],
-   "mkdir": []
+   "mkdir": [],
+   "expected_exit": 0
   },
   {
    "id": "SamFormatConverterTest#testConvert[1]",
@@ -56171,7 +56475,8 @@
    "touch": [
     "/work/out/SamFormatConverterTest.unmapped.sam1.cram"
    ],
-   "mkdir": []
+   "mkdir": [],
+   "expected_exit": 0
   },
   {
    "id": "SamFormatConverterTest#testConvert[2]",
@@ -56183,7 +56488,8 @@
    "touch": [
     "/work/out/SamFormatConverterTest.unmapped.bam1.cram"
    ],
-   "mkdir": []
+   "mkdir": [],
+   "expected_exit": 0
   },
   {
    "id": "SamFormatConverterTest#testConvert[3]",
@@ -56195,7 +56501,8 @@
    "touch": [
     "/work/out/SamFormatConverterTest.unmapped.bam1.sam"
    ],
-   "mkdir": []
+   "mkdir": [],
+   "expected_exit": 0
   },
   {
    "id": "SamFormatConverterTest#testConvert[4]",
@@ -56207,7 +56514,8 @@
    "touch": [
     "/work/out/SamFormatConverterTest.unmapped.cram1.bam"
    ],
-   "mkdir": []
+   "mkdir": [],
+   "expected_exit": 0
   },
   {
    "id": "SamFormatConverterTest#testConvert[5]",
@@ -56219,7 +56527,8 @@
    "touch": [
     "/work/out/SamFormatConverterTest.unmapped.cram1.sam"
    ],
-   "mkdir": []
+   "mkdir": [],
+   "expected_exit": 0
   },
   {
    "id": "SamToFastqTest#testClipping[0]",
@@ -121381,10 +121690,6 @@
   }
  ],
  "unextracted": [
-  {
-   "id": "CompareMetricsTest#testCompareMetrics",
-   "reason": "data provider: method asList/2"
-  },
   {
    "id": "IlluminaDataProviderTest#testIlluminaDataProviderBclMethod",
    "reason": "data provider: method makeList/3"
