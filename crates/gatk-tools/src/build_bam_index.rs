@@ -29,9 +29,8 @@
 //! indexed without complaint, which htsjdk's own writer will not produce and this port does not
 //! guard against either.
 
+use gatk_engine::bam_io::{build_bai, BamRecords};
 use gatk_engine::bgzf::decompress_all;
-use htsjdk_bam::build_index::build_bam_index;
-use htsjdk_bam::reader::BamReader;
 
 /// What the tool refuses, both as the `SAMException` the reference raises.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,11 +98,10 @@ pub fn build(file: &[u8]) -> Result<Vec<u8>, IndexError> {
         return Err(IndexError::NotBam);
     }
     let reader =
-        BamReader::new(&plain).map_err(|error| IndexError::Unreadable(format!("{error:?}")))?;
+        BamRecords::new(&plain).map_err(|error| IndexError::Unreadable(format!("{error:?}")))?;
     // `getSortOrder()` reads `SO` and defaults to `unsorted` when the header has none.
     let order = reader
-        .header
-        .text
+        .header()
         .attributes
         .get("SO")
         .unwrap_or("unsorted")
@@ -111,5 +109,5 @@ pub fn build(file: &[u8]) -> Result<Vec<u8>, IndexError> {
     if order != "coordinate" {
         return Err(IndexError::NotCoordinateSorted);
     }
-    build_bam_index(file).map_err(|error| IndexError::Unreadable(format!("{error:?}")))
+    build_bai(file).map_err(|error| IndexError::Unreadable(format!("{error:?}")))
 }

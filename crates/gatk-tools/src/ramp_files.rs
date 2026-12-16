@@ -449,7 +449,7 @@ impl OffRamp {
             // The writer indexes as it writes (`createBamOutIndex`), and an index built that way
             // ends a chunk inside the block its last record closed, where one built from the
             // finished file points at the start of the next.
-            let mut writer = htsjdk_bam::writer::BamWriter::with_compression(
+            let mut writer = gatk_engine::bam_io::BamOut::with_compression(
                 Vec::new(),
                 header,
                 self.compression.0,
@@ -851,10 +851,9 @@ impl OnRamp {
             ramp.entry(None, "haplotypes.bai")?;
             let plain = gatk_engine::bgzf::decompress_all(&bam).map_err(|e| format!("{e:?}"))?;
             let reader =
-                htsjdk_bam::reader::BamReader::new(&plain).map_err(|e| format!("{e:?}"))?;
+                gatk_engine::bam_io::BamRecords::new(&plain).map_err(|e| format!("{e:?}"))?;
             ramp.haplotype_contigs = reader
-                .header
-                .text
+                .header()
                 .sequences
                 .iter()
                 .map(|r| r.name.clone())

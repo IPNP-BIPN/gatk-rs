@@ -1613,7 +1613,7 @@ fn write_contig_alignments(
             std::fs::write(companion, index).map_err(|error| failed(error.to_string()))?;
         }
     } else {
-        let text = htsjdk_bam::sam_file::write_sam(&clean, &records)
+        let text = gatk_engine::bam_io::write_sam(&clean, &records)
             .ok_or_else(|| failed("a record the SAM text cannot hold".to_string()))?;
         std::fs::write(output, text).map_err(|error| failed(error.to_string()))?;
     }
@@ -2200,7 +2200,7 @@ fn sv_assembly_interpretation(
                 Thrown::non_user(PORT_FAILURE, format!("could not write {path}: {error}"))
             };
             let (level, deflater) = output_compression(parser);
-            let mut writer = htsjdk_bam::writer::BamWriter::with_compression(
+            let mut writer = gatk_engine::bam_io::BamOut::with_compression(
                 Vec::new(),
                 &sorted_header,
                 level,
@@ -2913,7 +2913,7 @@ fn pathseq_microbe_dictionary(
             .map_or(dictionary.clone(), |path| path.display().to_string());
         Thrown::non_user("java.lang.RuntimeException", absolute)
     })?;
-    Ok(htsjdk_bam::reader::parse_header_text(&text).sequences)
+    Ok(gatk_engine::bam_io::parse_header_text(&text).sequences)
 }
 
 /// `PSScorer.readTaxonomyDatabase`.
@@ -5677,7 +5677,7 @@ fn write_spark_indexed<'a>(
         let open = |index: usize| {
             std::fs::File::create(directory.join(format!("part-r-{index:05}.bam")))
                 .and_then(|file| {
-                    htsjdk_bam::writer::BamWriter::with_compression(
+                    gatk_engine::bam_io::BamOut::with_compression(
                         std::io::BufWriter::new(file),
                         header,
                         level,
@@ -5686,7 +5686,7 @@ fn write_spark_indexed<'a>(
                 })
                 .map_err(|error| failed(output, error.to_string()))
         };
-        let close = |writer: htsjdk_bam::writer::BamWriter<std::io::BufWriter<std::fs::File>>| {
+        let close = |writer: gatk_engine::bam_io::BamOut<std::io::BufWriter<std::fs::File>>| {
             writer
                 .finish()
                 .and_then(|mut file| file.flush())
@@ -5770,7 +5770,7 @@ fn write_spark_indexed<'a>(
         let io = |error: std::io::Error| failed(output, error.to_string());
         // The header part: a header-only BAM without its terminator.
         let mut header_part =
-            htsjdk_bam::writer::BamWriter::with_compression(Vec::new(), header, level, deflater)
+            gatk_engine::bam_io::BamOut::with_compression(Vec::new(), header, level, deflater)
                 .and_then(|writer| writer.finish())
                 .map_err(io)?;
         header_part.truncate(header_part.len() - gatk_engine::bgzf::EOF_BLOCK.len());
@@ -5794,8 +5794,7 @@ fn write_spark_indexed<'a>(
                     continue;
                 };
                 encoded.clear();
-                record
-                    .encode_into(&mut encoded)
+                gatk_engine::bam_io::encode_record(&record, &mut encoded)
                     .map_err(|error| failed(output, format!("{error:?}")))?;
                 let indexing = indexer.is_some();
                 if indexing || index.is_multiple_of(granularity) {

@@ -46,7 +46,7 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
         .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}.md5: {error}")))?;
     }
     if flag(parser, "CREATE_INDEX") && is_coordinate_sorted(&written) {
-        if let Ok(bai) = htsjdk_bam::build_index::build_bam_index(&written) {
+        if let Ok(bai) = gatk_engine::bam_io::build_bai(&written) {
             std::fs::write(format!("{output}.bai"), bai).map_err(|error| {
                 Thrown::non_user(PORT_FAILURE, format!("{output}.bai: {error}"))
             })?;
@@ -63,13 +63,12 @@ fn reheader(
     compression: (u32, htsjdk_bgzf::Deflater),
 ) -> Result<Vec<u8>, String> {
     let plain = gatk_engine::bgzf::decompress_all(bam).map_err(|e| format!("{e:?}"))?;
-    let reader = htsjdk_bam::reader::BamReader::new(&plain).map_err(|e| format!("{e:?}"))?;
-    let mut header = reader.header.text.clone();
+    let reader = gatk_engine::bam_io::BamRecords::new(&plain).map_err(|e| format!("{e:?}"))?;
+    let mut header = reader.into_header();
     for comment in comments {
         header.add_comment(comment);
     }
-    let block =
-        htsjdk_bam::writer::write_bam_header_block(&header).map_err(|e| format!("{e:?}"))?;
+    let block = gatk_engine::bam_io::header_block(&header).map_err(|e| format!("{e:?}"))?;
     let header_plain = gatk_engine::bgzf::decompress_all(&block).map_err(|e| format!("{e:?}"))?;
     let mut out = compress(&header_plain, compression)?;
     out.extend_from_slice(&block_copy(bam, true, false, compression)?);
@@ -108,7 +107,7 @@ pub(super) fn block_copy(
         return Ok(bam[..end].to_vec());
     }
     let plain = gatk_engine::bgzf::decompress_all(bam).map_err(|e| format!("{e:?}"))?;
-    let first_record = htsjdk_bam::reader::BamReader::new(&plain)
+    let first_record = gatk_engine::bam_io::BamRecords::new(&plain)
         .map_err(|e| format!("{e:?}"))?
         .records_start();
     let mut out = Vec::new();

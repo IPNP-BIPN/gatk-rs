@@ -254,7 +254,7 @@ impl AnnotatedIntervalCollection {
             .iter()
             .map(|line| format!("{line}\n"))
             .collect();
-        let mut text = htsjdk_bam::reader::parse_header_text(&lines).encode_replacing_version();
+        let mut text = gatk_engine::bam_io::parse_header_text(&lines).encode_replacing_version();
         for comment in &self.comments {
             text.push_str(&format!("@CO\t{comment}\n"));
         }

@@ -348,7 +348,7 @@ pub fn split_reads_to(
     deflater: htsjdk_bgzf::Deflater,
 ) -> Result<Vec<SplitFile>, crate::sam_output::RewriteError<SplitError>> {
     use crate::sam_output::RewriteError;
-    type Writer = htsjdk_bam::writer::BamWriter<std::io::BufWriter<std::fs::File>>;
+    type Writer = gatk_engine::bam_io::BamOut<std::io::BufWriter<std::fs::File>>;
     let input_header = source.header();
     let records = crate::read_walker::traverse_iter(source, &options.intervals, false, filter)
         .map_err(RewriteError::Traversal)?;
@@ -379,8 +379,7 @@ pub fn split_reads_to(
         let scratch = crate::sam_output::scratch_beside(&path);
         let file = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&scratch)?);
         files.push((path, scratch, false));
-        let writer =
-            htsjdk_bam::writer::BamWriter::with_compression(file, header, level, deflater)?;
+        let writer = gatk_engine::bam_io::BamOut::with_compression(file, header, level, deflater)?;
         let index = options.create_output_bam_index && crate::sam_output::indexes(header);
         files.last_mut().expect("just pushed").2 = index;
         writers.push(if index { writer.with_index() } else { writer });

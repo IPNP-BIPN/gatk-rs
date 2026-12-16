@@ -117,7 +117,7 @@ pub fn read_counts(text: &str) -> Result<Counts, Result<HeaderError, String>> {
         }
         break;
     }
-    let header = htsjdk_bam::reader::parse_header_text(&sam);
+    let header = gatk_engine::bam_io::parse_header_text(&sam);
     // `new SimpleSampleMetadata(readSampleName(header))`, whose `Utils.nonEmpty` is the refusal a
     // read group with no SM reaches.
     let sample = match read_sample_name(&header) {

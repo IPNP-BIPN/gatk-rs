@@ -25,9 +25,9 @@
 //! own behaviour for a caller that is not the command line, and the golden records the parser's
 //! refusal instead.
 
+use gatk_engine::bam_io::BamRecords;
 use gatk_engine::bgzf::decompress_all;
 use htsjdk_bam::header::SamHeader;
-use htsjdk_bam::reader::BamReader;
 use htsjdk_bam::reheader::reheader_bam;
 
 /// What the run refuses.
@@ -89,8 +89,8 @@ pub fn add_comments(bam: &[u8], path: &str, comments: &[String]) -> Result<Vec<u
         path: path.to_string(),
     })?;
     let reader =
-        BamReader::new(&plain).map_err(|error| CommentError::Unreadable(format!("{error:?}")))?;
-    let mut header: SamHeader = reader.header.text.clone();
+        BamRecords::new(&plain).map_err(|error| CommentError::Unreadable(format!("{error:?}")))?;
+    let mut header: SamHeader = reader.into_header();
     for comment in comments {
         header.add_comment(comment);
     }

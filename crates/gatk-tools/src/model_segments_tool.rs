@@ -279,7 +279,7 @@ fn read_table(path: &str) -> Result<Table, Thrown> {
 
 /// [`read_table`] of `path`'s table already read, such as an HDF5 counts file handed back as its TSV.
 fn table_from_text(path: &str, text: &str) -> Result<Table, Thrown> {
-    let header = htsjdk_bam::reader::parse_header_text(
+    let header = gatk_engine::bam_io::parse_header_text(
         &text
             .lines()
             .take_while(|line| line.starts_with('@'))
@@ -664,7 +664,7 @@ fn read_interval_list(path: &str) -> Result<(Vec<SequenceRecord>, Vec<Span>), Th
             format!("Error opening file: {path}"),
         )
     })?;
-    let header = htsjdk_bam::reader::parse_header_text(
+    let header = gatk_engine::bam_io::parse_header_text(
         &text
             .lines()
             .take_while(|line| line.starts_with('@'))

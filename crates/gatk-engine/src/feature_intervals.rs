@@ -104,7 +104,7 @@ impl RegisteredCodecs {
         text: &str,
         reference: &SamHeader,
     ) -> Result<Vec<SimpleInterval>, IntervalArgumentError> {
-        let file_dictionary = htsjdk_bam::reader::parse_header_text(text);
+        let file_dictionary = crate::bam_io::parse_header_text(text);
         let mut intervals = Vec::new();
         for line in text.lines() {
             let record = match interval_list::decode(line, Some(&file_dictionary)) {

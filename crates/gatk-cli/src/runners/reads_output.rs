@@ -57,13 +57,7 @@ fn file_id(output: &str) -> String {
 fn decode_bam(bam: &[u8]) -> Result<(SamHeader, Vec<BamRecord>), Thrown> {
     let failed = |error: String| Thrown::non_user(PORT_FAILURE, error);
     let plain = gatk_engine::bgzf::decompress_all(bam).map_err(|e| failed(format!("{e:?}")))?;
-    let reader =
-        htsjdk_bam::reader::BamReader::new(&plain).map_err(|e| failed(format!("{e:?}")))?;
-    let header = reader.header.text.clone();
-    let records = reader
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| failed(format!("{e:?}")))?;
-    Ok((header, records))
+    gatk_engine::bam_io::read_bam(&plain).map_err(|e| failed(format!("{e:?}")))
 }
 
 pub(crate) fn write_file(path: &str, bytes: &[u8]) -> Result<(), Thrown> {
@@ -168,7 +162,7 @@ pub(super) fn write_reads(
             htsjdk_bam::header::VERSION_TAG,
             htsjdk_bam::header::CURRENT_VERSION,
         );
-        let text = htsjdk_bam::sam_file::write_sam(&header, &records).ok_or_else(|| {
+        let text = gatk_engine::bam_io::write_sam(&header, &records).ok_or_else(|| {
             Thrown::non_user(PORT_FAILURE, format!("could not write {output} as SAM"))
         })?;
         write_file(output, text.as_bytes())?;
