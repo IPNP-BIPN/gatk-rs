@@ -32,8 +32,8 @@
 //! `docs/a-library-first-and-gatks-rules-on-top.md`: a bin's chunk list is what the format
 //! says it is. Everything that decides *which records come back* is ported here: `regionToBins`,
 //! the linear-index minimum offset, `optimizeChunkList`, the interval optimisation and the
-//! record filter. Records are decompressed by `htsjdk-bgzf` and decoded by `htsjdk-bam`, which
-//! are this programme's own ports, because what a record *is* is htsjdk's decision.
+//! record filter. Records are decompressed by `htsjdk-bgzf`; the header and each record are
+//! decoded by noodles-bam through [`crate::bam_io`].
 
 use std::collections::VecDeque;
 use std::fs::File;
@@ -44,8 +44,8 @@ use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
+use crate::bam_io::{self, ReadError};
 use htsjdk_bam::header::SamHeader;
-use htsjdk_bam::reader::BamReader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bgzf::read::BgzfReader;
 use htsjdk_bgzf::vfp;
@@ -569,12 +569,9 @@ fn read_header(compressed: &CompressedFile) -> Result<(SamHeader, usize), ReadsE
     let mut inflated = Vec::new();
     let mut ended = false;
     loop {
-        match BamReader::new(&inflated) {
-            Ok(reader) => {
-                let start = reader.records_start();
-                return Ok((reader.header.text, start));
-            }
-            Err(htsjdk_bam::reader::ReadError::Truncated { .. }) if !ended => {}
+        match bam_io::read_header(&inflated) {
+            Ok(read) => return Ok(read),
+            Err(ReadError::Truncated) if !ended => {}
             Err(error) => return Err(malformed(error)),
         }
         match blocks.next_block().map_err(malformed)? {
@@ -1129,13 +1126,13 @@ impl Stream {
                 self.fill(4 + length as usize)?;
             }
         }
-        match BamRecord::decode(&self.buffer[self.at..]) {
+        match bam_io::decode_record(&self.buffer[self.at..]) {
             Ok(None) => Ok(None),
             Ok(Some((record, used))) => {
                 self.at += used;
                 Ok(Some(record))
             }
-            Err(error) => Err(malformed(htsjdk_bam::reader::ReadError::Record(error))),
+            Err(error) => Err(malformed(error)),
         }
     }
 }
@@ -1148,16 +1145,13 @@ impl ReadsDataSource {
         let mut inflated = Vec::new();
         let mut blocks = compressed.blocks_from(0);
         let (header, records_start) = loop {
-            match BamReader::new(&inflated) {
-                Ok(reader) => {
-                    let start = reader.records_start();
-                    break (reader.header.text, start);
-                }
-                Err(htsjdk_bam::reader::ReadError::Truncated { .. }) => {}
+            match bam_io::read_header(&inflated) {
+                Ok(read) => break read,
+                Err(ReadError::Truncated) => {}
                 Err(error) => return Err(malformed(error)),
             }
             let Some(block) = blocks.next_block().map_err(malformed)? else {
-                let error = BamReader::new(&inflated).err();
+                let error = bam_io::read_header(&inflated).err();
                 return Err(malformed(error));
             };
             inflated.extend_from_slice(&block.data);
@@ -2027,7 +2021,7 @@ impl<'a> BlockCursor<'a> {
 
 /// `BAMRecordCodec.decode` on one record's bytes, its length word first.
 fn decoded(bytes: &[u8]) -> Result<Option<BamRecord>, ReadsError> {
-    match BamRecord::decode(bytes) {
+    match bam_io::decode_record(bytes) {
         Ok(Some((record, _))) => Ok(Some(record)),
         Ok(None) => Ok(None),
         Err(e) => Err(ReadsError::Malformed(format!("{e:?}"))),
