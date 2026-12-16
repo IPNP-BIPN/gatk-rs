@@ -114,7 +114,7 @@ jobs:
           retention-days: 3
 
   prep:
-    name: MarkDuplicates, BaseRecalibrator, ApplyBQSR
+    name: MarkDuplicatesSpark, BaseRecalibrator, ApplyBQSR
     needs: [data, image, port]
     runs-on: ubuntu-latest
     timeout-minutes: 355
@@ -157,7 +157,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           mkdir -p /tmp/own
-          for step in MarkDuplicates BaseRecalibrator ApplyBQSR; do
+          for step in MarkDuplicatesSpark BaseRecalibrator ApplyBQSR; do
             if [ -d "giab-results/$step/oracle" ]; then mv "giab-results/$step/oracle" "/tmp/own/$step"; fi
           done
           ls /tmp/own

@@ -587,8 +587,8 @@ def scale(options):
         if entry["oracle"]["exit"] == 0 and entry["port"]["exit"] == 0:
             entry["files"] = compare_step(here)
             entry["bytes_equal"] = all(f["equal"] for f in entry["files"].values())
-        if name not in needed:
-            # No later step reads it: 190 steps' outputs would not fit on a runner's disk.
+        if name not in needed and not options.keep_port_output:
+            # No later step reads it (tools/giab keeps it: hap.py reads the reference's calls): 190 steps' outputs would not fit on a runner's disk.
             shutil.rmtree(here / "oracle", ignore_errors=True)
         document["steps"][name] = entry
         document.setdefault("host", raw["host"])
@@ -783,7 +783,7 @@ def main(argv):
     parser.add_argument("--results", default="scale-results", help="with --scale: each step's outputs")
     parser.add_argument("--threads", type=int, default=4, help="with --scale: threads, both sides")
     parser.add_argument("--memory", default="14g", help="with --scale: the container's memory limit")
-    parser.add_argument("--keep-port-output", action="store_true", help="with --scale: keep the port's files")
+    parser.add_argument("--keep-port-output", action="store_true", help="with --scale: keep both sides' files, every step's")
     parser.add_argument("--platform", help="with --scale: the container platform (default linux/amd64)")
     parser.add_argument("--job-budget", type=float,
                         help="with --scale: seconds the whole job may take; repeats stop to fit it")
