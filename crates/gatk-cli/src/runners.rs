@@ -787,7 +787,7 @@ fn reference_dictionary(parser: &Parser) -> Result<Option<SamHeader>, Thrown> {
     let dictionary = std::path::Path::new(&path).with_extension("dict");
     let text = std::fs::read_to_string(&dictionary)
         .map_err(|_| Thrown::user(gatk_tools::read_walker_refusal::cannot_read(&path, false)))?;
-    Ok(Some(htsjdk_bam::reader::parse_header_text(&text)))
+    Ok(Some(gatk_engine::bam_io::parse_header_text(&text)))
 }
 
 /// `--sequence-dictionary`: the MASTER dictionary, read off a `.dict` file.
@@ -802,7 +802,7 @@ fn master_dictionary(parser: &Parser) -> Result<Option<SamHeader>, Thrown> {
     // path it was given for a message.
     let text = std::fs::read_to_string(&path)
         .map_err(|_| Thrown::non_user("java.lang.RuntimeException", path.clone()))?;
-    Ok(Some(htsjdk_bam::reader::parse_header_text(&text)))
+    Ok(Some(gatk_engine::bam_io::parse_header_text(&text)))
 }
 
 /// `File.getAbsolutePath`: the working directory in front of a relative name, and nothing else.
@@ -1036,13 +1036,13 @@ fn transcode_reads(
         let Ok(text) = std::str::from_utf8(bytes) else {
             return Ok(None);
         };
-        let Ok((header, records)) = htsjdk_bam::sam_file::read_sam(text) else {
+        let Ok((header, records)) = gatk_engine::bam_io::read_sam(text) else {
             return Ok(None);
         };
         (header, records, false)
     };
     let failure = |error: String| Thrown::non_user(PORT_FAILURE, error);
-    let writer = htsjdk_bam::writer::BamWriter::new(Vec::new(), &header)
+    let writer = gatk_engine::bam_io::BamOut::new(Vec::new(), &header)
         .map_err(|error| failure(error.to_string()))?;
     let mut writer = if indexed { writer.with_index() } else { writer };
     for record in &records {
@@ -1451,7 +1451,7 @@ fn streamed_count_reads(parser: &Parser) -> Result<Option<i64>, Thrown> {
                 text.push_str(header_line.trim_end_matches(['\n', '\r']));
                 text.push('\n');
             }
-            let header = htsjdk_bam::reader::parse_header_text(&text);
+            let header = gatk_engine::bam_io::parse_header_text(&text);
             prepare(&header)?;
             let filter = read_filter(parser, &filters, &header)?;
             let contigs: std::collections::HashMap<&str, i32> = header
@@ -2194,7 +2194,7 @@ pub fn create_hadoop_bam_splitting_index(parser: &Parser) -> Outcome {
         // The companion's name REPLACES the index's extension, so `reads.bam.sbi` becomes
         // `reads.bam.bai` and an output named `elsewhere.idx` becomes `elsewhere.bai`.
         let companion = sbi::bai_companion(&output);
-        let bai = htsjdk_bam::build_index::build_bam_index(&bytes)
+        let bai = gatk_engine::bam_io::build_bai(&bytes)
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
         std::fs::write(&companion, bai).map_err(|error| {
             Thrown::non_user(
@@ -4144,7 +4144,7 @@ pub fn check_reference_compatibility(parser: &Parser) -> Outcome {
             .map_err(|_| Thrown::user(gatk_tools::read_walker_refusal::cannot_read(path, false)))?;
         dictionaries.push((
             file_name(path),
-            htsjdk_bam::reader::parse_header_text(&text).sequences,
+            gatk_engine::bam_io::parse_header_text(&text).sequences,
         ));
     }
 
@@ -5051,7 +5051,7 @@ pub fn call_copy_ratio_segments(parser: &Parser) -> Outcome {
     let calls = calling::make_calls(&rows, lower, upper, outlier, calling_threshold)
         .map_err(|error| Thrown::non_user(error.java_class(), error.message().to_string()))?;
 
-    let dictionary = htsjdk_bam::reader::parse_header_text(&header).sequences;
+    let dictionary = gatk_engine::bam_io::parse_header_text(&header).sequences;
     let header = gatk_tools::model_segments_tool::header(&sample, Some(&dictionary));
     write_file(
         &output,
@@ -5839,7 +5839,7 @@ pub fn filter_intervals(parser: &Parser) -> Outcome {
         // It is the file's own and not the reference's: this tool takes no `--reference`, and a
         // run that resolved `-L` against an empty dictionary refused every interval as an unknown
         // contig.
-        let header = htsjdk_bam::reader::parse_header_text(
+        let header = gatk_engine::bam_io::parse_header_text(
             &text
                 .lines()
                 .take_while(|line| line.starts_with('@'))
@@ -7714,7 +7714,7 @@ pub fn denoise_read_counts(parser: &Parser) -> Outcome {
     }
     let text = gatk_tools::collect_read_counts::read_text(&input)?;
     // The `@SQ` block is the metadata, the `@RG`'s `SM` the sample, and the rows the counts.
-    let header = htsjdk_bam::reader::parse_header_text(
+    let header = gatk_engine::bam_io::parse_header_text(
         &text
             .lines()
             .take_while(|line| line.starts_with('@'))
@@ -8130,7 +8130,7 @@ pub fn print_read_counts(parser: &Parser) -> Outcome {
     // The two headers this tool accepts, told apart the way the codecs tell them apart: a SAM
     // header begins with `@`, a depth header with its column names.
     let parsed = if text.starts_with('@') {
-        let header = htsjdk_bam::reader::parse_header_text(
+        let header = gatk_engine::bam_io::parse_header_text(
             &text
                 .lines()
                 .take_while(|line| line.starts_with('@'))
@@ -9793,7 +9793,7 @@ pub fn split_cram(parser: &Parser) -> Outcome {
         .unwrap_or(0);
     let text_end = (4 + text_length).min(walk.sam_header.len());
     let text = String::from_utf8_lossy(walk.sam_header.get(4..text_end).unwrap_or(&[]));
-    let header = htsjdk_bam::reader::parse_header_text(&text);
+    let header = gatk_engine::bam_io::parse_header_text(&text);
     let encoded = header.encode_replacing_version();
 
     // `samHeaderToByteArray`, then `createGZIPFileHeaderBlock` and the block's own `write`.
@@ -10998,7 +10998,7 @@ pub fn calibrate_dragstr_model(parser: &Parser) -> Outcome {
         })
     };
     let table_dictionary =
-        htsjdk_bam::reader::parse_header_text(&String::from_utf8_lossy(member("reference.dict")?))
+        gatk_engine::bam_io::parse_header_text(&String::from_utf8_lossy(member("reference.dict")?))
             .sequences;
     let decimation = gatk_tools::compose_str_table::DecimationTable::parse(
         &String::from_utf8_lossy(member("decimation.txt")?),
@@ -12072,7 +12072,7 @@ pub fn cram_issue_8768_detector(parser: &Parser) -> Outcome {
             .unwrap_or(&[]),
     )
     .into_owned();
-    let sam_header = htsjdk_bam::reader::parse_header_text(&header_text);
+    let sam_header = gatk_engine::bam_io::parse_header_text(&header_text);
     let names: Vec<String> = sam_header
         .sequences
         .iter()
@@ -12668,7 +12668,7 @@ fn compare_references_read(
         let dictionary = std::path::Path::new(path).with_extension("dict");
         let text = std::fs::read_to_string(&dictionary)
             .map_err(|_| Thrown::user(gatk_tools::read_walker_refusal::cannot_read(path, false)))?;
-        let header = htsjdk_bam::reader::parse_header_text(&text);
+        let header = gatk_engine::bam_io::parse_header_text(&text);
         let column = std::path::Path::new(path)
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -20697,7 +20697,7 @@ pub(crate) fn dictionary_from_any(
         let beside = dictionary_path(path);
         let text = std::fs::read_to_string(&beside)
             .map_err(|error| Thrown::user(format!("{beside}: {error}")))?;
-        return Ok(htsjdk_bam::reader::parse_header_text(&text).sequences);
+        return Ok(gatk_engine::bam_io::parse_header_text(&text).sequences);
     }
     if lower.ends_with(".bam") {
         let source =
@@ -20707,7 +20707,7 @@ pub(crate) fn dictionary_from_any(
     }
     let text =
         std::fs::read_to_string(path).map_err(|error| Thrown::user(format!("{path}: {error}")))?;
-    Ok(htsjdk_bam::reader::parse_header_text(&text).sequences)
+    Ok(gatk_engine::bam_io::parse_header_text(&text).sequences)
 }
 /// `SelectVariants.doWork`: the records the arguments select, written as a VCF.
 ///
@@ -23459,7 +23459,7 @@ pub fn gather_pileup_summaries(parser: &Parser) -> Outcome {
             ),
         )
     })?;
-    let header = htsjdk_bam::reader::parse_header_text(&text);
+    let header = gatk_engine::bam_io::parse_header_text(&text);
     if header.sequences.is_empty() {
         return Err(Thrown {
             failure: Failure::User,
@@ -26602,8 +26602,8 @@ fn donor_header(donor: &str) -> Result<SamHeader, Thrown> {
         bytes
     };
     if content.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC) {
-        return htsjdk_bam::reader::BamReader::new(&content)
-            .map(|reader| reader.header.text)
+        return gatk_engine::bam_io::BamRecords::new(&content)
+            .map(|reader| reader.into_header())
             .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{donor}: {error:?}")));
     }
     let text = String::from_utf8_lossy(&content);
@@ -26614,7 +26614,7 @@ fn donor_header(donor: &str) -> Result<SamHeader, Thrown> {
         .collect();
     // `SAMTextHeaderCodec.decode` fills a `new SAMFileHeader()`, whose constructor has already set
     // `VN:1.6`: a text with no `@HD` keeps that line, and one with an `@HD` overwrites it in place.
-    let parsed = htsjdk_bam::reader::parse_header_text(&leading);
+    let parsed = gatk_engine::bam_io::parse_header_text(&leading);
     let mut header = SamHeader::default();
     for (key, value) in parsed.attributes.iter() {
         header.attributes.set(key, value);
@@ -28201,7 +28201,7 @@ pub fn combine_segment_breakpoints(parser: &Parser) -> Outcome {
             .map(|line| format!("{line}\n"))
             .collect();
         // The reader keeps a `#` line as a comment of the SAM header, so the merge carries it.
-        let mut header = htsjdk_bam::reader::parse_header_text(&text);
+        let mut header = gatk_engine::bam_io::parse_header_text(&text);
         for comment in &collection.comments {
             header.add_comment(comment);
         }

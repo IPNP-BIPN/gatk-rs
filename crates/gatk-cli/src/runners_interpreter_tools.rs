@@ -180,7 +180,7 @@ fn load_fasta_dictionary(path: &str) -> Result<Vec<SequenceRecord>, Thrown> {
             format!("Could not create open input stream for {absolute} (as URI file://{absolute})"),
         )
     })?;
-    let header = htsjdk_bam::reader::parse_header_text(&text);
+    let header = gatk_engine::bam_io::parse_header_text(&text);
     if header.sequences.is_empty() {
         return Err(Thrown {
             failure: Failure::User,

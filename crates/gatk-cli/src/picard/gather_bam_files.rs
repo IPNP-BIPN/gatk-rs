@@ -71,7 +71,7 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
     // mid-index, leaving only the references it finished; this writes the whole index. Truncate it
     // the same way if an array ever gathers out-of-order shards with CREATE_INDEX.
     if create_index && is_coordinate_sorted(&out) {
-        if let Ok(bai) = htsjdk_bam::build_index::build_bam_index(&out) {
+        if let Ok(bai) = gatk_engine::bam_io::build_bai(&out) {
             write(&index_path(&output), &bai)?;
         }
     }
@@ -119,17 +119,11 @@ pub(super) fn read_reads(path: &str) -> Result<(SamHeader, Vec<BamRecord>), Thro
         ));
     }
     if !raw.starts_with(&[0x1f, 0x8b]) {
-        return htsjdk_bam::sam_file::read_sam(&String::from_utf8_lossy(&raw))
+        return gatk_engine::bam_io::read_sam(&String::from_utf8_lossy(&raw))
             .map_err(|error| malformed(format!("{error:?}")));
     }
     let plain = gatk_engine::bgzf::decompress_all(&raw).map_err(|e| malformed(format!("{e:?}")))?;
-    let reader =
-        htsjdk_bam::reader::BamReader::new(&plain).map_err(|e| malformed(format!("{e:?}")))?;
-    let header = reader.header.text.clone();
-    let records = reader
-        .map(|record| record.map_err(|e| malformed(format!("{e:?}"))))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok((header, records))
+    gatk_engine::bam_io::read_bam(&plain).map_err(|e| malformed(format!("{e:?}")))
 }
 
 /// `SAMFileWriterFactory.makeWriter(header, true, output, reference)`: SAM text for a `.sam`
@@ -151,7 +145,7 @@ pub(super) fn write_reads(
     };
     assert_presorted(header, records, &name)?;
     let bytes = if output.ends_with(".sam") {
-        htsjdk_bam::sam_file::write_sam(header, records)
+        gatk_engine::bam_io::write_sam(header, records)
             .ok_or_else(|| Thrown::non_user(PORT_FAILURE, "records failed to encode as SAM"))?
             .into_bytes()
     } else if output.ends_with(".cram") {

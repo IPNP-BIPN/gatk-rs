@@ -42,9 +42,9 @@
 //! shard appended. Garbage in, valid BAM out. That is the reference's behaviour and this port does
 //! not improve on it: the caller decides what header to hand over.
 
+use gatk_engine::bam_io::header_block as write_bam_header_block;
 use gatk_engine::bgzf::WriterExt as _;
 use htsjdk_bam::header::SamHeader;
-use htsjdk_bam::writer::write_bam_header_block;
 
 use gatk_engine::reads::ReadsError;
 
@@ -82,7 +82,7 @@ pub fn header_block(header: &SamHeader, level: u32) -> std::io::Result<Vec<u8>> 
 pub fn convert_headerless_shard(shard: &[u8], header: &SamHeader) -> Result<Vec<u8>, ReadsError> {
     // The JDK deflater at htsjdk's level, which the golden was written with; htsjdk-rs's default
     // deflater is libdeflate since #327.
-    let mut out = htsjdk_bam::writer::write_bam_header_block_with(
+    let mut out = gatk_engine::bam_io::header_block_with(
         header,
         htsjdk_bgzf::DEFAULT_COMPRESSION_LEVEL,
         htsjdk_bgzf::Deflater::Jdk,

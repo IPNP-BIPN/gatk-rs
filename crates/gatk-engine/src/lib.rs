@@ -24,6 +24,7 @@ pub mod assembly_region_iterator;
 pub mod assembly_region_trimmer;
 pub mod assembly_region_walker;
 pub mod assembly_result_set;
+pub mod bam_io;
 pub mod baq;
 pub mod base_recalibration_engine;
 pub mod base_utils;

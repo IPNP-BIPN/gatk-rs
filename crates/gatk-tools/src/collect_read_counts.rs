@@ -193,7 +193,7 @@ fn hdf5_as_tsv(reader: &crate::hdf5_reader::Hdf5Reader) -> Result<String, &'stat
     };
     let sample = first("/sample_metadata/sample_name")?;
     let dictionary = first("/locatable_metadata/sequence_dictionary")?;
-    let sequences = htsjdk_bam::reader::parse_header_text(&dictionary).sequences;
+    let sequences = gatk_engine::bam_io::parse_header_text(&dictionary).sequences;
     let intervals: Vec<SimpleInterval> =
         crate::create_read_count_panel_of_normals::read_intervals(reader, "/intervals")
             .ok_or("/intervals/indexed_contig_names")?

@@ -26,10 +26,10 @@
 //! `getHeaderForSAMWriter` mutates the reads header in place rather than copying it. That is not
 //! observable in a single run's output, and is reproduced anyway.
 
+use gatk_engine::bam_io::BamOut;
 use gatk_engine::reads::ReadsError;
 use htsjdk_bam::header::{ProgramRecord, SamHeader};
 use htsjdk_bam::record::BamRecord;
-use htsjdk_bam::writer::BamWriter;
 
 use gatk_engine::interval::SimpleInterval;
 
@@ -152,7 +152,7 @@ pub fn write_stream<W: std::io::Write>(
     deflater: htsjdk_bgzf::Deflater,
 ) -> Result<(W, Option<Vec<u8>>), ReadsError> {
     let create_index = create_index && indexes(header);
-    let writer = BamWriter::with_compression(out, header, level, deflater)
+    let writer = BamOut::with_compression(out, header, level, deflater)
         .map_err(|e| ReadsError::Io(e.to_string()))?;
     let mut writer = if create_index {
         writer.with_index()
