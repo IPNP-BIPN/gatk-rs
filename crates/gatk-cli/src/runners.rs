@@ -3036,11 +3036,12 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
     let recal_text = read_recalibration_table(&recal)?;
 
     let path = std::path::Path::new(&input);
-    let bytes = std::fs::read(path)
-        .map_err(|_| Thrown::user(gatk_tools::read_walker_refusal::cannot_read(&input, false)))?;
+    // The start of the file decides what it is; for BGZF, the start of the inflated stream.
+    let bytes = gatk_engine::reads::file_start(path)
+        .ok_or_else(|| Thrown::user(gatk_tools::read_walker_refusal::cannot_read(&input, false)))?;
     let compressed = gatk_tools::read_walker_refusal::is_block_compressed(&bytes);
     let is_binary = if compressed {
-        gatk_engine::bgzf::decompress_all(&bytes)
+        gatk_engine::reads::inflated_start(path)
             .map(|inflated| inflated.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC))
             .unwrap_or(false)
     } else {
@@ -3122,19 +3123,10 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
         version: crate::TOOLKIT_VERSION,
     };
     let (level, deflater) = output_compression(parser);
-    let (bam, bai) = gatk_tools::apply_bqsr::apply_bqsr_with(
-        &source,
-        &recal_text,
-        &bqsr,
-        &options,
-        &filter,
-        level,
-        deflater,
-    )
     // The failure follows the CLASS rather than being assumed: the transformer throws a
     // `GATKException`, which leaves exit 3 and is printed as a stack trace rather than as
     // `A USER ERROR has occurred`.
-    .map_err(|error| match error {
+    let refused = |error| match error {
         // A record that does not decode is htsjdk's, not a user error: the shared mapping.
         gatk_tools::apply_bqsr::ApplyBqsrError::Reads(reads) => reads_traversal_error(reads),
         error => Thrown {
@@ -3146,9 +3138,43 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
             exception: error.java_class(),
             message: Some(error.message()),
         },
-    })?;
-
-    write_bam(parser, &output, &bam, bai)
+    };
+    if output.ends_with(".sam") || output.ends_with(".cram") {
+        // Text and CRAM are re-encoded from the finished BAM by `createSAMWriter`'s rules.
+        let (bam, bai) = gatk_tools::apply_bqsr::apply_bqsr_with(
+            &source,
+            &recal_text,
+            &bqsr,
+            &options,
+            &filter,
+            level,
+            deflater,
+        )
+        .map_err(refused)?;
+        return write_bam(parser, &output, &bam, bai);
+    }
+    // `createSAMWriter` reads `--output-cram-version` for a BAM too, before the file exists.
+    reads_output::cram_minor_version(parser)?;
+    let written = gatk_tools::apply_bqsr::apply_bqsr_to(
+        std::path::Path::new(&output),
+        &source,
+        &recal_text,
+        &bqsr,
+        &options,
+        &filter,
+        level,
+        deflater,
+        flag(parser, "create-output-bam-md5"),
+    )
+    .map_err(refused)?
+    .map_err(|error| could_not_write(&output, error))?;
+    if let Some(bai) = written.index {
+        reads_output::write_file(&reads_output::bam_index_path(&output), &bai)?;
+    }
+    if let Some(md5) = written.md5 {
+        reads_output::write_file(&format!("{output}.md5"), md5.as_bytes())?;
+    }
+    Ok(None)
 }
 
 /// `ApplyBQSRArgumentCollection` as the parser read it, which ApplyBQSR and ApplyBQSRSpark share.
