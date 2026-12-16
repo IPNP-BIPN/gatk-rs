@@ -21990,37 +21990,41 @@ impl VariantStreamWriter {
     ) -> Result<Self, Thrown> {
         let partial = PartialFile(format!("{output}.partial"));
         let mut tabix = None;
-        // A BCF is encoded from the whole text, as `write_variant_file` does it.
-        let sink =
-            if number_or(parser, "max-variants-per-shard", 0) > 0 || crate::bcf::is_bcf(output) {
-                VariantSink::Text(String::new())
-            } else {
-                let file = std::fs::File::create(&partial.0).map_err(|error| {
-                    Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
-                })?;
-                let file = std::io::BufWriter::new(file);
-                if output.ends_with(".gz") || output.ends_with(".bgz") {
-                    let (level, _) = output_compression(parser);
-                    let writer = gatk_engine::bgzf::writer(file, level);
-                    if create_index
-                        && index_feature_file::codec_for(output)
-                            == Some(gatk_tools::feature_codec::Codec::Vcf)
-                    {
-                        tabix = Some(TabixStream {
-                            creator: htsjdk_tribble::tabix::TabixIndexCreator::new(
-                                htsjdk_tribble::tabix::TabixFormat::VCF,
-                            ),
-                            source: index_feature_file::Source::new(&java_absolute_path(output)),
-                            visited: std::collections::HashSet::new(),
-                            last: None,
-                            failed: false,
-                        });
-                    }
-                    VariantSink::Bgzf(Box::new(writer))
-                } else {
-                    VariantSink::Plain(file)
+        // A BCF is encoded from the whole text, as `write_variant_file` does it. So is an output
+        // that is not a regular file, such as `/dev/stdout`: a renamed partial file would replace it.
+        let special = std::fs::metadata(output).is_ok_and(|metadata| !metadata.is_file());
+        let sink = if special
+            || number_or(parser, "max-variants-per-shard", 0) > 0
+            || crate::bcf::is_bcf(output)
+        {
+            VariantSink::Text(String::new())
+        } else {
+            let file = std::fs::File::create(&partial.0).map_err(|error| {
+                Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
+            })?;
+            let file = std::io::BufWriter::new(file);
+            if output.ends_with(".gz") || output.ends_with(".bgz") {
+                let (level, _) = output_compression(parser);
+                let writer = gatk_engine::bgzf::writer(file, level);
+                if create_index
+                    && index_feature_file::codec_for(output)
+                        == Some(gatk_tools::feature_codec::Codec::Vcf)
+                {
+                    tabix = Some(TabixStream {
+                        creator: htsjdk_tribble::tabix::TabixIndexCreator::new(
+                            htsjdk_tribble::tabix::TabixFormat::VCF,
+                        ),
+                        source: index_feature_file::Source::new(&java_absolute_path(output)),
+                        visited: std::collections::HashSet::new(),
+                        last: None,
+                        failed: false,
+                    });
                 }
-            };
+                VariantSink::Bgzf(Box::new(writer))
+            } else {
+                VariantSink::Plain(file)
+            }
+        };
         let tribble = (create_index
             && matches!(sink, VariantSink::Plain(_))
             && index_feature_file::index_kind(output) != index_feature_file::IndexKind::Tabix)
@@ -22104,6 +22108,18 @@ impl VariantStreamWriter {
         };
         let mut end = 0;
         match self.sink {
+            // The index and digest this writer was made with: a Picard tool's `CREATE_INDEX` is
+            // not GATK's `--create-output-variant-index`.
+            VariantSink::Text(text) if number_or(parser, "max-variants-per-shard", 0) <= 0 => {
+                return write_variant_file(
+                    parser,
+                    output,
+                    &text,
+                    self.create_index,
+                    self.create_md5,
+                    self.index_dictionary,
+                )
+            }
             VariantSink::Text(text) => {
                 return write_variant_output_indexed_by(
                     parser,

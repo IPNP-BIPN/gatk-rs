@@ -1,0 +1,158 @@
+{
+ "picard": {
+  "source": {
+   "repository": "broadinstitute/picard",
+   "tag": "3.5.0",
+   "sha": "a53d7ebd975606b79ca0eaddb7bf93f555ec4db4",
+   "classes": 216
+  },
+  "tools": {
+   "AddCommentsToBam": {
+    "extracted": 3,
+    "replayed": 3,
+    "matched": 3,
+    "excluded": 0,
+    "unextracted": 0,
+    "inapplicable": 0,
+    "diverged": [],
+    "unreproduced": []
+   },
+   "BuildBamIndex": {
+    "extracted": 3,
+    "replayed": 3,
+    "matched": 3,
+    "excluded": 0,
+    "unextracted": 0,
+    "inapplicable": 0,
+    "diverged": [],
+    "unreproduced": []
+   },
+   "CheckTerminatorBlock": {},
+   "FilterVcf": {
+    "extracted": 16,
+    "replayed": 16,
+    "matched": 16,
+    "excluded": 0,
+    "unextracted": 0,
+    "inapplicable": 0,
+    "diverged": [],
+    "unreproduced": []
+   },
+   "FixVcfHeader": {
+    "extracted": 8,
+    "replayed": 5,
+    "matched": 5,
+    "excluded": 3,
+    "unextracted": 0,
+    "inapplicable": 0,
+    "diverged": [],
+    "unreproduced": []
+   },
+   "GatherBamFiles": {
+    "extracted": 5,
+    "replayed": 5,
+    "matched": 5,
+    "excluded": 0,
+    "unextracted": 0,
+    "inapplicable": 0,
+    "diverged": [],
+    "unreproduced": []
+   },
+   "GatherVcfs": {
+    "extracted": 10,
+    "replayed": 10,
+    "matched": 10,
+    "excluded": 0,
+    "unextracted": 0,
+    "inapplicable": 0,
+    "diverged": [],
+    "unreproduced": []
+   },
+   "MakeSitesOnlyVcf": {},
+   "MergeVcfs": {
+    "extracted": 7,
+    "replayed": 7,
+    "matched": 7,
+    "excluded": 0,
+    "unextracted": 0,
+    "inapplicable": 0,
+    "diverged": [],
+    "unreproduced": []
+   },
+   "RenameSampleInVcf": {},
+   "SetNmAndUqTags": {},
+   "SetNmMdAndUqTags": {
+    "extracted": 7,
+    "replayed": 7,
+    "matched": 7,
+    "excluded": 0,
+    "unextracted": 0,
+    "inapplicable": 0,
+    "diverged": [],
+    "unreproduced": []
+   },
+   "SortVcf": {
+    "extracted": 11,
+    "replayed": 11,
+    "matched": 11,
+    "excluded": 0,
+    "unextracted": 0,
+    "inapplicable": 0,
+    "diverged": [],
+    "unreproduced": []
+   },
+   "SplitVcfs": {
+    "extracted": 1,
+    "replayed": 1,
+    "matched": 1,
+    "excluded": 0,
+    "unextracted": 0,
+    "inapplicable": 0,
+    "diverged": [],
+    "unreproduced": []
+   },
+   "UpdateVcfSequenceDictionary": {
+    "extracted": 3,
+    "replayed": 3,
+    "matched": 3,
+    "excluded": 0,
+    "unextracted": 0,
+    "inapplicable": 0,
+    "diverged": [],
+    "unreproduced": []
+   },
+   "VcfFormatConverter": {
+    "extracted": 8,
+    "replayed": 7,
+    "matched": 7,
+    "excluded": 1,
+    "unextracted": 0,
+    "inapplicable": 0,
+    "diverged": [],
+    "unreproduced": []
+   },
+   "VcfToIntervalList": {
+    "extracted": 2,
+    "replayed": 2,
+    "matched": 2,
+    "excluded": 0,
+    "unextracted": 0,
+    "inapplicable": 0,
+    "diverged": [],
+    "unreproduced": []
+   }
+  },
+  "unattributed": [
+   "AbstractAlignmentMergerTest#testUnmapBacterialContamination",
+   "GCloudTestUtilsUnitTest#testDownload",
+   "GCloudTestUtilsUnitTest#testUpload",
+   "IlluminaDataProviderTest#testIlluminaDataProviderBclMethod",
+   "MMapBackedIteratorFactoryTest#testValidConfigurations",
+   "PicardBucketUtilsTest#testGetTempFilePath",
+   "PicardBucketUtilsTest#testIsEligibleForPrefetching",
+   "PicardHtsPathUnitTest#testReplaceExtension",
+   "PicardHtsPathUnitTest#testReplaceExtensionFailure",
+   "PosParserTest#multiTileDataTest"
+  ]
+ }
+}

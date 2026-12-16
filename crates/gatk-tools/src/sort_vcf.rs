@@ -44,8 +44,8 @@ pub enum SortError {
     /// An input with no contig lines and no dictionary supplied. The path is masked, as the golden
     /// masks it: the message names wherever the run happened.
     MissingDictionary,
-    /// A later input whose dictionary is not the first's.
-    DifferentDictionaries,
+    /// A later input whose dictionary is not the first's: `assertSameDictionary`'s message.
+    DifferentDictionaries(String),
     /// A later input whose sorted sample names are not the first's.
     DifferentSamples,
     /// A record on a contig the dictionary does not declare, which htsjdk meets as a null pointer.
@@ -58,7 +58,7 @@ impl SortError {
     pub fn java_class(&self) -> &str {
         match self {
             SortError::MissingDictionary
-            | SortError::DifferentDictionaries
+            | SortError::DifferentDictionaries(_)
             | SortError::DifferentSamples => "java.lang.IllegalArgumentException",
             SortError::UndeclaredContig => "java.lang.NullPointerException",
             SortError::Vcf(class, _) => class,
@@ -71,8 +71,9 @@ impl SortError {
                  VCF: <masked> Please add a sequence dictionary to this VCF or specify \
                  SEQUENCE_DICTIONARY."
                 .to_string(),
-            SortError::DifferentDictionaries => {
-                "java.lang.AssertionError: SAM dictionaries are not the same".to_string()
+            // `new IllegalArgumentException(assertionError)`: the cause's `toString` is the message.
+            SortError::DifferentDictionaries(detail) => {
+                format!("java.lang.AssertionError: {detail}")
             }
             SortError::DifferentSamples => {
                 "Input file <masked> has sample names that don't match the other files.".to_string()
@@ -108,7 +109,7 @@ fn sample_names_in_order(header: &VcfHeader) -> Vec<String> {
 pub struct Checks {
     headers: Vec<VcfHeader>,
     samples: Option<Vec<String>>,
-    dictionary: Option<Vec<String>>,
+    dictionary: Option<Vec<crate::picard_gather_vcfs::Sequence>>,
 }
 
 impl Checks {
@@ -122,10 +123,11 @@ impl Checks {
         if contigs.is_empty() {
             return Err(SortError::MissingDictionary);
         }
+        let found = crate::picard_gather_vcfs::dictionary(&header).unwrap_or_default();
         match &self.dictionary {
-            None => self.dictionary = Some(contigs),
-            Some(first) if *first != contigs => return Err(SortError::DifferentDictionaries),
-            Some(_) => {}
+            None => self.dictionary = Some(found),
+            Some(first) => crate::picard_gather_vcfs::assert_same_dictionary(first, &found)
+                .map_err(SortError::DifferentDictionaries)?,
         }
         let names = sample_names_in_order(&header);
         match &self.samples {

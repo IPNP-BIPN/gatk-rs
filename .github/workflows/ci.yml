@@ -1284,6 +1284,104 @@ jobs:
             test-resources-shard-*.json
           if-no-files-found: error
 
+  picard-tests:
+    name: "Picard's own tests, on both sides (shard ${{ matrix.shard }}/2)"
+    # The same criterion for the Picard tools this port carries: every tool run Picard 3.5.0's
+    # `src/test/java` makes, read into tools/coverage/test_resources/picard.json (statically, and
+    # from a capture of Picard's own test run where a test builds its input in Java), is run as
+    # `gatk <Tool>` against the pinned oracle, whose GATK 4.7.0.0 bundles Picard 3.5.0, and against
+    # the port. Its number goes to measured.json's `picard` section.
+    needs: changes
+    if: needs.changes.outputs.replay == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: The pinned Picard sources
+        run: |
+          tag=$(python3 -c 'import json; print(json.load(open("tools/coverage/test_resources/picard.json"))["source"]["tag"])')
+          sha=$(python3 -c 'import json; print(json.load(open("tools/coverage/test_resources/picard.json"))["source"]["sha"])')
+          git clone -q --depth 1 --branch "$tag" https://github.com/broadinstitute/picard.git picard-src
+          test "$(git -C picard-src rev-parse HEAD)" = "$sha"
+
+      - uses: actions/cache/restore@v6
+        with:
+          path: /tmp/oracle-image.tar
+          key: gatk-rs-oracle-${{ hashFiles('tools/oracle/**') }}
+
+      - name: Load the oracle image
+        run: |
+          if [ -f /tmp/oracle-image.tar ]; then
+            docker load -i /tmp/oracle-image.tar
+          else
+            docker build --platform linux/amd64 -t gatk-rs-oracle:4.7.0.0 tools/oracle
+          fi
+
+      - name: nasm, which gkl-igzip needs to build
+        run: |
+          sudo apt-get update -qq || echo "apt refresh incomplete; the install below is the gate"
+          sudo apt-get install -y -qq nasm
+          nasm -v
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97.1"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo build --release -p gatk-cli
+
+      - name: Replay the shard's invocations against both sides
+        run: |
+          python3 tools/coverage/picard_tests.py run --picard picard-src --port target/release/gatk-rs \
+            --shard ${{ matrix.shard }}/2 --jobs 2 --out picard-tests-shard-${{ matrix.shard }}.json
+
+      - name: Publish the shard
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: picard-tests-shard-${{ matrix.shard }}
+          path: picard-tests-shard-${{ matrix.shard }}.json
+          if-no-files-found: ignore
+
+  picard-tests-measured:
+    name: Picard's tests' replay, folded into one measurement
+    needs: [changes, picard-tests]
+    if: always() && needs.changes.outputs.replay == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: picard-tests-shard-*
+          merge-multiple: true
+
+      - name: Fold the shards
+        run: |
+          git show HEAD:tools/coverage/test_resources/measured.json > /tmp/picard-tests-committed.json
+          python3 tools/coverage/picard_tests.py merge picard-tests-shard-*.json
+          git --no-pager diff --stat tools/coverage/test_resources/measured.json
+
+      - name: The committed measurement is the one this run produces
+        run: |
+          python3 tools/coverage/picard_tests.py compare /tmp/picard-tests-committed.json \
+            tools/coverage/test_resources/measured.json picard-tests-shard-*.json
+
+      - name: Publish what the run measured
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: candidate-picard-tests
+          path: |
+            tools/coverage/test_resources/measured.json
+            picard-tests-shard-*.json
+          if-no-files-found: error
+
   limit-proofs:
     name: The known limits, re-proven on native x86-64
     # Each limit in tools/reports/limits.json that lifts a suite's comparison rule rests on a proof
@@ -1559,6 +1657,10 @@ jobs:
         # ported tool makes is replayed or excluded in writing, and the committed counts are the
         # ones the extraction, the exclusions and the manifest give today.
         run: python3 tools/coverage/test_resources.py check
+
+      - name: Picard's tests' replay is consistent with what it replays
+        # The same for tools/coverage/test_resources/picard.json and measured.json's `picard`.
+        run: python3 tools/coverage/picard_tests.py check
 
       - name: The covering array's masks are the declared ones
         # tools/coverage/run_array.py rewrites an output only through a rule it declares, so the
