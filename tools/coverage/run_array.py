@@ -96,8 +96,8 @@ NORMALISATIONS = {
     "error-log-time": ("mask", "the time stamp at the head of a refusal's log line"),
     "error-spark-task": ("mask", "a Spark refusal's task, stage and TID numbers"),
     "error-temp-file": ("mask", "the random digits of a temporary file named in a refusal"),
-    "md5-of-compressed": ("decode", "a block-compressed file's .md5 checked against that file's own bytes, "
-                                    "the file itself compared inflated (htsjdk-rs decision 0056)"),
+    "md5-of-compressed": ("mask", "a block-compressed file's .md5 checked against that file's own bytes "
+                                  "rather than compared, the file itself compared inflated"),
 }
 FIRED = set()
 
@@ -494,8 +494,9 @@ BGZF_MAGIC = b"\x1f\x8b\x08\x04"
 def md5_of_compressed(path, raw):
     """A `.md5` of a BGZF file as whether it is that file's digest, or None for any other `.md5`.
 
-    The port deflates with flate2 (htsjdk-rs decision 0056), so a digest of the compressed bytes
-    differs from the reference's on every row; the file it digests is compared inflated beside it.
+    The port writes BGZF through noodles and flate2 (71963853, htsjdk-rs decision 0056), so a digest
+    of the compressed bytes differs from the reference's on every row; the file it digests is compared
+    inflated beside it. A mask, kept by the decision `limits.json`'s `bgzf-deflate` records.
     """
     hashed = path.with_name(path.name[: -len(".md5")])
     if not hashed.is_file():
@@ -503,8 +504,11 @@ def md5_of_compressed(path, raw):
     body = hashed.read_bytes()
     if body[:4] != BGZF_MAGIC:
         return None
-    right = raw.decode("ascii", "replace").split()[:1] == [hashlib.md5(body).hexdigest()]
-    return f"MD5 of {hashed.name} {'matches it' if right else 'DOES NOT MATCH IT'}"
+    text = raw.decode("ascii", "replace")
+    digest = hashlib.md5(body).hexdigest()
+    right = text[:32] == digest
+    # Only the digest is set aside; anything the tool writes after it is compared as written.
+    return f"MD5 of {hashed.name} {'matches it' if right else 'DOES NOT MATCH IT'}{text[32:] if right else ''}"
 
 
 def bgzf_block_starts(raw):

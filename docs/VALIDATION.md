@@ -429,6 +429,14 @@ Verdict: byte-identical outside the pickle's frame markers and the random digits
 
 The scorer is pickled by the reference's python with protocol framing, and the pickled script names a `File.createTempFile` path whose digits are random. The witness runs the reference twice (`tools/reports/prove_limits.py`).
 
+### bgzf-deflate
+
+**gatk-rs deflates BGZF with flate2, so a digest of compressed bytes is not GATK's.** Tools: none named. Rules: `run_array:md5-of-compressed`.
+
+Verdict: a decision, not an instability: the BGZF file is compared inflated, and its .md5 is checked to be the digest of the file beside it rather than compared to the reference's.
+
+gatk-rs writes BGZF through noodles-bgzf and flate2 since 71963853 (htsjdk-rs decision 0056: files are read and written by a library), where GATK deflates through GKL or the JDK. The inflated bytes are GATK's; the compressed bytes, and any digest of them (`--create-output-variant-md5`, `--create-output-bam-md5`), are not. On run 49658985117 every `.vcf.gz.md5` written through `VcfStream` differed and every other line of those rows matched; the BAM writers still on htsjdk's deflater matched theirs.
+
 
 ## What each array draws on and leaves out
 

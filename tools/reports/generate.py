@@ -48,6 +48,8 @@ CRITICAL_PATH = {
     "Mutect2", "FilterMutectCalls", "SelectVariants", "VariantFiltration", "VariantRecalibrator",
     "ApplyVQSR",
 }
+# The reasons ROADMAP.md's "What 100% repro means" admits for holding an argument out of an array.
+ADMITTED = ("external service: ", "no byte target: ")
 PORTS = REPO / "tools" / "dashboard" / "ports"
 LIMITS = REPO / "tools" / "reports" / "limits.json"
 REPORT = REPO / "docs" / "VALIDATION.md"
@@ -243,7 +245,15 @@ def fixture_summary(entry):
             if isinstance(value, str) and value.startswith("/work/fixtures/"):
                 inputs.add(value.rsplit("/", 1)[1])
     held = sorted(k for k, values in entry.items() if not k.startswith("$") and not values)
-    return sorted(inputs), held
+    # An argument the ROADMAP admits out of the array, with its reason: no byte target in the
+    # reference, or an external service. It is listed, and does not count against the tool.
+    admitted = entry.get("$admitted", {})
+    for name, reason in admitted.items():
+        if name not in held:
+            raise SystemExit(f"fixtures.json: $admitted names {name}, which the array does not hold out")
+        if not reason.startswith(ADMITTED):
+            raise SystemExit(f"fixtures.json: $admitted {name}: a reason starts with one of {ADMITTED}")
+    return sorted(inputs), [k for k in held if k not in admitted]
 
 
 def render(inventory, tools, fixtures, limits):

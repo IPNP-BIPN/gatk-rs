@@ -69,6 +69,13 @@ def witness_twice(witness, fixtures, workdir):
     row = next(r for r in array["array"] if r["row"] == witness["row"])
     args = run_array.row_arguments(row, array.get("excluded", []))
     tool, real_run = witness["tool"], subprocess.run
+    # What measure.py prepares before such a tool's rows, once per corpus.
+    if run_array.past_the_interpreter(tool) == "python" and not (fixtures / ".scorers").exists():
+        run_array.train_scorers(fixtures)
+        (fixtures / ".scorers").touch()
+    if run_array.uses_gcnv(tool) and not (fixtures / ".gcnv").exists():
+        run_array.build_gcnv(fixtures)
+        (fixtures / ".gcnv").touch()
     runs = []
     for cpus in witness.get("cpus", [None, None]):
         seen = {}
@@ -93,7 +100,9 @@ def witness_twice(witness, fixtures, workdir):
         # The refusal's line before first_error's masks: the same choice, nothing taken off.
         error = next((l for l in lines if "A USER ERROR" in l), None) or next(
             (l for l in lines if "Exception" in l or l.startswith("ERROR")), "")
-        runs.append({"written": written, "error": error.strip(), "compared": list(compared),
+        # What the array compares for the row: its output, or its refusal (run_array.run_rows).
+        runs.append({"written": written, "error": error.strip(),
+                     "compared": run_array.outcome(*compared, run_array.output_on_failure(tool)),
                      "fired": sorted(run_array.FIRED)})
     return runs
 
@@ -121,11 +130,16 @@ def main(argv):
             verdicts = []
             for witness in limit["witness"]:
                 first, second = witness_twice(witness, fixtures, Path(workdir) / "array")
-                verdicts.append({**witness,
-                                 "differs_as_written": (first["written"], first["error"]) != (second["written"], second["error"]),
-                                 "equal_as_compared": first["compared"] == second["compared"],
-                                 "masks_fired": masks <= set(first["fired"]) & set(second["fired"])})
-            proven = all(v["differs_as_written"] and v["equal_as_compared"] and v["masks_fired"] for v in verdicts)
+                verdict = {**witness,
+                           "differs_as_written": (first["written"], first["error"]) != (second["written"], second["error"]),
+                           "equal_as_compared": first["compared"] == second["compared"],
+                           "fired": sorted(set(first["fired"]) & set(second["fired"]))}
+                if not verdict["equal_as_compared"]:
+                    verdict["compared"] = [first["compared"], second["compared"]]
+                verdicts.append(verdict)
+            # Each witness shows its own instability; together they fire every mask the limit names.
+            fired = set().union(*(v["fired"] for v in verdicts))
+            proven = masks <= fired and all(v["differs_as_written"] and v["equal_as_compared"] for v in verdicts)
             failed += not proven
             report["limits"][limit["id"]] = {"proven": proven, "witnesses": verdicts}
             print(f"{'proven    ' if proven else 'NOT PROVEN'} {limit['id']} on {report['host']}: {verdicts}")
