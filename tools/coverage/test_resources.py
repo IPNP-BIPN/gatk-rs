@@ -1898,7 +1898,9 @@ def merge(options):
     """Fold the shards' results into `measured.json`, the file VALIDATION.md reads."""
     results = [r for path in options.shards for r in json.loads(Path(path).read_text())["results"]]
     measured = fold(results)
-    MEASURED.write_text(json.dumps(measured, indent=1) + "\n")
+    # Other sections (Picard's tests, `picard_tests.py`) are another extraction's: keep them.
+    previous = json.loads(MEASURED.read_text()) if MEASURED.is_file() else {}
+    MEASURED.write_text(json.dumps({**previous, **measured}, indent=1) + "\n")
     print(f"tools={len(measured['tools'])} replayed={len(results)} matched={sum(r['matched'] for r in results)}")
     return 0
 

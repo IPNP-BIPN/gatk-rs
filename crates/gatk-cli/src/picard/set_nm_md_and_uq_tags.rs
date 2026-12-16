@@ -18,7 +18,7 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
     let reference = argument(parser, "REFERENCE_SEQUENCE").unwrap_or_default();
     assert_readable(&input)?;
     assert_writable(&output)?;
-    let (header, mut records) = read_reads(&input)?;
+    let (header, mut records) = read_reads(parser, &input)?;
     check_sort_order(header.attributes.get("SO"))
         .map_err(|error| thrown(error.java_class(), error.message()))?;
 

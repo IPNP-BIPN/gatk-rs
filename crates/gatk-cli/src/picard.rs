@@ -15,6 +15,7 @@
 
 use gatk_barclay::Parser;
 use gatk_tools::main_entry::{self, Failure, Thrown, PORT_FAILURE};
+use gatk_tools::tool_declarations::Declaration;
 
 use crate::runners::{flag, scalar};
 
@@ -162,6 +163,12 @@ pub fn run(name: &str, args: &[String]) -> Option<crate::Outcome> {
             stderr.push('\n');
             Ok(1)
         }
+        // `instanceMain` puts the parsed command line in a `StringHeader`, which refuses a newline:
+        // a value holding one that the parser let through (the legacy parser does) ends the run.
+        Ok(_) if args.iter().any(|arg| arg.contains('\n')) => Err(thrown(
+            "java.lang.IllegalArgumentException",
+            "Supplied String contains illegal character '\n'.".to_string(),
+        )),
         Ok(parser) => {
             let _ = gatk_tools::tool_stdout::take();
             let result = work(&parser, &mut stderr);
@@ -219,11 +226,140 @@ pub fn run(name: &str, args: &[String]) -> Option<crate::Outcome> {
     })
 }
 
+/// `CommandLineSyntaxTranslater.isLegacyPicardStyle`: a `NAME=value` word, and no `-` word (a
+/// command line with both is taken as the new syntax, whose values may hold an `=`).
+fn is_legacy_style(args: &[String]) -> bool {
+    args.iter()
+        .any(|arg| !arg.starts_with('-') && arg.contains('='))
+        && !args.iter().any(|arg| arg.starts_with('-'))
+}
+
+/// The words of a legacy command line as `LegacyCommandLineArgumentParser.parseArguments` pairs
+/// them: a `NAME=` with nothing after the `=` takes the next word as its value.
+fn legacy_words(args: &[String]) -> Vec<String> {
+    let mut words = Vec::with_capacity(args.len());
+    let mut iter = args.iter().peekable();
+    while let Some(arg) = iter.next() {
+        match arg.split_once('=') {
+            Some((_, "")) if iter.peek().is_some() => {
+                words.push(format!("{arg}{}", iter.next().unwrap()))
+            }
+            _ => words.push(arg.clone()),
+        }
+    }
+    words
+}
+
+/// The declaration a legacy `NAME` resolves to: `parseOption` upper-cases it and looks it up among
+/// the full and short names.
+fn legacy_declaration<'a>(declarations: &'a [Declaration], key: &str) -> Option<&'a Declaration> {
+    declarations.iter().find(|declaration| {
+        declaration.long_name.eq_ignore_ascii_case(key)
+            || declaration
+                .aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(key))
+    })
+}
+
+/// What `LegacyCommandLineArgumentParser` refuses before it converts a value, with its own words:
+/// an unknown name, a single-valued argument given twice, `null` for a required one, a word with
+/// no `=` (none of these tools takes a positional argument), then, in declaration order, a
+/// required argument left out or a list given too few times.
+///
+/// shortcut: a value that does not convert is refused by Barclay, in Barclay's words, and
+/// `OPTIONS_FILE` is not read; port them if a replay compares one.
+fn legacy_refusal(declarations: &[Declaration], args: &[String]) -> Option<String> {
+    let mut set: Vec<&str> = Vec::new();
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for word in legacy_words(args) {
+        let Some((key, value)) = word.split_once('=') else {
+            return Some(format!("ERROR: Invalid argument '{word}'."));
+        };
+        let key = key.to_uppercase();
+        let Some(declaration) = legacy_declaration(declarations, &key) else {
+            return Some(format!("ERROR: Unrecognized option: {key}"));
+        };
+        if !declaration.collection && set.contains(&declaration.long_name) {
+            return Some(format!(
+                "ERROR: Option '{key}' cannot be specified more than once."
+            ));
+        }
+        if value == "null" && declaration.required {
+            return Some(format!(
+                "ERROR: non-null value must be provided for '{key}'."
+            ));
+        }
+        set.push(declaration.long_name);
+        let count = counts.entry(declaration.long_name).or_default();
+        *count = if value == "null" { 0 } else { *count + 1 };
+    }
+    for declaration in declarations {
+        let mutex_set = declaration.mutex.iter().any(|name| set.contains(name));
+        if declaration.collection
+            && (counts.get(declaration.long_name).copied().unwrap_or(0) as i64)
+                < declaration.min_elements as i64
+        {
+            return Some(format!(
+                "ERROR: Option '{}' must be specified at least {} times.",
+                declaration.long_name, declaration.min_elements
+            ));
+        }
+        if !declaration.collection
+            && declaration.required
+            && !set.contains(&declaration.long_name)
+            && !mutex_set
+        {
+            return Some(format!(
+                "ERROR: Option '{}' is required.",
+                declaration.long_name
+            ));
+        }
+    }
+    None
+}
+
+/// A legacy command line as the words Barclay reads the same way: each `NAME=value` becomes
+/// `--FULL value`, NAME resolved as [`legacy_declaration`] does, and a `Boolean`'s value as
+/// `new Boolean(value)` builds it (the legacy parser's `constructFromString`): true for `true` in
+/// any case, false for any other word.
+fn legacy_to_posix(declarations: &[Declaration], args: &[String]) -> Vec<String> {
+    let mut words = Vec::with_capacity(args.len() * 2);
+    for word in legacy_words(args) {
+        let Some((key, value)) = word.split_once('=') else {
+            words.push(word);
+            continue;
+        };
+        let Some(declaration) = legacy_declaration(declarations, key) else {
+            words.extend([format!("--{key}"), value.to_string()]);
+            continue;
+        };
+        let boolean = matches!(declaration.type_name, "Boolean" | "boolean");
+        let value = if boolean && value != "null" {
+            value.eq_ignore_ascii_case("true").to_string()
+        } else {
+            value.to_string()
+        };
+        words.extend([format!("--{}", declaration.long_name), value]);
+    }
+    words
+}
+
 /// The tool's Barclay parser over the command line, or the message its refusal printed.
 fn parse(name: &str, args: &[String]) -> Result<Parser, String> {
     let list = gatk_tools::tool_declarations::declarations(name)
         .expect("the declarations of a Picard tool with a runner");
     let mut parser = crate::parser_for(name, list);
+    let translated;
+    let args = if is_legacy_style(args) {
+        if let Some(refusal) = legacy_refusal(list, args) {
+            return Err(refusal);
+        }
+        translated = legacy_to_posix(list, args);
+        &translated
+    } else {
+        args
+    };
     let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
     parser
         .parse_arguments(&borrowed)
@@ -242,10 +378,21 @@ const VCF_LIST: &[&str] = &[".vcf", ".vcf.gz", ".bcf", ".vcf.bgz"];
 
 /// `IOUtil.unrollPaths`: a name with a VCF extension is an input, any other is a file listing
 /// more of them, and the order given is the order kept.
+/// `HtsPath.toPath` and `IOUtil.getPath`: a `file:` URI names the path it carries.
+/// shortcut: no percent-decoding of the URI, upgrade if a test passes an escaped character.
+fn hts_path(word: &str) -> String {
+    match word.strip_prefix("file:") {
+        Some(rest) if rest.starts_with("///") => rest[2..].to_string(),
+        Some(rest) if rest.starts_with('/') && !rest.starts_with("//") => rest.to_string(),
+        _ => word.to_string(),
+    }
+}
+
 pub(crate) fn unroll_paths(inputs: &[String]) -> Result<Vec<String>, Thrown> {
     let mut stack: Vec<String> = inputs.to_vec();
     let mut output = Vec::new();
     while let Some(path) = stack.pop() {
+        let path = hts_path(&path);
         let name = std::path::Path::new(&path)
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -737,6 +884,65 @@ pub(crate) fn compression_level(parser: &Parser) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_file_uri_names_its_path() {
+        assert_eq!(super::hts_path("file:/tmp/a.vcf"), "/tmp/a.vcf");
+        assert_eq!(super::hts_path("file:///tmp/a.vcf"), "/tmp/a.vcf");
+        assert_eq!(super::hts_path("a.vcf"), "a.vcf");
+    }
+
+    #[test]
+    fn a_legacy_command_line_reads_as_picard_reads_it() {
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert!(super::is_legacy_style(&words(&["I=a.vcf", "O=b.vcf"])));
+        // Both syntaxes at once is the new one, as in `isLegacyPicardStyle`.
+        assert!(!super::is_legacy_style(&words(&[
+            "--INPUT", "a.vcf", "X=1"
+        ])));
+        let list = gatk_tools::tool_declarations::declarations("SortVcf").unwrap();
+        assert_eq!(
+            super::legacy_to_posix(
+                list,
+                &words(&[
+                    "i=a=b.vcf",
+                    "OUTPUT=c.vcf",
+                    "CREATE_INDEX=FALSE",
+                    "CREATE_INDEX=yes"
+                ])
+            ),
+            words(&[
+                "--INPUT",
+                "a=b.vcf",
+                "--OUTPUT",
+                "c.vcf",
+                "--CREATE_INDEX",
+                "false",
+                "--CREATE_INDEX",
+                "false"
+            ])
+        );
+        let parsed = super::parse(
+            "SortVcf",
+            &words(&["I=a.vcf", "O=", "c.vcf", "CREATE_INDEX=TRUE"]),
+        )
+        .unwrap();
+        assert!(crate::runners::flag(&parsed, "CREATE_INDEX"));
+        let refused = |list: &[&str]| {
+            super::parse("SortVcf", &words(list))
+                .err()
+                .unwrap_or_default()
+        };
+        assert_eq!(refused(&["I=a.vcf"]), "ERROR: Option 'OUTPUT' is required.");
+        assert_eq!(
+            refused(&["I=a.vcf", "O=b", "nope=1"]),
+            "ERROR: Unrecognized option: NOPE"
+        );
+        assert_eq!(
+            refused(&["I=a.vcf", "O=b", "o=c"]),
+            "ERROR: Option 'O' cannot be specified more than once."
+        );
+    }
+
     #[test]
     fn every_picard_tool_parses_its_whole_argument_surface() {
         for tool in [
