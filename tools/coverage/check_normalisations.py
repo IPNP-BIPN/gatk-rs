@@ -45,4 +45,15 @@ _, rules = fired(lambda: run_array.identity_hashes_masked("x.dot", "a_id_123_seq
 assert rules == {"identity-hashes"}, rules
 _, rules = fired(lambda: run_array.identity_hashes_masked("out.vcf", "a_id_123_seq (45)"))
 assert rules == set(), rules
+
+# An index whose indexed file is not an output (IndexFeatureFile's) is its inflated bytes.
+import tempfile  # noqa: E402
+with tempfile.TemporaryDirectory() as tmp:
+    eof = bytes.fromhex("1f8b08040000000000ff0600424302001b0003000000000000000000")
+    assert run_array.bgzf_content(Path(tmp) / "in.tbi", eof).startswith("INDEX CONTENT")
+# One ulp of x86-64 Java's log10 against the port's (the matrix of fuzz case HBVR/HOSTILE).
+assert run_array.log10_ulp_rounded("V:10 0 1 60 -2.2560418816392485 -16.521042908945788 G") == \
+    run_array.log10_ulp_rounded("V:10 0 1 60 -2.2560418816392485 -16.521042908945844 G") == \
+    "V:10 0 1 60 -2.256041881639 -16.521042908946 G"
+assert run_array.likelihood_matrix(["--matrix-file-csv=/work/out/m.csv"]) == "m.csv"
 print(f"{len(declared)} normalisations declared, all noted, none undeclared")

@@ -495,7 +495,7 @@ impl ReadThreadingAssembler {
         reads
             .iter()
             .map(|read| {
-                let clipped = hard_clip_soft_clipped_bases(read, Some(header), 0)
+                let clipped = hard_clip_soft_clipped_bases(read, region.clip_header(header), 0)
                     .map_err(AssemblerError::Clip)?;
                 Ok(SampleRead {
                     sample: sample_name(read, header).unwrap_or_else(|| NULL_SAMPLE.to_string()),

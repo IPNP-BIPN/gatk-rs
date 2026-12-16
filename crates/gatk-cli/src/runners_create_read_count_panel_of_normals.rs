@@ -180,44 +180,10 @@ pub fn create_read_count_panel_of_normals(parser: &Parser) -> Outcome {
         ));
     }
 
-    // `validateAnnotatedIntervals`: only the GC column is read, and the intervals must be the
-    // counts' own, in their order.
-    let gc_content: Option<Vec<f64>> = match &annotated {
-        None => None,
-        Some(path) => {
-            can_read_file(path)?;
-            let text = std::fs::read_to_string(path)
-                .map_err(|error| Thrown::user(format!("{path}: {error}")))?;
-            let mut rows = text
-                .lines()
-                .filter(|line| !line.starts_with('@') && !line.trim().is_empty());
-            let columns: Vec<&str> = rows.next().unwrap_or_default().split('\t').collect();
-            let gc_column = columns.iter().position(|c| *c == "GC_CONTENT");
-            let mut intervals = Vec::new();
-            let mut gc = Vec::new();
-            for row in rows {
-                let cells: Vec<&str> = row.split('\t').collect();
-                intervals.push(pon::Interval {
-                    contig: cells[0].to_string(),
-                    start: cells[1].parse().unwrap_or_default(),
-                    end: cells[2].parse().unwrap_or_default(),
-                });
-                gc.push(
-                    gc_column
-                        .and_then(|c| cells.get(c))
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(f64::NAN),
-                );
-            }
-            if intervals != first.intervals {
-                return Err(Thrown::non_user(
-                    "java.lang.IllegalArgumentException",
-                    "Annotated intervals do not match provided intervals.",
-                ));
-            }
-            Some(gc)
-        }
-    };
+    let gc_content = annotated
+        .as_deref()
+        .map(|path| annotated_gc_content(path, &first.intervals))
+        .transpose()?;
 
     let mut rows: Vec<Vec<f64>> = Vec::with_capacity(inputs.len());
     for (index, path) in inputs.iter().enumerate() {
@@ -298,4 +264,43 @@ pub fn create_read_count_panel_of_normals(parser: &Parser) -> Outcome {
     });
     write_file(&output, &file.to_bytes())?;
     Ok(None)
+}
+
+/// `CopyNumberArgumentValidationUtils.validateAnnotatedIntervals`, as far as the GC column: only
+/// that column is read, and the intervals must be the counts' own, in their order.
+pub(crate) fn annotated_gc_content(
+    path: &str,
+    counted: &[gatk_tools::create_read_count_panel_of_normals::Interval],
+) -> Result<Vec<f64>, Thrown> {
+    can_read_file(path)?;
+    let text =
+        std::fs::read_to_string(path).map_err(|error| Thrown::user(format!("{path}: {error}")))?;
+    let mut rows = text
+        .lines()
+        .filter(|line| !line.starts_with('@') && !line.trim().is_empty());
+    let columns: Vec<&str> = rows.next().unwrap_or_default().split('\t').collect();
+    let gc_column = columns.iter().position(|c| *c == "GC_CONTENT");
+    let mut intervals = Vec::new();
+    let mut gc = Vec::new();
+    for row in rows {
+        let cells: Vec<&str> = row.split('\t').collect();
+        intervals.push(gatk_tools::create_read_count_panel_of_normals::Interval {
+            contig: cells[0].to_string(),
+            start: cells[1].parse().unwrap_or_default(),
+            end: cells[2].parse().unwrap_or_default(),
+        });
+        gc.push(
+            gc_column
+                .and_then(|c| cells.get(c))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(f64::NAN),
+        );
+    }
+    if intervals != counted {
+        return Err(Thrown::non_user(
+            "java.lang.IllegalArgumentException",
+            "Annotated intervals do not match provided intervals.",
+        ));
+    }
+    Ok(gc)
 }

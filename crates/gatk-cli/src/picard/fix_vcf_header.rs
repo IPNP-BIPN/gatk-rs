@@ -20,8 +20,10 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
     if let Some(header) = &header {
         assert_readable(header)?;
     }
-    if header.is_none() && streamed(parser, &input, &output, check_first_n_records).is_some() {
-        return Ok(0);
+    if header.is_none() {
+        if let Some(written) = streamed(parser, &input, &output, check_first_n_records) {
+            return written.map(|()| 0);
+        }
     }
     let text = vcf_text(&input)?;
     let fixed = match &header {
@@ -42,8 +44,14 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
 /// `fix` and [`write_indexed_vcf`] with the file read twice, as `doWork` reads it: once for the
 /// lines its records use and its header lacks, then again for the records written under the
 /// fixed header. `None` on any refusal, having written nothing, so the run above refuses in its
-/// own words and order.
-fn streamed(parser: &Parser, input: &str, output: &str, check_first_n_records: i32) -> Option<()> {
+/// own words and order; but a BCF writer's refusal is returned, since only these records, an
+/// undeclared bare key still a Boolean, give it.
+fn streamed(
+    parser: &Parser,
+    input: &str,
+    output: &str,
+    check_first_n_records: i32,
+) -> Option<Result<(), Thrown>> {
     output_type(output).ok()?;
     let mut lines = vcf_lines(input)?;
     let (text, header_lines) = lines.read_header().ok()?;
@@ -63,10 +71,21 @@ fn streamed(parser: &Parser, input: &str, output: &str, check_first_n_records: i
     let (text, header_lines) = lines.read_header().ok()?;
     let file = htsjdk_vcf::reader::read_vcf(&text).ok()?;
     let mut out = VcfStream::create(parser, output, &header, true, None)?;
+    let bcf = crate::bcf::is_bcf(output);
     for record in Records::new(Body::Stream(lines), &file, header_lines) {
-        out.write(&record.ok()?)?;
+        let record = record.ok()?;
+        out.write(&record)?;
+        if bcf {
+            // The BCF is encoded from the record as the input's header decoded it, an undeclared
+            // bare key a Boolean whatever type the invented line gives it.
+            crate::bcf::keep_as(&header, record, htsjdk_vcf::bcf2::writer::Origin::VcfCodec);
+        }
     }
-    out.finish(parser)
+    if bcf {
+        Some(out.finish_or_refuse(parser))
+    } else {
+        out.finish(parser).map(Ok)
+    }
 }
 
 /// `write_vcf` for a writer built with htsjdk's default options, which hold `INDEX_ON_THE_FLY`:
