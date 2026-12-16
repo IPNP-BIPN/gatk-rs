@@ -555,8 +555,10 @@ def scale(options):
                                  cwd=REPO).stdout.strip(),
         "steps": {},
     }
-    measured, reasons = check_catalogue()
-    print(f"scale.json: {measured} tools as steps, {reasons} with a reason", flush=True)
+    # Only scale.json catalogues every tool; another chain (tools/giab) runs just its own steps.
+    if "not_measured" in json.loads(SCALE.read_text()):
+        measured, reasons = check_catalogue()
+        print(f"scale.json: {measured} tools as steps, {reasons} with a reason", flush=True)
     needed = {n for s in json.loads(SCALE.read_text())["steps"] for n in s["needs"]}
     steps = scale_steps(options.step)
     started = time.perf_counter()

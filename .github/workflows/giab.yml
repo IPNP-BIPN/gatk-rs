@@ -23,6 +23,11 @@ concurrency:
 env:
   SPEC: tools/giab/HG002.json
 
+# bash -eo pipefail: a step piped into tee must fail when the command before it does.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   data:
     name: HG002 chr20, from GIAB and NCBI, pinned by sha256
