@@ -522,6 +522,12 @@ impl<'a> VcfStream<'a> {
     pub(crate) fn finish(self, parser: &Parser) -> Option<()> {
         self.writer.finish(parser).ok()
     }
+
+    /// [`finish`](Self::finish) with the writer's refusal, for a caller whose whole-text path
+    /// could not refuse the same way.
+    pub(crate) fn finish_or_refuse(self, parser: &Parser) -> Result<(), Thrown> {
+        self.writer.finish(parser)
+    }
 }
 
 /// `VCFHeader.setSequenceDictionary` on a header that has no contig lines: the dictionary's, in

@@ -22130,6 +22130,18 @@ impl VariantStreamWriter {
         };
         let mut end = 0;
         match self.sink {
+            // A Picard tool has no `--create-output-variant-index`: its BCF takes the index and the
+            // digest this writer was created with.
+            VariantSink::Text(text) if number_or(parser, "max-variants-per-shard", 0) <= 0 => {
+                return write_variant_file(
+                    parser,
+                    output,
+                    &text,
+                    self.create_index,
+                    self.create_md5,
+                    self.index_dictionary,
+                )
+            }
             VariantSink::Text(text) => {
                 return write_variant_output_indexed_by(
                     parser,
