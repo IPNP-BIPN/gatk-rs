@@ -121,6 +121,13 @@ class Lambda:
         self.node, self.env, self.this = node, env, this
 
 
+class MethodRef:
+    """`Type::method` or `value::method`, called like a lambda."""
+
+    def __init__(self, target, name):
+        self.target, self.name = target, name
+
+
 class StringBuilder:
     def __init__(self, text=""):
         self.text = text
@@ -384,7 +391,9 @@ class Sources:
             if child.type == "import_declaration" and any(c.type == "static" for c in child.children):
                 parts = kids(child)[0].text.decode().split(".")
                 star = any(c.type == "asterisk" for c in child.children)
-                static_imports.append((parts[-1], "*") if star else (parts[-2], parts[-1]))
+                # (the class's outer class, the class, the member): a nested class's simple name is
+                # not unique, `Mode` alone names several.
+                static_imports.append((parts[-2], parts[-1], "*") if star else (parts[-3], parts[-2], parts[-1]))
 
         def walk(node, outer):
             for child in kids(node):
@@ -517,10 +526,11 @@ class Interpreter:
                 return value
         if info is not None and info.outer is not None:
             return self.field(info.outer, name)
-        for owner, member in info.static_imports if info is not None else ():
-            if member in (name, "*") and owner in self.sources.classes and self.sources.classes[owner] is not info:
+        for outer, owner, member in info.static_imports if info is not None else ():
+            imported = self.sources.nested.get((outer, owner)) or self.sources.classes.get(owner)
+            if member in (name, "*") and imported is not None and imported is not info:
                 try:
-                    return self.field(self.sources.classes[owner], name)
+                    return self.field(imported, name)
                 except Unresolved:
                     continue
         raise Unresolved(f"unknown name {name}")
@@ -804,6 +814,14 @@ class Interpreter:
             return self.invoke(node, env)
         if kind == "lambda_expression":
             return Lambda(node, env, self.this)
+        if kind == "method_reference":
+            parts = kids(node)
+            name = parts[-1].text.decode() if parts[-1].type == "identifier" else "new"
+            try:
+                target = self.eval(parts[0], env)
+            except Unresolved:
+                target = ClassRef(parts[0].text.decode().split(".")[-1], self.sources.classes.get(parts[0].text.decode().split(".")[-1]))
+            return MethodRef(target, name)
         if kind == "instanceof_expression":
             raise Unresolved("instanceof")
         raise Unresolved(f"expression {kind}")
@@ -847,8 +865,8 @@ class Interpreter:
                 return "/" if name == "separator" else ":"
             if owner.info is None:
                 raise Unresolved(f"constant {owner.name}.{name} is outside the sources")
-            if name in self.sources.classes and self.sources.classes[name].outer is owner.info:
-                return ClassRef(name, self.sources.classes[name])
+            if (owner.info.name, name) in self.sources.nested:
+                return ClassRef(name, self.sources.nested[(owner.info.name, name)])
             return self.field(owner.info, name)
         if name == "length" and isinstance(owner, (list, str)):
             return len(owner)
@@ -945,6 +963,14 @@ class Interpreter:
                 self.run_lambda(Lambda(child, env, self.this))
 
     def run_lambda(self, fn, args=()):
+        if isinstance(fn, MethodRef):
+            if isinstance(fn.target, ClassRef) and fn.target.name == "this":
+                return Interpreter(self.run, fn.target.info or self.this).dispatch(fn.name, list(args))
+            if isinstance(fn.target, ClassRef):
+                if args and not (fn.target.info and fn.target.info.methods.get(fn.name)):
+                    return self.member(args[0], fn.name, list(args[1:]), [], {"scopes": []})
+                return self.static(fn.target, fn.name, list(args))
+            return self.member(fn.target, fn.name, list(args), [], {"scopes": []})
         body = fn.node.child_by_field_name("body")
         params = fn.node.child_by_field_name("parameters")
         names = [n.text.decode() for n in walk(params) if n.type == "identifier"] if params is not None else []
@@ -1066,7 +1092,10 @@ class Interpreter:
             if name == "getArgs":
                 return target.args
             raise Unresolved(f"IntegrationTestSpec.{name}")
-        if isinstance(target, Lambda):
+        if isinstance(target, (Lambda, MethodRef)) and name in ("runCommandLine", "runCommandLineWithoutVerbosity"):
+            # A `CommandLineProgramTester` lambda: its one method names the tool it runs.
+            return self.runner(name, [args[0], jstr(self.run_lambda(target, []))])
+        if isinstance(target, (Lambda, MethodRef)):
             return self.run_lambda(target, args)
         if isinstance(target, ClassRef):
             return self.static(target, name, args)
@@ -1089,12 +1118,28 @@ class Interpreter:
             return string_method(target.text, name, args)
         if isinstance(target, str):
             return string_method(target, name, args)
-        if isinstance(target, list) and name == "forEach" and isinstance(args[0], Lambda):
+        if isinstance(target, list) and args and isinstance(args[0], (Lambda, MethodRef)) and name in (
+                "map", "mapToInt", "mapToObj", "mapToLong", "mapToDouble", "filter", "flatMap", "anyMatch", "allMatch", "noneMatch"):
+            results = [self.run_lambda(args[0], [item]) for item in list(target)]
+            if name == "filter":
+                return [item for item, keep in zip(target, results) if truthy(keep)]
+            if name == "flatMap":
+                return [v for part in results for v in part]
+            if name.endswith("Match"):
+                return {"anyMatch": any, "allMatch": all, "noneMatch": lambda r: not any(r)}[name](truthy(r) for r in results)
+            return results
+        if isinstance(target, list) and name == "forEach" and isinstance(args[0], (Lambda, MethodRef)):
             for item in list(target):
                 self.run_lambda(args[0], [item])
             return None
         if isinstance(target, list):
             return list_method(target, name, args)
+        if isinstance(target, dict) and name in ("replaceAll", "forEach") and isinstance(args[0], Lambda):
+            for key, value in list(target.items()):
+                result = self.run_lambda(args[0], [key, value])
+                if name == "replaceAll":
+                    target[key] = result
+            return None
         if isinstance(target, dict):
             return map_method(target, name, args)
         if isinstance(target, Entry) and name in ("getKey", "getValue"):
@@ -1253,7 +1298,7 @@ def string_method(text, name, args):
         "getParent": lambda: text.rstrip("/").rsplit("/", 1)[0], "getParentFile": lambda: text.rstrip("/").rsplit("/", 1)[0],
         "toLowerCase": lambda: text.lower(), "toUpperCase": lambda: text.upper(), "length": lambda: len(text),
         "intern": lambda: text, "delete": lambda: True, "deleteOnExit": lambda: None, "mkdirs": lambda: True,
-        "mkdir": lambda: True,
+        "mkdir": lambda: True, "normalize": lambda: normalized(text), "toRealPath": lambda: absolute(text),
     }
     if name in simple and not args:
         return simple[name]()
@@ -1317,7 +1362,7 @@ def list_method(items, name, args):
     if name == "add" and len(args) == 2:
         items.insert(int(args[0]), args[1])
         return None
-    if name in ("toArray", "iterator", "stream", "toList", "collect", "clone", "asList"):
+    if name in ("toArray", "iterator", "stream", "toList", "collect", "clone", "asList", "boxed"):
         return list(items)
     if name == "size":
         return len(items)
