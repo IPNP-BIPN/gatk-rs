@@ -1,7 +1,6 @@
 #NOTE: the port first sources RPlotBootstrap.R
-EnsurePackages(c("dplyr", "ggplot2", "cowplot"))
+RequirePackages(c("ggplot2", "cowplot"))
 
-library(dplyr)
 library(ggplot2)
 
 inverseLogitFn = function(score) {
@@ -19,17 +18,17 @@ sample <- args[3]
 
 make_sample_df = function(filename, sample) {
     df = read.table(filename, sep="", stringsAsFactors = F, header = T)
-    df = df %>% dplyr::filter(Filter == "called" ) # only called sites
-    df = df %>%
-	    transmute(AF_bin = inverseLogitFn(AlleleFrequency),
-                      EvaluationType = EvalFeatureInput,
-                      avgVarAF= avgVarAF)
+    df = df[which(df[["Filter"]] == "called"), ] # only called sites, as dplyr::filter drops an NA
+    df = data.frame(AF_bin = inverseLogitFn(df[["AlleleFrequency"]]),
+                    EvaluationType = df[["EvalFeatureInput"]],
+                    avgVarAF = df[["avgVarAF"]],
+                    stringsAsFactors = FALSE)
 
     array_bins = subset(df, EvaluationType == "eval", select = -EvaluationType)
     thousand_g_bins = subset(df, EvaluationType == "thousand_genomes", select = -EvaluationType)
     merged = merge(array_bins, thousand_g_bins,
-          by = c("AF_bin"), suffixes = c(".array", ".thousand_g")) %>%
-      mutate(sample = sample)
+          by = c("AF_bin"), suffixes = c(".array", ".thousand_g"))
+    merged[["sample"]] = rep(sample, nrow(merged))
 
     # The merge is an inner join, so a bin only one side has disappears; this is the only word of it.
     message(sprintf("%d bins from eval and %d from thousand_genomes, %d in both.",
