@@ -62,11 +62,20 @@ fn bams(golden: &Path) -> Vec<(String, Vec<u8>)> {
     out
 }
 
+/// The records' bytes as htsjdk-bam's writer encodes them, uncompressed.
+fn written(records: &[htsjdk_bam::BamRecord]) -> Vec<u8> {
+    records
+        .iter()
+        .flat_map(|record| record.encode().expect("a record read is encoded"))
+        .collect()
+}
+
 #[test]
 fn noodles_then_the_conversion_reads_what_htsjdk_rs_reads() {
     let (mut compared, mut records) = (0usize, 0usize);
     let mut refused = Vec::new();
     let mut differences = Vec::new();
+    let mut rewritten = Vec::new();
     for golden in goldens() {
         for (at, compressed) in bams(&golden) {
             let inflated = gatk_corpus::inflate_bgzf(&compressed);
@@ -120,8 +129,20 @@ fn noodles_then_the_conversion_reads_what_htsjdk_rs_reads() {
                     "{at}: record {n}\n    htsjdk-rs {a:?}\n    noodles   {b:?}"
                 ));
             }
+            // Written back by the same writer: what reading through the conversion changes in the
+            // bytes a pass-through tool writes. htsjdk-rs keeps a record's tag block as read;
+            // a converted record is written in htsjdk's tag order and integer widths.
+            if written(&ours) != written(&theirs) {
+                rewritten.push(at);
+            }
         }
     }
+    println!(
+        "BAMs whose records, written back, differ in bytes (tag order or width only, since the \
+         records are equal) ({}):",
+        rewritten.len()
+    );
+    rewritten.iter().for_each(|line| println!("  {line}"));
     println!("BAMs compared: {compared}, records: {records}");
     println!("refused by noodles ({}):", refused.len());
     refused.iter().for_each(|line| println!("  {line}"));

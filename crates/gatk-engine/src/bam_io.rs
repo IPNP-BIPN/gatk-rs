@@ -66,10 +66,18 @@ pub fn decode_record(bytes: &[u8]) -> Result<Option<(BamRecord, usize)>, ReadErr
         // noodles decodes into a buffer it clears, so one per thread keeps its allocations.
         static RECORD: std::cell::RefCell<noodles::sam::alignment::RecordBuf> = Default::default();
     }
+    // `BAMRecordCodec.decode` answers null only where the length word itself is missing.
+    if bytes.len() < 4 {
+        return Ok(None);
+    }
     let empty = noodles::sam::Header::default();
     RECORD.with_borrow_mut(|record| {
         match noodles::bam::io::Reader::from(bytes).read_record_buf(&empty, record) {
-            Ok(0) => Ok(None),
+            // noodles reads a block size of 0 as the end of the stream; here it is a record
+            // shorter than its fixed part, which htsjdk refuses.
+            Ok(0) => Err(ReadError::Invalid(
+                "invalid record block size: 0".to_string(),
+            )),
             Ok(size) => crate::bam_convert::record(record)
                 .map(|record| Some((record, 4 + size)))
                 .map_err(ReadError::Invalid),
@@ -219,6 +227,22 @@ pub fn encode_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_record_length_is_refused_below_the_fixed_part_and_missing_only_at_the_end() {
+        for missing in [&[][..], &[1], &[1, 0, 0]] {
+            assert!(matches!(decode_record(missing), Ok(None)), "{missing:?}");
+        }
+        for short in [0i32, 5, 31, -1] {
+            let mut bytes = short.to_le_bytes().to_vec();
+            bytes.resize(64, 0);
+            assert!(decode_record(&bytes).is_err(), "block size {short}");
+            assert!(
+                htsjdk_bam::BamRecord::decode(&bytes).is_err(),
+                "block size {short}"
+            );
+        }
+    }
 
     #[test]
     fn a_header_cut_anywhere_is_truncated_and_whole_is_read() {
