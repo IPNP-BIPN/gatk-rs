@@ -46,10 +46,18 @@ jobs:
       - name: Build and test on Linux, against glibc 2.31
         # Debian bullseye's glibc is older than the GATK image's (Ubuntu 22.04) and Spark's, so the
         # library loads in both; a library built on the runner's own glibc would not.
+        # bwa-mem3's C++ does not parse with bullseye's gcc 10 (its floor is clang 19 / gcc 15), so
+        # the C and C++ are built with clang 19 from LLVM's apt repository, still on bullseye's glibc.
         if: runner.os == 'Linux'
         run: |
           docker run --rm -v "$PWD":/src -w /src -e CARGO_TARGET_DIR=/src/target/native \
-            rust:1.98-bullseye sh -c 'cargo test -p gatk-native && cargo build --release -p gatk-native'
+            -e CC=clang-19 -e CXX=clang++-19 rust:1.98-bullseye sh -ec '
+              wget -qO /etc/apt/trusted.gpg.d/apt.llvm.org.asc https://apt.llvm.org/llvm-snapshot.gpg.key
+              echo "deb http://apt.llvm.org/bullseye/ llvm-toolchain-bullseye-19 main" > /etc/apt/sources.list.d/llvm.list
+              # bullseye-security lists its own clang-19 whose files are gone from the mirror.
+              sed -i "/security/d" /etc/apt/sources.list
+              apt-get update -qq && apt-get install -y -qq clang-19 > /dev/null
+              cargo test -p gatk-native && cargo build --release -p gatk-native'
           sudo chown -R "$(id -u)" target
           objdump -T target/native/release/${{ matrix.library }} | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1
 
