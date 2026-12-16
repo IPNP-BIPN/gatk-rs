@@ -4366,23 +4366,93 @@ pub fn check_pileup(parser: &Parser) -> Outcome {
     }
 
     let filter = read_filter(parser, &filters, &header)?;
+    // `hasUserSuppliedIntervals`: `-L unmapped` alone is an EMPTY list of intervals, which the
+    // locus iterator refuses, rather than none.
+    let bounds = if intervals.is_empty() && !source.traverses_unmapped() {
+        None
+    } else {
+        Some(&intervals[..])
+    };
+    let options = gatk_tools::locus_walker::Options {
+        max_depth_per_sample: number_or(parser, "max-depth-per-sample", 0),
+        ..gatk_tools::locus_walker::Options::default()
+    };
+    let arguments = gatk_tools::check_pileup::CheckPileupArguments {
+        ignore_overlaps: flag(parser, "ignore-overlaps"),
+        continue_after_error: flag(parser, "continue-after-error"),
+    };
+    let output = argument(parser, "output");
+    // `featureContext.getValues(mpileup)`, which is every feature OVERLAPPING the locus and of
+    // which the tool takes the first. A samtools pileup feature is one base wide, so the overlap
+    // is an equality.
+    let feature_at = |contig: &str, position: i32| {
+        truth
+            .iter()
+            .find(|feature| feature.contig == contig && feature.position == position)
+    };
+
+    // A locus at a time. Anything but a clean run, a refusal or an unknown contig included, is
+    // answered again from the whole traversal below, which refuses where it always did.
+    if gatk_tools::locus_walker::streams(&options) {
+        let known = gatk_tools::reference_walker::dictionary(&reference).sequences;
+        let mut report = String::new();
+        let mut loci = 0i64;
+        let mut bases = 0i64;
+        let reads =
+            gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &|_: &BamRecord| {
+                true
+            })
+            .map_err(reads_traversal_error)?;
+        let done = gatk_tools::locus_walker::for_each_streamed(
+            reads,
+            &header,
+            None,
+            bounds,
+            options,
+            &filter,
+            gatk_tools::locus_walker::SEGMENT_READS,
+            |one| {
+                let contig = &one.context.contig;
+                if !known.iter().any(|sequence| &sequence.name == contig) {
+                    return false;
+                }
+                let Some(base) = reference
+                    .query(contig, one.context.position, one.context.position)
+                    .ok()
+                    .and_then(|bases| bases.first().copied())
+                else {
+                    return false;
+                };
+                let feature = feature_at(contig, one.context.position);
+                let (line, error) =
+                    gatk_tools::check_pileup::apply(&one.context, base, feature, &arguments);
+                if error.is_some() && !arguments.continue_after_error {
+                    return false;
+                }
+                if let Some(line) = line {
+                    report.push_str(&line);
+                }
+                loci += 1;
+                bases += one.context.pileup.size() as i64;
+                true
+            },
+        );
+        if done.is_ok() {
+            write_report(&output, &report)?;
+            return Ok(output
+                .is_some()
+                .then(|| gatk_tools::check_pileup::summary(loci, bases)));
+        }
+    }
+
     let records = gatk_tools::read_walker::traverse(&source, &intervals, &|_| true)
         .map_err(reads_traversal_error)?;
     let applied = gatk_tools::locus_walker::traverse(
         &records,
         &header,
         Some(&mut reference),
-        // `hasUserSuppliedIntervals`: `-L unmapped` alone is an EMPTY list of intervals, which
-        // the locus iterator refuses, rather than none.
-        if intervals.is_empty() && !source.traverses_unmapped() {
-            None
-        } else {
-            Some(&intervals)
-        },
-        gatk_tools::locus_walker::Options {
-            max_depth_per_sample: number_or(parser, "max-depth-per-sample", 0),
-            ..gatk_tools::locus_walker::Options::default()
-        },
+        bounds,
+        options,
         &filter,
     )
     .map_err(locus_traversal_error)?;
@@ -4404,11 +4474,6 @@ pub fn check_pileup(parser: &Parser) -> Outcome {
         )));
     }
 
-    let arguments = gatk_tools::check_pileup::CheckPileupArguments {
-        ignore_overlaps: flag(parser, "ignore-overlaps"),
-        continue_after_error: flag(parser, "continue-after-error"),
-    };
-    let output = argument(parser, "output");
     let mut report = String::new();
     let mut loci = 0i64;
     let mut bases = 0i64;
@@ -4418,12 +4483,7 @@ pub fn check_pileup(parser: &Parser) -> Outcome {
         let base = context
             .base(&mut reference)
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
-        // `featureContext.getValues(mpileup)`, which is every feature OVERLAPPING the locus and of
-        // which the tool takes the first. A samtools pileup feature is one base wide, so the
-        // overlap is an equality.
-        let feature = truth.iter().find(|feature| {
-            feature.contig == one.context.contig && feature.position == one.context.position
-        });
+        let feature = feature_at(&one.context.contig, one.context.position);
         let (line, error) =
             gatk_tools::check_pileup::apply(&one.context, base, feature, &arguments);
         if let Some(line) = line {
@@ -10609,31 +10669,23 @@ pub fn get_normal_artifact_data(parser: &Parser) -> Outcome {
         .unwrap_or(artifact::DEFAULT_ERROR_PROBABILITY);
 
     let filter = read_filter(parser, &filters, &header)?;
-    let records = gatk_tools::read_walker::traverse(&source, &intervals, &|_| true)
-        .map_err(reads_traversal_error)?;
-    let applied = gatk_tools::locus_walker::traverse(
-        &records,
-        &header,
-        None,
-        // `hasUserSuppliedIntervals`: `-L unmapped` alone is an EMPTY list of intervals, which
-        // the locus iterator refuses, rather than none.
-        if intervals.is_empty() && !source.traverses_unmapped() {
-            None
-        } else {
-            Some(&intervals)
-        },
-        gatk_tools::locus_walker::Options {
-            max_depth_per_sample: number_or(parser, "max-depth-per-sample", 0),
-            ..gatk_tools::locus_walker::Options::default()
-        },
-        &filter,
-    )
-    .map_err(locus_traversal_error)?;
-
+    // `hasUserSuppliedIntervals`: `-L unmapped` alone is an EMPTY list of intervals, which the
+    // locus iterator refuses, rather than none.
+    let bounds = if intervals.is_empty() && !source.traverses_unmapped() {
+        None
+    } else {
+        Some(&intervals[..])
+    };
+    let options = gatk_tools::locus_walker::Options {
+        max_depth_per_sample: number_or(parser, "max-depth-per-sample", 0),
+        ..gatk_tools::locus_walker::Options::default()
+    };
     let reference_sequences = gatk_tools::reference_walker::dictionary(&reference).sequences;
-    let mut generator = gatk_engine::java_random::JavaRandom::gatk();
-    let mut rows = Vec::new();
-    for one in &applied {
+    // One locus's row, if `apply` keeps one. The generator is drawn in locus order.
+    let row_at = |one: &gatk_tools::locus_walker::Applied<'_>,
+                  reference: &mut gatk_engine::reference::ReferenceFileSource,
+                  generator: &mut gatk_engine::java_random::JavaRandom|
+     -> Result<Option<_>, Thrown> {
         // `ReadUtils.getSampleName` per element, against the list: a read with no read group has
         // no sample, which is in neither list and therefore counts as tumour, exactly as the
         // reference's `contains(null)` on a list of names does.
@@ -10660,15 +10712,59 @@ pub fn get_normal_artifact_data(parser: &Parser) -> Outcome {
                 other => Thrown::user(format!("{other:?}")),
             })?;
         let Some(base) = bases.first().copied() else {
-            continue;
+            return Ok(None);
         };
-        if let artifact::Outcome::Kept(record) =
-            artifact::apply(&normal, &tumor, base, error_probability, || {
+        Ok(
+            match artifact::apply(&normal, &tumor, base, error_probability, || {
                 generator.next_double()
+            }) {
+                artifact::Outcome::Kept(record) => Some(*record),
+                _ => None,
+            },
+        )
+    };
+
+    // A locus at a time; any refusal is answered again from the whole traversal below, which
+    // refuses where it always did.
+    if gatk_tools::locus_walker::streams(&options) {
+        let mut generator = gatk_engine::java_random::JavaRandom::gatk();
+        let mut rows = Vec::new();
+        let reads =
+            gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &|_: &BamRecord| {
+                true
             })
-        {
-            rows.push(*record);
+            .map_err(reads_traversal_error)?;
+        let done = gatk_tools::locus_walker::for_each_streamed(
+            reads,
+            &header,
+            None,
+            bounds,
+            options,
+            &filter,
+            gatk_tools::locus_walker::SEGMENT_READS,
+            |one| match row_at(&one, &mut reference, &mut generator) {
+                Ok(row) => {
+                    rows.extend(row);
+                    true
+                }
+                Err(_) => false,
+            },
+        );
+        if done.is_ok() {
+            write_file(&output, artifact::write(&rows).as_bytes())?;
+            return Ok(Some("SUCCESS".to_string()));
         }
+    }
+
+    let records = gatk_tools::read_walker::traverse(&source, &intervals, &|_| true)
+        .map_err(reads_traversal_error)?;
+    let applied =
+        gatk_tools::locus_walker::traverse(&records, &header, None, bounds, options, &filter)
+            .map_err(locus_traversal_error)?;
+    let mut generator = gatk_engine::java_random::JavaRandom::gatk();
+    let mut rows = Vec::new();
+    for one in &applied {
+        rows.extend(row_at(one, &mut reference, &mut generator)?);
     }
 
     write_file(&output, artifact::write(&rows).as_bytes())?;
