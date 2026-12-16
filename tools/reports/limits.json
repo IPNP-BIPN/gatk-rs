@@ -153,6 +153,148 @@
         "GATK does not ship on: decision #115, open. The ROADMAP measures nothing a gatk-rs tool prints",
         "within eleven orders of magnitude of 2^53. `docs/licence-compatibility-risk.md`."
       ]
+    },
+    {
+      "id": "array-wall-clock",
+      "title": "The covering arrays' outputs and refusals carry the wall clock",
+      "tools": [
+        "BQSRPipelineSpark",
+        "BwaSpark",
+        "CollectAllelicCountsSpark",
+        "CollectBaseDistributionByCycleSpark",
+        "CollectInsertSizeMetricsSpark",
+        "CollectMultipleMetricsSpark",
+        "CollectQualityYieldMetricsSpark",
+        "CpxVariantReInterpreterSpark",
+        "DiscoverVariantsFromContigAlignmentsSAMSpark",
+        "ExtractSVEvidenceSpark",
+        "HaplotypeCaller",
+        "HaplotypeCallerSpark",
+        "MarkDuplicatesSpark",
+        "MeanQualityByCycleSpark",
+        "Mutect2",
+        "PathSeqFilterSpark",
+        "PathSeqPipelineSpark",
+        "PathSeqScoreSpark",
+        "PileupSpark",
+        "PrintVariantsSpark",
+        "QualityScoreDistributionSpark",
+        "ReadsPipelineSpark",
+        "ReferenceBlockConcordance",
+        "SvDiscoverFromLocalAssemblyContigAlignmentsSpark"
+      ],
+      "rules": [
+        "run_array:start-time",
+        "run_array:error-log-time",
+        "run_array:tribble-mtime"
+      ],
+      "verdict": "byte-identical outside a metrics file's `# Started on` value, a log line's time of day and a Tribble index's record of when the file the row wrote was last modified",
+      "proof": [
+        "`CommandLineProgram.getMetricsFile` writes `new Date()` as `# Started on`, log4j heads a",
+        "line with `%d{HH:mm:ss.SSS}`, and a Tribble index records `File.lastModified()` of the",
+        "file it indexes, which the row has just written. Each witness row below is the",
+        "reference run twice in the pinned image by `tools/reports/prove_limits.py`: what it",
+        "wrote differs, and what the array compares does not."
+      ],
+      "witness": [
+        {
+          "tool": "ReferenceBlockConcordance",
+          "row": 0
+        },
+        {
+          "tool": "PileupSpark",
+          "row": 2
+        }
+      ]
+    },
+    {
+      "id": "array-spark-task",
+      "title": "A Spark refusal names the task, stage and TID the scheduler reached",
+      "tools": [
+        "BQSRPipelineSpark",
+        "BwaSpark",
+        "CollectAllelicCountsSpark",
+        "CpxVariantReInterpreterSpark",
+        "DiscoverVariantsFromContigAlignmentsSAMSpark",
+        "ExtractSVEvidenceSpark",
+        "HaplotypeCallerSpark",
+        "MarkDuplicatesSpark",
+        "PileupSpark",
+        "PrintVariantsSpark",
+        "ReadsPipelineSpark",
+        "SvDiscoverFromLocalAssemblyContigAlignmentsSpark"
+      ],
+      "rules": [
+        "run_array:error-spark-task"
+      ],
+      "verdict": "byte-identical in the refusal's message; the task, stage and TID numbers in front of it are set aside",
+      "proof": [
+        "`Executor` logs `Exception in task <p>.<a> in stage <s>.<a> (TID <n>)`, numbered by the",
+        "partitions `local[*]` cut and the jobs run before, so by the host's CPU count. The",
+        "witness runs the reference twice with 1 and 4 CPUs (`tools/reports/prove_limits.py`)."
+      ],
+      "witness": [
+        {
+          "tool": "PileupSpark",
+          "row": 2,
+          "cpus": [
+            1,
+            4
+          ]
+        }
+      ]
+    },
+    {
+      "id": "array-identity-hash-order",
+      "title": "Two outputs are written in an order identity hashes decide",
+      "tools": [
+        "CollectF1R2Counts",
+        "LocalAssembler",
+        "Mutect2"
+      ],
+      "rules": [
+        "run_array:histogram-columns",
+        "run_array:unordered-traversals"
+      ],
+      "verdict": "byte-identical once CollectF1R2Counts' histogram columns are put in label order and LocalAssembler's traversals are sorted in one orientation",
+      "proof": [
+        "CollectF1R2Counts' depth-one histograms come out of a map keyed by a pair holding an",
+        "enum, whose hash is an identity hash; LocalAssembler keeps its traversals in a",
+        "`HashSet<Traversal>` hashed by its contigs' identity hashes. The witnesses run the",
+        "reference twice (`tools/reports/prove_limits.py`)."
+      ],
+      "witness": [
+        {
+          "tool": "CollectF1R2Counts",
+          "row": 0
+        },
+        {
+          "tool": "LocalAssembler",
+          "row": 0
+        }
+      ]
+    },
+    {
+      "id": "array-scorer-pickle",
+      "title": "A trained scorer's pickle holds its frames and a temporary file's name",
+      "tools": [
+        "TrainVariantAnnotationsModel"
+      ],
+      "rules": [
+        "run_array:scorer-pickle"
+      ],
+      "verdict": "byte-identical outside the pickle's frame markers and the random digits of the script's temporary file",
+      "proof": [
+        "The scorer is pickled by the reference's python with protocol framing, and the",
+        "pickled script names a `File.createTempFile` path whose digits are random. The witness",
+        "runs the reference twice (`tools/reports/prove_limits.py`)."
+      ],
+      "witness": [
+        {
+          "tool": "TrainVariantAnnotationsModel",
+          "row": 0
+        }
+      ]
     }
   ]
 }

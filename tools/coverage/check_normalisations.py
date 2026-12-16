@@ -75,4 +75,12 @@ with tempfile.TemporaryDirectory() as tmp:
         answer, rules = fired(lambda: run_array.read_output(Path(tmp)))
         line = next(l for l in answer.split("\n") if l.startswith("converted1.bam.md5"))
         assert rules >= {"md5-of-compressed"} and line.endswith(verdict), (line, rules)
+
+# A Tribble index's mtime is masked only for a file the row wrote; a fixture's is compared as is.
+def tribble(path):
+    return b"TIDX" + bytes(8) + path + b"\0" + (5).to_bytes(8, "big") + (123).to_bytes(8, "big") + b"rest"
+
+
+assert run_array.tribble_index_masked(tribble(b"/work/fixtures/a.vcf")) is None
+assert run_array.tribble_index_masked(tribble(b"/work/out/a.vcf")).endswith(bytes(8) + b"rest")
 print(f"{len(declared)} normalisations declared, all noted, none undeclared")

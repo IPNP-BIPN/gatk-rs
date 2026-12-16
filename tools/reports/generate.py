@@ -145,6 +145,8 @@ def gather():
         for name, value in port.get("coverage", {}).items():
             if name in tools and tools[name]["port"] == path.stem:
                 tools[name]["coverage"] = value
+                # A sibling's rules are its own runner's; a rule it does not say is a decode is a mask.
+                tools[name]["rule_kinds"] = (path.stem, port.get("normalisations", {}))
         for name, value in port.get("fuzz", {}).items():
             if name in tools and tools[name]["port"] == path.stem:
                 tools[name]["fuzz"] = value
@@ -157,7 +159,11 @@ def gather():
         recorded = [entry.get("normalised") for entry in (tool["coverage"] or {}, tool["t3"]) if entry is not None]
         fired = None if None in recorded else sorted(set().union(*recorded))
         tool["normalised"] = fired
-        tool["quarantine"].update(f"run_array:{rule}" for rule in fired or () if NORMALISATIONS[rule][0] == "mask")
+        if "rule_kinds" in tool:
+            port, kinds = tool["rule_kinds"]
+            tool["quarantine"].update(f"{port}:run_array:{rule}" for rule in fired or () if kinds.get(rule) != "decode")
+        else:
+            tool["quarantine"].update(f"run_array:{rule}" for rule in fired or () if NORMALISATIONS[rule][0] == "mask")
     for level in sorted(stronger, key=lambda key: int(key[1:])):
         for name, value in stronger[level].items():
             if name in tools:
@@ -168,7 +174,7 @@ def gather():
             tool = tools[name]
             # A covering-array mask fires only on the rows that write its file, so one that did not
             # fire for a tool of the limit is not a stale entry; a suite rule no suite declares is.
-            stale = {r for r in limit.get("rules", []) if not r.startswith("run_array:")} - tool["quarantine"]
+            stale = {r for r in limit.get("rules", []) if "run_array:" not in r} - tool["quarantine"]
             if stale:
                 raise SystemExit(f"limits.json: {limit['id']} covers {sorted(stale)}, which no suite of {name} declares")
             tool["quarantine"] -= set(limit.get("rules", []))
