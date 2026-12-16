@@ -379,6 +379,7 @@ def extract_class(sources, info, relative, reaches, direct=frozenset()):
     """`test_resources.extract_class`, except that a row which reaches a tool run and records none
     is listed instead of dropped: a `throw` the evaluator took, a branch it could not see."""
     invocations, unextracted = [], []
+    setups_recorded = False
     tests, class_test = tr.test_methods(sources, info)
     for owner, method, values in tests:
         name = method.child_by_field_name("name").text.decode()
@@ -428,11 +429,14 @@ def extract_class(sources, info, relative, reaches, direct=frozenset()):
             interpreter = PicardInterpreter(run, info)
             thrown = None
             try:
+                made = []  # each setup method and the runs it made
                 for setup_owner, setup in tr.setup_methods(sources, info):
+                    start = len(run.invocations)
                     try:
                         interpreter.call(setup, [], setup_owner)
                     except (Unresolved, tr.Thrown):
                         pass
+                    made.append((setup.child_by_field_name("name").text.decode(), run.invocations[start:]))
                 interpreter.call(method, row or [], owner)
             except tr.Thrown as error:
                 thrown = error
@@ -443,6 +447,16 @@ def extract_class(sources, info, relative, reaches, direct=frozenset()):
             if runs and not run.invocations and not (thrown and "expectedExceptions" in merged):
                 why = f"threw {thrown}" if thrown else "took no branch that runs it"
                 unextracted.append({"id": test_id, "reason": f"reaches a tool run the evaluation did not record ({why})"})
+            if not runs:
+                # A test that calls no tool itself: its runs are the class's setup's (TestNG runs a
+                # @BeforeTest once, not once per row), recorded once under the setup's name.
+                if not setups_recorded:
+                    setups_recorded = True
+                    for setup_name, setup_runs in made:
+                        for k, invocation in enumerate(setup_runs):
+                            setup_id = f"{info.name}#{setup_name}" + ("" if len(setup_runs) == 1 else f".{k}")
+                            invocations.append({"id": setup_id, "source": relative, **invocation})
+                continue
             for k, invocation in enumerate(run.invocations):
                 invocation_id = test_id if len(run.invocations) == 1 else f"{test_id}.{k}"
                 extra = {"expects_exception": True} if "expectedExceptions" in merged else {}
