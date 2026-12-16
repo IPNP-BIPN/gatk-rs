@@ -104,6 +104,20 @@ class Exit(int):
         return value
 
 
+class ExitTest(int):
+    """`run(...) == 0` (or `!=`): the boolean the evaluator gives it, and what it compared, so an
+    `assertEquals(run(...) == 0, areEqual)` or an `assertTrue` says what exit the test expects."""
+
+    def __new__(cls, invocation, value, equal):
+        test = super().__new__(cls, int((value == 0) == equal))
+        test.invocation, test.value, test.equal = invocation, value, equal
+        return test
+
+    def expect(self, truth):
+        """The test asserts this comparison is `truth`."""
+        self.invocation["expected_exit" if truth == self.equal else "unexpected_exit"] = self.value
+
+
 class PicardInterpreter(tr.Interpreter):
     def tool_name(self):
         for owner in self.sources.chain(self.this):
@@ -208,6 +222,19 @@ class PicardInterpreter(tr.Interpreter):
             raise Unresolved(f"calls {target.info.name}.{name} from Java")
         return super().member(target, name, args, arg_nodes, env)
 
+    def binary(self, node, env):
+        operator = node.child_by_field_name("operator").text.decode()
+        if operator not in ("==", "!="):
+            return super().binary(node, env)
+        left, right = self.eval(node.child_by_field_name("left"), env), self.eval(node.child_by_field_name("right"), env)
+        for ran, value in ((left, right), (right, left)):
+            if isinstance(ran, Exit) and isinstance(value, int) and not isinstance(value, (bool, Exit)):
+                return ExitTest(ran.invocation, int(value), operator == "==")
+        same = left is right if not isinstance(left, (int, float, str, type(None), bool)) else left == right
+        if isinstance(left, tr.EnumValue) and isinstance(right, tr.EnumValue):
+            same = left.name == right.name
+        return same if operator == "==" else not same
+
     def eval_assignment(self, node, env):
         # `tool.INPUT = file`: a field a test sets before `doWork()`.
         if node.type == "assignment_expression":
@@ -258,8 +285,12 @@ class PicardInterpreter(tr.Interpreter):
             return self.run.temp(args[0], args[1])
         if (cls, name) in (("Files", "createTempDirectory"), ("IOUtil", "createTempDir"), ("TestUtil", "getTempDirectory")):
             return self.run.temp(args[-1] if cls == "Files" else args[0], "", directory=True)
+        if cls == "Assert" and name in ("assertTrue", "assertFalse") and args and isinstance(args[0], ExitTest):
+            args[0].expect(name == "assertTrue")
         if cls == "Assert" and name in ("assertEquals", "assertNotEquals") and len(args) >= 2:
             for ran, expected in ((args[0], args[1]), (args[1], args[0])):
+                if isinstance(ran, ExitTest) and isinstance(expected, bool):
+                    ran.expect(expected == (name == "assertEquals"))
                 if isinstance(ran, Exit) and isinstance(expected, int) and not isinstance(expected, Exit):
                     ran.invocation["expected_exit" if name == "assertEquals" else "unexpected_exit"] = int(expected)
         if cls == "Class" and name == "forName" and jstr(args[0]) in self.sources.qualified:
