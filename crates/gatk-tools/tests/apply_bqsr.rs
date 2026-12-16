@@ -219,7 +219,7 @@ fn every_output_file_is_byte_identical() {
         let run = apply_bqsr::apply_bqsr(&source, &recal, &config.arguments, &options, &filter);
         if *label == "filters-disabled" {
             // docs/known-limits.md: GATK writes `malformed`, whose CIGAR and SEQ lengths differ.
-            let error = run.err().expect("refused");
+            let error = run.expect_err("refused");
             corpus::assert_refused_by_the_spec(label, &error.message(), "malformed");
             compared += 1;
             continue;

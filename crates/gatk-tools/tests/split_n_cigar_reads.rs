@@ -228,7 +228,7 @@ fn every_output_bam_is_the_reference_byte_for_byte() {
     for row in &outputs {
         let label = row[0];
         if let Some((_, read)) = REFUSED.iter().find(|(l, _)| *l == label) {
-            let error = run(&dir, label, &chr1).err().expect("refused");
+            let error = run(&dir, label, &chr1).expect_err("refused");
             corpus::assert_refused_by_the_spec(label, &error_message(&error), read);
             continue;
         }

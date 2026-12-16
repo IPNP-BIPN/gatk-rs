@@ -105,7 +105,7 @@ fn every_output_file_is_byte_identical() {
         let run = print_reads::print_reads(&source, &options, filter.as_ref());
         if *label == "nofilter" {
             // docs/known-limits.md: GATK writes r006, whose CIGAR and SEQ lengths differ.
-            let error = run.err().expect("refused");
+            let error = run.expect_err("refused");
             corpus::assert_refused_by_the_spec(label, &format!("{error:?}"), "r006");
             compared += 1;
             continue;

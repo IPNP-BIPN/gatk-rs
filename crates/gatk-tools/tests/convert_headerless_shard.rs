@@ -102,7 +102,7 @@ fn every_output_file_is_byte_identical() {
             tool::convert_headerless_shard(&shard_for(label, &shard), &header_for(label, &donor));
         if label == "badheader" {
             // docs/known-limits.md: GATK writes records naming references its empty header lacks.
-            let message = format!("{:?}", run.err().expect("refused"));
+            let message = format!("{:?}", run.expect_err("refused"));
             assert!(
                 message.contains("its reference index 0 names no @SQ line")
                     && message.contains("SAM specification (4.2, refID)"),

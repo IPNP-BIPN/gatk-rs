@@ -275,16 +275,21 @@ fn check(record: &BamRecord, references: usize) -> Result<(), WriteError> {
     Ok(())
 }
 
-type Bgzf<W> = crate::bgzf::Writer<W>;
-
 /// A BAM writer: the header on creation, then records, then [`BamOut::finish`]. noodles-bam
-/// encodes the records, noodles-bgzf compresses them and noodles' indexer builds the `.bai`.
+/// encodes the records.
+///
+/// shortcut: the BGZF stream and the `.bai` are still htsjdk-rs's, whose writer deflates blocks
+/// in parallel and resolves the index's pointers at the end. noodles-bgzf's multithreaded writer
+/// needs a `'static` sink and gives no virtual position, and its single-threaded one made
+/// PrintReads on NA12878 chr20 take 41 s of wall time instead of 17 s. Move them when noodles has
+/// both, or when the output sinks are owned.
 pub struct BamOut<W: Write> {
-    writer: noodles::bam::io::Writer<Bgzf<W>>,
+    writer: noodles::bam::io::Writer<htsjdk_bgzf::BgzfWriter<W>>,
     dictionary: noodles::sam::Header,
     names: Vec<String>,
+    lengths: Vec<i32>,
     record: noodles::sam::alignment::RecordBuf,
-    indexer: Option<noodles::bam::index::Indexer>,
+    indexer: Option<htsjdk_bam::index::BamIndexer>,
     index_dropped: bool,
 }
 
@@ -299,20 +304,19 @@ impl<W: Write> BamOut<W> {
         )
     }
 
-    /// At a deflate level. The deflater a GATK command line names no longer changes the bytes:
-    /// noodles-bgzf deflates (decision 0056 judges the content).
     pub fn with_compression(
         inner: W,
         header: &SamHeader,
         level: u32,
-        _deflater: htsjdk_bgzf::Deflater,
+        deflater: htsjdk_bgzf::Deflater,
     ) -> std::io::Result<Self> {
-        let mut bgzf = crate::bgzf::writer(inner, level);
+        let mut bgzf = htsjdk_bgzf::BgzfWriter::with_deflater(inner, level, deflater);
         bgzf.write_all(&header_bytes(&stamp_sort_order(header), false))?;
         Ok(Self {
             writer: noodles::bam::io::Writer::from(bgzf),
             dictionary: dictionary(header),
             names: header.sequences.iter().map(|s| s.name.clone()).collect(),
+            lengths: header.sequences.iter().map(|s| s.length).collect(),
             record: Default::default(),
             indexer: None,
             index_dropped: false,
@@ -321,11 +325,7 @@ impl<W: Write> BamOut<W> {
 
     /// Build the `.bai` while writing, returned by [`BamOut::finish_with_index`].
     pub fn with_index(mut self) -> Self {
-        self.indexer = Some(
-            noodles::bam::index::Indexer::builder()
-                .build()
-                .expect("the default BAI shape"),
-        );
+        self.indexer = Some(htsjdk_bam::index::BamIndexer::new(self.lengths.clone()));
         self
     }
 
@@ -335,7 +335,20 @@ impl<W: Write> BamOut<W> {
         check(record, self.names.len())?;
         crate::bam_convert::record_buf(record, &mut self.record)
             .map_err(|e| WriteError::Refused(format!("Read {}: {e}", record.read_name)))?;
-        let start = self.writer.get_ref().virtual_position();
+        // Asked only when indexing: the pointer waits for no block in flight, and is resolved at
+        // the end.
+        let indexing = self.indexer.is_some();
+        let pointer = |writer: &mut noodles::bam::io::Writer<htsjdk_bgzf::BgzfWriter<W>>| {
+            if indexing {
+                writer
+                    .get_mut()
+                    .logical_file_pointer()
+                    .map_err(WriteError::Io)
+            } else {
+                Ok(0)
+            }
+        };
+        let start = pointer(&mut self.writer)?;
         self.writer
             .write_alignment_record(&self.dictionary, &self.record)
             .map_err(|e| match e.kind() {
@@ -344,22 +357,17 @@ impl<W: Write> BamOut<W> {
                 }
                 _ => WriteError::Io(e),
             })?;
-        let end = self.writer.get_ref().virtual_position();
+        let end = pointer(&mut self.writer)?;
         if let Some(indexer) = &mut self.indexer {
-            let r = &self.record;
-            let context = match (
-                r.reference_sequence_id(),
-                r.alignment_start(),
-                r.alignment_end(),
-            ) {
-                (Some(id), Some(start), Some(end)) => {
-                    Some((id, start, end, !r.flags().is_unmapped()))
-                }
-                _ => None,
-            };
-            let chunk =
-                noodles::csi::binning_index::index::reference_sequence::bin::Chunk::new(start, end);
-            if indexer.add_record(context, chunk).is_err() {
+            let chunk = htsjdk_bam::index::Chunk { start, end };
+            let indexed = indexer.process(
+                record.reference_index,
+                record.alignment_start,
+                record.alignment_end(),
+                record.read_unmapped(),
+                chunk,
+            );
+            if indexed.is_err() {
                 // `BAMFileWriter.writeAlignment`: the record stays written, the index is dropped
                 // and the error rethrown, so no index is written at all.
                 self.indexer = None;
@@ -374,28 +382,19 @@ impl<W: Write> BamOut<W> {
     }
 
     pub fn finish(self) -> std::io::Result<W> {
-        self.writer.into_inner().finish()
+        self.writer.into_inner().into_inner()
     }
 
     /// The file and its `.bai`; an empty `.bai` after [`WriteError::Index`], as htsjdk leaves.
     pub fn finish_with_index(self) -> std::io::Result<(W, Vec<u8>)> {
-        let references = self.names.len();
-        let indexer = self.indexer;
-        let dropped = self.index_dropped;
-        let bam = self.writer.into_inner().finish()?;
-        if dropped {
-            return Ok((bam, Vec::new()));
+        let mut bgzf = self.writer.into_inner();
+        if self.index_dropped {
+            return Ok((bgzf.into_inner()?, Vec::new()));
         }
-        let index = match indexer
-            .expect("with_index was not called")
-            .build(references)
-        {
-            noodles::bam::index::Index::Bai(index) => index,
-            noodles::bam::index::Index::Csi(_) => unreachable!("the builder's default is BAI"),
-        };
-        let mut bai = noodles::bam::bai::io::Writer::new(Vec::new());
-        bai.write_index(&index)?;
-        Ok((bam, bai.into_inner()))
+        let indexer = self.indexer.expect("with_index was not called");
+        bgzf.finish()?;
+        let index = indexer.finish_resolving(|pointer| bgzf.resolve_file_pointer(pointer));
+        Ok((bgzf.into_inner()?, index))
     }
 }
 
