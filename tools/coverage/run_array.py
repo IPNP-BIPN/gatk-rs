@@ -402,7 +402,9 @@ def run_oracle(tool, row_args, workdir, positional=(), tagged=(), lists=()):
     return (
         result.returncode,
         with_stdout(read_output(out_dir, row_args), result.stdout + stderr_answer(tool, result.stderr)),
-        first_error(result.stderr or result.stdout),
+        # Read only for a refusal, which is all `outcome` compares it for: noting the masks of an
+        # accepted row's log would report a rewrite of a line nothing compares.
+        first_error(result.stderr or result.stdout) if result.returncode else "",
     )
 
 
@@ -1230,7 +1232,9 @@ def run_port(binary, tool, row_args, workdir, positional=(), tagged=(), lists=()
     return (
         result.returncode,
         with_stdout(read_output(out_dir, row_args), result.stdout + stderr_answer(tool, result.stderr)),
-        first_error(result.stderr or result.stdout),
+        # Read only for a refusal, which is all `outcome` compares it for: noting the masks of an
+        # accepted row's log would report a rewrite of a line nothing compares.
+        first_error(result.stderr or result.stdout) if result.returncode else "",
     )
 
 
