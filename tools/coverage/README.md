@@ -242,8 +242,8 @@ runners and masks):
 ```sh
 pip install tree-sitter==0.26.1 tree-sitter-java==0.23.5     # extract only
 python3 tools/coverage/test_resources.py extract --gatk ../gatk-4.7.0.0 \
-  --constants ../htsjdk-5.0.0/src/main/java
-python3 tools/coverage/test_resources.py run --gatk ../gatk-4.7.0.0 --port target/release/gatk --tool CountReads
+  --constants ../htsjdk-5.0.0/src/main/java --constants ../picard-3.5.0/src/main/java
+python3 tools/coverage/test_resources.py run --gatk ../gatk-4.7.0.0 --port target/release/gatk-rs --tool CountReads
 python3 tools/coverage/test_resources.py merge test-resources-shard-*.json
 python3 tools/coverage/test_resources.py compare committed.json tools/coverage/test_resources/measured.json shard-*.json
 python3 tools/coverage/test_resources.py check     # no oracle: the committed counts are the sources'

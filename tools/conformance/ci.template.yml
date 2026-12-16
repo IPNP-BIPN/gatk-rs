@@ -851,7 +851,7 @@ jobs:
 
       - name: Replay the shard's invocations against both sides
         run: |
-          python3 tools/coverage/test_resources.py run --gatk gatk-src --port target/release/gatk \
+          python3 tools/coverage/test_resources.py run --gatk gatk-src --port target/release/gatk-rs \
             --shard ${{ matrix.shard }}/8 --jobs 2 --out test-resources-shard-${{ matrix.shard }}.json
 
       - name: Publish the shard

@@ -43,6 +43,8 @@ MANIFEST = HERE.parent / "conformance" / "manifest.json"
 
 # Where the reference's checkout is mounted on both sides; GATK's tests run with it as `user.dir`.
 ROOT = "/work/fixtures"
+CHECKOUT = Path(".")  # the checkout `extract` reads, for the archives a test unpacks
+TARBALLS = {}  # archive: the fasta it holds
 OUT = "/work/out"
 # TestNG groups whose tests read from a bucket or need credentials, which neither side has.
 CLOUD_GROUPS = {"cloud", "bucket", "gcs", "spark_cloud", "cloud_requester_pays"}
@@ -131,6 +133,17 @@ class MethodRef:
 class StringBuilder:
     def __init__(self, text=""):
         self.text = text
+
+
+class LazyValue:
+    """htsjdk's `Lazy`: the supplier runs at the first `get`."""
+
+    def __init__(self, supplier):
+        self.supplier, self.value, self.done = supplier, None, False
+
+
+class MapBuilder(dict):
+    """`ImmutableMap.builder()`: `put` chains, `build` is the map."""
 
 
 class Entry:
@@ -439,7 +452,7 @@ class Run:
 
     def __init__(self, test, sources):
         self.test, self.sources = test, sources
-        self.counter, self.touch, self.mkdir, self.invocations = 0, [], [], []
+        self.counter, self.touch, self.mkdir, self.invocations, self.copy = 0, [], [], [], []
         self.steps = 0
         self.instance = {}
         # The methods being evaluated: an overload of the same arity (`f(String)` calling
@@ -641,24 +654,24 @@ class Interpreter:
                 value = declarator.child_by_field_name("value")
                 try:
                     self.bind(env, name, None if value is None else self.eval(value, env))
-                except Unresolved as error:
-                    self.bind(env, name, Poison(str(error)))
+                except EVALUATION_ERRORS as error:
+                    self.bind(env, name, Poison(str(error) or type(error).__name__))
                     if value is not None and any(
                         c.type == "method_invocation" and c.child_by_field_name("name").text.decode() in RUNNERS
                         for c in walk(value)
                     ):
-                        raise
+                        raise Unresolved(str(error) or type(error).__name__)
             return
         if kind == "expression_statement":
             try:
                 self.eval(kids(node)[0], env)
-            except Unresolved as error:
-                self.poison(node, env, str(error))
+            except EVALUATION_ERRORS as error:
+                self.poison(node, env, str(error) or type(error).__name__)
             return
         if kind == "if_statement":
             try:
                 condition = truthy(self.eval(node.child_by_field_name("condition"), env))
-            except Unresolved as error:
+            except EVALUATION_ERRORS as error:
                 return self.poison(node, env, f"branch on {error}")
             branch = node.child_by_field_name("consequence" if condition else "alternative")
             if branch is not None:
@@ -863,6 +876,10 @@ class Interpreter:
         if isinstance(owner, ClassRef):
             if (owner.name, name) in (("File", "separator"), ("File", "pathSeparator")):
                 return "/" if name == "separator" else ":"
+            if (owner.name, name) in (("Collections", "EMPTY_LIST"), ("Collections", "EMPTY_SET")):
+                return []
+            if owner.info is None and owner.name in ("StandardCopyOption", "LinkOption", "StandardOpenOption"):
+                return EnumValue(name)
             if owner.info is None:
                 raise Unresolved(f"constant {owner.name}.{name} is outside the sources")
             if (owner.info.name, name) in self.sources.nested:
@@ -903,6 +920,8 @@ class Interpreter:
         if name in ("HashMap", "LinkedHashMap", "TreeMap"):
             items = dict(args[0]) if args and isinstance(args[0], dict) else {}
             return dict(sorted(items.items(), key=lambda kv: jstr(kv[0]))) if name == "TreeMap" else items
+        if name == "Lazy":
+            return LazyValue(args[0])
         if name == "StringBuilder":
             return StringBuilder(jstr(args[0]) if args and isinstance(args[0], (str, StringBuilder)) else "")
         if name == "String":
@@ -942,7 +961,7 @@ class Interpreter:
         try:
             target = self.eval(target_node, env)
         except Unresolved:
-            if target_node.type in ("identifier", "field_access", "scoped_identifier") and target_node.text.decode()[:1].isupper():
+            if target_node.type in ("identifier", "field_access", "scoped_identifier") and target_node.text.decode().split(".")[-1][:1].isupper():
                 target = ClassRef(target_node.text.decode().split(".")[-1], self.sources.classes.get(target_node.text.decode().split(".")[-1]))
             else:
                 self.lambdas(arg_nodes, env)
@@ -1015,7 +1034,7 @@ class Interpreter:
 
     def native(self, name, args):
         """The test framework's own helpers, unless the test class overrides them."""
-        if name not in ("getTestedClassName", "getTestedToolName", "getClass"):
+        if name not in ("getTestedClassName", "getTestedToolName", "getClass", "extractFastaTarGzToTemp"):
             value = self.overridden(name, args)
             if value is not NOT_NATIVE:
                 return value
@@ -1023,6 +1042,17 @@ class Interpreter:
             return self.run.temp(args[0] if args else "default", gatk_extension(args[1]) if len(args) > 1 else ".tmp")
         if name == "createTempDir":
             return self.run.temp(args[0] if args else "tmp", "", directory=True)
+        if name == "extractFastaTarGzToTemp":
+            # Funcotator's tests untar a reference before the run; the replay does the same.
+            archive, destination = jstr(args[0]), jstr(args[1])
+            import tarfile
+            archive = RELATIVE_RESOURCE.sub(lambda m: f"{ROOT}/src/{m.group(1)}/resources/", archive)
+            if archive not in TARBALLS:
+                with tarfile.open(CHECKOUT / archive.removeprefix(f"{ROOT}/")) as members:
+                    TARBALLS[archive] = [m.name for m in members if m.name.endswith(".fasta")][-1]
+            fasta = TARBALLS[archive]
+            self.run.copy.append((archive, destination, "untar"))
+            return f"{destination}/{fasta}"
         if name in ("getSafeNonExistentFile", "getSafeNonExistentPath", "getSafeNonExistentGATKPath"):
             directory = self.run.temp("nonExistentFileHolder", "", directory=True)
             return f"{directory}/{jstr(args[0])}"
@@ -1064,6 +1094,7 @@ class Interpreter:
         self.run.invocations.append({
             "tool": tool, "args": tokens,
             "touch": list(self.run.touch), "mkdir": list(self.run.mkdir),
+            **({"copy": [list(c) for c in self.run.copy]} if self.run.copy else {}),
         })
 
     def member(self, target, name, args, arg_nodes, env):
@@ -1134,6 +1165,15 @@ class Interpreter:
             return None
         if isinstance(target, list):
             return list_method(target, name, args)
+        if isinstance(target, LazyValue) and name == "get":
+            if not target.done:
+                target.value, target.done = self.run_lambda(target.supplier, []), True
+            return target.value
+        if isinstance(target, MapBuilder) and name in ("put", "build", "putAll"):
+            if name != "build":
+                target.update(args[0] if name == "putAll" else {args[0]: args[1]})
+                return target
+            return dict(target)
         if isinstance(target, dict) and name in ("replaceAll", "forEach") and isinstance(args[0], Lambda):
             for key, value in list(target.items()):
                 result = self.run_lambda(args[0], [key, value])
@@ -1142,8 +1182,8 @@ class Interpreter:
             return None
         if isinstance(target, dict):
             return map_method(target, name, args)
-        if isinstance(target, Entry) and name in ("getKey", "getValue"):
-            return target.key if name == "getKey" else target.value
+        if isinstance(target, Entry) and name in ("getKey", "getValue", "getLeft", "getRight", "getName"):
+            return target.key if name in ("getKey", "getLeft", "getName") else target.value
         if isinstance(target, (int, float)) and name in ("toString", "intValue", "doubleValue", "longValue"):
             return jstr(target) if name == "toString" else target
         raise Unresolved(f"method {name} of a {type(target).__name__}")
@@ -1192,6 +1232,24 @@ class Interpreter:
             return path
         if cls == "IOUtils" and name in ("createTempFile", "createTempPath"):
             return self.run.temp(args[0], gatk_extension(args[1]))
+        if (cls, name) in (("Files", "createDirectories"), ("Files", "createDirectory")):
+            self.run.mkdir.append(jstr(args[0]))
+            return args[0]
+        if (cls, name) in (("Files", "copy"), ("FileUtils", "copyFile"), ("FileUtils", "copyDirectory"), ("IOUtils", "copyFile")):
+            # A test that copies an input beside its output before running the tool.
+            source, target = (jstr(a) for a in args[:2])
+            if not source.startswith((ROOT, "src/")) or not target.startswith(OUT):
+                raise Unresolved(f"{cls}.{name} outside the checkout or the output directory")
+            self.run.copy.append((RELATIVE_RESOURCE.sub(lambda m: f"{ROOT}/src/{m.group(1)}/resources/", source), target))
+            return args[1]
+        if (cls, name) in (("Pair", "of"), ("ImmutablePair", "of"), ("Tuple2", "apply")):
+            return Entry(args[0], args[1])
+        if cls == "Collectors":
+            return None  # `.collect(Collectors.toList())`: a stream here is already a list
+        if name == "getPackage" and target.info is not None:
+            return Entry(target.info.package, None)
+        if (cls, name) == ("ImmutableMap", "builder"):
+            return MapBuilder()
         if cls in ("IOUtils", "Files") and name in ("createTempDir", "createTempDirectory"):
             return self.run.temp(args[0] if args else "tmp", "", directory=True)
         if cls == "File" and name in ("createTempFile",):
@@ -1234,6 +1292,9 @@ class Interpreter:
 
 
 NOT_NATIVE = object()
+# What evaluating a statement can raise short of a thrown exception: the statement is then poisoned,
+# and the test unextracted only when the statement runs the tool.
+EVALUATION_ERRORS = (Unresolved, ArithmeticError, LookupError, TypeError, ValueError, AttributeError)
 FRAMEWORK = {"BaseTest", "GATKBaseTest", "CommandLineProgramTest", "CommandLineProgramTester"}
 RUNNERS = {"runCommandLine", "runCommandLineWithoutVerbosity", "instanceMain", "runToolInNewJVM", "executeTest"}
 LAZY = set()
@@ -1501,7 +1562,8 @@ def extract_class(sources, info, relative):
 
 
 def extract(options):
-    gatk = Path(options.gatk).resolve()
+    global CHECKOUT
+    gatk = CHECKOUT = Path(options.gatk).resolve()
     roots = [gatk / "src" / "main" / "java", gatk / "src" / "test" / "java", gatk / "src" / "testUtils" / "java"]
     sources = Sources([r for r in roots if r.is_dir()] + [Path(c) for c in options.constants])
     invocations, unextracted = [], []
@@ -1551,6 +1613,8 @@ def exclusions():
 
 def setup_command(invocation):
     words = [f"mkdir -p {d}" for d in invocation["mkdir"]] + [f"touch {f}" for f in invocation["touch"]]
+    words += [f"tar xzf {step[0]} -C {step[1]}" if step[2:] == ["untar"] else f"cp -r {step[0]} {step[1]}"
+              for step in invocation.get("copy", [])]
     return "".join(f"{w} && " for w in words)
 
 
