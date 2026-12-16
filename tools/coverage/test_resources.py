@@ -157,6 +157,11 @@ class LazyValue:
         self.supplier, self.value, self.done = supplier, None, False
 
 
+class Optional:
+    def __init__(self, value=None, present=False):
+        self.value, self.present = value, present
+
+
 class MapBuilder(dict):
     """`ImmutableMap.builder()`: `put` chains, `build` is the map."""
 
@@ -428,7 +433,7 @@ class Sources:
 
         def walk(node, outer):
             for child in kids(node):
-                if child.type in ("class_declaration", "enum_declaration", "interface_declaration"):
+                if child.type in ("class_declaration", "enum_declaration", "interface_declaration", "record_declaration"):
                     info = ClassInfo(child, package, path, outer, static_imports)
                     info.imports = imports
                     qualified = f"{outer.qualified}.{info.name}" if outer is not None else f"{package}.{info.name}"
@@ -652,6 +657,9 @@ class Interpreter:
                 target = child.child_by_field_name("left")
             elif child.type == "method_invocation":
                 target = child.child_by_field_name("object")
+                # A call may change the local it is made on; a field (a constant, mostly) stays.
+                if target is not None and not any(target.text.decode() in scope for scope in env["scopes"]):
+                    target = None
             elif child.type == "variable_declarator":
                 target = child.child_by_field_name("name")
             if target is not None and target.type == "identifier":
@@ -971,6 +979,12 @@ class Interpreter:
 
     def instantiate(self, info, args):
         obj = Obj(info)
+        components = info.node.child_by_field_name("parameters") if info.node.type == "record_declaration" else None
+        if components is not None and not info.constructors:
+            # A record: its canonical constructor stores each component.
+            names = [c.child_by_field_name("name").text.decode() for c in kids(components) if c.type == "formal_parameter"]
+            obj.fields.update({(info.name, n): v for n, v in zip(names, args)})
+            return obj
         inner = Interpreter(ObjRun(self.run, obj.fields), info)
         for constructor in info.constructors:
             if len([p for p in kids(constructor.child_by_field_name("parameters")) if p.type == "formal_parameter"]) == len(args):
@@ -1145,6 +1159,8 @@ class Interpreter:
                 tokens = [jstr(a) for a in (args[0].tokens if isinstance(args[0], Builder) else args[0])]
                 self.record(target.info.name, tokens)
                 return None
+            if not args and (target.info.name, name) in target.fields and name not in target.info.methods:
+                return target.fields[(target.info.name, name)]
             return Interpreter(ObjRun(self.run, target.fields), target.info).dispatch(name, args)
         if isinstance(target, Builder):
             return builder_method(target, name, args)
@@ -1220,6 +1236,19 @@ class Interpreter:
             return None
         if isinstance(target, list):
             return list_method(target, name, args)
+        if isinstance(target, Optional):
+            if name in ("isPresent", "isEmpty"):
+                return target.present == (name == "isPresent")
+            if name in ("get", "orElseThrow"):
+                if not target.present:
+                    raise Thrown("NoSuchElementException")
+                return target.value
+            if name == "orElse":
+                return target.value if target.present else args[0]
+            if name == "ifPresent":
+                return self.run_lambda(args[0], [target.value]) if target.present else None
+            if name == "map":
+                return Optional(self.run_lambda(args[0], [target.value]), True) if target.present else target
         if isinstance(target, LazyValue) and name == "get":
             if not target.done:
                 target.value, target.done = self.run_lambda(target.supplier, []), True
@@ -1303,6 +1332,8 @@ class Interpreter:
             return Joining(jstr(args[0]) if args else "")
         if cls == "Collectors":
             return None  # `.collect(Collectors.toList())`: a stream here is already a list
+        if cls == "Optional" and name in ("of", "ofNullable", "empty"):
+            return Optional(args[0] if args else None, bool(args) and args[0] is not None)
         if (cls, name) == ("Main", "instanceMain"):
             tokens = [jstr(a) for a in (args[0].tokens if isinstance(args[0], Builder) else args[0])]
             self.record(tokens[0], tokens[1:])
