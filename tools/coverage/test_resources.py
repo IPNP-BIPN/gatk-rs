@@ -82,6 +82,12 @@ class EnumValue:
     def __init__(self, name):
         self.name = name
 
+    def __eq__(self, other):
+        return isinstance(other, EnumValue) and other.name == self.name
+
+    def __hash__(self):
+        return hash(self.name)
+
 
 class Builder:
     """`ArgumentsBuilder`: a list of command-line tokens."""
@@ -113,6 +119,37 @@ class Spec:
 class Lambda:
     def __init__(self, node, env, this):
         self.node, self.env, self.this = node, env, this
+
+
+class StringBuilder:
+    def __init__(self, text=""):
+        self.text = text
+
+
+class Entry:
+    def __init__(self, key, value):
+        self.key, self.value = key, value
+
+
+class Obj:
+    """An instance of a class the sources hold: a test's case holder, or a tool it runs."""
+
+    def __init__(self, info):
+        self.info, self.fields = info, {}
+
+
+class ObjRun:
+    """The run, with an object's own fields in place of the test class's."""
+
+    def __init__(self, run, fields):
+        object.__setattr__(self, "_run", run)
+        object.__setattr__(self, "instance", fields)
+
+    def __getattr__(self, name):
+        return getattr(self._run, name)
+
+    def __setattr__(self, name, value):
+        setattr(self._run, name, value)
 
 
 def jdouble(value):
@@ -153,6 +190,10 @@ def jstr(value):
         return "[" + ", ".join(jstr(v) for v in value) + "]"
     if isinstance(value, Builder):
         return " ".join(value.tokens)
+    if isinstance(value, StringBuilder):
+        return value.text
+    if isinstance(value, dict):
+        return "{" + ", ".join(f"{jstr(k)}={jstr(v)}" for k, v in value.items()) + "}"
     raise Unresolved(f"no string form for {type(value).__name__}")
 
 
@@ -267,20 +308,25 @@ class ClassInfo:
             if type_node.type == "generic_type":
                 type_node = kids(type_node)[0]
             self.superclass = type_node.text.decode().split(".")[-1]
-        self.fields, self.methods, self.enum_constants = {}, {}, []
+        self.fields, self.methods, self.enum_constants, self.static_blocks = {}, {}, [], []
+        self.constructors = []
         self.annotations = annotations(node)
         self.abstract = has_modifier(node, "abstract")
         body = node.child_by_field_name("body")
+        members = []
         for child in kids(body) if body is not None else ():
+            # An enum's fields, methods and `static {}` sit in its body declarations.
+            members += kids(child) if child.type == "enum_body_declarations" else [child]
+        for child in members:
             if child.type == "field_declaration":
                 for declarator in child.children_by_field_name("declarator"):
                     self.fields[declarator.child_by_field_name("name").text.decode()] = (child, declarator)
             elif child.type == "method_declaration":
                 self.methods.setdefault(child.child_by_field_name("name").text.decode(), []).append(child)
-            elif child.type == "enum_body_declarations":
-                for inner in kids(child):
-                    if inner.type == "method_declaration":
-                        self.methods.setdefault(inner.child_by_field_name("name").text.decode(), []).append(inner)
+            elif child.type == "constructor_declaration":
+                self.constructors.append(child)
+            elif child.type == "static_initializer":
+                self.static_blocks += [c for c in kids(child) if c.type == "block"]
             elif child.type == "enum_constant":
                 self.enum_constants.append(child.child_by_field_name("name").text.decode())
 
@@ -324,7 +370,7 @@ class Sources:
         import tree_sitter_java
 
         self.parser = tree_sitter.Parser(tree_sitter.Language(tree_sitter_java.language()))
-        self.classes = {}
+        self.classes, self.nested = {}, {}
         for root in roots:
             for path in sorted(Path(root).rglob("*.java")):
                 self.load(path)
@@ -345,6 +391,8 @@ class Sources:
                 if child.type in ("class_declaration", "enum_declaration", "interface_declaration"):
                     info = ClassInfo(child, package, path, outer, static_imports)
                     self.classes.setdefault(info.name, info)
+                    if outer is not None:
+                        self.nested.setdefault((outer.name, info.name), info)
                     body = child.child_by_field_name("body")
                     if body is not None:
                         walk(body, info)
@@ -353,6 +401,16 @@ class Sources:
                                 walk(inner, info)
 
         walk(tree.root_node, None)
+
+    def resolve(self, name, info):
+        """A class by its simple name as `info` sees it: its own nested classes and its outers'
+        first, since two test classes may each nest a `TestCase`."""
+        while info is not None:
+            for owner in self.chain(info):
+                if (owner.name, name) in self.nested:
+                    return self.nested[(owner.name, name)]
+            info = info.outer
+        return self.classes.get(name)
 
     def chain(self, info):
         """The class and its superclasses that the sources hold, nearest first."""
@@ -440,6 +498,16 @@ class Interpreter:
                 declaration, declarator = owner.fields[name]
                 value_node = declarator.child_by_field_name("value")
                 if value_node is None:
+                    # A `static {}` block assigns it, as the class's first use runs it in Java.
+                    if owner.static_blocks and (owner.name, "<clinit>") not in self.run.instance:
+                        self.run.instance[(owner.name, "<clinit>")] = True
+                        for block in owner.static_blocks:
+                            try:
+                                Interpreter(self.run, owner).statement(block, {"scopes": []})
+                            except (Unresolved, Return, Thrown, ArithmeticError, LookupError, TypeError, ValueError, AttributeError):
+                                pass
+                        if key in self.run.instance:
+                            return self.run.instance[key]
                     raise Unresolved(f"field {owner.name}.{name} has no initializer")
                 try:
                     value = Interpreter(self.run, owner).eval(value_node, {"scopes": []})
@@ -547,8 +615,16 @@ class Interpreter:
         if kind in ("line_comment", "block_comment", "empty_statement", "assert_statement",
                     "local_class_declaration", "class_declaration", "labeled_statement_"):
             return
-        if kind == "block":
+        if kind in ("block", "constructor_body"):
             return self.block(node, env)
+        if kind == "explicit_constructor_invocation":
+            # `super(...)` builds what no test reads; `this(...)` is the other constructor.
+            if kids(node)[0].type == "this":
+                args = self.arguments(node, env)
+                for constructor in self.this.constructors:
+                    if constructor not in self.run.stack and len([p for p in kids(constructor.child_by_field_name("parameters")) if p.type == "formal_parameter"]) == len(args):
+                        return self.call(constructor, args, self.this)
+            return None
         if kind == "local_variable_declaration":
             for declarator in node.children_by_field_name("declarator"):
                 name = declarator.child_by_field_name("name").text.decode()
@@ -698,7 +774,8 @@ class Interpreter:
             if left.type == "identifier":
                 self.assign(env, left.text.decode(), value)
             elif left.type == "field_access" and left.child_by_field_name("object").type == "this":
-                self.assign(env, left.child_by_field_name("field").text.decode(), value)
+                # `this.x = x`: the field, not the parameter that shadows it.
+                self.assign({"scopes": []}, left.child_by_field_name("field").text.decode(), value)
             elif left.type == "array_access":
                 self.eval(left.child_by_field_name("array"), env)[int(self.eval(left.child_by_field_name("index"), env))] = value
             else:
@@ -775,6 +852,8 @@ class Interpreter:
             return self.field(owner.info, name)
         if name == "length" and isinstance(owner, (list, str)):
             return len(owner)
+        if isinstance(owner, Obj):
+            return Interpreter(ObjRun(self.run, owner.fields), owner.info).field(owner.info, name)
         raise Unresolved(f"field {name} of a {type(owner).__name__}")
 
     def arguments(self, node, env):
@@ -803,7 +882,12 @@ class Interpreter:
         if name in ("ArrayList", "LinkedList", "HashSet", "LinkedHashSet", "TreeSet"):
             items = list(args[0]) if args and isinstance(args[0], (list, tuple)) else []
             return sorted(items) if name == "TreeSet" else items
-        if name in ("String", "StringBuilder"):
+        if name in ("HashMap", "LinkedHashMap", "TreeMap"):
+            items = dict(args[0]) if args and isinstance(args[0], dict) else {}
+            return dict(sorted(items.items(), key=lambda kv: jstr(kv[0]))) if name == "TreeMap" else items
+        if name == "StringBuilder":
+            return StringBuilder(jstr(args[0]) if args and isinstance(args[0], (str, StringBuilder)) else "")
+        if name == "String":
             return jstr(args[0]) if args else ""
         if name == "SimpleInterval":
             if len(args) == 1:
@@ -813,7 +897,22 @@ class Interpreter:
             return ClassRef("Main")
         if name in self.sources.classes and name.endswith("IntegrationTest"):
             return ClassRef("this", self.sources.classes[name])
+        info = self.sources.resolve(name, self.this)
+        if info is not None and kids(node)[-1].type != "class_body":
+            return self.instantiate(info, args)
         raise Unresolved(f"new {name}")
+
+    def instantiate(self, info, args):
+        obj = Obj(info)
+        inner = Interpreter(ObjRun(self.run, obj.fields), info)
+        for constructor in info.constructors:
+            if len([p for p in kids(constructor.child_by_field_name("parameters")) if p.type == "formal_parameter"]) == len(args):
+                inner.call(constructor, args, info)
+                break
+        else:
+            if args:
+                raise Unresolved(f"new {info.name}/{len(args)}")
+        return obj
 
     def invoke(self, node, env):
         name = node.child_by_field_name("name").text.decode()
@@ -864,7 +963,11 @@ class Interpreter:
 
     def own_method(self, name, arg_nodes, env, super_call=False, interpreter=None):
         caller = interpreter or self
-        args = [caller.eval(child, env) for child in arg_nodes]
+        return self.dispatch(name, [caller.eval(child, env) for child in arg_nodes], super_call)
+
+    def dispatch(self, name, args, super_call=False):
+        if name == "values" and not args and self.this.enum_constants:
+            return [EnumValue(c) for c in self.this.enum_constants]
         if name in RUNNERS and name != "executeTest":
             return self.runner(name, args)
         native = self.native(name, args)
@@ -940,6 +1043,12 @@ class Interpreter:
     def member(self, target, name, args, arg_nodes, env):
         if isinstance(target, Poison):
             raise Unresolved(target.reason)
+        if isinstance(target, Obj):
+            if name == "instanceMain":
+                tokens = [jstr(a) for a in (args[0].tokens if isinstance(args[0], Builder) else args[0])]
+                self.record(target.info.name, tokens)
+                return None
+            return Interpreter(ObjRun(self.run, target.fields), target.info).dispatch(name, args)
         if isinstance(target, Builder):
             return builder_method(target, name, args)
         if isinstance(target, Spec):
@@ -964,7 +1073,20 @@ class Interpreter:
         if isinstance(target, EnumValue):
             if name in ("name", "toString"):
                 return target.name
+            if name == "equals":
+                return target == args[0]
             raise Unresolved(f"enum method {name}")
+        if isinstance(target, StringBuilder):
+            if name == "append":
+                target.text += jstr(args[0])
+                return target
+            if name == "insert":
+                target.text = target.text[:int(args[0])] + jstr(args[1]) + target.text[int(args[0]):]
+                return target
+            if name == "setLength":
+                target.text = target.text[:int(args[0])]
+                return None
+            return string_method(target.text, name, args)
         if isinstance(target, str):
             return string_method(target, name, args)
         if isinstance(target, list) and name == "forEach" and isinstance(args[0], Lambda):
@@ -973,6 +1095,10 @@ class Interpreter:
             return None
         if isinstance(target, list):
             return list_method(target, name, args)
+        if isinstance(target, dict):
+            return map_method(target, name, args)
+        if isinstance(target, Entry) and name in ("getKey", "getValue"):
+            return target.key if name == "getKey" else target.value
         if isinstance(target, (int, float)) and name in ("toString", "intValue", "doubleValue", "longValue"):
             return jstr(target) if name == "toString" else target
         raise Unresolved(f"method {name} of a {type(target).__name__}")
@@ -1002,6 +1128,18 @@ class Interpreter:
             return list(args[0]) if len(args) == 1 and isinstance(args[0], list) and cls in ("Arrays", "Lists", "Stream") else list(args)
         if (cls, name) in (("Collections", "emptyList"), ("Collections", "emptySet")):
             return []
+        if cls == "Collections" and name.startswith("unmodifiable"):
+            return args[0]
+        if (cls, name) in (("ImmutableMap", "of"), ("Map", "of"), ("Collections", "singletonMap")):
+            return dict(zip(args[::2], args[1::2]))
+        if (cls, name) in (("Collections", "emptyMap"), ("ImmutableMap", "of")):
+            return {}
+        if (cls, name) == ("ListUtils", "union"):
+            return list(args[0]) + list(args[1])
+        if (cls, name) == ("IntStream", "range"):
+            return list(range(int(args[0]), int(args[1])))
+        if (cls, name) == ("IntStream", "rangeClosed"):
+            return list(range(int(args[0]), int(args[1]) + 1))
         if (cls, name) in (("Paths", "get"), ("Path", "of"), ("IOUtils", "getPath")):
             path = normalized(jstr(args[0]))
             for part in args[1:]:
@@ -1143,6 +1281,32 @@ def string_method(text, name, args):
     raise Unresolved(f"String.{name}")
 
 
+def map_method(items, name, args):
+    """`Map`, whose iteration order here is the insertion order of a `LinkedHashMap`."""
+    if name == "put":
+        previous = items.get(args[0])
+        items[args[0]] = args[1]
+        return previous
+    if name in ("get", "getOrDefault"):
+        return items.get(args[0], args[1] if len(args) > 1 else None)
+    if name == "containsKey":
+        return args[0] in items
+    if name == "keySet":
+        return list(items)
+    if name == "values":
+        return list(items.values())
+    if name == "entrySet":
+        return [Entry(k, v) for k, v in items.items()]
+    if name == "size":
+        return len(items)
+    if name == "isEmpty":
+        return not items
+    if name == "putAll":
+        items.update(args[0])
+        return None
+    raise Unresolved(f"Map.{name}")
+
+
 def list_method(items, name, args):
     if name in ("add", "addAll") and len(args) == 1:
         if name == "addAll":
@@ -1250,7 +1414,14 @@ def extract_class(sources, info, relative):
         base = f"{info.name}#{name}"
         merged = {**class_test, **values}
         groups = set(element_strings(merged.get("groups")))
-        if merged.get("enabled") is not None and merged["enabled"].type == "false":
+        enabled = merged.get("enabled")
+        if enabled is not None and enabled.type != "true" and enabled.type != "false":
+            # `enabled = SOME_CONSTANT`, a switch the class sets for itself.
+            try:
+                enabled = Interpreter(Run(base, sources), info).eval(enabled, {"scopes": []})
+            except (Unresolved, Thrown, ArithmeticError, LookupError, TypeError, ValueError, AttributeError):
+                pass
+        if enabled is False or getattr(enabled, "type", None) == "false":
             unextracted.append({"id": base, "reason": "disabled (enabled = false)"})
             continue
         if groups & CLOUD_GROUPS:
