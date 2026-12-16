@@ -115,8 +115,8 @@ class Builder:
 class Spec:
     """`IntegrationTestSpec`: an argument string whose `%s` are the outputs it creates."""
 
-    def __init__(self, args, outputs):
-        self.args, self.outputs, self.extension = args, outputs, ".tmp"
+    def __init__(self, args, outputs, fails=False):
+        self.args, self.outputs, self.extension, self.fails = args, outputs, ".tmp", fails
 
 
 class Lambda:
@@ -488,6 +488,8 @@ class Run:
     def __init__(self, test, sources):
         self.test, self.sources = test, sources
         self.counter, self.touch, self.mkdir, self.invocations, self.copy = 0, [], [], [], []
+        # Inside an `assertThrows` lambda: what runs there is expected to fail.
+        self.throwing = 0
         self.steps = 0
         self.instance = {}
         # The methods being evaluated: an overload of the same arity (`f(String)` calling
@@ -951,7 +953,8 @@ class Interpreter:
             return builder
         if name == "IntegrationTestSpec":
             outputs = len(args[1]) if isinstance(args[1], list) else int(args[1])
-            return Spec(jstr(args[0]), outputs)
+            # `IntegrationTestSpec(args, n, SomeException.class)`: the run is expected to throw.
+            return Spec(jstr(args[0]), outputs, fails=len(args) > 2)
         if name in ("ArrayList", "LinkedList", "HashSet", "LinkedHashSet", "TreeSet"):
             items = list(args[0]) if args and isinstance(args[0], (list, tuple)) else []
             return sorted(items) if name == "TreeSet" else items
@@ -1072,7 +1075,7 @@ class Interpreter:
         if super_call:
             chain = chain[1:]
         for owner in chain + ([self.this.outer] if self.this.outer else []):
-            for method in owner.methods.get(name, []):
+            for method in sorted(owner.methods.get(name, []), key=lambda m: not fits(m, args)):
                 params = method.child_by_field_name("parameters")
                 count = len([p for p in kids(params) if p.type in ("formal_parameter", "spread_parameter")])
                 spread = any(p.type == "spread_parameter" for p in kids(params))
@@ -1143,12 +1146,13 @@ class Interpreter:
             return None
         raise Unresolved(f"runner {name}")
 
-    def record(self, tool, tokens):
+    def record(self, tool, tokens, fails=False):
         tokens = [RELATIVE_RESOURCE.sub(lambda m: f"{ROOT}/src/{m.group(1)}/resources/", jstr(t)) for t in tokens]
         self.run.invocations.append({
             "tool": tool, "args": tokens,
             "touch": list(self.run.touch), "mkdir": list(self.run.mkdir),
             **({"copy": [list(c) for c in self.run.copy]} if self.run.copy else {}),
+            **({"expect": "failure"} if fails or self.run.throwing else {}),
         })
 
     def member(self, target, name, args, arg_nodes, env):
@@ -1169,7 +1173,7 @@ class Interpreter:
                 tester = args[1] if len(args) > 1 else None
                 interpreter = Interpreter(self.run, tester.info) if isinstance(tester, ClassRef) and tester.info else self
                 outputs = [self.run.temp(f"walktest.tmp_param.{i}", gatk_extension(target.extension)) for i in range(target.outputs)]
-                interpreter.record_spec(target, outputs)
+                interpreter.record_spec(target, outputs, target.fails)
                 return None
             if name == "setOutputFileExtension":
                 target.extension = jstr(args[0])
@@ -1215,6 +1219,10 @@ class Interpreter:
             return string_method(target.text, name, args)
         if isinstance(target, str) and name == "createNewFile":
             self.run.touch.append(target)
+            return True
+        if isinstance(target, str) and name == "delete" and target in self.run.touch:
+            # `createTempFile(...).delete()`: a name for an output the tool must create itself.
+            self.run.touch.remove(target)
             return True
         if isinstance(target, str) and name == "exists" and target in self.run.touch + self.run.mkdir:
             return True
@@ -1272,9 +1280,9 @@ class Interpreter:
             return jstr(target) if name == "toString" else target
         raise Unresolved(f"method {name} of a {type(target).__name__}")
 
-    def record_spec(self, spec, outputs):
+    def record_spec(self, spec, outputs, fails=False):
         tokens = escape_expressions(jformat(spec.args, outputs))
-        self.record(self.tool_name(), inject_verbosity(tokens))
+        self.record(self.tool_name(), inject_verbosity(tokens), fails)
 
     def static(self, target, name, args):
         cls = target.name
@@ -1358,7 +1366,11 @@ class Interpreter:
         if cls == "Assert" or name in ("assertThrows", "expectThrows"):
             for arg in args:
                 if isinstance(arg, Lambda):
-                    self.run_lambda(arg)
+                    self.run.throwing += name in ("assertThrows", "expectThrows")
+                    try:
+                        self.run_lambda(arg)
+                    finally:
+                        self.run.throwing -= name in ("assertThrows", "expectThrows")
             return None
         if cls == "ArgumentsBuilder" and name == "create":
             return Builder()
@@ -1389,6 +1401,15 @@ class Interpreter:
 
 
 NOT_NATIVE = object()
+COLLECTION_TYPE = re.compile(r"^(final\s+)?(java\.util\.)?(List|Collection|Set|Iterable|ArrayList)\b")
+
+
+def fits(method, args):
+    """Whether each argument is a list exactly where the overload takes a collection: the one
+    thing an untyped evaluation can tell `f(File)` and `f(List<File>)` apart by."""
+    params = [p for p in kids(method.child_by_field_name("parameters")) if p.type == "formal_parameter"]
+    return all(bool(COLLECTION_TYPE.match(p.child_by_field_name("type").text.decode())) == isinstance(a, list)
+               for p, a in zip(params, args))
 # What evaluating a statement can raise short of a thrown exception: the statement is then poisoned,
 # and the test unextracted only when the statement runs the tool.
 EVALUATION_ERRORS = (Unresolved, ArithmeticError, LookupError, TypeError, ValueError, AttributeError)
@@ -1642,6 +1663,8 @@ def extract_class(sources, info, relative):
         for index, row in enumerate(rows):
             test_id = base if row is None else f"{base}[{index}]"
             run = Run(test_id, sources)
+            # The provider's temporary files and directories are made before the test runs.
+            run.touch, run.mkdir, run.counter = list(probe.touch), list(probe.mkdir), probe.counter
             interpreter = Interpreter(run, info)
             try:
                 for setup_owner, setup in setup_methods(sources, info):
@@ -1655,6 +1678,9 @@ def extract_class(sources, info, relative):
             except (Unresolved, RecursionError, ArithmeticError, LookupError, TypeError, ValueError, AttributeError) as error:
                 unextracted.append({"id": test_id, "reason": str(error) or type(error).__name__})
                 continue
+            if "expectedExceptions" in merged and run.invocations:
+                # The annotation says the test throws, which is its last command's doing.
+                run.invocations[-1]["expect"] = "failure"
             for k, invocation in enumerate(run.invocations):
                 invocation_id = test_id if len(run.invocations) == 1 else f"{test_id}.{k}"
                 invocations.append({"id": invocation_id, "source": relative, **invocation})
@@ -1726,15 +1752,47 @@ def setup_command(invocation):
     return "".join(f"{w} && " for w in words)
 
 
-def replay(invocation, port, gatk):
+OUTPUT_PATH = re.compile(rf"{OUT}/[^\s,:;]+")
+
+
+def earlier_steps(invocation, steps):
+    """The earlier commands of the same test whose outputs this one reads, in order.
+
+    A test that runs several tools (Mutect2, then FilterMutectCalls, then Concordance) feeds each
+    one the last one's output; replayed alone, a later step would read the empty file the
+    extraction touched in its place.
+    """
+    test, _, index = invocation["id"].rpartition(".")
+    if not index.isdigit() or not test:
+        return []
+    before = [s for s in steps.get(test, []) if int(s["id"].rpartition(".")[2]) < int(index)]
+    needed, wanted = [], set(OUTPUT_PATH.findall(" ".join(invocation["args"])))
+    for step in reversed(before):
+        if wanted & set(OUTPUT_PATH.findall(" ".join(step["args"]))):
+            needed.insert(0, step)
+            wanted |= set(OUTPUT_PATH.findall(" ".join(step["args"])))
+    return needed
+
+
+def chained(steps, program):
+    """Run the earlier steps first, each side with its own program, quietly and whatever they exit."""
+    return "".join(f"{program} {s['tool']} {' '.join(run_array.as_cli([], s['args']))} >/dev/null 2>&1; " for s in steps)
+
+
+def replay(invocation, port, gatk, steps=None):
     with tempfile.TemporaryDirectory(prefix="gatk-test-resources-", ignore_cleanup_errors=True) as tmp:
         workdir = Path(tmp)
         (workdir / "tmp").mkdir()
         try:
             setup = setup_command(invocation)
-            code, text, error = run_array.run_oracle(invocation["tool"], [], workdir, invocation["args"], setup=setup)
+            before = earlier_steps(invocation, steps or {})
+            oracle = f'java {run_array.JAVA_OPENS} -cp "$ORACLE_CP" org.broadinstitute.hellbender.Main'
+            code, text, error = run_array.run_oracle(invocation["tool"], [], workdir, invocation["args"],
+                                                     setup=setup + chained(before, oracle))
             reference = run_array.outcome(code, text, error)
-            port_code, port_text, port_error = run_array.run_port(port, invocation["tool"], [], workdir, invocation["args"], setup=setup)
+            ours_program = f"/work/port-binary/{Path(port).name}"
+            port_code, port_text, port_error = run_array.run_port(port, invocation["tool"], [], workdir, invocation["args"],
+                                                                  setup=setup + chained(before, ours_program))
             ours = run_array.outcome(port_code, port_text, port_error)
         finally:
             run_array.empty_output_in_container(workdir)
@@ -1759,7 +1817,8 @@ def chosen(options):
     data = json.loads(INVOCATIONS.read_text())
     ported, excluded = ported_tools(), exclusions()
     picked = [i for i in data["invocations"] if i["tool"] in ported and i["id"] not in excluded
-              and (not options.tool or i["tool"] in options.tool)]
+              and (not options.tool or i["tool"] in options.tool)
+              and (not getattr(options, "only", None) or i["id"] in Path(options.only).read_text().split())]
     index, count = (int(x) for x in options.shard.split("/"))
     return picked[index::count]
 
@@ -1772,7 +1831,12 @@ def run(options):
         run_array.build_port_with_r()
     results = []
     with concurrent.futures.ThreadPoolExecutor(options.jobs) as pool:
-        for result in pool.map(lambda i: replay(i, options.port, options.gatk), picked):
+        steps = {}
+        for invocation in json.loads(INVOCATIONS.read_text())["invocations"]:
+            test, _, index = invocation["id"].rpartition(".")
+            if index.isdigit() and test:
+                steps.setdefault(test, []).append(invocation)
+        for result in pool.map(lambda i: replay(i, options.port, options.gatk, steps), picked):
             print(f"{result['id']}: {'match' if result['matched'] else 'DIFFERS'} (reference exit {result['reference_exit']})", flush=True)
             results.append(result)
     Path(options.out).write_text(json.dumps({"shard": options.shard, "results": results}, indent=1) + "\n")
@@ -1926,6 +1990,10 @@ def self_check():
     data = {"invocations": [{"id": "AIntegrationTest#t", "tool": "A"}],
             "unextracted": [{"id": "AIntegrationTest#u"}, {"id": "BIntegrationTest#v"}, {"id": "WalkerIntegrationTest#w"}]}
     assert tool_of_class(data, {"A", "B"}) == {"AIntegrationTest": "A", "BIntegrationTest": "B"}
+    chain = [{"id": "T#t.0", "args": ["-O", f"{OUT}/a.vcf"]}, {"id": "T#t.1", "args": ["-O", f"{OUT}/x.vcf"]},
+             {"id": "T#t.2", "args": ["-V", f"{OUT}/a.vcf", "-O", f"{OUT}/b.vcf"]}]
+    assert earlier_steps({"id": "T#t.3", "args": ["-V", f"{OUT}/b.vcf"]}, {"T#t": chain}) == [chain[0], chain[2]]
+    assert earlier_steps({"id": "T#t[1]", "args": []}, {"T#t": chain}) == []
 
 
 def main(argv):
@@ -1942,6 +2010,7 @@ def main(argv):
     two.add_argument("--shard", default="0/1")
     two.add_argument("--jobs", type=int, default=2)
     two.add_argument("--tool", action="append")
+    two.add_argument("--only", help="a file of invocation ids, one per line: replay these alone")
     two.add_argument("--out", default="test-resources-shard.json")
     three = commands.add_parser("merge")
     three.add_argument("shards", nargs="+")
