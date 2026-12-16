@@ -7,7 +7,6 @@
 use gatk_engine::reads::{Chunk, ReadsDataSource, ReadsError};
 use htsjdk_bam::cigar::{Cigar, CigarElement, Op};
 use htsjdk_bam::header::{SamHeader, SequenceRecord};
-use htsjdk_bam::reader::BamReader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::writer::BamWriter;
 use htsjdk_bgzf::{vfp, BgzfReader, BgzfWriter};
@@ -47,7 +46,9 @@ fn stream() -> (Vec<u8>, Vec<Vec<u8>>) {
             .expect("write");
     }
     let inflated = htsjdk_bgzf::read::decompress_all(&writer.finish().expect("finish")).unwrap();
-    let start = BamReader::new(&inflated).unwrap().records_start();
+    let start = gatk_engine::bam_io::BamRecords::new(&inflated)
+        .unwrap()
+        .records_start();
     let mut records = Vec::new();
     let mut at = start;
     while at < inflated.len() {
@@ -84,14 +85,14 @@ fn names(
     records.map(|r| r.map(|r| r.read_name)).collect()
 }
 
-/// `BamReader` over the whole inflated stream, which is what the traversal answers to.
+/// `bam_io::BamRecords` over the whole inflated stream, which is what the traversal answers to.
 fn whole_stream(header: &[u8], records: &[Vec<u8>]) -> Vec<Result<String, ReadsError>> {
     let inflated: Vec<u8> = header
         .iter()
         .chain(records.iter().flatten())
         .copied()
         .collect();
-    BamReader::new(&inflated)
+    gatk_engine::bam_io::BamRecords::new(&inflated)
         .unwrap()
         .map(|r| {
             r.map(|r| r.read_name)
@@ -114,7 +115,10 @@ fn a_record_that_does_not_decode_is_refused_after_the_ones_before_it() {
     let damaged = 35_000;
     // A name longer than the record: the record's length still holds, its decoding fails.
     records[damaged][4 + 8] = 255;
-    let refusal = format!("{:?}", BamRecord::decode(&records[damaged]).unwrap_err());
+    let refusal = format!(
+        "{:?}",
+        gatk_engine::bam_io::decode_record(&records[damaged]).unwrap_err()
+    );
     let (path, pointers) = write(&dir, &header, &records);
     let source = ReadsDataSource::open_unindexed(&path).unwrap();
 

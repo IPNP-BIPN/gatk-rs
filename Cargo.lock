@@ -1169,6 +1169,7 @@ dependencies = [
  "htsjdk-vcf",
  "jmath",
  "metal",
+ "noodles",
  "noodles-bgzf",
 ]
 
