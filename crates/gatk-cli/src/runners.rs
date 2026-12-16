@@ -14401,23 +14401,43 @@ pub fn fix_misencoded_base_quality_reads(parser: &Parser) -> Outcome {
         version: crate::TOOLKIT_VERSION,
     };
     let (level, deflater) = output_compression(parser);
-    let outcome =
-        gatk_tools::fix_misencoded_base_quality_reads::fix_misencoded_base_quality_reads_with(
-            &source, &options, &filter, level, deflater,
-        )
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
-    let (bytes, bai) = match outcome {
-        Ok(written) => written,
-        Err(refusal) => {
-            return Err(Thrown {
-                failure: Failure::User,
-                exception: refusal.class(),
-                message: Some(refusal.message()),
-            })
+    let refused =
+        |refusal: gatk_tools::fix_misencoded_base_quality_reads::MisencodedError| Thrown {
+            failure: Failure::User,
+            exception: refusal.class(),
+            message: Some(refusal.message()),
+        };
+    if output.ends_with(".sam") || output.ends_with(".cram") {
+        // Text and CRAM are re-encoded from the finished BAM by `createSAMWriter`'s rules.
+        let outcome =
+            gatk_tools::fix_misencoded_base_quality_reads::fix_misencoded_base_quality_reads_with(
+                &source, &options, &filter, level, deflater,
+            )
+            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        let (bytes, bai) = outcome.map_err(refused)?;
+        return write_bam(parser, &output, &bytes, bai);
+    }
+    // `createSAMWriter` reads `--output-cram-version` for a BAM too, before the file exists.
+    reads_output::cram_minor_version(parser)?;
+    let written =
+        gatk_tools::fix_misencoded_base_quality_reads::fix_misencoded_base_quality_reads_to(
+            std::path::Path::new(&output),
+            &source,
+            &options,
+            &filter,
+            level,
+            deflater,
+        );
+    match written {
+        Ok(written) => write_bam_companions(parser, &output, written),
+        Err(gatk_tools::sam_output::RewriteError::Traversal(error)) => {
+            Err(Thrown::user(format!("{error:?}")))
         }
-    };
-
-    write_bam(parser, &output, &bytes, bai)
+        Err(gatk_tools::sam_output::RewriteError::Io(error)) => {
+            Err(Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))
+        }
+        Err(gatk_tools::sam_output::RewriteError::Refusal(refusal)) => Err(refused(refusal)),
+    }
 }
 
 /// `UnmarkDuplicates.apply`, which clears one flag bit and writes the read back.
@@ -14644,13 +14664,37 @@ pub fn add_flow_base_quality(parser: &Parser) -> Outcome {
         flow: flow_arguments(parser),
     };
     let (level, deflater) = output_compression(parser);
-    let run = gatk_tools::add_flow_base_quality::add_flow_base_quality_with(
-        &source, &options, &filter, &settings, level, deflater,
-    )
-    .map_err(reads_traversal_error)?;
-    match run {
-        Ok((bytes, bai)) => write_bam(parser, &output, &bytes, bai),
-        Err(refusal) => Err(flow_refusal(refusal)),
+    if output.ends_with(".sam") || output.ends_with(".cram") {
+        // Text and CRAM are re-encoded from the finished BAM by `createSAMWriter`'s rules.
+        let run = gatk_tools::add_flow_base_quality::add_flow_base_quality_with(
+            &source, &options, &filter, &settings, level, deflater,
+        )
+        .map_err(reads_traversal_error)?;
+        return match run {
+            Ok((bytes, bai)) => write_bam(parser, &output, &bytes, bai),
+            Err(refusal) => Err(flow_refusal(refusal)),
+        };
+    }
+    // `createSAMWriter` reads `--output-cram-version` for a BAM too, before the file exists.
+    reads_output::cram_minor_version(parser)?;
+    let written = gatk_tools::add_flow_base_quality::add_flow_base_quality_to(
+        std::path::Path::new(&output),
+        &source,
+        &options,
+        &filter,
+        &settings,
+        level,
+        deflater,
+    );
+    match written {
+        Ok(written) => write_bam_companions(parser, &output, written),
+        Err(gatk_tools::sam_output::RewriteError::Traversal(error)) => {
+            Err(reads_traversal_error(error))
+        }
+        Err(gatk_tools::sam_output::RewriteError::Io(error)) => {
+            Err(Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))
+        }
+        Err(gatk_tools::sam_output::RewriteError::Refusal(refusal)) => Err(flow_refusal(refusal)),
     }
 }
 
@@ -14694,13 +14738,37 @@ pub fn add_flow_snv_quality(parser: &Parser) -> Outcome {
         flow: flow_arguments(parser),
     };
     let (level, deflater) = output_compression(parser);
-    let run = gatk_tools::add_flow_snv_quality::add_flow_snv_quality_with(
-        &source, &options, &filter, &settings, level, deflater,
-    )
-    .map_err(reads_traversal_error)?;
-    match run {
-        Ok((bytes, bai)) => write_bam(parser, &output, &bytes, bai),
-        Err(refusal) => Err(flow_refusal(refusal)),
+    if output.ends_with(".sam") || output.ends_with(".cram") {
+        // Text and CRAM are re-encoded from the finished BAM by `createSAMWriter`'s rules.
+        let run = gatk_tools::add_flow_snv_quality::add_flow_snv_quality_with(
+            &source, &options, &filter, &settings, level, deflater,
+        )
+        .map_err(reads_traversal_error)?;
+        return match run {
+            Ok((bytes, bai)) => write_bam(parser, &output, &bytes, bai),
+            Err(refusal) => Err(flow_refusal(refusal)),
+        };
+    }
+    // `createSAMWriter` reads `--output-cram-version` for a BAM too, before the file exists.
+    reads_output::cram_minor_version(parser)?;
+    let written = gatk_tools::add_flow_snv_quality::add_flow_snv_quality_to(
+        std::path::Path::new(&output),
+        &source,
+        &options,
+        &filter,
+        &settings,
+        level,
+        deflater,
+    );
+    match written {
+        Ok(written) => write_bam_companions(parser, &output, written),
+        Err(gatk_tools::sam_output::RewriteError::Traversal(error)) => {
+            Err(reads_traversal_error(error))
+        }
+        Err(gatk_tools::sam_output::RewriteError::Io(error)) => {
+            Err(Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))
+        }
+        Err(gatk_tools::sam_output::RewriteError::Refusal(refusal)) => Err(flow_refusal(refusal)),
     }
 }
 
