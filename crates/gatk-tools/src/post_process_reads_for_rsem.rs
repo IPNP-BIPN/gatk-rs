@@ -230,10 +230,7 @@ pub fn group_secondary_reads(
     if secondary.is_empty() {
         return Ok(Vec::new());
     }
-    let read1s: Vec<&BamRecord> = secondary
-        .iter()
-        .filter(|r| read::is_first_of_pair(r))
-        .collect();
+    let read1s: Vec<&BamRecord> = secondary.iter().filter(read::is_first_of_pair).collect();
     let read2s: Vec<&BamRecord> = secondary
         .iter()
         .filter(|r| !read::is_first_of_pair(r))

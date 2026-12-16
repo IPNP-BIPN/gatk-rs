@@ -4462,10 +4462,7 @@ fn match_type(first: &[BamRecord], second: &[BamRecord]) -> MatchType {
     // Sets, so a read marked twice over counts once.
     let marked = |reads: &[BamRecord]| {
         let mut dupes: Vec<BamRecord> = Vec::new();
-        for record in reads
-            .iter()
-            .filter(|record| gatk_engine::read::is_duplicate(record))
-        {
+        for record in reads.iter().filter(gatk_engine::read::is_duplicate) {
             if !dupes.contains(record) {
                 dupes.push(record.clone());
             }
@@ -4533,12 +4530,8 @@ pub fn compare_duplicates_spark(parser: &Parser) -> Outcome {
         "processing bams with {} mapped reads",
         first.len()
     ));
-    let duplicates = |reads: &[BamRecord]| {
-        reads
-            .iter()
-            .filter(|r| gatk_engine::read::is_duplicate(r))
-            .count()
-    };
+    let duplicates =
+        |reads: &[BamRecord]| reads.iter().filter(gatk_engine::read::is_duplicate).count();
     let (first_dupes, second_dupes) = (duplicates(&first), duplicates(&second));
     if first_dupes != second_dupes {
         gatk_tools::tool_stdout::println(&format!(
