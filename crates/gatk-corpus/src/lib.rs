@@ -266,13 +266,17 @@ pub const BGZF_EOF: [u8; 28] = [
 ];
 
 /// A golden compares what the file holds, not how it is stored (htsjdk-rs decision 0055): `ours`
-/// must end with the end-of-file block and inflate to what `expected` inflates to.
+/// must end with the end-of-file block and inflate to what `expected` inflates to, a BAM's `bin`
+/// fields aside ([`without_bins`]).
 pub fn assert_same_bgzf_content(label: &str, ours: &[u8], expected: &[u8]) {
     assert!(
         ours.ends_with(&BGZF_EOF),
         "{label}: no BGZF end-of-file block"
     );
-    let (ours, expected) = (inflate_bgzf(ours), inflate_bgzf(expected));
+    let (ours, expected) = (
+        without_bins(inflate_bgzf(ours)),
+        without_bins(inflate_bgzf(expected)),
+    );
     assert!(
         !expected.is_empty(),
         "{label}: the golden inflates to nothing"
@@ -284,6 +288,90 @@ pub fn assert_same_bgzf_content(label: &str, ours: &[u8], expected: &[u8]) {
     );
     if let Some(at) = ours.iter().zip(&expected).position(|(a, b)| a != b) {
         panic!("{label}: first inflated byte difference at offset {at}");
+    }
+}
+
+/// Where a BAM's records start in its inflated bytes: after the magic, the text and the
+/// reference dictionary (SAM spec 4.2). `None` when the bytes are not a whole BAM header.
+fn bam_records_start(inflated: &[u8]) -> Option<usize> {
+    if !inflated.starts_with(b"BAM\x01") {
+        return None;
+    }
+    let word = |at: usize| -> Option<usize> {
+        let bytes = inflated.get(at..at.checked_add(4)?)?;
+        usize::try_from(i32::from_le_bytes(bytes.try_into().ok()?)).ok()
+    };
+    let mut at = 8usize.checked_add(word(4)?)?;
+    let references = word(at)?;
+    at += 4;
+    for _ in 0..references {
+        at = at.checked_add(4 + word(at)? + 4)?;
+    }
+    (at <= inflated.len()).then_some(at)
+}
+
+/// Inflated BAM bytes with every record's `bin` field zeroed: the bin is derived from the position
+/// and the CIGAR (SAM spec 4.2.1), and writers disagree on it for a read with no position and on a
+/// reference longer than 2^29 (IPNP-BIPN/gatk-rs#1727). Anything that is not a BAM is left as it is.
+pub fn without_bins(mut inflated: Vec<u8>) -> Vec<u8> {
+    let Some(mut at) = bam_records_start(&inflated) else {
+        return inflated;
+    };
+    while at + 4 <= inflated.len() {
+        let size = u32::from_le_bytes(inflated[at..at + 4].try_into().unwrap()) as usize;
+        if size >= 32 && at + 16 <= inflated.len() {
+            inflated[at + 14..at + 16].fill(0);
+        }
+        at = at.saturating_add(4 + size);
+    }
+    inflated
+}
+
+/// Each record's bytes, its block size included; a record cut short is what is left.
+fn bam_records(region: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at + 4 <= region.len() {
+        let size = u32::from_le_bytes(region[at..at + 4].try_into().unwrap()) as usize;
+        let end = (at + 4 + size).min(region.len());
+        out.push(&region[at..end]);
+        at = end;
+    }
+    out
+}
+
+/// A BAM golden compared by what it holds (htsjdk-rs decision 0056): `ours` ends with the BGZF
+/// end-of-file block and, inflated, holds the same header and the same records as `expected`,
+/// each record's `bin` field aside. The bin is derived from the position and the CIGAR (SAM spec
+/// 4.2.1), and writers disagree on it for a read with no position and on a reference longer than
+/// 2^29 (IPNP-BIPN/gatk-rs#1727). An `expected` that is not gzip is compared byte for byte.
+pub fn assert_same_bam(label: &str, ours: &[u8], expected: &[u8]) {
+    if !expected.starts_with(&[0x1f, 0x8b]) {
+        assert!(ours == expected, "{label}: the output differs");
+        return;
+    }
+    assert!(
+        ours.ends_with(&BGZF_EOF),
+        "{label}: no BGZF end-of-file block"
+    );
+    let (ours, expected) = (inflate_bgzf(ours), inflate_bgzf(expected));
+    let (Some(o), Some(e)) = (bam_records_start(&ours), bam_records_start(&expected)) else {
+        panic!("{label}: not a whole BAM header");
+    };
+    if ours[..o] != expected[..e] {
+        let text = |b: &[u8]| String::from_utf8_lossy(&b[8..]).into_owned();
+        let (a, b) = (text(&ours[..o]), text(&expected[..e]));
+        let line = a.lines().zip(b.lines()).find(|(x, y)| x != y);
+        panic!("{label}: the header differs, first at {line:?}");
+    }
+    let (ours, expected) = (bam_records(&ours[o..]), bam_records(&expected[e..]));
+    assert_eq!(ours.len(), expected.len(), "{label}: number of records");
+    let without_bin = |r: &[u8]| [&r[..14.min(r.len())], &r[16.min(r.len())..]].concat();
+    for (n, (a, b)) in ours.iter().zip(&expected).enumerate() {
+        if without_bin(a) != without_bin(b) {
+            let at = a.iter().zip(b.iter()).position(|(x, y)| x != y);
+            panic!("{label}: record {n} differs, first at byte {at:?}");
+        }
     }
 }
 
@@ -399,7 +487,7 @@ fn binning_content(index: &noodles::tabix::Index, indexed: &[u8]) -> String {
 }
 
 /// Output files as what they hold (htsjdk-rs decision 0055): a BGZF file (`.bam`, `.gz`, `.bgz`)
-/// by its inflated bytes, a `.bai`, `.tbi` or `.sbi` by what it points at in the file it indexes
+/// by its inflated bytes (a BAM's `bin` fields aside), a `.bai`, `.tbi` or `.sbi` by what it points at in the file it indexes
 /// (`x.bam.bai` or `x.bai` beside `x.bam`). Every other file is left as it is.
 pub fn by_content(files: &[(String, Vec<u8>)]) -> Vec<(String, Vec<u8>)> {
     let bytes = |name: &str| {
@@ -423,7 +511,7 @@ pub fn by_content(files: &[(String, Vec<u8>)]) -> Vec<(String, Vec<u8>)> {
             } else if let Some(bam) = indexed(".sbi") {
                 sbi_content(content, bam).into_bytes()
             } else if is_bgzf(content) {
-                inflate_bgzf(content)
+                without_bins(inflate_bgzf(content))
             } else {
                 content.clone()
             };
@@ -435,6 +523,49 @@ pub fn by_content(files: &[(String, Vec<u8>)]) -> Vec<(String, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bam_is_judged_by_its_records_with_the_bin_aside() {
+        use flate2::Compression;
+        use std::io::Write;
+        let bgzf = |payload: &[u8], level| {
+            // The BGZF extra field (`BC`), so that `by_content` takes it for BGZF; BSIZE is not read.
+            let mut e = flate2::GzBuilder::new()
+                .extra(vec![b'B', b'C', 2, 0, 0, 0])
+                .write(Vec::new(), Compression::new(level));
+            e.write_all(payload).unwrap();
+            let mut out = e.finish().unwrap();
+            out.extend_from_slice(&BGZF_EOF);
+            out
+        };
+        let text = b"@HD\tVN:1.6\n";
+        let mut bam = b"BAM\x01".to_vec();
+        bam.extend_from_slice(&(text.len() as i32).to_le_bytes());
+        bam.extend_from_slice(text);
+        bam.extend_from_slice(&0i32.to_le_bytes());
+        let mut record = 32i32.to_le_bytes().to_vec();
+        record.extend_from_slice(&[0; 32]);
+        record[12] = 1; // l_read_name, the NUL alone
+        let mut other_bin = record.clone();
+        other_bin[14] = 0x48; // bin 72 rather than 0
+        let mut other_flag = record.clone();
+        other_flag[18] = 4; // unmapped
+        let file = |r: &[u8], level| bgzf(&[&bam[..], r].concat(), level);
+        assert_same_bam("bin", &file(&record, 1), &file(&other_bin, 9));
+        let caught = std::panic::catch_unwind(|| {
+            assert_same_bam("flag", &file(&record, 1), &file(&other_flag, 1))
+        });
+        assert!(caught.is_err());
+        // The inflated-content judges set the bin aside too, and only the bin.
+        assert_same_bgzf_content("bin", &file(&record, 1), &file(&other_bin, 9));
+        let caught = std::panic::catch_unwind(|| {
+            assert_same_bgzf_content("flag", &file(&record, 1), &file(&other_flag, 1))
+        });
+        assert!(caught.is_err());
+        let judged = |r: &[u8]| by_content(&[("x.bam".to_string(), file(r, 6))]);
+        assert_eq!(judged(&record), judged(&other_bin));
+        assert_ne!(judged(&record), judged(&other_flag));
+    }
 
     #[test]
     fn content_ignores_how_the_blocks_were_deflated() {

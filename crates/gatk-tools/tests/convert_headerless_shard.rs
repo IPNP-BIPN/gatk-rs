@@ -102,15 +102,7 @@ fn every_output_file_is_byte_identical() {
             tool::convert_headerless_shard(&shard_for(label, &shard), &header_for(label, &donor))
                 .expect("the header encodes");
         let expected = corpus::decode_base64(expected_base64);
-        assert_eq!(ours.len(), expected.len(), "{label}: output length differs");
-        if ours != expected {
-            let at = ours
-                .iter()
-                .zip(&expected)
-                .position(|(a, b)| a != b)
-                .unwrap_or(0);
-            panic!("{label}: first byte difference at offset {at}");
-        }
+        corpus::assert_same_bam(label, &ours, &expected);
         compared += 1;
     }
 

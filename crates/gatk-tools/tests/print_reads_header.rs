@@ -118,15 +118,7 @@ fn every_output_file_is_byte_identical() {
 
         let ours = tool::print_reads_header(&source);
         let expected = corpus::decode_base64(expected_base64);
-        assert_eq!(ours.len(), expected.len(), "{label}: output length differs");
-        if ours != expected {
-            let at = ours
-                .iter()
-                .zip(&expected)
-                .position(|(a, b)| a != b)
-                .unwrap_or(0);
-            panic!("{label}: first byte difference at offset {at}");
-        }
+        corpus::assert_same_bam(label, &ours, &expected);
 
         // The same thing as text, which is what a reader of a failure would want to see.
         let expected_text = of_run(&text, "outputtext", label)

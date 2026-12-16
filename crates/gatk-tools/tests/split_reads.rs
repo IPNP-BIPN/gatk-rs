@@ -216,16 +216,7 @@ fn every_output_file_is_byte_identical() {
             let name = row[1];
             assert_eq!(ours.name, name, "{label}: file name");
             let bytes = corpus::decode_base64(row[2]);
-            assert_eq!(ours.bam.len(), bytes.len(), "{label}/{name}: output length");
-            if ours.bam != bytes {
-                let at = ours
-                    .bam
-                    .iter()
-                    .zip(&bytes)
-                    .position(|(a, b)| a != b)
-                    .unwrap_or(0);
-                panic!("{label}/{name}: first byte difference at offset {at}");
-            }
+            corpus::assert_same_bam(&format!("{label}/{name}"), &ours.bam, &bytes);
             let expected_index = indexes
                 .iter()
                 .find(|index| index[1] == name)
@@ -235,9 +226,9 @@ fn every_output_file_is_byte_identical() {
                 (None, "absent") => {}
                 (Some(_), "absent") => panic!("{label}/{name}: the reference wrote no index"),
                 (None, _) => panic!("{label}/{name}: the reference wrote an index"),
-                (Some(ours), expected) => assert_eq!(
-                    *ours,
-                    corpus::decode_base64(expected),
+                (Some(our_bai), expected_bai) => assert_eq!(
+                    corpus::bai_content(our_bai, &ours.bam),
+                    corpus::bai_content(&corpus::decode_base64(expected_bai), &bytes),
                     "{label}/{name}: the .bai"
                 ),
             }

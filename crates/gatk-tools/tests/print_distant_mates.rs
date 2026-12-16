@@ -186,19 +186,7 @@ fn every_output_file_is_byte_identical() {
             tool::print_distant_mates(&source, &options, &filter).expect("the source reads");
 
         let expected = corpus::decode_base64(expected_base64);
-        assert_eq!(
-            ours.len(),
-            expected.len(),
-            "{tool_name}/{label}: output length differs"
-        );
-        if ours != expected {
-            let at = ours
-                .iter()
-                .zip(&expected)
-                .position(|(a, b)| a != b)
-                .unwrap_or(0);
-            panic!("{tool_name}/{label}: first byte difference at offset {at}");
-        }
+        corpus::assert_same_bam(&format!("{tool_name}/{label}"), &ours, &expected);
 
         let expected_index =
             lookup(&indexes, tool_name, label).expect("an index row for every output");
@@ -210,10 +198,10 @@ fn every_output_file_is_byte_identical() {
             (None, _) => {
                 panic!("{tool_name}/{label}: the reference wrote an index and the port did not")
             }
-            (Some(ours), expected) => {
+            (Some(our_bai), expected_bai) => {
                 assert_eq!(
-                    ours,
-                    corpus::decode_base64(expected),
+                    corpus::bai_content(&our_bai, &ours),
+                    corpus::bai_content(&corpus::decode_base64(expected_bai), &expected),
                     "{tool_name}/{label}: the .bai"
                 );
             }
