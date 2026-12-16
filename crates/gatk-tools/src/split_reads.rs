@@ -409,7 +409,7 @@ pub fn split_reads_to(
             };
             writers[at]
                 .write(&record)
-                .map_err(|error| RewriteError::Io(std::io::Error::other(format!("{error:?}"))))?;
+                .map_err(|error| RewriteError::Io(std::io::Error::other(error.to_string())))?;
         }
         Ok(())
     };

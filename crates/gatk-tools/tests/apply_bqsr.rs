@@ -216,9 +216,15 @@ fn every_output_file_is_byte_identical() {
             value(&text, "recal", config.recal).expect("the golden carries the recal table"),
         );
 
-        let (out, index) =
-            apply_bqsr::apply_bqsr(&source, &recal, &config.arguments, &options, &filter)
-                .unwrap_or_else(|error| panic!("{label}: {}", error.message()));
+        let run = apply_bqsr::apply_bqsr(&source, &recal, &config.arguments, &options, &filter);
+        if *label == "filters-disabled" {
+            // docs/known-limits.md: GATK writes `malformed`, whose CIGAR and SEQ lengths differ.
+            let error = run.err().expect("refused");
+            corpus::assert_refused_by_the_spec(label, &error.message(), "malformed");
+            compared += 1;
+            continue;
+        }
+        let (out, index) = run.unwrap_or_else(|error| panic!("{label}: {}", error.message()));
 
         let expected = corpus::decode_base64(expected_base64);
         corpus::assert_same_bam(label, &out, &expected);

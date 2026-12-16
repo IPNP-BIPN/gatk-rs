@@ -15,7 +15,7 @@ htsjdk-bgzf.workspace = true
 noodles-bgzf.workspace = true
 # BAM and SAM are read through noodles (docs/a-library-first-and-gatks-rules-on-top.md); its records
 # are moved into the in-memory types in one place, `bam_convert`.
-noodles = { version = "0.121.0", features = ["bam", "core", "sam"] }
+noodles = { version = "0.121.0", features = ["bam", "core", "csi", "sam"] }
 # The allele and sample axes of a likelihood matrix are defined over htsjdk alleles.
 htsjdk-tribble.workspace = true
 htsjdk-vcf.workspace = true

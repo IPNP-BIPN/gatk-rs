@@ -162,7 +162,7 @@ pub fn write_stream<W: std::io::Write>(
     for record in records {
         writer
             .write(&record?)
-            .map_err(|e| ReadsError::Malformed(format!("{e:?}")))?;
+            .map_err(|e| ReadsError::Malformed(e.to_string()))?;
     }
     if create_index {
         let (bam, bai) = writer

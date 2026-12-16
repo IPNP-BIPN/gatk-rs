@@ -202,6 +202,11 @@ fn every_file_is_the_one_the_reference_wrote() {
             if name.ends_with(".cram") && ours.len() >= 26 && bytes.len() >= 26 {
                 ours[6..26].copy_from_slice(&bytes[6..26]);
             }
+            // A BAM by what it holds (htsjdk-rs decision 0056): `out.tmp` is one.
+            if bytes.starts_with(&[0x1f, 0x8b]) {
+                gatk_corpus::assert_same_bgzf_content(&format!("{case}: {name}"), &ours, bytes);
+                continue;
+            }
             assert!(
                 ours == *bytes,
                 "{case}: {name} differs from the reference's"

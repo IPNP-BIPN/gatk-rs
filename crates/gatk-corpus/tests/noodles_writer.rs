@@ -15,18 +15,19 @@ use htsjdk_bam::writer::BamWriter;
 use noodles::bam;
 use noodles::sam::alignment::io::Write as _;
 
-/// What noodles-bam 0.100 refuses to write and htsjdk writes, with the reason. Each is a noodles
-/// issue draft or a GATK rule to keep on top, not a record difference.
+/// What noodles-bam 0.100 refuses to write and htsjdk writes, with the rule each breaks. Both are
+/// divergences gatk-rs takes (htsjdk-rs decision 0056; Benjamin, 2026-12-16): it refuses such a
+/// record by name, as noodles does, where GATK writes it. docs/known-limits.md lists the goldens.
 const KNOWN_REFUSALS: &[(&str, &str)] = &[
     (
         "read length-sequence length mismatch",
-        "the CIGAR's read length differs from SEQ's: fixtures malformed on purpose, which htsjdk \
-         writes (validation is the reader's, by stringency) and noodles' writer refuses",
+        "SAM spec 1.4 (CIGAR): the read bases the CIGAR consumes must equal SEQ's length; fixtures \
+         malformed on purpose, which htsjdk writes",
     ),
     (
         "invalid reference sequence ID",
-        "ConvertHeaderlessShard's records name references its empty header lacks; htsjdk writes the \
-         refID as it is",
+        "SAM spec 4.2 (refID): -1 <= refID < n_ref; ConvertHeaderlessShard's records name \
+         references its empty header lacks",
     ),
 ];
 

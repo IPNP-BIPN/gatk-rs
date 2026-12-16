@@ -5777,6 +5777,7 @@ fn write_spark_indexed<'a>(
         out.write_all(&header_part).map_err(io)?;
         let mut length = header_part.len() as u64;
         let mut encoded = Vec::new();
+        let mut encoder = gatk_engine::bam_io::RecordEncoder::new(header);
         while let Some(Ok((partition, _))) = parts.peek() {
             let partition = *partition;
             let shift = length << 16;
@@ -5794,8 +5795,9 @@ fn write_spark_indexed<'a>(
                     continue;
                 };
                 encoded.clear();
-                gatk_engine::bam_io::encode_record(&record, &mut encoded)
-                    .map_err(|error| failed(output, format!("{error:?}")))?;
+                encoder
+                    .encode(&record, &mut encoded)
+                    .map_err(|error| failed(output, error.to_string()))?;
                 let indexing = indexer.is_some();
                 if indexing || index.is_multiple_of(granularity) {
                     let start = shift + stream.file_pointer().map_err(io)?;

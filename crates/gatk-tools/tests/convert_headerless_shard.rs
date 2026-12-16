@@ -98,9 +98,20 @@ fn every_output_file_is_byte_identical() {
     let mut compared = 0usize;
     for row in &outputs {
         let (label, expected_base64) = (row[0], row[1]);
-        let ours =
-            tool::convert_headerless_shard(&shard_for(label, &shard), &header_for(label, &donor))
-                .expect("the header encodes");
+        let run =
+            tool::convert_headerless_shard(&shard_for(label, &shard), &header_for(label, &donor));
+        if label == "badheader" {
+            // docs/known-limits.md: GATK writes records naming references its empty header lacks.
+            let message = format!("{:?}", run.err().expect("refused"));
+            assert!(
+                message.contains("its reference index 0 names no @SQ line")
+                    && message.contains("SAM specification (4.2, refID)"),
+                "{message}"
+            );
+            compared += 1;
+            continue;
+        }
+        let ours = run.expect("the header encodes");
         let expected = corpus::decode_base64(expected_base64);
         corpus::assert_same_bam(label, &ours, &expected);
         compared += 1;

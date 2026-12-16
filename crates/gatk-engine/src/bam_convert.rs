@@ -191,3 +191,94 @@ pub fn header(h: &sam::Header) -> SamHeader {
         .collect();
     out
 }
+
+/// What htsjdk writes for a `String`: each UTF-16 unit's low byte.
+pub fn latin1_bytes(text: &str) -> Vec<u8> {
+    if text.is_ascii() {
+        return text.as_bytes().to_vec();
+    }
+    text.encode_utf16().map(|u| (u & 0xFF) as u8).collect()
+}
+
+fn kind(op: Op) -> Kind {
+    match op {
+        Op::M => Kind::Match,
+        Op::I => Kind::Insertion,
+        Op::D => Kind::Deletion,
+        Op::N => Kind::Skip,
+        Op::S => Kind::SoftClip,
+        Op::H => Kind::HardClip,
+        Op::P => Kind::Pad,
+        Op::Eq => Kind::SequenceMatch,
+        Op::X => Kind::SequenceMismatch,
+    }
+}
+
+/// A value as noodles writes it, an integer at the width htsjdk's `BinaryTagCodec` picks.
+fn value(value: &TagValue) -> Result<Value, String> {
+    Ok(match value {
+        TagValue::Char(c) => Value::Character(*c),
+        TagValue::Int(v) => {
+            let v = *v;
+            match htsjdk_bam::tag::integer_type(v).map_err(|e| format!("{e:?}"))? {
+                b'c' => Value::Int8(v as i8),
+                b'C' => Value::UInt8(v as u8),
+                b's' => Value::Int16(v as i16),
+                b'S' => Value::UInt16(v as u16),
+                b'i' => Value::Int32(v as i32),
+                _ => Value::UInt32(v as u32),
+            }
+        }
+        TagValue::Float(v) => Value::Float(*v),
+        TagValue::Str(s) => Value::String(latin1_bytes(s).into()),
+        TagValue::ByteArray { values, unsigned } => Value::Array(if *unsigned {
+            Array::UInt8(values.iter().map(|&x| x as u8).collect())
+        } else {
+            Array::Int8(values.clone())
+        }),
+        TagValue::ShortArray { values, unsigned } => Value::Array(if *unsigned {
+            Array::UInt16(values.iter().map(|&x| x as u16).collect())
+        } else {
+            Array::Int16(values.clone())
+        }),
+        TagValue::IntArray { values, unsigned } => Value::Array(if *unsigned {
+            Array::UInt32(values.iter().map(|&x| x as u32).collect())
+        } else {
+            Array::Int32(values.clone())
+        }),
+        TagValue::FloatArray(values) => Value::Array(Array::Float(values.clone())),
+    })
+}
+
+/// A `BamRecord` as noodles writes it, into `out`, its tags in the order the record holds them.
+/// `Err` names a tag whose integer no BAM type holds.
+pub fn record_buf(r: &BamRecord, out: &mut RecordBuf) -> Result<(), String> {
+    use noodles::core::Position;
+    use noodles::sam::alignment::record::cigar::Op as NoodlesOp;
+    let index = |i: i32| usize::try_from(i).ok();
+    let position = |p: i32| usize::try_from(p).ok().and_then(Position::new);
+    *out.name_mut() = (r.read_name != "*").then(|| latin1_bytes(&r.read_name).into());
+    *out.flags_mut() = r.flags.into();
+    *out.reference_sequence_id_mut() = index(r.reference_index);
+    *out.alignment_start_mut() = position(r.alignment_start);
+    *out.mapping_quality_mut() = sam::alignment::record::MappingQuality::new(r.mapping_quality);
+    *out.cigar_mut() = r
+        .cigar
+        .elements
+        .iter()
+        .map(|e| NoodlesOp::new(kind(e.op), e.length as usize))
+        .collect();
+    *out.mate_reference_sequence_id_mut() = index(r.mate_reference_index);
+    *out.mate_alignment_start_mut() = position(r.mate_alignment_start);
+    *out.template_length_mut() = r.inferred_insert_size;
+    *out.sequence_mut() = r.read_bases.clone().into();
+    *out.quality_scores_mut() = r.base_qualities.clone().into();
+    let data = out.data_mut();
+    data.clear();
+    for (tag, v) in r.tags.iter() {
+        let name = tag.name();
+        let v = value(v).map_err(|e| format!("{}{}: {e}", name[0] as char, name[1] as char))?;
+        data.insert(name.into(), v);
+    }
+    Ok(())
+}
