@@ -96,6 +96,7 @@ NORMALISATIONS = {
     "error-log-time": ("mask", "the time stamp at the head of a refusal's log line"),
     "error-spark-task": ("mask", "a Spark refusal's task, stage and TID numbers"),
     "error-temp-file": ("mask", "the random digits of a temporary file named in a refusal"),
+    "r-missing-skipped": ("mask", "a refusal for a missing Rscript after the outputs, read as the skipped plot (#1732)"),
 }
 FIRED = set()
 
@@ -1233,6 +1234,10 @@ def outcome(code, text, error, keep_output=False):
     it left are compared with the refusal rather than thrown away with it.
     """
     if code != 0:
+        # Without R the port writes the outputs and skips the plot where GATK refuses after them;
+        # where there are no outputs, the port refuses as GATK does and this does not fire.
+        if keep_output and text and "Unable to execute Rscript command" in error and note("r-missing-skipped"):
+            return text
         if keep_output and text:
             return f"EXIT={code} {error}\n{text}"
         return f"EXIT={code} {error}"
