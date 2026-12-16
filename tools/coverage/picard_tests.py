@@ -446,6 +446,7 @@ def extract_class(sources, info, relative, reaches, direct=frozenset()):
 # has no input the sources hold; the capture has it, byte for byte, as Picard's tests wrote it.
 
 TEMP_ROOT = re.compile(r"^(?:/private)?/var/folders/[^/]+/[^/]+/T/|^/tmp/")
+TEMP_INSIDE = re.compile(rb"(?:/private)?/var/folders/[^/\s]+/[^/\s]+/T/")
 INPUTS = tr.DATA / "picard-inputs"  # captured input files, by content digest
 STORED = "replay-inputs"  # where `run` puts them, under the mounted checkout
 
@@ -487,7 +488,9 @@ def from_capture(record, k, earlier, checkout, stored):
     def place(value):
         if value.startswith("file:/"):
             # A URI the test built with `toURI()`: moved like the path it names, and kept a URI.
-            return "file:" + place(value[len("file:"):])
+            rest = value[len("file:"):]
+            authority = "//" if rest.startswith("///") else ""  # `file:///p` is `file:/p` with an empty host
+            return "file:" + authority + place(rest[len(authority):])
         absolute = value if value.startswith("/") else f"{checkout}/{value}"
         if absolute.startswith(f"{checkout}/"):
             relative = absolute[len(checkout) + 1:]
@@ -537,9 +540,13 @@ def merge_capture(capture, checkout, invocations, unextracted, classes, kept_too
             if not (INPUTS / digest).exists():
                 shutil.copytree(source, INPUTS / digest)
         else:
-            digest = hashlib.sha256(source.read_bytes()).hexdigest()[:20]
+            data = source.read_bytes()
+            # A file the test wrote can name its temporary directory (a library params file lists
+            # its outputs there): that directory is the output directory in the replay.
+            data = TEMP_INSIDE.sub(f"{tr.OUT}/".encode(), data)
+            digest = hashlib.sha256(data).hexdigest()[:20]
             if not (INPUTS / digest).exists():
-                shutil.copyfile(source, INPUTS / digest)
+                (INPUTS / digest).write_bytes(data)
         return digest
 
     def converted(key):
