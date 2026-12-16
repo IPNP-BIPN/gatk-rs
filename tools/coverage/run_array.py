@@ -523,10 +523,22 @@ def bgzf_content(path, raw):
     if raw[:4] == BGZF_MAGIC and raw[12:14] == b"BC":
         # Streamed: a chr20 BAM inflates to 7.4 GB, which held whole swapped a 16 GiB runner for hours.
         digest, size = hashlib.sha256(), 0
-        with gzip.open(path, "rb") as handle:
-            for chunk in iter(lambda: handle.read(1 << 22), b""):
-                digest.update(chunk)
-                size += len(chunk)
+        try:
+            with gzip.open(path, "rb") as handle:
+                for chunk in iter(lambda: handle.read(1 << 22), b""):
+                    digest.update(chunk)
+                    size += len(chunk)
+        except (gzip.BadGzipFile, EOFError):
+            # BGZF blocks followed by bytes that are not one: ConvertHeaderlessHadoopBamShardToBam
+            # writes its header block and appends the shard as given, a VCF included. The blocks
+            # are judged inflated, the tail as written.
+            end = max(bgzf_block_starts(raw))
+            try:
+                body = gzip.decompress(raw[:end]) + raw[end:]
+            except (gzip.BadGzipFile, EOFError):
+                return None  # a truncated block: judged as the bytes it is
+            return (f"BGZF CONTENT sha256={hashlib.sha256(body).hexdigest()} bytes={len(body)} "
+                    f"(inflated, {len(raw) - end} bytes after the last block as written)")
         return f"BGZF CONTENT sha256={digest.hexdigest()} bytes={size} (inflated)"
     return None
 

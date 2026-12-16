@@ -45,4 +45,25 @@ _, rules = fired(lambda: run_array.identity_hashes_masked("x.dot", "a_id_123_seq
 assert rules == {"identity-hashes"}, rules
 _, rules = fired(lambda: run_array.identity_hashes_masked("out.vcf", "a_id_123_seq (45)"))
 assert rules == set(), rules
+
+# A BGZF header block with a raw tail, as ConvertHeaderlessHadoopBamShardToBam writes for a VCF shard:
+# judged by the inflated block and the tail as written, whatever deflate wrote the block.
+import gzip, tempfile, zlib  # noqa: E401,E402
+
+
+def bgzf_block(data, level):
+    deflater = zlib.compressobj(level, zlib.DEFLATED, -15)
+    body = deflater.compress(data) + deflater.flush()
+    size = 18 + len(body) + 8 - 1
+    return (run_array.BGZF_MAGIC + b"\0\0\0\0\0\xff\x06\0BC\x02\0" + size.to_bytes(2, "little")
+            + body + zlib.crc32(data).to_bytes(4, "little") + len(data).to_bytes(4, "little"))
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    judged = []
+    for level in (1, 9):
+        path = Path(tmp) / f"converted{level}.bam"
+        path.write_bytes(bgzf_block(b"BAM\1" + b"@HD\tVN:1.6\n" * 50, level) + b"##fileformat=VCFv4.2\n")
+        judged.append(run_array.bgzf_content(path, path.read_bytes()))
+    assert judged[0] == judged[1] and "after the last block" in judged[0], judged
 print(f"{len(declared)} normalisations declared, all noted, none undeclared")

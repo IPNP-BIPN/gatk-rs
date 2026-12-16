@@ -153,8 +153,9 @@ def gather():
             tools[name]["coverage"] = value
     for tool in tools.values():
         # The covering array's own masks (tools/coverage/run_array.py NORMALISATIONS), as fired on
-        # the measured run; None until a run has recorded them.
-        fired = (tool["coverage"] or {}).get("normalised")
+        # the measured runs, t=2 and t=3 alike; None until every one of them has recorded them.
+        recorded = [entry.get("normalised") for entry in (tool["coverage"] or {}, tool["t3"]) if entry is not None]
+        fired = None if None in recorded else sorted(set().union(*recorded))
         tool["normalised"] = fired
         tool["quarantine"].update(f"run_array:{rule}" for rule in fired or () if NORMALISATIONS[rule][0] == "mask")
     for level in sorted(stronger, key=lambda key: int(key[1:])):
