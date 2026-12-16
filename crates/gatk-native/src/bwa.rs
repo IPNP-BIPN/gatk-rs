@@ -267,6 +267,11 @@ impl MemOptT {
             (self.mapq_coef_fac != d.mapq_coef_fac, "mapQ_coef_fac"),
             (self.max_ins != d.max_ins, "max_ins"),
             (self.max_matesw != d.max_matesw, "max_matesw"),
+            // `-N`; bwa-mem3's `set_max_extend_chains` is its own lever, not this one.
+            (
+                self.max_chain_extend != d.max_chain_extend,
+                "max_chain_extend",
+            ),
         ] {
             if differs {
                 return refuse(name);
@@ -277,20 +282,44 @@ impl MemOptT {
             return refuse(&format!("flag {:#x}", self.flag & !known));
         }
         let mut o = MemOpts::new().map_err(|e| e.to_string())?;
-        o.set_match_score(self.a)
-            .set_mismatch_penalty(self.b)
-            .set_gap_open(self.o_del, self.o_ins)
-            .set_gap_extend(self.e_del, self.e_ins)
-            .set_clip_penalty(self.pen_clip5, self.pen_clip3)
-            .set_unpaired_penalty(self.pen_unpaired)
-            .set_minimum_score(self.t)
-            .set_band_width(self.w)
-            .set_min_seed_len(self.min_seed_len)
-            .set_max_extend_chains(self.max_chain_extend)
-            .set_max_occurrences(self.max_occ)
-            .set_xa_max_hits(self.max_xa_hits, self.max_xa_hits_alt)
-            .set_xa_drop_ratio(self.xa_drop_ratio)
-            .set_mark_split_secondary(self.flag & MEM_F_NO_MULTI != 0)
+        // Only what differs from `mem_opt_init` is set, so every default stays bwa-mem3's own.
+        if self.a != d.a {
+            o.set_match_score(self.a);
+        }
+        if self.b != d.b {
+            o.set_mismatch_penalty(self.b);
+        }
+        if (self.o_del, self.o_ins) != (d.o_del, d.o_ins) {
+            o.set_gap_open(self.o_del, self.o_ins);
+        }
+        if (self.e_del, self.e_ins) != (d.e_del, d.e_ins) {
+            o.set_gap_extend(self.e_del, self.e_ins);
+        }
+        if (self.pen_clip5, self.pen_clip3) != (d.pen_clip5, d.pen_clip3) {
+            o.set_clip_penalty(self.pen_clip5, self.pen_clip3);
+        }
+        if self.pen_unpaired != d.pen_unpaired {
+            o.set_unpaired_penalty(self.pen_unpaired);
+        }
+        if self.t != d.t {
+            o.set_minimum_score(self.t);
+        }
+        if self.w != d.w {
+            o.set_band_width(self.w);
+        }
+        if self.min_seed_len != d.min_seed_len {
+            o.set_min_seed_len(self.min_seed_len);
+        }
+        if self.max_occ != d.max_occ {
+            o.set_max_occurrences(self.max_occ);
+        }
+        if (self.max_xa_hits, self.max_xa_hits_alt) != (d.max_xa_hits, d.max_xa_hits_alt) {
+            o.set_xa_max_hits(self.max_xa_hits, self.max_xa_hits_alt);
+        }
+        if self.xa_drop_ratio != d.xa_drop_ratio {
+            o.set_xa_drop_ratio(self.xa_drop_ratio);
+        }
+        o.set_mark_split_secondary(self.flag & MEM_F_NO_MULTI != 0)
             .set_soft_clip_supplementary(self.flag & MEM_F_SOFTCLIP != 0);
         Ok(o)
     }
@@ -775,6 +804,61 @@ mod tests {
             ..MemOptT::default()
         };
         assert!(o.mem_opts().err().is_some_and(|e| e.contains("drop_ratio")));
+    }
+
+    /// `createAlignments` end to end: an image, a pair drawn from its reference, and the pair found
+    /// where it was drawn, as `fmt_BAMish` writes it.
+    #[test]
+    fn a_pair_from_the_reference_aligns_where_it_came_from() {
+        let mut state: u64 = 42;
+        let reference: Vec<u8> = (0..20_000)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                b"ACGT"[(state >> 33) as usize % 4]
+            })
+            .collect();
+        let mut fasta = b">chrT\n".to_vec();
+        fasta.extend_from_slice(&reference);
+        fasta.push(b'\n');
+        let directory = tempfile::tempdir().unwrap();
+        let image = directory.path().join("ref.img");
+        std::fs::write(
+            &image,
+            gatk_tools::bwa_index_image::build_image(&fasta).unwrap(),
+        )
+        .unwrap();
+        let index = Index::open(&image).unwrap();
+        assert_eq!(index.names(), ["chrT"]);
+        let first = reference[1000..1100].to_vec();
+        let second: Vec<u8> = reference[1300..1400]
+            .iter()
+            .rev()
+            .map(|&base| match base {
+                b'A' => b'T',
+                b'C' => b'G',
+                b'G' => b'C',
+                _ => b'A',
+            })
+            .collect();
+        let options = MemOptT {
+            flag: MEM_F_PE,
+            ..MemOptT::default()
+        };
+        let out = index.alignments(&options, &[first, second]).unwrap();
+        let ints: Vec<i32> = out
+            .chunks(4)
+            .map(|b| i32::from_ne_bytes(b.try_into().unwrap()))
+            .collect();
+        // One line for the first read: its flag and MAPQ, contig, start, NM and AS.
+        assert_eq!(ints[0], 1);
+        let flag = ints[1] >> 16;
+        // Not 0x2: one pair is too few for an insert-size model, in bwa 0.7 as here.
+        assert_eq!(
+            flag & (0x1 | 0x10 | 0x20 | 0x40),
+            0x1 | 0x20 | 0x40,
+            "flag {flag:#x}"
+        );
+        assert_eq!(&ints[2..6], &[0, 1000, 0, 100]);
     }
 
     #[test]

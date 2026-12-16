@@ -24,7 +24,9 @@ Still on bwa-mem4, at the same pin:
   intra-contig case). It needs the Z-dropoff GATK sets (`--z-dropoff`, default 20), and
   `bwa-mem3-rs` has no setter for it (upstream draft below). It also reproduces a GATK quirk the
   safe API cannot express: `setIntraCtgOptions` sets `b = 9` without refilling the scoring
-  matrix.
+  matrix. **Open:** keep it on the pinned bwa-mem4 crates until upstream can express it, or move it
+  now and re-baseline `sv-evidence` under decision 0056. Benjamin's call; he has stopped
+  developing bwa-mem4.
 
 ## Measurements
 
@@ -61,8 +63,10 @@ directly. The speed-up was not broken down between that and the aligner itself.
   FilterAlignmentArtifacts' `RealignmentEngine` sets any of them (`-D`, `-r`, `-a`), and gatk-rs
   does not realign through BWA there.
 - **No compat target.** fg-labs/bwa-mem3-rs#109 asks for `--compat=bwa-mem`. The measurements
-  above show gatk-rs does not need it: the additive `MQ`/`HN` tags are dropped by
-  `applyAlignment`'s field list, and no kept field differed.
+  above show gatk-rs has not needed it so far: the additive `MQ`/`HN` tags are dropped by
+  `applyAlignment`'s field list, and no kept field differed. That held against real bwa 0.7.19 on
+  200,000 pairs, and against GATK's goldens. The whole-chr20 run compares with bwa-mem4, so it
+  cannot show a bwa-mem2-vs-bwa difference.
 
 ## C++ in the default binary
 
@@ -70,9 +74,9 @@ directly. The speed-up was not broken down between that and the aligner itself.
 binary, and a **named, permanent exception** for the C-free build job (#1730):
 
 - `bwa-mem3-sys`: C++ by decision (2026-12-14), no plan to remove it.
-- `libsais-sys`: from `bwa-mem4-index`. It was due to leave with IPNP-BIPN/bwa-mem4#158, which will
-  not land now that bwa-mem4 is no longer developed. It stays until bwa-mem3-rs builds indexes or
-  the index builder is replaced.
+- `libsais-sys`: from `bwa-mem4-index`. It was due to leave with IPNP-BIPN/bwa-mem4#158, which is
+  uncertain now that bwa-mem4 is no longer developed. Otherwise it stays until the index builder
+  is replaced.
 - `bzip2-sys` and `zstd-sys` leave the graph with this change. They came from bwa-mem4's CLI
   crate, which gatk-rs no longer depends on.
 
