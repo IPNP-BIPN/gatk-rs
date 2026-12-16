@@ -1738,6 +1738,8 @@ jobs:
       - fuzz
       - test-resources
       - test-resources-measured
+      - picard-tests
+      - picard-tests-measured
       - limit-proofs
       - nvscorevariants
       - spark-threads
