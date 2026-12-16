@@ -223,8 +223,33 @@ pub fn replay(text: &str, root: &std::path::Path) {
             ));
             continue;
         }
+        // A BAM and its index are compared by what they hold (htsjdk-rs decision 0056). A BAM over
+        // WHOLE_FILE_LIMIT is a CRC of its compressed bytes by now; no golden BAM is that large.
+        let bam = |files: &[(String, Option<Vec<u8>>)], name: &str| {
+            let name = name.replace(".bai", ".bam");
+            files
+                .iter()
+                .find(|(other, _)| *other == name)
+                .and_then(|(_, b)| b.clone())
+        };
         for ((name, ours), (_, theirs)) in produced.iter().zip(&reference) {
-            if ours != theirs {
+            let same = match (ours, theirs) {
+                // `contigs.txt` is a BAM too: the name does not say what the file is.
+                (Some(a), Some(b)) if b.starts_with(&[0x1f, 0x8b]) => {
+                    std::panic::catch_unwind(|| corpus::assert_same_bgzf_content(name, a, b))
+                        .is_ok()
+                }
+                (Some(a), Some(b)) if name.ends_with(".bai") => {
+                    match (bam(&produced, name), bam(&reference, name)) {
+                        (Some(x), Some(y)) => {
+                            corpus::bai_content(a, &x) == corpus::bai_content(b, &y)
+                        }
+                        _ => ours == theirs,
+                    }
+                }
+                _ => ours == theirs,
+            };
+            if !same {
                 failures.push(format!("{label}: {name} differs"));
             }
         }

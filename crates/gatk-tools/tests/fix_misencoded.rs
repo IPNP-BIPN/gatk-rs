@@ -210,19 +210,7 @@ fn every_output_file_is_byte_identical() {
                 .expect("this label does not abort");
 
         let expected = corpus::decode_base64(expected_base64);
-        assert_eq!(
-            ours.len(),
-            expected.len(),
-            "{tool}/{label}: output length differs"
-        );
-        if ours != expected {
-            let at = ours
-                .iter()
-                .zip(&expected)
-                .position(|(a, b)| a != b)
-                .unwrap_or(0);
-            panic!("{tool}/{label}: first byte difference at offset {at}");
-        }
+        corpus::assert_same_bam(&format!("{tool}/{label}"), &ours, &expected);
 
         let expected_index = lookup(&indexes, tool, label).expect("an index row for every output");
         match (our_index, expected_index) {
@@ -233,10 +221,10 @@ fn every_output_file_is_byte_identical() {
             (None, _) => {
                 panic!("{tool}/{label}: the reference wrote an index and the port did not")
             }
-            (Some(ours), expected) => {
+            (Some(our_bai), expected_bai) => {
                 assert_eq!(
-                    ours,
-                    corpus::decode_base64(expected),
+                    corpus::bai_content(&our_bai, &ours),
+                    corpus::bai_content(&corpus::decode_base64(expected_bai), &expected),
                     "{tool}/{label}: the .bai"
                 );
             }

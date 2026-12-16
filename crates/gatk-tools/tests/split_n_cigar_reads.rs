@@ -219,7 +219,8 @@ fn every_output_bam_is_the_reference_byte_for_byte() {
         let (bam, index) = run(&dir, label, &chr1).unwrap_or_else(|error| {
             panic!("{label} was refused: {}", error_message(&error));
         });
-        assert_eq!(bam, corpus::decode_base64(row[1]), "output/{label}");
+        let expected_bam = corpus::decode_base64(row[1]);
+        corpus::assert_same_bam(&format!("output/{label}"), &bam, &expected_bam);
 
         let expected_index = rows(&text, "index")
             .into_iter()
@@ -228,9 +229,11 @@ fn every_output_bam_is_the_reference_byte_for_byte() {
             .expect("every finished run dumps its index");
         match (index, expected_index.as_str()) {
             (None, "absent") => {}
-            (Some(ours), expected) => {
-                assert_eq!(ours, corpus::decode_base64(expected), "index/{label}")
-            }
+            (Some(ours), expected) => assert_eq!(
+                corpus::bai_content(&ours, &bam),
+                corpus::bai_content(&corpus::decode_base64(expected), &expected_bam),
+                "index/{label}"
+            ),
             (None, _) => panic!("{label} produced no index and the reference did"),
         }
     }

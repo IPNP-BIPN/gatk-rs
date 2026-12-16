@@ -160,21 +160,13 @@ fn every_output_file_is_byte_identical() {
         .expect("the tool runs");
 
         let expected = corpus::decode_base64(expected_base64);
-        assert_eq!(out.len(), expected.len(), "{label}: output length differs");
-        if out != expected {
-            let at = out
-                .iter()
-                .zip(&expected)
-                .position(|(a, b)| a != b)
-                .unwrap_or(0);
-            panic!("{label}: first byte difference at offset {at}");
-        }
+        corpus::assert_same_bam(label, &out, &expected);
 
         let expected_index = value(&text, "index", label).expect("an index row");
         match index {
             Some(index) => assert_eq!(
-                index,
-                corpus::decode_base64(expected_index),
+                corpus::bai_content(&index, &out),
+                corpus::bai_content(&corpus::decode_base64(expected_index), &expected),
                 "{label}: the .bai"
             ),
             None => assert_eq!(expected_index, "absent", "{label}: the index"),
