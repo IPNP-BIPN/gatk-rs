@@ -17276,6 +17276,16 @@ fn vcf_record(
                                 keys.get(at).map(|key| {
                                     let parsed = if matches!(*key, "AD" | "PL") {
                                         value(text, key)
+                                    } else if *key == "GQ" && text != "." {
+                                        // `gb.GQ((int) Math.round(Double.valueOf(..)))`: 2.62 is 3.
+                                        match text.parse::<f64>() {
+                                            Ok(gq) => gatk_tools::variants_to_table::Value::One(
+                                                ((gq + 0.5).floor() as i64).to_string(),
+                                            ),
+                                            Err(_) => gatk_tools::variants_to_table::Value::One(
+                                                text.to_string(),
+                                            ),
+                                        }
                                     } else {
                                         gatk_tools::variants_to_table::Value::One(text.to_string())
                                     };
