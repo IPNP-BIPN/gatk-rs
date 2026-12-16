@@ -96,6 +96,8 @@ NORMALISATIONS = {
     "error-log-time": ("mask", "the time stamp at the head of a refusal's log line"),
     "error-spark-task": ("mask", "a Spark refusal's task, stage and TID numbers"),
     "error-temp-file": ("mask", "the random digits of a temporary file named in a refusal"),
+    "md5-of-compressed": ("decode", "a block-compressed file's .md5 checked against that file's own bytes, "
+                                    "the file itself compared inflated (htsjdk-rs decision 0056)"),
 }
 FIRED = set()
 
@@ -470,6 +472,9 @@ def read_output(out_dir, row_args=()):
                 digest = hashlib.sha256(masked).hexdigest()
                 parts.append(f"{name}: BWA IMAGE sha256={digest} bytes={len(raw)} (addresses masked)")
                 continue
+        if name.endswith(".md5") and md5_of_compressed(path, raw) is not None and note("md5-of-compressed"):
+            parts.append(f"{name}: {md5_of_compressed(path, raw)}")
+            continue
         judged = bgzf_content(path, raw)
         if judged is not None:
             parts.append(f"{name}: {judged}")
@@ -484,6 +489,22 @@ def read_output(out_dir, row_args=()):
 
 
 BGZF_MAGIC = b"\x1f\x8b\x08\x04"
+
+
+def md5_of_compressed(path, raw):
+    """A `.md5` of a BGZF file as whether it is that file's digest, or None for any other `.md5`.
+
+    The port deflates with flate2 (htsjdk-rs decision 0056), so a digest of the compressed bytes
+    differs from the reference's on every row; the file it digests is compared inflated beside it.
+    """
+    hashed = path.with_name(path.name[: -len(".md5")])
+    if not hashed.is_file():
+        return None
+    body = hashed.read_bytes()
+    if body[:4] != BGZF_MAGIC:
+        return None
+    right = raw.decode("ascii", "replace").split()[:1] == [hashlib.md5(body).hexdigest()]
+    return f"MD5 of {hashed.name} {'matches it' if right else 'DOES NOT MATCH IT'}"
 
 
 def bgzf_block_starts(raw):

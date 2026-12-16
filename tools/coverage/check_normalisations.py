@@ -66,4 +66,13 @@ with tempfile.TemporaryDirectory() as tmp:
         path.write_bytes(bgzf_block(b"BAM\1" + b"@HD\tVN:1.6\n" * 50, level) + b"##fileformat=VCFv4.2\n")
         judged.append(run_array.bgzf_content(path, path.read_bytes()))
     assert judged[0] == judged[1] and "after the last block" in judged[0], judged
+    # Its .md5, which digests the compressed bytes, is judged by whether it is that file's digest.
+    import hashlib  # noqa: E402
+    md5 = Path(tmp) / "converted1.bam.md5"
+    for text, verdict in ((hashlib.md5((Path(tmp) / "converted1.bam").read_bytes()).hexdigest(), "matches it"),
+                          ("0" * 32, "DOES NOT MATCH IT")):
+        md5.write_text(text)
+        answer, rules = fired(lambda: run_array.read_output(Path(tmp)))
+        line = next(l for l in answer.split("\n") if l.startswith("converted1.bam.md5"))
+        assert rules >= {"md5-of-compressed"} and line.endswith(verdict), (line, rules)
 print(f"{len(declared)} normalisations declared, all noted, none undeclared")
