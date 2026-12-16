@@ -43,9 +43,9 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
 
 /// `fix` and [`write_indexed_vcf`] with the file read twice, as `doWork` reads it: once for the
 /// lines its records use and its header lacks, then again for the records written under the
-/// fixed header. `None` on any refusal before the writer's, having written nothing, so the run
-/// above refuses in its own words and order; the writer's own refusal is returned, since only
-/// these records, an undeclared bare key still a Boolean, give it.
+/// fixed header. `None` on any refusal, having written nothing, so the run above refuses in its
+/// own words and order; but a BCF writer's refusal is returned, since only these records, an
+/// undeclared bare key still a Boolean, give it.
 fn streamed(
     parser: &Parser,
     input: &str,
@@ -81,7 +81,11 @@ fn streamed(
             crate::bcf::keep_as(&header, record, htsjdk_vcf::bcf2::writer::Origin::VcfCodec);
         }
     }
-    Some(out.finish_or_refuse(parser))
+    if bcf {
+        Some(out.finish_or_refuse(parser))
+    } else {
+        out.finish(parser).map(Ok)
+    }
 }
 
 /// `write_vcf` for a writer built with htsjdk's default options, which hold `INDEX_ON_THE_FLY`:
