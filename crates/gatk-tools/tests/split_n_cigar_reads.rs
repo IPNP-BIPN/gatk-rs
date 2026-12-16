@@ -204,6 +204,17 @@ fn every_ndn_refactor_is_the_reference() {
     }
 }
 
+/// Runs GATK finishes by writing a record the SAM specification forbids (CIGAR and SEQ lengths
+/// differ), and gatk-rs refuses, naming the read: (label, read). docs/known-limits.md.
+const REFUSED: &[(&str, &str)] = &[
+    ("splits", "one-n"),
+    ("qualities", "mq-255"),
+    ("qualities-skip-mq", "mq-255"),
+    ("pairs", "pair"),
+    ("pairs-secondary", "pair"),
+    ("ndn-refactored", "ndn"),
+];
+
 #[test]
 fn every_output_bam_is_the_reference_byte_for_byte() {
     let text = golden();
@@ -216,6 +227,11 @@ fn every_output_bam_is_the_reference_byte_for_byte() {
 
     for row in &outputs {
         let label = row[0];
+        if let Some((_, read)) = REFUSED.iter().find(|(l, _)| *l == label) {
+            let error = run(&dir, label, &chr1).expect_err("refused");
+            corpus::assert_refused_by_the_spec(label, &error_message(&error), read);
+            continue;
+        }
         let (bam, index) = run(&dir, label, &chr1).unwrap_or_else(|error| {
             panic!("{label} was refused: {}", error_message(&error));
         });

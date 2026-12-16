@@ -3,7 +3,7 @@
 What a release of gatk-rs does **not** claim, in one place. Everything else that
 [VALIDATION.md](VALIDATION.md) lists as oracle-backed is compared in content against GATK
 4.7.0.0 in CI: the same records, headers and metrics, and the same VCF text once decompressed.
-Compressed BGZF and BAM bytes may differ. A limit is one of four kinds:
+Compressed BGZF and BAM bytes may differ. A limit is one of five kinds:
 
 1. **A port limitation**: the port refuses, by name, something it has not ported. It never answers
    with different bytes instead.
@@ -14,6 +14,8 @@ Compressed BGZF and BAM bytes may differ. A limit is one of four kinds:
 4. **A deliberate divergence**: where GATK 4.7.0.0's htsjdk 5.0.0 loses or corrupts data and a
    later htsjdk release fixes it, htsjdk-rs takes the fix and differs from the reference on purpose.
    gatk-rs does not carry these yet (section 4).
+5. **A record the SAM specification forbids**: GATK writes it, and gatk-rs stops, naming the read
+   and the rule (section 5).
 
 Counts are as of 2026-11-24 (`origin/main` `43faae30`). One of the sources below, PR #1478, is
 not merged yet; its list may still move. PR #1477 has merged since.
@@ -110,6 +112,42 @@ have moved the pin (gatk-rs #1527) was closed. Moving it is an open decision, li
 Already htsjdk 6.0.0's behaviour rather than 5.0.0's in htsjdk-rs main (not checked against
 gatk-rs's pin): an interior empty BGZF block does not end the file; ReferenceSource is keyed by contig name; `@RG DT` is copied as written. An empty interior SAM
 field is refused at every validation stringency (5.0.0 goes by stringency).
+
+## 5. Records the SAM specification forbids, which GATK writes
+
+BAM is written by noodles-bam (IPNP-BIPN/gatk-rs#1727). It refuses two kinds of record that
+htsjdk 5.0.0 writes, and gatk-rs refuses them too, before writing, with the read named
+(Benjamin's decision of 2026-12-16 under htsjdk-rs decision 0056). Where GATK finishes and writes
+a file, the port stops with a non-zero status and leaves no output.
+
+| rule broken | SAMv1 | the port's message |
+|---|---|---|
+| the CIGAR's M/I/S/=/X lengths do not sum to SEQ's length | 1.4, CIGAR | `Read <name>: its CIGAR consumes N read bases and its SEQ holds M; ...` |
+| a refID or next refID outside `-1 <= refID < n_ref` | 4.2, refID | `Read <name>: its reference index N names no @SQ line of the header's K; ...` |
+
+A record read with such a CIGAR is still read, filtered and processed as GATK does; only writing
+it stops. `WellformedReadFilter`, a GATK default, drops it first, so a run with the default filters
+never meets the refusal.
+
+The goldens carry 21 BAMs noodles will not write. Nine are a tool's output, and those runs are
+refusals in the port's tests (`gatk_corpus::assert_refused_by_the_spec`); twelve are inputs or
+fixtures, read as before.
+
+| golden | row | rule | in the port |
+|---|---|---|---|
+| print_reads | output `nofilter` (read r006) | 1.4 CIGAR | refused |
+| apply_bqsr | output `filters-disabled` (read malformed) | 1.4 CIGAR | refused |
+| split_n_cigar_reads | outputs `splits` (one-n), `qualities` and `qualities-skip-mq` (mq-255), `pairs` and `pairs-secondary` (pair), `ndn-refactored` (ndn) | 1.4 CIGAR | refused |
+| convert_headerless_shard | output `badheader` (refID 0, empty header) | 4.2 refID | refused |
+| split_n_cigar_reads | fixtures `splits`, `qualities`, `pairs`, `ndn` | 1.4 CIGAR | read |
+| apply_bqsr | fixture `filtered` | 1.4 CIGAR | read |
+| counting_walkers | fixture `malformed` | 1.4 CIGAR | read |
+| read_anonymizer | fixture `input` | 1.4 CIGAR | read |
+| spark_walkers | input `reads.bam` | 1.4 CIGAR | read |
+| reads_query, interval_walker, print_reads, read_walker | `bam` | 1.4 CIGAR | read |
+
+`crates/gatk-corpus/tests/noodles_writer.rs` rewrites every golden BAM with both writers and
+fails on any refusal not of these two kinds.
 
 ## Compressed size of block-compressed VCFs
 

@@ -96,6 +96,7 @@ NORMALISATIONS = {
     "error-log-time": ("mask", "the time stamp at the head of a refusal's log line"),
     "error-spark-task": ("mask", "a Spark refusal's task, stage and TID numbers"),
     "error-temp-file": ("mask", "the random digits of a temporary file named in a refusal"),
+    "bam-bin": ("mask", "each BAM record's bin field, derived from position and CIGAR (htsjdk-rs decision 0056)"),
 }
 FIRED = set()
 
@@ -524,11 +525,65 @@ def bgzf_content(path, raw):
         # Streamed: a chr20 BAM inflates to 7.4 GB, which held whole swapped a 16 GiB runner for hours.
         digest, size = hashlib.sha256(), 0
         with gzip.open(path, "rb") as handle:
-            for chunk in iter(lambda: handle.read(1 << 22), b""):
+            for chunk in without_bins(iter(lambda: handle.read(1 << 22), b"")):
                 digest.update(chunk)
                 size += len(chunk)
-        return f"BGZF CONTENT sha256={digest.hexdigest()} bytes={size} (inflated)"
+        return f"BGZF CONTENT sha256={digest.hexdigest()} bytes={size} (inflated, BAM bins zeroed)"
     return None
+
+
+def without_bins(chunks):
+    """Inflated chunks, with every BAM record's `bin` field (bytes 14..16) zeroed when they are a BAM.
+
+    The bin is derived from the position and the CIGAR (SAM spec 4.2.1); htsjdk writes 0 for a read
+    with no position and on a reference longer than 2^29, noodles `reg2bin` (htsjdk-rs decision
+    0056, gatk_corpus::without_bins). Anything that is not a BAM passes through unchanged.
+    """
+    buffer, at, header_left, is_bam = bytearray(), 0, None, None
+    for chunk in chunks:
+        buffer += chunk
+        if is_bam is None:
+            if len(buffer) < 4:
+                continue
+            is_bam = bytes(buffer[:4]) == b"BAM\x01" and note("bam-bin")
+        if not is_bam:
+            yield bytes(buffer)
+            buffer.clear()
+            continue
+        if header_left is None:
+            end = bam_header_end(buffer)
+            if end is None:
+                continue
+            at = end
+            header_left = 0
+        while at + 4 <= len(buffer):
+            size = int.from_bytes(buffer[at:at + 4], "little")
+            if at + 4 + size > len(buffer):
+                break
+            if size >= 32:
+                buffer[at + 14:at + 16] = b"\0\0"
+            at += 4 + size
+        yield bytes(buffer[:at])
+        del buffer[:at]
+        at = 0
+    if buffer:
+        yield bytes(buffer)
+
+
+def bam_header_end(buffer):
+    """Where an inflated BAM's records start, or `None` while the header is not all there."""
+    def word(at):
+        return int.from_bytes(buffer[at:at + 4], "little") if at + 4 <= len(buffer) else None
+    text = word(4)
+    if text is None or word(8 + text) is None:
+        return None
+    at = 12 + text
+    for _ in range(word(8 + text)):
+        name = word(at)
+        if name is None or at + 8 + name > len(buffer):
+            return None
+        at += 8 + name
+    return at
 
 
 def resolved_index(extension, body, starts):

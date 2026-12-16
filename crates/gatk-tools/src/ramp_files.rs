@@ -458,7 +458,7 @@ impl OffRamp {
             .map_err(|e| format!("{e:?}"))?
             .with_index();
             for record in &records {
-                writer.write(record).map_err(|e| format!("{e:?}"))?;
+                writer.write(record).map_err(|e| e.to_string())?;
             }
             let (bam, bai) = writer.finish_with_index().map_err(|e| format!("{e:?}"))?;
             entries.push(("haplotypes.bam".to_string(), bam));

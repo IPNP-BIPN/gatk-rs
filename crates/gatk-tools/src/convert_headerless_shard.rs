@@ -26,8 +26,8 @@
 //! `writeBAMHeaderToStream` calls `new SAMTextHeaderCodec().encode(stringWriter, header, true)`,
 //! which is [`htsjdk_bam::header::SamHeader::encode`] exactly. [`crate::print_reads_header`] takes
 //! the other branch, and htsjdk-rs#164 is about the ordinary BAM writer taking the other branch too.
-//! Here `true` is correct, so this module calls [`htsjdk_bam::writer::write_bam_header_block`],
-//! which is the port of this very method.
+//! Here `true` is correct, so this module calls [`gatk_engine::bam_io::header_block`], the port of
+//! this very method.
 //!
 //! # The header block carries no terminator
 //!
@@ -41,6 +41,14 @@
 //! **empty** `SAMFileHeader`, and the tool writes a BAM whose whole header is `@HD VN:1.6` with the
 //! shard appended. Garbage in, valid BAM out. That is the reference's behaviour and this port does
 //! not improve on it: the caller decides what header to hand over.
+//!
+//! # A record naming a reference the header lacks is refused
+//!
+//! With such a header, the shard's records point at `@SQ` lines that are not there, and GATK writes
+//! the file anyway. The SAM specification (4.2, refID) requires `-1 <= refID < n_ref`, and gatk-rs
+//! refuses the run, naming the read and the index (htsjdk-rs decision 0056, docs/known-limits.md).
+//! The shard is inflated only to check this; its bytes are still copied as they are. A shard that
+//! does not inflate as BGZF is copied unchecked, as GATK does.
 
 use gatk_engine::bam_io::header_block as write_bam_header_block;
 use gatk_engine::bgzf::WriterExt as _;
@@ -88,9 +96,37 @@ pub fn convert_headerless_shard(shard: &[u8], header: &SamHeader) -> Result<Vec<
         htsjdk_bgzf::Deflater::Jdk,
     )
     .map_err(|e| ReadsError::Io(e.to_string()))?;
+    if let Some((read, index)) = reference_outside(shard, header.sequences.len()) {
+        return Err(ReadsError::Malformed(format!(
+            "Read {read}: its reference index {index} names no @SQ line of the header's {}; the SAM \
+             specification (4.2, refID) requires -1 <= refID < n_ref, and the port does not write \
+             such a record, which GATK does",
+            header.sequences.len()
+        )));
+    }
     out.extend_from_slice(shard);
     out.extend_from_slice(&EMPTY_GZIP_BLOCK);
     Ok(out)
+}
+
+/// The first record of `shard` whose refID or next refID is outside `-1..references`, with that
+/// index; `None` when every record is inside, or the shard does not inflate.
+fn reference_outside(shard: &[u8], references: usize) -> Option<(String, i32)> {
+    let plain = gatk_engine::bgzf::decompress_all(shard).ok()?;
+    let word = |at: usize| Some(i32::from_le_bytes(plain.get(at..at + 4)?.try_into().ok()?));
+    let mut at = 0;
+    while let Some(size) = word(at) {
+        let record = plain.get(at + 4..at + 4 + usize::try_from(size).ok()?)?;
+        for id in [word(at + 4)?, word(at + 24)?] {
+            if id < -1 || id >= references as i32 {
+                let name_length = usize::from(*record.get(8)?);
+                let name = record.get(32..32 + name_length.saturating_sub(1))?;
+                return Some((String::from_utf8_lossy(name).into_owned(), id));
+            }
+        }
+        at += 4 + record.len();
+    }
+    None
 }
 
 #[cfg(test)]

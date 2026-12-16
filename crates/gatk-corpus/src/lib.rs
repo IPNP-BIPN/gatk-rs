@@ -291,6 +291,17 @@ pub fn assert_same_bgzf_content(label: &str, ours: &[u8], expected: &[u8]) {
     }
 }
 
+/// A run GATK finishes and gatk-rs refuses (htsjdk-rs decision 0056, docs/known-limits.md): GATK
+/// writes a record whose CIGAR and SEQ lengths differ, which the SAM specification forbids. The
+/// refusal must name the read and the rule.
+pub fn assert_refused_by_the_spec(label: &str, message: &str, read: &str) {
+    assert!(
+        message.contains(&format!("Read {read}:"))
+            && message.contains("SAM specification (1.4, CIGAR)"),
+        "{label}: the refusal names neither the read {read} nor the rule: {message}"
+    );
+}
+
 /// Where a BAM's records start in its inflated bytes: after the magic, the text and the
 /// reference dictionary (SAM spec 4.2). `None` when the bytes are not a whole BAM header.
 fn bam_records_start(inflated: &[u8]) -> Option<usize> {
