@@ -78,9 +78,32 @@ const WINDOW: i32 = 1 << 20;
 
 impl ReferenceFileSource {
     /// Open a FASTA and its `.fai`.
+    ///
+    /// A block-compressed FASTA (`X.fasta.gz` with its `.gzi` beside it) is read through the
+    /// `.gzi`, as htsjdk's `BlockCompressedIndexedFastaSequenceFile` reads it: the `.fai`'s
+    /// offsets are positions in the uncompressed text.
     pub fn open(path: &Path) -> Result<ReferenceFileSource, ReferenceError> {
-        let reader: Box<dyn Fasta> =
-            Box::new(IndexedFasta::open(path).map_err(|e| ReferenceError::Io(e.message()))?);
+        let io = |error: std::io::Error| ReferenceError::Io(format!("{}: {error}", path.display()));
+        let gzi = path.with_file_name(format!(
+            "{}.gzi",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        ));
+        let reader: Box<dyn Fasta> = if gzi.is_file() {
+            let fai = path.with_file_name(format!(
+                "{}.fai",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            ));
+            let index = FastaIndex::parse(&std::fs::read_to_string(&fai).map_err(io)?)
+                .map_err(|e| ReferenceError::Io(e.message()))?;
+            let blocks = noodles_bgzf::gzi::fs::read(&gzi).map_err(io)?;
+            let file = std::fs::File::open(path).map_err(io)?;
+            Box::new(IndexedFasta::new(
+                noodles_bgzf::io::IndexedReader::new(file, blocks),
+                index,
+            ))
+        } else {
+            Box::new(IndexedFasta::open(path).map_err(|e| ReferenceError::Io(e.message()))?)
+        };
         let lengths = reader
             .index()
             .entries
@@ -191,6 +214,33 @@ pub fn upper_case_and_flatten_iupac(bases: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GATK's own block-compressed reference reads as its plain twin does.
+    #[test]
+    fn a_block_compressed_fasta_reads_through_its_gzi() {
+        let resources =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../gatk/src/test/resources/large");
+        // b37's chromosomes 20 and 21, uncompressed, against the whole b37 block-compressed.
+        let (plain, packed) = (
+            resources.join("human_g1k_v37.20.21.fasta"),
+            resources.join("Homo_sapiens_assembly19.fasta.gz"),
+        );
+        if !plain.is_file() || !packed.is_file() {
+            return; // the GATK checkout's LFS fixtures are not here
+        }
+        let mut a = ReferenceFileSource::open(&plain).unwrap();
+        let mut b = ReferenceFileSource::open(&packed).unwrap();
+        for (contig, start, stop) in [
+            ("20", 61_050, 66_380),
+            ("20", 10_000_000, 10_000_100),
+            ("21", 9_411_190, 9_412_400),
+        ] {
+            assert_eq!(
+                a.query(contig, start, stop).unwrap(),
+                b.query(contig, start, stop).unwrap()
+            );
+        }
+    }
 
     #[test]
     fn soft_masking_and_ambiguity_do_not_survive_a_query() {

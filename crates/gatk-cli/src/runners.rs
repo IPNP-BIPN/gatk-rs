@@ -2641,6 +2641,10 @@ fn gather_shard(
             header.push(line.to_string());
             // The samples are every column past FORMAT, which is the ninth.
             samples = line.split('\t').skip(9).map(str::to_string).collect();
+            // Java's `split` drops trailing empty strings, so a trailing tab names no sample.
+            while samples.last().is_some_and(|name: &String| name.is_empty()) {
+                samples.pop();
+            }
         } else if !line.is_empty() {
             let mut fields = line.split('\t');
             let contig = fields.next().unwrap_or_default().to_string();
@@ -4028,7 +4032,15 @@ fn write_outputs(
 /// replaced by `.dict`, and a name with no extension of that kind simply gains one. A `.2bit`
 /// reference's dictionary sits beside it the same way (`X.20.21.2bit`, `X.20.21.dict`).
 fn dictionary_path(output: &str) -> String {
-    for extension in [".fasta", ".fa", ".fna", ".fasta.gz", ".fa.gz", ".fna.gz", ".2bit"] {
+    for extension in [
+        ".fasta",
+        ".fa",
+        ".fna",
+        ".fasta.gz",
+        ".fa.gz",
+        ".fna.gz",
+        ".2bit",
+    ] {
         if let Some(stem) = output.strip_suffix(extension) {
             return format!("{stem}.dict");
         }
@@ -16963,9 +16975,35 @@ pub fn variants_to_table(parser: &Parser) -> Outcome {
     out.push('\n');
 
     let in_file_order = samples_in_file_order(&text);
+    // The columns are the SORTED samples, and each is looked up by name in the record:
+    // `vc.getGenotype(sample)`. The records keep the file's order, so each column's index there.
+    let column_of: Vec<Option<usize>> = samples
+        .iter()
+        .map(|sample| in_file_order.iter().position(|name| name == sample))
+        .collect();
+    let in_file_sequence = column_of
+        .iter()
+        .enumerate()
+        .all(|(at, found)| *found == Some(at));
     let mut emitted = 0_usize;
     let mut emit =
         |record: &gatk_tools::variants_to_table::Record, raw: &str| -> Result<(), Thrown> {
+            let sorted;
+            let record = if in_file_sequence {
+                record
+            } else {
+                sorted = gatk_tools::variants_to_table::Record {
+                    genotypes: column_of
+                        .iter()
+                        .map(|at| {
+                            at.and_then(|at| record.genotypes.get(at).cloned())
+                                .unwrap_or_default()
+                        })
+                        .collect(),
+                    ..record.clone()
+                };
+                &sorted
+            };
             // `showFiltered || vc.isNotFiltered()`: a record whose FILTER is neither `.` nor `PASS` is
             // skipped, and the counter that numbers the moltenized rows never sees it.
             if !table_arguments.show_filtered && !record.filters.is_empty() {
@@ -17088,6 +17126,11 @@ pub fn variants_to_table(parser: &Parser) -> Outcome {
                 .map_err(|error| failed(error.into_error()))?;
             std::fs::rename(&partial.0, path).map_err(failed)?;
         }
+        // `new PrintStream(out)` failing is `CouldNotCreateOutputFile`, a user error whose line
+        // is the path.
+        (None, Some(path)) if std::fs::File::create(path).is_err() => {
+            return Err(Thrown::user(path.clone()));
+        }
         _ => write_report(&output, &out)?,
     }
     Ok(None)
@@ -17145,10 +17188,17 @@ fn samples_in_file_order(text: &str) -> Vec<String> {
     text.lines()
         .find(|line| line.starts_with("#CHROM"))
         .map(|line| {
-            line.split('\t')
+            let mut names: Vec<String> = line
+                .split('\t')
                 .skip(9)
                 .map(|name| name.to_string())
-                .collect()
+                .collect();
+            // Java's `split("\t")` drops trailing empty strings: a `#CHROM` line ending in a tab
+            // (vcfexample2.vcf) names no empty sample.
+            while names.last().is_some_and(|name| name.is_empty()) {
+                names.pop();
+            }
+            names
         })
         .unwrap_or_default()
 }
@@ -17193,10 +17243,17 @@ fn vcf_record(
         let info = field
             .get(7)
             .map(|column| {
+                // A flag (`DB`, no `=`) is `Boolean.TRUE` to htsjdk, printed `true`; `.` is no INFO.
                 column
                     .split(';')
-                    .filter_map(|entry| entry.split_once('='))
-                    .map(|(key, text)| (key.to_string(), value(text, key)))
+                    .filter(|entry| !entry.is_empty() && *entry != ".")
+                    .map(|entry| match entry.split_once('=') {
+                        Some((key, text)) => (key.to_string(), value(text, key)),
+                        None => (
+                            entry.to_string(),
+                            gatk_tools::variants_to_table::Value::One("true".to_string()),
+                        ),
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -17213,8 +17270,17 @@ fn vcf_record(
                             .split(':')
                             .enumerate()
                             .filter_map(|(at, text)| {
-                                keys.get(at)
-                                    .map(|key| ((*key).to_string(), value(text, key)))
+                                // htsjdk parses only the inline fields into arrays (AD, PL); any
+                                // other FORMAT value stays the string the file wrote, so its
+                                // `toString` is `60,60` and never `[60, 60]`.
+                                keys.get(at).map(|key| {
+                                    let parsed = if matches!(*key, "AD" | "PL") {
+                                        value(text, key)
+                                    } else {
+                                        gatk_tools::variants_to_table::Value::One(text.to_string())
+                                    };
+                                    ((*key).to_string(), parsed)
+                                })
                             })
                             .collect()
                     })
@@ -17230,7 +17296,11 @@ fn vcf_record(
                 start: field[1].parse().unwrap_or(0),
                 id: field[2].to_string(),
                 reference: field[3].to_string(),
-                alternates: field[4].split(',').map(|alt| alt.to_string()).collect(),
+                // `.` is no alternate allele at all, which is what makes TRANSITION `-1`.
+                alternates: match field[4] {
+                    "." => Vec::new(),
+                    alts => alts.split(',').map(|alt| alt.to_string()).collect(),
+                },
                 qual: field[5].parse().ok(),
                 filters: match field[6] {
                     "." | "PASS" => Vec::new(),
@@ -17355,12 +17425,14 @@ fn variant_context_to_string(
         .join(", ");
     // `ParsingUtils.sortedString(getAttributes())`: a `TreeMap`'s `toString`, so `{}` when empty and
     // `{k=v, k=v}` sorted by key otherwise.
-    let mut attributes: Vec<String> = record
-        .info
+    // Sorted by KEY: `refseq.name` before `refseq.name2`, which sorting `key=value` would swap.
+    let mut sorted: Vec<&(String, gatk_tools::variants_to_table::Value)> =
+        record.info.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    let attributes: Vec<String> = sorted
         .iter()
         .map(|(key, value)| format!("{key}={}", attribute_to_string(value)))
         .collect();
-    attributes.sort();
     let attributes = format!("{{{}}}", attributes.join(", "));
     format!(
         "[VC Unknown @ {position} Q{qual} of type={} alleles=[{alleles}] attr={attributes} GT={} filters={}",
@@ -20814,7 +20886,27 @@ pub fn select_variants(parser: &Parser) -> Outcome {
     // the dictionary, carrying `assembly=` when a reference path is known, and the `##reference`
     // line is replaced by that path's URI. Without a reference the dictionary is the driving
     // VCF's own, and a file that declares none keeps the lines it had.
-    let driving = driving_index_dictionary(&file.header);
+    // A VCF that declares no contig, with no dictionary to outrank it, takes the one synthesized
+    // from its Tribble index, as VariantFiltration's does (`DICT:1=0` beside vcfexample2.vcf).
+    let declares_contigs = file
+        .header
+        .lines
+        .iter()
+        .any(|line| matches!(line, htsjdk_vcf::header::HeaderLine::Contig { .. }));
+    let driving = if declares_contigs
+        || master_dictionary(parser)?.is_some()
+        || reference_dictionary(parser)?.is_some()
+    {
+        driving_index_dictionary(&file.header)
+    } else {
+        index_dictionary(&input).map(|dictionary| {
+            dictionary
+                .sequences
+                .iter()
+                .map(|sequence| (sequence.name.clone(), sequence.length))
+                .collect()
+        })
+    };
     let header = update_header_contig_lines(parser, header)?;
 
     // The traversal, which is the intervals' if there are any. A feature file with no index is
@@ -29958,6 +30050,9 @@ mod dictionary_path_tests {
         assert_eq!(super::dictionary_path("/r/hg38.fasta.gz"), "/r/hg38.dict");
         assert_eq!(super::dictionary_path("/r/hg38.fasta"), "/r/hg38.dict");
         assert_eq!(super::dictionary_path("/r/chr1.fa.gz"), "/r/chr1.dict");
-        assert_eq!(super::dictionary_path("/r/hg38.20.21.2bit"), "/r/hg38.20.21.dict");
+        assert_eq!(
+            super::dictionary_path("/r/hg38.20.21.2bit"),
+            "/r/hg38.20.21.dict"
+        );
     }
 }
