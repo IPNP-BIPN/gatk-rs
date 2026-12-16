@@ -24,9 +24,8 @@ Still on bwa-mem4, at the same pin:
   intra-contig case). It needs the Z-dropoff GATK sets (`--z-dropoff`, default 20), and
   `bwa-mem3-rs` has no setter for it (upstream draft below). It also reproduces a GATK quirk the
   safe API cannot express: `setIntraCtgOptions` sets `b = 9` without refilling the scoring
-  matrix. **Open:** keep it on the pinned bwa-mem4 crates until upstream can express it, or move it
-  now and re-baseline `sv-evidence` under decision 0056. Benjamin's call; he has stopped
-  developing bwa-mem4.
+  matrix. **Decided (Benjamin, 2026-12-16):** it stays on the pinned bwa-mem4 crates, which are no
+  longer developed, until bwa-mem3-rs can express both; it is not re-baselined.
 
 ## Measurements
 
