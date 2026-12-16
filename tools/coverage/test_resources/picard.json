@@ -2075,7 +2075,7 @@
    "source": "src/test/java/picard/analysis/CollectAlignmentSummaryMetricsTest.java",
    "tool": "CollectAlignmentSummaryMetrics",
    "args": [
-    "INPUT=/work/fixtures/testdata/picard/sam/AlignmentSummaryMetrics/summary_alignment_stats_test.sam",
+    "INPUT=/work/fixtures/testdata/picard/sam/AlignmentSummaryMetrics/summary_alignment_stats_test3.sam",
     "OUTPUT=/work/out/picard-test1/testReadLengthHistogram2.txt",
     "HISTOGRAM_FILE=/work/out/picard-test1/testReadLengthHistogram3.pdf"
    ],
@@ -2093,13 +2093,11 @@
    "source": "src/test/java/picard/analysis/CollectAlignmentSummaryMetricsTest.java",
    "tool": "CollectAlignmentSummaryMetrics",
    "args": [
-    "INPUT=/work/fixtures/testdata/picard/sam/AlignmentSummaryMetrics/summary_alignment_stats_test2.sam",
-    "OUTPUT=/work/out/picard-test1/testReadLengthHistogram2.txt",
-    "HISTOGRAM_FILE=/work/out/picard-test1/testReadLengthHistogram3.pdf"
+    "INPUT=/work/fixtures/testdata/picard/sam/AlignmentSummaryMetrics/summary_alignment_stats_test3.sam",
+    "OUTPUT=/work/out/picard-test1/testReadLengthHistogram2.txt"
    ],
    "touch": [
-    "/work/out/picard-test1/testReadLengthHistogram2.txt",
-    "/work/out/picard-test1/testReadLengthHistogram3.pdf"
+    "/work/out/picard-test1/testReadLengthHistogram2.txt"
    ],
    "mkdir": [
     "/work/out/picard-test1"
@@ -87349,6 +87347,7 @@
    "id": "CollectSamErrorMetricsTest#testIndelErrors[0]",
    "tool": "CollectSamErrorMetrics",
    "args": [
+    "ERROR_METRICS=null",
     "INPUT=/work/out/Indels1518472034489325704.bam",
     "OUTPUT=/work/out/CollectSamErrorMetricsTest.tmp8562755037063594253/test",
     "REFERENCE_SEQUENCE=/work/fixtures/testdata/picard/reference/chrM.reference.fasta",
@@ -87373,6 +87372,7 @@
    "id": "CollectSamErrorMetricsTest#testIndelErrors[1]",
    "tool": "CollectSamErrorMetrics",
    "args": [
+    "ERROR_METRICS=null",
     "INPUT=/work/out/Indels4320516579271929209.bam",
     "OUTPUT=/work/out/CollectSamErrorMetricsTest.tmp8562755037063594253/test",
     "REFERENCE_SEQUENCE=/work/fixtures/testdata/picard/reference/chrM.reference.fasta",
@@ -87397,6 +87397,7 @@
    "id": "CollectSamErrorMetricsTest#testIndelErrors[2]",
    "tool": "CollectSamErrorMetrics",
    "args": [
+    "ERROR_METRICS=null",
     "INPUT=/work/out/Indels7495799598191740440.bam",
     "OUTPUT=/work/out/CollectSamErrorMetricsTest.tmp8562755037063594253/test",
     "REFERENCE_SEQUENCE=/work/fixtures/testdata/picard/reference/chrM.reference.fasta",
@@ -87421,6 +87422,7 @@
    "id": "CollectSamErrorMetricsTest#testIndelErrors[3]",
    "tool": "CollectSamErrorMetrics",
    "args": [
+    "ERROR_METRICS=null",
     "INPUT=/work/out/Indels13620457104221395799.bam",
     "OUTPUT=/work/out/CollectSamErrorMetricsTest.tmp8562755037063594253/test",
     "REFERENCE_SEQUENCE=/work/fixtures/testdata/picard/reference/chrM.reference.fasta",
@@ -87445,6 +87447,7 @@
    "id": "CollectSamErrorMetricsTest#testIndelErrors[4]",
    "tool": "CollectSamErrorMetrics",
    "args": [
+    "ERROR_METRICS=null",
     "INPUT=/work/out/Indels11037456290524750027.bam",
     "OUTPUT=/work/out/CollectSamErrorMetricsTest.tmp8562755037063594253/test",
     "REFERENCE_SEQUENCE=/work/fixtures/testdata/picard/reference/chrM.reference.fasta",
@@ -87469,6 +87472,7 @@
    "id": "CollectSamErrorMetricsTest#testIndelErrors[5]",
    "tool": "CollectSamErrorMetrics",
    "args": [
+    "ERROR_METRICS=null",
     "INPUT=/work/out/Indels11150846015877929165.bam",
     "OUTPUT=/work/out/CollectSamErrorMetricsTest.tmp8562755037063594253/test",
     "REFERENCE_SEQUENCE=/work/fixtures/testdata/picard/reference/chrM.reference.fasta",
@@ -87493,6 +87497,7 @@
    "id": "CollectSamErrorMetricsTest#testIndelErrors[6]",
    "tool": "CollectSamErrorMetrics",
    "args": [
+    "ERROR_METRICS=null",
     "INPUT=/work/out/Indels9514242473913228953.bam",
     "OUTPUT=/work/out/CollectSamErrorMetricsTest.tmp8562755037063594253/test",
     "REFERENCE_SEQUENCE=/work/fixtures/testdata/picard/reference/chrM.reference.fasta",
@@ -87517,6 +87522,7 @@
    "id": "CollectSamErrorMetricsTest#testIndelErrors[7]",
    "tool": "CollectSamErrorMetrics",
    "args": [
+    "ERROR_METRICS=null",
     "INPUT=/work/out/Indels12566114039559664725.bam",
     "OUTPUT=/work/out/CollectSamErrorMetricsTest.tmp8562755037063594253/test",
     "REFERENCE_SEQUENCE=/work/fixtures/testdata/picard/reference/chrM.reference.fasta",
@@ -87541,6 +87547,7 @@
    "id": "CollectSamErrorMetricsTest#testIndelErrors[8]",
    "tool": "CollectSamErrorMetrics",
    "args": [
+    "ERROR_METRICS=null",
     "INPUT=/work/out/Indels12259278362587354023.bam",
     "OUTPUT=/work/out/CollectSamErrorMetricsTest.tmp8562755037063594253/test",
     "REFERENCE_SEQUENCE=/work/fixtures/testdata/picard/reference/chrM.reference.fasta",
@@ -87565,6 +87572,7 @@
    "id": "CollectSamErrorMetricsTest#testIndelErrors[9]",
    "tool": "CollectSamErrorMetrics",
    "args": [
+    "ERROR_METRICS=null",
     "INPUT=/work/out/Indels7648038686812339390.bam",
     "OUTPUT=/work/out/CollectSamErrorMetricsTest.tmp8562755037063594253/test",
     "REFERENCE_SEQUENCE=/work/fixtures/testdata/picard/reference/chrM.reference.fasta",
@@ -87589,6 +87597,7 @@
    "id": "CollectSamErrorMetricsTest#testIndelErrors[10]",
    "tool": "CollectSamErrorMetrics",
    "args": [
+    "ERROR_METRICS=null",
     "INPUT=/work/out/Indels3021066108106180753.bam",
     "OUTPUT=/work/out/CollectSamErrorMetricsTest.tmp8562755037063594253/test",
     "REFERENCE_SEQUENCE=/work/fixtures/testdata/picard/reference/chrM.reference.fasta",
@@ -87613,6 +87622,7 @@
    "id": "CollectSamErrorMetricsTest#testIndelErrors[11]",
    "tool": "CollectSamErrorMetrics",
    "args": [
+    "ERROR_METRICS=null",
     "INPUT=/work/out/Indels6263254905582521599.bam",
     "OUTPUT=/work/out/CollectSamErrorMetricsTest.tmp8562755037063594253/test",
     "REFERENCE_SEQUENCE=/work/fixtures/testdata/picard/reference/chrM.reference.fasta",
@@ -87637,6 +87647,7 @@
    "id": "CollectSamErrorMetricsTest#testIndelErrors[12]",
    "tool": "CollectSamErrorMetrics",
    "args": [
+    "ERROR_METRICS=null",
     "INPUT=/work/out/Indels6743671311658090675.bam",
     "OUTPUT=/work/out/CollectSamErrorMetricsTest.tmp8562755037063594253/test",
     "REFERENCE_SEQUENCE=/work/fixtures/testdata/picard/reference/chrM.reference.fasta",
@@ -87661,6 +87672,7 @@
    "id": "CollectSamErrorMetricsTest#testIndelErrors[13]",
    "tool": "CollectSamErrorMetrics",
    "args": [
+    "ERROR_METRICS=null",
     "INPUT=/work/out/Indels1407475024081546283.bam",
     "OUTPUT=/work/out/CollectSamErrorMetricsTest.tmp8562755037063594253/test",
     "REFERENCE_SEQUENCE=/work/fixtures/testdata/picard/reference/chrM.reference.fasta",
@@ -87685,6 +87697,7 @@
    "id": "CollectSamErrorMetricsTest#testIndelErrors[14]",
    "tool": "CollectSamErrorMetrics",
    "args": [
+    "ERROR_METRICS=null",
     "INPUT=/work/out/Indels15599218460921997287.bam",
     "OUTPUT=/work/out/CollectSamErrorMetricsTest.tmp8562755037063594253/test",
     "REFERENCE_SEQUENCE=/work/fixtures/testdata/picard/reference/chrM.reference.fasta",
@@ -87709,6 +87722,7 @@
    "id": "CollectSamErrorMetricsTest#testIndelErrors[15]",
    "tool": "CollectSamErrorMetrics",
    "args": [
+    "ERROR_METRICS=null",
     "INPUT=/work/out/Indels6435071396600008995.bam",
     "OUTPUT=/work/out/CollectSamErrorMetricsTest.tmp8562755037063594253/test",
     "REFERENCE_SEQUENCE=/work/fixtures/testdata/picard/reference/chrM.reference.fasta",
@@ -87733,6 +87747,7 @@
    "id": "CollectSamErrorMetricsTest#testIndelErrors[16]",
    "tool": "CollectSamErrorMetrics",
    "args": [
+    "ERROR_METRICS=null",
     "INPUT=/work/out/Indels4864586867433460110.bam",
     "OUTPUT=/work/out/CollectSamErrorMetricsTest.tmp8562755037063594253/test",
     "REFERENCE_SEQUENCE=/work/fixtures/testdata/picard/reference/chrM.reference.fasta",
@@ -87757,6 +87772,7 @@
    "id": "CollectSamErrorMetricsTest#testIndelErrors[17]",
    "tool": "CollectSamErrorMetrics",
    "args": [
+    "ERROR_METRICS=null",
     "INPUT=/work/out/Indels7151482277280668578.bam",
     "OUTPUT=/work/out/CollectSamErrorMetricsTest.tmp8562755037063594253/test",
     "REFERENCE_SEQUENCE=/work/fixtures/testdata/picard/reference/chrM.reference.fasta",
@@ -87781,6 +87797,7 @@
    "id": "CollectSamErrorMetricsTest#testIndelErrors[18]",
    "tool": "CollectSamErrorMetrics",
    "args": [
+    "ERROR_METRICS=null",
     "INPUT=/work/out/Indels14962504960526717327.bam",
     "OUTPUT=/work/out/CollectSamErrorMetricsTest.tmp8562755037063594253/test",
     "REFERENCE_SEQUENCE=/work/fixtures/testdata/picard/reference/chrM.reference.fasta",
@@ -87805,6 +87822,7 @@
    "id": "CollectSamErrorMetricsTest#testIndelErrors[19]",
    "tool": "CollectSamErrorMetrics",
    "args": [
+    "ERROR_METRICS=null",
     "INPUT=/work/out/Indels9737394152787674147.bam",
     "OUTPUT=/work/out/CollectSamErrorMetricsTest.tmp8562755037063594253/test",
     "REFERENCE_SEQUENCE=/work/fixtures/testdata/picard/reference/chrM.reference.fasta",
@@ -87829,6 +87847,7 @@
    "id": "CollectSamErrorMetricsTest#testIndelErrors[20]",
    "tool": "CollectSamErrorMetrics",
    "args": [
+    "ERROR_METRICS=null",
     "INPUT=/work/out/Indels9503713296289095702.bam",
     "OUTPUT=/work/out/CollectSamErrorMetricsTest.tmp8562755037063594253/test",
     "REFERENCE_SEQUENCE=/work/fixtures/testdata/picard/reference/chrM.reference.fasta",
@@ -87853,6 +87872,7 @@
    "id": "CollectSamErrorMetricsTest#testIndelErrors[21]",
    "tool": "CollectSamErrorMetrics",
    "args": [
+    "ERROR_METRICS=null",
     "INPUT=/work/out/Indels545801547247249356.bam",
     "OUTPUT=/work/out/CollectSamErrorMetricsTest.tmp8562755037063594253/test",
     "REFERENCE_SEQUENCE=/work/fixtures/testdata/picard/reference/chrM.reference.fasta",
@@ -87877,6 +87897,7 @@
    "id": "CollectSamErrorMetricsTest#testIndelErrors[22]",
    "tool": "CollectSamErrorMetrics",
    "args": [
+    "ERROR_METRICS=null",
     "INPUT=/work/out/Indels6633501758099498338.bam",
     "OUTPUT=/work/out/CollectSamErrorMetricsTest.tmp8562755037063594253/test",
     "REFERENCE_SEQUENCE=/work/fixtures/testdata/picard/reference/chrM.reference.fasta",
@@ -87901,6 +87922,7 @@
    "id": "CollectSamErrorMetricsTest#testIndelErrors[23]",
    "tool": "CollectSamErrorMetrics",
    "args": [
+    "ERROR_METRICS=null",
     "INPUT=/work/out/Indels4412000407158419171.bam",
     "OUTPUT=/work/out/CollectSamErrorMetricsTest.tmp8562755037063594253/test",
     "REFERENCE_SEQUENCE=/work/fixtures/testdata/picard/reference/chrM.reference.fasta",
@@ -87925,6 +87947,7 @@
    "id": "CollectSamErrorMetricsTest#testIndelErrors[24]",
    "tool": "CollectSamErrorMetrics",
    "args": [
+    "ERROR_METRICS=null",
     "INPUT=/work/out/Indels11317451774347480717.bam",
     "OUTPUT=/work/out/CollectSamErrorMetricsTest.tmp8562755037063594253/test",
     "REFERENCE_SEQUENCE=/work/fixtures/testdata/picard/reference/chrM.reference.fasta",
@@ -87949,6 +87972,7 @@
    "id": "CollectSamErrorMetricsTest#testIndelErrors[25]",
    "tool": "CollectSamErrorMetrics",
    "args": [
+    "ERROR_METRICS=null",
     "INPUT=/work/out/Indels13957493170288167978.bam",
     "OUTPUT=/work/out/CollectSamErrorMetricsTest.tmp8562755037063594253/test",
     "REFERENCE_SEQUENCE=/work/fixtures/testdata/picard/reference/chrM.reference.fasta",
@@ -87973,6 +87997,7 @@
    "id": "CollectSamErrorMetricsTest#testIndelErrors[26]",
    "tool": "CollectSamErrorMetrics",
    "args": [
+    "ERROR_METRICS=null",
     "INPUT=/work/out/Indels13181941799168347199.bam",
     "OUTPUT=/work/out/CollectSamErrorMetricsTest.tmp8562755037063594253/test",
     "REFERENCE_SEQUENCE=/work/fixtures/testdata/picard/reference/chrM.reference.fasta",
@@ -87997,6 +88022,7 @@
    "id": "CollectSamErrorMetricsTest#testIndelErrors[27]",
    "tool": "CollectSamErrorMetrics",
    "args": [
+    "ERROR_METRICS=null",
     "INPUT=/work/out/Indels12613679505501872478.bam",
     "OUTPUT=/work/out/CollectSamErrorMetricsTest.tmp8562755037063594253/test",
     "REFERENCE_SEQUENCE=/work/fixtures/testdata/picard/reference/chrM.reference.fasta",
@@ -88021,6 +88047,7 @@
    "id": "CollectSamErrorMetricsTest#testIndelErrors[28]",
    "tool": "CollectSamErrorMetrics",
    "args": [
+    "ERROR_METRICS=null",
     "INPUT=/work/out/Indels673048354921607958.bam",
     "OUTPUT=/work/out/CollectSamErrorMetricsTest.tmp8562755037063594253/test",
     "REFERENCE_SEQUENCE=/work/fixtures/testdata/picard/reference/chrM.reference.fasta",
@@ -88045,6 +88072,7 @@
    "id": "CollectSamErrorMetricsTest#testIndelErrors[29]",
    "tool": "CollectSamErrorMetrics",
    "args": [
+    "ERROR_METRICS=null",
     "INPUT=/work/out/Indels13866219478548436432.bam",
     "OUTPUT=/work/out/CollectSamErrorMetricsTest.tmp8562755037063594253/test",
     "REFERENCE_SEQUENCE=/work/fixtures/testdata/picard/reference/chrM.reference.fasta",
@@ -88069,6 +88097,7 @@
    "id": "CollectSamErrorMetricsTest#testIndelErrors[30]",
    "tool": "CollectSamErrorMetrics",
    "args": [
+    "ERROR_METRICS=null",
     "INPUT=/work/out/Indels6456514385217155711.bam",
     "OUTPUT=/work/out/CollectSamErrorMetricsTest.tmp8562755037063594253/test",
     "REFERENCE_SEQUENCE=/work/fixtures/testdata/picard/reference/chrM.reference.fasta",
@@ -88093,6 +88122,7 @@
    "id": "CollectSamErrorMetricsTest#testIndelErrors[31]",
    "tool": "CollectSamErrorMetrics",
    "args": [
+    "ERROR_METRICS=null",
     "INPUT=/work/out/Indels16995362342178232660.bam",
     "OUTPUT=/work/out/CollectSamErrorMetricsTest.tmp8562755037063594253/test",
     "REFERENCE_SEQUENCE=/work/fixtures/testdata/picard/reference/chrM.reference.fasta",
@@ -88117,6 +88147,7 @@
    "id": "CollectSamErrorMetricsTest#testIndelErrors[32]",
    "tool": "CollectSamErrorMetrics",
    "args": [
+    "ERROR_METRICS=null",
     "INPUT=/work/out/Indels10683278948907470544.bam",
     "OUTPUT=/work/out/CollectSamErrorMetricsTest.tmp8562755037063594253/test",
     "REFERENCE_SEQUENCE=/work/fixtures/testdata/picard/reference/chrM.reference.fasta",
@@ -88141,6 +88172,7 @@
    "id": "CollectSamErrorMetricsTest#testIndelErrors[33]",
    "tool": "CollectSamErrorMetrics",
    "args": [
+    "ERROR_METRICS=null",
     "INPUT=/work/out/Indels9284826042346337140.bam",
     "OUTPUT=/work/out/CollectSamErrorMetricsTest.tmp8562755037063594253/test",
     "REFERENCE_SEQUENCE=/work/fixtures/testdata/picard/reference/chrM.reference.fasta",

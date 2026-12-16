@@ -257,6 +257,17 @@ class PicardInterpreter(tr.Interpreter):
         # (UpdateVcfSequenceDictionaryTest); the replay's stream is standard output.
         if node.type == "binary_expression" and node.text.decode().startswith('"/dev/fd/"'):
             return "/dev/stdout"
+        if node.type == "method_invocation" and node.child_by_field_name("name").text.decode() == "clear":
+            # `tool.ERROR_METRICS.clear()` before `instanceMain` (CollectSamErrorMetricsTest): the
+            # parser's way to empty a list argument is a `null` value ahead of the others.
+            holder = node.child_by_field_name("object")
+            if holder is not None and holder.type == "field_access":
+                owner = self.eval(holder.child_by_field_name("object"), env)
+                if isinstance(owner, Obj) and is_program(self.sources, owner.info):
+                    field = holder.child_by_field_name("field").text.decode()
+                    owner.fields[(owner.info.name, field)] = []
+                    owner.__dict__.setdefault("assigned", {})[field] = [None]
+                    return None
         return self.eval_assignment(node, env)
 
     def field_access(self, node, env):
@@ -581,6 +592,13 @@ def merge_capture(capture, checkout, invocations, unextracted, classes, kept_too
                     run["expects_exception"] = True
                 else:
                     run["expected_exit"] = rows[key][k]["exit"]
+        # A list the test emptied from Java before `instanceMain` is not in the argv the hook saw;
+        # the static rows carry it as `NAME=null` (CollectSamErrorMetricsTest). Taken only when the
+        # tool's static runs agree on one such set.
+        for run in runs:
+            nulls = {tuple(t for t in s["args"] if t.endswith("=null")) for s in same if s["tool"] == run["tool"]} - {()}
+            if len(nulls) == 1:
+                run["args"] = [t for t in next(iter(nulls)) if t not in run["args"]] + run["args"]
         taken.add(key)
         kept += runs
         if classes.get(key.split("#")[0]) is None:
