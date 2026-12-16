@@ -446,3 +446,34 @@ pub fn add_flow_base_quality_with(
         deflater,
     )?))
 }
+
+/// [`add_flow_base_quality_with`] straight to `output`, a read at a time: see
+/// [`crate::sam_output::rewrite_to`].
+pub fn add_flow_base_quality_to(
+    output: &std::path::Path,
+    source: &gatk_engine::reads::ReadsDataSource,
+    options: &crate::sam_output::Options,
+    filter: &dyn Fn(&htsjdk_bam::record::BamRecord) -> bool,
+    settings: &Settings,
+    level: u32,
+    deflater: htsjdk_bgzf::Deflater,
+) -> Result<
+    crate::sam_output::Written,
+    crate::sam_output::RewriteError<crate::flow_based_read::FlowReadError>,
+> {
+    let records = crate::read_walker::traverse_iter(source, &options.intervals, false, filter)
+        .map_err(crate::sam_output::RewriteError::Traversal)?;
+    let input_header = source.header();
+    let header = crate::sam_output::header_for_sam_writer(input_header, TOOL_NAME, options);
+    // `write_bam` indexed only a coordinate-sorted output; the rewrite is told the same rule.
+    let create_index = options.create_output_bam_index && crate::sam_output::indexes(&header);
+    crate::sam_output::rewrite_to(
+        output,
+        &header,
+        records,
+        |read| add_base_quality_to_record(read, input_header, settings),
+        create_index,
+        level,
+        deflater,
+    )
+}

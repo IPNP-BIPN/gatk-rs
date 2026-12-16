@@ -273,15 +273,40 @@ pub fn rewrite_to<E>(
     level: u32,
     deflater: htsjdk_bgzf::Deflater,
 ) -> Result<Written, RewriteError<E>> {
+    rewrite_some_to(
+        path,
+        header,
+        records,
+        |read| rewrite(read).map(|()| true),
+        create_index,
+        level,
+        deflater,
+    )
+}
+
+/// [`rewrite_to`] where `rewrite` may also drop a read, by answering `false`.
+pub fn rewrite_some_to<E>(
+    path: &std::path::Path,
+    header: &SamHeader,
+    records: impl IntoIterator<Item = Result<BamRecord, ReadsError>>,
+    mut rewrite: impl FnMut(&mut BamRecord) -> Result<bool, E>,
+    create_index: bool,
+    level: u32,
+    deflater: htsjdk_bgzf::Deflater,
+) -> Result<Written, RewriteError<E>> {
     let mut refusal = None;
-    let rewritten = records.into_iter().map(|record| {
-        let mut read = record?;
+    let rewritten = records.into_iter().filter_map(|record| {
+        let mut read = match record {
+            Ok(read) => read,
+            Err(error) => return Some(Err(error)),
+        };
         match rewrite(&mut read) {
-            Ok(()) => Ok(read),
+            Ok(true) => Some(Ok(read)),
+            Ok(false) => None,
             Err(error) => {
                 refusal = Some(error);
                 // Only stops the writer; the refusal itself is the one kept above.
-                Err(ReadsError::Malformed(String::new()))
+                Some(Err(ReadsError::Malformed(String::new())))
             }
         }
     });
@@ -407,6 +432,30 @@ mod tests {
         assert!(matches!(result, Err(RewriteError::Refusal("refused"))));
         assert!(!path.exists());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_dropped_read_is_not_written() {
+        let header = SamHeader::default();
+        let kept: Vec<BamRecord> = reads()
+            .into_iter()
+            .filter(|r| r.read_name != "r1")
+            .collect();
+        let (whole, _) =
+            write_records_with(&header, &kept, false, 2, htsjdk_bgzf::Deflater::Jdk).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.bam");
+        rewrite_some_to::<()>(
+            &path,
+            &header,
+            reads().into_iter().map(Ok),
+            |read| Ok(read.read_name != "r1"),
+            false,
+            2,
+            htsjdk_bgzf::Deflater::Jdk,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), whole);
     }
 
     #[test]
