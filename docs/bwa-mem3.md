@@ -88,7 +88,9 @@ When #1730 lands, its documented list needs these updates.
   therefore need an AVX2 CPU on x86-64, unlike the rest of the binary. The release workflow's
   `qemu64` and CentOS 7 smoke tests, and its zig toolchain (clang 18, below bwa-mem3-sys's
   advisory floor of clang 19 / gcc 15), run only on tags. A dry run of `release.yml` should
-  precede the next tag.
+  precede the next tag. Below the floor it is not only advisory: Debian bullseye's gcc 10 fails
+  to parse `bandedSWA_compact16_256.inc`, so `gatk-native.yml` builds with clang 19 from
+  apt.llvm.org on bullseye.
 - Every call that opens an image re-indexes its reference: seconds for chr20, minutes for a human
   genome. Reusing an index built once beside the image is the upgrade (the same shortcut as
   before).
