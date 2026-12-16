@@ -153,6 +153,27 @@
         "GATK does not ship on: decision #115, open. The ROADMAP measures nothing a gatk-rs tool prints",
         "within eleven orders of magnitude of 2^53. `docs/licence-compatibility-risk.md`."
       ]
+    },
+    {
+      "id": "pairhmm-log10-cpu",
+      "title": "GATK's PairHMM likelihoods depend on the CPU's Math.log10",
+      "tools": [
+        "HaplotypeBasedVariantRecaller"
+      ],
+      "rules": [
+        "run_array:pairhmm-log10-ulp"
+      ],
+      "verdict": "bio-identical: the likelihood matrix agrees to 12 decimals; the calls and every other output are compared as written",
+      "proof": [
+        "LoglessPairHMM returns Math.log10(sum) - Math.log10(2^1020). HotSpot's Math.log10 is a correctly",
+        "rounded stub on x86-64 and fdlibm on arm64; the port takes fdlibm's on every target (82cd2c09),",
+        "so its output does not depend on the machine. Near 10^290 one ulp of the first log10 is 5.7e-14.",
+        "Measured 2026-12-16 on fuzz case `--pcr-indel-model=HOSTILE` (hbvr_reads.bam, LOGLESS_CACHING):",
+        "gatk-rs-oracle:4.7.0.0 (x86-64, Temurin 17.0.19) writes -16.521042908945788 for read V:10;",
+        "the same jar on arm64 (eclipse-temurin:17-jre, 17.0.21.1, native) writes -16.521042908945844,",
+        "which is the port's, and the two Java runs differ on no other line of the matrix's 104.",
+        "The reference does not reproduce itself across CPUs, so no port can match both."
+      ]
     }
   ]
 }

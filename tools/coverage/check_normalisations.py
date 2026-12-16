@@ -46,16 +46,14 @@ assert rules == {"identity-hashes"}, rules
 _, rules = fired(lambda: run_array.identity_hashes_masked("out.vcf", "a_id_123_seq (45)"))
 assert rules == set(), rules
 
-# A `.md5` beside a BGZF output is judged by whether it digests that side's own file (0055).
-import hashlib, tempfile  # noqa: E402
+# An index whose indexed file is not an output (IndexFeatureFile's) is its inflated bytes.
+import tempfile  # noqa: E402
 with tempfile.TemporaryDirectory() as tmp:
     eof = bytes.fromhex("1f8b08040000000000ff0600424302001b0003000000000000000000")
-    (Path(tmp) / "x.vcf.gz").write_bytes(eof)
-    md5 = Path(tmp) / "x.vcf.gz.md5"
-    right = hashlib.md5(eof).hexdigest().encode()
-    assert run_array.bgzf_content(md5, right) == "MD5 of the compressed file beside it"
-    assert run_array.bgzf_content(md5, b"0" * 32) is None
-    assert run_array.bgzf_content(Path(tmp) / "y.vcf.md5", right) is None
-    # An index whose file is not an output is its inflated bytes.
     assert run_array.bgzf_content(Path(tmp) / "in.tbi", eof).startswith("INDEX CONTENT")
+# One ulp of x86-64 Java's log10 against the port's (the matrix of fuzz case HBVR/HOSTILE).
+assert run_array.log10_ulp_rounded("V:10 0 1 60 -2.2560418816392485 -16.521042908945788 G") == \
+    run_array.log10_ulp_rounded("V:10 0 1 60 -2.2560418816392485 -16.521042908945844 G") == \
+    "V:10 0 1 60 -2.256041881639 -16.521042908946 G"
+assert run_array.likelihood_matrix(["--matrix-file-csv=/work/out/m.csv"]) == "m.csv"
 print(f"{len(declared)} normalisations declared, all noted, none undeclared")

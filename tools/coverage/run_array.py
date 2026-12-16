@@ -96,6 +96,8 @@ NORMALISATIONS = {
     "error-log-time": ("mask", "the time stamp at the head of a refusal's log line"),
     "error-spark-task": ("mask", "a Spark refusal's task, stage and TID numbers"),
     "error-temp-file": ("mask", "the random digits of a temporary file named in a refusal"),
+    "pairhmm-log10-ulp": ("mask", "HaplotypeBasedVariantRecaller's likelihood matrix rounded to 12 decimals: "
+                                  "x86-64 Java's Math.log10 and the port's (arm64 Java's fdlibm) differ by an ulp"),
 }
 FIRED = set()
 
@@ -470,6 +472,9 @@ def read_output(out_dir, row_args=()):
                 digest = hashlib.sha256(masked).hexdigest()
                 parts.append(f"{name}: BWA IMAGE sha256={digest} bytes={len(raw)} (addresses masked)")
                 continue
+        if name == likelihood_matrix(row_args) and note("pairhmm-log10-ulp"):
+            parts.append(f"{name}: {log10_ulp_rounded(raw.decode('utf-8'))}")
+            continue
         judged = bgzf_content(path, raw)
         if judged is not None:
             parts.append(f"{name}: {judged}")
@@ -506,19 +511,11 @@ def bgzf_content(path, raw):
     virtual offset resolved into a position in the text of the file beside it. An offset that is not
     a block start of that file shows as UNRESOLVED and differs. An index of a file that is not an
     output (IndexFeatureFile's) points into the same input on both sides, so it is its inflated
-    bytes. A `.md5` beside a BGZF output digests that side's compressed bytes, so it is checked
-    against them and judged by whether it is that file's digest. `None` for any other file.
+    bytes. `None` for any other file.
     """
     import gzip
 
     stem = path.name
-    if stem.endswith(".md5"):
-        digested = path.with_name(stem[: -len(".md5")])
-        if not digested.is_file() or digested.read_bytes()[:4] != BGZF_MAGIC:
-            return None
-        if raw.decode("ascii", "replace").strip() == hashlib.md5(digested.read_bytes()).hexdigest():
-            return "MD5 of the compressed file beside it"
-        return None
     for extension in (".bai", ".tbi", ".sbi"):
         if stem.endswith(extension):
             stem = stem[: -len(extension)]
@@ -675,6 +672,27 @@ def _identity_hashes_masked(name, text):
     if name == "genotyper.txt":
         return re.sub(r"\[D@[0-9a-f]+", "[D@N", text)
     return text
+
+
+def likelihood_matrix(row_args):
+    """The name of HaplotypeBasedVariantRecaller's `--matrix-file-csv` in the output dir, or None."""
+    for arg in row_args:
+        if arg.startswith("--matrix-file-csv=/work/out/"):
+            return arg[len("--matrix-file-csv=/work/out/"):]
+    return None
+
+
+def log10_ulp_rounded(text):
+    """Every decimal in the likelihood matrix rounded to 12 places.
+
+    Each likelihood is `Math.log10(sum) - Math.log10(2^1020)` (LoglessPairHMM), so one ulp of the
+    first log10, near 300, is 5.7e-14 in the result. x86-64 HotSpot's `Math.log10` is a correctly
+    rounded stub; arm64 HotSpot's is fdlibm, which the port takes on every target (82cd2c09) so that
+    its output does not depend on the CPU. The two differ by that ulp on a few sums.
+    """
+    import re
+
+    return re.sub(r"-?\d+\.\d+(?:E-?\d+)?", lambda m: f"{float(m.group()):.12f}", text)
 
 
 def unordered_traversals(name, row_args):
