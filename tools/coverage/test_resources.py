@@ -38,6 +38,7 @@ import run_array  # noqa: E402
 DATA = HERE / "test_resources"
 INVOCATIONS = DATA / "gatk.json"
 EXCLUSIONS = DATA / "exclusions.json"
+INAPPLICABLE = DATA / "inapplicable.json"
 MEASURED = DATA / "measured.json"
 MANIFEST = HERE.parent / "conformance" / "manifest.json"
 
@@ -128,6 +129,20 @@ class MethodRef:
 
     def __init__(self, target, name):
         self.target, self.name = target, name
+
+
+class Composed:
+    """`Function.identity()` and `f.andThen(g)`: functions applied in order."""
+
+    def __init__(self, functions=()):
+        self.functions = list(functions)
+
+
+class Joining:
+    """`Collectors.joining(separator)`."""
+
+    def __init__(self, separator=""):
+        self.separator = separator
 
 
 class StringBuilder:
@@ -390,17 +405,20 @@ class Sources:
         import tree_sitter_java
 
         self.parser = tree_sitter.Parser(tree_sitter.Language(tree_sitter_java.language()))
-        self.classes, self.nested = {}, {}
+        self.classes, self.nested, self.qualified = {}, {}, {}
         for root in roots:
             for path in sorted(Path(root).rglob("*.java")):
                 self.load(path)
 
     def load(self, path):
         tree = self.parser.parse(path.read_bytes())
-        package, static_imports = "", []
+        package, static_imports, imports = "", [], {}
         for child in kids(tree.root_node):
             if child.type == "package_declaration":
                 package = kids(child)[0].text.decode()
+            if child.type == "import_declaration" and not any(c.type in ("static", "asterisk") for c in child.children):
+                dotted = kids(child)[0].text.decode()
+                imports[dotted.split(".")[-1]] = dotted
             if child.type == "import_declaration" and any(c.type == "static" for c in child.children):
                 parts = kids(child)[0].text.decode().split(".")
                 star = any(c.type == "asterisk" for c in child.children)
@@ -412,6 +430,10 @@ class Sources:
             for child in kids(node):
                 if child.type in ("class_declaration", "enum_declaration", "interface_declaration"):
                     info = ClassInfo(child, package, path, outer, static_imports)
+                    info.imports = imports
+                    qualified = f"{outer.qualified}.{info.name}" if outer is not None else f"{package}.{info.name}"
+                    info.qualified = qualified
+                    self.qualified.setdefault(qualified, info)
                     self.classes.setdefault(info.name, info)
                     if outer is not None:
                         self.nested.setdefault((outer.name, info.name), info)
@@ -425,13 +447,21 @@ class Sources:
         walk(tree.root_node, None)
 
     def resolve(self, name, info):
-        """A class by its simple name as `info` sees it: its own nested classes and its outers'
-        first, since two test classes may each nest a `TestCase`."""
-        while info is not None:
-            for owner in self.chain(info):
+        """A class by its simple name as `info` sees it: its own nested classes and its outers',
+        then its file's imports and its package, then any class of that name, since a simple
+        name (`TestCase`, `VariantType`) is not unique across the sources."""
+        here = info
+        while here is not None:
+            for owner in self.chain(here):
                 if (owner.name, name) in self.nested:
                     return self.nested[(owner.name, name)]
-            info = info.outer
+            here = here.outer
+        if info is not None:
+            imported = getattr(info, "imports", {}).get(name)
+            if imported in self.qualified:
+                return self.qualified[imported]
+            if f"{info.package}.{name}" in self.qualified:
+                return self.qualified[f"{info.package}.{name}"]
         return self.classes.get(name)
 
     def chain(self, info):
@@ -555,8 +585,8 @@ class Interpreter:
         try:
             return self.field(self.this, name)
         except Unresolved:
-            if name in self.sources.classes:
-                return ClassRef(name, self.sources.classes[name])
+            if self.sources.resolve(name, self.this) is not None:
+                return ClassRef(name, self.sources.resolve(name, self.this))
             if name[:1].isupper() and not name.isupper():
                 return ClassRef(name)
             raise
@@ -771,7 +801,7 @@ class Interpreter:
             return self.eval(kids(node)[-1] if kind == "cast_expression" else kids(node)[0], env)
         if kind == "class_literal":
             name = kids(node)[0].text.decode().split(".")[-1].split("<")[0]
-            return ClassRef(name, self.sources.classes.get(name))
+            return ClassRef(name, self.sources.resolve(name, self.this))
         if kind == "field_access":
             return self.field_access(node, env)
         if kind == "array_access":
@@ -833,7 +863,7 @@ class Interpreter:
             try:
                 target = self.eval(parts[0], env)
             except Unresolved:
-                target = ClassRef(parts[0].text.decode().split(".")[-1], self.sources.classes.get(parts[0].text.decode().split(".")[-1]))
+                target = ClassRef(parts[0].text.decode().split(".")[-1], self.sources.resolve(parts[0].text.decode().split(".")[-1], self.this))
             return MethodRef(target, name)
         if kind == "instanceof_expression":
             raise Unresolved("instanceof")
@@ -872,7 +902,7 @@ class Interpreter:
             owner = self.eval(target, env)
         except Unresolved:
             # A qualified class name: `org.x.Tool.CONSTANT`.
-            owner = ClassRef(target.text.decode().split(".")[-1], self.sources.classes.get(target.text.decode().split(".")[-1]))
+            owner = ClassRef(target.text.decode().split(".")[-1], self.sources.resolve(target.text.decode().split(".")[-1], self.this))
         if isinstance(owner, ClassRef):
             if (owner.name, name) in (("File", "separator"), ("File", "pathSeparator")):
                 return "/" if name == "separator" else ":"
@@ -962,7 +992,7 @@ class Interpreter:
             target = self.eval(target_node, env)
         except Unresolved:
             if target_node.type in ("identifier", "field_access", "scoped_identifier") and target_node.text.decode().split(".")[-1][:1].isupper():
-                target = ClassRef(target_node.text.decode().split(".")[-1], self.sources.classes.get(target_node.text.decode().split(".")[-1]))
+                target = ClassRef(target_node.text.decode().split(".")[-1], self.sources.resolve(target_node.text.decode().split(".")[-1], self.this))
             else:
                 self.lambdas(arg_nodes, env)
                 raise
@@ -982,6 +1012,11 @@ class Interpreter:
                 self.run_lambda(Lambda(child, env, self.this))
 
     def run_lambda(self, fn, args=()):
+        if isinstance(fn, Composed):
+            value = args[0]
+            for function in fn.functions:
+                value = self.run_lambda(function, [value])
+            return value
         if isinstance(fn, MethodRef):
             if isinstance(fn.target, ClassRef) and fn.target.name == "this":
                 return Interpreter(self.run, fn.target.info or self.this).dispatch(fn.name, list(args))
@@ -992,7 +1027,8 @@ class Interpreter:
             return self.member(fn.target, fn.name, list(args), [], {"scopes": []})
         body = fn.node.child_by_field_name("body")
         params = fn.node.child_by_field_name("parameters")
-        names = [n.text.decode() for n in walk(params) if n.type == "identifier"] if params is not None else []
+        names = [n.text.decode() for n in ([params] if params is not None and params.type == "identifier" else walk(params))
+                 if n.type == "identifier"] if params is not None else []
         names = names[-len(args):] if args else []
         env = {"scopes": fn.env["scopes"] + [dict(zip(names, args))]}
         inner = Interpreter(self.run, fn.this)
@@ -1034,7 +1070,8 @@ class Interpreter:
 
     def native(self, name, args):
         """The test framework's own helpers, unless the test class overrides them."""
-        if name not in ("getTestedClassName", "getTestedToolName", "getClass", "extractFastaTarGzToTemp"):
+        if name not in ("getTestedClassName", "getTestedToolName", "getClass", "extractFastaTarGzToTemp",
+                        "makeCommandLineArgs"):
             value = self.overridden(name, args)
             if value is not NOT_NATIVE:
                 return value
@@ -1042,6 +1079,9 @@ class Interpreter:
             return self.run.temp(args[0] if args else "default", gatk_extension(args[1]) if len(args) > 1 else ".tmp")
         if name == "createTempDir":
             return self.run.temp(args[0] if args else "tmp", "", directory=True)
+        if name == "makeCommandLineArgs" and args:
+            tokens = args[0].tokens if isinstance(args[0], Builder) else [jstr(a) for a in args[0]]
+            return [jstr(args[1]) if len(args) > 1 else self.tool_name()] + inject_verbosity(tokens)
         if name == "extractFastaTarGzToTemp":
             # Funcotator's tests untar a reference before the run; the replay does the same.
             archive, destination = jstr(args[0]), jstr(args[1])
@@ -1123,10 +1163,20 @@ class Interpreter:
             if name == "getArgs":
                 return target.args
             raise Unresolved(f"IntegrationTestSpec.{name}")
+        if isinstance(target, (Lambda, MethodRef, Composed)) and name in ("andThen", "compose"):
+            first, second = (target, args[0]) if name == "andThen" else (args[0], target)
+            return Composed([first, second])
+        if isinstance(target, list) and name == "collect" and args and isinstance(args[0], Joining):
+            return args[0].separator.join(jstr(v) for v in target)
+        if isinstance(target, list) and name == "reduce" and len(args) == 2:
+            value = args[0]
+            for item in list(target):
+                value = self.run_lambda(args[1], [value, item])
+            return value
         if isinstance(target, (Lambda, MethodRef)) and name in ("runCommandLine", "runCommandLineWithoutVerbosity"):
             # A `CommandLineProgramTester` lambda: its one method names the tool it runs.
             return self.runner(name, [args[0], jstr(self.run_lambda(target, []))])
-        if isinstance(target, (Lambda, MethodRef)):
+        if isinstance(target, (Lambda, MethodRef, Composed)):
             return self.run_lambda(target, args)
         if isinstance(target, ClassRef):
             return self.static(target, name, args)
@@ -1147,6 +1197,11 @@ class Interpreter:
                 target.text = target.text[:int(args[0])]
                 return None
             return string_method(target.text, name, args)
+        if isinstance(target, str) and name == "createNewFile":
+            self.run.touch.append(target)
+            return True
+        if isinstance(target, str) and name == "exists" and target in self.run.touch + self.run.mkdir:
+            return True
         if isinstance(target, str):
             return string_method(target, name, args)
         if isinstance(target, list) and args and isinstance(args[0], (Lambda, MethodRef)) and name in (
@@ -1244,8 +1299,19 @@ class Interpreter:
             return args[1]
         if (cls, name) in (("Pair", "of"), ("ImmutablePair", "of"), ("Tuple2", "apply")):
             return Entry(args[0], args[1])
+        if (cls, name) == ("Collectors", "joining"):
+            return Joining(jstr(args[0]) if args else "")
         if cls == "Collectors":
             return None  # `.collect(Collectors.toList())`: a stream here is already a list
+        if (cls, name) == ("Main", "instanceMain"):
+            tokens = [jstr(a) for a in (args[0].tokens if isinstance(args[0], Builder) else args[0])]
+            self.record(tokens[0], tokens[1:])
+            return None
+        if (cls, name) == ("Function", "identity"):
+            return Composed()
+        if (cls, name) == ("Lists", "cartesianProduct"):
+            import itertools
+            return [list(row) for row in itertools.product(*(args[0] if len(args) == 1 else args))]
         if name == "getPackage" and target.info is not None:
             return Entry(target.info.package, None)
         if (cls, name) == ("ImmutableMap", "builder"):
@@ -1363,6 +1429,9 @@ def string_method(text, name, args):
     }
     if name in simple and not args:
         return simple[name]()
+    if name == "exists" and not args:
+        # Before the run only the checkout's files exist; the outputs a test made are touched.
+        return text.startswith(ROOT) and (CHECKOUT / text.removeprefix(f"{ROOT}/")).exists()
     if name in ("resolve", "resolveSibling"):
         base = text if name == "resolve" else text.rstrip("/").rsplit("/", 1)[0]
         return join_path(base, args[0])
@@ -1607,6 +1676,14 @@ def ported_tools():
     return {tool for suite in manifest["suites"] for tool in suite.get("tools", [])}
 
 
+def inapplicable(missed):
+    """Why an unextracted test makes no invocation a port could be given, or None."""
+    if missed["reason"].startswith(("disabled (", "reads a bucket (")):
+        return missed["reason"]
+    listed = json.loads(INAPPLICABLE.read_text())["tests"] if INAPPLICABLE.is_file() else {}
+    return listed.get(missed["id"])
+
+
 def exclusions():
     return json.loads(EXCLUSIONS.read_text()).get("invocations", {}) if EXCLUSIONS.is_file() else {}
 
@@ -1699,7 +1776,7 @@ def fold(results):
 
     def entry(tool):
         return tools.setdefault(tool, {"extracted": 0, "replayed": 0, "matched": 0, "excluded": 0,
-                                       "unextracted": 0, "diverged": []})
+                                       "unextracted": 0, "inapplicable": 0, "diverged": []})
 
     for invocation in data["invocations"]:
         if invocation["tool"] in ported:
@@ -1708,7 +1785,7 @@ def fold(results):
     for missed in data["unextracted"]:
         tool = by_class.get(missed["id"].split("#")[0])
         if tool:
-            entry(tool)["unextracted"] += 1
+            entry(tool)["inapplicable" if inapplicable(missed) else "unextracted"] += 1
         else:
             unattributed.append(missed["id"])
     for result in results:
@@ -1763,6 +1840,9 @@ def check(options):
     committed = json.loads(MEASURED.read_text())
     ids = {i["id"] for i in json.loads(INVOCATIONS.read_text())["invocations"]}
     problems = [f"exclusions.json: {i} is not an invocation of gatk.json" for i in exclusions() if i not in ids]
+    missed = {m["id"] for m in json.loads(INVOCATIONS.read_text())["unextracted"]}
+    listed = json.loads(INAPPLICABLE.read_text())["tests"] if INAPPLICABLE.is_file() else {}
+    problems += [f"inapplicable.json: {i} is not an unextracted test of gatk.json" for i in listed if i not in missed]
     # The static counts a re-fold with the committed results would give.
     replayed = [{"id": i, "tool": tool, "matched": False} for tool, v in committed["tools"].items() for i in v["diverged"]]
     expected = fold(replayed)
@@ -1775,7 +1855,7 @@ def check(options):
         if old is None or new is None:
             problems.append(f"{tool}: in {'gatk.json' if old is None else 'measured.json'} only")
             continue
-        for key in ("extracted", "excluded", "unextracted"):
+        for key in ("extracted", "excluded", "unextracted", "inapplicable"):
             if old[key] != new[key]:
                 problems.append(f"{tool}: {key} {old[key]} committed, {new[key]} from the sources")
         if old["replayed"] + old["excluded"] != old["extracted"]:

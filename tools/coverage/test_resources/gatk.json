@@ -2346,6 +2346,46 @@
    "mkdir": []
   },
   {
+   "id": "VariantWalkerIntegrationTest#testReadFilterOff",
+   "source": "src/test/java/org/broadinstitute/hellbender/engine/VariantWalkerIntegrationTest.java",
+   "tool": "TestGATKToolWithFeatures",
+   "args": [
+    "--variant",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/engine/VariantWalkerTest_VariantsWithReads.vcf",
+    "--input",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/engine/VariantWalkerTest_VariantsWithReads.bam",
+    "--has-backing-read-source",
+    "true",
+    "--backing-reads",
+    "a",
+    "--backing-reads",
+    "d"
+   ],
+   "touch": [],
+   "mkdir": []
+  },
+  {
+   "id": "VariantWalkerIntegrationTest#testReadFilterOn",
+   "source": "src/test/java/org/broadinstitute/hellbender/engine/VariantWalkerIntegrationTest.java",
+   "tool": "TestGATKToolWithFeatures",
+   "args": [
+    "--variant",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/engine/VariantWalkerTest_VariantsWithReads.vcf",
+    "--input",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/engine/VariantWalkerTest_VariantsWithReads.bam",
+    "--has-backing-read-source",
+    "true",
+    "--read-filter",
+    "ReadNameReadFilter",
+    "--read-name",
+    "d",
+    "--backing-reads",
+    "d"
+   ],
+   "touch": [],
+   "mkdir": []
+  },
+  {
    "id": "WalkerOutputIntegrationTest#testPGOnByDefault",
    "source": "src/test/java/org/broadinstitute/hellbender/engine/WalkerOutputIntegrationTest.java",
    "tool": "PrintReads",
@@ -19113,6 +19153,187 @@
    "mkdir": []
   },
   {
+   "id": "PreprocessIntervalsIntegrationTest#testCommandLine[0]",
+   "source": "src/test/java/org/broadinstitute/hellbender/tools/copynumber/PreprocessIntervalsIntegrationTest.java",
+   "tool": "PreprocessIntervals",
+   "args": [
+    "--reference",
+    "/work/fixtures/src/test/resources/large/human_g1k_v37.20.21.fasta",
+    "--bin-length",
+    "10000",
+    "--padding",
+    "0",
+    "--interval-merging-rule",
+    "OVERLAPPING_ONLY",
+    "--output",
+    "/work/out/GATK-preprocess-intervals-test1.interval_list",
+    "--intervals",
+    "20:103000-120000",
+    "--intervals",
+    "20:100200-101900",
+    "--verbosity",
+    "ERROR"
+   ],
+   "touch": [
+    "/work/out/GATK-preprocess-intervals-test1.interval_list"
+   ],
+   "mkdir": []
+  },
+  {
+   "id": "PreprocessIntervalsIntegrationTest#testCommandLine[1]",
+   "source": "src/test/java/org/broadinstitute/hellbender/tools/copynumber/PreprocessIntervalsIntegrationTest.java",
+   "tool": "PreprocessIntervals",
+   "args": [
+    "--reference",
+    "/work/fixtures/src/test/resources/large/human_g1k_v37.20.21.fasta",
+    "--bin-length",
+    "0",
+    "--padding",
+    "0",
+    "--interval-merging-rule",
+    "OVERLAPPING_ONLY",
+    "--output",
+    "/work/out/GATK-preprocess-intervals-test1.interval_list",
+    "--intervals",
+    "20:103000-120000",
+    "--intervals",
+    "20:100200-101900",
+    "--verbosity",
+    "ERROR"
+   ],
+   "touch": [
+    "/work/out/GATK-preprocess-intervals-test1.interval_list"
+   ],
+   "mkdir": []
+  },
+  {
+   "id": "PreprocessIntervalsIntegrationTest#testCommandLine[2]",
+   "source": "src/test/java/org/broadinstitute/hellbender/tools/copynumber/PreprocessIntervalsIntegrationTest.java",
+   "tool": "PreprocessIntervals",
+   "args": [
+    "--reference",
+    "/work/fixtures/src/test/resources/large/human_g1k_v37.20.21.fasta",
+    "--bin-length",
+    "10000",
+    "--padding",
+    "500",
+    "--interval-merging-rule",
+    "OVERLAPPING_ONLY",
+    "--output",
+    "/work/out/GATK-preprocess-intervals-test1.interval_list",
+    "--intervals",
+    "20:103001-120000",
+    "--intervals",
+    "20:100201-102100",
+    "--verbosity",
+    "ERROR"
+   ],
+   "touch": [
+    "/work/out/GATK-preprocess-intervals-test1.interval_list"
+   ],
+   "mkdir": []
+  },
+  {
+   "id": "PreprocessIntervalsIntegrationTest#testCommandLine[3]",
+   "source": "src/test/java/org/broadinstitute/hellbender/tools/copynumber/PreprocessIntervalsIntegrationTest.java",
+   "tool": "PreprocessIntervals",
+   "args": [
+    "--reference",
+    "/work/fixtures/src/test/resources/large/human_g1k_v37.20.21.fasta",
+    "--bin-length",
+    "100000",
+    "--padding",
+    "5000",
+    "--interval-merging-rule",
+    "OVERLAPPING_ONLY",
+    "--output",
+    "/work/out/GATK-preprocess-intervals-test1.interval_list",
+    "--intervals",
+    "20:3000-200000",
+    "--intervals",
+    "20:62935000-63025520",
+    "--verbosity",
+    "ERROR"
+   ],
+   "touch": [
+    "/work/out/GATK-preprocess-intervals-test1.interval_list"
+   ],
+   "mkdir": []
+  },
+  {
+   "id": "PreprocessIntervalsIntegrationTest#testCommandLine[4]",
+   "source": "src/test/java/org/broadinstitute/hellbender/tools/copynumber/PreprocessIntervalsIntegrationTest.java",
+   "tool": "PreprocessIntervals",
+   "args": [
+    "--reference",
+    "/work/fixtures/src/test/resources/large/human_g1k_v37.20.21.fasta",
+    "--bin-length",
+    "60000",
+    "--padding",
+    "0",
+    "--interval-merging-rule",
+    "OVERLAPPING_ONLY",
+    "--output",
+    "/work/out/GATK-preprocess-intervals-test1.interval_list",
+    "--intervals",
+    "20:1-120000",
+    "--verbosity",
+    "ERROR"
+   ],
+   "touch": [
+    "/work/out/GATK-preprocess-intervals-test1.interval_list"
+   ],
+   "mkdir": []
+  },
+  {
+   "id": "PreprocessIntervalsIntegrationTest#testCommandLine[5]",
+   "source": "src/test/java/org/broadinstitute/hellbender/tools/copynumber/PreprocessIntervalsIntegrationTest.java",
+   "tool": "PreprocessIntervals",
+   "args": [
+    "--reference",
+    "/work/fixtures/src/test/resources/large/human_g1k_v37.20.21.fasta",
+    "--bin-length",
+    "10000000",
+    "--padding",
+    "500",
+    "--interval-merging-rule",
+    "OVERLAPPING_ONLY",
+    "--output",
+    "/work/out/GATK-preprocess-intervals-test1.interval_list",
+    "--intervals",
+    "20:1-63025520",
+    "--verbosity",
+    "ERROR"
+   ],
+   "touch": [
+    "/work/out/GATK-preprocess-intervals-test1.interval_list"
+   ],
+   "mkdir": []
+  },
+  {
+   "id": "PreprocessIntervalsIntegrationTest#testCommandLine[6]",
+   "source": "src/test/java/org/broadinstitute/hellbender/tools/copynumber/PreprocessIntervalsIntegrationTest.java",
+   "tool": "PreprocessIntervals",
+   "args": [
+    "--reference",
+    "/work/fixtures/src/test/resources/large/human_g1k_v37.20.21.fasta",
+    "--bin-length",
+    "10000000",
+    "--padding",
+    "500",
+    "--interval-merging-rule",
+    "OVERLAPPING_ONLY",
+    "--output",
+    "/work/out/GATK-preprocess-intervals-test1.interval_list",
+    "--verbosity",
+    "ERROR"
+   ],
+   "touch": [
+    "/work/out/GATK-preprocess-intervals-test1.interval_list"
+   ],
+   "mkdir": []
+  },
+  {
    "id": "PreprocessIntervalsIntegrationTest#singleFileTest",
    "source": "src/test/java/org/broadinstitute/hellbender/tools/copynumber/PreprocessIntervalsIntegrationTest.java",
    "tool": "PreprocessIntervals",
@@ -32126,6 +32347,55 @@
    ]
   },
   {
+   "id": "GenomicsDBImportIntegrationTest#testExplicitIndicesInSampleNameMap[0]",
+   "source": "src/test/java/org/broadinstitute/hellbender/tools/genomicsdb/GenomicsDBImportIntegrationTest.java",
+   "tool": "GenomicsDBImport",
+   "args": [
+    "--sample-name-map",
+    "/work/out/testExplicitIndicesInSampleNameMap_samplemap4.txt",
+    "--intervals",
+    "chr20:17960187-17981445",
+    "--genomicsdb-workspace-path",
+    "/work/out/testExplicitIndicesInSampleNameMap1/workspace",
+    "--verbosity",
+    "ERROR"
+   ],
+   "touch": [
+    "/work/out/testExplicitIndicesInSampleNameMap_samplemap4.txt"
+   ],
+   "mkdir": [
+    "/work/out/testExplicitIndicesInSampleNameMap1",
+    "/work/out/testExplicitIndicesInSampleNameMap_vcfs2",
+    "/work/out/testExplicitIndicesInSampleNameMap_indices3"
+   ],
+   "copy": [
+    [
+     "/work/fixtures/src/test/resources/large/gvcfs/HG00096.g.vcf.gz",
+     "/work/out/testExplicitIndicesInSampleNameMap_vcfs2/HG00096.g.vcf.gz"
+    ],
+    [
+     "/work/fixtures/src/test/resources/large/gvcfs/HG00096.g.vcf.gz.tbi",
+     "/work/out/testExplicitIndicesInSampleNameMap_indices3/HG00096.g.vcf.gz.tbi"
+    ],
+    [
+     "/work/fixtures/src/test/resources/large/gvcfs/HG00268.g.vcf.gz",
+     "/work/out/testExplicitIndicesInSampleNameMap_vcfs2/HG00268.g.vcf.gz"
+    ],
+    [
+     "/work/fixtures/src/test/resources/large/gvcfs/HG00268.g.vcf.gz.tbi",
+     "/work/out/testExplicitIndicesInSampleNameMap_indices3/HG00268.g.vcf.gz.tbi"
+    ],
+    [
+     "/work/fixtures/src/test/resources/large/gvcfs/NA19625.g.vcf.gz",
+     "/work/out/testExplicitIndicesInSampleNameMap_vcfs2/NA19625.g.vcf.gz"
+    ],
+    [
+     "/work/fixtures/src/test/resources/large/gvcfs/NA19625.g.vcf.gz.tbi",
+     "/work/out/testExplicitIndicesInSampleNameMap_indices3/NA19625.g.vcf.gz.tbi"
+    ]
+   ]
+  },
+  {
    "id": "GenomicsDBImportIntegrationTest#testExplicitIndicesInSampleNameMap[1]",
    "source": "src/test/java/org/broadinstitute/hellbender/tools/genomicsdb/GenomicsDBImportIntegrationTest.java",
    "tool": "GenomicsDBImport",
@@ -32146,6 +32416,55 @@
     "/work/out/testExplicitIndicesInSampleNameMap1",
     "/work/out/testExplicitIndicesInSampleNameMap_vcfs2",
     "/work/out/testExplicitIndicesInSampleNameMap_indices3"
+   ]
+  },
+  {
+   "id": "GenomicsDBImportIntegrationTest#testExplicitIndicesInSampleNameMap[2]",
+   "source": "src/test/java/org/broadinstitute/hellbender/tools/genomicsdb/GenomicsDBImportIntegrationTest.java",
+   "tool": "GenomicsDBImport",
+   "args": [
+    "--sample-name-map",
+    "/work/out/testExplicitIndicesInSampleNameMap_samplemap4.txt",
+    "--intervals",
+    "chr20:17960187-17981445",
+    "--genomicsdb-workspace-path",
+    "/work/out/testExplicitIndicesInSampleNameMap1/workspace",
+    "--verbosity",
+    "ERROR"
+   ],
+   "touch": [
+    "/work/out/testExplicitIndicesInSampleNameMap_samplemap4.txt"
+   ],
+   "mkdir": [
+    "/work/out/testExplicitIndicesInSampleNameMap1",
+    "/work/out/testExplicitIndicesInSampleNameMap_vcfs2",
+    "/work/out/testExplicitIndicesInSampleNameMap_indices3"
+   ],
+   "copy": [
+    [
+     "/work/fixtures/src/test/resources/large/gvcfs/HG00096.g.vcf.gz",
+     "/work/out/testExplicitIndicesInSampleNameMap_vcfs2/HG00096.g.vcf.gz"
+    ],
+    [
+     "/work/fixtures/src/test/resources/large/gvcfs/HG00096.g.vcf.gz.tbi",
+     "/work/out/testExplicitIndicesInSampleNameMap_vcfs2/HG00096.g.vcf.gz.tbi"
+    ],
+    [
+     "/work/fixtures/src/test/resources/large/gvcfs/HG00268.g.vcf.gz",
+     "/work/out/testExplicitIndicesInSampleNameMap_vcfs2/HG00268.g.vcf.gz"
+    ],
+    [
+     "/work/fixtures/src/test/resources/large/gvcfs/HG00268.g.vcf.gz.tbi",
+     "/work/out/testExplicitIndicesInSampleNameMap_indices3/HG00268.g.vcf.gz.tbi"
+    ],
+    [
+     "/work/fixtures/src/test/resources/large/gvcfs/NA19625.g.vcf.gz",
+     "/work/out/testExplicitIndicesInSampleNameMap_vcfs2/NA19625.g.vcf.gz"
+    ],
+    [
+     "/work/fixtures/src/test/resources/large/gvcfs/NA19625.g.vcf.gz.tbi",
+     "/work/out/testExplicitIndicesInSampleNameMap_vcfs2/NA19625.g.vcf.gz.tbi"
+    ]
    ]
   },
   {
@@ -32172,6 +32491,55 @@
    ]
   },
   {
+   "id": "GenomicsDBImportIntegrationTest#testExplicitIndicesInSampleNameMap[4]",
+   "source": "src/test/java/org/broadinstitute/hellbender/tools/genomicsdb/GenomicsDBImportIntegrationTest.java",
+   "tool": "GenomicsDBImport",
+   "args": [
+    "--sample-name-map",
+    "/work/out/testExplicitIndicesInSampleNameMap_samplemap4.txt",
+    "--intervals",
+    "chr20:17960187-17981445",
+    "--genomicsdb-workspace-path",
+    "/work/out/testExplicitIndicesInSampleNameMap1/workspace",
+    "--verbosity",
+    "ERROR"
+   ],
+   "touch": [
+    "/work/out/testExplicitIndicesInSampleNameMap_samplemap4.txt"
+   ],
+   "mkdir": [
+    "/work/out/testExplicitIndicesInSampleNameMap1",
+    "/work/out/testExplicitIndicesInSampleNameMap_vcfs2",
+    "/work/out/testExplicitIndicesInSampleNameMap_indices3"
+   ],
+   "copy": [
+    [
+     "/work/fixtures/src/test/resources/large/gvcfs/NA19625.g.vcf.gz",
+     "/work/out/testExplicitIndicesInSampleNameMap_vcfs2/NA19625.g.vcf.gz"
+    ],
+    [
+     "/work/fixtures/src/test/resources/large/gvcfs/NA19625.g.vcf.gz.tbi",
+     "/work/out/testExplicitIndicesInSampleNameMap_indices3/NA19625.g.vcf.gz.tbi"
+    ],
+    [
+     "/work/fixtures/src/test/resources/large/gvcfs/HG00268.g.vcf.gz",
+     "/work/out/testExplicitIndicesInSampleNameMap_vcfs2/HG00268.g.vcf.gz"
+    ],
+    [
+     "/work/fixtures/src/test/resources/large/gvcfs/HG00268.g.vcf.gz.tbi",
+     "/work/out/testExplicitIndicesInSampleNameMap_indices3/HG00268.g.vcf.gz.tbi"
+    ],
+    [
+     "/work/fixtures/src/test/resources/large/gvcfs/HG00096.g.vcf.gz",
+     "/work/out/testExplicitIndicesInSampleNameMap_vcfs2/HG00096.g.vcf.gz"
+    ],
+    [
+     "/work/fixtures/src/test/resources/large/gvcfs/HG00096.g.vcf.gz.tbi",
+     "/work/out/testExplicitIndicesInSampleNameMap_indices3/HG00096.g.vcf.gz.tbi"
+    ]
+   ]
+  },
+  {
    "id": "GenomicsDBImportIntegrationTest#testExplicitIndicesInSampleNameMap[5]",
    "source": "src/test/java/org/broadinstitute/hellbender/tools/genomicsdb/GenomicsDBImportIntegrationTest.java",
    "tool": "GenomicsDBImport",
@@ -32192,6 +32560,55 @@
     "/work/out/testExplicitIndicesInSampleNameMap1",
     "/work/out/testExplicitIndicesInSampleNameMap_vcfs2",
     "/work/out/testExplicitIndicesInSampleNameMap_indices3"
+   ]
+  },
+  {
+   "id": "GenomicsDBImportIntegrationTest#testExplicitIndicesInSampleNameMap[6]",
+   "source": "src/test/java/org/broadinstitute/hellbender/tools/genomicsdb/GenomicsDBImportIntegrationTest.java",
+   "tool": "GenomicsDBImport",
+   "args": [
+    "--sample-name-map",
+    "/work/out/testExplicitIndicesInSampleNameMap_samplemap4.txt",
+    "--intervals",
+    "chr20:17960187-17981445",
+    "--genomicsdb-workspace-path",
+    "/work/out/testExplicitIndicesInSampleNameMap1/workspace",
+    "--verbosity",
+    "ERROR"
+   ],
+   "touch": [
+    "/work/out/testExplicitIndicesInSampleNameMap_samplemap4.txt"
+   ],
+   "mkdir": [
+    "/work/out/testExplicitIndicesInSampleNameMap1",
+    "/work/out/testExplicitIndicesInSampleNameMap_vcfs2",
+    "/work/out/testExplicitIndicesInSampleNameMap_indices3"
+   ],
+   "copy": [
+    [
+     "/work/fixtures/src/test/resources/large/gvcfs/NA19625.g.vcf.gz",
+     "/work/out/testExplicitIndicesInSampleNameMap_vcfs2/NA19625.g.vcf.gz"
+    ],
+    [
+     "/work/fixtures/src/test/resources/large/gvcfs/NA19625.g.vcf.gz.tbi",
+     "/work/out/testExplicitIndicesInSampleNameMap_vcfs2/NA19625.g.vcf.gz.tbi"
+    ],
+    [
+     "/work/fixtures/src/test/resources/large/gvcfs/HG00268.g.vcf.gz",
+     "/work/out/testExplicitIndicesInSampleNameMap_vcfs2/HG00268.g.vcf.gz"
+    ],
+    [
+     "/work/fixtures/src/test/resources/large/gvcfs/HG00268.g.vcf.gz.tbi",
+     "/work/out/testExplicitIndicesInSampleNameMap_indices3/HG00268.g.vcf.gz.tbi"
+    ],
+    [
+     "/work/fixtures/src/test/resources/large/gvcfs/HG00096.g.vcf.gz",
+     "/work/out/testExplicitIndicesInSampleNameMap_vcfs2/HG00096.g.vcf.gz"
+    ],
+    [
+     "/work/fixtures/src/test/resources/large/gvcfs/HG00096.g.vcf.gz.tbi",
+     "/work/out/testExplicitIndicesInSampleNameMap_vcfs2/HG00096.g.vcf.gz.tbi"
+    ]
    ]
   },
   {
@@ -34510,6 +34927,44 @@
    ],
    "touch": [
     "/work/out/walktest.tmp_param.01.tmp"
+   ],
+   "mkdir": []
+  },
+  {
+   "id": "CreateHadoopBamSplittingIndexIntegrationTest#testCreateSplittingIndex[0]",
+   "source": "src/test/java/org/broadinstitute/hellbender/tools/spark/CreateHadoopBamSplittingIndexIntegrationTest.java",
+   "tool": "CreateHadoopBamSplittingIndex",
+   "args": [
+    "--input",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/spark/CreateHadoopBamSplittingIndex/count_reads.bam",
+    "--output",
+    "/work/out/index1.bam.sbi",
+    "--splitting-index-granularity",
+    "1",
+    "--verbosity",
+    "ERROR"
+   ],
+   "touch": [
+    "/work/out/index1.bam.sbi"
+   ],
+   "mkdir": []
+  },
+  {
+   "id": "CreateHadoopBamSplittingIndexIntegrationTest#testCreateSplittingIndex[1]",
+   "source": "src/test/java/org/broadinstitute/hellbender/tools/spark/CreateHadoopBamSplittingIndexIntegrationTest.java",
+   "tool": "CreateHadoopBamSplittingIndex",
+   "args": [
+    "--input",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/spark/CreateHadoopBamSplittingIndex/count_reads_sorted.bam",
+    "--output",
+    "/work/out/index1.bam.sbi",
+    "--splitting-index-granularity",
+    "1",
+    "--verbosity",
+    "ERROR"
+   ],
+   "touch": [
+    "/work/out/index1.bam.sbi"
    ],
    "mkdir": []
   },
@@ -52259,6 +52714,81 @@
    "mkdir": []
   },
   {
+   "id": "VariantAnnotatorIntegrationTest#testAgainstMutect2.0",
+   "source": "src/test/java/org/broadinstitute/hellbender/tools/walkers/annotator/VariantAnnotatorIntegrationTest.java",
+   "tool": "Mutect2",
+   "args": [
+    "--input",
+    "/work/fixtures/src/test/resources/large/mutect/dream_synthetic_bams/tumor_4.bam",
+    "--output",
+    "/work/out/mutect2-annotated1.vcf",
+    "--reference",
+    "/work/fixtures/src/test/resources/large/Homo_sapiens_assembly19.fasta.gz",
+    "--intervals",
+    "20:50000000-52000000",
+    "--enable-all-annotations",
+    "true",
+    "--verbosity",
+    "ERROR"
+   ],
+   "touch": [
+    "/work/out/mutect2-annotated1.vcf",
+    "/work/out/mutect2-unannotated2.vcf",
+    "/work/out/reannotated3.vcf"
+   ],
+   "mkdir": []
+  },
+  {
+   "id": "VariantAnnotatorIntegrationTest#testAgainstMutect2.1",
+   "source": "src/test/java/org/broadinstitute/hellbender/tools/walkers/annotator/VariantAnnotatorIntegrationTest.java",
+   "tool": "Mutect2",
+   "args": [
+    "--input",
+    "/work/fixtures/src/test/resources/large/mutect/dream_synthetic_bams/tumor_4.bam",
+    "--output",
+    "/work/out/mutect2-unannotated2.vcf",
+    "--reference",
+    "/work/fixtures/src/test/resources/large/Homo_sapiens_assembly19.fasta.gz",
+    "--intervals",
+    "20:50000000-52000000",
+    "--disable-tool-default-annotations",
+    "true",
+    "--verbosity",
+    "ERROR"
+   ],
+   "touch": [
+    "/work/out/mutect2-annotated1.vcf",
+    "/work/out/mutect2-unannotated2.vcf",
+    "/work/out/reannotated3.vcf"
+   ],
+   "mkdir": []
+  },
+  {
+   "id": "VariantAnnotatorIntegrationTest#testAgainstMutect2.2",
+   "source": "src/test/java/org/broadinstitute/hellbender/tools/walkers/annotator/VariantAnnotatorIntegrationTest.java",
+   "tool": "VariantAnnotator",
+   "args": [
+    "--input",
+    "/work/fixtures/src/test/resources/large/mutect/dream_synthetic_bams/tumor_4.bam",
+    "--variant",
+    "/work/out/mutect2-unannotated2.vcf",
+    "--reference",
+    "/work/fixtures/src/test/resources/large/Homo_sapiens_assembly19.fasta.gz",
+    "--output",
+    "/work/out/reannotated3.vcf",
+    "--enable-all-annotations",
+    "true",
+    "--verbosity",
+    "ERROR"
+   ],
+   "touch": [
+    "/work/out/mutect2-annotated1.vcf",
+    "/work/out/mutect2-unannotated2.vcf",
+    "/work/out/reannotated3.vcf"
+   ],
+   "mkdir": []
+  },
+  {
    "id": "VariantAnnotatorIntegrationTest#testComp.0",
    "source": "src/test/java/org/broadinstitute/hellbender/tools/walkers/annotator/VariantAnnotatorIntegrationTest.java",
    "tool": "VariantAnnotator",
@@ -53257,6 +53787,124 @@
    ],
    "touch": [
     "/work/out/walktest.tmp_param.01.tmp"
+   ],
+   "mkdir": []
+  },
+  {
+   "id": "BothStepsOfBQSRIntegrationTest#testIndelRemoval.0",
+   "source": "src/test/java/org/broadinstitute/hellbender/tools/walkers/bqsr/BothStepsOfBQSRIntegrationTest.java",
+   "tool": "BaseRecalibrator",
+   "args": [
+    "--input",
+    "/work/fixtures/src/test/resources/large/CEUTrio.HiSeq.WGS.b37.NA12878.20.21.bam",
+    "--output",
+    "/work/out/baseRecalibrator.false1.recal",
+    "--L",
+    "20",
+    "--known-sites",
+    "/work/fixtures/src/test/resources/large/dbsnp_138.b37.20.21.vcf",
+    "--reference",
+    "/work/fixtures/src/test/resources/large/human_g1k_v37.20.21.fasta",
+    "--indels",
+    "true",
+    "--verbosity",
+    "ERROR"
+   ],
+   "touch": [
+    "/work/out/baseRecalibrator.false1.recal"
+   ],
+   "mkdir": []
+  },
+  {
+   "id": "BothStepsOfBQSRIntegrationTest#testIndelRemoval.1",
+   "source": "src/test/java/org/broadinstitute/hellbender/tools/walkers/bqsr/BothStepsOfBQSRIntegrationTest.java",
+   "tool": "ApplyBQSR",
+   "args": [
+    "--input",
+    "/work/fixtures/src/test/resources/large/CEUTrio.HiSeq.WGS.b37.NA12878.20.21.bam",
+    "--bqsr",
+    "/work/out/baseRecalibrator.false1.recal",
+    "--L",
+    "20",
+    "--output",
+    "/work/out/applyBQSR.false2.bam",
+    "--verbosity",
+    "ERROR"
+   ],
+   "touch": [
+    "/work/out/baseRecalibrator.false1.recal",
+    "/work/out/applyBQSR.false2.bam"
+   ],
+   "mkdir": []
+  },
+  {
+   "id": "BothStepsOfBQSRIntegrationTest#testIndelRemoval.2",
+   "source": "src/test/java/org/broadinstitute/hellbender/tools/walkers/bqsr/BothStepsOfBQSRIntegrationTest.java",
+   "tool": "BaseRecalibrator",
+   "args": [
+    "--input",
+    "/work/fixtures/src/test/resources/large/CEUTrio.HiSeq.WGS.b37.NA12878.20.21.bam",
+    "--output",
+    "/work/out/baseRecalibrator.true3.recal",
+    "--L",
+    "20",
+    "--known-sites",
+    "/work/fixtures/src/test/resources/large/dbsnp_138.b37.20.21.vcf",
+    "--reference",
+    "/work/fixtures/src/test/resources/large/human_g1k_v37.20.21.fasta",
+    "--indels",
+    "false",
+    "--verbosity",
+    "ERROR"
+   ],
+   "touch": [
+    "/work/out/baseRecalibrator.false1.recal",
+    "/work/out/applyBQSR.false2.bam",
+    "/work/out/baseRecalibrator.true3.recal"
+   ],
+   "mkdir": []
+  },
+  {
+   "id": "BothStepsOfBQSRIntegrationTest#testIndelRemoval.3",
+   "source": "src/test/java/org/broadinstitute/hellbender/tools/walkers/bqsr/BothStepsOfBQSRIntegrationTest.java",
+   "tool": "ApplyBQSR",
+   "args": [
+    "--input",
+    "/work/fixtures/src/test/resources/large/CEUTrio.HiSeq.WGS.b37.NA12878.20.21.bam",
+    "--bqsr",
+    "/work/out/baseRecalibrator.true3.recal",
+    "--L",
+    "20",
+    "--output",
+    "/work/out/applyBQSR.true4.bam",
+    "--verbosity",
+    "ERROR"
+   ],
+   "touch": [
+    "/work/out/baseRecalibrator.false1.recal",
+    "/work/out/applyBQSR.false2.bam",
+    "/work/out/baseRecalibrator.true3.recal",
+    "/work/out/applyBQSR.true4.bam"
+   ],
+   "mkdir": []
+  },
+  {
+   "id": "BothStepsOfBQSRIntegrationTest#testIndelRemoval.4",
+   "source": "src/test/java/org/broadinstitute/hellbender/tools/walkers/bqsr/BothStepsOfBQSRIntegrationTest.java",
+   "tool": "CompareBaseQualities",
+   "args": [
+    "--VALIDATION_STRINGENCY",
+    "SILENT",
+    "/work/out/applyBQSR.false2.bam",
+    "/work/out/applyBQSR.true4.bam",
+    "--verbosity",
+    "ERROR"
+   ],
+   "touch": [
+    "/work/out/baseRecalibrator.false1.recal",
+    "/work/out/applyBQSR.false2.bam",
+    "/work/out/baseRecalibrator.true3.recal",
+    "/work/out/applyBQSR.true4.bam"
    ],
    "mkdir": []
   },
@@ -60375,6 +61023,29 @@
    "mkdir": []
   },
   {
+   "id": "CheckPileupIntegrationTest#testBasicPileup",
+   "source": "src/test/java/org/broadinstitute/hellbender/tools/walkers/qc/CheckPileupIntegrationTest.java",
+   "tool": "CheckPileup",
+   "args": [
+    "-R",
+    "/work/fixtures/src/test/resources/hg19mini.fasta",
+    "-I",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/engine/reads_data_source_test1.bam",
+    "-pileup",
+    "/work/fixtures/src/test/resources/org/broadinstitute/hellbender/tools/walkers/qc/pileup/reads_data_source_test1.samtools.pileup",
+    "-O",
+    "/work/out/walktest.tmp_param.02.tmp",
+    "--verbosity",
+    "ERROR"
+   ],
+   "touch": [
+    "/work/out/empty1.txt",
+    "/work/out/empty1.txt",
+    "/work/out/walktest.tmp_param.02.tmp"
+   ],
+   "mkdir": []
+  },
+  {
    "id": "CheckPileupIntegrationTest#testBAQPileup",
    "source": "src/test/java/org/broadinstitute/hellbender/tools/walkers/qc/CheckPileupIntegrationTest.java",
    "tool": "CheckPileup",
@@ -60628,6 +61299,50 @@
     "/work/out/f1r2123.tar.gz",
     "/work/out/synthetic4.bam",
     "/work/out/synthetic5.bam"
+   ],
+   "mkdir": []
+  },
+  {
+   "id": "LearnReadOrientationModelIntegrationTest#testTwoSamples.0",
+   "source": "src/test/java/org/broadinstitute/hellbender/tools/walkers/readorientation/LearnReadOrientationModelIntegrationTest.java",
+   "tool": "CollectF1R2Counts",
+   "args": [
+    "-R",
+    "/work/fixtures/src/test/resources/Homo_sapiens_assembly19_chr1_1M.fasta",
+    "-I",
+    "/work/out/synthetic3.bam",
+    "-I",
+    "/work/out/synthetic4.bam",
+    "-O",
+    "/work/out/counts1.tar.gz",
+    "--verbosity",
+    "ERROR"
+   ],
+   "touch": [
+    "/work/out/counts1.tar.gz",
+    "/work/out/priors2.tar.gz",
+    "/work/out/synthetic3.bam",
+    "/work/out/synthetic4.bam"
+   ],
+   "mkdir": []
+  },
+  {
+   "id": "LearnReadOrientationModelIntegrationTest#testTwoSamples.1",
+   "source": "src/test/java/org/broadinstitute/hellbender/tools/walkers/readorientation/LearnReadOrientationModelIntegrationTest.java",
+   "tool": "LearnReadOrientationModel",
+   "args": [
+    "--input",
+    "/work/out/counts1.tar.gz",
+    "--output",
+    "/work/out/priors2.tar.gz",
+    "--verbosity",
+    "ERROR"
+   ],
+   "touch": [
+    "/work/out/counts1.tar.gz",
+    "/work/out/priors2.tar.gz",
+    "/work/out/synthetic3.bam",
+    "/work/out/synthetic4.bam"
    ],
    "mkdir": []
   },
@@ -72647,6 +73362,510 @@
    "mkdir": []
   },
   {
+   "id": "ExtractVariantAnnotationsIntegrationTest#testValidInputs[0]",
+   "source": "src/test/java/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/ExtractVariantAnnotationsIntegrationTest.java",
+   "tool": "ExtractVariantAnnotations",
+   "args": [
+    "--variant",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/input/small_callset_low_threshold.sites-only.chr1.1-10M.vcf",
+    "--do-not-gzip-vcf-output",
+    "--add-output-vcf-command-line",
+    "false",
+    "--annotation",
+    "DP",
+    "--annotation",
+    "FS",
+    "--annotation",
+    "MQ",
+    "--annotation",
+    "MQRankSum",
+    "--annotation",
+    "QD",
+    "--annotation",
+    "ReadPosRankSum",
+    "--annotation",
+    "SOR",
+    "--mode",
+    "SNP",
+    "--resource:omni-training,training=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/1000G_omni2.5.hg38.chr1.1-5M.vcf.gz",
+    "--resource:omni-calibration,calibration=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/1000G_omni2.5.hg38.chr1.5M-10M.vcf.gz",
+    "--output",
+    "/work/out/extract1/extract.nonAS.snp.pos",
+    "--verbosity",
+    "ERROR"
+   ],
+   "touch": [],
+   "mkdir": [
+    "/work/out/extract1"
+   ]
+  },
+  {
+   "id": "ExtractVariantAnnotationsIntegrationTest#testValidInputs[1]",
+   "source": "src/test/java/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/ExtractVariantAnnotationsIntegrationTest.java",
+   "tool": "ExtractVariantAnnotations",
+   "args": [
+    "--variant",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/input/small_callset_low_threshold.sites-only.chr1.1-10M.vcf",
+    "--do-not-gzip-vcf-output",
+    "--add-output-vcf-command-line",
+    "false",
+    "--annotation",
+    "DP",
+    "--annotation",
+    "FS",
+    "--annotation",
+    "MQ",
+    "--annotation",
+    "MQRankSum",
+    "--annotation",
+    "QD",
+    "--annotation",
+    "ReadPosRankSum",
+    "--annotation",
+    "SOR",
+    "--mode",
+    "SNP",
+    "--resource:omni-training,training=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/1000G_omni2.5.hg38.chr1.1-5M.vcf.gz",
+    "--resource:omni-calibration,calibration=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/1000G_omni2.5.hg38.chr1.5M-10M.vcf.gz",
+    "--maximum-number-of-unlabeled-variants",
+    "100",
+    "--output",
+    "/work/out/extract1/extract.nonAS.snp.posUn",
+    "--verbosity",
+    "ERROR"
+   ],
+   "touch": [],
+   "mkdir": [
+    "/work/out/extract1"
+   ]
+  },
+  {
+   "id": "ExtractVariantAnnotationsIntegrationTest#testValidInputs[2]",
+   "source": "src/test/java/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/ExtractVariantAnnotationsIntegrationTest.java",
+   "tool": "ExtractVariantAnnotations",
+   "args": [
+    "--variant",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/input/small_callset_low_threshold.sites-only.chr1.1-10M.vcf",
+    "--do-not-gzip-vcf-output",
+    "--add-output-vcf-command-line",
+    "false",
+    "--annotation",
+    "DP",
+    "--annotation",
+    "FS",
+    "--annotation",
+    "MQ",
+    "--annotation",
+    "MQRankSum",
+    "--annotation",
+    "QD",
+    "--annotation",
+    "ReadPosRankSum",
+    "--annotation",
+    "SOR",
+    "--mode",
+    "INDEL",
+    "--resource:mills-training,training=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/Mills_and_1000G_gold_standard.indels.hg38.chr1.1-5M.vcf.gz",
+    "--resource:mills-calibration,calibration=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/Mills_and_1000G_gold_standard.indels.hg38.chr1.5M-10M.vcf.gz",
+    "--output",
+    "/work/out/extract1/extract.nonAS.indel.pos",
+    "--verbosity",
+    "ERROR"
+   ],
+   "touch": [],
+   "mkdir": [
+    "/work/out/extract1"
+   ]
+  },
+  {
+   "id": "ExtractVariantAnnotationsIntegrationTest#testValidInputs[3]",
+   "source": "src/test/java/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/ExtractVariantAnnotationsIntegrationTest.java",
+   "tool": "ExtractVariantAnnotations",
+   "args": [
+    "--variant",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/input/small_callset_low_threshold.sites-only.chr1.1-10M.vcf",
+    "--do-not-gzip-vcf-output",
+    "--add-output-vcf-command-line",
+    "false",
+    "--annotation",
+    "DP",
+    "--annotation",
+    "FS",
+    "--annotation",
+    "MQ",
+    "--annotation",
+    "MQRankSum",
+    "--annotation",
+    "QD",
+    "--annotation",
+    "ReadPosRankSum",
+    "--annotation",
+    "SOR",
+    "--mode",
+    "INDEL",
+    "--resource:mills-training,training=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/Mills_and_1000G_gold_standard.indels.hg38.chr1.1-5M.vcf.gz",
+    "--resource:mills-calibration,calibration=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/Mills_and_1000G_gold_standard.indels.hg38.chr1.5M-10M.vcf.gz",
+    "--maximum-number-of-unlabeled-variants",
+    "100",
+    "--output",
+    "/work/out/extract1/extract.nonAS.indel.posUn",
+    "--verbosity",
+    "ERROR"
+   ],
+   "touch": [],
+   "mkdir": [
+    "/work/out/extract1"
+   ]
+  },
+  {
+   "id": "ExtractVariantAnnotationsIntegrationTest#testValidInputs[4]",
+   "source": "src/test/java/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/ExtractVariantAnnotationsIntegrationTest.java",
+   "tool": "ExtractVariantAnnotations",
+   "args": [
+    "--variant",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/input/small_callset_low_threshold.sites-only.chr1.1-10M.vcf",
+    "--do-not-gzip-vcf-output",
+    "--add-output-vcf-command-line",
+    "false",
+    "--annotation",
+    "DP",
+    "--annotation",
+    "FS",
+    "--annotation",
+    "MQ",
+    "--annotation",
+    "MQRankSum",
+    "--annotation",
+    "QD",
+    "--annotation",
+    "ReadPosRankSum",
+    "--annotation",
+    "SOR",
+    "--mode",
+    "SNP",
+    "--resource:omni-training,training=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/1000G_omni2.5.hg38.chr1.1-5M.vcf.gz",
+    "--resource:omni-calibration,calibration=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/1000G_omni2.5.hg38.chr1.5M-10M.vcf.gz",
+    "--mode",
+    "INDEL",
+    "--resource:mills-training,training=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/Mills_and_1000G_gold_standard.indels.hg38.chr1.1-5M.vcf.gz",
+    "--resource:mills-calibration,calibration=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/Mills_and_1000G_gold_standard.indels.hg38.chr1.5M-10M.vcf.gz",
+    "--output",
+    "/work/out/extract1/extract.nonAS.snpIndel.pos",
+    "--verbosity",
+    "ERROR"
+   ],
+   "touch": [],
+   "mkdir": [
+    "/work/out/extract1"
+   ]
+  },
+  {
+   "id": "ExtractVariantAnnotationsIntegrationTest#testValidInputs[5]",
+   "source": "src/test/java/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/ExtractVariantAnnotationsIntegrationTest.java",
+   "tool": "ExtractVariantAnnotations",
+   "args": [
+    "--variant",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/input/small_callset_low_threshold.sites-only.chr1.1-10M.vcf",
+    "--do-not-gzip-vcf-output",
+    "--add-output-vcf-command-line",
+    "false",
+    "--annotation",
+    "DP",
+    "--annotation",
+    "FS",
+    "--annotation",
+    "MQ",
+    "--annotation",
+    "MQRankSum",
+    "--annotation",
+    "QD",
+    "--annotation",
+    "ReadPosRankSum",
+    "--annotation",
+    "SOR",
+    "--mode",
+    "SNP",
+    "--resource:omni-training,training=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/1000G_omni2.5.hg38.chr1.1-5M.vcf.gz",
+    "--resource:omni-calibration,calibration=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/1000G_omni2.5.hg38.chr1.5M-10M.vcf.gz",
+    "--mode",
+    "INDEL",
+    "--resource:mills-training,training=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/Mills_and_1000G_gold_standard.indels.hg38.chr1.1-5M.vcf.gz",
+    "--resource:mills-calibration,calibration=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/Mills_and_1000G_gold_standard.indels.hg38.chr1.5M-10M.vcf.gz",
+    "--maximum-number-of-unlabeled-variants",
+    "100",
+    "--output",
+    "/work/out/extract1/extract.nonAS.snpIndel.posUn",
+    "--verbosity",
+    "ERROR"
+   ],
+   "touch": [],
+   "mkdir": [
+    "/work/out/extract1"
+   ]
+  },
+  {
+   "id": "ExtractVariantAnnotationsIntegrationTest#testValidInputs[6]",
+   "source": "src/test/java/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/ExtractVariantAnnotationsIntegrationTest.java",
+   "tool": "ExtractVariantAnnotations",
+   "args": [
+    "--variant",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/input/small_callset_low_threshold.sites-only.chr1.1-10M.vcf",
+    "--do-not-gzip-vcf-output",
+    "--add-output-vcf-command-line",
+    "false",
+    "--annotation",
+    "AS_FS",
+    "--annotation",
+    "AS_MQ",
+    "--annotation",
+    "AS_MQRankSum",
+    "--annotation",
+    "AS_QD",
+    "--annotation",
+    "AS_ReadPosRankSum",
+    "--annotation",
+    "AS_SOR",
+    "--mode",
+    "SNP",
+    "--resource:omni-training,training=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/1000G_omni2.5.hg38.chr1.1-5M.vcf.gz",
+    "--resource:omni-calibration,calibration=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/1000G_omni2.5.hg38.chr1.5M-10M.vcf.gz",
+    "--output",
+    "/work/out/extract1/extract.AS.snp.pos",
+    "--verbosity",
+    "ERROR"
+   ],
+   "touch": [],
+   "mkdir": [
+    "/work/out/extract1"
+   ]
+  },
+  {
+   "id": "ExtractVariantAnnotationsIntegrationTest#testValidInputs[7]",
+   "source": "src/test/java/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/ExtractVariantAnnotationsIntegrationTest.java",
+   "tool": "ExtractVariantAnnotations",
+   "args": [
+    "--variant",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/input/small_callset_low_threshold.sites-only.chr1.1-10M.vcf",
+    "--do-not-gzip-vcf-output",
+    "--add-output-vcf-command-line",
+    "false",
+    "--annotation",
+    "AS_FS",
+    "--annotation",
+    "AS_MQ",
+    "--annotation",
+    "AS_MQRankSum",
+    "--annotation",
+    "AS_QD",
+    "--annotation",
+    "AS_ReadPosRankSum",
+    "--annotation",
+    "AS_SOR",
+    "--mode",
+    "SNP",
+    "--resource:omni-training,training=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/1000G_omni2.5.hg38.chr1.1-5M.vcf.gz",
+    "--resource:omni-calibration,calibration=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/1000G_omni2.5.hg38.chr1.5M-10M.vcf.gz",
+    "--maximum-number-of-unlabeled-variants",
+    "100",
+    "--output",
+    "/work/out/extract1/extract.AS.snp.posUn",
+    "--verbosity",
+    "ERROR"
+   ],
+   "touch": [],
+   "mkdir": [
+    "/work/out/extract1"
+   ]
+  },
+  {
+   "id": "ExtractVariantAnnotationsIntegrationTest#testValidInputs[8]",
+   "source": "src/test/java/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/ExtractVariantAnnotationsIntegrationTest.java",
+   "tool": "ExtractVariantAnnotations",
+   "args": [
+    "--variant",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/input/small_callset_low_threshold.sites-only.chr1.1-10M.vcf",
+    "--do-not-gzip-vcf-output",
+    "--add-output-vcf-command-line",
+    "false",
+    "--annotation",
+    "AS_FS",
+    "--annotation",
+    "AS_MQ",
+    "--annotation",
+    "AS_MQRankSum",
+    "--annotation",
+    "AS_QD",
+    "--annotation",
+    "AS_ReadPosRankSum",
+    "--annotation",
+    "AS_SOR",
+    "--mode",
+    "INDEL",
+    "--resource:mills-training,training=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/Mills_and_1000G_gold_standard.indels.hg38.chr1.1-5M.vcf.gz",
+    "--resource:mills-calibration,calibration=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/Mills_and_1000G_gold_standard.indels.hg38.chr1.5M-10M.vcf.gz",
+    "--output",
+    "/work/out/extract1/extract.AS.indel.pos",
+    "--verbosity",
+    "ERROR"
+   ],
+   "touch": [],
+   "mkdir": [
+    "/work/out/extract1"
+   ]
+  },
+  {
+   "id": "ExtractVariantAnnotationsIntegrationTest#testValidInputs[9]",
+   "source": "src/test/java/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/ExtractVariantAnnotationsIntegrationTest.java",
+   "tool": "ExtractVariantAnnotations",
+   "args": [
+    "--variant",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/input/small_callset_low_threshold.sites-only.chr1.1-10M.vcf",
+    "--do-not-gzip-vcf-output",
+    "--add-output-vcf-command-line",
+    "false",
+    "--annotation",
+    "AS_FS",
+    "--annotation",
+    "AS_MQ",
+    "--annotation",
+    "AS_MQRankSum",
+    "--annotation",
+    "AS_QD",
+    "--annotation",
+    "AS_ReadPosRankSum",
+    "--annotation",
+    "AS_SOR",
+    "--mode",
+    "INDEL",
+    "--resource:mills-training,training=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/Mills_and_1000G_gold_standard.indels.hg38.chr1.1-5M.vcf.gz",
+    "--resource:mills-calibration,calibration=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/Mills_and_1000G_gold_standard.indels.hg38.chr1.5M-10M.vcf.gz",
+    "--maximum-number-of-unlabeled-variants",
+    "100",
+    "--output",
+    "/work/out/extract1/extract.AS.indel.posUn",
+    "--verbosity",
+    "ERROR"
+   ],
+   "touch": [],
+   "mkdir": [
+    "/work/out/extract1"
+   ]
+  },
+  {
+   "id": "ExtractVariantAnnotationsIntegrationTest#testValidInputs[10]",
+   "source": "src/test/java/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/ExtractVariantAnnotationsIntegrationTest.java",
+   "tool": "ExtractVariantAnnotations",
+   "args": [
+    "--variant",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/input/small_callset_low_threshold.sites-only.chr1.1-10M.vcf",
+    "--do-not-gzip-vcf-output",
+    "--add-output-vcf-command-line",
+    "false",
+    "--annotation",
+    "AS_FS",
+    "--annotation",
+    "AS_MQ",
+    "--annotation",
+    "AS_MQRankSum",
+    "--annotation",
+    "AS_QD",
+    "--annotation",
+    "AS_ReadPosRankSum",
+    "--annotation",
+    "AS_SOR",
+    "--mode",
+    "SNP",
+    "--resource:omni-training,training=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/1000G_omni2.5.hg38.chr1.1-5M.vcf.gz",
+    "--resource:omni-calibration,calibration=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/1000G_omni2.5.hg38.chr1.5M-10M.vcf.gz",
+    "--mode",
+    "INDEL",
+    "--resource:mills-training,training=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/Mills_and_1000G_gold_standard.indels.hg38.chr1.1-5M.vcf.gz",
+    "--resource:mills-calibration,calibration=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/Mills_and_1000G_gold_standard.indels.hg38.chr1.5M-10M.vcf.gz",
+    "--output",
+    "/work/out/extract1/extract.AS.snpIndel.pos",
+    "--verbosity",
+    "ERROR"
+   ],
+   "touch": [],
+   "mkdir": [
+    "/work/out/extract1"
+   ]
+  },
+  {
+   "id": "ExtractVariantAnnotationsIntegrationTest#testValidInputs[11]",
+   "source": "src/test/java/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/ExtractVariantAnnotationsIntegrationTest.java",
+   "tool": "ExtractVariantAnnotations",
+   "args": [
+    "--variant",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/input/small_callset_low_threshold.sites-only.chr1.1-10M.vcf",
+    "--do-not-gzip-vcf-output",
+    "--add-output-vcf-command-line",
+    "false",
+    "--annotation",
+    "AS_FS",
+    "--annotation",
+    "AS_MQ",
+    "--annotation",
+    "AS_MQRankSum",
+    "--annotation",
+    "AS_QD",
+    "--annotation",
+    "AS_ReadPosRankSum",
+    "--annotation",
+    "AS_SOR",
+    "--mode",
+    "SNP",
+    "--resource:omni-training,training=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/1000G_omni2.5.hg38.chr1.1-5M.vcf.gz",
+    "--resource:omni-calibration,calibration=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/1000G_omni2.5.hg38.chr1.5M-10M.vcf.gz",
+    "--mode",
+    "INDEL",
+    "--resource:mills-training,training=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/Mills_and_1000G_gold_standard.indels.hg38.chr1.1-5M.vcf.gz",
+    "--resource:mills-calibration,calibration=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/Mills_and_1000G_gold_standard.indels.hg38.chr1.5M-10M.vcf.gz",
+    "--maximum-number-of-unlabeled-variants",
+    "100",
+    "--output",
+    "/work/out/extract1/extract.AS.snpIndel.posUn",
+    "--verbosity",
+    "ERROR"
+   ],
+   "touch": [],
+   "mkdir": [
+    "/work/out/extract1"
+   ]
+  },
+  {
    "id": "ExtractVariantAnnotationsIntegrationTest#testNoResources",
    "source": "src/test/java/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/ExtractVariantAnnotationsIntegrationTest.java",
    "tool": "ExtractVariantAnnotations",
@@ -72802,6 +74021,22 @@
     "SNP",
     "--output",
     "/work/out/score1/test",
+    "--model-prefix",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/train/expected/extract.nonAS.snpIndel.posUn.train.snp.posOnly.IF",
+    "--annotation",
+    "DP",
+    "--annotation",
+    "FS",
+    "--annotation",
+    "MQ",
+    "--annotation",
+    "MQRankSum",
+    "--annotation",
+    "QD",
+    "--annotation",
+    "ReadPosRankSum",
+    "--annotation",
+    "SOR",
     "--verbosity",
     "ERROR"
    ],
@@ -72824,6 +74059,22 @@
     "SNP",
     "--output",
     "/work/out/score1/test",
+    "--model-prefix",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/train/expected/extract.nonAS.snpIndel.posUn.train.snp.posOnly.IF",
+    "--annotation",
+    "DP",
+    "--annotation",
+    "FS",
+    "--annotation",
+    "MQ",
+    "--annotation",
+    "MQRankSum",
+    "--annotation",
+    "QD",
+    "--annotation",
+    "ReadPosRankSum",
+    "--annotation",
+    "SOR",
     "--verbosity",
     "ERROR"
    ],
@@ -72848,6 +74099,82 @@
     "chr2",
     "--output",
     "/work/out/score1/test",
+    "--model-prefix",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/train/expected/extract.nonAS.snpIndel.posUn.train.snp.posOnly.IF",
+    "--annotation",
+    "DP",
+    "--annotation",
+    "FS",
+    "--annotation",
+    "MQ",
+    "--annotation",
+    "MQRankSum",
+    "--annotation",
+    "QD",
+    "--annotation",
+    "ReadPosRankSum",
+    "--annotation",
+    "SOR",
+    "--mode",
+    "SNP",
+    "--resource:omni-training,training=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/1000G_omni2.5.hg38.chr1.1-5M.vcf.gz",
+    "--resource:omni-calibration,calibration=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/1000G_omni2.5.hg38.chr1.5M-10M.vcf.gz",
+    "--verbosity",
+    "ERROR"
+   ],
+   "touch": [],
+   "mkdir": [
+    "/work/out/score1"
+   ]
+  },
+  {
+   "id": "ScoreVariantAnnotationsIntegrationTest#testNoVariantsOfOneTypeInInput",
+   "source": "src/test/java/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/ScoreVariantAnnotationsIntegrationTest.java",
+   "tool": "ScoreVariantAnnotations",
+   "args": [
+    "--variant",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/input/small_callset_low_threshold.sites-only.chr1.1-10M.vcf",
+    "--do-not-gzip-vcf-output",
+    "--add-output-vcf-command-line",
+    "false",
+    "--mode",
+    "SNP",
+    "--mode",
+    "INDEL",
+    "--intervals",
+    "chr1:1-13000",
+    "--output",
+    "/work/out/score1/test",
+    "--model-prefix",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/train/expected/extract.nonAS.snpIndel.posUn.train.snpIndel.posOnly.IF",
+    "--annotation",
+    "DP",
+    "--annotation",
+    "FS",
+    "--annotation",
+    "MQ",
+    "--annotation",
+    "MQRankSum",
+    "--annotation",
+    "QD",
+    "--annotation",
+    "ReadPosRankSum",
+    "--annotation",
+    "SOR",
+    "--mode",
+    "SNP",
+    "--resource:omni-training,training=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/1000G_omni2.5.hg38.chr1.1-5M.vcf.gz",
+    "--resource:omni-calibration,calibration=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/1000G_omni2.5.hg38.chr1.5M-10M.vcf.gz",
+    "--mode",
+    "INDEL",
+    "--resource:mills-training,training=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/Mills_and_1000G_gold_standard.indels.hg38.chr1.1-5M.vcf.gz",
+    "--resource:mills-calibration,calibration=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/Mills_and_1000G_gold_standard.indels.hg38.chr1.5M-10M.vcf.gz",
     "--verbosity",
     "ERROR"
    ],
@@ -72870,6 +74197,40 @@
     "SNP",
     "--output",
     "/work/out/score1/test",
+    "--model-prefix",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/train/expected/extract.nonAS.snpIndel.posUn.train.snp.posOnly.IF",
+    "--annotation",
+    "DP",
+    "--annotation",
+    "FS",
+    "--annotation",
+    "MQ",
+    "--annotation",
+    "MQRankSum",
+    "--annotation",
+    "QD",
+    "--annotation",
+    "ReadPosRankSum",
+    "--annotation",
+    "SOR",
+    "--annotation",
+    "AS_FS",
+    "--annotation",
+    "AS_MQ",
+    "--annotation",
+    "AS_MQRankSum",
+    "--annotation",
+    "AS_QD",
+    "--annotation",
+    "AS_ReadPosRankSum",
+    "--annotation",
+    "AS_SOR",
+    "--mode",
+    "SNP",
+    "--resource:omni-training,training=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/1000G_omni2.5.hg38.chr1.1-5M.vcf.gz",
+    "--resource:omni-calibration,calibration=true",
+    "/work/fixtures/src/test/resources/large/org/broadinstitute/hellbender/tools/walkers/vqsr/scalable/resources/1000G_omni2.5.hg38.chr1.5M-10M.vcf.gz",
     "--verbosity",
     "ERROR"
    ],
@@ -73020,14 +74381,6 @@
    "reason": "reads a bucket (groups ['bucket'])"
   },
   {
-   "id": "VariantWalkerIntegrationTest#testReadFilterOff",
-   "reason": "unknown name HAS_BACKING_READ_SOURCE_LONG_NAME"
-  },
-  {
-   "id": "VariantWalkerIntegrationTest#testReadFilterOn",
-   "reason": "unknown name HAS_BACKING_READ_SOURCE_LONG_NAME"
-  },
-  {
    "id": "DataprocIntegrationTest#printReadSparkOnDataproc",
    "reason": "disabled (enabled = false)"
   },
@@ -73092,10 +74445,6 @@
    "reason": "data provider: branch on method isIndexed of a NoneType"
   },
   {
-   "id": "PreprocessIntervalsIntegrationTest#testCommandLine",
-   "reason": "data provider: new Interval/3"
-  },
-  {
    "id": "FuncotatorDataSourceDownloaderIntegrationTest#testDownloadRealDataSources",
    "reason": "disabled (enabled = false)"
   },
@@ -73134,22 +74483,6 @@
   {
    "id": "GenomicsDBImportIntegrationTest#testDifferentThreadValuesFromABucket",
    "reason": "reads a bucket (groups ['bucket'])"
-  },
-  {
-   "id": "GenomicsDBImportIntegrationTest#testExplicitIndicesInSampleNameMap[0]",
-   "reason": "String.exists"
-  },
-  {
-   "id": "GenomicsDBImportIntegrationTest#testExplicitIndicesInSampleNameMap[2]",
-   "reason": "String.exists"
-  },
-  {
-   "id": "GenomicsDBImportIntegrationTest#testExplicitIndicesInSampleNameMap[4]",
-   "reason": "String.exists"
-  },
-  {
-   "id": "GenomicsDBImportIntegrationTest#testExplicitIndicesInSampleNameMap[6]",
-   "reason": "String.exists"
   },
   {
    "id": "GenomicsDBImportIntegrationTest#testExplicitIndicesInSampleNameMapInTheCloud",
@@ -73210,14 +74543,6 @@
   {
    "id": "BaseRecalibratorSparkIntegrationTest#testBQSRFailWithIncompatibleReference",
    "reason": "reads a bucket (groups ['bucket'])"
-  },
-  {
-   "id": "CreateHadoopBamSplittingIndexIntegrationTest#testCreateSplittingIndex[0]",
-   "reason": "String.exists"
-  },
-  {
-   "id": "CreateHadoopBamSplittingIndexIntegrationTest#testCreateSplittingIndex[1]",
-   "reason": "String.exists"
   },
   {
    "id": "ParallelCopyGCSDirectoryIntoHDFSSparkIntegrationTest#testCopyLargeFile",
@@ -73288,10 +74613,6 @@
    "reason": "data provider: field CommandLineProgramIntegrationTest.jimfs has no initializer"
   },
   {
-   "id": "VariantAnnotatorIntegrationTest#testAgainstMutect2",
-   "reason": "method makeCommandLineArgs/2"
-  },
-  {
    "id": "AnalyzeCovariatesIntegrationTest#testCsvGeneration",
    "reason": "condition on a str"
   },
@@ -73314,10 +74635,6 @@
   {
    "id": "ApplyBQSRIntegrationTest#testApplyBQSRCloud",
    "reason": "reads a bucket (groups ['bucket'])"
-  },
-  {
-   "id": "BothStepsOfBQSRIntegrationTest#testIndelRemoval",
-   "reason": "method makeCommandLineArgs/2"
   },
   {
    "id": "GatherPileupSummariesIntegrationTest#testGather",
@@ -73349,7 +74666,7 @@
   },
   {
    "id": "GetNormalArtifactDataIntegrationTest#test",
-   "reason": "method makeCommandLineArgs/2"
+   "reason": "Files.readAllLines"
   },
   {
    "id": "Mutect2IntegrationTest#testDreamTumorNormal",
@@ -73358,10 +74675,6 @@
   {
    "id": "Mutect2IntegrationTest#testMitochondrialRefConf",
    "reason": "MITO_REF.getAbsolutePath"
-  },
-  {
-   "id": "CheckPileupIntegrationTest#testBasicPileup",
-   "reason": "String.createNewFile"
   },
   {
    "id": "TransferReadTagsIntegrationTest#test",
@@ -73374,10 +74687,6 @@
   {
    "id": "LearnReadOrientationModelIntegrationTest#testOnRealBam[1]",
    "reason": "loop on constant intervals.length is outside the sources"
-  },
-  {
-   "id": "LearnReadOrientationModelIntegrationTest#testTwoSamples",
-   "reason": "method makeCommandLineArgs/2"
   },
   {
    "id": "SVAnnotateIntegrationTest#testSVAnnotate",
@@ -73404,16 +74713,8 @@
    "reason": "disabled (enabled = false)"
   },
   {
-   "id": "ExtractVariantAnnotationsIntegrationTest#testValidInputs",
-   "reason": "data provider: unknown name tagAndAddFunctionPairs"
-  },
-  {
    "id": "ScoreVariantAnnotationsIntegrationTest#testValidInputs",
    "reason": "data provider: unknown name tagAndAddFunctionPairs"
-  },
-  {
-   "id": "ScoreVariantAnnotationsIntegrationTest#testNoVariantsOfOneTypeInInput",
-   "reason": "unknown name INDEL"
   },
   {
    "id": "TrainVariantAnnotationsModelIntegrationTest#testValidInputs",

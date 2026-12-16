@@ -238,7 +238,7 @@ def tests_text(value, port):
     if not value:
         return "no invocation"
     text = f"{value['matched']}/{value['replayed']}"
-    notes = [f"{value[k]} {k}" for k in ("excluded", "unextracted") if value.get(k)]
+    notes = [f"{value[k]} {k}" for k in ("excluded", "unextracted", "inapplicable") if value.get(k)]
     return text + (f" ({', '.join(notes)})" if notes else "")
 
 
