@@ -98,6 +98,8 @@ NORMALISATIONS = {
     "error-temp-file": ("mask", "the random digits of a temporary file named in a refusal"),
     "pairhmm-log10-ulp": ("mask", "HaplotypeBasedVariantRecaller's likelihood matrix rounded to 12 decimals: "
                                   "x86-64 Java's Math.log10 and the port's (arm64 Java's fdlibm) differ by an ulp"),
+    "md5-of-compressed": ("mask", "a block-compressed file's .md5 checked against that file's own bytes "
+                                  "rather than compared, the file itself compared inflated"),
 }
 FIRED = set()
 
@@ -402,7 +404,9 @@ def run_oracle(tool, row_args, workdir, positional=(), tagged=(), lists=()):
     return (
         result.returncode,
         with_stdout(read_output(out_dir, row_args), result.stdout + stderr_answer(tool, result.stderr)),
-        first_error(result.stderr or result.stdout),
+        # Read only for a refusal, which is all `outcome` compares it for: noting the masks of an
+        # accepted row's log would report a rewrite of a line nothing compares.
+        first_error(result.stderr or result.stdout) if result.returncode else "",
     )
 
 
@@ -475,6 +479,9 @@ def read_output(out_dir, row_args=()):
         if name == likelihood_matrix(row_args) and note("pairhmm-log10-ulp"):
             parts.append(f"{name}: {log10_ulp_rounded(raw.decode('utf-8'))}")
             continue
+        if name.endswith(".md5") and md5_of_compressed(path, raw) is not None and note("md5-of-compressed"):
+            parts.append(f"{name}: {md5_of_compressed(path, raw)}")
+            continue
         judged = bgzf_content(path, raw)
         if judged is not None:
             parts.append(f"{name}: {judged}")
@@ -489,6 +496,26 @@ def read_output(out_dir, row_args=()):
 
 
 BGZF_MAGIC = b"\x1f\x8b\x08\x04"
+
+
+def md5_of_compressed(path, raw):
+    """A `.md5` of a BGZF file as whether it is that file's digest, or None for any other `.md5`.
+
+    The port writes BGZF through noodles and flate2 (71963853, htsjdk-rs decision 0056), so a digest
+    of the compressed bytes differs from the reference's on every row; the file it digests is compared
+    inflated beside it. A mask, kept by the decision `limits.json`'s `bgzf-deflate` records.
+    """
+    hashed = path.with_name(path.name[: -len(".md5")])
+    if not hashed.is_file():
+        return None
+    body = hashed.read_bytes()
+    if body[:4] != BGZF_MAGIC:
+        return None
+    text = raw.decode("ascii", "replace")
+    digest = hashlib.md5(body).hexdigest()
+    right = text[:32] == digest
+    # Only the digest is set aside; anything the tool writes after it is compared as written.
+    return f"MD5 of {hashed.name} {'matches it' if right else 'DOES NOT MATCH IT'}{text[32:] if right else ''}"
 
 
 def bgzf_block_starts(raw):
@@ -530,10 +557,22 @@ def bgzf_content(path, raw):
     if raw[:4] == BGZF_MAGIC and raw[12:14] == b"BC":
         # Streamed: a chr20 BAM inflates to 7.4 GB, which held whole swapped a 16 GiB runner for hours.
         digest, size = hashlib.sha256(), 0
-        with gzip.open(path, "rb") as handle:
-            for chunk in iter(lambda: handle.read(1 << 22), b""):
-                digest.update(chunk)
-                size += len(chunk)
+        try:
+            with gzip.open(path, "rb") as handle:
+                for chunk in iter(lambda: handle.read(1 << 22), b""):
+                    digest.update(chunk)
+                    size += len(chunk)
+        except (gzip.BadGzipFile, EOFError):
+            # BGZF blocks followed by bytes that are not one: ConvertHeaderlessHadoopBamShardToBam
+            # writes its header block and appends the shard as given, a VCF included. The blocks
+            # are judged inflated, the tail as written.
+            end = max(bgzf_block_starts(raw))
+            try:
+                body = gzip.decompress(raw[:end]) + raw[end:]
+            except (gzip.BadGzipFile, EOFError):
+                return None  # a truncated block: judged as the bytes it is
+            return (f"BGZF CONTENT sha256={hashlib.sha256(body).hexdigest()} bytes={len(body)} "
+                    f"(inflated, {len(raw) - end} bytes after the last block as written)")
         return f"BGZF CONTENT sha256={digest.hexdigest()} bytes={size} (inflated)"
     return None
 
@@ -641,6 +680,9 @@ def tribble_index_masked(raw):
         return None
     end = raw.find(b"\0", 12)
     if end < 0 or end + 17 > len(raw):
+        return None
+    # A file the row did not write, a fixture, has one time for both sides: compared as written.
+    if not raw[12:end].startswith(b"/work/out/"):
         return None
     start = end + 1 + 8
     return raw[:start] + bytes(8) + raw[start + 8:]
@@ -1218,7 +1260,9 @@ def run_port(binary, tool, row_args, workdir, positional=(), tagged=(), lists=()
     return (
         result.returncode,
         with_stdout(read_output(out_dir, row_args), result.stdout + stderr_answer(tool, result.stderr)),
-        first_error(result.stderr or result.stdout),
+        # Read only for a refusal, which is all `outcome` compares it for: noting the masks of an
+        # accepted row's log would report a rewrite of a line nothing compares.
+        first_error(result.stderr or result.stdout) if result.returncode else "",
     )
 
 
