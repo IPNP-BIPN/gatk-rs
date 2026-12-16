@@ -784,7 +784,7 @@ fn reference_dictionary(parser: &Parser) -> Result<Option<SamHeader>, Thrown> {
             )),
         });
     }
-    let dictionary = std::path::Path::new(&path).with_extension("dict");
+    let dictionary = dictionary_path(&path);
     let text = std::fs::read_to_string(&dictionary)
         .map_err(|_| Thrown::user(gatk_tools::read_walker_refusal::cannot_read(&path, false)))?;
     Ok(Some(htsjdk_bam::reader::parse_header_text(&text)))
@@ -4025,9 +4025,10 @@ fn write_outputs(
 }
 
 /// `ReferenceSequenceFileFactory.getDefaultDictionaryForReferenceSequence`: the FASTA's extension
-/// replaced by `.dict`, and a name with no extension of that kind simply gains one.
+/// replaced by `.dict`, and a name with no extension of that kind simply gains one. A `.2bit`
+/// reference's dictionary sits beside it the same way (`X.20.21.2bit`, `X.20.21.dict`).
 fn dictionary_path(output: &str) -> String {
-    for extension in [".fasta", ".fa", ".fna", ".fasta.gz", ".fa.gz", ".fna.gz"] {
+    for extension in [".fasta", ".fa", ".fna", ".fasta.gz", ".fa.gz", ".fna.gz", ".2bit"] {
         if let Some(stem) = output.strip_suffix(extension) {
             return format!("{stem}.dict");
         }
@@ -4115,7 +4116,7 @@ pub fn check_reference_compatibility(parser: &Parser) -> Outcome {
 
     let mut dictionaries = Vec::new();
     for path in &references {
-        let dictionary = std::path::Path::new(path).with_extension("dict");
+        let dictionary = dictionary_path(path);
         let text = std::fs::read_to_string(&dictionary)
             .map_err(|_| Thrown::user(gatk_tools::read_walker_refusal::cannot_read(path, false)))?;
         dictionaries.push((
@@ -12641,7 +12642,7 @@ fn compare_references_read(
 
     let mut references = Vec::new();
     for path in paths {
-        let dictionary = std::path::Path::new(path).with_extension("dict");
+        let dictionary = dictionary_path(path);
         let text = std::fs::read_to_string(&dictionary)
             .map_err(|_| Thrown::user(gatk_tools::read_walker_refusal::cannot_read(path, false)))?;
         let header = htsjdk_bam::reader::parse_header_text(&text);
@@ -29945,5 +29946,18 @@ mod gather_blocks_tests {
         assert_eq!(first_record_end(b"#a\n\nchr1\t1\nchr1"), Some(11));
         assert_eq!(first_record_end(b"#a\nchr1\t1"), None);
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod dictionary_path_tests {
+    /// A gzipped FASTA's dictionary drops both extensions, as htsjdk's does: `with_extension`
+    /// kept `.fasta`, so every `.fasta.gz` reference was refused as unreadable.
+    #[test]
+    fn a_gzipped_fasta_loses_both_extensions() {
+        assert_eq!(super::dictionary_path("/r/hg38.fasta.gz"), "/r/hg38.dict");
+        assert_eq!(super::dictionary_path("/r/hg38.fasta"), "/r/hg38.dict");
+        assert_eq!(super::dictionary_path("/r/chr1.fa.gz"), "/r/chr1.dict");
+        assert_eq!(super::dictionary_path("/r/hg38.20.21.2bit"), "/r/hg38.20.21.dict");
     }
 }
