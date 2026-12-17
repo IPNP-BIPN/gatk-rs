@@ -74,3 +74,42 @@ AVX kernels do not load and GATK uses its Java PairHMM and Smith-Waterman. With
 at all four sites, and its VCF over both intervals is identical to the port's. So in CI these lines
 are GATK's GKL native kernels on x86 against GATK's own Java kernels, which the port reproduces.
 Which kernel the port should match is #1734's question.
+
+## What differed on the chr20-22 smoke run, run 50099250712
+
+From GatherVcfs on, both sides are identical: GatherVcfs, both VariantRecalibrator runs (`.recal`
+and `.tranches`), both ApplyVQSR runs, and before them GenotypeGVCFs on all 4 shards.
+BaseRecalibrator and ApplyBQSR are byte-identical on all 12 sample shards.
+
+### Steps whose bytes differ but whose content does not
+
+- **MarkDuplicatesSpark**, 12 of 12 shards. `md.bam` holds the same records (the decoded
+  comparison) and `md.metrics` the same numbers. Only `md.bam.bai` and `md.bam.sbi` differ: both
+  store BGZF virtual offsets, and the two sides compress the BAM into different blocks.
+- **GenomicsDBImport**, 4 of 4 shards. Every TileDB file has the same sha256 on both sides. Each
+  fragment directory and `genomicsdb_meta_<uuid>.json` is named after a random UUID and a timestamp,
+  so the names differ between any two runs, GATK's included. `vcfheader.vcf` differs in its
+  `##GATKCommandLine` line only.
+
+### HaplotypeCaller, 13 lines in 5 of 12 shards
+
+- 10 lines differ in PL, GQ or QUAL only (HG002 chr20:28833232, 30403284 and two more; HG003
+  chr20:26079969, 29404930, 61031816, 61031828; HG004 chr20:29400594, 29400612).
+- 1 line differs in AD, DP, SB and MQRankSum as well (HG002 chr20:30403190). AD counts the reads whose
+  likelihoods favour one allele, so it moves with the PairHMM.
+- 1 site has its two ALTs in the other order (HG003 chr22:15950572: GATK `T,A`, the port `A,T`).
+
+chr20:30403190 and 30403284 are two of the four sites of section 2 above, already shown to be GKL's
+kernels. The workflow now reruns GATK on a window around each differing site, under its default
+kernels, under Java PairHMM, under Java Smith-Waterman, and under both, and the port under its port
+of GKL's PairHMM (`trio.py attribute`). The verdict for each line is in the run's report. A line
+that GATK's Java kernels do not bring to the port's value is a port bug and gets fixed.
+
+The port runs one PairHMM on every CPU (decision 0056), so it does not follow GKL's AVX float kernel
+by default; `--pair-hmm-implementation AVX_LOGLESS_CACHING` gives that kernel.
+
+### A divergence in the port's error handling
+
+GATK 4.7.0.0 refuses an unindexed block-compressed feature input ("An index is required but was not
+found ... Try running IndexFeatureFile"), exit 2. The port's VariantRecalibrator ran on the same
+inputs. That is a port bug, fixed in its own PR.
