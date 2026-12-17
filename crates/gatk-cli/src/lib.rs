@@ -208,18 +208,22 @@ pub fn run(args: &[String]) -> Outcome {
     }
 }
 
-/// What a `GATKTool` refuses at the end of `onStartup`, for a tool that declares the progress meter.
+/// What a `GATKTool` refuses in `onStartup` before the tool's own work: an unindexed
+/// block-compressed `FeatureInput` when the `FeatureManager` is built, then the progress meter at
+/// its end, for a tool that declares one.
 ///
 /// Spark tools and plain command-line programs declare no `--seconds-between-progress-updates`
-/// and build no meter, so for them this is `None`.
+/// and build no meter.
 fn startup_refusal(tool: &str, args: &[String]) -> Option<Thrown> {
     let declares = gatk_tools::tool_declarations::declarations(tool)?
         .iter()
         .any(|declaration| declaration.long_name == "seconds-between-progress-updates");
-    if !declares {
-        return None;
-    }
-    runners::progress_meter_refusal(&parsed(tool, args).ok()?)
+    let parser = parsed(tool, args).ok()?;
+    runners::feature_manager_refusal(&parser).or_else(|| {
+        declares
+            .then(|| runners::progress_meter_refusal(&parser))
+            .flatten()
+    })
 }
 
 /// Whether this port can hand a tool's command line to the ported Barclay parser at all.
