@@ -293,10 +293,13 @@ def command_happy(options):
     data, vcf, out = Path(options.data).resolve(), Path(options.vcf).resolve(), Path(options.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
     sample = options.sample
-    # The sample's genotypes alone; sites where it is hom-ref or no-call are left for hap.py to skip.
+    # The sample's genotypes alone, ALTs it does not carry trimmed (-a) and AD dropped: hap.py does not
+    # score AD, and its preprocess overruns its AD buffer and aborts on the trio's multi-allelic sites.
+    # Hom-ref and no-call sites hap.py skips.
     subprocess.run(["docker", "run", "--rm", "--platform", "linux/amd64", "-v", f"{vcf.parent}:/in:ro",
                     "-v", f"{out}:/out", spec["images"]["bcftools"], "sh", "-c",
-                    f"set -e; bcftools view --no-version -s {sample} -Oz -o /out/{sample}.vcf.gz /in/{vcf.name}"
+                    f"set -e; bcftools view --no-version -a -s {sample} -Ou /in/{vcf.name}"
+                    f" | bcftools annotate --no-version -x FORMAT/AD -Oz -o /out/{sample}.vcf.gz"
                     f" && bcftools index -t /out/{sample}.vcf.gz"], check=True)
     result = subprocess.run(
         ["docker", "run", "--rm", "--platform", "linux/amd64", "-v", f"{data}:/data:ro", "-v", f"{out}:/out",
