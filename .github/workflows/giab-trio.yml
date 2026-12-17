@@ -1,0 +1,382 @@
+name: GIAB trio, whole genome
+
+# The GIAB Ashkenazi trio (HG002, HG003, HG004), chr1-22 on GRCh38, through the germline chain
+# with joint calling and VQSR (tools/giab/trio.json), GATK 4.7.0.0 and the port, each port step on
+# the reference's output of the step before, then hap.py per sample against GIAB v4.2.1.
+#
+# A free runner has 4 cores, 14 GB for the container and 6 hours; GATK's HaplotypeCaller took
+# 5214 s on chr20 alone. So the genome is cut into 63 shards of at most 50 Mb (tools/giab/trio.py):
+#   sample  one job per (sample, shard), 189: the read slice, MarkDuplicatesSpark, BaseRecalibrator,
+#           ApplyBQSR, HaplotypeCaller -ERC GVCF; only the GVCFs and the measurements leave the job
+#   joint   one job per shard, 63: GenomicsDBImport and GenotypeGVCFs on the three GVCFs
+#   vqsr    one job: GatherVcfs, VariantRecalibrator SNP and INDEL, ApplyVQSR SNP then INDEL
+#   happy   one job per sample: hap.py on both sides' final VCF
+#   report  the tables: hap.py per sample and side, wall time and peak memory per step, the diffs
+#
+# Hundreds of runner hours: by hand, or by labelling a PR giab-trio (chr1-22) or giab-trio-smoke
+# (chr20-22, an hour or two). Never on a schedule.
+
+on:
+  workflow_dispatch:
+    inputs:
+      contigs:
+        description: "all (chr1-22), or a comma list such as chr20,chr21,chr22"
+        default: all
+      port_ref:
+        description: "the port's source: a ref that holds the streaming ApplyBQSR (#1799)"
+        default: perf/apply-bqsr-stream
+  pull_request:
+    types: [labeled]
+
+concurrency:
+  group: giab-trio-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  SPEC: tools/giab/trio.json
+  CONTIGS: ${{ github.event.label.name == 'giab-trio-smoke' && 'chr20,chr21,chr22' || inputs.contigs || 'all' }}
+  # The port's ApplyBQSR reads every record into memory on main (28 GB on chr20) until #1799,
+  # which streams it, is merged; until then the port side is built from #1799's branch.
+  PORT_REF: ${{ inputs.port_ref || 'perf/apply-bqsr-stream' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    name: The shards
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'giab-trio' || github.event.label.name == 'giab-trio-smoke'
+    runs-on: ubuntu-latest
+    outputs:
+      matrices: ${{ steps.plan.outputs.matrices }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: The shards come from the calling regions, and say so
+        run: |
+          wget -qO /tmp/calling.interval_list "$(python3 -c "import json;print(json.load(open('$SPEC'))['sources']['calling_regions']['url'])")"
+          python3 tools/giab/trio.py shards /tmp/calling.interval_list
+      - id: plan
+        run: |
+          echo "matrices=$(python3 tools/giab/trio.py matrix --contigs "$CONTIGS")" >> "$GITHUB_OUTPUT"
+          python3 tools/giab/trio.py matrix --contigs "$CONTIGS" | python3 -c "import json,sys;d=json.load(sys.stdin);print(f\"{d['count']} shards, {len(d['sample_shard']['include'])} sample jobs\")" >> "$GITHUB_STEP_SUMMARY"
+
+  image:
+    name: The oracle image
+    needs: plan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # The same key as giab.yml's and speed-scale-arch.yml's x86-64 image, so they share one build.
+      - id: cache
+        uses: actions/cache@v6
+        with:
+          path: /tmp/oracle-image.tar
+          key: gatk-rs-oracle-${{ hashFiles('tools/oracle/**') }}
+      - name: Build it when the cache misses
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          for attempt in 1 2 3; do
+            docker build --platform linux/amd64 -t gatk-rs-oracle:4.7.0.0 tools/oracle && break
+            [ "$attempt" = 3 ] && exit 1
+            echo "build attempt $attempt failed; retrying"; sleep $((attempt * 120))
+          done
+          docker save gatk-rs-oracle:4.7.0.0 -o /tmp/oracle-image.tar
+      - uses: actions/upload-artifact@v7
+        with:
+          name: trio-image
+          path: /tmp/oracle-image.tar
+          retention-days: 5
+
+  port:
+    name: The port binary
+    needs: plan
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.sha.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.PORT_REF }}
+      - id: sha
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: nasm, which is what makes GKL's igzip exact rather than merely valid
+        run: |
+          sudo apt-get update -qq || echo "apt refresh incomplete; the install below is the gate"
+          sudo apt-get install -y -qq nasm
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          # Pinned; must match rust-toolchain.toml.
+          toolchain: "1.97.1"
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p gatk-cli
+      - uses: actions/upload-artifact@v7
+        with:
+          name: trio-port-binary
+          path: target/release/gatk-rs
+          if-no-files-found: error
+          retention-days: 5
+
+  shared:
+    name: The chr1-22 reference
+    needs: plan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 tools/giab/trio.py data /tmp/shared --what shared
+      - uses: actions/upload-artifact@v7
+        with:
+          name: trio-shared
+          path: /tmp/shared
+          retention-days: 5
+          compression-level: 1
+
+  sample:
+    name: ${{ matrix.sample }} ${{ matrix.shard }}
+    needs: [plan, image, port, shared]
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrices).sample_shard }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Room on the disk for both sides' BAMs
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: actions/download-artifact@v8
+        with: {name: trio-image, path: /tmp/image}
+      - run: docker load -i /tmp/image/oracle-image.tar && rm -rf /tmp/image
+      - uses: actions/download-artifact@v8
+        with: {name: trio-port-binary, path: /tmp/port}
+      - uses: actions/download-artifact@v8
+        with: {name: trio-shared, path: /tmp/data}
+      - name: The shard's reads and known sites
+        run: python3 tools/giab/trio.py data /tmp/data --what shard --sample "${{ matrix.sample }}" --shard "${{ matrix.shard }}"
+      - name: MarkDuplicatesSpark, BaseRecalibrator, ApplyBQSR, HaplotypeCaller, both sides
+        env:
+          INTERVALS: ${{ matrix.intervals }}
+        run: |
+          chmod +x /tmp/port/gatk-rs
+          lscpu | grep -E 'Model name|Architecture'; nproc; free -g
+          mkdir -p /tmp/out
+          python3 tools/speed/bench.py --scale --spec "$SPEC" --port /tmp/port/gatk-rs --data /tmp/data \
+            --results r --step MarkDuplicatesSpark --step BaseRecalibrator --step ApplyBQSR --step HaplotypeCaller \
+            --keep-port-output --var "sample=${{ matrix.sample }}" --var "intervals=$INTERVALS" \
+            --out "/tmp/out/bench-sample-${{ matrix.sample }}-${{ matrix.shard }}.json" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: What differs in the GVCF
+        if: ${{ !cancelled() }}
+        run: |
+          gvcf="${{ matrix.sample }}.g.vcf.gz"
+          if [ -f "r/HaplotypeCaller/oracle/$gvcf" ] && [ -f "r/HaplotypeCaller/port/$gvcf" ]; then
+            python3 tools/giab/trio.py diff "r/HaplotypeCaller/oracle/$gvcf" "r/HaplotypeCaller/port/$gvcf" \
+              --out "/tmp/out/diff-HaplotypeCaller-${{ matrix.sample }}-${{ matrix.shard }}.json"
+          fi
+          cp /tmp/data/derived-shard.json "/tmp/out/derived-${{ matrix.sample }}-${{ matrix.shard }}.json"
+          mkdir -p /tmp/gvcf
+          cp r/HaplotypeCaller/oracle/*.g.vcf.gz* /tmp/gvcf/ || true
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: json-sample-${{ matrix.sample }}-${{ matrix.shard }}
+          path: /tmp/out
+          retention-days: 14
+      # Only the reference's: the joint step reads the reference's GVCFs on both sides.
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: gvcf-${{ matrix.sample }}-${{ matrix.shard }}
+          path: /tmp/gvcf
+          if-no-files-found: error
+          retention-days: 5
+          compression-level: 0
+
+  joint:
+    name: joint ${{ matrix.shard }}
+    needs: [plan, image, port, shared, sample]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrices).shard }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: {name: trio-image, path: /tmp/image}
+      - run: docker load -i /tmp/image/oracle-image.tar && rm -rf /tmp/image
+      - uses: actions/download-artifact@v8
+        with: {name: trio-port-binary, path: /tmp/port}
+      - uses: actions/download-artifact@v8
+        with: {name: trio-shared, path: /tmp/data}
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: gvcf-*-${{ matrix.shard }}
+          path: r/HaplotypeCaller/oracle
+          merge-multiple: true
+      - name: GenomicsDBImport and GenotypeGVCFs, both sides, on the reference's three GVCFs
+        env:
+          INTERVALS: ${{ matrix.intervals }}
+        run: |
+          ls -la r/HaplotypeCaller/oracle
+          count=$(ls r/HaplotypeCaller/oracle/*.g.vcf.gz | wc -l)
+          if [ "$count" != 3 ]; then echo "::error::$count of the trio's GVCFs for ${{ matrix.shard }}"; exit 1; fi
+          chmod +x /tmp/port/gatk-rs
+          mkdir -p /tmp/out
+          python3 tools/speed/bench.py --scale --spec "$SPEC" --port /tmp/port/gatk-rs --data /tmp/data \
+            --results r --step GenomicsDBImport --step GenotypeGVCFs --keep-port-output --var "intervals=$INTERVALS" \
+            --out "/tmp/out/bench-joint-${{ matrix.shard }}.json" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: What differs in the joint calls
+        if: ${{ !cancelled() }}
+        run: |
+          if [ -f r/GenotypeGVCFs/oracle/joint.vcf.gz ] && [ -f r/GenotypeGVCFs/port/joint.vcf.gz ]; then
+            python3 tools/giab/trio.py diff r/GenotypeGVCFs/oracle/joint.vcf.gz r/GenotypeGVCFs/port/joint.vcf.gz \
+              --out "/tmp/out/diff-GenotypeGVCFs-${{ matrix.shard }}.json"
+          fi
+          mkdir -p /tmp/joint
+          for f in r/GenotypeGVCFs/oracle/joint.vcf.gz r/GenotypeGVCFs/oracle/joint.vcf.gz.tbi; do
+            [ -f "$f" ] && cp "$f" "/tmp/joint/${{ matrix.shard }}-${f##*/}" || true
+          done
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: json-joint-${{ matrix.shard }}
+          path: /tmp/out
+          retention-days: 14
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: joint-${{ matrix.shard }}
+          path: /tmp/joint
+          if-no-files-found: error
+          retention-days: 5
+          compression-level: 0
+
+  vqsr:
+    name: GatherVcfs, VariantRecalibrator, ApplyVQSR
+    needs: [plan, image, port, shared, joint]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v7
+      - name: Room on the disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: actions/download-artifact@v8
+        with: {name: trio-image, path: /tmp/image}
+      - run: docker load -i /tmp/image/oracle-image.tar && rm -rf /tmp/image
+      - uses: actions/download-artifact@v8
+        with: {name: trio-port-binary, path: /tmp/port}
+      - uses: actions/download-artifact@v8
+        with: {name: trio-shared, path: /tmp/data}
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: joint-*
+          path: /tmp/joint
+          merge-multiple: true
+      - name: The shards in genome order, and VQSR's resources
+        run: |
+          expected=$(python3 tools/giab/trio.py matrix --contigs "$CONTIGS" | python3 -c "import json,sys;print(json.load(sys.stdin)['count'])")
+          have=$(ls /tmp/joint/*-joint.vcf.gz | wc -l)
+          if [ "$have" != "$expected" ]; then echo "::error::$have of $expected shards were joint-called"; exit 1; fi
+          mkdir -p r/GenotypeGVCFs/oracle
+          for f in /tmp/joint/*-joint.vcf.gz; do
+            shard=$(basename "$f" -joint.vcf.gz)
+            mv "$f" "r/GenotypeGVCFs/oracle/shard-$shard.vcf.gz"
+            mv "$f.tbi" "r/GenotypeGVCFs/oracle/shard-$shard.vcf.gz.tbi"
+          done
+          python3 tools/giab/trio.py data /tmp/data --what vqsr
+      - name: The VQSR steps, both sides
+        run: |
+          chmod +x /tmp/port/gatk-rs
+          mkdir -p /tmp/out
+          python3 tools/speed/bench.py --scale --spec "$SPEC" --port /tmp/port/gatk-rs --data /tmp/data --results r \
+            --step GatherVcfs --step VariantRecalibratorSNP --step VariantRecalibratorINDEL --step ApplyVQSRSNP --step ApplyVQSRINDEL \
+            --keep-port-output --out /tmp/out/bench-vqsr.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: What differs, step by step
+        if: ${{ !cancelled() }}
+        run: |
+          for pair in GatherVcfs/trio.vcf.gz VariantRecalibratorSNP/snp.recal VariantRecalibratorINDEL/indel.recal \
+                      ApplyVQSRSNP/snp.vcf.gz ApplyVQSRINDEL/final.vcf.gz; do
+            step=${pair%%/*}; file=${pair#*/}
+            if [ -f "r/$step/oracle/$file" ] && [ -f "r/$step/port/$file" ]; then
+              python3 tools/giab/trio.py diff "r/$step/oracle/$file" "r/$step/port/$file" --out "/tmp/out/diff-$step-trio.json"
+            fi
+          done
+          for step in VariantRecalibratorSNP VariantRecalibratorINDEL; do
+            for side in oracle port; do cp r/$step/$side/*.tranches "/tmp/out/$step-$side.tranches" 2>/dev/null || true; done
+          done
+          mkdir -p /tmp/final
+          for side in oracle port; do
+            for f in r/ApplyVQSRINDEL/$side/final.vcf.gz r/ApplyVQSRINDEL/$side/final.vcf.gz.tbi; do
+              [ -f "$f" ] && cp "$f" "/tmp/final/$side-${f##*/}" || true
+            done
+          done
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: json-vqsr
+          path: /tmp/out
+          retention-days: 14
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: trio-final
+          path: /tmp/final
+          retention-days: 14
+
+  happy:
+    name: hap.py ${{ matrix.sample }}
+    needs: [plan, shared, vqsr]
+    if: ${{ !cancelled() && needs.vqsr.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrices).sample }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: {name: trio-shared, path: /tmp/data}
+      - uses: actions/download-artifact@v8
+        with: {name: trio-final, path: /tmp/final}
+      - run: python3 tools/giab/trio.py data /tmp/data --what truth --sample "${{ matrix.sample }}"
+      - name: hap.py, both sides
+        run: |
+          mkdir -p /tmp/out
+          for side in oracle port; do
+            mkdir -p "/tmp/vcf-$side" && mv "/tmp/final/$side-final.vcf.gz" "/tmp/vcf-$side/final.vcf.gz" \
+              && mv "/tmp/final/$side-final.vcf.gz.tbi" "/tmp/vcf-$side/final.vcf.gz.tbi"
+            python3 tools/giab/trio.py happy --data /tmp/data --sample "${{ matrix.sample }}" --contigs "$CONTIGS" \
+              --vcf "/tmp/vcf-$side/final.vcf.gz" --out "/tmp/out/happy-${{ matrix.sample }}-$side"
+          done
+          rm -f /tmp/out/*/*.vcf.gz* /tmp/out/*/*.bcf*
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: json-happy-${{ matrix.sample }}
+          path: /tmp/out
+          retention-days: 14
+
+  report:
+    name: The report
+    needs: [plan, port, sample, joint, vqsr, happy]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: json-*
+          path: /tmp/collected
+      - run: |
+          python3 tools/giab/trio.py report --collected /tmp/collected --out /tmp/trio-report.md \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            --port-sha "${{ needs.port.outputs.sha }} (${{ env.PORT_REF }})"
+          cat /tmp/trio-report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: trio-report
+          path: /tmp/trio-report.md
+          retention-days: 30

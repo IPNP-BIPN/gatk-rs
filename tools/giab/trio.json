@@ -1,0 +1,1139 @@
+{
+ "comment": "GIAB concordance, the Ashkenazi trio (HG002 son, HG003 father, HG004 mother), chr1-22, GRCh38: per sample MarkDuplicatesSpark, BaseRecalibrator, ApplyBQSR and HaplotypeCaller -ERC GVCF; then GenomicsDBImport and GenotypeGVCFs on the trio; then VariantRecalibrator and ApplyVQSR, SNP then INDEL; then hap.py per sample against GIAB v4.2.1. GATK 4.7.0.0 and the port, each port step on the reference's output of the step before. Sharded to fit a free runner: see tools/giab/trio.py. Every file is derived from a public source by the command beside it, in the pinned image beside it.",
+ "images": {
+  "samtools": "quay.io/biocontainers/samtools@sha256:a130447589651ed09252aa95a5e4f4132942cdb54d835d81a04a9a930d656561",
+  "bcftools": "quay.io/biocontainers/bcftools@sha256:186c45de3059dbb1837006c27788284c89d17f8e693e7804624b6cf6ca5caca0",
+  "happy": "jmcdani20/hap.py@sha256:0812d37e7210011e407914deb3da2094ec8258077b21d3211e694e5ca303b489"
+ },
+ "image_tags": {
+  "samtools": "1.24--h9dcdb79_1",
+  "bcftools": "1.24--h118bc1c_4",
+  "happy": "v0.3.12"
+ },
+ "samples": {
+  "HG002": {
+   "reads": "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG002_NA24385_son/NIST_HiSeq_HG002_Homogeneity-10953946/NHGRI_Illumina300X_AJtrio_novoalign_bams/HG002.GRCh38.60x.1.bam",
+   "truth": "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/AshkenazimTrio/HG002_NA24385_son/NISTv4.2.1/GRCh38/HG002_GRCh38_1_22_v4.2.1_benchmark.vcf.gz",
+   "truth_bed": "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/AshkenazimTrio/HG002_NA24385_son/NISTv4.2.1/GRCh38/HG002_GRCh38_1_22_v4.2.1_benchmark_noinconsistent.bed",
+   "what": "GIAB HG002 (NIST HiSeq 2x148, novoalign, GRCh38_full_plus_hs38d1_analysis_set_minus_alts), 60x, downsampled to about 30x by read name (samtools -s 42.5)"
+  },
+  "HG003": {
+   "reads": "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG003_NA24149_father/NIST_HiSeq_HG003_Homogeneity-12389378/NHGRI_Illumina300X_AJtrio_novoalign_bams/HG003.GRCh38.60x.1.bam",
+   "truth": "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/AshkenazimTrio/HG003_NA24149_father/NISTv4.2.1/GRCh38/HG003_GRCh38_1_22_v4.2.1_benchmark.vcf.gz",
+   "truth_bed": "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/AshkenazimTrio/HG003_NA24149_father/NISTv4.2.1/GRCh38/HG003_GRCh38_1_22_v4.2.1_benchmark_noinconsistent.bed",
+   "what": "GIAB HG003 (NIST HiSeq 2x148, novoalign, GRCh38_full_plus_hs38d1_analysis_set_minus_alts), 60x, downsampled to about 30x by read name (samtools -s 42.5)"
+  },
+  "HG004": {
+   "reads": "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG004_NA24143_mother/NIST_HiSeq_HG004_Homogeneity-14572558/NHGRI_Illumina300X_AJtrio_novoalign_bams/HG004.GRCh38.60x.1.bam",
+   "truth": "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/AshkenazimTrio/HG004_NA24143_mother/NISTv4.2.1/GRCh38/HG004_GRCh38_1_22_v4.2.1_benchmark.vcf.gz",
+   "truth_bed": "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/AshkenazimTrio/HG004_NA24143_mother/NISTv4.2.1/GRCh38/HG004_GRCh38_1_22_v4.2.1_benchmark_noinconsistent.bed",
+   "what": "GIAB HG004 (NIST HiSeq 2x148, novoalign, GRCh38_full_plus_hs38d1_analysis_set_minus_alts), 60x, downsampled to about 30x by read name (samtools -s 42.5)"
+  }
+ },
+ "sources": {
+  "reference": {
+   "url": "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/references/GRCh38/GCA_000001405.15_GRCh38_no_alt_analysis_set.fasta.gz",
+   "what": "GIAB's copy of the GRCh38 no-alt analysis set (bgzipped, .fai and .gzi beside it)"
+  },
+  "calling_regions": {
+   "url": "https://storage.googleapis.com/gcp-public-data--broad-references/hg38/v0/wgs_calling_regions.hg38.interval_list",
+   "sha256": "6b240928c5b367a0fcfceb4fe04a0ca8847026e6cdfbea44ae9342bed24bc7cc",
+   "what": "the Broad's hg38 WGS calling regions (GATK resource bundle), cut into the shards below"
+  },
+  "dbsnp": {
+   "url": "https://storage.googleapis.com/gcp-public-data--broad-references/hg38/v0/Homo_sapiens_assembly38.dbsnp138.vcf.gz",
+   "what": "GATK resource bundle hg38: dbSNP 138"
+  },
+  "mills": {
+   "url": "https://storage.googleapis.com/gcp-public-data--broad-references/hg38/v0/Mills_and_1000G_gold_standard.indels.hg38.vcf.gz",
+   "what": "GATK resource bundle hg38: Mills and 1000G gold standard indels"
+  },
+  "known_indels": {
+   "url": "https://storage.googleapis.com/gcp-public-data--broad-references/hg38/v0/Homo_sapiens_assembly38.known_indels.vcf.gz",
+   "what": "GATK resource bundle hg38: known indels"
+  },
+  "hapmap": {
+   "url": "https://storage.googleapis.com/gcp-public-data--broad-references/hg38/v0/hapmap_3.3.hg38.vcf.gz",
+   "what": "GATK resource bundle hg38: HapMap 3.3"
+  },
+  "omni": {
+   "url": "https://storage.googleapis.com/gcp-public-data--broad-references/hg38/v0/1000G_omni2.5.hg38.vcf.gz",
+   "what": "GATK resource bundle hg38: 1000G Omni 2.5"
+  },
+  "g1000": {
+   "url": "https://storage.googleapis.com/gcp-public-data--broad-references/hg38/v0/1000G_phase1.snps.high_confidence.hg38.vcf.gz",
+   "what": "GATK resource bundle hg38: 1000G phase 1 high-confidence SNPs"
+  }
+ },
+ "shard_bases": 50000000,
+ "slice_padding": 10000,
+ "data": {
+  "shared": [
+   {
+    "name": "GRCh38.chr1-22.fasta",
+    "image": "samtools",
+    "derive": "samtools faidx {reference} {contigs_spaced} > GRCh38.chr1-22.fasta"
+   },
+   {
+    "name": "GRCh38.chr1-22.fasta.fai",
+    "image": "samtools",
+    "derive": "samtools faidx GRCh38.chr1-22.fasta"
+   },
+   {
+    "name": "GRCh38.chr1-22.dict",
+    "image": "samtools",
+    "derive": "samtools dict -o GRCh38.chr1-22.dict GRCh38.chr1-22.fasta"
+   }
+  ],
+  "shard": [
+   {
+    "name": "reads.bam",
+    "image": "samtools",
+    "derive": "samtools view -@ 4 -u -s 42.5 {reads} {slice} | samtools addreplacerg -u -m overwrite_all -r '@RG\\tID:{sample}\\tSM:{sample}\\tLB:{sample}\\tPL:ILLUMINA' - | samtools sort -@ 4 -m 1G -T /tmp/sort -o reads.bam -"
+   },
+   {
+    "name": "reads.bam.bai",
+    "image": "samtools",
+    "derive": "samtools index reads.bam"
+   },
+   {
+    "name": "dbsnp138.shard.vcf.gz",
+    "image": "bcftools",
+    "derive": "bcftools view --no-version -r {slice} -Oz -o dbsnp138.shard.vcf.gz {dbsnp}"
+   },
+   {
+    "name": "dbsnp138.shard.vcf.gz.tbi",
+    "image": "bcftools",
+    "derive": "bcftools index -t dbsnp138.shard.vcf.gz"
+   },
+   {
+    "name": "mills.shard.vcf.gz",
+    "image": "bcftools",
+    "derive": "bcftools view --no-version -r {slice} -Oz -o mills.shard.vcf.gz {mills}"
+   },
+   {
+    "name": "mills.shard.vcf.gz.tbi",
+    "image": "bcftools",
+    "derive": "bcftools index -t mills.shard.vcf.gz"
+   },
+   {
+    "name": "known_indels.shard.vcf.gz",
+    "image": "bcftools",
+    "derive": "bcftools view --no-version -r {slice} -Oz -o known_indels.shard.vcf.gz {known_indels}"
+   },
+   {
+    "name": "known_indels.shard.vcf.gz.tbi",
+    "image": "bcftools",
+    "derive": "bcftools index -t known_indels.shard.vcf.gz"
+   }
+  ],
+  "vqsr": [
+   {
+    "name": "hapmap.vcf.gz",
+    "image": "bcftools",
+    "derive": "bcftools view --no-version -r {contigs} -Oz -o hapmap.vcf.gz {hapmap}"
+   },
+   {
+    "name": "omni.vcf.gz",
+    "image": "bcftools",
+    "derive": "bcftools view --no-version -r {contigs} -Oz -o omni.vcf.gz {omni}"
+   },
+   {
+    "name": "1000G.vcf.gz",
+    "image": "bcftools",
+    "derive": "bcftools view --no-version -r {contigs} -Oz -o 1000G.vcf.gz {g1000}"
+   },
+   {
+    "name": "mills.vcf.gz",
+    "image": "bcftools",
+    "derive": "bcftools view --no-version -r {contigs} -Oz -o mills.vcf.gz {mills}"
+   },
+   {
+    "name": "dbsnp138.vcf.gz",
+    "image": "bcftools",
+    "derive": "bcftools view --no-version -r {contigs} -Oz -o dbsnp138.vcf.gz {dbsnp}"
+   }
+  ],
+  "truth": [
+   {
+    "name": "{sample}.truth.vcf.gz",
+    "image": "bcftools",
+    "derive": "wget -qO {sample}.truth.vcf.gz {truth}"
+   },
+   {
+    "name": "{sample}.truth.vcf.gz.tbi",
+    "image": "bcftools",
+    "derive": "bcftools index -t {sample}.truth.vcf.gz"
+   },
+   {
+    "name": "{sample}.truth.bed",
+    "image": "bcftools",
+    "derive": "wget -qO {sample}.truth.bed {truth_bed}"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "name": "MarkDuplicatesSpark",
+   "group": "sample",
+   "needs": [],
+   "reps": 1,
+   "timeout": 5400,
+   "args": "-I {data}/reads.bam -O {out}/md.bam -M {out}/md.metrics --spark-master local[{threads}] --tmp-dir /work/tmp"
+  },
+  {
+   "name": "BaseRecalibrator",
+   "group": "sample",
+   "needs": [
+    "MarkDuplicatesSpark"
+   ],
+   "reps": 1,
+   "timeout": 5400,
+   "args": "-R {data}/GRCh38.chr1-22.fasta -I {in}/MarkDuplicatesSpark/md.bam --known-sites {data}/dbsnp138.shard.vcf.gz --known-sites {data}/mills.shard.vcf.gz --known-sites {data}/known_indels.shard.vcf.gz -O {out}/recal.table"
+  },
+  {
+   "name": "ApplyBQSR",
+   "group": "sample",
+   "needs": [
+    "MarkDuplicatesSpark",
+    "BaseRecalibrator"
+   ],
+   "reps": 1,
+   "timeout": 5400,
+   "args": "-R {data}/GRCh38.chr1-22.fasta -I {in}/MarkDuplicatesSpark/md.bam --bqsr-recal-file {in}/BaseRecalibrator/recal.table -O {out}/bqsr.bam"
+  },
+  {
+   "name": "HaplotypeCaller",
+   "group": "sample",
+   "needs": [
+    "ApplyBQSR"
+   ],
+   "reps": 1,
+   "timeout": 15000,
+   "args": "-R {data}/GRCh38.chr1-22.fasta -I {in}/ApplyBQSR/bqsr.bam {intervals} -ERC GVCF --native-pair-hmm-threads {threads} -O {out}/{sample}.g.vcf.gz --add-output-vcf-command-line false"
+  },
+  {
+   "name": "GenomicsDBImport",
+   "group": "joint",
+   "needs": [
+    "HaplotypeCaller"
+   ],
+   "reps": 1,
+   "timeout": 7200,
+   "args": "{each:HaplotypeCaller:*.g.vcf.gz:-V} {intervals} --merge-input-intervals --genomicsdb-workspace-path {out}/db --tmp-dir /work/tmp"
+  },
+  {
+   "name": "GenotypeGVCFs",
+   "group": "joint",
+   "needs": [
+    "GenomicsDBImport"
+   ],
+   "reps": 1,
+   "timeout": 10800,
+   "args": "-R {data}/GRCh38.chr1-22.fasta -V gendb://{in}/GenomicsDBImport/db {intervals} --merge-input-intervals --only-output-calls-starting-in-intervals -O {out}/joint.vcf.gz --add-output-vcf-command-line false"
+  },
+  {
+   "name": "GatherVcfs",
+   "group": "vqsr",
+   "needs": [
+    "GenotypeGVCFs"
+   ],
+   "reps": 1,
+   "timeout": 3600,
+   "args": "{each:GenotypeGVCFs:shard-*.vcf.gz:--INPUT} --OUTPUT {out}/trio.vcf.gz --CREATE_INDEX true"
+  },
+  {
+   "name": "VariantRecalibratorSNP",
+   "tool": "VariantRecalibrator",
+   "group": "vqsr",
+   "needs": [
+    "GatherVcfs"
+   ],
+   "reps": 1,
+   "timeout": 10800,
+   "java_options": "-Xmx10g",
+   "args": "-R {data}/GRCh38.chr1-22.fasta -V {in}/GatherVcfs/trio.vcf.gz --trust-all-polymorphic -tranche 100.0 -tranche 99.95 -tranche 99.9 -tranche 99.8 -tranche 99.6 -tranche 99.5 -tranche 99.4 -tranche 99.3 -tranche 99.0 -tranche 98.0 -tranche 97.0 -tranche 90.0 -an QD -an MQRankSum -an ReadPosRankSum -an FS -an MQ -an SOR -an DP -mode SNP --max-gaussians 6 --resource:hapmap,known=false,training=true,truth=true,prior=15 {data}/hapmap.vcf.gz --resource:omni,known=false,training=true,truth=true,prior=12 {data}/omni.vcf.gz --resource:1000G,known=false,training=true,truth=false,prior=10 {data}/1000G.vcf.gz --resource:dbsnp,known=true,training=false,truth=false,prior=7 {data}/dbsnp138.vcf.gz -O {out}/snp.recal --tranches-file {out}/snp.tranches"
+  },
+  {
+   "name": "VariantRecalibratorINDEL",
+   "tool": "VariantRecalibrator",
+   "group": "vqsr",
+   "needs": [
+    "GatherVcfs"
+   ],
+   "reps": 1,
+   "timeout": 10800,
+   "java_options": "-Xmx10g",
+   "args": "-R {data}/GRCh38.chr1-22.fasta -V {in}/GatherVcfs/trio.vcf.gz --trust-all-polymorphic -tranche 100.0 -tranche 99.95 -tranche 99.9 -tranche 99.5 -tranche 99.0 -tranche 97.0 -tranche 96.0 -tranche 95.0 -tranche 94.0 -tranche 93.5 -tranche 93.0 -tranche 92.0 -tranche 91.0 -tranche 90.0 -an FS -an ReadPosRankSum -an MQRankSum -an QD -an SOR -an DP -mode INDEL --max-gaussians 4 --resource:mills,known=false,training=true,truth=true,prior=12 {data}/mills.vcf.gz --resource:dbsnp,known=true,training=false,truth=false,prior=2 {data}/dbsnp138.vcf.gz -O {out}/indel.recal --tranches-file {out}/indel.tranches"
+  },
+  {
+   "name": "ApplyVQSRSNP",
+   "tool": "ApplyVQSR",
+   "group": "vqsr",
+   "needs": [
+    "GatherVcfs",
+    "VariantRecalibratorSNP"
+   ],
+   "reps": 1,
+   "timeout": 3600,
+   "args": "-R {data}/GRCh38.chr1-22.fasta -V {in}/GatherVcfs/trio.vcf.gz --recal-file {in}/VariantRecalibratorSNP/snp.recal --tranches-file {in}/VariantRecalibratorSNP/snp.tranches --truth-sensitivity-filter-level 99.7 -mode SNP -O {out}/snp.vcf.gz --add-output-vcf-command-line false"
+  },
+  {
+   "name": "ApplyVQSRINDEL",
+   "tool": "ApplyVQSR",
+   "group": "vqsr",
+   "needs": [
+    "ApplyVQSRSNP",
+    "VariantRecalibratorINDEL"
+   ],
+   "reps": 1,
+   "timeout": 3600,
+   "args": "-R {data}/GRCh38.chr1-22.fasta -V {in}/ApplyVQSRSNP/snp.vcf.gz --recal-file {in}/VariantRecalibratorINDEL/indel.recal --tranches-file {in}/VariantRecalibratorINDEL/indel.tranches --truth-sensitivity-filter-level 99.0 -mode INDEL -O {out}/final.vcf.gz --add-output-vcf-command-line false"
+  }
+ ],
+ "shards": [
+  {
+   "name": "s000",
+   "contig": "chr1",
+   "intervals": [
+    "chr1:10001-207666",
+    "chr1:257667-297968",
+    "chr1:347969-535988",
+    "chr1:585989-2702781",
+    "chr1:2746291-12954384",
+    "chr1:13004385-16799163",
+    "chr1:16849164-29552233",
+    "chr1:29553836-46402530"
+   ],
+   "slice": "chr1:1-46412530",
+   "bases": 46097419
+  },
+  {
+   "name": "s001",
+   "contig": "chr1",
+   "intervals": [
+    "chr1:46402531-92499949"
+   ],
+   "slice": "chr1:46392531-92509949",
+   "bases": 46097419
+  },
+  {
+   "name": "s002",
+   "contig": "chr1",
+   "intervals": [
+    "chr1:92499950-121976459",
+    "chr1:122026460-124977944",
+    "chr1:124978327-125130246",
+    "chr1:125131848-125171347",
+    "chr1:125173584-125184587",
+    "chr1:143184588-156651587"
+   ],
+   "slice": "chr1:92489950-156661587",
+   "bases": 46097419
+  },
+  {
+   "name": "s003",
+   "contig": "chr1",
+   "intervals": [
+    "chr1:156651588-202749006"
+   ],
+   "slice": "chr1:156641588-202759006",
+   "bases": 46097419
+  },
+  {
+   "name": "s004",
+   "contig": "chr1",
+   "intervals": [
+    "chr1:202749007-223558935",
+    "chr1:223608936-228558364",
+    "chr1:228608365-248946422"
+   ],
+   "slice": "chr1:202739007-248956422",
+   "bases": 46097416
+  },
+  {
+   "name": "s005",
+   "contig": "chr2",
+   "intervals": [
+    "chr2:10001-16145119",
+    "chr2:16146120-32867130",
+    "chr2:32868131-32916625",
+    "chr2:32917626-48122829"
+   ],
+   "slice": "chr2:1-48132829",
+   "bases": 48109829
+  },
+  {
+   "name": "s006",
+   "contig": "chr2",
+   "intervals": [
+    "chr2:48122830-89330679",
+    "chr2:89530680-89685992",
+    "chr2:89753993-90402511",
+    "chr2:91402512-92138145",
+    "chr2:92188146-94090557",
+    "chr2:94140558-94293015",
+    "chr2:94496016-97439618",
+    "chr2:97489619-97853658"
+   ],
+   "slice": "chr2:48112830-97863658",
+   "bases": 48109829
+  },
+  {
+   "name": "s007",
+   "contig": "chr2",
+   "intervals": [
+    "chr2:97853659-145963487"
+   ],
+   "slice": "chr2:97843659-145973487",
+   "bases": 48109829
+  },
+  {
+   "name": "s008",
+   "contig": "chr2",
+   "intervals": [
+    "chr2:145963488-194073316"
+   ],
+   "slice": "chr2:145953488-194083316",
+   "bases": 48109829
+  },
+  {
+   "name": "s009",
+   "contig": "chr2",
+   "intervals": [
+    "chr2:194073317-238903659",
+    "chr2:238904048-242183529"
+   ],
+   "slice": "chr2:194063317-242193529",
+   "bases": 48109825
+  },
+  {
+   "name": "s010",
+   "contig": "chr3",
+   "intervals": [
+    "chr3:10001-49535262"
+   ],
+   "slice": "chr3:1-49545262",
+   "bases": 49525262
+  },
+  {
+   "name": "s011",
+   "contig": "chr3",
+   "intervals": [
+    "chr3:49535263-90565295",
+    "chr3:90568829-90722458",
+    "chr3:90772459-91249905",
+    "chr3:91256422-91257890",
+    "chr3:91260181-91265381",
+    "chr3:91276995-91282175",
+    "chr3:91282735-93655574",
+    "chr3:93705575-99185035"
+   ],
+   "slice": "chr3:49525263-99195035",
+   "bases": 49525262
+  },
+  {
+   "name": "s012",
+   "contig": "chr3",
+   "intervals": [
+    "chr3:99185036-148710297"
+   ],
+   "slice": "chr3:99175036-148720297",
+   "bases": 49525262
+  },
+  {
+   "name": "s013",
+   "contig": "chr3",
+   "intervals": [
+    "chr3:148710298-198235559"
+   ],
+   "slice": "chr3:148700298-198245559",
+   "bases": 49525262
+  },
+  {
+   "name": "s014",
+   "contig": "chr4",
+   "intervals": [
+    "chr4:10001-1429358",
+    "chr4:1434207-1435794",
+    "chr4:1441553-8797477",
+    "chr4:8816478-9272916",
+    "chr4:9322917-31819295",
+    "chr4:31832570-32833016",
+    "chr4:32839017-47547152"
+   ],
+   "slice": "chr4:1-47557152",
+   "bases": 47438272
+  },
+  {
+   "name": "s015",
+   "contig": "chr4",
+   "intervals": [
+    "chr4:47547153-49336924",
+    "chr4:49486925-49658100",
+    "chr4:49708101-51743951",
+    "chr4:51793952-58878793",
+    "chr4:58921382-95278012"
+   ],
+   "slice": "chr4:47537153-95288012",
+   "bases": 47438272
+  },
+  {
+   "name": "s016",
+   "contig": "chr4",
+   "intervals": [
+    "chr4:95278013-142716284"
+   ],
+   "slice": "chr4:95268013-142726284",
+   "bases": 47438272
+  },
+  {
+   "name": "s017",
+   "contig": "chr4",
+   "intervals": [
+    "chr4:142716285-190123121",
+    "chr4:190173122-190204555"
+   ],
+   "slice": "chr4:142706285-190214555",
+   "bases": 47438271
+  },
+  {
+   "name": "s018",
+   "contig": "chr5",
+   "intervals": [
+    "chr5:10001-17530548",
+    "chr5:17580549-44806228"
+   ],
+   "slice": "chr5:1-44816228",
+   "bases": 44746228
+  },
+  {
+   "name": "s019",
+   "contig": "chr5",
+   "intervals": [
+    "chr5:44806229-46435900",
+    "chr5:46485901-47069162",
+    "chr5:47073731-47079733",
+    "chr5:47082081-47300585",
+    "chr5:47306087-47309084",
+    "chr5:49591470-49592920",
+    "chr5:49599324-49603131",
+    "chr5:49609715-49611721",
+    "chr5:49612097-49618994",
+    "chr5:49621606-49628165",
+    "chr5:49630730-49633793",
+    "chr5:49641816-49650573",
+    "chr5:49656262-49661871",
+    "chr5:49666174-50059807",
+    "chr5:50109808-91983805"
+   ],
+   "slice": "chr5:44796229-91993805",
+   "bases": 44746228
+  },
+  {
+   "name": "s020",
+   "contig": "chr5",
+   "intervals": [
+    "chr5:91983806-136730033"
+   ],
+   "slice": "chr5:91973806-136740033",
+   "bases": 44746228
+  },
+  {
+   "name": "s021",
+   "contig": "chr5",
+   "intervals": [
+    "chr5:136730034-139452659",
+    "chr5:139453660-155760324",
+    "chr5:155761325-181478259"
+   ],
+   "slice": "chr5:136720034-181488259",
+   "bases": 44746226
+  },
+  {
+   "name": "s022",
+   "contig": "chr6",
+   "intervals": [
+    "chr6:60001-42579781"
+   ],
+   "slice": "chr6:50001-42589781",
+   "bases": 42519781
+  },
+  {
+   "name": "s023",
+   "contig": "chr6",
+   "intervals": [
+    "chr6:42579782-58453888",
+    "chr6:58553889-59829934",
+    "chr6:60229935-61357029",
+    "chr6:61363067-61370554",
+    "chr6:61371373-85606417"
+   ],
+   "slice": "chr6:42569782-85616417",
+   "bases": 42519781
+  },
+  {
+   "name": "s024",
+   "contig": "chr6",
+   "intervals": [
+    "chr6:85606418-95020790",
+    "chr6:95070791-128176198"
+   ],
+   "slice": "chr6:85596418-128186198",
+   "bases": 42519781
+  },
+  {
+   "name": "s025",
+   "contig": "chr6",
+   "intervals": [
+    "chr6:128176199-167591393",
+    "chr6:167641394-170745979"
+   ],
+   "slice": "chr6:128166199-170755979",
+   "bases": 42519781
+  },
+  {
+   "name": "s026",
+   "contig": "chr7",
+   "intervals": [
+    "chr7:10001-237846",
+    "chr7:240243-39755067"
+   ],
+   "slice": "chr7:1-39765067",
+   "bases": 39742671
+  },
+  {
+   "name": "s027",
+   "contig": "chr7",
+   "intervals": [
+    "chr7:39755068-58119653",
+    "chr7:58169654-60828234",
+    "chr7:60878235-61327788",
+    "chr7:61377789-61528020",
+    "chr7:61578021-61964169",
+    "chr7:61967064-61976104",
+    "chr7:62026105-62456779",
+    "chr7:62506780-79800632"
+   ],
+   "slice": "chr7:39745068-79810632",
+   "bases": 39742671
+  },
+  {
+   "name": "s028",
+   "contig": "chr7",
+   "intervals": [
+    "chr7:79800633-119543303"
+   ],
+   "slice": "chr7:79790633-119553303",
+   "bases": 39742671
+  },
+  {
+   "name": "s029",
+   "contig": "chr7",
+   "intervals": [
+    "chr7:119543304-143650804",
+    "chr7:143700805-159335973"
+   ],
+   "slice": "chr7:119533304-159345973",
+   "bases": 39742670
+  },
+  {
+   "name": "s030",
+   "contig": "chr8",
+   "intervals": [
+    "chr8:60001-7617127",
+    "chr8:7667128-12234345",
+    "chr8:12284346-43983744",
+    "chr8:44033745-45877265",
+    "chr8:45927266-48516212"
+   ],
+   "slice": "chr8:50001-48526212",
+   "bases": 48256212
+  },
+  {
+   "name": "s031",
+   "contig": "chr8",
+   "intervals": [
+    "chr8:48516213-85664222",
+    "chr8:85714223-96822424"
+   ],
+   "slice": "chr8:48506213-96832424",
+   "bases": 48256212
+  },
+  {
+   "name": "s032",
+   "contig": "chr8",
+   "intervals": [
+    "chr8:96822425-145078636"
+   ],
+   "slice": "chr8:96812425-145088636",
+   "bases": 48256212
+  },
+  {
+   "name": "s033",
+   "contig": "chr9",
+   "intervals": [
+    "chr9:10001-40606975"
+   ],
+   "slice": "chr9:1-40616975",
+   "bases": 40596975
+  },
+  {
+   "name": "s034",
+   "contig": "chr9",
+   "intervals": [
+    "chr9:40606976-41225986",
+    "chr9:41229379-41237752",
+    "chr9:41238505-43222167",
+    "chr9:43236168-43263290",
+    "chr9:43263821-43270944",
+    "chr9:43274936-43276248",
+    "chr9:43276458-43281323",
+    "chr9:43282957-43332174",
+    "chr9:43333270-43370405",
+    "chr9:43371326-43377453",
+    "chr9:43382280-45518558",
+    "chr9:60518559-60688432",
+    "chr9:60738433-60779521",
+    "chr9:60829522-61003887",
+    "chr9:61053888-61231966",
+    "chr9:61281967-61468808",
+    "chr9:61518809-61735368",
+    "chr9:61785369-62149738",
+    "chr9:62249739-62748832",
+    "chr9:62798833-62958371",
+    "chr9:63008372-63202862",
+    "chr9:63252863-63492264",
+    "chr9:63542265-63918447",
+    "chr9:63968448-64135013",
+    "chr9:64185014-64215162",
+    "chr9:64315163-64998124",
+    "chr9:65048125-65080082",
+    "chr9:65130083-65325123",
+    "chr9:65375124-65595191",
+    "chr9:65645192-66391387",
+    "chr9:66591388-67920552",
+    "chr9:68220553-97735298"
+   ],
+   "slice": "chr9:40596976-97745298",
+   "bases": 40596975
+  },
+  {
+   "name": "s035",
+   "contig": "chr9",
+   "intervals": [
+    "chr9:97735299-134183092",
+    "chr9:134185537-138334717"
+   ],
+   "slice": "chr9:97725299-138344717",
+   "bases": 40596975
+  },
+  {
+   "name": "s036",
+   "contig": "chr10",
+   "intervals": [
+    "chr10:10001-38529907",
+    "chr10:38573339-38906036",
+    "chr10:38911581-38913438",
+    "chr10:38918270-39229918",
+    "chr10:39230137-39409792",
+    "chr10:39410238-39585287",
+    "chr10:39590436-39593013",
+    "chr10:39597436-39602699",
+    "chr10:39606090-39613189",
+    "chr10:39615619-39622353",
+    "chr10:39625275-39636682",
+    "chr10:39686683-41593521",
+    "chr10:41693522-41916265",
+    "chr10:42066266-44804226"
+   ],
+   "slice": "chr10:1-44814226",
+   "bases": 44421447
+  },
+  {
+   "name": "s037",
+   "contig": "chr10",
+   "intervals": [
+    "chr10:44804227-47780368",
+    "chr10:47870369-89315673"
+   ],
+   "slice": "chr10:44794227-89325673",
+   "bases": 44421447
+  },
+  {
+   "name": "s038",
+   "contig": "chr10",
+   "intervals": [
+    "chr10:89315674-124121200",
+    "chr10:124121503-133690466",
+    "chr10:133740467-133787422"
+   ],
+   "slice": "chr10:89305674-133797422",
+   "bases": 44421447
+  },
+  {
+   "name": "s039",
+   "contig": "chr11",
+   "intervals": [
+    "chr11:60001-44904976"
+   ],
+   "slice": "chr11:50001-44914976",
+   "bases": 44844976
+  },
+  {
+   "name": "s040",
+   "contig": "chr11",
+   "intervals": [
+    "chr11:44904977-50821348",
+    "chr11:51078349-54425074",
+    "chr11:54525075-70955696",
+    "chr11:71055697-87978202",
+    "chr11:88002897-90231646"
+   ],
+   "slice": "chr11:44894977-90241646",
+   "bases": 44844976
+  },
+  {
+   "name": "s041",
+   "contig": "chr11",
+   "intervals": [
+    "chr11:90231647-135076622"
+   ],
+   "slice": "chr11:90221647-135086622",
+   "bases": 44844976
+  },
+  {
+   "name": "s042",
+   "contig": "chr12",
+   "intervals": [
+    "chr12:10001-7083650",
+    "chr12:7084651-34719407",
+    "chr12:34769408-34822289",
+    "chr12:34829238-37185252",
+    "chr12:37235253-37240944",
+    "chr12:37245717-37255332",
+    "chr12:37257056-37379851",
+    "chr12:37380461-44504805"
+   ],
+   "slice": "chr12:1-44514805",
+   "bases": 44379753
+  },
+  {
+   "name": "s043",
+   "contig": "chr12",
+   "intervals": [
+    "chr12:44504806-88884558"
+   ],
+   "slice": "chr12:44494806-88894558",
+   "bases": 44379753
+  },
+  {
+   "name": "s044",
+   "contig": "chr12",
+   "intervals": [
+    "chr12:88884559-132223362",
+    "chr12:132224363-133265309"
+   ],
+   "slice": "chr12:88874559-133275309",
+   "bases": 44379751
+  },
+  {
+   "name": "s045",
+   "contig": "chr13",
+   "intervals": [
+    "chr13:16000001-18051248",
+    "chr13:18171249-18358106",
+    "chr13:18408107-65162164"
+   ],
+   "slice": "chr13:15990001-65172164",
+   "bases": 48992164
+  },
+  {
+   "name": "s046",
+   "contig": "chr13",
+   "intervals": [
+    "chr13:65162165-86202979",
+    "chr13:86252980-111703855",
+    "chr13:111753856-111793441",
+    "chr13:111843442-113673020",
+    "chr13:113723021-114354328"
+   ],
+   "slice": "chr13:65152165-114364328",
+   "bases": 48992164
+  },
+  {
+   "name": "s047",
+   "contig": "chr14",
+   "intervals": [
+    "chr14:16022638-16053976",
+    "chr14:16054460-16061677",
+    "chr14:16061994-16086625",
+    "chr14:16089563-16105376",
+    "chr14:16113233-16130858",
+    "chr14:16133336-16140527",
+    "chr14:16400164-16404348",
+    "chr14:18223524-18712644",
+    "chr14:18862645-19511713",
+    "chr14:19611714-62624618"
+   ],
+   "slice": "chr14:16012638-62634618",
+   "bases": 44259101
+  },
+  {
+   "name": "s048",
+   "contig": "chr14",
+   "intervals": [
+    "chr14:62624619-106883718"
+   ],
+   "slice": "chr14:62614619-106893718",
+   "bases": 44259100
+  },
+  {
+   "name": "s049",
+   "contig": "chr15",
+   "intervals": [
+    "chr15:17000001-19725254",
+    "chr15:19775255-20689304",
+    "chr15:20729747-21193490",
+    "chr15:21242091-21778502",
+    "chr15:21828503-22308242",
+    "chr15:22358243-23226874",
+    "chr15:23276875-59610116"
+   ],
+   "slice": "chr15:16990001-59620116",
+   "bases": 42321074
+  },
+  {
+   "name": "s050",
+   "contig": "chr15",
+   "intervals": [
+    "chr15:59610117-84270066",
+    "chr15:84320067-101981189"
+   ],
+   "slice": "chr15:59600117-101991189",
+   "bases": 42321073
+  },
+  {
+   "name": "s051",
+   "contig": "chr16",
+   "intervals": [
+    "chr16:10001-18436486",
+    "chr16:18486487-33214595",
+    "chr16:33264596-33392411",
+    "chr16:33442412-34289329",
+    "chr16:34339330-34521510",
+    "chr16:34571511-34576805",
+    "chr16:34580966-34584085",
+    "chr16:34584623-36260386",
+    "chr16:36260629-36261158",
+    "chr16:36311159-38269096",
+    "chr16:38275759-38280682",
+    "chr16:46380683-49324973"
+   ],
+   "slice": "chr16:1-49334973",
+   "bases": 40903372
+  },
+  {
+   "name": "s052",
+   "contig": "chr16",
+   "intervals": [
+    "chr16:49324974-90228345"
+   ],
+   "slice": "chr16:49314974-90238345",
+   "bases": 40903372
+  },
+  {
+   "name": "s053",
+   "contig": "chr17",
+   "intervals": [
+    "chr17:60001-448188",
+    "chr17:488988-490395",
+    "chr17:491112-21795850",
+    "chr17:21814104-21984549",
+    "chr17:21985101-21992061",
+    "chr17:22042062-22089188",
+    "chr17:22089411-22763679",
+    "chr17:22813680-26627010",
+    "chr17:26627350-26640334",
+    "chr17:26640621-26643468",
+    "chr17:26643844-26698590",
+    "chr17:26698999-26720420",
+    "chr17:26721377-26735204",
+    "chr17:26735775-26820065",
+    "chr17:26820267-26859724",
+    "chr17:26860167-26885980",
+    "chr17:26935981-41734849"
+   ],
+   "slice": "chr17:50001-41744849",
+   "bases": 41460731
+  },
+  {
+   "name": "s054",
+   "contig": "chr17",
+   "intervals": [
+    "chr17:41734850-81742542",
+    "chr17:81792543-81796281",
+    "chr17:81797728-81798717",
+    "chr17:81799134-83247441"
+   ],
+   "slice": "chr17:41724850-83257441",
+   "bases": 41460730
+  },
+  {
+   "name": "s055",
+   "contig": "chr18",
+   "intervals": [
+    "chr18:10001-15410899",
+    "chr18:15460900-15788380",
+    "chr18:15791048-20564714",
+    "chr18:20571467-20830724",
+    "chr18:20831342-20861206",
+    "chr18:20911207-40166184"
+   ],
+   "slice": "chr18:1-40176184",
+   "bases": 40046148
+  },
+  {
+   "name": "s056",
+   "contig": "chr18",
+   "intervals": [
+    "chr18:40166185-46969912",
+    "chr18:47019913-54536574",
+    "chr18:54537529-80263285"
+   ],
+   "slice": "chr18:40156185-80273285",
+   "bases": 40046147
+  },
+  {
+   "name": "s057",
+   "contig": "chr19",
+   "intervals": [
+    "chr19:60001-24448980",
+    "chr19:24891357-24898313",
+    "chr19:24904772-24908589",
+    "chr19:27240875-30724368"
+   ],
+   "slice": "chr19:50001-30734368",
+   "bases": 27883249
+  },
+  {
+   "name": "s058",
+   "contig": "chr19",
+   "intervals": [
+    "chr19:30724369-58607616"
+   ],
+   "slice": "chr19:30714369-58617616",
+   "bases": 27883248
+  },
+  {
+   "name": "s059",
+   "contig": "chr20",
+   "intervals": [
+    "chr20:60001-63215",
+    "chr20:63841-26364240",
+    "chr20:26365415-26382164",
+    "chr20:26382617-26386232",
+    "chr20:26436233-26590875",
+    "chr20:26596364-28499358",
+    "chr20:28504765-28751119",
+    "chr20:28752591-28843401",
+    "chr20:28859998-28867524",
+    "chr20:28868453-28890335",
+    "chr20:28896363-29271546",
+    "chr20:29271827-29315342",
+    "chr20:29315822-29412507",
+    "chr20:29413578-29562970",
+    "chr20:29563364-29564411",
+    "chr20:29565354-29697363",
+    "chr20:29697631-30038348",
+    "chr20:30088349-30425128",
+    "chr20:30456078-30761898",
+    "chr20:30811899-31001508",
+    "chr20:31051509-31107036",
+    "chr20:31157037-31159119",
+    "chr20:31161626-32359436"
+   ],
+   "slice": "chr20:50001-32369436",
+   "bases": 31974383
+  },
+  {
+   "name": "s060",
+   "contig": "chr20",
+   "intervals": [
+    "chr20:32359437-36314371",
+    "chr20:36314720-64334167"
+   ],
+   "slice": "chr20:32349437-64344167",
+   "bases": 31974383
+  },
+  {
+   "name": "s061",
+   "contig": "chr21",
+   "intervals": [
+    "chr21:5010001-5166246",
+    "chr21:5216247-5393558",
+    "chr21:5443559-5449012",
+    "chr21:5499013-5627596",
+    "chr21:5677597-5796009",
+    "chr21:5846010-5916593",
+    "chr21:5966594-6161371",
+    "chr21:6211372-6377258",
+    "chr21:6427259-6580181",
+    "chr21:6630182-6739085",
+    "chr21:6789086-6934219",
+    "chr21:6984220-7149527",
+    "chr21:7199528-7327865",
+    "chr21:7377866-7500890",
+    "chr21:7550891-7693700",
+    "chr21:7743701-7865746",
+    "chr21:7915747-8049839",
+    "chr21:8099840-8260971",
+    "chr21:8310972-8472360",
+    "chr21:8522361-8706715",
+    "chr21:8756716-8886604",
+    "chr21:8986605-9196087",
+    "chr21:9246088-9377143",
+    "chr21:9527144-10169868",
+    "chr21:10269869-10274327",
+    "chr21:10324328-10814560",
+    "chr21:12965809-43212462",
+    "chr21:43262463-46699983"
+   ],
+   "slice": "chr21:5000001-46709983",
+   "bases": 38038735
+  },
+  {
+   "name": "s062",
+   "contig": "chr22",
+   "intervals": [
+    "chr22:10510001-10784643",
+    "chr22:10834644-10874572",
+    "chr22:10924573-10966724",
+    "chr22:11016725-11068987",
+    "chr22:11118988-11160921",
+    "chr22:11210922-11378056",
+    "chr22:11428057-11497337",
+    "chr22:11547338-11631288",
+    "chr22:11681289-11724629",
+    "chr22:11774630-11977555",
+    "chr22:12027556-12225588",
+    "chr22:12275589-12438690",
+    "chr22:12488691-12641730",
+    "chr22:12691731-12726204",
+    "chr22:12776205-12818137",
+    "chr22:12868138-12904788",
+    "chr22:15154319-16279672",
+    "chr22:16302844-16304296",
+    "chr22:16305428-16307048",
+    "chr22:16307606-16313516",
+    "chr22:16314011-18239129",
+    "chr22:18339130-18433513",
+    "chr22:18483514-18659564",
+    "chr22:18709565-49973865",
+    "chr22:49975366-50808468"
+   ],
+   "slice": "chr22:10500001-50818468",
+   "bases": 37072085
+  }
+ ]
+}

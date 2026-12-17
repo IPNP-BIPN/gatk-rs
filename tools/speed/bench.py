@@ -375,13 +375,27 @@ def scale_steps(names):
     return [s for s in steps if not names or s["name"] in names]
 
 
-def scale_command(step, side, port, threads):
+def expand_each(args, results):
+    """`{each:STEP:GLOB:FLAG}`: FLAG before every reference output of STEP that GLOB matches.
+
+    For a step that reads a number of files only the run knows: GenomicsDBImport's `-V` per
+    sample, GatherVcfs' `-I` per shard. In name order, which is the shards' genome order.
+    """
+    def one(match):
+        need, pattern, flag = match.group(1), match.group(2), match.group(3)
+        names = sorted(p.name for p in (Path(results) / need / "oracle").glob(pattern))
+        return " ".join(f"{flag} /work/in/{need}/{name}" for name in names)
+    return re.sub(r"\{each:([^:}]+):([^:}]+):([^}]+)\}", one, args)
+
+
+def scale_command(step, side, port, threads, results=None, extra=None):
     """One side's command line, with the step's placeholders resolved inside the container.
 
     A step runs the tool `tool` names, else the tool its name is; two steps of one tool (a BAM and
-    a CRAM input, say) differ by name only.
+    a CRAM input, say) differ by name only. `extra` holds `--var` values ({sample}, {intervals}).
     """
-    args = step["args"].format(data="/work/data", out="/work/out", threads=threads, **{"in": "/work/in"})
+    args = expand_each(step["args"], results) if results else step["args"]
+    args = args.format(data="/work/data", out="/work/out", threads=threads, **{"in": "/work/in"}, **(extra or {}))
     tool = step.get("tool", step["name"])
     if side == "oracle":
         heap = json.loads(SCALE.read_text()).get("java_options", "")
@@ -439,8 +453,8 @@ def time_step(step, options, budget=None):
         "warm": [f"/work/in/{n}/{f.name}" for n in step["needs"] for f in (results / n / "oracle").iterdir()
                  if f.is_file()]
                 + [f"/work/data/{name}" for name in sorted(set(re.findall(r"\{data\}/(\S+)", step["args"])))],
-        "oracle": scale_command(step, "oracle", binary, options.threads),
-        "port": scale_command(step, "port", binary, options.threads),
+        "oracle": scale_command(step, "oracle", binary, options.threads, results, options.var),
+        "port": scale_command(step, "port", binary, options.threads, results, options.var),
     }
     (here / "spec.json").write_text(json.dumps(spec, indent=1))
     mounts = []
@@ -549,7 +563,8 @@ def scale(options):
     results = Path(options.results)
     results.mkdir(parents=True, exist_ok=True)
     document = {
-        "scale": {"data": json.loads(SCALE.read_text())["sources"]["reads"]["what"],
+        "scale": {"data": json.loads(SCALE.read_text())["sources"].get("reads", {}).get("what"),
+                  "vars": options.var,
                   "threads": options.threads, "memory": options.memory, "timeout": options.timeout},
         "commit": subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True,
                                  cwd=REPO).stdout.strip(),
@@ -793,6 +808,8 @@ def main(argv):
     parser.add_argument("--rank", nargs="+", help="merged scale measurements: the ranked table, worst RSS first")
     parser.add_argument("--check", action="store_true", help="every tool is a scale step or has a reason")
     parser.add_argument("--scale-reps", type=int, help="with --scale: runs per side (default: the step's, else 3)")
+    parser.add_argument("--var", action="append", default=[], metavar="NAME=VALUE",
+                        help="with --scale: a placeholder of the steps' args, {sample} or {intervals} say")
     options = parser.parse_args(argv)
 
     if options.merge:
@@ -812,6 +829,7 @@ def main(argv):
     if options.scale:
         if not options.data:
             parser.error("--scale needs --data")
+        options.var = dict(v.split("=", 1) for v in options.var)
         run_array.PLATFORM = options.platform or run_array.PLATFORM
         run_array.IMAGE = options.image or run_array.IMAGE
         global SCALE
