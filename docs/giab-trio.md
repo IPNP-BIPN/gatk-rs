@@ -99,14 +99,36 @@ BaseRecalibrator and ApplyBQSR are byte-identical on all 12 sample shards.
   likelihoods favour one allele, so it moves with the PairHMM.
 - 1 site has its two ALTs in the other order (HG003 chr22:15950572: GATK `T,A`, the port `A,T`).
 
-chr20:30403190 and 30403284 are two of the four sites of section 2 above, already shown to be GKL's
-kernels. The workflow now reruns GATK on a window around each differing site, under its default
-kernels, under Java PairHMM, under Java Smith-Waterman, and under both, and the port under its port
-of GKL's PairHMM (`trio.py attribute`). The verdict for each line is in the run's report. A line
-that GATK's Java kernels do not bring to the port's value is a port bug and gets fixed.
+**Cause: the x86 JVM's `Math.log10`, not the port and not GKL.** All 12 sites were rerun with GATK
+4.7.0.0 in the oracle image (x86-64), on windows of GATK's own analysis-ready BAM around each site,
+uploaded by run 50142457040:
 
-The port runs one PairHMM on every CPU (decision 0056), so it does not follow GKL's AVX float kernel
-by default; `--pair-hmm-implementation AVX_LOGLESS_CACHING` gives that kernel.
+| GATK 4.7.0.0, same BAM, chr20:30403190 (HG002) | QUAL | AD |
+|---|---:|---|
+| x86, default (GKL AVX PairHMM and Smith-Waterman) | 173.64 | 28,9 |
+| x86, Java PairHMM and Java Smith-Waterman | 173.64 | 28,9 |
+| x86, `-XX:+UnlockDiagnosticVMOptions -XX:DisableIntrinsic=_dlog10` | 167.64 | 30,9 |
+| arm64 (Apple M4 Max), default | 167.64 | 30,9 |
+| the port, x86-64 or arm64 | 167.64 | 30,9 |
+
+Turning off the `log`, `exp` or `pow` intrinsic changes nothing; turning off `log10` alone gives the
+port's line. On all 12 sites, the window reproduces CI's GATK line, and GATK with the `log10`
+intrinsic off gives the port's line exactly, the chr22 ALT order included.
+
+HotSpot on x86 computes `Math.log10` with an intrinsic that may differ from `StrictMath.log10` in the
+last bit (the Java specification allows 1 ulp); on arm64 it does not. GATK calls `Math.log10` on the
+genotyping path, `LoglessPairHMM` included, so its calls depend on the CPU it runs on. The port
+computes `StrictMath`'s value on every CPU, so it gives GATK's arm64 output everywhere.
+
+Upstream: [broadinstitute/gatk#8338](https://github.com/broadinstitute/gatk/issues/8338), open since
+2023, reports the same thing for HaplotypeCaller (x86 against arm) and asks for `StrictMath`; a
+maintainer declined on performance grounds. No new Java PR, the issue is linked instead.
+
+The section 2 explanation above (GKL's native kernels) was wrong: the arm64 run that matched the port
+had the Java kernels and also the strict `log10`; this x86 test separates the two.
+
+The workflow's attribution step (`trio.py attribute`) now reruns GATK with the intrinsic off as well,
+so each difference of the genome run gets its verdict in the report.
 
 ### A divergence in the port's error handling
 

@@ -317,15 +317,17 @@ def command_happy(options):
 
 # --- attribution of HaplotypeCaller's differences -------------------------------------------
 
-# On x86 GATK's FASTEST_AVAILABLE runs GKL's AVX kernels: PairHMM in float when AVX is there, and
-# Smith-Waterman. The port runs one kernel on every CPU (decision 0056), the Java order's results.
-# Each differing site is rerun on a window around it, GATK under each kernel and the port under its
-# GKL port, so each line says which kernel moves it, or that none does (then the port is wrong).
+# Two things make GATK's output depend on the CPU it runs on. On x86 HotSpot replaces Math.log10
+# with an intrinsic whose last bit can differ from StrictMath's (broadinstitute/gatk#8338); the
+# port computes StrictMath's value on every CPU, as GATK does on arm64. And GATK's default kernels
+# are GKL's AVX ones on x86. Each differing site is rerun on a window around it, GATK with the
+# intrinsic off and under each Java kernel, the port under its GKL port, so each line says what
+# moves it, or that nothing does (then the port is wrong). Value: (JVM options, tool arguments).
 ORACLE_RUNS = {
-    "gatk": "",
-    "gatk-java-pairhmm": "--pair-hmm-implementation LOGLESS_CACHING",
-    "gatk-java-sw": "--smith-waterman JAVA",
-    "gatk-java-both": "--pair-hmm-implementation LOGLESS_CACHING --smith-waterman JAVA",
+    "gatk": ("", ""),
+    "gatk-strict-log10": ("-XX:+UnlockDiagnosticVMOptions -XX:DisableIntrinsic=_dlog10", ""),
+    "gatk-java-pairhmm": ("", "--pair-hmm-implementation LOGLESS_CACHING"),
+    "gatk-java-sw": ("", "--smith-waterman JAVA"),
 }
 PORT_RUNS = {"port": "", "port-avx": "--pair-hmm-implementation AVX_LOGLESS_CACHING"}
 
@@ -358,7 +360,7 @@ def command_attribute(options):
             site = example["site"] if isinstance(example, dict) else example
             if (site[0], site[1]) not in [(s[0], s[1]) for s, _ in sites]:
                 sites.append((site, label))
-    gatk = f'java {run_array.JAVA_OPENS} -Xmx6g -cp "$ORACLE_CP" org.broadinstitute.hellbender.Main HaplotypeCaller'
+    gatk = 'java {jvm} ' + f'{run_array.JAVA_OPENS} -Xmx6g -cp "$ORACLE_CP" org.broadinstitute.hellbender.Main HaplotypeCaller'
     common = f"-R /data/GRCh38.chr1-22.fasta -I /bam/{bam.name} -ERC GVCF --native-pair-hmm-threads 1"
     result = []
     for (contig, pos, *_), label in sites:
@@ -366,7 +368,8 @@ def command_attribute(options):
         whole = {"gatk": site_lines(options.reference, contig, pos), "port": site_lines(options.port_gvcf, contig, pos)}
         for flank in (1500, 20000):
             window = f"{contig}:{max(1, pos - flank)}-{pos + flank}"
-            runs = {name: f"{gatk} {common} -L {window} {extra} -O /w/{name}.g.vcf.gz" for name, extra in ORACLE_RUNS.items()}
+            runs = {name: f"{gatk.format(jvm=jvm)} {common} -L {window} {extra} -O /w/{name}.g.vcf.gz"
+                    for name, (jvm, extra) in ORACLE_RUNS.items()}
             runs |= {name: f"/port/{port.name} HaplotypeCaller {common} -L {window} {extra} -O /w/{name}.g.vcf.gz"
                      for name, extra in PORT_RUNS.items()}
             here = work / f"{contig}-{pos}-{flank}"
@@ -386,9 +389,9 @@ def command_attribute(options):
         entry["verdict"] = (
             "window does not reproduce the shard" if not entry["reproduced"]
             else "no difference on the window" if same("gatk", "port")
+            else "x86 Math.log10 intrinsic: GATK with it off gives the port's line" if same("gatk-strict-log10", "port")
             else "GKL PairHMM: GATK with Java PairHMM gives the port's line" if same("gatk-java-pairhmm", "port")
             else "GKL Smith-Waterman: GATK with Java SW gives the port's line" if same("gatk-java-sw", "port")
-            else "GKL PairHMM and SW together" if same("gatk-java-both", "port")
             else "port: differs from GATK under every kernel")
         entry["port_avx_gives_gatk"] = same("port-avx", "gatk")
         result.append(entry)
