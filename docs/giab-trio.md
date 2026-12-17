@@ -126,6 +126,10 @@ last bit (the Java specification allows 1 ulp); on arm64 it does not. GATK calls
 genotyping path, `LoglessPairHMM` included, so its calls depend on the CPU it runs on. The port
 computes `StrictMath`'s value on every CPU, so it gives GATK's arm64 output everywhere.
 
+**Decision (Benjamin, 2026-12-18): the port keeps `StrictMath`'s `log10`,** the value GATK gives on
+arm64 and on x86 with the intrinsic off. It does not emulate x86's intrinsic. These lines are
+explained divergences, and the attribution step labels them on every run.
+
 Upstream: [broadinstitute/gatk#8338](https://github.com/broadinstitute/gatk/issues/8338), open since
 2023, reports the same thing for HaplotypeCaller (x86 against arm) and asks for `StrictMath`; a
 maintainer declined on performance grounds. No new Java PR, the issue is linked instead.
