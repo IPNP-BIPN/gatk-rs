@@ -294,6 +294,8 @@ jobs:
           python3 tools/speed/bench.py --scale --spec "$SPEC" --port /tmp/port/gatk-rs --data /tmp/data --results r \
             --step GatherVcfs --step VariantRecalibratorSNP --step VariantRecalibratorINDEL --step ApplyVQSRSNP --step ApplyVQSRINDEL \
             --keep-port-output --out /tmp/out/bench-vqsr.json | tee -a "$GITHUB_STEP_SUMMARY"
+          # bench.py records a failed step and goes on; without GATK's final VCF nothing downstream means anything
+          test -f r/ApplyVQSRINDEL/oracle/final.vcf.gz || { echo "::error::GATK's VQSR chain produced no final VCF"; exit 1; }
       - name: What differs, step by step
         if: ${{ !cancelled() }}
         run: |

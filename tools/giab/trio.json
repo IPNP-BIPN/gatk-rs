@@ -134,9 +134,19 @@
     "derive": "bcftools view --no-version -r {contigs} -Oz -o hapmap.vcf.gz {hapmap}"
    },
    {
+    "name": "hapmap.vcf.gz.tbi",
+    "image": "bcftools",
+    "derive": "bcftools index -t hapmap.vcf.gz"
+   },
+   {
     "name": "omni.vcf.gz",
     "image": "bcftools",
     "derive": "bcftools view --no-version -r {contigs} -Oz -o omni.vcf.gz {omni}"
+   },
+   {
+    "name": "omni.vcf.gz.tbi",
+    "image": "bcftools",
+    "derive": "bcftools index -t omni.vcf.gz"
    },
    {
     "name": "1000G.vcf.gz",
@@ -144,14 +154,29 @@
     "derive": "bcftools view --no-version -r {contigs} -Oz -o 1000G.vcf.gz {g1000}"
    },
    {
+    "name": "1000G.vcf.gz.tbi",
+    "image": "bcftools",
+    "derive": "bcftools index -t 1000G.vcf.gz"
+   },
+   {
     "name": "mills.vcf.gz",
     "image": "bcftools",
     "derive": "bcftools view --no-version -r {contigs} -Oz -o mills.vcf.gz {mills}"
    },
    {
+    "name": "mills.vcf.gz.tbi",
+    "image": "bcftools",
+    "derive": "bcftools index -t mills.vcf.gz"
+   },
+   {
     "name": "dbsnp138.vcf.gz",
     "image": "bcftools",
     "derive": "bcftools view --no-version -r {contigs} -Oz -o dbsnp138.vcf.gz {dbsnp}"
+   },
+   {
+    "name": "dbsnp138.vcf.gz.tbi",
+    "image": "bcftools",
+    "derive": "bcftools index -t dbsnp138.vcf.gz"
    }
   ],
   "truth": [
