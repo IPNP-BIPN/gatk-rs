@@ -112,4 +112,4 @@ by default; `--pair-hmm-implementation AVX_LOGLESS_CACHING` gives that kernel.
 
 GATK 4.7.0.0 refuses an unindexed block-compressed feature input ("An index is required but was not
 found ... Try running IndexFeatureFile"), exit 2. The port's VariantRecalibrator ran on the same
-inputs. That is a port bug, fixed in its own PR.
+inputs. That is a port bug, fixed in [#1804](https://github.com/IPNP-BIPN/gatk-rs/pull/1804).
