@@ -176,6 +176,17 @@ jobs:
           cp /tmp/data/derived-shard.json "/tmp/out/derived-${{ matrix.sample }}-${{ matrix.shard }}.json"
           mkdir -p /tmp/gvcf
           cp r/HaplotypeCaller/oracle/*.g.vcf.gz* /tmp/gvcf/ || true
+      - name: Which kernel moves each difference
+        if: ${{ !cancelled() }}
+        run: |
+          d="/tmp/out/diff-HaplotypeCaller-${{ matrix.sample }}-${{ matrix.shard }}.json"
+          # Only when the GVCFs differ: GATK on windows around each differing site, under each kernel.
+          [ -f "$d" ] && python3 -c "import json,sys;sys.exit(0 if json.load(open('$d'))['classes'] else 1)" || exit 0
+          gvcf="${{ matrix.sample }}.g.vcf.gz"
+          python3 tools/giab/trio.py attribute --diff "$d" --reference "r/HaplotypeCaller/oracle/$gvcf" \
+            --port-gvcf "r/HaplotypeCaller/port/$gvcf" --bam r/ApplyBQSR/oracle/bqsr.bam --port /tmp/port/gatk-rs \
+            --data /tmp/data --work /tmp/attribute --out /tmp/out/windows-${{ matrix.sample }}-${{ matrix.shard }} \
+            --json "/tmp/out/attribute-${{ matrix.sample }}-${{ matrix.shard }}.json" | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:

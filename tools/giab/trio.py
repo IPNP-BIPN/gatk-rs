@@ -315,6 +315,95 @@ def command_happy(options):
     return 0
 
 
+# --- attribution of HaplotypeCaller's differences -------------------------------------------
+
+# On x86 GATK's FASTEST_AVAILABLE runs GKL's AVX kernels: PairHMM in float when AVX is there, and
+# Smith-Waterman. The port runs one kernel on every CPU (decision 0056), the Java order's results.
+# Each differing site is rerun on a window around it, GATK under each kernel and the port under its
+# GKL port, so each line says which kernel moves it, or that none does (then the port is wrong).
+ORACLE_RUNS = {
+    "gatk": "",
+    "gatk-java-pairhmm": "--pair-hmm-implementation LOGLESS_CACHING",
+    "gatk-java-sw": "--smith-waterman JAVA",
+    "gatk-java-both": "--pair-hmm-implementation LOGLESS_CACHING --smith-waterman JAVA",
+}
+PORT_RUNS = {"port": "", "port-avx": "--pair-hmm-implementation AVX_LOGLESS_CACHING"}
+
+
+def site_lines(path, contig, pos):
+    """The GVCF's records at one position, without CHROM and POS, as one string (or None)."""
+    found = []
+    with gzip.open(path, "rt", errors="replace") as handle:
+        for line in handle:
+            if line.startswith("#"):
+                continue
+            f = line.rstrip("\n").split("\t")
+            if f[0] == contig and int(f[1]) == pos:
+                found.append("\t".join(f[2:]))
+    return " | ".join(found) or None
+
+
+def command_attribute(options):
+    """Which kernel moves each HaplotypeCaller difference of one shard (see ORACLE_RUNS)."""
+    sys.path.insert(0, str(HERE.parent / "coverage"))
+    import run_array  # noqa: E402
+    spec, data = load_spec(), Path(options.data).resolve()
+    bam, port = Path(options.bam).resolve(), Path(options.port).resolve()
+    work, out = Path(options.work).resolve(), Path(options.out).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    diff = json.loads(Path(options.diff).read_text())
+    sites = []
+    for label, cls in diff.get("classes", {}).items():
+        for example in cls["examples"]:
+            site = example["site"] if isinstance(example, dict) else example
+            if (site[0], site[1]) not in [(s[0], s[1]) for s, _ in sites]:
+                sites.append((site, label))
+    gatk = f'java {run_array.JAVA_OPENS} -Xmx6g -cp "$ORACLE_CP" org.broadinstitute.hellbender.Main HaplotypeCaller'
+    common = f"-R /data/GRCh38.chr1-22.fasta -I /bam/{bam.name} -ERC GVCF --native-pair-hmm-threads 1"
+    result = []
+    for (contig, pos, *_), label in sites:
+        entry = {"site": f"{contig}:{pos}", "class": label}
+        whole = {"gatk": site_lines(options.reference, contig, pos), "port": site_lines(options.port_gvcf, contig, pos)}
+        for flank in (1500, 20000):
+            window = f"{contig}:{max(1, pos - flank)}-{pos + flank}"
+            runs = {name: f"{gatk} {common} -L {window} {extra} -O /w/{name}.g.vcf.gz" for name, extra in ORACLE_RUNS.items()}
+            runs |= {name: f"/port/{port.name} HaplotypeCaller {common} -L {window} {extra} -O /w/{name}.g.vcf.gz"
+                     for name, extra in PORT_RUNS.items()}
+            here = work / f"{contig}-{pos}-{flank}"
+            here.mkdir(parents=True, exist_ok=True)
+            script = " && ".join(f"{{ {cmd} > /w/{name}.log 2>&1 || echo {name} failed; }}" for name, cmd in runs.items())
+            subprocess.run(["docker", "run", "--rm", "--platform", run_array.PLATFORM, "-v", f"{data}:/data:ro",
+                            "-v", f"{bam.parent}:/bam:ro", "-v", f"{port.parent}:/port:ro", "-v", f"{here}:/w",
+                            run_array.IMAGE, f"{script}; chmod -R a+rwX /w"], check=True)
+            lines = {name: site_lines(here / f"{name}.g.vcf.gz", contig, pos) if (here / f"{name}.g.vcf.gz").exists()
+                     else "failed" for name in runs}
+            # The window counts only if GATK's default there gives the whole shard's line.
+            if lines["gatk"] == whole["gatk"]:
+                break
+        entry |= {"window": window, "reproduced": lines["gatk"] == whole["gatk"] and lines["port"] == whole["port"],
+                  "lines": lines}
+        same = lambda a, b: lines[a] == lines[b]
+        entry["verdict"] = (
+            "window does not reproduce the shard" if not entry["reproduced"]
+            else "no difference on the window" if same("gatk", "port")
+            else "GKL PairHMM: GATK with Java PairHMM gives the port's line" if same("gatk-java-pairhmm", "port")
+            else "GKL Smith-Waterman: GATK with Java SW gives the port's line" if same("gatk-java-sw", "port")
+            else "GKL PairHMM and SW together" if same("gatk-java-both", "port")
+            else "port: differs from GATK under every kernel")
+        entry["port_avx_gives_gatk"] = same("port-avx", "gatk")
+        result.append(entry)
+        print(f"{entry['site']}: {entry['verdict']}", flush=True)
+    Path(options.json).write_text(json.dumps(result, indent=1) + "\n")
+    # Small windows of GATK's analysis-ready BAM around every site, for work off the runner.
+    if sites:
+        regions = " ".join(f"-L {c}:{max(1, p - 2000)}-{p + 2000}" for (c, p, *_), _ in sites)
+        subprocess.run(["docker", "run", "--rm", "--platform", run_array.PLATFORM, "-v", f"{data}:/data:ro",
+                        "-v", f"{bam.parent}:/bam:ro", "-v", f"{out}:/o", run_array.IMAGE,
+                        f'java -cp "$ORACLE_CP" org.broadinstitute.hellbender.Main PrintReads -R /data/GRCh38.chr1-22.fasta '
+                        f"-I /bam/{bam.name} {regions} -O /o/windows.bam; chmod -R a+rwX /o"], check=True)
+    return 0
+
+
 # --- report ---------------------------------------------------------------------------------
 
 METRICS = ("TRUTH.TOTAL", "TRUTH.TP", "TRUTH.FN", "QUERY.FP", "METRIC.Recall", "METRIC.Precision", "METRIC.F1_Score")
@@ -415,6 +504,15 @@ def command_report(options):
             lines.append(f"| {step} | {agg['files']} | {agg['identical']} | none | 0 | |")
         for label, count in agg["classes"].most_common():
             lines.append(f"| {step} | {agg['files']} | {agg['identical']} | {label} | {count} | {agg['deep'][label]} |")
+    attributed = sorted(root.glob("**/attribute-*.json"))
+    if attributed:
+        lines += ["", "### HaplotypeCaller's differences, site by site", "",
+                  "| sample | site | what differs | cause | the port's GKL kernel gives GATK's line |", "|---|---|---|---|:-:|"]
+        for path in attributed:
+            sample = path.stem.split("-")[1]
+            for entry in json.loads(path.read_text()):
+                lines.append(f"| {sample} | {entry['site']} | {entry['class']} | {entry['verdict']} | "
+                             f"{'yes' if entry['port_avx_gives_gatk'] else 'no'} |")
     Path(options.out).write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
     return 0
@@ -445,6 +543,16 @@ def main(argv):
     p.add_argument("--out", required=True)
     p.add_argument("--threads", type=int, default=4)
     p.add_argument("--contigs", default="all")
+    p = sub.add_parser("attribute")
+    p.add_argument("--diff", required=True)
+    p.add_argument("--reference", required=True, help="GATK's GVCF of the whole shard")
+    p.add_argument("--port-gvcf", required=True, help="the port's GVCF of the whole shard")
+    p.add_argument("--bam", required=True, help="GATK's analysis-ready BAM (indexed)")
+    p.add_argument("--port", required=True)
+    p.add_argument("--data", required=True)
+    p.add_argument("--work", required=True)
+    p.add_argument("--json", required=True)
+    p.add_argument("--out", required=True, help="where the BAM windows go")
     p = sub.add_parser("report")
     p.add_argument("--collected", required=True)
     p.add_argument("--out", required=True)
