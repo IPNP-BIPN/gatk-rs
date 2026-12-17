@@ -292,7 +292,12 @@ jobs:
           chmod +x /tmp/port/gatk-rs
           mkdir -p /tmp/out
           python3 tools/speed/bench.py --scale --spec "$SPEC" --port /tmp/port/gatk-rs --data /tmp/data --results r \
-            --step GatherVcfs --step VariantRecalibratorSNP --step VariantRecalibratorINDEL --step ApplyVQSRSNP --step ApplyVQSRINDEL \
+            --step GatherVcfs --keep-port-output --out /tmp/out/bench-gather.json | tee -a "$GITHUB_STEP_SUMMARY"
+          # GatherVcfs leaves a .vcf.gz unindexed whatever CREATE_INDEX says, and VariantRecalibrator needs the index
+          img=$(python3 -c "import json;print(json.load(open('$SPEC'))['images']['bcftools'])")
+          docker run --rm -v "$PWD/r/GatherVcfs/oracle:/w" -w /w "$img" bcftools index -t trio.vcf.gz
+          python3 tools/speed/bench.py --scale --spec "$SPEC" --port /tmp/port/gatk-rs --data /tmp/data --results r \
+            --step VariantRecalibratorSNP --step VariantRecalibratorINDEL --step ApplyVQSRSNP --step ApplyVQSRINDEL \
             --keep-port-output --out /tmp/out/bench-vqsr.json | tee -a "$GITHUB_STEP_SUMMARY"
           # bench.py records a failed step and goes on; without GATK's final VCF nothing downstream means anything
           test -f r/ApplyVQSRINDEL/oracle/final.vcf.gz || { echo "::error::GATK's VQSR chain produced no final VCF"; exit 1; }
