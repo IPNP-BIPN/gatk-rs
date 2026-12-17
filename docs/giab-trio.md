@@ -11,7 +11,13 @@ the reference, and each port step reads the reference's output of the step befor
 
 ## Runs
 
-Pending: the smoke run (chr20-22) and the genome run. Their links and tables go here.
+- **Smoke, chr20-22:** [run 50142457040](https://github.com/IPNP-BIPN/gatk-rs/actions/runs/50142457040),
+  port 9d2037ae (`perf/apply-bqsr-stream`). hap.py gives the same TP, FN, FP and F1 for GATK and
+  the port on all three samples, SNP and INDEL, ALL and PASS (for example HG002 SNP PASS F1
+  0.990988, INDEL PASS 0.982238 on both sides). HaplotypeCaller runs in 0.5 to 0.6 h of wall per
+  sample against 3.7 to 4.8 h for GATK. ApplyVQSR is the exception: the port took 2,346 s (SNP) and
+  107 s (INDEL) against 6 s for GATK, with identical output.
+- **Genome, chr1-22:** pending.
 
 ## What differed on HG002 chr20, run 49826068166, and why
 
