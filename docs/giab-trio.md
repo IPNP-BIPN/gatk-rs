@@ -61,7 +61,9 @@ This does not reach the trio. HaplotypeCaller with `-ERC GVCF` turns QualByDepth
 (`HaplotypeCallerEngine.java:265-277`), so the downsampler is its only consumer of the stream, and
 QD is drawn in GenotypeGVCFs, which downsamples nothing. The fix in the port is to draw for the
 downsampler in GATK's order, region by region. It is not Java's to fix: GATK is deterministic in
-the order it has.
+the order it has. The fix is [#1803](https://github.com/IPNP-BIPN/gatk-rs/pull/1803): on
+chr20:28,000,000-32,000,000 the port's VCF is then identical to GATK's (0 diff lines over 28,536
+records, against 3,169 before), at about 16% more wall time on whole chr20.
 
 ### 2. GATK's native kernel against its Java one (4 lines)
 
