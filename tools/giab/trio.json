@@ -67,6 +67,13 @@
  },
  "shard_bases": 50000000,
  "slice_padding": 10000,
+ "split_before_why": "GATK's HaplotypeCaller ran out of its 15000 s on s002 and s051 in run 50187767731 (all three samples), in the pericentromeric intervals; those shards are cut at these interval starts",
+ "split_before": [
+  "chr1:122026460",
+  "chr1:143184588",
+  "chr16:33264596",
+  "chr16:46380683"
+ ],
  "data": {
   "shared": [
    {
@@ -343,18 +350,34 @@
    "bases": 46097419
   },
   {
-   "name": "s002",
+   "name": "s002a",
    "contig": "chr1",
    "intervals": [
-    "chr1:92499950-121976459",
+    "chr1:92499950-121976459"
+   ],
+   "slice": "chr1:92489950-121986459",
+   "bases": 29476510
+  },
+  {
+   "name": "s002b",
+   "contig": "chr1",
+   "intervals": [
     "chr1:122026460-124977944",
     "chr1:124978327-125130246",
     "chr1:125131848-125171347",
-    "chr1:125173584-125184587",
+    "chr1:125173584-125184587"
+   ],
+   "slice": "chr1:122016460-125194587",
+   "bases": 3153909
+  },
+  {
+   "name": "s002c",
+   "contig": "chr1",
+   "intervals": [
     "chr1:143184588-156651587"
    ],
-   "slice": "chr1:92489950-156661587",
-   "bases": 46097419
+   "slice": "chr1:143174588-156661587",
+   "bases": 13467000
   },
   {
    "name": "s003",
@@ -939,11 +962,19 @@
    "bases": 42321073
   },
   {
-   "name": "s051",
+   "name": "s051a",
    "contig": "chr16",
    "intervals": [
     "chr16:10001-18436486",
-    "chr16:18486487-33214595",
+    "chr16:18486487-33214595"
+   ],
+   "slice": "chr16:1-33224595",
+   "bases": 33154595
+  },
+  {
+   "name": "s051b",
+   "contig": "chr16",
+   "intervals": [
     "chr16:33264596-33392411",
     "chr16:33442412-34289329",
     "chr16:34339330-34521510",
@@ -952,11 +983,19 @@
     "chr16:34584623-36260386",
     "chr16:36260629-36261158",
     "chr16:36311159-38269096",
-    "chr16:38275759-38280682",
+    "chr16:38275759-38280682"
+   ],
+   "slice": "chr16:33254596-38290682",
+   "bases": 4804486
+  },
+  {
+   "name": "s051c",
+   "contig": "chr16",
+   "intervals": [
     "chr16:46380683-49324973"
    ],
-   "slice": "chr16:1-49334973",
-   "bases": 40903372
+   "slice": "chr16:46370683-49334973",
+   "bases": 2944291
   },
   {
    "name": "s052",

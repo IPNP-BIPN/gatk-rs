@@ -61,7 +61,7 @@ def calling_regions(path):
     return regions
 
 
-def plan_shards(regions, size, padding):
+def plan_shards(regions, size, padding, split_before=()):
     """Each contig's calling regions cut into runs of at most `size` bases, in genome order.
 
     A contig with N calling bases gets ceil(N / size) shards of near-equal share, so no shard is a
@@ -92,12 +92,22 @@ def plan_shards(regions, size, padding):
     out = []
     for index, shard in enumerate(shards):
         contig = shard["contig"]
-        first = int(shard["intervals"][0].split(":")[1].split("-")[0])
-        last = int(shard["intervals"][-1].split("-")[-1])
-        out.append({"name": f"s{index:03d}", "contig": contig, "intervals": shard["intervals"],
-                    "slice": f"{contig}:{max(1, first - padding)}-{last + padding}",
-                    "bases": sum(int(i.split("-")[-1]) - int(i.split(":")[1].split("-")[0]) + 1
-                                 for i in shard["intervals"])})
+        # A shard holding a split point is cut there into s<n>a, s<n>b, ...: the other names stay.
+        pieces, current = [], []
+        for interval in shard["intervals"]:
+            if current and interval.split("-")[0] in split_before:
+                pieces.append(current)
+                current = []
+            current.append(interval)
+        pieces.append(current)
+        for piece, intervals in enumerate(pieces):
+            first = int(intervals[0].split(":")[1].split("-")[0])
+            last = int(intervals[-1].split("-")[-1])
+            suffix = "abcdefgh"[piece] if len(pieces) > 1 else ""
+            out.append({"name": f"s{index:03d}{suffix}", "contig": contig, "intervals": intervals,
+                        "slice": f"{contig}:{max(1, first - padding)}-{last + padding}",
+                        "bases": sum(int(i.split("-")[-1]) - int(i.split(":")[1].split("-")[0]) + 1
+                                     for i in intervals)})
     return out
 
 
@@ -107,7 +117,8 @@ def command_shards(options):
     pinned = spec["sources"]["calling_regions"]["sha256"]
     if digest != pinned:
         raise SystemExit(f"calling regions sha256 {digest}, pinned {pinned}")
-    shards = plan_shards(calling_regions(options.interval_list), spec["shard_bases"], spec["slice_padding"])
+    shards = plan_shards(calling_regions(options.interval_list), spec["shard_bases"], spec["slice_padding"],
+                         set(spec.get("split_before", [])))
     if options.write:
         spec["shards"] = shards
         SPEC.write_text(json.dumps(spec, indent=1) + "\n")
@@ -123,13 +134,19 @@ def command_matrix(options):
     spec = load_spec()
     wanted = set(options.contigs.split(",")) if options.contigs and options.contigs != "all" else set(CONTIGS)
     shards = [s for s in spec["shards"] if s["contig"] in wanted]
+    # --shards s002,s051 runs those alone (s002 also names s002a, s002b...); the rest come from
+    # another run (the workflow's reuse_run), so `count` and `names` stay the whole plan's.
+    subset = [x for x in (options.shards or "").split(",") if x]
+    run = [s for s in shards if not subset or any(s["name"].rstrip("abcdefgh") == x or s["name"] == x for x in subset)]
     samples = list(spec["samples"])
     one = lambda s: {"shard": s["name"], "intervals": " ".join(f"-L {i}" for i in s["intervals"])}
     print(json.dumps({
-        "sample_shard": {"include": [{"sample": sample, **one(s)} for sample in samples for s in shards]},
-        "shard": {"include": [one(s) for s in shards]},
+        "sample_shard": {"include": [{"sample": sample, **one(s)} for sample in samples for s in run]},
+        "shard": {"include": [one(s) for s in run]},
         "sample": {"include": [{"sample": sample} for sample in samples]},
         "count": len(shards),
+        "names": [s["name"] for s in shards],
+        "running": [s["name"] for s in run],
     }, separators=(",", ":")))
     return 0
 
@@ -407,6 +424,44 @@ def command_attribute(options):
     return 0
 
 
+# --- reuse ----------------------------------------------------------------------------------
+
+def command_reuse(options):
+    """Bring another run's outputs for the shards this run does not redo (the workflow's reuse_run).
+
+    Only shards of the current plan that this run is not running are taken, so a shard that was
+    split (s002 into s002a, s002b...) or rerun is never mixed in from the older run; and only the
+    per-shard outputs: that run's VQSR, hap.py and report are not this run's.
+    """
+    spec = load_spec()
+    wanted = set(options.contigs.split(",")) if options.contigs and options.contigs != "all" else set(CONTIGS)
+    names = {s["name"] for s in spec["shards"] if s["contig"] in wanted}
+    subset = [x for x in options.shards.split(",") if x]
+    running = {n for n in names if any(n.rstrip("abcdefgh") == x or n == x for x in subset)}
+    keep = names - running
+    source, target = Path(options.__dict__["from"]), Path(options.to)
+    taken = []
+    if options.kind == "joint":
+        for path in sorted(source.glob("*-joint.vcf.gz*")):
+            shard = path.name.split("-joint.vcf.gz")[0]
+            if shard in keep and not (target / path.name).exists():
+                (target / path.name).write_bytes(path.read_bytes())
+                taken.append(shard)
+    else:
+        for path in sorted(source.iterdir()):
+            parts = path.name.split("-")
+            shard = parts[-1]
+            if parts[:2] in (["json", "sample"], ["json", "joint"]) and shard in keep:
+                dest = target / f"reused-{path.name}"
+                dest.mkdir(parents=True, exist_ok=True)
+                for f in path.iterdir():
+                    if f.is_file():
+                        (dest / f.name).write_bytes(f.read_bytes())
+                taken.append(path.name)
+    print(f"reused {len(set(taken))} {options.kind} entries for {len(keep)} shards not rerun")
+    return 0
+
+
 # --- report ---------------------------------------------------------------------------------
 
 METRICS = ("TRUTH.TOTAL", "TRUTH.TP", "TRUTH.FN", "QUERY.FP", "METRIC.Recall", "METRIC.Precision", "METRIC.F1_Score")
@@ -529,6 +584,7 @@ def main(argv):
     p.add_argument("--write", action="store_true")
     p = sub.add_parser("matrix")
     p.add_argument("--contigs", default="all")
+    p.add_argument("--shards", default="")
     p = sub.add_parser("data")
     p.add_argument("dir")
     p.add_argument("--what", required=True, choices=("shared", "shard", "vqsr", "truth"))
@@ -556,6 +612,12 @@ def main(argv):
     p.add_argument("--work", required=True)
     p.add_argument("--json", required=True)
     p.add_argument("--out", required=True, help="where the BAM windows go")
+    p = sub.add_parser("reuse")
+    p.add_argument("--from", required=True)
+    p.add_argument("--to", required=True)
+    p.add_argument("--contigs", default="all")
+    p.add_argument("--shards", default="")
+    p.add_argument("--kind", required=True, choices=("joint", "json"))
     p = sub.add_parser("report")
     p.add_argument("--collected", required=True)
     p.add_argument("--out", required=True)

@@ -25,6 +25,12 @@ on:
       port_ref:
         description: "the port's source: a ref that holds the streaming ApplyBQSR (#1799)"
         default: perf/apply-bqsr-stream
+      shards:
+        description: "only these shards, a comma list (s002 also runs s002a, s002b...); empty runs them all"
+        default: ""
+      reuse_run:
+        description: "with shards: the run whose other shards' GVCF-joint outputs and measurements complete this one"
+        default: ""
   pull_request:
     types: [labeled]
 
@@ -38,6 +44,8 @@ env:
   # The port's ApplyBQSR reads every record into memory on main (28 GB on chr20) until #1799,
   # which streams it, is merged; until then the port side is built from #1799's branch.
   PORT_REF: ${{ inputs.port_ref || 'perf/apply-bqsr-stream' }}
+  SHARDS: ${{ inputs.shards || '' }}
+  REUSE_RUN: ${{ inputs.reuse_run || '' }}
 
 defaults:
   run:
@@ -58,8 +66,8 @@ jobs:
           python3 tools/giab/trio.py shards /tmp/calling.interval_list
       - id: plan
         run: |
-          echo "matrices=$(python3 tools/giab/trio.py matrix --contigs "$CONTIGS")" >> "$GITHUB_OUTPUT"
-          python3 tools/giab/trio.py matrix --contigs "$CONTIGS" | python3 -c "import json,sys;d=json.load(sys.stdin);print(f\"{d['count']} shards, {len(d['sample_shard']['include'])} sample jobs\")" >> "$GITHUB_STEP_SUMMARY"
+          echo "matrices=$(python3 tools/giab/trio.py matrix --contigs "$CONTIGS" --shards "$SHARDS")" >> "$GITHUB_OUTPUT"
+          python3 tools/giab/trio.py matrix --contigs "$CONTIGS" --shards "$SHARDS" | python3 -c "import json,sys;d=json.load(sys.stdin);print(f\"{d['count']} shards, {len(d['sample_shard']['include'])} sample jobs\")" >> "$GITHUB_STEP_SUMMARY"
 
   image:
     name: The oracle image
@@ -266,6 +274,7 @@ jobs:
 
   vqsr:
     name: GatherVcfs, VariantRecalibrator, ApplyVQSR
+    permissions: {actions: read, contents: read}  # reuse_run: another run's artifacts
     needs: [plan, image, port, shared, joint]
     if: ${{ !cancelled() && needs.plan.result == 'success' }}
     runs-on: ubuntu-latest
@@ -286,9 +295,20 @@ jobs:
           pattern: joint-*
           path: /tmp/joint
           merge-multiple: true
+      - uses: actions/download-artifact@v8
+        if: ${{ env.REUSE_RUN != '' }}
+        with:
+          pattern: joint-*
+          path: /tmp/joint-reused
+          merge-multiple: true
+          run-id: ${{ env.REUSE_RUN }}
+          github-token: ${{ github.token }}
+      - name: The other shards' joint calls, from the reused run
+        if: ${{ env.REUSE_RUN != '' }}
+        run: python3 tools/giab/trio.py reuse --from /tmp/joint-reused --to /tmp/joint --contigs "$CONTIGS" --shards "$SHARDS" --kind joint
       - name: The shards in genome order, and VQSR's resources
         run: |
-          expected=$(python3 tools/giab/trio.py matrix --contigs "$CONTIGS" | python3 -c "import json,sys;print(json.load(sys.stdin)['count'])")
+          expected=$(python3 tools/giab/trio.py matrix --contigs "$CONTIGS" --shards "$SHARDS" | python3 -c "import json,sys;print(json.load(sys.stdin)['count'])")
           have=$(ls /tmp/joint/*-joint.vcf.gz | wc -l)
           if [ "$have" != "$expected" ]; then echo "::error::$have of $expected shards were joint-called"; exit 1; fi
           mkdir -p r/GenotypeGVCFs/oracle
@@ -379,6 +399,7 @@ jobs:
 
   report:
     name: The report
+    permissions: {actions: read, contents: read}  # reuse_run: another run's artifacts
     needs: [plan, port, sample, joint, vqsr, happy]
     if: ${{ !cancelled() && needs.plan.result == 'success' }}
     runs-on: ubuntu-latest
@@ -388,9 +409,20 @@ jobs:
         with:
           pattern: json-*
           path: /tmp/collected
+      - uses: actions/download-artifact@v8
+        if: ${{ env.REUSE_RUN != '' }}
+        with:
+          pattern: json-*
+          path: /tmp/json-reused
+          run-id: ${{ env.REUSE_RUN }}
+          github-token: ${{ github.token }}
+      - if: ${{ env.REUSE_RUN != '' }}
+        run: python3 tools/giab/trio.py reuse --from /tmp/json-reused --to /tmp/collected --contigs "$CONTIGS" --shards "$SHARDS" --kind json
       - run: |
+          reused=""
+          [ -n "$REUSE_RUN" ] && reused=", with the shards other than $SHARDS from ${{ github.server_url }}/${{ github.repository }}/actions/runs/$REUSE_RUN"
           python3 tools/giab/trio.py report --collected /tmp/collected --out /tmp/trio-report.md \
-            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}$reused" \
             --port-sha "${{ needs.port.outputs.sha }} (${{ env.PORT_REF }})"
           cat /tmp/trio-report.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
