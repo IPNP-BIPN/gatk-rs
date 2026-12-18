@@ -25121,16 +25121,8 @@ impl<'a> RecalCursor<'a> {
         self.group.clear();
         loop {
             if self.head.is_none() {
-                let Some(record) = self.records.next() else {
-                    break;
-                };
-                let record = record.ok()?;
-                let read = (*self.order.get(&record.contig)?, record.start);
-                if self.last.is_some_and(|last| read < last) {
-                    return None;
-                }
-                self.last = Some(read);
-                self.head = Some((record, read));
+                let Some(next) = self.read()? else { break };
+                self.head = Some(next);
             }
             let read = self.head.as_ref().map(|(_, read)| *read)?;
             if read > key {
@@ -25142,6 +25134,26 @@ impl<'a> RecalCursor<'a> {
             }
         }
         Some(&self.group)
+    }
+
+    /// The next record and its key, `None` inside when the file ends.
+    fn read(&mut self) -> Option<Option<(htsjdk_vcf::variant::VariantContext, (usize, i64))>> {
+        let Some(record) = self.records.next() else {
+            return Some(None);
+        };
+        let record = record.ok()?;
+        let read = (*self.order.get(&record.contig)?, record.start);
+        if self.last.is_some_and(|last| read < last) {
+            return None;
+        }
+        self.last = Some(read);
+        Some(Some((record, read)))
+    }
+
+    /// The rest of the file read, which the whole read would have refused before any record.
+    fn drain(&mut self) -> Option<()> {
+        while self.read()?.is_some() {}
+        Some(())
     }
 }
 
@@ -25723,6 +25735,16 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
             }
             return Err(restart());
         }
+    }
+    // A recal file the whole read refuses past the last variant is refused by it here too.
+    if recal_cursor
+        .as_mut()
+        .is_some_and(|cursor| cursor.drain().is_none())
+    {
+        if let Some(stream) = sink.take() {
+            stream.abandon();
+        }
+        return Err(restart());
     }
     match sink {
         Some(stream) => stream.finish()?,

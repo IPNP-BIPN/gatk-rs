@@ -10,6 +10,9 @@
 //!    both write the same records;
 //!  * **a recal file whose contigs are not in the dictionary's order is still read right**, by the
 //!    whole read the streamed one falls back to;
+//!  * **a run with no `-L` holds neither file**: 200,000 records, which the whole read holds in
+//!    about 400 MB, run in a small fraction of that, so a streamed path that quietly falls back
+//!    to the whole read fails here rather than only on a genome;
 //!  * **a refusal inside `apply` leaves the records before it written**, as the reference's writer
 //!    does when the tool closes, and no partial file of the streamed attempt behind.
 //!
@@ -167,4 +170,76 @@ fn a_recal_file_in_another_contig_order_falls_back_to_the_whole_read() {
     let (records, status, stderr) = apply("swapped", VARIANTS, &swapped, &[]);
     assert_eq!(status, 0, "{stderr}");
     assert_eq!(records, SITE);
+}
+
+/// The largest resident set of any child this process waited for, in bytes.
+fn children_peak_rss() -> u64 {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: `getrusage` fills the struct it is given and reads nothing else.
+    let usage = unsafe {
+        assert_eq!(
+            libc::getrusage(libc::RUSAGE_CHILDREN, usage.as_mut_ptr()),
+            0
+        );
+        usage.assume_init()
+    };
+    let peak = usage.ru_maxrss as u64;
+    // Bytes on macOS, KiB on Linux.
+    if cfg!(target_os = "macos") {
+        peak
+    } else {
+        peak * 1024
+    }
+}
+
+#[test]
+fn a_run_with_no_intervals_holds_neither_file() {
+    const RECORDS: usize = 200_000;
+    let dir = scratch("bounded");
+    let header = "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=10000000>\n";
+    let mut variants = format!("{header}#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n");
+    let mut recal = format!(
+        "{header}##INFO=<ID=VQSLOD,Number=1,Type=Float,Description=\"s\">\n\
+         ##INFO=<ID=culprit,Number=1,Type=String,Description=\"c\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+    );
+    for index in 0..RECORDS {
+        let position = 1_000 + 10 * index;
+        variants.push_str(&format!("chr1\t{position}\t.\tA\tC\t50\t.\t.\n"));
+        recal.push_str(&format!(
+            "chr1\t{position}\t.\tA\tC\t.\t.\tVQSLOD={}.25;culprit=QD\n",
+            index % 7
+        ));
+    }
+    let variants_path = dir.join("variants.vcf");
+    std::fs::write(&variants_path, &variants).expect("the variants");
+    let recal = fixture(&dir, "recal.vcf", &recal);
+    let output = dir.join("out.vcf");
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_gatk-rs"))
+        .args(["ApplyVQSR", "-V"])
+        .arg(&variants_path)
+        .args(["--recal-file", &recal, "--lod-score-cutoff", "0.0", "-O"])
+        .arg(&output)
+        .output()
+        .expect("the tool runs");
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let written = std::fs::read_to_string(&output).expect("the output");
+    assert_eq!(
+        written
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .count(),
+        RECORDS
+    );
+    let peak = children_peak_rss();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        peak < 100 << 20,
+        "peak RSS {} MiB: the run held a file whole",
+        peak >> 20
+    );
 }
