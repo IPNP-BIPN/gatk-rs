@@ -16,7 +16,10 @@ the reference, and each port step reads the reference's output of the step befor
   the port on all three samples, SNP and INDEL, ALL and PASS (for example HG002 SNP PASS F1
   0.990988, INDEL PASS 0.982238 on both sides). HaplotypeCaller runs in 0.5 to 0.6 h of wall per
   sample against 3.7 to 4.8 h for GATK. ApplyVQSR is the exception: the port took 2,346 s (SNP) and
-  107 s (INDEL) against 6 s for GATK, with identical output.
+  107 s (INDEL) against 6 s for GATK, with identical output; fixed in
+  [#1806](https://github.com/IPNP-BIPN/gatk-rs/pull/1806) (3.3 s locally). VariantRecalibrator's
+  `##GATKCommandLine` dropped the `--resource` tag attributes; fixed in
+  [#1805](https://github.com/IPNP-BIPN/gatk-rs/pull/1805).
 - **Genome, chr1-22:** pending.
 
 ## What differed on HG002 chr20, run 49826068166, and why
