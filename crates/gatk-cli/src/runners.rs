@@ -25144,6 +25144,18 @@ pub fn apply_vqsr(parser: &Parser) -> Outcome {
     let recal_file = htsjdk_vcf::reader::read_vcf(&recal_text)
         .map_err(|failure| Thrown::user(format!("{:?}", failure.error)))?;
     let recal_indexed = has_feature_index(&recal_path);
+    // `getValues(recal, vc.getStart())` keeps the records starting where the variant starts: keyed
+    // once by contig and start, in file order, so each variant's query is a lookup, not a scan.
+    let mut recal_at: std::collections::HashMap<
+        (&str, _),
+        Vec<&htsjdk_vcf::variant::VariantContext>,
+    > = std::collections::HashMap::new();
+    for other in &recal_file.records {
+        recal_at
+            .entry((other.contig.as_str(), other.start))
+            .or_default()
+            .push(other);
+    }
 
     let use_as = flag(parser, "use-allele-specific-annotations");
     let exclude_filtered = flag(parser, "exclude-filtered");
@@ -25335,9 +25347,8 @@ pub fn apply_vqsr(parser: &Parser) -> Outcome {
         (mode == Mode::Snp && runs.indel) || (mode == Mode::Indel && runs.snp);
 
     let mut written: Vec<htsjdk_vcf::variant::VariantContext> = Vec::new();
-    let finish = |written: &[htsjdk_vcf::variant::VariantContext]| -> Result<(), Thrown> {
+    let finish = |mut written: Vec<htsjdk_vcf::variant::VariantContext>| -> Result<(), Thrown> {
         let mut header = header.clone();
-        let mut written = written.to_vec();
         apply_sites_only(parser, &mut header, &mut written);
         let out = htsjdk_vcf::vcf_file::write_vcf(&header, &written)
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
@@ -25360,19 +25371,15 @@ pub fn apply_vqsr(parser: &Parser) -> Outcome {
         };
         // `featureContext.getValues(recal, vc.getStart())` runs first, whatever the record is.
         if !recal_indexed {
-            finish(&written)?;
+            finish(written)?;
             return Err(wrapped());
         }
-        let recals: Vec<RecalVariant> = recal_file
-            .records
-            .iter()
-            .filter(|other| {
-                other.contig == record.contig
-                    && other.start == record.start
-                    && other.start <= record.stop
-                    && other.stop >= record.start
-            })
-            .map(RecalVariant)
+        let recals: Vec<RecalVariant> = recal_at
+            .get(&(record.contig.as_str(), record.start))
+            .into_iter()
+            .flatten()
+            .filter(|other| other.start <= record.stop && other.stop >= record.start)
+            .map(|other| RecalVariant(other))
             .collect();
         let kind = variant_type(record);
         let of_mode = is_of_mode(kind);
@@ -25401,7 +25408,7 @@ pub fn apply_vqsr(parser: &Parser) -> Outcome {
             ) {
                 Ok(found) => found,
                 Err(_) => {
-                    finish(&written)?;
+                    finish(written)?;
                     return Err(wrapped());
                 }
             };
@@ -25444,7 +25451,7 @@ pub fn apply_vqsr(parser: &Parser) -> Outcome {
             ) {
                 Ok(found) => found,
                 Err(_) => {
-                    finish(&written)?;
+                    finish(written)?;
                     return Err(wrapped());
                 }
             };
@@ -25482,7 +25489,7 @@ pub fn apply_vqsr(parser: &Parser) -> Outcome {
             written.push(out);
         }
     }
-    finish(&written)?;
+    finish(written)?;
     if let Some(failure) = merge_failure {
         return Err(failure);
     }
