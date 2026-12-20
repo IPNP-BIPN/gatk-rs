@@ -178,7 +178,8 @@ def run(options):
             # the array's constraints, and for FuncotatorDataSourceDownloader that is a download.
             fixtures = json.loads((REPO / "tools" / "coverage" / "fixtures.json").read_text())
             seeds_only = fixtures.get("per_tool", {}).get(options.tool, {}).get("$seeds_only", False)
-            fields, kept = fuzz(options.tool, workdir, 0 if seeds_only else options.iterations, options.timeout)
+            iterations = 0 if seeds_only else options.iterations
+            fields, kept = fuzz(options.tool, workdir, iterations, options.timeout)
 
             divergences = []
             minimized = 0
@@ -207,7 +208,7 @@ def run(options):
     summary = {
         "tool": options.tool,
         "t": options.t,
-        "iterations": options.iterations,
+        "iterations": iterations,
         "seeds": seeds,
         "probes_from_seeds": int(fields["probes_from_seeds"]),
         "probes_total": int(fields["probes_total"]),
