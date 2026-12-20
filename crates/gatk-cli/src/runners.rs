@@ -19559,8 +19559,8 @@ fn gatk_random() -> std::sync::MutexGuard<'static, gatk_engine::java_random::Jav
 /// `GenotypeGVCFs`: one GVCF re-genotyped, a record or a locus at a time.
 ///
 /// The merge, the genotyping and the annotations are [`gatk_tools::genotype_gvcfs`]; this is the
-/// `VariantLocusWalker` around them and the header `setupVCFWriter` builds. GenomicsDB input and
-/// `--input-is-somatic` are the port's limitations, and so is any annotation the engine would have
+/// `VariantLocusWalker` around them and the header `setupVCFWriter` builds. GenomicsDB input is the
+/// port's limitation, and so is any annotation the engine would have
 /// to compute from reads it is never given.
 pub fn genotype_gvcfs(parser: &Parser) -> Outcome {
     // A run that walks record by record over a whole file reads, calls and writes one record at a
@@ -19686,11 +19686,11 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
     let reference_path = argument(parser, "reference").ok_or_else(|| {
         Thrown::command_line("Argument reference was missing: Argument 'reference' is required")
     })?;
-    if flag(parser, "input-is-somatic") {
-        return Err(limitation(
-            "--input-is-somatic, the Mutect2 reference-confidence path, is not ported.",
-        ));
-    }
+    let somatic = flag(parser, "input-is-somatic").then(|| ggvcfs::Somatic {
+        tlod_threshold: double_or(parser, "tumor-lod-to-emit", 3.5),
+        sq_threshold: double_or(parser, "somatic-quality-threshold", 3.0),
+        af_tolerance: double_or(parser, "allele-fraction-error", 1e-3),
+    });
     // `--dbsnp` is opened at startup and QUERIED at the first site the annotation engine reaches,
     // which is where an input with no index is refused.
     let dbsnp = argument(parser, "dbsnp");
@@ -19894,7 +19894,7 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
         merger: merger::Merger {
             header: &input_header,
             annotations: resolved.clone(),
-            somatic: false,
+            somatic: somatic.is_some(),
             drop_somatic_filtering_annotations: false,
             call_genotypes: true,
         },
@@ -19907,6 +19907,7 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
         },
         output_header: header.clone(),
         notes: merger::MergeNotes::default(),
+        somatic,
     };
 
     let by_locus = include_non_variants || !force_output.is_empty();

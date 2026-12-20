@@ -743,6 +743,19 @@ pub struct Engine<'a> {
     /// The output header's FORMAT lines, which type the allele-specific genotype fields.
     pub output_header: VcfHeader,
     pub notes: MergeNotes,
+    /// `--input-is-somatic`, with its thresholds.
+    pub somatic: Option<Somatic>,
+}
+
+/// `--input-is-somatic`'s thresholds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Somatic {
+    /// `--tumor-lod-to-emit`.
+    pub tlod_threshold: f64,
+    /// `--somatic-quality-threshold`.
+    pub sq_threshold: f64,
+    /// `--allele-fraction-error`.
+    pub af_tolerance: f64,
 }
 
 /// `getVariantSubsetToProcess`: with non-variants included, a record starting at the locus wins.
@@ -939,7 +952,192 @@ impl Engine<'_> {
                 message: error.message(),
             })?
             .expect("a reference base was given");
-        self.regenotype(merged, force_output, random)
+        match self.somatic {
+            Some(somatic) => self.regenotype_somatic(merged, force_output, somatic),
+            None => self.regenotype(merged, force_output, random),
+        }
+    }
+
+    /// `regenotypeSomaticVC`: no genotyping engine and no annotation, only the called alleles.
+    fn regenotype_somatic(
+        &self,
+        original: VariantContext,
+        include_non_variants: bool,
+        somatic: Somatic,
+    ) -> Result<Option<VariantContext>, EngineError> {
+        if original.is_variant() && attribute_int(&original, "DP", 0) > 0 {
+            self.call_somatic_genotypes(original, somatic)
+        } else if include_non_variants {
+            Ok(Some(original))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// `callSomaticGenotypes`: each sample calls the alternates whose SQ (else TLOD) passes, and
+    /// the reference too unless the alternates' AF is within the tolerance of one; the alternates
+    /// no sample passes are dropped.
+    fn call_somatic_genotypes(
+        &self,
+        vc: VariantContext,
+        somatic: Somatic,
+    ) -> Result<Option<VariantContext>, EngineError> {
+        let runtime = |class: &str, message: String| EngineError::Runtime {
+            class: class.to_string(),
+            message,
+        };
+        let npe = || runtime("java.lang.NullPointerException", String::new());
+        let doubles = |genotype: &Genotype, key: &str| {
+            let value = genotype
+                .extended
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v);
+            gatk_engine::variant_getters::attribute_value_to_double_array(value, key, 0.0)
+                .map_err(|error| runtime("java.lang.NumberFormatException", format!("{error:?}")))
+        };
+        let alternates = vc.alleles.len() - 1;
+        let mut sums = vec![0.0f64; vc.alleles.len()];
+        let mut genotypes = Vec::with_capacity(vc.genotypes.len());
+        for genotype in vc.genotypes.iter() {
+            let has_sq = genotype.extended.iter().any(|(k, _)| k == "SQ");
+            let likelihoods = doubles(genotype, if has_sq { "SQ" } else { "TLOD" })?;
+            let fractions = doubles(genotype, "AF")?;
+            let threshold = if has_sq {
+                somatic.sq_threshold
+            } else {
+                somatic.tlod_threshold
+            };
+            let mut called = Vec::new();
+            let mut fraction_total = 0.0;
+            for i in 0..alternates {
+                let fraction = fractions.as_ref().ok_or_else(npe)?;
+                let likelihood = likelihoods.as_ref().ok_or_else(npe)?;
+                let index = |values: &[f64]| {
+                    values.get(i).copied().ok_or_else(|| {
+                        runtime(
+                            "java.lang.ArrayIndexOutOfBoundsException",
+                            format!("Index {i} out of bounds for length {}", values.len()),
+                        )
+                    })
+                };
+                fraction_total += index(fraction)?;
+                let likelihood = index(likelihood)?;
+                if likelihood > threshold {
+                    called.push(vc.alleles[i + 1].clone());
+                    sums[i + 1] += likelihood;
+                }
+            }
+            // Mutect2's ploidy: a non-homoplasmic variant calls the reference as well.
+            if fraction_total < 1.0 - somatic.af_tolerance
+                && genotype.ad.as_ref().is_none_or(|ad| ad[0] > 0)
+            {
+                called.insert(0, vc.alleles[0].clone());
+            }
+            let mut out = genotype.clone();
+            out.alleles = called;
+            genotypes.push(out);
+        }
+        let mut regenotyped = vc;
+        regenotyped.genotypes = GenotypesContext::new(genotypes);
+
+        let min_threshold = somatic.tlod_threshold.min(somatic.sq_threshold);
+        let mut keep: Vec<usize> = std::iter::once(0)
+            .chain((1..sums.len()).filter(|&i| sums[i] > min_threshold))
+            .collect();
+        let max_alternates = self.genotyping.configuration.max_alternate_alleles;
+        if alternates > max_alternates {
+            // `filterToMaxNumberOfAltAllelesBasedOnScores(max, allelesToKeep, sums)` indexes the
+            // sums, which follow the record's alleles, by position in the kept list, as GATK does.
+            let mut ranked: Vec<usize> = (1..keep.len()).collect();
+            ranked.sort_by(|&a, &b| {
+                let score = |n: usize| sums.get(n).copied().unwrap_or(0.0);
+                score(b).total_cmp(&score(a))
+            });
+            ranked.truncate(max_alternates);
+            keep = (0..keep.len())
+                .filter(|position| *position == 0 || ranked.contains(position))
+                .map(|position| keep[position])
+                .collect();
+        }
+        if keep.len() == 1 {
+            return Ok(None);
+        }
+        if keep.len() == regenotyped.alleles.len() {
+            return Ok(Some(regenotyped));
+        }
+
+        let kept: Vec<Allele> = keep
+            .iter()
+            .map(|&i| regenotyped.alleles[i].clone())
+            .collect();
+        let genotypes = self.subset_somatic_alleles(&regenotyped.genotypes, &kept, &keep)?;
+        let mut subset = regenotyped;
+        subset.alleles = kept;
+        subset.genotypes = GenotypesContext::new(genotypes);
+        let (trimmed, _) = crate::mutect2::trim_alleles(&subset)
+            .map_err(|message| runtime("java.lang.IllegalStateException", message))?;
+        Ok(is_properly_polymorphic(&trimmed).then_some(trimmed))
+    }
+
+    /// `AlleleSubsettingUtils.subsetSomaticAlleles`: dropped alleles no-called in place, so the
+    /// ploidy stays, and AD and every FORMAT field cut to the kept alleles.
+    fn subset_somatic_alleles(
+        &self,
+        genotypes: &GenotypesContext,
+        kept: &[Allele],
+        relevant: &[usize],
+    ) -> Result<Vec<Genotype>, EngineError> {
+        let npe = || EngineError::Runtime {
+            class: "java.lang.NullPointerException".to_string(),
+            message: String::new(),
+        };
+        genotypes
+            .iter()
+            .map(|genotype| {
+                let mut out = genotype.clone();
+                out.alleles = genotype
+                    .alleles
+                    .iter()
+                    .map(|allele| {
+                        if kept.contains(allele) {
+                            allele.clone()
+                        } else {
+                            Allele::no_call()
+                        }
+                    })
+                    .collect();
+                let ad = genotype.ad.as_ref().ok_or_else(npe)?;
+                out.ad = Some(
+                    relevant
+                        .iter()
+                        .map(|&i| ad.get(i).copied().unwrap_or(0))
+                        .collect(),
+                );
+                for (key, value) in out.extended.iter_mut() {
+                    let number = self
+                        .output_header
+                        .lines
+                        .iter()
+                        .find_map(|line| match line {
+                            HeaderLine::Compound {
+                                key: kind,
+                                id,
+                                number,
+                                ..
+                            } if kind == "FORMAT" && id == key => Some(*number),
+                            _ => None,
+                        })
+                        .ok_or_else(npe)?;
+                    let values = match &*value {
+                        Value::List(values) => values.clone(),
+                        other => vec![other.clone()],
+                    };
+                    *value = annotation_value_vector(&number, &values, relevant);
+                }
+                Ok(out)
+            })
+            .collect()
     }
 
     /// `subsetAlleleSpecificFormatFields`.
