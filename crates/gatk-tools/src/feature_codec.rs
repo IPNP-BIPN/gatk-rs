@@ -70,7 +70,9 @@ fn codec_by_name(file_name: &str) -> Option<Codec> {
         .strip_suffix(".gz")
         .or_else(|| file_name.strip_suffix(".bgz"))
         .unwrap_or(file_name);
-    if stripped.ends_with(".vcf") {
+    // `BCF2Codec`'s records are the ones the port reads a BCF into and renders as VCF text, so
+    // its features are the VCF codec's; only an index of the file needs its own offsets.
+    if stripped.ends_with(".vcf") || file_name.ends_with(".bcf") {
         Some(Codec::Vcf)
     } else if stripped.ends_with(".bed") {
         Some(Codec::Bed)
@@ -87,7 +89,7 @@ fn file_head(path: &str) -> Option<Vec<u8>> {
     let limit = VCF4_MAGIC_HEADER.len() as u64;
     let mut head = Vec::new();
     if compressed {
-        htsjdk_bgzf::read::BgzfReader::new(file)
+        gatk_engine::bgzf::Reader::new(file)
             .take(limit)
             .read_to_end(&mut head)
             .ok()?;
@@ -112,16 +114,22 @@ pub fn features(text: &str, codec: Codec) -> Vec<(Feature, i64)> {
     found
 }
 
-/// The feature one line holds, or none for a line the codec skips.
+/// The feature one line of the file holds, or `None` for a line `decodeLoc` skips.
 pub fn feature_of_line(line: &str, codec: Codec) -> Option<Feature> {
     let trimmed = line.trim_end_matches(['\n', '\r']);
     if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("track") {
         return None;
     }
-    let columns: Vec<&str> = trimmed.split('\t').collect();
+    // The first eight columns are all either codec reads, so the rest are never split.
+    let mut columns: [&str; 8] = [""; 8];
+    let mut count = 0;
+    for column in trimmed.split('\t').take(8) {
+        columns[count] = column;
+        count += 1;
+    }
     match codec {
         Codec::Vcf => {
-            if columns.len() < 8 {
+            if count < 8 {
                 return None;
             }
             let start: i32 = columns[1].parse().ok()?;
@@ -134,7 +142,7 @@ pub fn feature_of_line(line: &str, codec: Codec) -> Option<Feature> {
             })
         }
         Codec::Bed => {
-            if columns.len() < 3 {
+            if count < 3 {
                 return None;
             }
             let start: i32 = columns[1].parse().ok()?;

@@ -9,12 +9,19 @@ IPNP-BIPN/picard-rs#544 are merged. Each section says which one it depends on.
 
 ## The image
 
-`packaging/Dockerfile` builds an image with `gatk` and picard-rs's 121 Picard tools on `PATH`, on
-`debian:bookworm-slim`, with bash. It has no JVM, Python or R.
+`packaging/Dockerfile` builds an image with `gatk-rs` and picard-rs's 121 Picard tools on `PATH`, on
+`debian:bookworm-slim`, with bash and R (ggplot2, cowplot) for the plots. It has no JVM or Python.
+
+The binary is not called `gatk`, so that it never stands in for GATK by accident. A pipeline whose
+tasks call `gatk` by name opts in when it builds the image, which adds `gatk` as a symlink to
+`gatk-rs`; the tables below say `gatk` for that case:
 
 ```sh
-docker build -f packaging/Dockerfile -t gatk-rs .
+docker build -f packaging/Dockerfile --build-arg GATK_ALIAS=1 -t gatk-rs-as-gatk .
 ```
+
+Outside Docker the opt-in is the same symlink (`ln -s gatk-rs gatk`), or the `gatk-rs-as-gatk`
+Bioconda package, which conflicts with `gatk4` so the two are never installed together.
 
 Point a task's `runtime { docker: ... }` at it; in the Broad's WARP pipelines that is the
 `gatk_docker` input. No image has been pushed to a registry yet, so for Terra you have to push it to
@@ -132,7 +139,9 @@ The first two are bugs, reported for fixing; they are listed here until they are
 - Block-compressed and `.bci` SV evidence (PrintSVEvidence, SiteDepthtoBAF).
 
 **Plots, scripts and Python.**
-- `--chart`, `--produce-plot` and AnalyzeCovariates `--plots-report-file` need R.
+- `--chart`, `--produce-plot` and AnalyzeCovariates `--plots-report-file` draw with R, ggplot2 and
+  cowplot, which the image has. Without them the metrics are written and the chart is skipped with
+  a warning (docs/plots.md).
 - FilterVcf's JavaScript needs Nashorn.
 - The Python-backed tools (the gCNV tools, CNNScoreVariants and others) need their Python
   environment, which the image does not carry.
@@ -141,6 +150,6 @@ The first two are bugs, reported for fixing; they are listed here until they are
 - DepthOfCoverage: the TABLE format, `--partition-type` beyond sample, gene coverage, and
   `--include-deletions`.
 - DenoiseReadCounts: GC-bias correction.
-- LeftAlignAndTrimVariants: the SOMATIC splitter and `--keep-original-ac`.
+- LeftAlignAndTrimVariants: the SOMATIC splitter.
 - `-L unmapped`.
 - A Spark cluster master.

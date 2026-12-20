@@ -33,7 +33,6 @@ use crate::allele_likelihoods::{AlleleLikelihoods, LikelihoodsError};
 use crate::allele_list::{AlleleList, SampleList};
 use crate::clipping::{hard_clip_soft_clipped_bases, ClipError};
 use crate::dragstr::{dragstr_impute, DragstrError, DragstrParams};
-use crate::gpu;
 use crate::haplotype::Haplotype;
 use crate::pair_hmm::{fast_round, reads_likelihoods_given_haplotype_log10, HmmRead};
 use crate::read_utils::{base_deletion_qualities, base_insertion_qualities};
@@ -124,6 +123,9 @@ pub struct LikelihoodEngineArguments {
     pub dragstr_params: Option<DragstrParams>,
     /// `--pair-hmm-results-file`: every read-haplotype pair scored, appended as it is.
     pub results_file: Option<std::path::PathBuf>,
+    /// `AVX_LOGLESS_CACHING(_OMP)`: GKL's native kernel ([`crate::pairhmm_gkl`]) instead of the
+    /// Java one.
+    pub native_pair_hmm: Option<crate::pairhmm_gkl::Native>,
 }
 
 impl Default for LikelihoodEngineArguments {
@@ -141,6 +143,7 @@ impl Default for LikelihoodEngineArguments {
             modify_soft_clipped_bases: false,
             dragstr_params: None,
             results_file: None,
+            native_pair_hmm: None,
         }
     }
 }
@@ -330,26 +333,25 @@ impl PairHmmLikelihoodEngine {
                     gap_continuation,
                 })
                 .collect();
-            // Milestone GPU: the same likelihoods from the device, for every read up to the first
-            // the imputation refuses.
-            let device = if gpu::requested() {
-                let inputs: Vec<_> = hmm_reads
-                    .iter()
-                    .map(|read| gpu::ReadInputs {
-                        bases: read.bases,
-                        qualities: read.quals,
-                        insertion: read.insertion_quals,
-                        deletion: read.deletion_quals,
-                        gap_continuation: read.gap_continuation,
-                    })
-                    .collect();
-                gpu::pair_hmm_log10(&haplotype_bases, &inputs)
+            // GKL's kernel takes every haplotype at once, the Java kernel one at a time; either
+            // gives the same bits as one pair at a time.
+            if let Some(native) = self.arguments.native_pair_hmm {
+                let views: Vec<&[u8]> = haplotype_bases.iter().map(Vec::as_slice).collect();
+                let mut flat = vec![0.0; views.len() * hmm_reads.len()];
+                crate::pairhmm_gkl::reads_likelihoods_given_haplotypes_log10(
+                    native.variant,
+                    native.use_double,
+                    &views,
+                    &hmm_reads,
+                    &mut flat,
+                );
+                for (values, answers) in sample_values
+                    .iter_mut()
+                    .zip(flat.chunks(hmm_reads.len().max(1)))
+                {
+                    values[..hmm_reads.len()].copy_from_slice(answers);
+                }
             } else {
-                None
-            };
-            // Otherwise one haplotype at a time against every read: the same bits as one pair at
-            // a time.
-            if device.is_none() {
                 for (a, haplotype) in haplotype_bases.iter().enumerate() {
                     reads_likelihoods_given_haplotype_log10(
                         haplotype,
@@ -361,11 +363,7 @@ impl PairHmmLikelihoodEngine {
             // The checks and the results file in the reference's order: read by read.
             for (r, read) in hmm_reads.iter().enumerate() {
                 for (a, haplotype) in haplotype_bases.iter().enumerate() {
-                    let likelihood = match &device {
-                        Some(values) => values[r * haplotype_bases.len() + a],
-                        None => sample_values[a][r],
-                    };
-                    sample_values[a][r] = likelihood;
+                    let likelihood = sample_values[a][r];
                     if likelihood > 0.0 || likelihood.is_nan() {
                         return Err(LikelihoodEngineError::InvalidLikelihood(likelihood));
                     }

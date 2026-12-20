@@ -94,7 +94,7 @@ fn read_variants(path: &str) -> Result<Variants, Stop> {
         )));
     }
     let bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
-        htsjdk_bgzf::read::decompress_all(&bytes)
+        gatk_engine::bgzf::decompress_all(&bytes)
             .map_err(|e| Stop::Python(format!("OSError: {path}: {e:?}")))?
     } else {
         bytes

@@ -1,4 +1,5 @@
-//! Conformance for `TransferReadTags` against GATK 4.6.2.0, compared as **bytes**.
+//! Conformance for `TransferReadTags` against GATK 4.6.2.0, compared as the BAM's **content**: what
+//! it inflates to, not its deflate bytes (htsjdk-rs decision 0055).
 //!
 //! Golden from `tools/readfilter-conformance/TransferReadTagsDump.java`. The output BAMs travel in
 //! full, base64, as the rest of this archetype's do. No index travels with any of them, on either
@@ -106,7 +107,7 @@ fn run(
 }
 
 #[test]
-fn every_output_file_is_byte_identical() {
+fn every_output_file_holds_the_references_content() {
     let text = golden();
     let dir = std::env::temp_dir().join(format!("gatk-rs-transfertags-{}", std::process::id()));
     install(&text, &dir);
@@ -121,15 +122,7 @@ fn every_output_file_is_byte_identical() {
         let (ours, our_index) = run(&text, &dir, label).expect("this label does not refuse");
 
         let expected = corpus::decode_base64(expected_base64);
-        assert_eq!(ours.len(), expected.len(), "{label}: output length differs");
-        if ours != expected {
-            let at = ours
-                .iter()
-                .zip(&expected)
-                .position(|(a, b)| a != b)
-                .unwrap_or(0);
-            panic!("{label}: first byte difference at offset {at}");
-        }
+        corpus::assert_same_bgzf_content(label, &ours, &expected);
 
         let expected_index = indexes
             .iter()
@@ -146,7 +139,7 @@ fn every_output_file_is_byte_identical() {
     }
 
     assert_eq!(compared, 6);
-    println!("transfer-read-tags: {compared} output files byte-identical");
+    println!("transfer-read-tags: {compared} output files with the reference's content");
 }
 
 /// The type is lost and the characters are kept, which only the class beside the value shows.

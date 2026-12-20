@@ -11,6 +11,16 @@ The only parallel path in the Spark tools is bwa-mem4's pool. It is reached by `
 and `PathSeqPipelineSpark`, and `bwa_threads` ties its `-t` to `RAYON_NUM_THREADS`. No gatk-rs crate
 uses rayon. `PileupSpark` reads the core count only for a task number in a stderr message.
 
+Outside BWA, HaplotypeCaller (and `HaplotypeCallerSpark`, `RampedHaplotypeCaller`) and Mutect2
+prepare assembly regions on `RAYON_NUM_THREADS` threads, the cores by default
+(`gatk_tools::in_order`). A region's trimming, assembly and likelihoods run on any thread, at most
+two regions per thread ahead of the one being genotyped; its genotyping, which draws from the run's
+generator and moves the genotyping engine's state, and every write run on the calling thread in
+region order. A run with a sink written from inside the preparation (`--debug-assembly-variants-out`,
+`--debug-genotyper-output`, `--alm-path`, `--debug-assembly-region-state`, `--pdhmm-results-file`,
+pileup detection's debug stdout, the graph outputs, an off ramp) stays on one thread. The rows of
+those four tools are run in full by the script below.
+
 `tools/coverage/thread_independence.py` runs every row of those six tools and four rows of each other
 Spark tool at 1 and 4 threads, and compares exit, stdout and each file's digest. The `spark-threads`
 CI job runs it in the container.
@@ -108,13 +118,46 @@ Against a local dump, not a golden, the port matches all 19 counts and, on the 1
 the reference's path, those values. Its full bits on those 15 equal the usual run wherever that was
 measured; the one run that differed was a dump that caught the rare 12-of-5 order.
 
+## A sort past the sample
+
+`sortByKey` cuts a sort with `RangePartitioner`, and its bounds decide where each part, and so each
+BGZF block of the merged BAM, ends. Up to `sampleSizePerPartition` keys per input partition
+(`ceil(3 * 20 * reducers / input partitions)`) the sketch is every key; past it, each input partition
+is a reservoir sample (`SamplingUtils.reservoirSampleAndCount`) drawn with an `XORShiftRandom` seeded
+from `byteswap32(index ^ (shift << 16))`, Scala 2.13's MurmurHash3 under it. `shift` is the id of the
+RDD `rdd.map(_._1)` that the partitioner builds, so it counts the RDDs the tool made before the sort.
+The reference logs it, plus one, as the `MapPartitionsRDD` of the `sortByKey` result stage.
+
+`spark_range_partitioner.rs` ports the sketch and `determineBounds`. The port knows `shift` where it
+was measured in the image, and there it samples; elsewhere, where the sample would be drawn, it splits
+the sorted reads by count. Those bounds change only where one part's BGZF stream ends, so the
+compressed bytes and the `.bai` and `.sbi` offsets, never the decompressed reads.
+
+| Tool | The sort | `shift` | Measured stable over |
+| --- | --- | --- | --- |
+| `SortSamSpark` | `writeReads` | 15 | both orders, `-L`, `--read-filter`, no default filters, a smaller split |
+| `ApplyBQSRSpark` | `writeReads` | 16 | |
+| `BQSRPipelineSpark` | `writeReads` | 20 | |
+| `MarkDuplicatesSpark` | the queryname sort, then `writeReads` | 14, 37 | not wired: #1490 and #1469 hold the tool |
+
+Against the arm64 image, `SortSamSpark` over 6652 reads at 3, 4 (by name) and 5 reducers (5 input
+partitions), and both BQSR writers over 542 reads at 4 to 6 reducers, cut their parts at the same
+records and write the same decompressed bytes. The compressed bytes there differ only by that image's
+zlib. The `sort-sam-sampled*`, `apply-bqsr-sampled` and `bqsr-pipeline-sampled` runs of `spark-walkers`
+hold this against the x86-64 oracle.
+
+Split by count instead: an imbalanced input partition (`fraction * n > sampleSizePerPartition`, which Spark
+samples again with a `BernoulliSampler`), and the sorts of `MarkDuplicatesSpark`,
+`BwaAndMarkDuplicatesPipelineSpark`, `ReadsPipelineSpark`, `RevertSamSpark --sanitize`,
+`CompareDuplicatesSpark`, the aligners and PathSeq, whose `shift` and input partitions are not
+measured.
+
 ## The gaps left in `runners_spark.rs`
 
-13 `PORT_LIMITATION` refusals: cluster masters, CRAM input, `PileupSpark --metadata`, an evidence
+10 `PORT_LIMITATION` refusals: cluster masters, CRAM input, `PileupSpark --metadata`, an evidence
 limit and an input larger than one partition in the SV tools, `ParallelCopyGCSDirectoryIntoHDFSSpark`,
-a short `TableFeature` row, an invalid read attribute, an unknown read group in an output map, Disq's
-CRAM writer, R for `--chart` and for `--produce-plot`, and `range_bounds` past
-`sampleSizePerPartition`.
+a short `TableFeature` row, an invalid read attribute, an unknown read group in an output map, and
+Disq's CRAM writer. `--chart` and `--produce-plot` draw with R (docs/plots.md).
 
-4 `shortcut` comments: the Tribble index bin of 8000, the lost executor's message, the whole-file
-index where Disq merges parts, and sketch partitions at most `sampleSizePerPartition` keys.
+3 `shortcut` comments: the Tribble index bin of 8000, the lost executor's message, and the whole-file
+index where Disq merges parts.

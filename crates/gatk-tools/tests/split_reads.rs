@@ -293,7 +293,7 @@ fn each_file_carries_one_more_program_record_than_the_last() {
     for (file, row) in by_name.iter().zip(&expected) {
         // Read the header back off the bytes rather than trusting the builder.
         let decompressed =
-            htsjdk_bgzf::read::decompress_all(&file.bam).expect("the port's own output is BGZF");
+            gatk_engine::bgzf::decompress_all(&file.bam).expect("the port's own output is BGZF");
         let header = htsjdk_bam::reader::BamReader::new(&decompressed)
             .expect("the port's own output opens")
             .header

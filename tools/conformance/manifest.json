@@ -8161,11 +8161,11 @@
       "tools": [
         "Mutect2"
       ],
-      "why": "--germline-resource, --max-population-af, --panel-of-normals and --genotype-pon-sites (G3.2r, #1352). POPAF is minus log10 of the AF of the resource record whose alleles match the call's once both are against the longer reference (alleleIndices), the default allele frequency otherwise, a record whose AF is not one value per alternate skipped and a same-length reference with other bases refused. In tumour-only calling a locus with a resource allele of AF at least --max-population-af is inactive when that allele is an indel and the likeliest tumour allele is one, or a substitution and the likeliest tumour base is the resource reference's first base, unless --genotype-germline-sites; the panel's loci are inactive unless --genotype-pon-sites, and a call starting on one is flagged PON. Resources written from a first plain run's calls over HcDragenEndToEndDump's reads: common, rare and missing AFs, a multiallelic record, a longer representation, a wrong-length AF, tumour-normal, GVCF mode, and the refusals.",
+      "why": "--germline-resource, --max-population-af, --panel-of-normals and --genotype-pon-sites (G3.2r, #1352). POPAF is minus log10 of the AF of the resource record whose alleles match the call's once both are against the longer reference (alleleIndices), the default allele frequency otherwise, a record whose AF is not one value per alternate skipped and a same-length reference with other bases refused. In tumour-only calling a locus with a resource allele of AF at least --max-population-af is inactive when that allele is an indel and the likeliest tumour allele is one, or a substitution and the likeliest tumour base is the resource reference's first base, unless --genotype-germline-sites; the panel's loci are inactive unless --genotype-pon-sites, and a call starting on one is flagged PON. Resources written from a first plain run's calls over HcDragenEndToEndDump's reads: common, rare and missing AFs, a multiallelic record, a longer representation, a wrong-length AF, tumour-normal, GVCF mode, deletions overlapping two calls but starting a base before them (genotyping reads only the records starting at the call: no POPAF, no PON flag, no refusal of a same-length reference at another position; isActive still sees the overlap), and the refusals.",
       "compare": {
         "mode": "lines"
       },
-      "expect_rows": 21,
+      "expect_rows": 25,
       "expect_contains": [
         "out\tgermline=",
         "out\tpon-genotyped="
@@ -8174,7 +8174,7 @@
         {
           "dump": "Mutect2ResourcesDump",
           "golden": "crates/gatk-tools/tests/data/mutect2_resources.txt.gz",
-          "why": "From the pinned container on a real x86-64 runner, the candidate artefact of run 38563323883, byte for byte the local dump."
+          "why": "From the pinned container on a real x86-64 runner, the candidate artefact of run 38563323883, byte for byte the local dump; the overlap rows added from the local dump against the 4.7.0.0 jar, every earlier row unchanged."
         }
       ]
     },
@@ -8386,7 +8386,7 @@
       "compare": {
         "mode": "lines"
       },
-      "expect_rows": 2379,
+      "expect_rows": 2406,
       "expect_contains": [
         "revert-sam-defaults\tjava.lang.UnsupportedOperationException",
         "revert-sam-sanitize\torg.apache.spark.SparkException:Base quality score -1 is invalid",
@@ -8412,7 +8412,7 @@
         {
           "dump": "SparkWalkersDump",
           "golden": "crates/gatk-tools/tests/data/spark_walkers.txt.gz",
-          "why": "Frozen from the candidate artefact of run 41352770492, with the fourteenth Spark brick (X.1): the discovery and assembly tools, HtsgetReader, BWA and PathSeq. Refrozen under GATK 4.7.0.0 from the candidate artefact of run 42877040393."
+          "why": "Frozen from the candidate artefact of run 41352770492, with the fourteenth Spark brick (X.1): the discovery and assembly tools, HtsgetReader, BWA and PathSeq. Refrozen under GATK 4.7.0.0 from the candidate artefact of run 42877040393. Refrozen with the Spark ML rows from the candidate artefact of run 45308505655."
         }
       ],
       "$java_props_why": "GATK's jar carries runtimeAddOpens in its manifest, which only java -jar honours; the dump runs from the classpath, so Spark's StorageUtils needs the same opens passed by hand. Level 2 is what GATKConfig gives a real gatk invocation and instanceMain never sees (#1032)."
@@ -8784,6 +8784,28 @@
           "dump": "VetsDump",
           "golden": "crates/gatk-tools/tests/data/vets_isolation_forest.txt.gz",
           "why": "Frozen from the candidate artefact of run 41985302091, with AVX-512 turned off in numpy as the dump's cpu line shows. The first golden, from an AVX-512 runner, held numpy's SVML loops and the port differed on every row."
+        }
+      ]
+    },
+    {
+      "id": "port-limitations",
+      "status": "oracle-backed",
+      "needs_fixtures": true,
+      "title": "what GATK does with what the port used to refuse as its own limitation",
+      "harness": "tools/argument-conformance",
+      "tools": [
+        "SVCluster",
+        "JointGermlineCNVSegmentation"
+      ],
+      "compare": {
+        "mode": "keyed"
+      },
+      "why": "Every site where the port answered PORT_LIMITATION is a combination of a tool and its arguments GATK answers in its own way: a refusal with its class and words, or files. Each case is one command line run from a directory of its own, and the golden carries the command line, so the port's test replays exactly what ran. SVCluster and JointGermlineCNVSegmentation require a reference, so Barclay declares -R required and refuses a run without it as MissingArgument before the tool opens anything.",
+      "cases": [
+        {
+          "dump": "PortLimitationDump",
+          "golden": "crates/gatk-cli/tests/data/port_limitations.txt.gz",
+          "why": "One command line per case, with the refusal or every file it left. Pending the candidate artefact of the CI run that adds this suite."
         }
       ]
     }

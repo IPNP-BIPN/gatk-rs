@@ -409,7 +409,9 @@ fn compare_bam(
         }
     }
     report.count("bam records");
-    *report.read.entry("bam records").or_default() += ours.len() - 1;
+    // `count` added one already; a BAM with no record adds none.
+    let read = report.read.entry("bam records").or_default();
+    *read = *read + ours.len() - 1;
     Some((header, ours))
 }
 
@@ -841,7 +843,13 @@ fn vcf_fields(
     );
     let alleles: Vec<String> = o.alleles.iter().map(|a| a.display_string()).collect();
     let mut theirs_alleles = vec![t.reference_bases().to_string()];
-    theirs_alleles.extend(t.alternate_bases().as_ref().iter().cloned());
+    // noodles-vcf 0.98 reads a missing allele inside a list (`A,.`) as `None`; 0.97 kept the text.
+    theirs_alleles.extend(
+        t.alternate_bases()
+            .as_ref()
+            .iter()
+            .map(|a| a.clone().unwrap_or_else(|| ".".to_string())),
+    );
     push("alleles", alleles.join(","), theirs_alleles.join(","));
     let ours_qual = (o.log10_p_error != htsjdk_vcf::variant::NO_LOG10_PERROR)
         .then(|| ((-10.0 * o.log10_p_error) as f32).to_bits());

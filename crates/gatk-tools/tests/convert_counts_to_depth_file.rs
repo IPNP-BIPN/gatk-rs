@@ -18,7 +18,7 @@
 use gatk_corpus as corpus;
 use gatk_tools::convert_counts_to_depth_file::{
     check_output, header_error_chain, read_counts, to_depth, write_block_compressed, write_text,
-    BlockError, Counts,
+    Counts,
 };
 use gatk_tools::sv_feature_codecs::Encoding;
 
@@ -103,7 +103,7 @@ fn every_block_compressed_output_and_index_match_the_golden() {
     let Some(text) = golden() else { return };
     // The index is deflated at htsjdk's own level, whatever --compression-level says: the dump
     // calls `instanceMain` directly, so `Main` never installs GATKConfig's two.
-    let index_level = htsjdk_bgzf::DEFAULT_COMPRESSION_LEVEL;
+    let index_level = gatk_engine::bgzf::HTSJDK_COMPRESSION_LEVEL;
     for (label, level) in [
         ("gz", 4),
         ("gz-level-1", 1),
@@ -117,27 +117,26 @@ fn every_block_compressed_output_and_index_match_the_golden() {
             &counts.header.sequences,
             level,
             index_level,
-            htsjdk_bgzf::Deflater::Gkl,
         ) {
             Ok(written) => written,
-            // Level 1 is ISA-L igzip, which only an x86-64 host reaches; CI compares it there.
-            Err(BlockError::Deflate(_)) if !cfg!(target_arch = "x86_64") => continue,
             Err(error) => panic!("{label}: {error:?}"),
         };
-        let plain = htsjdk_bgzf::read::decompress_all(&data).expect("BGZF");
+        let plain = gatk_engine::bgzf::decompress_all(&data).expect("BGZF");
         assert_eq!(
             String::from_utf8(plain).expect("text"),
             unescape(field(&text, "depth", label)),
             "{label}"
         );
-        assert_eq!(
-            data,
+        // By content, not deflate bytes (htsjdk-rs decision 0055): the text, then what the index
+        // points at in it.
+        let (golden_data, golden_index) = (
             corpus::decode_base64(field(&text, "gz", label)),
-            "{label}"
-        );
-        assert_eq!(
-            index,
             corpus::decode_base64(field(&text, "tbi", label)),
+        );
+        corpus::assert_same_bgzf_content(label, &data, &golden_data);
+        assert_eq!(
+            corpus::tabix_content(&index, &data),
+            corpus::tabix_content(&golden_index, &golden_data),
             "{label}"
         );
     }

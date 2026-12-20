@@ -19,7 +19,8 @@
       ],
       "rules": [
         "mask_identity_hashes",
-        "sort_segments_with"
+        "sort_segments_with",
+        "run_array:identity-hashes"
       ],
       "verdict": "bio-identical in the debug outputs of suite `hc-debug-outputs`; no suite of the three tools sets aside anything else",
       "proof": [
@@ -86,6 +87,9 @@
         "container wrote HDF5 panels differing in 268 bytes (#1270). `docs/a-rank-is-not-a-byte.md`,",
         "`docs/spark-parallel.md`, suites `create-read-count-panel-of-normals`,",
         "`create-read-count-panel-rank` and `create-read-count-panel-arpack`."
+      ],
+      "rules": [
+        "run_array:panel-solver"
       ]
     },
     {
@@ -114,6 +118,9 @@
         "BWA's serialiser writes in-process pointers through JNI, which address-space layout",
         "randomisation moves on every run: one reference built twice in one process gives two images",
         "of the same length differing in nine bytes. `docs/pointers-that-reach-the-output.md`."
+      ],
+      "rules": [
+        "run_array:bwa-image-addresses"
       ]
     },
     {
@@ -128,6 +135,9 @@
         "differs is the fragment and `genomicsdb_meta` file names (a UUID, a thread id and the wall",
         "clock), `Date` in `vcfheader.vcf` and the absolute path in `__array_schema.tdb` (suite",
         "`genomicsdb-import`, #1400)."
+      ],
+      "rules": [
+        "run_array:genomicsdb-names"
       ]
     },
     {

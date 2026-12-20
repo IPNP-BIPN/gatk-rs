@@ -80,7 +80,7 @@ jobs:
       - name: Measure this shard
         # Tools run one at a time: two timings side by side on one runner measure each other.
         run: |
-          python3 tools/speed/bench.py --port target/dist/gatk \
+          python3 tools/speed/bench.py --port target/dist/gatk-rs \
             --shard ${{ matrix.shard }}/8 --out /tmp/speed-${{ matrix.shard }}.json
 
       - uses: actions/upload-artifact@v7
@@ -154,6 +154,6 @@ jobs:
             -v "$PWD":/repo:ro -v "$PWD/target/release":/b:ro -v /tmp/gatk-4.7.0.0:/jar:ro \
             eclipse-temurin:17-jdk bash -c '
               (apt-get update -qq && apt-get install -o Acquire::Retries=5 -y -qq python3) >/dev/null
-              python3 /repo/tools/speed/fmc_scale.py /b/gatk /jar/gatk-package-4.7.0.0-local.jar 5' \
+              python3 /repo/tools/speed/fmc_scale.py /b/gatk-rs /jar/gatk-package-4.7.0.0-local.jar 5' \
             | tee /tmp/fmc.md
           cat /tmp/fmc.md >> "$GITHUB_STEP_SUMMARY"

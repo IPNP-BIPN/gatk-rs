@@ -433,3 +433,22 @@ fn reads_side_by_side_give_each_reads_own_bits() {
         Kernel::best()
     );
 }
+
+/// `MathUtils.fastRound` is `(d > 0.0) ? (int) (d + 0.5d) : (int) (d - 0.5d)`: away from zero on
+/// both sides. PairHMM only hands it non-negative differences, so the negative branch went untested
+/// (cargo-mutants, docs/mutants.md), but the flow likelihood engine and
+/// HaplotypeBasedVariantRecaller round values that can be negative through it.
+#[test]
+fn fast_round_rounds_negatives_away_from_zero() {
+    use gatk_engine::pair_hmm::fast_round;
+    for (value, expected) in [
+        (-2.5, -3),
+        (-2.4, -2),
+        (-0.5, -1),
+        (-0.4, 0),
+        (0.0, 0),
+        (2.5, 3),
+    ] {
+        assert_eq!(fast_round(value), expected, "fastRound({value})");
+    }
+}
