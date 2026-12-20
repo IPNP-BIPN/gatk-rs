@@ -111,27 +111,40 @@ fn block(conv: &ConvWeights) -> usize {
     }
 }
 
+/// The convolution as the device kernel is told it.
+fn kernel_shape(input: Shape, conv: &ConvWeights) -> gatk_engine::gpu::ConvShape {
+    // The kernel strides the image and the weights by the same channel count.
+    assert_eq!(input.channels, conv.inputs);
+    gatk_engine::gpu::ConvShape {
+        batch: input.batch,
+        inputs: input.channels,
+        height: input.height,
+        width: input.width,
+        outputs: conv.outputs,
+        kernel_height: conv.height,
+        kernel_width: conv.width,
+        block: block(conv),
+        bias_last: conv.bias_last,
+        padded: !conv.inputs.is_multiple_of(block(conv)),
+    }
+}
+
 /// [`conv2d_on_host`]'s sums in `crates/gatk-engine/src/gpu/kernels.metal`, or `None` when the
 /// device path is not taken.
 pub fn conv2d_on_device(src: &[f32], input: Shape, conv: &ConvWeights) -> Option<Vec<f32>> {
-    // The kernel strides the image and the weights by the same channel count.
-    assert_eq!(input.channels, conv.inputs);
-    gatk_engine::gpu::conv2d_fused(
+    gatk_engine::gpu::conv2d_fused(src, conv.weight, conv.bias, &kernel_shape(input, conv))
+}
+
+/// [`conv2d_on_device`]'s kernel as `crates/gatk-gpu-kernels` writes it, run on the host: the
+/// source of the CUDA device's PTX, for the test that holds it to [`conv2d_on_host`] with no
+/// device. The tool never calls this.
+#[doc(hidden)]
+pub fn conv2d_on_host_kernels(src: &[f32], input: Shape, conv: &ConvWeights) -> Vec<f32> {
+    gatk_engine::gpu::kernels_on_host::conv2d_fused(
         src,
         conv.weight,
         conv.bias,
-        &gatk_engine::gpu::ConvShape {
-            batch: input.batch,
-            inputs: input.channels,
-            height: input.height,
-            width: input.width,
-            outputs: conv.outputs,
-            kernel_height: conv.height,
-            kernel_width: conv.width,
-            block: block(conv),
-            bias_last: conv.bias_last,
-            padded: !conv.inputs.is_multiple_of(block(conv)),
-        },
+        &kernel_shape(input, conv),
     )
 }
 

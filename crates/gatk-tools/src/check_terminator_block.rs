@@ -1,7 +1,7 @@
 //! `CheckTerminatorBlock`, ported from `picard.sam.CheckTerminatorBlock` (Picard 3.4.0).
 //!
 //! Four lines over `BlockCompressedInputStream.checkTermination`, which
-//! [`htsjdk_bgzf::termination::check_termination`] already carries. What is here is the tool's own
+//! [`gatk_engine::bgzf::check_termination`] already carries. What is here is the tool's own
 //! decision: which of the three answers is a failure.
 //!
 //! ```java
@@ -23,7 +23,7 @@
 //! `corrupt-payload` row of the golden is what says so, and a port that verified the CRC would
 //! disagree with the reference on a real file.
 
-use htsjdk_bgzf::termination::{check_termination, FileTermination};
+use gatk_engine::bgzf::{check_termination, FileTermination};
 
 /// The tool's return code for a defective file.
 pub const DEFECTIVE_RETURN_CODE: i32 = 100;

@@ -33,8 +33,10 @@ use gatk_engine::kernel_segmenter::{find_changepoints_of, ChangepointSortOrder};
 
 use crate::main_entry::{Failure, Thrown};
 use crate::model_segments_models::{
-    illegal, ChainLengths, Het, ModeledSegment, MultidimensionalModeller, ParameterDeciles, Span,
+    illegal, ChainLengths, Het, ModeledSegment, MultidimensionalModeller, ParameterDeciles,
+    SiteIndex, Span, SpanIndex,
 };
+use std::collections::HashSet;
 
 /// Everything `ModelSegments` reads from its command line.
 #[derive(Debug, Clone)]
@@ -272,6 +274,11 @@ fn read_table(path: &str) -> Result<Table, Thrown> {
             absolute_path(path)
         ))
     })?;
+    table_from_text(path, &text)
+}
+
+/// [`read_table`] of `path`'s table already read, such as an HDF5 counts file handed back as its TSV.
+fn table_from_text(path: &str, text: &str) -> Result<Table, Thrown> {
     let header = htsjdk_bam::reader::parse_header_text(
         &text
             .lines()
@@ -595,7 +602,18 @@ pub fn read_interval_collection(path: &str) -> Result<Vec<SequenceRecord>, Throw
 
 /// `new SimpleIntervalCollection(file)`: its dictionary and its intervals.
 pub fn read_interval_spans(path: &str) -> Result<(Vec<SequenceRecord>, Vec<Span>), Thrown> {
-    let table = read_table(path)?;
+    interval_spans(read_table(path)?)
+}
+
+/// [`read_interval_spans`] of `path`'s table already read as `text`.
+pub fn read_interval_spans_text(
+    path: &str,
+    text: &str,
+) -> Result<(Vec<SequenceRecord>, Vec<Span>), Thrown> {
+    interval_spans(table_from_text(path, text)?)
+}
+
+fn interval_spans(table: Table) -> Result<(Vec<SequenceRecord>, Vec<Span>), Thrown> {
     let [contig, start, end] = table.mandatory(["CONTIG", "START", "END"])?;
     let spans = table.decode(|row| {
         let (first, last) = (row.int(start)?, row.int(end)?);
@@ -609,7 +627,20 @@ pub fn read_interval_spans(path: &str) -> Result<(Vec<SequenceRecord>, Vec<Span>
 /// column names, and each row's values for the caller to decode.
 #[allow(clippy::type_complexity)]
 pub fn read_sample_rows(path: &str) -> Result<(String, Vec<String>, Vec<Vec<String>>), Thrown> {
-    let table = read_table(path)?;
+    sample_rows(read_table(path)?)
+}
+
+/// [`read_sample_rows`] of `path`'s table already read as `text`.
+#[allow(clippy::type_complexity)]
+pub fn read_sample_rows_text(
+    path: &str,
+    text: &str,
+) -> Result<(String, Vec<String>, Vec<Vec<String>>), Thrown> {
+    sample_rows(table_from_text(path, text)?)
+}
+
+#[allow(clippy::type_complexity)]
+fn sample_rows(table: Table) -> Result<(String, Vec<String>, Vec<Vec<String>>), Thrown> {
     let sample = table.metadata()?.sample;
     let rows = table.decode(|row| Ok(row.values.to_vec()))?;
     Ok((sample, table.columns.clone(), rows))
@@ -625,10 +656,13 @@ fn interval_list_int(text: &str) -> Result<i32, Thrown> {
 
 /// `IntervalList.fromFile`: the header's dictionary and the intervals under it.
 fn read_interval_list(path: &str) -> Result<(Vec<SequenceRecord>, Vec<Span>), Thrown> {
+    // `IOUtil.openFileForBufferedReading` opens the file unchecked, so a missing one is htsjdk's
+    // exception, not a user error.
     let text = std::fs::read_to_string(path).map_err(|_| {
-        Thrown::user(format!(
-            "Couldn't read file {path}. Error was: The input file does not exist."
-        ))
+        Thrown::non_user(
+            "htsjdk.samtools.SAMException",
+            format!("Error opening file: {path}"),
+        )
     })?;
     let header = htsjdk_bam::reader::parse_header_text(
         &text
@@ -778,17 +812,19 @@ fn copy_ratio_segments_text(
 ) -> Result<String, Thrown> {
     let mut text = header(&metadata.sample, Some(&metadata.dictionary));
     text.push_str("CONTIG\tSTART\tEND\tNUM_POINTS_COPY_RATIO\tMEAN_LOG2_COPY_RATIO\n");
-    for segment in segments {
-        let inside: Vec<(usize, i32)> = copy_ratios
+    let midpoints = SiteIndex::new(
+        copy_ratios
             .iter()
-            .enumerate()
-            .filter(|(_, (span, _))| {
-                let midpoint = (span.start + span.end) / 2;
-                span.contig == segment.span.contig
-                    && segment.span.start <= midpoint
-                    && midpoint <= segment.span.end
+            .map(|(span, _)| (span.contig.as_str(), (span.start + span.end) / 2)),
+    );
+    for segment in segments {
+        let inside: Vec<(usize, i32)> = midpoints
+            .within(&segment.span)
+            .into_iter()
+            .map(|index| {
+                let (span, value) = &copy_ratios[index];
+                (index, midpoint_hash_code(span, *value))
             })
-            .map(|(index, (span, value))| (index, midpoint_hash_code(span, *value)))
             .collect();
         let order = gatk_engine::java_hash::hash_map_order(&inside).map_err(|_| Thrown {
             failure: Failure::Other,
@@ -823,13 +859,6 @@ fn is_heterozygous(het: &Het, threshold: f64, base_error_rate: f64) -> bool {
         < threshold
 }
 
-/// `filterByOverlap` against copy-ratio intervals: a site inside any interval.
-fn overlaps_any(het: &Het, intervals: &[Span]) -> bool {
-    intervals
-        .iter()
-        .any(|interval| interval.contains_position(&het.contig, het.position))
-}
-
 /// `genotypeHets`: the case samples' hets, and the normal's when there is one.
 fn genotype_hets(
     options: &Options,
@@ -839,6 +868,9 @@ fn genotype_hets(
 ) -> (Vec<AllelicCounts>, Option<AllelicCounts>) {
     let threshold = options.genotyping_homozygous_log_ratio_threshold;
     let error_rate = options.genotyping_base_error_rate;
+    // `filterByOverlap` against copy-ratio intervals: a site inside any interval.
+    let intervals = SpanIndex::new(copy_ratio_intervals);
+    let overlaps_any = |het: &Het| intervals.contains(&het.contig, het.position);
     let het_normal = normal.map(|normal| {
         let minimum = options.minimum_total_allele_count_normal;
         let mut filtered = if minimum == 0 {
@@ -847,7 +879,7 @@ fn genotype_hets(
             normal.filtered(|het| het.ref_count + het.alt_count >= minimum)
         };
         if !copy_ratio_intervals.is_empty() {
-            filtered = filtered.filtered(|het| overlaps_any(het, copy_ratio_intervals));
+            filtered = filtered.filtered(overlaps_any);
         }
         filtered.filtered(|het| is_heterozygous(het, threshold, error_rate))
     });
@@ -861,24 +893,30 @@ fn genotype_hets(
                 counts.filtered(|het| het.ref_count + het.alt_count >= minimum)
             };
             if !copy_ratio_intervals.is_empty() {
-                filtered = filtered.filtered(|het| overlaps_any(het, copy_ratio_intervals));
+                filtered = filtered.filtered(overlaps_any);
             }
             match &het_normal {
                 Some(normal_hets) => {
-                    let sites = normal_hets.sites();
-                    filtered.filtered(|het| {
-                        !sites.is_empty() && sites.contains(&(het.contig.clone(), het.position))
-                    })
+                    let sites: HashSet<(&str, i32)> = normal_hets
+                        .records
+                        .iter()
+                        .map(|(het, _, _)| (het.contig.as_str(), het.position))
+                        .collect();
+                    filtered.filtered(|het| sites.contains(&(het.contig.as_str(), het.position)))
                 }
                 None => filtered.filtered(|het| is_heterozygous(het, threshold, error_rate)),
             }
         })
         .collect();
     if hets.len() > 1 {
-        let first = hets[0].sites();
-        let common: Vec<(String, i32)> = first
+        let per_sample: Vec<HashSet<(String, i32)>> = hets
+            .iter()
+            .map(|counts| counts.sites().into_iter().collect())
+            .collect();
+        let common: HashSet<(String, i32)> = hets[0]
+            .sites()
             .into_iter()
-            .filter(|site| hets.iter().all(|counts| counts.sites().contains(site)))
+            .filter(|site| per_sample.iter().all(|sites| sites.contains(site)))
             .collect();
         hets = hets
             .iter()
@@ -966,15 +1004,14 @@ fn find_segmentation(
         )
     } else {
         // The first het inside each copy-ratio interval, or a balanced count where there is none.
+        let sites = SiteIndex::new(
+            hets[0]
+                .iter()
+                .map(|het| (het.contig.as_str(), het.position)),
+        );
         let site_of: Vec<Option<usize>> = copy_ratios[0]
             .iter()
-            .map(|(span, _)| {
-                hets[0].iter().position(|het| {
-                    het.contig == span.contig
-                        && span.start <= het.position
-                        && het.position <= span.end
-                })
-            })
+            .map(|(span, _)| sites.first_within(span))
             .collect();
         (
             SegmenterMode::Both,

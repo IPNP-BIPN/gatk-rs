@@ -322,14 +322,12 @@ impl ContaminationModel {
         let contamination_estimate = contamination_opposite_depth as f64 / total_depth_weighted;
 
         let coefficient_one = double_stream_sum(
-            &homs
-                .iter()
+            homs.iter()
                 .map(|site| opposite_frequency(site) * f64::from(site.total_count))
                 .collect::<Vec<f64>>(),
         );
         let coefficient_two = double_stream_sum(
-            &homs
-                .iter()
+            homs.iter()
                 .map(|site| {
                     let frequency = opposite_frequency(site);
                     frequency * (1.0 - frequency) * square(f64::from(site.total_count))
@@ -591,13 +589,12 @@ fn segment_log_likelihood(
     let terms: Vec<f64> = segment
         .iter()
         .map(|site| {
-            plain_sum(&genotype_likelihoods(
+            jmath::math::log(plain_sum(&genotype_likelihoods(
                 site,
                 contamination,
                 error_rate,
                 minor_allele_fraction,
-            ))
-            .ln()
+            )))
         })
         .collect();
     double_stream_sum(&terms)

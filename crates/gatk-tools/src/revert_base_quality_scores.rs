@@ -163,7 +163,7 @@ pub fn revert_base_quality_scores(
         source,
         options,
         filter,
-        htsjdk_bgzf::DEFAULT_COMPRESSION_LEVEL,
+        gatk_engine::bgzf::HTSJDK_COMPRESSION_LEVEL,
         htsjdk_bgzf::Deflater::Jdk,
     )
 }
@@ -194,6 +194,49 @@ pub fn revert_base_quality_scores_with(
         level,
         deflater,
     )?))
+}
+
+/// [`revert_base_quality_scores_with`] written to `path` as the reads come, which holds neither the
+/// reads nor the BAM. The first refusal, the traversal's or a read's, leaves `path` as it was, as
+/// writing only once every read had been reverted did.
+pub fn revert_base_quality_scores_to(
+    path: &std::path::Path,
+    source: &ReadsDataSource,
+    options: &Options,
+    filter: &dyn Fn(&BamRecord) -> bool,
+    level: u32,
+    deflater: htsjdk_bgzf::Deflater,
+    md5: bool,
+) -> Result<crate::sam_output::Written, crate::sam_output::RewriteError<RevertError>> {
+    use crate::sam_output::RewriteError;
+    let records = crate::read_walker::traverse_iter(source, &options.intervals, false, filter)
+        .map_err(RewriteError::Traversal)?;
+    let mut refusal = None;
+    let reverted = records.map(|record| {
+        let mut read = record?;
+        if let Err(error) = revert(&mut read) {
+            refusal = Some(error);
+            // Only stops the writer; the refusal itself is the one kept above.
+            return Err(ReadsError::Malformed(String::new()));
+        }
+        Ok(read)
+    });
+    let header = header_for_sam_writer(source.header(), TOOL_NAME, options);
+    let written = crate::sam_output::write_bam_file(
+        path,
+        &header,
+        reverted,
+        options.create_output_bam_index,
+        level,
+        deflater,
+        md5,
+    );
+    match (written, refusal) {
+        (Err(_), Some(error)) => Err(RewriteError::Refusal(error)),
+        (Err(error), None) => Err(RewriteError::Traversal(error)),
+        (Ok(Err(error)), _) => Err(RewriteError::Io(error)),
+        (Ok(Ok(written)), _) => Ok(written),
+    }
 }
 
 #[cfg(test)]

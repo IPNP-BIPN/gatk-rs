@@ -251,3 +251,39 @@ fn a_single_term_returns_its_input_untouched() {
         f64::NEG_INFINITY
     );
 }
+
+/// `StrictMath.log10` bits from arm64 Java 17, which is also its `Math.log10` there. 11, 40, 43
+/// and 52 are 1 ulp from the correctly rounded value: on the cohort, an edge multiplicity of one
+/// of them tied two k-best haplotypes that aarch64 GATK tells apart.
+const STRICT_LOG10: [(f64, u64); 9] = [
+    (11.0, 0x3FF0_A98B_6050_C56E),
+    (40.0, 0x3FF9_A209_A84F_BD00),
+    (43.0, 0x3FFA_22AF_D1BC_30F6),
+    (52.0, 0x3FFB_74BF_EC0B_CF4E),
+    (1000.0, 0x4008_0000_0000_0000),
+    (0.3, 0xBFE0_BB6C_34D8_1502),
+    (1e-310, 0xC073_6000_0000_0000),
+    (4.9e-324, 0xC074_34E6_420F_4374),
+    (7.5e300, 0x4072_CE00_403D_4438),
+];
+
+#[test]
+fn strict_log10_is_fdlibm_bit_for_bit() {
+    use gatk_engine::natural_log_utils::strict_math_log10;
+    for (x, bits) in STRICT_LOG10 {
+        assert_eq!(strict_math_log10(x).to_bits(), bits, "log10({x})");
+    }
+    assert_eq!(strict_math_log10(0.0), f64::NEG_INFINITY);
+    assert!(strict_math_log10(-1.0).is_nan());
+    assert_eq!(strict_math_log10(f64::INFINITY), f64::INFINITY);
+}
+
+#[test]
+fn strict_log10_is_not_the_correctly_rounded_log10() {
+    // fdlibm is 1 ulp from the correctly rounded value at 11: the reason the k-best scores name it.
+    use gatk_engine::natural_log_utils::strict_math_log10;
+    assert_ne!(
+        strict_math_log10(11.0).to_bits(),
+        jmath::math::log10(11.0).to_bits()
+    );
+}

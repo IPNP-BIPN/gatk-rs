@@ -327,6 +327,19 @@ pub struct Record {
 /// whole-cohort run from gaining annotations. The two early exits are both the reference's: the
 /// first is `noSamplesSpecified && !removeUnusedAlternates`, before anything is decoded, and the
 /// second is the subset having as many samples and as many alleles as the original.
+/// [`subset_record`] of a record the caller is done with, which the first early exit hands back
+/// rather than copies.
+pub fn into_subset(
+    record: Record,
+    selection: &SampleSelection,
+    arguments: &SubsetArguments,
+) -> Result<Record, GenotypeIndexError> {
+    if selection.no_samples_specified && !arguments.remove_unused_alternates {
+        return Ok(record);
+    }
+    subset_record(&record, selection, arguments)
+}
+
 pub fn subset_record(
     record: &Record,
     selection: &SampleSelection,
@@ -1147,10 +1160,7 @@ pub fn keeps_after_subset(
         }
     }
 
-    if !arguments.apply_jexl_filters_first && !passes_jexl_filters(filter_record, arguments)? {
-        return Ok(false);
-    }
-    Ok(true)
+    Ok(arguments.apply_jexl_filters_first || passes_jexl_filters(filter_record, arguments)?)
 }
 
 /// `passesJexlFilters`: the expressions are OR-ed, and `--invert-select` inverts EACH of them
@@ -1278,6 +1288,19 @@ pub fn set_filtered_genotypes_to_no_call(record: &mut Record) {
     }
     if replaced {
         calculate_chromosome_counts(&mut record.variant);
+        // `removeStaleValues` is true here: a record no genotype of which is called any more loses
+        // its counts rather than carrying AN=0.
+        let uncalled = record
+            .variant
+            .attributes
+            .iter()
+            .any(|(key, value)| key == "AN" && value == "0");
+        if uncalled {
+            record
+                .variant
+                .attributes
+                .retain(|(key, _)| key != "AN" && key != "AC" && key != "AF");
+        }
     }
 }
 

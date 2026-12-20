@@ -14,9 +14,10 @@
 //! # The BED track is zero-based and the interval is one-based
 //!
 //! `CoordMath.getOverlap(feature.getStart(), feature.getEnd() - 1, interval.getStart(),
-//! interval.getEnd())`: the feature's end is decremented and its start is not, and the interval's
-//! coordinates go in untouched. A BED line covering `0-12` over the interval `1-12` therefore
-//! overlaps by ELEVEN, and the annotation is eleven twelfths rather than one.
+//! interval.getEnd())`, commented "zero-based". But `BEDCodec` has already made the feature
+//! one-based and closed, so `getStart()` is the BED start plus one and `getEnd() - 1` drops the
+//! feature's last base. A BED line covering `0-12` over the interval `1-12` therefore overlaps by
+//! ELEVEN, and one covering `5-10` (bases 6 to 10) by FOUR.
 //!
 //! # A missing score is one
 //!
@@ -91,11 +92,10 @@ pub fn length_weighted_annotation(
         } else {
             feature.score
         };
-        // The feature's end is decremented and the interval's is not: the BED half-open end becomes
-        // an inclusive one, and the interval was inclusive already.
+        // `getStart()` is one-based, and `getEnd() - 1` then drops the feature's last base.
         sum += score
             * f64::from(overlap(
-                feature.start,
+                feature.start + 1,
                 feature.end - 1,
                 interval_start,
                 interval_end,

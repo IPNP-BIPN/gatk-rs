@@ -7,10 +7,12 @@
 //! to run a script this port does not carry, and the port says so in its own words rather than
 //! writing anything that could pass for the answer.
 //!
-//! R stays R. A device-level raster of `png(type="cairo")` is the only thing the plots produce, so
-//! the Java side's arguments, file names and exit status are kept and the scripts behind them are
-//! rewritten on ggplot2, under `src/r/`, embedded here and run the way `RScriptExecutor` runs its
-//! own. `tools/readfilter-conformance/RPlotsDump.java` measures them against the reference's.
+//! R stays R, and is optional. A device-level raster of `png(type="cairo")` is the only thing the
+//! plots produce, so the Java side's arguments, file names and exit status are kept and the
+//! scripts behind them are rewritten on ggplot2 and cowplot, and nothing else, under `src/r/`,
+//! embedded here and run the way `RScriptExecutor` runs its own. Without R or a package, a plot
+//! that is the tool's output is refused and any other is skipped with a warning (docs/plots.md).
+//! `tools/readfilter-conformance/RPlotsDump.java` measures them against the reference's.
 //!
 //! * **the plots** check their arguments, read and cross-check every input, and only then does
 //!   `RScriptExecutor.exec` look for its executable;
@@ -31,8 +33,11 @@
 //! reference's answer on such a machine. What the script does not get is the temporary name of
 //! its own file, so the pickle holds zeros where the reference's holds a random number.
 //!
-//! `PostprocessGermlineCNVCalls`' script is ported too, against the frozen reference of
-//! `docs/gcnv-postprocess.md` (`runners_postprocess_gcnv.rs`), behind the same `gcnvkernel` import.
+//! The gCNV tools hand gcnvkernel GATK's own five scripts (`src/python/`, verbatim), as the
+//! reference does: `runners_gcnv.rs` is `DetermineGermlineContigPloidy`'s and `GermlineCNVCaller`'s
+//! Java, `runners_postprocess_gcnv.rs` `PostprocessGermlineCNVCalls`'. The native ports of the
+//! ploidy model and of the segmenter (`gatk_tools::gcnv_ploidy`, `gcnv_segments`) stay a library,
+//! checked against the frozen reference (docs/python-tools.md).
 use super::extract_variant_annotations_runner::{
     labelled_walker_start, matrix, metadata, reduced, validate_output_files, LabelledStart,
 };
@@ -89,15 +94,6 @@ fn executable_missing(executable: &str) -> Thrown {
 /// `PythonScriptExecutor.checkPythonEnvironmentForPackage`, whose constructor is what fails.
 fn import_stop(package: &str) -> Thrown {
     stop_at("python", &format!("A Python environment with {package}"))
-}
-
-/// The import the gCNV tools start with, and why the port does not go on where it succeeds.
-fn gcnv_stop() -> Thrown {
-    stop_at(
-        "python",
-        "gcnvkernel, whose numbers come from C that pytensor rewrites and compiles for the host's \
-         CPU (docs/python-tools.md),",
-    )
 }
 
 /// A refusal in the port's words, where the reference's script would go on or fail in its own.
@@ -176,8 +172,14 @@ fn non_empty(text: &str) -> Result<(), Thrown> {
 /// `ReferenceUtils.loadFastaDictionary(File)`.
 fn load_fasta_dictionary(path: &str) -> Result<Vec<SequenceRecord>, Thrown> {
     let absolute = java_absolute_path(path);
-    let text = std::fs::read_to_string(path)
-        .map_err(|_| Thrown::non_user("java.lang.RuntimeException", absolute.clone()))?;
+    // `GATKPath.getInputStream`, which names the path as given and as a URI. shortcut: the URI is
+    // not percent-encoded, which a path with a space or a `%` would need.
+    let text = std::fs::read_to_string(path).map_err(|_| {
+        Thrown::non_user(
+            "java.lang.RuntimeException",
+            format!("Could not create open input stream for {absolute} (as URI file://{absolute})"),
+        )
+    })?;
     let header = htsjdk_bam::reader::parse_header_text(&text);
     if header.sequences.is_empty() {
         return Err(Thrown {
@@ -240,8 +242,9 @@ fn require(parser: &Parser, name: &str) -> String {
     argument(parser, name).expect("a required argument")
 }
 
-/// The bootstrap every script starts from: it installs what is missing and names what it cannot.
-const R_BOOTSTRAP: RScript = RScript {
+/// The bootstrap every script starts from: it names a missing package and ends with
+/// [`MISSING_R_PACKAGES`], and reads the `--name=value` arguments.
+pub(super) const R_BOOTSTRAP: RScript = RScript {
     name: "RPlotBootstrap.R",
     text: include_str!("r/RPlotBootstrap.R"),
 };
@@ -262,11 +265,84 @@ const PLOT_ALLELE_FREQUENCY_QC: RScript = RScript {
     text: include_str!("r/plotAlleleFrequencyQC.R"),
 };
 
+/// The status `RPlotBootstrap.R` ends with when ggplot2 or cowplot is missing.
+const MISSING_R_PACKAGES: i32 = 64;
+
+/// What R needs to draw the plots, said wherever it cannot.
+const R_INSTALL_HINT: &str = "R is optional: the plots need Rscript with the ggplot2 and cowplot \
+     packages, which a plot installs into R_LIBS_USER unless GATK_RS_NO_R_INSTALL is set \
+     (Rscript -e 'install.packages(c(\"ggplot2\", \"cowplot\"))').";
+
+/// Whether a plot is all a run writes, and so whether a run that cannot draw it fails.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PlotRole {
+    /// The plot is the tool's output: no R, no result, and the run fails.
+    Output,
+    /// The plot is beside outputs already written: without R it is skipped with a warning.
+    Extra,
+}
+
+/// What GATK's metrics chart scripts share: the metrics file's histogram, the title, the spikes.
+const METRICS_CHART_LIBRARY: RScript = RScript {
+    name: "MetricsChartLibrary.R",
+    text: include_str!("r/MetricsChartLibrary.R"),
+};
+/// `MeanQualityByCycleSpark`'s chart.
+pub(super) const MEAN_QUALITY_BY_CYCLE: RScript = RScript {
+    name: "meanQualityByCycle.R",
+    text: include_str!("r/meanQualityByCycle.R"),
+};
+/// `QualityScoreDistributionSpark`'s chart.
+pub(super) const QUALITY_SCORE_DISTRIBUTION: RScript = RScript {
+    name: "qualityScoreDistribution.R",
+    text: include_str!("r/qualityScoreDistribution.R"),
+};
+/// `InsertSizeMetricsCollector`'s histograms, a page per level.
+pub(super) const INSERT_SIZE_HISTOGRAM: RScript = RScript {
+    name: "insertSizeHistogram.R",
+    text: include_str!("r/insertSizeHistogram.R"),
+};
+/// `RecalUtils.generatePlots`' five pages.
+const BQSR: RScript = RScript {
+    name: "BQSR.R",
+    text: include_str!("r/BQSR.R"),
+};
+
+/// A metrics tool's chart, from the metrics file it has just written: the script's arguments are
+/// the reference's, the metrics file first and the chart second. The metrics are the tool's
+/// output, so without R the chart is skipped.
+pub(super) fn draw_metrics_chart(script: RScript, args: &[String]) -> Result<(), Thrown> {
+    run_r_scripts(
+        &[R_BOOTSTRAP, METRICS_CHART_LIBRARY, script],
+        args,
+        PlotRole::Extra,
+    )
+}
+
+/// `RecalUtils.generatePlots`: the csv, the first report as the example its arguments come from,
+/// and the PDF.
+pub(super) fn draw_recalibration_plots(
+    csv: &str,
+    report: &str,
+    pdf: &str,
+    role: PlotRole,
+) -> Result<(), Thrown> {
+    run_r_scripts(
+        &[R_BOOTSTRAP, BQSR],
+        &[
+            java_absolute_path(csv),
+            java_absolute_path(report),
+            java_absolute_path(pdf),
+        ],
+        role,
+    )
+}
+
 /// What `ProcessSettings.setBufferSize` keeps of each stream of a script.
 const SCRIPT_OUTPUT_BUFFER: usize = 8192;
 
 /// A script the binary carries.
-struct RScript {
+pub(super) struct RScript {
     name: &'static str,
     text: &'static str,
 }
@@ -289,13 +365,18 @@ fn canonical_path(path: &str) -> String {
 }
 
 /// The directory `RScriptExecutor.exec` writes a script's resources into, gone when it drops.
-struct ScriptDirectory(std::path::PathBuf);
+pub(super) struct ScriptDirectory(pub(super) std::path::PathBuf);
 
 impl ScriptDirectory {
     fn new() -> Result<Self, Thrown> {
+        Self::under(&std::env::temp_dir().display().to_string(), "gatk-rs-r.")
+    }
+
+    /// `IOUtils.createTempDir(prefix)`, in `tmp_dir`.
+    pub(super) fn under(tmp_dir: &str, prefix: &str) -> Result<Self, Thrown> {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let directory = std::env::temp_dir().join(format!(
-            "gatk-rs-r.{}.{}",
+        let directory = std::path::Path::new(tmp_dir).join(format!(
+            "{prefix}{}.{}",
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
@@ -317,16 +398,22 @@ fn captured(bytes: &[u8]) -> String {
 }
 
 /// `RScriptExecutor.exec`: the scripts into temporary files, one `source` each in an `-e`, and the
-/// arguments after it. The executable is looked for here and not when the tool starts, and a
-/// script that ends with a status other than nought is the executor's exception and nothing else:
-/// the status is the only thing the Java side reads, and its output only goes into the message.
-fn run_r_scripts(scripts: &[RScript], args: &[String]) -> Result<(), Thrown> {
+/// arguments after it. The executable is looked for here and not when the tool starts. R is
+/// optional: without `Rscript`, or with a package missing, an [`PlotRole::Extra`] plot is skipped
+/// with a warning and an [`PlotRole::Output`] one is the reference's refusal with the install line
+/// after it. Any other status than nought is the executor's exception: the status is the only
+/// thing the Java side reads, and the script's output only goes into the message.
+pub(super) fn run_r_scripts(
+    scripts: &[RScript],
+    args: &[String],
+    role: PlotRole,
+) -> Result<(), Thrown> {
     if !on_the_path("Rscript") {
-        return Err(Thrown::user(
+        return cannot_draw(
             "Unable to execute Rscript command: Please add the Rscript directory to your \
-             environment ${PATH}"
-                .to_string(),
-        ));
+             environment ${PATH}",
+            role,
+        );
     }
     let directory = ScriptDirectory::new()?;
     let mut expression = format!("tempLibDir = '{}';", directory.0.display());
@@ -348,11 +435,28 @@ fn run_r_scripts(scripts: &[RScript], args: &[String]) -> Result<(), Thrown> {
                 format!("Unable to run Rscript -e {expression}: {error}"),
             )
         })?;
+    if output.status.code() == Some(MISSING_R_PACKAGES) {
+        return cannot_draw(captured(&output.stderr).trim(), role);
+    }
     script_failure(
         R_SCRIPT_EXCEPTION,
         &format!("Rscript -e {expression} {}", args.join(" ")),
         &output,
     )
+}
+
+/// A plot R cannot draw here: the run's refusal, or a warning and nothing else.
+fn cannot_draw(reason: &str, role: PlotRole) -> Result<(), Thrown> {
+    match role {
+        PlotRole::Output => Err(Thrown::user(format!("{reason}\n{R_INSTALL_HINT}"))),
+        PlotRole::Extra => {
+            eprintln!(
+                "WARN  RScriptExecutor - {reason}\nThe plot is skipped; every other output is \
+                 written. {R_INSTALL_HINT}"
+            );
+            Ok(())
+        }
+    }
 }
 
 /// `ScriptExecutor.getExceptionMessageFromScriptError`, as the executor's exception, where the
@@ -389,6 +493,12 @@ fn script_failure(
 /// `PythonScriptExecutor(true).executeScriptAndGetOutput(script, null, args)`, and the caller's
 /// refusal of a status other than nought. The script's output only goes into that message.
 fn run_python_script(script: &str, args: &[String]) -> Result<(), Thrown> {
+    let (output, command_line) = python_output(script, args)?;
+    script_failure(PYTHON_SCRIPT_EXCEPTION, &command_line, &output)
+}
+
+/// `executeScriptAndGetOutput`: the process's output and the command line it ran.
+fn python_output(script: &str, args: &[String]) -> Result<(std::process::Output, String), Thrown> {
     if !on_the_path("python") {
         return Err(executable_missing("python"));
     }
@@ -409,7 +519,21 @@ fn run_python_script(script: &str, args: &[String]) -> Result<(), Thrown> {
         .chain(args.iter().cloned())
         .collect::<Vec<_>>()
         .join(" ");
-    script_failure(PYTHON_SCRIPT_EXCEPTION, &command_line, &output)
+    Ok((output, command_line))
+}
+
+/// One of GATK's own scripts, carried verbatim.
+struct PythonResource {
+    name: &'static str,
+    text: &'static str,
+}
+
+/// `IOUtils.writeTempResource`: `<name>.<n>.py` in `java.io.tmpdir`, gone when it drops.
+fn python_resource(tmp_dir: &str, script: &PythonResource) -> Result<TempFile, Thrown> {
+    let base = script.name.trim_end_matches(".py");
+    let temp = TempFile::new(tmp_dir, &format!("{base}."), ".py")?;
+    write_file(&temp.0, script.text.as_bytes())?;
+    Ok(temp)
 }
 
 /// `IOUtils.createTempFile`: `File.createTempFile` in `java.io.tmpdir`, so the file exists, empty,
@@ -494,6 +618,7 @@ pub(super) fn plot_allele_frequency_qc(
     run_r_scripts(
         &[R_BOOTSTRAP, PLOT_ALLELE_FREQUENCY_QC],
         &[report_path, java_absolute_path(metrics), sample.to_string()],
+        PlotRole::Extra,
     )
 }
 
@@ -566,6 +691,7 @@ pub fn plot_denoised_copy_ratios(parser: &Parser) -> Outcome {
     run_r_scripts(
         &[R_BOOTSTRAP, CNV_PLOTTING_LIBRARY, PLOT_DENOISED_COPY_RATIOS],
         &args,
+        PlotRole::Output,
     )?;
     Ok(None)
 }
@@ -731,22 +857,24 @@ pub fn plot_modeled_segments(parser: &Parser) -> Outcome {
     run_r_scripts(
         &[R_BOOTSTRAP, CNV_PLOTTING_LIBRARY, PLOT_MODELED_SEGMENTS],
         &args,
+        PlotRole::Output,
     )?;
     Ok(None)
 }
 
-/// `DetermineGermlineContigPloidy`: `onStartup`'s import, then `doWork` (cohort mode).
+/// `DetermineGermlineContigPloidy`: `onStartup`'s import, then `doWork`.
 pub fn determine_germline_contig_ploidy(parser: &Parser) -> Outcome {
     check_python_packages(&["gcnvkernel"])?;
-    ploidy::run(parser)
+    gcnv::ploidy(parser)
 }
 
-#[path = "runners_ploidy_gcnv.rs"]
-mod ploidy;
+#[path = "runners_gcnv.rs"]
+mod gcnv;
 
-/// `GermlineCNVCaller.onStartup`.
-pub fn germline_cnv_caller(_parser: &Parser) -> Outcome {
-    Err(gcnv_stop())
+/// `GermlineCNVCaller`: `onStartup`'s import, then `doWork`.
+pub fn germline_cnv_caller(parser: &Parser) -> Outcome {
+    check_python_packages(&["gcnvkernel"])?;
+    gcnv::caller(parser)
 }
 
 /// `NVScoreVariants.onStartup`.
@@ -1336,7 +1464,15 @@ fn isolation_forest_scores(
         ))
     })?;
     let kept: Vec<Vec<f64>> = subset(names, rows, is_type)?.into_iter().cloned().collect();
-    isolation_forest::score_samples(&scorer, names, &kept).map_err(port_limit)
+    // The script raises these, and `executeScriptAndGetOutput` refuses its status 1. shortcut: the
+    // message carries the error but not the script's command line or traceback, which a refusal's
+    // first line, all the comparison reads, does not show; upgrade if a caller parses it.
+    isolation_forest::score_samples(&scorer, names, &kept).map_err(|error| {
+        Thrown::non_user(
+            PYTHON_SCRIPT_EXCEPTION,
+            format!("\npython exited with 1\nStdout: \nStderr: {error}"),
+        )
+    })
 }
 
 /// `String.format(doubleFormat, x)`, for the formats whose rules the port carries.
@@ -1476,11 +1612,21 @@ pub fn score_variant_annotations(parser: &Parser) -> Outcome {
         ..
     } = variant_walker_startup(parser, "ScoreVariantAnnotations")?;
     let prefix = require(parser, "output");
-    let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
+    let mut file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
         failure: Failure::User,
         exception: "htsjdk.tribble.TribbleException",
         message: Some(failure.error.message()),
     })?;
+    // The records are not held while the resources load: each pass reads them again from the
+    // text, which this read has already refused if it is malformed.
+    let records_read = std::mem::take(&mut file.records).len();
+    let read_records = || -> Result<Vec<htsjdk_vcf::variant::VariantContext>, Thrown> {
+        let records = htsjdk_vcf::reader::read_vcf(&text)
+            .map_err(|failure| Thrown::user(failure.error.message()))?
+            .records;
+        debug_assert_eq!(records.len(), records_read);
+        Ok(records)
+    };
     let LabelledStart {
         annotations_path,
         vcf_path,
@@ -1584,10 +1730,25 @@ pub fn score_variant_annotations(parser: &Parser) -> Outcome {
     validate_output_files(&[&scores_path])?;
 
     // The first pass. The annotations file is written before anything scores it.
-    let traversed = variants_in_traversal(&file.records, intervals.as_deref(), &input)?;
+    let records = read_records()?;
+    let traversed = traversal_indices(&records, intervals.as_deref(), &input)?;
+    let mut uses = vec![0usize; records.len()];
+    for &index in &traversed {
+        uses[index] += 1;
+    }
+    let mut slots: Vec<Option<htsjdk_vcf::variant::VariantContext>> =
+        records.into_iter().map(Some).collect();
     let mut extracted: Vec<Vec<extract::Row>> = Vec::new();
-    for record in &traversed {
-        let reduced_record = reduced(record);
+    for &index in &traversed {
+        // Freed on its last use: the second pass reads the records again.
+        uses[index] -= 1;
+        let record = if uses[index] == 0 {
+            slots[index].take()
+        } else {
+            slots[index].clone()
+        }
+        .expect("a record not yet moved out");
+        let reduced_record = reduced(&record);
         let found = metadata(&reduced_record, &resources, &walker_arguments, true)?;
         if !found.is_empty() {
             extracted.push(
@@ -1598,7 +1759,9 @@ pub fn score_variant_annotations(parser: &Parser) -> Outcome {
             );
         }
     }
-    if !extracted.is_empty() {
+    drop(slots);
+    let any_extracted = !extracted.is_empty();
+    if any_extracted {
         write_file(
             &annotations_path,
             &matrix(
@@ -1610,6 +1773,7 @@ pub fn score_variant_annotations(parser: &Parser) -> Outcome {
             ),
         )?;
     }
+    drop(extracted);
 
     // `readAnnotationsAndWriteScoresToHDF5`, from the file the pass just wrote.
     let tmp_dir = java_tmp_dir(parser);
@@ -1617,7 +1781,7 @@ pub fn score_variant_annotations(parser: &Parser) -> Outcome {
         .then(|| (script.as_deref().unwrap_or_default(), tmp_dir.as_str()));
     let mut scores = Vec::new().into_iter();
     let mut is_snp = Vec::new().into_iter();
-    if !extracted.is_empty() {
+    if any_extracted {
         let names = read_annotation_names(&annotations_path)?;
         let rows = read_annotation_rows(&annotations_path)?;
         let snp = read_label(&annotations_path, extract::SNP_LABEL)?;
@@ -1656,11 +1820,32 @@ pub fn score_variant_annotations(parser: &Parser) -> Outcome {
 
     // The second pass: `writeExtractedVariantToVCF`, and an unextracted record as it was read.
     use htsjdk_vcf::variant::Value;
-    let mut written: Vec<htsjdk_vcf::variant::VariantContext> = Vec::with_capacity(traversed.len());
-    for record in traversed {
-        let reduced_record = reduced(record);
+    // Each record is moved out of the file on its last use rather than cloned, so the input and the
+    // output are not both held whole.
+    let records = read_records()?;
+    let mut uses = vec![0usize; records.len()];
+    for &index in &traversed {
+        uses[index] += 1;
+    }
+    let mut slots: Vec<Option<htsjdk_vcf::variant::VariantContext>> =
+        records.into_iter().map(Some).collect();
+    // `write_vcf`, a record at a time, so a scored record is dropped once it is text. The first
+    // encoding failure is kept and returned after the loop, where `write_vcf` would have met it.
+    let sites_only = flag(parser, "sites-only-vcf-output");
+    apply_sites_only(parser, &mut header, &mut []);
+    let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&header);
+    let mut vcf = header.write();
+    let mut encoded = Ok(());
+    for index in traversed {
+        uses[index] -= 1;
+        let mut out = if uses[index] == 0 {
+            slots[index].take()
+        } else {
+            slots[index].clone()
+        }
+        .expect("a record not yet moved out");
+        let reduced_record = reduced(&out);
         let found = metadata(&reduced_record, &resources, &walker_arguments, true)?;
-        let mut out = record.clone();
         if !found.is_empty() {
             let labels: std::collections::BTreeSet<&String> =
                 found.iter().flat_map(|e| &e.labels).collect();
@@ -1718,11 +1903,15 @@ pub fn score_variant_annotations(parser: &Parser) -> Outcome {
                 }
             }
         }
-        written.push(out);
+        if sites_only {
+            out.genotypes = Vec::new().into();
+        }
+        if encoded.is_ok() {
+            encoded = encoder.encode_into(&out, &mut vcf);
+            vcf.push('\n');
+        }
     }
-    apply_sites_only(parser, &mut header, &mut written);
-    let vcf = htsjdk_vcf::vcf_file::write_vcf(&header, &written)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+    encoded.map_err(|error| Thrown::user(format!("{error:?}")))?;
     write_variant_output(parser, &vcf_path, &vcf)?;
     Ok(None)
 }
