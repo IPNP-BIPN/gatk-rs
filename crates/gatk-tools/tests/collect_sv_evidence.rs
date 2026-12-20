@@ -109,6 +109,7 @@ fn reads(text: &str) -> Vec<Read> {
                     .split(',')
                     .map(|value| value.parse().expect("a base quality"))
                     .collect(),
+                adaptor_boundary: None,
             }
         })
         .collect()
@@ -434,6 +435,7 @@ fn an_unpaired_read_crashes_the_discordant_writer() {
         unmapped: false,
         bases: b"ACGTACGTACGTACGTACGT".to_vec(),
         base_qualities: vec![30; 20],
+        adaptor_boundary: None,
     };
     assert!(crashes_on_an_unpaired_read(&lone));
     // Every read in the main fixture is properly paired, which is why the other runs survive.
