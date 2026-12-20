@@ -9,7 +9,7 @@ use htsjdk_vcf::genotype_parse::{parse_genotypes, GenotypeContext};
 use htsjdk_vcf::genotypes_context::GenotypesContext;
 use htsjdk_vcf::header_parse::VcfVersion;
 use htsjdk_vcf::reader::VcfFile;
-use htsjdk_vcf::record_parse::{decode_line, RecordError};
+use htsjdk_vcf::record_parse::{decode_line_with, InfoTypes, RecordError};
 use htsjdk_vcf::variant::VariantContext;
 use htsjdk_vcf::VcfHeader;
 use std::sync::Arc;
@@ -97,15 +97,22 @@ pub enum Failure {
     Read(std::io::Error),
 }
 
+/// Which record lines [`Records::skipping`] passes over.
+type Skip<'a> = Box<dyn FnMut(&str) -> bool + 'a>;
+
 /// The records after a header `read_vcf` established from `header_lines` lines of text.
 pub struct Records<'a> {
     body: Body<'a>,
     line: String,
     header: &'a VcfHeader,
+    /// The header's INFO types, built once: `decode_line` rebuilds them for every line.
+    info_types: InfoTypes,
     version: VcfVersion,
     line_number: usize,
     samples: Arc<[String]>,
     samples_were_already_sorted: bool,
+    /// A record line this answers `true` for is counted and passed over without being decoded.
+    skip: Option<Skip<'a>>,
 }
 
 impl<'a> Records<'a> {
@@ -116,6 +123,7 @@ impl<'a> Records<'a> {
             body,
             line: String::new(),
             header,
+            info_types: InfoTypes::new(header),
             version: file.codec_version,
             line_number: header_lines,
             samples: Arc::from(header.samples.clone()),
@@ -123,14 +131,33 @@ impl<'a> Records<'a> {
                 htsjdk_vcf::genotype_type::compare_sample_names(&pair[0], &pair[1])
                     != std::cmp::Ordering::Greater
             }),
+            skip: None,
         }
+    }
+
+    /// The same records, less those whose line `skip` answers `true` for, which are counted as
+    /// records (the line numbers of later refusals do not move) and never decoded.
+    pub fn skipping(mut self, skip: impl FnMut(&str) -> bool + 'a) -> Self {
+        self.skip = Some(Box::new(skip));
+        self
     }
 }
 
-impl Iterator for Records<'_> {
-    type Item = Result<VariantContext, Failure>;
+/// A record, or what [`Records::next_with`]'s `take` made of a record line instead of decoding it.
+// Boxing the record would allocate once per record for the variant that is nearly always it.
+#[allow(clippy::large_enum_variant)]
+pub enum Taken<T> {
+    Line(T),
+    Record(VariantContext),
+}
 
-    fn next(&mut self) -> Option<Self::Item> {
+impl Records<'_> {
+    /// The next record, unless `take` makes something of its line first (after `skip` has passed
+    /// it), in which case the line is counted as a record and never decoded.
+    pub fn next_with<T>(
+        &mut self,
+        take: &mut dyn FnMut(&str) -> Option<T>,
+    ) -> Option<Result<Taken<T>, Failure>> {
         loop {
             match &mut self.body {
                 Body::Text(lines) => {
@@ -144,8 +171,26 @@ impl Iterator for Records<'_> {
                     Err(error) => return Some(Err(Failure::Read(error))),
                 },
             }
+            if !self.line.starts_with('#')
+                && self.skip.as_mut().is_some_and(|skip| skip(&self.line))
+            {
+                self.line_number += 1;
+                continue;
+            }
+            if !self.line.starts_with('#') {
+                if let Some(taken) = take(&self.line) {
+                    self.line_number += 1;
+                    return Some(Ok(Taken::Line(taken)));
+                }
+            }
             let line = self.line.as_str();
-            let decoded = match decode_line(line, self.header, self.line_number, self.version) {
+            let decoded = match decode_line_with(
+                line,
+                self.header,
+                &self.info_types,
+                self.line_number,
+                self.version,
+            ) {
                 Ok(Some(decoded)) => decoded,
                 // A `#` line: no record and no increment of the counter.
                 Ok(None) => continue,
@@ -173,8 +218,21 @@ impl Iterator for Records<'_> {
                     Err(error) => return Some(Err(Failure::Record(error))),
                 }
             }
-            return Some(Ok(variant));
+            return Some(Ok(Taken::Record(variant)));
         }
+    }
+}
+
+impl Iterator for Records<'_> {
+    type Item = Result<VariantContext, Failure>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_with(&mut |_| None::<()>).map(|taken| {
+            taken.map(|taken| match taken {
+                Taken::Record(variant) => variant,
+                Taken::Line(()) => unreachable!("nothing is taken"),
+            })
+        })
     }
 }
 

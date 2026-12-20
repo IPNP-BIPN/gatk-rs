@@ -89,9 +89,14 @@ impl<T> Reservoir<T> {
     }
 
     pub fn push(&mut self, item: T) {
+        self.push_with(|| item);
+    }
+
+    /// [`push`](Self::push), the item made only when the sample keeps it.
+    pub fn push_with(&mut self, item: impl FnOnce() -> T) {
         self.seen += 1;
         if self.sample.len() < self.k {
-            self.sample.push(item);
+            self.sample.push(item());
             return;
         }
         let random = self
@@ -99,7 +104,7 @@ impl<T> Reservoir<T> {
             .get_or_insert_with(|| XorShiftRandom::new(self.seed));
         let replacement = (random.next_double() * self.seen as f64) as i64;
         if replacement < self.k as i64 {
-            self.sample[replacement as usize] = item;
+            self.sample[replacement as usize] = item();
         }
     }
 
