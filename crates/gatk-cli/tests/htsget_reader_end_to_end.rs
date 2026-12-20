@@ -129,6 +129,9 @@ fn every_run_replays_as_the_reference_ran_it() {
     let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     std::fs::write("roots.pem", certified.cert.pem()).unwrap();
     std::env::set_var("SSL_CERT_FILE", root.join("roots.pem"));
+    // rustls 0.23.48 deprecates ring's provider for its lack of post-quantum key exchange, which a
+    // local test server does not need.
+    #[allow(deprecated)]
     let config = Arc::new(
         // object_store also enables rustls's aws-lc-rs, so the default provider is ambiguous.
         rustls::ServerConfig::builder_with_provider(Arc::new(

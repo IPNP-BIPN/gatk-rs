@@ -886,7 +886,7 @@ pub fn compute_likelihoods(
     let pcr_cache: Vec<u8> = (0..=MAX_REPEAT_LENGTH)
         .map(|i| {
             let value =
-                40.0 - gatk_engine::natural_log_utils::host_exp(
+                40.0 - gatk_engine::natural_log_utils::java_math_exp(
                     std::hint::black_box(f64::from(i)) / (rate * std::f64::consts::PI),
                 ) + 1.0;
             gatk_engine::pair_hmm::fast_round(value).max(10) as u8
