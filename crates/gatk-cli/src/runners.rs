@@ -28231,11 +28231,24 @@ pub fn combine_segment_breakpoints(parser: &Parser) -> Outcome {
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
-    // `GATKTool.onStartup` before `traverse()`: the master dictionary, the reference, then
-    // `initializeIntervals`, which needs one of them for any `-L` or `-XL` even though the
-    // segments never meet the intervals.
-    // shortcut: `--input` reads are a dictionary source there too; this tool's array has none.
-    let best = master_dictionary(parser)?.or(reference_dictionary(parser)?);
+    // `GATKTool.onStartup` before `traverse()`: the master dictionary, the reference, the reads,
+    // then `initializeIntervals`, which needs one of them for any `-L` or `-XL` even though the
+    // segments never meet the intervals. `getBestAvailableSequenceDictionary` is also what an
+    // empty merge falls back on below.
+    // shortcut: several `--input` files are one merged header there; the first one's is used here.
+    let master = master_dictionary(parser)?;
+    let reference = reference_dictionary(parser)?;
+    let reads = arguments(parser, "input");
+    let reads_dictionaries: Vec<Vec<htsjdk_bam::header::SequenceRecord>> = reads
+        .iter()
+        .map(|path| reads_dictionary(parser, path, reads.len()))
+        .collect::<Result<_, _>>()?;
+    let best = master.or(reference).or_else(|| {
+        reads_dictionaries.first().map(|sequences| SamHeader {
+            sequences: sequences.clone(),
+            ..SamHeader::default()
+        })
+    });
     if !arguments(parser, "intervals").is_empty()
         || !arguments(parser, "exclude-intervals").is_empty()
     {
