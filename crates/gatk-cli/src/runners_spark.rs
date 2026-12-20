@@ -5066,7 +5066,8 @@ pub fn collect_multiple_metrics_spark(parser: &Parser) -> Outcome {
             }
             stage += 2;
         } else {
-            let text = gatk_tools::spark_metrics::quality_yield(records.iter(), false, headers);
+            // A fresh QualityYieldMetricsArgumentCollection: useOriginalQualities defaults to true.
+            let text = gatk_tools::spark_metrics::quality_yield(records.iter(), true, headers);
             write_multiple_metrics(&format!("{base}.qualityYieldMetrics.txt"), &text)?;
             stage += 1;
         }
