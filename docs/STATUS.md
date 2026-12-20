@@ -210,7 +210,7 @@ The cost column is `port / reference` wall clock, cold / steady, from the latest
 | `CountFalsePositives` | variant-walker | oracle-backed | count-false-positives | 1 | t=2, 24/24 rows (100%) | 0.002 / 0.052 |
 | `CountReads` | locus-walker | oracle-backed | count-reads-and-bases, count-reads-plumbing, counting-walkers, filter-resolution, interval-arguments, multi-input-reads, read-walker-refusals, tool-argument-declarations, tool-argument-enums | 9 | t=2, 21/21 rows (100%) | 0.002 / 0.054 |
 | `CountReadsSpark` | locus-walker | oracle-backed | spark-walkers | 1 | t=2, 19/19 rows (100%) | not measured |
-| `CountVariants` | variant-walker | oracle-backed | count-variants, interval-arguments, sequence-dictionary-validation, tool-argument-declarations, tool-argument-enums | 5 | t=2, 23/23 rows (100%) | 0.002 / 0.053 |
+| `CountVariants` | variant-walker | oracle-backed | count-variants, expanded-command-line, interval-arguments, sequence-dictionary-validation, tool-argument-declarations, tool-argument-enums | 6 | t=2, 23/23 rows (100%) | 0.002 / 0.053 |
 | `CountVariantsSpark` | variant-walker | oracle-backed | spark-walkers | 1 | t=2, 19/19 rows (100%) | not measured |
 | `CpxVariantReInterpreterSpark` | sv-caller | oracle-backed | spark-walkers | 1 | t=2, 19/19 rows (100%) | not measured |
 | `CreateHadoopBamSplittingIndex` | unclassified | oracle-backed | splitting-index | 1 | t=2, 11/11 rows (100%) | 0.003 / 0.084 |
@@ -342,7 +342,7 @@ The cost column is `port / reference` wall clock, cold / steady, from the latest
 | `VariantAnnotator` | unclassified | oracle-backed | variant-annotator | 1 | t=2, 83/83 rows (100%) | 0.003 / 0.061 |
 | `VariantEval` | variant-walker | oracle-backed | multi-variant-walker, variant-eval | 2 | t=2, 68/68 rows (100%) | 0.002 / 0.066 |
 | `VariantFiltration` | variant-transform | oracle-backed | variant-filtration | 1 | t=2, 24/24 rows (100%) | 0.002 / 0.055 |
-| `VariantRecalibrator` | variant-transform | oracle-backed | multi-variant-walker, variant-recalibrator | 2 | t=2, 26/26 rows (100%) | 0.081 / 1.010 |
+| `VariantRecalibrator` | variant-transform | oracle-backed | expanded-command-line, multi-variant-walker, variant-recalibrator | 3 | t=2, 26/26 rows (100%) | 0.081 / 1.010 |
 | `VariantsToTable` | variant-walker | oracle-backed | variants-to-table | 1 | t=2, 23/23 rows (100%) | 0.002 / 0.056 |
 
 <details><summary>0 not started</summary>

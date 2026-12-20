@@ -48,6 +48,8 @@ ureq = { version = "2", default-features = false, features = ["tls", "native-cer
 
 [dev-dependencies]
 gatk-corpus = { path = "../gatk-corpus" }
+# The peak RSS of a child run, which ApplyVQSR's streamed path is held to.
+libc = "0.2"
 # HtsgetReader's conformance serves over TLS what the dump served, under a certificate of its own.
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
