@@ -11,7 +11,7 @@
 //! `...utils.read.markduplicates` and its `sparkrecords` (GATK 4.6.2.0), and
 //! `picard.sam.markduplicates.util.OpticalDuplicateFinder` and `picard.sam.util.ReadNameParser`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use gatk_engine::read;
 use htsjdk_bam::header::SamHeader;
@@ -379,13 +379,6 @@ fn pair_key(start: i32, reverse: bool, reference_index: i32) -> i64 {
         | i64::from(reverse)
 }
 
-/// `ReadsKey`, without the passthrough's hash: a passthrough is answered wherever it lands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum Key {
-    Fragment(i64),
-    Pair(i64, i64),
-}
-
 /// `TransientFieldPhysicalLocation`, the part `ReadNameParser` fills. `-1` throughout until a name
 /// parses, and the pixels are compressed to signed shorts for space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -474,7 +467,7 @@ fn location(name: &str, regex: &ReadNameRegex) -> Location {
 }
 
 /// What a `Fragment` or a `Pair` holds once the name has been parsed.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct Scored<'a> {
     partition: usize,
     name: &'a str,
@@ -705,7 +698,9 @@ pub fn library_index(header: &SamHeader) -> Vec<String> {
 /// of the file is gathered: its name and the flags the name order looks at, the keys its starts
 /// give, its scores, and the refusal the grouping raises when it reaches the read, if any.
 pub struct Summary {
-    name: Box<str>,
+    /// Where the name starts in its [`Summaries`]' arena, and how long it is.
+    name: u64,
+    name_length: u16,
     /// The read's place in the traversal, which finds it again for a refusal that prints it.
     ordinal: u64,
     flags: u16,
@@ -734,11 +729,50 @@ pub fn hit_index(record: &BamRecord) -> Option<i64> {
     }
 }
 
+/// One partition's [`Summary`]s, their names held end to end in one arena rather than one
+/// allocation each.
+#[derive(Default)]
+pub struct Summaries {
+    reads: Vec<Summary>,
+    names: Vec<u8>,
+}
+
+impl Summaries {
+    /// [`summarize`] `record` onto the end.
+    pub fn push(
+        &mut self,
+        record: &BamRecord,
+        ordinal: u64,
+        header: &SamHeader,
+        arguments: &MarkArguments,
+        libraries: &[String],
+    ) {
+        let mut summary = summarize(record, ordinal, header, arguments, libraries);
+        summary.name = self.names.len() as u64;
+        summary.name_length = record.read_name.len() as u16;
+        self.names.extend_from_slice(record.read_name.as_bytes());
+        self.reads.push(summary);
+    }
+
+    /// `querynameSortReadsIfNecessary`'s sort, stable as Spark's `TimSort` is.
+    pub fn sort_by_query_name(&mut self) {
+        let names = &self.names;
+        self.reads.sort_by(|a, b| query_name_order(a, b, names));
+    }
+}
+
+/// A summary's name, in the arena of its [`Summaries`].
+fn name_in<'a>(arena: &'a [u8], summary: &Summary) -> &'a str {
+    let bytes = &arena[summary.name as usize..][..usize::from(summary.name_length)];
+    // Copied from a `String`, so it is UTF-8.
+    std::str::from_utf8(bytes).unwrap_or_default()
+}
+
 /// A mapped read's [`Summary`]. `libraries` is [`library_index`] of the same header.
 ///
 /// The refusals are the ones the grouping makes reading a primary: the read group first, then a
 /// flow fragment's ends. A secondary or supplementary read is looked at for its name alone.
-pub fn summarize(
+fn summarize(
     record: &BamRecord,
     ordinal: u64,
     header: &SamHeader,
@@ -746,7 +780,8 @@ pub fn summarize(
     libraries: &[String],
 ) -> Summary {
     let mut summary = Summary {
-        name: record.read_name.as_str().into(),
+        name: 0,
+        name_length: 0,
         ordinal,
         flags: record.flags,
         hit_index: hit_index(record),
@@ -825,7 +860,7 @@ pub fn summarize(
 
 /// `SAMRecordQueryNameComparator.compare` over two summaries, as `htsjdk_bam::query_name::compare`
 /// takes it over the reads.
-pub fn query_name_order(a: &Summary, b: &Summary) -> std::cmp::Ordering {
+fn query_name_order(a: &Summary, b: &Summary, names: &[u8]) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     const PAIRED: u16 = 0x1;
     const NEGATIVE_STRAND: u16 = 0x10;
@@ -833,7 +868,9 @@ pub fn query_name_order(a: &Summary, b: &Summary) -> std::cmp::Ordering {
     const SECOND: u16 = 0x80;
     const SECONDARY: u16 = 0x100;
     const SUPPLEMENTARY: u16 = 0x800;
-    let cmp = a.name.cmp(&b.name);
+    let name =
+        |summary: &Summary| &names[summary.name as usize..][..usize::from(summary.name_length)];
+    let cmp = name(a).cmp(name(b));
     if cmp != Ordering::Equal {
         return cmp;
     }
@@ -874,30 +911,36 @@ pub fn query_name_order(a: &Summary, b: &Summary) -> std::cmp::Ordering {
     }
 }
 
-/// One key's records: `splitByType`, an empty fragment counting only for being there.
-#[derive(Default)]
-struct KeyGroup<'a> {
-    fragments: Vec<Scored<'a>>,
-    pairs: Vec<Scored<'a>>,
-    has_empty_fragment: bool,
-}
-
 /// `transformToDuplicateNames`: for each partition, the names that are not duplicates, with what
 /// `mark` reads off each, over the summaries of its mapped reads, which must be grouped by name.
 ///
 /// `render` prints a partition's reads by their ordinals, for the refusal of a name with more than
 /// two primaries.
+///
+/// `splitByType` is three sorted lists rather than a map of lists: the keys of the empty fragments,
+/// the fragments and the pairs, each sorted stably by key so a key's entries keep their order.
 fn names_of_non_duplicates(
-    partitions: &[Vec<Summary>],
+    partitions: Vec<Summaries>,
     arguments: &MarkArguments,
     optical: bool,
     render: &mut dyn FnMut(usize, &[u64]) -> Vec<String>,
-) -> Result<Vec<HashMap<String, i32>>, TaskFailure> {
-    let mut groups: HashMap<Key, KeyGroup> = HashMap::new();
-    let mut names: Vec<(usize, String, i32)> = Vec::new();
-    for (partition, reads) in partitions.iter().enumerate() {
+) -> Result<Vec<NameTable>, TaskFailure> {
+    let mut empty_fragments: Vec<i64> = Vec::new();
+    let mut fragments: Vec<(i64, Scored)> = Vec::new();
+    // A key's pairs in the order they came, kept by the index beside each through an unstable sort.
+    let mut pairs: Vec<((i64, i64), u32, Scored)> = Vec::new();
+    let mut names: Vec<(usize, &str, i32)> = Vec::new();
+    // The names stay, in their arenas, for as long as the grouping names reads; the summaries go
+    // once the pairs are found.
+    let partitions_count = partitions.len();
+    let (reads, arenas): (Vec<Vec<Summary>>, Vec<Vec<u8>>) = partitions
+        .into_iter()
+        .map(|summaries| (summaries.reads, summaries.names))
+        .unzip();
+    for (partition, (summaries, arena)) in reads.iter().zip(&arenas).enumerate() {
+        let name = |summary: &Summary| name_in(arena, summary);
         // `spanByKey`: neighbours by name, so a name that comes back later is another group.
-        for span in reads.chunk_by(|a, b| a.name == b.name) {
+        for span in summaries.chunk_by(|a, b| name(a) == name(b)) {
             let mut had_non_primary = None;
             let mut primaries: Vec<&Summary> = Vec::new();
             for summary in span {
@@ -909,37 +952,39 @@ fn names_of_non_duplicates(
                     return Err((**failure).clone());
                 }
                 if summary.has_mapped_mate {
-                    let key = Key::Fragment(fragment_key(
+                    empty_fragments.push(fragment_key(
                         summary.unclipped_start,
                         summary.reverse,
                         summary.reference_index,
                         summary.library,
                     ));
-                    groups.entry(key).or_default().has_empty_fragment = true;
                 } else {
-                    let key = Key::Fragment(fragment_key(
+                    let key = fragment_key(
                         summary.start,
                         summary.reverse,
                         summary.reference_index,
                         summary.library,
+                    );
+                    fragments.push((
+                        key,
+                        Scored {
+                            partition,
+                            name: name(summary),
+                            score: summary.fragment_score,
+                            first_reverse: summary.reverse,
+                            second_reverse: false,
+                            was_flipped: false,
+                            read_group: -1,
+                            location: Location::NONE,
+                            end: summary.end,
+                        },
                     ));
-                    groups.entry(key).or_default().fragments.push(Scored {
-                        partition,
-                        name: &summary.name,
-                        score: summary.fragment_score,
-                        first_reverse: summary.reverse,
-                        second_reverse: false,
-                        was_flipped: false,
-                        read_group: -1,
-                        location: Location::NONE,
-                        end: summary.end,
-                    });
                 }
                 primaries.push(summary);
             }
             if primaries.is_empty() {
                 if let Some(read) = had_non_primary {
-                    names.push((partition, read.name.to_string(), NO_OPTICAL_MARKER));
+                    names.push((partition, name(read), NO_OPTICAL_MARKER));
                 }
                 continue;
             }
@@ -963,53 +1008,131 @@ fn names_of_non_duplicates(
                 .collect();
             match mates[..] {
                 [read1, read2] => {
-                    let (key, scored) = new_pair(read1, read2, partition);
-                    groups.entry(key).or_default().pairs.push(scored);
+                    let (key, scored) = new_pair(read1, read2, partition, name(read1));
+                    pairs.push((key, pairs.len() as u32, scored));
                 }
-                [only] => names.push((partition, only.name.to_string(), NO_OPTICAL_MARKER)),
+                [only] => names.push((partition, name(only), NO_OPTICAL_MARKER)),
                 _ => {}
             }
         }
     }
 
-    for group in groups.into_values() {
-        if !group.fragments.is_empty() && !group.has_empty_fragment {
-            if arguments.flow.end_location_significant {
-                handle_fragments_with_end(group.fragments, arguments, &mut names);
-            } else {
-                names.push(handle_fragments(group.fragments, arguments));
-            }
+    empty_fragments.sort_unstable();
+    empty_fragments.dedup();
+    fragments.sort_by_key(|(key, _)| *key);
+    for group in fragments.chunk_by(|a, b| a.0 == b.0) {
+        if empty_fragments.binary_search(&group[0].0).is_ok() {
+            continue;
         }
-        if !group.pairs.is_empty() {
-            handle_pairs(group.pairs, arguments, optical, &mut names);
+        let group: Vec<Scored> = group.iter().map(|(_, scored)| *scored).collect();
+        if arguments.flow.end_location_significant {
+            handle_fragments_with_end(group, arguments, &mut names);
+        } else {
+            names.push(handle_fragments(group, arguments));
         }
+    }
+    drop(fragments);
+    drop(empty_fragments);
+    drop(reads);
+    // shortcut: u32 indices, so at most 4 G pairs.
+    pairs.sort_unstable_by_key(|(key, at, _)| (*key, *at));
+    for group in pairs.chunk_by(|a, b| a.0 == b.0) {
+        let group: Vec<Scored> = group.iter().map(|(_, _, scored)| *scored).collect();
+        handle_pairs(group, arguments, optical, &mut names);
+    }
+    drop(pairs);
+    NameTable::of(names, partitions_count)
+}
+
+/// FNV-1a, which places a name in a [`NameTable`]; any hash would do, this one is short and fixed.
+fn name_hash(name: &[u8]) -> u64 {
+    name.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// One partition's names that are not duplicates, and what `mark` reads off each: the names end to
+/// end in one arena, and an entry each sorted by hash, which a read finds by binary search.
+#[derive(Default)]
+struct NameTable {
+    names: Vec<u8>,
+    entries: Vec<NameEntry>,
+}
+
+struct NameEntry {
+    hash: u64,
+    name: u64,
+    value: i32,
+    length: u16,
+}
+
+impl NameTable {
+    /// The tables of `names`, partition by partition. A name given twice for one partition is
+    /// refused; the one named is the first given a second time, as a map filled in order finds it.
+    fn of(
+        names: Vec<(usize, &str, i32)>,
+        partitions: usize,
+    ) -> Result<Vec<NameTable>, TaskFailure> {
+        // shortcut: u32 indices, so at most 4 G names.
+        let mut order: Vec<(u32, u64, &str, u32, i32)> = names
+            .into_iter()
+            .enumerate()
+            .map(|(at, (partition, name, value))| {
+                let hash = name_hash(name.as_bytes());
+                (partition as u32, hash, name, at as u32, value)
+            })
+            .collect();
+        // The given order last, so equal names keep it without a stable sort's buffer.
+        order.sort_unstable_by(|a, b| (a.0, a.1, a.2, a.3).cmp(&(b.0, b.1, b.2, b.3)));
+        let repeated = order
+            .windows(2)
+            .filter(|pair| (pair[0].0, pair[0].2) == (pair[1].0, pair[1].2))
+            .min_by_key(|pair| pair[1].3);
+        if let Some(pair) = repeated {
+            let name = pair[1].2;
+            return Err(TaskFailure {
+                message: format!(
+                    "Detected multiple mark duplicate records objects corresponding to read \
+                     with name '{name}', this could be the result of the file sort order being \
+                     incorrect or that a previous tool has let readnames span multiple \
+                     partitions"
+                ),
+                late: true,
+            });
+        }
+        let mut tables: Vec<NameTable> = (0..partitions).map(|_| NameTable::default()).collect();
+        for (partition, hash, name, _, value) in order {
+            let table = &mut tables[partition as usize];
+            table.entries.push(NameEntry {
+                hash,
+                name: table.names.len() as u64,
+                value,
+                length: name.len() as u16,
+            });
+            table.names.extend_from_slice(name.as_bytes());
+        }
+        Ok(tables)
     }
 
-    let mut answers: Vec<HashMap<String, i32>> = vec![HashMap::new(); partitions.len()];
-    for (partition, name, value) in names {
-        match answers[partition].entry(name) {
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(value);
-            }
-            std::collections::hash_map::Entry::Occupied(entry) => {
-                return Err(TaskFailure {
-                    message: format!(
-                        "Detected multiple mark duplicate records objects corresponding to read \
-                         with name '{}', this could be the result of the file sort order being \
-                         incorrect or that a previous tool has let readnames span multiple \
-                         partitions",
-                        entry.key()
-                    ),
-                    late: true,
-                });
-            }
-        }
+    fn get_mut(&mut self, name: &str) -> Option<&mut i32> {
+        let hash = name_hash(name.as_bytes());
+        let NameTable { names, entries } = self;
+        let from = entries.partition_point(|entry| entry.hash < hash);
+        entries[from..]
+            .iter_mut()
+            .take_while(|entry| entry.hash == hash)
+            .find(|entry| {
+                &names[entry.name as usize..][..usize::from(entry.length)] == name.as_bytes()
+            })
+            .map(|entry| &mut entry.value)
     }
-    Ok(answers)
 }
 
 /// `handleFragments`: the best of them, once the names are parsed.
-fn handle_fragments(fragments: Vec<Scored>, arguments: &MarkArguments) -> (usize, String, i32) {
+fn handle_fragments<'a>(
+    fragments: Vec<Scored<'a>>,
+    arguments: &MarkArguments,
+) -> (usize, &'a str, i32) {
     let located: Vec<Scored> = fragments
         .into_iter()
         .map(|fragment| Scored {
@@ -1018,18 +1141,18 @@ fn handle_fragments(fragments: Vec<Scored>, arguments: &MarkArguments) -> (usize
         })
         .collect();
     let kept = &located[best(&located)];
-    (kept.partition, kept.name.to_string(), NO_OPTICAL_MARKER)
+    (kept.partition, kept.name, NO_OPTICAL_MARKER)
 }
 
 /// `handleFragmentsWithEndPosition`: by end, then runs whose ends lie within the uncertainty of
 /// the run so far, a best from each. An insignificant end goes with whichever run is open.
-fn handle_fragments_with_end(
-    mut fragments: Vec<Scored>,
+fn handle_fragments_with_end<'a>(
+    mut fragments: Vec<Scored<'a>>,
     arguments: &MarkArguments,
-    names: &mut Vec<(usize, String, i32)>,
+    names: &mut Vec<(usize, &'a str, i32)>,
 ) {
     if let [only] = &fragments[..] {
-        names.push((only.partition, only.name.to_string(), 0));
+        names.push((only.partition, only.name, 0));
         return;
     }
     fragments.sort_by_key(|fragment| fragment.end);
@@ -1064,7 +1187,12 @@ fn handle_fragments_with_end(
 }
 
 /// `Pair`'s constructor: the read further left first, with FR forced when both start alike.
-fn new_pair<'a>(read1: &'a Summary, read2: &'a Summary, partition: usize) -> (Key, Scored<'a>) {
+fn new_pair<'a>(
+    read1: &Summary,
+    read2: &Summary,
+    partition: usize,
+    name: &'a str,
+) -> ((i64, i64), Scored<'a>) {
     let (start1, start2) = (read1.unclipped_start, read2.unclipped_start);
     let (index1, index2) = (read1.reference_index, read2.reference_index);
     let in_order = if index1 != index2 {
@@ -1080,7 +1208,7 @@ fn new_pair<'a>(read1: &'a Summary, read2: &'a Summary, partition: usize) -> (Ke
     if index1 == index2 && start1 == start2 && first.reverse && !second.reverse {
         std::mem::swap(&mut first, &mut second);
     }
-    let key = Key::Pair(
+    let key = (
         fragment_key(
             first.unclipped_start,
             first.reverse,
@@ -1095,7 +1223,7 @@ fn new_pair<'a>(read1: &'a Summary, read2: &'a Summary, partition: usize) -> (Ke
     );
     let scored = Scored {
         partition,
-        name: &read1.name,
+        name,
         score: read1.score.wrapping_add(read2.score),
         first_reverse: first.reverse,
         second_reverse: second.reverse,
@@ -1110,14 +1238,14 @@ fn new_pair<'a>(read1: &'a Summary, read2: &'a Summary, partition: usize) -> (Ke
 
 /// `handlePairs`, and `countOpticalDuplicates` under it. One pair is settled before any name is
 /// parsed; FR and RF are counted apart only when both are there.
-fn handle_pairs(
-    mut pairs: Vec<Scored>,
+fn handle_pairs<'a>(
+    mut pairs: Vec<Scored<'a>>,
     arguments: &MarkArguments,
     optical: bool,
-    names: &mut Vec<(usize, String, i32)>,
+    names: &mut Vec<(usize, &'a str, i32)>,
 ) {
     if pairs.len() == 1 {
-        names.push((pairs[0].partition, pairs[0].name.to_string(), 0));
+        names.push((pairs[0].partition, pairs[0].name, 0));
         return;
     }
     for pair in &mut pairs {
@@ -1139,11 +1267,7 @@ fn handle_pairs(
                 total += 1;
                 if optical {
                     let flagged = list[position];
-                    names.push((
-                        flagged.partition,
-                        flagged.name.to_string(),
-                        OPTICAL_DUPLICATE_MARKER,
-                    ));
+                    names.push((flagged.partition, flagged.name, OPTICAL_DUPLICATE_MARKER));
                 }
             }
         }
@@ -1160,13 +1284,13 @@ fn handle_pairs(
     } else {
         count(&(0..pairs.len()).collect::<Vec<_>>())
     };
-    names.push((pairs[kept].partition, pairs[kept].name.to_string(), total));
+    names.push((pairs[kept].partition, pairs[kept].name, total));
 }
 
 /// The names that are not duplicates, partition by partition, and what marking a read of each
 /// takes: `MarkDuplicatesSpark.mark` once the grouping has answered.
 pub struct Answers {
-    names: Vec<HashMap<String, i32>>,
+    names: Vec<NameTable>,
     tagging: Tagging,
     mark_unmapped_mates: bool,
 }
@@ -1175,7 +1299,7 @@ pub struct Answers {
 ///
 /// `render` prints a partition's reads by their ordinals, for the refusal that shows them.
 pub fn answers(
-    partitions: &[Vec<Summary>],
+    partitions: Vec<Summaries>,
     arguments: &MarkArguments,
     render: &mut dyn FnMut(usize, &[u64]) -> Vec<String>,
 ) -> Result<Answers, TaskFailure> {
@@ -1240,13 +1364,13 @@ pub fn mark(
 ) -> Result<Marked, TaskFailure> {
     let libraries = library_index(header);
     let mut ordinal = 0u64;
-    let summaries: Vec<Vec<Summary>> = partitions
+    let summaries: Vec<Summaries> = partitions
         .iter()
         .map(|reads| {
-            let mut summaries = Vec::new();
+            let mut summaries = Summaries::default();
             for record in reads {
                 if !read::is_unmapped(record) {
-                    summaries.push(summarize(record, ordinal, header, arguments, &libraries));
+                    summaries.push(record, ordinal, header, arguments, &libraries);
                 }
                 ordinal += 1;
             }
@@ -1261,7 +1385,7 @@ pub fn mark(
                 .map(|at| gatk_engine::assembly_region::render_read(flat[*at as usize], header))
                 .collect()
         };
-        answers(&summaries, arguments, &mut render)?
+        answers(summaries, arguments, &mut render)?
     };
     let mut reads = Vec::new();
     let mut optical_counts = Vec::new();
@@ -1542,14 +1666,14 @@ mod tests {
                 }
             }
         }
-        let summaries: Vec<Summary> = reads
-            .iter()
-            .map(|read| summarize(read, 0, &header, &arguments, &[]))
-            .collect();
-        for (left, a) in reads.iter().zip(&summaries) {
-            for (right, b) in reads.iter().zip(&summaries) {
+        let mut summaries = Summaries::default();
+        for read in &reads {
+            summaries.push(read, 0, &header, &arguments, &[]);
+        }
+        for (left, a) in reads.iter().zip(&summaries.reads) {
+            for (right, b) in reads.iter().zip(&summaries.reads) {
                 assert_eq!(
-                    query_name_order(a, b),
+                    query_name_order(a, b, &summaries.names),
                     htsjdk_bam::query_name::compare(left, right),
                     "{:#x} {:?} against {:#x} {:?}",
                     left.flags,
