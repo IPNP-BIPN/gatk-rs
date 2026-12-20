@@ -21040,7 +21040,14 @@ pub fn select_variants(parser: &Parser) -> Outcome {
             htsjdk_vcf::bcf2::writer::Origin,
         )>,
     );
-    let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&header);
+    // `--lenient` is `ALLOW_MISSING_FIELDS_IN_HEADER` on the writer.
+    let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&header).with_missing_fields(
+        if flag(parser, "lenient") {
+            htsjdk_vcf::encoder::MissingFields::Allow
+        } else {
+            htsjdk_vcf::encoder::MissingFields::Refuse
+        },
+    );
     // A BCF is encoded from the whole text at the end, so nothing streams to it.
     let mut writer = (!to_bcf)
         .then(|| VariantStreamWriter::create(parser, &output, &header.write(), driving.clone()))
@@ -21770,17 +21777,18 @@ fn display_date_time() -> String {
 }
 
 /// The dictionary a writer's `.idx` lists: the one given, else the output header's `##contig`
-/// lines `own`, as `getBestAvailableSequenceDictionary` would choose for it.
+/// lines `own`, as `getBestAvailableSequenceDictionary` would choose for it. `None` when the tool
+/// has no dictionary at all, where `GATKTool.createVCFWriter` warns and writes no index.
 fn best_index_dictionary(
     parser: &Parser,
     own: Vec<(String, i32)>,
     index_dictionary: Option<Vec<(String, i32)>>,
-) -> Result<Vec<(String, i32)>, Thrown> {
+) -> Result<Option<Vec<(String, i32)>>, Thrown> {
     // `getBestAvailableSequenceDictionary`. A variant walker's is the driving variants' own, which
     // is the header's contig lines, unless every length is unknown (`isSequenceDictionaryFromIndex`):
     // then, as for any other tool, the master dictionary and then the reference's come first. A VCF
     // without lengths written with `-R` indexes the reference's contigs.
-    Ok(match index_dictionary {
+    Ok(Some(match index_dictionary {
         Some(dictionary) => dictionary,
         None if own.iter().any(|(_, length)| *length != 0) => own,
         None => match master_dictionary(parser)?.or(reference_dictionary(parser)?) {
@@ -21801,20 +21809,22 @@ fn best_index_dictionary(
                 .collect::<Vec<_>>()
                 .as_slice()
             {
-                [input] => self::index_dictionary(input)
-                    .map(|header| {
-                        header
-                            .sequences
-                            .iter()
-                            .map(|sequence| (sequence.name.clone(), sequence.length))
-                            .collect()
-                    })
-                    .unwrap_or(own),
-                _ => own,
+                // A lone input with neither `##contig` lines nor an index has no dictionary, and
+                // nor do several inputs: `getBestAvailableSequenceDictionary` gives null.
+                // Measured on SelectVariantsIntegrationTest#testMaxNoCall1, which writes no `.idx`.
+                [input] => match self::index_dictionary(input) {
+                    Some(header) => header
+                        .sequences
+                        .iter()
+                        .map(|sequence| (sequence.name.clone(), sequence.length))
+                        .collect(),
+                    None => return Ok(None),
+                },
+                _ => return Ok(None),
             },
             None => own,
         },
-    })
+    }))
 }
 
 /// The VCF a variant-writing tool leaves behind: the text, block compressed where the name says so,
@@ -22038,7 +22048,11 @@ fn write_variant_companions(
     if !create_index {
         return Ok(());
     }
-    let dictionary = best_index_dictionary(parser, header_dictionary(text), index_dictionary)?;
+    let Some(dictionary) =
+        best_index_dictionary(parser, header_dictionary(text), index_dictionary)?
+    else {
+        return Ok(());
+    };
     // The index records the output as `Path.toUri` prints it, which is always absolute.
     let mut source = index_feature_file::Source::new(&java_absolute_path(output));
     source.timestamp = modified_millis(output);
@@ -22104,6 +22118,9 @@ pub(crate) struct VariantStreamWriter {
     /// A text file's `.idx`, fed as the file is written, and the header's contig lines it lists
     /// when no dictionary is given.
     tribble: Option<(OnTheFlyIndex, Vec<(String, i32)>)>,
+    /// The header's contig lines, which decide with the tool's other dictionaries whether there
+    /// is one to index with at all.
+    header_contigs: Vec<(String, i32)>,
     line: String,
     _partial: PartialFile,
 }
@@ -22237,6 +22254,7 @@ impl VariantStreamWriter {
             index_dictionary: None,
             refuse_unstreamed_tabix: false,
             tribble,
+            header_contigs: header_dictionary(header),
             line: String::new(),
             _partial: partial,
         };
@@ -22276,11 +22294,7 @@ impl VariantStreamWriter {
         line.clear();
         encoder
             .encode_into(record, &mut line)
-            .map_err(|error| Thrown {
-                failure: Failure::User,
-                exception: "org.broadinstitute.hellbender.exceptions.UserException",
-                message: Some(format!("{error:?}")),
-            })?;
+            .map_err(encode_refusal)?;
         line.push('\n');
         self.write_line(&line)?;
         self.line = line;
@@ -22338,8 +22352,13 @@ impl VariantStreamWriter {
         }
         std::fs::rename(&self._partial.0, output).map_err(failed)?;
 
-        let streamed = self.tabix.filter(|tabix| !tabix.failed);
-        let index_from_file = self.create_index && streamed.is_none() && self.tribble.is_none();
+        // `GATKTool.createVCFWriter` asks for no index when the tool has no dictionary.
+        let dictionary_known = !self.create_index
+            || best_index_dictionary(parser, self.header_contigs, self.index_dictionary.clone())?
+                .is_some();
+        let streamed = self.tabix.filter(|tabix| !tabix.failed && dictionary_known);
+        let index_from_file =
+            self.create_index && dictionary_known && streamed.is_none() && self.tribble.is_none();
         if self.create_md5 || index_from_file {
             // shortcut: an MD5 or a refused tabix read the whole output back, as the whole-text
             // writer held it; stream them too when a large run asks for one.
@@ -22363,8 +22382,14 @@ impl VariantStreamWriter {
                 self.index_dictionary.clone(),
             )?;
         }
-        if let Some((index, contigs)) = self.tribble {
-            let dictionary = best_index_dictionary(parser, contigs, self.index_dictionary)?;
+        let tribble = match self.tribble {
+            Some((index, contigs)) => {
+                best_index_dictionary(parser, contigs, self.index_dictionary)?
+                    .map(|dictionary| (index, dictionary))
+            }
+            None => None,
+        };
+        if let Some((index, dictionary)) = tribble {
             let size = std::fs::metadata(output).map_err(failed)?.len() as i64;
             let index = index.finish(&dictionary, output, size, modified_millis(output));
             let companion = index_feature_file::default_output(output);
