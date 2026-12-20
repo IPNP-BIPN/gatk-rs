@@ -83,4 +83,6 @@ def tribble(path):
 
 assert run_array.tribble_index_masked(tribble(b"/work/fixtures/a.vcf")) is None
 assert run_array.tribble_index_masked(tribble(b"/work/out/a.vcf")).endswith(bytes(8) + b"rest")
+assert run_array.tribble_index_masked(tribble(b"file:///work/out/a.vcf")).endswith(bytes(8) + b"rest")
+assert run_array.tribble_index_masked(tribble(b"file:///work/fixtures/a.vcf")) is None
 print(f"{len(declared)} normalisations declared, all noted, none undeclared")
