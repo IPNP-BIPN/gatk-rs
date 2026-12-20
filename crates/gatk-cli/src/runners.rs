@@ -24561,18 +24561,92 @@ pub fn example_multi_feature_walker(parser: &Parser) -> Outcome {
                 .message(),
             )
         })?;
-        if codecs::find(input)
-            != Some(codecs::Codec {
-                feature_type: "DepthEvidence",
-                encoding: Encoding::Text {
-                    block_compressed: false,
-                },
-            })
-        {
-            return Err(Thrown::non_user(
-                PORT_LIMITATION,
-                format!("ExampleMultiFeatureWalker reads {input}, and only plain-text depth evidence is ported"),
-            ));
+        let (feature_type, bytes) = match codecs::find(input) {
+            Some(codecs::Codec {
+                feature_type,
+                encoding: Encoding::Text { block_compressed },
+            }) => {
+                let bytes = if block_compressed {
+                    gatk_engine::bgzf::decompress_all(&bytes).map_err(|error| {
+                        Thrown::non_user(PORT_LIMITATION, format!("{input}: {error}"))
+                    })?
+                } else {
+                    bytes
+                };
+                (feature_type, bytes)
+            }
+            _ => {
+                return Err(Thrown::non_user(
+                    PORT_LIMITATION,
+                    format!(
+                        "ExampleMultiFeatureWalker reads {input}, and only text SV evidence \
+                         (plain or block-compressed) is ported, not .bci"
+                    ),
+                ))
+            }
+        };
+        if feature_type != "DepthEvidence" {
+            use gatk_tools::sv_evidence_text::{self as text, Evidence};
+            let Some(kind) = text::Kind::of_feature_type(feature_type) else {
+                return Err(Thrown::non_user(
+                    PORT_LIMITATION,
+                    format!("ExampleMultiFeatureWalker reads {input}, whose {feature_type} is not ported"),
+                ));
+            };
+            let mut features = Vec::new();
+            for line in String::from_utf8_lossy(&bytes).lines() {
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                let record = text::decode(kind, line).map_err(|problem| {
+                    Thrown::non_user(
+                        PORT_LIMITATION,
+                        format!(
+                            "{input} is a malformed {feature_type} file ({problem}), which \
+                             Tribble refuses"
+                        ),
+                    )
+                })?;
+                // The feature's own `toString()`, which `apply` prints.
+                let shown = match &record {
+                    Evidence::Pair {
+                        contig,
+                        start,
+                        start_strand,
+                        end_contig,
+                        end,
+                        end_strand,
+                        sample,
+                    } => format!(
+                        "{contig}\t{start}\t{end}\t{sample}\t{end_contig}\t{start_strand}\t{end_strand}"
+                    ),
+                    Evidence::Split {
+                        contig,
+                        position,
+                        right,
+                        count,
+                        sample,
+                    } => format!("{contig}\t{position}\t{sample}\t{count}\t{right}"),
+                    Evidence::Baf {
+                        contig,
+                        position,
+                        value,
+                        sample,
+                    } => format!(
+                        "{contig}\t{position}\t{sample}\t{}",
+                        gatk_barclay::java_double_to_string(*value)
+                    ),
+                };
+                let (contig, position) = record.locus();
+                features.push(walker::Located {
+                    contig: contig.to_string(),
+                    start: position,
+                    end: position,
+                    text: shown,
+                });
+            }
+            located.push(features);
+            continue;
         }
         let (_, records) = depth::read(&String::from_utf8_lossy(&bytes)).map_err(|problem| {
             Thrown::non_user(
@@ -24620,6 +24694,23 @@ pub fn example_multi_feature_walker(parser: &Parser) -> Outcome {
         source(reference, "reference"),
     )
     .map_err(|error| user(error.message()))?;
+    // `-L`: the features an interval overlaps.
+    // shortcut: an overlap filter, not per-interval queries; measured on one interval.
+    let header = master_dictionary(parser)?.or(reference_dictionary(parser)?);
+    if let Some(intervals) = match &header {
+        Some(header) => interval_arguments(parser, header)?.map(|parameters| parameters.intervals),
+        None => None,
+    } {
+        for features in &mut located {
+            features.retain(|feature| {
+                intervals.iter().any(|interval| {
+                    interval.contig == feature.contig
+                        && interval.start <= feature.end
+                        && feature.start <= interval.end
+                })
+            });
+        }
+    }
     // The merge is computed whole, so what a refused walk had printed is the features the heap
     // handed over before the one that went backwards: the prefix of the order up to the refusal.
     let stdout = std::io::stdout();
