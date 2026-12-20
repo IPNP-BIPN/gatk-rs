@@ -187,7 +187,7 @@ fn the_annotation_overwrites_what_the_record_carried() {
         .iter()
         .any(|(key, value)| key == BAM_DEPTH && *value == Value::Str("99".to_string())));
 
-    let annotated = annotate(&carried, 0);
+    let annotated = annotate(carried.clone(), 0);
     assert_eq!(
         annotated
             .attributes

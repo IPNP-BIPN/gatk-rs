@@ -219,6 +219,16 @@ pub fn site_counts(reads: &[BamRecord], start: i32, alt_base: u8) -> AltAndTotal
     counts
 }
 
+/// The starts [`site_counts`] can count `read` at: the walk starts one base before the read and
+/// can step one past its end, and a site anywhere else is dropped. A tool streaming its reads past
+/// the sites asks only these.
+pub fn reachable_starts(read: &BamRecord) -> (i32, i32) {
+    (
+        read.alignment_start - 1,
+        read.alignment_start + read.cigar.reference_length() as i32,
+    )
+}
+
 /// `onTraversalSuccess`: the rows, in the order the `HashMap` iterates them.
 ///
 /// `samples` is the header's sample list, which is the insertion order of the map.
@@ -403,5 +413,42 @@ mod tests {
         let rows =
             mixing_fractions(&samples, &counts(&[("zebra", 0, 4)])).expect("no treeified bucket");
         assert!(rows[0].1.is_nan());
+    }
+
+    /// A read counts nowhere outside [`reachable_starts`], whatever its cigar: clips, insertions,
+    /// deletions, skips, a leading deletion and no cigar at all.
+    #[test]
+    fn a_read_counts_only_inside_its_reachable_starts() {
+        use htsjdk_bam::text_parse::parse_cigar;
+        for cigar in [
+            "",
+            "10M",
+            "3S5M2S",
+            "2M3I4M",
+            "3M4D3M",
+            "2M100N3M",
+            "2D5M",
+            "5M2D",
+            "1M",
+            "4H3M1X2=4H",
+        ] {
+            let parsed = parse_cigar(if cigar.is_empty() { "*" } else { cigar }).unwrap();
+            let read = BamRecord {
+                alignment_start: 50,
+                read_bases: vec![b'A'; parsed.read_length() as usize],
+                cigar: parsed,
+                ..BamRecord::default()
+            };
+            let (low, high) = reachable_starts(&read);
+            for start in 0..300 {
+                if start < low || start > high {
+                    assert_eq!(
+                        site_counts(std::slice::from_ref(&read), start, b'A').total,
+                        0,
+                        "{cigar} at {start}"
+                    );
+                }
+            }
+        }
     }
 }
