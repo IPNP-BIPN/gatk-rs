@@ -1,0 +1,198 @@
+//! The CUDA host side of [`super`], on Linux: loads `kernels.ptx` once per process, packs the
+//! inputs and reads the bits back. The driver is loaded at run time, so a host without one
+//! answers `None` and the CPU path runs.
+//!
+//! `kernels.ptx` is `crates/gatk-gpu-kernels` compiled for NVIDIA devices by Rust-CUDA
+//! (`tools/gpu/build_ptx.sh`), so the device runs the Rust the host tests hold to the CPU path
+//! through `kernels_on_host`, not a second transcription. It is compiled ahead of time and
+//! versioned: nothing is compiled on the user's machine, and CI refuses a PTX that is not what
+//! the source gives.
+
+use std::io::Write;
+use std::sync::{Arc, OnceLock};
+
+use cudarc::driver::{
+    CudaContext, CudaFunction, CudaSlice, CudaStream, DeviceRepr, LaunchConfig, PushKernelArg,
+    ValidAsZeroBits,
+};
+use cudarc::nvrtc::Ptx;
+
+use super::ConvShape;
+
+const PTX: &str = include_str!("kernels.ptx");
+/// Threads per block: each thread holds a whole software binary64, so fewer than the maximum.
+const BLOCK: u32 = 128;
+
+struct Context {
+    context: Arc<CudaContext>,
+    stream: Arc<CudaStream>,
+    f64_ops: CudaFunction,
+    f32_ops: CudaFunction,
+    conv2d_fused: CudaFunction,
+}
+
+static CONTEXT: OnceLock<Option<Context>> = OnceLock::new();
+
+fn build() -> Option<Context> {
+    let context = CudaContext::new(0).ok()?;
+    // Already PTX, so the driver only assembles it for this device: no compiler option is left to
+    // set here. tools/audit/gpu_kernels.py holds the PTX to "no floating-point instruction" and
+    // the build that produced it to "no contraction, no fast math".
+    let module = context
+        .load_module(Ptx::from_src(PTX))
+        .map_err(|e| writeln!(std::io::stderr(), "kernels.ptx does not load: {e:?}"))
+        .ok()?;
+    Some(Context {
+        f64_ops: module.load_function("f64_ops").ok()?,
+        f32_ops: module.load_function("f32_ops").ok()?,
+        conv2d_fused: module.load_function("conv2d_fused").ok()?,
+        stream: context.default_stream(),
+        context,
+    })
+}
+
+fn with_context<T>(
+    run: impl FnOnce(&Context) -> Result<T, cudarc::driver::DriverError>,
+) -> Option<T> {
+    // cudarc panics when it cannot load libcuda; that host has no device path.
+    let context = CONTEXT.get_or_init(|| std::panic::catch_unwind(build).ok().flatten());
+    let result = run(context.as_ref()?);
+    // A failed launch would leave the output as allocated, zeros, which would read back as
+    // likelihoods of zero. The caller answers `None` and the CPU path runs instead.
+    result
+        .map_err(|e| {
+            let _ = writeln!(
+                std::io::stderr(),
+                "gatk-rs: a CUDA command ended in error ({e:?}); this call runs on the CPU path"
+            );
+        })
+        .ok()
+}
+
+pub fn device_name() -> Option<String> {
+    with_context(|c| c.context.name())
+}
+
+fn upload<T: DeviceRepr + ValidAsZeroBits>(
+    c: &Context,
+    data: &[T],
+) -> Result<CudaSlice<T>, cudarc::driver::DriverError> {
+    if data.is_empty() {
+        return zeros(c, 0);
+    }
+    c.stream.clone_htod(data)
+}
+
+fn zeros<T: DeviceRepr + ValidAsZeroBits>(
+    c: &Context,
+    n: usize,
+) -> Result<CudaSlice<T>, cudarc::driver::DriverError> {
+    // CUDA refuses an empty allocation; one word stands in, and no thread reads it.
+    c.stream.alloc_zeros(n.max(1))
+}
+
+fn grid(threads: usize) -> LaunchConfig {
+    LaunchConfig {
+        grid_dim: ((threads as u32).div_ceil(BLOCK), 1, 1),
+        block_dim: (BLOCK, 1, 1),
+        shared_mem_bytes: 0,
+    }
+}
+
+fn read_back<T: DeviceRepr>(
+    c: &Context,
+    out: &CudaSlice<T>,
+    n: usize,
+) -> Result<Vec<T>, cudarc::driver::DriverError> {
+    let mut values = c.stream.clone_dtoh(out)?;
+    values.truncate(n);
+    Ok(values)
+}
+
+pub fn f64_ops(operation: u32, a: &[u64], b: &[u64]) -> Option<Vec<u64>> {
+    assert_eq!(a.len(), b.len());
+    let n = a.len();
+    with_context(|c| {
+        let mut out = zeros::<u64>(c, n)?;
+        if n > 0 {
+            let (a, b) = (upload(c, a)?, upload(c, b)?);
+            let count = n as u32;
+            let mut launch = c.stream.launch_builder(&c.f64_ops);
+            launch
+                .arg(&a)
+                .arg(&b)
+                .arg(&mut out)
+                .arg(&operation)
+                .arg(&count);
+            // SAFETY: the arguments are the kernel's, in order and of its types.
+            unsafe { launch.launch(grid(n)) }?;
+        }
+        read_back(c, &out, n)
+    })
+}
+
+pub fn f32_ops(operation: u32, a: &[u32], b: &[u32], c: &[u32]) -> Option<Vec<u32>> {
+    assert!(a.len() == b.len() && b.len() == c.len());
+    let n = a.len();
+    with_context(|context| {
+        let mut out = zeros::<u32>(context, n)?;
+        if n > 0 {
+            let (a, b, c) = (
+                upload(context, a)?,
+                upload(context, b)?,
+                upload(context, c)?,
+            );
+            let count = n as u32;
+            let mut launch = context.stream.launch_builder(&context.f32_ops);
+            launch
+                .arg(&a)
+                .arg(&b)
+                .arg(&c)
+                .arg(&mut out)
+                .arg(&operation)
+                .arg(&count);
+            // SAFETY: the arguments are the kernel's, in order and of its types.
+            unsafe { launch.launch(grid(n)) }?;
+        }
+        read_back(context, &out, n)
+    })
+}
+
+/// The outputs one launch computes, as on the Metal backend.
+const CONV_OUTPUTS_PER_DISPATCH: usize = 1 << 18;
+
+pub fn conv2d_fused(
+    src: &[f32],
+    weight: &[f32],
+    bias: &[f32],
+    shape: &ConvShape,
+) -> Option<Vec<f32>> {
+    let total = super::conv_outputs(shape);
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+    with_context(|c| {
+        let (src, weight, bias) = (
+            upload(c, &bits(src))?,
+            upload(c, &bits(weight))?,
+            upload(c, &bits(bias))?,
+        );
+        let mut dst = Vec::with_capacity(total);
+        for first in (0..total).step_by(CONV_OUTPUTS_PER_DISPATCH) {
+            let count = CONV_OUTPUTS_PER_DISPATCH.min(total - first);
+            let (words, count_word) = super::conv_words(shape, first, count);
+            let words = upload(c, &words)?;
+            let mut out = zeros::<u32>(c, count)?;
+            let mut launch = c.stream.launch_builder(&c.conv2d_fused);
+            launch
+                .arg(&src)
+                .arg(&weight)
+                .arg(&bias)
+                .arg(&mut out)
+                .arg(&words)
+                .arg(&count_word);
+            // SAFETY: the arguments are the kernel's, in order; `ConvShape` is eleven `u32`s.
+            unsafe { launch.launch(grid(count)) }?;
+            dst.extend(read_back(c, &out, count)?.into_iter().map(f32::from_bits));
+        }
+        Ok(dst)
+    })
+}

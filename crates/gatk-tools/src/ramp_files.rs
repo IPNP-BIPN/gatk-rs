@@ -849,7 +849,7 @@ impl OnRamp {
         if kind == OnRampType::PostAssembler {
             let bam = ramp.entry(None, "haplotypes.bam")?.to_vec();
             ramp.entry(None, "haplotypes.bai")?;
-            let plain = htsjdk_bgzf::read::decompress_all(&bam).map_err(|e| format!("{e:?}"))?;
+            let plain = gatk_engine::bgzf::decompress_all(&bam).map_err(|e| format!("{e:?}"))?;
             let reader =
                 htsjdk_bam::reader::BamReader::new(&plain).map_err(|e| format!("{e:?}"))?;
             ramp.haplotype_contigs = reader

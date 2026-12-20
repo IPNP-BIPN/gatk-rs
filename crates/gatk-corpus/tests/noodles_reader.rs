@@ -27,6 +27,8 @@ use noodles::{bam, bgzf, csi, sam, tabix, vcf};
 enum Kind {
     Bgzf,
     Bai,
+    /// A CRAM's `.bai`, whose chunks are container offsets: a BAI to read, of no BAM to query.
+    CramBai,
     Vcf,
 }
 
@@ -110,7 +112,11 @@ fn scan(golden: &Path) -> Vec<(Kind, Found)> {
             let kind = if start == b"H4sIBA" {
                 Some(Kind::Bgzf)
             } else if start == b"QkFJAQ" {
-                Some(Kind::Bai)
+                Some(if line[..i].ends_with(".cram.bai\t") {
+                    Kind::CramBai
+                } else {
+                    Kind::Bai
+                })
             } else {
                 None
             };
@@ -403,7 +409,9 @@ fn compare_bam(
         }
     }
     report.count("bam records");
-    *report.read.entry("bam records").or_default() += ours.len() - 1;
+    // `count` added one already; a BAM with no record adds none.
+    let read = report.read.entry("bam records").or_default();
+    *read = *read + ours.len() - 1;
     Some((header, ours))
 }
 
@@ -835,7 +843,13 @@ fn vcf_fields(
     );
     let alleles: Vec<String> = o.alleles.iter().map(|a| a.display_string()).collect();
     let mut theirs_alleles = vec![t.reference_bases().to_string()];
-    theirs_alleles.extend(t.alternate_bases().as_ref().iter().cloned());
+    // noodles-vcf 0.98 reads a missing allele inside a list (`A,.`) as `None`; 0.97 kept the text.
+    theirs_alleles.extend(
+        t.alternate_bases()
+            .as_ref()
+            .iter()
+            .map(|a| a.clone().unwrap_or_else(|| ".".to_string())),
+    );
     push("alleles", alleles.join(","), theirs_alleles.join(","));
     let ours_qual = (o.log10_p_error != htsjdk_vcf::variant::NO_LOG10_PERROR)
         .then(|| ((-10.0 * o.log10_p_error) as f32).to_bits());
@@ -1045,6 +1059,7 @@ fn noodles_reads_what_htsjdk_rs_reads() {
         for (kind, found) in items {
             match kind {
                 Kind::Bai => bais.push(found),
+                Kind::CramBai => compare_bai(&found, &[], &mut report),
                 Kind::Vcf => compare_vcf(&found, &found.bytes, &mut report),
                 Kind::Bgzf => {
                     let ours = htsjdk_bgzf::read::decompress_all(&found.bytes);

@@ -249,6 +249,48 @@ pub fn read_anonymizer_with(
     )
 }
 
+/// [`read_anonymizer_with`] written to `path` as the reads come, holding neither the traversal
+/// nor the BAM. The first refusal leaves `path` as it was.
+#[allow(clippy::too_many_arguments)]
+pub fn read_anonymizer_to(
+    path: &std::path::Path,
+    source: &ReadsDataSource,
+    reference: &mut gatk_engine::reference::ReferenceFileSource,
+    arguments: &AnonymizerArguments,
+    options: &Options,
+    filter: &dyn Fn(&BamRecord) -> bool,
+    level: u32,
+    deflater: htsjdk_bgzf::Deflater,
+    md5: bool,
+) -> Result<Result<crate::sam_output::Written, std::io::Error>, ReadsError> {
+    let source_header = source.header();
+    let traversed = crate::read_walker::traverse_iter(source, &options.intervals, false, filter)?;
+    let anonymised = traversed.map(|record| {
+        let read = record?;
+        // `traverse_with_reference`'s windowless context: the read's own span.
+        let interval = crate::read_walker::read_interval(&read, source_header);
+        let mut context = gatk_engine::context::ReferenceContext::new(reference, interval, 0, 0)
+            .unwrap_or_else(|_| gatk_engine::context::ReferenceContext::empty());
+        let bases = context.bases(reference).map_err(|error| match error {
+            gatk_engine::context::ContextError::Reference(
+                gatk_engine::reference::ReferenceError::UnknownContig(contig),
+            ) => ReadsError::ContigNotInDictionary(contig),
+            other => ReadsError::Malformed(format!("{other:?}")),
+        })?;
+        Ok(anonymize_read(&read, &bases, arguments))
+    });
+    let header = header_for_sam_writer(source_header, TOOL_NAME, options);
+    crate::sam_output::write_bam_file(
+        path,
+        &header,
+        anonymised,
+        options.create_output_bam_index,
+        level,
+        deflater,
+        md5,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
