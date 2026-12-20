@@ -638,13 +638,12 @@
   "DepthOfCoverage": {
    "extracted": 7,
    "replayed": 7,
-   "matched": 0,
+   "matched": 1,
    "excluded": 0,
    "unextracted": 0,
    "inapplicable": 0,
    "diverged": [
     "DepthOfCoverageIntegrationTest#testBaseOutputNoFiltering",
-    "DepthOfCoverageIntegrationTest#testCoverageBehaviorWhenProvidedNoIntervalFile",
     "DepthOfCoverageIntegrationTest#testGeneListAllGenesCompletelyCoveredByIntervals",
     "DepthOfCoverageIntegrationTest#testGeneListDataPartallylCovered",
     "DepthOfCoverageIntegrationTest#testGeneListDataPartallylCoveredIntronGap",
@@ -1121,7 +1120,7 @@
   "IndexFeatureFile": {
    "extracted": 23,
    "replayed": 23,
-   "matched": 16,
+   "matched": 19,
    "excluded": 0,
    "unextracted": 0,
    "inapplicable": 1,
@@ -1129,9 +1128,6 @@
     "IndexFeatureFileIntegrationTest#testEnsemblGtfIndex",
     "IndexFeatureFileIntegrationTest#testNewGencodeLiftoverGtfFile",
     "IndexFeatureFileIntegrationTest#testSAMPileupGZIndex",
-    "IndexFeatureFileIntegrationTest#testUncompressedBCF2_2Index",
-    "IndexFeatureFileIntegrationTest#testVCFGZIPIndex",
-    "IndexFeatureFileIntegrationTest#testVCFGZIPIndex_inferredName",
     "IndexFeatureFileIntegrationTest#testVCFGZIndex_tabix"
    ]
   },
@@ -1418,20 +1414,11 @@
   "PostprocessGermlineCNVCalls": {
    "extracted": 26,
    "replayed": 26,
-   "matched": 16,
+   "matched": 25,
    "excluded": 0,
    "unextracted": 0,
    "inapplicable": 0,
    "diverged": [
-    "PostprocessGermlineCNVCallsIntegrationTest#testDifferentInvalidInput[10]",
-    "PostprocessGermlineCNVCallsIntegrationTest#testDifferentInvalidInput[11]",
-    "PostprocessGermlineCNVCallsIntegrationTest#testDifferentInvalidInput[6]",
-    "PostprocessGermlineCNVCallsIntegrationTest#testDifferentInvalidInput[7]",
-    "PostprocessGermlineCNVCallsIntegrationTest#testDifferentInvalidInput[8]",
-    "PostprocessGermlineCNVCallsIntegrationTest#testDifferentInvalidInput[9]",
-    "PostprocessGermlineCNVCallsIntegrationTest#testInGatkLiteDocker",
-    "PostprocessGermlineCNVCallsIntegrationTest#testQualScoreCalculationWithBreakpoints.0",
-    "PostprocessGermlineCNVCallsIntegrationTest#testQualScoreCalculationWithBreakpoints.1",
     "PostprocessGermlineCNVCallsIntegrationTest#testQualScoreCalculationWithBreakpoints.2"
    ]
   },
@@ -1685,17 +1672,13 @@
   "SelectVariants": {
    "extracted": 99,
    "replayed": 99,
-   "matched": 91,
+   "matched": 95,
    "excluded": 0,
    "unextracted": 0,
    "inapplicable": 1,
    "diverged": [
     "GenomicsDBIntegrationTest#testAsAuxiliaryVariants.1",
     "GenomicsDBIntegrationTest#testWithIntervalsAsAuxiliary.1",
-    "SelectVariantsIntegrationTest#testDropAnnotations[4]",
-    "SelectVariantsIntegrationTest#testDropAnnotations[5]",
-    "SelectVariantsIntegrationTest#testInvalidJexl",
-    "SelectVariantsIntegrationTest#testJexlDirectlyAccessGenotype",
     "SelectVariantsIntegrationTest#testNotFileVcfException",
     "SelectVariantsIntegrationTest#testRepeatedLineSelectionAndExludeFiltered"
    ]
