@@ -343,9 +343,7 @@ pub fn unfilled_regions<C: Located>(
         contexts,
         &shard.intervals,
         header,
-        |locus: &EmittedLocus, context: Option<&C>| {
-            cutter.add(locus, || is_active(locus, context))
-        },
+        |locus: &EmittedLocus, context: Option<&C>| cutter.add(locus, || is_active(locus, context)),
     )?;
     cutter.finish()
 }
@@ -522,7 +520,7 @@ impl<'h, I: Iterator<Item = BamRecord>> RegionFiller<'h, I> {
                     .iter()
                     .filter(|read| {
                         next.overlaps(
-                            &contig_of(read, header),
+                            contig_of(read, header),
                             read_utils::start(read),
                             read_utils::end(read),
                         )

@@ -699,7 +699,7 @@ fn walk_loci(
         .skip_while(|context| bounds.is_some_and(|(first, _)| context.position < first))
         .take_while(|context| bounds.is_none_or(|(_, last)| context.position <= last));
         let walked = for_each_interval_context(contexts, loci, header, |locus, context| {
-            cutter.add(&locus, || is_active(&locus.interval, context))
+            cutter.add(locus, || is_active(&locus.interval, context))
         });
         if let Some(error) = failure {
             return Err(error.into());

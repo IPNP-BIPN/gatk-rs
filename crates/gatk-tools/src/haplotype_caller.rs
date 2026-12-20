@@ -38,11 +38,11 @@ use htsjdk_vcf::variant::VariantContext;
 use crate::genotyping_engine::{Configuration, GenotypePriors, GenotypingEngine};
 use crate::haplotype_caller_engine::{ActiveRegionEvaluator, ActivityType, IsActiveArguments};
 use crate::hc_genotyping::{CallAnnotator, HcGenotypingArguments};
-use crate::reference_confidence_model::RefRecord;
 use crate::hc_region::{
     assembler_from, genotype_region, prepare_region, AssemblerArguments, CallRegionContext,
     RegionAssemblyArguments, RegionAssemblyError,
 };
+use crate::reference_confidence_model::RefRecord;
 use crate::variant_annotator_engine::Engine as AnnotatorEngine;
 
 /// Everything the command line decides for one run.
@@ -258,7 +258,11 @@ pub fn call_variants(
         random,
         assembly_variants,
         &mut |region_calls| {
-            calls.extend(region_calls.into_iter().map(RefRecord::into_variant_context))
+            calls.extend(
+                region_calls
+                    .into_iter()
+                    .map(RefRecord::into_variant_context),
+            )
         },
     );
     match outcome {
