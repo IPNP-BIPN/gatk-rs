@@ -32,6 +32,7 @@
  "crates/gatk-tools/src/calibrate_dragstr_model.rs": 1,
  "crates/gatk-tools/src/call_copy_ratio_segments.rs": 1,
  "crates/gatk-tools/src/denoise_read_counts.rs": 1,
+ "crates/gatk-tools/src/depth_of_coverage.rs": 2,
  "crates/gatk-tools/src/family_priors.rs": 1,
  "crates/gatk-tools/src/series_stats.rs": 1,
  "crates/gatk-tools/src/split_intervals.rs": 2,
