@@ -317,9 +317,9 @@
     }
   ],
   "rows": 114,
-  "tuples_total": 8012,
-  "tuples_covered": 8012,
-  "tuples_forbidden": 63,
+  "tuples_total": 8265,
+  "tuples_covered": 8265,
+  "tuples_forbidden": 64,
   "constraint_notes": [],
   "coverage": 1.0,
   "array": [
@@ -534,7 +534,7 @@
         "--tmp-dir=/work/tmp2",
         "--use-jdk-deflater=false",
         "--variant=/work/fixtures/va_noidx.vcf",
-        "--variant-output-filtering=CONTAINED"
+        "--variant-output-filtering=ANYWHERE"
       ]
     },
     {
@@ -589,7 +589,7 @@
         "--tmp-dir": "fixture[1]",
         "--use-jdk-deflater": "true",
         "--variant": "fixture[1]",
-        "--variant-output-filtering": "fixture[0]"
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=false",
@@ -641,7 +641,7 @@
         "--tmp-dir=/work/tmp2",
         "--use-jdk-deflater=true",
         "--variant=/work/fixtures/va_noidx.vcf",
-        "--variant-output-filtering=<unset>"
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -696,7 +696,7 @@
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "false",
         "--variant": "fixture[0]",
-        "--variant-output-filtering": "fixture[1]"
+        "--variant-output-filtering": "fixture[3]"
       },
       "arguments": [
         "--add-output-sam-program-record=false",
@@ -803,7 +803,7 @@
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "false",
         "--variant": "fixture[1]",
-        "--variant-output-filtering": "fixture[0]"
+        "--variant-output-filtering": "fixture[3]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -855,7 +855,7 @@
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=false",
         "--variant=/work/fixtures/va_noidx.vcf",
-        "--variant-output-filtering=<unset>"
+        "--variant-output-filtering=CONTAINED"
       ]
     },
     {
@@ -1069,7 +1069,7 @@
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
         "--variant=/work/fixtures/va_noidx.vcf",
-        "--variant-output-filtering=CONTAINED"
+        "--variant-output-filtering=ANYWHERE"
       ]
     },
     {
@@ -1124,7 +1124,7 @@
         "--tmp-dir": "fixture[1]",
         "--use-jdk-deflater": "false",
         "--variant": "fixture[0]",
-        "--variant-output-filtering": "fixture[0]"
+        "--variant-output-filtering": "fixture[1]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -1176,7 +1176,7 @@
         "--tmp-dir=/work/tmp2",
         "--use-jdk-deflater=false",
         "--variant=/work/fixtures/va.vcf",
-        "--variant-output-filtering=<unset>"
+        "--variant-output-filtering=ANYWHERE"
       ]
     },
     {
@@ -1231,7 +1231,7 @@
         "--tmp-dir": "fixture[1]",
         "--use-jdk-deflater": "true",
         "--variant": "fixture[0]",
-        "--variant-output-filtering": "fixture[1]"
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -1283,7 +1283,7 @@
         "--tmp-dir=/work/tmp2",
         "--use-jdk-deflater=true",
         "--variant=/work/fixtures/va.vcf",
-        "--variant-output-filtering=CONTAINED"
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -1445,7 +1445,7 @@
         "--tmp-dir": "fixture[1]",
         "--use-jdk-deflater": "true",
         "--variant": "fixture[1]",
-        "--variant-output-filtering": "fixture[1]"
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -1497,7 +1497,7 @@
         "--tmp-dir=/work/tmp2",
         "--use-jdk-deflater=true",
         "--variant=/work/fixtures/va_noidx.vcf",
-        "--variant-output-filtering=CONTAINED"
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -1659,7 +1659,7 @@
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "false",
         "--variant": "fixture[1]",
-        "--variant-output-filtering": "fixture[1]"
+        "--variant-output-filtering": "fixture[3]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -1873,7 +1873,7 @@
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
         "--variant": "fixture[0]",
-        "--variant-output-filtering": "fixture[0]"
+        "--variant-output-filtering": "fixture[1]"
       },
       "arguments": [
         "--add-output-sam-program-record=false",
@@ -1925,7 +1925,7 @@
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
         "--variant=/work/fixtures/va.vcf",
-        "--variant-output-filtering=<unset>"
+        "--variant-output-filtering=ANYWHERE"
       ]
     },
     {
@@ -1980,7 +1980,7 @@
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "false",
         "--variant": "fixture[1]",
-        "--variant-output-filtering": "fixture[0]"
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=false",
@@ -2032,7 +2032,7 @@
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=false",
         "--variant=/work/fixtures/va_noidx.vcf",
-        "--variant-output-filtering=<unset>"
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -2194,7 +2194,7 @@
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
         "--variant": "fixture[1]",
-        "--variant-output-filtering": "fixture[1]"
+        "--variant-output-filtering": "fixture[3]"
       },
       "arguments": [
         "--add-output-sam-program-record=false",
@@ -2301,7 +2301,7 @@
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "false",
         "--variant": "fixture[1]",
-        "--variant-output-filtering": "fixture[0]"
+        "--variant-output-filtering": "fixture[1]"
       },
       "arguments": [
         "--add-output-sam-program-record=false",
@@ -2353,7 +2353,7 @@
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=false",
         "--variant=/work/fixtures/va_noidx.vcf",
-        "--variant-output-filtering=<unset>"
+        "--variant-output-filtering=ANYWHERE"
       ]
     },
     {
@@ -2408,7 +2408,7 @@
         "--tmp-dir": "fixture[1]",
         "--use-jdk-deflater": "false",
         "--variant": "fixture[1]",
-        "--variant-output-filtering": "fixture[1]"
+        "--variant-output-filtering": "fixture[3]"
       },
       "arguments": [
         "--add-output-sam-program-record=false",
@@ -2515,7 +2515,7 @@
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "false",
         "--variant": "fixture[0]",
-        "--variant-output-filtering": "fixture[0]"
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=false",
@@ -2567,7 +2567,7 @@
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=false",
         "--variant=/work/fixtures/va.vcf",
-        "--variant-output-filtering=<unset>"
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -2622,7 +2622,7 @@
         "--tmp-dir": "fixture[1]",
         "--use-jdk-deflater": "true",
         "--variant": "fixture[1]",
-        "--variant-output-filtering": "fixture[1]"
+        "--variant-output-filtering": "fixture[3]"
       },
       "arguments": [
         "--add-output-sam-program-record=false",
@@ -2836,7 +2836,7 @@
         "--tmp-dir": "fixture[1]",
         "--use-jdk-deflater": "true",
         "--variant": "fixture[0]",
-        "--variant-output-filtering": "fixture[0]"
+        "--variant-output-filtering": "fixture[1]"
       },
       "arguments": [
         "--add-output-sam-program-record=false",
@@ -2888,7 +2888,7 @@
         "--tmp-dir=/work/tmp2",
         "--use-jdk-deflater=true",
         "--variant=/work/fixtures/va.vcf",
-        "--variant-output-filtering=<unset>"
+        "--variant-output-filtering=ANYWHERE"
       ]
     },
     {
@@ -3050,7 +3050,7 @@
         "--tmp-dir": "fixture[1]",
         "--use-jdk-deflater": "true",
         "--variant": "fixture[0]",
-        "--variant-output-filtering": "fixture[0]"
+        "--variant-output-filtering": "fixture[1]"
       },
       "arguments": [
         "--add-output-sam-program-record=false",
@@ -3102,7 +3102,7 @@
         "--tmp-dir=/work/tmp2",
         "--use-jdk-deflater=true",
         "--variant=/work/fixtures/va.vcf",
-        "--variant-output-filtering=<unset>"
+        "--variant-output-filtering=ANYWHERE"
       ]
     },
     {
@@ -3264,7 +3264,7 @@
         "--tmp-dir": "fixture[1]",
         "--use-jdk-deflater": "true",
         "--variant": "fixture[0]",
-        "--variant-output-filtering": "fixture[1]"
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -3316,7 +3316,7 @@
         "--tmp-dir=/work/tmp2",
         "--use-jdk-deflater=true",
         "--variant=/work/fixtures/va.vcf",
-        "--variant-output-filtering=CONTAINED"
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -3371,7 +3371,7 @@
         "--tmp-dir": "fixture[1]",
         "--use-jdk-deflater": "true",
         "--variant": "fixture[0]",
-        "--variant-output-filtering": "fixture[1]"
+        "--variant-output-filtering": "fixture[0]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -3423,7 +3423,7 @@
         "--tmp-dir=/work/tmp2",
         "--use-jdk-deflater=true",
         "--variant=/work/fixtures/va.vcf",
-        "--variant-output-filtering=CONTAINED"
+        "--variant-output-filtering=<unset>"
       ]
     },
     {
@@ -3478,7 +3478,7 @@
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
         "--variant": "fixture[0]",
-        "--variant-output-filtering": "fixture[0]"
+        "--variant-output-filtering": "fixture[1]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -3530,7 +3530,7 @@
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
         "--variant=/work/fixtures/va.vcf",
-        "--variant-output-filtering=<unset>"
+        "--variant-output-filtering=ANYWHERE"
       ]
     },
     {
@@ -3637,7 +3637,7 @@
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
         "--variant=/work/fixtures/va.vcf",
-        "--variant-output-filtering=CONTAINED"
+        "--variant-output-filtering=ANYWHERE"
       ]
     },
     {
@@ -3799,7 +3799,7 @@
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
         "--variant": "fixture[0]",
-        "--variant-output-filtering": "fixture[0]"
+        "--variant-output-filtering": "fixture[1]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -3851,7 +3851,7 @@
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
         "--variant=/work/fixtures/va.vcf",
-        "--variant-output-filtering=<unset>"
+        "--variant-output-filtering=ANYWHERE"
       ]
     },
     {
@@ -3906,7 +3906,7 @@
         "--tmp-dir": "fixture[1]",
         "--use-jdk-deflater": "true",
         "--variant": "fixture[0]",
-        "--variant-output-filtering": "fixture[0]"
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -3958,7 +3958,7 @@
         "--tmp-dir=/work/tmp2",
         "--use-jdk-deflater=true",
         "--variant=/work/fixtures/va.vcf",
-        "--variant-output-filtering=<unset>"
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -4227,7 +4227,7 @@
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
         "--variant": "fixture[1]",
-        "--variant-output-filtering": "fixture[0]"
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -4279,7 +4279,7 @@
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
         "--variant=/work/fixtures/va_noidx.vcf",
-        "--variant-output-filtering=<unset>"
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -4334,7 +4334,7 @@
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
         "--variant": "fixture[0]",
-        "--variant-output-filtering": "fixture[0]"
+        "--variant-output-filtering": "fixture[3]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -4386,7 +4386,7 @@
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
         "--variant=/work/fixtures/va.vcf",
-        "--variant-output-filtering=<unset>"
+        "--variant-output-filtering=CONTAINED"
       ]
     },
     {
@@ -4548,7 +4548,7 @@
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
         "--variant": "fixture[0]",
-        "--variant-output-filtering": "fixture[1]"
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -4600,7 +4600,7 @@
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
         "--variant=/work/fixtures/va.vcf",
-        "--variant-output-filtering=CONTAINED"
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -4869,7 +4869,7 @@
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
         "--variant": "fixture[0]",
-        "--variant-output-filtering": "fixture[0]"
+        "--variant-output-filtering": "fixture[3]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -4921,7 +4921,7 @@
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
         "--variant=/work/fixtures/va.vcf",
-        "--variant-output-filtering=<unset>"
+        "--variant-output-filtering=CONTAINED"
       ]
     },
     {
@@ -4976,7 +4976,7 @@
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
         "--variant": "fixture[0]",
-        "--variant-output-filtering": "fixture[0]"
+        "--variant-output-filtering": "fixture[1]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -5028,7 +5028,7 @@
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
         "--variant=/work/fixtures/va.vcf",
-        "--variant-output-filtering=<unset>"
+        "--variant-output-filtering=ANYWHERE"
       ]
     },
     {
@@ -5083,7 +5083,7 @@
         "--tmp-dir": "fixture[1]",
         "--use-jdk-deflater": "false",
         "--variant": "fixture[1]",
-        "--variant-output-filtering": "fixture[0]"
+        "--variant-output-filtering": "fixture[1]"
       },
       "arguments": [
         "--add-output-sam-program-record=false",
@@ -5135,7 +5135,7 @@
         "--tmp-dir=/work/tmp2",
         "--use-jdk-deflater=false",
         "--variant=/work/fixtures/va_noidx.vcf",
-        "--variant-output-filtering=<unset>"
+        "--variant-output-filtering=ANYWHERE"
       ]
     },
     {
@@ -5190,7 +5190,7 @@
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
         "--variant": "fixture[0]",
-        "--variant-output-filtering": "fixture[0]"
+        "--variant-output-filtering": "fixture[1]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -5242,7 +5242,7 @@
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
         "--variant=/work/fixtures/va.vcf",
-        "--variant-output-filtering=<unset>"
+        "--variant-output-filtering=ANYWHERE"
       ]
     },
     {
@@ -5297,7 +5297,7 @@
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
         "--variant": "fixture[0]",
-        "--variant-output-filtering": "fixture[0]"
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -5349,7 +5349,7 @@
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
         "--variant=/work/fixtures/va.vcf",
-        "--variant-output-filtering=<unset>"
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -5404,7 +5404,7 @@
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
         "--variant": "fixture[0]",
-        "--variant-output-filtering": "fixture[1]"
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -5456,7 +5456,7 @@
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
         "--variant=/work/fixtures/va.vcf",
-        "--variant-output-filtering=CONTAINED"
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -5618,7 +5618,7 @@
         "--tmp-dir": "fixture[1]",
         "--use-jdk-deflater": "false",
         "--variant": "fixture[1]",
-        "--variant-output-filtering": "fixture[0]"
+        "--variant-output-filtering": "fixture[1]"
       },
       "arguments": [
         "--add-output-sam-program-record=false",
@@ -5670,7 +5670,7 @@
         "--tmp-dir=/work/tmp2",
         "--use-jdk-deflater=false",
         "--variant=/work/fixtures/va_noidx.vcf",
-        "--variant-output-filtering=<unset>"
+        "--variant-output-filtering=ANYWHERE"
       ]
     },
     {
@@ -5725,7 +5725,7 @@
         "--tmp-dir": "fixture[1]",
         "--use-jdk-deflater": "false",
         "--variant": "fixture[1]",
-        "--variant-output-filtering": "fixture[0]"
+        "--variant-output-filtering": "fixture[1]"
       },
       "arguments": [
         "--add-output-sam-program-record=false",
@@ -5777,7 +5777,7 @@
         "--tmp-dir=/work/tmp2",
         "--use-jdk-deflater=false",
         "--variant=/work/fixtures/va_noidx.vcf",
-        "--variant-output-filtering=<unset>"
+        "--variant-output-filtering=ANYWHERE"
       ]
     },
     {
@@ -5832,7 +5832,7 @@
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
         "--variant": "fixture[1]",
-        "--variant-output-filtering": "fixture[1]"
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -5884,7 +5884,7 @@
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
         "--variant=/work/fixtures/va_noidx.vcf",
-        "--variant-output-filtering=CONTAINED"
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -5939,7 +5939,7 @@
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
         "--variant": "fixture[0]",
-        "--variant-output-filtering": "fixture[1]"
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -5991,7 +5991,7 @@
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
         "--variant=/work/fixtures/va.vcf",
-        "--variant-output-filtering=CONTAINED"
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -6098,7 +6098,7 @@
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
         "--variant=/work/fixtures/va.vcf",
-        "--variant-output-filtering=CONTAINED"
+        "--variant-output-filtering=ANYWHERE"
       ]
     },
     {
@@ -6153,7 +6153,7 @@
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
         "--variant": "fixture[0]",
-        "--variant-output-filtering": "fixture[1]"
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -6205,7 +6205,7 @@
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
         "--variant=/work/fixtures/va.vcf",
-        "--variant-output-filtering=CONTAINED"
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -6260,7 +6260,7 @@
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
         "--variant": "fixture[0]",
-        "--variant-output-filtering": "fixture[0]"
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -6312,7 +6312,7 @@
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
         "--variant=/work/fixtures/va.vcf",
-        "--variant-output-filtering=<unset>"
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -6346,7 +6346,7 @@
         "--interval-merging-rule": "ALL",
         "--interval-padding": "fixture[0]",
         "--interval-set-rule": "UNION",
-        "--intervals": "fixture[0]",
+        "--intervals": "fixture[1]",
         "--inverted-read-filter": "fixture[0]",
         "--keep-reverse-strand-only": "fixture[0]",
         "--lenient": "true",
@@ -6367,7 +6367,7 @@
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
         "--variant": "fixture[0]",
-        "--variant-output-filtering": "fixture[0]"
+        "--variant-output-filtering": "fixture[3]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -6398,7 +6398,7 @@
         "--interval-merging-rule=ALL",
         "--interval-padding=0",
         "--interval-set-rule=UNION",
-        "--intervals=null",
+        "--intervals=chr1:290-610",
         "--inverted-read-filter=null",
         "--keep-reverse-strand-only=<unset>",
         "--lenient=true",
@@ -6419,7 +6419,7 @@
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
         "--variant=/work/fixtures/va.vcf",
-        "--variant-output-filtering=<unset>"
+        "--variant-output-filtering=CONTAINED"
       ]
     },
     {
@@ -6474,7 +6474,7 @@
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
         "--variant": "fixture[0]",
-        "--variant-output-filtering": "fixture[0]"
+        "--variant-output-filtering": "fixture[3]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -6526,7 +6526,7 @@
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
         "--variant=/work/fixtures/va.vcf",
-        "--variant-output-filtering=<unset>"
+        "--variant-output-filtering=CONTAINED"
       ]
     },
     {
@@ -6560,7 +6560,7 @@
         "--interval-merging-rule": "ALL",
         "--interval-padding": "fixture[0]",
         "--interval-set-rule": "UNION",
-        "--intervals": "fixture[0]",
+        "--intervals": "fixture[1]",
         "--inverted-read-filter": "fixture[0]",
         "--keep-reverse-strand-only": "fixture[0]",
         "--lenient": "true",
@@ -6581,7 +6581,7 @@
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
         "--variant": "fixture[0]",
-        "--variant-output-filtering": "fixture[0]"
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -6612,7 +6612,7 @@
         "--interval-merging-rule=ALL",
         "--interval-padding=0",
         "--interval-set-rule=UNION",
-        "--intervals=null",
+        "--intervals=chr1:290-610",
         "--inverted-read-filter=null",
         "--keep-reverse-strand-only=<unset>",
         "--lenient=true",
@@ -6633,7 +6633,7 @@
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
         "--variant=/work/fixtures/va.vcf",
-        "--variant-output-filtering=<unset>"
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -6688,7 +6688,7 @@
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
         "--variant": "fixture[0]",
-        "--variant-output-filtering": "fixture[0]"
+        "--variant-output-filtering": "fixture[3]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -6740,7 +6740,7 @@
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
         "--variant=/work/fixtures/va.vcf",
-        "--variant-output-filtering=<unset>"
+        "--variant-output-filtering=CONTAINED"
       ]
     },
     {
@@ -6881,7 +6881,7 @@
         "--interval-merging-rule": "ALL",
         "--interval-padding": "fixture[0]",
         "--interval-set-rule": "UNION",
-        "--intervals": "fixture[0]",
+        "--intervals": "fixture[1]",
         "--inverted-read-filter": "fixture[0]",
         "--keep-reverse-strand-only": "fixture[0]",
         "--lenient": "true",
@@ -6902,7 +6902,7 @@
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
         "--variant": "fixture[0]",
-        "--variant-output-filtering": "fixture[0]"
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -6933,7 +6933,7 @@
         "--interval-merging-rule=ALL",
         "--interval-padding=0",
         "--interval-set-rule=UNION",
-        "--intervals=null",
+        "--intervals=chr1:290-610",
         "--inverted-read-filter=null",
         "--keep-reverse-strand-only=<unset>",
         "--lenient=true",
@@ -6954,7 +6954,7 @@
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
         "--variant=/work/fixtures/va.vcf",
-        "--variant-output-filtering=<unset>"
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -7523,7 +7523,7 @@
         "--interval-merging-rule": "ALL",
         "--interval-padding": "fixture[0]",
         "--interval-set-rule": "UNION",
-        "--intervals": "fixture[0]",
+        "--intervals": "fixture[1]",
         "--inverted-read-filter": "fixture[0]",
         "--keep-reverse-strand-only": "fixture[0]",
         "--lenient": "true",
@@ -7544,7 +7544,7 @@
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
         "--variant": "fixture[0]",
-        "--variant-output-filtering": "fixture[0]"
+        "--variant-output-filtering": "fixture[3]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -7575,7 +7575,7 @@
         "--interval-merging-rule=ALL",
         "--interval-padding=0",
         "--interval-set-rule=UNION",
-        "--intervals=null",
+        "--intervals=chr1:290-610",
         "--inverted-read-filter=null",
         "--keep-reverse-strand-only=<unset>",
         "--lenient=true",
@@ -7596,7 +7596,7 @@
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
         "--variant=/work/fixtures/va.vcf",
-        "--variant-output-filtering=<unset>"
+        "--variant-output-filtering=CONTAINED"
       ]
     },
     {
@@ -7737,7 +7737,7 @@
         "--interval-merging-rule": "ALL",
         "--interval-padding": "fixture[0]",
         "--interval-set-rule": "UNION",
-        "--intervals": "fixture[0]",
+        "--intervals": "fixture[1]",
         "--inverted-read-filter": "fixture[0]",
         "--keep-reverse-strand-only": "fixture[0]",
         "--lenient": "true",
@@ -7758,7 +7758,7 @@
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
         "--variant": "fixture[0]",
-        "--variant-output-filtering": "fixture[0]"
+        "--variant-output-filtering": "fixture[3]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -7789,7 +7789,7 @@
         "--interval-merging-rule=ALL",
         "--interval-padding=0",
         "--interval-set-rule=UNION",
-        "--intervals=null",
+        "--intervals=chr1:290-610",
         "--inverted-read-filter=null",
         "--keep-reverse-strand-only=<unset>",
         "--lenient=true",
@@ -7810,7 +7810,7 @@
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
         "--variant=/work/fixtures/va.vcf",
-        "--variant-output-filtering=<unset>"
+        "--variant-output-filtering=CONTAINED"
       ]
     },
     {
@@ -7951,7 +7951,7 @@
         "--interval-merging-rule": "ALL",
         "--interval-padding": "fixture[0]",
         "--interval-set-rule": "UNION",
-        "--intervals": "fixture[0]",
+        "--intervals": "fixture[1]",
         "--inverted-read-filter": "fixture[0]",
         "--keep-reverse-strand-only": "fixture[0]",
         "--lenient": "true",
@@ -7972,7 +7972,7 @@
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
         "--variant": "fixture[0]",
-        "--variant-output-filtering": "fixture[0]"
+        "--variant-output-filtering": "fixture[3]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -8003,7 +8003,7 @@
         "--interval-merging-rule=ALL",
         "--interval-padding=0",
         "--interval-set-rule=UNION",
-        "--intervals=null",
+        "--intervals=chr1:290-610",
         "--inverted-read-filter=null",
         "--keep-reverse-strand-only=<unset>",
         "--lenient=true",
@@ -8024,7 +8024,7 @@
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
         "--variant=/work/fixtures/va.vcf",
-        "--variant-output-filtering=<unset>"
+        "--variant-output-filtering=CONTAINED"
       ]
     },
     {
@@ -8593,7 +8593,7 @@
         "--interval-merging-rule": "ALL",
         "--interval-padding": "fixture[0]",
         "--interval-set-rule": "UNION",
-        "--intervals": "fixture[0]",
+        "--intervals": "fixture[1]",
         "--inverted-read-filter": "fixture[0]",
         "--keep-reverse-strand-only": "fixture[0]",
         "--lenient": "true",
@@ -8614,7 +8614,7 @@
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
         "--variant": "fixture[0]",
-        "--variant-output-filtering": "fixture[0]"
+        "--variant-output-filtering": "fixture[3]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -8645,7 +8645,7 @@
         "--interval-merging-rule=ALL",
         "--interval-padding=0",
         "--interval-set-rule=UNION",
-        "--intervals=null",
+        "--intervals=chr1:290-610",
         "--inverted-read-filter=null",
         "--keep-reverse-strand-only=<unset>",
         "--lenient=true",
@@ -8666,7 +8666,7 @@
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
         "--variant=/work/fixtures/va.vcf",
-        "--variant-output-filtering=<unset>"
+        "--variant-output-filtering=CONTAINED"
       ]
     },
     {
@@ -9791,7 +9791,7 @@
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
         "--variant": "fixture[0]",
-        "--variant-output-filtering": "fixture[0]"
+        "--variant-output-filtering": "fixture[1]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -9843,7 +9843,7 @@
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
         "--variant=/work/fixtures/va.vcf",
-        "--variant-output-filtering=<unset>"
+        "--variant-output-filtering=ANYWHERE"
       ]
     },
     {
@@ -10326,7 +10326,7 @@
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
         "--variant": "fixture[0]",
-        "--variant-output-filtering": "fixture[0]"
+        "--variant-output-filtering": "fixture[1]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -10378,7 +10378,7 @@
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
         "--variant=/work/fixtures/va.vcf",
-        "--variant-output-filtering=<unset>"
+        "--variant-output-filtering=ANYWHERE"
       ]
     },
     {
@@ -10840,7 +10840,7 @@
         "--interval-merging-rule": "ALL",
         "--interval-padding": "fixture[0]",
         "--interval-set-rule": "UNION",
-        "--intervals": "fixture[0]",
+        "--intervals": "fixture[1]",
         "--inverted-read-filter": "fixture[0]",
         "--keep-reverse-strand-only": "fixture[0]",
         "--lenient": "true",
@@ -10861,7 +10861,7 @@
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
         "--variant": "fixture[0]",
-        "--variant-output-filtering": "fixture[0]"
+        "--variant-output-filtering": "fixture[2]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -10892,7 +10892,7 @@
         "--interval-merging-rule=ALL",
         "--interval-padding=0",
         "--interval-set-rule=UNION",
-        "--intervals=null",
+        "--intervals=chr1:290-610",
         "--inverted-read-filter=null",
         "--keep-reverse-strand-only=<unset>",
         "--lenient=true",
@@ -10913,7 +10913,7 @@
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
         "--variant=/work/fixtures/va.vcf",
-        "--variant-output-filtering=<unset>"
+        "--variant-output-filtering=STARTS_IN"
       ]
     },
     {
@@ -11910,7 +11910,7 @@
         "--interval-merging-rule": "ALL",
         "--interval-padding": "fixture[0]",
         "--interval-set-rule": "UNION",
-        "--intervals": "fixture[0]",
+        "--intervals": "fixture[1]",
         "--inverted-read-filter": "fixture[0]",
         "--keep-reverse-strand-only": "fixture[0]",
         "--lenient": "true",
@@ -11931,7 +11931,7 @@
         "--tmp-dir": "fixture[0]",
         "--use-jdk-deflater": "true",
         "--variant": "fixture[0]",
-        "--variant-output-filtering": "fixture[0]"
+        "--variant-output-filtering": "fixture[3]"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -11962,7 +11962,7 @@
         "--interval-merging-rule=ALL",
         "--interval-padding=0",
         "--interval-set-rule=UNION",
-        "--intervals=null",
+        "--intervals=chr1:290-610",
         "--inverted-read-filter=null",
         "--keep-reverse-strand-only=<unset>",
         "--lenient=true",
@@ -11983,7 +11983,7 @@
         "--tmp-dir=/work/tmp",
         "--use-jdk-deflater=true",
         "--variant=/work/fixtures/va.vcf",
-        "--variant-output-filtering=<unset>"
+        "--variant-output-filtering=CONTAINED"
       ]
     },
     {

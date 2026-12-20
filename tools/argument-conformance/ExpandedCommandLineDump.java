@@ -46,6 +46,8 @@ public class ExpandedCommandLineDump {
             case "CountReads" -> new org.broadinstitute.hellbender.tools.CountReads();
             case "CountVariants" -> new org.broadinstitute.hellbender.tools.walkers.CountVariants();
             case "IndexFeatureFile" -> new org.broadinstitute.hellbender.tools.IndexFeatureFile();
+            case "VariantRecalibrator" ->
+                    new org.broadinstitute.hellbender.tools.walkers.vqsr.VariantRecalibrator();
             case "CreateHadoopBamSplittingIndex" ->
                     new org.broadinstitute.hellbender.tools.spark.CreateHadoopBamSplittingIndex();
             default -> new org.broadinstitute.hellbender.tools.PrintReads();
@@ -94,6 +96,18 @@ public class ExpandedCommandLineDump {
         run("CountVariants", "one-variant", "-V", "/dev/null");
         run("IndexFeatureFile", "one-input", "-I", "/dev/null");
         run("CreateHadoopBamSplittingIndex", "one-input", "-I", "/dev/null");
+
+        // A tag's attributes join the name in the order typed; two orders tell that from a hash.
+        run("PrintReads", "tagged-input", "-I:reads", "/dev/null", "-O", "/dev/null");
+        run("PrintReads", "tagged-input-with-attributes",
+                "-I:reads,zeta=1,alpha=2", "/dev/null", "-O", "/dev/null");
+        run("CountVariants", "tagged-variant-with-attributes", "-V:calls,zeta=1,alpha=2", "/dev/null");
+        run("VariantRecalibrator", "tagged-resources",
+                "-V", "/dev/null", "-O", "/dev/null", "--tranches-file", "/dev/null",
+                "-an", "QD", "-mode", "SNP",
+                "--resource:hapmap,known=false,training=true,truth=true,prior=15", "/dev/null",
+                "--resource:omni,prior=12,truth=true,training=true,known=false", "/dev/null",
+                "--resource:dbsnp", "/dev/null");
 
         System.out.print(buf);
     }
