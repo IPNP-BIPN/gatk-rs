@@ -7686,13 +7686,17 @@ fn wanted_start(
 /// A supporting callset's header lines and its records at the wanted starts, read a line at a
 /// time. `None` on anything but a clean read, so the caller reads the file whole and refuses it
 /// exactly as before.
+/// A supporting callset read by [`streamed_supporting`]: its header lines, and each wanted record
+/// with the text it was read from.
+type StreamedSupporting = (
+    Vec<htsjdk_vcf::header::HeaderLine>,
+    Vec<(String, gatk_tools::calculate_genotype_posteriors::Record)>,
+);
+
 fn streamed_supporting(
     path: &str,
     wanted: Option<&std::collections::HashSet<SupportingLocus>>,
-) -> Option<(
-    Vec<htsjdk_vcf::header::HeaderLine>,
-    Vec<(String, gatk_tools::calculate_genotype_posteriors::Record)>,
-)> {
+) -> Option<StreamedSupporting> {
     let mut file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
     let first = std::io::BufRead::fill_buf(&mut file).ok()?;
     let mut reader = if gatk_tools::read_walker_refusal::is_block_compressed(first) {
