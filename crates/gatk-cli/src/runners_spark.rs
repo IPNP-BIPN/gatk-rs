@@ -884,6 +884,7 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
                 let directory = std::path::Path::new(&output);
                 std::fs::create_dir_all(directory)
                     .and_then(|()| std::fs::rename(&scratch, directory.join("part-00000")))
+                    .and_then(|()| empty_parts(parser, directory))
                     .and_then(|()| std::fs::write(directory.join("_SUCCESS"), b""))
                     .map_err(|error| {
                         let _ = std::fs::remove_file(&scratch);
@@ -942,9 +943,36 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
     let directory = std::path::Path::new(&output);
     std::fs::create_dir_all(directory)
         .and_then(|()| std::fs::write(directory.join("part-00000"), &text))
+        .and_then(|()| empty_parts(parser, directory))
         .and_then(|()| std::fs::write(directory.join("_SUCCESS"), b""))
         .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
     Ok(None)
+}
+
+/// The `part-NNNNN` files after the first that `saveAsTextFile` writes, one per partition: a BAM
+/// is read in splits of `--bam-partition-size`, 32 MiB when it is 0, and every split is a partition.
+///
+/// shortcut: every locus is written to part-00000, which is GATK's answer only when the traversed
+/// loci all fall in the first split; map each shard to the split its reads start in to upgrade.
+fn empty_parts(parser: &Parser, directory: &std::path::Path) -> std::io::Result<()> {
+    let input = arguments(parser, "input")
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    if !input.to_ascii_lowercase().ends_with(".bam") {
+        return Ok(());
+    }
+    let split = match number_or(parser, "bam-partition-size", 0) {
+        size if size > 0 => size as u64,
+        _ => 32 * 1024 * 1024,
+    };
+    let length = std::fs::metadata(&input)
+        .map(|file| file.len())
+        .unwrap_or(0);
+    for part in 1..length.div_ceil(split) {
+        std::fs::write(directory.join(format!("part-{part:05}")), b"")?;
+    }
+    Ok(())
 }
 
 /// `Shard.divideIntervalIntoShards` with no padding.
