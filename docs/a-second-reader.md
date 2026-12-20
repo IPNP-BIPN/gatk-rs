@@ -2,14 +2,14 @@
 
 Issue #1393.
 
-**Verdict: keep it in CI as a gate.** noodles 0.119.0 is a dev-dependency of `gatk-corpus`. The test
+**Verdict: keep it in CI as a gate.** noodles is a dev-dependency of `gatk-corpus` (0.119.0 when this was measured, 0.121.0 now). The test
 `noodles_reads_what_htsjdk_rs_reads` reads every BAM, BAI, BGZF stream, tabix index and VCF that
 the 368 goldens carry. It reads each with htsjdk-rs and with noodles, and fails on any disagreement
 nobody has judged. It also fails if a judged disagreement stops happening, so a fix cannot leave a
 stale entry in the list. It found one real bug, in htsjdk-rs's genotype model, and that bug leads
 to a SelectVariants divergence from the oracle. The other three disagreements are noodles being
 stricter than the reference on purpose. The gate costs about 8 s of CPU per `cargo test` run. Nothing
-reaches the byte path, which follows `docs/when-a-dependency-is-cheaper-than-a-port.md`.
+reaches the byte path yet; `docs/a-library-first-and-gatks-rules-on-top.md` says how that changes.
 
 ## What it reads
 
@@ -85,7 +85,8 @@ says when to query every record again: when the index writer or either reader ch
 
 ## Pinning
 
-`noodles = { version = "0.119.0", features = [...] }`, plus the 23 packages it adds to `Cargo.lock`.
-Its rust-version is 1.91, below the pinned 1.97.1. Its README calls the API experimental, so an
+`noodles = { version = "0.121.0", features = [...] }`, plus the packages it adds to `Cargo.lock`.
+Its rust-version is 1.91, below the pinned 1.98.0. Its README calls the API experimental, so an
 upgrade can break the test's code. That is a test-only change, and the `KNOWN` list says what the
-upgraded reader must still refuse.
+upgraded reader must still refuse. The move to 0.121.0 did once: noodles-vcf 0.98 holds an ALT
+allele as `Option<String>`, and the test maps `None` back to the `.` that 0.97 kept.

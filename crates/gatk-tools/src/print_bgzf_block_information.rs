@@ -21,7 +21,12 @@
 //! `bgzfPath.getFileName()` reaches the report, while the `UserException`s carry the whole path,
 //! which is why [`report`] takes the name and [`Refusal`] takes the path.
 
-use htsjdk_bgzf::{BLOCK_HEADER_LENGTH, EMPTY_GZIP_BLOCK, MAX_COMPRESSED_BLOCK_SIZE};
+use gatk_engine::bgzf::EOF_BLOCK as EMPTY_GZIP_BLOCK;
+
+/// `BlockCompressedStreamConstants.BLOCK_HEADER_LENGTH` and `MAX_COMPRESSED_BLOCK_SIZE`, which the
+/// tool's own parser reads blocks by (SAM spec 4.1).
+const BLOCK_HEADER_LENGTH: usize = 18;
+const MAX_COMPRESSED_BLOCK_SIZE: usize = 1 << 16;
 
 /// One block, as the tool's own parser reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -44,7 +44,7 @@ fn index_bytes(text: &str, label: &str) -> Vec<u8> {
     let compressed = corpus::decode_base64(&encoded);
     // A tabix index is BGZF, which is gzip with the block extra field: the same decompressor the
     // BAM reader uses reads it.
-    htsjdk_bgzf::read::decompress_all(&compressed).expect("the index is BGZF")
+    gatk_engine::bgzf::decompress_all(&compressed).expect("the index is BGZF")
 }
 
 #[test]

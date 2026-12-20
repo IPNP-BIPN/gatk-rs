@@ -84,44 +84,45 @@ pub fn run_over(
     // is refused before the reference is touched.
     let mut writer = FastaReferenceWriter::new(bases_per_line, true).map_err(MakerError::Writer)?;
 
-    let applied =
-        reference_walker::traverse_intervals(reference, intervals, |locus: &SimpleInterval| {
-            locus.clone()
-        })
-        .map_err(MakerError::Traversal)?;
-
     let mut count = 0usize;
     let mut last: Option<SimpleInterval> = None;
     let mut start_position = 0;
     let mut sequence: Vec<u8> = Vec::new();
 
-    for call in &applied {
-        let interval = &call.window;
-        // `advancePosition`: a first locus opens a sequence, and a locus that is not within one of
-        // the last closes the sequence before opening the next.
-        let new_sequence = match &last {
-            None => true,
-            Some(previous) => !within_distance_of(previous, interval, 1),
-        };
-        if new_sequence {
-            if last.is_some() {
-                finalize(
-                    &mut writer,
-                    count,
-                    &last,
-                    start_position,
-                    &sequence,
-                    bases_per_line,
-                )?;
+    reference_walker::for_each_applied(
+        reference,
+        intervals,
+        |locus: &SimpleInterval| locus.clone(),
+        MakerError::Traversal,
+        |call| {
+            let interval = call.window;
+            // `advancePosition`: a first locus opens a sequence, and a locus that is not within one
+            // of the last closes the sequence before opening the next.
+            let new_sequence = match &last {
+                None => true,
+                Some(previous) => !within_distance_of(previous, &interval, 1),
+            };
+            if new_sequence {
+                if last.is_some() {
+                    finalize(
+                        &mut writer,
+                        count,
+                        &last,
+                        start_position,
+                        &sequence,
+                        bases_per_line,
+                    )?;
+                }
+                count += 1;
+                start_position = interval.start;
+                sequence.clear();
             }
-            count += 1;
-            start_position = interval.start;
-            sequence.clear();
-        }
-        last = Some(interval.clone());
-        // `getBase()`, which at the default window is the window's only byte.
-        sequence.push(call.bases[0]);
-    }
+            // `getBase()`, which at the default window is the window's only byte.
+            sequence.push(call.bases[0]);
+            last = Some(interval);
+            Ok(())
+        },
+    )?;
 
     // `onTraversalSuccess` finalizes whatever is open. A traversal that applied nothing still calls
     // it, and the reference then writes a sequence with a null name -- which cannot happen here,

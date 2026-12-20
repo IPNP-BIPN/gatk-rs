@@ -31,13 +31,31 @@
       "cases": 1
     },
     {
+      "id": "bgzf-libdeflate",
+      "status": "oracle-backed",
+      "tools": [],
+      "cases": 1
+    },
+    {
       "id": "bgzf-termination",
       "status": "oracle-backed",
       "tools": [],
       "cases": 1
     },
     {
+      "id": "bgzf-seek",
+      "status": "oracle-backed",
+      "tools": [],
+      "cases": 1
+    },
+    {
       "id": "bam-codec",
+      "status": "oracle-backed",
+      "tools": [],
+      "cases": 1
+    },
+    {
+      "id": "bam-empty-block",
       "status": "oracle-backed",
       "tools": [],
       "cases": 1
@@ -133,6 +151,12 @@
       "cases": 1
     },
     {
+      "id": "sam-stringency",
+      "status": "oracle-backed",
+      "tools": [],
+      "cases": 1
+    },
+    {
       "id": "validator",
       "status": "oracle-backed",
       "tools": [],
@@ -140,6 +164,30 @@
     },
     {
       "id": "bai",
+      "status": "oracle-backed",
+      "tools": [],
+      "cases": 1
+    },
+    {
+      "id": "bai-libdeflate",
+      "status": "oracle-backed",
+      "tools": [],
+      "cases": 1
+    },
+    {
+      "id": "bam-query",
+      "status": "oracle-backed",
+      "tools": [],
+      "cases": 1
+    },
+    {
+      "id": "bam-csi-query",
+      "status": "oracle-backed",
+      "tools": [],
+      "cases": 1
+    },
+    {
+      "id": "sorting-collection",
       "status": "oracle-backed",
       "tools": [],
       "cases": 1
@@ -164,6 +212,18 @@
     },
     {
       "id": "tabix-index",
+      "status": "oracle-backed",
+      "tools": [],
+      "cases": 1
+    },
+    {
+      "id": "tabix-query",
+      "status": "oracle-backed",
+      "tools": [],
+      "cases": 1
+    },
+    {
+      "id": "vcf-gz-on-the-fly",
       "status": "oracle-backed",
       "tools": [],
       "cases": 1
@@ -218,6 +278,12 @@
     },
     {
       "id": "vcf-genotype-parse",
+      "status": "oracle-backed",
+      "tools": [],
+      "cases": 1
+    },
+    {
+      "id": "vcf-lazy-writer-samples",
       "status": "oracle-backed",
       "tools": [],
       "cases": 1
@@ -445,7 +511,31 @@
       "cases": 1
     },
     {
+      "id": "cram-negotiation-libdeflate",
+      "status": "oracle-backed",
+      "tools": [],
+      "cases": 1
+    },
+    {
       "id": "cram-file-read",
+      "status": "oracle-backed",
+      "tools": [],
+      "cases": 1
+    },
+    {
+      "id": "cram-data-loss",
+      "status": "oracle-backed",
+      "tools": [],
+      "cases": 1
+    },
+    {
+      "id": "cram-name-tokeniser",
+      "status": "oracle-backed",
+      "tools": [],
+      "cases": 1
+    },
+    {
+      "id": "cram-shared-reference",
       "status": "oracle-backed",
       "tools": [],
       "cases": 1
@@ -530,5 +620,5 @@
     }
   ],
   "source": "htsjdk-rs origin/main",
-  "commit": "0730c93b27ae561c891c711240f27c2d8dd789f5"
+  "commit": "a3c0cfa3fba257314a6c0c71548c2610ff1accdb"
 }

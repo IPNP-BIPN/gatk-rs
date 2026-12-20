@@ -8,13 +8,16 @@
  * and two ranks, so this suite runs at `local[1]` and nothing else.
  *
  * `local[1]` is the usual order, not a promise: results reach the driver through a pool of its own,
- * and 2 of 44 fresh runs had other bits from the rounding up, the count unmoved. So this writes the
- * count and the values that are signal, to eleven digits, which those runs agree on, and not the bits
- * or the noise under them, which a golden could not hold.
+ * and 2 of 44 fresh runs had other bits from the rounding up, the count unmoved. A later CI run then
+ * moved the count too (`nine-no-filters`, 9 then 8). So the count is written only where every
+ * eigensample it counts is signal; where some are noise it is written as the bounds it falls in, the
+ * signal under it and `min(requested, surviving)` over it. The values that are signal are written to
+ * eleven digits, and not the bits or the noise under them, which a golden could not hold.
  *
  * Output, one row per run:
  *
  *     rank\t<label>\trequested=<r>\tsurviving=<n>\teigensamples=<e>
+ *     rank\t<label>\trequested=<r>\tsurviving=<n>\teigensamples=<signal>..<cap>   (noise counted)
  *     values\t<label>\t<each value of at least 1e-6 of the first, as %.10e, comma separated>
  *     error\t<label>\t<the first line that names what went wrong>
  *
@@ -134,14 +137,21 @@ public class PanelRankDump {
             final int requested = extra.contains("--number-of-eigensamples")
                     ? Integer.parseInt(extra.get(extra.indexOf("--number-of-eigensamples") + 1)) : 20;
             final double[] values = panel.getSingularValues();
-            System.out.printf("rank\t%s\trequested=%d\tsurviving=%d\teigensamples=%d%n", label, requested,
-                    file.readStringArray("/panel/sample_filenames").length, panel.getNumEigensamples());
+            final int surviving = file.readStringArray("/panel/sample_filenames").length;
             final StringBuilder signal = new StringBuilder();
+            int above = 0;
             for (final double value : values) {
                 if (value >= 1e-6 * values[0]) {
                     signal.append(signal.length() == 0 ? "" : ",").append(String.format("%.10e", value));
+                    above++;
                 }
             }
+            // A count past the signal is decided by rounding noise against rCond: only its bounds hold.
+            final int count = panel.getNumEigensamples();
+            final String eigensamples = count == above ? Integer.toString(count)
+                    : above + ".." + Math.min(requested, surviving);
+            System.out.printf("rank\t%s\trequested=%d\tsurviving=%d\teigensamples=%s%n", label, requested,
+                    surviving, eigensamples);
             System.out.printf("values\t%s\t%s%n", label, signal);
         }
         Files.deleteIfExists(out);

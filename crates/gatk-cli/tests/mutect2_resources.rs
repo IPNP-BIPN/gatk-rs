@@ -5,7 +5,7 @@
 //! plain run's calls (common, rare and missing AFs, a multiallelic record, a longer
 //! representation, an AF of the wrong length), with `--max-population-af`,
 //! `--genotype-germline-sites`, `--af-of-alleles-not-in-resource`, a normal, GVCF mode and
-//! `--genotype-pon-sites`, and the refusals of a reference of other bases, an AF read past the
+//! `--genotype-pon-sites`, a record overlapping a call without starting at it, and the refusals of a reference of other bases, an AF read past the
 //! alternates and a missing resource. Each output is compared from its header lines (the command
 //! line aside) on; a refusal by its message, the dump's directory masked as `<dir>`.
 
@@ -92,6 +92,7 @@ fn every_run_matches_the_golden_in_the_dumps_order() {
     let pon = vcf("pon");
     let bad_ref = vcf("bad-ref");
     let wrong_length = vcf("wrong-length");
+    let overlap = vcf("overlap");
     let missing = dir.join("absent.vcf").to_string_lossy().to_string();
     let g = "--germline-resource";
     let p = "--panel-of-normals";
@@ -137,6 +138,16 @@ fn every_run_matches_the_golden_in_the_dumps_order() {
                 "--max-population-af",
                 "0.6",
             ],
+        ),
+        // Deletions starting a base before the first two calls and spanning them: genotyping reads
+        // the records starting at a call, so no POPAF from them, no PON flag, and no refusal over
+        // a reference at another position; isActive still sees them overlap.
+        ("germline-overlap", &one, vec![g, &overlap]),
+        ("pon-overlap", &one, vec![p, &overlap]),
+        (
+            "pon-overlap-genotyped",
+            &one,
+            vec![p, &overlap, "--genotype-pon-sites"],
         ),
         ("bad-ref", &one, vec![g, &bad_ref]),
         ("wrong-length", &one, vec![g, &wrong_length]),
