@@ -609,6 +609,20 @@ fn read_filter<'a>(
                 },
                 filter.negated,
             ));
+        } else if name == "ReadNameReadFilter" {
+            // `--read-name` is a required set; a read is kept when its name is one of them. Met by
+            // the replay of PrintReads' and PrintReadsSpark's integration tests.
+            let names = arguments(parser, "read-name")
+                .into_iter()
+                .chain(argument(parser, "read-name"))
+                .collect::<Vec<_>>();
+            if names.is_empty() {
+                return Err(missing_filter_argument(name, "read-name"));
+            }
+            parameterized.push((
+                gatk_readfilter::Parameterized::ReadName { names },
+                filter.negated,
+            ));
         } else if name == "ReadStrandFilter" {
             // `--keep-reverse-strand-only` is required (optional=false); the arrays never leave it off.
             let keep_reverse = scalar(parser, "keep-reverse-strand-only")
