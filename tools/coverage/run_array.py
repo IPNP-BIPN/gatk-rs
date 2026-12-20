@@ -521,9 +521,13 @@ def bgzf_content(path, raw):
             text = resolved_index(extension, body, starts)
             return f"INDEX CONTENT sha256={hashlib.sha256(text.encode()).hexdigest()} (virtual offsets resolved)"
     if raw[:4] == BGZF_MAGIC and raw[12:14] == b"BC":
-        inflated = gzip.decompress(raw)
-        digest = hashlib.sha256(inflated).hexdigest()
-        return f"BGZF CONTENT sha256={digest} bytes={len(inflated)} (inflated)"
+        # Streamed: a chr20 BAM inflates to 7.4 GB, which held whole swapped a 16 GiB runner for hours.
+        digest, size = hashlib.sha256(), 0
+        with gzip.open(path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 22), b""):
+                digest.update(chunk)
+                size += len(chunk)
+        return f"BGZF CONTENT sha256={digest.hexdigest()} bytes={size} (inflated)"
     return None
 
 
@@ -1259,19 +1263,17 @@ def main(argv):
     array = json.loads(array_path.read_text())
     held = array.get("excluded", [])
 
-    # `ignore_cleanup_errors` is not enough on its own and is kept for the rest: what a tool whose
-    # `--output` is a DIRECTORY leaves behind belongs to ROOT, because the container created it,
-    # and `shutil.rmtree` cannot remove it however the errors are handled. The container is what
-    # takes it away again, in the `finally` below.
-    with tempfile.TemporaryDirectory(
-        prefix="gatk-coverage-", ignore_cleanup_errors=True
-    ) as tmp:
-        workdir = Path(tmp)
-        try:
-            return run_rows(options, array, held, workdir)
-        finally:
-            stop_htsget(workdir)
-            empty_output_in_container(workdir)
+    # What a tool whose `--output` is a DIRECTORY leaves behind, and the fixtures a container wrote,
+    # belong to ROOT; the container takes the outputs away again in the `finally` below. Not a
+    # `TemporaryDirectory`: on Python 3.14 its `ignore_cleanup_errors` still raises when resetting
+    # a root-owned directory's permissions fails, so a run that measured everything exited 1.
+    workdir = Path(tempfile.mkdtemp(prefix="gatk-coverage-"))
+    try:
+        return run_rows(options, array, held, workdir)
+    finally:
+        stop_htsget(workdir)
+        empty_output_in_container(workdir)
+        shutil.rmtree(workdir, ignore_errors=True)
 
 
 def empty_output_in_container(workdir):

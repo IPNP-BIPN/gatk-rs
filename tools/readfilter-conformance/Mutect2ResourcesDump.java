@@ -9,7 +9,9 @@
  * and the likeliest tumour allele is one, or a substitution and the likeliest tumour base is the
  * resource REFERENCE's first base (what Mutect2Engine.isActive compares), unless
  * --genotype-germline-sites. --panel-of-normals: its loci are left inactive unless
- * --genotype-pon-sites, and a call starting on one is flagged PON.
+ * --genotype-pon-sites, and a call starting on one is flagged PON. Genotyping reads only the records
+ * STARTING at the call (FeatureContext.getValues(input, start)): a record that overlaps a call but
+ * starts a base earlier gives it no POPAF and no PON flag, though isActive still sees it.
  *
  * Read set: HcDragenEndToEndDump's, as Mutect2MitochondriaDump builds it. The resources are written
  * from a first plain run's calls.
@@ -131,6 +133,16 @@ public class Mutect2ResourcesDump {
                 badRef.append(record(contig, pos, otherThan(callRef, alt) + callRef.substring(1), alt, "AF=0.3"));
             }
         }
+        // Deletions starting one base before each of the first two calls and spanning them: the
+        // second's reference is as long as that call's, with other bases, which genotyping would
+        // refuse were it read.
+        final StringBuilder spanning = new StringBuilder();
+        for (int i = 0; i < 2; i++) {
+            final int pos = Integer.parseInt(calls.get(i)[1]);
+            spanning.append(record(contig, pos - 1, reference.substring(pos - 2, pos),
+                    reference.substring(pos - 2, pos - 1), "AF=0.3"));
+        }
+        final Path overlapVcf = vcf(dir, "overlap", spanning.toString());
         final Path germlineVcf = vcf(dir, "germline", germline.toString());
         final Path ponVcf = vcf(dir, "pon", pon.toString());
         final Path badRefVcf = vcf(dir, "bad-ref", badRef.toString());
@@ -149,6 +161,10 @@ public class Mutect2ResourcesDump {
         run(dir, "pon-genotyped", bam, fasta, List.of("--panel-of-normals", p, "--genotype-pon-sites"));
         run(dir, "both", bam, fasta, List.of("--germline-resource", g, "--panel-of-normals", p, "--genotype-pon-sites",
                 "--max-population-af", "0.6"));
+        run(dir, "germline-overlap", bam, fasta, List.of("--germline-resource", overlapVcf.toString()));
+        run(dir, "pon-overlap", bam, fasta, List.of("--panel-of-normals", overlapVcf.toString()));
+        run(dir, "pon-overlap-genotyped", bam, fasta, List.of("--panel-of-normals", overlapVcf.toString(),
+                "--genotype-pon-sites"));
         run(dir, "bad-ref", bam, fasta, List.of("--germline-resource", badRefVcf.toString()));
         run(dir, "wrong-length", bam, fasta, List.of("--germline-resource", wrongLengthVcf.toString()));
         run(dir, "wrong-length-max-af", bam, fasta, List.of("--germline-resource", wrongLengthVcf.toString(),

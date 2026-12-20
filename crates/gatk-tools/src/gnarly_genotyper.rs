@@ -23,7 +23,7 @@ pub const DEFAULT_STANDARD_CONFIDENCE_FOR_CALLING: f64 = 30.0;
 /// reads every site under 30 as called and every site between 30 and 60 as called too, which is
 /// what makes the confusion silent.
 pub fn quality_floor(prior: f64) -> f64 {
-    DEFAULT_STANDARD_CONFIDENCE_FOR_CALLING - 10.0 * prior.log10()
+    DEFAULT_STANDARD_CONFIDENCE_FOR_CALLING - 10.0 * jmath::math::log10(prior)
 }
 
 pub fn snp_quality_floor() -> f64 {
@@ -42,11 +42,15 @@ pub const NON_REF: &str = "<NON_REF>";
 /// Whether any alternate is the reference's own length, which is what decides the floor.
 ///
 /// The spanning deletion is excluded by name before the length is looked at, so a site whose only
-/// alternate is `*` is judged as an indel however long the reference is.
+/// alternate is `*` is judged as an indel however long the reference is. A symbolic allele such as
+/// `<NON_REF>` has length 0 in htsjdk's `Allele.length()`, not the length of its text, so it never
+/// matches a reference: nine-base references beside `<NON_REF>` are not SNPs.
 pub fn has_snp_allele(reference: &str, alternates: &[String]) -> bool {
-    alternates
-        .iter()
-        .any(|allele| allele != SPAN_DEL && allele.len() == reference.len())
+    alternates.iter().any(|allele| {
+        allele != SPAN_DEL
+            && !crate::extract_variant_annotations::is_symbolic(allele)
+            && allele.len() == reference.len()
+    })
 }
 
 /// The prior a site is judged against.
@@ -137,7 +141,7 @@ pub fn quality_by_depth(qual_approx: f64, variant_depth: i32) -> f64 {
 /// the writer prints is ten times the negation of that: `QUALapprox + 10 * log10(prior)`. For a
 /// QUALapprox of 900 at the SNP prior that is 870, which is neither QUALapprox nor QD.
 pub fn phred_quality(qual_approx: f64, prior: f64) -> f64 {
-    qual_approx + 10.0 * prior.log10()
+    qual_approx + 10.0 * jmath::math::log10(prior)
 }
 
 /// The alternates a called site keeps: everything but `<NON_REF>`.
