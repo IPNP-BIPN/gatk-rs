@@ -2,12 +2,14 @@
 #the figure and the exported .data.rds are the same numbers. The arithmetic stays the reference's,
 #including what looks like a mistake, and each such place says so.
 
-#The reference shells out to grep for this; dropping the '@' lines here gives fread the same text.
-#The last newline matters: an older data.table takes text with no newline in it for a file name.
+#The reference shells out to grep for this and hands the rest to data.table's fread; dropping the
+#'@' lines here and reading the rest with read.delim gives the same columns and types, with no
+#quoting or comments, the names as written and "NA" as R's NA.
 ReadTSV = function(tsv_file) {
     lines = readLines(tsv_file)
     lines = lines[!startsWith(lines, "@")]
-    return(suppressWarnings(fread(text=paste(c(lines, ""), collapse="\n"), sep="\t", stringsAsFactors=FALSE, header=TRUE, check.names=FALSE, data.table=FALSE, showProgress=FALSE, verbose=FALSE)))
+    return(read.delim(text=paste(c(lines, ""), collapse="\n"), sep="\t", header=TRUE, stringsAsFactors=FALSE,
+                      check.names=FALSE, quote="", comment.char="", na.strings="NA"))
 }
 
 #The contigs along the genome, with the alternating background each one gets.
