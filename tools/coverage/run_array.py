@@ -521,9 +521,13 @@ def bgzf_content(path, raw):
             text = resolved_index(extension, body, starts)
             return f"INDEX CONTENT sha256={hashlib.sha256(text.encode()).hexdigest()} (virtual offsets resolved)"
     if raw[:4] == BGZF_MAGIC and raw[12:14] == b"BC":
-        inflated = gzip.decompress(raw)
-        digest = hashlib.sha256(inflated).hexdigest()
-        return f"BGZF CONTENT sha256={digest} bytes={len(inflated)} (inflated)"
+        # Streamed: a chr20 BAM inflates to 7.4 GB, which held whole swapped a 16 GiB runner for hours.
+        digest, size = hashlib.sha256(), 0
+        with gzip.open(path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 22), b""):
+                digest.update(chunk)
+                size += len(chunk)
+        return f"BGZF CONTENT sha256={digest.hexdigest()} bytes={size} (inflated)"
     return None
 
 

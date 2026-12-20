@@ -426,6 +426,17 @@ pub fn split_variant_context_to_biallelics(
     variant: &Variant,
     trim_left: bool,
 ) -> Result<Vec<Variant>, SplitError> {
+    split_variant_context_to_biallelics_keeping_counts(variant, trim_left, false)
+}
+
+/// `splitVariantContextToBiallelics` with `keepOriginalChrCounts`: each split record also carries
+/// `AC_Orig`, `AF_Orig` and `AN_Orig`, the original record's count for its alternate (AC, AF) and
+/// its AN, as `addInfoFieldAnnotations` copies them, when the counts are annotated at all.
+pub fn split_variant_context_to_biallelics_keeping_counts(
+    variant: &Variant,
+    trim_left: bool,
+    keep_original_chr_counts: bool,
+) -> Result<Vec<Variant>, SplitError> {
     // `isVariant()` is "more than one allele", and `isBiallelic()` is "exactly two".
     if variant.alleles.len() <= 1 {
         return Ok(Vec::new());
@@ -471,11 +482,14 @@ pub fn split_variant_context_to_biallelics(
         .map_err(SplitError::GenotypeIndex)?;
         // And then they are recomputed from the genotypes, which is why a record with none loses
         // all three however well they survived the filter.
-        let attributes = if no_annotations {
+        let mut attributes = if no_annotations {
             attributes
         } else {
             chromosome_counts(&genotypes, variant.genotypes.len())
         };
+        if keep_original_chr_counts && !no_annotations {
+            attributes.extend(original_chr_counts(variant, alternate)?);
+        }
 
         let split = Variant {
             contig: variant.contig.clone(),
@@ -497,6 +511,9 @@ pub enum SplitError {
     Alignment(AlignmentError),
     /// The genotype-index combinatorics refused, which only a very large allele count reaches.
     GenotypeIndex(crate::genotype_index::GenotypeIndexError),
+    /// `keepOriginalChrCounts` over an AC or AF list shorter than the alternates: the message of
+    /// the `IndexOutOfBoundsException` `List.get` throws.
+    OriginalCounts(String),
 }
 
 impl SplitError {
@@ -504,8 +521,38 @@ impl SplitError {
         match self {
             SplitError::Alignment(error) => error.message(),
             SplitError::GenotypeIndex(error) => error.message(),
+            SplitError::OriginalCounts(message) => message.clone(),
         }
     }
+}
+
+/// `addInfoFieldAnnotations`' `keepOriginalChrCounts` branch for a split record: the element of
+/// the original AC and AF lists at the alternate's index, and the whole AN. Each is the text the
+/// record carried. A list shorter than the alternates is `List.get`'s refusal.
+fn original_chr_counts(
+    variant: &Variant,
+    alternate: usize,
+) -> Result<Vec<(String, String)>, SplitError> {
+    let mut out = Vec::new();
+    for (key, kept) in [("AC", "AC_Orig"), ("AF", "AF_Orig"), ("AN", "AN_Orig")] {
+        let Some((_, value)) = variant.attributes.iter().find(|(name, _)| name == key) else {
+            continue;
+        };
+        if key == "AN" {
+            out.push((kept.to_string(), value.clone()));
+            continue;
+        }
+        let elements: Vec<&str> = value.split(',').collect();
+        let element = elements.get(alternate - 1).ok_or_else(|| {
+            SplitError::OriginalCounts(format!(
+                "Index: {}, Size: {}",
+                alternate - 1,
+                elements.len()
+            ))
+        })?;
+        out.push((kept.to_string(), (*element).to_string()));
+    }
+    Ok(out)
 }
 
 /// `hasHetNonRef`: a genotype calling two different alternates, `1/2`.
