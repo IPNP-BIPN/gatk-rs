@@ -311,6 +311,11 @@ pub struct SubsetArguments {
     pub keep_original_depth: bool,
     /// `--remove-fraction-genotypes`, which no-calls genotypes of a record the subset rewrote.
     pub remove_fraction_genotypes: f64,
+    /// `--concordance` is given. A record it kept went through `isConcordant`, whose
+    /// `vc.getSampleNames().retainAll(samples)` cut the record's own sample map down to the
+    /// selected samples, so `subContextFromSamples` takes its fast path and the record is written
+    /// as read, with no AC, AN, AF or DP recomputed (broadinstitute/gatk#9646).
+    pub concordance_track: bool,
 }
 
 /// A record and the names its genotype columns carry, which the engine's `Variant` does not hold.
@@ -335,6 +340,22 @@ pub fn into_subset(
     arguments: &SubsetArguments,
 ) -> Result<Record, GenotypeIndexError> {
     if selection.no_samples_specified && !arguments.remove_unused_alternates {
+        return Ok(record);
+    }
+    if arguments.concordance_track && !arguments.remove_unused_alternates {
+        // The writer prints the header's samples, and only theirs.
+        let mut record = record;
+        let kept: Vec<usize> = (0..record.samples.len())
+            .filter(|index| selection.samples.contains(&record.samples[*index]))
+            .collect();
+        record.variant.genotypes = kept
+            .iter()
+            .map(|index| record.variant.genotypes[*index].clone())
+            .collect();
+        record.samples = kept
+            .iter()
+            .map(|index| record.samples[*index].clone())
+            .collect();
         return Ok(record);
     }
     subset_record(&record, selection, arguments)

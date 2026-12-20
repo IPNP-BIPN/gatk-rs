@@ -21467,6 +21467,7 @@ pub fn select_variants(parser: &Parser) -> Outcome {
         keep_original_chr_counts: flag(parser, "keep-original-ac"),
         keep_original_depth: flag(parser, "keep-original-dp"),
         remove_fraction_genotypes: fraction(parser, "remove-fraction-genotypes", 0.0),
+        concordance_track: argument(parser, "concordance").is_some(),
     };
     let filter_arguments = select_variants_filters(parser)?;
     let tracks = select_variants_tracks(parser, &selection.samples)?;
