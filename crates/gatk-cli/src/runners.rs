@@ -7454,16 +7454,12 @@ pub fn concordance(parser: &Parser) -> Outcome {
     Ok(Some("SUCCESS".to_string()))
 }
 
-/// `DepthOfCoverage.apply`: every base of every interval, counted per sample.
+/// `DepthOfCoverage`: every base of every interval, counted per read group and summed into each
+/// requested partition, with the whole family of files its arguments ask for.
 ///
-/// The first tool here that writes a FAMILY of files, and which of them appear is a function of the
-/// four `omit` arguments alone: no omission depends on whether the data would have filled the file.
-/// This port writes ONE of the seven, the per-base table, and refuses a command line that asks for
-/// any of the other six: their quantiles come from the partitioned data store, which is not ported,
-/// and a file of plausible numbers would be worse than a refusal.
-///
-/// What IS ported is what a row of that table holds: every base of the interval is a row whether a
-/// read reaches it or not, the partition is the SAMPLE rather than the read group, and
+/// Which files appear is a function of the four `omit` arguments and the partitions alone: no
+/// omission depends on whether the data would have filled the file. Every base of the traversal is
+/// a locus whether a read reaches it or not, unless its reference base is not a regular one, and
 /// `--min-base-quality` filters a BASE rather than a read.
 pub fn depth_of_coverage(parser: &Parser) -> Outcome {
     use gatk_tools::depth_of_coverage as coverage;
@@ -7478,7 +7474,7 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
 
-    // The two arguments whose values decide the FORMAT of what is written, held at their defaults.
+    // The argument whose value decides the FORMAT of what is written, held at its default.
     if scalar(parser, "output-format").as_deref().unwrap_or("CSV") != "CSV" {
         return Err(Thrown::non_user(
             PORT_LIMITATION,
@@ -7486,14 +7482,9 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
              does not write yet. This message is the port's own and not GATK's.",
         ));
     }
-    let partitions = arguments(parser, "partition-type");
-    if !partitions.is_empty() && partitions != vec!["sample".to_string()] {
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            "--partition-type beyond `sample` partitions the counts by read group, library or \
-             centre as well, which this port does not carry yet. This message is the port's own \
-             and not GATK's.",
-        ));
+    let mut partitions = arguments(parser, "partition-type");
+    if partitions.is_empty() {
+        partitions.push("sample".to_string());
     }
     if argument(parser, "calculate-coverage-over-genes").is_some() {
         return Err(Thrown::non_user(
@@ -7509,42 +7500,23 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
         per_sample_statistics: flag(parser, "omit-per-sample-statistics"),
         interval_statistics: flag(parser, "omit-interval-statistics"),
     };
-    // The per-base file's suffix is the EMPTY one; every other suffix is a table this port does
-    // not compute.
-    let unported: Vec<&str> = coverage::written_suffixes(&omissions)
-        .into_iter()
-        .filter(|suffix| !suffix.is_empty())
-        .collect();
-    if !unported.is_empty() {
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            format!(
-                "This run asks for {}, whose quantiles come from a partitioned data store this \
-                 port does not carry yet. Pass --omit-locus-table, --omit-interval-statistics and \
-                 --omit-per-sample-statistics. This message is the port's own and not GATK's.",
-                unported.join(", ")
-            ),
-        ));
-    }
 
     // `calculateCoverageHistogramBinEndpoints`, which runs at startup and refuses the three
     // binning arguments together rather than one at a time.
-    let (start, stop, bins) = (
+    let endpoints = coverage::bin_endpoints(
         number_or(parser, "start", 1),
         number_or(parser, "stop", 500),
         number_or(parser, "nBins", 499),
-    );
-    if bins > stop - start || start < 1 {
-        return Err(Thrown {
-            failure: Failure::User,
-            exception: "org.broadinstitute.hellbender.exceptions.UserException$BadInput",
-            message: Some(
-                "Bad input: the start must be at least 1 and the number of bins may not exceed \
-                 stop - start"
-                    .to_string(),
-            ),
-        });
-    }
+    )
+    .ok_or_else(|| Thrown {
+        failure: Failure::User,
+        exception: "org.broadinstitute.hellbender.exceptions.UserException$BadInput",
+        message: Some(
+            "Bad input: the start must be at least 1 and the number of bins may not exceed \
+             stop - start"
+                .to_string(),
+        ),
+    })?;
 
     let minimum = number_or(parser, "min-base-quality", 0) as i64;
     let maximum = number_or(parser, "max-base-quality", 127) as i64;
@@ -7559,26 +7531,28 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
     let records = gatk_tools::read_walker::traverse(&source, &intervals, &filter)
         .map_err(reads_traversal_error)?;
 
-    // The distinct SM values, which the columns list SORTED: measured on a six-sample header whose
-    // read groups name NA19240 before NA19238, where the reference wrote NA19238 first.
-    let mut samples: Vec<String> = Vec::new();
-    for group in &header.read_groups {
-        if let Some(sample) = group.attributes.get("SM") {
-            if !samples.iter().any(|seen| seen == sample) {
-                samples.push(sample.to_string());
+    let groups: Vec<coverage::ReadGroup> = header
+        .read_groups
+        .iter()
+        .map(|group| {
+            let field = |key: &str| group.attributes.get(key).map(|v| v.to_string());
+            coverage::ReadGroup {
+                id: group.id.to_string(),
+                sample: field("SM"),
+                library: field("LB"),
+                platform: field("PL"),
+                center: field("CN"),
             }
-        }
-    }
-    samples.sort();
-    let sample_of = |record: &htsjdk_bam::record::BamRecord| -> String {
-        gatk_engine::read_pileup::sample_name(record, &header).unwrap_or_default()
-    };
+        })
+        .collect();
     let reads: Vec<coverage::Read> = records
         .iter()
         .filter_map(|record| {
             contig_name(&header, record.reference_index).map(|contig| coverage::Read {
                 name: record.read_name.clone(),
-                sample: sample_of(record),
+                read_group: gatk_engine::read_group::resolve(record, &header)
+                    .map(|group| group.id.to_string())
+                    .unwrap_or_default(),
                 contig: contig.to_string(),
                 start: record.alignment_start,
                 bases: record.read_bases.clone(),
@@ -7605,30 +7579,26 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
         })
         .collect();
 
-    // The traversal still runs when no file will be written, and two refusals live inside it.
-    //
-    // The REFERENCE is asked for the bases under each interval, so a `--reference` that does not
-    // carry the interval's contig is refused here rather than at startup: measured on a row whose
-    // dictionary validation is turned off and whose reference is the corpus's other contig.
-    //
-    // And it is asked only when `--print-base-counts` is on: the base-count field is the one thing
-    // in this table that needs a reference base, so a run without it writes its rows whatever the
-    // reference carries and a run with it is refused. Both rows are in this tool's array.
-    if flag(parser, "print-base-counts") {
-        if let Some(path) = argument(parser, "reference") {
-            let mut reference =
-                gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&path))
-                    .map_err(|error| Thrown::user(format!("{error:?}")))?;
-            let sequences = gatk_tools::reference_walker::dictionary(&reference).sequences;
-            for interval in &intervals {
-                if let Err(gatk_engine::reference::ReferenceError::UnknownContig(contig)) =
-                    reference.query(&interval.contig, interval.start, interval.start)
-                {
-                    return Err(Thrown::user(format!(
-                        "Contig {contig} not present in the sequence dictionary {}\n",
-                        gatk_tools::sequence_dictionary::pretty_print(&sequences)
-                    )));
-                }
+    // `apply` asks the reference for the base under every locus unless `--include-ref-n-sites`
+    // short-circuits it, so a `--reference` that does not carry the interval's contig is refused
+    // at the traversal rather than at startup.
+    let include_ref_n = flag(parser, "include-ref-n-sites");
+    let mut reference = match argument(parser, "reference") {
+        Some(path) if !include_ref_n => Some(
+            gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&path))
+                .map_err(|error| Thrown::user(format!("{error:?}")))?,
+        ),
+        _ => None,
+    };
+    if let Some(reference) = &reference {
+        let sequences = gatk_tools::reference_walker::dictionary(reference).sequences;
+        for interval in &intervals {
+            if reference.sequence_length(&interval.contig).is_none() {
+                return Err(Thrown::user(format!(
+                    "Contig {} not present in the sequence dictionary {}\n",
+                    interval.contig,
+                    gatk_tools::sequence_dictionary::pretty_print(&sequences)
+                )));
             }
         }
     }
@@ -7645,42 +7615,76 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
             "Fragment based counting is currently unsupported",
         ));
     }
-    // `--include-deletions` adds a sixth column, `D`, to every base-count field and counts a
-    // deletion into it. The ported counter has the five bases and no deletion slot, so a run that
-    // asks for it would write a table one column short of the reference's.
-    if flag(parser, "include-deletions") {
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            "--include-deletions adds a D column to the base counts, which this port does not \
-             count yet. This message is the port's own and not GATK's.",
-        ));
-    }
 
-    // `--omit-depth-output-at-each-base` removes the per-base file, which is the only file this
-    // port writes: the run then writes nothing at all, and so does the reference once the other
-    // three omissions have taken their files away.
-    if omissions.depth_output_at_each_base {
-        return Ok(Some("success".to_string()));
-    }
-
-    let print_base_counts = flag(parser, "print-base-counts");
-    let mut text = coverage::per_locus_header(&samples, print_base_counts);
-    text.push('\n');
+    let include_deletions = flag(parser, "include-deletions");
+    let thresholds: Vec<i32> = {
+        let given: Vec<i32> = arguments(parser, "summary-coverage-threshold")
+            .iter()
+            .filter_map(|t| t.parse().ok())
+            .collect();
+        if given.is_empty() {
+            vec![15]
+        } else {
+            given
+        }
+    };
+    let unmerged = gatk_engine::interval_arguments::intervals_without_merging(
+        &arguments(parser, "intervals"),
+        &header,
+        number(parser, "interval-padding"),
+    )
+    .map_err(|error| Thrown::user(error.message()))?;
+    let mut walker = coverage::Coverage::new(
+        coverage::Options {
+            omissions,
+            print_base_counts: flag(parser, "print-base-counts"),
+            include_deletions,
+            thresholds,
+            endpoints,
+        },
+        coverage::Partitioning::new(&groups, &partitions),
+        &unmerged
+            .iter()
+            .map(|i| (i.contig.clone(), i.start, i.end))
+            .collect::<Vec<_>>(),
+    );
+    // The engine puts a deletion in the pileup only when `includeDeletions() && !ignoreDeletionSites`.
+    let pileup_deletions = include_deletions && !flag(parser, "ignore-deletion-sites");
     for interval in &intervals {
-        for locus in coverage::per_locus(
+        let mut failure = None;
+        coverage::for_each_locus(
             &reads,
-            &samples,
+            &groups,
             &interval.contig,
             interval.start,
             interval.end,
+            pileup_deletions,
             minimum as i32,
             maximum as i32,
-        ) {
-            text.push_str(&coverage::per_locus_row(&locus, print_base_counts));
-            text.push('\n');
+            |position, counts| {
+                // `BaseUtils.isRegularBase(referenceContext.getBase())`.
+                let regular = match &mut reference {
+                    None => include_ref_n,
+                    Some(reference) => {
+                        match reference.query_windowed(&interval.contig, position, position) {
+                            Ok(bases) => matches!(bases.first(), Some(b'A' | b'C' | b'G' | b'T')),
+                            Err(error) => {
+                                failure.get_or_insert(error);
+                                false
+                            }
+                        }
+                    }
+                };
+                walker.locus(&interval.contig, position, regular.then_some(counts));
+            },
+        );
+        if let Some(error) = failure {
+            return Err(Thrown::user(format!("{error:?}")));
         }
     }
-    write_file(&output, text.as_bytes())?;
+    for (suffix, text) in walker.finish() {
+        write_file(&format!("{output}{suffix}"), text.as_bytes())?;
+    }
     // `onTraversalSuccess` returns the word, lower case, which `handleResult` prints.
     Ok(Some("success".to_string()))
 }
