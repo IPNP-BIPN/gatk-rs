@@ -91,6 +91,7 @@ NORMALISATIONS = {
     "r-exports-skipped": ("mask", "files the rewritten plot scripts add (#807) and the reference does not write"),
     "png-shape": ("mask", "a PNG compared by pixel size and resolution only (#807)"),
     "pdf-shape": ("mask", "a PDF compared by its page count and page sizes only (#807)"),
+    "match-type-order": ("mask", "the order of CompareDuplicatesSpark's MatchType counts, a HashSet of enums"),
     "scorer-pickle": ("mask", "a scorer pickle's frames and its script's temporary-file digits"),
     "bwa-image-addresses": ("mask", "a BWA-MEM index image's pointers and structure padding"),
     "start-time": ("mask", "a metrics file's `# Started on` value, a MAF header's date, a VCF's ##GATKCommandLine Date"),
@@ -1283,8 +1284,27 @@ def with_stdout(text, stdout):
     """
     if not stdout:
         return text
-    printed = f"stdout: {stdout}"
+    printed = f"stdout: {match_types_sorted(stdout)}"
     return f"{text}\n{printed}" if text else printed
+
+
+MATCH_TYPES = {"EQUAL", "SIZE_UNEQUAL", "READ_MISMATCH", "DIFF_NUM_DUPES", "DIFFERENT_REPRESENTATIVE_READ"}
+
+
+def match_types_sorted(stdout):
+    """CompareDuplicatesSpark's summary with its MatchType lines in one order.
+
+    `Sets.newLinkedHashSet(Sets.newHashSet(MatchType.values()))` orders them by the enums' identity
+    hashes, so the reference prints them in a new order on every JVM; the counts are compared.
+    """
+    lines = stdout.split("\n")
+    for at, line in enumerate(lines):
+        block = lines[at + 1 : at + 1 + len(MATCH_TYPES)]
+        if line == "#" * 30 and {entry.split(": ")[0] for entry in block} == MATCH_TYPES:
+            if block != sorted(block):
+                note("match-type-order")
+            lines[at + 1 : at + 1 + len(MATCH_TYPES)] = sorted(block)
+    return "\n".join(lines)
 
 
 def outcome(code, text, error, keep_output=False):
