@@ -151,6 +151,5 @@ The first two are bugs, reported for fixing; they are listed here until they are
 **Other.**
 - DepthOfCoverage: the TABLE format, `--partition-type` beyond sample, gene coverage, and
   `--include-deletions`.
-- LeftAlignAndTrimVariants: the SOMATIC splitter.
 - `-L unmapped`.
 - A Spark cluster master.
