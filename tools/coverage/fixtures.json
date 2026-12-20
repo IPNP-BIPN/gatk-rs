@@ -525,6 +525,11 @@
       "--intervals": [
         "chr1:1-6000",
         "chr1:50000-60000"
+      ],
+      "--variant": [
+        "/work/fixtures/indexed.vcf",
+        "/work/fixtures/reads.vcf",
+        "/work/fixtures/indexed.bcf"
       ]
     },
     "CountReads": {
@@ -1672,15 +1677,16 @@
         "This tool writes NO file. Its whole answer is whether it threw and what it said, so every",
         "accepted row here has an empty output and the distinct-output count is zero by",
         "construction rather than by a weak corpus.",
-        "--dbsnp is held out: the ID check is the one validation this port does not carry, and a",
-        "dbSNP file in a row would measure a check that is not there. Without one the reference",
-        "skips it too, and says so in the log.",
+        "--dbsnp is vv_dbsnp.vcf, which names indexed.vcf's rs800 under another ID and carries a `.`",
+        "ID, so the record at 800 fails the ID check, or indexed.vcf itself, whose every ID is found, or",
+        "absent, in which case the reference skips the check and says so in the log.",
         "--intervals carries a window over the blocks and one past them, which is what moves the",
         "coverage refusal between five thousand loci and ten thousand and one.",
-        "--do-not-validate-filtered-records is held OUT: it is mutex with --validate-GVCF and with",
-        "--fail-gvcf-on-overlap, every row sets every argument, and thirty-one of thirty-six rows",
-        "measured that one refusal. The side held is the one with the most partners, which leaves",
-        "the GVCF pair in the array.",
+        "--do-not-validate-filtered-records is mutex with --validate-GVCF and with --fail-gvcf-on-overlap,",
+        "and an explicit false is set as much as a true, so all three are `<unset>` or true and the",
+        "constraints keep the mutex pairs apart. vv_filtered.vcf is indexed.vcf with the record at 800",
+        "filtered and called 0/0, so it fails the ID and the allele checks, and skipping filtered records is",
+        "what lets it pass.",
         "--max-variants-per-shard carries two values inside its declared range: the generator steps",
         "below zero and the parser refuses.",
         "--input and --read-index carry the corpus's BAM and its index. The shared values pair a",
@@ -1690,23 +1696,39 @@
       ],
       "--variant": [
         "/work/fixtures/blocks.g.vcf",
-        "/work/fixtures/indexed.vcf"
+        "/work/fixtures/indexed.vcf",
+        "/work/fixtures/vv_filtered.vcf"
       ],
       "--intervals": [
         "chr1:1-6000",
         "chr1:50000-60000"
       ],
-      "--dbsnp": [],
+      "--dbsnp": [
+        "<unset>",
+        "/work/fixtures/vv_dbsnp.vcf",
+        "/work/fixtures/indexed.vcf"
+      ],
       "--input": [
         "/work/fixtures/reads.bam"
       ],
       "--read-index": [
         "/work/fixtures/reads.bai"
       ],
-      "--do-not-validate-filtered-records": [],
+      "--do-not-validate-filtered-records": [
+        "<unset>",
+        "true"
+      ],
       "--max-variants-per-shard": [
         "0",
         "1"
+      ],
+      "--validate-GVCF": [
+        "<unset>",
+        "true"
+      ],
+      "--fail-gvcf-on-overlap": [
+        "<unset>",
+        "true"
       ]
     },
     "FilterIntervals": {
@@ -2760,17 +2782,21 @@
         "is typed (#1142); before that the integer literal refused, because a rendered string",
         "reached parseInt where the reference had a Double.",
         "gendb:///work/fixtures/cg_ws is cg_a, cg_b and cg_c imported by GenomicsDBImport and read",
-        "back through GenomicsDB's own query: the samples of cg_combined.g.vcf, merged the native way."
+        "back through GenomicsDB's own query: the samples of cg_combined.g.vcf, merged the native way.",
+        "population.bcf is population.vcf as BCF2Writer writes it, beside its .idx, and selected.bcf is",
+        "BCF2Writer's output: a record the tool passes through keeps the BCF codec's INFO and genotype block."
       ],
       "--variant": [
         "/work/fixtures/indexed.vcf",
         "/work/fixtures/population.vcf",
         "gendb:///work/fixtures/cg_ws",
-        "/work/fixtures/sv_trio.vcf"
+        "/work/fixtures/sv_trio.vcf",
+        "/work/fixtures/population.bcf"
       ],
       "--output": [
         "/work/out/selected.vcf",
-        "/work/out/selected2.vcf"
+        "/work/out/selected2.vcf",
+        "/work/out/selected.bcf"
       ],
       "--sample-name": [
         "<unset>",
@@ -5295,7 +5321,7 @@
         "the default decimation and with none.",
         "--force-estimation true estimates from what little data there is; false writes the defaults.",
         "--max-period 2 is below the table's periods, which the reference indexes past.",
-        "--parallel and --threads are held: the parallel collection is not ported.",
+        "--parallel and --threads are held: GATK's parallel run orders the --debug-sites-output lines by the host's core count. The port's parallel output is its sequential one, checked by the gatk-cli test calibrate_dragstr_parallel.",
         "--read-index is each BAM's own index or unset; a row pairing a BAM with another's index is",
         "forbidden, since it would measure htsjdk reading a foreign index rather than the tool.",
         "--sequence-dictionary is unset or the reference's own .dict; a dictionary beside another reference",
@@ -6616,7 +6642,11 @@
         "null",
         "ExcessHet"
       ],
-      "--population-callset": [],
+      "--population-callset": [
+        "<unset>",
+        "/work/fixtures/cg_dbsnp.vcf",
+        "/work/fixtures/no_such_callset.vcf"
+      ],
       "--pedigree": [
         "<unset>",
         "/work/fixtures/gg.ped"
@@ -6670,7 +6700,21 @@
         "a row without one refuses the whole command line before the tool runs. --annotation also asks for",
         "HmerIndelLength and --flow-order-for- annotations is absent or TGCA: a flow annotation is not one",
         "this tool computes, so it adds its header line and the order is only validated, refused when no flow",
-        "annotation is asked for."
+        "annotation is asked for.",
+        "removes SPARE or SB from the genotypes and the header. --pedigree and --founder-id are held out:",
+        "the port does not carry the pedigree annotations. --reference is held at cgv_ref.fasta, the one",
+        "reference carrying both contigs. --sequence-dictionary, --input and --read-index are held out, as",
+        "for CombineGVCFs. --add-output-vcf-command-line and --create-output-variant-index are held at FALSE",
+        "for the reason every variant writer holds them: one writes the run's own time into the header and",
+        "the other writes the output file's last-modified time into an index. --max-variants-per-shard is",
+        "held at 0 and --disable-read-filter at WellformedReadFilter, for the reasons CombineGVCFs gives.",
+        "--variant-output-filtering is held at ANYWHERE: every other mode needs -L, and a row without one",
+        "refuses the whole command line before the tool runs. --annotation also asks for HmerIndelLength and",
+        "--flow-order-for-annotations is absent or TGCA: a flow annotation is not one this tool computes, so",
+        "it adds its header line and the order is only validated, refused when no flow annotation is asked",
+        "for. --population-callset is absent, cg_dbsnp.vcf (over the same reference) or a file that does not",
+        "exist: only the HaplotypeCaller engine queries it, so here it is opened at startup, a missing file",
+        "refused, and no record read."
       ]
     },
     "GnarlyGenotyper": {
@@ -6722,7 +6766,11 @@
         "null",
         "/work/fixtures/cg_dbsnp.vcf"
       ],
-      "--population-callset": [],
+      "--population-callset": [
+        "<unset>",
+        "/work/fixtures/cg_dbsnp.vcf",
+        "/work/fixtures/no_such_callset.vcf"
+      ],
       "--sequence-dictionary": [
         "<unset>",
         "/work/fixtures/cgv_ref.dict"
@@ -6755,8 +6803,7 @@
         "cg_a and cg_c, whose merged RAW_GT_COUNT the engine refuses at its first site.",
         "--only-output-calls-starting-in-intervals is false or unset and --variant-output-filtering unset,",
         "STARTS_IN or OVERLAPS: the two are mutually exclusive, so only one is given in a row, and a mode is",
-        "forbidden without -L. --population-callset is held out: the port does not carry the population",
-        "priors. --reference is held at cgv_ref.fasta, the one reference carrying both contigs. --input and",
+        "forbidden without -L. --reference is held at cgv_ref.fasta, the one reference carrying both contigs. --input and",
         "--read-index are held out, as for CombineGVCFs. --add-output-vcf-command-line and",
         "--create-output-variant-index are held at FALSE for the reason every variant writer holds them: one",
         "writes the run's own time into the header and the other writes the output file's last-modified time",
@@ -6765,7 +6812,9 @@
         "and cg_c imported by GenomicsDBImport and read back through GenomicsDB's own query: the samples of",
         "cg_combined.g.vcf, merged the native way. --sequence-dictionary is unset or the reference's own",
         ".dict; a dictionary beside another reference is forbidden, the dictionary check's refusal being",
-        "measured elsewhere."
+        "measured elsewhere. --population-callset is absent, cg_dbsnp.vcf (over the same reference) or a",
+        "file that does not exist: only the HaplotypeCaller engine queries it, so here it is opened at",
+        "startup, a missing file refused, and no record read."
       ]
     },
     "VariantEval": {
@@ -19501,7 +19550,9 @@
         "that reaches what they do not mirror (Java.type, a string's length(), a run-time error) is a",
         "port limitation, never a different answer (docs/filtervcf-javascript.md).",
         "OUTPUT is also a .vcf.gz, which htsjdk block-compresses with a tabix index beside it",
-        "(picard-rs#374); the .vcf.gz and its .tbi are compared byte for byte."
+        "(picard-rs#374); the .vcf.gz and its .tbi are compared byte for byte.",
+        "filter.bcf is filter.vcf as BCF2Writer writes it, and output.bcf is BCF2Writer's: every",
+        "genotype comes back with an explicit FT of PASS or its filters, and a BCF input keeps its records' INFO."
       ],
       "--TMP_DIR": [
         "/work/tmp",
@@ -19515,11 +19566,13 @@
         "/work/fixtures/picard/trio.vcf",
         "/work/fixtures/picard/vcf_unsorted_samples.vcf",
         "/work/fixtures/picard/vcf_sites_only.vcf",
-        "/work/fixtures/picard/filter_no_contigs.vcf"
+        "/work/fixtures/picard/filter_no_contigs.vcf",
+        "/work/fixtures/picard/filter.bcf"
       ],
       "--OUTPUT": [
         "/work/out/output.vcf",
-        "/work/out/output.vcf.gz"
+        "/work/out/output.vcf.gz",
+        "/work/out/output.bcf"
       ],
       "--MIN_AB": [
         "0.0",
@@ -19565,8 +19618,8 @@
         "ENFORCE_SAME_SAMPLES lets through) and vcf_one_sample.vcf (one sample, refused unless",
         "ENFORCE_SAME_SAMPLES is false, and then missing the definitions). CHECK_FIRST_N_RECORDS is",
         "the default and 1, which scans one record, so a later undefined key reaches the writer, and",
-        "which beside a HEADER is the tool's own command-line refusal. OUTPUT is a .vcf: BCF writing",
-        "is not in htsjdk-rs.",
+        "which beside a HEADER is the tool's own command-line refusal. OUTPUT is a .vcf, a .bcf",
+        "(BCF2Writer's, which refuses a record whose fields the header still lacks).",
         "OUTPUT is also a .vcf.gz, which htsjdk block-compresses with a tabix index beside it",
         "(picard-rs#374); the .vcf.gz and its .tbi are compared byte for byte."
       ],
@@ -19585,7 +19638,8 @@
       ],
       "--OUTPUT": [
         "/work/out/output.vcf",
-        "/work/out/output.vcf.gz"
+        "/work/out/output.vcf.gz",
+        "/work/out/output.bcf"
       ],
       "--HEADER": [
         "null",
@@ -19742,7 +19796,8 @@
         "first comment (addMetaDataLine refuses a second line under one key). A `.list` INPUT is not",
         "a value: the paths inside it are the container's, and the port runs on the host. OUTPUT is a",
         ".vcf or a .vcf.gz, which htsjdk block-compresses with a tabix index beside it (picard-rs#374);",
-        "the .vcf.gz and its .tbi are compared byte for byte. BCF writing is not in htsjdk-rs."
+        "the .vcf.gz and its .tbi are compared byte for byte. A .bcf OUTPUT is BCF2Writer's, which",
+        "VcfFormatConverter's and FilterVcf's .bcf rows measure."
       ],
       "--TMP_DIR": [
         "/work/tmp",
@@ -19940,8 +19995,8 @@
         "since it only feeds the index. vcf_sites_only.vcf has no samples. The outputs are .vcf:",
         ".vcf.gz, which htsjdk block-compresses with a tabix index beside it (picard-rs#374); the",
         ".vcf.gz and its .tbi are compared byte for byte, and a row may mix a .vcf.gz with a .vcf, where",
-        "htsjdk shares one tabix creator. BCF writing is not in htsjdk-rs.",
-        "BCF writing is not in htsjdk-rs."
+        "htsjdk shares one tabix creator, a .bcf INDEL file after a .vcf.gz SNP file included.",
+        "variants.bcf is variants.vcf as BCF2Writer writes it, and snp.bcf and indel.bcf are BCF2Writer's."
       ],
       "--TMP_DIR": [
         "/work/tmp",
@@ -19957,17 +20012,20 @@
         "/work/fixtures/picard/gather_1.vcf",
         "/work/fixtures/picard/merge_b.vcf",
         "/work/fixtures/picard/vcf_no_contigs.vcf",
-        "/work/fixtures/picard/vcf_sites_only.vcf"
+        "/work/fixtures/picard/vcf_sites_only.vcf",
+        "/work/fixtures/picard/variants.bcf"
       ],
       "--SNP_OUTPUT": [
         "/work/out/snp.vcf",
         "/work/out/snp_b.vcf",
-        "/work/out/snp.vcf.gz"
+        "/work/out/snp.vcf.gz",
+        "/work/out/snp.bcf"
       ],
       "--INDEL_OUTPUT": [
         "/work/out/indel.vcf",
         "/work/out/indel_b.vcf",
-        "/work/out/indel.vcf.gz"
+        "/work/out/indel.vcf.gz",
+        "/work/out/indel.bcf"
       ],
       "--SEQUENCE_DICTIONARY": [
         "null",
@@ -20030,8 +20088,10 @@
         "compressed output, which refuses them; and two files with no index, which REQUIRE_INDEX",
         "refuses: vcf_no_contigs.vcf (which CREATE_INDEX refuses) and gather_1.vcf, gather_1.vcf.gz's",
         "own text. OUTPUT is a .vcf, a .vcf.gz (compared byte for byte) and a name the writer builder",
-        "cannot place; both output names are compared. BCF is not a value on either side: htsjdk-rs",
-        "has no BCF codec, so neither a .bcf input nor a .bcf output is ported."
+        "cannot place; both output names are compared. variants.bcf is variants.vcf as htsjdk's",
+        "BCF2Writer writes it, beside its own .idx, and filter.bcf (two float INFO keys, genotypes",
+        "with AD, DP and GQ) has no index, which REQUIRE_INDEX refuses; output.bcf is BCF2Writer's,",
+        "so a BCF read and written again copies its records' undecoded genotype blocks."
       ],
       "--TMP_DIR": [
         "/work/tmp",
@@ -20045,12 +20105,15 @@
         "/work/fixtures/picard/gather_1.vcf.gz",
         "/work/fixtures/picard/unsorted_indexed.vcf",
         "/work/fixtures/picard/vcf_no_contigs.vcf",
-        "/work/fixtures/picard/gather_1.vcf"
+        "/work/fixtures/picard/gather_1.vcf",
+        "/work/fixtures/picard/variants.bcf",
+        "/work/fixtures/picard/filter.bcf"
       ],
       "--OUTPUT": [
         "/work/out/output.vcf",
         "/work/out/output.vcf.gz",
-        "/work/out/output.txt"
+        "/work/out/output.txt",
+        "/work/out/output.bcf"
       ],
       "--COMPRESSION_LEVEL": [
         "2",
@@ -20080,6 +20143,19 @@
       ],
       "--OUTPUT": [
         "/work/out/output.interval_list"
+      ]
+    },
+    "IndexFeatureFile": {
+      "--input": [
+        "/work/fixtures/reads.vcf",
+        "/work/fixtures/regions.bed",
+        "/work/fixtures/reads.vcf.gz",
+        "/work/fixtures/reads.bam",
+        "/work/fixtures/indexed.bcf"
+      ],
+      "$why": [
+        "The shared inputs and indexed.bcf, which BCF2Writer wrote: its .idx holds the offsets of",
+        "the BCF's own records, not of any text."
       ]
     }
   },
@@ -23123,33 +23199,63 @@
     },
     {
       "tools": [
-        "CompareReferences"
+        "ValidateVariants"
       ],
       "forbid": {
-        "--base-comparison": "FIND_SNPS_ONLY",
-        "--reference": "/work/fixtures/other.fasta"
+        "--do-not-validate-filtered-records": "true",
+        "--validate-GVCF": "true"
       },
-      "why": "other.fasta refuses the chr1 intervals before the base comparison is reached."
+      "why": "--do-not-validate-filtered-records is mutex with --validate-GVCF; the pair would measure the parser's refusal."
     },
     {
       "tools": [
-        "CompareReferences"
+        "ValidateVariants"
       ],
       "forbid": {
-        "--references-to-compare": "/work/fixtures/snp.fasta",
-        "--base-comparison-output": "<unset>"
+        "--do-not-validate-filtered-records": "true",
+        "--fail-gvcf-on-overlap": "true"
       },
-      "why": "snp.fasta is the one pair that writes a SNP table, so its rows give the mode a directory it can write into."
+      "why": "--do-not-validate-filtered-records is mutex with --fail-gvcf-on-overlap; the pair would measure the parser's refusal."
     },
     {
       "tools": [
-        "CompareReferences"
+        "ValidateVariants"
       ],
       "forbid": {
-        "--references-to-compare": "/work/fixtures/snp.fasta",
-        "--base-comparison-output": "/work/out/no_such_directory"
+        "--dbsnp": "/work/fixtures/vv_dbsnp.vcf",
+        "--warn-on-errors": "true"
       },
-      "why": "snp.fasta is the one pair that writes a SNP table, so its rows give the mode a directory it can write into."
+      "why": "vv_dbsnp.vcf is there to fail the ID check; --warn-on-errors=true turns the ID refusal vv_dbsnp.vcf exists for into a log line, and the pair would measure nothing."
+    },
+    {
+      "tools": [
+        "ValidateVariants"
+      ],
+      "forbid": {
+        "--dbsnp": "/work/fixtures/vv_dbsnp.vcf",
+        "--intervals": "chr1:50000-60000"
+      },
+      "why": "vv_dbsnp.vcf is there to fail the ID check; --intervals=chr1:50000-60000 reaches no record, so no ID is checked, and the pair would measure nothing."
+    },
+    {
+      "tools": [
+        "ValidateVariants"
+      ],
+      "forbid": {
+        "--dbsnp": "/work/fixtures/vv_dbsnp.vcf",
+        "--validation-type-to-exclude": "IDS"
+      },
+      "why": "vv_dbsnp.vcf is there to fail the ID check; --validation-type-to-exclude=IDS turns the ID check off, and the pair would measure nothing."
+    },
+    {
+      "tools": [
+        "ValidateVariants"
+      ],
+      "forbid": {
+        "--dbsnp": "/work/fixtures/vv_dbsnp.vcf",
+        "--validation-type-to-exclude": "ALL"
+      },
+      "why": "vv_dbsnp.vcf is there to fail the ID check; --validation-type-to-exclude=ALL turns every check off, and the pair would measure nothing."
     },
     {
       "tools": [
@@ -23860,6 +23966,36 @@
         "--is-host-aligned": "false"
       },
       "why": "--ignore-alignment-contigs is refused without --is-host-aligned; the filter-ignored-unaligned run of the spark-walkers golden measures that refusal."
+    },
+    {
+      "tools": [
+        "CompareReferences"
+      ],
+      "forbid": {
+        "--base-comparison": "FIND_SNPS_ONLY",
+        "--reference": "/work/fixtures/other.fasta"
+      },
+      "why": "other.fasta refuses the chr1 intervals before the base comparison is reached."
+    },
+    {
+      "tools": [
+        "CompareReferences"
+      ],
+      "forbid": {
+        "--references-to-compare": "/work/fixtures/snp.fasta",
+        "--base-comparison-output": "<unset>"
+      },
+      "why": "snp.fasta is the one pair that writes a SNP table, so its rows give the mode a directory it can write into."
+    },
+    {
+      "tools": [
+        "CompareReferences"
+      ],
+      "forbid": {
+        "--references-to-compare": "/work/fixtures/snp.fasta",
+        "--base-comparison-output": "/work/out/no_such_directory"
+      },
+      "why": "snp.fasta is the one pair that writes a SNP table, so its rows give the mode a directory it can write into."
     }
   ],
   "exclude": {
@@ -23875,8 +24011,8 @@
     "--arguments_file": "expands into the command line itself, which is measured by the barclay-arguments-file suite instead",
     "--quantize-quals": "mutually exclusive with BOTH static-quantized-quals and round-down-quantized, and a covering array assigns every argument in every row: Barclay's mutex fires on an argument being SET, so even --round-down-quantized false refuses the row. Holding this one at its default is what lets the other two be varied, which is two covered arguments rather than one. The mutex message is measured by the mutex-target-names suite",
     "--metadata": "a feature source the Pileup runner does not open: it refuses the argument rather than answering without the column it asks for, so a row carrying one would measure the refusal",
-    "--mappability-track": "a feature file the AnnotateIntervals runner does not open: it refuses the argument rather than writing a table without the column it asks for, so a row carrying one measures the refusal",
-    "--segmental-duplication-track": "a feature file the AnnotateIntervals runner does not open: it refuses the argument rather than writing a table without the column it asks for, so a row carrying one measures the refusal",
+    "--mappability-track": "needs an indexed BED track without overlaps, which the fixtures do not carry; the annotate-intervals suite and the gatk-cli test annotate_intervals_tracks measure it against GATK",
+    "--segmental-duplication-track": "needs an indexed BED track without overlaps, which the fixtures do not carry; the annotate-intervals suite and the gatk-cli test annotate_intervals_tracks measure it against GATK",
     "--VERBOSITY": "log level on stderr, same reason",
     "--USE_JDK_INFLATER": "chooses an inflater, and the input is read the same way either way"
   }
