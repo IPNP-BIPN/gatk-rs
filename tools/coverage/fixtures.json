@@ -7155,8 +7155,8 @@
     },
     "FuncotatorDataSourceDownloader": {
       "$why": [
-        "Every archive this tool copies is in the Broad bucket (gs://), and the oracle container has no",
-        "network, so the claim is the part of the tool that answers before the bucket is reached. The",
+        "Every archive this tool copies is in the Broad bucket (gs://), and what the bucket answers depends",
+        "on the network, so the claim is the part of the tool that answers before the bucket is reached. The",
         "testing override that copies a local file instead is @Hidden, so the inventory does not carry",
         "it and no row can name it: the copy, the checksum and the extraction are measured by the",
         "funcotator-data-source-downloader suite through that override, and not here.",
@@ -7171,8 +7171,12 @@
         "checksum), and the constraints keep a row with --somatic true from carrying",
         "--validate-integrity true (the checksum is read from the bucket first) or",
         "--overwrite-output-file true (the copy would start). No row is accepted: an accepted row is a",
-        "download."
+        "download.",
+        "$seeds_only: the fuzzer replays these rows and does not mutate them. A mutant ignores the",
+        "constraints, and run 49776438188 unset --output with --somatic and --hg38 true: GATK began",
+        "copying the 15 GB hg38 somatic archive and answered true, which no port reproduces offline."
       ],
+      "$seeds_only": true,
       "--somatic": [
         "true",
         "false"
