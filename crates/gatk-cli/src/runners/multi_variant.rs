@@ -92,6 +92,7 @@ pub fn open_unchecked(
     let mut opened = Vec::with_capacity(inputs.len());
     for input in inputs {
         let path = input.raw.clone();
+        super::feature_index_refusal(&input.display(), &path)?;
         let (codec, text) = super::open_feature_input(&path)?;
         let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
             failure: Failure::User,
@@ -121,6 +122,7 @@ pub fn open_streamed(
     let (mut opened, mut readers) = (Vec::new(), Vec::new());
     for input in inputs {
         let path = input.raw.clone();
+        super::feature_index_refusal(&input.display(), &path).ok()?;
         let (codec, mut reader) = super::open_feature_stream(&path).ok()?;
         if codec != gatk_tools::feature_codec::Codec::Vcf {
             return None;
