@@ -17006,15 +17006,19 @@ pub fn variants_to_table(parser: &Parser) -> Outcome {
                 &table_arguments,
                 &declared.per_allele,
             )
-            .map_err(|missing| {
+            .map_err(|refusal| match refusal {
                 // `String.format("Missing field %s in vc %s at %s", field, vc.getSource(), vc)`: the
                 // source is the driving input's NAME, which for a `-V` with no logical name is
                 // `Unknown`, and the third is the whole `VariantContext.toString()`.
-                Thrown::user(format!(
+                gatk_tools::variants_to_table::Refusal::Missing(missing) => Thrown::user(format!(
                     "Missing field {} in vc Unknown at {}",
                     missing.field,
                     variant_context_to_string(record, raw)
-                ))
+                )),
+                gatk_tools::variants_to_table::Refusal::NullExtendedAttribute => Thrown::non_user(
+                    "java.lang.NullPointerException",
+                    gatk_tools::variants_to_table::Refusal::NULL_EXTENDED_ATTRIBUTE,
+                ),
             })?;
             for row in rows {
                 if table_arguments.moltenize {
