@@ -1052,6 +1052,13 @@ const KNOWN: &[(&str, &str, &str)] = &[
         "an input made malformed on purpose (VQSLOD=nonsense); htsjdk decodes INFO lazily and \
          the reference's answer to it is what the golden holds",
     ),
+    (
+        "vcf: mutect2_gvcf.txt.gz:9:",
+        "InvalidValue(\"AS_UNIQ_ALT_READ_COUNT\", InvalidInteger",
+        "GATK's dialect, not the port's: Mutect2 writes the raw allele-specific value \
+         `AS_UNIQ_ALT_READ_COUNT=22|0`, `|`-separated, under a `Number=A,Type=Integer` header; \
+         htsjdk decodes INFO lazily and never parses it, noodles parses it as the spec says",
+    ),
 ];
 
 #[test]
