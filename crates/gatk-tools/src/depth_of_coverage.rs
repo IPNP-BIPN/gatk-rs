@@ -737,27 +737,36 @@ impl Gene {
 }
 
 /// `RefSeqCodec.decode` over a whole file: `#` lines are skipped, and so is a transcript whose
-/// coding start is past its coding end (a non-coding `NR_` one).
-pub fn parse_refseq(text: &str) -> Result<Vec<Gene>, String> {
+/// coding start is past its coding end (a non-coding `NR_` one). A refusal is the Java class, or
+/// `user` for a `UserException.MalformedFile`, and its message.
+pub fn parse_refseq(text: &str) -> Result<Vec<Gene>, (&'static str, String)> {
+    let malformed = |message: String| ("user", format!("Unknown file is malformed: {message}"));
     let mut genes = Vec::new();
     for line in text.lines().filter(|line| !line.starts_with('#')) {
         let fields: Vec<&str> = line.split('\t').collect();
         if fields.len() < 16 {
-            return Err(format!(
-                "RefSeq (decode) : Unable to parse line -> {line}, we expected at least 16 \
-                 columns, we saw {}",
-                fields.len()
+            return Err((
+                "htsjdk.tribble.TribbleException",
+                format!(
+                    "RefSeq (decode) : Unable to parse line -> {line}, we expected at least 16 \
+                     columns, we saw {}",
+                    fields.len()
+                ),
             ));
         }
         let number = |text: &str| {
-            text.parse::<i32>()
-                .map_err(|_| format!("For input string: \"{text}\""))
+            text.parse::<i32>().map_err(|_| {
+                (
+                    "java.lang.NumberFormatException",
+                    format!("For input string: \"{text}\""),
+                )
+            })
         };
         if fields[3] != "+" && fields[3] != "-" {
-            return Err(format!(
+            return Err(malformed(format!(
                 "Expected strand symbol (+/-), found: {} for line={line}",
                 fields[3]
-            ));
+            )));
         }
         if number(fields[6])? + 1 > number(fields[7])? {
             continue;
@@ -772,14 +781,14 @@ pub fn parse_refseq(text: &str) -> Result<Vec<Gene>, String> {
         };
         let (starts, ends, frames) = (list(fields[9]), list(fields[10]), list(fields[15]));
         if starts.len() != ends.len() {
-            return Err(format!(
+            return Err(malformed(format!(
                 "Data format error: numbers of exon start and stop positions differ for line={line}"
-            ));
+            )));
         }
         if starts.len() != frames.len() {
-            return Err(format!(
+            return Err(malformed(format!(
                 "Data format error: numbers of exons and exon frameshifts differ for line={line}"
-            ));
+            )));
         }
         let mut exons = Vec::new();
         for (start, end) in starts.iter().zip(&ends) {
@@ -842,6 +851,7 @@ pub fn java_hash_set_order(hashes: &[i32], set_size: usize) -> Vec<usize> {
 }
 
 /// `DepthOfCoverage` as the locus walker drives it.
+#[derive(Clone)]
 pub struct Coverage {
     options: Options,
     partitioning: Partitioning,

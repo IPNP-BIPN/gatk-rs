@@ -633,3 +633,22 @@ fn a_gene_counts_its_exons() {
         "the gene whose exon runs past the traversal"
     );
 }
+
+/// `getIntervalsWithoutMerging`: each `-L` padded, then sorted, and two overlapping ones kept apart.
+#[test]
+fn the_tracked_intervals_are_not_merged() {
+    let mut header = htsjdk_bam::header::SamHeader::default();
+    header
+        .sequences
+        .push(htsjdk_bam::header::SequenceRecord::new("chr1", 100));
+    let queries = [
+        "chr1:50-60".to_string(),
+        "chr1:10-55".to_string(),
+        "chr1:98-100".to_string(),
+    ];
+    let intervals =
+        gatk_engine::interval_arguments::intervals_without_merging(&queries, &header, 3)
+            .expect("the intervals");
+    let found: Vec<(i32, i32)> = intervals.iter().map(|i| (i.start, i.end)).collect();
+    assert_eq!(found, vec![(7, 58), (47, 63), (95, 100)]);
+}

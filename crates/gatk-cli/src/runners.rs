@@ -7555,6 +7555,8 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
         .filter_map(|record| {
             contig_name(&header, record.reference_index).map(|contig| coverage::Read {
                 name: record.read_name.clone(),
+                // shortcut: a read whose RG is not in the header is left uncounted, where
+                // getBaseCountsByReadGroup fails on it; upgrade if such a BAM is measured.
                 read_group: gatk_engine::read_group::resolve(record, &header)
                     .map(|group| group.id.to_string())
                     .unwrap_or_default(),
@@ -7584,43 +7586,6 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
         })
         .collect();
 
-    // `apply` asks the reference for the base under every locus unless `--include-ref-n-sites`
-    // short-circuits it, so a `--reference` that does not carry the interval's contig is refused
-    // at the traversal rather than at startup.
-    let include_ref_n = flag(parser, "include-ref-n-sites");
-    let mut reference = match argument(parser, "reference") {
-        Some(path) if !include_ref_n => Some(
-            gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&path))
-                .map_err(|error| Thrown::user(format!("{error:?}")))?,
-        ),
-        _ => None,
-    };
-    if let Some(reference) = &reference {
-        let sequences = gatk_tools::reference_walker::dictionary(reference).sequences;
-        for interval in &intervals {
-            if reference.sequence_length(&interval.contig).is_none() {
-                return Err(Thrown::user(format!(
-                    "Contig {} not present in the sequence dictionary {}\n",
-                    interval.contig,
-                    gatk_tools::sequence_dictionary::pretty_print(&sequences)
-                )));
-            }
-        }
-    }
-    // And `CoverageUtils.getBaseCounts` throws on the two fragment modes before it counts a base:
-    // the feature is disabled in the reference itself (gatk#6491), so the refusal is the answer.
-    // It comes AFTER the binning check and after the reference query, which is what two rows of
-    // this tool's array measure.
-    if matches!(
-        scalar(parser, "count-type").as_deref(),
-        Some("COUNT_FRAGMENTS") | Some("COUNT_FRAGMENTS_REQUIRE_SAME_BASE")
-    ) {
-        return Err(Thrown::non_user(
-            "java.lang.UnsupportedOperationException",
-            "Fragment based counting is currently unsupported",
-        ));
-    }
-
     let include_deletions = flag(parser, "include-deletions");
     let thresholds: Vec<i32> = {
         let given: Vec<i32> = arguments(parser, "summary-coverage-threshold")
@@ -7639,17 +7604,34 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
         number(parser, "interval-padding"),
     )
     .map_err(|error| Thrown::user(error.message()))?;
-    let genes = if gene_lists.is_empty() {
-        None
-    } else {
-        let mut genes = Vec::new();
-        for path in &gene_lists {
-            let text = std::fs::read_to_string(path)
-                .map_err(|error| Thrown::user(format!("Couldn't read file {path}: {error}")))?;
-            genes.extend(coverage::parse_refseq(&text).map_err(Thrown::user)?);
+    // `getIntervalObjectsToQueryOver` reads the gene lists when the traversal starts, after
+    // `onTraversalStart` has created every output file.
+    let mut genes = Vec::new();
+    let mut gene_failure = None;
+    for path in &gene_lists {
+        let read = std::fs::read_to_string(path).map_err(|_| {
+            let absolute = std::path::absolute(path).unwrap_or_else(|_| path.into());
+            Thrown::user(format!(
+                "Couldn't read file file://{}. Error was: It doesn't exist.",
+                absolute.display().to_string().replace(' ', "%20")
+            ))
+        });
+        match read.and_then(|text| {
+            coverage::parse_refseq(&text).map_err(|(exception, message)| match exception {
+                "htsjdk.tribble.TribbleException" => {
+                    Thrown::non_user(exception, format!("{message}, for input source: {path}"))
+                }
+                "user" => Thrown::user(message),
+                _ => Thrown::non_user(exception, message),
+            })
+        }) {
+            Ok(more) => genes.extend(more),
+            Err(error) => {
+                gene_failure = Some(error);
+                break;
+            }
         }
-        Some(genes)
-    };
+    }
     let mut walker = coverage::Coverage::new(
         coverage::Options {
             omissions,
@@ -7663,13 +7645,67 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
             .iter()
             .map(|i| (i.contig.clone(), i.start, i.end))
             .collect::<Vec<_>>(),
-        genes.map(|genes| {
+        (!gene_lists.is_empty()).then(|| {
             (
                 genes,
                 flag(parser, "omit-genes-not-entirely-covered-by-traversal"),
             )
         }),
     );
+    // A refusal from inside the traversal leaves every output file created and empty: the
+    // writers are buffered and never flushed.
+    let suffixes: Vec<String> = walker
+        .clone()
+        .finish()
+        .into_iter()
+        .map(|(s, _)| s)
+        .collect();
+    let refuse = |error: Thrown| -> Outcome {
+        for suffix in &suffixes {
+            write_file(&format!("{output}{suffix}"), b"")?;
+        }
+        Err(error)
+    };
+    if let Some(error) = gene_failure {
+        return refuse(error);
+    }
+
+    // `apply` asks the reference for the base under every locus unless `--include-ref-n-sites`
+    // short-circuits it, so a `--reference` that does not carry the interval's contig is refused
+    // at the traversal rather than at startup.
+    let include_ref_n = flag(parser, "include-ref-n-sites");
+    let mut reference = match argument(parser, "reference") {
+        Some(path) if !include_ref_n => Some(
+            gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&path))
+                .map_err(|error| Thrown::user(format!("{error:?}")))?,
+        ),
+        _ => None,
+    };
+    if let Some(reference) = &reference {
+        let sequences = gatk_tools::reference_walker::dictionary(reference).sequences;
+        for interval in &intervals {
+            if reference.sequence_length(&interval.contig).is_none() {
+                return refuse(Thrown::user(format!(
+                    "Contig {} not present in the sequence dictionary {}\n",
+                    interval.contig,
+                    gatk_tools::sequence_dictionary::pretty_print(&sequences)
+                )));
+            }
+        }
+    }
+    // And `CoverageUtils.getBaseCounts` throws on the two fragment modes before it counts a base:
+    // the feature is disabled in the reference itself (gatk#6491), so the refusal is the answer.
+    // It comes AFTER the binning check and after the reference query, which is what two rows of
+    // this tool's array measure.
+    if matches!(
+        scalar(parser, "count-type").as_deref(),
+        Some("COUNT_FRAGMENTS") | Some("COUNT_FRAGMENTS_REQUIRE_SAME_BASE")
+    ) {
+        return refuse(Thrown::non_user(
+            "java.lang.UnsupportedOperationException",
+            "Fragment based counting is currently unsupported",
+        ));
+    }
     // The engine puts a deletion in the pileup only when `includeDeletions() && !ignoreDeletionSites`.
     let pileup_deletions = include_deletions && !flag(parser, "ignore-deletion-sites");
     for interval in &intervals {
