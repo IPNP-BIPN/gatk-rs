@@ -1,4 +1,4 @@
-//! Conformance for `DenoiseReadCounts` with no panel of normals, against GATK 4.6.2.0.
+//! Conformance for `DenoiseReadCounts` with no panel of normals, with and without GC annotations.
 //!
 //! Golden from `tools/readfilter-conformance/DenoiseReadCountsDump.java`.
 //!
@@ -49,7 +49,7 @@ fn intervals(count: usize) -> Vec<(String, i32, i32)> {
 }
 
 fn table(counts: &[f64]) -> String {
-    let values = denoise_read_counts::standardize(counts, None).expect("a positive median");
+    let values = denoise_read_counts::standardize(counts).expect("a positive median");
     denoise_read_counts::write(&sequences(), "SAMPLE", &intervals(counts.len()), &values)
 }
 
@@ -90,8 +90,7 @@ fn a_zero_count_is_floored() {
         denoise_read_counts::ln2_epsilon()
     );
     assert!(denoise_read_counts::ln2_epsilon().is_finite());
-    let values =
-        denoise_read_counts::standardize(&[0.0, 20.0, 30.0], None).expect("a positive median");
+    let values = denoise_read_counts::standardize(&[0.0, 20.0, 30.0]).expect("a positive median");
     assert!(
         (values[0] + 29.897_352_853_986_263).abs() < 1e-9,
         "{:?}",
@@ -111,21 +110,20 @@ fn a_zero_count_is_floored() {
 /// An even number of intervals interpolates the median, so no value is exactly zero.
 #[test]
 fn an_even_count_interpolates_the_median() {
-    let values =
-        denoise_read_counts::standardize(&[10.0, 20.0, 30.0, 40.0], None).expect("a median");
+    let values = denoise_read_counts::standardize(&[10.0, 20.0, 30.0, 40.0]).expect("a median");
     assert!(
         values.iter().all(|value| *value != 0.0),
         "the median is between two values, {values:?}"
     );
     // And an odd count has exactly one zero, at the middle.
-    let values = denoise_read_counts::standardize(&[10.0, 20.0, 30.0], None).expect("a median");
+    let values = denoise_read_counts::standardize(&[10.0, 20.0, 30.0]).expect("a median");
     assert_eq!(values[1], 0.0);
 }
 
 /// Every count equal makes every standardized value zero.
 #[test]
 fn a_flat_row_standardizes_to_zeroes() {
-    let values = denoise_read_counts::standardize(&[7.0, 7.0, 7.0], None).expect("a median");
+    let values = denoise_read_counts::standardize(&[7.0, 7.0, 7.0]).expect("a median");
     assert_eq!(values, vec![0.0, 0.0, 0.0]);
 }
 
@@ -134,7 +132,7 @@ fn a_flat_row_standardizes_to_zeroes() {
 #[test]
 fn an_all_zero_row_is_refused() {
     let text = golden();
-    let error = denoise_read_counts::standardize(&[0.0, 0.0, 0.0], None).expect_err("a NaN median");
+    let error = denoise_read_counts::standardize(&[0.0, 0.0, 0.0]).expect_err("a NaN median");
     assert_eq!(
         format!("{}:{}", error.java_class(), error.message()),
         text.lines()
@@ -146,19 +144,30 @@ fn an_all_zero_row_is_refused() {
     assert!(denoise_read_counts::median(&fractional).is_nan());
 }
 
-/// GC content that tracks the counts is corrected away: the GC branch answers differently from
-/// the plain standardization, one finite value per interval. The exact values are measured by the
-/// DenoiseReadCountsIntegrationTest replay against GATK.
+/// `--annotated-intervals` without a panel: the GC-bias correction runs between the fractional
+/// coverage and the standardization. Ten intervals whose counts climb with GC, and five intervals
+/// all at one GC content, where the correction is a no-op.
 #[test]
-fn gc_content_changes_the_standardization() {
-    let counts = [10.0, 20.0, 30.0, 40.0, 50.0];
-    let gc = [0.1, 0.3, 0.5, 0.7, 0.9];
-    let plain = denoise_read_counts::standardize(&counts, None).expect("a median");
-    let corrected = denoise_read_counts::standardize(&counts, Some(&gc)).expect("a median");
-    assert_eq!(corrected.len(), counts.len());
-    assert!(
-        corrected.iter().all(|value| value.is_finite()),
-        "{corrected:?}"
+fn gc_corrected_tables_match_the_golden() {
+    let text = golden();
+    for (label, counts, gc) in [
+        (
+            "gc",
+            vec![12.0, 15.0, 18.0, 22.0, 25.0, 30.0, 33.0, 37.0, 41.0, 46.0],
+            vec![0.30, 0.33, 0.36, 0.39, 0.42, 0.45, 0.48, 0.51, 0.54, 0.57],
+        ),
+        ("gc-flat", vec![10.0, 20.0, 30.0, 40.0, 50.0], vec![0.4; 5]),
+    ] {
+        let values = denoise_read_counts::standardize_with_gc(&counts, Some(&gc))
+            .expect("a positive median");
+        let mine =
+            denoise_read_counts::write(&sequences(), "SAMPLE", &intervals(counts.len()), &values);
+        assert_eq!(mine, file(&text, "standardized", label), "{label}");
+        assert_eq!(mine, file(&text, "denoised", label), "{label}: denoised");
+    }
+    // One GC bin divides every value by the same median, which the standardization undoes.
+    assert_eq!(
+        file(&text, "standardized", "gc-flat"),
+        file(&text, "standardized", "plain")
     );
-    assert_ne!(plain, corrected);
 }

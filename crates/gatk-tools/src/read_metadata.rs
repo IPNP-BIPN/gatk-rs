@@ -7,8 +7,8 @@
 //! included. [`MetadataBuilder`] takes them in order, and what crosses from one to the next is what
 //! the reference's `collect` and `combineMaps` carry: each partition's map comes back through Kryo
 //! into a table sized for it, and is poured into one accumulator, whose order is what the library
-//! lines are printed in. `CalcMetadataSpark` still reports a single partition and its runner refuses
-//! a BAM Disq would have cut.
+//! lines are printed in. `CalcMetadataSpark` and the SV pipeline both feed it Disq's partitions;
+//! `ExtractSVEvidenceSpark` still refuses a BAM Disq would have cut.
 //!
 //! # Every read is reached through the unpaired trap
 //!

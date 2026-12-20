@@ -1,0 +1,3 @@
+type	eval_info_key	true_info_key	mean_difference	std_difference
+SNP	QD	QD	2.5	0.0
+INDEL	QD	QD	NaN	NaN
