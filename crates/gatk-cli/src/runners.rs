@@ -10731,7 +10731,7 @@ pub fn compose_str_table_file(parser: &Parser) -> Outcome {
                     .query(name, 1, sequence.length)
                     .map_err(|error| Thrown::user(format!("{error:?}")))
             },
-            |_| Thrown::non_user("java.lang.IllegalArgumentException", "invalid location"),
+            |refusal| Thrown::non_user("java.lang.IllegalArgumentException", refusal.message()),
         )?
     };
 
