@@ -9,7 +9,7 @@ repository.workspace = true
 htsjdk-bam.workspace = true
 flate2 = "1"
 # The judge of BGZF goldens compared by content: what a `.tbi` points at, through noodles.
-noodles = { version = "0.121.0", features = ["bam", "bgzf", "core", "csi", "sam", "tabix", "vcf"] }
+noodles = { version = "0.122.0", features = ["bam", "bgzf", "core", "csi", "sam", "tabix", "vcf"] }
 
 [dev-dependencies]
 # IPNP-BIPN/gatk-rs#1393: a second reader, written by someone else, of every BAM, BGZF, index and
