@@ -28,6 +28,7 @@ import compare as comparator  # noqa: E402
 import run_suite  # noqa: E402
 
 LIMITS = REPO / "tools" / "reports" / "limits.json"
+WITNESS_TRIES = 4
 
 
 def host():
@@ -116,7 +117,10 @@ def main(argv):
     limits = json.loads(LIMITS.read_text())["limits"]
     report = {"host": host(), "limits": {}}
     failed = 0
-    with tempfile.TemporaryDirectory() as workdir:
+    # Not a TemporaryDirectory: the fixtures the container wrote are root's, and on Python 3.14
+    # its cleanup raises on them (#1809); removed with ignore_errors in the `finally` below.
+    workdir = tempfile.mkdtemp(prefix="gatk-limits-")
+    try:
         fixtures = None
         for limit in limits:
             if not limit.get("witness") or options.limit and limit["id"] not in options.limit:
@@ -129,7 +133,12 @@ def main(argv):
             masks = {r.split("run_array:", 1)[1] for r in limit.get("rules", []) if "run_array:" in r}
             verdicts = []
             for witness in limit["witness"]:
-                first, second = witness_twice(witness, fixtures, Path(workdir) / "array")
+                # An identity-hash order is drawn per JVM, and two runs can draw the same one
+                # (LocalAssembler row 0 did on run 49776438188): a witness gets WITNESS_TRIES pairs.
+                for _ in range(WITNESS_TRIES):
+                    first, second = witness_twice(witness, fixtures, Path(workdir) / "array")
+                    if (first["written"], first["error"]) != (second["written"], second["error"]):
+                        break
                 verdict = {**witness,
                            "differs_as_written": (first["written"], first["error"]) != (second["written"], second["error"]),
                            "equal_as_compared": first["compared"] == second["compared"],
@@ -164,6 +173,8 @@ def main(argv):
             failed += not proven
             report["limits"][limit["id"]] = {"proven": proven, "cases": verdicts}
             print(f"{'proven    ' if proven else 'NOT PROVEN'} {limit['id']} on {report['host']}: {verdicts}")
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
     if options.out:
         Path(options.out).write_text(json.dumps(report, indent=1) + "\n")
     return 1 if failed else 0
