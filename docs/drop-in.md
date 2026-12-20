@@ -118,9 +118,9 @@ The first two are bugs, reported for fixing; they are listed here until they are
 `--input` is refused.
 
 **Joint calling.**
-- GenomicsDBImport refuses 21 options, among them `--bypass-feature-reader`, `--consolidate`,
-  `--genomicsdb-update-workspace-path` and `--merge-contigs-into-num-partitions`, as well as
-  remote workspaces.
+- GenomicsDBImport refuses 20 options, among them `--bypass-feature-reader`, `--consolidate`
+  over several batches and `--merge-contigs-into-num-partitions`, as well as remote workspaces.
+  `--genomicsdb-update-workspace-path` adds samples to a workspace this port or GATK wrote.
 - GenotypeGVCFs refuses annotations it does not finalize yet, by name, and the deprecated `RAW_MQ`
   key in the cases where GATK refuses or reformats it.
 - ReblockGVCF refuses pedigree annotations and `--population-callset`; GnarlyGenotyper refuses
