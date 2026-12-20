@@ -280,7 +280,7 @@ impl GnarlyEngine {
                 continue;
             }
             let finalized =
-                crate::genotype_gvcfs::finalize_raw_data(entry, &with_mq, variant, random)?;
+                crate::genotype_gvcfs::finalize_raw_data(entry, &with_mq, variant, random, false)?;
             for (key, value) in finalized {
                 match modified.iter_mut().find(|(name, _)| *name == key) {
                     Some((_, slot)) => *slot = value,

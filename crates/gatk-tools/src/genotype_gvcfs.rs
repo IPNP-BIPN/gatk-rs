@@ -73,6 +73,8 @@ pub struct AnnotationEngine {
     pub dbsnp: Option<Dbsnp>,
     /// The founders `ExcessHet` and `InbreedingCoeff` count: `--founder-id`'s, then the pedigree's.
     pub founder_ids: Vec<String>,
+    /// `--allow-old-rms-mapping-quality-annotation-data`: finalize the deprecated `RAW_MQ`.
+    pub allow_old_rms: bool,
 }
 
 /// The `--dbsnp` records by where they start, each site's in file order: every record indexed,
@@ -326,7 +328,8 @@ impl AnnotationEngine {
             .filter_map(|key| attribute(&vc, key).map(|value| ((*key).to_string(), value.clone())))
             .collect();
         for entry in self.info_annotations().filter(|entry| entry.is_reducible()) {
-            for (key, value) in finalize_raw_data(entry, &vc, original, random)? {
+            for (key, value) in finalize_raw_data(entry, &vc, original, random, self.allow_old_rms)?
+            {
                 put(&mut attributes, &key, value);
             }
             if !self.keep_combined {
@@ -468,6 +471,7 @@ pub(crate) fn finalize_raw_data(
     vc: &VariantContext,
     original: &VariantContext,
     random: &mut JavaRandom,
+    allow_old_rms: bool,
 ) -> Result<Vec<(String, Value)>, EngineError> {
     use gatk_annotation::allele_specific_rank_sum::{self as rank_sum, AsRankSum};
     use gatk_annotation::allele_specific_site_statistics as site;
@@ -536,12 +540,8 @@ pub(crate) fn finalize_raw_data(
                             message: format!("{error:?}"),
                         })?;
                 Ok(vec![("MQ".to_string(), Value::Str(finalized))])
-            } else if attribute(vc, "RAW_MQ").is_some() {
-                Err(limitation(
-                    "the deprecated RAW_MQ key is refused or reformatted by GATK, which this port \
-                     does not carry yet."
-                        .to_string(),
-                ))
+            } else if let Some(deprecated) = attribute_string(vc, "RAW_MQ") {
+                finalize_deprecated_raw_mq(vc, &deprecated, allow_old_rms)
             } else {
                 Ok(Vec::new())
             }
@@ -557,6 +557,82 @@ pub(crate) fn finalize_raw_data(
                 Ok(Vec::new())
             }
         }
+    }
+}
+
+/// `RMSMappingQuality.finalizeRawData` on a record with only the deprecated `RAW_MQ`, a sum of
+/// squares as a double. Refused unless `--allow-old-rms-mapping-quality-annotation-data`; allowed,
+/// the sum is rounded by `Math.round` and paired with `MQ_DP` when the record has it (an older
+/// ReblockGVCF's output) and otherwise with `getNumOfReads(vc, null)`, then finalized as the
+/// modern tuple is.
+fn finalize_deprecated_raw_mq(
+    vc: &VariantContext,
+    deprecated: &str,
+    allow_old_rms: bool,
+) -> Result<Vec<(String, Value)>, EngineError> {
+    const BAD_INPUT: &str = "org.broadinstitute.hellbender.exceptions.UserException$BadInput";
+    if !allow_old_rms {
+        return Err(EngineError::Runtime {
+            class: BAD_INPUT.to_string(),
+            message: "Bad input: Presence of '-RAW_MQ' annotation is detected. This GATK version \
+                expects key RAW_MQandDP with a tuple of sum of squared MQ values and total reads \
+                over variant genotypes as the value. This could indicate that the provided input \
+                was produced with an older version of GATK. Use the argument \
+                '--allow-old-rms-mapping-quality-annotation-data' to override and attempt the \
+                deprecated MQ calculation. There may be differences in how newer GATK versions \
+                calculate DP and MQ that may result in worse MQ results. Use at your own risk."
+                .to_string(),
+        });
+    }
+    // `Double.parseDouble`, whose failure escapes as itself.
+    let square_sum: f64 = deprecated
+        .trim()
+        .parse()
+        .map_err(|_| EngineError::Runtime {
+            class: "java.lang.NumberFormatException".to_string(),
+            message: format!("For input string: \"{deprecated}\""),
+        })?;
+    let rounded = gatk_engine::dragstr::java_math_round(square_sum);
+    let depth = match attribute_string(vc, "MQ_DP") {
+        Some(depth) => depth,
+        None => num_of_reads_without_likelihoods(vc).to_string(),
+    };
+    let finalized = gatk_annotation::mapping_quality::RmsMappingQuality::finalize_raw_data(
+        &format!("{rounded},{depth}"),
+    )
+    .map_err(|error| EngineError::Runtime {
+        class: BAD_INPUT.to_string(),
+        message: format!("{error:?}"),
+    })?;
+    Ok(vec![("MQ".to_string(), Value::Str(finalized))])
+}
+
+/// `RMSMappingQuality.getNumOfReads(vc, null)` on a record without `RAW_MQandDP`: `DP` less each
+/// hom-ref genotype's `MIN_DP`, or its `DP`; no `DP` is no reads, and no reads is -1, for a NaN.
+fn num_of_reads_without_likelihoods(vc: &VariantContext) -> i64 {
+    let mut reads = 0;
+    if attribute(vc, "DP").is_some() {
+        reads = attribute_int(vc, "DP", -1);
+        for genotype in vc.genotypes.iter().filter(|g| g.is_hom_ref()) {
+            match genotype
+                .extended
+                .iter()
+                .find(|(key, _)| key == MIN_DP_FORMAT_KEY)
+            {
+                Some((_, value)) => {
+                    reads -= crate::reference_confidence_merger::value_to_string(value)
+                        .trim()
+                        .parse::<i64>()
+                        .unwrap_or(0)
+                }
+                None => reads -= genotype.dp.map(i64::from).unwrap_or(0),
+            }
+        }
+    }
+    if reads <= 0 {
+        -1
+    } else {
+        reads
     }
 }
 
@@ -1192,5 +1268,50 @@ mod dbsnp_tests {
         unsorted.swap(2, 3);
         let unsorted = Dbsnp::cursor(Box::new(unsorted.into_iter().map(Ok)));
         assert!(unsorted.starting_at("chr1", 31).is_err());
+    }
+}
+
+#[cfg(test)]
+mod deprecated_raw_mq_tests {
+    use super::*;
+
+    fn record(info: &str) -> VariantContext {
+        let vcf = format!(
+            "##fileformat=VCFv4.2\n##contig=<ID=20,length=1000>\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"\">\n\
+             ##FORMAT=<ID=MIN_DP,Number=1,Type=Integer,Description=\"\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts1\ts2\n\
+             20\t10\t.\tA\tC\t.\t.\t{info}\tGT:MIN_DP\t0/0:5\t0/1:.\n"
+        );
+        htsjdk_vcf::reader::read_vcf(&vcf)
+            .expect("the VCF")
+            .records
+            .remove(0)
+    }
+
+    fn mq(info: &str, allow: bool) -> Result<String, String> {
+        let vc = record(info);
+        let raw = attribute_string(&vc, "RAW_MQ").expect("RAW_MQ");
+        match finalize_deprecated_raw_mq(&vc, &raw, allow) {
+            Ok(found) => Ok(format!("{:?}", found[0].1)),
+            Err(EngineError::Runtime { message, .. }) => Err(message),
+            Err(other) => Err(format!("{other:?}")),
+        }
+    }
+
+    #[test]
+    fn refused_without_the_argument() {
+        let refusal = mq("RAW_MQ=2400.00;DP=20", false).unwrap_err();
+        assert!(refusal.starts_with("Bad input: Presence of '-RAW_MQ' annotation is detected."));
+    }
+
+    /// `Math.round(3600.5)` is 3601 over `MQ_DP`; without it, `DP` less the hom-ref's `MIN_DP`.
+    #[test]
+    fn paired_with_mq_dp_or_with_the_reads_dp_leaves() {
+        assert_eq!(
+            mq("RAW_MQ=3600.50;MQ_DP=10;DP=20", true).unwrap(),
+            "Str(\"18.98\")"
+        );
+        assert_eq!(mq("RAW_MQ=2400.00;DP=20", true).unwrap(), "Str(\"12.65\")");
     }
 }

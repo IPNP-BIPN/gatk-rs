@@ -154,7 +154,7 @@ pub struct DragstrParams {
 }
 
 /// `Math.round(double)`: the nearest integer, a half rounding up.
-fn java_math_round(x: f64) -> i64 {
+pub fn java_math_round(x: f64) -> i64 {
     if x.is_nan() {
         return 0;
     }

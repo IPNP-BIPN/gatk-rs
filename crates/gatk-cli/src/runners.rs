@@ -19764,6 +19764,7 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
         raw_keys_to_keep,
         dbsnp: dbsnp_records,
         founder_ids: pedigree_arguments(parser)?.founder_ids,
+        allow_old_rms: flag(parser, "allow-old-rms-mapping-quality-annotation-data"),
     };
     let allele_specific = annotations.any_allele_specific();
     let annotate_discovered = flag(parser, "annotate-with-num-discovered-alleles");
@@ -20012,11 +20013,29 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
     let mut written = called.map_err(|failure| {
         let thrown = match &failure.error {
             genotyping::EngineError::Limitation(what) => limitation(what),
+            genotyping::EngineError::Runtime { class, message }
+                if class.starts_with("org.broadinstitute.hellbender.exceptions.UserException") =>
+            {
+                Thrown::user(message.clone())
+            }
             genotyping::EngineError::Runtime { class, message } => {
                 Thrown::non_user(java_class_name(class), message.clone())
             }
         };
-        match failure.record {
+        // `VariantLocusWalker.traverse` wraps only an `IllegalStateException` from `apply`, so a
+        // `UserException` (the deprecated `RAW_MQ` refused) reaches `Main` as itself, at two;
+        // `MultiVariantWalker.traverse` wraps every exception.
+        let wrapped = match &failure.error {
+            genotyping::EngineError::Runtime { class, .. } => {
+                !failure
+                    .record
+                    .as_ref()
+                    .is_some_and(|(_, _, by_locus)| *by_locus)
+                    || class == "java.lang.IllegalStateException"
+            }
+            genotyping::EngineError::Limitation(_) => true,
+        };
+        match failure.record.filter(|_| wrapped) {
             Some((contig, start, by_locus)) => {
                 let record = records
                     .iter()
