@@ -150,6 +150,6 @@ The first two are bugs, reported for fixing; they are listed here until they are
 - DepthOfCoverage: the TABLE format, `--partition-type` beyond sample, gene coverage, and
   `--include-deletions`.
 - DenoiseReadCounts: GC-bias correction.
-- LeftAlignAndTrimVariants: the SOMATIC splitter and `--keep-original-ac`.
+- LeftAlignAndTrimVariants: the SOMATIC splitter.
 - `-L unmapped`.
 - A Spark cluster master.
