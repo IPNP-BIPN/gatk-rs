@@ -72,7 +72,7 @@ fn reheader(
         htsjdk_bam::writer::write_bam_header_block(&header).map_err(|e| format!("{e:?}"))?;
     let header_plain = gatk_engine::bgzf::decompress_all(&block).map_err(|e| format!("{e:?}"))?;
     let mut out = compress(&header_plain, compression)?;
-    out.extend_from_slice(&block_copy(bam, true, false, compression)?);
+    block_copy(bam, true, false, compression, &mut out)?;
     Ok(out)
 }
 
@@ -96,7 +96,10 @@ pub(super) fn block_copy(
     skip_header: bool,
     skip_terminator: bool,
     compression: (u32, htsjdk_bgzf::Deflater),
-) -> Result<Vec<u8>, String> {
+    out: &mut impl std::io::Write,
+) -> Result<(), String> {
+    use std::io::BufRead;
+    let written = |result: std::io::Result<()>| result.map_err(|e| format!("{e:?}"));
     let terminated = gatk_engine::bgzf::check_termination(bam)
         == gatk_engine::bgzf::FileTermination::HasTerminatorBlock;
     let end = if terminated && skip_terminator {
@@ -105,31 +108,60 @@ pub(super) fn block_copy(
         bam.len()
     };
     if !skip_header {
-        return Ok(bam[..end].to_vec());
+        return written(out.write_all(&bam[..end]));
     }
-    let plain = gatk_engine::bgzf::decompress_all(bam).map_err(|e| format!("{e:?}"))?;
-    let first_record = htsjdk_bam::reader::BamReader::new(&plain)
-        .map_err(|e| format!("{e:?}"))?
-        .records_start();
-    let mut out = Vec::new();
-    // The block the first record starts in; a record at a block's very end starts the next one.
-    let (blocks, _) = gatk_engine::bgzf::blocks(bam).map_err(|e| format!("{e:?}"))?;
-    let mut start = 0;
-    for block in blocks {
-        let block_end = start + block.data.len();
-        if first_record < block_end {
-            out.extend_from_slice(&compress(&block.data[first_record - start..], compression)?);
-            let copy_from = block.end as usize;
-            if copy_from < end {
-                out.extend_from_slice(&bam[copy_from..end]);
-            }
-            return Ok(out);
+    // Blocks are inflated only until the one the first record starts in; a record at a block's
+    // very end starts the next one.
+    let mut reader = gatk_engine::bgzf::Reader::new(bam);
+    let mut plain = Vec::new();
+    let mut first_record = None;
+    loop {
+        let data = reader.fill_buf().map_err(|e| format!("{e:?}"))?.to_vec();
+        if data.is_empty() {
+            break;
         }
-        start = block_end;
+        let start = plain.len();
+        plain.extend_from_slice(&data);
+        if first_record.is_none() && header_length(&plain).is_some_and(|n| n <= plain.len()) {
+            first_record = Some(
+                htsjdk_bam::reader::BamReader::new(&plain)
+                    .map_err(|e| format!("{e:?}"))?
+                    .records_start(),
+            );
+        }
+        if let Some(first) = first_record.filter(|&first| first < plain.len()) {
+            written(out.write_all(&compress(&data[first - start..], compression)?))?;
+            let copy_from = reader.position() as usize;
+            if copy_from < end {
+                written(out.write_all(&bam[copy_from..end]))?;
+            }
+            return Ok(());
+        }
+        reader.consume(data.len());
+    }
+    if first_record.is_none() {
+        // The header never completed: the reader's own refusal of what there is.
+        htsjdk_bam::reader::BamReader::new(&plain).map_err(|e| format!("{e:?}"))?;
     }
     // No record at all: what follows the header is only the terminator, if it is kept.
     if !skip_terminator && terminated {
-        out.extend_from_slice(&gatk_engine::bgzf::EOF_BLOCK);
+        written(out.write_all(&gatk_engine::bgzf::EOF_BLOCK))?;
     }
-    Ok(out)
+    Ok(())
+}
+
+/// The length of a BAM header from its first bytes, once they hold all of its lengths.
+fn header_length(plain: &[u8]) -> Option<usize> {
+    let int = |at: usize| {
+        plain
+            .get(at..at + 4)
+            .map(|b| i32::from_le_bytes(b.try_into().unwrap()).max(0) as usize)
+    };
+    let mut at = 8 + int(4)?;
+    let references = int(at)?;
+    at += 4;
+    for _ in 0..references {
+        at += 4 + int(at)? + 4;
+    }
+    Some(at)
 }
