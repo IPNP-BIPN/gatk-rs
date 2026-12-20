@@ -1,5 +1,5 @@
 //! Ported from `org.broadinstitute.hellbender.tools.walkers.fasta.FastaAlternateReferenceMaker`
-//! (GATK 4.6.2.0).
+//! (GATK 4.7.0.0; `FastaAlternateReferenceMaker.java` is unchanged since 4.6.2.0).
 //!
 //! [`crate::fasta_reference_maker`] with a VCF applied: every locus of the traversal contributes
 //! zero, one or several bases depending on the record at it and on state carried from the loci
@@ -24,6 +24,20 @@
 //! string `" "`, which the FASTA writer then refuses. The port reproduces the refusal rather than
 //! inventing a base: `fasta-alternate-reference-maker`'s golden carries the exception, so this is
 //! measured behaviour and not a guess about intent.
+//!
+//! # Reading this file without reading Rust
+//!
+//! The FASTA bookkeeping (`Result`, `?`, `Option`, borrowing) is explained once in
+//! [`crate::fasta_reference_maker`]. Three more pieces recur here:
+//!
+//! - `u8` is an unsigned byte, Java's `byte` without the sign; `b'N'` is the byte literal `'N'`,
+//!   and `Vec<u8>` is a growable `byte[]`.
+//! - `match` is Java's `switch`, except that the compiler refuses one that misses a case, and
+//!   `_` is its `default`. `matches!(x, A | B)` is a one-line `match` that answers a boolean.
+//! - `.iter().any(|x| ...)`, `.find(..)`, `.map(..)` are Java's stream `anyMatch`, `filter` plus
+//!   `findFirst`, and `map`; `|x| ...` is a lambda.
+
+use std::collections::{HashMap, HashSet};
 
 use htsjdk_bam::fasta_writer::{FastaOutputs, FastaReferenceWriter};
 use htsjdk_vcf::variant::VariantContext;
@@ -87,6 +101,10 @@ pub enum AlternateError {
 ///
 /// The two bases are ordered first, so the table is only half written; anything that is not a plain
 /// `ACGT` gives `N`, and two equal bases give themselves rather than a code.
+///
+/// The reference compares the ordered first base case-sensitively, `if (base1 == Base.A.base)`,
+/// where this port upper-cases it first. The two differ only on lower-case bases, which htsjdk's
+/// `SimpleAllele` constructor never leaves in an allele (`StringUtil.toUpperCase(bases);`).
 pub fn bases_to_iupac(first: u8, second: u8) -> u8 {
     if second < first {
         return bases_to_iupac(second, first);
@@ -118,7 +136,8 @@ fn is_regular_base(base: u8) -> bool {
     matches!(base.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T')
 }
 
-/// `VariantContext.isSimpleIndel`.
+/// `VariantContext.isSimpleIndel`: biallelic, lengths differing, one allele a single base, and
+/// both sharing their first base (the VCF padding base).
 fn is_simple_indel(variant: &VariantContext) -> bool {
     if variant.alleles.len() != 2 {
         return false;
@@ -153,6 +172,17 @@ fn is_snp(variant: &VariantContext) -> bool {
 
 /// `getFirstConcreteAltAllele`: the first alternate that is neither symbolic nor the spanning
 /// deletion.
+///
+/// ```java
+/// return altAlleles.stream()
+///         .filter(allele -> !allele.isSymbolic())
+///         .filter(allele -> !GATKVCFConstants.isSpanningDeletion(allele))
+///         .filter(Allele::isCalled)
+///         .findFirst();
+/// ```
+///
+/// The reference's third filter, `isCalled`, is not repeated: a no-call is never an alternate
+/// allele of a decoded record. `.skip(1)` drops the reference allele, which is always first.
 fn first_concrete_alternate(variant: &VariantContext) -> Option<String> {
     variant
         .alleles
@@ -167,6 +197,10 @@ fn first_concrete_alternate(variant: &VariantContext) -> Option<String> {
 /// A spanning deletion in the genotype is handled before anything else, and a HOM VAR spanning
 /// deletion answers `EMPTY_BASE` -- a space, which the writer refuses. That is the reference's
 /// behaviour and the golden carries the crash.
+///
+/// `alleles` holds each allele's `getBaseString()`, so a no-call is `"."`. The reference decides
+/// heterozygosity with `genotype.isHet()`; see the note at the test below for where the port's
+/// two-allele test is narrower.
 fn iupac_base(alleles: &[String]) -> Vec<u8> {
     let spanning = alleles.iter().any(|allele| allele == "*");
     if spanning {
@@ -182,6 +216,8 @@ fn iupac_base(alleles: &[String]) -> Vec<u8> {
         return kept.into_bytes();
     }
     // `isHet` is false for a hom ref and a hom var alike, and both take the first allele whole.
+    // It is also false for a genotype with one no-call (`0/.`, type MIXED), which this test
+    // counts as het; and it can be true for a ploidy other than two, which this test never is.
     let het = alleles.len() == 2 && alleles[0] != alleles[1];
     if !het {
         return alleles[0].clone().into_bytes();
@@ -192,7 +228,8 @@ fn iupac_base(alleles: &[String]) -> Vec<u8> {
     )]
 }
 
-/// The genotype of one sample, as this tool reads it.
+/// The genotype of one sample, as this tool reads it: `vc.getGenotype(iupacSample)`'s alleles as
+/// base strings, or `None` when the record carries no such sample (Java's `null`).
 fn genotype_alleles(variant: &VariantContext, sample: &str) -> Option<Vec<String>> {
     variant
         .genotypes
@@ -220,6 +257,16 @@ pub struct AlternateArguments<'a> {
 
 /// `onTraversalStart`'s two checks, which run before the reference is opened.
 ///
+/// The reference's line, broken here to fit:
+///
+/// ```java
+/// throw new CommandLineException("Cannot specify --" + SNP_MASK_PRIORITY_LONG_NAME
+///         + " without " + " --" + SNP_MASK_LONG_NAME);
+/// ```
+///
+/// That concatenation (`" without " + " --"`) is where [`ArgumentError::message`]'s double space
+/// comes from.
+///
 /// `samples` is the VCF header's sample list, which is where the second check looks: a sample that
 /// appears in no record but is declared in the header passes.
 pub fn check_arguments(
@@ -238,6 +285,9 @@ pub fn check_arguments(
 }
 
 /// `doWork`: the FASTA, its index and its dictionary.
+///
+/// `variants` is the `--variant` VCF already decoded and `samples` its header's sample names;
+/// the run itself is [`run_over`].
 pub fn run(
     reference: &mut ReferenceFileSource,
     intervals: &IntervalArguments,
@@ -281,52 +331,74 @@ pub fn run_over(
 
     check_arguments(arguments, samples).map_err(AlternateError::Argument)?;
 
-    let applied =
-        reference_walker::traverse_intervals(reference, intervals, |locus: &SimpleInterval| {
-            locus.clone()
-        })
-        .map_err(|error| AlternateError::Maker(MakerError::Traversal(error)))?;
+    // Each base used to ask every record (64 M bases times the whole VCF on chr20). Records at one
+    // locus keep their file order, which decides which of them applies.
+    let mut at: HashMap<(&str, i32), Vec<&VariantContext>> = HashMap::new();
+    for variant in variants {
+        at.entry((variant.contig.as_str(), variant.start as i32))
+            .or_default()
+            .push(variant);
+    }
+    let masked: Option<HashSet<(&str, i32)>> = arguments.mask.map(|mask| {
+        mask.iter()
+            .map(|variant| (variant.contig.as_str(), variant.start as i32))
+            .collect()
+    });
+    let lookups = Lookups {
+        at: &at,
+        masked: masked.as_ref(),
+    };
 
+    // `deletionBasesRemaining`, the one field `handlePosition` carries between loci. It is
+    // passed below as `&mut`, a writable borrow, which is how a Rust function updates a caller's
+    // variable where Java would update a field.
     let mut deletion_bases_remaining = 0i32;
     let mut count = 0usize;
     let mut last: Option<SimpleInterval> = None;
     let mut start_position = 0;
     let mut sequence: Vec<u8> = Vec::new();
 
-    for call in &applied {
-        let interval = &call.window;
-        let bases = handle_position(
-            interval,
-            call.bases[0],
-            variants,
-            arguments,
-            &mut deletion_bases_remaining,
-        );
+    reference_walker::for_each_applied(
+        reference,
+        intervals,
+        |locus: &SimpleInterval| locus.clone(),
+        |error| AlternateError::Maker(MakerError::Traversal(error)),
+        |call| {
+            let interval = call.window;
+            let bases = handle_position(
+                &interval,
+                call.bases[0],
+                &lookups,
+                arguments,
+                &mut deletion_bases_remaining,
+            );
 
-        // `apply`: an empty answer advances the position without adding a base, which keeps the
-        // sequence unbroken across a deletion rather than starting a new one after it.
-        let new_sequence = match &last {
-            None => true,
-            Some(previous) => !within_distance_of(previous, interval),
-        };
-        if new_sequence {
-            if last.is_some() {
-                finalize(
-                    &mut writer,
-                    count,
-                    &last,
-                    start_position,
-                    &sequence,
-                    bases_per_line,
-                )?;
+            // `apply`: an empty answer advances the position without adding a base, which keeps the
+            // sequence unbroken across a deletion rather than starting a new one after it.
+            let new_sequence = match &last {
+                None => true,
+                Some(previous) => !within_distance_of(previous, &interval),
+            };
+            if new_sequence {
+                if last.is_some() {
+                    finalize(
+                        &mut writer,
+                        count,
+                        &last,
+                        start_position,
+                        &sequence,
+                        bases_per_line,
+                    )?;
+                }
+                count += 1;
+                start_position = interval.start;
+                sequence.clear();
             }
-            count += 1;
-            start_position = interval.start;
-            sequence.clear();
-        }
-        last = Some(interval.clone());
-        sequence.extend_from_slice(&bases);
-    }
+            last = Some(interval);
+            sequence.extend_from_slice(&bases);
+            Ok(())
+        },
+    )?;
 
     if last.is_some() {
         finalize(
@@ -344,11 +416,25 @@ pub fn run_over(
         .map_err(|error| AlternateError::Maker(MakerError::Writer(error)))
 }
 
+/// The records and the mask, by (contig, start).
+struct Lookups<'a> {
+    at: &'a HashMap<(&'a str, i32), Vec<&'a VariantContext>>,
+    masked: Option<&'a HashSet<(&'a str, i32)>>,
+}
+
 /// `handlePosition`: what this locus contributes.
+///
+/// The order of the tests is the reference's: a pending deletion, then the mask if it has
+/// priority, then the first unfiltered call starting here that is a simple deletion, a simple
+/// insertion or a SNP, then the mask without priority, then the reference base. A call of any
+/// other type (a MNP, a complex indel) falls through to the mask.
+///
+/// The reference returns `baseToByteArray(base)`, whose `switch` maps each base to a one-byte
+/// array holding that same base, so `vec![base]` writes the same byte.
 fn handle_position(
     interval: &SimpleInterval,
     base: u8,
-    variants: &[VariantContext],
+    lookups: &Lookups,
     arguments: &AlternateArguments,
     deletion_bases_remaining: &mut i32,
 ) -> Vec<u8> {
@@ -357,14 +443,15 @@ fn handle_position(
         return Vec::new();
     }
 
-    if arguments.mask_priority && is_masked(interval, arguments.mask) {
+    if arguments.mask_priority && is_masked(interval, lookups.masked) {
         return vec![b'N'];
     }
 
-    for variant in variants {
-        if variant.contig != interval.contig || variant.start as i32 != interval.start {
-            continue;
-        }
+    // `features.getValues(variants)` hands the reference only the records overlapping this
+    // locus, and it skips those whose `vc.getStart() != interval.getStart()`; the lookup by
+    // (contig, start) stands for both.
+    let here = lookups.at.get(&(interval.contig.as_str(), interval.start));
+    for variant in here.into_iter().flatten() {
         if variant.is_filtered() {
             continue;
         }
@@ -374,6 +461,8 @@ fn handle_position(
             return vec![base];
         }
         if is_simple_insertion(variant) || is_snp(variant) {
+            // `unwrap_or_else` is Java's `Optional.orElseGet`: the alternate, or the fallback the
+            // closure builds, `Allele.create(EMPTY_BASE, false)` in the reference.
             let allele = first_concrete_alternate(variant).unwrap_or_else(|| {
                 String::from_utf8(vec![EMPTY_BASE]).expect("a space is a string")
             });
@@ -392,7 +481,7 @@ fn handle_position(
         }
     }
 
-    if !arguments.mask_priority && is_masked(interval, arguments.mask) {
+    if !arguments.mask_priority && is_masked(interval, lookups.masked) {
         return vec![b'N'];
     }
 
@@ -400,12 +489,14 @@ fn handle_position(
 }
 
 /// `isMasked`: any mask record starting at this locus, filtered or not.
-fn is_masked(interval: &SimpleInterval, mask: Option<&[VariantContext]>) -> bool {
-    let Some(mask) = mask else {
-        return false;
-    };
-    mask.iter()
-        .any(|variant| variant.contig == interval.contig && variant.start as i32 == interval.start)
+///
+/// ```java
+/// return features.getValues(snpmask).stream().anyMatch(VariantContext::isSNP);
+/// ```
+///
+/// The reference also requires the record to be a SNP; this port does not test its type.
+fn is_masked(interval: &SimpleInterval, masked: Option<&HashSet<(&str, i32)>>) -> bool {
+    masked.is_some_and(|masked| masked.contains(&(interval.contig.as_str(), interval.start)))
 }
 
 /// `finalizeSequence`, which is the maker's.
@@ -427,7 +518,7 @@ fn finalize(
         .map_err(|error| AlternateError::Maker(MakerError::Writer(error)))
 }
 
-/// `Locatable.withinDistanceOf(interval, 1)`.
+/// `Locatable.withinDistanceOf(interval, 1)`, as in [`crate::fasta_reference_maker`].
 fn within_distance_of(left: &SimpleInterval, right: &SimpleInterval) -> bool {
     left.contig == right.contig && left.start <= right.end + 1 && right.start <= left.end + 1
 }

@@ -23,10 +23,20 @@ tell apart from the port gets an exclusion. Nothing else goes in that file.
 | gatk-readfilter, now | 484 | 469 | **0** | 13 | 2 | 5 min |
 | gatk-barclay, before | 382 | 226 | **132** | 19 | 5 | 3 min |
 | gatk-barclay, now | 367 | 342 | **0** | 18 | 7 | 3 min |
+| gatk-readfilter, re-measured at `9d02c826` | 484 | 469 | **0** | 13 | 2 | 3 min |
+| gatk-engine, PairHMM and BQSR files, at `9d02c826` | 1,234 | 988 | **85** | 46 | 115 | 2 h 46 min |
+| the 28 of those 85 that the new tests target, re-run | 39 | 26 | **13** | 0 | 0 | 4 min |
 
 Measured on cargo-mutants 27.1.0, Homebrew cargo 1.99.1, `-j 4` on a shared 16-core Apple-silicon
 machine. A timeout is a mutant that turns a loop infinite (`offset += length` into `*=` from 0):
 the test hangs instead of passing, so it counts as caught.
+
+The gatk-engine row covers nine files: `pair_hmm.rs`, `pair_hmm_likelihood_engine.rs`,
+`covariates.rs`, `base_recalibration_engine.rs`, `bqsr_transformer.rs`, `recal_datum.rs`,
+`recal_utils.rs`, `recalibration_tables.rs` and `qual_quantizer.rs`. Only the engine's own tests on
+them ran (`-- --lib --test ...`, eleven test files), on an arm64 machine that four other sessions
+were loading with Gradle and emulated x86 builds. The timeouts were measured under that load, and
+some of them may be slow tests, not infinite loops. The rest of gatk-engine has not been run.
 
 The other crates have not been run. Their sizes say how: `gatk-corpus` 53 mutants,
 `gatk-annotation` 2,259, `gatk-fermilite` 3,236, `gatk-cli` 5,740, `gatk-engine` 15,001,
@@ -129,3 +139,56 @@ changes, and for a validation report (#87). `gatk-barclay` costs three minutes s
 and only `gatk-cli` depends on it, so a named survivor can be checked downstream in seconds
 (`cargo test -p gatk-cli --test plugin_ownership ...`). The next candidate is `gatk-corpus`, then `gatk-engine` split with `--shard k/n` across a scheduled
 job, once a first shard says what its tests cost.
+
+## How the 85 of PairHMM and BQSR were sorted
+
+PairHMM held: `pair_hmm.rs` and `pair_hmm_likelihood_engine.rs` gave 304 caught and **2** missed,
+both in `fast_round`'s negative branch, which PairHMM never takes. The flow likelihood engine and
+HaplotypeBasedVariantRecaller do take it, and `pair_hmm_port.rs` now pins it with
+`MathUtils.fastRound`'s own definition. No mutant here is x86-only: the AVX kernels' bodies are the
+generic `lanes` and `sweep`, which the portable eight-lane kernel also runs on arm64.
+
+**15 were real gaps, now closed** by tests whose expected values are GATK 4.7.0.0's:
+
+- `calculateKnownSites` (7): no site ended on the read's soft start, started on its soft end,
+  started inside a deletion or lay just past the read. `tools/mutants/KnownSitesProbe.java` calls
+  the private method by reflection in the pinned oracle; its twelve answers are the test's rows.
+- `calculateIsSNPOrIndel` (1): the corpus's reference repeats `ACGT`, so an `N` that moved the
+  reference cursor four bases the wrong way read the same letters.
+- `updatePlatformForRead` (2): the corpus's one read group has a platform, so the refusal never ran.
+- `excludeReadFromBAQ` (3, one of them in `process_read`): the BAQ run held no duplicate or
+  vendor-failed read.
+- `fastRound` (2), above.
+
+**2 are equivalent** and excluded in `.cargo/mutants.toml`: `cycle_key` multiplies by factors that
+are always 1 or -1.
+
+**1 is caught downstream, checked by hand**: `output_recalibration_report` returning nothing fails
+gatk-tools' BaseRecalibrator tests. cargo-mutants 27.1.0's `--test-package` still ran only the
+mutated package's tests, so the downstream check cannot be automated with it yet.
+
+**9 are real gaps that need an oracle row**, which needs an x86 golden from CI:
+
+- `--use-original-qualities` (9: `read_original_qualities` and `clear_tag` in `bqsr_transformer.rs`).
+  Neither gatk-engine's tests nor gatk-tools' ApplyBQSR, BaseRecalibrator and record-transform tests
+  catch them (checked by hand): no case recalibrates a read carrying an `OQ` tag with the option
+  set. The next ApplyBQSR dump row.
+
+**58 are not sorted yet**, listed here so they are not mistaken for sorted:
+
+- `base_recalibration_engine.rs` (11): a BAQ window ending exactly at the contig's end (2), a known
+  site starting past the read's length (2), `transform`'s default base qualities (5),
+  `is_finalized` (2).
+- `increment_datum`'s three- and four-key arms (2). They are fast paths to the same leaf as `get`,
+  except that `get` does not test the last key against its dimension. They are equivalent on every
+  key the engine builds, but that has not been proven, so they are not excluded.
+- `recal_utils.rs` (15 more): the report tables' row counters and covariate arms. They are most
+  likely caught downstream like `output_recalibration_report`, but that has not been checked.
+- `qual_quantizer.rs` (9): `qual_to_prob_log10`, whose callers are in gatk-tools'
+  HaplotypeCaller (8), and one merge step (1).
+- `recal_datum.rs` (6), `recalibration_tables.rs` (9), and `java_class`, `index_by_class` and the
+  static quantized mapping in `bqsr_transformer.rs` and `covariates.rs` (6).
+
+These tests check GATK's behaviour as it stands: no GATK bug was found, so there is no Java fix
+to send upstream. The known-site cases would also strengthen GATK's own `BaseRecalibrationEngine`
+tests, which have none at these edges. That is a candidate Java test PR, not prepared here.

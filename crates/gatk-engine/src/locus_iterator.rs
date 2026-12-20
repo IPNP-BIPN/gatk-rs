@@ -111,7 +111,7 @@ impl Default for LocusIteratorOptions {
 ///
 /// `samples` is not read: the samples are already in `states`, which was built with them.
 pub fn contexts<'a>(
-    reads: &'a [BamRecord],
+    reads: impl IntoIterator<Item = &'a BamRecord>,
     samples: Vec<Option<String>>,
     header: &SamHeader,
     options: LocusIteratorOptions,
@@ -125,7 +125,7 @@ pub fn contexts<'a>(
 /// The filter runs before the iterator sees anything, so a filtered read is *absent* from the
 /// pileup rather than present and ignored: it changes the depth, not only the reported set.
 pub fn contexts_filtered<'a>(
-    reads: &'a [BamRecord],
+    reads: impl IntoIterator<Item = &'a BamRecord>,
     samples: Vec<Option<String>>,
     header: &SamHeader,
     options: LocusIteratorOptions,
@@ -159,7 +159,7 @@ pub struct Contexts<'a, 'h> {
 impl<'a, 'h> Contexts<'a, 'h> {
     /// The constructor: filter the reads, keep them in order, and seed the two streams.
     pub fn new(
-        reads: &'a [BamRecord],
+        reads: impl IntoIterator<Item = &'a BamRecord>,
         samples: Vec<Option<String>>,
         header: &'h SamHeader,
         options: LocusIteratorOptions,
@@ -169,7 +169,7 @@ impl<'a, 'h> Contexts<'a, 'h> {
         // `let _ =` discards the argument on purpose: the samples are already in `states`.
         let _ = samples;
         Contexts {
-            pending: reads.iter().filter(|read| filter(read)).collect(),
+            pending: reads.into_iter().filter(|read| filter(read)).collect(),
             states,
             header,
             options,
@@ -201,7 +201,8 @@ impl<'a, 'h> Contexts<'a, 'h> {
                 .first()
                 .map(|state| (state.read.reference_index, state.machine.genome_position()));
 
-            let mut elements: Vec<PileupElement<'a>> = Vec::new();
+            let capacity = states.by_sample.iter().map(|s| s.states.len()).sum();
+            let mut elements: Vec<PileupElement<'a>> = Vec::with_capacity(capacity);
             for per_sample in &states.by_sample {
                 for state in &per_sample.states {
                     let op = state.machine.cigar_operator();
@@ -239,10 +240,11 @@ impl<'a, 'h> Contexts<'a, 'h> {
                     .get(reference_index as usize)
                     .map(|s| s.name.clone())
                     .unwrap_or_default();
+                let pileup = ReadPileup::new(&contig, position, elements);
                 return Ok(Some(AlignmentContext {
-                    contig: contig.clone(),
+                    contig,
                     position,
-                    pileup: ReadPileup::new(&contig, position, elements),
+                    pileup,
                 }));
             }
         }

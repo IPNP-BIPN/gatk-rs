@@ -7,7 +7,8 @@
 //! highest score first and, between equal scores, the larger bases first (`BASES_COMPARATOR`
 //! reversed), a vertex is extended at most `k` times, and a path reaching a sink is a haplotype.
 //! The queue is the reference's own heap, so paths the comparator calls equal leave it in the
-//! reference's order.
+//! reference's order. It is the shared [`PriorityQueue`], whose tie rules are recorded in
+//! `docs/jdk-derived-code-rewritten-from-behaviour.md`.
 //!
 //! Three things a reader would not guess:
 //!
@@ -31,7 +32,8 @@
 //!   for an empty graph": the length a by-id table needs;
 //! - a function's last expression is its return value; `return` is only written for early exits.
 
-use crate::read_threading_graph::{compare_bases, java_double_compare, JavaPriorityQueue};
+use crate::priority_queue::PriorityQueue;
+use crate::read_threading_graph::{compare_bases, java_double_compare};
 use crate::seq_graph::{SeqGraph, SeqGraphError};
 
 /// `KBestHaplotype`: a path, its score, and the reference flag the reference never sets.
@@ -250,7 +252,7 @@ pub fn find_best_haplotypes(
         graph
     };
 
-    let mut queue = JavaPriorityQueue::new(|a: &KBestHaplotype, b: &KBestHaplotype| {
+    let mut queue = PriorityQueue::new(|a: &KBestHaplotype, b: &KBestHaplotype| {
         // `comparingDouble(score).reversed().thenComparing(getBases, BASES_COMPARATOR.reversed())`.
         java_double_compare(b.score, a.score).then_with(|| compare_bases(&b.bases, &a.bases))
     });
@@ -261,7 +263,7 @@ pub fn find_best_haplotypes(
         if !graph.contains_vertex(source) {
             return Err(SeqGraphError::NoSuchVertex);
         }
-        queue.add(KBestHaplotype {
+        queue.push(KBestHaplotype {
             vertices: vec![source],
             edges: Vec::new(),
             score: 0.0,
@@ -273,7 +275,7 @@ pub fn find_best_haplotypes(
     let mut counts = vec![0usize; graph.vertex_ids().max().map_or(0, |m| m + 1)];
     let mut result = Vec::new();
     while !queue.is_empty() && result.len() < k {
-        let path = queue.poll().expect("not empty");
+        let path = queue.pop().expect("not empty");
         let last = path.last_vertex();
         if sinks.contains(&last) {
             result.push(path);
@@ -286,18 +288,18 @@ pub fn find_best_haplotypes(
             let total: i32 = outgoing.iter().map(|&e| graph.edge(e).multiplicity).sum();
             for &edge in outgoing {
                 let target = graph.edge(edge).target;
-                // `computeLogPenaltyScore`: the base-ten logarithm of the multiplicity minus that
-                // of the total, both through jmath, as the reference takes both through `Math`'s
-                // `log10` (`KBestHaplotype.computeLogPenaltyScore`).
-                let step = jmath::math::log10(f64::from(graph.edge(edge).multiplicity))
-                    - jmath::math::log10(f64::from(total));
+                // `computeLogPenaltyScore`: the base-ten logarithm of the multiplicity minus that of
+                // the total, both through jmath.
+                let step = crate::natural_log_utils::strict_math_log10(f64::from(
+                    graph.edge(edge).multiplicity,
+                )) - crate::natural_log_utils::strict_math_log10(f64::from(total));
                 let mut vertices = path.vertices.clone();
                 vertices.push(target);
                 let mut edges = path.edges.clone();
                 edges.push(edge);
                 let mut bases = path.bases.clone();
                 bases.extend_from_slice(graph.sequence(target));
-                queue.add(KBestHaplotype {
+                queue.push(KBestHaplotype {
                     vertices,
                     edges,
                     score: path.score + step,
