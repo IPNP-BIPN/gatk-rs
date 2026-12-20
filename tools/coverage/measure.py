@@ -26,9 +26,11 @@ sets of digests. The comparison inside one run is exact; a golden of those diges
 """
 
 import argparse
+import atexit
 import concurrent.futures
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -92,11 +94,13 @@ def main(argv):
     # The corpus once for every tool. Each array run used to build its own, which was most of a
     # run's time and the same files every time; the containers mount it read-only, so the tools can
     # share one copy and run side by side.
-    shared = tempfile.TemporaryDirectory(prefix="gatk-coverage-fixtures-")
+    # Not a TemporaryDirectory: its teardown raises on the root-owned files the containers write.
+    shared = Path(tempfile.mkdtemp(prefix="gatk-coverage-fixtures-"))
+    atexit.register(shutil.rmtree, shared, ignore_errors=True)
     sys.path.insert(0, str(RUNNER.parent))
     import run_array
 
-    fixtures = run_array.build_fixtures(Path(shared.name))
+    fixtures = run_array.build_fixtures(shared)
     # Before the tools run side by side, so that no two of them train into the corpus at once.
     if any(run_array.past_the_interpreter(tool) == "python" for tool in options.tool):
         run_array.train_scorers(fixtures)

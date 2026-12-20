@@ -1832,6 +1832,108 @@ way, with nothing written before it.
 **Result.** macOS native, chr20: 19.19 GiB to 0.10 GiB peak RSS, report identical (md5
 `5434284f...`). CPU 35 s against GATK's 20 s: decoding, the engine's (W12), not this change's.
 
+## Scale Y. `MarkDuplicatesSpark`'s grouping held a map of per-key lists and a name per read
+
+**Ratio.** Nightly scale run (x86-64, 4 cores, chr20 NA12878): the timer was killed, so there is
+no measurement. Natively on macOS arm64, GATK 4.7.0.0 (`local[4]`) takes 188 s wall, 769 s CPU
+and 32.4 GB. Main (55871840, after #1642's per-read summaries) takes 10.17 GB.
+
+**Where the memory goes.** At the peak, during the grouping:
+- 17.7 M summaries, each holding its name in a `Box<str>`;
+- a `HashMap<Key, KeyGroup>` with two `Vec`s for every key;
+- a `String` cloned for every non-duplicate name;
+- a `HashMap<String, i32>` of those names, kept through the second pass.
+
+**The optimisation.** A compact table instead of maps:
+- the names live in one arena per partition;
+- the grouping uses three sorted lists: empty-fragment keys, fragments, and pairs. A key's entries
+  keep the order they came in, through a stable sort or with the insertion index as the last key;
+- the summaries are freed as soon as the pairs are found;
+- the non-duplicate names go into a table sorted by FNV-1a hash over a name arena. The second
+  pass finds a read's name there by binary search.
+
+**Why it cannot move a byte.** `best()` and the optical finder see a key's entries in the same
+order. A name given twice is refused under the name a map filled in that order would find first.
+
+**Result.** macOS arm64, chr20, `RAYON_NUM_THREADS=4`, the nightly arguments: 83.8 s wall /
+87.5 s CPU / 10.17 GB to 79.2 s / 86.0 s / 4.95 GB.
+- The BAM, BAI, SBI and metrics are identical to main's.
+- The records (`samtools view` md5) and metrics are identical to GATK's.
+- On a 3 Mb slice, the outputs are identical to main's under `--remove-all-duplicates`,
+  `--remove-sequencing-duplicates`, `--duplicate-tagging-policy All`, `OpticalOnly` with
+  `--do-not-mark-unmapped-mates`, a queryname-sorted input, `-L`, `--read-name-regex null` and
+  `--num-reducers 1`.
+- Both rewritten refusals (more than two primaries, a name given twice) give main's stderr.
+
+## Scale X. `GetPileupSummaries` held its `-V` whole
+
+**Ratio.** With gnomAD chr20 sites as `-V` (5.6M records) on NA12878 chr20 30x, `-L chr20`
+(W12's case; the pinned scale step uses hapmap), macOS native: the port took 104.6 s CPU and
+8.25 GB. GATK 4.7.0.0, in the arm64 oracle container on the same host: 109.9 s CPU and 1.60 GB
+(peak RSS of the JVM), 106 s wall.
+
+**Where the memory goes.** The decompressed `-V` text, every decoded record, the records sorted
+by start for the overlap search, and a clone of each locus's record kept until the table is
+written.
+
+**The optimisation.** With no downsampling, `-V` is read forward beside the loci
+(`forward_overlaps::ForwardOverlaps`): records are taken up to the current locus, those ending
+before it are dropped, and the first left in file order is the locus's record, which is what
+`getValues(variants).get(0)` answers. Each locus's row is kept as it is found
+(`get_pileup_summaries::Summaries`), so no record outlives its loci. A `-V` the whole run reads
+otherwise (a gzip file that is not BGZF), any reader or filter refusal, a side file or a traversal
+out of the dictionary's order, and a stopped traversal all fall back to the whole run, which
+reads `-V` first and refuses in its own order.
+
+**Why it cannot move a byte.** On a file sorted in the reads' dictionary order, the first record
+in file order overlapping a locus is the first left in a window holding, in file order, every
+record starting at or before it and ending at or after it (`answers_what_the_whole_file_answers_when_sorted`,
+500 random files). The rows and the two refusals are `run`'s, one locus at a time.
+
+**The suites that prove it.** Natively, old against new: the 19 rows of the covering array,
+and 152 runs over a 2 Mb chr20 slice with 19 `-V` files (the region plain and BGZF, plain
+gzip, unsorted, a malformed record mid-file and at the end, truncated BGZF, no `AF` in the header
+or in the records, records on a contig before or after chr20 and on one the reads do not know,
+CRLF, invalid UTF-8, no records, a long deletion, a record whose `END` spans 300 kb, no header,
+a missing file) by 8 option sets (`-L chr20`, one and two small intervals, an interval elsewhere,
+`--max-depth-per-sample`, the frequency bounds wide open, a read filter that keeps nothing, no
+`-L`). All identical.
+
+**Result.** The same case: 8.25 GB to 108 MB, 104.6 s to 85.8 s CPU (a loaded machine, both
+sides), same table (151,059 lines).
+GATK takes 109.9 s CPU and 1.60 GB on it, so the port now uses 0.78 of its CPU and 0.07 of its memory.
+
+## Scale M. `CompareDuplicatesSpark` held both BAMs, and every read twice more in its groups
+
+**Ratio.** Nightly scale run (x86-64, 4 cores, chr20 NA12878 against `MarkDuplicatesSpark`'s BAM):
+GATK 4.2 GB peak RSS and 131 s, the port OOM-killed at 14.6 GB. Natively on macOS arm64: 48.4 GB.
+
+**Where the memory goes.** Both traversals were collected, every read was cloned again into a
+`BTreeMap` of groups, and `getDupes` cloned and sorted each group once more. Each read also looked
+its contig up by name across the whole dictionary.
+
+**The optimisation.** One 48-byte summary per read: its key and start, the fields
+`ReadCoordinateComparator` reads, and an offset into a name arena. A duplicate is also kept whole,
+after `removeNonReadGroupAttributes`, as its BAM record in an arena of its own. The summaries are sorted by key, then start,
+stably, and the two lists are merged. A group is sorted by `compare_read_coordinate` over skeleton
+records rebuilt from its summaries. For `-O/-O2`, the two BAMs are read again, and only the reads of
+the differing groups go to the external sort. The contig translation is one table per BAM.
+
+**Why it cannot move a byte.** The same groups, in the same order, are compared with the same
+comparator, and a group's reads keep their traversal order. Two duplicates are compared field by
+field, decoded back from the arena. That decoding is the round trip GATK's own shuffle puts every
+read through (`SAMRecordSparkCodec`), so `getDupes` compares the same records.
+The refusals come in the same order: the first traversal, the second, the count, the libraries,
+then the read groups at stages 4 and 5, then a key the second BAM lacks.
+
+**Result.** macOS arm64, chr20, `RAYON_NUM_THREADS=4`, `-I2` GATK's own `md.bam`: 72.5 s wall /
+75.0 s CPU / 48.7 GB to 31.1 s / 37.4 s / 4.72 GB (GATK 4.7.0.0 natively: 54.0 s / 258.5 s /
+28.9 GB). The summary is identical to main's, and its counts are identical to GATK's. With
+`-O/-O2`: 78.9 s / 83.5 s / 46.7 GB to 40.8 s / 54.3 s / 4.90 GB, the BAMs, BAIs and SBIs
+identical to main's, and the records and headers identical to GATK's. The duplicate arena costs
+1.2 GB over an MD5 per duplicate. On a 3 Mb slice, against six of `MarkDuplicatesSpark`'s outputs
+under different options, the summaries, the `-O/-O2` files and the refusals are main's.
+
 ## Not targets yet
 
 Superseded by entry 6 for these two, kept for the record. `HaplotypeBasedVariantRecaller` (1.30
