@@ -240,14 +240,110 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<(), Thrown> {
 struct Workspace {
     path: PathBuf,
     finished: bool,
+    /// An update: only what this run added is taken away, and `callset.json` put back.
+    update: Option<Update>,
+}
+
+struct Update {
+    added: Vec<PathBuf>,
+    callset: Vec<u8>,
 }
 
 impl Drop for Workspace {
     fn drop(&mut self) {
-        if !self.finished {
-            let _ = std::fs::remove_dir_all(&self.path);
+        if self.finished {
+            return;
+        }
+        match &self.update {
+            None => {
+                let _ = std::fs::remove_dir_all(&self.path);
+            }
+            Some(update) => {
+                for path in update.added.iter().rev() {
+                    let _ = std::fs::remove_dir_all(path).or_else(|_| std::fs::remove_file(path));
+                }
+                let _ = std::fs::write(self.path.join("callset.json"), &update.callset);
+            }
         }
     }
+}
+
+/// `GenomicsDBUtils.listGenomicsDBArrays` read as `generateIntervalListFromWorkspace` does: each
+/// array named `contig$start$end`, any other array skipped.
+///
+/// shortcut: sorted by name, where the native listing is the file system's order; the order
+/// only decides which array is written first, not what any array holds.
+fn workspace_intervals(workspace: &Path) -> Vec<gatk_engine::interval::SimpleInterval> {
+    let mut names: Vec<String> = std::fs::read_dir(workspace)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| is_tiledb_directory(&entry.path(), "__array_schema.tdb"))
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
+    names.sort();
+    names
+        .iter()
+        .filter_map(|name| {
+            let parts: Vec<&str> = name.split('$').collect();
+            let [contig, start, end] = parts[..] else {
+                return None;
+            };
+            Some(gatk_engine::interval::SimpleInterval {
+                contig: contig.to_string(),
+                start: start.parse().ok()?,
+                end: end.parse().ok()?,
+            })
+        })
+        .collect()
+}
+
+/// The sample names of a `callset.json` this port would have written, in row order; `None` for
+/// any other file.
+fn existing_callsets(text: &str) -> Option<Vec<String>> {
+    let names: Vec<String> = text
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("\"sample_name\": \""))
+        .map(|rest| {
+            rest.trim_end_matches(',')
+                .trim_end_matches('"')
+                .replace("\\\"", "\"")
+                .replace("\\\\", "\\")
+        })
+        .collect();
+    (gdb::callset_json(&names) == text).then_some(names)
+}
+
+/// `VariantArrayInfo::get_max_valid_row_idx` and the lowest `lb_row_idx`, over an array's
+/// `genomicsdb_meta_*.json` files.
+fn row_bounds(array: &Path) -> (i64, i64) {
+    let (mut lower, mut max_valid) = (i64::MAX, 0i64);
+    for entry in std::fs::read_dir(array.join("genomicsdb_meta_dir"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !(name.starts_with("genomicsdb_meta") && name.ends_with(".json")) {
+            continue;
+        }
+        let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
+        let value = |key: &str| -> Option<i64> {
+            let rest = &text[text.find(&format!("\"{key}\":"))? + key.len() + 3..];
+            rest.trim_start()
+                .split(|c: char| !(c.is_ascii_digit() || c == '-'))
+                .next()?
+                .parse()
+                .ok()
+        };
+        if let Some(found) = value("max_valid_row_idx_in_array") {
+            max_valid = max_valid.max(found);
+        }
+        if let Some(found) = value("lb_row_idx") {
+            lower = lower.min(found);
+        }
+    }
+    (if lower == i64::MAX { 0 } else { lower }, max_valid)
 }
 
 pub fn genomics_db_import(parser: &Parser) -> Outcome {
@@ -295,14 +391,9 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
             missing.join(" and ")
         )));
     }
-    // An update reads the existing workspace back through the native library, which needs the
-    // reader this port does not have.
-    if incremental {
-        return Err(limitation(
-            "--genomicsdb-update-workspace-path reads an existing workspace's arrays back, which \
-             this port does not carry.",
-        ));
-    }
+    let update_path = update_workspace
+        .as_deref()
+        .map(|path| PathBuf::from(workspace_absolute_path(path)));
 
     if header_override
         .as_deref()
@@ -405,7 +496,17 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
         };
         merged = file.meta_data_in_input_order();
     } else {
-        unreachable!("the update path is refused above");
+        // `getIntervalsFromExistingWorkspace`: the dictionary is the workspace's header's.
+        let path = update_path.as_ref().expect("only an update reaches here");
+        let header = path.join("vcfheader.vcf");
+        if !header.is_file() {
+            return Err(Thrown::user(format!(
+                "Couldn't read file {}. Error was: It doesn't exist.",
+                header.display()
+            )));
+        }
+        let (_, file) = read_header(&header.display().to_string())?;
+        merged = file.meta_data_in_input_order();
     }
     // `mergedHeaderLines.addAll(getDefaultToolVCFHeaderLines())`: a set, so a line already there
     // keeps its place.
@@ -440,16 +541,25 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
     let dictionary = vcf_dictionary(&dictionary_text);
 
     // `initializeIntervals`.
-    if arguments(parser, "intervals").is_empty()
-        && arguments(parser, "exclude-intervals").is_empty()
-    {
+    let given = !arguments(parser, "intervals").is_empty()
+        || !arguments(parser, "exclude-intervals").is_empty();
+    if !given && !incremental {
         return Err(Thrown::user("No intervals specified"));
     }
-    let parameters = interval_arguments(parser, &dictionary)?;
-    let mut intervals = parameters
-        .map(|parameters| parameters.intervals)
-        .unwrap_or_default();
-    if flag(parser, "merge-input-intervals") {
+    let mut intervals = if let Some(path) = &update_path {
+        if given {
+            eprintln!(
+                "WARN  GenomicsDBImport - genomicsdb-update-workspace-path was set, so ignoring \
+                 specified intervals.The tool will use the intervals specified by the initial import"
+            );
+        }
+        workspace_intervals(path)
+    } else {
+        interval_arguments(parser, &dictionary)?
+            .map(|parameters| parameters.intervals)
+            .unwrap_or_default()
+    };
+    if !incremental && flag(parser, "merge-input-intervals") {
         // `IntervalUtils.getSpanningIntervals`.
         let mut spanning: Vec<gatk_engine::interval::SimpleInterval> = Vec::new();
         for interval in intervals {
@@ -529,45 +639,146 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
         ));
     }
 
+    // An update: `overwriteCreateOrCheckWorkspace` wants the workspace there, the interval list
+    // is all `traverse` writes when one is asked for, and the vid map and the header are the
+    // workspace's own, read back rather than rewritten.
+    let mut first_row = 0i64;
+    let mut lowest_bound = 0i64;
+    let mut existing: Vec<String> = Vec::new();
+    let mut original_callset = Vec::new();
+    if let Some(path) = &update_path {
+        check_uri(update_workspace.as_deref().unwrap_or_default())?;
+        if !is_tiledb_directory(path, "__tiledb_workspace.tdb") {
+            return Err(Thrown::user(
+                "We require an existing valid workspace when incremental import is set",
+            ));
+        }
+        if let Some(output) = &interval_list_output {
+            let mut text = String::from("@HD\tVN:1.6\n");
+            for line in &merged {
+                if let HeaderLine::Contig { .. } = line {
+                    let sequence = vcf_dictionary(&format!("##{}\n", line.render()));
+                    for one in &sequence.sequences {
+                        text.push_str(&format!("@SQ\tSN:{}\tLN:{}\n", one.name, one.length));
+                    }
+                }
+            }
+            for interval in &intervals {
+                text.push_str(&format!(
+                    "{}\t{}\t{}\t+\t.\n",
+                    interval.contig, interval.start, interval.end
+                ));
+            }
+            write_file(Path::new(output), text.as_bytes())?;
+            return Ok(Some("true".to_string()));
+        }
+        let (_, file) = read_header(&path.join("vcfheader.vcf").display().to_string())?;
+        merged = file.meta_data_in_input_order();
+        original_callset = std::fs::read(path.join("callset.json")).unwrap_or_default();
+        existing =
+            existing_callsets(&String::from_utf8_lossy(&original_callset)).ok_or_else(|| {
+                limitation("An existing callset.json this port would not have written is not read.")
+            })?;
+        // `checkDuplicateCallsetsForIncrementalImport`.
+        for name in &existing {
+            if let Some(sample) = samples.iter().find(|sample| &sample.name == name) {
+                return Err(Thrown::non_user(
+                    "org.genomicsdb.exception.GenomicsDBException",
+                    format!(
+                        "Duplicate sample name found: {name}. Sample was originally in {}",
+                        sample.path
+                    ),
+                ));
+            }
+        }
+        // `getMaxValidRowIndex` over the first partition's array.
+        if let Some(interval) = intervals.first() {
+            let array = path.join(format!(
+                "{}${}${}",
+                interval.contig, interval.start, interval.end
+            ));
+            let (lower, max_valid) = row_bounds(&array);
+            first_row = max_valid + 1;
+            lowest_bound = lower;
+        }
+        if first_row != existing.len() as i64 {
+            return Err(limitation(
+                "A workspace whose row bounds and callsets disagree is not updated.",
+            ));
+        }
+    }
+
     // The vid map and the schema come first: a refusal here leaves nothing behind.
     let vid = gdb::vid_map(&merged).map_err(|reason| limitation(&reason))?;
     let schema = gdb::Schema::new(&vid, &merged).map_err(|reason| limitation(&reason))?;
 
-    // `overwriteCreateOrCheckWorkspace`.
-    let workspace_argument = argument(parser, "genomicsdb-workspace-path")
-        .expect("the parser requires one of the two workspace arguments");
-    check_uri(&workspace_argument)?;
-    let workspace_path = PathBuf::from(workspace_absolute_path(&workspace_argument));
-    create_workspace(&workspace_path, &workspace_argument, overwrite)?;
-    let mut workspace = Workspace {
-        path: workspace_path.clone(),
-        finished: false,
-    };
-    write_file(&workspace_path.join("__tiledb_workspace.tdb"), &[])?;
+    let (workspace_path, mut workspace) = if let Some(path) = &update_path {
+        // shortcut: the vid map is rebuilt from the workspace's header and must equal its
+        // vidmap.json; a workspace another tool laid out differently is refused.
+        if std::fs::read_to_string(path.join("vidmap.json"))
+            .ok()
+            .as_deref()
+            != Some(vid.to_json().as_str())
+        {
+            return Err(limitation(
+                "A vidmap.json that is not the one its vcfheader.vcf makes is not updated.",
+            ));
+        }
+        let mut names = existing.clone();
+        names.extend(samples.iter().map(|sample| sample.name.clone()));
+        let workspace = Workspace {
+            path: path.clone(),
+            finished: false,
+            update: Some(Update {
+                added: Vec::new(),
+                callset: original_callset,
+            }),
+        };
+        write_file(
+            &path.join("callset.json"),
+            gdb::callset_json(&names).as_bytes(),
+        )?;
+        (path.clone(), workspace)
+    } else {
+        // `overwriteCreateOrCheckWorkspace`.
+        let workspace_argument = argument(parser, "genomicsdb-workspace-path")
+            .expect("the parser requires one of the two workspace arguments");
+        check_uri(&workspace_argument)?;
+        let workspace_path = PathBuf::from(workspace_absolute_path(&workspace_argument));
+        create_workspace(&workspace_path, &workspace_argument, overwrite)?;
+        let workspace = Workspace {
+            path: workspace_path.clone(),
+            finished: false,
+            update: None,
+        };
+        write_file(&workspace_path.join("__tiledb_workspace.tdb"), &[])?;
 
-    let names: Vec<String> = samples.iter().map(|sample| sample.name.clone()).collect();
-    write_file(
-        &workspace_path.join("callset.json"),
-        gdb::callset_json(&names).as_bytes(),
-    )?;
-    write_file(
-        &workspace_path.join("vidmap.json"),
-        vid.to_json().as_bytes(),
-    )?;
-    let header = VcfHeader {
-        lines: merged.clone(),
-        samples: Vec::new(),
+        let names: Vec<String> = samples.iter().map(|sample| sample.name.clone()).collect();
+        write_file(
+            &workspace_path.join("callset.json"),
+            gdb::callset_json(&names).as_bytes(),
+        )?;
+        write_file(
+            &workspace_path.join("vidmap.json"),
+            vid.to_json().as_bytes(),
+        )?;
+        let header = VcfHeader {
+            lines: merged.clone(),
+            samples: Vec::new(),
+        };
+        write_file(
+            &workspace_path.join("vcfheader.vcf"),
+            header.write().as_bytes(),
+        )?;
+        (workspace_path, workspace)
     };
-    write_file(
-        &workspace_path.join("vcfheader.vcf"),
-        header.write().as_bytes(),
-    )?;
 
     // `executeImport`: batch after batch, each partition in turn, each sample in sorted order.
     let opened = open_samples(&samples)?;
     let mut counter = 0u64;
     let mut last_stamp = 0u128;
-    let last_row = samples.len() as i64 - 1;
+    let last_row = first_row + samples.len() as i64 - 1;
+    let row_count = first_row as usize + samples.len();
     let mut lower = 0usize;
     while lower < samples.len() {
         let upper = (lower + batch_size).min(samples.len());
@@ -585,7 +796,7 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
             let array_name = format!("{}${}${}", interval.contig, interval.start, interval.end);
             let array = workspace_path.join(&array_name);
             let meta = array.join("genomicsdb_meta_dir");
-            if lower == 0 {
+            if lower == 0 && update_path.is_none() {
                 std::fs::create_dir_all(&meta).map_err(|error| {
                     limitation(&format!("Creating the array failed ({error})."))
                 })?;
@@ -599,11 +810,15 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
                     gdb::column_bounds_json(begin, end).as_bytes(),
                 )?;
             }
-            let row_bound = ((upper as i64) - 1).min(last_row);
+            let row_bound = (first_row + (upper as i64) - 1).min(last_row);
+            let meta_file = meta.join(format!("genomicsdb_meta_{}.json", uuid_like(&mut counter)));
             write_file(
-                &meta.join(format!("genomicsdb_meta_{}.json", uuid_like(&mut counter))),
-                gdb::row_bounds_json(0, row_bound).as_bytes(),
+                &meta_file,
+                gdb::row_bounds_json(lowest_bound, row_bound).as_bytes(),
             )?;
+            if let Some(update) = workspace.update.as_mut() {
+                update.added.push(meta_file);
+            }
 
             let failure = std::cell::RefCell::new(None);
             let mut rows = Vec::with_capacity(upper - lower);
@@ -613,7 +828,7 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
                     &opened[row],
                     sample,
                     interval,
-                    row as i64,
+                    first_row + row as i64,
                     contig.offset,
                     &failure,
                 )?);
@@ -628,9 +843,12 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
                 uuid_like(&mut counter),
                 140_000_000_000_000u64 + u64::from(std::process::id())
             ));
+            if let Some(update) = workspace.update.as_mut() {
+                update.added.push(fragment.clone());
+            }
             // The fragment is written a tile at a time as the loader hands its cells over.
             let mut writer = gdb::FragmentWriter::new(&schema, fragment);
-            let loaded = gdb::load(rows, samples.len(), begin, &mut |cell| writer.push(cell));
+            let loaded = gdb::load(rows, row_count, begin, &mut |cell| writer.push(cell));
             if let Some(thrown) = failure.borrow_mut().take() {
                 return Err(thrown);
             }
