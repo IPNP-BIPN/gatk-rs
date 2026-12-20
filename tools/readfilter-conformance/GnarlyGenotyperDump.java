@@ -195,6 +195,20 @@ public class GnarlyGenotyperDump {
                         pls, 30),
                 true, 6, false);
 
+        // A nine-base deletion beside <NON_REF>, whose text is nine characters but whose
+        // Allele.length() is 0: an indel, so a quality between the floors is LowQual and a
+        // called one takes the indel prior.
+        run("nine-base-deletion-between-floors",
+                site("AGAAGGAAG", List.of("A", "<NON_REF>"),
+                        attributes("QUALapprox", 64, "VarDP", 30, "RAW_MQandDP", "108000,30"),
+                        pls, 30),
+                true, 6, false);
+        run("nine-base-deletion-called",
+                site("AGAAGGAAG", List.of("A", "<NON_REF>"),
+                        attributes("QUALapprox", 1686, "VarDP", 30, "RAW_MQandDP", "108000,30"),
+                        pls, 30),
+                false, 6, false);
+
         // The allele-specific quality list, summed.
         run("allele-specific-qual",
                 site("A", List.of("G", "<NON_REF>"),

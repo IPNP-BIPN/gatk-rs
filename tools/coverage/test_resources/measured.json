@@ -1314,13 +1314,11 @@
   "LeftAlignAndTrimVariants": {
    "extracted": 9,
    "replayed": 9,
-   "matched": 8,
+   "matched": 9,
    "excluded": 0,
    "unextracted": 0,
    "inapplicable": 0,
-   "diverged": [
-    "LeftAlignAndTrimVariantsIntegrationTest#testSplitAllelesWithASFilters"
-   ]
+   "diverged": []
   },
   "LeftAlignIndels": {
    "extracted": 1,
@@ -1843,42 +1841,19 @@
   "SelectVariants": {
    "extracted": 99,
    "replayed": 99,
-   "matched": 68,
+   "matched": 91,
    "excluded": 0,
    "unextracted": 0,
    "inapplicable": 1,
    "diverged": [
-    "DirichletAlleleDepthAndFractionIntegrationTest#testSitesOnlyMode",
-    "GatkToolIntegrationTest#testSitesOnlyMode",
     "GenomicsDBIntegrationTest#testAsAuxiliaryVariants.1",
     "GenomicsDBIntegrationTest#testWithIntervalsAsAuxiliary.1",
-    "SelectVariantsIntegrationTest#testConcordance",
     "SelectVariantsIntegrationTest#testDropAnnotations[4]",
     "SelectVariantsIntegrationTest#testDropAnnotations[5]",
-    "SelectVariantsIntegrationTest#testExcludeSelectionIDFromFile",
-    "SelectVariantsIntegrationTest#testExcludeSelectionIDLiteral",
-    "SelectVariantsIntegrationTest#testFileWithoutInfoLineInHeader",
-    "SelectVariantsIntegrationTest#testFileWithoutInfoLineInHeaderWithOverride",
     "SelectVariantsIntegrationTest#testInvalidJexl",
     "SelectVariantsIntegrationTest#testJexlDirectlyAccessGenotype",
-    "SelectVariantsIntegrationTest#testKeepOriginalAC",
-    "SelectVariantsIntegrationTest#testKeepOriginalACAndENV",
-    "SelectVariantsIntegrationTest#testKeepSelectionIDFromFile",
-    "SelectVariantsIntegrationTest#testKeepSelectionIDLiteral",
-    "SelectVariantsIntegrationTest#testMaxNoCall0_25",
-    "SelectVariantsIntegrationTest#testMaxNoCall0_5",
-    "SelectVariantsIntegrationTest#testMaxNoCall1",
-    "SelectVariantsIntegrationTest#testMaxNoCall2",
-    "SelectVariantsIntegrationTest#testMultipleRecordsAtOnePosition",
-    "SelectVariantsIntegrationTest#testNoGTs",
     "SelectVariantsIntegrationTest#testNotFileVcfException",
-    "SelectVariantsIntegrationTest#testRemoveMLE",
-    "SelectVariantsIntegrationTest#testRepeatedLineSelectionAndExludeFiltered",
-    "SelectVariantsIntegrationTest#testResortingFileWarning",
-    "SelectVariantsIntegrationTest#testSACDiploid",
-    "SelectVariantsIntegrationTest#testSACNonDiploid",
-    "SelectVariantsIntegrationTest#testSACSimpleDiploid",
-    "SelectVariantsIntegrationTest#testVariantTypeSelectionForGVCF"
+    "SelectVariantsIntegrationTest#testRepeatedLineSelectionAndExludeFiltered"
    ]
   },
   "ShiftFasta": {

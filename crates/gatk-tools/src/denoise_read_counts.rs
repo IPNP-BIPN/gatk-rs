@@ -93,9 +93,18 @@ pub fn median(values: &[f64]) -> f64 {
 }
 
 /// `preprocessAndStandardizeSample` with no GC annotations.
-pub fn standardize(counts: &[f64], gc_content: Option<&[f64]>) -> Result<Vec<f64>, DenoiseError> {
+pub fn standardize(counts: &[f64]) -> Result<Vec<f64>, DenoiseError> {
+    standardize_with_gc(counts, None)
+}
+
+/// `preprocessAndStandardizeSample`: fractional coverage, `performOptionalGCBiasCorrection` when
+/// GC annotations are given (one per interval, already checked against the counts' intervals),
+/// then the standardization.
+pub fn standardize_with_gc(
+    counts: &[f64],
+    gc_content: Option<&[f64]>,
+) -> Result<Vec<f64>, DenoiseError> {
     let mut fractional = transform_to_fractional_coverage(counts);
-    // `performOptionalGCBiasCorrection`, the panel's own correction over this one sample.
     if let Some(gc_content) = gc_content {
         let mut matrix = crate::create_read_count_panel_of_normals::Matrix::new(&[fractional]);
         crate::create_read_count_panel_of_normals::correct_gc_bias(&mut matrix, gc_content);

@@ -64,7 +64,9 @@ a registry your workspace can pull from.
 - **Output.** The records, headers and metrics are the same. Compressed BGZF and BAM bytes may
   differ, and so may the lines that record a command line (`##GATKCommandLine`, `@PG CL:`): the
   conformance suites mask them. A picard-rs tool writes its own command line in `NAME=value`
-  form.
+  form. An empty INFO list element that GATK writes (`AS_MQ=57.52,`) is written `.`
+  (`AS_MQ=57.52,.`), as the VCF specification requires: see
+  [known-limits.md](known-limits.md) §5.
 - **x86-64 last digits.** The port's output matches arm64 GATK. On x86-64, GATK's own output
   depends on the CPU's PairHMM kernel. [x86-validation.md](x86-validation.md) measures the
   difference.
@@ -118,9 +120,9 @@ The first two are bugs, reported for fixing; they are listed here until they are
 `--input` is refused.
 
 **Joint calling.**
-- GenomicsDBImport refuses 21 options, among them `--bypass-feature-reader`, `--consolidate`,
-  `--genomicsdb-update-workspace-path` and `--merge-contigs-into-num-partitions`, as well as
-  remote workspaces.
+- GenomicsDBImport refuses 19 options, among them `--bypass-feature-reader` and
+  `--merge-contigs-into-num-partitions`, `--consolidate` over an update, and remote workspaces.
+  `--genomicsdb-update-workspace-path` adds samples to a workspace this port or GATK wrote.
 - GenotypeGVCFs refuses annotations it does not finalize yet, by name, and the deprecated `RAW_MQ`
   key in the cases where GATK refuses or reformats it.
 - ReblockGVCF refuses pedigree annotations and `--population-callset`; GnarlyGenotyper refuses
@@ -149,7 +151,5 @@ The first two are bugs, reported for fixing; they are listed here until they are
 **Other.**
 - DepthOfCoverage: the TABLE format, `--partition-type` beyond sample, gene coverage, and
   `--include-deletions`.
-- DenoiseReadCounts: GC-bias correction.
-- LeftAlignAndTrimVariants: the SOMATIC splitter.
 - `-L unmapped`.
 - A Spark cluster master.
