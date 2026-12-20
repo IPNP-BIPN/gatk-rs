@@ -31,7 +31,7 @@
 
 use gatk_engine::bgzf::decompress_all;
 use htsjdk_bam::build_index::build_bam_index;
-use htsjdk_bam::reader::BamReader;
+use htsjdk_bam::reader::{BamStreamError, BamStreamReader};
 
 /// What the tool refuses, both as the `SAMException` the reference raises.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,15 +91,18 @@ pub fn build(file: &[u8]) -> Result<Vec<u8>, IndexError> {
     // `bam.type()` is decided by what the reader could open, so a file that is not bgzf at all is
     // not a BAM either: a sam file fails to decompress and earns the same refusal as one that
     // decompresses without the magic.
-    let plain = match decompress_all(file) {
-        Ok(plain) => plain,
-        Err(_) => return Err(IndexError::NotBam),
-    };
-    if !plain.starts_with(b"BAM\x01") {
+    // Only the header is decompressed: the records are the index builder's, which streams them.
+    let mut stream = std::io::BufReader::new(htsjdk_bgzf::BgzfReader::new(file));
+    let mut magic = [0u8; 4];
+    if std::io::Read::read_exact(&mut stream, &mut magic).is_err() || &magic != b"BAM\x01" {
         return Err(IndexError::NotBam);
     }
-    let reader =
-        BamReader::new(&plain).map_err(|error| IndexError::Unreadable(format!("{error:?}")))?;
+    let reader = BamStreamReader::new(std::io::Read::chain(&magic[..], stream)).map_err(
+        |error| match error {
+            BamStreamError::Read(error) => IndexError::Unreadable(format!("{error:?}")),
+            BamStreamError::Io(error) => IndexError::Unreadable(format!("{error:?}")),
+        },
+    )?;
     // `getSortOrder()` reads `SO` and defaults to `unsorted` when the header has none.
     let order = reader
         .header

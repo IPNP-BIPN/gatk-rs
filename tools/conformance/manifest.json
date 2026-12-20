@@ -496,7 +496,7 @@
     {
       "id": "denoise-read-counts",
       "status": "oracle-backed",
-      "title": "Standardization without a panel of normals",
+      "title": "Standardization and GC-bias correction without a panel of normals",
       "harness": "tools/readfilter-conformance",
       "tools": [
         "DenoiseReadCounts"
@@ -509,7 +509,7 @@
         {
           "dump": "DenoiseReadCountsDump",
           "golden": "crates/gatk-tools/tests/data/denoise_read_counts.txt.gz",
-          "why": "13 rows, no files that travel: seven read-count tables the harness writes, run with no panel and no GC annotations. Six produce two files each, printed as the standardized and the denoised copy ratios -- five intervals, the same five doubled, an even number of intervals, a zero count, every count equal, and a single interval -- and the seventh, every count zero, is a refusal: the sum is zero, every fractional value is a NaN, and isPositive refuses a NaN median. From the pinned container on a real x86-64 runner, published as the golden-pending artefact of run 32307005892, and byte for byte what this laptop produced."
+          "why": "18 rows, no files that travel: ten read-count tables the harness writes, run with no panel. Seven have no GC annotations. Six produce two files each, printed as the standardized and the denoised copy ratios -- five intervals, the same five doubled, an even number of intervals, a zero count, every count equal, and a single interval -- and the seventh, every count zero, is a refusal: the sum is zero, every fractional value is a NaN, and isPositive refuses a NaN median. The last three pass --annotated-intervals: ten intervals whose counts climb with their GC content, which the GC-bias correction flattens; five intervals at one GC content, where the correction is a no-op and the table equals the plain one; and annotations over other intervals than the counts', which validateAnnotatedIntervals refuses. Regenerated with the three GC rows in the pinned container under x86-64 emulation on Apple Silicon; the CI oracle job re-derives it on a real x86-64 runner."
         }
       ]
     },
