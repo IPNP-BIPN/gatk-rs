@@ -4199,14 +4199,29 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
             .cloned()
             .collect();
         if groups.is_empty() {
-            // `headerMap.get(id)` is null for a group only the map names.
+            // `headerMap.get(id)` is null for a group only the map names. `writeReads` checks the
+            // CRAM version and reference first, then the null header throws: inside a task when
+            // sharded, on the driver otherwise, in the SAM text writer or the BAM/CRAM sink.
+            refuse_spark_cram_3_0(parser, &file)?;
+            if file.ends_with(".cram") && argument(parser, "reference").is_none() {
+                return Err(Thrown::user(
+                    "A reference is required for CRAM input".to_string(),
+                ));
+            }
+            if flag(parser, "sharded-output") {
+                eprintln!("ERROR Executor - Exception in task 0.0 in stage 0.0 (TID 0)");
+                return Err(Thrown::non_user(
+                    "org.apache.spark.SparkException",
+                    "Job aborted.",
+                ));
+            }
             return Err(Thrown::non_user(
-                PORT_LIMITATION,
-                format!(
-                    "The output map names read group {id}, which the header does not: the \
-                     reference fails on a null header. This message is the port's own and not \
-                     GATK's."
-                ),
+                "java.lang.NullPointerException",
+                if file.ends_with(".sam") {
+                    "Cannot invoke \"htsjdk.samtools.SAMFileHeader.getAttributes()\" because \"this.mFileHeader\" is null"
+                } else {
+                    "Cannot invoke \"htsjdk.samtools.SAMFileHeader.getSortOrder()\" because \"header\" is null"
+                },
             ));
         }
         let out = revert_out_header(&driver, &sort_order, &groups, keep_alignment);
