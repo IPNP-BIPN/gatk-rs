@@ -166,6 +166,18 @@ fn every_run_matches_the_golden_in_the_dumps_order() {
             })
             .map(|line| format!("{line}\n"))
             .collect();
-        assert_eq!(body, section(&text, "out", case), "{case}");
+        // The one difference allowed: GATK 4.7.0.0 writes an empty list element (`AS_MQ=57.52,`),
+        // the port writes `.` (VCF 4.5 §1 and §1.6.1.8, zaeleus/noodles#514; decision 0056).
+        // Only the golden is filled, so an empty element written by the port still fails.
+        let expected: String = section(&text, "out", case)
+            .lines()
+            .map(|line| {
+                format!(
+                    "{}\n",
+                    gatk_engine::vcf_text::fill_empty_list_elements(line)
+                )
+            })
+            .collect();
+        assert_eq!(body, expected, "{case}");
     }
 }
