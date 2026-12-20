@@ -198,7 +198,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | GroupedSVCluster | gatk-rs | oracle-backed | 257 suite | 0 suite | 23/23 (100.0%) | 2 | 3860 probes (+0), 0/13 diverge | 10 | 4 | none | tests, held-out, masks unmeasured |
 | GtcToVcf | picard-rs | oracle-backed | not vendored | not vendored | 18/18 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | GtfToBed | gatk-rs | oracle-backed | 9 suite | 0 suite | 20/20 (100.0%) | 2 | 2184 probes (+4), 0/10 diverge | 3 | 4 | none | tests, held-out, masks unmeasured |
-| HaplotypeBasedVariantRecaller | gatk-rs | oracle-backed | 7 suite | 0 suite | 48/48 (100.0%) | 2 | 4112 probes (+2), 0/12 diverge | 7 | 0 | none | tests, masks unmeasured |
+| HaplotypeBasedVariantRecaller | gatk-rs | oracle-backed | 7 suite | 0 suite | 48/48 (100.0%) | 2 | 4112 probes (+2), 0/12 diverge | 7 | 0 | none; limit [pairhmm-log10-cpu](#pairhmm-log10-cpu) | tests, masks unmeasured |
 | HaplotypeCaller | gatk-rs | oracle-backed | 587 suite | 50 suite | 50/50 (100.0%) | 2 | 12968 probes (+2), 0/32 diverge | 14 | 0 | none; limit [identity-hashes](#identity-hashes) | tests, t=3, masks unmeasured |
 | HaplotypeCallerSpark | gatk-rs | oracle-backed | 64 | 15 | 49/49 (100.0%) | 2 | 11894 probes (+2), 0/27 diverge | 14 | 12 | none | tests, held-out, masks unmeasured |
 | HtsgetReader | gatk-rs | oracle-backed | 865 | 41 | 12/12 (100.0%) | 2 | 1084 probes (+2), 0/5 diverge | 0 | 0 | none | tests, masks unmeasured |
@@ -396,6 +396,14 @@ Two reference runs on the same input wrote 134 files of which 133 are identical;
 Verdict: a decision, not an instability: the reference is stable here, and the port follows the specification where Java 17 departs from it.
 
 Above 2^53 Java 17's pre-Schubfach converter stops producing the shortest decimal form, and `DecimalFormat` keeps that converter until JDK 26, so 68 renderings across the two repositories' corpora differ. Below 2^53 nothing differs on 903,121 measured values. An oracle on JDK 26 takes the 68 to 0 for one golden regenerated in each repository, against a runtime GATK does not ship on: decision #115, open. The ROADMAP measures nothing a gatk-rs tool prints within eleven orders of magnitude of 2^53. `docs/licence-compatibility-risk.md`.
+
+### pairhmm-log10-cpu
+
+**GATK's PairHMM likelihoods depend on the CPU's Math.log10.** Tools: HaplotypeBasedVariantRecaller. Rules: `run_array:pairhmm-log10-ulp`.
+
+Verdict: bio-identical: the likelihood matrix agrees to 12 decimals; the calls and every other output are compared as written.
+
+LoglessPairHMM returns Math.log10(sum) - Math.log10(2^1020). HotSpot's Math.log10 is a correctly rounded stub on x86-64 and fdlibm on arm64; the port takes fdlibm's on every target (82cd2c09), so its output does not depend on the machine. Near 10^290 one ulp of the first log10 is 5.7e-14. Measured 2026-12-16 on fuzz case `--pcr-indel-model=HOSTILE` (hbvr_reads.bam, LOGLESS_CACHING): gatk-rs-oracle:4.7.0.0 (x86-64, Temurin 17.0.19) writes -16.521042908945788 for read V:10; the same jar on arm64 (eclipse-temurin:17-jre, 17.0.21.1, native) writes -16.521042908945844, which is the port's, and the two Java runs differ on no other line of the matrix's 104. The reference does not reproduce itself across CPUs, so no port can match both.
 
 
 ## What each array draws on and leaves out
