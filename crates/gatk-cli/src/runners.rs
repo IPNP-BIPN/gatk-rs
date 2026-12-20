@@ -7825,17 +7825,18 @@ pub fn denoise_read_counts(parser: &Parser) -> Outcome {
         )?;
         return Ok(None);
     }
-    if annotated.is_some() {
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            "--annotated-intervals turns on the GC-bias correction, which this port does not \
-             carry yet. This message is the port's own and not GATK's.",
-        ));
-    }
+    // No panel: `preprocessAndStandardizeSample(counts, intervalGCContent)`, with the GC-bias
+    // correction when `--annotated-intervals` gives the GC content.
+    let gc_content = match &annotated {
+        None => None,
+        Some(path) => {
+            Some(create_read_count_panel_of_normals_runner::annotated_gc_content(path, &intervals)?)
+        }
+    };
 
     // `ParamUtils.isPositive` throws an `IllegalArgumentException`, which is no `UserException`:
     // status three, as the panel branch above reports the same refusal.
-    let values = denoise::standardize(&counts)
+    let values = denoise::standardize(&counts, gc_content.as_deref())
         .map_err(|error| Thrown::non_user(error.java_class(), error.message()))?;
     let table = denoise::write(sequences, &sample, &rows(&intervals), &values);
     // The same bytes twice: with no panel the denoised result IS the standardised one.
