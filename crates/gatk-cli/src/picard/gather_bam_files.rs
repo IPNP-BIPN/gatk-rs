@@ -7,6 +7,8 @@
 //!
 //! The SAM/BAM reading and writing here is shared with `SetNmMdAndUqTags`.
 
+use std::io::{Read, Seek, Write};
+
 use gatk_barclay::Parser;
 use gatk_tools::main_entry::{Thrown, PORT_FAILURE, PORT_LIMITATION};
 use htsjdk_bam::header::SamHeader;
@@ -37,13 +39,26 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
     }
 
     let compression = output_compression(parser);
-    let mut out = Vec::new();
+    let failed = |path: &str, error: std::io::Error| {
+        Thrown::non_user(PORT_FAILURE, format!("{path}: {error}"))
+    };
+    // Written as it is gathered, as `gatherWithBlockCopying` does: no input is held whole but one
+    // past the first, whose header block has to be cut from its records.
+    let mut out = std::io::BufWriter::with_capacity(
+        1 << 20,
+        std::fs::File::create(&output).map_err(|error| failed(&output, error))?,
+    );
     for (index, input) in inputs.iter().enumerate() {
-        let bam = std::fs::read(input)
-            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{input}: {error}")))?;
-        if gatk_engine::bgzf::check_termination(&bam)
-            == gatk_engine::bgzf::FileTermination::Defective
-        {
+        let mut file = std::fs::File::open(input).map_err(|error| failed(input, error))?;
+        let length = file.metadata().map_err(|error| failed(input, error))?.len();
+        // `check_termination` looks no further back than the last 64 KiB.
+        let tail_length = length.min(1 << 16);
+        let mut tail = vec![0u8; tail_length as usize];
+        file.seek(std::io::SeekFrom::Start(length - tail_length))
+            .and_then(|_| file.read_exact(&mut tail))
+            .map_err(|error| failed(input, error))?;
+        let termination = gatk_engine::bgzf::check_termination(&tail);
+        if termination == gatk_engine::bgzf::FileTermination::Defective {
             return Err(thrown(
                 "htsjdk.samtools.SAMException",
                 format!(
@@ -52,27 +67,43 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
                 ),
             ));
         }
-        out.extend_from_slice(
-            &block_copy(&bam, index > 0, true, compression)
-                .map_err(|error| Thrown::non_user(PORT_FAILURE, error))?,
-        );
+        if index == 0 {
+            // `block_copy` with no header to skip: the bytes up to the terminator, as they are.
+            let end = if termination == gatk_engine::bgzf::FileTermination::HasTerminatorBlock {
+                length - gatk_engine::bgzf::EOF_BLOCK.len() as u64
+            } else {
+                length
+            };
+            file.seek(std::io::SeekFrom::Start(0))
+                .and_then(|_| std::io::copy(&mut (&mut file).take(end), &mut out))
+                .map_err(|error| failed(&output, error))?;
+        } else {
+            let bam = std::fs::read(input).map_err(|error| failed(input, error))?;
+            block_copy(&bam, true, true, compression, &mut out)
+                .map_err(|error| Thrown::non_user(PORT_FAILURE, error))?;
+        }
     }
-    out.extend_from_slice(&gatk_engine::bgzf::EOF_BLOCK);
-    write(&output, &out)?;
+    out.write_all(&gatk_engine::bgzf::EOF_BLOCK)
+        .and_then(|()| out.flush())
+        .map_err(|error| failed(&output, error))?;
+    drop(out);
     if create_md5 {
-        write(
-            &format!("{output}.md5"),
-            gatk_tools::gather_bam_files::md5_file(&out).as_bytes(),
-        )?;
+        let digest = std::fs::File::open(&output)
+            .and_then(gatk_tools::gather_bam_files::md5_of_reader)
+            .map_err(|error| failed(&output, error))?;
+        write(&format!("{output}.md5"), digest.as_bytes())?;
     }
     // `StreamInflatingIndexingOutputStream`, which indexes what went through it, and only under a
     // coordinate header: its `BAMIndexer` refuses anything else in a thread nobody joins.
     // shortcut: inputs whose concatenation goes back to an earlier reference kill that thread
     // mid-index, leaving only the references it finished; this writes the whole index. Truncate it
     // the same way if an array ever gathers out-of-order shards with CREATE_INDEX.
-    if create_index && is_coordinate_sorted(&out) {
-        if let Ok(bai) = htsjdk_bam::build_index::build_bam_index(&out) {
-            write(&index_path(&output), &bai)?;
+    if create_index {
+        let out = std::fs::read(&output).map_err(|error| failed(&output, error))?;
+        if is_coordinate_sorted(&out) {
+            if let Ok(bai) = htsjdk_bam::build_index::build_bam_index(&out) {
+                write(&index_path(&output), &bai)?;
+            }
         }
     }
     Ok(0)
