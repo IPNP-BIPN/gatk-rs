@@ -587,15 +587,6 @@ pub fn default_filters(tool: &str) -> Option<&'static [&'static str]> {
         "StructuralVariantDiscoverer" => {
             Some(&["MappedReadFilter", "NotSecondaryAlignmentReadFilter"])
         }
-        // `CollectAllelicCounts.getDefaultReadFilters`: the locus walker's wellformed and mapped, then `DEFAULT_ADDITIONAL_READ_FILTERS`, whose own mapped filter makes it twice.
-        "CollectAllelicCounts" => Some(&[
-            "WellformedReadFilter",
-            "MappedReadFilter",
-            "MappedReadFilter",
-            "NonZeroReferenceLengthAlignmentReadFilter",
-            "NotDuplicateReadFilter",
-            "MappingQualityReadFilter",
-        ]),
         // `CollectSVEvidence.getDefaultReadFilters`: the walker's, then mapped and not duplicate.
         "CollectSVEvidence" => Some(&[
             "WellformedReadFilter",

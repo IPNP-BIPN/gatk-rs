@@ -678,7 +678,7 @@ impl Reblocker {
             builder.alleles = untrimmed.clone();
             builder.stop = builder.start + builder.alleles[0].len() as i64 - 1;
             let trimmed =
-                crate::variant_trim::reverse_trim_alleles(&builder).map_err(|message| {
+                crate::variant_trim::reverse_trim_alleles(builder).map_err(|message| {
                     EngineError::Runtime {
                         class: "java.lang.IllegalStateException".to_string(),
                         message,
