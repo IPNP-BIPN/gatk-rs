@@ -683,7 +683,8 @@ def tribble_index_masked(raw):
     if end < 0 or end + 17 > len(raw):
         return None
     # A file the row did not write, a fixture, has one time for both sides: compared as written.
-    if not raw[12:end].startswith(b"/work/out/"):
+    # htsjdk writes the indexed path as a URI (`file:///work/out/...`).
+    if not raw[12:end].startswith((b"/work/out/", b"file:///work/out/")):
         return None
     start = end + 1 + 8
     return raw[:start] + bytes(8) + raw[start + 8:]
