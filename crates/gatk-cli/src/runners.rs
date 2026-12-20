@@ -21747,6 +21747,54 @@ fn display_date_time() -> String {
     )
 }
 
+/// The dictionary a writer's `.idx` lists: the one given, else the output header's `##contig`
+/// lines `own`, as `getBestAvailableSequenceDictionary` would choose for it.
+fn best_index_dictionary(
+    parser: &Parser,
+    own: Vec<(String, i32)>,
+    index_dictionary: Option<Vec<(String, i32)>>,
+) -> Result<Vec<(String, i32)>, Thrown> {
+    // `getBestAvailableSequenceDictionary`. A variant walker's is the driving variants' own, which
+    // is the header's contig lines, unless every length is unknown (`isSequenceDictionaryFromIndex`):
+    // then, as for any other tool, the master dictionary and then the reference's come first. A VCF
+    // without lengths written with `-R` indexes the reference's contigs.
+    Ok(match index_dictionary {
+        Some(dictionary) => dictionary,
+        None if own.iter().any(|(_, length)| *length != 0) => own,
+        None => match master_dictionary(parser)?.or(reference_dictionary(parser)?) {
+            Some(header) => header
+                .sequences
+                .iter()
+                .map(|sequence| (sequence.name.clone(), sequence.length))
+                .collect(),
+            // No reference: the one feature input's dictionary, which for a VCF without `##contig`
+            // lines is its index's contigs at length zero (`createSequenceDictionaryFromFeatureIndex`).
+            // Measured on RemoveNearbyIndelsIntegrationTest, whose `.idx` carried `DICT:20=0`.
+            // shortcut: only `--variant` is looked at, not every feature argument; upgrade when a
+            // tool with a second feature input and no `##contig` lines diverges here.
+            // A single-input walker's `--variant` is a scalar, a multi-input one's a list.
+            None if own.is_empty() => match arguments(parser, "variant")
+                .into_iter()
+                .chain(argument(parser, "variant"))
+                .collect::<Vec<_>>()
+                .as_slice()
+            {
+                [input] => self::index_dictionary(input)
+                    .map(|header| {
+                        header
+                            .sequences
+                            .iter()
+                            .map(|sequence| (sequence.name.clone(), sequence.length))
+                            .collect()
+                    })
+                    .unwrap_or(own),
+                _ => own,
+            },
+            None => own,
+        },
+    })
+}
+
 /// The VCF a variant-writing tool leaves behind: the text, block compressed where the name says so,
 /// with the index the arguments ask for beside it.
 ///
@@ -21968,23 +22016,7 @@ fn write_variant_companions(
     if !create_index {
         return Ok(());
     }
-    // `getBestAvailableSequenceDictionary`. A variant walker's is the driving variants' own, which
-    // is the header's contig lines, unless every length is unknown (`isSequenceDictionaryFromIndex`):
-    // then, as for any other tool, the master dictionary and then the reference's come first. A VCF
-    // without lengths written with `-R` indexes the reference's contigs.
-    let own = header_dictionary(text);
-    let dictionary: Vec<(String, i32)> = match index_dictionary {
-        Some(dictionary) => dictionary,
-        None if own.iter().any(|(_, length)| *length != 0) => own,
-        None => match master_dictionary(parser)?.or(reference_dictionary(parser)?) {
-            Some(header) => header
-                .sequences
-                .iter()
-                .map(|sequence| (sequence.name.clone(), sequence.length))
-                .collect(),
-            None => own,
-        },
-    };
+    let dictionary = best_index_dictionary(parser, header_dictionary(text), index_dictionary)?;
     // The index records the output as `Path.toUri` prints it, which is always absolute.
     let mut source = index_feature_file::Source::new(&java_absolute_path(output));
     source.timestamp = modified_millis(output);
@@ -22310,9 +22342,9 @@ impl VariantStreamWriter {
             )?;
         }
         if let Some((index, contigs)) = self.tribble {
-            let dictionary = self.index_dictionary.as_deref().unwrap_or(&contigs);
+            let dictionary = best_index_dictionary(parser, contigs, self.index_dictionary)?;
             let size = std::fs::metadata(output).map_err(failed)?.len() as i64;
-            let index = index.finish(dictionary, output, size, modified_millis(output));
+            let index = index.finish(&dictionary, output, size, modified_millis(output));
             let companion = index_feature_file::default_output(output);
             std::fs::write(&companion, index).map_err(|error| {
                 Thrown::non_user(
