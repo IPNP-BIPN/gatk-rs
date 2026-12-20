@@ -6492,7 +6492,7 @@
         {
           "dump": "GnarlyGenotyperDump",
           "golden": "crates/gatk-tools/tests/data/gnarly_genotyper.txt.gz",
-          "why": "Fourteen cases: a SNP above and under its floor, that floor with and without --keep-all-sites, a quality between the two floors as a SNP and as an indel, a mixed site, a spanning deletion, the allele-specific quality list, no quality key at all, the annotations stripped and kept, more alternates than the cap, and two shapes of raw MQ."
+          "why": "Sixteen cases: a SNP above and under its floor, that floor with and without --keep-all-sites, a quality between the two floors as a SNP and as an indel, a mixed site, a spanning deletion, a nine-base deletion beside <NON_REF> between the floors and called, the allele-specific quality list, no quality key at all, the annotations stripped and kept, more alternates than the cap, and two shapes of raw MQ."
         }
       ]
     },
@@ -6703,7 +6703,9 @@
       "title": "the command line a tool records in every file it writes",
       "harness": "tools/argument-conformance",
       "tools": [
-        "PrintReads"
+        "PrintReads",
+        "CountVariants",
+        "VariantRecalibrator"
       ],
       "compare": {
         "mode": "lines"
@@ -6713,7 +6715,7 @@
         {
           "dump": "ExpandedCommandLineDump",
           "golden": "crates/gatk-cli/tests/data/expanded_command_line.txt.gz",
-          "why": "Seven command lines over PrintReads covering each rule, and one over each of the other four declared tools so the opening name and the defaults behind it are measured rather than assumed to follow one pattern. Refrozen under GATK 4.7.0.0 from the candidate artefact of run 42877040393."
+          "why": "Seven command lines over PrintReads covering each rule, and one over each of the other four declared tools so the opening name and the defaults behind it are measured rather than assumed to follow one pattern. Refrozen under GATK 4.7.0.0 from the candidate artefact of run 42877040393. Four TAGGED rows were added after: a tag and its key=value attributes join the NAME in the order typed (two orders, so not a hash), a FeatureInput (VariantRecalibrator --resource) prints tag:absolutePath and a plain GATKPath (-I, CountVariants -V) prints its path followed by :tag,key=value. Those four rows were produced by the pinned image under amd64 emulation on Apple Silicon; the suite re-derives them on x86-64 in CI."
         }
       ]
     },
