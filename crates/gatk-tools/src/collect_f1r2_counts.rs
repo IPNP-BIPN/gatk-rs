@@ -145,10 +145,11 @@ pub fn sample_order(samples: &[String]) -> Vec<String> {
 /// The alt counts of one sample, keyed by context, alt base and orientation.
 pub type AltCounts = HashMap<(String, u8, ReadOrientation), HashMap<i32, i64>>;
 
-/// One pileup element, reduced to what the collector reads from it.
+/// One pileup element, reduced to what the collector reads from it. The sample is borrowed from
+/// the header: a name per element per locus was most of a run's allocations.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Element {
-    pub sample: String,
+pub struct Element<'a> {
+    pub sample: &'a str,
     /// `PileupElement.getBase()`, which is `D` for a deletion and counts nowhere.
     pub base: u8,
     pub qual: u8,
@@ -160,11 +161,11 @@ pub struct Element {
     pub before_deletion_start: bool,
 }
 
-impl Element {
+impl<'a> Element<'a> {
     /// What `process` reads of a pileup element, `sample` being its read's.
     pub fn from_pileup(
         element: &gatk_engine::pileup::PileupElement<'_>,
-        sample: Option<String>,
+        sample: Option<&'a str>,
     ) -> Self {
         let flags = element.read.flags;
         Element {
@@ -269,16 +270,18 @@ impl Collector {
         // One sample filters the pileup down to it; any other count splits the pileup by sample,
         // and the split holds only the samples that have a read HERE, in the hash order of that
         // subset.
-        let order = if self.samples.len() == 1 {
-            self.samples.clone()
+        let split;
+        let order: &[String] = if self.samples.len() == 1 {
+            &self.samples
         } else {
             let mut present: Vec<String> = Vec::new();
             for element in elements {
-                if !present.contains(&element.sample) {
-                    present.push(element.sample.clone());
+                if !present.iter().any(|known| known == element.sample) {
+                    present.push(element.sample.to_string());
                 }
             }
-            sample_order(&present)
+            split = sample_order(&present);
+            &split
         };
 
         for sample in order {
@@ -303,12 +306,14 @@ impl Collector {
 
             if reference_site {
                 let capped = depth.min(self.args.max_depth);
-                *self
-                    .ref_counts
-                    .get_mut(&sample)
-                    .expect("a known sample")
-                    .entry(context.to_string())
-                    .or_default()
+                let by_context = self.ref_counts.get_mut(sample).expect("a known sample");
+                // A context is a key once: only its first site pays for the string.
+                if !by_context.contains_key(context) {
+                    by_context.insert(context.to_string(), HashMap::new());
+                }
+                *by_context
+                    .get_mut(context)
+                    .expect("just inserted")
                     .entry(capped)
                     .or_insert(0) += 1;
                 return;
@@ -329,7 +334,7 @@ impl Collector {
                 let capped = depth.min(self.args.max_depth);
                 *self
                     .alt_counts
-                    .get_mut(&sample)
+                    .get_mut(sample)
                     .expect("a known sample")
                     .entry((context.to_string(), alt_base, orientation))
                     .or_default()
@@ -339,7 +344,7 @@ impl Collector {
             }
 
             self.alt_tables
-                .get_mut(&sample)
+                .get_mut(sample)
                 .expect("a known sample")
                 .push(AltSiteRecord {
                     context: context.to_string(),
