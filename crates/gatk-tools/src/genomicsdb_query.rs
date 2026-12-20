@@ -38,6 +38,10 @@ pub struct ExportOptions {
     pub produce_gt: bool,
     pub max_diploid_alt_alleles: u32,
     pub max_genotype_count: u32,
+    /// `Some(samples)`: a record whose line
+    /// [`is_plain_reference_block`](crate::reference_confidence_merger::is_plain_reference_block)
+    /// takes for that many samples is not written, for a reader that would pass over it.
+    pub drop_plain_reference_blocks: Option<usize>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -563,21 +567,39 @@ impl Workspace {
         reference: &mut dyn ReferenceBase,
         out: &mut String,
     ) -> Result<(), Reason> {
-        let schema = read_schema(&array.path.join("__array_schema.tdb"))?;
+        self.stream_with(array, begin, end, options, reference, out, &mut |_| Ok(()))
+    }
+
+    /// [`stream`](Self::stream), with `flush` handed `out` whenever it holds a megabyte or more
+    /// of whole records, to take them away; `out` is never read back, so what is taken is final.
+    /// The cells are read a tile at a time, never the whole array.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_with(
+        &self,
+        array: &ArrayDir,
+        begin: i64,
+        end: i64,
+        options: &ExportOptions,
+        reference: &mut dyn ReferenceBase,
+        out: &mut String,
+        flush: &mut dyn FnMut(&mut String) -> Result<(), Reason>,
+    ) -> Result<(), Reason> {
+        let (schema, capacity) = read_schema(&array.path.join("__array_schema.tdb"))?;
         let config = QueryConfig::new(self, &schema)?;
         let contig = self.contig(&array.contig)?;
-        let cells = read_cells(&array.path, &schema, &config)?;
         let column_begin = contig.offset + begin - 1;
+        let mut cells = Cells::open(&array.path, &schema, &config, column_begin, capacity)?;
         let column_end = contig.offset + end.min(contig.length) - 1;
         let mut operator = Operator::new(self, &config, options, contig, reference);
         scan(
             &config,
-            &cells,
+            &mut cells,
             self.samples.len(),
             column_begin,
             column_end,
             &mut operator,
             out,
+            flush,
         )
     }
 
@@ -585,7 +607,7 @@ impl Workspace {
     /// prints it, `#CHROM` line included.
     pub fn header(&self) -> Result<String, Reason> {
         let array = self.arrays.first().ok_or("the workspace has no arrays.")?;
-        let schema = read_schema(&array.path.join("__array_schema.tdb"))?;
+        let (schema, _) = read_schema(&array.path.join("__array_schema.tdb"))?;
         let config = QueryConfig::new(self, &schema)?;
         let mut lines: Vec<String> = Vec::new();
         let fileformat = self
@@ -774,8 +796,8 @@ impl ByteReader<'_> {
     }
 }
 
-/// `ArraySchema::deserialize`, keeping the attributes.
-fn read_schema(path: &Path) -> Result<Vec<SchemaAttribute>, Reason> {
+/// `ArraySchema::deserialize`, keeping the attributes and the tile capacity.
+fn read_schema(path: &Path) -> Result<(Vec<SchemaAttribute>, u64), Reason> {
     let bytes = fs::read(path).map_err(|_| "an array has no readable schema.".to_string())?;
     let mut reader = ByteReader {
         bytes: &bytes,
@@ -788,7 +810,8 @@ fn read_schema(path: &Path) -> Result<Vec<SchemaAttribute>, Reason> {
     }
     reader.string()?;
     reader.string()?;
-    reader.take(3 + 8)?;
+    reader.take(3)?;
+    let capacity = u64::from_le_bytes(reader.take(8)?.try_into().expect("eight bytes"));
     let count = reader.i32()?.max(0) as usize;
     let names = (0..count)
         .map(|_| reader.string())
@@ -813,7 +836,7 @@ fn read_schema(path: &Path) -> Result<Vec<SchemaAttribute>, Reason> {
                 .into(),
         );
     }
-    Ok(names
+    let attributes = names
         .into_iter()
         .zip(types)
         .zip(values)
@@ -822,63 +845,653 @@ fn read_schema(path: &Path) -> Result<Vec<SchemaAttribute>, Reason> {
             cell_type,
             values,
         })
-        .collect())
+        .collect();
+    Ok((attributes, capacity))
 }
 
-fn inflate_one(data: &[u8]) -> Result<(Vec<u8>, usize), Reason> {
-    use libz_sys::*;
-    use std::mem::MaybeUninit;
+/// Where tile `tile` starts in each attribute's file, then in the coordinates', and in each
+/// variable-length attribute's data file (zero for a fixed-length one).
+struct TileStart {
+    tile: u64,
+    offsets: Vec<u64>,
+    var_offsets: Vec<u64>,
+}
 
-    let corrupt = || "an array tile is not a zlib stream.".to_string();
-    let mut stream = MaybeUninit::<z_stream>::zeroed();
-    // SAFETY: `inflateInit_` sets the allocators of a zeroed stream before it is assumed
-    // initialised; every pointer handed to zlib outlives the calls, and `out` has `avail_out`
-    // bytes of spare capacity at `next_out`.
-    unsafe {
-        if inflateInit_(
-            stream.as_mut_ptr(),
-            zlibVersion(),
-            std::mem::size_of::<z_stream>() as i32,
-        ) != Z_OK
-        {
-            return Err(corrupt());
+fn book_i64(input: &mut impl std::io::Read) -> Result<i64, Reason> {
+    let mut bytes = [0u8; 8];
+    input
+        .read_exact(&mut bytes)
+        .map_err(|_| "an array's book-keeping is shorter than TileDB writes it.".to_string())?;
+    Ok(i64::from_le_bytes(bytes))
+}
+
+fn book_skip(input: &mut impl std::io::Read, count: i64) -> Result<(), Reason> {
+    let count = count.max(0) as u64;
+    let skipped = std::io::copy(
+        &mut std::io::Read::take(&mut *input, count),
+        &mut std::io::sink(),
+    )
+    .map_err(|_| "an array's book-keeping cannot be read.".to_string())?;
+    if skipped < count {
+        return Err("an array's book-keeping is shorter than TileDB writes it.".into());
+    }
+    Ok(())
+}
+
+/// The fragment's first tile whose last cell is at or past column `begin`, from its
+/// book-keeping (`BookKeeping::load`'s layout), or `None` when that is the first tile: the cells
+/// before it are all before `begin`, which a query never looks at, so it need not inflate them.
+fn tile_start(fragment: &Path, attributes: usize, begin: i64) -> Result<Option<TileStart>, Reason> {
+    let path = fragment.join("__book_keeping.tdb.gz");
+    let file = fs::File::open(&path).map_err(|_| format!("{} cannot be read.", path.display()))?;
+    // Streamed: a whole contig's book-keeping is a quarter gigabyte inflated.
+    let mut input =
+        std::io::BufReader::with_capacity(1 << 16, flate2::read::MultiGzDecoder::new(file));
+    let input = &mut input;
+    let domain = book_i64(input)?;
+    book_skip(input, domain)?;
+    let tiles = book_i64(input)?;
+    book_skip(input, tiles.saturating_mul(32))?;
+    if book_i64(input)? != tiles || tiles <= 1 {
+        return Ok(None);
+    }
+    let mut tile = tiles - 1;
+    for at in 0..tiles {
+        let mut bounds = [0i64; 4];
+        for bound in &mut bounds {
+            *bound = book_i64(input)?;
         }
-        let stream = stream.assume_init_mut();
-        stream.next_in = data.as_ptr() as *mut Bytef;
-        stream.avail_in = data.len() as uInt;
-        let mut out: Vec<u8> = Vec::with_capacity(data.len() * 4 + 64);
-        let result = loop {
-            if out.capacity() == out.len() {
-                out.reserve(out.capacity());
-            }
+        // Cells are in column order, so a tile's last cell has its last column.
+        if bounds[3] >= begin {
+            tile = at;
+            book_skip(input, (tiles - at - 1) * 32)?;
+            break;
+        }
+    }
+    if tile == 0 {
+        return Ok(None);
+    }
+    let pick = |input: &mut std::io::BufReader<_>, fixed: bool| -> Result<u64, Reason> {
+        let count = book_i64(input)?;
+        if fixed && count == 0 {
+            return Ok(0);
+        }
+        if count != tiles {
+            return Err("an array's book-keeping does not list every tile.".into());
+        }
+        book_skip(input, tile * 8)?;
+        let offset = book_i64(input)?;
+        book_skip(input, (tiles - tile - 1) * 8)?;
+        u64::try_from(offset).map_err(|_| "an array's book-keeping has a negative offset.".into())
+    };
+    let offsets = (0..=attributes)
+        .map(|_| pick(input, false))
+        .collect::<Result<Vec<_>, _>>()?;
+    let var_offsets = (0..attributes)
+        .map(|_| pick(input, true))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(TileStart {
+        tile: tile as u64,
+        offsets,
+        var_offsets,
+    }))
+}
+
+/// libdeflate's decompressor, which inflates a whole zlib stream at once.
+struct Inflater(std::ptr::NonNull<libdeflate_sys::libdeflate_decompressor>);
+
+impl Inflater {
+    fn new() -> Result<Inflater, Reason> {
+        // SAFETY: allocates a decompressor, or answers null.
+        let decompressor = unsafe { libdeflate_sys::libdeflate_alloc_decompressor() };
+        std::ptr::NonNull::new(decompressor)
+            .map(Inflater)
+            .ok_or_else(|| "a decompressor cannot be allocated.".to_string())
+    }
+
+    /// One zlib stream from the front of `data`, appended to `out`: the bytes it used, or `None`,
+    /// `out` as it was, when `data` does not hold the whole stream, which libdeflate cannot tell
+    /// from a stream that is not zlib.
+    fn inflate_one(&mut self, data: &[u8], out: &mut Vec<u8>) -> Result<Option<usize>, Reason> {
+        use libdeflate_sys::*;
+        const SUCCESS: libdeflate_result = libdeflate_result_LIBDEFLATE_SUCCESS;
+        const INSUFFICIENT_SPACE: libdeflate_result =
+            libdeflate_result_LIBDEFLATE_INSUFFICIENT_SPACE;
+        let mut room = (data.len() * 4).clamp(1 << 16, 1 << 20);
+        loop {
+            out.reserve(room);
             let spare = out.capacity() - out.len();
-            stream.next_out = out.as_mut_ptr().add(out.len());
-            stream.avail_out = spare as uInt;
-            let status = inflate(stream, Z_NO_FLUSH);
-            out.set_len(out.len() + spare - stream.avail_out as usize);
-            match status {
-                Z_STREAM_END => break Ok(stream.total_in as usize),
-                Z_OK => {}
-                Z_BUF_ERROR if stream.avail_in > 0 => {}
-                _ => break Err(corrupt()),
+            let (mut used, mut written) = (0usize, 0usize);
+            // SAFETY: `data` is readable for its length, and `out` has `spare` bytes of spare
+            // capacity after its length, of which libdeflate writes at most `spare`.
+            let result = unsafe {
+                libdeflate_zlib_decompress_ex(
+                    self.0.as_ptr(),
+                    data.as_ptr().cast(),
+                    data.len(),
+                    out.as_mut_ptr().add(out.len()).cast(),
+                    spare,
+                    &mut used,
+                    &mut written,
+                )
+            };
+            match result {
+                SUCCESS => {
+                    // SAFETY: libdeflate wrote `written` bytes there.
+                    unsafe { out.set_len(out.len() + written) };
+                    return Ok(Some(used));
+                }
+                INSUFFICIENT_SPACE => room = spare * 2,
+                _ => return Ok(None),
+            }
+        }
+    }
+}
+
+impl Drop for Inflater {
+    fn drop(&mut self) {
+        // SAFETY: allocated by `libdeflate_alloc_decompressor`, freed once.
+        unsafe { libdeflate_sys::libdeflate_free_decompressor(self.0.as_ptr()) }
+    }
+}
+
+/// A TileDB file's tiles, each its own zlib stream, inflated one at a time as they are reached:
+/// the file is read a quarter megabyte at a time, since a query holds every attribute open.
+struct TileFile {
+    path: PathBuf,
+    /// How much is read at a time.
+    chunk: usize,
+    file: Option<fs::File>,
+    compressed: Vec<u8>,
+    at: usize,
+    inflater: Inflater,
+}
+
+impl TileFile {
+    fn open(path: &Path) -> Result<TileFile, Reason> {
+        let file =
+            fs::File::open(path).map_err(|_| format!("{} cannot be read.", path.display()))?;
+        Ok(TileFile {
+            path: path.to_path_buf(),
+            chunk: 256 << 10,
+            file: Some(file),
+            compressed: Vec::new(),
+            at: 0,
+            inflater: Inflater::new()?,
+        })
+    }
+
+    /// From the tile at `offset` in the file on.
+    fn seek(&mut self, offset: u64) -> Result<(), Reason> {
+        use std::io::Seek;
+        let unreadable = || format!("{} cannot be read.", self.path.display());
+        if self.file.is_none() {
+            self.file = Some(fs::File::open(&self.path).map_err(|_| unreadable())?);
+        }
+        let file = self.file.as_mut().expect("opened");
+        file.seek(std::io::SeekFrom::Start(offset))
+            .map_err(|_| unreadable())?;
+        self.compressed.clear();
+        self.at = 0;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn next_tile(&mut self) -> Result<Option<Vec<u8>>, Reason> {
+        let mut tile = Vec::new();
+        Ok(self.next_tile_into(&mut tile)?.then_some(tile))
+    }
+
+    /// The next tile appended to `out`, or `false` past the last.
+    fn next_tile_into(&mut self, out: &mut Vec<u8>) -> Result<bool, Reason> {
+        use std::io::Read;
+        let corrupt = || "an array tile is not a zlib stream.".to_string();
+        loop {
+            if self.at < self.compressed.len() {
+                let data = &self.compressed[self.at..];
+                if let Some(used) = self.inflater.inflate_one(data, out)? {
+                    self.at += used;
+                    return Ok(true);
+                }
+                // No tile GenomicsDBImport writes comes near this, compressed.
+                if data.len() >= 64 << 20 {
+                    return Err(corrupt());
+                }
+            }
+            let Some(file) = &mut self.file else {
+                // What is left is a tile cut short, which the whole read refused too.
+                return if self.at < self.compressed.len() {
+                    Err(corrupt())
+                } else {
+                    Ok(false)
+                };
+            };
+            self.compressed.drain(..self.at);
+            self.at = 0;
+            let had = self.compressed.len();
+            self.compressed.resize(had + self.chunk.max(had), 0);
+            let read = file
+                .read(&mut self.compressed[had..])
+                .map_err(|_| format!("{} cannot be read.", self.path.display()))?;
+            self.compressed.truncate(had + read);
+            if read == 0 {
+                self.file = None;
+            }
+        }
+    }
+}
+
+/// A TileDB file's inflated bytes as one sequence, held from the first byte still wanted.
+struct Bytes {
+    tiles: TileFile,
+    window: Vec<u8>,
+    /// Where `window[0]` is in the sequence.
+    base: u64,
+    done: bool,
+}
+
+impl Bytes {
+    fn open(path: &Path) -> Result<Bytes, Reason> {
+        Ok(Bytes {
+            tiles: TileFile::open(path)?,
+            window: Vec::new(),
+            base: 0,
+            done: false,
+        })
+    }
+
+    /// Bytes `start..end` of the sequence, or `None` when it ends before `end` or `start` was
+    /// already let go of; everything before `start` is let go of.
+    fn range(&mut self, start: u64, end: u64) -> Result<Option<&[u8]>, Reason> {
+        if start < self.base || end < start {
+            return Ok(None);
+        }
+        let drop = (start - self.base) as usize;
+        if drop >= (1 << 20) && drop * 2 >= self.window.len() {
+            // `start` can lie past the window when the cells before it were skipped unread:
+            // whole tiles are let go of until it is held.
+            while self.base + (self.window.len() as u64) < start {
+                self.base += self.window.len() as u64;
+                self.window.clear();
+                if !self.fill()? {
+                    return Ok(None);
+                }
+            }
+            self.window.drain(..(start - self.base) as usize);
+            self.base = start;
+        }
+        while self.base + (self.window.len() as u64) < end {
+            if !self.fill()? {
+                return Ok(None);
+            }
+        }
+        let from = (start - self.base) as usize;
+        Ok(Some(&self.window[from..(end - self.base) as usize]))
+    }
+
+    /// From the tile at `offset` in the file on, which is byte `base` of the sequence.
+    fn seek(&mut self, offset: u64, base: u64) -> Result<(), Reason> {
+        self.tiles.seek(offset)?;
+        self.window.clear();
+        self.base = base;
+        self.done = false;
+        Ok(())
+    }
+
+    /// The length of the whole sequence, every tile read.
+    fn total(&mut self) -> Result<u64, Reason> {
+        while self.fill()? {}
+        Ok(self.base + self.window.len() as u64)
+    }
+
+    fn fill(&mut self) -> Result<bool, Reason> {
+        if self.done {
+            return Ok(false);
+        }
+        let more = self.tiles.next_tile_into(&mut self.window)?;
+        self.done = !more;
+        Ok(more)
+    }
+}
+
+/// A file of delta-coded integers, `stride` interleaved sequences, each tile coded on its own.
+struct Ints {
+    tiles: TileFile,
+    stride: usize,
+    values: Vec<i64>,
+    at: usize,
+    tile: Vec<u8>,
+}
+
+impl Ints {
+    fn open(path: &Path, stride: usize) -> Result<Ints, Reason> {
+        Ok(Ints {
+            tiles: TileFile::open(path)?,
+            stride,
+            values: Vec::new(),
+            at: 0,
+            tile: Vec::new(),
+        })
+    }
+
+    /// From the tile at `offset` in the file on.
+    fn seek(&mut self, offset: u64) -> Result<(), Reason> {
+        self.tiles.seek(offset)?;
+        self.values.clear();
+        self.at = 0;
+        Ok(())
+    }
+
+    fn next(&mut self) -> Result<Option<i64>, Reason> {
+        while self.at == self.values.len() {
+            self.tile.clear();
+            if !self.tiles.next_tile_into(&mut self.tile)? {
+                return Ok(None);
+            }
+            self.values = delta_decode(&self.tile, self.stride);
+            self.at = 0;
+        }
+        self.at += 1;
+        Ok(Some(self.values[self.at - 1]))
+    }
+}
+
+/// One attribute's cells, in cell order.
+enum Column {
+    Fixed {
+        bytes: Bytes,
+        width: u64,
+    },
+    Var {
+        offsets: Ints,
+        next: Option<i64>,
+        bytes: Bytes,
+    },
+}
+
+/// The cells of the array's one fragment, in TileDB's column-major order, read a tile at a time.
+///
+/// What [`Cells::next`] hands back is what the whole read held, cell for cell; a cell's fields
+/// are decoded only when asked for, which an END copy past the first pass never is.
+struct Cells<'a> {
+    config: &'a QueryConfig,
+    names: Vec<String>,
+    coordinates: Option<Ints>,
+    columns: Vec<Column>,
+    index: u64,
+    /// This cell's bytes in each column's sequence, kept from one cell to the next.
+    ranges: Vec<(u64, u64)>,
+}
+
+impl<'a> Cells<'a> {
+    /// The cells from the tile holding column `begin` on, when the fragment's tiles hold
+    /// `capacity` cells each but its last.
+    fn open(
+        array: &Path,
+        schema: &[SchemaAttribute],
+        config: &'a QueryConfig,
+        begin: i64,
+        capacity: u64,
+    ) -> Result<Cells<'a>, Reason> {
+        let fragments: Vec<PathBuf> = fs::read_dir(array)
+            .map_err(|_| "an array cannot be listed.".to_string())?
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.join("__tiledb_fragment.tdb").is_file())
+            .collect();
+        let fragment = match fragments.as_slice() {
+            [] => {
+                return Ok(Cells {
+                    config,
+                    names: Vec::new(),
+                    coordinates: None,
+                    columns: Vec::new(),
+                    index: 0,
+                    ranges: Vec::new(),
+                })
+            }
+            [one] => one,
+            _ => return Err(
+                "an array holds more than one fragment, from more than one import batch, which \
+                 this port's GenomicsDB reader has not measured."
+                    .into(),
+            ),
+        };
+        let coordinates = Ints::open(&fragment.join("__coords.tdb"), 2)?;
+        let mut columns = Vec::with_capacity(schema.len());
+        for attribute in schema {
+            let size: u64 = match attribute.cell_type {
+                0 | 2 => 4,
+                1 => 8,
+                4 => 1,
+                _ => {
+                    return Err(format!(
+                        "attribute {} has a TileDB type this port's GenomicsDB reader does not \
+                         read.",
+                        attribute.name
+                    ))
+                }
+            };
+            let file = fragment.join(format!("{}.tdb", attribute.name));
+            columns.push(if attribute.values == i32::MAX {
+                let mut offsets = Ints::open(&file, 1)?;
+                let next = offsets.next()?;
+                Column::Var {
+                    offsets,
+                    next,
+                    bytes: Bytes::open(&fragment.join(format!("{}_var.tdb", attribute.name)))?,
+                }
+            } else {
+                Column::Fixed {
+                    bytes: Bytes::open(&file)?,
+                    width: (size * attribute.values.max(0) as u64).max(1),
+                }
+            });
+        }
+        let mut cells = Cells {
+            config,
+            names: schema
+                .iter()
+                .map(|attribute| attribute.name.clone())
+                .collect(),
+            coordinates: Some(coordinates),
+            columns,
+            index: 0,
+            ranges: Vec::new(),
+        };
+        if capacity > 0 {
+            if let Some(start) = tile_start(fragment, schema.len(), begin)? {
+                cells.seek(&start, capacity)?;
+            }
+        }
+        Ok(cells)
+    }
+
+    /// Every file from tile `start.tile` on: the cells before it are never handed back.
+    fn seek(&mut self, start: &TileStart, capacity: u64) -> Result<(), Reason> {
+        let index = start.tile * capacity;
+        self.index = index;
+        if let Some(coordinates) = &mut self.coordinates {
+            coordinates.seek(start.offsets[self.columns.len()])?;
+        }
+        for (at, column) in self.columns.iter_mut().enumerate() {
+            match column {
+                Column::Fixed { bytes, width } => {
+                    bytes.seek(start.offsets[at], index * *width)?;
+                }
+                Column::Var {
+                    offsets,
+                    next,
+                    bytes,
+                } => {
+                    offsets.seek(start.offsets[at])?;
+                    *next = offsets.next()?;
+                    // Offsets are into the whole data, so the tile's first is where it starts.
+                    let base = next.ok_or_else(|| {
+                        format!(
+                            "attribute {} does not have a value for every cell.",
+                            self.names[at]
+                        )
+                    })?;
+                    bytes.seek(start.var_offsets[at], base.max(0) as u64)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Column `at`'s bytes of this cell into its window.
+    fn fetch(&mut self, at: usize) -> Result<(), Reason> {
+        let (start, end) = self.ranges[at];
+        let found = match &mut self.columns[at] {
+            Column::Fixed { bytes, .. } | Column::Var { bytes, .. } => {
+                bytes.range(start, end)?.is_some()
             }
         };
-        inflateEnd(stream);
-        result.map(|used| (out, used))
+        if found {
+            return Ok(());
+        }
+        Err(match &self.columns[at] {
+            Column::Fixed { .. } => self.short(at),
+            Column::Var { .. } => {
+                "an array's variable-length offsets run past its data.".to_string()
+            }
+        })
     }
-}
 
-/// Each tile of a TileDB file, inflated on its own.
-fn tiles(path: &Path) -> Result<Vec<Vec<u8>>, Reason> {
-    let bytes = fs::read(path).map_err(|_| format!("{} cannot be read.", path.display()))?;
-    let mut rest = &bytes[..];
-    let mut out = Vec::new();
-    while !rest.is_empty() {
-        let (tile, used) = inflate_one(rest)?;
-        out.push(tile);
-        rest = &rest[used..];
+    fn short(&self, at: usize) -> Reason {
+        format!(
+            "attribute {} does not have a value for every cell.",
+            self.names[at]
+        )
     }
-    Ok(out)
+
+    /// The next cell, its fields decoded when `decode` says so of its column and END, into one of
+    /// `spare`'s field lists when there is one, whose buffers it reuses.
+    fn next(
+        &mut self,
+        decode: &dyn Fn(i64, i64) -> bool,
+        spare: &mut Vec<Vec<Option<Data>>>,
+    ) -> Result<Option<Cell>, Reason> {
+        let Some(coordinates) = &mut self.coordinates else {
+            return Ok(None);
+        };
+        let Some(row) = coordinates.next()? else {
+            return self.finish().map(|()| None);
+        };
+        let column = coordinates
+            .next()?
+            .ok_or("an array's coordinates are cut short.")?;
+        let index = self.index;
+        self.index += 1;
+        // Each attribute advanced once, so that the bytes of every column are this cell's.
+        self.ranges.clear();
+        for at in 0..self.columns.len() {
+            let (start, end) = match &mut self.columns[at] {
+                Column::Fixed { width, .. } => (index * *width, (index + 1) * *width),
+                Column::Var {
+                    offsets,
+                    next,
+                    bytes,
+                } => {
+                    let Some(start) = *next else {
+                        return Err(format!(
+                            "attribute {} does not have a value for every cell.",
+                            self.names[at]
+                        ));
+                    };
+                    *next = offsets.next()?;
+                    let end = match *next {
+                        Some(end) => end,
+                        None => bytes.total()? as i64,
+                    };
+                    if start < 0 || end < 0 {
+                        return Err(
+                            "an array's variable-length offsets run past its data.".to_string()
+                        );
+                    }
+                    (start as u64, end as u64)
+                }
+            };
+            self.ranges.push((start, end));
+        }
+        // END is the first attribute (the config refuses an array where it is not), and whether
+        // the other fields are read hangs on it. A cell that is not decoded is never looked at,
+        // so its bytes are not fetched, its offsets only kept in order; every attribute's length
+        // is still held to the cell count once the cells end.
+        self.fetch(0)?;
+        let end = {
+            let (Column::Fixed { bytes, .. } | Column::Var { bytes, .. }) = &self.columns[0];
+            let (start, _) = self.ranges[0];
+            let at = (start - bytes.base) as usize;
+            i64::from_le_bytes(
+                bytes
+                    .window
+                    .get(at..at + 8)
+                    .ok_or("an END value is short.")?
+                    .try_into()
+                    .expect("8 bytes"),
+            )
+        };
+        let decoding = decode(column, end);
+        for at in 1..self.ranges.len() {
+            if decoding {
+                self.fetch(at)?;
+            } else if self.ranges[at].1 < self.ranges[at].0 {
+                return Err("an array's variable-length offsets run past its data.".to_string());
+            }
+        }
+        let (columns, ranges) = (&self.columns, &self.ranges);
+        let raw = |at: usize| -> &[u8] {
+            let bytes = match &columns[at] {
+                Column::Fixed { bytes, .. } | Column::Var { bytes, .. } => bytes,
+            };
+            let (start, end) = ranges[at];
+            &bytes.window[(start - bytes.base) as usize..(end - bytes.base) as usize]
+        };
+        let config = self.config;
+        let mut fields = Vec::new();
+        if decoding {
+            fields = spare.pop().unwrap_or_default();
+            fields.resize_with(config.slots.len(), || None);
+            for (slot_index, slot) in config.slots.iter().enumerate() {
+                if slot.known == Known::End {
+                    fields[slot_index] = None;
+                } else {
+                    field_data_into(
+                        slot,
+                        &config.fields[slot.vid],
+                        raw(slot_index),
+                        &mut fields[slot_index],
+                    )?;
+                }
+            }
+        }
+        if row < 0 {
+            return Err("a cell has a negative row.".into());
+        }
+        Ok(Some(Cell {
+            row: row as usize,
+            column,
+            end,
+            fields,
+        }))
+    }
+
+    /// Past the last cell: every attribute must have ended there too.
+    fn finish(&mut self) -> Result<(), Reason> {
+        self.coordinates = None;
+        for at in 0..self.columns.len() {
+            let ended = match &mut self.columns[at] {
+                Column::Fixed { bytes, width } => bytes.total()? / *width == self.index,
+                Column::Var { next, .. } => next.is_none(),
+            };
+            if !ended {
+                return Err(self.short(at));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A tile of TileDB's delta filter undone.
@@ -946,6 +1559,56 @@ fn parse_multi(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
 
 /// `VariantFieldBase::copy_data_from_tile` for one attribute of one cell: `None` when every
 /// element is TileDB's null or there is none.
+/// [`field_data`] into `into`, into the buffer it already holds when that is of the same kind.
+fn field_data_into(
+    slot: &Slot,
+    field: &VidField,
+    bytes: &[u8],
+    into: &mut Option<Data>,
+) -> Result<(), Reason> {
+    if slot.known != Known::Alt && !field.two_dimensional() && field.parent.is_none() {
+        let chunks = bytes.as_chunks::<4>().0;
+        match (field.elem(), &mut *into) {
+            (Elem::Int, Some(Data::Int(values))) => {
+                if chunks
+                    .iter()
+                    .all(|chunk| i32::from_le_bytes(*chunk) == NULL_INT32)
+                {
+                    *into = None;
+                } else {
+                    values.clear();
+                    values.extend(chunks.iter().map(|chunk| i32::from_le_bytes(*chunk)));
+                }
+                return Ok(());
+            }
+            (Elem::Float, Some(Data::Float(values))) => {
+                if chunks
+                    .iter()
+                    .all(|chunk| u32::from_le_bytes(*chunk) == NULL_FLOAT32)
+                {
+                    *into = None;
+                } else {
+                    values.clear();
+                    values.extend(chunks.iter().map(|chunk| u32::from_le_bytes(*chunk)));
+                }
+                return Ok(());
+            }
+            (Elem::Char, Some(Data::Str(values))) => {
+                if bytes.iter().all(|value| *value == NULL_CHAR) {
+                    *into = None;
+                } else {
+                    values.clear();
+                    values.extend_from_slice(bytes);
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    *into = field_data(slot, field, bytes)?;
+    Ok(())
+}
+
 fn field_data(slot: &Slot, field: &VidField, bytes: &[u8]) -> Result<Option<Data>, Reason> {
     if slot.known == Known::Alt {
         let text = String::from_utf8_lossy(bytes);
@@ -971,29 +1634,36 @@ fn field_data(slot: &Slot, field: &VidField, bytes: &[u8]) -> Result<Option<Data
             });
     }
     let data = match field.elem() {
+        // A null value is found before anything is allocated for it.
         Elem::Int => {
-            let values: Vec<i32> = bytes
-                .as_chunks::<4>()
-                .0
+            let chunks = bytes.as_chunks::<4>().0;
+            if chunks
                 .iter()
-                .map(|chunk| i32::from_le_bytes(*chunk))
-                .collect();
-            if values.iter().all(|value| *value == NULL_INT32) {
+                .all(|chunk| i32::from_le_bytes(*chunk) == NULL_INT32)
+            {
                 return Ok(None);
             }
-            Data::Int(values)
+            Data::Int(
+                chunks
+                    .iter()
+                    .map(|chunk| i32::from_le_bytes(*chunk))
+                    .collect(),
+            )
         }
         Elem::Float => {
-            let values: Vec<u32> = bytes
-                .as_chunks::<4>()
-                .0
+            let chunks = bytes.as_chunks::<4>().0;
+            if chunks
                 .iter()
-                .map(|chunk| u32::from_le_bytes(*chunk))
-                .collect();
-            if values.iter().all(|value| *value == NULL_FLOAT32) {
+                .all(|chunk| u32::from_le_bytes(*chunk) == NULL_FLOAT32)
+            {
                 return Ok(None);
             }
-            Data::Float(values)
+            Data::Float(
+                chunks
+                    .iter()
+                    .map(|chunk| u32::from_le_bytes(*chunk))
+                    .collect(),
+            )
         }
         Elem::Char => {
             if bytes.iter().all(|value| *value == NULL_CHAR) {
@@ -1003,109 +1673,6 @@ fn field_data(slot: &Slot, field: &VidField, bytes: &[u8]) -> Result<Option<Data
         }
     };
     Ok(Some(data))
-}
-
-/// The cells of the array's one fragment, in TileDB's column-major order.
-fn read_cells(
-    array: &Path,
-    schema: &[SchemaAttribute],
-    config: &QueryConfig,
-) -> Result<Vec<Cell>, Reason> {
-    let fragments: Vec<PathBuf> = fs::read_dir(array)
-        .map_err(|_| "an array cannot be listed.".to_string())?
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.join("__tiledb_fragment.tdb").is_file())
-        .collect();
-    let fragment =
-        match fragments.as_slice() {
-            [] => return Ok(Vec::new()),
-            [one] => one,
-            _ => return Err(
-                "an array holds more than one fragment, from more than one import batch, which \
-                 this port's GenomicsDB reader has not measured."
-                    .into(),
-            ),
-        };
-    let mut coordinates = Vec::new();
-    for tile in tiles(&fragment.join("__coords.tdb"))? {
-        coordinates.extend(delta_decode(&tile, 2));
-    }
-    let count = coordinates.len() / 2;
-    let mut columns: Vec<Vec<Vec<u8>>> = Vec::with_capacity(schema.len());
-    for attribute in schema {
-        let size = match attribute.cell_type {
-            0 | 2 => 4,
-            1 => 8,
-            4 => 1,
-            _ => {
-                return Err(format!(
-                    "attribute {} has a TileDB type this port's GenomicsDB reader does not read.",
-                    attribute.name
-                ))
-            }
-        };
-        let file = fragment.join(format!("{}.tdb", attribute.name));
-        let mut cells = Vec::with_capacity(count);
-        if attribute.values == i32::MAX {
-            let mut offsets = Vec::with_capacity(count);
-            for tile in tiles(&file)? {
-                offsets.extend(delta_decode(&tile, 1));
-            }
-            let data: Vec<u8> =
-                tiles(&fragment.join(format!("{}_var.tdb", attribute.name)))?.concat();
-            for (index, offset) in offsets.iter().enumerate() {
-                let end = offsets.get(index + 1).copied().unwrap_or(data.len() as i64);
-                cells.push(
-                    data.get(*offset as usize..end as usize)
-                        .ok_or("an array's variable-length offsets run past its data.")?
-                        .to_vec(),
-                );
-            }
-        } else {
-            let width = size * attribute.values.max(0) as usize;
-            let data = tiles(&file)?.concat();
-            cells.extend(data.chunks_exact(width.max(1)).map(<[u8]>::to_vec));
-        }
-        if cells.len() != count {
-            return Err(format!(
-                "attribute {} does not have a value for every cell.",
-                attribute.name
-            ));
-        }
-        columns.push(cells);
-    }
-    let mut out = Vec::with_capacity(count);
-    for index in 0..count {
-        let mut fields = Vec::with_capacity(config.slots.len());
-        let mut end = 0;
-        for (slot_index, slot) in config.slots.iter().enumerate() {
-            let bytes = &columns[slot_index][index];
-            if slot.known == Known::End {
-                end = i64::from_le_bytes(
-                    bytes
-                        .get(..8)
-                        .ok_or("an END value is short.")?
-                        .try_into()
-                        .expect("8 bytes"),
-                );
-                fields.push(None);
-            } else {
-                fields.push(field_data(slot, &config.fields[slot.vid], bytes)?);
-            }
-        }
-        let row = coordinates[2 * index];
-        if row < 0 {
-            return Err("a cell has a negative row.".into());
-        }
-        out.push(Cell {
-            row: row as usize,
-            column: coordinates[2 * index + 1],
-            end,
-            fields,
-        });
-    }
-    Ok(out)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1264,7 +1831,7 @@ fn alts_of(data: &Option<Data>) -> &[String] {
 }
 
 /// `gt_fill_row`: the call of `cell`'s row from that cell.
-fn fill_row(config: &QueryConfig, call: &mut Call, cell: &Cell) {
+fn fill_row(config: &QueryConfig, call: &mut Call, cell: Cell) {
     call.valid = true;
     let (begin, end) = if cell.column > cell.end {
         (cell.end, cell.column)
@@ -1273,7 +1840,7 @@ fn fill_row(config: &QueryConfig, call: &mut Call, cell: &Cell) {
     };
     call.begin = begin;
     call.end = end;
-    call.fields = cell.fields.clone();
+    call.fields = cell.fields;
     let reference = str_of(&call.fields[config.ref_slot]);
     let alts = alts_of(&call.fields[config.alt_slot]);
     let deletion = reference.len() > 1 && alts.iter().any(|alt| is_deletion(reference, alt));
@@ -1319,32 +1886,53 @@ fn handle_ranges(
 }
 
 /// `scan_and_operate` over one queried column interval, with spanning deletions handled.
+///
+/// The cells come a tile at a time. The first pass, `gt_get_column`, reads ahead only until
+/// every row has been seen, after which the whole read's pass only skipped; the cells it read
+/// ahead are the main pass's first.
+#[allow(clippy::too_many_arguments)]
 fn scan(
     config: &QueryConfig,
-    cells: &[Cell],
+    cells: &mut Cells,
     rows: usize,
     begin: i64,
     end: i64,
     operator: &mut Operator,
     out: &mut String,
+    flush: &mut dyn FnMut(&mut String) -> Result<(), Reason>,
 ) -> Result<(), Reason> {
     let mut calls = vec![Call::default(); rows];
-    for cell in cells {
+    let checked = |cell: Cell| -> Result<Cell, Reason> {
         if cell.row >= rows {
             return Err("a cell's row is not one of the workspace's callsets.".into());
         }
-    }
+        Ok(cell)
+    };
+    // A cell before `begin` is never looked at; one after it is, and an END copy only here.
+    let first_pass = |column: i64, _: i64| column >= begin;
+    let main_pass = |column: i64, cell_end: i64| column >= begin && column <= cell_end;
     // gt_get_column: the first cell at or after `begin` in each row.
-    let first = cells.partition_point(|cell| cell.column < begin);
+    let mut ahead: std::collections::VecDeque<Cell> = std::collections::VecDeque::new();
     let mut seen = vec![false; rows];
-    for cell in &cells[first..] {
-        if seen[cell.row] {
+    let mut unseen = rows;
+    // The field lists of calls a later cell replaced, for the next cells to decode into.
+    let mut spare: Vec<Vec<Option<Data>>> = Vec::new();
+    while unseen > 0 {
+        let Some(cell) = cells.next(&first_pass, &mut spare)? else {
+            break;
+        };
+        let cell = checked(cell)?;
+        if cell.column < begin {
             continue;
         }
-        seen[cell.row] = true;
-        if cell.column > cell.end || cell.column == begin {
-            fill_row(config, &mut calls[cell.row], cell);
+        if !seen[cell.row] {
+            seen[cell.row] = true;
+            unseen -= 1;
+            if cell.column > cell.end || cell.column == begin {
+                fill_row(config, &mut calls[cell.row], cell.clone());
+            }
         }
+        ahead.push_back(cell);
     }
     let mut deletions = calls
         .iter()
@@ -1355,13 +1943,33 @@ fn scan(
     } else {
         -1
     };
-    let forward = cells.partition_point(|cell| cell.column < begin + 1);
+    // The cells from `begin + 1`: those read ahead, then the rest of the array.
+    while ahead.front().is_some_and(|cell| cell.column < begin + 1) {
+        ahead.pop_front();
+    }
+    let mut next_cell = |ahead: &mut std::collections::VecDeque<Cell>,
+                         spare: &mut Vec<Vec<Option<Data>>>|
+     -> Result<Option<Cell>, Reason> {
+        if let Some(cell) = ahead.pop_front() {
+            return Ok(Some(cell));
+        }
+        loop {
+            let Some(cell) = cells.next(&main_pass, spare)? else {
+                return Ok(None);
+            };
+            let cell = checked(cell)?;
+            if cell.column > begin {
+                return Ok(Some(cell));
+            }
+        }
+    };
     if current < 0 {
-        if let Some(cell) = cells.get(forward) {
+        if let Some(cell) = next_cell(&mut ahead, &mut spare)? {
             current = cell.column;
+            ahead.push_front(cell);
         }
     }
-    for cell in &cells[forward..] {
+    while let Some(cell) = next_cell(&mut ahead, &mut spare)? {
         if cell.column > cell.end {
             continue;
         }
@@ -1377,6 +1985,9 @@ fn scan(
                 operator,
                 out,
             )?;
+            if out.len() >= 1 << 20 {
+                flush(out)?;
+            }
             current = cell.column;
         }
         let call = &mut calls[cell.row];
@@ -1392,6 +2003,10 @@ fn scan(
                 deletions -= 1;
             }
         }
+        let fields = std::mem::take(&mut call.fields);
+        if !fields.is_empty() {
+            spare.push(fields);
+        }
         *call = Call::default();
         fill_row(config, call, cell);
         if call.deletion_or_mnv {
@@ -1406,7 +2021,8 @@ fn scan(
         &mut deletions,
         operator,
         out,
-    )
+    )?;
+    flush(out)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1474,21 +2090,6 @@ fn genotype_index(alleles: &[usize]) -> u128 {
         .sum()
 }
 
-/// Every genotype of `ploidy` over `alleles` alleles, in VCF order, as sorted allele lists.
-fn genotypes(alleles: usize, ploidy: usize) -> Vec<Vec<usize>> {
-    if ploidy == 0 {
-        return vec![Vec::new()];
-    }
-    let mut out = Vec::new();
-    for last in 0..alleles {
-        for mut prefix in genotypes(last + 1, ploidy - 1) {
-            prefix.push(last);
-            out.push(prefix);
-        }
-    }
-    out
-}
-
 /// `VariantFieldHandler::remap_vector_data`: an `A`, `R` or `G` vector in the merged allele
 /// order of `lut`, a merged allele the input lacks read from its `<NON_REF>` when `non_ref`.
 fn remap_vector(
@@ -1512,11 +2113,11 @@ fn remap_vector(
                 // The remap writes nothing: the resized copy of the input stays.
                 return resize(data, 1);
             }
-            genotypes(merged_alleles, ploidy)
-                .into_iter()
+            gatk_engine::genotype_index::canonical_genotypes(ploidy, merged_alleles)
+                .iter()
                 .map(|genotype| {
                     let mut input = Vec::with_capacity(ploidy);
-                    for allele in genotype {
+                    for &allele in genotype {
                         input.push(map(allele)?);
                     }
                     input.sort_unstable();
@@ -1669,6 +2270,11 @@ struct Operator<'a> {
     format_slots: Vec<usize>,
     dp_info_slot: Option<usize>,
     allele_slots: Vec<usize>,
+    /// Each call's allele table, kept from one record to the next for its capacity.
+    luts: Vec<Lut>,
+    /// The records [`Operator::takes_plain_reference_block`] took.
+    #[cfg(test)]
+    plain_taken: usize,
 }
 
 impl<'a> Operator<'a> {
@@ -1736,7 +2342,131 @@ impl<'a> Operator<'a> {
             format_slots,
             dp_info_slot,
             allele_slots,
+            luts: Vec::new(),
+            #[cfg(test)]
+            plain_taken: 0,
         }
+    }
+
+    /// Whether the record of `calls` from `begin` to `end`, a reference block alone whose merged
+    /// REF is `merged_ref`, is one whose line
+    /// [`is_plain_reference_block`](crate::reference_confidence_merger::is_plain_reference_block)
+    /// takes for `samples` samples, decided on the calls' fields before anything is assembled.
+    /// It takes only lines the grammar takes: one it leaves is written, and the grammar asked.
+    ///
+    /// Such a line is `CHROM POS . REF <NON_REF> . . END=n GT:GQ:MIN_DP:PL:DP` (INFO `.` when the
+    /// block is one base), every sample `0/0` or `0` with one GQ, MIN_DP and DP each and a PL per
+    /// genotype, every number of one to nine digits.
+    fn takes_plain_reference_block(
+        &self,
+        calls: &[Call],
+        begin: i64,
+        end: i64,
+        merged_ref: &str,
+        samples: usize,
+    ) -> bool {
+        let config = self.config;
+        let number = |value: i64| (0..=999_999_999).contains(&value);
+        let name = self.contig.name.as_bytes();
+        if !self.options.produce_gt
+            || samples == 0
+            || calls.len() != samples
+            || self.options.max_diploid_alt_alleles == 0
+            || calls.iter().any(|call| !call.valid)
+            || name.is_empty()
+            || name[0] == b'#'
+            || name.iter().any(|byte| *byte == b'\t' || *byte == b'\n')
+            || !number(begin - self.contig.offset + 1)
+            || (end > begin && !number(end - self.contig.offset + 1))
+            || merged_ref.len() != 1
+            || !b"ACGTN".contains(&merged_ref.as_bytes()[0])
+        {
+            return false;
+        }
+        let none = |slot: usize| calls.iter().all(|call| call.fields[slot].is_none());
+        // No ID, no INFO but END, no histogram.
+        if !config.id_slot.is_none_or(none)
+            || !self.info_slots.iter().all(|slot| none(*slot))
+            || !self
+                .histograms
+                .iter()
+                .all(|(bin, count, _)| none(*bin) || none(*count))
+        {
+            return false;
+        }
+        // The FORMAT columns written: GT first, then GQ, MIN_DP and PL in that order, and DP.
+        let mut inserted = Vec::with_capacity(3);
+        let (mut gt, mut gq, mut min_dp, mut pl, mut dp) = (None, None, None, None, None);
+        for slot in self.format_slots.iter().copied().chain(self.dp_info_slot) {
+            if none(slot) {
+                continue;
+            }
+            let field = config.field(slot);
+            match config.slots[slot].known {
+                Known::Gt if field.vcf_name == "GT" => gt = Some((slot, field.len() == Len::PP)),
+                Known::Gq | Known::MinDp | Known::Pl => {
+                    let known = config.slots[slot].known;
+                    inserted.push((known, field.vcf_name.as_str()));
+                    match known {
+                        Known::Gq => gq = Some(slot),
+                        Known::MinDp => min_dp = Some(slot),
+                        _ => pl = Some(slot),
+                    }
+                }
+                Known::DpFormat => dp = Some(slot),
+                // Summed into nothing a reference block writes, when integers: other values
+                // would be a column of their own.
+                Known::Dp
+                    if calls
+                        .iter()
+                        .all(|call| matches!(call.fields[slot], None | Some(Data::Int(_)))) => {}
+                _ => return false,
+            }
+        }
+        let (Some((gt, phased)), Some(gq), Some(min_dp), Some(pl), Some(dp)) =
+            (gt, gq, min_dp, pl, dp)
+        else {
+            return false;
+        };
+        if inserted
+            != [
+                (Known::Gq, "GQ"),
+                (Known::MinDp, "MIN_DP"),
+                (Known::Pl, "PL"),
+            ]
+        {
+            return false;
+        }
+        let one = |call: &Call, slot: usize| match &call.fields[slot] {
+            Some(Data::Int(values)) if values.len() == 1 && number(values[0] as i64) => {
+                Some(values[0])
+            }
+            _ => None,
+        };
+        calls.iter().all(|call| {
+            let ploidy = match &call.fields[gt] {
+                Some(Data::Int(values)) => match (values.as_slice(), phased) {
+                    ([0], _) => 1,
+                    ([0, 0], false) | ([0, 0, 0], true) => 2,
+                    _ => return false,
+                },
+                _ => return false,
+            };
+            let (Some(quality), Some(_), Some(_)) =
+                (one(call, gq), one(call, min_dp), one(call, dp))
+            else {
+                return false;
+            };
+            match &call.fields[pl] {
+                // A GQ and first PL of zero make the GT a no-call.
+                Some(Data::Int(values)) => {
+                    values.len() == ploidy + 1
+                        && values.iter().all(|value| number(*value as i64))
+                        && !(quality == 0 && values[0] == 0)
+                }
+                _ => false,
+            }
+        })
     }
 
     fn gt_phased(&self) -> bool {
@@ -1872,7 +2602,12 @@ impl<'a> Operator<'a> {
             }
         }
         let mut merged_alts: Vec<String> = Vec::new();
-        let mut luts = vec![Lut::default(); calls.len()];
+        let mut luts = std::mem::take(&mut self.luts);
+        luts.resize_with(calls.len(), Lut::default);
+        for lut in &mut luts {
+            lut.to_merged.clear();
+            lut.to_input.clear();
+        }
         let mut input_non_ref: Vec<Option<usize>> = vec![None; calls.len()];
         let mut non_ref_exists = false;
         for (index, call) in calls.iter().enumerate().filter(|(_, call)| call.valid) {
@@ -1908,26 +2643,42 @@ impl<'a> Operator<'a> {
         }
         let reference_block_only =
             merged_ref.len() == 1 && merged_alts.len() == 1 && merged_alts[0] == "<NON_REF>";
+        if let Some(samples) = self.options.drop_plain_reference_blocks {
+            if reference_block_only
+                && self.takes_plain_reference_block(calls, begin, end, &merged_ref, samples)
+            {
+                #[cfg(test)]
+                {
+                    self.plain_taken += 1;
+                }
+                self.luts = luts;
+                return Ok(());
+            }
+        }
         let remapping = !reference_block_only;
         let merged_alleles = merged_alts.len() + 1;
         let too_many_alts = merged_alts.len() > self.options.max_diploid_alt_alleles as usize;
 
         // GA4GHOperator::operate: GT and the allele-dependent fields in the merged order.
-        let mut remapped: Vec<Vec<Option<Data>>> =
-            calls.iter().map(|call| call.fields.clone()).collect();
+        let width = config.slots.len();
+        let mut remapped: Vec<Option<Option<Data>>> = if remapping {
+            vec![None; calls.len() * width]
+        } else {
+            Vec::new()
+        };
         let mut ploidy = vec![0usize; calls.len()];
         if remapping {
             if let Some(slot) = config.gt_slot {
                 let non_ref = non_ref_exists && config.field(slot).remap_missing_with_non_ref;
                 for (index, call) in calls.iter().enumerate().filter(|(_, call)| call.valid) {
                     if let Some(Data::Int(gt)) = &call.fields[slot] {
-                        remapped[index][slot] = Some(Data::Int(remap_gt(
+                        remapped[index * width + slot] = Some(Some(Data::Int(remap_gt(
                             gt,
                             &luts[index],
                             merged_alleles,
                             non_ref,
                             self.gt_phased(),
-                        )));
+                        ))));
                         ploidy[index] = config.field(slot).len().ploidy(gt.len());
                     }
                 }
@@ -1941,28 +2692,32 @@ impl<'a> Operator<'a> {
                     continue;
                 }
                 for (index, call) in calls.iter().enumerate().filter(|(_, call)| call.valid) {
-                    remapped[index][*slot] = self.remap_field(
+                    remapped[index * width + *slot] = Some(self.remap_field(
                         call.fields[*slot].as_ref(),
                         field,
                         &luts[index],
                         merged_alleles,
                         non_ref_exists,
                         ploidy[index],
-                    );
+                    ));
                 }
             }
         }
-        let source = |slot: usize| -> bool {
-            remapping
-                && (config.field(slot).len().allele_dependent() || Some(slot) == config.gt_slot)
+        // A field is overlaid only when remapping and allele dependent or GT.
+        let value = |index: usize, slot: usize| -> Option<&Data> {
+            match remapped.get(index * width + slot) {
+                Some(Some(data)) => data.as_ref(),
+                _ => calls[index].fields[slot].as_ref(),
+            }
         };
+        let mut rows: Vec<Option<&Data>> = Vec::with_capacity(calls.len());
 
         // The record.
         let line_start = out.len();
         out.push_str(&self.contig.name);
         out.push('\t');
         let position = begin - self.contig.offset + 1;
-        out.push_str(&position.to_string());
+        push_integer(position, out);
         out.push('\t');
         let mut ids = Vec::new();
         if let Some(slot) = config.id_slot {
@@ -1999,36 +2754,33 @@ impl<'a> Operator<'a> {
         out.push('\t');
         if merged_alts.is_empty() {
             out.push('.');
-        } else {
-            out.push_str(&merged_alts.join(","));
+        }
+        for (i, alt) in merged_alts.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(alt);
         }
         out.push_str("\t.\t.\t");
 
         // INFO.
-        let mut info: Vec<(String, InfoValue)> = Vec::new();
+        let mut info: Vec<(&str, InfoValue)> = Vec::new();
         if end > begin {
-            info.push((
-                "END".to_string(),
-                InfoValue::Ints(vec![end - self.contig.offset + 1]),
-            ));
+            info.push(("END", InfoValue::Ints(vec![end - self.contig.offset + 1])));
         }
         for slot in &self.info_slots {
             let field = config.field(*slot);
             if field.len() == Len::G && too_many_alts {
                 continue;
             }
-            let rows: Vec<Option<&Data>> = calls
-                .iter()
-                .enumerate()
-                .filter(|(_, call)| call.valid)
-                .map(|(index, call)| {
-                    if source(*slot) {
-                        remapped[index][*slot].as_ref()
-                    } else {
-                        call.fields[*slot].as_ref()
-                    }
-                })
-                .collect();
+            rows.clear();
+            rows.extend(
+                calls
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, call)| call.valid)
+                    .map(|(index, _)| value(index, *slot)),
+            );
             let value = match field.op {
                 Op::Sum | Op::Mean => sum_or_mean(&rows, field),
                 Op::Median => median(&rows),
@@ -2067,7 +2819,7 @@ impl<'a> Operator<'a> {
                 _ => None,
             };
             if let Some(value) = value {
-                info.push((field.vcf_name.clone(), value));
+                info.push((&field.vcf_name, value));
             }
         }
         for (bin_slot, count_slot, parent) in &self.histograms {
@@ -2147,49 +2899,38 @@ impl<'a> Operator<'a> {
                     if bin_float {
                         text.push_str(&format!("{:.3}", *bin as f32 as f64));
                     } else {
-                        text.push_str(&format!("{}", *bin as i64));
+                        push_integer(*bin as i64, &mut text);
                     }
                     text.push(parent_field.delimiter(1) as char);
                     text.push_str(&count.text());
                 }
             }
-            info.push((parent_field.vcf_name.clone(), InfoValue::Text(text)));
+            info.push((&parent_field.vcf_name, InfoValue::Text(text)));
         }
 
         // FORMAT.
-        let mut format: Vec<(String, FormatValue)> = Vec::new();
+        let mut format: Vec<(&str, FormatValue)> = Vec::new();
         let samples = calls.len();
         let mut gq_zero: Vec<usize> = Vec::new();
         let mut pl_zero: Vec<usize> = Vec::new();
         let mut min_dp: Option<Vec<i32>> = None;
         let mut dp_format: Option<Vec<i32>> = None;
         let mut dp_info: Option<Vec<i32>> = None;
-        let slots: Vec<usize> = self
-            .format_slots
-            .iter()
-            .copied()
-            .chain(self.dp_info_slot)
-            .collect();
-        for slot in slots {
+        for slot in self.format_slots.iter().copied().chain(self.dp_info_slot) {
             let field = config.field(slot);
             if field.len() == Len::G && too_many_alts {
                 continue;
             }
             let known = config.slots[slot].known;
-            let values: Vec<Option<&Data>> = calls
-                .iter()
-                .enumerate()
-                .map(|(index, call)| {
-                    if !call.valid {
-                        None
-                    } else if source(slot) {
-                        remapped[index][slot].as_ref()
-                    } else {
-                        call.fields[slot].as_ref()
-                    }
-                })
-                .collect();
-            let Some(column) = collect_and_extend(&values, known == Known::Gt) else {
+            rows.clear();
+            rows.extend(calls.iter().enumerate().map(|(index, call)| {
+                if call.valid {
+                    value(index, slot)
+                } else {
+                    None
+                }
+            }));
+            let Some(column) = collect_and_extend(&rows, known == Known::Gt) else {
                 continue;
             };
             let per_sample = column_length(&column) / samples.max(1);
@@ -2233,7 +2974,7 @@ impl<'a> Operator<'a> {
                 (_, column) => column,
             };
             if insert {
-                let key = field.vcf_name.clone();
+                let key = field.vcf_name.as_str();
                 if known == Known::Gt {
                     format.insert(0, (key, column));
                 } else {
@@ -2274,10 +3015,10 @@ impl<'a> Operator<'a> {
                 }
             }
             if any_format {
-                format.push(("DP".to_string(), FormatValue::Ints(format_values)));
+                format.push(("DP", FormatValue::Ints(format_values)));
             }
             if sum > 0 && !reference_block_only {
-                info.push(("DP".to_string(), InfoValue::Ints(vec![sum])));
+                info.push(("DP", InfoValue::Ints(vec![sum])));
             }
         }
 
@@ -2298,13 +3039,12 @@ impl<'a> Operator<'a> {
         }
         if !format.is_empty() {
             out.push('\t');
-            out.push_str(
-                &format
-                    .iter()
-                    .map(|(key, _)| key.as_str())
-                    .collect::<Vec<_>>()
-                    .join(":"),
-            );
+            for (index, (key, _)) in format.iter().enumerate() {
+                if index > 0 {
+                    out.push(':');
+                }
+                out.push_str(key);
+            }
             for sample in 0..samples {
                 out.push('\t');
                 for (index, (_, column)) in format.iter().enumerate() {
@@ -2329,8 +3069,19 @@ impl<'a> Operator<'a> {
                 out.push_str("\t.");
             }
         }
-        out.push('\n');
-        let _ = line_start;
+        if let Some(samples) = self.options.drop_plain_reference_blocks {
+            if crate::reference_confidence_merger::is_plain_reference_block(
+                &out[line_start..],
+                samples,
+            ) {
+                out.truncate(line_start);
+            } else {
+                out.push('\n');
+            }
+        } else {
+            out.push('\n');
+        }
+        self.luts = luts;
         Ok(())
     }
 
@@ -2725,9 +3476,14 @@ fn push_ints(values: &[i32], out: &mut String) {
         if *value == INT32_MISSING {
             out.push('.');
         } else {
-            out.push_str(&value.to_string());
+            push_integer(*value as i64, out);
         }
     }
+}
+
+/// `value` in decimal, as `to_string` writes it, with no allocation.
+fn push_integer(value: i64, out: &mut String) {
+    out.push_str(itoa::Buffer::new().format(value));
 }
 
 fn push_ints64(values: &[i64], out: &mut String) {
@@ -2741,7 +3497,7 @@ fn push_ints64(values: &[i64], out: &mut String) {
         if *value == INT64_MISSING {
             out.push('.');
         } else {
-            out.push_str(&value.to_string());
+            push_integer(*value, out);
         }
     }
 }
@@ -2796,7 +3552,7 @@ fn push_gt(values: &[i32], out: &mut String) {
         if value >> 1 == 0 {
             out.push('.');
         } else {
-            out.push_str(&((value >> 1) - 1).to_string());
+            push_integer(((value >> 1) - 1) as i64, out);
         }
         written += 1;
     }
@@ -3054,6 +3810,122 @@ fn unordered_order(codes: &[u64]) -> Result<Vec<usize>, Reason> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn an_integer_is_written_as_to_string_writes_it() {
+        for value in [
+            0,
+            7,
+            -7,
+            10,
+            1_234_567,
+            i64::from(i32::MIN),
+            i64::MIN,
+            i64::MAX,
+        ] {
+            let mut out = String::from("x");
+            push_integer(value, &mut out);
+            assert_eq!(out, format!("x{value}"));
+        }
+    }
+
+    /// Tiles read a few bytes at a time, so that every tile is cut by a read, come back as the
+    /// whole file inflated tile by tile would; the bytes past them are let go of and still
+    /// served in order; a tile cut short at the end of the file is refused.
+    #[test]
+    fn tiles_read_in_pieces_are_the_whole_files_tiles() {
+        use libz_sys::*;
+        let tiles: Vec<Vec<u8>> = (0..40u32)
+            .map(|tile| {
+                (0..(100_000 + tile * 37))
+                    .map(|i| (i * 7 + i / 13 + tile) as u8)
+                    .collect()
+            })
+            .collect();
+        let mut file = Vec::new();
+        let mut starts = Vec::new();
+        for tile in &tiles {
+            starts.push(file.len() as u64);
+            // SAFETY: a pure function of the length.
+            let mut size = unsafe { compressBound(tile.len() as uLong) };
+            let mut compressed = vec![0u8; size as usize];
+            // SAFETY: `compressed` holds `size` bytes and `tile` its length.
+            let status = unsafe {
+                compress2(
+                    compressed.as_mut_ptr(),
+                    &mut size,
+                    tile.as_ptr(),
+                    tile.len() as uLong,
+                    6,
+                )
+            };
+            assert_eq!(status, Z_OK);
+            file.extend_from_slice(&compressed[..size as usize]);
+        }
+        let dir = std::env::temp_dir().join(format!("gatk-tools-tiles-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.tdb");
+        std::fs::write(&path, &file).unwrap();
+        for chunk in [7, 4096, 1 << 20] {
+            let mut reader = TileFile::open(&path).unwrap();
+            reader.chunk = chunk;
+            let mut read = Vec::new();
+            while let Some(tile) = reader.next_tile().unwrap() {
+                read.push(tile);
+            }
+            assert_eq!(read, tiles, "chunk {chunk}");
+        }
+        let whole: Vec<u8> = tiles.concat();
+        let mut bytes = Bytes::open(&path).unwrap();
+        bytes.tiles.chunk = 1000;
+        let mut at = 0u64;
+        while at + 50 <= whole.len() as u64 {
+            let got = bytes
+                .range(at, at + 50)
+                .unwrap()
+                .expect("in range")
+                .to_vec();
+            assert_eq!(got, whole[at as usize..at as usize + 50]);
+            at += 41;
+        }
+        // The front was let go of once a megabyte had been read past.
+        assert!(bytes.range(0, 1).unwrap().is_none());
+        assert_eq!(bytes.total().unwrap(), whole.len() as u64);
+        // A read that jumps tiles ahead of the window, as one past skipped cells does.
+        let mut bytes = Bytes::open(&path).unwrap();
+        for at in [0u64, 10, 1_500_000, 1_500_001, 3_900_000] {
+            let got = bytes
+                .range(at, at + 50)
+                .unwrap()
+                .expect("in range")
+                .to_vec();
+            assert_eq!(got, whole[at as usize..at as usize + 50], "at {at}");
+        }
+        assert!(bytes.range(5_000_000, 5_000_001).unwrap().is_none());
+        // Seeking to a tile, as a query from mid-contig does, after a read from the front.
+        let base: u64 = tiles[..17].iter().map(|tile| tile.len() as u64).sum();
+        bytes.seek(starts[17], base).unwrap();
+        let got = bytes
+            .range(base + 3, base + 200_000)
+            .unwrap()
+            .expect("in range");
+        assert_eq!(got, &whole[base as usize + 3..base as usize + 200_000]);
+        std::fs::write(&path, &file[..file.len() - 3]).unwrap();
+        let mut reader = TileFile::open(&path).unwrap();
+        reader.chunk = 333;
+        let refused = loop {
+            match reader.next_tile() {
+                Ok(Some(_)) => {}
+                Ok(None) => break None,
+                Err(reason) => break Some(reason),
+            }
+        };
+        assert_eq!(
+            refused.as_deref(),
+            Some("an array tile is not a zlib stream.")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn kputd_text(d: f64) -> String {
         let mut out = String::new();
         kputd(d, &mut out);
@@ -3091,12 +3963,236 @@ mod tests {
         assert!(unordered_order(&(0..200).collect::<Vec<u64>>()).is_err());
     }
 
+    /// The engine's canonical order, which the remap walks, is VCF order.
     #[test]
     fn genotypes_are_in_vcf_order() {
-        let order = genotypes(3, 2);
-        for (index, genotype) in order.iter().enumerate() {
-            assert_eq!(genotype_index(genotype), index as u128);
+        for (ploidy, alleles) in [(1, 3), (2, 3), (2, 5), (3, 4)] {
+            let order = gatk_engine::genotype_index::canonical_genotypes(ploidy, alleles);
+            for (index, genotype) in order.iter().enumerate() {
+                assert_eq!(genotype_index(genotype), index as u128);
+            }
         }
-        assert_eq!(order[3], vec![0, 2]);
+        assert_eq!(
+            gatk_engine::genotype_index::canonical_genotypes(2, 3)[3],
+            vec![0, 2]
+        );
+    }
+
+    /// The vid map GenomicsDBImport writes for a HaplotypeCaller GVCF with the AS annotations.
+    const VID_FIELDS: &str = r#"{"fields": [{"name": "ID", "type": ["char"], "length": [{"variable_length_descriptor": "var"}]}, {"name": "LowQual", "type": ["Integer"], "vcf_field_class": ["FILTER"], "length": [{"variable_length_descriptor": "1"}]}, {"name": "AD", "type": ["Integer"], "vcf_field_class": ["FORMAT"], "length": [{"variable_length_descriptor": "R"}]}, {"name": "DP", "type": ["Integer"], "vcf_field_class": ["FORMAT", "INFO"], "length": [{"variable_length_descriptor": "1"}]}, {"name": "GQ", "type": ["Integer"], "vcf_field_class": ["FORMAT"], "length": [{"variable_length_descriptor": "1"}]}, {"name": "GT", "type": ["int"], "vcf_field_class": ["FORMAT"], "length": [{"variable_length_descriptor": "PP"}]}, {"name": "MIN_DP", "type": ["Integer"], "vcf_field_class": ["FORMAT"], "length": [{"variable_length_descriptor": "1"}]}, {"name": "PGT", "type": ["String"], "vcf_field_class": ["FORMAT"], "length": [{"variable_length_descriptor": "var"}]}, {"name": "PID", "type": ["String"], "vcf_field_class": ["FORMAT"], "length": [{"variable_length_descriptor": "var"}]}, {"name": "PL", "type": ["Integer"], "vcf_field_class": ["FORMAT"], "length": [{"variable_length_descriptor": "G"}]}, {"name": "PS", "type": ["Integer"], "vcf_field_class": ["FORMAT"], "length": [{"variable_length_descriptor": "1"}]}, {"name": "SB", "type": ["Integer"], "vcf_field_class": ["FORMAT"], "length": [{"variable_length_descriptor": "4"}]}, {"name": "AS_InbreedingCoeff", "type": ["Float"], "vcf_field_class": ["INFO"], "length": [{"variable_length_descriptor": "A"}]}, {"name": "AS_QD", "type": ["Float"], "vcf_field_class": ["INFO"], "length": [{"variable_length_descriptor": "A"}]}, {"name": "AS_RAW_BaseQRankSum", "type": ["float", "int"], "vcf_field_class": ["INFO"], "length": [{"variable_length_descriptor": "R"}, {"variable_length_descriptor": "var"}], "vcf_delimiter": ["|", ","], "VCF_field_combine_operation": "histogram_sum"}, {"name": "AS_RAW_MQ", "type": ["float"], "vcf_field_class": ["INFO"], "length": [{"variable_length_descriptor": "R"}, {"variable_length_descriptor": "var"}], "vcf_delimiter": ["|", ","], "VCF_field_combine_operation": "element_wise_sum", "disable_remap_missing_with_non_ref": true}, {"name": "AS_RAW_MQRankSum", "type": ["float", "int"], "vcf_field_class": ["INFO"], "length": [{"variable_length_descriptor": "R"}, {"variable_length_descriptor": "var"}], "vcf_delimiter": ["|", ","], "VCF_field_combine_operation": "histogram_sum"}, {"name": "AS_RAW_ReadPosRankSum", "type": ["float", "int"], "vcf_field_class": ["INFO"], "length": [{"variable_length_descriptor": "R"}, {"variable_length_descriptor": "var"}], "vcf_delimiter": ["|", ","], "VCF_field_combine_operation": "histogram_sum"}, {"name": "AS_SB_TABLE", "type": ["int"], "vcf_field_class": ["INFO"], "length": [{"variable_length_descriptor": "R"}, {"variable_length_descriptor": "var"}], "vcf_delimiter": ["|", ","], "VCF_field_combine_operation": "element_wise_sum", "disable_remap_missing_with_non_ref": true}, {"name": "BaseQRankSum", "type": ["Float"], "vcf_field_class": ["INFO"], "length": [{"variable_length_descriptor": "1"}]}, {"name": "END", "type": ["Integer"], "vcf_field_class": ["INFO"], "length": [{"variable_length_descriptor": "1"}]}, {"name": "ExcessHet", "type": ["Float"], "vcf_field_class": ["INFO"], "length": [{"variable_length_descriptor": "1"}]}, {"name": "InbreedingCoeff", "type": ["Float"], "vcf_field_class": ["INFO"], "length": [{"variable_length_descriptor": "1"}]}, {"name": "MLEAC", "type": ["Integer"], "vcf_field_class": ["INFO"], "length": [{"variable_length_descriptor": "A"}]}, {"name": "MLEAF", "type": ["Float"], "vcf_field_class": ["INFO"], "length": [{"variable_length_descriptor": "A"}]}, {"name": "MQRankSum", "type": ["Float"], "vcf_field_class": ["INFO"], "length": [{"variable_length_descriptor": "1"}]}, {"name": "RAW_MQandDP", "type": ["Integer"], "vcf_field_class": ["INFO"], "length": [{"variable_length_descriptor": "2"}], "VCF_field_combine_operation": "element_wise_sum"}, {"name": "ReadPosRankSum", "type": ["Float"], "vcf_field_class": ["INFO"], "length": [{"variable_length_descriptor": "1"}]}]}"#;
+
+    /// The array schema GenomicsDBImport writes with that vid map: (name, TileDB type, values).
+    const SCHEMA: &[(&str, u8, i32)] = &[
+        ("END", 1, 1),
+        ("REF", 4, i32::MAX),
+        ("ALT", 4, i32::MAX),
+        ("ID", 4, i32::MAX),
+        ("QUAL", 2, 1),
+        ("FILTER", 0, i32::MAX),
+        ("DP", 0, 1),
+        ("AS_InbreedingCoeff", 2, i32::MAX),
+        ("AS_QD", 2, i32::MAX),
+        ("AS_RAW_BaseQRankSum_tuple_element_0", 4, i32::MAX),
+        ("AS_RAW_BaseQRankSum_tuple_element_1", 4, i32::MAX),
+        ("AS_RAW_MQ", 4, i32::MAX),
+        ("AS_RAW_MQRankSum_tuple_element_0", 4, i32::MAX),
+        ("AS_RAW_MQRankSum_tuple_element_1", 4, i32::MAX),
+        ("AS_RAW_ReadPosRankSum_tuple_element_0", 4, i32::MAX),
+        ("AS_RAW_ReadPosRankSum_tuple_element_1", 4, i32::MAX),
+        ("AS_SB_TABLE", 4, i32::MAX),
+        ("BaseQRankSum", 2, 1),
+        ("ExcessHet", 2, 1),
+        ("InbreedingCoeff", 2, 1),
+        ("MLEAC", 0, i32::MAX),
+        ("MLEAF", 2, i32::MAX),
+        ("MQRankSum", 2, 1),
+        ("RAW_MQandDP", 0, 2),
+        ("ReadPosRankSum", 2, 1),
+        ("AD", 0, i32::MAX),
+        ("DP_FORMAT", 0, 1),
+        ("GQ", 0, 1),
+        ("GT", 0, i32::MAX),
+        ("MIN_DP", 0, 1),
+        ("PGT", 4, i32::MAX),
+        ("PID", 4, i32::MAX),
+        ("PL", 0, i32::MAX),
+        ("PS", 0, 1),
+        ("SB", 0, 4),
+    ];
+
+    struct Base;
+    impl ReferenceBase for Base {
+        fn base(&mut self, _: &str, _: i64) -> u8 {
+            b'a'
+        }
+    }
+
+    /// Every record the plain reference block check takes is one whose written line the grammar
+    /// takes: a plain record, and each one- or two-field change to it, over every field the
+    /// check reads.
+    #[test]
+    fn a_record_taken_as_plain_is_written_as_a_plain_line() {
+        use crate::reference_confidence_merger::is_plain_reference_block;
+        let json: Json = serde_json::from_str(VID_FIELDS).expect("the vid map");
+        let workspace = Workspace {
+            fields: vid_fields(&json).expect("the fields"),
+            contigs: Vec::new(),
+            samples: vec!["a".into(), "b".into()],
+            header_lines: Vec::new(),
+            arrays: Vec::new(),
+        };
+        let schema: Vec<SchemaAttribute> = SCHEMA
+            .iter()
+            .map(|(name, cell_type, values)| SchemaAttribute {
+                name: name.to_string(),
+                cell_type: *cell_type,
+                values: *values,
+            })
+            .collect();
+        let config = QueryConfig::new(&workspace, &schema).expect("the config");
+        let slot = |name: &str| {
+            (0..config.slots.len())
+                .find(|slot| config.field(*slot).name == name)
+                .expect(name)
+        };
+        let ints = |values: &[i32]| Some(Data::Int(values.to_vec()));
+        let mut plain = Call {
+            valid: true,
+            begin: 100,
+            end: 200,
+            deletion_or_mnv: false,
+            reference_block: true,
+            fields: vec![None; config.slots.len()],
+        };
+        plain.fields[slot("REF")] = Some(Data::Str(b"A".to_vec()));
+        plain.fields[slot("ALT")] = Some(Data::Alt(vec!["<NON_REF>".into()]));
+        plain.fields[slot("GT")] = ints(&[0, 0, 0]);
+        plain.fields[slot("GQ")] = ints(&[30]);
+        plain.fields[slot("MIN_DP")] = ints(&[10]);
+        plain.fields[slot("PL")] = ints(&[0, 30, 300]);
+        plain.fields[slot("DP_FORMAT")] = ints(&[12]);
+        let values: Vec<Option<Data>> = vec![
+            None,
+            ints(&[0]),
+            ints(&[1]),
+            ints(&[-1]),
+            ints(&[999_999_999]),
+            ints(&[1_000_000_000]),
+            ints(&[INT32_MISSING]),
+            ints(&[INT32_VECTOR_END]),
+            ints(&[NULL_INT32]),
+            ints(&[0, 0]),
+            ints(&[0, 1]),
+            ints(&[0, 0, 0]),
+            ints(&[0, 1, 0]),
+            ints(&[1, 0, 0]),
+            ints(&[0, 0, 1]),
+            ints(&[0, 0, 0, 0, 0]),
+            ints(&[0, 30]),
+            ints(&[5, 30]),
+            ints(&[0, 30, 300, 3]),
+            ints(&[0, INT32_VECTOR_END, 300]),
+            Some(Data::Float(vec![0])),
+            Some(Data::Str(b"A".to_vec())),
+            Some(Data::Str(b"a".to_vec())),
+            Some(Data::Str(b"N".to_vec())),
+            Some(Data::Str(b"AC".to_vec())),
+            Some(Data::Str(b";".to_vec())),
+            Some(Data::Str(b"rs1".to_vec())),
+            Some(Data::Alt(vec!["<NON_REF>".into()])),
+            Some(Data::Alt(vec!["C".into(), "<NON_REF>".into()])),
+            Some(Data::Multi(vec![vec![0, 0, 0, 0]])),
+        ];
+        // Each case: the calls and the record's span.
+        let mut cases: Vec<(Vec<Call>, i64, i64)> =
+            vec![(vec![plain.clone(), plain.clone()], 100, 200)];
+        for at in 0..2 {
+            for field in 0..config.slots.len() {
+                for value in &values {
+                    let mut calls = vec![plain.clone(), plain.clone()];
+                    calls[at].fields[field] = value.clone();
+                    cases.push((calls, 100, 200));
+                }
+            }
+            let mut calls = vec![plain.clone(), plain.clone()];
+            calls[at].valid = false;
+            cases.push((calls, 100, 200));
+        }
+        // Two fields at once: the haploid shapes, and a no-call by GQ and PL.
+        let pairs: Vec<[(&str, Option<Data>); 2]> = vec![
+            [("GT", ints(&[0])), ("PL", ints(&[0, 30]))],
+            [("GT", ints(&[0])), ("PL", ints(&[0, 30, 300]))],
+            [("GT", ints(&[0, 0])), ("PL", ints(&[0, 30, 300]))],
+            [("GQ", ints(&[0])), ("PL", ints(&[0, 30, 300]))],
+            [("GQ", ints(&[0])), ("PL", ints(&[5, 0, 300]))],
+            [("GT", ints(&[0])), ("GQ", ints(&[0]))],
+        ];
+        for pair in &pairs {
+            for at in 0..2 {
+                let mut calls = vec![plain.clone(), plain.clone()];
+                for (name, value) in pair {
+                    calls[at].fields[slot(name)] = value.clone();
+                }
+                cases.push((calls, 100, 200));
+            }
+        }
+        for (begin, end) in [
+            (100, 100),
+            (0, 0),
+            (998_999_999, 999_999_998),
+            (5, 999_999_999),
+        ] {
+            cases.push((vec![plain.clone(), plain.clone()], begin, end));
+        }
+        let mut taken = 0;
+        let mut checked = 0;
+        for name in ["chr1", "", "#1", "c\thr"] {
+            let contig = WorkspaceContig {
+                name: name.into(),
+                length: 2_000_000_000,
+                offset: 1,
+            };
+            for (calls, begin, end) in &cases {
+                let options = |drop| ExportOptions {
+                    produce_gt: true,
+                    max_diploid_alt_alleles: 50,
+                    max_genotype_count: 1024,
+                    drop_plain_reference_blocks: drop,
+                };
+                let (mut written, mut dropping) = (Base, Base);
+                let mut writer =
+                    Operator::new(&workspace, &config, &options(None), &contig, &mut written);
+                let mut line = String::new();
+                writer
+                    .operate(&mut calls.clone(), *begin, *end, &mut line)
+                    .expect("written");
+                let mut dropper = Operator::new(
+                    &workspace,
+                    &config,
+                    &options(Some(2)),
+                    &contig,
+                    &mut dropping,
+                );
+                let mut out = String::new();
+                dropper
+                    .operate(&mut calls.clone(), *begin, *end, &mut out)
+                    .expect("dropped");
+                checked += 1;
+                if dropper.plain_taken == 1 {
+                    taken += 1;
+                    assert!(out.is_empty());
+                    let changed: Vec<String> = (0..config.slots.len())
+                        .filter(|f| calls.iter().any(|call| call.fields[*f] != plain.fields[*f]))
+                        .map(|f| format!("{} {:?}", config.field(f).name, config.slots[f].known))
+                        .collect();
+                    assert!(
+                        is_plain_reference_block(line.trim_end_matches('\n'), 2),
+                        "{line} after {changed:?}"
+                    );
+                }
+            }
+        }
+        // The plain record and its harmless changes are taken; most changes are not.
+        assert!(taken > 50 && taken < checked / 2, "{taken} of {checked}");
     }
 }
