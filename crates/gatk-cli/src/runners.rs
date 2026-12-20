@@ -1644,6 +1644,7 @@ fn variant_walker_startup_over(
     parser: &Parser,
     input: String,
 ) -> Result<VariantWalkerStart, Thrown> {
+    driving_variant_index_refusal(&input)?;
     let (codec, text) = open_feature_input(&input)?;
     let header = vcf_dictionary(&text);
     variant_walker_validation(parser, input, text, codec, header)
@@ -1690,6 +1691,74 @@ fn open_feature_input(input: &str) -> Result<(gatk_tools::feature_codec::Codec, 
     Ok((codec, text))
 }
 
+/// `FeatureDataSource`'s refusal of a block-compressed feature file with no index (gatk#4224).
+///
+/// `display` is the input's `FeatureInput.toString()`: `tag:/absolute/path`, or the bare absolute
+/// path when it has no tag. The extension decides, not the bytes; the index is htsjdk's: a tabix
+/// `.tbi`, else a Tribble `.idx` or `.idx.gz`. A file that is not there, or that no codec claims,
+/// is refused before this when the reader is built, so it is left to that refusal.
+pub(crate) fn feature_index_refusal(display: &str, path: &str) -> Result<(), Thrown> {
+    let blocked = gatk_tools::sv_feature_codecs::has_block_compressed_extension(path)
+        && std::path::Path::new(path).is_file()
+        && gatk_tools::feature_codec::codec_for(path).is_some()
+        && ![".tbi", ".idx", ".idx.gz"]
+            .iter()
+            .any(|index| std::path::Path::new(&format!("{path}{index}")).exists());
+    if blocked {
+        return Err(Thrown::user(format!(
+            "An index is required but was not found for file {display}. Support for unindexed \
+             block-compressed files has been temporarily disabled. Try running IndexFeatureFile \
+             on the input."
+        )));
+    }
+    Ok(())
+}
+
+/// [`feature_index_refusal`] for a `VariantWalker`'s or `VariantLocusWalker`'s `--variant`, which
+/// `initializeDrivingVariants` always names `drivingVariantFile`, whatever tag the user gave.
+fn driving_variant_index_refusal(input: &str) -> Result<(), Thrown> {
+    feature_index_refusal(
+        &format!("drivingVariantFile:{}", absolute_path(input)),
+        input,
+    )
+}
+
+/// `FeatureManager`'s constructor: every `FeatureInput` argument is opened as a `FeatureDataSource`
+/// at startup, used or not, so each one with a block-compressed name and no index is refused, in
+/// declaration order. Driving variants are no `FeatureInput` argument (a `GATKPath`); their own
+/// openers ask [`feature_index_refusal`].
+pub(crate) fn feature_manager_refusal(parser: &Parser) -> Option<Thrown> {
+    parser
+        .definitions()
+        .iter()
+        .filter(|definition| {
+            matches!(
+                definition.class,
+                gatk_barclay::ValueClass::Constructed {
+                    simple_name: "FeatureInput",
+                    ..
+                }
+            )
+        })
+        .flat_map(|definition| match &definition.value {
+            Value::List(values) => values.clone(),
+            other => vec![other.clone()],
+        })
+        .find_map(|value| {
+            let (raw, tag) = match value {
+                Value::Tagged { value, tag, .. } => (value, tag),
+                Value::Str(text) => (text, None),
+                _ => return None,
+            };
+            let absolute = absolute_path(&raw);
+            let display = match tag {
+                Some(tag) => format!("{tag}:{absolute}"),
+                None => absolute,
+            };
+            feature_index_refusal(&display, &raw).err()
+        })
+}
+
 /// [`variant_walker_startup`] that reads the driving file's header and leaves its records in the
 /// file, for a tool that reads them one at a time. A GenomicsDB workspace has no file to leave
 /// them in, so its records come back as the text they always were.
@@ -1718,6 +1787,7 @@ fn variant_walker_startup_streamed(
         return Ok((variant_walker_startup_over(parser, input)?, None));
     }
     crate::bcf::note_vcf(&input);
+    driving_variant_index_refusal(&input)?;
     let (codec, mut reader) = open_feature_stream(&input)?;
     let (header, lines) = reader
         .read_header()
@@ -15367,20 +15437,13 @@ fn read_known_sites(
     use std::io::BufRead;
     let cannot_read = || Thrown::user(gatk_tools::read_walker_refusal::cannot_read(path, false));
     let refused = |error: &htsjdk_vcf::reader::ReadError| Thrown::user(format!("{error:?}"));
+    // The Spark tools' `JoinReadsWithVariants` opens each one untagged; `BaseRecalibrator`'s are
+    // `FeatureInput`s, already refused by the dispatcher with their tags.
+    feature_index_refusal(&absolute_path(path), path)?;
     let mut file = std::io::BufReader::new(std::fs::File::open(path).map_err(|_| cannot_read())?);
     let mut input: Box<dyn BufRead> = if gatk_tools::read_walker_refusal::is_block_compressed(
         file.fill_buf().map_err(|_| cannot_read())?,
     ) {
-        // GATK refuses a block-compressed feature file with no index; the wording is the
-        // reference's.
-        if !std::path::Path::new(&format!("{path}.tbi")).exists() {
-            return Err(Thrown::user(format!(
-                "An index is required but was not found for file {}. Support for \
-                     unindexed block-compressed files has been temporarily disabled. Try running \
-                     IndexFeatureFile on the input.",
-                java_absolute_path(path)
-            )));
-        }
         Box::new(std::io::BufReader::new(flate2::read::MultiGzDecoder::new(
             file,
         )))
