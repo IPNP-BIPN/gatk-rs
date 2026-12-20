@@ -431,6 +431,17 @@ pub fn default_filters(tool: &str) -> Option<&'static [&'static str]> {
         "DiscoverVariantsFromContigAlignmentsSAMSpark"
         | "SvDiscoverFromLocalAssemblyContigAlignmentsSpark"
         | "CpxVariantReInterpreterSpark" => Some(&["MappedReadFilter"]),
+        // `LocusWalker`'s wellformed and mapped, then `DEFAULT_ADDITIONAL_READ_FILTERS`, which
+        // starts with mapped again: `getDefaultReadFilters()` as the golden dumps it. Without it
+        // a chr20 run counted the duplicates and the reads under mapping quality thirty.
+        "CollectAllelicCounts" => Some(&[
+            "WellformedReadFilter",
+            "MappedReadFilter",
+            "MappedReadFilter",
+            "NonZeroReferenceLengthAlignmentReadFilter",
+            "NotDuplicateReadFilter",
+            "MappingQualityReadFilter",
+        ]),
         // `PileupSpark.getDefaultReadFilters`: Pileup's five, with the wellformed filter LAST.
         // `GATKSparkTool`'s, then `CollectAllelicCounts.DEFAULT_ADDITIONAL_READ_FILTERS`.
         "CollectAllelicCountsSpark" => Some(&[

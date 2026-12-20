@@ -333,8 +333,8 @@ fn replay(text: &str, root: &std::path::Path) {
 /// With python on the path the reference would run a script the port does not carry, and the
 /// message says so and is the port's own; a user's `--python-script` the port runs the way
 /// `PythonScriptExecutor` does. With R on the path the port runs its rewrite the way
-/// `RScriptExecutor` runs a script. A status other than nought is the executor's exception. The
-/// refusals ahead of them stay the reference's.
+/// `RScriptExecutor` runs a script. A status other than nought is the executor's exception, but
+/// for 64, the bootstrap's missing package. The refusals ahead of them stay the reference's.
 fn with_interpreters(root: &std::path::Path) {
     use std::os::unix::fs::PermissionsExt;
 
@@ -415,6 +415,37 @@ fn with_interpreters(root: &std::path::Path) {
             format!("--output_dir={cwd}/interpreter-dump/out/with-r/"),
             "--output_prefix=sample".to_string(),
         ]
+    );
+
+    // A missing package is the bootstrap's status 64 and its message, which for a plot that is the
+    // tool's whole output is the run's refusal, with what to install after it.
+    std::fs::write(
+        &rscript,
+        "#!/bin/sh\necho 'The R package cowplot is not installed.' >&2\nexit 64\n",
+    )
+    .expect("an Rscript");
+    let ran = gatk_cli::run(&to(&[
+        "PlotDenoisedCopyRatios",
+        "--standardized-copy-ratios",
+        "interpreter-dump/standardized.tsv",
+        "--denoised-copy-ratios",
+        "interpreter-dump/denoised.tsv",
+        "--sequence-dictionary",
+        "interpreter-dump/ref.dict",
+        "--output-prefix",
+        "sample",
+        "--output",
+        "interpreter-dump/out/with-r-no-package",
+    ]));
+    assert_eq!(ran.status, 2, "{}", ran.stderr);
+    assert!(
+        ran.stderr
+            .contains("The R package cowplot is not installed.\nR is optional:")
+            && ran
+                .stderr
+                .contains("install.packages(c(\"ggplot2\", \"cowplot\"))"),
+        "{}",
+        ran.stderr
     );
 
     let ran = gatk_cli::run(&to(&[
