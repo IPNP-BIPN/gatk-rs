@@ -94,8 +94,8 @@ pub enum IntervalArgumentError {
     MalformedGenomeLoc(String),
     /// The argument ends in `.list` or `.intervals` and there is no such file.
     IntervalFileMissing(String),
-    /// `UserException.MalformedFile`: the interval file held no intervals.
-    IntervalFileEmpty,
+    /// `UserException.MalformedFile`: the interval file, named as given, held no intervals.
+    IntervalFileEmpty(String),
     /// The file exists and is neither a Feature file nor an interval file by extension.
     FileIsNeitherFeaturesNorIntervals(String),
     /// The removed `-L "a;b"` syntax, which is refused rather than split.
@@ -112,6 +112,8 @@ pub enum IntervalArgumentError {
     /// own exception, so a malformed VCF **header** and a malformed VCF **record** in the same
     /// file surface as two different classes.
     FeatureSourceFailed(String),
+    /// `UserException.MissingIndex`: a block compressed Feature file with no index, whole message.
+    MissingIndex(String),
 }
 
 impl From<ParseError> for IntervalArgumentError {
@@ -121,8 +123,31 @@ impl From<ParseError> for IntervalArgumentError {
 }
 
 /// The string `GenomeLocParser.isUnmappedGenomeLocString` accepts, case-insensitively after a trim.
-fn is_unmapped_string(text: &str) -> bool {
+pub(crate) fn is_unmapped_string(text: &str) -> bool {
     text.trim().eq_ignore_ascii_case("unmapped")
+}
+
+/// `GenomeLoc.UNMAPPED`, as `parseGenomeLoc` returns it for the string `unmapped`, in the form a
+/// list of intervals can carry: no contig and positions zero to zero, which is what the Java
+/// constant holds too.
+///
+/// It stays in the list rather than becoming a flag at once because upstream it does: it is an
+/// interval line like any other in a `.intervals` file, goes through the set rule and the merge,
+/// and is only taken out of the final set by `parseIntervals`. Every caller that sees one of
+/// these lists either takes it out ([`load_intervals_with_features`],
+/// [`crate::interval_arguments::traversal_parameters`]) or carries it to that point.
+pub fn unmapped_loc() -> SimpleInterval {
+    SimpleInterval {
+        contig: String::new(),
+        start: 0,
+        end: 0,
+    }
+}
+
+/// Whether an interval is [`unmapped_loc`]. No dictionary names a contig with no name, so the
+/// empty contig cannot be a real one.
+pub fn is_unmapped_loc(interval: &SimpleInterval) -> bool {
+    interval.contig.is_empty()
 }
 
 fn contig_index(header: &SamHeader, contig: &str) -> Option<usize> {
@@ -271,6 +296,7 @@ pub fn has_gatk_interval_file_extension(query: &str) -> bool {
 /// A file with no intervals in it is a `MalformedFile`, not an empty list, which is a different
 /// outcome from `-L` with no argument at all.
 pub fn gatk_interval_file_to_list(
+    path: &str,
     text: &str,
     header: &SamHeader,
 ) -> Result<Vec<SimpleInterval>, IntervalArgumentError> {
@@ -278,6 +304,10 @@ pub fn gatk_interval_file_to_list(
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
+            continue;
+        }
+        if is_unmapped_string(trimmed) {
+            intervals.push(unmapped_loc());
             continue;
         }
         let parsed = interval::parse_interval(trimmed, header)?;
@@ -288,7 +318,7 @@ pub fn gatk_interval_file_to_list(
         intervals.push(parsed);
     }
     if intervals.is_empty() {
-        return Err(IntervalArgumentError::IntervalFileEmpty);
+        return Err(IntervalArgumentError::IntervalFileEmpty(path.to_string()));
     }
     Ok(intervals)
 }
@@ -357,12 +387,15 @@ pub fn parse_interval_arguments(
         }
         let text = std::fs::read_to_string(path)
             .map_err(|_| IntervalArgumentError::IntervalFileMissing(query.to_string()))?;
-        return gatk_interval_file_to_list(&text, header);
+        return gatk_interval_file_to_list(query, &text, header);
     }
     if path.exists() {
         return Err(IntervalArgumentError::FileIsNeitherFeaturesNorIntervals(
             query.to_string(),
         ));
+    }
+    if is_unmapped_string(query) {
+        return Ok(vec![unmapped_loc()]);
     }
     let parsed = interval::parse_interval(query, header)?;
     validate_on_reference(&parsed, header)?;
@@ -416,6 +449,10 @@ pub fn load_intervals_with_features(
             continue;
         }
         let mut parsed = parse_interval_arguments(query, header, features)?;
+        // An interval file can name `unmapped` on a line of its own.
+        let before = parsed.len();
+        parsed.retain(|interval| !is_unmapped_loc(interval));
+        unmapped |= parsed.len() < before;
         if padding > 0 {
             parsed = with_flanks(parsed, padding, header);
         }
