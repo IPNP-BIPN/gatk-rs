@@ -368,22 +368,8 @@ impl TabixStream {
         if let Some(refusal) = self.ordering.or(self.creating) {
             return Err(refusal);
         }
-        let index = self
-            .creator
-            .finish(end)
-            .map_err(|error| Refusal::CouldNotIndexFile {
-                path: self.path.clone(),
-                detail: format!("{}: {}", error.java_class(), error.message()),
-            })?;
-        // `TabixIndex.write` composes the body and hands it to a `BlockCompressedOutputStream`;
-        // the framing is done here rather than through `write_with` because the level is the
-        // RUN's and not htsjdk's, and htsjdk's own writer answers for htsjdk's default.
-        let mut writer = gatk_engine::bgzf::writer(Vec::new(), level);
-        std::io::Write::write_all(&mut writer, &index.write_body())
-            .expect("a vector never fails to be written to");
-        Ok(writer
-            .finish()
-            .expect("a vector never fails to be written to"))
+        let source = Source::new(&self.path);
+        write_tabix(self.creator, end, &source, level)
     }
 }
 
@@ -485,14 +471,16 @@ pub fn write_tabix(
             path: source.path.clone(),
             detail: format!("{}: {}", error.java_class(), error.message()),
         })?;
-    // `TabixIndex.write` composes the body and hands it to a `BlockCompressedOutputStream`; the
-    // framing is done here rather than through `write_with` because the level is the RUN's and not
-    // htsjdk's, and htsjdk's own writer answers for htsjdk's default.
-    let mut writer = gatk_engine::bgzf::writer(Vec::new(), level);
+    // `TabixIndex.write` composes the body and hands it to a `BlockCompressedOutputStream`, at the
+    // RUN's level and through the deflater GATK installs, GKL: the bytes are compared whole
+    // wherever the indexed file is not beside the index.
+    // shortcut: `--use-jdk-deflater` still gets GKL here; pass the deflater when a row needs it.
+    let mut writer =
+        htsjdk_bgzf::BgzfWriter::with_deflater(Vec::new(), level, htsjdk_bgzf::Deflater::Gkl);
     std::io::Write::write_all(&mut writer, &index.write_body())
         .expect("a vector never fails to be written to");
     Ok(writer
-        .finish()
+        .into_inner()
         .expect("a vector never fails to be written to"))
 }
 

@@ -115,6 +115,34 @@ pub fn index_feature_file(parser: &Parser) -> Outcome {
             }
         }
     }
+    // `UserException.CouldNotIndexFile`, which `createAppropriateIndexInMemory` wraps every
+    // `TribbleException` of the index's creation in, naming the class canonically.
+    let could_not_index = |class: &str, message: &str| {
+        Thrown::user(format!(
+            "Error while trying to create index for {input}. Error was: {class}: {message}"
+        ))
+    };
+    // The codec is found through a plain GZIP stream, but the tabix index reads the file as BGZF.
+    // shortcut: only a plain-gzip VCF is recognised here, other plain-gzip formats are still
+    // "no suitable codecs"; upgrade when a replay meets one.
+    if input.ends_with(".gz") && gatk_engine::bgzf::decompress_all(&bytes).is_err() {
+        let mut text = String::new();
+        let plain_vcf = std::io::Read::read_to_string(
+            &mut flate2::read::MultiGzDecoder::new(bytes.as_slice()),
+            &mut text,
+        )
+        .is_ok()
+            && text.starts_with("##fileformat=VCF");
+        if plain_vcf {
+            index_feature_file::check_output(&input, &name, &input).map_err(refused)?;
+            return Err(could_not_index(
+                "htsjdk.tribble.TribbleException.MalformedFeatureFile",
+                &format!(
+                    "Input file is not in valid block compressed format., for input source: {input}"
+                ),
+            ));
+        }
+    }
     // A BCF's records are read by its own codec below, and its bytes are no text.
     let text = if crate::bcf::is_bcf(&input) {
         String::new()
@@ -129,7 +157,20 @@ pub fn index_feature_file(parser: &Parser) -> Outcome {
             index_feature_file::build_tabix(&bytes, &source, &input, level).map_err(refused)?
         }
         _ if crate::bcf::is_bcf(&input) => index_feature_file::build_from(
-            &crate::bcf::features(&input, &bytes)?,
+            // The codec's header error is the index's `TribbleException`, as the codec words it.
+            &crate::bcf::features(&input, &bytes).map_err(|thrown| {
+                let inner = thrown.message.as_deref().and_then(|message| {
+                    let rest = message.strip_prefix("Unable to parse header with error: ")?;
+                    Some(
+                        rest.rsplit_once(", for input source: ")
+                            .map_or(rest, |(inner, _)| inner),
+                    )
+                });
+                match inner {
+                    Some(inner) => could_not_index("htsjdk.tribble.TribbleException", inner),
+                    None => thrown,
+                }
+            })?,
             bytes.len() as i64,
             &source,
             &input,
