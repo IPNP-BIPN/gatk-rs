@@ -265,7 +265,8 @@
         "CollectF1R2Counts' depth-one histograms come out of a map keyed by a pair holding an",
         "enum, whose hash is an identity hash; LocalAssembler keeps its traversals in a",
         "`HashSet<Traversal>` hashed by its contigs' identity hashes. The witnesses run the",
-        "reference twice (`tools/reports/prove_limits.py`)."
+        "reference twice (`tools/reports/prove_limits.py`), LocalAssembler's with 1 and 4 CPUs: on",
+        "native x86-64 (run 50627869058, AMD EPYC 9V74) eight runs with the same CPUs drew one order."
       ],
       "witness": [
         {
@@ -274,7 +275,11 @@
         },
         {
           "tool": "LocalAssembler",
-          "row": 0
+          "row": 0,
+          "cpus": [
+            1,
+            4
+          ]
         }
       ]
     },
