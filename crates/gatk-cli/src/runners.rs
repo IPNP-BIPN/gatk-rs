@@ -24686,12 +24686,14 @@ pub fn example_multi_feature_walker(parser: &Parser) -> Outcome {
                 );
                 continue;
             }
-            None => return Err(Thrown::non_user(
-                PORT_LIMITATION,
-                format!(
+            None => {
+                return Err(Thrown::non_user(
+                    PORT_LIMITATION,
+                    format!(
                     "ExampleMultiFeatureWalker reads {input}, which no SV evidence codec claims"
                 ),
-            )),
+                ))
+            }
         };
         if feature_type != "DepthEvidence" {
             use gatk_tools::sv_evidence_text as text;
