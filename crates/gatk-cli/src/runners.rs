@@ -878,6 +878,24 @@ pub(crate) fn java_absolute_path(path: &str) -> String {
     }
 }
 
+/// `UnixPath.toUri` of a local path: absolute, every byte outside RFC 2396's path characters
+/// percent-encoded in upper case, and a trailing `/` on a directory.
+pub(crate) fn java_path_uri(path: &str) -> String {
+    let absolute = java_absolute_path(path);
+    let mut uri = String::from("file://");
+    for byte in absolute.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.!~*'()/:@&=+$,;".contains(&byte) {
+            uri.push(byte as char);
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    if std::path::Path::new(path).is_dir() && !uri.ends_with('/') {
+        uri.push('/');
+    }
+    uri
+}
+
 /// `IOUtils.canReadFile`, which every copy-number input passes through before it is opened.
 ///
 /// Three messages of one exception, and the port can tell the first two apart: a path with no file
@@ -2943,6 +2961,21 @@ pub fn gather_vcfs_cloud(parser: &Parser) -> Outcome {
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
+    // `IOUtil.assertFileIsReadable(Path)` on every input before anything is opened.
+    if !flag(parser, "ignore-safety-checks") {
+        for input in &inputs {
+            let problem = match std::fs::metadata(input) {
+                Err(_) => "Cannot read non-existent file: ",
+                Ok(meta) if meta.is_dir() => "Cannot read file because it is a directory: ",
+                Ok(_) if std::fs::File::open(input).is_err() => "File exists but is not readable: ",
+                Ok(_) => continue,
+            };
+            return Err(Thrown::non_user(
+                "htsjdk.samtools.SAMException",
+                format!("{problem}{}", java_path_uri(input)),
+            ));
+        }
+    }
 
     let output_is_block_compressed = output.ends_with(".gz") || output.ends_with(".bgz");
     let gather_type = match scalar(parser, "gather-type").as_deref() {
