@@ -448,7 +448,13 @@ pub fn subset_record(
         .map(|index| record.samples[*index].clone())
         .collect();
 
-    add_annotations(&mut subset, &record.variant, &kept_alleles, arguments);
+    add_annotations(
+        &mut subset,
+        &record.variant,
+        &kept_samples,
+        &kept_alleles,
+        arguments,
+    );
 
     let variant = if arguments.preserve_alleles {
         subset
@@ -481,6 +487,7 @@ fn unseeded_double() -> f64 {
 fn add_annotations(
     subset: &mut Variant,
     original: &Variant,
+    kept_samples: &[usize],
     kept_alleles: &[usize],
     arguments: &SubsetArguments,
 ) {
@@ -527,11 +534,12 @@ fn add_annotations(
         }
     }
 
-    // The depth is summed over the KEPT genotypes, skipping the filtered ones, and written only
+    // The depth is summed over the kept samples' ORIGINAL genotypes (`originalVC.getGenotype`),
+    // so a DP the subsetting cleared still counts, skipping the filtered ones, and written only
     // where at least one of them had a DP at all: where none does, the record keeps its own.
     let mut saw_depth = false;
     let mut depth = 0;
-    for genotype in &subset.genotypes {
+    for genotype in kept_samples.iter().map(|index| &original.genotypes[*index]) {
         if is_filtered(genotype) {
             continue;
         }
@@ -636,12 +644,21 @@ pub enum VariantType {
 /// The spanning deletion is not symbolic here: `*` is one base against a one-base reference, so a
 /// record whose only alternate is `*` is a SNP, and `--select-type-to-include SNP` keeps it.
 pub fn variant_type(alleles: &[Allele]) -> VariantType {
+    variant_type_of(alleles, false)
+}
+
+/// `vc.getType(ignoreNonRef)`: with it, `<NON_REF>` and `<*>` are skipped, and a record of only
+/// those is NO_VARIATION.
+pub fn variant_type_of(alleles: &[Allele], ignore_non_ref: bool) -> VariantType {
     if alleles.len() < 2 {
         return VariantType::NoVariation;
     }
     let reference = &alleles[0];
     let mut kind: Option<VariantType> = None;
     for alternate in &alleles[1..] {
+        if ignore_non_ref && matches!(alternate.bases.as_slice(), b"<NON_REF>" | b"<*>") {
+            continue;
+        }
         let this = if alternate.is_symbolic() {
             VariantType::Symbolic
         } else if alternate.len() == reference.len() {
@@ -660,6 +677,32 @@ pub fn variant_type(alleles: &[Allele]) -> VariantType {
         }
     }
     kind.unwrap_or(VariantType::NoVariation)
+}
+
+#[cfg(test)]
+mod variant_type_tests {
+    use super::*;
+
+    #[test]
+    fn non_ref_is_ignored_only_when_asked() {
+        let alleles = |alts: &[&str]| -> Vec<Allele> {
+            std::iter::once(Allele::new(b"A", true))
+                .chain(alts.iter().map(|alt| Allele::new(alt.as_bytes(), false)))
+                .collect()
+        };
+        assert_eq!(
+            variant_type_of(&alleles(&["G", "<NON_REF>"]), false),
+            VariantType::Mixed
+        );
+        assert_eq!(
+            variant_type_of(&alleles(&["G", "<NON_REF>"]), true),
+            VariantType::Snp
+        );
+        assert_eq!(
+            variant_type_of(&alleles(&["<NON_REF>"]), true),
+            VariantType::NoVariation
+        );
+    }
 }
 
 /// `getIndelLengths`, which is `null` for anything but an INDEL or a MIXED record.
@@ -688,6 +731,8 @@ pub enum AlleleRestriction {
 pub struct FilterArguments {
     pub types_to_include: Vec<VariantType>,
     pub types_to_exclude: Vec<VariantType>,
+    /// `--ignore-non-ref-in-types`: `vc.getType(true)`, blind to `<NON_REF>` and `<*>`.
+    pub ignore_non_ref_in_types: bool,
     pub allele_restriction: AlleleRestriction,
     pub max_indel_size: i32,
     pub min_indel_size: i32,
@@ -712,6 +757,7 @@ impl Default for FilterArguments {
         FilterArguments {
             types_to_include: Vec::new(),
             types_to_exclude: Vec::new(),
+            ignore_non_ref_in_types: false,
             allele_restriction: AlleleRestriction::All,
             max_indel_size: i32::MAX,
             min_indel_size: 0,
@@ -962,7 +1008,10 @@ pub fn passes_variant_filter(
     // the port had dropped.
     let selected_types = selected_types(arguments);
     if !selected_types.is_empty()
-        && !selected_types.contains(&variant_type(&record.variant.alleles))
+        && !selected_types.contains(&variant_type_of(
+            &record.variant.alleles,
+            arguments.ignore_non_ref_in_types,
+        ))
     {
         return false;
     }

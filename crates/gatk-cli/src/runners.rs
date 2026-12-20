@@ -21418,6 +21418,20 @@ pub fn select_variants(parser: &Parser) -> Outcome {
             Err(crate::vcf_stream::Failure::Read(_)) => Err(not_block_compressed(&input)),
         });
 
+    // `onTraversalStart`: `ParsingUtils.isSorted` over the header's samples, by `compareTo`.
+    if flag(parser, "fail-on-unsorted-genotype")
+        && !file
+            .header
+            .samples
+            .windows(2)
+            .all(|pair| pair[0] <= pair[1])
+    {
+        return Err(Thrown::user(
+            "Input file genotypes are unsorted and we are in strict genotype ordering validation \
+             mode.",
+        ));
+    }
+
     // `createSampleNameInclusionList(vcfHeaders)`, over the driving variants' own samples.
     let sample_arguments = gatk_tools::select_variants::SampleArguments {
         sample_names: arguments(parser, "sample-name"),
@@ -22180,6 +22194,7 @@ fn select_variants_filters(
     Ok(gatk_tools::select_variants::FilterArguments {
         types_to_include: types(parser, "select-type-to-include")?,
         types_to_exclude: types(parser, "select-type-to-exclude")?,
+        ignore_non_ref_in_types: flag(parser, "ignore-non-ref-in-types"),
         allele_restriction: restriction,
         max_indel_size: number_or(parser, "max-indel-size", i32::MAX),
         min_indel_size: number_or(parser, "min-indel-size", 0),
