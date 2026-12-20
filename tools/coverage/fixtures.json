@@ -13680,6 +13680,7 @@
       ]
     },
     "MeanQualityByCycleSpark": {
+      "$past_the_interpreter": "Rscript",
       "--input": [
         "/work/fixtures/reads.bam",
         "/work/fixtures/reads2.bam"
@@ -13741,6 +13742,7 @@
       ]
     },
     "QualityScoreDistributionSpark": {
+      "$past_the_interpreter": "Rscript",
       "--input": [
         "/work/fixtures/reads.bam",
         "/work/fixtures/reads2.bam"
@@ -14161,6 +14163,7 @@
       ]
     },
     "CollectInsertSizeMetricsSpark": {
+      "$past_the_interpreter": "Rscript",
       "--input": [
         "/work/fixtures/insert_pairs.bam",
         "/work/fixtures/insert_pairs2.bam"

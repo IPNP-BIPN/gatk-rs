@@ -174,6 +174,32 @@ fn subset_one(
         kept,
     );
 
+    // `subsetSACAlleles`, read off the ORIGINAL genotype, so even the no-data branch that
+    // cleared the attributes gets it back: two strands per allele, in the record's allele order.
+    if let Some((_, sac)) = genotype.attributes.iter().find(|(key, _)| key == "SAC") {
+        let value = if kept.len() == original_allele_count {
+            sac.clone()
+        } else {
+            // shortcut: a SAC that is not two integers per allele is left as written where GATK
+            // throws; upgrade if a replay meets one.
+            let old: Vec<i32> = sac.split(',').filter_map(|v| v.parse().ok()).collect();
+            if old.len() < 2 * original_allele_count {
+                sac.clone()
+            } else {
+                (0..original_allele_count)
+                    .filter(|allele| kept.contains(allele))
+                    .flat_map(|allele| [old[2 * allele], old[2 * allele + 1]])
+                    .map(|count| count.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            }
+        };
+        match result.attributes.iter_mut().find(|(key, _)| key == "SAC") {
+            Some((_, slot)) => *slot = value,
+            None => result.attributes.push(("SAC".to_string(), value)),
+        }
+    }
+
     // ```java
     // if (g.hasAD() && gb.makeWithShallowCopy().hasAD()) {
     // ```

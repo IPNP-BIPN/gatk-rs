@@ -95,6 +95,7 @@ fn class_of(error: &JexlError) -> String {
         JexlError::Arithmetic(_) => "E:java.lang.ArithmeticException".to_string(),
         JexlError::Parse(message) => panic!("the port failed to parse: {message}"),
         JexlError::Unsupported(message) => panic!("the port refuses: {message}"),
+        JexlError::NullReceiver(_) => "E:org.apache.commons.jexl2.JexlException".to_string(),
     }
 }
 

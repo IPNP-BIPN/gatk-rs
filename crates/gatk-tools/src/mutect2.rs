@@ -2011,7 +2011,7 @@ fn genotypes(
 /// `GATKVariantContextUtils.trimAlleles(vc, true, true)`, with the trimmed-to-untrimmed allele
 /// map the likelihoods are marginalized through.
 #[allow(clippy::type_complexity)]
-fn trim_alleles(
+pub(crate) fn trim_alleles(
     vc: &VariantContext,
 ) -> Result<(VariantContext, Vec<(Allele, Vec<Allele>)>), String> {
     let identity: Vec<(Allele, Vec<Allele>)> = vc

@@ -373,6 +373,32 @@ fn load_with(
     Ok(sort_and_merge(accumulated, header, merging_rule))
 }
 
+/// `IntervalArgumentCollection.getIntervalsWithoutMerging`: every `-L` padded and sorted, with no
+/// merge, no set rule and no `-XL`, and `unmapped` taken out.
+pub fn intervals_without_merging(
+    queries: &[String],
+    header: &SamHeader,
+    padding: i32,
+) -> Result<Vec<SimpleInterval>, IntervalArgumentError> {
+    let mut all = Vec::new();
+    for query in queries {
+        for interval in resolve_query(query, header)? {
+            if is_unmapped_loc(&interval) {
+                continue;
+            }
+            if padding > 0 {
+                all.extend(
+                    interval.expand_within_contig(padding, contig_length(header, &interval.contig)),
+                );
+            } else {
+                all.push(interval);
+            }
+        }
+    }
+    all.sort_by_key(|i| (contig_index(header, &i.contig), i.start, i.end));
+    Ok(all)
+}
+
 /// `GenomeLocSortedSet.subtractRegions`, over two sorted lists.
 fn subtract(
     include: &[SimpleInterval],

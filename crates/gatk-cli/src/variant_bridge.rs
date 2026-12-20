@@ -176,6 +176,26 @@ pub fn to_engine_for(vc: &VariantContext, jexl: bool) -> Bridged {
         } else {
             Vec::new()
         },
+        genotype_objects: if jexl {
+            vc.genotypes
+                .iter()
+                .map(|genotype| {
+                    let extended = genotype
+                        .extended
+                        .iter()
+                        .map(|(key, value)| {
+                            (
+                                key.clone(),
+                                JexlValue::Str(value.format().unwrap_or_default()),
+                            )
+                        })
+                        .collect();
+                    (genotype.sample_name.clone(), extended)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
     };
     Bridged {
         record: Record {
