@@ -125,7 +125,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | CountFalsePositives | gatk-rs | oracle-backed | 14 suite | 0 suite | 24/24 (100.0%) | 2 | 2273 probes (+30), 0/7 diverge | 2 | 2 | none | tests, held-out, masks unmeasured |
 | CountReads | gatk-rs | oracle-backed | 36418 suite | 6 suite | 21/21 (100.0%) | 2 | 2110 probes (+25), 0/12 diverge | 5 | 0 | none | tests, masks unmeasured |
 | CountReadsSpark | gatk-rs | oracle-backed | 9 | 1 | 19/19 (100.0%) | 2 | 2017 probes (+4), 0/11 diverge | 5 | 0 | none | tests, masks unmeasured |
-| CountVariants | gatk-rs | oracle-backed | 36417 suite | 12 suite | 23/23 (100.0%) | 2 | 2356 probes (+4), 0/10 diverge | 7 | 0 | none | tests, masks unmeasured |
+| CountVariants | gatk-rs | oracle-backed | 36432 suite | 12 suite | 23/23 (100.0%) | 2 | 2356 probes (+4), 0/10 diverge | 7 | 0 | none | tests, masks unmeasured |
 | CountVariantsSpark | gatk-rs | oracle-backed | 7 | 0 | 19/19 (100.0%) | 2 | 1682 probes (+8), 0/11 diverge | 7 | 0 | none | tests, masks unmeasured |
 | CpxVariantReInterpreterSpark | gatk-rs | oracle-backed | 81 | 24 | 19/19 (100.0%) | 2 | 3828 probes (+5), 0/12 diverge | 10 | 0 | none | tests, masks unmeasured |
 | CreateBafRegressMetricsFile | picard-rs | oracle-backed | not vendored | not vendored | 9/9 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
@@ -137,7 +137,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | CreateVerifyIDIntensityContaminationMetricsFile | picard-rs | oracle-backed | not vendored | not vendored | 9/9 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | CrosscheckFingerprints | picard-rs | oracle-backed | not vendored | not vendored | 24/24 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | CrosscheckReadGroupFingerprints | picard-rs | oracle-backed | not vendored | not vendored | 20/20 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
-| DenoiseReadCounts | gatk-rs | oracle-backed | 13 suite | 0 suite | 6/6 (100.0%) | 2 | 1458 probes (+0), 0/3 diverge | 8 | 0 | none | tests, masks unmeasured |
+| DenoiseReadCounts | gatk-rs | oracle-backed | 18 suite | 0 suite | 6/6 (100.0%) | 2 | 1458 probes (+0), 0/3 diverge | 8 | 0 | none | tests, masks unmeasured |
 | DepthOfCoverage | gatk-rs | oracle-backed | 60 suite | 0 suite | 20/20 (100.0%) | 2 | 3023 probes (+74), 0/14 diverge | 2 | 1 | none | tests, held-out, masks unmeasured |
 | DetermineGermlineContigPloidy | gatk-rs | oracle-backed | 306 suite | 150 suite | 18/18 (100.0%) | 2 | 1046 probes (+2), 0/4 diverge | 4 | 0 | none | tests, masks unmeasured |
 | DiscoverVariantsFromContigAlignmentsSAMSpark | gatk-rs | oracle-backed | 96 | 12 | 19/19 (100.0%) | 2 | 3995 probes (+6), 0/12 diverge | 7 | 0 | none | tests, masks unmeasured |
@@ -259,7 +259,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | PrintDistantMates | gatk-rs | oracle-backed | 75 suite | 0 suite | 19/19 (100.0%) | 2 | 2221 probes (+0), 0/9 diverge | 4 | 0 | none | tests, masks unmeasured |
 | PrintFileDiagnostics | gatk-rs | oracle-backed | 9 suite | 0 suite | 6/6 (100.0%) | 2 | 968 probes (+0), 0/4 diverge | 2 | 0 | none | tests, masks unmeasured |
 | PrintReadCounts | gatk-rs | oracle-backed | 44 suite | 0 suite | 17/17 (100.0%) | 2 | 1940 probes (+0), 0/7 diverge | 2 | 4 | none | tests, held-out, masks unmeasured |
-| PrintReads | gatk-rs | oracle-backed | 36318 suite | 18 suite | 21/21 (100.0%) | 2 | 2140 probes (+25), 0/12 diverge | 6 | 0 | none | tests, masks unmeasured |
+| PrintReads | gatk-rs | oracle-backed | 36322 suite | 18 suite | 21/21 (100.0%) | 2 | 2140 probes (+25), 0/12 diverge | 6 | 0 | none | tests, masks unmeasured |
 | PrintReadsHeader | gatk-rs | oracle-backed | 19 suite | 0 suite | 19/19 (100.0%) | 2 | 1810 probes (+0), 0/6 diverge | 4 | 0 | none | tests, masks unmeasured |
 | PrintReadsSpark | gatk-rs | oracle-backed | 19 | 11 | 23/23 (100.0%) | 2 | 2169 probes (+8), 0/14 diverge | 6 | 0 | none | tests, masks unmeasured |
 | PrintSVEvidence | gatk-rs | oracle-backed | 27 suite | 0 suite | 17/17 (100.0%) | 2 | 2156 probes (+5), 0/9 diverge | 5 | 4 | none | tests, held-out, masks unmeasured |
@@ -322,7 +322,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | VariantAnnotator | gatk-rs | oracle-backed | 13 suite | 0 suite | 83/83 (100.0%) | 2 | 5219 probes (+4), 0/21 diverge | 9 | 8 | none | tests, held-out, masks unmeasured |
 | VariantEval | gatk-rs | oracle-backed | 258 suite | 0 suite | 68/68 (100.0%) | 2 | 4051 probes (+2), 0/33 diverge | 12 | 4 | none | tests, held-out, masks unmeasured |
 | VariantFiltration | gatk-rs | oracle-backed | 227 suite | 0 suite | 24/24 (100.0%) | 2 | 2470 probes (+0), 0/9 diverge | 3 | 2 | none | tests, held-out, t=3, masks unmeasured |
-| VariantRecalibrator | gatk-rs | oracle-backed | 270 suite | 0 suite | 26/26 (100.0%) | 2 | 4076 probes (+2), 0/14 diverge | 5 | 3 | none | tests, held-out, t=3, masks unmeasured |
+| VariantRecalibrator | gatk-rs | oracle-backed | 285 suite | 0 suite | 26/26 (100.0%) | 2 | 4076 probes (+2), 0/14 diverge | 5 | 3 | none | tests, held-out, t=3, masks unmeasured |
 | VariantsToTable | gatk-rs | oracle-backed | 75 suite | 0 suite | 23/23 (100.0%) | 2 | 2355 probes (+5), 0/12 diverge | 2 | 2 | none | tests, held-out, masks unmeasured |
 | VcfFormatConverter | gatk-rs | oracle-backed | 13 suite | 0 suite | 17/17 (100.0%) | 2 | not measured | 8 | 0 | none | tests, fuzzer, masks unmeasured |
 | VcfToAdpc | picard-rs | oracle-backed | not vendored | not vendored | 15/15 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
@@ -982,7 +982,7 @@ Held out: none.
 
 ### CountVariants
 
-Suites: `count-variants`, `sequence-dictionary-validation`, `interval-arguments`, `tool-argument-declarations`, `tool-argument-enums`.
+Suites: `count-variants`, `sequence-dictionary-validation`, `interval-arguments`, `expanded-command-line`, `tool-argument-declarations`, `tool-argument-enums`.
 
 Inputs: `indexed.bcf`, `indexed.vcf`, `reads.bai`, `reads.bam`, `reads.vcf`, `reads2.bai`, `reads2.bam`.
 
@@ -2382,7 +2382,7 @@ indexed.vcf and population.vcf: the first has a sample and a GT, the second an I
 
 ### VariantRecalibrator
 
-Suites: `multi-variant-walker`, `variant-recalibrator`.
+Suites: `multi-variant-walker`, `variant-recalibrator`, `expanded-command-line`.
 
 Inputs: `vr_aggregate.vcf`, `vr_calls.vcf`, `vr_calls2.vcf`, `vr_model.report`, `vr_ref.fasta`.
 
