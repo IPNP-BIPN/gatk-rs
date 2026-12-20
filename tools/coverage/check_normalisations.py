@@ -45,4 +45,42 @@ _, rules = fired(lambda: run_array.identity_hashes_masked("x.dot", "a_id_123_seq
 assert rules == {"identity-hashes"}, rules
 _, rules = fired(lambda: run_array.identity_hashes_masked("out.vcf", "a_id_123_seq (45)"))
 assert rules == set(), rules
+
+# A BGZF header block with a raw tail, as ConvertHeaderlessHadoopBamShardToBam writes for a VCF shard:
+# judged by the inflated block and the tail as written, whatever deflate wrote the block.
+import gzip, tempfile, zlib  # noqa: E401,E402
+
+
+def bgzf_block(data, level):
+    deflater = zlib.compressobj(level, zlib.DEFLATED, -15)
+    body = deflater.compress(data) + deflater.flush()
+    size = 18 + len(body) + 8 - 1
+    return (run_array.BGZF_MAGIC + b"\0\0\0\0\0\xff\x06\0BC\x02\0" + size.to_bytes(2, "little")
+            + body + zlib.crc32(data).to_bytes(4, "little") + len(data).to_bytes(4, "little"))
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    judged = []
+    for level in (1, 9):
+        path = Path(tmp) / f"converted{level}.bam"
+        path.write_bytes(bgzf_block(b"BAM\1" + b"@HD\tVN:1.6\n" * 50, level) + b"##fileformat=VCFv4.2\n")
+        judged.append(run_array.bgzf_content(path, path.read_bytes()))
+    assert judged[0] == judged[1] and "after the last block" in judged[0], judged
+    # Its .md5, which digests the compressed bytes, is judged by whether it is that file's digest.
+    import hashlib  # noqa: E402
+    md5 = Path(tmp) / "converted1.bam.md5"
+    for text, verdict in ((hashlib.md5((Path(tmp) / "converted1.bam").read_bytes()).hexdigest(), "matches it"),
+                          ("0" * 32, "DOES NOT MATCH IT")):
+        md5.write_text(text)
+        answer, rules = fired(lambda: run_array.read_output(Path(tmp)))
+        line = next(l for l in answer.split("\n") if l.startswith("converted1.bam.md5"))
+        assert rules >= {"md5-of-compressed"} and line.endswith(verdict), (line, rules)
+
+# A Tribble index's mtime is masked only for a file the row wrote; a fixture's is compared as is.
+def tribble(path):
+    return b"TIDX" + bytes(8) + path + b"\0" + (5).to_bytes(8, "big") + (123).to_bytes(8, "big") + b"rest"
+
+
+assert run_array.tribble_index_masked(tribble(b"/work/fixtures/a.vcf")) is None
+assert run_array.tribble_index_masked(tribble(b"/work/out/a.vcf")).endswith(bytes(8) + b"rest")
 print(f"{len(declared)} normalisations declared, all noted, none undeclared")
