@@ -914,7 +914,8 @@ impl Coverage {
         let (genes, omit_partially_covered_genes) = genes.unwrap_or_default();
         // shortcut: transcripts the walker closes at one locus come out in its HashSet's order,
         // which for a RefSeqFeature is the JVM's identity hash; this writes them in the order of
-        // their start, then the file's. Upgrade only if GATK ever orders them.
+        // their start, then the file's. broadinstitute/gatk#9647 makes GATK's order the gene
+        // list's; switch to plain file order once it is in a release.
         for gene in genes {
             targets.push(Target {
                 contig: gene.contig.clone(),
