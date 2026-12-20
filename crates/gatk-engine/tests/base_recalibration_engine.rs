@@ -17,8 +17,8 @@
 
 use gatk_corpus as corpus;
 use gatk_engine::base_recalibration_engine::{
-    calculate_fractional_error_array, calculate_is_snp_or_indel, round_to_n_decimal_places,
-    BaseRecalibrationEngine, EngineArguments,
+    calculate_fractional_error_array, calculate_is_snp_or_indel, calculate_known_sites,
+    round_to_n_decimal_places, BaseRecalibrationEngine, EngineArguments,
 };
 use gatk_engine::interval::SimpleInterval;
 use htsjdk_bam::cigar::{Cigar, CigarElement, Op};
@@ -359,4 +359,120 @@ fn every_counted_datum_is_the_reference() {
         }
     }
     println!("base-recalibration-engine: {compared} datums compared");
+}
+
+/// `calculateKnownSites` at the edges the corpus's two known-site runs never reach: a site that
+/// ends on the read's soft start or starts on its soft end, one just past it, one starting inside
+/// a deletion (which steps back a base), one in a soft clip, and one over the whole read.
+///
+/// No golden holds these yet (cargo-mutants found eight surviving mutants here, docs/mutants.md).
+/// Each expected row is what GATK 4.7.0.0 answered in the pinned oracle image, calling the private
+/// method by reflection on `ArtificialReadUtils` reads of all-A bases
+/// (`tools/mutants/KnownSitesProbe.java`). Moving them into `BaseRecalibrationEngineDump` needs an
+/// x86 golden from CI.
+#[test]
+fn known_site_edges_are_the_references() {
+    let cases = [
+        ("10M", 95, 100, "1000000000"),
+        ("10M", 109, 115, "0000000001"),
+        ("10M", 110, 120, "0000000000"),
+        ("10M", 101, 102, "0110000000"),
+        ("5M2D5M", 105, 107, "0000110000"),
+        ("5M2D5M", 106, 106, "0000110000"),
+        ("2S8M", 98, 99, "1100000000"),
+        ("8M2S", 108, 109, "0000000011"),
+        ("5M5I", 104, 104, "0000100000"),
+        ("3M4I3M", 103, 104, "0000000110"),
+        ("10M", 50, 200, "1111111111"),
+        ("4M2N4M", 104, 105, "00001000"),
+    ];
+    for (cigar, start, end, expected) in cases {
+        let record = read("r", cigar, 100, &"A".repeat(expected.len()), 0);
+        let site = SimpleInterval {
+            contig: "chr1".to_string(),
+            start,
+            end,
+        };
+        let covered: String = calculate_known_sites(&record, &[site])
+            .iter()
+            .map(|&b| if b { '1' } else { '0' })
+            .collect();
+        assert_eq!(covered, expected, "{cigar} at 100, site {start}-{end}");
+    }
+}
+
+/// An `N` moves the reference cursor and not the read's. The corpus's reference repeats `ACGT`,
+/// so a cursor that moved the wrong way by four bases landed on the same letters and no golden
+/// row could tell (cargo-mutants, docs/mutants.md). Over a reference that does not repeat, the
+/// read below matches every base it is aligned to, so GATK's `calculateIsSNPOrIndel` (`refPos +=
+/// elementLength` for `N`) counts no event.
+#[test]
+fn a_skipped_region_moves_only_the_reference() {
+    let reference = "AACCGGTTAGCTTGCA";
+    // 4M on AACC, 2N over GG, 6M on TTAGCT.
+    let record = read("n", "4M2N6M", 1, "AACCTTAGCT", 0);
+    let bases = reference_for(reference, &record);
+    let (mut snp, mut ins, mut del) = (vec![0; 10], vec![0; 10], vec![0; 10]);
+    let events = calculate_is_snp_or_indel(&record, &bases, &mut snp, &mut ins, &mut del).unwrap();
+    assert_eq!(events, 0);
+    assert_eq!(snp, vec![0; 10]);
+}
+
+/// `RecalUtils.updatePlatformForRead` with no `DEFAULT_PLATFORM`: a read group without `PL` is a
+/// `MalformedRead`. The corpus's only read group has a platform, so nothing checked the refusal.
+#[test]
+fn a_read_group_without_a_platform_is_refused() {
+    let reference = "ACGTACGTACGTACGT";
+    let mut header = header(reference);
+    header.read_groups[0].attributes.remove("PL");
+    let mut engine = BaseRecalibrationEngine::new(EngineArguments::default(), &header).unwrap();
+    let error = engine
+        .process_read(
+            &read("np", "10M", 1, "ACGTACGTAC", 0),
+            &header,
+            reference.as_bytes(),
+            &[],
+        )
+        .unwrap_err();
+    assert!(
+        error.message().contains(
+            "The input .bam file contains reads with no platform information. \
+             First observed at read with name = np"
+        ),
+        "{}",
+        error.message()
+    );
+}
+
+/// `BAQ.excludeReadFromBAQ`: with BAQ on, an unmapped, vendor-failed or duplicate read with an
+/// error gets no BAQ array, so `processRead` counts it as processed and adds nothing to a table.
+/// The corpus's BAQ run held none of the three.
+#[test]
+fn baq_leaves_duplicate_and_vendor_failed_reads_out_of_the_tables() {
+    let reference = "ACGTACGTACGTACGT";
+    let header = header(reference);
+    for flags in [0x400u16, 0x200] {
+        let arguments = EngineArguments {
+            enable_baq: true,
+            ..EngineArguments::default()
+        };
+        let mut engine = BaseRecalibrationEngine::new(arguments, &header).unwrap();
+        // One mismatch, so BAQ is asked for at all (`nErrors == 0` skips it).
+        engine
+            .process_read(
+                &read("x", "10M", 1, "ACGTTCGTAC", flags),
+                &header,
+                reference.as_bytes(),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(engine.num_reads_processed(), 1, "flags {flags:#x}");
+        let leaves: usize = engine
+            .tables
+            .all_tables
+            .iter()
+            .map(|t| t.all_leaves().len())
+            .sum();
+        assert_eq!(leaves, 0, "flags {flags:#x}");
+    }
 }

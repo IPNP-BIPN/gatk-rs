@@ -358,3 +358,34 @@ fn every_fit_matches_the_golden() {
         assert_eq!(produced, expected);
     }
 }
+
+/// `<NON_REF>` takes the indel pseudocount even when the reference happens to be nine bases long,
+/// as many as the symbolic allele's display string: htsjdk's `Allele.length()` is 0 for it. Taking
+/// the SNP one made `<NON_REF>` plausible at QUAL 0 and turned HaplotypeCaller's GVCF reference
+/// blocks at chr20:165074 (NA12878) into a 0/0 deletion record. Values from GATK 4.7.0.0's
+/// `AlleleFrequencyCalculator.makeCalculator(new GenotypeCalculationArgumentCollection())`.
+#[test]
+fn non_ref_takes_the_indel_pseudocount_against_a_nine_base_reference() {
+    let reference = allele("AACACACAC", true);
+    let non_ref = Allele::create(b"<NON_REF>", false).expect("an allele");
+    let calculator = AlleleFrequencyCalculator::make_calculator(&Priors::default());
+    let result = calculator
+        .calculate(
+            "chr20",
+            165074,
+            &[reference.clone(), allele("A", false), non_ref],
+            &[pl(
+                "s",
+                vec![reference.clone(), reference],
+                &[0, 62, 918, 63, 918, 919],
+            )],
+        )
+        .expect("a fit");
+    assert_eq!(
+        bits(result.log10_posterior_of_no_variant),
+        "bddc282b32200000"
+    );
+    assert_eq!(bits(result.log10_p_ref_by_allele[1]), "bdc8edf19f742b8f");
+    assert!(!result.passes_threshold(0, -0.0));
+    assert!(!result.passes_threshold(1, -0.0));
+}

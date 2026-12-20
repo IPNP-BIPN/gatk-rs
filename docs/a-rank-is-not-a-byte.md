@@ -45,6 +45,9 @@ computes by a path that has no tolerance in it. A rank, a cluster count, an iter
 convergence flag are none of those. Where one of them is the interesting fact, measure the BOUND it
 is taken under and the branch it selects, and say in the dump why the number itself is absent.
 
-The exception since measured is `create-read-count-panel-rank`, which pins the count at `local[1]`
-only, where it did not move in 44 fresh runs; [spark-parallel.md](spark-parallel.md) has the numbers,
-and the bits under the count, which did move, stay out of its golden too.
+The exception tried since was `create-read-count-panel-rank`, which pinned the count at `local[1]`
+only, where it did not move in 44 fresh runs ([spark-parallel.md](spark-parallel.md) has the numbers).
+A CI run then moved it there too: `nine-no-filters` answered 8 against a golden of 9, its last value
+`1.137e-9` of the first against a threshold of `1e-9`. So the suite now follows the rule: it writes
+the count only where every eigensample it counts is signal, and elsewhere the bounds the count falls
+in, the signal under it and `min(requested, surviving)` over it.

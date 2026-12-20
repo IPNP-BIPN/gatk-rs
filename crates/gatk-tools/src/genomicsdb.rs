@@ -14,6 +14,7 @@
 //! returned as a reason rather than guessed at, and the runner refuses with it.
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType};
@@ -1202,10 +1203,206 @@ pub struct Cell {
     row: i64,
     column: i64,
     end: i64,
-    attributes: Rc<Vec<Vec<u8>>>,
+    /// Shared where every plain line has the same bytes.
+    attributes: Rc<Vec<Rc<[u8]>>>,
+}
+
+/// A plain reference block line, `CHROM POS . REF <NON_REF> . . END=n GT:DP:GQ:MIN_DP:PL
+/// 0/0:dp:gq:min_dp:a,b,c` with one sample, as HaplotypeCaller writes nearly every line: its cell
+/// made from the line's text, attribute by attribute as [`Schema::cell`] makes it of the decoded
+/// record, without decoding it.
+pub struct PlainCells {
+    slots: Vec<PlainSlot>,
+    /// A record with a plain line's alleles, for the value counts the encoders check.
+    template: VariantContext,
+}
+
+enum PlainSlot {
+    Bytes(Rc<[u8]>),
+    Ref,
+    /// DP, GQ, PL and MIN_DP: the attribute, and the line's value of it.
+    Format(usize, PlainValue),
+}
+
+#[derive(Clone, Copy)]
+enum PlainValue {
+    Dp,
+    Gq,
+    MinDp,
+    Pl,
+}
+
+impl Cell {
+    /// The cell's first column, its start on the contig past `contig_offset`.
+    pub fn column(&self) -> i64 {
+        self.column
+    }
+
+    /// The cell's last column.
+    pub fn end(&self) -> i64 {
+        self.end
+    }
+}
+
+impl PlainCells {
+    /// The cell of `line`, a record on `contig`; `None` for a line that is not plain, or one whose
+    /// cell the decoded record's path must make (and refuse).
+    pub fn cell(
+        &self,
+        schema: &Schema,
+        line: &str,
+        contig: &str,
+        row: i64,
+        contig_offset: i64,
+    ) -> Option<Cell> {
+        // One to nine digits, as the plain grammar of a GenotypeGVCFs input has them.
+        let number = |text: &str| {
+            ((1..=9).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| text.parse::<i64>().ok())
+                .flatten()
+        };
+        let mut fields = line.split('\t');
+        let [chrom, pos, id, reference, alternate, qual, filter, info, format, sample] =
+            std::array::from_fn(|_| fields.next().unwrap_or(""));
+        if fields.next().is_some()
+            || chrom != contig
+            || id != "."
+            || reference.is_empty()
+            || !reference.bytes().all(|base| b"ACGTN".contains(&base))
+            || alternate != "<NON_REF>"
+            || qual != "."
+            || filter != "."
+            || format != "GT:DP:GQ:MIN_DP:PL"
+        {
+            return None;
+        }
+        let start = number(pos)?;
+        let end = number(info.strip_prefix("END=")?)?;
+        let mut values = sample.strip_prefix("0/0:")?.split(':');
+        let [dp, gq, min_dp, pl] = std::array::from_fn(|_| values.next().unwrap_or(""));
+        let mut likelihoods = pl.split(',');
+        let pl: [&str; 3] = std::array::from_fn(|_| likelihoods.next().unwrap_or(""));
+        if values.next().is_some() || likelihoods.next().is_some() {
+            return None;
+        }
+        let dp = number(dp)? as i32;
+        let gq = number(gq)? as i32;
+        number(min_dp)?;
+        let pl = [
+            number(pl[0])? as i32,
+            number(pl[1])? as i32,
+            number(pl[2])? as i32,
+        ];
+        let column = contig_offset + start - 1;
+        let end = contig_offset + end - 1;
+        if end < column {
+            return None;
+        }
+        let mut attributes = Vec::with_capacity(self.slots.len());
+        for slot in &self.slots {
+            attributes.push(match slot {
+                PlainSlot::Bytes(bytes) => bytes.clone(),
+                PlainSlot::Ref => Rc::from(reference.as_bytes()),
+                PlainSlot::Format(at, value) => {
+                    let attribute = &schema.attributes[*at];
+                    let Source::Format { vcf_name } = &attribute.source else {
+                        return None;
+                    };
+                    let (line_type, number) = schema.format.get(vcf_name)?;
+                    let encoded = match value {
+                        PlainValue::Dp => {
+                            encode_int_accessor(vcf_name, &[dp], number, &self.template)
+                        }
+                        PlainValue::Gq => {
+                            encode_int_accessor(vcf_name, &[gq], number, &self.template)
+                        }
+                        PlainValue::Pl => {
+                            encode_int_accessor(vcf_name, &pl, number, &self.template)
+                        }
+                        PlainValue::MinDp => {
+                            encode_extended(vcf_name, min_dp, *line_type, number, &self.template)
+                        }
+                    }
+                    .ok()?;
+                    Rc::from(cell_bytes(vcf_name, encoded, *line_type, number, attribute).ok()?)
+                }
+            });
+        }
+        Some(Cell {
+            row,
+            column,
+            end,
+            attributes: Rc::new(attributes),
+        })
+    }
 }
 
 impl Schema {
+    /// How a plain reference block line's cell is made, or `None` when such a record would be
+    /// refused or carries an attribute this does not make (an INFO END besides the cell's own).
+    pub fn plain_cells(&self) -> Option<PlainCells> {
+        use htsjdk_vcf::allele::Allele;
+        let reference = Allele::from_str("A", true).ok()?;
+        let alleles = vec![
+            reference.clone(),
+            Allele::from_str("<NON_REF>", false).ok()?,
+        ];
+        let mut template = VariantContext::new("plain", 1, alleles);
+        template
+            .attributes
+            .push(("END".to_string(), Value::Str("1".to_string())));
+        let mut genotype = Genotype::new("plain", vec![reference.clone(), reference]);
+        genotype.dp = Some(1);
+        genotype.gq = Some(1);
+        genotype.pl = Some(vec![0, 1, 2]);
+        genotype
+            .extended
+            .push(("MIN_DP".to_string(), Value::Str("1".to_string())));
+        template.genotypes =
+            htsjdk_vcf::genotypes_context::GenotypesContext::new(vec![genotype.clone()]);
+        // Every check the decoded record's path makes of a plain record, none of which looks at
+        // its values, passes.
+        self.cell(&template, 0, 0).ok()?;
+        let mut slots = Vec::with_capacity(self.attributes.len());
+        for (at, attribute) in self.attributes.iter().enumerate() {
+            slots.push(match &attribute.source {
+                Source::Ref => PlainSlot::Ref,
+                Source::Info { vcf_name, .. } if vcf_name == "END" => return None,
+                Source::Format { vcf_name } => match vcf_name.as_str() {
+                    "DP" => PlainSlot::Format(at, PlainValue::Dp),
+                    "GQ" => PlainSlot::Format(at, PlainValue::Gq),
+                    "PL" => PlainSlot::Format(at, PlainValue::Pl),
+                    "MIN_DP" => PlainSlot::Format(at, PlainValue::MinDp),
+                    _ => PlainSlot::Bytes(
+                        self.attribute_bytes(
+                            attribute,
+                            &template,
+                            Some(&genotype),
+                            "A",
+                            &["<NON_REF>".to_string()],
+                        )
+                        .ok()?
+                        .into(),
+                    ),
+                },
+                // END, ALT, ID, QUAL, FILTER and the INFO a plain line lacks are the same for
+                // every plain line.
+                _ => PlainSlot::Bytes(
+                    self.attribute_bytes(
+                        attribute,
+                        &template,
+                        Some(&genotype),
+                        "A",
+                        &["<NON_REF>".to_string()],
+                    )
+                    .ok()?
+                    .into(),
+                ),
+            });
+        }
+        Some(PlainCells { slots, template })
+    }
+
     /// `VCF2Binary::convert_VCF_to_binary_for_callset` for the single sample of a stream.
     pub fn cell(&self, vc: &VariantContext, row: i64, contig_offset: i64) -> Result<Cell, Reason> {
         // What `VCFEncoder` refuses before anything is written.
@@ -1281,13 +1478,13 @@ impl Schema {
 
         let mut attributes = Vec::with_capacity(self.attributes.len());
         for attribute in &self.attributes {
-            attributes.push(self.attribute_bytes(
+            attributes.push(Rc::from(self.attribute_bytes(
                 attribute,
                 vc,
                 genotype,
                 &reference,
                 &alternates,
-            )?);
+            )?));
         }
         Ok(Cell {
             row,
@@ -1627,37 +1824,37 @@ fn cell_bytes(
 // ---------------------------------------------------------------------------------------------
 
 /// `VCF2TileDBLoader::produce_cells_in_column_major_order` over the rows of a batch, then
-/// `LoaderArrayWriter::operate` and `finish`: the cells in the order TileDB is handed them.
+/// `LoaderArrayWriter::operate` and `finish`: each cell handed to `write` in the order TileDB is
+/// handed them, as soon as it is final.
 ///
-/// A row's cells come in stream order. `rows` is indexed by nothing: each cell knows its row.
-pub fn load(
-    rows: Vec<Vec<Cell>>,
+/// Each of `rows` is a row's cells in stream order, read one at a time; each cell knows its row.
+pub fn load<'r>(
+    mut rows: Vec<Box<dyn Iterator<Item = Result<Cell, Reason>> + 'r>>,
     row_count: usize,
     partition_begin: i64,
-) -> Result<Vec<Cell>, Reason> {
+    write: &mut dyn FnMut(Cell) -> Result<(), Reason>,
+) -> Result<(), Reason> {
+    use std::cmp::Reverse;
     let mut loader = Loader {
         partition_begin,
         crossed: false,
         last_end: vec![-1; row_count],
         copies: vec![None; row_count],
         pending: BTreeMap::new(),
-        written: Vec::new(),
+        write,
     };
-    let mut next: Vec<usize> = vec![0; rows.len()];
-    let mut previous: Option<(i64, i64)> = None;
-    loop {
-        let mut best: Option<(i64, i64, usize)> = None;
-        for (index, row) in rows.iter().enumerate() {
-            if let Some(cell) = row.get(next[index]) {
-                let key = (cell.column, cell.row, index);
-                if best.is_none_or(|candidate| key < candidate) {
-                    best = Some(key);
-                }
-            }
+    // Each row's next cell, and the least of them on top.
+    let mut next: Vec<Option<Cell>> = Vec::with_capacity(rows.len());
+    let mut heads = std::collections::BinaryHeap::new();
+    for (index, row) in rows.iter_mut().enumerate() {
+        let cell = row.next().transpose()?;
+        if let Some(cell) = &cell {
+            heads.push(Reverse((cell.column, cell.row, index)));
         }
-        let Some((column, row, index)) = best else {
-            break;
-        };
+        next.push(cell);
+    }
+    let mut previous: Option<(i64, i64)> = None;
+    while let Some(Reverse((column, row, index))) = heads.pop() {
         if let Some(last) = previous {
             if (column, row) <= last {
                 return Err(format!(
@@ -1668,12 +1865,14 @@ pub fn load(
             }
         }
         previous = Some((column, row));
-        let cell = rows[index][next[index]].clone();
-        next[index] += 1;
+        let cell = next[index].take().expect("a head is a held cell");
+        next[index] = rows[index].next().transpose()?;
+        if let Some(following) = &next[index] {
+            heads.push(Reverse((following.column, following.row, index)));
+        }
         loader.operate(cell)?;
     }
-    loader.finish()?;
-    Ok(loader.written)
+    loader.finish()
 }
 
 struct Pending {
@@ -1682,17 +1881,17 @@ struct Pending {
     cell: Cell,
 }
 
-struct Loader {
+struct Loader<'w> {
     partition_begin: i64,
     crossed: bool,
     last_end: Vec<i64>,
     copies: Vec<Option<Cell>>,
     /// `m_cell_wrapper_pq`, by column then row.
     pending: BTreeMap<(i64, i64), Pending>,
-    written: Vec<Cell>,
+    write: &'w mut dyn FnMut(Cell) -> Result<(), Reason>,
 }
 
-impl Loader {
+impl Loader<'_> {
     /// `handle_intervals_spanning_partition_begin`, whose copies stand until the first cell past
     /// the partition's begin.
     fn handle_spanning(&mut self, cell: Option<&Cell>) -> Result<(), Reason> {
@@ -1742,7 +1941,7 @@ impl Loader {
         // Everything less than (row+1, begin-1) goes to disk.
         while let Some((&key, _)) = self.pending.first_key_value() {
             if key < (begin - 1, row + 1) {
-                self.write_top();
+                self.write_top()?;
             } else {
                 break;
             }
@@ -1767,7 +1966,7 @@ impl Loader {
                 let mut copy = pending.cell;
                 copy.column = truncated;
                 copy.end = pending.other_end;
-                self.written.push(copy);
+                (self.write)(copy)?;
             }
         }
         let end = cell.end;
@@ -1792,7 +1991,7 @@ impl Loader {
     }
 
     /// `write_top_element_to_disk`.
-    fn write_top(&mut self) {
+    fn write_top(&mut self) -> Result<(), Reason> {
         let ((column, row), pending) = self
             .pending
             .pop_first()
@@ -1800,7 +1999,7 @@ impl Loader {
         let mut cell = pending.cell;
         cell.column = column;
         cell.end = pending.other_end;
-        self.written.push(cell.clone());
+        (self.write)(cell.clone())?;
         if pending.other_end > column {
             self.pending.insert(
                 (pending.other_end, row),
@@ -1810,6 +2009,7 @@ impl Loader {
                 },
             );
         }
+        Ok(())
     }
 
     fn finish(&mut self) -> Result<(), Reason> {
@@ -1817,7 +2017,7 @@ impl Loader {
             self.handle_spanning(None)?;
         }
         while !self.pending.is_empty() {
-            self.write_top();
+            self.write_top()?;
         }
         Ok(())
     }
@@ -1833,36 +2033,144 @@ impl Loader {
 /// output differs from the library the reference links.
 fn zlib_deflate(data: &[u8], window_bits: i32) -> Vec<u8> {
     use libz_sys::*;
-    use std::mem::MaybeUninit;
 
-    let mut stream = MaybeUninit::<z_stream>::zeroed();
-    // SAFETY: a zeroed z_stream with null allocators is what `deflateInit2_` documents as the
-    // start state, every pointer passed outlives the calls, and the bound leaves room for the
-    // whole of the output so `deflate` finishes in one call.
-    unsafe {
-        let status = deflateInit2_(
-            stream.as_mut_ptr(),
-            Z_DEFAULT_COMPRESSION,
-            Z_DEFLATED,
-            window_bits,
-            8,
-            Z_DEFAULT_STRATEGY,
-            zlibVersion(),
-            std::mem::size_of::<z_stream>() as i32,
-        );
+    /// One stream per thread and window, reset between tiles: `deflateReset` leaves it as
+    /// `deflateInit2_` does, without its few hundred kilobytes allocated and freed per tile.
+    struct Stream(Box<std::mem::MaybeUninit<z_stream>>);
+    impl Drop for Stream {
+        fn drop(&mut self) {
+            // SAFETY: the stream was initialised by `deflateInit2_` and is ended once.
+            unsafe { deflateEnd(self.0.as_mut_ptr()) };
+        }
+    }
+    thread_local! {
+        static STREAMS: std::cell::RefCell<Vec<(i32, Stream)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    STREAMS.with(|streams| {
+        let mut streams = streams.borrow_mut();
+        let at = match streams.iter().position(|(bits, _)| *bits == window_bits) {
+            Some(at) => at,
+            None => {
+                // SAFETY: a zeroed z_stream with null allocators is what `deflateInit2_`
+                // documents as the start state; it is boxed so that it never moves.
+                let mut stream = Box::new(std::mem::MaybeUninit::<z_stream>::zeroed());
+                let status = unsafe {
+                    deflateInit2_(
+                        stream.as_mut_ptr(),
+                        Z_DEFAULT_COMPRESSION,
+                        Z_DEFLATED,
+                        window_bits,
+                        8,
+                        Z_DEFAULT_STRATEGY,
+                        zlibVersion(),
+                        std::mem::size_of::<z_stream>() as i32,
+                    )
+                };
+                assert_eq!(status, Z_OK, "deflateInit2_ takes these constant arguments");
+                streams.push((window_bits, Stream(stream)));
+                streams.len() - 1
+            }
+        };
+        // SAFETY: `deflateInit2_` initialised it.
+        let stream = unsafe { streams[at].1 .0.assume_init_mut() };
+        // SAFETY: every pointer passed outlives the calls, and the bound leaves room for the
+        // whole of the output so `deflate` finishes in one call.
+        unsafe {
+            assert_eq!(deflateReset(stream), Z_OK, "an initialised stream resets");
+            let bound = deflateBound(stream, data.len() as uLong) as usize + 64;
+            let mut out = vec![0u8; bound];
+            stream.next_in = data.as_ptr() as *mut Bytef;
+            stream.avail_in = data.len() as uInt;
+            stream.next_out = out.as_mut_ptr();
+            stream.avail_out = bound as uInt;
+            let status = deflate(stream, Z_FINISH);
+            assert_eq!(status, Z_STREAM_END, "the output buffer holds the bound");
+            out.truncate(stream.total_out as usize);
+            out
+        }
+    })
+}
+
+/// A gzip stream (windowBits 15 + 16, the default level) deflated a megabyte at a time.
+struct Gzip {
+    stream: Box<std::mem::MaybeUninit<libz_sys::z_stream>>,
+    pending: Vec<u8>,
+    out: Vec<u8>,
+}
+
+impl Gzip {
+    fn new() -> Gzip {
+        use libz_sys::*;
+        let mut stream = Box::new(std::mem::MaybeUninit::<z_stream>::zeroed());
+        // SAFETY: a zeroed z_stream with null allocators is what `deflateInit2_` documents as the
+        // start state; it is boxed so that it never moves.
+        let status = unsafe {
+            deflateInit2_(
+                stream.as_mut_ptr(),
+                Z_DEFAULT_COMPRESSION,
+                Z_DEFLATED,
+                15 + 16,
+                8,
+                Z_DEFAULT_STRATEGY,
+                zlibVersion(),
+                std::mem::size_of::<z_stream>() as i32,
+            )
+        };
         assert_eq!(status, Z_OK, "deflateInit2_ takes these constant arguments");
-        let stream = stream.assume_init_mut();
-        let bound = deflateBound(stream, data.len() as uLong) as usize + 64;
-        let mut out = vec![0u8; bound];
-        stream.next_in = data.as_ptr() as *mut Bytef;
-        stream.avail_in = data.len() as uInt;
-        stream.next_out = out.as_mut_ptr();
-        stream.avail_out = bound as uInt;
-        let status = deflate(stream, Z_FINISH);
-        assert_eq!(status, Z_STREAM_END, "the output buffer holds the bound");
-        out.truncate(stream.total_out as usize);
-        deflateEnd(stream);
-        out
+        Gzip {
+            stream,
+            pending: Vec::with_capacity(1 << 20),
+            out: Vec::new(),
+        }
+    }
+
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        self.pending.extend_from_slice(bytes);
+        if self.pending.len() >= 1 << 20 {
+            self.deflate(libz_sys::Z_NO_FLUSH);
+        }
+    }
+
+    fn deflate(&mut self, flush: i32) {
+        use libz_sys::*;
+        // SAFETY: `deflateInit2_` initialised the stream; `pending` and the spare room of `out`
+        // outlive each call, and `out` grows until deflate has taken all of `pending` (and, for
+        // Z_FINISH, ended the stream).
+        unsafe {
+            let stream = self.stream.assume_init_mut();
+            stream.next_in = self.pending.as_ptr() as *mut Bytef;
+            stream.avail_in = self.pending.len() as uInt;
+            loop {
+                self.out.reserve(1 << 16);
+                let room = self.out.capacity() - self.out.len();
+                stream.next_out = self.out.as_mut_ptr().add(self.out.len());
+                stream.avail_out = room as uInt;
+                let status = deflate(stream, flush);
+                let written = room - stream.avail_out as usize;
+                self.out.set_len(self.out.len() + written);
+                if flush == Z_FINISH {
+                    if status == Z_STREAM_END {
+                        break;
+                    }
+                    assert_eq!(status, Z_OK, "deflate makes progress");
+                } else if stream.avail_in == 0 && stream.avail_out != 0 {
+                    break;
+                }
+            }
+        }
+        self.pending.clear();
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        self.deflate(libz_sys::Z_FINISH);
+        std::mem::take(&mut self.out)
+    }
+}
+
+impl Drop for Gzip {
+    fn drop(&mut self) {
+        // SAFETY: the stream was initialised by `deflateInit2_` and is ended once.
+        unsafe { libz_sys::deflateEnd(self.stream.as_mut_ptr()) };
     }
 }
 
@@ -1879,135 +2187,436 @@ fn delta_encode(values: &[i64], stride: usize) -> Vec<u8> {
     out
 }
 
-/// `WriteState` and `BookKeeping` for one fragment: each file in it, by name. An empty list when
-/// no cell reached it, since TileDB then leaves no fragment behind.
-pub fn fragment_files(schema: &Schema, cells: &[Cell]) -> Vec<(String, Vec<u8>)> {
-    if cells.is_empty() {
-        return Vec::new();
-    }
-    let mut files = Vec::new();
-    let tiles: Vec<&[Cell]> = cells.chunks(CELLS_PER_TILE).collect();
+/// `WriteState` and `BookKeeping` for one fragment, written to `directory` a tile at a time as
+/// the cells come: only the tile being filled and the book-keeping are held. Nothing is created
+/// when no cell comes, since TileDB then leaves no fragment behind.
+pub struct FragmentWriter<'s> {
+    schema: &'s Schema,
+    directory: PathBuf,
+    tile: Vec<Cell>,
+    tiles: i64,
+    /// Each tile's MBR and its first and last coordinates.
+    mbrs: Vec<u8>,
+    bounds: Vec<u8>,
+    /// Per attribute: its files once opened, how long each is, and where its var data stands.
+    files: Vec<AttributeFiles>,
+    coordinates: AttributeFiles,
+    last_tile_cells: i64,
+}
 
-    let mut book_keeping = Vec::new();
-    let put_i64 = |out: &mut Vec<u8>, value: i64| out.extend_from_slice(&value.to_le_bytes());
-    // The domain.
-    book_keeping.extend_from_slice(&32u64.to_le_bytes());
-    for _ in 0..2 {
-        put_i64(&mut book_keeping, 0);
-        put_i64(&mut book_keeping, i64::MAX - 1);
+#[derive(Default)]
+struct AttributeFiles {
+    file: Option<std::io::BufWriter<std::fs::File>>,
+    var_file: Option<std::io::BufWriter<std::fs::File>>,
+    position: i64,
+    /// Per tile, the compressed size in the file, then in the var file, then the var data's size:
+    /// the book-keeping's offsets and sizes, held as `u32`s since they are kept for the whole run.
+    tile_sizes: Vec<u32>,
+    var_tile_sizes: Vec<u32>,
+    var_sizes: Vec<u32>,
+}
+
+/// A tile's size as the book-keeping holds it until the end.
+fn tile_size(length: usize) -> Result<u32, Reason> {
+    u32::try_from(length)
+        .map_err(|_| "a tile is past 4 GiB, which this port does not lay out.".to_string())
+}
+
+fn append(
+    file: &mut Option<std::io::BufWriter<std::fs::File>>,
+    path: impl FnOnce() -> PathBuf,
+    bytes: &[u8],
+) -> Result<(), Reason> {
+    use std::io::Write;
+    if file.is_none() {
+        let path = path();
+        let opened = std::fs::File::create(&path)
+            .map_err(|error| format!("Creating {} failed ({error}).", path.display()))?;
+        *file = Some(std::io::BufWriter::with_capacity(64 << 10, opened));
     }
-    // The MBRs, then the bounding coordinates.
-    put_i64(&mut book_keeping, tiles.len() as i64);
-    for tile in &tiles {
+    file.as_mut()
+        .expect("just opened")
+        .write_all(bytes)
+        .map_err(|error| format!("Writing the fragment failed ({error})."))
+}
+
+impl<'s> FragmentWriter<'s> {
+    pub fn new(schema: &'s Schema, directory: PathBuf) -> FragmentWriter<'s> {
+        FragmentWriter {
+            schema,
+            directory,
+            tile: Vec::with_capacity(CELLS_PER_TILE),
+            tiles: 0,
+            mbrs: Vec::new(),
+            bounds: Vec::new(),
+            files: (0..schema.attributes.len())
+                .map(|_| AttributeFiles::default())
+                .collect(),
+            coordinates: AttributeFiles::default(),
+            last_tile_cells: 0,
+        }
+    }
+
+    pub fn push(&mut self, cell: Cell) -> Result<(), Reason> {
+        self.tile.push(cell);
+        if self.tile.len() == CELLS_PER_TILE {
+            self.write_tile()?;
+        }
+        Ok(())
+    }
+
+    fn write_tile(&mut self) -> Result<(), Reason> {
+        if self.tile.is_empty() {
+            return Ok(());
+        }
+        if self.tiles == 0 {
+            std::fs::create_dir_all(&self.directory)
+                .map_err(|error| format!("Creating the fragment failed ({error})."))?;
+        }
+        let tile = std::mem::take(&mut self.tile);
+        let put = |out: &mut Vec<u8>, value: i64| out.extend_from_slice(&value.to_le_bytes());
         let rows = tile.iter().map(|cell| cell.row);
         let columns = tile.iter().map(|cell| cell.column);
-        put_i64(&mut book_keeping, rows.clone().min().unwrap_or(0));
-        put_i64(&mut book_keeping, rows.max().unwrap_or(0));
-        put_i64(&mut book_keeping, columns.clone().min().unwrap_or(0));
-        put_i64(&mut book_keeping, columns.max().unwrap_or(0));
-    }
-    put_i64(&mut book_keeping, tiles.len() as i64);
-    for tile in &tiles {
-        let first = &tile[0];
-        let last = &tile[tile.len() - 1];
-        put_i64(&mut book_keeping, first.row);
-        put_i64(&mut book_keeping, first.column);
-        put_i64(&mut book_keeping, last.row);
-        put_i64(&mut book_keeping, last.column);
-    }
+        put(&mut self.mbrs, rows.clone().min().unwrap_or(0));
+        put(&mut self.mbrs, rows.max().unwrap_or(0));
+        put(&mut self.mbrs, columns.clone().min().unwrap_or(0));
+        put(&mut self.mbrs, columns.max().unwrap_or(0));
+        let (first, last) = (&tile[0], &tile[tile.len() - 1]);
+        put(&mut self.bounds, first.row);
+        put(&mut self.bounds, first.column);
+        put(&mut self.bounds, last.row);
+        put(&mut self.bounds, last.column);
 
-    let mut tile_offsets_section = Vec::new();
-    let mut var_offsets_section = Vec::new();
-    let mut var_sizes_section = Vec::new();
-
-    for (index, attribute) in schema.attributes.iter().enumerate() {
-        let mut file = Vec::new();
-        let mut var_file = Vec::new();
-        let mut tile_offsets = Vec::with_capacity(tiles.len());
-        let mut var_offsets = Vec::with_capacity(tiles.len());
-        let mut var_sizes = Vec::with_capacity(tiles.len());
-        let mut position = 0i64;
-        for tile in &tiles {
-            tile_offsets.push(file.len() as i64);
-            if attribute.is_var() {
+        for (index, attribute) in self.schema.attributes.iter().enumerate() {
+            let files = &mut self.files[index];
+            let directory = &self.directory;
+            let compressed = if attribute.is_var() {
                 let mut offsets = Vec::with_capacity(tile.len());
                 let mut data = Vec::new();
-                for cell in tile.iter() {
-                    offsets.push(position + data.len() as i64);
+                for cell in &tile {
+                    offsets.push(files.position + data.len() as i64);
                     data.extend_from_slice(&cell.attributes[index]);
                 }
-                position += data.len() as i64;
-                file.extend(zlib_deflate(&delta_encode(&offsets, 1), 15));
-                var_offsets.push(var_file.len() as i64);
-                var_sizes.push(data.len() as i64);
+                files.position += data.len() as i64;
+                files.var_sizes.push(tile_size(data.len())?);
+                let mut var_size = 0;
                 if !data.is_empty() {
-                    var_file.extend(zlib_deflate(&data, 15));
+                    let var = zlib_deflate(&data, 15);
+                    append(
+                        &mut files.var_file,
+                        || directory.join(format!("{}_var.tdb", attribute.name)),
+                        &var,
+                    )?;
+                    var_size = var.len();
                 }
+                files.var_tile_sizes.push(tile_size(var_size)?);
+                zlib_deflate(&delta_encode(&offsets, 1), 15)
             } else {
                 let mut data = Vec::new();
-                for cell in tile.iter() {
+                for cell in &tile {
                     if matches!(attribute.source, Source::End) {
                         data.extend_from_slice(&cell.end.to_le_bytes());
                     } else {
                         data.extend_from_slice(&cell.attributes[index]);
                     }
                 }
-                file.extend(zlib_deflate(&data, 15));
-            }
+                zlib_deflate(&data, 15)
+            };
+            append(
+                &mut files.file,
+                || directory.join(format!("{}.tdb", attribute.name)),
+                &compressed,
+            )?;
+            files.tile_sizes.push(tile_size(compressed.len())?);
         }
-        put_i64(&mut tile_offsets_section, tile_offsets.len() as i64);
-        for offset in &tile_offsets {
-            put_i64(&mut tile_offsets_section, *offset);
-        }
-        files.push((format!("{}.tdb", attribute.name), file));
-        // A fixed-length attribute has an empty list in both sections, not no list.
-        put_i64(&mut var_offsets_section, var_offsets.len() as i64);
-        for offset in &var_offsets {
-            put_i64(&mut var_offsets_section, *offset);
-        }
-        put_i64(&mut var_sizes_section, var_sizes.len() as i64);
-        for size in &var_sizes {
-            put_i64(&mut var_sizes_section, *size);
-        }
-        if attribute.is_var() {
-            files.push((format!("{}_var.tdb", attribute.name), var_file));
-        }
-    }
-
-    let mut coordinates = Vec::new();
-    let mut coordinate_offsets = Vec::with_capacity(tiles.len());
-    for tile in &tiles {
-        coordinate_offsets.push(coordinates.len() as i64);
         let mut values = Vec::with_capacity(tile.len() * 2);
-        for cell in tile.iter() {
+        for cell in &tile {
             values.push(cell.row);
             values.push(cell.column);
         }
-        coordinates.extend(zlib_deflate(&delta_encode(&values, 2), 15));
+        let compressed = zlib_deflate(&delta_encode(&values, 2), 15);
+        self.coordinates
+            .tile_sizes
+            .push(tile_size(compressed.len())?);
+        let directory = &self.directory;
+        append(
+            &mut self.coordinates.file,
+            || directory.join("__coords.tdb"),
+            &compressed,
+        )?;
+        self.tiles += 1;
+        self.last_tile_cells = tile.len() as i64;
+        // The tile's allocation is kept for the next one.
+        self.tile = tile;
+        self.tile.clear();
+        Ok(())
     }
-    put_i64(&mut tile_offsets_section, coordinate_offsets.len() as i64);
-    for offset in &coordinate_offsets {
-        put_i64(&mut tile_offsets_section, *offset);
+
+    /// The last tile and the book-keeping; whether a fragment was written.
+    pub fn finish(mut self) -> Result<bool, Reason> {
+        use std::io::Write;
+        self.write_tile()?;
+        if self.tiles == 0 {
+            return Ok(false);
+        }
+        let put = |out: &mut Gzip, value: i64| out.extend_from_slice(&value.to_le_bytes());
+        // Deflated as it is made: as long as the run, it was the run's peak held whole.
+        let mut book_keeping = Gzip::new();
+        // The domain.
+        book_keeping.extend_from_slice(&32u64.to_le_bytes());
+        for _ in 0..2 {
+            put(&mut book_keeping, 0);
+            put(&mut book_keeping, i64::MAX - 1);
+        }
+        // The MBRs, then the bounding coordinates.
+        put(&mut book_keeping, self.tiles);
+        book_keeping.extend_from_slice(&std::mem::take(&mut self.mbrs));
+        put(&mut book_keeping, self.tiles);
+        book_keeping.extend_from_slice(&std::mem::take(&mut self.bounds));
+        // Offsets are the sizes summed from zero.
+        let offsets = |out: &mut Gzip, sizes: &[u32]| {
+            put(out, sizes.len() as i64);
+            let mut offset = 0i64;
+            for size in sizes {
+                put(out, offset);
+                offset += i64::from(*size);
+            }
+        };
+        let list = |out: &mut Gzip, sizes: &[u32]| {
+            put(out, sizes.len() as i64);
+            for size in sizes {
+                put(out, i64::from(*size));
+            }
+        };
+        for files in self
+            .files
+            .iter_mut()
+            .chain(std::iter::once(&mut self.coordinates))
+        {
+            offsets(&mut book_keeping, &std::mem::take(&mut files.tile_sizes));
+        }
+        // A fixed-length attribute has an empty list in both sections, not no list.
+        for files in &mut self.files {
+            offsets(
+                &mut book_keeping,
+                &std::mem::take(&mut files.var_tile_sizes),
+            );
+        }
+        for files in &mut self.files {
+            list(&mut book_keeping, &std::mem::take(&mut files.var_sizes));
+        }
+        // `last_tile_cell_num_`, with a full last tile recorded as itself.
+        put(&mut book_keeping, self.last_tile_cells);
+        let flush = |file: &mut Option<std::io::BufWriter<std::fs::File>>| {
+            file.as_mut().map_or(Ok(()), |file| {
+                file.flush()
+                    .map_err(|error| format!("Writing the fragment failed ({error})."))
+            })
+        };
+        for (index, attribute) in self.schema.attributes.iter().enumerate() {
+            let files = &mut self.files[index];
+            // A file no tile wrote to is there, empty.
+            append(
+                &mut files.file,
+                || self.directory.join(format!("{}.tdb", attribute.name)),
+                &[],
+            )?;
+            flush(&mut files.file)?;
+            if attribute.is_var() {
+                append(
+                    &mut files.var_file,
+                    || self.directory.join(format!("{}_var.tdb", attribute.name)),
+                    &[],
+                )?;
+                flush(&mut files.var_file)?;
+            }
+        }
+        flush(&mut self.coordinates.file)?;
+        // windowBits 15 + 16 is the gzip wrapper with a zero time and the OS byte of the build.
+        let mut gzipped = book_keeping.finish();
+        gzipped[9] = 3;
+        let write = |name: &str, bytes: &[u8]| {
+            std::fs::write(self.directory.join(name), bytes)
+                .map_err(|error| format!("Writing the fragment failed ({error})."))
+        };
+        write("__book_keeping.tdb.gz", &gzipped)?;
+        write("__tiledb_fragment.tdb", &[])?;
+        Ok(true)
     }
-    files.push(("__coords.tdb".to_string(), coordinates));
-
-    book_keeping.extend_from_slice(&tile_offsets_section);
-    book_keeping.extend_from_slice(&var_offsets_section);
-    book_keeping.extend_from_slice(&var_sizes_section);
-    // `last_tile_cell_num_`, with a full last tile recorded as itself.
-    put_i64(&mut book_keeping, tiles[tiles.len() - 1].len() as i64);
-
-    // windowBits 15 + 16 is the gzip wrapper with a zero time and the OS byte of the build.
-    let mut gzipped = zlib_deflate(&book_keeping, 15 + 16);
-    gzipped[9] = 3;
-    files.push(("__book_keeping.tdb.gz".to_string(), gzipped));
-    files.push(("__tiledb_fragment.tdb".to_string(), Vec::new()));
-    files
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cohort GVCF's header as HaplotypeCaller writes it with the allele-specific annotations.
+    fn gvcf_header() -> String {
+        let mut text =
+            String::from("##fileformat=VCFv4.2\n##FILTER=<ID=LowQual,Description=\"d\">\n");
+        for (id, number, kind) in [
+            ("AD", "R", "Integer"),
+            ("DP", "1", "Integer"),
+            ("GQ", "1", "Integer"),
+            ("GT", "1", "String"),
+            ("MIN_DP", "1", "Integer"),
+            ("PGT", "1", "String"),
+            ("PID", "1", "String"),
+            ("PL", "G", "Integer"),
+            ("PS", "1", "Integer"),
+            ("SB", "4", "Integer"),
+        ] {
+            text.push_str(&format!(
+                "##FORMAT=<ID={id},Number={number},Type={kind},Description=\"d\">\n"
+            ));
+        }
+        for (id, number, kind) in [
+            ("AS_InbreedingCoeff", "A", "Float"),
+            ("AS_QD", "A", "Float"),
+            ("AS_RAW_BaseQRankSum", "1", "String"),
+            ("AS_RAW_MQ", "1", "String"),
+            ("AS_RAW_MQRankSum", "1", "String"),
+            ("AS_RAW_ReadPosRankSum", "1", "String"),
+            ("AS_SB_TABLE", "1", "String"),
+            ("BaseQRankSum", "1", "Float"),
+            ("DP", "1", "Integer"),
+            ("END", "1", "Integer"),
+            ("ExcessHet", "1", "Float"),
+            ("InbreedingCoeff", "1", "Float"),
+            ("MLEAC", "A", "Integer"),
+            ("MLEAF", "A", "Float"),
+            ("MQRankSum", "1", "Float"),
+            ("RAW_MQandDP", "2", "Integer"),
+            ("ReadPosRankSum", "1", "Float"),
+        ] {
+            text.push_str(&format!(
+                "##INFO=<ID={id},Number={number},Type={kind},Description=\"d\">\n"
+            ));
+        }
+        text.push_str("##contig=<ID=chr20,length=64444167>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n");
+        text
+    }
+
+    /// A plain line's cell made from its text is the decoded record's cell; a line the plain path
+    /// leaves goes to the decoder. Each case is a one-character change to a plain line.
+    #[test]
+    fn a_plain_lines_cell_is_its_decoded_records_cell() {
+        let header = gvcf_header();
+        let file = htsjdk_vcf::reader::read_vcf(&header).expect("the header");
+        let vid = vid_map(&file.header.lines).expect("a vid map");
+        let schema = Schema::new(&vid, &file.header.lines).expect("a schema");
+        let plain = schema.plain_cells().expect("plain lines have cells");
+        let line = "chr20\t60013\t.\tC\t<NON_REF>\t.\t.\tEND=60051\tGT:DP:GQ:MIN_DP:PL\t0/0:5:12:4:0,12,129";
+        let mut lines = vec![line.to_string()];
+        for (at, _) in line.char_indices() {
+            for replacement in [
+                "",
+                "0",
+                "1",
+                "9",
+                ".",
+                ",",
+                ":",
+                "\t",
+                "a",
+                "N",
+                "-",
+                "|",
+                "999999999",
+            ] {
+                lines.push(format!("{}{replacement}{}", &line[..at], &line[at + 1..]));
+            }
+        }
+        let mut taken = 0;
+        for line in &lines {
+            let Some(fast) = plain.cell(&schema, line, "chr20", 3, 1000) else {
+                continue;
+            };
+            taken += 1;
+            let decoded = htsjdk_vcf::reader::read_vcf(&format!("{header}{line}\n"))
+                .unwrap_or_else(|failure| panic!("{line}: {}", failure.error.message()));
+            let slow = schema
+                .cell(&decoded.records[0], 3, 1000)
+                .unwrap_or_else(|reason| panic!("{line}: {reason}"));
+            assert_eq!(
+                (fast.row, fast.column, fast.end, &*fast.attributes),
+                (slow.row, slow.column, slow.end, &*slow.attributes),
+                "{line}"
+            );
+        }
+        assert!(taken > 40, "{taken}");
+    }
+
+    /// Every plain line of a real GVCF (`GATK_RS_GVCF`, block compressed) has its decoded
+    /// record's cell.
+    #[test]
+    #[ignore]
+    fn every_plain_line_of_a_gvcf_has_its_decoded_records_cell() {
+        use std::io::BufRead;
+        let path = std::env::var("GATK_RS_GVCF").expect("GATK_RS_GVCF");
+        let file = std::fs::File::open(path).expect("the GVCF");
+        let reader = std::io::BufReader::new(htsjdk_bgzf::read::BgzfReader::new(file));
+        let mut header = String::new();
+        let mut lines = reader.lines();
+        for line in lines.by_ref() {
+            let line = line.expect("a line");
+            header.push_str(&line);
+            header.push('\n');
+            if line.starts_with("#CHROM") {
+                break;
+            }
+        }
+        let file = htsjdk_vcf::reader::read_vcf(&header).expect("the header");
+        let vid = vid_map(&file.header.lines).expect("a vid map");
+        let schema = Schema::new(&vid, &file.header.lines).expect("a schema");
+        let plain = schema.plain_cells().expect("plain lines have cells");
+        let header_record = &file.header;
+        let info_types = htsjdk_vcf::record_parse::InfoTypes::new(header_record);
+        let samples = std::sync::Arc::<[String]>::from(header_record.samples.clone());
+        let (mut taken, mut all) = (0, 0);
+        for (number, line) in lines.enumerate() {
+            let line = line.expect("a line");
+            all += 1;
+            let contig = line.split('\t').next().unwrap_or("");
+            let Some(fast) = plain.cell(&schema, &line, contig, 0, 0) else {
+                continue;
+            };
+            taken += 1;
+            let decoded = htsjdk_vcf::record_parse::decode_line_with(
+                &line,
+                header_record,
+                &info_types,
+                number,
+                file.codec_version,
+            )
+            .expect("a record")
+            .expect("a record line");
+            let mut vc = decoded.variant;
+            let block = decoded.genotype_block.expect("genotypes");
+            let context = htsjdk_vcf::genotype_parse::GenotypeContext {
+                line: &line,
+                header: header_record,
+                version: file.codec_version,
+                contig: &vc.contig,
+                pos: vc.start,
+                line_number: number,
+            };
+            let genotypes =
+                htsjdk_vcf::genotype_parse::parse_genotypes(&block, &vc.alleles, &context)
+                    .expect("genotypes");
+            vc.genotypes = htsjdk_vcf::genotypes_context::GenotypesContext::lazy(
+                genotypes,
+                block,
+                samples.clone(),
+            );
+            let slow = schema.cell(&vc, 0, 0).expect("a cell");
+            assert_eq!(
+                (fast.column, fast.end, &*fast.attributes),
+                (slow.column, slow.end, &*slow.attributes),
+                "{line}"
+            );
+        }
+        eprintln!("{taken} plain lines of {all}");
+    }
 
     #[test]
     fn a_tuple_field_keeps_each_row_the_same_length() {

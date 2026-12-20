@@ -175,7 +175,7 @@ pub fn pd_read_likelihood_given_haplotype_log10(
     for j in 1..padded_haplotype {
         total += matches[end][j] + insertions[end][j];
     }
-    let result = jmath::math::log10(total) - initial_condition_log10();
+    let result = crate::natural_log_utils::strict_math_log10(total) - initial_condition_log10();
     // `Utils.validate(result <= 0.0, ...)`, then `MathUtils.isValidLog10Probability`, which a NaN
     // fails.
     if result > 0.0 {
