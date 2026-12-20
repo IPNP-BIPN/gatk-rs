@@ -119,12 +119,15 @@ pub fn finalize_raw_mq(vc: &VariantContext) -> Result<VariantContext, EngineErro
         // comma-separated value.
         // shortcut: Rust's parse is stricter than Double.parseDouble (no "1d", no hex), upgrade
         // if a GVCF writes RAW_MQ that way.
-        let num_of_reads: i32 = depth.trim().parse().map_err(|_| number_format(&depth))?;
+        // shortcut: MQ_DP=. (Java's default, getNumOfReads) and MQ_DP=0 (an Infinity MQ) are not
+        // measured against GATK; upgrade when a GVCF carries either.
+        let num_of_reads: i32 = depth.parse().map_err(|_| number_format(&depth))?;
         let deprecated = attribute(vc, "RAW_MQ")
             .map(value_to_string)
             .ok_or_else(|| EngineError::Runtime {
                 class: "java.lang.NullPointerException".to_string(),
-                message: String::new(),
+                message: "Cannot invoke \"String.split(String)\" because \"rawDataString\" is null"
+                    .to_string(),
             })?;
         let square_sum: f64 = deprecated
             .split(',')
@@ -135,7 +138,7 @@ pub fn finalize_raw_mq(vc: &VariantContext) -> Result<VariantContext, EngineErro
             .map_err(|_| EngineError::Runtime {
                 class: "org.broadinstitute.hellbender.exceptions.UserException$BadInput"
                     .to_string(),
-                message: format!("malformed RAW_MQ annotation: {deprecated}"),
+                message: format!("Bad input: malformed RAW_MQ annotation: {deprecated}"),
             })?;
         let mut out = vc.clone();
         remove(&mut out, "RAW_MQ");
@@ -687,7 +690,7 @@ mod deprecated_mq_dp_tests {
             panic!("a refusal")
         };
         assert!(class.ends_with("UserException$BadInput"));
-        assert_eq!(message, "malformed RAW_MQ annotation: x");
+        assert_eq!(message, "Bad input: malformed RAW_MQ annotation: x");
     }
 
     #[test]
@@ -698,6 +701,9 @@ mod deprecated_mq_dp_tests {
         else {
             panic!("a refusal")
         };
-        assert_eq!(message, "malformed RAW_MQ annotation: [3600.50, 7]");
+        assert_eq!(
+            message,
+            "Bad input: malformed RAW_MQ annotation: [3600.50, 7]"
+        );
     }
 }

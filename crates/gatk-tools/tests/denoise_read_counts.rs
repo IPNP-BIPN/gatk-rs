@@ -145,3 +145,17 @@ fn an_all_zero_row_is_refused() {
     let fractional = denoise_read_counts::transform_to_fractional_coverage(&[0.0, 0.0, 0.0]);
     assert!(denoise_read_counts::median(&fractional).is_nan());
 }
+
+/// GC content that tracks the counts is corrected away: the GC branch answers differently from
+/// the plain standardization, one finite value per interval. The exact values are measured by the
+/// DenoiseReadCountsIntegrationTest replay against GATK.
+#[test]
+fn gc_content_changes_the_standardization() {
+    let counts = [10.0, 20.0, 30.0, 40.0, 50.0];
+    let gc = [0.1, 0.3, 0.5, 0.7, 0.9];
+    let plain = denoise_read_counts::standardize(&counts, None).expect("a median");
+    let corrected = denoise_read_counts::standardize(&counts, Some(&gc)).expect("a median");
+    assert_eq!(corrected.len(), counts.len());
+    assert!(corrected.iter().all(|value| value.is_finite()), "{corrected:?}");
+    assert_ne!(plain, corrected);
+}

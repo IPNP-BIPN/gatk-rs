@@ -18427,6 +18427,12 @@ pub fn gnarly_genotyper(parser: &Parser) -> Outcome {
         if let Err(error) = outcome {
             failure = Some(match error {
                 genotyping::EngineError::Limitation(what) => limitation(&what),
+                genotyping::EngineError::Runtime { class, message }
+                    if class
+                        .starts_with("org.broadinstitute.hellbender.exceptions.UserException") =>
+                {
+                    Thrown::user(message)
+                }
                 genotyping::EngineError::Runtime { class, message } => {
                     Thrown::non_user(java_class_name(&class), message)
                 }
