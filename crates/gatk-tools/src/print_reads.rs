@@ -50,7 +50,7 @@ pub fn print_reads(
         source,
         options,
         filter,
-        htsjdk_bgzf::DEFAULT_COMPRESSION_LEVEL,
+        gatk_engine::bgzf::HTSJDK_COMPRESSION_LEVEL,
         htsjdk_bgzf::Deflater::Jdk,
     )
 }
@@ -71,5 +71,30 @@ pub fn print_reads_with(
         options.create_output_bam_index,
         level,
         deflater,
+    )
+}
+
+/// [`print_reads_with`] straight to `output`, a read at a time: see
+/// [`crate::sam_output::write_bam_file`]. The outer error is the traversal's, the inner one the
+/// file's.
+pub fn print_reads_to(
+    output: &std::path::Path,
+    source: &ReadsDataSource,
+    options: &Options,
+    filter: &dyn Fn(&BamRecord) -> bool,
+    level: u32,
+    deflater: htsjdk_bgzf::Deflater,
+    md5: bool,
+) -> Result<Result<crate::sam_output::Written, std::io::Error>, ReadsError> {
+    let records = crate::read_walker::traverse_iter(source, &options.intervals, false, filter)?;
+    let header = header_for_sam_writer(source.header(), options);
+    crate::sam_output::write_bam_file(
+        output,
+        &header,
+        records,
+        options.create_output_bam_index,
+        level,
+        deflater,
+        md5,
     )
 }

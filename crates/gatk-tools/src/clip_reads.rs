@@ -672,7 +672,7 @@ pub fn clip_reads(
         options,
         arguments,
         filter,
-        htsjdk_bgzf::DEFAULT_COMPRESSION_LEVEL,
+        gatk_engine::bgzf::HTSJDK_COMPRESSION_LEVEL,
         htsjdk_bgzf::Deflater::Jdk,
     )
 }
@@ -739,6 +739,90 @@ pub fn clip_reads_with(
         deflater,
     )?;
     Ok(Ok((bam, bai, accumulator.to_text(arguments.clip_adapter))))
+}
+
+/// [`clip_reads_with`] written to `path` as the reads come, which holds neither the traversal nor
+/// the BAM; a representation that can move a read still holds the clipped reads, to sort them.
+/// The first refusal, the traversal's or a clip's, leaves `path` as it was. Returns what was
+/// written and the statistics file's text.
+#[allow(clippy::too_many_arguments)]
+pub fn clip_reads_to(
+    path: &std::path::Path,
+    source: &ReadsDataSource,
+    options: &Options,
+    arguments: &ClipArguments,
+    filter: &dyn Fn(&BamRecord) -> bool,
+    level: u32,
+    deflater: htsjdk_bgzf::Deflater,
+    md5: bool,
+) -> Result<(crate::sam_output::Written, String), crate::sam_output::RewriteError<ClipReadsError>> {
+    use crate::sam_output::RewriteError;
+    let cycles = arguments.cycles().map_err(RewriteError::Refusal)?;
+    let sequences = arguments.sequences_to_clip();
+    let source_header = source.header();
+    let traversed = crate::read_walker::traverse_iter(source, &options.intervals, false, filter)
+        .map_err(RewriteError::Traversal)?;
+    let mut accumulator = ClippingData::new(&sequences);
+    let mut refusal = None;
+    let clipped = traversed.filter_map(|record| {
+        let record = match record {
+            Ok(record) => record,
+            Err(error) => return Some(Err(error)),
+        };
+        if arguments
+            .only_do_read
+            .as_ref()
+            .is_some_and(|name| &record.read_name != name)
+        {
+            return None;
+        }
+        let clipped = match clip_one(
+            &record,
+            Some(source_header),
+            &sequences,
+            cycles.as_ref(),
+            arguments,
+        ) {
+            Ok(clipped) => clipped,
+            Err(error) => {
+                refusal = Some(error);
+                // Only stops the writer; the refusal itself is the one kept above.
+                return Some(Err(ReadsError::Malformed(String::new())));
+            }
+        };
+        accumulator.n_total_reads += 1;
+        accumulator.n_total_bases += clipped.examined_bases as i64;
+        if clipped.was_clipped {
+            accumulator.n_clipped_reads += 1;
+            accumulator.add_data(&clipped.data);
+        }
+        (clipped.read.read_bases.len() as i32 >= arguments.min_read_length)
+            .then_some(Ok(clipped.read))
+    });
+    let header = header_for_sam_writer(source_header, TOOL_NAME, options);
+    let index = options.create_output_bam_index;
+    let written = if presorted(arguments.clipping_representation) {
+        crate::sam_output::write_bam_file(path, &header, clipped, index, level, deflater, md5)
+    } else {
+        // htsjdk's sorting collection, which is stable: two records that compare equal keep the
+        // order they were written in.
+        match clipped.collect::<Result<Vec<BamRecord>, ReadsError>>() {
+            Ok(mut records) => {
+                records.sort_by(coordinate::compare);
+                let records = records.into_iter().map(Ok);
+                crate::sam_output::write_bam_file(
+                    path, &header, records, index, level, deflater, md5,
+                )
+            }
+            Err(error) => Err(error),
+        }
+    };
+    match (written, refusal) {
+        (Err(_), Some(error)) => Err(RewriteError::Refusal(error)),
+        (Err(error), None) => Err(RewriteError::Traversal(error)),
+        (Ok(Err(error)), _) => Err(RewriteError::Io(error)),
+        (Ok(Ok(written)), _) => Ok((written, accumulator.to_text(arguments.clip_adapter))),
+    }
 }
 
 #[cfg(test)]

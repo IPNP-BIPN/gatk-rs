@@ -29,11 +29,10 @@ use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 
 use gatk_barclay::Parser;
+use gatk_engine::bgzf::{Reader as BgzfReader, Writer as BgzfWriter, WriterExt as _};
 use gatk_tools::feature_codec::{feature_of_line, Codec};
 use gatk_tools::index_feature_file::default_output;
 use gatk_tools::split_vcfs::{record_type, RecordType};
-use htsjdk_bgzf::read::BgzfReader;
-use htsjdk_bgzf::BgzfWriter;
 use htsjdk_tribble::index_write::Feature;
 use htsjdk_tribble::tabix::{FeatureRef, TabixFormat, TabixIndexCreator};
 use htsjdk_vcf::encoder::VcfEncoder;
@@ -178,14 +177,13 @@ impl Lines {
                 self.buffer.truncate(start + read);
                 Some(read > 0)
             }
-            Source::Block(reader) => match reader.next_block() {
-                Ok(Some(block)) => {
-                    self.buffer.extend_from_slice(&block.data);
-                    Some(true)
-                }
-                Ok(None) => Some(false),
-                Err(_) => None,
-            },
+            Source::Block(reader) => {
+                let data = std::io::BufRead::fill_buf(reader).ok()?;
+                let read = data.len();
+                self.buffer.extend_from_slice(data);
+                std::io::BufRead::consume(reader, read);
+                Some(read > 0)
+            }
         }
     }
 
@@ -264,11 +262,9 @@ impl Sink {
         let file = BufWriter::with_capacity(1 << 20, File::create(temp).ok()?);
         // Serially: the index asks for the file pointer before every record, which waits for the
         // blocks in flight anyway, and one thread is what the reference uses.
-        let (body, index) = if let Some((level, deflater)) = compression {
+        let (body, index) = if let Some((level, _)) = compression {
             (
-                Body::Block(Box::new(
-                    BgzfWriter::with_deflater(file, level, deflater).parallel(false),
-                )),
+                Body::Block(Box::new(gatk_engine::bgzf::writer(file, level))),
                 if create_index {
                     Index::Tabix(TabixIndexCreator::new(TabixFormat::VCF), Order::default())
                 } else {
@@ -349,17 +345,16 @@ impl Sink {
                 Some(())
             }
             (Body::Block(writer), index) => {
-                let file = writer.into_inner().ok()?.into_inner().ok()?;
+                let file = writer.finish().ok()?.into_inner().ok()?;
                 let size = file.metadata().ok()?.len();
                 drop(file);
                 let tabix = match index {
                     Index::Tabix(creator, _) => {
                         // Closed before the terminator block, which does not move the address.
-                        let end = size.checked_sub(htsjdk_bgzf::EMPTY_GZIP_BLOCK.len() as u64)?;
+                        let end = size.checked_sub(gatk_engine::bgzf::EOF_BLOCK.len() as u64)?;
                         let index = creator.finish((end << 16) as i64).ok()?;
-                        let mut writer = BgzfWriter::with_deflater(Vec::new(), level, deflater);
-                        writer.write_all(&index.write_body()).ok()?;
-                        Some(writer.into_inner().ok()?)
+                        let _ = deflater;
+                        Some(gatk_engine::bgzf::compress(&index.write_body(), level).ok()?)
                     }
                     _ => None,
                 };

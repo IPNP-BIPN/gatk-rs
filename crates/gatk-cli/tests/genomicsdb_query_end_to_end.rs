@@ -208,4 +208,157 @@ fn the_callers_read_the_workspace_as_the_reference_does() {
     let text = corpus::read_golden(&golden);
     replay(&text, &root);
     refusals();
+    let (plain, all) = plain_records_are_inert(
+        "genomicsdb-query-dump/ws",
+        "genomicsdb-query-dump/cgv_ref.fasta",
+    );
+    assert!(plain > 0 && plain < all, "{plain} plain records of {all}");
+}
+
+/// Every record of a whole-workspace query, with GenotypeGVCFs' export options, that the plain
+/// reference block grammar takes decodes and is an inert reference block: the guard of the
+/// streamed GenotypeGVCFs, which never decodes such a record. The counts of plain records and
+/// of all records.
+fn plain_records_are_inert(workspace: &str, reference: &str) -> (usize, usize) {
+    use gatk_tools::genomicsdb_query::{ExportOptions, Workspace};
+    use gatk_tools::reference_confidence_merger::{is_plain_reference_block, Merger};
+    struct Reference(gatk_engine::reference::ReferenceFileSource);
+    impl gatk_tools::gvcf_blocks::ReferenceBase for Reference {
+        fn base(&mut self, contig: &str, position: i64) -> u8 {
+            self.0
+                .query_windowed(contig, position as i32, position as i32)
+                .ok()
+                .and_then(|bases| bases.first().copied())
+                .unwrap_or(b'N')
+        }
+    }
+    let mut reference = Reference(
+        gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(reference))
+            .expect("the reference"),
+    );
+    let workspace = Workspace::open(std::path::Path::new(workspace)).expect("the workspace");
+    let file =
+        htsjdk_vcf::reader::read_vcf(&workspace.header().expect("the header")).expect("the header");
+    let header = &file.header;
+    let merger = Merger {
+        header,
+        annotations: Vec::new(),
+        somatic: false,
+        drop_somatic_filtering_annotations: false,
+        call_genotypes: true,
+    };
+    assert!(merger.plain_reference_blocks_are_inert(header));
+    let info_types = htsjdk_vcf::record_parse::InfoTypes::new(header);
+    let samples = std::sync::Arc::<[String]>::from(header.samples.clone());
+    let options = ExportOptions {
+        produce_gt: true,
+        max_diploid_alt_alleles: 50,
+        max_genotype_count: 1024,
+        drop_plain_reference_blocks: None,
+    };
+    let (mut plain, mut all) = (0, 0);
+    // The lines a query that drops plain reference blocks must still write, in order.
+    let mut kept = std::hash::DefaultHasher::new();
+    let mut check = |text: &mut String| -> Result<(), String> {
+        for line in text.lines() {
+            all += 1;
+            if !is_plain_reference_block(line, header.samples.len()) {
+                std::hash::Hash::hash(line, &mut kept);
+                continue;
+            }
+            plain += 1;
+            let decoded = htsjdk_vcf::record_parse::decode_line_with(
+                line,
+                header,
+                &info_types,
+                all,
+                file.codec_version,
+            )
+            .unwrap_or_else(|error| panic!("{line}: {}", error.message()))
+            .expect("a record");
+            let mut vc = decoded.variant;
+            let block = decoded.genotype_block.expect("genotypes");
+            let context = htsjdk_vcf::genotype_parse::GenotypeContext {
+                line,
+                header,
+                version: file.codec_version,
+                contig: &vc.contig,
+                pos: vc.start,
+                line_number: all,
+            };
+            let genotypes =
+                htsjdk_vcf::genotype_parse::parse_genotypes(&block, &vc.alleles, &context)
+                    .unwrap_or_else(|error| panic!("{line}: {}", error.message()));
+            vc.genotypes = htsjdk_vcf::genotypes_context::GenotypesContext::lazy(
+                genotypes,
+                block,
+                samples.clone(),
+            );
+            assert!(
+                merger.is_inert_reference_block(&vc, &vc.contig, vc.start),
+                "{line}"
+            );
+        }
+        text.clear();
+        Ok(())
+    };
+    let mut out = String::new();
+    for array in workspace.arrays() {
+        workspace
+            .stream_with(
+                array,
+                array.start,
+                array.end,
+                &options,
+                &mut reference,
+                &mut out,
+                &mut check,
+            )
+            .expect("the query");
+    }
+    // The same query, dropping them as it writes: every other line, in order, and no more.
+    let dropping = ExportOptions {
+        drop_plain_reference_blocks: Some(header.samples.len()),
+        ..options
+    };
+    let mut written = std::hash::DefaultHasher::new();
+    let mut lines = 0;
+    let mut collect = |text: &mut String| -> Result<(), String> {
+        for line in text.lines() {
+            lines += 1;
+            std::hash::Hash::hash(line, &mut written);
+        }
+        text.clear();
+        Ok(())
+    };
+    for array in workspace.arrays() {
+        workspace
+            .stream_with(
+                array,
+                array.start,
+                array.end,
+                &dropping,
+                &mut reference,
+                &mut out,
+                &mut collect,
+            )
+            .expect("the query");
+    }
+    assert_eq!(lines, all - plain);
+    assert_eq!(
+        std::hash::Hasher::finish(&written),
+        std::hash::Hasher::finish(&kept)
+    );
+    (plain, all)
+}
+
+/// [`plain_records_are_inert`] at scale: `GATK_RS_GENOMICSDB` names a workspace and
+/// `GATK_RS_REFERENCE` its reference.
+#[test]
+#[ignore]
+fn every_plain_record_of_a_workspace_is_inert() {
+    let workspace = std::env::var("GATK_RS_GENOMICSDB").expect("GATK_RS_GENOMICSDB");
+    let reference = std::env::var("GATK_RS_REFERENCE").expect("GATK_RS_REFERENCE");
+    let (plain, all) = plain_records_are_inert(&workspace, &reference);
+    eprintln!("{plain} plain records of {all}");
 }
