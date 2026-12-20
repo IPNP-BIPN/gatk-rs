@@ -204,16 +204,17 @@
   {
    "name": "NA12878.chr20.cram",
    "image": "samtools",
-   "derive": "samtools view -@ 4 -T chr20.fasta -C --output-fmt-option version=3.1 -o NA12878.chr20.cram NA12878.chr20.bam",
-   "sha256": "36a826303dfcfd6b9d5c3ba42d896714a41d57d2e9816074766ddac53b4016af",
-   "bytes": 302381318
+   "derive_comment": "One thread: with -@ 4 samtools picks a different compression method per block from run to run, so the CRAM 3.1 bytes differ (samtools/samtools#2445; the records are the same). The CRAM file ID comes from the output name: always write NA12878.chr20.cram.",
+   "derive": "samtools view -T chr20.fasta -C --output-fmt-option version=3.1 -o NA12878.chr20.cram NA12878.chr20.bam",
+   "sha256": "fa1068da02f2ccf17ae48826bed9c32b4c7fd10e3435ba9983322593636b8562",
+   "bytes": 302655574
   },
   {
    "name": "NA12878.chr20.cram.crai",
    "image": "samtools",
    "derive": "samtools index NA12878.chr20.cram",
-   "sha256": "58ebb585a610df84d43ef97e79ab137cca86ff858752a2c7a3d40c88a2487550",
-   "bytes": 30956
+   "sha256": "f10efb6bf42ad0bd3237c54e0d0ab6e6a609be5734495383e05ea2de4ef80119",
+   "bytes": 30957
   },
   {
    "name": "read_names.txt",
@@ -846,70 +847,70 @@
   },
   {
    "name": "SplitReads",
-   "group": "reads-a",
+   "group": "reads-c",
    "needs": [],
    "args": "-I {data}/NA12878.chr20.bam -O {out} --split-sample true",
    "timeout": 1800
   },
   {
    "name": "LeftAlignIndels",
-   "group": "reads-a",
+   "group": "reads-c",
    "needs": [],
    "args": "-R {data}/chr20.fasta -I {data}/NA12878.chr20.bam -O {out}/left_aligned.bam",
    "timeout": 1800
   },
   {
    "name": "CreateHadoopBamSplittingIndex",
-   "group": "reads-a",
+   "group": "reads-c",
    "needs": [],
    "args": "-I {data}/NA12878.chr20.bam -O {out}/reads.bam.sbi",
    "timeout": 1800
   },
   {
    "name": "FastaReferenceMaker",
-   "group": "reads-a",
+   "group": "reads-c",
    "needs": [],
    "args": "-R {data}/chr20.fasta -O {out}/made.fasta",
    "timeout": 1800
   },
   {
    "name": "CountBasesInReference",
-   "group": "reads-a",
+   "group": "reads-c",
    "needs": [],
    "args": "-R {data}/chr20.fasta -O {out}/bases.txt",
    "timeout": 1800
   },
   {
    "name": "ShiftFasta",
-   "group": "reads-a",
+   "group": "reads-c",
    "needs": [],
    "args": "-R {data}/chr20.fasta -O {out}/shifted.fasta --shift-back-output {out}/shiftback.chain --interval-file-name {out}/shift",
    "timeout": 1800
   },
   {
    "name": "CompareReferences",
-   "group": "reads-a",
+   "group": "reads-c",
    "needs": [],
    "args": "-R {data}/chr20.fasta --references-to-compare {data}/chr20.fasta -O {out}/references.table",
    "timeout": 1800
   },
   {
    "name": "SplitIntervals",
-   "group": "reads-a",
+   "group": "reads-c",
    "needs": [],
    "args": "-R {data}/chr20.fasta -L chr20 --scatter-count 50 -O {out}/split",
    "timeout": 1800
   },
   {
    "name": "ComposeSTRTableFile",
-   "group": "reads-a",
+   "group": "reads-c",
    "needs": [],
    "args": "-R {data}/chr20.fasta -O {out}/str.zip",
    "timeout": 1800
   },
   {
    "name": "CalibrateDragstrModel",
-   "group": "reads-a",
+   "group": "reads-c",
    "needs": [
     "ComposeSTRTableFile"
    ],
@@ -918,42 +919,42 @@
   },
   {
    "name": "SetNmAndUqTags",
-   "group": "reads-a",
+   "group": "reads-c",
    "needs": [],
    "args": "-R {data}/chr20.fasta -I {data}/NA12878.chr20.bam -O {out}/tags.bam",
    "timeout": 1800
   },
   {
    "name": "SetNmMdAndUqTags",
-   "group": "reads-a",
+   "group": "reads-c",
    "needs": [],
    "args": "-R {data}/chr20.fasta -I {data}/NA12878.chr20.bam -O {out}/tags.bam",
    "timeout": 1800
   },
   {
    "name": "AddCommentsToBam",
-   "group": "reads-a",
+   "group": "reads-c",
    "needs": [],
    "args": "-I {data}/NA12878.chr20.bam -O {out}/commented.bam -C scale",
    "timeout": 1800
   },
   {
    "name": "BuildBamIndex",
-   "group": "reads-a",
+   "group": "reads-c",
    "needs": [],
    "args": "-I {data}/NA12878.chr20.bam -O {out}/reads.bai",
    "timeout": 1800
   },
   {
    "name": "CheckTerminatorBlock",
-   "group": "reads-a",
+   "group": "reads-c",
    "needs": [],
    "args": "-I {data}/NA12878.chr20.bam",
    "timeout": 1800
   },
   {
    "name": "GatherBamFiles",
-   "group": "reads-a",
+   "group": "reads-c",
    "needs": [],
    "args": "-I {data}/NA12878.chr20.bam -O {out}/gathered.bam",
    "timeout": 1800
@@ -1042,7 +1043,9 @@
    "needs": [],
    "args": "-R {data}/chr20.fasta -I {data}/NA12878.chr20.bam -L chr20:30000000-31000000 --fasta-file {out}/la.fa --gfa-file {out}/la.gfa --assembly-name chr20",
    "timeout": 1800,
-   "note": "1 Mb: the tool assembles one locus's reads, it is not meant for a whole contig"
+   "note": "1 Mb: the tool assembles one locus's reads, it is not meant for a whole contig",
+   "java_options": "-Xss512m",
+   "java_options_comment": "GATK 4.7.0.0's findCuts and markCyclesRecursion recurse once per contig and overflow the default stack on this interval (exit 1, StackOverflowError); with -Xss512m it completes, and its FASTA is the port's"
   },
   {
    "name": "ExtractOriginalAlignmentRecordsByNameSpark",
@@ -1223,7 +1226,7 @@
    "name": "CRAMIssue8768Detector",
    "group": "cram",
    "needs": [],
-   "args": "-R {data}/chr20.fasta -I {data}/NA12878.chr20.cram -O {out}/cram8768.txt --output-tsv {out}/cram8768.tsv --disable-sequence-dictionary-validation true",
+   "args": "-R {data}/chr20.fasta -I {data}/NA12878.chr20.cram -O {out}/cram8768.txt --output-tsv {out}/cram8768.tsv",
    "timeout": 1800
   },
   {
