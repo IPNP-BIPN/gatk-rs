@@ -441,7 +441,8 @@ def read_output(out_dir, row_args=()):
         if name.endswith(".zip") and note("zip-members"):
             parts.append(f"{name}: {zip_members(raw)}")
             continue
-        if (name.endswith(".hdf5") or name.endswith(".h5")) and note("hdf5-tree"):
+        # By signature too: `--format HDF5 --output counts.tsv` (CollectReadCounts) is an HDF5 file.
+        if (name.endswith((".hdf5", ".h5")) or raw[:8] == b"\x89HDF\r\n\x1a\n") and note("hdf5-tree"):
             parts.append(f"{name}: {hdf5_members(path)}")
             continue
         if unordered_traversals(name, row_args) and note("unordered-traversals"):
