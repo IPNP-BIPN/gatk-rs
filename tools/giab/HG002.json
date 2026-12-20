@@ -1,0 +1,147 @@
+{
+ "comment": "GIAB concordance (Phase 8, evidence on the Broad's criteria): the germline chain on HG002 chr20, GATK 4.7.0.0 and the port, then hap.py against the GIAB v4.2.1 benchmark. Same form as tools/speed/scale.json: every file is derived from a public GIAB or NCBI source by the command beside it, in the pinned image beside it, and pinned by the sha256 of what that produces. `python3 tools/speed/scale_data.py DIR --spec tools/giab/HG002.json` derives and checks; add `--pin` to write the hashes.",
+ "sample": "HG002",
+ "contig": "chr20",
+ "images": {
+  "samtools": "quay.io/biocontainers/samtools@sha256:a130447589651ed09252aa95a5e4f4132942cdb54d835d81a04a9a930d656561",
+  "bcftools": "quay.io/biocontainers/bcftools@sha256:186c45de3059dbb1837006c27788284c89d17f8e693e7804624b6cf6ca5caca0",
+  "happy": "jmcdani20/hap.py@sha256:0812d37e7210011e407914deb3da2094ec8258077b21d3211e694e5ca303b489"
+ },
+ "image_tags": {
+  "samtools": "1.24--h9dcdb79_1",
+  "bcftools": "1.24--h118bc1c_4",
+  "happy": "v0.3.12"
+ },
+ "sources": {
+  "reads": {
+   "url": "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/data/AshkenazimTrio/HG002_NA24385_son/NIST_HiSeq_HG002_Homogeneity-10953946/NHGRI_Illumina300X_AJtrio_novoalign_bams/HG002.GRCh38.60x.1.bam",
+   "bytes": 126230242948,
+   "what": "GIAB HG002 (NIST HiSeq 2x148, novoalign, GRCh38_full_plus_hs38d1_analysis_set_minus_alts), 60x, chr20 downsampled to about 30x"
+  },
+  "reference": {
+   "url": "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/references/GRCh38/GCA_000001405.15_GRCh38_no_alt_analysis_set.fasta.gz",
+   "what": "GIAB's copy of the GRCh38 no-alt analysis set (bgzipped, .fai and .gzi beside it)"
+  },
+  "dbsnp": {
+   "url": "https://ftp.ncbi.nih.gov/snp/archive/b157/VCF/GCF_000001405.40.gz",
+   "what": "NCBI dbSNP build 157, GRCh38 (RefSeq contig names)"
+  },
+  "truth": {
+   "url": "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/AshkenazimTrio/HG002_NA24385_son/NISTv4.2.1/GRCh38/HG002_GRCh38_1_22_v4.2.1_benchmark.vcf.gz",
+   "what": "GIAB HG002 small-variant benchmark v4.2.1, GRCh38"
+  },
+  "truth_bed": {
+   "url": "https://ftp-trace.ncbi.nlm.nih.gov/ReferenceSamples/giab/release/AshkenazimTrio/HG002_NA24385_son/NISTv4.2.1/GRCh38/HG002_GRCh38_1_22_v4.2.1_benchmark_noinconsistent.bed",
+   "what": "its confident regions"
+  }
+ },
+ "files": [
+  {
+   "name": "chr20.fasta",
+   "image": "samtools",
+   "derive": "samtools faidx {reference} chr20 > chr20.fasta",
+   "sha256": "61eba5b05ef7d9ae5310e756c1143fa48072de3856d36871bb14e57aa2435ff3",
+   "bytes": 65364805
+  },
+  {
+   "name": "chr20.fasta.fai",
+   "image": "samtools",
+   "derive": "samtools faidx chr20.fasta",
+   "sha256": "295950bb320e5f27b37360000d77303187e6399bf8e7705aa26fd4a1c88ba115",
+   "bytes": 23
+  },
+  {
+   "name": "chr20.dict",
+   "image": "samtools",
+   "derive": "samtools dict -o chr20.dict chr20.fasta",
+   "sha256": "4e2bc71e279636ba4465dc81ba121f57c8bdd41be81e0d67a35f26e78f5e859b",
+   "bytes": 112
+  },
+  {
+   "name": "HG002.chr20.bam",
+   "image": "samtools",
+   "derive": "samtools view -@ 4 -u -s 42.5 {reads} chr20 | samtools addreplacerg -u -m overwrite_all -r '@RG\\tID:HG002\\tSM:HG002\\tLB:HG002\\tPL:ILLUMINA' - | samtools sort -@ 4 -m 1G -T /tmp/sort -o HG002.chr20.bam -",
+   "sha256": "144d0a9e80e36cdea188f414fa5358754ee9d6613bc1261bd2192c8bd6edd6d7",
+   "bytes": 1302105444
+  },
+  {
+   "name": "HG002.chr20.bam.bai",
+   "image": "samtools",
+   "derive": "samtools index HG002.chr20.bam",
+   "sha256": "4f27beec22af51f7004eaaf5ae444f88a285aeed7adacaebc3e83cdfbf989eda",
+   "bytes": 211184
+  },
+  {
+   "name": "dbsnp157.chr20.vcf.gz",
+   "image": "bcftools",
+   "derive": "printf 'NC_000020.11\\tchr20\\n' > /tmp/chr && bcftools view --no-version -r NC_000020.11 -Ou {dbsnp} | bcftools annotate --no-version --rename-chrs /tmp/chr -Ou | bcftools view --no-version -t chr20 -Oz -o dbsnp157.chr20.vcf.gz",
+   "sha256": "7242635ea53eb3cd751f00022d1bca8d2c0e6df91cd0d8b72123739c604518c2",
+   "bytes": 583854299
+  },
+  {
+   "name": "dbsnp157.chr20.vcf.gz.tbi",
+   "image": "bcftools",
+   "derive": "bcftools index -t dbsnp157.chr20.vcf.gz",
+   "sha256": "b26497189842607feb17a144cd450eed28744f863f7be9b26f17984f80b5dd15",
+   "bytes": 65507
+  },
+  {
+   "name": "truth.chr20.vcf.gz",
+   "image": "bcftools",
+   "derive": "bcftools view --no-version -r chr20 -Oz -o truth.chr20.vcf.gz {truth}",
+   "sha256": "3713fe8baa96d7230c5414a24e452713e5d23d744e2b5c305d9a7914842868cc",
+   "bytes": 3237143
+  },
+  {
+   "name": "truth.chr20.vcf.gz.tbi",
+   "image": "bcftools",
+   "derive": "bcftools index -t truth.chr20.vcf.gz",
+   "sha256": "cfc5d7790a920b2bf91618f378e42b75f6e62ac91997c46e8b38fc852fd9947a",
+   "bytes": 36404
+  },
+  {
+   "name": "truth.chr20.bed",
+   "image": "bcftools",
+   "derive": "wget -qO- {truth_bed} | awk '$1 == \"chr20\"' > truth.chr20.bed",
+   "sha256": "52d9c15a5c5e4552da1b9111fbcb5514a8d65b4ed5ad95542f22ffdcdd16a3f3",
+   "bytes": 240941
+  }
+ ],
+ "steps": [
+  {
+   "name": "MarkDuplicates",
+   "group": "prep",
+   "needs": [],
+   "timeout": 3000,
+   "args": "-I {data}/HG002.chr20.bam -O {out}/md.bam -M {out}/md.metrics --TMP_DIR /work/tmp"
+  },
+  {
+   "name": "BaseRecalibrator",
+   "group": "prep",
+   "needs": [
+    "MarkDuplicates"
+   ],
+   "timeout": 3000,
+   "args": "-R {data}/chr20.fasta -I {in}/MarkDuplicates/md.bam --known-sites {data}/dbsnp157.chr20.vcf.gz -O {out}/recal.table"
+  },
+  {
+   "name": "ApplyBQSR",
+   "group": "prep",
+   "needs": [
+    "MarkDuplicates",
+    "BaseRecalibrator"
+   ],
+   "timeout": 3000,
+   "args": "-R {data}/chr20.fasta -I {in}/MarkDuplicates/md.bam --bqsr-recal-file {in}/BaseRecalibrator/recal.table -O {out}/bqsr.bam"
+  },
+  {
+   "name": "HaplotypeCaller",
+   "group": "call",
+   "needs": [
+    "ApplyBQSR"
+   ],
+   "timeout": 9900,
+   "args": "-R {data}/chr20.fasta -I {in}/ApplyBQSR/bqsr.bam -L chr20 --native-pair-hmm-threads {threads} -O {out}/calls.vcf.gz --add-output-vcf-command-line false"
+  }
+ ]
+}

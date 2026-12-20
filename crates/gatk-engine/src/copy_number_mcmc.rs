@@ -1,3 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Portions of this file are translated to Rust from code licensed under the Apache
+// License, Version 2.0: Apache Commons Math.
+// Copyright 2001-2015 The Apache Software Foundation
+// Licensed under the Apache License, Version 2.0 (the "License"); you may not use
+// this file except in compliance with the License. You may obtain a copy of the License at
+// http://www.apache.org/licenses/LICENSE-2.0 or in THIRD-PARTY-NOTICES. Unless required by
+// applicable law or agreed to in writing, software distributed under the License is
+// distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND.
+// Changed: translated from Java to Rust by Benjamin Demaille, 2026.
+
 //! The Markov-chain machinery `ModelSegments` fits its two models with.
 //!
 //! Ported from `org.broadinstitute.hellbender.utils.mcmc` (`AbstractSliceSampler`,
@@ -405,33 +417,7 @@ pub fn commons_variance(values: &[f64]) -> f64 {
     }
 }
 
-/// `DoubleStream.sum()` as the oracle's JDK 17.0.19 computes it: Kahan summation whose final
-/// step SUBTRACTS the stored compensation.
-///
-/// The accumulator keeps the rounding error with the opposite sign to the running sum, and the
-/// final sum is `sum - compensation`. [`crate::allele_fraction_cluster::double_stream_sum`] adds
-/// it instead, which is a different double whenever the compensation is not zero: two
-/// allele-fraction likelihoods of one segment, `-20.337...` and `-32.733...`, sum to
-/// `0xc04a890dc9de42ed` on the oracle and `...42ef` when the compensation is added. Measured by
-/// tracing `AlleleFractionLikelihoods.segmentLogLikelihood` inside the oracle container.
-pub fn double_stream_sum(values: &[f64]) -> f64 {
-    let mut sum = 0.0;
-    let mut compensation = 0.0;
-    let mut simple = 0.0;
-    for value in values {
-        let tmp = value - compensation;
-        let velvel = sum + tmp;
-        compensation = (velvel - sum) - tmp;
-        sum = velvel;
-        simple += value;
-    }
-    let total = sum - compensation;
-    if total.is_nan() && simple.is_infinite() {
-        simple
-    } else {
-        total
-    }
-}
+pub use crate::stream_sum::double_stream_sum;
 
 /// `DoubleStream.average()`: the compensated sum over the count, or `None` for no values.
 pub fn double_stream_average(values: &[f64]) -> Option<f64> {

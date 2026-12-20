@@ -254,6 +254,11 @@ fn every_run_replays_as_the_reference_ran_it() {
                 (name, bytes)
             })
             .collect();
+        // By content, not deflate bytes (htsjdk-rs decision 0055).
+        let (produced, reference) = (
+            corpus::by_content(&produced),
+            corpus::by_content(&reference),
+        );
         let names = |files: &[(String, Vec<u8>)]| -> Vec<String> {
             files.iter().map(|(name, _)| name.clone()).collect()
         };

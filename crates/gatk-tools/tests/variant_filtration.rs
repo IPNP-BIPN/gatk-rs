@@ -93,7 +93,17 @@ fn parse_record(line: &str) -> Record {
                     );
                 }
             }
-            GenotypeFields { fields, filters }
+            // `isCalled()`: some allele that is not `.`; no GT at all is UNAVAILABLE.
+            let called = format
+                .iter()
+                .zip(&values)
+                .find(|(key, _)| **key == "GT")
+                .is_some_and(|(_, gt)| gt.split(['/', '|']).any(|allele| allele != "."));
+            GenotypeFields {
+                fields,
+                filters,
+                called,
+            }
         })
         .collect();
     Record {
