@@ -702,7 +702,101 @@ pub struct Options {
     pub endpoints: Vec<i32>,
 }
 
-/// An interval `getIntervalObjectsToQueryOver` hands the walker.
+/// One transcript of a `--calculate-coverage-over-genes` file, as `RefSeqCodec.decode` reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gene {
+    pub name: String,
+    pub contig: String,
+    pub start: i32,
+    pub end: i32,
+    /// 1-based, inclusive.
+    pub exons: Vec<(i32, i32)>,
+}
+
+impl Gene {
+    /// `RefSeqFeature.contains`: a locus counts toward the gene only on an exon.
+    pub fn contains(&self, position: i32) -> bool {
+        if self.exons.is_empty() {
+            return (self.start..=self.end).contains(&position);
+        }
+        self.exons
+            .iter()
+            .any(|&(start, end)| (start..=end).contains(&position))
+    }
+
+    /// `getTotalExonLength`.
+    pub fn total_exon_length(&self) -> i64 {
+        if self.exons.is_empty() {
+            return i64::from(self.end - self.start + 1);
+        }
+        self.exons
+            .iter()
+            .map(|&(start, end)| i64::from(end - start + 1))
+            .sum()
+    }
+}
+
+/// `RefSeqCodec.decode` over a whole file: `#` lines are skipped, and so is a transcript whose
+/// coding start is past its coding end (a non-coding `NR_` one).
+pub fn parse_refseq(text: &str) -> Result<Vec<Gene>, String> {
+    let mut genes = Vec::new();
+    for line in text.lines().filter(|line| !line.starts_with('#')) {
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.len() < 16 {
+            return Err(format!(
+                "RefSeq (decode) : Unable to parse line -> {line}, we expected at least 16 \
+                 columns, we saw {}",
+                fields.len()
+            ));
+        }
+        let number = |text: &str| {
+            text.parse::<i32>()
+                .map_err(|_| format!("For input string: \"{text}\""))
+        };
+        if fields[3] != "+" && fields[3] != "-" {
+            return Err(format!(
+                "Expected strand symbol (+/-), found: {} for line={line}",
+                fields[3]
+            ));
+        }
+        if number(fields[6])? + 1 > number(fields[7])? {
+            continue;
+        }
+        // Java's `split` drops the trailing empty field the list's last comma leaves.
+        let list = |text: &str| -> Vec<String> {
+            let mut parts: Vec<String> = text.split(',').map(str::to_string).collect();
+            while parts.len() > 1 && parts.last().is_some_and(|p| p.is_empty()) {
+                parts.pop();
+            }
+            parts
+        };
+        let (starts, ends, frames) = (list(fields[9]), list(fields[10]), list(fields[15]));
+        if starts.len() != ends.len() {
+            return Err(format!(
+                "Data format error: numbers of exon start and stop positions differ for line={line}"
+            ));
+        }
+        if starts.len() != frames.len() {
+            return Err(format!(
+                "Data format error: numbers of exons and exon frameshifts differ for line={line}"
+            ));
+        }
+        let mut exons = Vec::new();
+        for (start, end) in starts.iter().zip(&ends) {
+            exons.push((number(start)? + 1, number(end)?));
+        }
+        genes.push(Gene {
+            name: fields[12].to_string(),
+            contig: fields[2].to_string(),
+            start: number(fields[4])? + 1,
+            end: number(fields[5])?,
+            exons,
+        });
+    }
+    Ok(genes)
+}
+
+/// An interval or a gene `getIntervalObjectsToQueryOver` hands the walker.
 #[derive(Debug, Clone)]
 struct Target {
     contig: String,
@@ -710,6 +804,7 @@ struct Target {
     end: i32,
     /// The `SimpleInterval.hashCode` that places it in the walker's `HashSet`.
     hash: i32,
+    gene: Option<Gene>,
     stores: Vec<Stats>,
 }
 
@@ -761,16 +856,23 @@ pub struct Coverage {
     per_locus: String,
     interval_summaries: Vec<String>,
     interval_tables: Vec<Option<Vec<Vec<i64>>>>,
+    /// The sample partition's index, when a gene list was given.
+    gene_partition: Option<usize>,
+    gene_summary: String,
+    gene_table: Option<Vec<Vec<i64>>>,
+    omit_partially_covered_genes: bool,
 }
 
 impl Coverage {
     /// `onTraversalStart`, with the `-L` intervals unmerged and sorted
     /// (`getIntervalsWithoutMerging`) as `(contig, start, end)`. Equal intervals are one object
-    /// to the walker's `HashSet` and map, so they are one target.
+    /// to the walker's `HashSet` and map, so they are one target. `genes` is `Some` when a gene
+    /// list was given, which needs the sample partition.
     pub fn new(
         options: Options,
         partitioning: Partitioning,
         intervals: &[(String, i32, i32)],
+        genes: Option<(Vec<Gene>, bool)>,
     ) -> Coverage {
         let stores = |locus_table| {
             partitioning
@@ -791,10 +893,31 @@ impl Coverage {
                     start: *start,
                     end: *end,
                     hash: simple_interval_hash(contig, *start, *end),
+                    gene: None,
                     stores: Vec::new(),
                 });
             }
         }
+        let gene_partition = genes
+            .as_ref()
+            .and_then(|_| partitioning.partitions.iter().position(|p| *p == "sample"));
+        let (genes, omit_partially_covered_genes) = genes.unwrap_or_default();
+        // shortcut: transcripts the walker closes at one locus come out in its HashSet's order,
+        // which for a RefSeqFeature is the JVM's identity hash; this writes them in the order of
+        // their start, then the file's. Upgrade only if GATK ever orders them.
+        for gene in genes {
+            targets.push(Target {
+                contig: gene.contig.clone(),
+                start: gene.start,
+                end: gene.end,
+                hash: 0,
+                gene: Some(gene),
+                stores: Vec::new(),
+            });
+        }
+        let gene_summary = gene_partition
+            .map(|p| summary_header("Gene", &partitioning.ids[p], &options.thresholds))
+            .unwrap_or_default();
         let mut per_locus = String::new();
         if !options.omissions.depth_output_at_each_base {
             per_locus = per_locus_header(&partitioning, options.print_base_counts);
@@ -816,6 +939,10 @@ impl Coverage {
             per_locus,
             interval_summaries,
             interval_tables,
+            gene_partition,
+            gene_summary,
+            gene_table: None,
+            omit_partially_covered_genes,
             options,
             partitioning,
         }
@@ -880,7 +1007,15 @@ impl Coverage {
             stats.update(depths);
         }
         for &t in &current {
-            for (stats, depths) in self.targets[t].stores.iter_mut().zip(&depths) {
+            let target = &mut self.targets[t];
+            if target
+                .gene
+                .as_ref()
+                .is_some_and(|gene| !gene.contains(position))
+            {
+                continue;
+            }
+            for (stats, depths) in target.stores.iter_mut().zip(&depths) {
                 stats.update(depths);
             }
         }
@@ -897,6 +1032,24 @@ impl Coverage {
                 continue;
             }
             let target = &self.targets[t];
+            if let Some(gene) = &target.gene {
+                let Some(p) = self.gene_partition else {
+                    continue;
+                };
+                let stats = &target.stores[p];
+                if !self.omit_partially_covered_genes || gene.total_exon_length() <= stats.loci {
+                    self.gene_summary.push_str(&summary_row(
+                        &gene.name,
+                        stats,
+                        &self.options.thresholds,
+                    ));
+                    let table = self.gene_table.get_or_insert_with(|| {
+                        vec![vec![0; stats.endpoints.len() + 1]; stats.histograms.len()]
+                    });
+                    update_target_table(table, stats);
+                }
+                continue;
+            }
             if self.options.omissions.interval_statistics {
                 continue;
             }
@@ -924,6 +1077,18 @@ impl Coverage {
         let mut files = Vec::new();
         if !options.omissions.depth_output_at_each_base {
             files.push((String::new(), std::mem::take(&mut self.per_locus)));
+        }
+        if self.gene_partition.is_some() {
+            files.push((
+                ".sample_gene_summary".to_string(),
+                std::mem::take(&mut self.gene_summary),
+            ));
+            let table = self
+                .gene_table
+                .as_ref()
+                .map(|table| target_table(table, &options.endpoints))
+                .unwrap_or_default();
+            files.push((".sample_gene_statistics".to_string(), table));
         }
         for (p, partition) in self.partitioning.partitions.iter().enumerate() {
             let name = file_partition_name(partition);

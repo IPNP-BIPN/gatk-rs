@@ -19,9 +19,9 @@
 use gatk_corpus as corpus;
 use gatk_tools::depth_of_coverage::{
     base_counts, bin_endpoints, check_base_quality, decimal, for_each_locus, java_hash_set_order,
-    partition_id, pct_above, per_locus_header, per_locus_row, quantile, simple_interval_hash,
-    update_target_table, written_suffixes, Coverage, CoverageError, Element, Omissions, Options,
-    Partitioning, Read, ReadGroup, Stats, BASE_COUNT_ORDER,
+    parse_refseq, partition_id, pct_above, per_locus_header, per_locus_row, quantile,
+    simple_interval_hash, update_target_table, written_suffixes, Coverage, CoverageError, Element,
+    Omissions, Options, Partitioning, Read, ReadGroup, Stats, BASE_COUNT_ORDER,
 };
 
 fn golden() -> String {
@@ -543,7 +543,7 @@ fn the_interval_summary_follows_the_walker() {
         ("chr1".to_string(), 1, 3),
         ("chr1".to_string(), 2, 2),
     ];
-    let mut walker = Coverage::new(options, by_sample(), &intervals);
+    let mut walker = Coverage::new(options, by_sample(), &intervals, None);
     let one = [[1, 0, 0, 0, 0, 0], [0; 6], [0; 6]];
     walker.locus("chr1", 1, Some(&one));
     walker.locus("chr1", 2, None);
@@ -561,5 +561,75 @@ fn the_interval_summary_follows_the_walker() {
             "chr1:2-2,0,NaN,0,NaN,1,1,1,NaN,0,NaN,1,1,1,NaN",
             "chr1:1-3,2,1.00,2,1.00,2,2,2,100.0,0,0.00,1,1,1,0.0"
         ]
+    );
+}
+
+/// `RefSeqCodec.decode`: 0-based starts made 1-based, comments and non-coding transcripts skipped.
+#[test]
+fn a_refseq_file_is_read_as_the_codec_reads_it() {
+    let text = "#bin\tname\n\
+        1\tNM_1\tchr1\t-\t9\t30\t11\t25\t2\t9,19,\t12,30,\t0\tG1\tcmpl\tcmpl\t0,1,\n\
+        1\tNR_2\tchr1\t+\t9\t30\t30\t30\t1\t9,\t30,\t0\tG2\tunk\tunk\t-1,\n";
+    let genes = parse_refseq(text).expect("a well-formed file");
+    assert_eq!(genes.len(), 1, "the non-coding transcript is dropped");
+    let gene = &genes[0];
+    assert_eq!((gene.name.as_str(), gene.start, gene.end), ("G1", 10, 30));
+    assert_eq!(gene.exons, vec![(10, 12), (20, 30)]);
+    assert_eq!(gene.total_exon_length(), 14);
+    assert!(gene.contains(12) && !gene.contains(13) && gene.contains(20));
+    assert!(
+        parse_refseq("1\tNM_1\tchr1\n").is_err(),
+        "fewer than sixteen columns"
+    );
+}
+
+/// A gene is opened over its whole transcript but counts its exon loci only, and
+/// `--omit-genes-not-entirely-covered-by-traversal` drops one with fewer loci than exon bases.
+#[test]
+fn a_gene_counts_its_exons() {
+    let gene = |name: &str, exons: Vec<(i32, i32)>| gatk_tools::depth_of_coverage::Gene {
+        name: name.to_string(),
+        contig: "chr1".to_string(),
+        start: 1,
+        end: 10,
+        exons,
+    };
+    let run = |omit| {
+        let options = Options {
+            omissions: Omissions {
+                depth_output_at_each_base: true,
+                per_sample_statistics: true,
+                locus_table: true,
+                interval_statistics: true,
+            },
+            thresholds: vec![1],
+            endpoints: vec![1, 2, 3],
+            ..Options::default()
+        };
+        let genes = vec![
+            gene("inside", vec![(2, 3)]),
+            gene("past", vec![(2, 3), (9, 12)]),
+        ];
+        let mut walker = Coverage::new(options, by_sample(), &[], Some((genes, omit)));
+        let one = [[1, 0, 0, 0, 0, 0], [0; 6], [0; 6]];
+        for position in 1..=10 {
+            walker.locus("chr1", position, Some(&one));
+        }
+        let files = walker.finish();
+        files
+            .iter()
+            .find(|(s, _)| s == ".sample_gene_summary")
+            .unwrap()
+            .1
+            .clone()
+    };
+    let all = run(false);
+    let rows: Vec<&str> = all.lines().skip(1).collect();
+    assert_eq!(rows[0], "inside,2,1.00,2,1.00,2,2,2,100.0,0,0.00,1,1,1,0.0");
+    assert!(rows[1].starts_with("past,4,1.00,"), "{}", rows[1]);
+    assert_eq!(
+        run(true).lines().count(),
+        2,
+        "the gene whose exon runs past the traversal"
     );
 }

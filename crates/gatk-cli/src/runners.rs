@@ -7486,11 +7486,16 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
     if partitions.is_empty() {
         partitions.push("sample".to_string());
     }
-    if argument(parser, "calculate-coverage-over-genes").is_some() {
+    let gene_lists = arguments(parser, "calculate-coverage-over-genes");
+    // shortcut: GATK picks the gene list's codec by extension and, without the sample partition,
+    // fails when the first gene closes; both are refused here. Upgrade if such a run is measured.
+    if gene_lists.iter().any(|path| !path.ends_with(".refseq"))
+        || (!gene_lists.is_empty() && !partitions.iter().any(|p| p == "sample"))
+    {
         return Err(Thrown::non_user(
             PORT_LIMITATION,
-            "--calculate-coverage-over-genes writes a per-gene table this port does not write \
-             yet. This message is the port's own and not GATK's.",
+            "--calculate-coverage-over-genes is read here only from a `.refseq` file and with \
+             the sample partition. This message is the port's own and not GATK's.",
         ));
     }
 
@@ -7634,6 +7639,17 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
         number(parser, "interval-padding"),
     )
     .map_err(|error| Thrown::user(error.message()))?;
+    let genes = if gene_lists.is_empty() {
+        None
+    } else {
+        let mut genes = Vec::new();
+        for path in &gene_lists {
+            let text = std::fs::read_to_string(path)
+                .map_err(|error| Thrown::user(format!("Couldn't read file {path}: {error}")))?;
+            genes.extend(coverage::parse_refseq(&text).map_err(Thrown::user)?);
+        }
+        Some(genes)
+    };
     let mut walker = coverage::Coverage::new(
         coverage::Options {
             omissions,
@@ -7647,6 +7663,12 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
             .iter()
             .map(|i| (i.contig.clone(), i.start, i.end))
             .collect::<Vec<_>>(),
+        genes.map(|genes| {
+            (
+                genes,
+                flag(parser, "omit-genes-not-entirely-covered-by-traversal"),
+            )
+        }),
     );
     // The engine puts a deletion in the pileup only when `includeDeletions() && !ignoreDeletionSites`.
     let pileup_deletions = include_deletions && !flag(parser, "ignore-deletion-sites");
