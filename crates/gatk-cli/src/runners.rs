@@ -18819,6 +18819,18 @@ fn variant_eval_report(
 
     // The records of every driving input inside the traversal, merged by position.
     let (order, failure) = opened.merged(intervals.as_deref())?;
+
+    // `MultiVariantWalker.traverse` opens with `makeReadFilter()`, and `VariantEval` overrides
+    // `getPluginDescriptors()` to an empty list, so with reads the read-filter descriptor is null.
+    // Below `merged`, whose `-L` index refusal is `onStartup`'s and so comes first.
+    if !arguments(parser, "input").is_empty() {
+        return Err(Thrown::non_user(
+            "java.lang.NullPointerException",
+            "Cannot invoke \"org.broadinstitute.hellbender.cmdline.GATKPlugin.\
+             GATKReadFilterPluginDescriptor.getMergedCountingReadFilter(htsjdk.samtools.\
+             SAMFileHeader)\" because \"readFilterPlugin\" is null",
+        ));
+    }
     let ignore_outside = flag(parser, "ignore-variants-starting-outside-interval");
     let distance = i64::from(number_or(parser, "combine-variants-distance", 0));
     let max_distance = i64::from(number_or(parser, "max-distance", i32::MAX));
