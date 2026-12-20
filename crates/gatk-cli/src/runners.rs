@@ -17256,6 +17256,12 @@ fn vcf_record(
                         column
                             .split(':')
                             .enumerate()
+                            // `AbstractVCFCodec.createGenotypeMap` adds no `.` value to the
+                            // genotype except GT's and FT's, so `hasGQ()`, `hasDP()` and
+                            // `hasAnyAttribute` are false and the cell is `NA`, not `.`.
+                            .filter(|(at, text)| {
+                                *text != "." || matches!(keys.get(*at), Some(&"GT" | &"FT"))
+                            })
                             .filter_map(|(at, text)| {
                                 keys.get(at)
                                     .map(|key| ((*key).to_string(), value(text, key)))
@@ -30033,5 +30039,30 @@ mod gather_blocks_tests {
         assert_eq!(first_record_end(b"#a\n\nchr1\t1\nchr1"), Some(11));
         assert_eq!(first_record_end(b"#a\nchr1\t1"), None);
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod variants_to_table_record_tests {
+    use super::*;
+
+    /// A `.` FORMAT value is no attribute at all, except GT's and FT's: GATK writes `NA` for
+    /// `0/1:.:.` under `-GF GQ -GF DP` (oracle, 4.7.0.0), where the port once wrote `.`.
+    #[test]
+    fn a_missing_format_value_is_not_an_attribute() {
+        let text = "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"g\">\n\
+                    ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"q\">\n\
+                    ##FORMAT=<ID=FT,Number=.,Type=String,Description=\"f\">\n";
+        let declared = vcf_declarations(text);
+        let (record, _) = vcf_record(
+            "chr1\t10\t.\tA\tC\t.\t.\t.\tGT:GQ:FT\t0/1:.:.",
+            &["s1".to_string()],
+            &declared,
+        );
+        let keys: Vec<&str> = record.genotypes[0]
+            .iter()
+            .map(|(key, _)| key.as_str())
+            .collect();
+        assert_eq!(keys, ["GT", "FT"]);
     }
 }
