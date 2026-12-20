@@ -953,63 +953,6 @@ fn filter_feature(score: f64, settings: &Settings) -> bool {
     }
 }
 
-/// `java.util.PriorityQueue` over a comparator: `siftUp` and `siftDown` transcribed, because the
-/// order equal elements come out in is the heap's and not the comparator's.
-struct JavaHeap<T> {
-    queue: Vec<T>,
-}
-
-impl<T> JavaHeap<T> {
-    fn new() -> Self {
-        JavaHeap { queue: Vec::new() }
-    }
-
-    fn offer(&mut self, element: T, compare: &dyn Fn(&T, &T) -> std::cmp::Ordering) {
-        let mut k = self.queue.len();
-        self.queue.push(element);
-        while k > 0 {
-            let parent = (k - 1) >> 1;
-            if compare(&self.queue[k], &self.queue[parent]) != std::cmp::Ordering::Less {
-                break;
-            }
-            self.queue.swap(k, parent);
-            k = parent;
-        }
-    }
-
-    fn peek(&self) -> Option<&T> {
-        self.queue.first()
-    }
-
-    fn poll(&mut self, compare: &dyn Fn(&T, &T) -> std::cmp::Ordering) -> Option<T> {
-        if self.queue.is_empty() {
-            return None;
-        }
-        let result = self.queue.swap_remove(0);
-        let n = self.queue.len();
-        if n > 0 {
-            let mut k = 0;
-            let half = n >> 1;
-            while k < half {
-                let mut child = 2 * k + 1;
-                let right = child + 1;
-                if right < n
-                    && compare(&self.queue[child], &self.queue[right])
-                        == std::cmp::Ordering::Greater
-                {
-                    child = right;
-                }
-                if compare(&self.queue[k], &self.queue[child]) != std::cmp::Ordering::Greater {
-                    break;
-                }
-                self.queue.swap(k, child);
-                k = child;
-            }
-        }
-        Some(result)
-    }
-}
-
 /// The run: every feature that survives, in the order the queue emits it.
 pub fn map_features(
     entries: &[ReadWithReference],
@@ -1017,6 +960,7 @@ pub fn map_features(
     settings: &Settings,
 ) -> Result<Vec<MappedFeature>, FlowReadError> {
     use gatk_engine::java_hash::compare_strings;
+    use gatk_engine::priority_queue::PriorityQueue;
     let feature_order = |a: &MappedFeature, b: &MappedFeature| {
         compare_strings(&a.contig, &b.contig).then((a.start - b.start).cmp(&0))
     };
@@ -1026,15 +970,17 @@ pub fn map_features(
             .then(x.read.alignment_start.cmp(&y.read.alignment_start))
             .then(alignment_end(x.read).cmp(&alignment_end(y.read)))
     };
-    let mut features: JavaHeap<MappedFeature> = JavaHeap::new();
-    let mut reads: JavaHeap<usize> = JavaHeap::new();
+    // Two `java.util.PriorityQueue`s, through the shared heap in `gatk_engine::priority_queue`.
+    let mut features = PriorityQueue::new(feature_order);
+    let mut reads = PriorityQueue::new(read_order);
     let mut emitted = Vec::new();
 
     // enrichFeature: every queued read over the feature counts, and the filtered ones twice.
+    // The queued reads are visited in the heap's array order, as the reference's iterator does.
     let enrich = |mut feature: MappedFeature,
-                  reads: &JavaHeap<usize>|
+                  reads: std::slice::Iter<'_, usize>|
      -> Result<MappedFeature, FlowReadError> {
-        for index in &reads.queue {
+        for index in reads {
             let entry = &entries[*index];
             if entry.contig == feature.contig
                 && entry.read.alignment_start <= feature.start
@@ -1061,11 +1007,11 @@ pub fn map_features(
             continue;
         }
         // flushQueue(read): the read is queued BEFORE the features ahead of it are written.
-        reads.offer(index, &read_order);
+        reads.push(index);
         while let Some(head) = features.peek() {
             if head.contig != entry.contig || head.start < read.alignment_start {
-                let feature = features.poll(&feature_order).expect("peeked");
-                emitted.push(enrich(feature, &reads)?);
+                let feature = features.pop().expect("peeked");
+                emitted.push(enrich(feature, reads.iter())?);
             } else {
                 break;
             }
@@ -1073,7 +1019,7 @@ pub fn map_features(
         while let Some(head) = reads.peek() {
             let other = &entries[*head];
             if other.contig != entry.contig || alignment_end(other.read) < read.alignment_start {
-                reads.poll(&read_order);
+                reads.pop();
             } else {
                 break;
             }
@@ -1091,12 +1037,12 @@ pub fn map_features(
                 feature.score_for_base = Some(scores);
             }
             if filter_feature(feature.score, settings) {
-                features.offer(feature, &feature_order);
+                features.push(feature);
             }
         }
     }
-    while let Some(feature) = features.poll(&feature_order) {
-        emitted.push(enrich(feature, &reads)?);
+    while let Some(feature) = features.pop() {
+        emitted.push(enrich(feature, reads.iter())?);
     }
     Ok(emitted)
 }

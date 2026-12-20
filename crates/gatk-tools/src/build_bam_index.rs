@@ -29,9 +29,9 @@
 //! indexed without complaint, which htsjdk's own writer will not produce and this port does not
 //! guard against either.
 
+use gatk_engine::bgzf::decompress_all;
 use htsjdk_bam::build_index::build_bam_index;
 use htsjdk_bam::reader::BamReader;
-use htsjdk_bgzf::read::decompress_all;
 
 /// What the tool refuses, both as the `SAMException` the reference raises.
 #[derive(Debug, Clone, PartialEq, Eq)]

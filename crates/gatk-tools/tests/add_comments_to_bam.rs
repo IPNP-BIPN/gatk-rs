@@ -6,7 +6,8 @@
 //!
 //! # What this suite is for
 //!
-//!  * **the rewritten bytes**, which are the reference's exactly, for every accepted run;
+//!  * **the rewritten BAM**, which inflates to the reference's exactly, for every accepted run
+//!    (its deflate bytes are not compared: htsjdk-rs decision 0055);
 //!  * **the comments landing after the file's own**, in the order given;
 //!  * **the `@CO` prefix being added once**, not twice, for a comment that already carries it;
 //!  * **a tab surviving inside a comment**, which lets one forge extra header fields;
@@ -16,7 +17,7 @@
 //!
 //! The `md5` and `indexed` runs write files beside the output, which the reference records and the
 //! port does not produce; their outputs are compared like the rest, which is the point: neither
-//! changes a byte of the BAM.
+//! changes what the BAM holds.
 
 use gatk_corpus as corpus;
 use gatk_tools::add_comments_to_bam::{add_comments, is_refused_by_name, CommentError};
@@ -76,7 +77,7 @@ fn every_rewritten_file_matches_the_golden() {
     ] {
         let comments: Vec<String> = comments.iter().map(|c| c.to_string()).collect();
         let ours = add_comments(&input, PATH, &comments).expect("a run the tool allows");
-        assert_eq!(ours, bytes(&text, "output", label), "{label}");
+        corpus::assert_same_bgzf_content(label, &ours, &bytes(&text, "output", label));
         compared += 1;
     }
     assert_eq!(compared, 7, "the golden's outputs");
@@ -90,7 +91,11 @@ fn the_comment_prefix_is_added_once() {
     let comments: Vec<String> = vec!["@CO\talready prefixed".to_string()];
     let ours = add_comments(&bytes(&text, "fixture", "reads"), PATH, &comments)
         .expect("a run the tool allows");
-    assert_eq!(ours, bytes(&text, "output", "already-prefixed"));
+    corpus::assert_same_bgzf_content(
+        "already-prefixed",
+        &ours,
+        &bytes(&text, "output", "already-prefixed"),
+    );
     let written = sam(&text, "already-prefixed");
     let comment_lines: Vec<&str> = written
         .lines()
