@@ -250,3 +250,36 @@ fn the_one_refusal_matches_the_golden() {
         refusal(&text, "unsorted-molecule-ids")
     );
 }
+
+/// `createSAMWriter(outputBam, false)`: the writer sorts the kept reads in the header's order, so
+/// two reads of one molecule at one coordinate come out by name, `read10` before `read9`, whatever
+/// order the input had them in. Measured on a fuzz case where GATK 4.7.0.0 wrote them that way.
+#[test]
+fn the_writer_sorts_a_coordinate_tie_by_name() {
+    let sam = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:1000\n\
+               read9\t0\tchr1\t40\t60\t10M\t*\t0\t0\tACGTACGTAC\t((((((((((\tMI:Z:4/A\n\
+               read10\t0\tchr1\t40\t60\t10M\t*\t0\t0\tACGTACGTAC\t((((((((((\tMI:Z:4/A\n";
+    let (header, records) = htsjdk_bam::sam_file::read_sam(sam).expect("a SAM text");
+    let (bam, _) = gatk_tools::sam_output::write_records(&header, &records, false).expect("a BAM");
+    let path = std::path::Path::new("tie.bam");
+    let source = gatk_engine::reads::ReadsDataSource::from_bam_bytes(path, &bam).expect("a source");
+    let options = gatk_tools::sam_output::Options::default();
+    let (written, _) = gatk_tools::downsample_by_duplicate_set::downsample_with(
+        &source,
+        &options,
+        &|_| true,
+        gatk_engine::bgzf::HTSJDK_COMPRESSION_LEVEL,
+        htsjdk_bgzf::Deflater::Jdk,
+        &Arguments::keeping(1.0),
+    )
+    .expect("a traversal")
+    .expect("well-formed MI tags")
+    .expect("a run that is not refused");
+    let names: Vec<String> = gatk_engine::reads::ReadsDataSource::from_bam_bytes(path, &written)
+        .and_then(|source| source.iter_all())
+        .expect("the written BAM")
+        .into_iter()
+        .map(|record| record.read_name)
+        .collect();
+    assert_eq!(names, ["read10", "read9"]);
+}
