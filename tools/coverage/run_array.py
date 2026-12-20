@@ -90,6 +90,7 @@ NORMALISATIONS = {
     "tribble-mtime": ("mask", "a Tribble index's last-modified time of the indexed file"),
     "r-exports-skipped": ("mask", "files the rewritten plot scripts add (#807) and the reference does not write"),
     "png-shape": ("mask", "a PNG compared by pixel size and resolution only (#807)"),
+    "pdf-shape": ("mask", "a PDF compared by its page count and page sizes only (#807)"),
     "scorer-pickle": ("mask", "a scorer pickle's frames and its script's temporary-file digits"),
     "bwa-image-addresses": ("mask", "a BWA-MEM index image's pointers and structure padding"),
     "start-time": ("mask", "a metrics file's `# Started on` value, a MAF header's date, a VCF's ##GATKCommandLine Date"),
@@ -486,6 +487,9 @@ def read_output(out_dir, row_args=()):
         if name.endswith(".png") and note("png-shape"):
             parts.append(f"{name}: {png_shape(raw)}")
             continue
+        if name.endswith(".pdf") and raw[:5] == b"%PDF-" and note("pdf-shape"):
+            parts.append(f"{name}: {pdf_shape(raw)}")
+            continue
         if name.endswith(".scorer.pkl"):
             # The masked length: the script's random digits are not always the same count.
             masked = scorer_masked(raw)
@@ -848,6 +852,18 @@ def png_shape(raw):
         x, y, unit = int.from_bytes(raw[at + 4 : at + 8], "big"), int.from_bytes(raw[at + 8 : at + 12], "big"), raw[at + 12]
         density = f"{x}x{y} per {'metre' if unit == 1 else 'unit'}"
     return f"PNG {width}x{height}, {density}"
+
+
+def pdf_shape(raw):
+    """A PDF as its page count and page sizes, which is all of it a port can claim.
+
+    As for a PNG (#807), the port draws through its own plot scripts, so no stroke is comparable,
+    and R's `pdf()` dates every file; the page size is the tool's arguments to `pdf()`.
+    """
+    pages = re.findall(rb"/Type\s*/Page\b(?!s)", raw)
+    boxes = re.findall(rb"/MediaBox\s*\[([^\]]*)\]", raw)
+    sizes = sorted({b" ".join(box.split()).decode("latin-1") for box in boxes})
+    return f"PDF {len(pages)} page(s), MediaBox {' | '.join(sizes) or 'none'}"
 
 
 def scorer_masked(raw):
