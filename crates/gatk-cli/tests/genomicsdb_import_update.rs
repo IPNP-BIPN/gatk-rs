@@ -32,6 +32,9 @@ fn gvcf(dir: &std::path::Path, sample: &str) -> String {
     path.display().to_string()
 }
 
+/// `gatk_cli::run` shares process state between tools, so the tests here take turns.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn import(arguments: &[&str]) -> gatk_cli::Outcome {
     let mut argv = vec!["GenomicsDBImport".to_string()];
     argv.extend(arguments.iter().map(|argument| argument.to_string()));
@@ -62,6 +65,9 @@ fn files(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
 
 #[test]
 fn an_update_adds_rows_after_the_existing_ones_and_touches_nothing_else() {
+    let _turn = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let root =
         std::env::temp_dir().join(format!("gatk-cli-genomicsdb-update-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
@@ -73,6 +79,7 @@ fn an_update_adds_rows_after_the_existing_ones_and_touches_nothing_else() {
         gvcf(&root, "C"),
         gvcf(&root, "D"),
     );
+    let e = gvcf(&root, "E");
     let workspace = root.join("ws");
     let workspace = workspace.display().to_string();
     let first = import(&[
@@ -158,6 +165,24 @@ fn an_update_adds_rows_after_the_existing_ones_and_touches_nothing_else() {
         .collect();
     assert_eq!(fragments.len(), 2, "{added:?}");
 
+    // Consolidating an update would rewrite the fragments already there: refused, untouched.
+    let before_consolidate = files(std::path::Path::new(&workspace));
+    let consolidated = import(&[
+        "-V",
+        &e,
+        "--consolidate",
+        "--genomicsdb-update-workspace-path",
+        &workspace,
+    ]);
+    assert!(
+        consolidated
+            .stderr
+            .contains("This message is the port's own"),
+        "{}",
+        consolidated.stderr
+    );
+    assert_eq!(files(std::path::Path::new(&workspace)), before_consolidate);
+
     // The interval list of the workspace, and a workspace that is not there.
     let list = root.join("ws.interval_list").display().to_string();
     let listed = import(&[
@@ -176,5 +201,83 @@ fn an_update_adds_rows_after_the_existing_ones_and_touches_nothing_else() {
     assert!(absent
         .stderr
         .contains("We require an existing valid workspace when incremental import is set"));
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// `--consolidate` over batches leaves what one batch of every sample writes, as TileDB's
+/// consolidation does (measured on GATK 4.7.0.0): the same files, fragment names aside.
+#[test]
+fn consolidated_batches_are_one_batch() {
+    let _turn = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let root = std::env::temp_dir().join(format!(
+        "gatk-cli-genomicsdb-consolidate-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("a scratch directory");
+    let root = root.canonicalize().expect("a scratch directory");
+    let inputs: Vec<String> = ["A", "B", "C"]
+        .iter()
+        .map(|name| gvcf(&root, name))
+        .collect();
+    let run = |name: &str, extra: &[&str]| {
+        // The same workspace path each time: `__array_schema.tdb` records it.
+        let workspace = root.join("ws").display().to_string();
+        let _ = std::fs::remove_dir_all(&workspace);
+        let mut arguments = vec![
+            "-L",
+            "chr1:1-100",
+            "--genomicsdb-workspace-path",
+            &workspace,
+        ];
+        for input in &inputs {
+            arguments.extend(["-V", input.as_str()]);
+        }
+        arguments.extend(extra);
+        let ran = import(&arguments);
+        assert_eq!(ran.status, 0, "{name}: {}", ran.stderr);
+        files(std::path::Path::new(&workspace))
+            .into_iter()
+            .map(|(path, bytes)| {
+                let masked: Vec<String> = path
+                    .split('/')
+                    .map(|part| {
+                        if part.starts_with("__") && !part.contains('.') {
+                            "<fragment>".to_string()
+                        } else if part.starts_with("genomicsdb_meta_")
+                            && part != "genomicsdb_meta_dir"
+                            && !part.contains("column")
+                        {
+                            "<meta>".to_string()
+                        } else {
+                            part.to_string()
+                        }
+                    })
+                    .collect();
+                (masked.join("/"), bytes)
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let one = run("one batch", &[]);
+    let consolidated = run("consolidated", &["--batch-size", "1", "--consolidate"]);
+    let date = |bytes: &Vec<u8>| -> Vec<u8> {
+        String::from_utf8_lossy(bytes)
+            .lines()
+            .filter(|line| !line.starts_with("##GATKCommandLine"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into_bytes()
+    };
+    assert_eq!(one.len(), consolidated.len());
+    for (path, bytes) in &one {
+        let other = &consolidated[path];
+        if path == "vcfheader.vcf" {
+            assert_eq!(date(bytes), date(other));
+        } else {
+            assert_eq!(bytes, other, "{path}");
+        }
+    }
     std::fs::remove_dir_all(&root).ok();
 }

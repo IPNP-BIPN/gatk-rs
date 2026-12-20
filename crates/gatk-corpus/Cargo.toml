@@ -15,5 +15,7 @@ noodles = { version = "0.121.0", features = ["bam", "bgzf", "core", "csi", "sam"
 # IPNP-BIPN/gatk-rs#1393: a second reader, written by someone else, of every BAM, BGZF, index and
 # VCF the goldens carry. Test-only for now: it checks htsjdk-rs's reading until gatk-rs reads
 # through noodles itself (docs/a-library-first-and-gatks-rules-on-top.md).
+# Reads VCF the way the port will hand it to noodles (gatk_engine::vcf_text).
+gatk-engine = { path = "../gatk-engine" }
 htsjdk-bgzf.workspace = true
 htsjdk-vcf.workspace = true
