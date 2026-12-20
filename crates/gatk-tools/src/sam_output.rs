@@ -194,6 +194,31 @@ pub fn write_bam_file(
     deflater: htsjdk_bgzf::Deflater,
     md5: bool,
 ) -> Result<Result<Written, std::io::Error>, ReadsError> {
+    let written = write_file(path, |out| {
+        let out = Md5Writer {
+            inner: out,
+            // Hashing every byte costs as much as a tenth of the deflate, so only when asked.
+            md5: md5.then(<md5::Md5 as md5::Digest>::new),
+        };
+        let (out, index) = write_stream(out, header, records, create_index, level, deflater)?;
+        let md5 = out.md5.map(|md5| {
+            format!(
+                "{:032x}",
+                u128::from_be_bytes(md5::Digest::finalize(md5).into())
+            )
+        });
+        Ok((index, md5))
+    })?;
+    Ok(written.map(|(index, md5)| Written { index, md5 }))
+}
+
+/// `write` given a stream to `path` through a scratch file beside it, renamed over `path` only
+/// once `write` has succeeded. A refusal from `write` leaves `path` as it was; an error of the
+/// file's own is the inner one.
+pub fn write_file<T, E>(
+    path: &std::path::Path,
+    write: impl FnOnce(&mut dyn std::io::Write) -> Result<T, E>,
+) -> Result<Result<T, std::io::Error>, E> {
     // A device, a pipe or a directory is written, or refused, where it is: there is nothing to
     // rename over it.
     let in_place = std::fs::metadata(path).is_ok_and(|metadata| !metadata.is_file());
@@ -206,14 +231,9 @@ pub fn write_bam_file(
         Ok(file) => file,
         Err(error) => return Ok(Err(error)),
     };
-    let out = Md5Writer {
-        inner: std::io::BufWriter::with_capacity(1 << 20, file),
-        // Hashing every byte costs as much as a tenth of the deflate, so only when asked.
-        md5: md5.then(<md5::Md5 as md5::Digest>::new),
-    };
-    let written = write_stream(out, header, records, create_index, level, deflater);
-    let (out, index) = match written {
-        Ok(written) => written,
+    let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
+    let value = match write(&mut out) {
+        Ok(value) => value,
         Err(error) => {
             if !in_place {
                 let _ = std::fs::remove_file(&scratch);
@@ -221,14 +241,7 @@ pub fn write_bam_file(
             return Err(error);
         }
     };
-    let md5 = out.md5.map(|md5| {
-        format!(
-            "{:032x}",
-            u128::from_be_bytes(md5::Digest::finalize(md5).into())
-        )
-    });
     let finished = out
-        .inner
         .into_inner()
         .map_err(|error| error.into_error())
         .and_then(|_| {
@@ -244,7 +257,43 @@ pub fn write_bam_file(
         }
         return Ok(Err(error));
     }
-    Ok(Ok(Written { index, md5 }))
+    Ok(Ok(value))
+}
+
+/// A read walker whose `apply` rewrites a read and hands it to the writer: each read of `records`
+/// through `rewrite`, then to `path` through [`write_bam_file`], so neither the reads nor the BAM
+/// are held. The first refusal, the traversal's or `rewrite`'s, ends the run and leaves `path` as
+/// it was, as writing only once the whole traversal had been rewritten did.
+pub fn rewrite_to<E>(
+    path: &std::path::Path,
+    header: &SamHeader,
+    records: impl IntoIterator<Item = Result<BamRecord, ReadsError>>,
+    mut rewrite: impl FnMut(&mut BamRecord) -> Result<(), E>,
+    create_index: bool,
+    level: u32,
+    deflater: htsjdk_bgzf::Deflater,
+) -> Result<Written, RewriteError<E>> {
+    let mut refusal = None;
+    let rewritten = records.into_iter().map(|record| {
+        let mut read = record?;
+        match rewrite(&mut read) {
+            Ok(()) => Ok(read),
+            Err(error) => {
+                refusal = Some(error);
+                // Only stops the writer; the refusal itself is the one kept above.
+                Err(ReadsError::Malformed(String::new()))
+            }
+        }
+    });
+    // shortcut: always hashed, as these tools did before `write_bam_file` learnt to skip it; pass
+    // `--create-output-bam-md5` down if the hash shows in a rewrite tool's profile.
+    let written = write_bam_file(path, header, rewritten, create_index, level, deflater, true);
+    match (written, refusal) {
+        (Err(_), Some(error)) => Err(RewriteError::Refusal(error)),
+        (Err(error), None) => Err(RewriteError::Traversal(error)),
+        (Ok(Err(error)), _) => Err(RewriteError::Io(error)),
+        (Ok(Ok(written)), _) => Ok(written),
+    }
 }
 
 /// Why a read-at-a-time rewrite stopped: the traversal refused a read, the tool's own `apply`
@@ -294,8 +343,71 @@ impl<W: std::io::Write> std::io::Write for Md5Writer<W> {
 
 #[cfg(test)]
 mod tests {
-    use super::write_records;
-    use htsjdk_bam::header::SamHeader;
+    use super::*;
+
+    fn reads() -> Vec<BamRecord> {
+        (0..3)
+            .map(|i| BamRecord {
+                read_name: format!("r{i}"),
+                flags: 0x4 | 0x400,
+                ..BamRecord::default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_rewrite_writes_what_the_whole_traversal_wrote() {
+        let header = SamHeader::default();
+        let mut expected = reads();
+        for read in &mut expected {
+            read.flags &= !0x400;
+        }
+        let (whole, _) =
+            write_records_with(&header, &expected, false, 2, htsjdk_bgzf::Deflater::Jdk).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.bam");
+        let written = rewrite_to::<()>(
+            &path,
+            &header,
+            reads().into_iter().map(Ok),
+            |read| {
+                read.flags &= !0x400;
+                Ok(())
+            },
+            false,
+            2,
+            htsjdk_bgzf::Deflater::Jdk,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), whole);
+        assert_eq!(written.md5, Some(crate::gather_bam_files::md5_file(&whole)));
+    }
+
+    #[test]
+    fn a_refusal_partway_leaves_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.bam");
+        let mut seen = 0;
+        let result = rewrite_to(
+            &path,
+            &SamHeader::default(),
+            reads().into_iter().map(Ok),
+            |_| {
+                seen += 1;
+                if seen == 2 {
+                    Err("refused")
+                } else {
+                    Ok(())
+                }
+            },
+            false,
+            2,
+            htsjdk_bgzf::Deflater::Jdk,
+        );
+        assert!(matches!(result, Err(RewriteError::Refusal("refused"))));
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
 
     #[test]
     fn only_a_coordinate_sorted_bam_is_indexed() {
