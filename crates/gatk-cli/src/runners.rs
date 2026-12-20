@@ -2050,6 +2050,20 @@ impl gatk_engine::variant_source::Located for Locus {
     }
 }
 
+/// `SimpleCountCollection.read` of a TSV with no line past its `@` header: `TableReader` finds no
+/// column line and refuses at the count of lines it skipped. An empty `.hdf5` is not HDF5 by its
+/// first bytes, so it is read, and refused, as this TSV. Measured on the replay of
+/// `FilterIntervalsIntegrationTest` and `CreateReadCountPanelOfNormalsIntegrationTest`.
+pub(crate) fn counts_column_line(path: &str, text: &str) -> Result<(), Thrown> {
+    if text.lines().all(|line| line.starts_with('@')) {
+        return Err(bad_input(format!(
+            "format error in '{path}' at line {}: premature end of table: header line not found",
+            text.lines().count()
+        )));
+    }
+    Ok(())
+}
+
 /// `UserException$BadInput`, whose constructor puts `Bad input: ` in front of the message.
 fn bad_input(message: String) -> Thrown {
     Thrown {
@@ -5823,6 +5837,19 @@ pub fn filter_intervals(parser: &Parser) -> Outcome {
             std::fs::read_to_string(path)
                 .map_err(|error| Thrown::user(format!("{path}: {error}")))?
         };
+        // A table with no line past its `@` header has no column line. The annotated intervals
+        // are refused by `CopyNumberFormatsUtils.readColumnsFromHeader`, by absolute path; the
+        // counts as `counts_column_line` says. Measured on the replay of
+        // `FilterIntervalsIntegrationTest`, whose inputs are empty there, where the port went on
+        // and refused an empty intersection.
+        if counts {
+            counts_column_line(path, &text)?;
+        } else if text.lines().all(|line| line.starts_with('@')) {
+            return Err(bad_input(format!(
+                "The input file {} does not have a header (starting with comment character @).",
+                java_absolute_path(path)
+            )));
+        }
         // The `@SQ` block at the head of the table is the collection's METADATA, which is the
         // dictionary `-L` resolves against and the dictionary the output interval list carries.
         // It is the file's own and not the reference's: this tool takes no `--reference`, and a
@@ -30064,5 +30091,27 @@ mod dictionary_path_tests {
             super::dictionary_path("/r/hg38.20.21.2bit"),
             "/r/hg38.20.21.dict"
         );
+    }
+}
+
+#[cfg(test)]
+mod counts_column_line_tests {
+    use super::counts_column_line;
+
+    /// `TableReader`'s line is the count of `@` lines it skipped, as the reference printed it.
+    #[test]
+    fn a_counts_table_without_a_column_line_is_refused_at_the_lines_skipped() {
+        let refusal = |text| {
+            counts_column_line("c.tsv", text)
+                .unwrap_err()
+                .message
+                .unwrap()
+        };
+        assert_eq!(
+            refusal(""),
+            "Bad input: format error in 'c.tsv' at line 0: premature end of table: header line not found"
+        );
+        assert!(refusal("@HD\tVN:1.6\n@SQ\tSN:1\tLN:100\n").contains("at line 2:"));
+        assert!(counts_column_line("c.tsv", "@HD\tVN:1.6\nCONTIG\tSTART\tEND\tCOUNT\n").is_ok());
     }
 }
