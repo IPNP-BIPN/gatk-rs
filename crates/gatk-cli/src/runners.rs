@@ -1100,8 +1100,7 @@ fn transcode_reads(
         let records = reader.read_all(&mut fasta).map_err(cram_refusal)?;
         let indexed = htsjdk_bam::sam_files::find_index(path).is_some();
         (reader.header, records, indexed)
-    } else if bytes.is_empty()
-        || bytes.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC)
+    } else if bytes.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC)
         || gatk_tools::read_walker_refusal::is_block_compressed(bytes)
     {
         return Ok(None);
@@ -1245,12 +1244,12 @@ fn read_walker_startup_with(
     // bytes, or for BGZF the inflated ones. A block further on is inflated, and refused, when the
     // traversal reads it, as `SamReaderFactory.open` reads only the header.
     let bytes = gatk_engine::reads::file_start(path);
-    // SAM text and CRAM are read as the BAM they transcode to, which needs the whole file; a BAM,
-    // a block-compressed or an empty file goes on as before without it.
+    // SAM text and CRAM are read as the BAM they transcode to, which needs the whole file; a BAM
+    // or a block-compressed file goes on as before without it. An empty file is SAM text to
+    // htsjdk, whatever its extension: no header, no reads.
     let transcoded = match &bytes {
         Some(start)
-            if !start.is_empty()
-                && !start.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC)
+            if !start.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC)
                 && !gatk_tools::read_walker_refusal::is_block_compressed(start) =>
         {
             match std::fs::read(path) {
@@ -9408,7 +9407,7 @@ fn validation_record(
 /// the interval argument when there is one and the whole dictionary when there is not.
 pub fn validate_variants(parser: &Parser) -> Outcome {
     if let Some(outcome) = validate_variants_streamed(parser) {
-        return Ok(outcome);
+        return outcome;
     }
     let VariantWalkerStart {
         input,
@@ -9456,25 +9455,33 @@ pub fn validate_variants(parser: &Parser) -> Outcome {
 }
 
 /// [`validate_variants`] with the records read and checked one at a time, for a run with no `-L`,
-/// whose traversal is the file's own order. Nothing is written, so any refusal, the reader's
-/// included, is `None` and the whole run then refuses in its own words and order.
-fn validate_variants_streamed(parser: &Parser) -> Option<Option<String>> {
+/// whose traversal is the file's own order. A record the stream cannot read is `None`, and the
+/// whole run then refuses in the reader's own words; a record refused before it is the refusal,
+/// as GATK validates each record before it reads the next.
+fn validate_variants_streamed(parser: &Parser) -> Option<Outcome> {
     let (start, stream) = variant_walker_startup_streamed(parser, "ValidateVariants").ok()?;
     let (lines, header_lines) = stream?;
     if gatk_engine::variant_source::intervals_for_traversal(start.intervals.as_deref()).is_some() {
         return None;
     }
     let file = htsjdk_vcf::reader::read_vcf(&start.text).ok()?;
-    let refused = || Thrown::non_user(PORT_FAILURE, "the streamed run stopped");
-    validate_variant_records(parser, &start.input, &start.text, None, || {
+    let stream_failed = std::cell::Cell::new(false);
+    let refused = || {
+        stream_failed.set(true);
+        Thrown::non_user(PORT_FAILURE, "the streamed run stopped")
+    };
+    match validate_variant_records(parser, &start.input, &start.text, None, || {
         Ok(crate::vcf_stream::Records::new(
             crate::vcf_stream::Body::Stream(lines),
             &file,
             header_lines,
         )
         .map(|record| record.map_err(|_| refused())))
-    })
-    .ok()
+    }) {
+        Ok(outcome) => Some(Ok(outcome)),
+        Err(_) if stream_failed.get() => None,
+        Err(thrown) => Some(Err(thrown)),
+    }
 }
 
 /// The checks of [`validate_variants`] over `records`, which are made where the traversal starts,
