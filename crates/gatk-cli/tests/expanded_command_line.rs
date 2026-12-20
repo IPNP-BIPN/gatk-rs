@@ -14,6 +14,8 @@
 //!  * **an argument set to its own default moving to the FIRST group**, which changes where it
 //!    appears;
 //!  * **a flag given with no value printing one**;
+//!  * **a tag and its `key=value` attributes joining the name in the order typed**, with a
+//!    `FeatureInput` printing `tag:absolutePath` and a plain `GATKPath` its path then `:tag,…`;
 //!  * **and a default of `null` being omitted where an EMPTY default is printed with a trailing
 //!    space.**
 //!
@@ -80,6 +82,44 @@ const CASES: &[(&str, &str, &[&str])] = &[
         "CreateHadoopBamSplittingIndex",
         "one-input",
         &["-I", "/dev/null"],
+    ),
+    // A tag's attributes join the name in the order typed; two orders tell that from a hash.
+    (
+        "PrintReads",
+        "tagged-input",
+        &["-I:reads", "/dev/null", "-O", "/dev/null"],
+    ),
+    (
+        "PrintReads",
+        "tagged-input-with-attributes",
+        &["-I:reads,zeta=1,alpha=2", "/dev/null", "-O", "/dev/null"],
+    ),
+    (
+        "CountVariants",
+        "tagged-variant-with-attributes",
+        &["-V:calls,zeta=1,alpha=2", "/dev/null"],
+    ),
+    (
+        "VariantRecalibrator",
+        "tagged-resources",
+        &[
+            "-V",
+            "/dev/null",
+            "-O",
+            "/dev/null",
+            "--tranches-file",
+            "/dev/null",
+            "-an",
+            "QD",
+            "-mode",
+            "SNP",
+            "--resource:hapmap,known=false,training=true,truth=true,prior=15",
+            "/dev/null",
+            "--resource:omni,prior=12,truth=true,training=true,known=false",
+            "/dev/null",
+            "--resource:dbsnp",
+            "/dev/null",
+        ],
     ),
 ];
 
