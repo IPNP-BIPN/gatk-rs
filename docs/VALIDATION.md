@@ -419,7 +419,7 @@ Verdict: byte-identical in the refusal's message; the task, stage and TID number
 
 Verdict: byte-identical once CollectF1R2Counts' histogram columns are put in label order and LocalAssembler's traversals are sorted in one orientation.
 
-CollectF1R2Counts' depth-one histograms come out of a map keyed by a pair holding an enum, whose hash is an identity hash; LocalAssembler keeps its traversals in a `HashSet<Traversal>` hashed by its contigs' identity hashes. The witnesses run the reference twice (`tools/reports/prove_limits.py`).
+CollectF1R2Counts' depth-one histograms come out of a map keyed by a pair holding an enum, whose hash is an identity hash; LocalAssembler keeps its traversals in a `HashSet<Traversal>` hashed by its contigs' identity hashes. The witnesses run the reference twice (`tools/reports/prove_limits.py`), LocalAssembler's with 1 and 4 CPUs: on native x86-64 (run 50627869058, AMD EPYC 9V74) eight runs with the same CPUs drew one order.
 
 ### array-scorer-pickle
 
