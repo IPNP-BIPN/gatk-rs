@@ -161,6 +161,23 @@ fn spark_reads_open(
     };
     let lower = input.to_ascii_lowercase();
     let path = std::path::Path::new(input);
+    // An empty file, by Disq's extension: htsjdk's BAM codec and CRAM header reader throw their own,
+    // unwrapped; SAM text reads as no header and no reads, below.
+    if std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == 0) {
+        if lower.ends_with(".cram") {
+            return Err(Thrown::non_user(
+                "java.lang.RuntimeException",
+                "Input does not have a valid CRAM header.",
+            ));
+        }
+        if !lower.ends_with(".sam") {
+            return Err(Thrown::non_user(
+                "htsjdk.samtools.util.RuntimeEOFException",
+                "Premature EOF. Expected 4 but only received 0; BinaryCodec in readmode; streamed \
+                 file (filename not available)",
+            ));
+        }
+    }
     // SAM text, and CRAM decoded against `--reference`, are read as the BAM they transcode to.
     if lower.ends_with(".sam") || lower.ends_with(".cram") {
         if let Ok(bytes) = std::fs::read(path) {
