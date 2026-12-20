@@ -230,6 +230,42 @@ pub fn genotypes_in_canonical_order(ploidy: usize, allele_count: usize) -> Vec<V
     out
 }
 
+/// [`genotypes_in_canonical_order`], built once per shape on each thread: a shape of up to
+/// 65,536 genotypes is kept, a larger one built for the caller alone.
+///
+/// What: the same list, in the same order, as [`genotypes_in_canonical_order`] returns for this
+/// ploidy and allele count.
+///
+/// How and why: the list depends on the two numbers alone, and a joint-calling run asks for the
+/// same few shapes at every site, so it is built the first time and handed out again after. The
+/// reference keeps a cache of the same kind, `GenotypesCache`'s per-ploidy lists of
+/// `GenotypeAlleleCounts` (up to `MAX_CACHE_SIZE` of them each).
+/// `Rc<[...]>` is a shared, read-only list counted by reference: a copy of the handle is a
+/// counter increment, not a copy of the genotypes. The cap keeps a pathological shape (many alt
+/// alleles at a high ploidy) from staying in memory for the rest of the run.
+pub fn canonical_genotypes(ploidy: usize, allele_count: usize) -> std::rc::Rc<[Vec<usize>]> {
+    type Shapes = std::collections::HashMap<(usize, usize), std::rc::Rc<[Vec<usize>]>>;
+    // One cache per thread, so no lock is taken: `thread_local!` is Java's `ThreadLocal`, and
+    // `RefCell` lets the closure below change the map through a shared borrow.
+    thread_local! {
+        static SHAPES: std::cell::RefCell<Shapes> = std::cell::RefCell::default();
+    }
+    // A shape whose count is refused or too large is built for this call only; the refusal
+    // itself is left to the callers, which ask `genotype_count` on their own.
+    if !genotype_count(ploidy, allele_count).is_ok_and(|count| count <= 1 << 16) {
+        return genotypes_in_canonical_order(ploidy, allele_count).into();
+    }
+    // `entry(..).or_insert_with(..)` builds the list only when the shape is not there yet, Java's
+    // `computeIfAbsent`, and `.clone()` hands out another handle to the shared list.
+    SHAPES.with(|shapes| {
+        shapes
+            .borrow_mut()
+            .entry((ploidy, allele_count))
+            .or_insert_with(|| genotypes_in_canonical_order(ploidy, allele_count).into())
+            .clone()
+    })
+}
+
 /// The allele/count pairs of a genotype given as sorted allele indices, which is what
 /// `GenotypeAlleleCounts` stores.
 ///
@@ -319,12 +355,9 @@ pub fn subsetted_pl_indices(
     // `?` passes the refusal straight to the caller, Java's `throws` at this call.
     let count = genotype_count(ploidy, kept.len())?;
     let mut out = vec![0; count];
-    // `.into_iter().enumerate()` yields (position, genotype) pairs, taking each genotype out of
-    // the list, the Java's `newGAC.index()` and `newGAC`.
-    for (new_index, genotype) in genotypes_in_canonical_order(ploidy, kept.len())
-        .into_iter()
-        .enumerate()
-    {
+    // `.iter().enumerate()` yields (position, genotype) pairs, the Java's `newGAC.index()` and
+    // `newGAC`; the list is built once per shape on this thread.
+    for (new_index, genotype) in canonical_genotypes(ploidy, kept.len()).iter().enumerate() {
         // `kept[*allele]` is `newToOldAlleleMap[newAllele]`; `*` reads the value behind the
         // reference the iterator hands out.
         let mut old: Vec<usize> = genotype.iter().map(|allele| kept[*allele]).collect();
