@@ -4523,13 +4523,16 @@ pub fn annotate_vcf_with_expected_allele_fraction(parser: &Parser) -> Outcome {
             });
     }
 
+    // `-L`/`-XL` bound the traversal: only the records the walker is handed are applied. Measured
+    // on `-L chr1:1-1000 -XL chr1:1-500`, where the reference wrote rs801 alone and the port
+    // wrote every record of the file.
     let keep = variant_output_filter(parser, intervals.as_deref())?;
-    let mut written: Vec<htsjdk_vcf::variant::VariantContext> = file
-        .records
-        .iter()
-        .filter(|record| keep(record))
-        .cloned()
-        .collect();
+    let mut written: Vec<htsjdk_vcf::variant::VariantContext> =
+        variants_in_traversal(&file.records, intervals.as_deref(), &input)?
+            .into_iter()
+            .filter(|record| keep(record))
+            .cloned()
+            .collect();
     // `--sites-only-vcf-output` is the writer's, not the tool's: the samples leave the header and
     // the genotypes leave every record. Measured on eleven rows of this tool's array, where the
     // reference wrote a file with no FORMAT column and the port wrote the genotypes.
