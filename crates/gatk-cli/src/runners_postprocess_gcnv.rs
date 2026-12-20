@@ -7,8 +7,6 @@
 //!   reference runs it, then its segments table read back and composed
 //!   (`GermlineCNVSegmentVariantComposer`).
 //!
-//! Not ported, refused in the port's words once the script has run: a `--reference`, whose only
-//! use is the REF base of each segment.
 
 use super::*;
 use gatk_tools::model_segments_models::Span;
@@ -484,11 +482,14 @@ fn segments_vcf(parser: &Parser, start: &Start) -> Result<String, Thrown> {
             .and_then(|text| text.parse().ok())
             .unwrap_or(0.01),
     };
-    if argument(parser, "reference").is_some() {
-        return Err(port_limit(
-            "Reading each segment's REF base from --reference",
-        ));
-    }
+    // `ReferenceUtils.createReferenceReader`: with a reference each segment's REF is its first base.
+    let mut fasta = match argument(parser, "reference") {
+        Some(path) => Some(
+            gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&path))
+                .map_err(|error| Thrown::user(format!("{error:?}")))?,
+        ),
+        None => None,
+    };
 
     let mut header = VcfHeader::new();
     header.samples = vec![start.sample.clone()];
@@ -533,7 +534,19 @@ fn segments_vcf(parser: &Parser, start: &Start) -> Result<String, Thrown> {
         } else {
             start.autosomal_ref
         };
-        let refa = ref_allele();
+        let refa = match fasta.as_mut() {
+            // `getRefBaseAtPosition`: `getSubsequenceAt(contig, start, start)`.
+            Some(fasta) => {
+                let start_base = segment.start as i32;
+                let base = fasta
+                    .query(&segment.contig, start_base, start_base)
+                    .map_err(|error| Thrown::user(format!("{error:?}")))?;
+                Allele::from_str(&String::from_utf8_lossy(&base), true).map_err(|error| {
+                    Thrown::non_user(PORT_FAILURE, format!("REF base: {error:?}"))
+                })?
+            }
+            None => ref_allele(),
+        };
         let mut alleles = vec![refa.clone()];
         if call > reference {
             alleles.push(super::joint_germline_cnv::dup_allele());
