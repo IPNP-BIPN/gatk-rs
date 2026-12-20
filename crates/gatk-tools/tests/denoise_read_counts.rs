@@ -49,7 +49,7 @@ fn intervals(count: usize) -> Vec<(String, i32, i32)> {
 }
 
 fn table(counts: &[f64]) -> String {
-    let values = denoise_read_counts::standardize(counts).expect("a positive median");
+    let values = denoise_read_counts::standardize(counts, None).expect("a positive median");
     denoise_read_counts::write(&sequences(), "SAMPLE", &intervals(counts.len()), &values)
 }
 
@@ -90,7 +90,8 @@ fn a_zero_count_is_floored() {
         denoise_read_counts::ln2_epsilon()
     );
     assert!(denoise_read_counts::ln2_epsilon().is_finite());
-    let values = denoise_read_counts::standardize(&[0.0, 20.0, 30.0]).expect("a positive median");
+    let values =
+        denoise_read_counts::standardize(&[0.0, 20.0, 30.0], None).expect("a positive median");
     assert!(
         (values[0] + 29.897_352_853_986_263).abs() < 1e-9,
         "{:?}",
@@ -110,20 +111,21 @@ fn a_zero_count_is_floored() {
 /// An even number of intervals interpolates the median, so no value is exactly zero.
 #[test]
 fn an_even_count_interpolates_the_median() {
-    let values = denoise_read_counts::standardize(&[10.0, 20.0, 30.0, 40.0]).expect("a median");
+    let values =
+        denoise_read_counts::standardize(&[10.0, 20.0, 30.0, 40.0], None).expect("a median");
     assert!(
         values.iter().all(|value| *value != 0.0),
         "the median is between two values, {values:?}"
     );
     // And an odd count has exactly one zero, at the middle.
-    let values = denoise_read_counts::standardize(&[10.0, 20.0, 30.0]).expect("a median");
+    let values = denoise_read_counts::standardize(&[10.0, 20.0, 30.0], None).expect("a median");
     assert_eq!(values[1], 0.0);
 }
 
 /// Every count equal makes every standardized value zero.
 #[test]
 fn a_flat_row_standardizes_to_zeroes() {
-    let values = denoise_read_counts::standardize(&[7.0, 7.0, 7.0]).expect("a median");
+    let values = denoise_read_counts::standardize(&[7.0, 7.0, 7.0], None).expect("a median");
     assert_eq!(values, vec![0.0, 0.0, 0.0]);
 }
 
@@ -132,7 +134,7 @@ fn a_flat_row_standardizes_to_zeroes() {
 #[test]
 fn an_all_zero_row_is_refused() {
     let text = golden();
-    let error = denoise_read_counts::standardize(&[0.0, 0.0, 0.0]).expect_err("a NaN median");
+    let error = denoise_read_counts::standardize(&[0.0, 0.0, 0.0], None).expect_err("a NaN median");
     assert_eq!(
         format!("{}:{}", error.java_class(), error.message()),
         text.lines()
@@ -142,4 +144,21 @@ fn an_all_zero_row_is_refused() {
     // The median really is a NaN, so the test that catches it has to be the negated `>`.
     let fractional = denoise_read_counts::transform_to_fractional_coverage(&[0.0, 0.0, 0.0]);
     assert!(denoise_read_counts::median(&fractional).is_nan());
+}
+
+/// GC content that tracks the counts is corrected away: the GC branch answers differently from
+/// the plain standardization, one finite value per interval. The exact values are measured by the
+/// DenoiseReadCountsIntegrationTest replay against GATK.
+#[test]
+fn gc_content_changes_the_standardization() {
+    let counts = [10.0, 20.0, 30.0, 40.0, 50.0];
+    let gc = [0.1, 0.3, 0.5, 0.7, 0.9];
+    let plain = denoise_read_counts::standardize(&counts, None).expect("a median");
+    let corrected = denoise_read_counts::standardize(&counts, Some(&gc)).expect("a median");
+    assert_eq!(corrected.len(), counts.len());
+    assert!(
+        corrected.iter().all(|value| value.is_finite()),
+        "{corrected:?}"
+    );
+    assert_ne!(plain, corrected);
 }

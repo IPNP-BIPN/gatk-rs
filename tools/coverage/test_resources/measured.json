@@ -537,13 +537,11 @@
   "CombineGVCFs": {
    "extracted": 15,
    "replayed": 15,
-   "matched": 14,
+   "matched": 15,
    "excluded": 0,
    "unextracted": 0,
    "inapplicable": 1,
-   "diverged": [
-    "CombineGVCFsIntegrationTest#testCombineDragenMtGvcfs"
-   ]
+   "diverged": []
   },
   "CombineSegmentBreakpoints": {
    "extracted": 15,
@@ -760,48 +758,11 @@
   "CreateReadCountPanelOfNormals": {
    "extracted": 36,
    "replayed": 36,
-   "matched": 0,
+   "matched": 36,
    "excluded": 0,
    "unextracted": 0,
    "inapplicable": 0,
-   "diverged": [
-    "CreateReadCountPanelOfNormalsIntegrationTest#testSingleSample[0]",
-    "CreateReadCountPanelOfNormalsIntegrationTest#testSingleSample[10]",
-    "CreateReadCountPanelOfNormalsIntegrationTest#testSingleSample[11]",
-    "CreateReadCountPanelOfNormalsIntegrationTest#testSingleSample[1]",
-    "CreateReadCountPanelOfNormalsIntegrationTest#testSingleSample[2]",
-    "CreateReadCountPanelOfNormalsIntegrationTest#testSingleSample[3]",
-    "CreateReadCountPanelOfNormalsIntegrationTest#testSingleSample[4]",
-    "CreateReadCountPanelOfNormalsIntegrationTest#testSingleSample[5]",
-    "CreateReadCountPanelOfNormalsIntegrationTest#testSingleSample[6]",
-    "CreateReadCountPanelOfNormalsIntegrationTest#testSingleSample[7]",
-    "CreateReadCountPanelOfNormalsIntegrationTest#testSingleSample[8]",
-    "CreateReadCountPanelOfNormalsIntegrationTest#testSingleSample[9]",
-    "CreateReadCountPanelOfNormalsIntegrationTest#testZeroEigensamples[0]",
-    "CreateReadCountPanelOfNormalsIntegrationTest#testZeroEigensamples[10]",
-    "CreateReadCountPanelOfNormalsIntegrationTest#testZeroEigensamples[11]",
-    "CreateReadCountPanelOfNormalsIntegrationTest#testZeroEigensamples[1]",
-    "CreateReadCountPanelOfNormalsIntegrationTest#testZeroEigensamples[2]",
-    "CreateReadCountPanelOfNormalsIntegrationTest#testZeroEigensamples[3]",
-    "CreateReadCountPanelOfNormalsIntegrationTest#testZeroEigensamples[4]",
-    "CreateReadCountPanelOfNormalsIntegrationTest#testZeroEigensamples[5]",
-    "CreateReadCountPanelOfNormalsIntegrationTest#testZeroEigensamples[6]",
-    "CreateReadCountPanelOfNormalsIntegrationTest#testZeroEigensamples[7]",
-    "CreateReadCountPanelOfNormalsIntegrationTest#testZeroEigensamples[8]",
-    "CreateReadCountPanelOfNormalsIntegrationTest#testZeroEigensamples[9]",
-    "CreateReadCountPanelOfNormalsIntegrationTest#test[0]",
-    "CreateReadCountPanelOfNormalsIntegrationTest#test[10]",
-    "CreateReadCountPanelOfNormalsIntegrationTest#test[11]",
-    "CreateReadCountPanelOfNormalsIntegrationTest#test[1]",
-    "CreateReadCountPanelOfNormalsIntegrationTest#test[2]",
-    "CreateReadCountPanelOfNormalsIntegrationTest#test[3]",
-    "CreateReadCountPanelOfNormalsIntegrationTest#test[4]",
-    "CreateReadCountPanelOfNormalsIntegrationTest#test[5]",
-    "CreateReadCountPanelOfNormalsIntegrationTest#test[6]",
-    "CreateReadCountPanelOfNormalsIntegrationTest#test[7]",
-    "CreateReadCountPanelOfNormalsIntegrationTest#test[8]",
-    "CreateReadCountPanelOfNormalsIntegrationTest#test[9]"
-   ]
+   "diverged": []
   },
   "CreateSomaticPanelOfNormals": {
    "extracted": 8,
@@ -824,20 +785,11 @@
   "DenoiseReadCounts": {
    "extracted": 48,
    "replayed": 48,
-   "matched": 40,
+   "matched": 48,
    "excluded": 0,
    "unextracted": 0,
    "inapplicable": 0,
-   "diverged": [
-    "DenoiseReadCountsIntegrationTest#testDenoiseReadCounts[10]",
-    "DenoiseReadCountsIntegrationTest#testDenoiseReadCounts[11]",
-    "DenoiseReadCountsIntegrationTest#testDenoiseReadCounts[32]",
-    "DenoiseReadCountsIntegrationTest#testDenoiseReadCounts[33]",
-    "DenoiseReadCountsIntegrationTest#testDenoiseReadCounts[34]",
-    "DenoiseReadCountsIntegrationTest#testDenoiseReadCounts[35]",
-    "DenoiseReadCountsIntegrationTest#testDenoiseReadCounts[8]",
-    "DenoiseReadCountsIntegrationTest#testDenoiseReadCounts[9]"
-   ]
+   "diverged": []
   },
   "DepthOfCoverage": {
    "extracted": 7,
@@ -906,20 +858,11 @@
   "ExampleMultiFeatureWalker": {
    "extracted": 8,
    "replayed": 8,
-   "matched": 0,
+   "matched": 8,
    "excluded": 0,
    "unextracted": 0,
    "inapplicable": 0,
-   "diverged": [
-    "ExampleMultiFeatureWalkerIntegrationTest#testContigsOrder",
-    "ExampleMultiFeatureWalkerIntegrationTest#testCoordinateOrder",
-    "ExampleMultiFeatureWalkerIntegrationTest#testDictionarySubsetIsOK",
-    "ExampleMultiFeatureWalkerIntegrationTest#testGetDictionaryAndSamplesFromBCIFile",
-    "ExampleMultiFeatureWalkerIntegrationTest#testIntervalSubset",
-    "ExampleMultiFeatureWalkerIntegrationTest#testMisorderedDictionariesAreNotOK",
-    "ExampleMultiFeatureWalkerIntegrationTest#testMixedDictionariesAreNotOK",
-    "ExampleMultiFeatureWalkerIntegrationTest#testRepeatedCoordinates"
-   ]
+   "diverged": []
   },
   "ExtractOriginalAlignmentRecordsByNameSpark": {
    "extracted": 0,
@@ -980,47 +923,16 @@
   "FilterIntervals": {
    "extracted": 30,
    "replayed": 30,
-   "matched": 0,
+   "matched": 30,
    "excluded": 0,
    "unextracted": 0,
    "inapplicable": 0,
-   "diverged": [
-    "FilterIntervalsIntegrationTest#testAllFilters[0]",
-    "FilterIntervalsIntegrationTest#testAllFilters[1]",
-    "FilterIntervalsIntegrationTest#testAllFilters[2]",
-    "FilterIntervalsIntegrationTest#testAnnotationBasedFilters[0]",
-    "FilterIntervalsIntegrationTest#testAnnotationBasedFilters[10]",
-    "FilterIntervalsIntegrationTest#testAnnotationBasedFilters[11]",
-    "FilterIntervalsIntegrationTest#testAnnotationBasedFilters[12]",
-    "FilterIntervalsIntegrationTest#testAnnotationBasedFilters[13]",
-    "FilterIntervalsIntegrationTest#testAnnotationBasedFilters[14]",
-    "FilterIntervalsIntegrationTest#testAnnotationBasedFilters[15]",
-    "FilterIntervalsIntegrationTest#testAnnotationBasedFilters[16]",
-    "FilterIntervalsIntegrationTest#testAnnotationBasedFilters[17]",
-    "FilterIntervalsIntegrationTest#testAnnotationBasedFilters[18]",
-    "FilterIntervalsIntegrationTest#testAnnotationBasedFilters[19]",
-    "FilterIntervalsIntegrationTest#testAnnotationBasedFilters[1]",
-    "FilterIntervalsIntegrationTest#testAnnotationBasedFilters[20]",
-    "FilterIntervalsIntegrationTest#testAnnotationBasedFilters[21]",
-    "FilterIntervalsIntegrationTest#testAnnotationBasedFilters[22]",
-    "FilterIntervalsIntegrationTest#testAnnotationBasedFilters[2]",
-    "FilterIntervalsIntegrationTest#testAnnotationBasedFilters[3]",
-    "FilterIntervalsIntegrationTest#testAnnotationBasedFilters[4]",
-    "FilterIntervalsIntegrationTest#testAnnotationBasedFilters[5]",
-    "FilterIntervalsIntegrationTest#testAnnotationBasedFilters[6]",
-    "FilterIntervalsIntegrationTest#testAnnotationBasedFilters[7]",
-    "FilterIntervalsIntegrationTest#testAnnotationBasedFilters[8]",
-    "FilterIntervalsIntegrationTest#testAnnotationBasedFilters[9]",
-    "FilterIntervalsIntegrationTest#testCountBasedFilters[0]",
-    "FilterIntervalsIntegrationTest#testCountBasedFilters[1]",
-    "FilterIntervalsIntegrationTest#testCountBasedFilters[2]",
-    "FilterIntervalsIntegrationTest#testCountBasedFilters[3]"
-   ]
+   "diverged": []
   },
   "FilterMutectCalls": {
    "extracted": 33,
    "replayed": 33,
-   "matched": 27,
+   "matched": 29,
    "excluded": 0,
    "unextracted": 0,
    "inapplicable": 0,
@@ -1028,9 +940,7 @@
     "LearnReadOrientationModelIntegrationTest#testFewSites.3",
     "Mutect2IntegrationTest#testDreamTumorNormal[3].2",
     "Mutect2IntegrationTest#testDreamTumorNormal[7].2",
-    "Mutect2IntegrationTest#testDreamTumorNormal[7].4",
-    "Mutect2IntegrationTest#testFilteringHeaders.1",
-    "Mutect2IntegrationTest#testTumorOnly.1"
+    "Mutect2IntegrationTest#testDreamTumorNormal[7].4"
    ]
   },
   "FilterVariantTranches": {
@@ -1179,7 +1089,7 @@
   "GenomicsDBImport": {
    "extracted": 154,
    "replayed": 154,
-   "matched": 130,
+   "matched": 131,
    "excluded": 0,
    "unextracted": 0,
    "inapplicable": 10,
@@ -1206,46 +1116,25 @@
     "GenomicsDBImportIntegrationTest#testGenomicsDBImportFileInputs_newMQ",
     "GenomicsDBImportIntegrationTest#testGenomicsDBMergeContigsThrowsOnNotInputIntervalLessThanContigLength",
     "GenomicsDBImportIntegrationTest#testGenomicsDBNoRemapMissingToNonRef",
-    "GenomicsDBImportIntegrationTest#testGenomicsDBThreeLargeSamplesWithGenotypesNativeReader",
-    "GenomicsDBImportIntegrationTest#testIncrementalMustHaveExistingWorkspace"
+    "GenomicsDBImportIntegrationTest#testGenomicsDBThreeLargeSamplesWithGenotypesNativeReader"
    ]
   },
   "GenotypeGVCFs": {
    "extracted": 72,
    "replayed": 72,
-   "matched": 44,
+   "matched": 64,
    "excluded": 0,
    "unextracted": 0,
    "inapplicable": 1,
    "diverged": [
-    "GenotypeGVCFsIntegrationTest#assertDeprecatedMQThrowsUserException",
-    "GenotypeGVCFsIntegrationTest#testForceOutput.0",
-    "GenotypeGVCFsIntegrationTest#testForceOutput.1",
-    "GenotypeGVCFsIntegrationTest#testForceOutputNonRef.0",
-    "GenotypeGVCFsIntegrationTest#testForceOutputNonRef.1",
     "GenotypeGVCFsIntegrationTest#testGenotypeGVCFsMultiIntervalGDBQuery[0].2",
-    "GenotypeGVCFsIntegrationTest#testGenotypesOnly[17]",
-    "GenotypeGVCFsIntegrationTest#testGenotypesOnly[18]",
-    "GenotypeGVCFsIntegrationTest#testGenotypesOnly[19]",
     "GenotypeGVCFsIntegrationTest#testGenotypesOnly[20]",
     "GenotypeGVCFsIntegrationTest#testGenotypesOnly[21]",
     "GenotypeGVCFsIntegrationTest#testGenotypesOnly[22]",
     "GenotypeGVCFsIntegrationTest#testGenotypesOnly[23]",
     "GenotypeGVCFsIntegrationTest#testGenotypesOnly[24]",
-    "GenotypeGVCFsIntegrationTest#testGenotypesOnly[26]",
-    "GenotypeGVCFsIntegrationTest#testGenotypesOnly[27]",
-    "GenotypeGVCFsIntegrationTest#testGenotypesOnly[28]",
-    "GenotypeGVCFsIntegrationTest#testGenotypesOnly[29]",
-    "GenotypeGVCFsIntegrationTest#testGenotypesOnly[30]",
-    "GenotypeGVCFsIntegrationTest#testGenotypesOnly[31]",
-    "GenotypeGVCFsIntegrationTest#testGenotypingForSomaticGVCFs",
-    "GenotypeGVCFsIntegrationTest#testGenotypingForSomaticGVCFs_subsetAlts",
-    "GenotypeGVCFsIntegrationTest#testGenotypingForSomaticGVCFs_withSQ",
-    "GenotypeGVCFsIntegrationTest#testNonRefHomVar",
     "GenotypeGVCFsIntegrationTest#testRawAndFinalizedAlleleSpecificAnnotationsThoroughly",
-    "GenotypeGVCFsIntegrationTest#testRawGtCountAnnotation",
-    "GenotypeGVCFsIntegrationTest#testThreeDragenMtSamples.0",
-    "GenotypeGVCFsIntegrationTest#testThreeDragenMtSamples.1"
+    "GenotypeGVCFsIntegrationTest#testRawGtCountAnnotation"
    ]
   },
   "GermlineCNVCaller": {
@@ -1287,13 +1176,11 @@
   "GnarlyGenotyper": {
    "extracted": 5,
    "replayed": 5,
-   "matched": 4,
+   "matched": 5,
    "excluded": 0,
    "unextracted": 0,
    "inapplicable": 0,
-   "diverged": [
-    "GnarlyGenotyperIntegrationTest#testOnHailOutput"
-   ]
+   "diverged": []
   },
   "GroundTruthReadsBuilder": {
    "extracted": 2,
@@ -1525,35 +1412,21 @@
   "Mutect2": {
    "extracted": 26,
    "replayed": 25,
-   "matched": 1,
+   "matched": 15,
    "excluded": 1,
    "unextracted": 0,
    "inapplicable": 0,
    "diverged": [
     "DirichletAlleleDepthAndFractionIntegrationTest#testBrokenReferenceDictionaryErrorMessage",
     "GatkToolIntegrationTest#testBrokenReferenceDictionaryErrorMessage",
-    "LearnReadOrientationModelIntegrationTest#testFewSites.2",
     "Mutect2IntegrationTest#testBamWithOnlySupplementaryReads",
     "Mutect2IntegrationTest#testBamWithRepeatedReads",
-    "Mutect2IntegrationTest#testBamout",
     "Mutect2IntegrationTest#testBamoutFlowMode",
-    "Mutect2IntegrationTest#testContaminationFilter",
-    "Mutect2IntegrationTest#testDontUseSoftClips.0",
-    "Mutect2IntegrationTest#testDontUseSoftClips.1",
     "Mutect2IntegrationTest#testDreamTumorNormal[2].0",
     "Mutect2IntegrationTest#testDreamTumorNormal[3].0",
     "Mutect2IntegrationTest#testDreamTumorNormal[7].0",
-    "Mutect2IntegrationTest#testFilteringHeaders.0",
-    "Mutect2IntegrationTest#testForceCallingZeroCoverage",
-    "Mutect2IntegrationTest#testMissingAF",
     "Mutect2IntegrationTest#testMitochondria",
-    "Mutect2IntegrationTest#testPileupDetection",
-    "Mutect2IntegrationTest#testReadsThatConsumeZeroReferenceReads",
-    "Mutect2IntegrationTest#testTumorOnly.0",
-    "Mutect2IntegrationTest#testUnpairedReads",
-    "Mutect2IntegrationTest#testUnparsimoniousGermlineResource",
-    "VariantAnnotatorIntegrationTest#testAgainstMutect2.0",
-    "VariantAnnotatorIntegrationTest#testAgainstMutect2.1"
+    "Mutect2IntegrationTest#testPileupDetection"
    ]
   },
   "NVScoreVariants": {
@@ -1764,17 +1637,12 @@
   "PrintReads": {
    "extracted": 147,
    "replayed": 147,
-   "matched": 139,
+   "matched": 144,
    "excluded": 0,
    "unextracted": 0,
    "inapplicable": 4,
    "diverged": [
     "CRAMSupportIntegrationTest#testNoRefMulti[0]",
-    "PrintReadsIntegrationTest#testReadFilters[11]",
-    "PrintReadsIntegrationTest#testReadFilters[12]",
-    "PrintReadsIntegrationTest#testReadFilters[4]",
-    "PrintReadsIntegrationTest#testReadFilters[7]",
-    "PrintReadsIntegrationTest#testReadFilters[9]",
     "SequenceDictionaryValidationWalkerIntegrationTest#testSeqDictValIncompatible",
     "WellFormedFlowBasedReadFilterIntegrationTest#testBasic"
    ]
@@ -1791,35 +1659,20 @@
   "PrintReadsSpark": {
    "extracted": 69,
    "replayed": 69,
-   "matched": 64,
+   "matched": 69,
    "excluded": 0,
    "unextracted": 1,
    "inapplicable": 2,
-   "diverged": [
-    "PrintReadsSparkIntegrationTest#testReadFilters[11]",
-    "PrintReadsSparkIntegrationTest#testReadFilters[12]",
-    "PrintReadsSparkIntegrationTest#testReadFilters[4]",
-    "PrintReadsSparkIntegrationTest#testReadFilters[7]",
-    "PrintReadsSparkIntegrationTest#testReadFilters[9]"
-   ]
+   "diverged": []
   },
   "PrintSVEvidence": {
    "extracted": 8,
    "replayed": 8,
-   "matched": 0,
+   "matched": 8,
    "excluded": 0,
    "unextracted": 0,
    "inapplicable": 0,
-   "diverged": [
-    "PrintSVEvidenceIntegrationTest#testCorrectFeatureTypes",
-    "PrintSVEvidenceIntegrationTest#testIncorrectFeatureTypes",
-    "PrintSVEvidenceIntegrationTest#testPrintSplitReads[0]",
-    "PrintSVEvidenceIntegrationTest#testPrintSplitReads[1]",
-    "PrintSVEvidenceIntegrationTest#testPrintSplitReads[2]",
-    "PrintSVEvidenceIntegrationTest#testPrintSplitReads[3]",
-    "PrintSVEvidenceIntegrationTest#testPrintSplitReads[4]",
-    "PrintSVEvidenceIntegrationTest#testPrintSplitReads[5]"
-   ]
+   "diverged": []
   },
   "PrintVariantsSpark": {
    "extracted": 0,
@@ -1902,13 +1755,11 @@
   "RemoveNearbyIndels": {
    "extracted": 1,
    "replayed": 1,
-   "matched": 0,
+   "matched": 1,
    "excluded": 0,
    "unextracted": 0,
    "inapplicable": 0,
-   "diverged": [
-    "RemoveNearbyIndelsIntegrationTest#test"
-   ]
+   "diverged": []
   },
   "RevertBaseQualityScores": {
    "extracted": 3,
@@ -2200,13 +2051,11 @@
   "VariantAnnotator": {
    "extracted": 11,
    "replayed": 11,
-   "matched": 10,
+   "matched": 11,
    "excluded": 0,
    "unextracted": 0,
    "inapplicable": 0,
-   "diverged": [
-    "VariantAnnotatorIntegrationTest#testAgainstMutect2.2"
-   ]
+   "diverged": []
   },
   "VariantEval": {
    "extracted": 46,
