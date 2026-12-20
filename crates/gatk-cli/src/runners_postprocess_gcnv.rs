@@ -107,8 +107,18 @@ fn on_traversal_start(parser: &Parser, dictionary: &[SequenceRecord]) -> Result<
     };
     let call_spans = read(&calls)?;
     let model_spans = read(&models)?;
+    // `getShardedCollectionSortOrder` validates the shards put together in that order, calls then
+    // models, so a shard given twice is refused as unsorted before the two lists are compared.
+    let assembled = |spans: &[Vec<Span>], order: &[usize]| -> Result<(), Thrown> {
+        let all: Vec<Span> = order.iter().flat_map(|&i| spans[i].clone()).collect();
+        gatk_tools::model_segments_tool::validate_intervals(dictionary, &all, |at| {
+            format!("{}:{}-{}", all[at].contig, all[at].start, all[at].end)
+        })
+    };
     let call_order = shard_order(&call_spans, dictionary);
+    assembled(&call_spans, &call_order)?;
     let model_order = shard_order(&model_spans, dictionary);
+    assembled(&model_spans, &model_order)?;
     let sorted_calls: Vec<Vec<Span>> = call_order.iter().map(|&i| call_spans[i].clone()).collect();
     let sorted_models: Vec<Vec<Span>> = model_order
         .iter()
