@@ -19,12 +19,14 @@
 //!
 //! Ported from `org.broadinstitute.hellbender.Main`.
 
+mod bcf;
 pub mod command_line;
 pub mod definitions;
 pub mod picard;
 pub mod runners;
 pub mod variant_bridge;
 pub mod vcf_stream;
+pub mod wrapper;
 
 use gatk_tools::main_entry::{self, Failure, Route, Stream, Thrown};
 

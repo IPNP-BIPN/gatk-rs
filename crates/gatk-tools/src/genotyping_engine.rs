@@ -34,9 +34,7 @@
 use std::collections::VecDeque;
 
 use gatk_engine::allele_frequency_calculator::{AfCalculationResult, AlleleFrequencyCalculator};
-use gatk_engine::genotype_index::{
-    genotype_count, genotypes_in_canonical_order, subsetted_pl_indices,
-};
+use gatk_engine::genotype_index::{canonical_genotypes, genotype_count, subsetted_pl_indices};
 use htsjdk_vcf::allele::Allele;
 use htsjdk_vcf::genotypes_context::GenotypesContext;
 use htsjdk_vcf::variant::{Genotype, Value, VariantContext};
@@ -299,7 +297,7 @@ impl GenotypePriors {
                 PRIOR_OTHER
             });
         }
-        let genotypes = genotypes_in_canonical_order(ploidy, alleles.len());
+        let genotypes = canonical_genotypes(ploidy, alleles.len());
         let mut result = vec![0.0; genotypes.len()];
         for (index, genotype) in genotypes.iter().enumerate().skip(1) {
             let mut sum = 0.0;
@@ -472,9 +470,9 @@ pub(crate) fn make_genotype_call_with_priors(
                 return Ok(());
             };
             let best = max_element_index(gls);
-            let called: Vec<Allele> = genotypes_in_canonical_order(ploidy, targets.len())
-                .into_iter()
-                .nth(best)
+            let called: Vec<Allele> = canonical_genotypes(ploidy, targets.len())
+                .get(best)
+                .cloned()
                 .unwrap_or_default()
                 .into_iter()
                 .map(|index| targets[index].clone())
@@ -548,9 +546,9 @@ pub(crate) fn make_genotype_call_with_priors(
                 // `log10PError`; the encoder caps what it writes at 99.
                 genotype.gq = gq_log10_from_posteriors(best, &normalized).map(gq_of_log10);
             }
-            genotype.alleles = genotypes_in_canonical_order(ploidy, targets.len())
-                .into_iter()
-                .nth(best)
+            genotype.alleles = canonical_genotypes(ploidy, targets.len())
+                .get(best)
+                .cloned()
                 .unwrap_or_default()
                 .into_iter()
                 .map(|index| targets[index].clone())
@@ -797,9 +795,9 @@ pub fn most_likely_alleles_ensuring_alt(
         } else {
             default_ploidy
         };
-        let called = genotypes_in_canonical_order(ploidy, vc.alleles.len())
-            .into_iter()
-            .nth(best)
+        let called = canonical_genotypes(ploidy, vc.alleles.len())
+            .get(best)
+            .cloned()
             .unwrap_or_default();
         for (allele, sum) in sums.iter_mut().enumerate().skip(1) {
             if called.contains(&allele) {
@@ -1197,7 +1195,7 @@ fn extract_p_no_alt(alleles: &[Allele], genotype: &Genotype) -> f64 {
         None => posteriors[0] - gatk_engine::math_utils::java_max(0.0, phred_sum(&posteriors)),
         Some(span_del) => {
             let ploidy = genotype.ploidy();
-            let genotypes = genotypes_in_canonical_order(ploidy, alleles.len());
+            let genotypes = canonical_genotypes(ploidy, alleles.len());
             let non_variant: Vec<f64> = (0..=ploidy)
                 .map(|n| {
                     let mut wanted = vec![0usize; ploidy - n];
