@@ -3207,28 +3207,37 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
     } else {
         None
     };
+    // SAM text and CRAM are read as the BAM they transcode to, as every read walker reads them.
+    let transcoded = if compressed || is_binary {
+        None
+    } else {
+        transcode_reads(parser, path, &bytes)?
+    };
     // An index that is not one is refused by its MAGIC, and the refusal WAITS: `initializeReads`
     // opens the file, `initializeIntervals` runs next, and a query that does not resolve is
     // refused before anything asks the index what it is.
-    let (mut source, bad_index) = match &index {
-        Some(index) => match ReadsDataSource::open(path, index) {
-            Ok(source) => (source, None),
-            Err(_) => (
+    let (mut source, bad_index) = match (&index, transcoded) {
+        (_, Some(transcoded)) => (transcoded_source(path, transcoded)?, None),
+        (index, None) => match index {
+            Some(index) => match ReadsDataSource::open(path, index) {
+                Ok(source) => (source, None),
+                Err(_) => (
+                    ReadsDataSource::open_unindexed(path)
+                        .map_err(|error| Thrown::user(format!("{error:?}")))?,
+                    Some(
+                        index
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                    ),
+                ),
+            },
+            None => (
                 ReadsDataSource::open_unindexed(path)
                     .map_err(|error| Thrown::user(format!("{error:?}")))?,
-                Some(
-                    index
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                ),
+                None,
             ),
         },
-        None => (
-            ReadsDataSource::open_unindexed(path)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?,
-            None,
-        ),
     };
 
     let header = source.header().clone();
@@ -15865,6 +15874,7 @@ pub fn base_recalibrator(parser: &Parser) -> Outcome {
         intervals,
         filters,
     } = read_walker_startup(parser, "BaseRecalibrator")?;
+    validate_feature_dictionaries(parser, &header, &arguments(parser, "known-sites"))?;
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
@@ -15874,6 +15884,52 @@ pub fn base_recalibrator(parser: &Parser) -> Outcome {
     })?;
     // What `doWork` returns, which `handleResult` prints after `Tool returned:`.
     Ok(Some("SUCCESS".to_string()))
+}
+
+/// The features half of `GATKTool.validateSequenceDictionaries` for a read walker: each feature
+/// file's dictionary, from its `##contig` lines or else its Tribble index (one with neither is left
+/// out, as `getAllSequenceDictionaries` leaves out a null), against the reference, then the reads.
+fn validate_feature_dictionaries(
+    parser: &Parser,
+    reads: &SamHeader,
+    features: &[String],
+) -> Result<(), Thrown> {
+    if flag(parser, "disable-sequence-dictionary-validation") {
+        return Ok(());
+    }
+    let reference = reference_dictionary(parser)?;
+    for feature in features {
+        let from_header = open_feature_stream(feature)
+            .ok()
+            .and_then(|(_, mut reader)| reader.read_header().ok())
+            .map(|(header, _)| vcf_dictionary(&header).sequences)
+            .filter(|sequences| !sequences.is_empty());
+        let Some(dictionary) =
+            from_header.or_else(|| index_dictionary(feature).map(|index| index.sequences))
+        else {
+            continue;
+        };
+        let against = reference
+            .iter()
+            .map(|reference| ("reference", &reference.sequences))
+            .chain(std::iter::once(("reads", &reads.sequences)));
+        for (name, sequences) in against {
+            gatk_tools::sequence_dictionary::validate(
+                name,
+                sequences,
+                "features",
+                &dictionary,
+                false,
+                false,
+            )
+            .map_err(|refusal| Thrown {
+                failure: Failure::User,
+                exception: refusal.java_class(),
+                message: Some(refusal.message()),
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// The recalibration table's text, from the reads a startup produced: `BaseRecalibrator`'s
