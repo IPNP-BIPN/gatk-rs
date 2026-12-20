@@ -1226,7 +1226,7 @@
    "name": "CRAMIssue8768Detector",
    "group": "cram",
    "needs": [],
-   "args": "-R {data}/chr20.fasta -I {data}/NA12878.chr20.cram -O {out}/cram8768.txt --output-tsv {out}/cram8768.tsv --disable-sequence-dictionary-validation true",
+   "args": "-R {data}/chr20.fasta -I {data}/NA12878.chr20.cram -O {out}/cram8768.txt --output-tsv {out}/cram8768.tsv",
    "timeout": 1800
   },
   {
