@@ -7587,6 +7587,20 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
                     .iter()
                     .map(|quality| i32::from(*quality))
                     .collect(),
+                cigar: record
+                    .cigar
+                    .elements
+                    .iter()
+                    .map(|element| (b"MIDNSHP=X"[element.op as usize], element.length))
+                    .collect(),
+                // `isBaseInsideAdaptor` compares the SIGNED insert size with the adaptor size, so
+                // every read whose mate lies before it is checked.
+                adaptor: gatk_engine::read_utils::adaptor_boundary(record)
+                    .filter(|_| {
+                        record.inferred_insert_size
+                            <= gatk_engine::locus_iterator::DEFAULT_ADAPTOR_SIZE
+                    })
+                    .map(|boundary| (gatk_engine::read::is_reverse_strand(record), boundary)),
             })
         })
         .collect();

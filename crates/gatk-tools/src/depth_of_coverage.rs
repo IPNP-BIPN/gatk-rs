@@ -17,21 +17,67 @@ pub struct Read {
     pub start: i32,
     pub bases: Vec<u8>,
     pub base_qualities: Vec<i32>,
+    /// The cigar as `(operator, length)`, `M I D N S H P = X`; empty reads as all `M`.
+    pub cigar: Vec<(u8, u32)>,
+    /// `(reverse strand, adaptor boundary)` where `ReadUtils.isBaseInsideAdaptor` applies to the
+    /// read: `LocusIteratorByState` leaves a position on or before the boundary of a reverse read,
+    /// or on or after it on a forward one, out of the pileup.
+    pub adaptor: Option<(bool, i32)>,
 }
 
 impl Read {
-    /// The last reference position the read covers. Only `M` cigars are ported.
-    pub fn end(&self) -> i32 {
-        self.start + self.bases.len() as i32 - 1
+    /// The read's elements over the reference: `M = X` carry a base, `D N` cover positions
+    /// without one, and `I S` consume read bases only.
+    fn elements(&self) -> Vec<(u8, u32)> {
+        if self.cigar.is_empty() {
+            return vec![(b'M', self.bases.len() as u32)];
+        }
+        self.cigar.clone()
     }
 
-    /// The base and its quality at one reference position, if the read covers it.
+    /// The last reference position the read covers.
+    pub fn end(&self) -> i32 {
+        let span: u32 = self
+            .elements()
+            .iter()
+            .filter(|(op, _)| b"MDN=X".contains(op))
+            .map(|(_, length)| length)
+            .sum();
+        self.start + span as i32 - 1
+    }
+
+    /// The base and its quality at one reference position, if the read has a base there. A
+    /// deletion has none: the locus walker leaves it out of the pileup unless deletions are
+    /// included, which this port refuses.
     pub fn at(&self, position: i32) -> Option<(u8, i32)> {
-        if position < self.start || position > self.end() {
-            return None;
+        match self.adaptor {
+            Some((true, boundary)) if position <= boundary => return None,
+            Some((false, boundary)) if position >= boundary => return None,
+            _ => {}
         }
-        let offset = (position - self.start) as usize;
-        Some((self.bases[offset], self.base_qualities[offset]))
+        let (mut reference, mut offset) = (self.start, 0usize);
+        for (op, length) in self.elements() {
+            let length = length as i32;
+            match op {
+                b'M' | b'=' | b'X' => {
+                    if (reference..reference + length).contains(&position) {
+                        let at = offset + (position - reference) as usize;
+                        return Some((*self.bases.get(at)?, *self.base_qualities.get(at)?));
+                    }
+                    reference += length;
+                    offset += length as usize;
+                }
+                b'I' | b'S' => offset += length as usize,
+                b'D' | b'N' => {
+                    if (reference..reference + length).contains(&position) {
+                        return None;
+                    }
+                    reference += length;
+                }
+                _ => {}
+            }
+        }
+        None
     }
 }
 

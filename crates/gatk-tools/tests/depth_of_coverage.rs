@@ -67,6 +67,8 @@ fn reads() -> Vec<Read> {
             start,
             bases: bases.as_bytes()[..length].to_vec(),
             base_qualities: vec![quality; length],
+            cigar: Vec::new(),
+            adaptor: None,
         }
     };
     vec![
@@ -281,4 +283,44 @@ fn the_three_refusals() {
     // A quality inside the range is accepted.
     assert!(check_base_quality("min-base-quality", 10).is_ok());
     assert!(check_base_quality("min-base-quality", 127).is_ok());
+}
+
+/// A read is placed by its cigar: a soft clip takes no position, a deletion covers one without a
+/// base, and what follows it is shifted by the deletion's length.
+#[test]
+fn a_read_is_placed_by_its_cigar() {
+    let read = Read {
+        name: "r".to_string(),
+        sample: "s".to_string(),
+        contig: "chr1".to_string(),
+        start: 100,
+        bases: b"NNACGT".to_vec(),
+        base_qualities: vec![10, 11, 12, 13, 14, 15],
+        cigar: vec![(b'S', 2), (b'M', 2), (b'D', 1), (b'I', 1), (b'M', 1)],
+        adaptor: None,
+    };
+    assert_eq!(read.at(100), Some((b'A', 12)));
+    assert_eq!(read.at(101), Some((b'C', 13)));
+    assert_eq!(read.at(102), None);
+    assert_eq!(read.at(103), Some((b'T', 15)));
+    assert_eq!(read.end(), 103);
+}
+
+/// A reverse read whose mate starts one base after it has its first base inside the adaptor.
+#[test]
+fn a_base_inside_the_adaptor_is_left_out() {
+    let read = |adaptor| Read {
+        name: "r".to_string(),
+        sample: "s".to_string(),
+        contig: "chr1".to_string(),
+        start: 100,
+        bases: b"ACGT".to_vec(),
+        base_qualities: vec![30; 4],
+        cigar: Vec::new(),
+        adaptor,
+    };
+    assert_eq!(read(Some((true, 100))).at(100), None);
+    assert_eq!(read(Some((true, 100))).at(101), Some((b'C', 30)));
+    assert_eq!(read(Some((false, 102))).at(101), Some((b'C', 30)));
+    assert_eq!(read(Some((false, 102))).at(102), None);
 }
