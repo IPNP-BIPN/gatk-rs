@@ -4152,10 +4152,16 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
     let attributes = arguments(parser, "attributes-to-clear");
     let restore = !flag(parser, "dont-restore-original-qualities");
     let keep_duplicates = flag(parser, "remove-duplicate-information");
+    let illegal = |name: &String| {
+        let bytes = name.as_bytes();
+        !(bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1].is_ascii_alphanumeric())
+    };
     // One output and no read group lookup: each read is reverted and written as it is read.
     if let [(None, file)] = files.as_slice() {
         let bam_or_sam = file.ends_with(".bam") || file.ends_with(".sam");
-        if !sanitize && bam_or_sam && streams_spark_output(parser, file) {
+        // An illegal name fails the job only once a read exists, which the buffered path below knows.
+        let legal = !attributes.iter().any(illegal);
+        if !sanitize && bam_or_sam && legal && streams_spark_output(parser, file) {
             let out = revert_out_header(&driver, &sort_order, &driver.read_groups, keep_alignment);
             let revert = |mut record: BamRecord| {
                 revert_record(
@@ -4185,10 +4191,6 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
     // `assertAttributeNameIsLegal` runs inside the task that writes the first output, so without
     // `--sanitize` the failure is Hadoop's "Job aborted." and leaves that output's empty `.parts`
     // directory. With `--sanitize` an earlier task fails, whose message names the executor's host.
-    let illegal = |name: &String| {
-        let bytes = name.as_bytes();
-        !(bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1].is_ascii_alphanumeric())
-    };
     if !sanitize && !records.is_empty() && attributes.iter().any(illegal) {
         if let Some((_, first)) = files.first() {
             std::fs::create_dir_all(format!("{first}.parts"))
