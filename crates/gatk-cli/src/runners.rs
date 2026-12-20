@@ -23151,8 +23151,9 @@ pub fn print_sv_evidence(parser: &Parser) -> Outcome {
     let mut files = Vec::new();
     // The pair, split-read and B-allele-fraction inputs, kept apart from the depth ones.
     let mut evidence_files: Vec<(&str, Vec<gatk_tools::sv_evidence_text::Evidence>)> = Vec::new();
-    // A `.bci` input is refused after `onTraversalStart`'s type check, which needs only its name.
-    let mut binary_input: Option<&str> = None;
+    // Each `.bci`'s header: its name, its dictionary and its samples, which the walk merges.
+    type Header<'a> = (&'a str, Vec<(String, i32)>, Vec<String>);
+    let mut binary_headers: Vec<Header> = Vec::new();
     for input in &inputs {
         let bytes = std::fs::read(input).map_err(|_| {
             Thrown::user(
@@ -23176,10 +23177,19 @@ pub fn print_sv_evidence(parser: &Parser) -> Outcome {
                 (feature_type, bytes)
             }
             Some(codecs::Codec {
+                feature_type,
                 encoding: Encoding::Bci,
-                ..
             }) => {
-                binary_input.get_or_insert(input);
+                let Some(kind) = gatk_tools::sv_evidence_text::Kind::of_feature_type(feature_type)
+                else {
+                    return Err(limitation(format!(
+                        "PrintSVEvidence reads {input}, a {feature_type} .bci, which is not ported"
+                    )));
+                };
+                let bci = gatk_tools::sv_bci::read(&bytes, kind)
+                    .map_err(|problem| limitation(format!("{input}: {problem}")))?;
+                binary_headers.push((input, bci.dictionary, bci.samples));
+                evidence_files.push((feature_type, bci.records));
                 continue;
             }
             None => {
@@ -23249,20 +23259,6 @@ pub fn print_sv_evidence(parser: &Parser) -> Outcome {
             source: name.to_string(),
         })
     };
-    // A `.bci` input carries the walk's dictionary in its own header, which the port does not
-    // read: the type check, which needs only names, is answered first, then the refusal.
-    if let Some(input) = binary_input {
-        print::check_types(&output, &inputs).map_err(|error| {
-            user(
-                "org.broadinstitute.hellbender.exceptions.UserException",
-                error.message(),
-            )
-        })?;
-        return Err(limitation(format!(
-            "PrintSVEvidence reads {input}, and only text evidence (plain or block-compressed) is \
-             ported, not .bci"
-        )));
-    }
     // `-L`: the walk visits the features that overlap an interval, each once.
     // shortcut: an overlap filter, not MultiFeatureWalker's per-interval queries; measured on one
     // interval, upgrade if a run with several overlapping intervals diverges.
@@ -23270,21 +23266,57 @@ pub fn print_sv_evidence(parser: &Parser) -> Outcome {
         Some(header) => interval_arguments(parser, header)?.map(|parameters| parameters.intervals),
         None => None,
     };
-    let dictionary_records = master
+    let mut dictionary_records: Vec<(String, i32)> = master
         .as_ref()
         .or(reference.as_ref())
-        .map(|header| header.sequences.clone())
+        .map(|header| {
+            header
+                .sequences
+                .iter()
+                .map(|record| (record.name.clone(), record.length))
+                .collect()
+        })
         .unwrap_or_default();
-    let dictionary = walker::choose_dictionary(
-        source(master, "sequence-dictionary"),
-        source(reference, "reference"),
-    )
-    .map_err(|error| {
+    let walker_error = |error: walker::WalkerError| {
         user(
             "org.broadinstitute.hellbender.exceptions.UserException",
             error.message(),
         )
-    })?;
+    };
+    // `setDictionaryAndSamples`: the master, the reference, then each `.bci` header's dictionary,
+    // the most comprehensive kept; the headers' samples are the default sample list.
+    let mut chosen = walker::better_dictionary(
+        source(reference, "reference"),
+        source(master, "sequence-dictionary"),
+    )
+    .map_err(walker_error)?;
+    let mut header_samples: Vec<String> = Vec::new();
+    for (input, contigs, samples) in &binary_headers {
+        let before = chosen.as_ref().map_or(0, |chosen| chosen.contigs.len());
+        chosen = walker::better_dictionary(
+            Some(walker::DictSource {
+                contigs: contigs.iter().map(|(name, _)| name.clone()).collect(),
+                source: input.to_string(),
+            }),
+            chosen,
+        )
+        .map_err(walker_error)?;
+        if chosen.as_ref().map_or(0, |chosen| chosen.contigs.len()) > before {
+            dictionary_records = contigs.clone();
+        }
+        for sample in samples {
+            if !header_samples.contains(sample) {
+                header_samples.push(sample.clone());
+            }
+        }
+    }
+    let dictionary = chosen
+        .ok_or(walker::WalkerError::NoDictionary)
+        .map_err(walker_error)?;
+    let dictionary_records: Vec<htsjdk_bam::header::SequenceRecord> = dictionary_records
+        .into_iter()
+        .map(|(name, length)| htsjdk_bam::header::SequenceRecord::new(&name, length))
+        .collect();
 
     print::check_types(&output, &inputs).map_err(|error| {
         user(
@@ -23392,7 +23424,14 @@ pub fn print_sv_evidence(parser: &Parser) -> Outcome {
                 let index: usize = feature.text.parse().expect("a record index");
                 evidence_files[*input].1[index].clone()
             })
-            .filter(|record| requested.is_empty() || requested.iter().any(|s| s == record.sample()))
+            .filter(|record| {
+                let kept = if requested.is_empty() {
+                    &header_samples
+                } else {
+                    &requested
+                };
+                kept.is_empty() || kept.iter().any(|s| s == record.sample())
+            })
             .collect();
         let lines = |records: &[text::Evidence]| -> Vec<(String, i32, String)> {
             records
@@ -24551,7 +24590,42 @@ pub fn example_multi_feature_walker(parser: &Parser) -> Outcome {
     let _ = resolve_read_filters(parser, "ExampleMultiFeatureWalker")?;
     let master = master_dictionary(parser)?;
     let reference = reference_dictionary(parser)?;
+    // The feature's own `toString()`, which `apply` prints.
+    fn shown(record: &gatk_tools::sv_evidence_text::Evidence) -> String {
+        use gatk_tools::sv_evidence_text::Evidence;
+        match record {
+            Evidence::Pair {
+                contig,
+                start,
+                start_strand,
+                end_contig,
+                end,
+                end_strand,
+                sample,
+            } => format!(
+                "{contig}\t{start}\t{end}\t{sample}\t{end_contig}\t{start_strand}\t{end_strand}"
+            ),
+            Evidence::Split {
+                contig,
+                position,
+                right,
+                count,
+                sample,
+            } => format!("{contig}\t{position}\t{sample}\t{count}\t{right}"),
+            Evidence::Baf {
+                contig,
+                position,
+                value,
+                sample,
+            } => format!(
+                "{contig}\t{position}\t{sample}\t{}",
+                gatk_barclay::java_double_to_string(*value)
+            ),
+        }
+    }
     let mut located: Vec<Vec<walker::Located>> = Vec::new();
+    // Each `.bci` header's name and dictionary, which the walk merges.
+    let mut binary_dictionaries: Vec<(&str, Vec<String>)> = Vec::new();
     for input in &inputs {
         let bytes = std::fs::read(input).map_err(|_| {
             Thrown::user(
@@ -24575,18 +24649,52 @@ pub fn example_multi_feature_walker(parser: &Parser) -> Outcome {
                 };
                 (feature_type, bytes)
             }
-            _ => {
-                return Err(Thrown::non_user(
-                    PORT_LIMITATION,
-                    format!(
-                        "ExampleMultiFeatureWalker reads {input}, and only text SV evidence \
-                         (plain or block-compressed) is ported, not .bci"
-                    ),
-                ))
+            Some(codecs::Codec {
+                feature_type,
+                encoding: Encoding::Bci,
+            }) => {
+                let Some(kind) = gatk_tools::sv_evidence_text::Kind::of_feature_type(feature_type)
+                else {
+                    return Err(Thrown::non_user(
+                        PORT_LIMITATION,
+                        format!(
+                            "ExampleMultiFeatureWalker reads {input}, a {feature_type} .bci, \
+                             which is not ported"
+                        ),
+                    ));
+                };
+                let bci = gatk_tools::sv_bci::read(&bytes, kind).map_err(|problem| {
+                    Thrown::non_user(PORT_LIMITATION, format!("{input}: {problem}"))
+                })?;
+                binary_dictionaries.push((
+                    input,
+                    bci.dictionary.into_iter().map(|(name, _)| name).collect(),
+                ));
+                located.push(
+                    bci.records
+                        .iter()
+                        .map(|record| {
+                            let (contig, position) = record.locus();
+                            walker::Located {
+                                contig: contig.to_string(),
+                                start: position,
+                                end: position,
+                                text: shown(record),
+                            }
+                        })
+                        .collect(),
+                );
+                continue;
             }
+            None => return Err(Thrown::non_user(
+                PORT_LIMITATION,
+                format!(
+                    "ExampleMultiFeatureWalker reads {input}, which no SV evidence codec claims"
+                ),
+            )),
         };
         if feature_type != "DepthEvidence" {
-            use gatk_tools::sv_evidence_text::{self as text, Evidence};
+            use gatk_tools::sv_evidence_text as text;
             let Some(kind) = text::Kind::of_feature_type(feature_type) else {
                 return Err(Thrown::non_user(
                     PORT_LIMITATION,
@@ -24607,36 +24715,7 @@ pub fn example_multi_feature_walker(parser: &Parser) -> Outcome {
                         ),
                     )
                 })?;
-                // The feature's own `toString()`, which `apply` prints.
-                let shown = match &record {
-                    Evidence::Pair {
-                        contig,
-                        start,
-                        start_strand,
-                        end_contig,
-                        end,
-                        end_strand,
-                        sample,
-                    } => format!(
-                        "{contig}\t{start}\t{end}\t{sample}\t{end_contig}\t{start_strand}\t{end_strand}"
-                    ),
-                    Evidence::Split {
-                        contig,
-                        position,
-                        right,
-                        count,
-                        sample,
-                    } => format!("{contig}\t{position}\t{sample}\t{count}\t{right}"),
-                    Evidence::Baf {
-                        contig,
-                        position,
-                        value,
-                        sample,
-                    } => format!(
-                        "{contig}\t{position}\t{sample}\t{}",
-                        gatk_barclay::java_double_to_string(*value)
-                    ),
-                };
+                let shown = shown(&record);
                 let (contig, position) = record.locus();
                 features.push(walker::Located {
                     contig: contig.to_string(),
@@ -24689,11 +24768,25 @@ pub fn example_multi_feature_walker(parser: &Parser) -> Outcome {
         exception: "org.broadinstitute.hellbender.exceptions.UserException",
         message: Some(message),
     };
-    let dictionary = walker::choose_dictionary(
-        source(master, "sequence-dictionary"),
+    // `setDictionaryAndSamples`: the master, the reference, then each `.bci` header's dictionary.
+    let mut chosen = walker::better_dictionary(
         source(reference, "reference"),
+        source(master, "sequence-dictionary"),
     )
     .map_err(|error| user(error.message()))?;
+    for (input, contigs) in &binary_dictionaries {
+        chosen = walker::better_dictionary(
+            Some(walker::DictSource {
+                contigs: contigs.clone(),
+                source: input.to_string(),
+            }),
+            chosen,
+        )
+        .map_err(|error| user(error.message()))?;
+    }
+    let dictionary = chosen
+        .ok_or(walker::WalkerError::NoDictionary)
+        .map_err(|error| user(error.message()))?;
     // `-L`: the features an interval overlaps.
     // shortcut: an overlap filter, not per-interval queries; measured on one interval.
     let header = master_dictionary(parser)?.or(reference_dictionary(parser)?);

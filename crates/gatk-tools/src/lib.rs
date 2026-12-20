@@ -228,6 +228,7 @@ pub mod split_reads;
 pub mod split_vcfs;
 pub mod structural_variant_discoverer;
 pub mod sv_annotate;
+pub mod sv_bci;
 pub mod sv_breakpoints;
 pub mod sv_call_record;
 pub mod sv_cluster;
