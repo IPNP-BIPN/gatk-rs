@@ -830,10 +830,19 @@ jobs:
         # Rebuilt from the pinned inputs when the cache entry was evicted, as the other jobs do.
         run: |
           if [ -f /tmp/oracle-image.tar ]; then
-            docker load -i /tmp/oracle-image.tar
+            docker load -i /tmp/oracle-image.tar && rm /tmp/oracle-image.tar
           else
             docker build --platform linux/amd64 -t gatk-rs-oracle:4.7.0.0 tools/oracle
           fi
+
+      - name: The Broad's image, where the R and python tools' reference runs
+        # Pulled here, not left to `docker run`: on 16 Dec every shard left it to that implicit pull,
+        # and each R and python row measured docker's exit 125 instead of the tool (run 49882774115).
+        # A pull that fails now fails here, by name. The room is the toolchains this job does not use.
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          docker pull -q --platform linux/amd64 "$(python3 -c 'import json; print(json.load(open("tools/conformance/manifest.json"))["oracle_with_r"]["image"])')"
+          df -h /
 
       - name: nasm, which gkl-igzip needs to build, and h5py, which reads an HDF5 output back
         run: |

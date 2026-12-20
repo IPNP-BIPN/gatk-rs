@@ -398,11 +398,24 @@ def run_oracle(tool, row_args, workdir, positional=(), tagged=(), lists=(), setu
         capture_output=True,
         text=True,
     )
+    container_ran(result)
     return (
         result.returncode,
         with_stdout(read_output(out_dir, row_args), result.stdout + stderr_answer(tool, result.stderr)),
         first_error(result.stderr or result.stdout),
     )
+
+
+def container_ran(result):
+    """Refuse a row whose container never started, rather than measure docker's refusal.
+
+    `docker run` exits 125 when docker itself fails (an image it cannot pull, a disk with no room
+    for it, a bad flag), and its last line, `Run 'docker run --help'`, then became the row's answer
+    on both sides: V.12's replay of 16 Dec measured every R and python tool's reference that way,
+    and counted a match where the port's container failed alike. No tool exits 125.
+    """
+    if result.returncode == 125:
+        raise SystemExit(f"docker could not run the container:\n{(result.stderr or result.stdout)[-2000:]}")
 
 
 def read_output(out_dir, row_args=()):
@@ -1219,6 +1232,7 @@ def run_port(binary, tool, row_args, workdir, positional=(), tagged=(), lists=()
         capture_output=True,
         text=True,
     )
+    container_ran(result)
     return (
         result.returncode,
         with_stdout(read_output(out_dir, row_args), result.stdout + stderr_answer(tool, result.stderr)),
