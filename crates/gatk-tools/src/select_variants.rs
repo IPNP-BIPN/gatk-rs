@@ -966,10 +966,17 @@ pub fn passes_variant_filter(
     {
         return false;
     }
-    if !arguments.keep_ids.is_empty() && !arguments.keep_ids.contains(&filter_record.id) {
+    // `VariantIDsVariantFilter` matches any one of the record's `;`-separated IDs.
+    let any_id = |ids: &[String]| {
+        filter_record
+            .id
+            .split(';')
+            .any(|id| ids.iter().any(|k| k == id))
+    };
+    if !arguments.keep_ids.is_empty() && !any_id(&arguments.keep_ids) {
         return false;
     }
-    !arguments.exclude_ids.contains(&filter_record.id)
+    !any_id(&arguments.exclude_ids)
 }
 
 /// `Genotype.getType()`, which `determineType` reads off the alleles.
