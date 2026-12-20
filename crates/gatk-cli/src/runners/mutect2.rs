@@ -422,13 +422,22 @@ pub fn mutect2(parser: &Parser) -> Outcome {
             intervals
         };
 
-    // Each contig read once and shared: the clipper asks for one per read.
+    // A contig read once and shared: the clipper asks for one per read. Only the two contigs
+    // used last are kept, most recent first. A map of every contig visited grew to the whole
+    // reference over a genome (3 GB), and two, not one, because the clipper runs on the reads a
+    // window ahead of the regions, so at a contig boundary the two ask for adjacent contigs.
+    // A contig asked for again after eviction is read again: the same bases, so the same bytes.
     let reference = std::cell::RefCell::new(reference);
-    let bases_of: std::cell::RefCell<std::collections::HashMap<String, std::rc::Rc<Vec<u8>>>> =
-        Default::default();
+    let bases_of: std::cell::RefCell<Vec<(String, std::rc::Rc<Vec<u8>>)>> = Default::default();
     let shared_bases = |contig: &str| -> Result<std::rc::Rc<Vec<u8>>, String> {
-        if let Some(bases) = bases_of.borrow().get(contig) {
-            return Ok(bases.clone());
+        {
+            let mut kept = bases_of.borrow_mut();
+            if let Some(at) = kept.iter().position(|(name, _)| name == contig) {
+                let hit = kept.remove(at);
+                let bases = hit.1.clone();
+                kept.insert(0, hit);
+                return Ok(bases);
+            }
         }
         let mut reference = reference.borrow_mut();
         let length = reference
@@ -442,17 +451,24 @@ pub fn mutect2(parser: &Parser) -> Outcome {
                 .query(contig, 1, length)
                 .map_err(|error| format!("{error:?}"))?,
         );
-        bases_of
-            .borrow_mut()
-            .insert(contig.to_string(), bases.clone());
+        let mut kept = bases_of.borrow_mut();
+        kept.insert(0, (contig.to_string(), bases.clone()));
+        kept.truncate(2);
         Ok(bases)
     };
+    let mut contig_bases = |contig: &str| shared_bases(contig);
 
     // The filters, then `makePostReadFilterTransformer`'s palindrome clipper.
     let filter = read_filter(parser, &filters, &header)?;
     let clip_itr = !flag(parser, "ignore-itr-artifacts");
+    let in_a_shard = shard_reach(
+        &traversal,
+        number_or(parser, "assembly-region-padding", 100),
+        &header,
+    );
     let prepare = |read: BamRecord| -> Result<Option<BamRecord>, Thrown> {
-        if !filter(&read) {
+        // A read no shard reaches is never filtered or clipped, nor held without an index.
+        if !in_a_shard(&read) || !filter(&read) {
             return Ok(None);
         }
         if !clip_itr {
@@ -651,17 +667,16 @@ pub fn mutect2(parser: &Parser) -> Outcome {
         filter_alleles: super::haplotype_caller::allele_filter_arguments(parser),
         default_af,
         germline_resource: match argument(parser, "germline-resource") {
-            Some(path) => resource_records(&path)?,
-            None => Vec::new(),
+            Some(path) => gatk_tools::mutect2::Resource::new(resource_records(&path)?),
+            None => Default::default(),
         },
         max_population_af: double_or(parser, "max-population-af", 0.01),
         panel_of_normals: match argument(parser, "panel-of-normals") {
-            Some(path) => resource_records(&path)?,
-            None => Vec::new(),
+            Some(path) => gatk_tools::mutect2::Resource::new(resource_records(&path)?),
+            None => Default::default(),
         },
         genotype_pon_sites: flag(parser, "genotype-pon-sites"),
-        permutect: permutect_datasets(parser, &header, &normal_samples)?
-            .map(std::cell::RefCell::new),
+        permutect: permutect_datasets(parser, &header, &normal_samples)?.map(std::sync::Mutex::new),
         f1r2: argument(parser, "f1r2-tar-gz").map(|_| gatk_tools::collect_f1r2_counts::Args {
             min_median_map_qual: number_or(parser, "f1r2-median-mq", 50),
             min_base_quality: number_or(parser, "f1r2-min-bq", 20),
@@ -703,7 +718,7 @@ pub fn mutect2(parser: &Parser) -> Outcome {
         expressions: Vec::new(),
         allele_concordance: false,
         // The annotations' own arguments, which the plugin descriptor hands to their instances.
-        pseudo_depth: std::cell::RefCell::new(
+        pseudo_depth: std::sync::Mutex::new(
             gatk_annotation::allele_pseudo_depth::AllelePseudoDepth::new(
                 double_or(parser, "dirichlet-prior-pseudo-count", 1.0),
                 flag(parser, "dirichlet-keep-prior-in-count"),
@@ -728,7 +743,7 @@ pub fn mutect2(parser: &Parser) -> Outcome {
     let assembly_variants = argument(parser, "debug-assembly-variants-out").map(|path| {
         (
             path,
-            std::cell::RefCell::new(gatk_tools::assembly_variants_out::AssemblyVariantsOut::new(
+            std::sync::Mutex::new(gatk_tools::assembly_variants_out::AssemblyVariantsOut::new(
                 header.sequences.iter().map(|s| s.name.clone()).collect(),
             )),
         )
@@ -739,8 +754,7 @@ pub fn mutect2(parser: &Parser) -> Outcome {
         &traversal,
         &arguments,
         &annotator,
-        // Once per contig, so the one copy is not the per-read one.
-        &mut |contig: &str| shared_bases(contig).map(|bases| bases.to_vec()),
+        &mut contig_bases,
         &mut random,
         assembly_variants.as_ref().map(|(_, queue)| queue),
     );
@@ -750,7 +764,11 @@ pub fn mutect2(parser: &Parser) -> Outcome {
             lines: Vec::new(),
             samples: Vec::new(),
         };
-        let text = super::write_vcf_strict_or_lenient(false, &empty, &queue.borrow().records())?;
+        let text = super::write_vcf_strict_or_lenient(
+            false,
+            &empty,
+            &queue.lock().expect("a sink").records(),
+        )?;
         super::write_variant_file(
             parser,
             path,
@@ -882,15 +900,7 @@ pub fn mutect2(parser: &Parser) -> Outcome {
             "Log 10 likelihood ratio score of variant existing versus not existing",
         ));
     }
-    for (index, sequence) in header.sequences.iter().enumerate() {
-        lines.push(HeaderLine::Contig {
-            index: index as i32,
-            fields: vec![
-                ("ID".to_string(), sequence.name.clone()),
-                ("length".to_string(), sequence.length.to_string()),
-            ],
-        });
-    }
+    lines.extend(contig_lines(&header.sequences));
     let mut vcf_header = VcfHeader { lines, samples };
     let mut written = called_calls;
     // `SomaticGVCFWriter`: the reference records combined into blocks by TLOD band.
@@ -935,7 +945,7 @@ pub fn mutect2(parser: &Parser) -> Outcome {
     // `SomaticGenotypingEngine.close`, a failed run's too: each dataset as far as it got, and the
     // contig and read group tables beside it.
     if let Some(permutect) = &arguments.permutect {
-        let permutect = permutect.borrow();
+        let permutect = permutect.lock().expect("a sink");
         let paths = [
             argument(parser, "permutect-training-dataset"),
             argument(parser, "permutect-test-dataset"),
@@ -980,6 +990,73 @@ pub fn mutect2(parser: &Parser) -> Outcome {
     }
     // `onTraversalSuccess` returns "SUCCESS", which `handleResult` prints.
     Ok(Some("SUCCESS".to_string()))
+}
+
+/// Whether a read overlaps a shard's padded intervals, which is all `ReadShard`'s query hands the
+/// walker. A read none of them reaches is never seen, filtered or clipped by the reference, and
+/// holding it held the whole BAM, which `traverse_with_pileups` then scanned once per shard. A
+/// padding `validate()` will refuse keeps every read, as before.
+fn shard_reach(
+    traversal: &[gatk_engine::interval::SimpleInterval],
+    padding: i32,
+    header: &htsjdk_bam::header::SamHeader,
+) -> impl Fn(&htsjdk_bam::record::BamRecord) -> bool {
+    let shards = gatk_engine::assembly_region_walker::make_read_shards(traversal, padding, header);
+    // Each contig's padded spans, sorted and merged, so a read is one binary search.
+    let mut spans: std::collections::HashMap<String, Vec<(i32, i32)>> = Default::default();
+    for interval in shards
+        .iter()
+        .flatten()
+        .flat_map(|shard| &shard.padded_intervals)
+    {
+        spans
+            .entry(interval.contig.clone())
+            .or_default()
+            .push((interval.start, interval.end));
+    }
+    let by_index: Vec<Vec<(i32, i32)>> = header
+        .sequences
+        .iter()
+        .map(|sequence| merged_spans(spans.remove(&sequence.name).unwrap_or_default()))
+        .collect();
+    let every_read = shards.is_none();
+    move |read: &htsjdk_bam::record::BamRecord| {
+        if every_read {
+            return true;
+        }
+        let Some(contig) = usize::try_from(read.reference_index)
+            .ok()
+            .and_then(|index| by_index.get(index))
+        else {
+            return false;
+        };
+        reaches(
+            contig,
+            gatk_engine::read_utils::start(read),
+            gatk_engine::read_utils::end(read),
+        )
+    }
+}
+
+/// Closed spans sorted and merged where they overlap.
+fn merged_spans(mut spans: Vec<(i32, i32)>) -> Vec<(i32, i32)> {
+    spans.sort_unstable();
+    let mut merged: Vec<(i32, i32)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
+}
+
+/// Whether `start..=end` overlaps one of `merged_spans`' spans, as `SimpleInterval.overlaps`.
+fn reaches(spans: &[(i32, i32)], start: i32, end: i32) -> bool {
+    let at = spans.partition_point(|&(_, span_end)| span_end < start);
+    spans
+        .get(at)
+        .is_some_and(|&(span_start, _)| span_start <= end)
 }
 
 /// A feature input the engine queries, read whole: a path that is not there is refused as
@@ -1061,4 +1138,21 @@ fn native_pair_hmm(parser: &Parser) -> Option<gatk_engine::pairhmm_gkl::Native> 
         variant: gatk_engine::pairhmm_gkl::variant(),
         use_double: flag(parser, "native-pair-hmm-use-double-precision"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_read_reaches_a_shard_when_it_overlaps_a_merged_span() {
+        let spans = super::merged_spans(vec![(500, 600), (1, 100), (90, 200)]);
+        assert_eq!(spans, [(1, 200), (500, 600)]);
+        assert!(super::reaches(&spans, 150, 160));
+        assert!(super::reaches(&spans, 200, 300));
+        assert!(super::reaches(&spans, 300, 500));
+        assert!(!super::reaches(&spans, 201, 499));
+        assert!(!super::reaches(&spans, 601, 700));
+        // An unmapped read's start and end are 0, before every span.
+        assert!(!super::reaches(&spans, 0, 0));
+        assert!(!super::reaches(&[], 1, 10));
+    }
 }

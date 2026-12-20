@@ -26,6 +26,9 @@ ALLOWED = {
     "Hipparchus": "Hipparchus, Apache 2.0",
     "picard": "Picard, MIT",
     "org.broadinstitute.hellbender": "GATK, Apache 2.0",
+    # The `gatk` launcher script at the root of broadinstitute/gatk, under the repository's
+    # LICENSE.TXT: Apache 2.0, verified from that file at 4.7.0.0.
+    "gatk/gatk": "GATK launcher script, Apache 2.0",
     # Apache Commons JEXL 2.1.1, the expression language GATK resolves for
     # JexlExpressionReadTagValueFilter and htsjdk's VCF selectors. Apache 2.0, verified from the
     # licence header of the sources jar in the resolved dependency, not from its documentation.

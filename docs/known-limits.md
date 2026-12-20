@@ -32,15 +32,15 @@ There are 107 construction sites over 20 files, and about 45 more reasons reach 
 |---|---|
 | formats | CRAM in and out of Picard-origin and Spark tools (being closed: see the release checklist); BCF in VcfFormatConverter; HDF5 counts and panels of normals; block-compressed and `.bci` SV evidence; Funcotator `vcf`/`simpleXSV` data sources; an indexless `--features-file` |
 | engine features | some GATK read filters; `-L unmapped`; more than one `--input` where GATK merges them; block gathering in GatherVcfs; a Spark cluster master; Spark sort sampling over several partitions; PrintFileDiagnostics analyzers |
-| second algorithms | `--pedigree` family priors (CalculateGenotypePosteriors, VariantEval, VariantAnnotator); GC-bias correction in DenoiseReadCounts; the SOMATIC splitter and `--keep-original-ac` in LeftAlignAndTrimVariants; parallel collection in CalibrateDragstrModel; FlowBasedHMM and FlowFeatureMapper's GVCF writer; CpxVariantInterpreter; SVCluster `DEFRAGMENT_CNV`; FilterAlignmentArtifacts realignment; the PathSeq Bloom filter |
+| second algorithms | `--pedigree` family priors (CalculateGenotypePosteriors, VariantEval, VariantAnnotator); FlowBasedHMM and FlowFeatureMapper's GVCF writer; CpxVariantInterpreter; SVCluster `DEFRAGMENT_CNV`; FilterAlignmentArtifacts realignment; the PathSeq Bloom filter |
 | PairHMM | only `LOGLESS_CACHING` (the pure-Java order); every other `-pairHMM` value is refused |
 | DepthOfCoverage | the TABLE format, `--partition-type` beyond sample, gene coverage, `--include-deletions`, partitioned quantiles |
-| R and JavaScript | `--chart`, `--produce-plot`, AnalyzeCovariates `--plots-report-file`; Nashorn JavaScript in FilterVcf |
+| JavaScript | Nashorn JavaScript in FilterVcf (R is optional and draws every plot: docs/plots.md) |
 | unseeded randomness | Mutect2 `--genotype-germline-sites-fraction` below 1; GroundTruthReadsBuilder `--subsampling-ratio` (an unseeded `java.util.Random` has no byte to match) |
 | unmeasured hash order | HashMap order in PathSeqBuildReferenceTaxonomy; HashSet layout in ModelSegments |
 | JVM error text | IOException, native-loader and Spark task-failure messages are not reproduced |
 | remote storage | `gs://`, HDFS, remote GenomicsDB workspaces |
-| GenomicsDBImport | 21 options, among them `--bypass-feature-reader`, `--consolidate`, `--genomicsdb-update-workspace-path`, `--merge-contigs-into-num-partitions` |
+| GenomicsDBImport | 19 options, among them `--bypass-feature-reader`, `--merge-contigs-into-num-partitions`, and `--consolidate` over an update |
 | Python-backed tools | a missing Python package, `--python-script`, gcnvkernel's host-compiled C |
 
 `grep -rn PORT_LIMITATION crates/` lists every site with its message.
@@ -110,6 +110,59 @@ have moved the pin (gatk-rs #1527) was closed. Moving it is an open decision, li
 Already htsjdk 6.0.0's behaviour rather than 5.0.0's in htsjdk-rs main (not checked against
 gatk-rs's pin): an interior empty BGZF block does not end the file; ReferenceSource is keyed by contig name; `@RG DT` is copied as written. An empty interior SAM
 field is refused at every validation stringency (5.0.0 goes by stringency).
+
+## 5. Deliberate divergences from GATK 4.7.0.0
+
+**An empty INFO list element is written `.`.** GATK 4.7.0.0 writes an allele-specific value with
+an empty element where an alternate allele has no data (`AS_MQ=57.52,`, the empty one being
+`<NON_REF>`'s). The port writes `AS_MQ=57.52,.`. The value is the same: both mean missing.
+
+- **Rule.** VCF 4.5 §1: "Zero length fields are not allowed, a dot (.) must be used instead".
+  §1.6.1.8: `key[=value[,...,value]]`. noodles' maintainer, @zaeleus, pointed this out in
+  zaeleus/noodles#514. Benjamin decided it on 2026-12-09, under decision 0056.
+- **Where.** `encode_vcf_until_refused` in `gatk-cli`, through
+  `gatk_engine::vcf_text::fill_empty_list_elements`. Every tool that writes VCF through it is
+  affected, notably Mutect2, HaplotypeCaller, VariantAnnotator, GenotypeGVCFs, GnarlyGenotyper,
+  ReblockGVCF, CombineGVCFs, SelectVariants, FilterMutectCalls and VariantFiltration.
+- **Fields.** In the port's output, only `AS_MQ` leaves an element empty. It does so at
+  annotation, in Mutect2, HaplotypeCaller and VariantAnnotator, when an alternate allele (usually
+  `<NON_REF>`) has no informative read.
+  - Tools that pass records through also rewrite an input's empty element, whatever the field.
+  - FORMAT values are not touched, because no GATK output has an empty element there.
+  - At GVCF finalisation, GATK also leaves `AS_MQ`, `AS_FS` and `AS_SOR` empty. The port drops
+    that slot instead, an older divergence documented in `allele_specific_site_statistics.rs` and
+    `allele_specific_strand_bias.rs`, so this rule does not reach it.
+- **Not covered.** The Picard tools (MergeVcfs, SortVcf, SplitVcfs, …) write through htsjdk-rs
+  directly, so they keep an input's empty element, as Picard 3.5.0 does.
+- **Limit.** The rewrite does not read the header, so a `Number=1` String holding `a,,b` would be
+  written `a,.,b`. No golden has one.
+- **Goldens.** Only `mutect2_gvcf` carries it (`AS_MQ`, two records). Its test fills the golden's
+  empty elements and nothing else, and `noodles_reader.rs` checks that every other VCF in the
+  goldens parses strictly.
+- **Upstream.** Fixes are prepared for GATK (`AS_RMSMappingQuality`, `AS_StrandBiasTest`) and for
+  htsjdk (`VCFEncoder` writing an empty element read back from a file). Once they are accepted,
+  the divergence goes away.
+
+## Compressed size of block-compressed VCFs
+
+VCFs written through `gatk_engine::bgzf` (noodles-bgzf, deflate by zlib-rs) are text-identical
+to GATK's, at GATK's own level (`samjdk.compression_level`, 2), but the deflate stream is
+zlib-rs's, not GKL's. Measured on chr20 (2026-12-10). GKL bytes are from the reference image on
+linux/amd64. The JDK row is GATK run natively on arm64, where GKL has no build and htsjdk falls
+back to the JDK deflater. The port writes the same bytes on both architectures; the nightly scale
+run has the same sha256 on both.
+
+| Output | Port | GATK, GKL (x86-64) | GATK, JDK deflater (arm64) |
+|---|---:|---:|---:|
+| CombineGVCFs `.g.vcf.gz` | 147,277,359 B | 145,057,565 B (port +1.53 %) | 151,179,098 B (port −2.58 %) |
+| VariantFiltration `.vcf.gz` | 6,162,673 B | 6,158,403 B (port +0.07 %) | 6,470,442 B (port −4.76 %) |
+
+Deflate is about 2.3 s of CombineGVCFs' 40 s CPU on that gVCF (6.6 % of profile samples, macOS
+arm64). Both tools' total CPU is below GATK's: VariantFiltration in the nightly x86-64 run takes
+3.7 s against 11.8 s. Benjamin accepted this gap on 2026-12-10: up to about 1.5 % larger than GKL,
+with no write-time regression. `VariantStreamWriter` (htsjdk_bgzf with the GKL deflater, used by
+SelectVariants) writes GKL's bytes until the noodles migration moves it. Goldens and the scale
+run compare decompressed content, not compressed bytes.
 
 ## Platforms
 

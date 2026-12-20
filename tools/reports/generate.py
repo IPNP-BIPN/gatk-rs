@@ -51,6 +51,8 @@ CRITICAL_PATH = {
 PORTS = REPO / "tools" / "dashboard" / "ports"
 LIMITS = REPO / "tools" / "reports" / "limits.json"
 REPORT = REPO / "docs" / "VALIDATION.md"
+sys.path.insert(0, str(REPO / "tools" / "coverage"))
+from run_array import NORMALISATIONS  # noqa: E402
 
 
 def golden_rows(path):
@@ -149,6 +151,12 @@ def gather():
     for name, value in measured.items():
         if name in tools and tools[name]["coverage"] is None:
             tools[name]["coverage"] = value
+    for tool in tools.values():
+        # The covering array's own masks (tools/coverage/run_array.py NORMALISATIONS), as fired on
+        # the measured run; None until a run has recorded them.
+        fired = (tool["coverage"] or {}).get("normalised")
+        tool["normalised"] = fired
+        tool["quarantine"].update(f"run_array:{rule}" for rule in fired or () if NORMALISATIONS[rule][0] == "mask")
     for level in sorted(stronger, key=lambda key: int(key[1:])):
         for name, value in stronger[level].items():
             if name in tools:
@@ -157,7 +165,9 @@ def gather():
     for limit in limits:
         for name in limit["tools"]:
             tool = tools[name]
-            stale = set(limit.get("rules", [])) - tool["quarantine"]
+            # A covering-array mask fires only on the rows that write its file, so one that did not
+            # fire for a tool of the limit is not a stale entry; a suite rule no suite declares is.
+            stale = {r for r in limit.get("rules", []) if not r.startswith("run_array:")} - tool["quarantine"]
             if stale:
                 raise SystemExit(f"limits.json: {limit['id']} covers {sorted(stale)}, which no suite of {name} declares")
             tool["quarantine"] -= set(limit.get("rules", []))
@@ -185,6 +195,8 @@ def missing(tool, held):
     fuzz = tool["fuzz"]
     if not fuzz or fuzz.get("diverged", 0):
         gaps.append("fuzzer")
+    if coverage and tool.get("normalised") is None:
+        gaps.append("masks unmeasured")
     if tool["quarantine"]:
         gaps.append("quarantine")
     return gaps
@@ -257,7 +269,9 @@ def render(inventory, tools, fixtures, limits):
         "**100%** is ROADMAP.md's \"What 100% repro means\": `yes`, or the criteria not met yet. "
         "`tests` is the reference's integration tests replayed on both sides, `t=2` and `t=3` the "
         "covering arrays (t=3 on the critical path only), `held-out` an argument no array varies, "
-        "`fuzzer` the differential fuzzer, and `quarantine` a field set aside. A criterion nothing "
+        "`fuzzer` the differential fuzzer, `quarantine` a field set aside (a `run_array:` entry is one "
+        "of the covering array's own masks, declared in `tools/coverage/run_array.py`), and `masks "
+        "unmeasured` a covering array whose run did not record which masks fired. A criterion nothing "
         "has measured is not met.",
         "",
         "HUNDRED",

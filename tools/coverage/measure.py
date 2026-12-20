@@ -26,9 +26,11 @@ sets of digests. The comparison inside one run is exact; a golden of those diges
 """
 
 import argparse
+import atexit
 import concurrent.futures
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -41,6 +43,7 @@ MEASURED = REPO / "tools" / "coverage" / "measured.json"
 SUMMARY = re.compile(
     r"tool=(?P<tool>\S+) t=(?P<t>\d+) rows=(?P<rows>\d+) rejected=(?P<rejected>\d+) "
     r"distinct_outputs=(?P<distinct>\d+) matched=(?P<matched>\d+) share=(?P<share>[\d.]+)"
+    r"(?: normalised=(?P<normalised>\S+))?"
 )
 
 COMMENT = [
@@ -91,11 +94,13 @@ def main(argv):
     # The corpus once for every tool. Each array run used to build its own, which was most of a
     # run's time and the same files every time; the containers mount it read-only, so the tools can
     # share one copy and run side by side.
-    shared = tempfile.TemporaryDirectory(prefix="gatk-coverage-fixtures-")
+    # Not a TemporaryDirectory: its teardown raises on the root-owned files the containers write.
+    shared = Path(tempfile.mkdtemp(prefix="gatk-coverage-fixtures-"))
+    atexit.register(shutil.rmtree, shared, ignore_errors=True)
     sys.path.insert(0, str(RUNNER.parent))
     import run_array
 
-    fixtures = run_array.build_fixtures(Path(shared.name))
+    fixtures = run_array.build_fixtures(shared)
     # Before the tools run side by side, so that no two of them train into the corpus at once.
     if any(run_array.past_the_interpreter(tool) == "python" for tool in options.tool):
         run_array.train_scorers(fixtures)
@@ -142,15 +147,28 @@ def main(argv):
             "matched": int(match["matched"]),
             "t": int(match["t"]),
             "share": float(match["share"]),
+            # The declared rewrites (run_array.NORMALISATIONS) that changed something on this run.
+            "normalised": [] if match["normalised"] in (None, "none") else match["normalised"].split(","),
         }
 
     if options.fragment:
         Path(options.fragment).write_text(json.dumps({"t": options.t, "tools": tools}, indent=2) + "\n")
         print(f"wrote {options.fragment}: {len(tools)} tools")
-        return 0
+        return gate(tools)
     write(options.t, tools)
     print(f"wrote {MEASURED.relative_to(REPO)}: {len(tools)} tools at t={options.t}")
-    return 0
+    return gate(tools)
+
+
+def gate(tools):
+    """Non-zero when any tool measured here has a row the port did not answer as the reference did.
+
+    Written after the measurement, so the artefact still carries the numbers a red build is read from.
+    """
+    below = sorted(f"{name} {v['matched']}/{v['rows']}" for name, v in tools.items() if v["matched"] != v["rows"])
+    for line in below:
+        print(f"::error::covering array below 1.000: {line}")
+    return 1 if below else 0
 
 
 def section(t):
