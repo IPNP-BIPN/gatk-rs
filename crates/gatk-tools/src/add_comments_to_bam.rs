@@ -46,10 +46,10 @@
 //!   the variant naming the Java exception class.
 //! - `match` must name every variant of an enum; the compiler refuses one that misses a case.
 
+use gatk_engine::bgzf::decompress_all;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::reader::BamReader;
 use htsjdk_bam::reheader::reheader_bam;
-use htsjdk_bgzf::read::decompress_all;
 
 /// What the run refuses.
 #[derive(Debug, Clone, PartialEq, Eq)]

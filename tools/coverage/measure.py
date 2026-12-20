@@ -41,6 +41,7 @@ MEASURED = REPO / "tools" / "coverage" / "measured.json"
 SUMMARY = re.compile(
     r"tool=(?P<tool>\S+) t=(?P<t>\d+) rows=(?P<rows>\d+) rejected=(?P<rejected>\d+) "
     r"distinct_outputs=(?P<distinct>\d+) matched=(?P<matched>\d+) share=(?P<share>[\d.]+)"
+    r"(?: normalised=(?P<normalised>\S+))?"
 )
 
 COMMENT = [
@@ -56,6 +57,12 @@ COMMENT = [
 
 
 def main(argv):
+    """Run the array for every named tool and write `measured.json` from their summaries.
+
+    Builds the shared corpus once, trains the scorers or builds the R-enabled port when a named
+    tool needs them, runs `run_array.py` per tool (up to `--jobs` side by side), and exits with a
+    message if any run fails or prints no summary line. Returns 0.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tool", action="append")
     parser.add_argument("--port", help="the linux/amd64 port binary")
@@ -64,7 +71,8 @@ def main(argv):
     parser.add_argument("--t", type=int, default=2)
     parser.add_argument(
         "--corpus-dir",
-        help="where to write each tool's row-by-row corpus, which is what a divergence is read from",
+        help="where to write each tool's row-by-row corpus, which is what a divergence is "
+        "read from",
     )
     parser.add_argument(
         "--jobs",
@@ -98,6 +106,7 @@ def main(argv):
         run_array.build_port_with_r()
 
     def measure_one(tool):
+        """Run `run_array.py` for one tool and return the completed process."""
         command = [
             sys.executable, str(RUNNER), "--tool", tool,
             "--t", str(options.t), "--port", options.port,
@@ -134,15 +143,28 @@ def main(argv):
             "matched": int(match["matched"]),
             "t": int(match["t"]),
             "share": float(match["share"]),
+            # The declared rewrites (run_array.NORMALISATIONS) that changed something on this run.
+            "normalised": [] if match["normalised"] in (None, "none") else match["normalised"].split(","),
         }
 
     if options.fragment:
         Path(options.fragment).write_text(json.dumps({"t": options.t, "tools": tools}, indent=2) + "\n")
         print(f"wrote {options.fragment}: {len(tools)} tools")
-        return 0
+        return gate(tools)
     write(options.t, tools)
     print(f"wrote {MEASURED.relative_to(REPO)}: {len(tools)} tools at t={options.t}")
-    return 0
+    return gate(tools)
+
+
+def gate(tools):
+    """Non-zero when any tool measured here has a row the port did not answer as the reference did.
+
+    Written after the measurement, so the artefact still carries the numbers a red build is read from.
+    """
+    below = sorted(f"{name} {v['matched']}/{v['rows']}" for name, v in tools.items() if v["matched"] != v["rows"])
+    for line in below:
+        print(f"::error::covering array below 1.000: {line}")
+    return 1 if below else 0
 
 
 def section(t):

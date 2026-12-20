@@ -1,3 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Portions of this file are translated to Rust from code licensed under the Apache
+// License, Version 2.0: Hipparchus.
+// Copyright 2016-2021 The Hipparchus project
+// Licensed under the Apache License, Version 2.0 (the "License"); you may not use
+// this file except in compliance with the License. You may obtain a copy of the License at
+// http://www.apache.org/licenses/LICENSE-2.0 or in THIRD-PARTY-NOTICES. Unless required by
+// applicable law or agreed to in writing, software distributed under the License is
+// distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND.
+// Changed: translated from Java to Rust by Benjamin Demaille, 2026.
+
 //! `org.hipparchus.stat.fitting.EmpiricalDistribution` with its default thousand bins, as
 //! `VariantAnnotationsScorer.createScoreToCalibrationSensitivityConverter` uses it: `load` and
 //! `cumulativeProbability`. Ported from Hipparchus 2.0 (Apache 2.0).

@@ -37,6 +37,8 @@
 //! - `.iter().any(|x| ...)`, `.find(..)`, `.map(..)` are Java's stream `anyMatch`, `filter` plus
 //!   `findFirst`, and `map`; `|x| ...` is a lambda.
 
+use std::collections::{HashMap, HashSet};
+
 use htsjdk_bam::fasta_writer::{FastaOutputs, FastaReferenceWriter};
 use htsjdk_vcf::variant::VariantContext;
 
@@ -329,11 +331,23 @@ pub fn run_over(
 
     check_arguments(arguments, samples).map_err(AlternateError::Argument)?;
 
-    let applied =
-        reference_walker::traverse_intervals(reference, intervals, |locus: &SimpleInterval| {
-            locus.clone()
-        })
-        .map_err(|error| AlternateError::Maker(MakerError::Traversal(error)))?;
+    // Each base used to ask every record (64 M bases times the whole VCF on chr20). Records at one
+    // locus keep their file order, which decides which of them applies.
+    let mut at: HashMap<(&str, i32), Vec<&VariantContext>> = HashMap::new();
+    for variant in variants {
+        at.entry((variant.contig.as_str(), variant.start as i32))
+            .or_default()
+            .push(variant);
+    }
+    let masked: Option<HashSet<(&str, i32)>> = arguments.mask.map(|mask| {
+        mask.iter()
+            .map(|variant| (variant.contig.as_str(), variant.start as i32))
+            .collect()
+    });
+    let lookups = Lookups {
+        at: &at,
+        masked: masked.as_ref(),
+    };
 
     // `deletionBasesRemaining`, the one field `handlePosition` carries between loci. It is
     // passed below as `&mut`, a writable borrow, which is how a Rust function updates a caller's
@@ -344,40 +358,47 @@ pub fn run_over(
     let mut start_position = 0;
     let mut sequence: Vec<u8> = Vec::new();
 
-    for call in &applied {
-        let interval = &call.window;
-        let bases = handle_position(
-            interval,
-            call.bases[0],
-            variants,
-            arguments,
-            &mut deletion_bases_remaining,
-        );
+    reference_walker::for_each_applied(
+        reference,
+        intervals,
+        |locus: &SimpleInterval| locus.clone(),
+        |error| AlternateError::Maker(MakerError::Traversal(error)),
+        |call| {
+            let interval = call.window;
+            let bases = handle_position(
+                &interval,
+                call.bases[0],
+                &lookups,
+                arguments,
+                &mut deletion_bases_remaining,
+            );
 
-        // `apply`: an empty answer advances the position without adding a base, which keeps the
-        // sequence unbroken across a deletion rather than starting a new one after it.
-        let new_sequence = match &last {
-            None => true,
-            Some(previous) => !within_distance_of(previous, interval),
-        };
-        if new_sequence {
-            if last.is_some() {
-                finalize(
-                    &mut writer,
-                    count,
-                    &last,
-                    start_position,
-                    &sequence,
-                    bases_per_line,
-                )?;
+            // `apply`: an empty answer advances the position without adding a base, which keeps the
+            // sequence unbroken across a deletion rather than starting a new one after it.
+            let new_sequence = match &last {
+                None => true,
+                Some(previous) => !within_distance_of(previous, &interval),
+            };
+            if new_sequence {
+                if last.is_some() {
+                    finalize(
+                        &mut writer,
+                        count,
+                        &last,
+                        start_position,
+                        &sequence,
+                        bases_per_line,
+                    )?;
+                }
+                count += 1;
+                start_position = interval.start;
+                sequence.clear();
             }
-            count += 1;
-            start_position = interval.start;
-            sequence.clear();
-        }
-        last = Some(interval.clone());
-        sequence.extend_from_slice(&bases);
-    }
+            last = Some(interval);
+            sequence.extend_from_slice(&bases);
+            Ok(())
+        },
+    )?;
 
     if last.is_some() {
         finalize(
@@ -395,6 +416,12 @@ pub fn run_over(
         .map_err(|error| AlternateError::Maker(MakerError::Writer(error)))
 }
 
+/// The records and the mask, by (contig, start).
+struct Lookups<'a> {
+    at: &'a HashMap<(&'a str, i32), Vec<&'a VariantContext>>,
+    masked: Option<&'a HashSet<(&'a str, i32)>>,
+}
+
 /// `handlePosition`: what this locus contributes.
 ///
 /// The order of the tests is the reference's: a pending deletion, then the mask if it has
@@ -407,7 +434,7 @@ pub fn run_over(
 fn handle_position(
     interval: &SimpleInterval,
     base: u8,
-    variants: &[VariantContext],
+    lookups: &Lookups,
     arguments: &AlternateArguments,
     deletion_bases_remaining: &mut i32,
 ) -> Vec<u8> {
@@ -416,18 +443,15 @@ fn handle_position(
         return Vec::new();
     }
 
-    if arguments.mask_priority && is_masked(interval, arguments.mask) {
+    if arguments.mask_priority && is_masked(interval, lookups.masked) {
         return vec![b'N'];
     }
 
-    for variant in variants {
-        // `features.getValues(variants)` hands the reference only the records overlapping this
-        // locus; the contig test is what stands for that here, and the start test is the
-        // reference's `vc.getStart() != interval.getStart()`. `as i32` converts the record's
-        // start to the interval's 32-bit `int` type.
-        if variant.contig != interval.contig || variant.start as i32 != interval.start {
-            continue;
-        }
+    // `features.getValues(variants)` hands the reference only the records overlapping this
+    // locus, and it skips those whose `vc.getStart() != interval.getStart()`; the lookup by
+    // (contig, start) stands for both.
+    let here = lookups.at.get(&(interval.contig.as_str(), interval.start));
+    for variant in here.into_iter().flatten() {
         if variant.is_filtered() {
             continue;
         }
@@ -457,7 +481,7 @@ fn handle_position(
         }
     }
 
-    if !arguments.mask_priority && is_masked(interval, arguments.mask) {
+    if !arguments.mask_priority && is_masked(interval, lookups.masked) {
         return vec![b'N'];
     }
 
@@ -471,15 +495,8 @@ fn handle_position(
 /// ```
 ///
 /// The reference also requires the record to be a SNP; this port does not test its type.
-///
-/// `let Some(mask) = mask else { return false; };` unwraps the `Option` or takes the early exit:
-/// no `--snp-mask` means nothing is masked.
-fn is_masked(interval: &SimpleInterval, mask: Option<&[VariantContext]>) -> bool {
-    let Some(mask) = mask else {
-        return false;
-    };
-    mask.iter()
-        .any(|variant| variant.contig == interval.contig && variant.start as i32 == interval.start)
+fn is_masked(interval: &SimpleInterval, masked: Option<&HashSet<(&str, i32)>>) -> bool {
+    masked.is_some_and(|masked| masked.contains(&(interval.contig.as_str(), interval.start)))
 }
 
 /// `finalizeSequence`, which is the maker's.

@@ -2,7 +2,7 @@
 //! `CheckTerminatorBlock.java` is unchanged since 3.4.0).
 //!
 //! Four lines over `BlockCompressedInputStream.checkTermination`, which
-//! [`htsjdk_bgzf::termination::check_termination`] already carries. What is here is the tool's own
+//! [`gatk_engine::bgzf::check_termination`] already carries. What is here is the tool's own
 //! decision: which of the three answers is a failure.
 //!
 //! ```java
@@ -37,7 +37,7 @@
 //!   `FileTermination` constant cannot silently fall through.
 //! - `(FileTermination, i32)` is a tuple: two values returned together without a holder class.
 
-use htsjdk_bgzf::termination::{check_termination, FileTermination};
+use gatk_engine::bgzf::{check_termination, FileTermination};
 
 /// The tool's return code for a defective file.
 pub const DEFECTIVE_RETURN_CODE: i32 = 100;

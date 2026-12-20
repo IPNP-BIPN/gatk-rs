@@ -30,17 +30,36 @@
 //!   into a new list.
 //! - `|vc| ..` is a closure, Java's lambda; `Option<usize>` is "an index or nothing".
 
+use std::cmp::Ordering;
+
+use gatk_engine::priority_queue::PriorityQueue;
 use htsjdk_vcf::variant::{Value, VariantContext};
 
 /// The queue and what has been written ahead of it.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct AssemblyVariantsOut {
     /// The contigs in dictionary order, for `VariantContextComparator`.
     contigs: Vec<String>,
-    /// The `PriorityQueue`'s backing array, a binary min-heap under `compare`.
-    heap: Vec<VariantContext>,
+    /// Each event with its contig's index in `contigs`, looked up once when it is queued.
+    queue: PriorityQueue<Queued, fn(&Queued, &Queued) -> Ordering>,
     /// Every record written ahead of shutdown, in the order the writer received them.
     written: Vec<VariantContext>,
+}
+
+type Queued = (Option<usize>, VariantContext);
+
+/// `VariantContextComparator` (htsjdk 5.0.0): the contig's index, then the start.
+///
+/// ```java
+/// return contigCompare != 0 ? contigCompare
+///         : firstVariantContext.getStart() - secondVariantContext.getStart();
+/// ```
+///
+/// A contig missing from the dictionary is a `NullPointerException` in the reference and
+/// sorts first here (`None` before any `Some`); assembled events are always on a dictionary
+/// contig, so neither is reached.
+fn compare(a: &Queued, b: &Queued) -> Ordering {
+    a.0.cmp(&b.0).then(a.1.start.cmp(&b.1.start))
 }
 
 impl AssemblyVariantsOut {
@@ -56,31 +75,16 @@ impl AssemblyVariantsOut {
     pub fn new(contigs: Vec<String>) -> AssemblyVariantsOut {
         AssemblyVariantsOut {
             contigs,
-            heap: Vec::new(),
+            queue: PriorityQueue::new(compare),
             written: Vec::new(),
         }
-    }
-
-    /// `VariantContextComparator` (htsjdk 5.0.0): the contig's index, then the start.
-    ///
-    /// ```java
-    /// return contigCompare != 0 ? contigCompare
-    ///         : firstVariantContext.getStart() - secondVariantContext.getStart();
-    /// ```
-    ///
-    /// A contig missing from the dictionary is a `NullPointerException` in the reference and
-    /// sorts first here (`None` before any `Some`); assembled events are always on a dictionary
-    /// contig, so neither is reached.
-    fn compare(&self, a: &VariantContext, b: &VariantContext) -> std::cmp::Ordering {
-        let index = |vc: &VariantContext| self.contigs.iter().position(|c| *c == vc.contig);
-        index(a).cmp(&index(b)).then(a.start.cmp(&b.start))
     }
 
     /// `queue.add(event.convertToVariantContext("assembly"))`, after the early write.
     pub fn add_event(&mut self, event: &gatk_engine::event_map::Event) {
         // The early write: the first 200 of the backing array, none removed from the queue.
-        if self.heap.len() >= 300 {
-            let first: Vec<VariantContext> = self.heap.iter().take(200).cloned().collect();
+        if self.queue.len() >= 300 {
+            let first = self.queue.iter().take(200).map(|(_, vc)| vc.clone());
             self.written.extend(first);
         }
         let mut vc = VariantContext::new(
@@ -95,25 +99,17 @@ impl AssemblyVariantsOut {
             vc.attributes
                 .push(("XC".to_string(), Value::Str("1".to_string())));
         }
-        // `PriorityQueue.offer`: appended, then sifted up past every greater parent. A parent
-        // that compares equal stops the sift, so an event tied on contig and start stays below the
-        // one that arrived first.
-        self.heap.push(vc);
-        let mut k = self.heap.len() - 1;
-        while k > 0 {
-            let parent = (k - 1) / 2;
-            if self.compare(&self.heap[k], &self.heap[parent]) != std::cmp::Ordering::Less {
-                break;
-            }
-            self.heap.swap(k, parent);
-            k = parent;
-        }
+        let index = self.contigs.iter().position(|c| *c == vc.contig);
+        // `PriorityQueue.offer`, through the shared heap in `gatk_engine::priority_queue`:
+        // appended, then sifted up past every greater parent. A parent that compares equal stops
+        // the sift, so an event tied on contig and start stays below the one that arrived first.
+        self.queue.push((index, vc));
     }
 
     /// What the file holds at shutdown: the early writes, then the queue in its array order.
     pub fn records(&self) -> Vec<VariantContext> {
         let mut out = self.written.clone();
-        out.extend(self.heap.iter().cloned());
+        out.extend(self.queue.iter().map(|(_, vc)| vc.clone()));
         out
     }
 }

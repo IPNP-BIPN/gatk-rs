@@ -5,7 +5,7 @@ when the exit status, the first error line, what the run printed and the output 
 A port refusal (`gatk_rs::PortLimitation`) is counted apart from a disagreement: it is the port
 declining a script its stand-ins do not cover, not a different answer.
 
-    python3 tools/coverage/compare_javascript_filter.py --port target-linux/release/gatk \\
+    python3 tools/coverage/compare_javascript_filter.py --port target-linux/release/gatk-rs \\
         --vcf <a.vcf> ... --script <a.js> ...
 
 docs/filtervcf-javascript.md records which scripts were run and what came back.

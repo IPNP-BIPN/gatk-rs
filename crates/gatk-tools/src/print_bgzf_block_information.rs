@@ -36,7 +36,12 @@
 //! - `if let Some(previous) = previous` runs the block only when the `Option` holds a value, and
 //!   names that value; it is the reference's `previousBlockInfo != null`.
 
-use htsjdk_bgzf::{BLOCK_HEADER_LENGTH, EMPTY_GZIP_BLOCK, MAX_COMPRESSED_BLOCK_SIZE};
+use gatk_engine::bgzf::EOF_BLOCK as EMPTY_GZIP_BLOCK;
+
+/// `BlockCompressedStreamConstants.BLOCK_HEADER_LENGTH` and `MAX_COMPRESSED_BLOCK_SIZE`, which the
+/// tool's own parser reads blocks by (SAM spec 4.1).
+const BLOCK_HEADER_LENGTH: usize = 18;
+const MAX_COMPRESSED_BLOCK_SIZE: usize = 1 << 16;
 
 /// `BGZFBlockMetadata`: one block, as the tool's own parser reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

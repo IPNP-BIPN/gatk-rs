@@ -174,22 +174,19 @@ pub fn rs_id(sources: &[&VariantContext], vc: &VariantContext) -> Result<Option<
 /// the ID column, appended with `;` unless the column already contains it, and `DB` set.
 ///
 /// `sources` are the `--dbsnp` records starting where `vc` starts, `getValues(dbSNP, start)`.
-pub fn annotate(
-    sources: &[&VariantContext],
-    vc: &VariantContext,
-) -> Result<VariantContext, String> {
+pub fn annotate(sources: &[&VariantContext], vc: VariantContext) -> Result<VariantContext, String> {
     // `let Some(id) = ... else { ... }`: take the rsID, or return the record unchanged when
     // there is none, as `annotateRsID` returns `vcToAnnotate`.
-    let Some(id) = rs_id(sources, vc)? else {
-        return Ok(vc.clone());
+    let Some(id) = rs_id(sources, &vc)? else {
+        return Ok(vc);
     };
-    let mut out = vc.clone();
+    let mut out = vc;
     // `! vcToAnnotate.hasID()`, then `! vcToAnnotate.getID().contains(rsID)`: a substring test,
     // so an ID of `rs10` already "contains" `rs1`.
-    if vc.id == "." {
+    if out.id == "." {
         out.id = id;
-    } else if !vc.id.contains(&id) {
-        out.id = format!("{};{id}", vc.id);
+    } else if !out.id.contains(&id) {
+        out.id = format!("{};{id}", out.id);
     }
     // `annotateOverlap` puts `attribute(attributeKey, true)` with the key `DB`, replacing any
     // value already there. `iter_mut` yields writable references, and `*value = ...` writes
@@ -222,7 +219,7 @@ mod tests {
     fn a_matching_snp_takes_the_id_and_the_flag() {
         let source = record(100, &[("A", true), ("G", false)], "rs1");
         let vc = record(100, &[("A", true), ("G", false)], ".");
-        let out = annotate(&[&source], &vc).unwrap();
+        let out = annotate(&[&source], vc.clone()).unwrap();
         assert_eq!(out.id, "rs1");
         assert!(out
             .attributes
@@ -260,9 +257,9 @@ mod tests {
     fn an_existing_id_is_appended_to_unless_it_holds_the_rsid() {
         let source = record(100, &[("A", true), ("G", false)], "rs1");
         let other = record(100, &[("A", true), ("G", false)], "rs9");
-        assert_eq!(annotate(&[&source], &other).unwrap().id, "rs9;rs1");
+        assert_eq!(annotate(&[&source], other.clone()).unwrap().id, "rs9;rs1");
         let holding = record(100, &[("A", true), ("G", false)], "rs1");
-        assert_eq!(annotate(&[&source], &holding).unwrap().id, "rs1");
+        assert_eq!(annotate(&[&source], holding.clone()).unwrap().id, "rs1");
     }
 
     #[test]
@@ -271,7 +268,7 @@ mod tests {
         filtered.filters = Some(vec!["q10".to_string()]);
         let other = record(100, &[("A", true), ("T", false)], "rs2");
         let vc = record(100, &[("A", true), ("G", false)], ".");
-        let out = annotate(&[&filtered, &other], &vc).unwrap();
+        let out = annotate(&[&filtered, &other], vc.clone()).unwrap();
         assert_eq!(out.id, ".");
         assert!(out.attributes.is_empty());
     }

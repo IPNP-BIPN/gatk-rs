@@ -19,6 +19,7 @@
 //! - `while let Some(block) = ...` loops until the reader has no block left.
 
 use gatk_barclay::Parser;
+use gatk_engine::bgzf::WriterExt as _;
 use gatk_tools::add_comments_to_bam::{add_comments, is_refused_by_name, CommentError};
 use gatk_tools::main_entry::{Thrown, PORT_FAILURE};
 
@@ -85,7 +86,7 @@ fn reheader(
     compression: (u32, htsjdk_bgzf::Deflater),
 ) -> Result<Vec<u8>, String> {
     // `getFileHeader(INPUT)` then `samFileHeader.addComment(comment)` for each, in order.
-    let plain = htsjdk_bgzf::read::decompress_all(bam).map_err(|e| format!("{e:?}"))?;
+    let plain = gatk_engine::bgzf::decompress_all(bam).map_err(|e| format!("{e:?}"))?;
     let reader = htsjdk_bam::reader::BamReader::new(&plain).map_err(|e| format!("{e:?}"))?;
     let mut header = reader.header.text.clone();
     for comment in comments {
@@ -95,7 +96,7 @@ fn reheader(
     // once, then decompressed and recompressed so they carry the run's level and deflater.
     let block =
         htsjdk_bam::writer::write_bam_header_block(&header).map_err(|e| format!("{e:?}"))?;
-    let header_plain = htsjdk_bgzf::read::decompress_all(&block).map_err(|e| format!("{e:?}"))?;
+    let header_plain = gatk_engine::bgzf::decompress_all(&block).map_err(|e| format!("{e:?}"))?;
     let mut out = compress(&header_plain, compression)?;
     // `blockCopyBamFile(inputFile, outputStream, true, false)`: skip the header, keep the
     // terminator.
@@ -109,9 +110,9 @@ fn reheader(
 /// writes: the data's blocks and no terminator, because the underlying stream stays open.
 pub(super) fn compress(
     data: &[u8],
-    (level, deflater): (u32, htsjdk_bgzf::Deflater),
+    (level, _): (u32, htsjdk_bgzf::Deflater),
 ) -> Result<Vec<u8>, String> {
-    let mut writer = htsjdk_bgzf::BgzfWriter::with_deflater(Vec::new(), level, deflater);
+    let mut writer = gatk_engine::bgzf::writer(Vec::new(), level);
     std::io::Write::write_all(&mut writer, data).map_err(|e| format!("{e:?}"))?;
     writer
         .into_inner_without_terminator()
@@ -134,17 +135,17 @@ pub(super) fn block_copy(
     skip_terminator: bool,
     compression: (u32, htsjdk_bgzf::Deflater),
 ) -> Result<Vec<u8>, String> {
-    let terminated =
-        htsjdk_bgzf::check_termination(bam) == htsjdk_bgzf::FileTermination::HasTerminatorBlock;
+    let terminated = gatk_engine::bgzf::check_termination(bam)
+        == gatk_engine::bgzf::FileTermination::HasTerminatorBlock;
     let end = if terminated && skip_terminator {
-        bam.len() - htsjdk_bgzf::EMPTY_GZIP_BLOCK.len()
+        bam.len() - gatk_engine::bgzf::EOF_BLOCK.len()
     } else {
         bam.len()
     };
     if !skip_header {
         return Ok(bam[..end].to_vec());
     }
-    let plain = htsjdk_bgzf::read::decompress_all(bam).map_err(|e| format!("{e:?}"))?;
+    let plain = gatk_engine::bgzf::decompress_all(bam).map_err(|e| format!("{e:?}"))?;
     let first_record = htsjdk_bam::reader::BamReader::new(&plain)
         .map_err(|e| format!("{e:?}"))?
         .records_start();
@@ -152,15 +153,15 @@ pub(super) fn block_copy(
     // The block the first record starts in; a record at a block's very end starts the next one.
     // `first_record` is an offset into the decompressed stream, `start` the decompressed offset
     // where the current block begins.
-    let mut blocks = htsjdk_bgzf::BgzfReader::new(bam);
+    let (blocks, _) = gatk_engine::bgzf::blocks(bam).map_err(|e| format!("{e:?}"))?;
     let mut start = 0;
-    while let Some(block) = blocks.next_block().map_err(|e| format!("{e:?}"))? {
+    for block in blocks {
         let block_end = start + block.data.len();
         if first_record < block_end {
             out.extend_from_slice(&compress(&block.data[first_record - start..], compression)?);
             // `in.seek(pos)` at the next block's file offset, then the raw bytes to `end`.
             // `as usize` widens the `u64` file offset to an index.
-            let copy_from = block.block_address as usize + block.block_compressed_size;
+            let copy_from = block.end as usize;
             if copy_from < end {
                 out.extend_from_slice(&bam[copy_from..end]);
             }
@@ -170,7 +171,7 @@ pub(super) fn block_copy(
     }
     // No record at all: what follows the header is only the terminator, if it is kept.
     if !skip_terminator && terminated {
-        out.extend_from_slice(&htsjdk_bgzf::EMPTY_GZIP_BLOCK);
+        out.extend_from_slice(&gatk_engine::bgzf::EOF_BLOCK);
     }
     Ok(out)
 }

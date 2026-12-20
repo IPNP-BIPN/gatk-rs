@@ -46,7 +46,7 @@ fn is_span_del(allele: &Allele) -> bool {
 /// The engine's `trim_alleles` computes the cut on a copy of the record without genotypes; this
 /// function then applies it to the htsjdk record. When the engine returns the alleles and stop
 /// unchanged, the input is returned as it was, as Java returns `inputVC`.
-pub fn reverse_trim_alleles(vc: &VariantContext) -> Result<VariantContext, String> {
+pub fn reverse_trim_alleles(vc: VariantContext) -> Result<VariantContext, String> {
     let engine = EngineVariant {
         contig: vc.contig.clone(),
         start: vc.start as i32,
@@ -64,7 +64,7 @@ pub fn reverse_trim_alleles(vc: &VariantContext) -> Result<VariantContext, Strin
     // Forward trim off, reverse trim on: the `(inputVC, false, true)` of `reverseTrimAlleles`.
     let trimmed = trim_alleles(&engine, false, true).map_err(|error| format!("{error:?}"))?;
     if trimmed.alleles == engine.alleles && trimmed.stop == engine.stop {
-        return Ok(vc.clone());
+        return Ok(vc);
     }
     let alleles: Vec<Allele> = vc
         .alleles
@@ -97,7 +97,7 @@ pub fn reverse_trim_alleles(vc: &VariantContext) -> Result<VariantContext, Strin
             genotype
         })
         .collect();
-    let mut out = vc.clone();
+    let mut out = vc;
     out.stop = i64::from(trimmed.stop);
     out.alleles = alleles;
     out.genotypes = GenotypesContext::new(genotypes);

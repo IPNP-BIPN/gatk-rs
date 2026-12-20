@@ -276,7 +276,7 @@ pub fn update_mask_by_solitary_intervals(
 }
 
 /// One interval of the output, a `SimpleInterval`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Interval {
     /// The contig.
     pub contig: String,

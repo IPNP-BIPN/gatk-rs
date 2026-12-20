@@ -13,8 +13,9 @@
 //! `MergingIterator` holds a `java.util.PriorityQueue`. Two features that compare equal come out
 //! in the order the heap's shape decides, which is neither the order their files were named in nor
 //! anything the comparator says: three files each holding the same interval, offered in the order
-//! they were named, come out **first, third, second** (the `tie-three` case). `JavaHeap` is
-//! `siftUp` and `siftDown` transcribed, for the same reason `OverhangFixingManager` needed them.
+//! they were named, come out **first, third, second** (the `tie-three` case). The merge therefore
+//! runs through the shared [`PriorityQueue`], whose tie rules are recorded in
+//! `docs/jdk-derived-code-rewritten-from-behaviour.md`.
 //!
 //! # A contig the dictionary does not name is not refused, it is misdiagnosed
 //!
@@ -65,6 +66,8 @@
 //!   indexes it. `x as i32` converts such an index to Java's `int`.
 
 use std::cmp::Ordering;
+
+use crate::priority_queue::PriorityQueue;
 
 /// One feature, reduced to what the merge reads and what the tool prints.
 ///
@@ -250,66 +253,6 @@ impl Entry {
     }
 }
 
-/// `java.util.PriorityQueue`, transcribed for this element type.
-///
-/// The order two equal elements come out in is a property of the heap's shape, so a stable merge
-/// would produce a different, equally sorted stream and no golden could hold.
-#[derive(Debug, Default)]
-struct JavaHeap {
-    /// The heap array: index 0 is the head, and the children of `k` are `2k + 1` and `2k + 2`.
-    queue: Vec<Entry>,
-}
-
-impl JavaHeap {
-    fn is_empty(&self) -> bool {
-        self.queue.is_empty()
-    }
-
-    /// `offer(e)`: append, then sift it up. Equal stops, which is why the heap is not stable.
-    fn push(&mut self, element: Entry) {
-        let mut k = self.queue.len();
-        self.queue.push(element);
-        while k > 0 {
-            let parent = (k - 1) >> 1;
-            if self.queue[k].compare(&self.queue[parent]) != Ordering::Less {
-                break;
-            }
-            self.queue.swap(k, parent);
-            k = parent;
-        }
-    }
-
-    /// `poll()`: take the head, move the last element to the root and sift it down.
-    fn poll(&mut self) -> Option<Entry> {
-        if self.queue.is_empty() {
-            return None;
-        }
-        // `swap_remove(0)` takes the head and moves the last element into its place.
-        let head = self.queue.swap_remove(0);
-        self.sift_down(0);
-        Some(head)
-    }
-
-    /// `siftDown`: swap down to the smaller child while it is strictly smaller. The right child is
-    /// chosen only when strictly smaller than the left.
-    fn sift_down(&mut self, mut k: usize) {
-        let size = self.queue.len();
-        let half = size >> 1;
-        while k < half {
-            let mut child = 2 * k + 1;
-            let right = child + 1;
-            if right < size && self.queue[child].compare(&self.queue[right]) == Ordering::Greater {
-                child = right;
-            }
-            if self.queue[k].compare(&self.queue[child]) != Ordering::Greater {
-                break;
-            }
-            self.queue.swap(k, child);
-            k = child;
-        }
-    }
-}
-
 /// `MergingIterator` run to exhaustion: every feature in the order the walk hands it over.
 ///
 /// The inputs are offered in the order given, which is `FeatureManager.getAllInputs()`'s order.
@@ -330,7 +273,7 @@ pub fn merge(
 pub fn merge_prefix(inputs: &[Vec<Located>], dictionary: &DictSource) -> Vec<Located> {
     // `cursors[i]` is how far input `i` has been read: its iterator's position.
     let mut cursors: Vec<usize> = vec![0; inputs.len()];
-    let mut heap = JavaHeap::default();
+    let mut heap = PriorityQueue::new(Entry::compare);
     for (index, input) in inputs.iter().enumerate() {
         if let Some(feature) = input.first() {
             cursors[index] = 1;
@@ -338,7 +281,7 @@ pub fn merge_prefix(inputs: &[Vec<Located>], dictionary: &DictSource) -> Vec<Loc
         }
     }
     let mut handed = Vec::new();
-    while let Some(entry) = heap.poll() {
+    while let Some(entry) = heap.pop() {
         let input = entry.input;
         if let Some(feature) = inputs[input].get(cursors[input]) {
             cursors[input] += 1;
@@ -362,7 +305,7 @@ pub fn merge_with_sources(
     dictionary: &DictSource,
 ) -> Result<Vec<(usize, Located)>, WalkerError> {
     let mut cursors: Vec<usize> = vec![0; inputs.len()];
-    let mut heap = JavaHeap::default();
+    let mut heap = PriorityQueue::new(Entry::compare);
     // The constructor's `addEntry` per input: its first feature, if it has one, joins the heap.
     for (index, input) in inputs.iter().enumerate() {
         if let Some(feature) = input.first() {
@@ -372,7 +315,7 @@ pub fn merge_with_sources(
     }
     let mut written = Vec::new();
     while !heap.is_empty() {
-        let entry = heap.poll().expect("a non-empty heap");
+        let entry = heap.pop().expect("a non-empty heap");
         // The replacement is drawn from the SAME input, and compared against what was just
         // returned rather than against the head of the queue.
         let input = entry.input;

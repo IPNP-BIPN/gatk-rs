@@ -1007,7 +1007,7 @@ impl OnRamp {
             ramp.entry(None, "haplotypes.bai")?;
             // The Java copies the BAM out to a file and opens it with its index; here it is
             // decompressed and read in memory.
-            let plain = htsjdk_bgzf::read::decompress_all(&bam).map_err(|e| format!("{e:?}"))?;
+            let plain = gatk_engine::bgzf::decompress_all(&bam).map_err(|e| format!("{e:?}"))?;
             let reader =
                 htsjdk_bam::reader::BamReader::new(&plain).map_err(|e| format!("{e:?}"))?;
             ramp.haplotype_contigs = reader

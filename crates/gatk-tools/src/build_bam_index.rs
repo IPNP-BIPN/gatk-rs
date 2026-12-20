@@ -45,9 +45,9 @@
 //! - `Option<T>` is "a value or nothing"; `if let Some(x) = ..` runs its block only when there is
 //!   a value, and `.unwrap_or(d)` answers `d` when there is none.
 
+use gatk_engine::bgzf::decompress_all;
 use htsjdk_bam::build_index::build_bam_index;
 use htsjdk_bam::reader::BamReader;
-use htsjdk_bgzf::read::decompress_all;
 
 /// What the tool refuses, both as the `SAMException` the reference raises.
 #[derive(Debug, Clone, PartialEq, Eq)]

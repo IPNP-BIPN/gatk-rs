@@ -49,8 +49,8 @@
 //!   `.map_err(..)` converts one error type into another on the way out.
 //! - A function's last expression is its return value; `return` is written only for early exits.
 
+use gatk_engine::bgzf::decompress_all;
 use htsjdk_bam::gather::gather_bam_files as block_copy_gather;
-use htsjdk_bgzf::read::decompress_all;
 
 /// What the run refuses before it gathers anything.
 #[derive(Debug, Clone, PartialEq, Eq)]
