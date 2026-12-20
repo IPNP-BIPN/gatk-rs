@@ -638,17 +638,12 @@
   "DepthOfCoverage": {
    "extracted": 7,
    "replayed": 7,
-   "matched": 1,
+   "matched": 6,
    "excluded": 0,
    "unextracted": 0,
    "inapplicable": 0,
    "diverged": [
-    "DepthOfCoverageIntegrationTest#testBaseOutputNoFiltering",
-    "DepthOfCoverageIntegrationTest#testGeneListAllGenesCompletelyCoveredByIntervals",
-    "DepthOfCoverageIntegrationTest#testGeneListDataPartallylCovered",
-    "DepthOfCoverageIntegrationTest#testGeneListDataPartallylCoveredIntronGap",
-    "DepthOfCoverageIntegrationTest#testIntervalListOverlappingUniqueBehavior",
-    "DepthOfCoverageIntegrationTest#testNoCoverageDueToFiltering"
+    "DepthOfCoverageIntegrationTest#testGeneListAllGenesCompletelyCoveredByIntervals"
    ]
   },
   "DetermineGermlineContigPloidy": {
@@ -1080,7 +1075,7 @@
   "HaplotypeCaller": {
    "extracted": 104,
    "replayed": 65,
-   "matched": 55,
+   "matched": 56,
    "excluded": 39,
    "unextracted": 0,
    "inapplicable": 5,
@@ -1090,7 +1085,6 @@
     "HaplotypeCallerIntegrationTest#testCustomPloidyRegions[1]",
     "HaplotypeCallerIntegrationTest#testHaplotypeCallerRemoveAltAlleleBasedOnHaptypeScores",
     "HaplotypeCallerIntegrationTest#testPairHMMResultsFile[0]",
-    "HaplotypeCallerIntegrationTest#testPairHMMResultsFile[1]",
     "HaplotypeCallerIntegrationTest#testPairHMMResultsFile[2]",
     "HaplotypeCallerIntegrationTest#testPairHMMResultsFile[3]",
     "HaplotypeCallerIntegrationTest#testVCFModeIsConcordantWithGATK3_8Results[0]",
@@ -1414,13 +1408,11 @@
   "PostprocessGermlineCNVCalls": {
    "extracted": 26,
    "replayed": 26,
-   "matched": 25,
+   "matched": 26,
    "excluded": 0,
    "unextracted": 0,
    "inapplicable": 0,
-   "diverged": [
-    "PostprocessGermlineCNVCallsIntegrationTest#testQualScoreCalculationWithBreakpoints.2"
-   ]
+   "diverged": []
   },
   "PreprocessIntervals": {
    "extracted": 12,
