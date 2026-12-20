@@ -97,8 +97,9 @@ pub fn standardize(counts: &[f64]) -> Result<Vec<f64>, DenoiseError> {
     standardize_with_gc(counts, None)
 }
 
-/// `preprocessAndStandardizeSample`: fractional coverage, the GC-bias correction when there are
-/// annotations, then the standardization.
+/// `preprocessAndStandardizeSample`: fractional coverage, `performOptionalGCBiasCorrection` when
+/// GC annotations are given (one per interval, already checked against the counts' intervals),
+/// then the standardization.
 pub fn standardize_with_gc(
     counts: &[f64],
     gc_content: Option<&[f64]>,
