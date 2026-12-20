@@ -254,6 +254,19 @@ pub(super) fn spark_startup(parser: &Parser, tool: &str) -> Result<SparkStart, T
                 }
             }
         }
+        // These three leave `requiresReads` false, so the parser lets no reads through and
+        // `runTool` opens with `getReads`, whose `makeReadFilter` hands the plugin a null header.
+        if matches!(
+            tool,
+            "MeanQualityByCycleSpark"
+                | "QualityScoreDistributionSpark"
+                | "CollectBaseDistributionByCycleSpark"
+        ) {
+            return Err(Thrown::non_user(
+                "java.lang.IllegalArgumentException",
+                "Null object is not allowed here.",
+            ));
+        }
         return Err(Thrown::command_line(
             "Argument input was missing: Argument 'input' is required",
         ));

@@ -7659,7 +7659,7 @@ pub fn calculate_genotype_posteriors(parser: &Parser) -> Outcome {
 /// and the second file has the projection onto the panel's eigensamples subtracted.
 ///
 /// With a panel, `--annotated-intervals` is ignored, as the reference ignores it with a warning.
-/// Without one it turns on a GC correction this runner does not carry, and is refused.
+/// Without one it turns on the GC-bias correction before the standardization.
 pub fn denoise_read_counts(parser: &Parser) -> Outcome {
     use gatk_tools::denoise_read_counts as denoise;
 
@@ -7771,17 +7771,17 @@ pub fn denoise_read_counts(parser: &Parser) -> Outcome {
         )?;
         return Ok(None);
     }
-    if annotated.is_some() {
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            "--annotated-intervals turns on the GC-bias correction, which this port does not \
-             carry yet. This message is the port's own and not GATK's.",
-        ));
-    }
+    // Without a panel, `--annotated-intervals` turns on the GC-bias correction.
+    let gc_content = annotated
+        .as_deref()
+        .map(|path| {
+            create_read_count_panel_of_normals_runner::annotated_gc_content(path, &intervals)
+        })
+        .transpose()?;
 
     // `ParamUtils.isPositive` throws an `IllegalArgumentException`, which is no `UserException`:
     // status three, as the panel branch above reports the same refusal.
-    let values = denoise::standardize(&counts)
+    let values = denoise::standardize_with_gc(&counts, gc_content.as_deref())
         .map_err(|error| Thrown::non_user(error.java_class(), error.message()))?;
     let table = denoise::write(sequences, &sample, &rows(&intervals), &values);
     // The same bytes twice: with no panel the denoised result IS the standardised one.
@@ -10697,13 +10697,39 @@ pub fn compose_str_table_file(parser: &Parser) -> Outcome {
     let scan = if intervals.is_some() && chosen.is_empty() {
         str_table::Scan::default()
     } else {
+        // `BufferedReferenceBases.of`: the bases, and how far they go, are the reference's own
+        // dictionary's, which is not the master one when its validation is turned off.
+        let own = reference_dictionary(parser)?.unwrap_or_default();
+        let lengths: Vec<i64> = dictionary
+            .sequences
+            .iter()
+            .map(|s| i64::from(s.length))
+            .collect();
         // One contig's bases at a time, as the reference walker holds them.
-        str_table::scan(&contigs, &chosen, settings, &table, |index| {
-            let sequence = &dictionary.sequences[index];
-            reference
-                .query(&sequence.name, 1, sequence.length)
-                .map_err(|error| Thrown::user(format!("{error:?}")))
-        })?
+        str_table::scan(
+            &contigs,
+            &lengths,
+            &chosen,
+            settings,
+            &table,
+            |index| {
+                let name = &dictionary.sequences[index].name;
+                let sequence =
+                    own.sequences
+                        .iter()
+                        .find(|s| &s.name == name)
+                        .ok_or_else(|| {
+                            Thrown::non_user(
+                        "java.lang.IllegalArgumentException",
+                        format!("there is not such sequence/contig id {name} in input data-source"),
+                    )
+                        })?;
+                reference
+                    .query(name, 1, sequence.length)
+                    .map_err(|error| Thrown::user(format!("{error:?}")))
+            },
+            |_| Thrown::non_user("java.lang.IllegalArgumentException", "invalid location"),
+        )?
     };
 
     let names: Vec<String> = dictionary
@@ -22104,6 +22130,18 @@ impl VariantStreamWriter {
         };
         let mut end = 0;
         match self.sink {
+            // A Picard tool has no `--create-output-variant-index`: its BCF takes the index and the
+            // digest this writer was created with.
+            VariantSink::Text(text) if number_or(parser, "max-variants-per-shard", 0) <= 0 => {
+                return write_variant_file(
+                    parser,
+                    output,
+                    &text,
+                    self.create_index,
+                    self.create_md5,
+                    self.index_dictionary,
+                )
+            }
             VariantSink::Text(text) => {
                 return write_variant_output_indexed_by(
                     parser,
