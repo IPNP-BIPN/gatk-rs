@@ -1926,9 +1926,9 @@ dependencies = [
 
 [[package]]
 name = "noodles"
-version = "0.121.0"
+version = "0.122.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c98b02f042c965afe0beeb0d69cc543e37301902f248b5e29d8bbf6b38a52e4c"
+checksum = "27d07efbb64b08fcba46f011e0cad690a759d4b8fe89ac939e974025665f89a7"
 dependencies = [
  "noodles-bam",
  "noodles-bgzf",
@@ -1941,9 +1941,9 @@ dependencies = [
 
 [[package]]
 name = "noodles-bam"
-version = "0.100.0"
+version = "0.101.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db971abfc99705a280a3e8566c453bf624c8a9c7e67f68b2cc0a2c67adc2bccd"
+checksum = "6b4aaabf73700acdd67484c094527891235fc3fd64dd37c66e1d2528b78d4c04"
 dependencies = [
  "bstr",
  "indexmap",
@@ -1956,14 +1956,13 @@ dependencies = [
 
 [[package]]
 name = "noodles-bgzf"
-version = "0.54.0"
+version = "0.55.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7db3607b7eae53a5b5daf67bbcf8171b08869cff1d884bf486a11b0dc0bfa9bd"
+checksum = "10805729505b2f6d378b045a47ef1bd4c2f52e343e263447a7b0e7901a60eba6"
 dependencies = [
  "bytes",
  "crc32fast",
  "crossbeam-channel",
- "rayon",
  "zlib-rs",
 ]
 
@@ -1978,9 +1977,9 @@ dependencies = [
 
 [[package]]
 name = "noodles-csi"
-version = "0.64.0"
+version = "0.65.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6129f02066db9e040dfb87ebda0ccb5eef3d9f56ba3e54de87045061c695b8b"
+checksum = "378e379c5de0c932fab7553a23e4bb8f639a32e0e803d6ef4df734d378bb938b"
 dependencies = [
  "bit-vec 0.10.2",
  "bstr",
@@ -1991,9 +1990,9 @@ dependencies = [
 
 [[package]]
 name = "noodles-sam"
-version = "0.95.0"
+version = "0.96.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35e1ba513b621040cae026074e3d13183cd864c4c21872e9e107d0daf39a0d8c"
+checksum = "65244d074dc138b62f7bf3e89d27b9df21ba90a723c131d4b883384bf0835bfd"
 dependencies = [
  "bitflags",
  "bstr",
@@ -2007,9 +2006,9 @@ dependencies = [
 
 [[package]]
 name = "noodles-tabix"
-version = "0.70.0"
+version = "0.71.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "490be63e87d9947d832d0ef978f70ec2e31c05c917e0b7b57aa1256f0a74c13c"
+checksum = "7e2b8b4e4552f6b2fc91862902021cc072588ad0390b1ad2975b1c71a222164a"
 dependencies = [
  "bstr",
  "indexmap",
@@ -2020,9 +2019,9 @@ dependencies = [
 
 [[package]]
 name = "noodles-vcf"
-version = "0.98.0"
+version = "0.99.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf2bbb192cc3ba0b62d5cf8f63eb46b58bd87caeaba9b750a8f81be4de7b5f3b"
+checksum = "1cd7bd0f57004ee3994fb61851b68ab4b3e61f9007fdef6c0ac760a9e564060b"
 dependencies = [
  "indexmap",
  "memchr",
