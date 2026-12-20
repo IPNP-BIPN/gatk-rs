@@ -93,6 +93,9 @@ pub enum JexlError {
     UndefinedVariable(String),
     /// A construct this port refuses rather than approximating.
     Unsupported(String),
+    /// `JexlException`: a method called on null, which the strict engine throws rather than
+    /// answering null.
+    NullReceiver(String),
 }
 
 impl Value {
@@ -348,6 +351,8 @@ enum Node {
     Binary(&'static str, Box<Node>, Box<Node>),
     /// `empty(x)`, a JEXL built-in rather than a method call.
     Empty(Box<Node>),
+    /// `receiver.method(args)`, which only [`create_expression_with_methods`] parses.
+    Call(Box<Node>, String, Vec<Node>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -424,11 +429,6 @@ fn tokenize(text: &str) -> Result<Vec<Token>, JexlError> {
                 i += 1;
             }
             tokens.push(Token::Ident(bytes[start..i].iter().collect()));
-            // Member access (`vc.isSNP()`, `g.GQ`) is valid JEXL this engine never learned: a
-            // refusal of the port's rather than a syntax error of the user's.
-            if bytes.get(i) == Some(&'.') {
-                return Err(JexlError::Unsupported(format!("member access in {text}")));
-            }
             continue;
         }
         let two: String = bytes[i..(i + 2).min(bytes.len())].iter().collect();
@@ -457,6 +457,8 @@ fn tokenize(text: &str) -> Result<Vec<Token>, JexlError> {
             '%' => Some("%"),
             '(' => Some("("),
             ')' => Some(")"),
+            '.' => Some("."),
+            ',' => Some(","),
             _ => None,
         };
         match one {
@@ -638,6 +640,33 @@ impl Parser {
         self.parse_primary()
     }
 
+    /// `.method(args)` after a receiver, as many times as they follow.
+    fn parse_calls(&mut self, mut receiver: Node) -> Result<Node, JexlError> {
+        while self.eat_symbol(".") {
+            let Some(Token::Ident(method)) = self.peek().cloned() else {
+                return Err(JexlError::Parse("expected a method name after .".into()));
+            };
+            self.position += 1;
+            if !self.eat_symbol("(") {
+                return Err(JexlError::Unsupported(format!("member read .{method}")));
+            }
+            let mut arguments = Vec::new();
+            if !self.eat_symbol(")") {
+                loop {
+                    arguments.push(self.parse_or()?);
+                    if self.eat_symbol(")") {
+                        break;
+                    }
+                    if !self.eat_symbol(",") {
+                        return Err(JexlError::Parse("expected , or )".into()));
+                    }
+                }
+            }
+            receiver = Node::Call(Box::new(receiver), method, arguments);
+        }
+        Ok(receiver)
+    }
+
     fn parse_primary(&mut self) -> Result<Node, JexlError> {
         match self.peek().cloned() {
             Some(Token::Number(value)) => {
@@ -666,7 +695,7 @@ impl Parser {
                     _ if matches!(self.tokens.get(self.position), Some(Token::Symbol("("))) => {
                         Err(JexlError::Unsupported(format!("method call {name}(...)")))
                     }
-                    _ => Ok(Node::Identifier(name)),
+                    _ => self.parse_calls(Node::Identifier(name)),
                 }
             }
             Some(Token::Symbol("(")) => {
@@ -691,6 +720,23 @@ pub struct Expression {
 /// `JexlEngine.createExpression`.
 pub fn create_expression(text: &str) -> Result<Expression, JexlError> {
     let tokens = tokenize(text)?;
+    // Member access (`vc.isSNP()`, `g.GQ`) is valid JEXL that only a caller with a
+    // [`MethodResolver`] can answer: a refusal of the port's rather than a syntax error of the
+    // user's.
+    if tokens.contains(&Token::Symbol(".")) {
+        return Err(JexlError::Unsupported(format!("member access in {text}")));
+    }
+    parse_tokens(text, tokens)
+}
+
+/// [`create_expression`] that also parses `receiver.method(args)` chains, for a caller that
+/// evaluates them with [`Expression::evaluate_with`]. A member read without a call (`g.GQ`) and a
+/// function call with no receiver are still refused.
+pub fn create_expression_with_methods(text: &str) -> Result<Expression, JexlError> {
+    parse_tokens(text, tokenize(text)?)
+}
+
+fn parse_tokens(text: &str, tokens: Vec<Token>) -> Result<Expression, JexlError> {
     let mut parser = Parser {
         tokens,
         position: 0,
@@ -716,11 +762,31 @@ pub type Context = HashMap<String, Value>;
 impl Expression {
     /// `Expression.evaluate`.
     pub fn evaluate(&self, context: &Context) -> Result<Value, JexlError> {
-        evaluate(&self.root, context)
+        evaluate(&self.root, context, None)
+    }
+
+    /// `Expression.evaluate` over a context that also holds objects, whose methods `methods`
+    /// answers.
+    pub fn evaluate_with(
+        &self,
+        context: &Context,
+        methods: &MethodResolver,
+    ) -> Result<Value, JexlError> {
+        evaluate(&self.root, context, Some(methods))
     }
 }
 
-fn evaluate(node: &Node, context: &Context) -> Result<Value, JexlError> {
+/// Answers a chain of method calls: the context name the chain starts from, then each call's method
+/// and its evaluated arguments, in order. `vc.getGenotype("A").getGQ()` arrives as `"vc"` and
+/// `[("getGenotype", ["A"]), ("getGQ", [])]`.
+pub type MethodResolver<'a> =
+    dyn Fn(&str, &[(String, Vec<Value>)]) -> Result<Value, JexlError> + 'a;
+
+fn evaluate(
+    node: &Node,
+    context: &Context,
+    methods: Option<&MethodResolver>,
+) -> Result<Value, JexlError> {
     match node {
         Node::Literal(value) => Ok(value.clone()),
         // Not a null: `Interpreter.visit(ASTIdentifier)` throws `JexlException.Variable` when the
@@ -733,9 +799,11 @@ fn evaluate(node: &Node, context: &Context) -> Result<Value, JexlError> {
             Some(value) => Ok(value.clone()),
             None => Err(JexlError::UndefinedVariable(name.clone())),
         },
-        Node::Not(inner) => Ok(Value::Bool(!to_boolean(&evaluate(inner, context)?)?)),
+        Node::Not(inner) => Ok(Value::Bool(!to_boolean(&evaluate(
+            inner, context, methods,
+        )?)?)),
         Node::Negate(inner) => {
-            let value = evaluate(inner, context)?;
+            let value = evaluate(inner, context, methods)?;
             match value {
                 Value::Int(i) => Ok(Value::Int(-i)),
                 Value::Long(l) => Ok(Value::Long(-l)),
@@ -746,28 +814,52 @@ fn evaluate(node: &Node, context: &Context) -> Result<Value, JexlError> {
         }
         // Short-circuiting, as the Interpreter's ASTAndNode and ASTOrNode do.
         Node::And(left, right) => {
-            if !to_boolean(&evaluate(left, context)?)? {
+            if !to_boolean(&evaluate(left, context, methods)?)? {
                 return Ok(Value::Bool(false));
             }
-            Ok(Value::Bool(to_boolean(&evaluate(right, context)?)?))
+            Ok(Value::Bool(to_boolean(&evaluate(
+                right, context, methods,
+            )?)?))
         }
         Node::Or(left, right) => {
-            if to_boolean(&evaluate(left, context)?)? {
+            if to_boolean(&evaluate(left, context, methods)?)? {
                 return Ok(Value::Bool(true));
             }
-            Ok(Value::Bool(to_boolean(&evaluate(right, context)?)?))
+            Ok(Value::Bool(to_boolean(&evaluate(
+                right, context, methods,
+            )?)?))
         }
         Node::Empty(inner) => {
-            let value = evaluate(inner, context)?;
+            let value = evaluate(inner, context, methods)?;
             Ok(Value::Bool(match value {
                 Value::Null => true,
                 Value::Str(s) => s.is_empty(),
                 _ => false,
             }))
         }
+        Node::Call(..) => {
+            let mut chain = Vec::new();
+            let mut node = node;
+            while let Node::Call(receiver, method, arguments) = node {
+                let values = arguments
+                    .iter()
+                    .map(|argument| evaluate(argument, context, methods))
+                    .collect::<Result<Vec<_>, _>>()?;
+                chain.push((method.clone(), values));
+                node = receiver;
+            }
+            chain.reverse();
+            match (node, methods) {
+                (Node::Identifier(root), Some(methods)) => methods(root, &chain),
+                _ => Err(JexlError::Unsupported(format!(
+                    "method call {}(...)",
+                    chain[0].0
+                ))),
+            }
+        }
         Node::Binary(operator, left, right) => {
-            let left = evaluate(left, context)?;
-            let right = evaluate(right, context)?;
+            let left = evaluate(left, context, methods)?;
+            let right = evaluate(right, context, methods)?;
             match *operator {
                 "==" => Ok(Value::Bool(jexl_equals(&left, &right)?)),
                 "!=" => Ok(Value::Bool(!jexl_equals(&left, &right)?)),
@@ -925,5 +1017,46 @@ fn is_floating_point_number(value: &Value) -> bool {
         Value::Float(_) | Value::Double(_) => true,
         Value::Str(s) => s.contains('.') || s.contains('e') || s.contains('E'),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod method_call_tests {
+    use super::*;
+
+    #[test]
+    fn a_chain_reaches_the_resolver_in_order() {
+        let expression =
+            create_expression_with_methods("vc.getGenotype('A').getGQ() > 1").expect("parses");
+        let resolver = |root: &str, chain: &[(String, Vec<Value>)]| {
+            assert_eq!(root, "vc");
+            assert_eq!(
+                chain,
+                [
+                    ("getGenotype".to_string(), vec![Value::Str("A".to_string())]),
+                    ("getGQ".to_string(), vec![]),
+                ]
+            );
+            Ok(Value::Int(5))
+        };
+        let context = Context::new();
+        assert_eq!(
+            expression.evaluate_with(&context, &resolver),
+            Ok(Value::Bool(true))
+        );
+        // Without a resolver the call is the port's refusal, not a false.
+        assert!(matches!(
+            expression.evaluate(&context),
+            Err(JexlError::Unsupported(_))
+        ));
+        // The plain entry point still refuses member access when it parses.
+        assert!(matches!(
+            create_expression("vc.isSNP()"),
+            Err(JexlError::Unsupported(_))
+        ));
+        assert!(matches!(
+            create_expression_with_methods("g.GQ > 1"),
+            Err(JexlError::Unsupported(_))
+        ));
     }
 }

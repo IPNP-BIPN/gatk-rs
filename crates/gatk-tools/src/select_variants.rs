@@ -58,7 +58,9 @@
 use gatk_engine::genotype_index::GenotypeIndexError;
 use gatk_engine::java_hash::compare_strings;
 use gatk_engine::java_regex::{self, PatternSyntaxError};
-use gatk_engine::jexl::{create_expression, JexlError, Value as JexlValue};
+use gatk_engine::jexl::{
+    create_expression, create_expression_with_methods, JexlError, Value as JexlValue,
+};
 use gatk_engine::subset_alleles::{subset_alleles, AssignmentMethod, Genotype};
 use gatk_engine::variant_context_utils::{trim_alleles, Allele, Variant};
 
@@ -891,6 +893,65 @@ pub struct FilterRecord {
     pub info: gatk_engine::jexl::Context,
     /// Per sample, the fields a genotype expression reads.
     pub genotype_fields: Vec<gatk_engine::jexl::Context>,
+    /// Per sample, in the same order: its name and its extended attributes alone, which is what
+    /// `vc.getGenotype(name).getExtendedAttribute(key)` reads.
+    pub genotype_objects: Vec<(String, gatk_engine::jexl::Context)>,
+}
+
+/// The methods a `--select` expression may call on `vc`, as `VariantJEXLContext` hands JEXL the
+/// VariantContext itself: `getGenotype(name)`, then `getGQ()`, `isHomRef()` or
+/// `getExtendedAttribute(key)` on it. A sample the record lacks is a null Genotype, and a method on
+/// null is the strict engine's `JexlException`.
+///
+/// shortcut: only these methods are answered and any other is refused; extend this match when a
+/// replay reaches another.
+fn vc_method(
+    record: &FilterRecord,
+    root: &str,
+    chain: &[(String, Vec<JexlValue>)],
+) -> Result<JexlValue, JexlError> {
+    {
+        let unsupported = || {
+            JexlError::Unsupported(format!(
+                "method call {root}.{}(...)",
+                chain
+                    .iter()
+                    .map(|(method, _)| method.as_str())
+                    .collect::<Vec<_>>()
+                    .join("(...).")
+            ))
+        };
+        let [(get, arguments), (method, method_arguments)] = chain else {
+            return Err(unsupported());
+        };
+        let (true, [JexlValue::Str(sample)]) =
+            (root == "vc" && get == "getGenotype", arguments.as_slice())
+        else {
+            return Err(unsupported());
+        };
+        let Some(index) = record
+            .genotype_objects
+            .iter()
+            .position(|(name, _)| name == sample)
+        else {
+            return Err(JexlError::NullReceiver(format!(
+                "{method} on a null Genotype"
+            )));
+        };
+        let fields = &record.genotype_fields[index];
+        match (method.as_str(), method_arguments.as_slice()) {
+            ("getGQ", []) => Ok(fields.get("GQ").cloned().unwrap_or(JexlValue::Int(-1))),
+            ("isHomRef", []) => Ok(JexlValue::Bool(
+                fields.get("isHomRef") == Some(&JexlValue::Str("1".to_string())),
+            )),
+            ("getExtendedAttribute", [JexlValue::Str(key)]) => Ok(record.genotype_objects[index]
+                .1
+                .get(key)
+                .cloned()
+                .unwrap_or(JexlValue::Null)),
+            _ => Err(unsupported()),
+        }
+    }
 }
 
 /// `GenotypeJEXLContext.get` for one genotype, in its order: the fixed map, then
@@ -1249,13 +1310,22 @@ fn passes_jexl_filters(
     if arguments.select_expressions.is_empty() && arguments.select_genotype_expressions.is_empty() {
         return Ok(true);
     }
+    let methods = |root: &str, chain: &[(String, Vec<JexlValue>)]| vc_method(record, root, chain);
     for (index, text) in arguments.select_expressions.iter().enumerate() {
-        let expression = create_expression(text).map_err(|_| SelectError::Unparseable {
-            index,
-            text: text.clone(),
-        })?;
-        let matched = match expression.evaluate(&record.info) {
+        let expression =
+            create_expression_with_methods(text).map_err(|_| SelectError::Unparseable {
+                index,
+                text: text.clone(),
+            })?;
+        let matched = match expression.evaluate_with(&record.info, &methods) {
             Ok(JexlValue::Bool(value)) => value,
+            // A method this port does not answer is the refusal it was when it did not parse.
+            Err(JexlError::Unsupported(what)) if what.starts_with("method call") => {
+                return Err(SelectError::Unparseable {
+                    index,
+                    text: text.clone(),
+                })
+            }
             // `JEXLMap.evaluateExpression` catches `JexlException.Variable` and a null result and
             // answers with the default `TREAT_AS_MISMATCH`, so a name nothing resolves is a false,
             // which `--invert-select` then turns into a true like any other false.
