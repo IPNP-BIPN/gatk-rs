@@ -1904,6 +1904,18 @@ fn variant_walker_validation(
             })?;
         }
     }
+    // The end of `GATKTool.onStartup`, so it binds every variant walker, whether or not it writes
+    // a VCF the mode could filter, and before any of its `onTraversalStart`.
+    // shortcut: a feature input the runner opens after this (`--resource`, `--dbsnp`) is opened
+    // before it by `initializeFeatures`; move those opens here if the fuzzer finds the pair.
+    if intervals.is_none()
+        && scalar(parser, "variant-output-filtering").is_some_and(|mode| mode != "ANYWHERE")
+    {
+        return Err(Thrown::command_line(
+            "Argument -L or -XL was missing: Intervals are required if --variant-output-filtering \
+             was specified or if the tool uses interval filtering.",
+        ));
+    }
 
     Ok(VariantWalkerStart {
         input,
@@ -4523,13 +4535,16 @@ pub fn annotate_vcf_with_expected_allele_fraction(parser: &Parser) -> Outcome {
             });
     }
 
+    // `-L`/`-XL` bound the traversal: only the records the walker is handed are applied. Measured
+    // on `-L chr1:1-1000 -XL chr1:1-500`, where the reference wrote rs801 alone and the port
+    // wrote every record of the file.
     let keep = variant_output_filter(parser, intervals.as_deref())?;
-    let mut written: Vec<htsjdk_vcf::variant::VariantContext> = file
-        .records
-        .iter()
-        .filter(|record| keep(record))
-        .cloned()
-        .collect();
+    let mut written: Vec<htsjdk_vcf::variant::VariantContext> =
+        variants_in_traversal(&file.records, intervals.as_deref(), &input)?
+            .into_iter()
+            .filter(|record| keep(record))
+            .cloned()
+            .collect();
     // `--sites-only-vcf-output` is the writer's, not the tool's: the samples leave the header and
     // the genotypes leave every record. Measured on eleven rows of this tool's array, where the
     // reference wrote a file with no FORMAT column and the port wrote the genotypes.
@@ -10728,7 +10743,7 @@ pub fn compose_str_table_file(parser: &Parser) -> Outcome {
                     .query(name, 1, sequence.length)
                     .map_err(|error| Thrown::user(format!("{error:?}")))
             },
-            |_| Thrown::non_user("java.lang.IllegalArgumentException", "invalid location"),
+            |refusal| Thrown::non_user("java.lang.IllegalArgumentException", refusal.message()),
         )?
     };
 
@@ -17003,15 +17018,19 @@ pub fn variants_to_table(parser: &Parser) -> Outcome {
                 &table_arguments,
                 &declared.per_allele,
             )
-            .map_err(|missing| {
+            .map_err(|refusal| match refusal {
                 // `String.format("Missing field %s in vc %s at %s", field, vc.getSource(), vc)`: the
                 // source is the driving input's NAME, which for a `-V` with no logical name is
                 // `Unknown`, and the third is the whole `VariantContext.toString()`.
-                Thrown::user(format!(
+                gatk_tools::variants_to_table::Refusal::Missing(missing) => Thrown::user(format!(
                     "Missing field {} in vc Unknown at {}",
                     missing.field,
                     variant_context_to_string(record, raw)
-                ))
+                )),
+                gatk_tools::variants_to_table::Refusal::NullExtendedAttribute => Thrown::non_user(
+                    "java.lang.NullPointerException",
+                    gatk_tools::variants_to_table::Refusal::NULL_EXTENDED_ATTRIBUTE,
+                ),
             })?;
             for row in rows {
                 if table_arguments.moltenize {
@@ -17237,6 +17256,12 @@ fn vcf_record(
                         column
                             .split(':')
                             .enumerate()
+                            // `AbstractVCFCodec.createGenotypeMap` adds no `.` value to the
+                            // genotype except GT's and FT's, so `hasGQ()`, `hasDP()` and
+                            // `hasAnyAttribute` are false and the cell is `NA`, not `.`.
+                            .filter(|(at, text)| {
+                                *text != "." || matches!(keys.get(*at), Some(&"GT" | &"FT"))
+                            })
                             .filter_map(|(at, text)| {
                                 keys.get(at)
                                     .map(|key| ((*key).to_string(), value(text, key)))
@@ -18816,6 +18841,18 @@ fn variant_eval_report(
 
     // The records of every driving input inside the traversal, merged by position.
     let (order, failure) = opened.merged(intervals.as_deref())?;
+
+    // `MultiVariantWalker.traverse` opens with `makeReadFilter()`, and `VariantEval` overrides
+    // `getPluginDescriptors()` to an empty list, so with reads the read-filter descriptor is null.
+    // Below `merged`, whose `-L` index refusal is `onStartup`'s and so comes first.
+    if !arguments(parser, "input").is_empty() {
+        return Err(Thrown::non_user(
+            "java.lang.NullPointerException",
+            "Cannot invoke \"org.broadinstitute.hellbender.cmdline.GATKPlugin.\
+             GATKReadFilterPluginDescriptor.getMergedCountingReadFilter(htsjdk.samtools.\
+             SAMFileHeader)\" because \"readFilterPlugin\" is null",
+        ));
+    }
     let ignore_outside = flag(parser, "ignore-variants-starting-outside-interval");
     let distance = i64::from(number_or(parser, "combine-variants-distance", 0));
     let max_distance = i64::from(number_or(parser, "max-distance", i32::MAX));
@@ -28194,6 +28231,39 @@ pub fn combine_segment_breakpoints(parser: &Parser) -> Outcome {
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
+    // `GATKTool.onStartup` before `traverse()`: the master dictionary, the reference, the reads,
+    // then `initializeIntervals`, which needs one of them for any `-L` or `-XL` even though the
+    // segments never meet the intervals. `getBestAvailableSequenceDictionary` is also what an
+    // empty merge falls back on below.
+    // shortcut: several `--input` files are one merged header there; the first one's is used here.
+    let master = master_dictionary(parser)?;
+    let reference = reference_dictionary(parser)?;
+    let reads = arguments(parser, "input");
+    let reads_dictionaries: Vec<Vec<htsjdk_bam::header::SequenceRecord>> = reads
+        .iter()
+        .map(|path| reads_dictionary(parser, path, reads.len()))
+        .collect::<Result<_, _>>()?;
+    let best = master.or(reference).or_else(|| {
+        reads_dictionaries.first().map(|sequences| SamHeader {
+            sequences: sequences.clone(),
+            ..SamHeader::default()
+        })
+    });
+    if !arguments(parser, "intervals").is_empty()
+        || !arguments(parser, "exclude-intervals").is_empty()
+    {
+        let Some(dictionary) = &best else {
+            return Err(Thrown::user(
+                "We require a sequence dictionary from a reference, a source of reads, or a source \
+                 of variants to process intervals.  Since reference and reads files generally \
+                 contain sequence dictionaries, this error most commonly occurs for VariantWalkers \
+                 that do not require a reference or reads.  You can fix the problem by passing a \
+                 reference file with a sequence dictionary via the -R argument or you can run the \
+                 tool UpdateVCFSequenceDictionary on your vcf.",
+            ));
+        };
+        interval_arguments(parser, dictionary)?;
+    }
 
     // `AnnotatedIntervalCollection.create(path, columnsOfInterest)`: only the columns asked for.
     let read = |path: &str| -> Result<gatk_tools::annotated_interval::AnnotatedIntervalCollection, Thrown> {
@@ -28242,7 +28312,6 @@ pub fn combine_segment_breakpoints(parser: &Parser) -> Outcome {
         .header;
     header.set_sort_order("coordinate");
     if header.sequences.is_empty() {
-        let best = master_dictionary(parser)?.or(reference_dictionary(parser)?);
         match best {
             Some(best) => header.sequences = best.sequences,
             None => {
@@ -29983,5 +30052,30 @@ mod gather_blocks_tests {
         assert_eq!(first_record_end(b"#a\n\nchr1\t1\nchr1"), Some(11));
         assert_eq!(first_record_end(b"#a\nchr1\t1"), None);
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod variants_to_table_record_tests {
+    use super::*;
+
+    /// A `.` FORMAT value is no attribute at all, except GT's and FT's: GATK writes `NA` for
+    /// `0/1:.:.` under `-GF GQ -GF DP` (oracle, 4.7.0.0), where the port once wrote `.`.
+    #[test]
+    fn a_missing_format_value_is_not_an_attribute() {
+        let text = "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"g\">\n\
+                    ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"q\">\n\
+                    ##FORMAT=<ID=FT,Number=.,Type=String,Description=\"f\">\n";
+        let declared = vcf_declarations(text);
+        let (record, _) = vcf_record(
+            "chr1\t10\t.\tA\tC\t.\t.\t.\tGT:GQ:FT\t0/1:.:.",
+            &["s1".to_string()],
+            &declared,
+        );
+        let keys: Vec<&str> = record.genotypes[0]
+            .iter()
+            .map(|(key, _)| key.as_str())
+            .collect();
+        assert_eq!(keys, ["GT", "FT"]);
     }
 }

@@ -7707,8 +7707,8 @@
     },
     "FuncotatorDataSourceDownloader": {
       "$why": [
-        "Every archive this tool copies is in the Broad bucket (gs://), and the oracle container has no",
-        "network, so the claim is the part of the tool that answers before the bucket is reached. The",
+        "Every archive this tool copies is in the Broad bucket (gs://), and what the bucket answers depends",
+        "on the network, so the claim is the part of the tool that answers before the bucket is reached. The",
         "testing override that copies a local file instead is @Hidden, so the inventory does not carry",
         "it and no row can name it: the copy, the checksum and the extraction are measured by the",
         "funcotator-data-source-downloader suite through that override, and not here.",
@@ -7724,8 +7724,12 @@
         "--validate-integrity true (the checksum is read from the bucket first) or",
         "--overwrite-output-file true (the copy would start). No row is accepted: an accepted row is a",
         "download.",
-        "Returned to the array (#1454 criteria, 2026-12-16): --germline and --hg19 are unset or true, and --somatic and --hg38 gain unset: Barclay's mutex fires on an argument being SET, so constraints forbid each pair set together and a row naming --germline or --hg19 leaves its partner off the command line. What --germline and --hg19 reach offline is what --somatic and --hg38 reach: onStartup's two refusals and the copier's refusal of the existing destination, on the germline or hg19 bucket path; the constraints that keep --somatic true away from --validate-integrity true and --overwrite-output-file true hold for --germline true as well, since either would reach the gs:// bucket."
+        "Returned to the array (#1454 criteria, 2026-12-16): --germline and --hg19 are unset or true, and --somatic and --hg38 gain unset: Barclay's mutex fires on an argument being SET, so constraints forbid each pair set together and a row naming --germline or --hg19 leaves its partner off the command line. What --germline and --hg19 reach offline is what --somatic and --hg38 reach: onStartup's two refusals and the copier's refusal of the existing destination, on the germline or hg19 bucket path; the constraints that keep --somatic true away from --validate-integrity true and --overwrite-output-file true hold for --germline true as well, since either would reach the gs:// bucket.",
+        "$seeds_only: the fuzzer replays these rows and does not mutate them. A mutant ignores the",
+        "constraints, and run 49776438188 unset --output with --somatic and --hg38 true: GATK began",
+        "copying the 15 GB hg38 somatic archive and answered true, which no port reproduces offline."
       ],
+      "$seeds_only": true,
       "--somatic": [
         "<unset>",
         "true",

@@ -195,10 +195,18 @@ pub fn downsample_with(
         Ok(written) => written,
         Err(error) => return Ok(Some(Err(error))),
     };
-    let kept: Vec<htsjdk_bam::record::BamRecord> = written
+    let mut kept: Vec<htsjdk_bam::record::BamRecord> = written
         .iter()
         .map(|read| records[read.name.parse::<usize>().expect("an index")].clone())
         .collect();
+    // `createSAMWriter(outputBam, false)`: not presorted, so htsjdk's sorting collection puts the
+    // reads in the header's order, stably. Coordinate ties break on the read name, which is how
+    // the reference writes read10 before read9 at one position of one molecule.
+    match source.header().attributes.get("SO") {
+        Some("coordinate") => kept.sort_by(htsjdk_bam::coordinate::compare),
+        Some("queryname") => kept.sort_by(htsjdk_bam::query_name::compare),
+        _ => {}
+    }
     let header = crate::sam_output::header_for_sam_writer(
         source.header(),
         "GATK DownsampleByDuplicateSet",

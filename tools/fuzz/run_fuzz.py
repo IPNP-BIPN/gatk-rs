@@ -174,7 +174,11 @@ def run(options):
                 run_array.build_fixtures(workdir)
             seeds, varied = seed_file(options.tool, array, workdir / "fuzz" / "seed.txt")
             print(f"{options.tool}: {seeds} seed rows from the t={options.t} array")
-            fields, kept = fuzz(options.tool, workdir, options.iterations, options.timeout)
+            # A tool under `$seeds_only` replays its array and is not mutated: a mutant can leave
+            # the array's constraints, and for FuncotatorDataSourceDownloader that is a download.
+            fixtures = json.loads((REPO / "tools" / "coverage" / "fixtures.json").read_text())
+            seeds_only = fixtures.get("per_tool", {}).get(options.tool, {}).get("$seeds_only", False)
+            fields, kept = fuzz(options.tool, workdir, 0 if seeds_only else options.iterations, options.timeout)
 
             divergences = []
             minimized = 0
