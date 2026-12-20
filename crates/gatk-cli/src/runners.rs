@@ -1904,6 +1904,18 @@ fn variant_walker_validation(
             })?;
         }
     }
+    // The end of `GATKTool.onStartup`, so it binds every variant walker, whether or not it writes
+    // a VCF the mode could filter, and before any of its `onTraversalStart`.
+    // shortcut: a feature input the runner opens after this (`--resource`, `--dbsnp`) is opened
+    // before it by `initializeFeatures`; move those opens here if the fuzzer finds the pair.
+    if intervals.is_none()
+        && scalar(parser, "variant-output-filtering").is_some_and(|mode| mode != "ANYWHERE")
+    {
+        return Err(Thrown::command_line(
+            "Argument -L or -XL was missing: Intervals are required if --variant-output-filtering \
+             was specified or if the tool uses interval filtering.",
+        ));
+    }
 
     Ok(VariantWalkerStart {
         input,
