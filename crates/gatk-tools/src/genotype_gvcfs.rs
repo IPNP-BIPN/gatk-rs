@@ -4,7 +4,11 @@
 //! `org.broadinstitute.hellbender.tools.walkers.GenotypeGVCFs`,
 //! `org.broadinstitute.hellbender.tools.walkers.GenotypeGVCFsEngine` and
 //! `org.broadinstitute.hellbender.tools.walkers.annotator.VariantAnnotatorEngine`
-//! (GATK 4.6.2.0), for plain VCF or GVCF input. GenomicsDB and the somatic path are not ported.
+//! (GATK 4.6.2.0, and 4.7.0.0's somatic path), for plain VCF or GVCF input. GenomicsDB is not
+//! ported.
+//!
+//! With `--input-is-somatic` the merged record skips the genotyping engine and the annotations:
+//! each sample calls the alternates whose SQ or TLOD passes (`callSomaticGenotypes`).
 //!
 //! Each locus is merged by [`crate::reference_confidence_merger`] with `<NON_REF>` removed, the
 //! merged record is re-genotyped by [`crate::genotyping_engine`], and the annotations are

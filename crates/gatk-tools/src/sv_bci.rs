@@ -91,8 +91,21 @@ fn inflate(bytes: &[u8]) -> Result<(Vec<u8>, BlockStarts), String> {
     Ok((data, starts))
 }
 
-/// Reads a `.bci` of `kind`; the error is the refusal's message.
-pub fn read(bytes: &[u8], kind: Kind) -> Result<Bci, String> {
+/// Why a `.bci` could not be read.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BciError {
+    /// The codec's `UserException`: a header version other than 1.0.
+    WrongVersion(String),
+    /// Anything else, which the port does not word as GATK does.
+    Malformed(String),
+}
+
+/// Reads a `.bci` of `kind`.
+pub fn read(bytes: &[u8], kind: Kind) -> Result<Bci, BciError> {
+    read_any(bytes, kind).map_err(BciError::Malformed)?
+}
+
+fn read_any(bytes: &[u8], kind: Kind) -> Result<Result<Bci, BciError>, String> {
     let tail = bytes
         .len()
         .checked_sub(40)
@@ -125,10 +138,10 @@ pub fn read(bytes: &[u8], kind: Kind) -> Result<Bci, String> {
         dictionary.push((input.utf()?, length));
     }
     if version != "1.0" {
-        // Every codec's message says `baf.bci`, whatever it reads.
-        return Err(format!(
+        // Every codec's message says `baf.bci`, whatever it reads: broadinstitute/gatk#9644.
+        return Ok(Err(BciError::WrongVersion(format!(
             "baf.bci file has wrong version: expected 1.0 but found {version}"
-        ));
+        ))));
     }
     let sample = |index: i32| {
         samples
@@ -178,13 +191,13 @@ pub fn read(bytes: &[u8], kind: Kind) -> Result<Bci, String> {
             }
         });
     }
-    Ok(Bci {
+    Ok(Ok(Bci {
         class_name,
         version,
         samples,
         dictionary,
         records,
-    })
+    }))
 }
 
 #[cfg(test)]

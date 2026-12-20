@@ -23022,14 +23022,7 @@ pub fn convert_counts_to_depth_file(parser: &Parser) -> Outcome {
         None if !arguments(parser, "intervals").is_empty()
             || !arguments(parser, "exclude-intervals").is_empty() =>
         {
-            return Err(Thrown::user(
-                "We require a sequence dictionary from a reference, a source of reads, or a source \
-                 of variants to process intervals.  Since reference and reads files generally \
-                 contain sequence dictionaries, this error most commonly occurs for VariantWalkers \
-                 that do not require a reference or reads.  You can fix the problem by passing a \
-                 reference file with a sequence dictionary via the -R argument or you can run the \
-                 tool UpdateVCFSequenceDictionary on your vcf.",
-            ));
+            return Err(Thrown::user(NO_DICTIONARY_FOR_INTERVALS));
         }
         None => None,
     };
@@ -23096,6 +23089,67 @@ pub fn convert_counts_to_depth_file(parser: &Parser) -> Outcome {
         }
     }
     Ok(None)
+}
+
+/// A `.bci` that could not be read: the codec's version refusal as GATK words it, anything else
+/// as the port's limitation.
+fn bci_error(input: &str, error: gatk_tools::sv_bci::BciError) -> Thrown {
+    match error {
+        gatk_tools::sv_bci::BciError::WrongVersion(message) => Thrown::user(message),
+        gatk_tools::sv_bci::BciError::Malformed(problem) => {
+            Thrown::non_user(PORT_LIMITATION, format!("{input}: {problem}"))
+        }
+    }
+}
+
+/// `GATKTool.initializeIntervals`' refusal when no dictionary can resolve `-L`.
+const NO_DICTIONARY_FOR_INTERVALS: &str = "We require a sequence dictionary from a reference, a \
+     source of reads, or a source of variants to process intervals.  Since reference and reads \
+     files generally contain sequence dictionaries, this error most commonly occurs for \
+     VariantWalkers that do not require a reference or reads.  You can fix the problem by passing \
+     a reference file with a sequence dictionary via the -R argument or you can run the tool \
+     UpdateVCFSequenceDictionary on your vcf.";
+
+/// `-L` for an SV evidence walker: resolved against `getBestAvailableSequenceDictionary`, the
+/// master, else the reference, else the one feature input's own dictionary when only one has any.
+// shortcut: a text input counts as having no dictionary, though an indexed one has its index's;
+// upgrade if a run mixes a `.bci` with an indexed text input and gives `-L` without a dictionary.
+fn sv_evidence_intervals(
+    parser: &Parser,
+    master: Option<&SamHeader>,
+    reference: Option<&SamHeader>,
+    input_dictionaries: &[&[(String, i32)]],
+) -> Result<Option<Vec<gatk_engine::interval::SimpleInterval>>, Thrown> {
+    let lone;
+    let header = match master.or(reference) {
+        Some(header) => Some(header),
+        None => match input_dictionaries {
+            [only] => {
+                lone = SamHeader {
+                    sequences: only
+                        .iter()
+                        .map(|(name, length)| {
+                            htsjdk_bam::header::SequenceRecord::new(name, *length)
+                        })
+                        .collect(),
+                    ..SamHeader::default()
+                };
+                Some(&lone)
+            }
+            _ => None,
+        },
+    };
+    match header {
+        Some(header) => {
+            Ok(interval_arguments(parser, header)?.map(|parameters| parameters.intervals))
+        }
+        None if !arguments(parser, "intervals").is_empty()
+            || !arguments(parser, "exclude-intervals").is_empty() =>
+        {
+            Err(Thrown::user(NO_DICTIONARY_FOR_INTERVALS))
+        }
+        None => Ok(None),
+    }
 }
 
 /// `PrintSVEvidence`, for depth evidence: several files merged into one, rewritten against one
@@ -23188,7 +23242,7 @@ pub fn print_sv_evidence(parser: &Parser) -> Outcome {
                     )));
                 };
                 let bci = gatk_tools::sv_bci::read(&bytes, kind)
-                    .map_err(|problem| limitation(format!("{input}: {problem}")))?;
+                    .map_err(|error| bci_error(input, error))?;
                 binary_headers.push((input, bci.dictionary, bci.samples));
                 evidence_files.push((feature_type, bci.records));
                 continue;
@@ -23263,10 +23317,15 @@ pub fn print_sv_evidence(parser: &Parser) -> Outcome {
     // `-L`: the walk visits the features that overlap an interval, each once.
     // shortcut: an overlap filter, not MultiFeatureWalker's per-interval queries; measured on one
     // interval, upgrade if a run with several overlapping intervals diverges.
-    let intervals = match master.as_ref().or(reference.as_ref()) {
-        Some(header) => interval_arguments(parser, header)?.map(|parameters| parameters.intervals),
-        None => None,
-    };
+    let intervals = sv_evidence_intervals(
+        parser,
+        master.as_ref(),
+        reference.as_ref(),
+        &binary_headers
+            .iter()
+            .map(|(_, contigs, _)| contigs.as_slice())
+            .collect::<Vec<_>>(),
+    )?;
     let mut dictionary_records: Vec<(String, i32)> = master
         .as_ref()
         .or(reference.as_ref())
@@ -24626,7 +24685,7 @@ pub fn example_multi_feature_walker(parser: &Parser) -> Outcome {
     }
     let mut located: Vec<Vec<walker::Located>> = Vec::new();
     // Each `.bci` header's name and dictionary, which the walk merges.
-    let mut binary_dictionaries: Vec<(&str, Vec<String>)> = Vec::new();
+    let mut binary_dictionaries: Vec<(&str, Vec<(String, i32)>)> = Vec::new();
     for input in &inputs {
         let bytes = std::fs::read(input).map_err(|_| {
             Thrown::user(
@@ -24664,13 +24723,9 @@ pub fn example_multi_feature_walker(parser: &Parser) -> Outcome {
                         ),
                     ));
                 };
-                let bci = gatk_tools::sv_bci::read(&bytes, kind).map_err(|problem| {
-                    Thrown::non_user(PORT_LIMITATION, format!("{input}: {problem}"))
-                })?;
-                binary_dictionaries.push((
-                    input,
-                    bci.dictionary.into_iter().map(|(name, _)| name).collect(),
-                ));
+                let bci = gatk_tools::sv_bci::read(&bytes, kind)
+                    .map_err(|error| bci_error(input, error))?;
+                binary_dictionaries.push((input, bci.dictionary));
                 located.push(
                     bci.records
                         .iter()
@@ -24780,7 +24835,7 @@ pub fn example_multi_feature_walker(parser: &Parser) -> Outcome {
     for (input, contigs) in &binary_dictionaries {
         chosen = walker::better_dictionary(
             Some(walker::DictSource {
-                contigs: contigs.clone(),
+                contigs: contigs.iter().map(|(name, _)| name.clone()).collect(),
                 source: input.to_string(),
             }),
             chosen,
@@ -24792,11 +24847,15 @@ pub fn example_multi_feature_walker(parser: &Parser) -> Outcome {
         .map_err(|error| user(error.message()))?;
     // `-L`: the features an interval overlaps.
     // shortcut: an overlap filter, not per-interval queries; measured on one interval.
-    let header = master_dictionary(parser)?.or(reference_dictionary(parser)?);
-    if let Some(intervals) = match &header {
-        Some(header) => interval_arguments(parser, header)?.map(|parameters| parameters.intervals),
-        None => None,
-    } {
+    if let Some(intervals) = sv_evidence_intervals(
+        parser,
+        master_dictionary(parser)?.as_ref(),
+        reference_dictionary(parser)?.as_ref(),
+        &binary_dictionaries
+            .iter()
+            .map(|(_, contigs)| contigs.as_slice())
+            .collect::<Vec<_>>(),
+    )? {
         for features in &mut located {
             features.retain(|feature| {
                 intervals.iter().any(|interval| {
