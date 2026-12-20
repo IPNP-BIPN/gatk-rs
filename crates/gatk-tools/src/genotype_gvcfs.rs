@@ -1048,7 +1048,8 @@ impl Engine<'_> {
         let max_alternates = self.genotyping.configuration.max_alternate_alleles;
         if alternates > max_alternates {
             // `filterToMaxNumberOfAltAllelesBasedOnScores(max, allelesToKeep, sums)` indexes the
-            // sums, which follow the record's alleles, by position in the kept list, as GATK does.
+            // sums, which follow the record's alleles, by position in the kept list, as GATK 4.7.0.0
+            // does; reported as broadinstitute/gatk#9645.
             let mut ranked: Vec<usize> = (1..keep.len()).collect();
             ranked.sort_by(|&a, &b| {
                 let score = |n: usize| sums.get(n).copied().unwrap_or(0.0);
