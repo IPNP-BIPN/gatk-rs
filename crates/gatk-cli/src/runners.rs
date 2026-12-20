@@ -28225,6 +28225,26 @@ pub fn combine_segment_breakpoints(parser: &Parser) -> Outcome {
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
+    // `GATKTool.onStartup` before `traverse()`: the master dictionary, the reference, then
+    // `initializeIntervals`, which needs one of them for any `-L` or `-XL` even though the
+    // segments never meet the intervals.
+    // shortcut: `--input` reads are a dictionary source there too; this tool's array has none.
+    let best = master_dictionary(parser)?.or(reference_dictionary(parser)?);
+    if !arguments(parser, "intervals").is_empty()
+        || !arguments(parser, "exclude-intervals").is_empty()
+    {
+        let Some(dictionary) = &best else {
+            return Err(Thrown::user(
+                "We require a sequence dictionary from a reference, a source of reads, or a source \
+                 of variants to process intervals.  Since reference and reads files generally \
+                 contain sequence dictionaries, this error most commonly occurs for VariantWalkers \
+                 that do not require a reference or reads.  You can fix the problem by passing a \
+                 reference file with a sequence dictionary via the -R argument or you can run the \
+                 tool UpdateVCFSequenceDictionary on your vcf.",
+            ));
+        };
+        interval_arguments(parser, dictionary)?;
+    }
 
     // `AnnotatedIntervalCollection.create(path, columnsOfInterest)`: only the columns asked for.
     let read = |path: &str| -> Result<gatk_tools::annotated_interval::AnnotatedIntervalCollection, Thrown> {
@@ -28273,7 +28293,6 @@ pub fn combine_segment_breakpoints(parser: &Parser) -> Outcome {
         .header;
     header.set_sort_order("coordinate");
     if header.sequences.is_empty() {
-        let best = master_dictionary(parser)?.or(reference_dictionary(parser)?);
         match best {
             Some(best) => header.sequences = best.sequences,
             None => {
