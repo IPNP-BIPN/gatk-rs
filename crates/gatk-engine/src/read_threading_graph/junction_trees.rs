@@ -20,7 +20,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::{java_double_compare, JavaPriorityQueue, ReadThreadingGraph};
+use super::{java_double_compare, ReadThreadingGraph};
+use crate::priority_queue::PriorityQueue;
 
 /// `DEFAULT_OUTGOING_JT_EVIDENCE_THRESHOLD_TO_BELEIVE`.
 pub const DEFAULT_OUTGOING_JT_EVIDENCE_THRESHOLD: i32 = 3;
@@ -406,7 +407,8 @@ impl JtPath {
         out.last = graph.edge(last_edge).target;
         // `computeLogPenaltyScore`, added as one term.
         out.score = self.score
-            + (jmath::math::log10(f64::from(multiplicity)) - jmath::math::log10(f64::from(total)));
+            + (crate::natural_log_utils::strict_math_log10(f64::from(multiplicity))
+                - crate::natural_log_utils::strict_math_log10(f64::from(total)));
         // `traverseEdgeForAllTrees`.
         out.active = self
             .active
@@ -535,8 +537,8 @@ pub fn find_best_haplotypes(
     };
     let mut result: Vec<JtPath> = Vec::new();
     let mut queue =
-        JavaPriorityQueue::new(|a: &JtPath, b: &JtPath| java_double_compare(b.score, a.score));
-    queue.add(JtPath::new(source));
+        PriorityQueue::new(|a: &JtPath, b: &JtPath| java_double_compare(b.score, a.score));
+    queue.push(JtPath::new(source));
     let mut chain_cache: HashMap<usize, Vec<usize>> = HashMap::new();
     while result.len() < max_haplotypes && (!queue.is_empty() || !unvisited.is_empty()) {
         let limit = if result.is_empty() {
@@ -551,7 +553,7 @@ pub fn find_best_haplotypes(
             enqueue_next_pivotal_edge(graph, trees, &mut unvisited, &result, &mut queue);
             continue;
         }
-        let mut path = queue.poll().expect("a path");
+        let mut path = queue.pop().expect("a path");
         if path.decisions_without_jt > MAX_DECISION_EDGES_WITHOUT_JT_GUIDANCE {
             continue;
         }
@@ -612,7 +614,7 @@ pub fn find_best_haplotypes(
                     || candidate.occurrences(graph, candidate.last)
                         <= MAX_REPETITIONS_OF_A_KMER_IN_A_PATH;
                 if keep {
-                    queue.add(candidate);
+                    queue.push(candidate);
                 }
             }
         } else if !outgoing.is_empty() {
@@ -623,7 +625,7 @@ pub fn find_best_haplotypes(
             } else {
                 let mut next_chain = chain.clone();
                 next_chain.push(outgoing[0]);
-                queue.add(path.extended(graph, &next_chain, 0.0));
+                queue.push(path.extended(graph, &next_chain, 0.0));
             }
         }
     }
@@ -637,7 +639,7 @@ fn enqueue_next_pivotal_edge<F: Fn(&JtPath, &JtPath) -> std::cmp::Ordering>(
     trees: &JunctionTrees,
     unvisited: &mut Vec<usize>,
     result: &[JtPath],
-    queue: &mut JavaPriorityQueue<JtPath, F>,
+    queue: &mut PriorityQueue<JtPath, F>,
 ) {
     let first_edge = unvisited.remove(0);
     let pivotal = graph.edge(first_edge).source;
@@ -676,7 +678,7 @@ fn enqueue_next_pivotal_edge<F: Fn(&JtPath, &JtPath) -> std::cmp::Ordering>(
             path.visited.insert(tree);
         }
     }
-    queue.add(path);
+    queue.push(path);
 }
 
 /// `createMapOfPivotalEdgesInTopologicalOrder`: a breadth-first walk from the source whose queue
@@ -684,12 +686,12 @@ fn enqueue_next_pivotal_edge<F: Fn(&JtPath, &JtPath) -> std::cmp::Ordering>(
 /// visited, bar reference edges walked only by the reference.
 fn pivotal_edges_in_topological_order(graph: &ReadThreadingGraph, source: usize) -> Vec<usize> {
     let mut visited: HashSet<usize> = HashSet::new();
-    let mut queue = JavaPriorityQueue::new(|_: &usize, _: &usize| std::cmp::Ordering::Equal);
+    let mut queue = PriorityQueue::new(|_: &usize, _: &usize| std::cmp::Ordering::Equal);
     let mut output: Vec<usize> = Vec::new();
     for &edge in graph.outgoing_edges(source) {
-        queue.add(edge);
+        queue.push(edge);
     }
-    while let Some(edge) = queue.poll() {
+    while let Some(edge) = queue.pop() {
         let outgoing = graph.outgoing_edges(graph.edge(edge).target).to_vec();
         if outgoing.len() > 1 {
             for &e in &outgoing {
@@ -704,7 +706,7 @@ fn pivotal_edges_in_topological_order(graph: &ReadThreadingGraph, source: usize)
         }
         for &e in &outgoing {
             if !visited.contains(&e) {
-                queue.add(e);
+                queue.push(e);
                 visited.insert(e);
             }
         }

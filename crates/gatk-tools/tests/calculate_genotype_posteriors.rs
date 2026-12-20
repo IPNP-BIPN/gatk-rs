@@ -95,6 +95,7 @@ fn records(vcf: &str) -> Vec<Record> {
                         .map(|value| value.parse().expect("an allele index"))
                         .collect(),
                     depth: get("DP").map(|value| value.parse().expect("a depth")),
+                    gq: get("GQ").map(|value| value.parse().expect("a GQ")),
                     likelihoods: get("PL").map(|value| {
                         value
                             .split(',')
@@ -465,6 +466,48 @@ fn the_pseudocount_is_chosen_by_allele_length() {
     assert_eq!(of(&same_length), of(&shorter));
 }
 
+/// A panel that writes a deletion with more padding than the input still counts towards it:
+/// both are remapped onto the longer reference (`remapAlleles`), as at 20:10006819 in GATK's
+/// testDefaultsWithPanel, so the prior is the one a panel written with the input's padding gives.
+#[test]
+fn a_panel_deletion_with_more_padding_is_remapped_onto_the_input() {
+    let text = golden();
+    let template = records(&section(&text, "vcf", "input"))
+        .into_iter()
+        .next()
+        .expect("a record");
+    let input = Record {
+        alleles: alleles("AAAAC", "A"),
+        attributes: BTreeMap::new(),
+        genotypes: vec![],
+        ..template.clone()
+    };
+    let panel = |reference: &str, alternates: &str, mleac: &str, an: &str| Record {
+        alleles: alleles(reference, alternates),
+        attributes: BTreeMap::from([
+            ("MLEAC".to_string(), mleac.to_string()),
+            ("AN".to_string(), an.to_string()),
+        ]),
+        genotypes: vec![],
+        ..template.clone()
+    };
+    // The padded panel's AAAACAAAC is the input's deletion; its reference count is 5070 - 3986.
+    let padded = panel("AAAACAAACAAAC", "A,AAAAC,AAAACAAAC", "24,14,3948", "5070");
+    let plain = panel("AAAAC", "A", "3948", "5032");
+    let of = |resource: &Record| {
+        apply(
+            &input,
+            std::slice::from_ref(resource),
+            0,
+            &Options::default(),
+            false,
+        )
+        .expect("population priors")
+        .prior
+    };
+    assert_eq!(of(&padded), of(&plain));
+}
+
 /// A genotype can change, and its GQ is recomputed from the posteriors rather than kept.
 #[test]
 fn the_genotypes_are_recalled_from_the_posteriors() {
@@ -507,4 +550,39 @@ fn the_dirichlet_multinomial_is_the_reference_formula() {
 
     // The formula, spelled out for one genotype.
     assert!((dirichlet_multinomial(&[3.001, 3.001], &[1, 1]) - prior[1]).abs() < 1e-12);
+}
+
+/// `makeGenotypeCall`: a hom-ref best guess with a GQ above `SUM_GL_THRESH_NOCALL` is a no-call.
+/// A BP-resolution site whose PLs are all zero is one (HaplotypeCaller t=3 row 191).
+#[test]
+fn an_uninformative_hom_ref_is_a_no_call() {
+    let record = Record {
+        id: ".".to_string(),
+        start: 2190,
+        alleles: alleles("T", "<NON_REF>"),
+        attributes: BTreeMap::new(),
+        genotypes: vec![Genotype {
+            sample: "s".to_string(),
+            alleles: vec![0, 0],
+            gq: Some(0),
+            depth: Some(4),
+            likelihoods: Some(vec![0, 0, 0]),
+            posteriors: None,
+        }],
+    };
+    let options = Options {
+        indel_prior_dirichlet: 1.25e-4,
+        ignore_input_samples_for_missing_resources: true,
+        ..Options::default()
+    };
+    let called = &gatk_tools::calculate_genotype_posteriors::calculate_posterior_probs(
+        &record,
+        &[],
+        0,
+        &options,
+    )
+    .genotypes[0];
+    let no_call = gatk_tools::calculate_genotype_posteriors::NO_CALL;
+    assert_eq!(called.alleles, vec![no_call, no_call]);
+    assert_eq!(called.posteriors, Some(vec![0, 0, 0]));
 }

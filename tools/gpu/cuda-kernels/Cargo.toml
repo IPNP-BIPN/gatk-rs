@@ -1,0 +1,18 @@
+# Builds crates/gatk-gpu-kernels for NVIDIA devices with Rust-CUDA and writes
+# crates/gatk-engine/src/gpu/kernels.ptx. Not a member of the gatk-rs workspace: it needs
+# Rust-CUDA's nightly, LLVM 7 and libNVVM, which tools/gpu/build_ptx.sh supplies in a container.
+[package]
+name = "gatk-cuda-kernels-build"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+# This directory is its own workspace, so cargo does not look for one above. `kernels` is the
+# crate the build script hands to Rust-CUDA; it is built for the device only.
+[workspace]
+members = ["kernels"]
+
+[build-dependencies]
+# No release of Rust-CUDA exists; the revision is the pin. `rustc_codegen_nvvm` builds the backend.
+cuda_builder = { git = "https://github.com/Rust-GPU/rust-cuda", rev = "3a82c35a7196731fb60eebdac2a40d2b1bf0ba95", default-features = false, features = ["rustc_codegen_nvvm"] }

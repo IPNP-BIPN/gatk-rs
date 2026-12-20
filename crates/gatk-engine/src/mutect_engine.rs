@@ -61,9 +61,11 @@ pub fn default_log_prior_of_variant_versus_artifact() -> f64 {
     log10_to_log(-1.0)
 }
 
-/// `MathUtils.LOG_ONE_THIRD`, the three alternate bases a SNV could have been.
+/// `MathUtils.LOG_ONE_THIRD`, the three alternate bases a SNV could have been. The Java negates
+/// the logarithm of three rather than taking the logarithm of a third, and so does this: the two
+/// agree only because the logarithm absorbs the rounding of the quotient.
 pub fn log_one_third() -> f64 {
-    (1.0f64 / 3.0).ln()
+    -jmath::math::log(3.0)
 }
 
 /// `isNormal`: the sample is named by a `##normal_sample=` line of the header.
@@ -168,8 +170,9 @@ pub fn log_likelihood_ratio_from_error(
 /// Every term is the reference's own function: `FastMath.exp` of a difference of `digamma`s
 /// (`MathUtils.digamma` is a cache of commons-math's `Gamma.digamma`), the quality tables of
 /// `QualityUtils` and `NaturalLogUtils`, `MathUtils.fastBernoulliEntropy`, and
-/// `CombinatoricsUtils.binomialCoefficientLog`. The one term that is not exact against the JVM is
-/// `qualToLogProb`, which goes through `log1mexp` and so through the host's `log1p` or `expm1`.
+/// `CombinatoricsUtils.binomialCoefficientLog`. `qualToLogProb` goes through `log1mexp`, whose
+/// `log1p` and `expm1` are FDLIBM and exact (htsjdk-rs decision 0051); its `exp` is fdlibm's, one
+/// ulp from `Math.exp` at worst (decision 0025).
 pub fn log_likelihood_ratio(n_ref: i32, alt_quals: &[u8], repeat_factor: i32) -> f64 {
     log_likelihood_ratio_with_prior(n_ref, alt_quals, repeat_factor, None)
 }
@@ -355,6 +358,35 @@ mod tests {
             (log_prior_of_somatic_variant(0) - log_prior_of_somatic_variant(1)).abs()
                 < (default_log_snv_prior() - default_log_indel_prior()).abs()
         );
+    }
+
+    /// `Mutect2Engine.logLikelihoodRatio(nRef, altQuals, 1)` from GATK 4.7.0.0 (jshell), as raw
+    /// bits, across the depths 61 to 67 where `binomialCoefficient` overflows a `long` and jmath
+    /// once refused, so the statistic was NaN (htsjdk-rs #314).
+    #[test]
+    fn the_active_statistic_is_the_references_at_depths_61_to_67() {
+        let cases: [(i32, &[u8], u64); 10] = [
+            (57, &[30, 30, 30, 30], 0x40247a6ce27f35a0),
+            (58, &[30, 30, 30, 30], 0x40244f0d39b96c92),
+            (59, &[30, 30, 30, 30], 0x4024245ca191b6a4),
+            (60, &[30, 30, 30, 30], 0x4023fa557509af74),
+            (61, &[30, 30, 30, 30], 0x4023d0f253a6d82c),
+            (62, &[30, 30, 30, 30], 0x4023a82e1d2fb582),
+            (63, &[30, 30, 30, 30], 0x40238003edbc75ae),
+            (62, &[35, 20, 30, 40], 0x4025b1f540978c6a),
+            (58, &[35, 20, 30, 40], 0x40265fabaee32dee),
+            (59, &[10, 40], 0xbff3f07ffad71318),
+        ];
+        for (n_ref, alt_quals, bits) in cases {
+            let value = log_likelihood_ratio(n_ref, alt_quals, 1);
+            assert_eq!(
+                value.to_bits(),
+                bits,
+                "depth {}: {value} against {}",
+                n_ref + alt_quals.len() as i32,
+                f64::from_bits(bits)
+            );
+        }
     }
 
     #[test]

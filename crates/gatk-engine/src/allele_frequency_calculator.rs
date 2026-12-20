@@ -141,7 +141,9 @@ pub fn log10_one_minus_pow10(a: f64) -> f64 {
 /// unchanged, so `exp(a)` reaches the output as it is, and fdlibm's answer is two ulp from the
 /// reference's where the host libm's is identical. It is the same trade [`pow10`] makes for
 /// `Math.pow`: the intrinsic cannot be transcribed (htsjdk-rs decision 0014), and the host is the
-/// closer stand-in on the points measured.
+/// closer stand-in on the points measured. On aarch64 too, which is why this is not
+/// `java_math_exp`: there that helper is fdlibm, and this suite's x86-64 golden turns red.
+/// `log1p` and `expm1` are jmath's, exact on every host (htsjdk-rs decision 0051).
 fn log1mexp_with_host_exp(a: f64) -> f64 {
     if a > 0.0 {
         return f64::NAN;
@@ -150,9 +152,9 @@ fn log1mexp_with_host_exp(a: f64) -> f64 {
         return f64::NEG_INFINITY;
     }
     if a < jmath::math::log(0.5) {
-        (-std::hint::black_box(a).exp()).ln_1p()
+        jmath::math::log1p(-std::hint::black_box(a).exp())
     } else {
-        jmath::math::log(-(a.exp_m1()))
+        jmath::math::log(-jmath::math::expm1(a))
     }
 }
 
@@ -190,7 +192,7 @@ fn is_usable(g: &Genotype) -> bool {
 /// `GenotypeUtils.makeApproximateDiploidLog10LikelihoodsFromGQ`: 0 for the hom-ref, GQ for every
 /// genotype holding the reference, twenty GQ for every other, and back from phred.
 fn approximate_diploid_likelihoods(gq: i32, allele_count: usize) -> Vec<f64> {
-    genotype_index::genotypes_in_canonical_order(2, allele_count)
+    genotype_index::canonical_genotypes(2, allele_count)
         .iter()
         .enumerate()
         .map(|(index, genotype)| {
@@ -206,12 +208,6 @@ fn approximate_diploid_likelihoods(gq: i32, allele_count: usize) -> Vec<f64> {
         .collect()
 }
 
-/// `MathUtils.normalizeLog10(array)`, the log-space normalisation.
-fn normalize_log10(array: &[f64]) -> Vec<f64> {
-    let sum = log10_sum_log10(array);
-    array.iter().map(|x| x - sum).collect()
-}
-
 /// `Dirichlet.log10MeanWeights`.
 fn log10_mean_weights(alpha: &[f64]) -> Vec<f64> {
     let sum: f64 = alpha.iter().sum();
@@ -222,16 +218,18 @@ fn is_span_del(allele: &Allele) -> bool {
     !allele.is_reference() && allele.display_string() == htsjdk_vcf::allele::SPAN_DEL_STRING
 }
 
-/// One genotype shape, with the combination counts computed once.
+/// One genotype shape, with the combination counts and the log10 of each allele's count computed
+/// once.
 struct Shape {
     genotypes: Vec<Vec<(usize, usize)>>,
     log10_combinations: Vec<f64>,
+    log10_counts: Vec<Vec<f64>>,
 }
 
 impl Shape {
     fn new(ploidy: usize, allele_count: usize) -> Shape {
         let genotypes: Vec<Vec<(usize, usize)>> =
-            genotype_index::genotypes_in_canonical_order(ploidy, allele_count)
+            genotype_index::canonical_genotypes(ploidy, allele_count)
                 .iter()
                 .map(|g| genotype_index::allele_counts_of(g))
                 .collect();
@@ -239,9 +237,19 @@ impl Shape {
             .iter()
             .map(|counts| log10_combination_count(ploidy, counts))
             .collect();
+        let log10_counts = genotypes
+            .iter()
+            .map(|counts| {
+                counts
+                    .iter()
+                    .map(|&(_, count)| jmath::math::log10(count as f64))
+                    .collect()
+            })
+            .collect();
         Shape {
             genotypes,
             log10_combinations,
+            log10_counts,
         }
     }
 }
@@ -355,19 +363,23 @@ impl AlleleFrequencyCalculator {
         shape: &Shape,
         log10_allele_frequencies: &[f64],
     ) -> Result<Vec<f64>, AfCalcError> {
-        let likelihoods: Vec<f64> = match &g.pl {
-            Some(pl) => pl.iter().map(|&p| p as f64 / -10.0).collect(),
+        let approximate;
+        let likelihood: &dyn Fn(usize) -> f64 = match &g.pl {
+            Some(pl) if pl.len() == shape.genotypes.len() => &|index| pl[index] as f64 / -10.0,
+            Some(_) => return Err(inconsistent()),
             None => {
                 // Only a hom-ref or a no-call reaches here: `is_usable` let nothing else through.
-                approximate_diploid_likelihoods(g.gq.unwrap_or(0), log10_allele_frequencies.len())
+                approximate = approximate_diploid_likelihoods(
+                    g.gq.unwrap_or(0),
+                    log10_allele_frequencies.len(),
+                );
+                if approximate.len() != shape.genotypes.len() {
+                    return Err(inconsistent());
+                }
+                &|index| approximate[index]
             }
         };
-        if likelihoods.len() != shape.genotypes.len() {
-            return Err(AfCalcError::IllegalState(
-                "Ploidy, allele count, and genotype likelihoods are inconsistent".to_string(),
-            ));
-        }
-        let unnormalized: Vec<f64> = shape
+        let mut posteriors: Vec<f64> = shape
             .genotypes
             .iter()
             .enumerate()
@@ -376,10 +388,15 @@ impl AlleleFrequencyCalculator {
                     .iter()
                     .map(|&(allele, count)| count as f64 * log10_allele_frequencies[allele])
                     .sum();
-                shape.log10_combinations[index] + likelihoods[index] + prior
+                shape.log10_combinations[index] + likelihood(index) + prior
             })
             .collect();
-        Ok(normalize_log10(&unnormalized))
+        // `MathUtils.normalizeLog10`, in place.
+        let sum = log10_sum_log10(&posteriors);
+        for posterior in &mut posteriors {
+            *posterior -= sum;
+        }
+        Ok(posteriors)
     }
 
     /// `effectiveAlleleCounts`.
@@ -395,11 +412,9 @@ impl AlleleFrequencyCalculator {
             let shape = shapes.get(g.ploidy(), allele_count);
             let posteriors = self.posteriors(g, shape, log10_allele_frequencies)?;
             for (index, counts) in shape.genotypes.iter().enumerate() {
-                for &(allele, count) in counts {
-                    log10_result[allele] = log10_sum_log10_pair(
-                        log10_result[allele],
-                        posteriors[index] + jmath::math::log10(count as f64),
-                    );
+                for (&(allele, _), log10_count) in counts.iter().zip(&shape.log10_counts[index]) {
+                    log10_result[allele] =
+                        log10_sum_log10_pair(log10_result[allele], posteriors[index] + log10_count);
                 }
             }
         }
@@ -420,7 +435,9 @@ impl AlleleFrequencyCalculator {
             .map(|a| {
                 if a.is_reference() {
                     self.ref_pseudocount
-                } else if a.len() == ref_length {
+                } else if !a.is_symbolic() && a.len() == ref_length {
+                    // `Allele.length()` is 0 for a symbolic allele, so `<NON_REF>` is never a SNP
+                    // even against a nine-base reference.
                     self.snp_pseudocount
                 } else {
                     self.indel_pseudocount
@@ -511,6 +528,12 @@ impl AlleleFrequencyCalculator {
             log10_p_ref_by_allele: log10_p_of_zero_counts_by_allele[1..].to_vec(),
         })
     }
+}
+
+fn inconsistent() -> AfCalcError {
+    AfCalcError::IllegalState(
+        "Ploidy, allele count, and genotype likelihoods are inconsistent".to_string(),
+    )
 }
 
 /// `Math.min(0, x)`, which keeps a NaN and prefers -0.0 over 0.0.

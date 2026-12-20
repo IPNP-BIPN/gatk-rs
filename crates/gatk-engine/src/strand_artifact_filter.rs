@@ -301,13 +301,13 @@ pub fn learn_parameters(e_steps: &[EStep]) -> LearnedParameters {
         .collect();
 
     let total_artifacts = double_stream_sum(
-        &potential_artifacts
+        potential_artifacts
             .iter()
             .map(|step| step.artifact_probability())
             .collect::<Vec<f64>>(),
     );
     let total_non_artifacts = double_stream_sum(
-        &e_steps
+        e_steps
             .iter()
             .map(|step| 1.0 - step.artifact_probability())
             .collect::<Vec<f64>>(),
@@ -316,7 +316,7 @@ pub fn learn_parameters(e_steps: &[EStep]) -> LearnedParameters {
         / (total_artifacts + ARTIFACT_PSEUDOCOUNT + total_non_artifacts + NON_ARTIFACT_PSEUDOCOUNT);
 
     let artifact_alt_count = double_stream_sum(
-        &potential_artifacts
+        potential_artifacts
             .iter()
             .map(|step| {
                 step.forward_artifact_responsibility * f64::from(step.forward_alt_count)
@@ -325,7 +325,7 @@ pub fn learn_parameters(e_steps: &[EStep]) -> LearnedParameters {
             .collect::<Vec<f64>>(),
     );
     let artifact_depth = double_stream_sum(
-        &potential_artifacts
+        potential_artifacts
             .iter()
             .map(|step| {
                 step.forward_artifact_responsibility * f64::from(step.forward_count)
@@ -339,7 +339,7 @@ pub fn learn_parameters(e_steps: &[EStep]) -> LearnedParameters {
     let objective = |alpha: f64| {
         let beta = (1.0 / artifact_beta_mean - 1.0) * alpha;
         double_stream_sum(
-            &potential_artifacts
+            potential_artifacts
                 .iter()
                 .map(|step| {
                     step.forward_artifact_responsibility
@@ -675,5 +675,31 @@ mod tests {
             learned.strand_artifact_prior < learn_parameters(&[]).strand_artifact_prior,
             "and yet the prior moved"
         );
+    }
+
+    /// htsjdk-rs#314: jmath refused binomialCoefficient from n = 62 to 66, the range its log
+    /// takes through the exact coefficient; a strand that deep is answered now.
+    #[test]
+    fn a_strand_deeper_than_sixty_one_reads_is_answered() {
+        for depth in 62..=70 {
+            let alt = depth / 3;
+            let table = parse_strand_bias_table(&format!(
+                "{},{}|{alt},{}",
+                depth - alt,
+                depth - alt - 1,
+                alt + 1
+            ))
+            .expect("parsed");
+            let steps = calculate_artifact_probabilities(
+                &table,
+                &[0],
+                INITIAL_STRAND_ARTIFACT_PRIOR,
+                INITIAL_ALPHA_STRAND,
+                INITIAL_BETA_STRAND,
+            )
+            .unwrap_or_else(|error| panic!("a strand depth of {depth}: {error:?}"));
+            let probability = error_probabilities(&steps)[0];
+            assert!((0.0..=1.0).contains(&probability), "{depth}: {probability}");
+        }
     }
 }
