@@ -156,6 +156,9 @@ fn gc_content_changes_the_standardization() {
     let plain = denoise_read_counts::standardize(&counts, None).expect("a median");
     let corrected = denoise_read_counts::standardize(&counts, Some(&gc)).expect("a median");
     assert_eq!(corrected.len(), counts.len());
-    assert!(corrected.iter().all(|value| value.is_finite()), "{corrected:?}");
+    assert!(
+        corrected.iter().all(|value| value.is_finite()),
+        "{corrected:?}"
+    );
     assert_ne!(plain, corrected);
 }

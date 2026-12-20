@@ -23067,13 +23067,14 @@ pub fn convert_counts_to_depth_file(parser: &Parser) -> Outcome {
             // `new BlockCompressedOutputStream(path, compressionLevel)`: the tool's level and
             // GATK's deflater; the index takes the static level, which a real run sets from
             // GATKConfig.
-            let (index_level, _) = output_compression(parser);
-            let (data, index) = convert::write_block_compressed(
+            let (index_level, deflater) = output_compression(parser);
+            let (data, index) = convert::write_block_compressed_with(
                 &sample,
                 &records,
                 &counts.header.sequences,
                 number_or(parser, "compression-level", 4) as u32,
                 index_level,
+                deflater,
             )
             .map_err(|error| match error {
                 convert::BlockError::Tabix(error) => {
@@ -23148,6 +23149,10 @@ pub fn print_sv_evidence(parser: &Parser) -> Outcome {
     let reference = reference_dictionary(parser)?;
 
     let mut files = Vec::new();
+    // The pair, split-read and B-allele-fraction inputs, kept apart from the depth ones.
+    let mut evidence_files: Vec<(&str, Vec<gatk_tools::sv_evidence_text::Evidence>)> = Vec::new();
+    // A `.bci` input is refused after `onTraversalStart`'s type check, which needs only its name.
+    let mut binary_input: Option<&str> = None;
     for input in &inputs {
         let bytes = std::fs::read(input).map_err(|_| {
             Thrown::user(
@@ -23157,19 +23162,53 @@ pub fn print_sv_evidence(parser: &Parser) -> Outcome {
                 .message(),
             )
         })?;
-        match codecs::find(input) {
+        let (feature_type, bytes) = match codecs::find(input) {
             Some(codecs::Codec {
-                feature_type: "DepthEvidence",
-                encoding:
-                    Encoding::Text {
-                        block_compressed: false,
-                    },
-            }) => {}
-            _ => {
+                feature_type,
+                encoding: Encoding::Text { block_compressed },
+            }) => {
+                let bytes = if block_compressed {
+                    gatk_engine::bgzf::decompress_all(&bytes)
+                        .map_err(|error| limitation(format!("{input}: {error}")))?
+                } else {
+                    bytes
+                };
+                (feature_type, bytes)
+            }
+            Some(codecs::Codec {
+                encoding: Encoding::Bci,
+                ..
+            }) => {
+                binary_input.get_or_insert(input);
+                continue;
+            }
+            None => {
                 return Err(limitation(format!(
-                    "PrintSVEvidence reads {input}, and only plain-text depth evidence is ported"
+                    "PrintSVEvidence reads {input}, which no SV evidence codec claims"
                 )))
             }
+        };
+        if feature_type != "DepthEvidence" {
+            use gatk_tools::sv_evidence_text as text;
+            let Some(kind) = text::Kind::of_feature_type(feature_type) else {
+                return Err(limitation(format!(
+                    "PrintSVEvidence reads {input}, whose {feature_type} is not ported"
+                )));
+            };
+            let mut records = Vec::new();
+            for line in String::from_utf8_lossy(&bytes).lines() {
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                records.push(text::decode(kind, line).map_err(|problem| {
+                    limitation(format!(
+                        "{input} is a malformed {feature_type} file ({problem}), which Tribble \
+                         refuses"
+                    ))
+                })?);
+            }
+            evidence_files.push((feature_type, records));
+            continue;
         }
         let (samples, records) =
             depth::read(&String::from_utf8_lossy(&bytes)).map_err(|problem| {
@@ -23210,6 +23249,32 @@ pub fn print_sv_evidence(parser: &Parser) -> Outcome {
             source: name.to_string(),
         })
     };
+    // A `.bci` input carries the walk's dictionary in its own header, which the port does not
+    // read: the type check, which needs only names, is answered first, then the refusal.
+    if let Some(input) = binary_input {
+        print::check_types(&output, &inputs).map_err(|error| {
+            user(
+                "org.broadinstitute.hellbender.exceptions.UserException",
+                error.message(),
+            )
+        })?;
+        return Err(limitation(format!(
+            "PrintSVEvidence reads {input}, and only text evidence (plain or block-compressed) is \
+             ported, not .bci"
+        )));
+    }
+    // `-L`: the walk visits the features that overlap an interval, each once.
+    // shortcut: an overlap filter, not MultiFeatureWalker's per-interval queries; measured on one
+    // interval, upgrade if a run with several overlapping intervals diverges.
+    let intervals = match master.as_ref().or(reference.as_ref()) {
+        Some(header) => interval_arguments(parser, header)?.map(|parameters| parameters.intervals),
+        None => None,
+    };
+    let dictionary_records = master
+        .as_ref()
+        .or(reference.as_ref())
+        .map(|header| header.sequences.clone())
+        .unwrap_or_default();
     let dictionary = walker::choose_dictionary(
         source(master, "sequence-dictionary"),
         source(reference, "reference"),
@@ -23227,15 +23292,145 @@ pub fn print_sv_evidence(parser: &Parser) -> Outcome {
             error.message(),
         )
     })?;
-    if codecs::find(&output).map(|codec| codec.encoding)
-        != Some(Encoding::Text {
-            block_compressed: false,
+    let block_compressed = match codecs::find(&output).map(|codec| codec.encoding) {
+        Some(Encoding::Text { block_compressed }) => block_compressed,
+        _ => {
+            return Err(limitation(
+                "PrintSVEvidence writes a .bci file, which is not ported".to_string(),
+            ))
+        }
+    };
+    let overlaps = |contig: &str, start: i32, end: i32| {
+        intervals.as_ref().is_none_or(|intervals| {
+            intervals.iter().any(|interval| {
+                interval.contig == contig && interval.start <= end && start <= interval.end
+            })
         })
-    {
-        return Err(limitation(
-            "PrintSVEvidence writes a block-compressed or .bci file, which is not ported"
-                .to_string(),
-        ));
+    };
+    // `FeatureOutputStream`: plain text, or BGZF at `--compression-level` with a tabix index.
+    let emit = |header: &str,
+                records: &[(&str, i32, i32, String)],
+                format: htsjdk_tribble::tabix::TabixFormat|
+     -> Result<(), Thrown> {
+        if !block_compressed {
+            let mut text = header.to_string();
+            for (_, _, _, line) in records {
+                text.push_str(line);
+            }
+            return write_file(&output, text.as_bytes());
+        }
+        let (index_level, deflater) = output_compression(parser);
+        let located: Vec<(&str, i32, i32, &str)> = records
+            .iter()
+            .map(|(contig, start, end, line)| (*contig, *start, *end, line.as_str()))
+            .collect();
+        let (data, index) = gatk_tools::convert_counts_to_depth_file::write_tabixed(
+            header,
+            &located,
+            format,
+            &dictionary_records,
+            number_or(parser, "compression-level", 4) as u32,
+            index_level,
+            deflater,
+        )
+        .map_err(|error| match error {
+            gatk_tools::convert_counts_to_depth_file::BlockError::Tabix(error) => {
+                Thrown::non_user(error.java_class(), error.message())
+            }
+            gatk_tools::convert_counts_to_depth_file::BlockError::Deflate(error) => {
+                Thrown::non_user(PORT_LIMITATION, error.to_string())
+            }
+        })?;
+        write_file(&output, &data)?;
+        write_file(&format!("{output}.tbi"), &index)
+    };
+
+    if !evidence_files.is_empty() {
+        use gatk_tools::sv_evidence_text as text;
+        // PE, SR and BAF: `ZERO_BASED, 1, 2, 2, '#', 0`, and no header.
+        const POINT_TABIX: htsjdk_tribble::tabix::TabixFormat =
+            htsjdk_tribble::tabix::TabixFormat::new(
+                htsjdk_tribble::tabix::ZERO_BASED,
+                1,
+                2,
+                2,
+                b'#',
+                0,
+            );
+        let located: Vec<Vec<walker::Located>> = evidence_files
+            .iter()
+            .map(|(_, records)| {
+                records
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, record)| {
+                        let (contig, position) = record.locus();
+                        overlaps(contig, position, position)
+                    })
+                    .map(|(index, record)| {
+                        let (contig, position) = record.locus();
+                        walker::Located {
+                            contig: contig.to_string(),
+                            start: position,
+                            end: position,
+                            text: index.to_string(),
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let walked = walker::merge_with_sources(&located, &dictionary).map_err(|error| {
+            user(
+                "org.broadinstitute.hellbender.exceptions.UserException",
+                error.message(),
+            )
+        })?;
+        // No `--sample-names` and no sample in any header: every record is kept.
+        let ordered: Vec<text::Evidence> = walked
+            .iter()
+            .map(|(input, feature)| {
+                let index: usize = feature.text.parse().expect("a record index");
+                evidence_files[*input].1[index].clone()
+            })
+            .filter(|record| requested.is_empty() || requested.iter().any(|s| s == record.sample()))
+            .collect();
+        let lines = |records: &[text::Evidence]| -> Vec<(String, i32, String)> {
+            records
+                .iter()
+                .map(|record| {
+                    let (contig, position) = record.locus();
+                    (
+                        contig.to_string(),
+                        position,
+                        format!("{}\n", record.encode()),
+                    )
+                })
+                .collect()
+        };
+        let (written, refusal) = match text::sort_merge(ordered) {
+            Ok(written) => (written, None),
+            Err((written, message)) => (written, Some(message)),
+        };
+        let owned = lines(&written);
+        let records: Vec<(&str, i32, i32, String)> = owned
+            .iter()
+            .map(|(contig, position, line)| (contig.as_str(), *position, *position, line.clone()))
+            .collect();
+        if let Some(message) = refusal {
+            // shortcut: what the reference's unclosed sink leaves on disk is unmeasured; the
+            // port leaves an empty file.
+            write_file(&output, b"")?;
+            return Err(user(
+                "org.broadinstitute.hellbender.exceptions.UserException",
+                message,
+            ));
+        }
+        emit("", &records, POINT_TABIX)?;
+        return Ok(None);
+    }
+    for file in &mut files {
+        file.records
+            .retain(|record| overlaps(&record.contig, record.start, record.end));
     }
     let samples = print::sample_names(&requested, &files);
 
@@ -23255,7 +23450,29 @@ pub fn print_sv_evidence(parser: &Parser) -> Outcome {
                 .collect()
         })
         .collect();
-    let header_only = || write_file(&output, print::write(&samples, &[]).as_bytes());
+    let depth_out = |samples: &[String], written: &[print::DepthEvidence]| -> Result<(), Thrown> {
+        let text = print::write(samples, written);
+        let mut lines = text.split_inclusive('\n');
+        let header = lines.next().unwrap_or_default();
+        let records: Vec<(&str, i32, i32, String)> = written
+            .iter()
+            .zip(lines)
+            .map(|(record, line)| {
+                (
+                    record.contig.as_str(),
+                    record.start,
+                    record.end,
+                    line.to_string(),
+                )
+            })
+            .collect();
+        emit(
+            header,
+            &records,
+            gatk_tools::convert_counts_to_depth_file::DEPTH_TABIX,
+        )
+    };
+    let header_only = || depth_out(&samples, &[]);
     let walked = match walker::merge_with_sources(&located, &dictionary) {
         Ok(walked) => walked,
         Err(error) => {
@@ -23286,7 +23503,7 @@ pub fn print_sv_evidence(parser: &Parser) -> Outcome {
         .collect();
     match print::run(&files, &merged, &requested) {
         Ok((samples, written)) => {
-            write_file(&output, print::write(&samples, &written).as_bytes())?;
+            depth_out(&samples, &written)?;
             Ok(None)
         }
         Err(error) => {
