@@ -19458,8 +19458,22 @@ fn variant_eval_report_run(
     let max_distance = i64::from(number_or(parser, "max-distance", i32::MAX));
     let mut source = ReferenceBases(&mut reference);
     let mut grouping = gatk_tools::multi_variant::GroupedOnStart::new(distance, max_distance);
+    // `MultiVariantWalker.traverse` opens with `makeReadFilter()`, and `VariantEval` overrides
+    // `getPluginDescriptors()` to an empty list, so with reads the read-filter descriptor is null.
+    let reads_refusal = || -> Result<(), Thrown> {
+        if arguments(parser, "input").is_empty() {
+            return Ok(());
+        }
+        Err(Thrown::non_user(
+            "java.lang.NullPointerException",
+            "Cannot invoke \"org.broadinstitute.hellbender.cmdline.GATKPlugin.\
+             GATKReadFilterPluginDescriptor.getMergedCountingReadFilter(htsjdk.samtools.\
+             SAMFileHeader)\" because \"readFilterPlugin\" is null",
+        ))
+    };
     // Streamed, with no interval to stay inside: anything that stops it asks for the whole run.
     if let Some(readers) = readers.take() {
+        reads_refusal()?;
         for item in opened.stream(readers) {
             let (input, record) = item.map_err(|_| streamed_run_restart())?;
             let variant = ve::Driving {
@@ -19482,6 +19496,8 @@ fn variant_eval_report_run(
 
     // The records of every driving input inside the traversal, merged by position.
     let (order, failure) = opened.merged(intervals.as_deref())?;
+    // Below `merged`, whose `-L` index refusal is `onStartup`'s and so comes first.
+    reads_refusal()?;
     let ignore_outside = flag(parser, "ignore-variants-starting-outside-interval");
     for (input, record) in order {
         if ignore_outside
