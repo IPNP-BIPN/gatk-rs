@@ -56,7 +56,7 @@
 //!   value rather than leaving it to the library's `sum()`;
 //! - `x as f64` converts an integer to `double`, exactly here, as Java's promotion does.
 
-use crate::genotype_index::{allele_counts_of, genotypes_in_canonical_order};
+use crate::genotype_index::{allele_counts_of, canonical_genotypes};
 use crate::math_utils::pow10;
 use crate::pair_hmm::approximate_log10_sum_log10;
 
@@ -91,7 +91,7 @@ pub fn compute_log10_genotype_likelihoods(
     } else {
         None
     };
-    let genotypes = genotypes_in_canonical_order(ploidy, allele_count);
+    let genotypes = canonical_genotypes(ploidy, allele_count);
     let mut result = vec![0.0; genotypes.len()];
     for (index, genotype) in genotypes.iter().enumerate() {
         // The Java's `gac.distinctAlleleCount()`, `alleleIndexAt(rank)` and `alleleCountAt(rank)`
