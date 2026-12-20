@@ -28,7 +28,7 @@ import compare as comparator  # noqa: E402
 import run_suite  # noqa: E402
 
 LIMITS = REPO / "tools" / "reports" / "limits.json"
-WITNESS_TRIES = 4
+WITNESS_TRIES = 8
 
 
 def host():
@@ -160,14 +160,20 @@ def main(argv):
                       if set(s.get("tools", [])) & set(limit["tools"])
                       and rules & {r["rule"] for r in s.get("compare", {}).get("rules", [])}]
             verdicts = []
-            for suite in suites:
-                first, second = run_twice(manifest, suite, workdir)
-                bare = dict(suite["compare"], rules=[r for r in suite["compare"].get("rules", []) if r["rule"] not in rules])
-                for dump in first:
-                    unstable = not comparator.compare_case(str(second[dump]), str(first[dump]), bare)[0]
-                    masked_equal = comparator.compare_case(str(second[dump]), str(first[dump]), suite["compare"])[0]
-                    verdicts.append({"suite": suite["id"], "dump": dump,
-                                     "differs_without_rules": unstable, "equal_with_rules": masked_equal})
+            # Identity hashes are drawn per JVM, and two runs can draw the same ones (hc-debug-outputs
+            # did on run 50667221613): a suite gets WITNESS_TRIES pairs to show the instability.
+            for _ in range(WITNESS_TRIES):
+                verdicts = []
+                for suite in suites:
+                    first, second = run_twice(manifest, suite, workdir)
+                    bare = dict(suite["compare"], rules=[r for r in suite["compare"].get("rules", []) if r["rule"] not in rules])
+                    for dump in first:
+                        unstable = not comparator.compare_case(str(second[dump]), str(first[dump]), bare)[0]
+                        masked_equal = comparator.compare_case(str(second[dump]), str(first[dump]), suite["compare"])[0]
+                        verdicts.append({"suite": suite["id"], "dump": dump,
+                                         "differs_without_rules": unstable, "equal_with_rules": masked_equal})
+                if any(v["differs_without_rules"] for v in verdicts) or not all(v["equal_with_rules"] for v in verdicts):
+                    break
             # Some case must show the instability; every case must agree once the rules mask it.
             proven = any(v["differs_without_rules"] for v in verdicts) and all(v["equal_with_rules"] for v in verdicts)
             failed += not proven
