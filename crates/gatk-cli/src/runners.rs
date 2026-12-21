@@ -8357,11 +8357,13 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
 
     let widths: Vec<usize> = partitions.iter().map(|(_, ids)| ids.len()).collect();
     let width = widths.iter().sum();
-    // The column each read group counts into under each partition.
-    let columns_of = |read: &htsjdk_bam::record::BamRecord| -> Vec<usize> {
-        let Some(group) = gatk_engine::read_group::resolve(read, &header) else {
-            return Vec::new();
-        };
+    // The columns each read group counts into, one per partition. A group without a sample is left
+    // out: the locus iterator refuses its reads.
+    let mut group_columns: std::collections::HashMap<&str, Vec<usize>> = Default::default();
+    for group in &header.read_groups {
+        if group.attributes.get("SM").is_none() {
+            continue;
+        }
         let mut offset = 0;
         let mut columns = Vec::new();
         for (partition, ids) in &partitions {
@@ -8374,7 +8376,11 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
             }
             offset += ids.len();
         }
-        columns
+        group_columns.entry(&group.id).or_insert(columns);
+    }
+    let columns_of = |read: &htsjdk_bam::record::BamRecord| -> Option<&[usize]> {
+        let group = gatk_engine::read_group::resolve(read, &header)?;
+        group_columns.get(group.id.as_str()).map(Vec::as_slice)
     };
     // `includeDeletions()` is the argument unless `--ignore-deletion-sites` turns it off, and it
     // decides whether a deletion is in the pileup at all. The writer's `D` column reads the
@@ -8430,21 +8436,12 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
     // `--include-ref-n-sites`. The reference is required, so it is there.
     // shortcut: an interval the reference cannot answer for (validation off, contig absent) counts
     // every locus, as the port did before; upgrade if a row measures GATK there.
-    let reference_bases: Vec<Option<Vec<u8>>> = match argument(parser, "reference") {
-        Some(path) if !flag(parser, "include-ref-n-sites") => {
-            let mut reference =
-                gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&path))
-                    .map_err(|error| Thrown::user(format!("{error:?}")))?;
-            intervals
-                .iter()
-                .map(|interval| {
-                    reference
-                        .query(&interval.contig, interval.start, interval.end)
-                        .ok()
-                })
-                .collect()
-        }
-        _ => vec![None; intervals.len()],
+    let mut reference = match argument(parser, "reference") {
+        Some(path) if !flag(parser, "include-ref-n-sites") => Some(
+            gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&path))
+                .map_err(|error| Thrown::user(format!("{error:?}")))?,
+        ),
+        _ => None,
     };
     let endpoints = coverage::bin_endpoints(start, stop, bins);
     let thresholds: Vec<i32> = match arguments(parser, "summary-coverage-threshold") {
@@ -8526,6 +8523,62 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
             .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
         Some(writer)
     };
+    // `apply` and the interval hooks around it, for the locus at `position` of an interval. The
+    // reference bases under it are read a shard at a time.
+    let mut row = String::new();
+    let mut shard: (usize, i32, Option<Vec<u8>>) = (usize::MAX, 0, None);
+    let mut apply = |at: usize, locus: &coverage::Locus| -> Result<(), Thrown> {
+        let interval = &intervals[at];
+        let start = locus.position - (locus.position - interval.start) % DEPTH_SHARD;
+        if (shard.0, shard.1) != (at, start) {
+            let end = start.saturating_add(DEPTH_SHARD - 1).min(interval.end);
+            shard = (
+                at,
+                start,
+                reference.as_mut().and_then(|reference| {
+                    // The whole interval is answered for, or none of it.
+                    let last = (interval.end, interval.end);
+                    reference.query(&interval.contig, last.0, last.1).ok()?;
+                    reference.query(&interval.contig, start, end).ok()
+                }),
+            );
+        }
+        let counted = shard.2.as_ref().is_none_or(|bases| {
+            coverage::is_regular_base(bases[(locus.position - start) as usize])
+        });
+        gene_tracker.push(locus, counted);
+        interval_tracker.push(locus, counted);
+        if !counted {
+            return Ok(());
+        }
+        if cumulative {
+            whole.update(&locus.depths, &endpoints);
+            if !omissions.locus_table {
+                for (counts, (_, _, columns)) in locus_counts.iter_mut().zip(&ranges) {
+                    coverage::update_locus_counts(
+                        counts,
+                        &locus.depths[columns.clone()],
+                        &endpoints,
+                    );
+                }
+            }
+        }
+        if let Some(writer) = per_base.as_mut() {
+            row.clear();
+            coverage::write_per_locus_row(
+                &mut row,
+                locus,
+                &widths,
+                print_base_counts,
+                include_deletions,
+                separator,
+            );
+            row.push('\n');
+            std::io::Write::write_all(writer, row.as_bytes())
+                .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
+        }
+        Ok(())
+    };
     let contig_index = |name: &str| {
         header
             .sequences
@@ -8533,12 +8586,102 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
             .position(|sequence| sequence.name == name)
             .unwrap_or(usize::MAX)
     };
-    for (interval, bases) in intervals.iter().zip(&reference_bases) {
-        let here = contig_index(&interval.contig);
+    let interval_contigs: Vec<usize> = intervals
+        .iter()
+        .map(|interval| contig_index(&interval.contig))
+        .collect();
+
+    // The depths a read at a time, in one pass over the reads of every interval. `next` is the
+    // interval and position of the first locus not reported; a read of a later locus settles it.
+    let mut next = (0, intervals.first().map_or(0, |interval| interval.start));
+    let mut window = coverage::Window::new(
+        width,
+        print_base_counts,
+        minimum as u8..=maximum as u8,
+        options.include_deletions,
+    );
+    let mut window_contig = usize::MAX;
+    let mut locus = coverage::Locus {
+        contig: String::new(),
+        position: 0,
+        depths: vec![0; width],
+        base_counts: vec![[0; 6]; width],
+    };
+    let mut report_before = |next: &mut (usize, i32),
+                             window: &coverage::Window,
+                             window_contig: usize,
+                             before: (usize, i32)|
+     -> Result<(), Thrown> {
+        while let Some(interval) = intervals.get(next.0) {
+            let contig = interval_contigs[next.0];
+            if locus.contig != interval.contig {
+                locus.contig.clone_from(&interval.contig);
+            }
+            while next.1 <= interval.end {
+                if (contig, next.1) >= before {
+                    return Ok(());
+                }
+                if contig == window_contig {
+                    window.read(next.1, &mut locus);
+                } else {
+                    locus.position = next.1;
+                    locus.depths.fill(0);
+                    locus.base_counts.fill([0; 6]);
+                }
+                apply(next.0, &locus)?;
+                next.1 += 1;
+            }
+            next.0 += 1;
+            next.1 = intervals.get(next.0).map_or(0, |interval| interval.start);
+        }
+        Ok(())
+    };
+    let mut last = (0, 0);
+    let mut irregular = intervals.is_empty();
+    if !irregular {
+        let reads =
+            gatk_tools::read_walker::traverse_iter(&source, &intervals, false, |read| filter(read))
+                .map_err(reads_traversal_error)?;
+        for read in reads {
+            // The reads a pileup is needed for, or refuses: the walk below takes over from the
+            // first locus not reported.
+            let taken = read.ok().and_then(|read| {
+                let at = (
+                    usize::try_from(read.reference_index).ok()?,
+                    read.alignment_start,
+                );
+                let columns = columns_of(&read)?;
+                (at >= last && coverage::Window::takes(&read)).then_some((read, at, columns))
+            });
+            let Some((read, at, columns)) = taken else {
+                irregular = true;
+                break;
+            };
+            last = at;
+            report_before(&mut next, &window, window_contig, at)?;
+            if window_contig != at.0 {
+                window.clear();
+                window_contig = at.0;
+            }
+            window.forget_before(at.1);
+            window.add(&read, columns);
+        }
+        if !irregular {
+            report_before(&mut next, &window, window_contig, (usize::MAX, i32::MAX))?;
+        }
+    }
+    drop(report_before);
+
+    for (index, interval) in intervals.iter().enumerate().skip(next.0) {
+        let here = interval_contigs[index];
         // A shard of the interval at a time, with only the reads that overlap it: a read across
         // two shards is in both, and each shard reports only its own loci, so every pileup is
         // whole and the run never holds more than a shard's reads.
-        let mut shard_start = interval.start;
+        let mut shard_start = if index == next.0 {
+            next.1
+        } else {
+            interval.start
+        };
         while shard_start <= interval.end {
             let shard_end = shard_start
                 .saturating_add(DEPTH_SHARD - 1)
@@ -8580,7 +8723,7 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
                             .elements
                             .iter()
                             .map(|element| coverage::Element {
-                                columns: columns_of(element.read),
+                                columns: columns_of(element.read).unwrap_or_default(),
                                 base: element.base(),
                                 quality: i32::from(element.qual()),
                                 deletion: element.is_deletion(),
@@ -8596,39 +8739,7 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
                 } else {
                     coverage::count_pileup(&interval.contig, position, width, [], 0, 0)
                 };
-                let counted = bases.as_ref().is_none_or(|bases| {
-                    coverage::is_regular_base(bases[(position - interval.start) as usize])
-                });
-                gene_tracker.push(&locus, counted);
-                interval_tracker.push(&locus, counted);
-                if !counted {
-                    continue;
-                }
-                if cumulative {
-                    whole.update(&locus.depths, &endpoints);
-                    if !omissions.locus_table {
-                        for (counts, (_, _, columns)) in locus_counts.iter_mut().zip(&ranges) {
-                            coverage::update_locus_counts(
-                                counts,
-                                &locus.depths[columns.clone()],
-                                &endpoints,
-                            );
-                        }
-                    }
-                }
-                if let Some(writer) = per_base.as_mut() {
-                    let mut row = coverage::per_locus_row_for(
-                        &locus,
-                        &widths,
-                        print_base_counts,
-                        include_deletions,
-                        separator,
-                    );
-                    row.push('\n');
-                    std::io::Write::write_all(writer, row.as_bytes()).map_err(|error| {
-                        Thrown::non_user(PORT_FAILURE, format!("{output}: {error}"))
-                    })?;
-                }
+                apply(index, &locus)?;
             }
             shard_start = shard_end + 1;
         }
