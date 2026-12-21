@@ -5,6 +5,8 @@
 //! (the `Eager` branch of `read_vcf_with`) as an iterator: the same counter, the same `#` lines
 //! skipped without a count, and the same lazy genotype context over the line's own text.
 
+use gatk_engine::interval::SimpleInterval;
+use gatk_engine::variant_source::intervals_for_traversal;
 use htsjdk_vcf::genotype_parse::{parse_genotypes, GenotypeContext};
 use htsjdk_vcf::genotypes_context::GenotypesContext;
 use htsjdk_vcf::header_parse::VcfVersion;
@@ -12,6 +14,7 @@ use htsjdk_vcf::reader::VcfFile;
 use htsjdk_vcf::record_parse::{decode_line_with, InfoTypes, RecordError};
 use htsjdk_vcf::variant::VariantContext;
 use htsjdk_vcf::VcfHeader;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 /// Where the header ends: just past the `#CHROM` line, or `None` when there is none.
@@ -113,6 +116,9 @@ pub struct Records<'a> {
     samples_were_already_sorted: bool,
     /// A record line this answers `true` for is counted and passed over without being decoded.
     skip: Option<Skip<'a>>,
+    /// The genotype columns are passed over: the records are sites.
+    sites: bool,
+    traversal: Option<Traversal>,
 }
 
 impl<'a> Records<'a> {
@@ -132,7 +138,27 @@ impl<'a> Records<'a> {
                     != std::cmp::Ordering::Greater
             }),
             skip: None,
+            sites: false,
+            traversal: None,
         }
+    }
+
+    /// The records a traversal of `intervals` hands over, which for a sorted file and a list that
+    /// is sorted without overlaps are those overlapping one, once each and in the file's order.
+    /// `None` for another list; a file that goes back is [`Failure::Read`] where it does. The lines
+    /// after the last interval are not read.
+    pub fn within(mut self, intervals: Option<&[SimpleInterval]>) -> Option<Self> {
+        if let Some(intervals) = intervals_for_traversal(intervals) {
+            self.traversal = Some(Traversal::new(intervals)?);
+        }
+        Some(self)
+    }
+
+    /// The same records without their genotypes, which are not even parsed: a malformed one is not
+    /// refused.
+    pub fn sites(mut self) -> Self {
+        self.sites = true;
+        self
     }
 
     /// The same records, less those whose line `skip` answers `true` for, which are counted as
@@ -159,17 +185,30 @@ impl Records<'_> {
         take: &mut dyn FnMut(&str) -> Option<T>,
     ) -> Option<Result<Taken<T>, Failure>> {
         loop {
-            match &mut self.body {
-                Body::Text(lines) => {
-                    let next = lines.next()?;
-                    self.line.clear();
-                    self.line.push_str(next);
+            match self.read_line() {
+                Ok(true) => {}
+                Ok(false) => return None,
+                Err(error) => return Some(Err(error)),
+            }
+            let mut unsure = false;
+            if let Some(traversal) = &mut self.traversal {
+                if self.line.starts_with('#') {
+                    continue;
                 }
-                Body::Stream(reader) => match reader.next_line(&mut self.line) {
-                    Ok(true) => {}
-                    Ok(false) => return None,
-                    Err(error) => return Some(Err(Failure::Read(error))),
-                },
+                match traversal.place(&self.line) {
+                    Some(Place::Inside) => {}
+                    Some(Place::Unsure) => unsure = true,
+                    Some(Place::Outside) => {
+                        self.line_number += 1;
+                        continue;
+                    }
+                    Some(Place::Past) => return None,
+                    None => {
+                        return Some(Err(Failure::Read(std::io::Error::other(
+                            "the records are not in the traversal's order",
+                        ))))
+                    }
+                }
             }
             if !self.line.starts_with('#')
                 && self.skip.as_mut().is_some_and(|skip| skip(&self.line))
@@ -177,49 +216,282 @@ impl Records<'_> {
                 self.line_number += 1;
                 continue;
             }
-            if !self.line.starts_with('#') {
+            if !self.line.starts_with('#') && !unsure {
                 if let Some(taken) = take(&self.line) {
                     self.line_number += 1;
                     return Some(Ok(Taken::Line(taken)));
                 }
             }
-            let line = self.line.as_str();
-            let decoded = match decode_line_with(
-                line,
-                self.header,
-                &self.info_types,
-                self.line_number,
-                self.version,
-            ) {
-                Ok(Some(decoded)) => decoded,
-                // A `#` line: no record and no increment of the counter.
-                Ok(None) => continue,
-                Err(error) => return Some(Err(Failure::Record(error))),
-            };
-            self.line_number += 1;
-            let mut variant = decoded.variant;
-            if let Some(block) = decoded.genotype_block {
-                let context = GenotypeContext {
-                    line,
-                    header: self.header,
-                    version: self.version,
-                    contig: &variant.contig,
-                    pos: variant.start,
-                    line_number: self.line_number,
-                };
-                match parse_genotypes(&block, &variant.alleles, &context) {
-                    Ok(genotypes) => {
-                        variant.genotypes =
-                            GenotypesContext::lazy(genotypes, block, self.samples.clone());
-                        if !self.samples_were_already_sorted {
-                            variant.genotypes.decode();
-                        }
+            if let Some(decoded) = self.decode().transpose() {
+                if let (true, Ok(record)) = (unsure, &decoded) {
+                    if !(self.traversal.as_ref()).is_some_and(|spans| spans.overlaps(record.stop)) {
+                        continue;
                     }
-                    Err(error) => return Some(Err(Failure::Record(error))),
+                    if let Some(taken) = take(&self.line) {
+                        return Some(Ok(Taken::Line(taken)));
+                    }
                 }
+                return Some(decoded.map(Taken::Record));
             }
-            return Some(Ok(Taken::Record(variant)));
         }
+    }
+
+    /// The next line into `self.line`; `false` at the end.
+    fn read_line(&mut self) -> Result<bool, Failure> {
+        match &mut self.body {
+            Body::Text(lines) => {
+                let Some(next) = lines.next() else {
+                    return Ok(false);
+                };
+                self.line.clear();
+                self.line.push_str(next);
+                Ok(true)
+            }
+            Body::Stream(reader) => reader.next_line(&mut self.line).map_err(Failure::Read),
+        }
+    }
+
+    /// The record of `self.line`: `None` for a `#` line, which is not counted.
+    fn decode(&mut self) -> Result<Option<VariantContext>, Failure> {
+        let line = self.line.as_str();
+        let decoded = decode_line_with(
+            line,
+            self.header,
+            &self.info_types,
+            self.line_number,
+            self.version,
+        )
+        .map_err(Failure::Record)?;
+        let Some(decoded) = decoded else {
+            return Ok(None);
+        };
+        self.line_number += 1;
+        let mut variant = decoded.variant;
+        if let Some(block) = decoded.genotype_block.filter(|_| !self.sites) {
+            let context = GenotypeContext {
+                line,
+                header: self.header,
+                version: self.version,
+                contig: &variant.contig,
+                pos: variant.start,
+                line_number: self.line_number,
+            };
+            let genotypes =
+                parse_genotypes(&block, &variant.alleles, &context).map_err(Failure::Record)?;
+            variant.genotypes = GenotypesContext::lazy(genotypes, block, self.samples.clone());
+            if !self.samples_were_already_sorted {
+                variant.genotypes.decode();
+            }
+        }
+        Ok(Some(variant))
+    }
+}
+
+/// A record line's contig, start and, when no `END` can move it, stop.
+fn line_span(line: &str) -> Option<(&str, i64, Option<i64>)> {
+    let mut fields = line.split('\t');
+    let contig = fields.next()?;
+    let start: i64 = fields.next()?.parse().ok()?;
+    let reference = fields.nth(1)?;
+    let info = fields.nth(3)?;
+    let has_end = info.split(';').any(|field| field.starts_with("END"));
+    let stop = (!has_end).then(|| start + reference.len() as i64 - 1);
+    Some((contig, start, stop))
+}
+
+/// Where [`Records::within`] is in its intervals.
+struct Traversal {
+    /// The intervals' starts and ends, and the part of them each contig has until the file reaches
+    /// it.
+    spans: Vec<(i64, i64)>,
+    contigs: HashMap<String, Option<(usize, usize)>>,
+    /// How many contigs the file has not reached.
+    left: usize,
+    contig: String,
+    start: i64,
+    /// The first interval that ends at or after the last line's start, and the end of its contig's.
+    at: usize,
+    end: usize,
+}
+
+enum Place {
+    Inside,
+    Outside,
+    /// The record's `END` decides.
+    Unsure,
+    /// Neither this line nor one after it is inside.
+    Past,
+}
+
+impl Traversal {
+    fn new(intervals: &[SimpleInterval]) -> Option<Self> {
+        let mut contigs: HashMap<String, Option<(usize, usize)>> = HashMap::new();
+        for (index, interval) in intervals.iter().enumerate() {
+            match contigs.get_mut(&interval.contig) {
+                None => {
+                    contigs.insert(interval.contig.clone(), Some((index, index + 1)));
+                }
+                Some(Some((_, end)))
+                    if *end == index && intervals[index - 1].end < interval.start =>
+                {
+                    *end = index + 1;
+                }
+                Some(_) => return None,
+            }
+        }
+        Some(Traversal {
+            spans: intervals
+                .iter()
+                .map(|interval| (i64::from(interval.start), i64::from(interval.end)))
+                .collect(),
+            left: contigs.len(),
+            contigs,
+            contig: String::new(),
+            start: 0,
+            at: 0,
+            end: 0,
+        })
+    }
+
+    /// `None` when the file goes back.
+    fn place(&mut self, line: &str) -> Option<Place> {
+        let (contig, start, stop) = line_span(line)?;
+        if contig != self.contig {
+            match self.contigs.get_mut(contig) {
+                Some(part) => {
+                    // A contig the file comes back to has no part left.
+                    let (from, end) = part.take()?;
+                    if from < self.end {
+                        return None;
+                    }
+                    self.left -= 1;
+                    (self.at, self.end) = (from, end);
+                }
+                None => self.at = self.end,
+            }
+            self.contig = contig.to_string();
+            self.start = start;
+        }
+        if start < self.start {
+            return None;
+        }
+        self.start = start;
+        while self.at < self.end && self.spans[self.at].1 < start {
+            self.at += 1;
+        }
+        Some(if self.at == self.end {
+            if self.left == 0 {
+                Place::Past
+            } else {
+                Place::Outside
+            }
+        } else {
+            match stop {
+                None => Place::Unsure,
+                Some(stop) if self.overlaps(stop) => Place::Inside,
+                Some(_) => Place::Outside,
+            }
+        })
+    }
+
+    /// Whether the last line's record, which stops at `stop`, overlaps an interval.
+    fn overlaps(&self, stop: i64) -> bool {
+        self.at < self.end && self.spans[self.at].0 <= stop
+    }
+}
+
+/// A sorted VCF's sites about where a traversal is, read as the traversal moves forward: what a
+/// tool that queries a feature input at each of its own records needs of it.
+///
+/// Lines the traversal has passed are not decoded, and lines it never reaches are not read: the
+/// reference queries by the index, so it does not see them either.
+// shortcut: everything before the traversal's first record is read and passed over; seek by the
+// index when a feature input is much larger than the traversal it serves.
+pub struct Window<'a> {
+    records: Records<'a>,
+    /// Each contig's rank in the traversal's order.
+    ranks: HashMap<&'a str, usize>,
+    held: VecDeque<VariantContext>,
+    /// Whether `records.line` is a line past the last query, and where it starts and stops.
+    pending: Option<((usize, i64), Option<i64>)>,
+    ended: bool,
+    /// The last line's contig and rank, `None` for one the traversal does not name.
+    contig: (String, Option<usize>),
+    read: (usize, i64),
+    reached: (usize, i64),
+}
+
+impl<'a> Window<'a> {
+    /// `order` is the contigs in the traversal's order.
+    pub fn new(records: Records<'a>, order: impl Iterator<Item = &'a str>) -> Self {
+        Window {
+            records: records.sites(),
+            ranks: order.enumerate().map(|(rank, name)| (name, rank)).collect(),
+            held: VecDeque::new(),
+            pending: None,
+            ended: false,
+            contig: (String::new(), None),
+            read: (0, 0),
+            reached: (0, 0),
+        }
+    }
+
+    /// The window moved to `[start, stop]`, after which [`Self::sites`] holds every record that
+    /// overlaps it or starts at `start`, in the file's order. `None` when that cannot be promised:
+    /// the traversal or the file goes back, or a line does not decode.
+    pub fn reach(&mut self, contig: &str, start: i64, stop: i64) -> Option<()> {
+        let rank = *self.ranks.get(contig)?;
+        if (rank, start) < self.reached {
+            return None;
+        }
+        if rank > self.reached.0 {
+            self.held.clear();
+        }
+        self.reached = (rank, start);
+        self.held
+            .retain(|record| record.stop >= start || record.start >= start);
+        while !self.ended {
+            let (at, ends) = match self.pending.take() {
+                Some(at) => at,
+                None => {
+                    if !self.records.read_line().ok()? {
+                        self.ended = true;
+                        break;
+                    }
+                    if self.records.line.starts_with('#') {
+                        continue;
+                    }
+                    let (name, position, stop) = line_span(&self.records.line)?;
+                    if name != self.contig.0 {
+                        self.contig = (name.to_string(), self.ranks.get(name).copied());
+                    }
+                    let Some(rank) = self.contig.1 else {
+                        continue;
+                    };
+                    if (rank, position) < self.read {
+                        return None;
+                    }
+                    self.read = (rank, position);
+                    (self.read, stop)
+                }
+            };
+            if at > (rank, stop) {
+                self.pending = Some((at, ends));
+                break;
+            }
+            if at.0 < rank || (at.1 < start && ends.is_some_and(|stop| stop < start)) {
+                continue;
+            }
+            let record = self.records.decode().ok()??;
+            if record.stop >= start || record.start >= start {
+                self.held.push_back(record);
+            }
+        }
+        Some(())
+    }
+
+    pub fn sites(&self) -> impl Iterator<Item = &VariantContext> {
+        self.held.iter()
     }
 }
 
@@ -280,5 +552,136 @@ mod tests {
         assert_eq!(count, lines);
         let file = htsjdk_vcf::reader::read_vcf(&header).unwrap();
         check(Records::new(Body::Stream(reader), &file, count).collect());
+    }
+
+    /// At every query of a traversal that moves forward, the window holds what a scan of the file
+    /// finds; one that goes back, or a file that does, is refused.
+    #[test]
+    fn a_window_holds_what_a_scan_finds() {
+        let header = "##fileformat=VCFv4.2\n\
+                      ##INFO=<ID=END,Number=1,Type=Integer,Description=\"Stop\">\n\
+                      #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
+        let body = "1\t10\t.\tA\tC\t.\t.\t.\n\
+                    1\t12\t.\tACGTACGT\tA\t.\t.\t.\n\
+                    1\t13\t.\tA\t<DEL>\t.\t.\tEND=40\n\
+                    1\t19\t.\tA\tC\t.\t.\t.\n\
+                    other\t5\t.\tA\tC\t.\t.\t.\n\
+                    2\t7\t.\tAC\tA\t.\t.\t.\n\
+                    2\t7\t.\tA\tG\t.\t.\t.\n\
+                    3\t9\t.\tA\tG\t.\t.\t.\n";
+        let whole = htsjdk_vcf::reader::read_vcf(&format!("{header}{body}")).unwrap();
+        let file = htsjdk_vcf::reader::read_vcf(header).unwrap();
+        let window = |body: &'static str| {
+            Window::new(
+                Records::new(Body::Text(body.lines()), &file, 3),
+                ["1", "2", "3"].into_iter(),
+            )
+        };
+        let mut moving = window(body);
+        for (contig, start, stop) in [
+            ("1", 10, 10),
+            ("1", 11, 14),
+            ("1", 11, 11),
+            ("1", 19, 19),
+            ("1", 30, 31),
+            ("1", 41, 50),
+            ("2", 1, 7),
+            ("2", 8, 8),
+            ("3", 9, 9),
+            ("3", 10, 10),
+        ] {
+            moving.reach(contig, start, stop).expect("a forward query");
+            let overlapping = |record: &&VariantContext| {
+                record.contig == contig && record.start <= stop && start <= record.stop
+            };
+            assert_eq!(
+                moving.sites().filter(overlapping).collect::<Vec<_>>(),
+                whole.records.iter().filter(overlapping).collect::<Vec<_>>(),
+                "{contig}:{start}-{stop}"
+            );
+        }
+        assert!(moving.reach("3", 9, 9).is_none());
+        assert!(moving.reach("other", 5, 5).is_none());
+        let unsorted = "1\t10\t.\tA\tC\t.\t.\t.\n1\t9\t.\tA\tC\t.\t.\t.\n";
+        assert!(window(unsorted).reach("1", 20, 20).is_none());
+    }
+
+    /// Over a sorted file, `within` hands over what the traversal of the whole file's records does.
+    #[test]
+    fn records_within_intervals_are_the_traversals() {
+        let header = "##fileformat=VCFv4.2\n\
+                      ##INFO=<ID=END,Number=1,Type=Integer,Description=\"Stop\">\n\
+                      #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
+        let mut body = String::new();
+        for contig in ["1", "2", "3"] {
+            for start in (10..100).step_by(7) {
+                let length = 1 + start % 5;
+                let reference = "A".repeat(length);
+                body.push_str(&format!("{contig}\t{start}\t.\t{reference}\tC\t.\t.\t.\n"));
+                let end = start + start % 23;
+                body.push_str(&format!(
+                    "{contig}\t{start}\t.\tA\t<DEL>\t.\t.\tEND={end}\n"
+                ));
+            }
+        }
+        struct Span<'r>(&'r VariantContext);
+        impl gatk_engine::variant_source::Located for Span<'_> {
+            fn contig(&self) -> &str {
+                &self.0.contig
+            }
+            fn start(&self) -> i32 {
+                self.0.start as i32
+            }
+            fn stop(&self) -> i32 {
+                self.0.stop as i32
+            }
+        }
+        let whole = htsjdk_vcf::reader::read_vcf(&format!("{header}{body}")).unwrap();
+        let spans: Vec<Span> = whole.records.iter().map(Span).collect();
+        let file = htsjdk_vcf::reader::read_vcf(header).unwrap();
+        let interval = |contig: &str, start, end| SimpleInterval {
+            contig: contig.to_string(),
+            start,
+            end,
+        };
+        let records = || Records::new(Body::Text(body.lines()), &file, 3);
+        for intervals in [
+            vec![interval("1", 1, 12)],
+            vec![
+                interval("2", 18, 18),
+                interval("2", 20, 21),
+                interval("2", 60, 61),
+            ],
+            vec![
+                interval("1", 30, 40),
+                interval("3", 25, 27),
+                interval("3", 90, 500),
+            ],
+            vec![interval("absent", 1, 9), interval("3", 1, 9)],
+        ] {
+            let expected: Vec<&VariantContext> =
+                gatk_engine::variant_source::traverse(&spans, Some(&intervals))
+                    .into_iter()
+                    .map(|span| span.0)
+                    .collect();
+            let streamed: Vec<VariantContext> = records()
+                .within(Some(&intervals))
+                .expect("a sorted list")
+                .map(|record| record.unwrap())
+                .collect();
+            assert_eq!(
+                streamed.iter().collect::<Vec<_>>(),
+                expected,
+                "{intervals:?}"
+            );
+        }
+        let back = [interval("2", 1, 50), interval("1", 1, 50)];
+        assert!(records()
+            .within(Some(&back))
+            .unwrap()
+            .any(|record| record.is_err()));
+        assert!(records()
+            .within(Some(&[interval("1", 5, 9), interval("1", 9, 12)]))
+            .is_none());
     }
 }

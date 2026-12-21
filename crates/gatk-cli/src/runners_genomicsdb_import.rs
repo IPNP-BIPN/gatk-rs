@@ -1001,7 +1001,7 @@ fn raw_sample_value_the_reader_loses(line: &str, strings: &[String]) -> Option<S
 /// shortcut: a hand parse of the `.tbi` and a seek of the BGZF file under a fresh reader, since
 /// the htsjdk-rs pin has neither a tabix reader nor a BGZF seek; htsjdk-rs #327 (perf/sprint-io)
 /// has both, and the pin bump replaces this.
-fn seek_to(
+pub(crate) fn seek_to(
     path: &str,
     index: &str,
     contig: &str,
