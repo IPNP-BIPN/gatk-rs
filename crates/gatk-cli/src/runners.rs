@@ -11246,7 +11246,7 @@ pub fn split_cram(parser: &Parser) -> Outcome {
     let walk = cram
         .walk()
         .ok_or_else(missing)?
-        .map_err(|error| Thrown::non_user(PORT_FAILURE, error.message()))?;
+        .map_err(CramWalkError::thrown)?;
     let major = walk.definition.major;
 
     // `CramIO.readSAMFileHeader`: a little-endian length, then that many bytes of text.
@@ -11327,8 +11327,8 @@ pub fn split_cram(parser: &Parser) -> Outcome {
 }
 
 /// A CRAM read where it is needed rather than whole: [`htsjdk_cram::file::read_file`]'s walk, one
-/// container in memory at a time, each still decompressed so that it refuses what the whole walk
-/// refuses, in its words.
+/// container in memory at a time, its structure and block checksums read as `new Container` reads
+/// them and none of its data blocks decompressed.
 struct CramFile {
     file: std::fs::File,
     length: usize,
@@ -11346,6 +11346,70 @@ struct CramContainer {
     header: htsjdk_cram::container::ContainerHeader,
     /// The container's bytes, clipped to the file as the whole walk's slice was.
     range: std::ops::Range<usize>,
+    slices: usize,
+    reference_required: Option<bool>,
+    /// The content id of the first embedded reference among its slices.
+    embedded_reference: Option<i32>,
+}
+
+/// Why a [`CramFile::walk`] stopped short of the end.
+enum CramWalkError {
+    File(htsjdk_cram::file::FileError),
+    /// `Block.read`'s checksum, `java.lang.RuntimeException`.
+    Checksum(String),
+}
+
+impl From<htsjdk_cram::file::FileError> for CramWalkError {
+    fn from(error: htsjdk_cram::file::FileError) -> Self {
+        CramWalkError::File(error)
+    }
+}
+
+impl CramWalkError {
+    fn thrown(self) -> Thrown {
+        match self {
+            CramWalkError::File(error) => Thrown::non_user(PORT_FAILURE, error.message()),
+            CramWalkError::Checksum(message) => {
+                Thrown::non_user("java.lang.RuntimeException", message)
+            }
+        }
+    }
+}
+
+/// `Block.read`'s checksums over the blocks of the container `bytes` starts with.
+fn check_cram_blocks(
+    bytes: &[u8],
+    header: &htsjdk_cram::container::ContainerHeader,
+    major: u8,
+) -> Result<(), CramWalkError> {
+    use htsjdk_cram::file::FileError::Truncated;
+    // An EOF container is recognised by its header and its blocks skipped.
+    if major < 3 || header.is_eof() {
+        return Ok(());
+    }
+    let mut at = header.byte_length;
+    let end = at + header.blocks_byte_size.max(0) as usize;
+    while at < end {
+        let block = bytes.get(at..end).ok_or(Truncated)?;
+        let length = htsjdk_cram::block::BlockHeader::read(block)
+            .map_err(htsjdk_cram::file::FileError::from)?
+            .total_length(major);
+        let (content, checksum) = block
+            .get(..length)
+            .and_then(|block| block.split_last_chunk::<4>())
+            .ok_or(Truncated)?;
+        let mut actual = flate2::Crc::new();
+        actual.update(content);
+        let (actual, checksum) = (actual.sum(), u32::from_le_bytes(*checksum));
+        if actual != checksum {
+            // The two are the reference's way round.
+            return Err(CramWalkError::Checksum(format!(
+                "Block CRC32 mismatch, actual: {checksum:04x} expected: {actual:04x}"
+            )));
+        }
+        at += length;
+    }
+    Ok(())
 }
 
 impl CramFile {
@@ -11385,14 +11449,14 @@ impl CramFile {
         }
     }
 
-    /// [`htsjdk_cram::file::read_file`]'s walk and refusals, `None` where the file cannot be read.
-    fn walk(&mut self) -> Option<Result<CramWalk, htsjdk_cram::file::FileError>> {
+    /// [`htsjdk_cram::file::read_file`]'s walk, `None` where the file cannot be read.
+    fn walk(&mut self) -> Option<Result<CramWalk, CramWalkError>> {
         use htsjdk_cram::container::ContainerHeader;
         use htsjdk_cram::file::FileError;
         let (definition, sam_header, mut at) =
             match self.grown(0, 0, htsjdk_cram::file::read_preamble)? {
                 Ok(preamble) => preamble,
-                Err(error) => return Some(Err(error)),
+                Err(error) => return Some(Err(error.into())),
             };
         let major = definition.major;
         let mut containers = Vec::new();
@@ -11402,21 +11466,38 @@ impl CramFile {
             })?;
             let header = match header {
                 Ok(header) => header,
-                Err(error) => return Some(Err(error)),
+                Err(error) => return Some(Err(error.into())),
             };
             let size = header.byte_length + header.blocks_byte_size.max(0) as usize;
-            // Decompressed to be refused where the whole walk refuses, then dropped.
-            let end = match self.grown(at, size, |bytes| {
-                htsjdk_cram::file::read_container(bytes, 0, major).map(|(_, end)| end)
+            let (container, length, blocks) = match self.grown(at, size, |bytes| {
+                let (container, _, end) =
+                    htsjdk_cram::file::read_container_deferred(bytes, 0, major)?;
+                Ok((container, end, check_cram_blocks(bytes, &header, major)))
             })? {
-                Ok(length) => at + length,
-                Err(error) => return Some(Err(error)),
+                Ok(read) => read,
+                Err(error) => return Some(Err(error.into())),
             };
+            if let Err(error) = blocks {
+                return Some(Err(error));
+            }
+            let end = at + length;
             let eof = header.is_eof();
             let clipped = at..(at + size).min(self.length);
             containers.push(CramContainer {
                 header,
                 range: clipped,
+                slices: container.slices.len(),
+                reference_required: container
+                    .compression_header
+                    .as_ref()
+                    .map(|compression| compression.preservation.reference_required),
+                embedded_reference: container
+                    .slices
+                    .iter()
+                    .map(|slice| slice.header.embedded_reference_content_id)
+                    .find(|id| {
+                        *id != gatk_tools::cram_issue_8768::EMBEDDED_REFERENCE_ABSENT_CONTENT_ID
+                    }),
             });
             if eof {
                 break;
@@ -13541,16 +13622,23 @@ pub fn cram_issue_8768_detector(parser: &Parser) -> Outcome {
     let verbose = flag(parser, "verbose");
     let echo = flag(parser, "echo-to-stdout");
 
-    let cram = std::fs::read(&input)
-        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{input}: {error}")))?;
-    if cram.len() < 4 || &cram[..4] != b"CRAM" {
+    let unreadable = || {
+        let error = std::fs::read(&input)
+            .err()
+            .unwrap_or_else(|| std::io::ErrorKind::UnexpectedEof.into());
+        Thrown::non_user(PORT_FAILURE, format!("{input}: {error}"))
+    };
+    let mut cram = CramFile::open(&input).ok_or_else(unreadable)?;
+    if cram.bytes(0, 4).ok_or_else(unreadable)? != b"CRAM" {
         return Err(Thrown::non_user(
             "java.lang.RuntimeException",
             "Input does not have a valid CRAM header.",
         ));
     }
-    let walk = htsjdk_cram::file::read_file(&cram)
-        .map_err(|error| Thrown::non_user(PORT_FAILURE, error.message()))?;
+    let walk = cram
+        .walk()
+        .ok_or_else(unreadable)?
+        .map_err(CramWalkError::thrown)?;
     let text_length = walk
         .sam_header
         .get(..4)
@@ -13572,8 +13660,6 @@ pub fn cram_issue_8768_detector(parser: &Parser) -> Outcome {
     let mut reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
-    let mut contig_bases: std::collections::HashMap<i32, Vec<u8>> =
-        std::collections::HashMap::new();
 
     // The shape of every container, read without decoding a record.
     let metas: Vec<detector::ContainerMeta> = walk
@@ -13589,16 +13675,10 @@ pub fn cram_issue_8768_detector(parser: &Parser) -> Outcome {
                 },
                 start: header.alignment_start,
                 span: header.alignment_span,
-                slices: container.slices.len(),
-                reference_required: container
-                    .compression_header
-                    .as_ref()
-                    .map(|compression| compression.preservation.reference_required),
+                slices: container.slices,
+                reference_required: container.reference_required,
                 embedded_reference: container
-                    .slices
-                    .iter()
-                    .map(|slice| slice.header.embedded_reference_content_id)
-                    .find(|id| *id != detector::EMBEDDED_REFERENCE_ABSENT_CONTENT_ID)
+                    .embedded_reference
                     .unwrap_or(detector::EMBEDDED_REFERENCE_ABSENT_CONTENT_ID),
                 bases: 0,
                 mismatches: 0,
@@ -13607,31 +13687,34 @@ pub fn cram_issue_8768_detector(parser: &Parser) -> Outcome {
         })
         .collect();
 
-    // `analyzeContainerBaseMismatches`, only for the containers the walk records.
+    // `analyzeContainerBaseMismatches`, only for the containers the walk records, which are the
+    // only ones decompressed.
     let mut stats = |index: usize| -> Result<(i64, i64), Thrown> {
-        let container = &walk.containers[index];
-        let id = container.header.reference_context_id;
+        let range = walk.containers[index].range.clone();
+        let bytes = cram
+            .bytes(range.start, range.len())
+            .ok_or_else(unreadable)?;
+        let (container, _) = htsjdk_cram::file::read_container(&bytes, 0, walk.definition.major)
+            .map_err(|error| Thrown::non_user(PORT_FAILURE, error.message()))?;
         let Some(compression) = container.compression_header.as_ref() else {
             return Ok((0, 0));
         };
-        if let std::collections::hash_map::Entry::Vacant(slot) = contig_bases.entry(id) {
-            // `ReferenceSource` hands over the whole contig of that NAME, however long the CRAM's
-            // own header says it is.
-            let name = names.get(id as usize).cloned().unwrap_or_default();
-            let length = reference
-                .sequences()
-                .iter()
-                .find(|(contig, _)| contig == &name)
-                .map_or(0, |(_, length)| *length as i32);
-            let fetched = reference.query(&name, 1, length).map_err(|_| {
-                Thrown::non_user(
-                    "java.lang.IllegalArgumentException",
-                    format!("Failure getting reference bases for sequence {name}"),
-                )
-            })?;
-            slot.insert(fetched.to_ascii_uppercase());
-        }
-        let reference_bases = &contig_bases[&id];
+        // `ReferenceSource` hands over the whole contig of that NAME, however long the CRAM's own
+        // header says it is; only what the reads cover of it is read here.
+        let name = names
+            .get(container.header.reference_context_id as usize)
+            .cloned()
+            .unwrap_or_default();
+        let no_bases = || {
+            Thrown::non_user(
+                "java.lang.IllegalArgumentException",
+                format!("Failure getting reference bases for sequence {name}"),
+            )
+        };
+        let contig_length = reference
+            .sequence_length(&name)
+            .filter(|length| *length > 0)
+            .ok_or_else(no_bases)? as i32;
         let matrix = htsjdk_cram::substitution_matrix::SubstitutionMatrix::from_encoded(
             compression.preservation.substitution_matrix,
         );
@@ -13646,43 +13729,54 @@ pub fn cram_issue_8768_detector(parser: &Parser) -> Outcome {
                 alignment_start: slice.header.alignment_start,
             };
             let mut previous = slice.header.alignment_start;
+            let mut records = Vec::new();
+            let (mut first, mut last) = (i32::MAX, 0);
             for _ in 0..slice.header.record_count.max(0) {
                 let record = read_record(&readers, compression, &context, &mut streams, previous)
                     .map_err(|error| Thrown::non_user(PORT_FAILURE, error.message()))?;
                 previous = record.alignment_start;
-                let unknown = record.flags.cram & htsjdk_cram::record_flags::CF_UNKNOWN_BASES != 0;
-                let read_bases = if record.flags.bam & htsjdk_cram::record_flags::READ_UNMAPPED != 0
-                {
-                    record.read_bases.clone()
-                } else {
-                    htsjdk_cram::read_features::restore_read_bases(
-                        &record.read_features,
-                        unknown,
-                        record.alignment_start,
-                        record.read_length,
-                        reference_bases,
-                        0,
-                        &matrix,
-                    )
-                    .map_err(|error| Thrown::non_user(PORT_FAILURE, error.message()))?
-                };
-                bases += read_bases.len() as i64;
                 // `toSAMRecord` gives an unmapped record the cigar `*`: no alignment block, so its
                 // bases are counted and never compared, wherever it is placed.
                 if record.flags.bam & htsjdk_cram::record_flags::READ_UNMAPPED != 0 {
+                    bases += record.read_bases.len() as i64;
                     continue;
                 }
                 let cigar = htsjdk_cram::read_features::cigar_for_read_features(
                     &record.read_features,
                     record.read_length,
                 );
+                first = first.min(record.alignment_start);
+                last = last.max(record.alignment_start + cigar.reference_length() as i32 - 1);
+                records.push((record, cigar));
+            }
+            let (first, last) = (first.max(1), last.min(contig_length));
+            let reference_bases = if first <= last {
+                reference
+                    .query(&name, first, last)
+                    .map_err(|_| no_bases())?
+            } else {
+                Vec::new()
+            };
+            for (record, cigar) in records {
+                let unknown = record.flags.cram & htsjdk_cram::record_flags::CF_UNKNOWN_BASES != 0;
+                let read_bases = htsjdk_cram::read_features::restore_read_bases(
+                    &record.read_features,
+                    unknown,
+                    record.alignment_start,
+                    record.read_length,
+                    &reference_bases,
+                    first - 1,
+                    &matrix,
+                )
+                .map_err(|error| Thrown::non_user(PORT_FAILURE, error.message()))?;
+                bases += read_bases.len() as i64;
                 for block in
                     htsjdk_bam::alignment_block::alignment_blocks(&cigar, record.alignment_start)
                 {
                     for i in 0..block.length {
                         let read_base = read_bases.get((block.read_start - 1 + i) as usize);
                         let reference_base =
-                            reference_bases.get((block.reference_start - 1 + i) as usize);
+                            reference_bases.get((block.reference_start - first + i) as usize);
                         if let (Some(read_base), Some(reference_base)) = (read_base, reference_base)
                         {
                             if !htsjdk_bam::sequence::bases_equal(*read_base, *reference_base) {
