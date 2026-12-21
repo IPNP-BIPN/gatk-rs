@@ -285,20 +285,9 @@ pub(crate) fn transcode_sam(path: &Path) -> Result<Option<Transcoded>, Thrown> {
         line.clear();
         reader.read_until(b'\n', line).is_ok()
     };
-    let mut text = String::new();
-    loop {
-        if !next(&mut reader, &mut line) {
-            return Ok(None);
-        }
-        if !line.starts_with(b"@") {
-            break;
-        }
-        let Ok(header_line) = std::str::from_utf8(&line) else {
-            return Ok(None);
-        };
-        text.push_str(header_line.trim_end_matches(['\n', '\r']));
-        text.push('\n');
-    }
+    let Ok(Ok(text)) = leading_header_lines(&mut reader, &mut line).map(String::from_utf8) else {
+        return Ok(None);
+    };
     let header = htsjdk_bam::reader::parse_header_text(&text);
     let contigs: std::collections::HashMap<&str, i32> = header
         .sequences
@@ -327,6 +316,49 @@ pub(crate) fn transcode_sam(path: &Path) -> Result<Option<Transcoded>, Thrown> {
     }
     finish(writer, false)?;
     Ok(Some((scratch, header, None, None)))
+}
+
+/// The leading `@` lines of SAM text, each ended by a bare `\n`; `line` is left holding the first
+/// line past them, empty at the end of the text.
+fn leading_header_lines(reader: &mut impl BufRead, line: &mut Vec<u8>) -> std::io::Result<Vec<u8>> {
+    let mut text = Vec::new();
+    loop {
+        line.clear();
+        reader.read_until(b'\n', line)?;
+        if !line.starts_with(b"@") {
+            return Ok(text);
+        }
+        let end = line
+            .iter()
+            .rposition(|byte| !b"\r\n".contains(byte))
+            .map_or(0, |last| last + 1);
+        text.extend_from_slice(&line[..end]);
+        text.push(b'\n');
+    }
+}
+
+/// The header of reads that are not a BAM, without reading past it: a CRAM's (which, like
+/// `ReadsPathDataSource`, takes a `--reference` to open), or the leading `@` lines of text, so a
+/// VCF or a BED handed over as reads has an empty one.
+pub(crate) fn non_bam_header(parser: &Parser, path: &Path) -> Result<SamHeader, Thrown> {
+    let unreadable = |error: std::io::Error| Thrown::user(error.to_string());
+    let mut reader =
+        std::io::BufReader::new(gatk_engine::reads::open_path(path).map_err(unreadable)?);
+    if reader.fill_buf().map_err(unreadable)?.starts_with(b"CRAM") {
+        if argument(parser, "reference").is_none() {
+            return Err(Thrown::user(
+                "A reference file is required when using CRAM files.  A reference is specified \
+                 with the -R command line argument.",
+            ));
+        }
+        return htsjdk_cram::reader::CramReader::from_read(reader)
+            .map(|reader| reader.header)
+            .map_err(|error| Thrown::non_user(error.java_exception(), error.message()));
+    }
+    let text = leading_header_lines(&mut reader, &mut Vec::new()).map_err(unreadable)?;
+    Ok(htsjdk_bam::reader::parse_header_text(
+        &String::from_utf8_lossy(&text),
+    ))
 }
 
 #[cfg(test)]
