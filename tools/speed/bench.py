@@ -381,13 +381,19 @@ def scale_command(step, side, port, threads):
     A step runs the tool `tool` names, else the tool its name is; two steps of one tool (a BAM and
     a CRAM input, say) differ by name only.
     """
-    args = step["args"].format(data="/work/data", out="/work/out", threads=threads, **{"in": "/work/in"})
+    args = placed(step["args"], threads)
     tool = step.get("tool", step["name"])
     if side == "oracle":
         heap = json.loads(SCALE.read_text()).get("java_options", "")
         java = f"java {run_array.JAVA_OPENS} {heap} {step.get('java_options', '')}".strip()
         return f'{java} -cp "$ORACLE_CP" org.broadinstitute.hellbender.Main {tool} {args}'
-    return f"/work/port-binary/{Path(port).name} {tool} {args}"
+    loader = "/work/glibc/ld-linux-x86-64.so.2 --library-path /work/glibc " if step.get("image") == "broad" else ""
+    return f"{loader}/work/port-binary/{Path(port).name} {tool} {args}"
+
+
+def placed(text, threads):
+    """A step's `args` or `prepare` with its placeholders resolved inside the container."""
+    return text.format(data="/work/data", out="/work/out", prep="/work/prep", threads=threads, **{"in": "/work/in"})
 
 
 def inventory():
@@ -429,6 +435,9 @@ def time_step(step, options, budget=None):
     here = results / step["name"]
     for side in ("oracle", "port"):
         (here / side).mkdir(parents=True, exist_ok=True)
+    broad = step.get("image") == "broad"
+    if broad and run_array.PLATFORM != run_array.BROAD["platform"]:
+        return None, f"the Broad's image, whose Python and R it runs, is {run_array.BROAD['platform']} only"
     binary = Path(options.port).resolve()
     spec = {
         "scale": True,
@@ -446,6 +455,20 @@ def time_step(step, options, budget=None):
     mounts = []
     for need in step["needs"]:
         mounts += ["-v", f"{results / need / 'oracle'}:/work/in/{need}:ro"]
+    # `prepare`: a shell line run once in the container, before either side and outside both numbers.
+    command = "python3 /harness/timer.py /work/result/spec.json; chmod -R a+rwX /work/result"
+    if "prepare" in step:
+        prepare = placed(step["prepare"], options.threads)
+        command = f"mkdir -p /work/prep && {{ {prepare}; }} >/work/result/prepare.log 2>&1 && {{ {command}; }}"
+    image = [run_array.IMAGE, command]
+    if broad:
+        image = [
+            "-v", f"{run_array.port_glibc(results.resolve())}:/work/glibc:ro",
+            "-v", f"{REPO}/tools/python-tools:/python-tools:ro",
+            "-e", f"ORACLE_CP={run_array.BROAD['classpath']}",
+            "-e", f"NPY_DISABLE_CPU_FEATURES={run_array.NUMPY_WITHOUT_AVX512}",
+            "--entrypoint", "sh", run_array.BROAD["image"], "-c", command,
+        ]
     result = subprocess.run(
         [
             "docker", "run", "--rm", "--platform", run_array.PLATFORM,
@@ -457,14 +480,14 @@ def time_step(step, options, budget=None):
             "-v", f"{here}:/work/result",
             "-v", f"{binary.parent}:/work/port-binary:ro",
             "-v", f"{SPEED}:/harness:ro",
-            "-w", "/work", run_array.IMAGE,
-            "python3 /harness/timer.py /work/result/spec.json; chmod -R a+rwX /work/result",
+            "-w", "/work", *image,
         ],
         capture_output=True,
         text=True,
     )
     if result.returncode != 0 or not result.stdout.strip():
-        return None, f"timer failed: {(result.stderr or result.stdout).strip()[-300:]}"
+        prepared = log_tail(here / "prepare.log") if "prepare" in step else []
+        return None, f"timer failed: {(result.stderr or result.stdout).strip()[-300:]} {' '.join(prepared)[-300:]}".strip()
     raw = json.loads(result.stdout.strip().splitlines()[-1])
     return raw, None
 

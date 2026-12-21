@@ -23,6 +23,7 @@ published come from the `Speed` workflow on real x86-64.
 | `Steady.java` | the reference's steady state: one JVM, the same command line `n` times |
 | `scale.json` | the scale benchmark: chr20 of a 30x WGS, pinned by sha256, and the chain run on it |
 | `scale_data.py` | derives that data from its public sources in pinned images and checks every hash |
+| `scale_special.py` | makes what the WGS is not, from its reads or its reference: flow, RNA, bisulfite and UMI reads, SV calls, a cohort's counts, a taxonomy |
 
 ## At scale
 
@@ -42,6 +43,13 @@ the two sides' files are compared one by one, under the same masks as `run_array
 that differs is reported with its first differing line (text) or decompressed byte offset
 (binary). The published numbers come from the `Speed at scale` workflow; see
 `docs/speed/scale.md`.
+
+A step may carry a `prepare`, a shell line run once in its container before the timer starts, for
+inputs that are text or that GATK wants writable or named its way; it writes to `{prep}`. A step
+under `"image": "broad"` runs both sides in the Broad's image, whose Python or R both start, and so
+on x86-64 only. A `files` entry under `"image": "host"` is a pipeline of the pinned images and
+`scale_special.py`. Every tool of the port is a step or has its reason under `not_measured`, which
+`bench.py --check` holds.
 
 ## What a number means
 

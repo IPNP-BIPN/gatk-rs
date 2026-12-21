@@ -17,6 +17,7 @@ on:
     paths:
       - "tools/speed/scale.json"
       - "tools/speed/scale_data.py"
+      - "tools/speed/scale_special.py"
       - ".github/workflows/speed-scale*.yml"
 
 concurrency:

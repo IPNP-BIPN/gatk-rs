@@ -70,6 +70,12 @@ jobs:
           done
           chmod +x /tmp/port/gatk-rs /tmp/port/MarkDuplicates
 
+      - name: h5py, which reads an HDF5 output back as its tree of datasets
+        run: |
+          sudo apt-get update -qq || echo "apt refresh incomplete; the install below is the gate"
+          sudo apt-get install -o Acquire::Retries=5 -y -qq python3-h5py
+          python3 -c "import h5py; print(h5py.version.version)"
+
       - name: Record the host CPU and memory
         run: lscpu | grep -E 'Model name|Architecture|Flags' | cut -c1-200; nproc; free -g
 
