@@ -3609,24 +3609,17 @@ fn locus_traversal_error(error: gatk_tools::locus_walker::LocusWalkerError) -> T
 /// opened, the dictionaries compared and the intervals resolved exactly as they are for
 /// `CountReads` -- and what follows it is a different traversal entirely.
 ///
-/// `--metadata` is refused rather than ignored: the features it annotates a locus with are a
-/// second data source this runner does not open, and a silent empty column would be a different
-/// answer rather than a refusal.
+/// `--metadata` annotates a locus with every overlapping feature's `toString`. A VCF's is the
+/// `VariantContext`'s and is ported; a BED feature's is `Object.toString`, whose identity hash is
+/// the JVM's, so that stays refused.
 pub fn pileup(parser: &Parser) -> Outcome {
-    if !arguments(parser, "metadata").is_empty() {
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            "Pileup's --metadata is a feature source this port does not open yet, and a run that \
-             ignored it would answer without the column it asks for. This message is the port's \
-             own and not GATK's.",
-        ));
-    }
     let ReadWalkerStart {
         source,
         header,
         intervals,
         filters,
     } = read_walker_startup(parser, "Pileup")?;
+    let metadata = open_pileup_metadata(parser)?;
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
@@ -3644,8 +3637,10 @@ pub fn pileup(parser: &Parser) -> Outcome {
         ..gatk_tools::locus_walker::Options::default()
     };
     // A locus at a time into a file beside the output, when the traversal allows it; any refusal
-    // is answered by the whole-list path below, which refuses as it always did.
+    // is answered by the whole-list path below, which refuses as it always did. `--metadata` takes
+    // that path too: it carries each source's features and refusals.
     let streamable = gatk_tools::locus_walker::streams(&options)
+        && metadata.is_empty()
         && !source.traverses_unmapped()
         && std::fs::metadata(&output).map_or(true, |metadata| metadata.is_file());
     // The contigs whole, so a locus can be answered without a query per position. A streamed run
@@ -3740,6 +3735,15 @@ pub fn pileup(parser: &Parser) -> Outcome {
         gatk_tools::locus_walker::traverse(&records, &header, None, bounds, options, &filter)
             .map_err(locus_traversal_error)?;
 
+    // The first locus queries the metadata, in order, before it asks for its reference base, and a
+    // source without an index cannot be queried. The output is open by then, so it is left empty.
+    if !applied.is_empty() {
+        if let Some(refusal) = pileup_metadata_unqueryable(&metadata) {
+            write_file(&output, b"")?;
+            return Err(refusal);
+        }
+    }
+
     // `MissingContigInSequenceDictionary`, which is raised when a LOCUS asks the reference for its
     // base and not before. Three things follow from that, and all three are measured:
     //
@@ -3771,7 +3775,15 @@ pub fn pileup(parser: &Parser) -> Outcome {
             .and_then(|contig| contig.get((one.context.position - 1) as usize))
             .map(|base| *base as char)
             .unwrap_or('N');
-        text.push_str(&pileup_line(one, base, output_insert_length, show_verbose));
+        // `FeatureContext.getValues(metadata)`: each source's records over the locus, in file order.
+        let features = pileup_features(&metadata, &one.context.contig, one.context.position)?;
+        text.push_str(&gatk_tools::pileup::line(
+            &one.context.pileup,
+            base,
+            &features,
+            output_insert_length,
+            show_verbose,
+        ));
     }
 
     std::fs::write(&output, &text).map_err(|error| {
@@ -3781,6 +3793,100 @@ pub fn pileup(parser: &Parser) -> Outcome {
         )
     })?;
     Ok(None)
+}
+
+/// A `--metadata` source of `Pileup` or `PileupSpark`.
+pub(crate) enum PileupMetadata {
+    Vcf(Vec<(gatk_tools::variants_to_table::Record, String)>),
+    /// BED spans, one-based and closed: a feature only refused once it would be printed.
+    Bed(Vec<(String, i32, i32)>),
+}
+
+/// Each `--metadata` source opened at startup, in the order the command line gave them.
+pub(crate) fn open_pileup_metadata(
+    parser: &Parser,
+) -> Result<Vec<(String, PileupMetadata)>, Thrown> {
+    let mut metadata = Vec::new();
+    for path in arguments(parser, "metadata") {
+        let (codec, text) = open_feature_input(&path)?;
+        let source = match codec {
+            gatk_tools::feature_codec::Codec::Vcf => PileupMetadata::Vcf(vcf_records(
+                &text,
+                &samples_in_file_order(&text),
+                &vcf_declarations(&text),
+            )),
+            gatk_tools::feature_codec::Codec::Bed => PileupMetadata::Bed(
+                text.lines()
+                    .filter(|line| {
+                        !(line.starts_with('#')
+                            || line.starts_with("track")
+                            || line.starts_with("browser"))
+                    })
+                    .filter_map(|line| {
+                        let field: Vec<&str> = line.split('\t').collect();
+                        Some((
+                            field.first()?.to_string(),
+                            field.get(1)?.parse::<i32>().ok()? + 1,
+                            field.get(2)?.parse().ok()?,
+                        ))
+                    })
+                    .collect(),
+            ),
+        };
+        metadata.push((path, source));
+    }
+    Ok(metadata)
+}
+
+/// The first locus queries every source, and one without an index cannot be queried.
+pub(crate) fn pileup_metadata_unqueryable(metadata: &[(String, PileupMetadata)]) -> Option<Thrown> {
+    let (path, _) = metadata.iter().find(|(path, _)| !has_feature_index(path))?;
+    Some(Thrown::user(format!(
+        "Input {path} must support random access to enable queries by interval. If it's a file, \
+         please index it using the bundled tool IndexFeatureFile"
+    )))
+}
+
+/// `FeatureContext.getValues(metadata)` at one locus, each feature as its `toString`: each source's
+/// records over the locus, in file order.
+pub(crate) fn pileup_features(
+    metadata: &[(String, PileupMetadata)],
+    contig: &str,
+    position: i32,
+) -> Result<Vec<String>, Thrown> {
+    let mut features: Vec<String> = Vec::new();
+    for (path, source) in metadata {
+        match source {
+            PileupMetadata::Vcf(records) => features.extend(
+                records
+                    .iter()
+                    .filter(|(record, _)| {
+                        record.contig == contig
+                            && record.start <= position
+                            && position < record.start + record.reference.len() as i32
+                    })
+                    .map(|(record, raw)| {
+                        // A sites-only record's genotypes are an empty list, not lazy text.
+                        variant_context_to_string(record, if raw.is_empty() { "[]" } else { raw })
+                    }),
+            ),
+            PileupMetadata::Bed(spans) => {
+                if spans.iter().any(|(name, start, end)| {
+                    name == contig && *start <= position && position <= *end
+                }) {
+                    return Err(Thrown::non_user(
+                        PORT_LIMITATION,
+                        format!(
+                            "--metadata {path} prints a BED feature as \
+                             Object.toString renders it, an identity hash only the JVM \
+                             knows. This message is the port's own and not GATK's."
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(features)
 }
 
 /// The reference a megabase at a time, for a locus walker streamed in order: the base the whole
@@ -7454,23 +7560,11 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
 
-    // The two arguments whose values decide the FORMAT of what is written, held at their defaults.
-    if scalar(parser, "output-format").as_deref().unwrap_or("CSV") != "CSV" {
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            "--output-format TABLE writes the per-base file as a padded table, which this port \
-             does not write yet. This message is the port's own and not GATK's.",
-        ));
-    }
-    let partitions = arguments(parser, "partition-type");
-    if !partitions.is_empty() && partitions != vec!["sample".to_string()] {
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            "--partition-type beyond `sample` partitions the counts by read group, library or \
-             centre as well, which this port does not carry yet. This message is the port's own \
-             and not GATK's.",
-        ));
-    }
+    // `TABLE` is the same table with tabs for commas.
+    let separator = match scalar(parser, "output-format").as_deref() {
+        Some("TABLE") => '\t',
+        _ => ',',
+    };
     if argument(parser, "calculate-coverage-over-genes").is_some() {
         return Err(Thrown::non_user(
             PORT_LIMITATION,
@@ -7502,6 +7596,46 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
             ),
         ));
     }
+
+    // `makeGlobalIdentifierMap`: the partitions in their enum's order, each with the distinct ids
+    // the header's read groups give it, sorted. The columns are written in that order.
+    //
+    // This runs in `onTraversalStart`, before the binning check.
+    let requested = arguments(parser, "partition-type");
+    let partitions: Result<Vec<(&str, Vec<String>)>, &str> = coverage::PARTITIONS
+        .iter()
+        .filter(|partition| {
+            if requested.is_empty() {
+                **partition == "sample"
+            } else {
+                requested.iter().any(|name| name == *partition)
+            }
+        })
+        .map(|partition| {
+            let ids = header
+                .read_groups
+                .iter()
+                // `getSamplesFromHeader` skips a group without a sample; the others do not.
+                .filter(|group| *partition != "sample" || group.attributes.get("SM").is_some())
+                .map(|group| {
+                    coverage::type_id(partition, &group.id, &|key: &str| {
+                        group.attributes.get(key).map(|value| value.to_string())
+                    })
+                })
+                .collect();
+            Ok((*partition, coverage::sorted_ids(ids)?))
+        })
+        .collect();
+    // The writer has opened the per-base file by then, and `closeTool` leaves it empty.
+    let partitions = match partitions {
+        Ok(partitions) => partitions,
+        Err(message) => {
+            if !omissions.depth_output_at_each_base {
+                write_file(&output, b"")?;
+            }
+            return Err(Thrown::non_user("java.lang.NullPointerException", message));
+        }
+    };
 
     // `calculateCoverageHistogramBinEndpoints`, which runs at startup and refuses the three
     // binning arguments together rather than one at a time.
@@ -7535,37 +7669,63 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
     let records = gatk_tools::read_walker::traverse(&source, &intervals, &filter)
         .map_err(reads_traversal_error)?;
 
-    // The distinct SM values, which the columns list SORTED: measured on a six-sample header whose
-    // read groups name NA19240 before NA19238, where the reference wrote NA19238 first.
-    let mut samples: Vec<String> = Vec::new();
-    for group in &header.read_groups {
-        if let Some(sample) = group.attributes.get("SM") {
-            if !samples.iter().any(|seen| seen == sample) {
-                samples.push(sample.to_string());
-            }
-        }
-    }
-    samples.sort();
-    let sample_of = |record: &htsjdk_bam::record::BamRecord| -> String {
-        gatk_engine::read_pileup::sample_name(record, &header).unwrap_or_default()
-    };
-    let reads: Vec<coverage::Read> = records
-        .iter()
-        .filter_map(|record| {
-            contig_name(&header, record.reference_index).map(|contig| coverage::Read {
-                name: record.read_name.clone(),
-                sample: sample_of(record),
-                contig: contig.to_string(),
-                start: record.alignment_start,
-                bases: record.read_bases.clone(),
-                base_qualities: record
-                    .base_qualities
-                    .iter()
-                    .map(|quality| i32::from(*quality))
-                    .collect(),
+    let widths: Vec<usize> = partitions.iter().map(|(_, ids)| ids.len()).collect();
+    let width = widths.iter().sum();
+    // The column each read group counts into under each partition.
+    let columns_of = |read: &htsjdk_bam::record::BamRecord| -> Vec<usize> {
+        let Some(group) = gatk_engine::read_group::resolve(read, &header) else {
+            return Vec::new();
+        };
+        let mut offset = 0;
+        let mut columns = Vec::new();
+        for (partition, ids) in &partitions {
+            let id = coverage::type_id(partition, &group.id, &|key: &str| {
+                group.attributes.get(key).map(|value| value.to_string())
             })
-        })
-        .collect();
+            .unwrap_or_else(|| "null".to_string());
+            if let Some(at) = ids.iter().position(|known| *known == id) {
+                columns.push(offset + at);
+            }
+            offset += ids.len();
+        }
+        columns
+    };
+    // `includeDeletions()` is the argument unless `--ignore-deletion-sites` turns it off, and it
+    // decides whether a deletion is in the pileup at all. The writer's `D` column reads the
+    // argument alone, so the two together print a `D` that is always zero.
+    let include_deletions = flag(parser, "include-deletions");
+    let options = gatk_tools::locus_walker::Options {
+        include_deletions: include_deletions && !flag(parser, "ignore-deletion-sites"),
+        include_ns: true,
+        ..Default::default()
+    };
+    // The reads are the traversal's already, so the walker's own filter has run.
+    let applied =
+        gatk_tools::locus_walker::traverse(&records, &header, None, None, options, &|_| true)
+            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?;
+    let mut pileups = std::collections::HashMap::new();
+    for applied in &applied {
+        let context = &applied.context;
+        let elements = context
+            .pileup
+            .elements
+            .iter()
+            .map(|element| coverage::Element {
+                columns: columns_of(element.read),
+                base: element.base(),
+                quality: i32::from(element.qual()),
+                deletion: element.is_deletion(),
+            });
+        let locus = coverage::count_pileup(
+            &context.contig,
+            context.position,
+            width,
+            elements,
+            minimum as i32,
+            maximum as i32,
+        );
+        pileups.insert((context.contig.clone(), context.position), locus);
+    }
 
     // The traversal still runs when no file will be written, and two refusals live inside it.
     //
@@ -7607,17 +7767,6 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
             "Fragment based counting is currently unsupported",
         ));
     }
-    // `--include-deletions` adds a sixth column, `D`, to every base-count field and counts a
-    // deletion into it. The ported counter has the five bases and no deletion slot, so a run that
-    // asks for it would write a table one column short of the reference's.
-    if flag(parser, "include-deletions") {
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            "--include-deletions adds a D column to the base counts, which this port does not \
-             count yet. This message is the port's own and not GATK's.",
-        ));
-    }
-
     // `--omit-depth-output-at-each-base` removes the per-base file, which is the only file this
     // port writes: the run then writes nothing at all, and so does the reference once the other
     // three omissions have taken their files away.
@@ -7626,19 +7775,26 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
     }
 
     let print_base_counts = flag(parser, "print-base-counts");
-    let mut text = coverage::per_locus_header(&samples, print_base_counts);
+    let mut text = coverage::per_locus_header_for(&partitions, print_base_counts, separator);
     text.push('\n');
     for interval in &intervals {
-        for locus in coverage::per_locus(
-            &reads,
-            &samples,
-            &interval.contig,
-            interval.start,
-            interval.end,
-            minimum as i32,
-            maximum as i32,
-        ) {
-            text.push_str(&coverage::per_locus_row(&locus, print_base_counts));
+        // Every base of the interval is a row, covered or not.
+        for position in interval.start..=interval.end {
+            let empty;
+            let locus = match pileups.get(&(interval.contig.clone(), position)) {
+                Some(locus) => locus,
+                None => {
+                    empty = coverage::count_pileup(&interval.contig, position, width, [], 0, 0);
+                    &empty
+                }
+            };
+            text.push_str(&coverage::per_locus_row_for(
+                locus,
+                &widths,
+                print_base_counts,
+                include_deletions,
+                separator,
+            ));
             text.push('\n');
         }
     }
@@ -19639,14 +19795,25 @@ pub fn allele_frequency_qc(parser: &Parser) -> Outcome {
     if let Some(debug) = argument(parser, "debugFile") {
         write_file(&debug, report.as_bytes())?;
     }
+    // The report is the one this run just wrote, so a table it cannot be read back from is a bug
+    // of the port's.
     let bins = qc::bins_from_report(&report, qc::MODULE)
-        .map_err(|error| Thrown::non_user(PORT_LIMITATION, format!("{error:?}")))?;
+        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?;
     if bins.len() < 2 {
+        // `new ChiSquaredDistribution(afMap.size() - 1)` is a gamma of shape df / 2, which
+        // commons-math refuses unless positive. The allele-frequency ladder gives sixty-one bins
+        // to every report, so no run is known to reach this.
+        let shape = (bins.len() as f64 - 1.0) / 2.0;
         return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            "fewer than two allele-frequency bins leave the chi-squared distribution without a \
-             positive degree of freedom. This message is the port's own and not GATK's."
-                .to_string(),
+            "org.apache.commons.math3.exception.NotStrictlyPositiveException",
+            format!(
+                "shape ({})",
+                if shape == 0.0 {
+                    "0".to_string()
+                } else {
+                    shape.to_string()
+                }
+            ),
         ));
     }
     let sample = sample.unwrap_or_default();
@@ -23587,24 +23754,13 @@ pub fn convert_counts_to_depth_file(parser: &Parser) -> Outcome {
             ),
         });
     }
-    let counts = match convert::read_counts(&text) {
-        Ok(counts) => counts,
-        Err(Ok(header)) => {
-            let (_, message) = convert::header_error_chain(&input, &header).remove(0);
-            return Err(Thrown::non_user(
-                "org.broadinstitute.hellbender.exceptions.GATKException",
-                message,
-            ));
-        }
-        Err(Err(line)) => {
-            return Err(Thrown::non_user(
-                PORT_LIMITATION,
-                format!(
-                    "{input} has a record the counts codec refuses ({line:?}), which Tribble wraps"
-                ),
-            ));
-        }
-    };
+    let counts = convert::read_counts(&text).map_err(|header| {
+        let (_, message) = convert::header_error_chain(&input, &header).remove(0);
+        Thrown::non_user(
+            "org.broadinstitute.hellbender.exceptions.GATKException",
+            message,
+        )
+    })?;
 
     // `validateSequenceDictionaries`, after the features are initialized: the master against the
     // reference. The counts header's dictionary is not one the engine collects.
@@ -23691,7 +23847,16 @@ pub fn convert_counts_to_depth_file(parser: &Parser) -> Outcome {
             ));
         }
     }
-    Ok(None)
+    // A record the codec refused stops the traversal; `closeTool` has written what came before.
+    match counts.refused {
+        Some(refused) if refused.user => Err(Thrown {
+            failure: Failure::User,
+            exception: refused.java_class,
+            message: Some(refused.message),
+        }),
+        Some(refused) => Err(Thrown::non_user(refused.java_class, refused.message)),
+        None => Ok(None),
+    }
 }
 
 /// `PrintSVEvidence`, for depth evidence: several files merged into one, rewritten against one
@@ -24226,15 +24391,24 @@ pub fn gather_pileup_summaries(parser: &Parser) -> Outcome {
     let output = argument(parser, "O")
         .ok_or_else(|| Thrown::command_line("Argument O was missing: Argument 'O' is required"))?;
     let inputs = arguments(parser, "I");
-    let text = std::fs::read_to_string(&dictionary_path).map_err(|_| {
+    // `loadFastaDictionary(File)` makes the path absolute and opens it through a GATKPath, whose
+    // `getInputStream` wraps any failure to open; a directory opens and fails on its first read.
+    let absolute = java_absolute_path(&dictionary_path);
+    if std::path::Path::new(&dictionary_path).is_dir() {
+        return Err(Thrown::non_user(
+            "htsjdk.samtools.util.RuntimeIOException",
+            "java.io.IOException: Is a directory",
+        ));
+    }
+    let bytes = std::fs::read(&dictionary_path).map_err(|_| {
         Thrown::non_user(
-            PORT_LIMITATION,
-            format!(
-                "{dictionary_path} could not be read, and the reference's refusal carries the \
-                 message of an IOException the port does not reproduce"
-            ),
+            "java.lang.RuntimeException",
+            // shortcut: the URI is not percent-encoded, which a path with a space or a non-ASCII
+            // character would need.
+            format!("Could not create open input stream for {absolute} (as URI file://{absolute})"),
         )
     })?;
+    let text = String::from_utf8_lossy(&bytes);
     let header = htsjdk_bam::reader::parse_header_text(&text);
     if header.sequences.is_empty() {
         return Err(Thrown {
@@ -24242,8 +24416,7 @@ pub fn gather_pileup_summaries(parser: &Parser) -> Outcome {
             exception: "org.broadinstitute.hellbender.exceptions.UserException$MalformedFile",
             message: Some(format!(
                 "Unknown file is malformed: Could not read sequence dictionary from given fasta \
-                 file {}",
-                java_absolute_path(&dictionary_path)
+                 file {absolute}"
             )),
         });
     }
