@@ -62,6 +62,11 @@ pub fn assert_granularity(granularity: i64) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether the index holds an entry for the record of this number, counting from nought.
+pub fn keeps(record: u64, granularity: u64) -> bool {
+    record.is_multiple_of(granularity)
+}
+
 /// The entries the index holds, given every record's virtual offset.
 ///
 /// One entry every `granularity` records, counting from the first, and then ONE MORE: the offset
@@ -72,7 +77,7 @@ pub fn offsets(record_offsets: &[u64], granularity: u64, next_start: u64) -> Vec
     let mut entries: Vec<u64> = record_offsets
         .iter()
         .enumerate()
-        .filter(|(index, _)| (*index as u64).is_multiple_of(granularity))
+        .filter(|(index, _)| keeps(*index as u64, granularity))
         .map(|(_, offset)| *offset)
         .collect();
     entries.push(next_start);

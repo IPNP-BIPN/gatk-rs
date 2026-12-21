@@ -2436,16 +2436,43 @@ pub(crate) fn is_coordinate_sorted(bam: &[u8]) -> bool {
         .is_some_and(|line| line.contains("SO:coordinate"))
 }
 
-/// Every record's virtual offset in a BAM, plus the offset after the last one and the file's size.
+/// `std::fs::read`'s refusals without its read: the open, and a directory's.
+pub(crate) fn open_file(path: &str) -> std::io::Result<std::fs::File> {
+    let file = std::fs::File::open(path)?;
+    if file.metadata()?.is_dir() {
+        return Err(std::io::ErrorKind::IsADirectory.into());
+    }
+    Ok(file)
+}
+
+/// The virtual offset of one record in every `granularity` of a BAM, the count of its records, and
+/// the offset after the last one.
 ///
 /// `SBIIndexWriter` is fed one pointer per record and closed with the position the next record
 /// would have gone to, so a walker is what the tool needs from the file and not its records: the
 /// bytes are skipped by their own length prefix and never decoded.
-fn record_offsets(bam: &[u8]) -> Result<(Vec<u64>, u64), Thrown> {
-    use std::io::Read;
+fn record_offsets(
+    bam: impl std::io::Read,
+    granularity: u64,
+) -> Result<(Vec<u64>, u64, u64), Thrown> {
+    use std::io::{BufRead, Read};
 
     let truncated = || Thrown::user("The BAM ends inside a record".to_string());
-    let mut reader = gatk_engine::bgzf::Reader::new(bam);
+    let mut reader =
+        gatk_engine::bgzf::Reader::new(std::io::BufReader::with_capacity(1 << 17, bam));
+    // `take` and `sink`, without the copy between: the end of the stream is no refusal here.
+    let skip = |reader: &mut gatk_engine::bgzf::Reader<_>, length: u64| {
+        let mut left = length;
+        while left > 0 {
+            let at_hand = reader.fill_buf().map_err(|_| truncated())?.len() as u64;
+            if at_hand == 0 {
+                break;
+            }
+            reader.consume(at_hand.min(left) as usize);
+            left -= at_hand.min(left);
+        }
+        Ok::<(), Thrown>(())
+    };
 
     // The header, which is skipped whole: its text and its reference names decide nothing here.
     let mut magic = [0u8; 4];
@@ -2453,47 +2480,39 @@ fn record_offsets(bam: &[u8]) -> Result<(Vec<u64>, u64), Thrown> {
     if magic != htsjdk_bam::writer::BAM_MAGIC {
         return Err(Thrown::user("The file is not a BAM".to_string()));
     }
-    let read_i32 = |reader: &mut gatk_engine::bgzf::Reader<&[u8]>| -> Result<i32, Thrown> {
+    let read_i32 = |reader: &mut gatk_engine::bgzf::Reader<_>| -> Result<i32, Thrown> {
         let mut bytes = [0u8; 4];
         reader.read_exact(&mut bytes).map_err(|_| truncated())?;
         Ok(i32::from_le_bytes(bytes))
     };
     let text_length = read_i32(&mut reader)?;
-    std::io::copy(
-        &mut std::io::Read::by_ref(&mut reader).take(text_length as u64),
-        &mut std::io::sink(),
-    )
-    .map_err(|_| truncated())?;
+    skip(&mut reader, text_length as u64)?;
     let references = read_i32(&mut reader)?;
     for _ in 0..references {
         let name_length = read_i32(&mut reader)?;
-        std::io::copy(
-            &mut std::io::Read::by_ref(&mut reader).take(name_length as u64),
-            &mut std::io::sink(),
-        )
-        .map_err(|_| truncated())?;
+        skip(&mut reader, name_length as u64)?;
         let _length = read_i32(&mut reader)?;
     }
 
     let mut offsets = Vec::new();
+    let mut records = 0u64;
     let mut next_start = u64::from(reader.virtual_position());
     loop {
-        let start = u64::from(reader.virtual_position());
+        let start = next_start;
         let mut size_bytes = [0u8; 4];
         match reader.read_exact(&mut size_bytes) {
             Ok(()) => {}
             Err(_) => break,
         }
         let block_size = i32::from_le_bytes(size_bytes);
-        std::io::copy(
-            &mut std::io::Read::by_ref(&mut reader).take(block_size as u64),
-            &mut std::io::sink(),
-        )
-        .map_err(|_| truncated())?;
-        offsets.push(start);
+        skip(&mut reader, block_size as u64)?;
+        if gatk_tools::create_hadoop_bam_splitting_index::keeps(records, granularity) {
+            offsets.push(start);
+        }
+        records += 1;
         next_start = u64::from(reader.virtual_position());
     }
-    Ok((offsets, next_start))
+    Ok((offsets, records, next_start))
 }
 
 /// `CreateHadoopBamSplittingIndex.doWork`, with the BAM read and the index written.
@@ -2504,6 +2523,7 @@ fn record_offsets(bam: &[u8]) -> Result<(Vec<u64>, u64), Thrown> {
 /// extension; and the last entry is where the next record would have gone, which for an empty BAM
 /// is the file's own length rather than anything inside it.
 pub fn create_hadoop_bam_splitting_index(parser: &Parser) -> Outcome {
+    use gatk_tools::build_bam_index::{build, IndexError};
     use gatk_tools::create_hadoop_bam_splitting_index as sbi;
 
     let granularity = scalar(parser, "splitting-index-granularity")
@@ -2524,36 +2544,31 @@ pub fn create_hadoop_bam_splitting_index(parser: &Parser) -> Outcome {
     // is handed. The golden carries the prefix and the class both.
     sbi::assert_is_bam(&input).map_err(bad_input)?;
 
-    let bytes = std::fs::read(&input)
-        .map_err(|_| Thrown::user(gatk_tools::read_walker_refusal::cannot_read(&input, false)))?;
+    let cannot_read = |_| Thrown::user(gatk_tools::read_walker_refusal::cannot_read(&input, false));
+    let bam = open_file(&input).map_err(cannot_read)?;
+    let bytes = bam.metadata().map_err(cannot_read)?.len();
     // The `.sbi` stream is opened before a record is read, and an `IOException` from it is this
     // user error.
     let output = argument(parser, "output").unwrap_or_else(|| sbi::default_output(&input));
     let not_created = || Thrown::user("Couldn't create splitting index");
     let mut file = std::fs::File::create(&output).map_err(|_| not_created())?;
-    let (offsets, next_start) = record_offsets(&bytes)?;
-    let entries = sbi::offsets(&offsets, granularity as u64, next_start);
-    let index = sbi::write(
-        bytes.len() as u64,
-        offsets.len() as u64,
-        granularity as u64,
-        &entries,
-    );
+    let (mut entries, records, next_start) = record_offsets(bam, granularity as u64)?;
+    entries.push(next_start);
+    let index = sbi::write(bytes, records, granularity as u64, &entries);
 
     std::io::Write::write_all(&mut file, &index).map_err(|_| not_created())?;
 
     if flag(parser, "create-bai") {
         // Only the `.bai` path reads the records, so only it cares how they are sorted.
-        if !is_coordinate_sorted(&bytes) {
-            return Err(bad_input(
+        let bai = build(open_file(&input).map_err(cannot_read)?).map_err(|error| match error {
+            IndexError::NotCoordinateSorted => bad_input(
                 "Cannot create a .bai index for a file that isn't coordinate sorted.".to_string(),
-            ));
-        }
+            ),
+            error => Thrown::user(error.message()),
+        })?;
         // The companion's name REPLACES the index's extension, so `reads.bam.sbi` becomes
         // `reads.bam.bai` and an output named `elsewhere.idx` becomes `elsewhere.bai`.
         let companion = sbi::bai_companion(&output);
-        let bai = htsjdk_bam::build_index::build_bam_index(&bytes)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
         std::fs::write(&companion, bai).map_err(|error| {
             Thrown::non_user(
                 PORT_FAILURE,
