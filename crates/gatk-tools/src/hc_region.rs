@@ -687,10 +687,12 @@ pub fn prepare_region(
     if context.dont_genotype {
         return Ok(Prepared::Done(Vec::new()));
     }
-    let genotyping_region = assembly
-        .region_for_genotyping()
-        .expect("a trimmed set has its region")
-        .clone();
+    // Moved out of the set, which nothing asks for its region again.
+    let slot = assembly
+        .region_for_genotyping_mut()
+        .expect("a trimmed set has its region");
+    let emptied = slot.without_reads();
+    let mut genotyping_region = std::mem::replace(slot, emptied);
     if genotyping_region.reads().is_empty() && !context.disable_optimizations {
         return reference_model_for_no_variation(region, false, context).map(Prepared::Done);
     }
@@ -736,15 +738,21 @@ pub fn prepare_region(
     }
 
     // `splitReadsBySample`, then the likelihoods against the trimmed haplotypes.
+    // Past here only the ramped engine reads the region's reads, and the others its spans.
+    let to_score = if ramped {
+        genotyping_region.reads().to_vec()
+    } else {
+        genotyping_region.take_reads()
+    };
     let mut reads: Vec<Vec<BamRecord>> = vec![Vec::new(); context.samples.len()];
-    for read in genotyping_region.reads() {
-        let sample = sample_name(read, context.header);
+    for read in to_score {
+        let sample = sample_name(&read, context.header);
         let index = context
             .samples
             .iter()
             .position(|s| Some(s) == sample.as_ref())
             .ok_or_else(|| calling("a read of no known sample".to_string()))?;
-        reads[index].push(read.clone());
+        reads[index].push(read);
     }
     let mut haplotypes: Vec<_> = assembly.haplotype_list().to_vec();
     let ref_loc = assembly

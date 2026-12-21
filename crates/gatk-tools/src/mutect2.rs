@@ -510,27 +510,32 @@ const OTHER_SUBSTITUTION: usize = 4;
 const INDEL: usize = 5;
 
 impl PileupQualBuffer {
-    /// `accumulateQuals(pileup, refBase, pcrErrorQual)`.
-    fn accumulate(
+    /// `accumulateQuals(pileup, refBase, pcrErrorQual)`, and the size of that pileup.
+    fn accumulate<'e, 'r: 'e>(
         &mut self,
-        elements: &[&gatk_engine::pileup::PileupElement<'_>],
+        elements: impl Iterator<Item = &'e gatk_engine::pileup::PileupElement<'r>>,
         position: i32,
         ref_base: u8,
         pcr_error_qual: i32,
         correction: f64,
-    ) {
+    ) -> usize {
         for buffer in &mut self.buffers {
             buffer.clear();
         }
+        let mut size = 0;
         for pe in elements {
+            size += 1;
+            let inside = pe.is_inside_current_cigar();
             let indel_length = if pe.is_deletion() {
                 pe.current_cigar_element.length as i32
+            } else if inside {
+                0
             } else {
                 pe.length_of_immediately_following_indel() as i32
             };
             if indel_length > 0 {
                 self.buffers[INDEL].push(indel_qual(indel_length));
-            } else if is_next_to_useful_soft_clip(pe) {
+            } else if !inside && is_next_to_useful_soft_clip(pe) {
                 self.buffers[INDEL].push(indel_qual(1));
             } else if pe.base() != ref_base && pe.qual() > MINIMUM_BASE_QUALITY {
                 let read = pe.read;
@@ -554,6 +559,7 @@ impl PileupQualBuffer {
                 }
             }
         }
+        size
     }
 
     /// `likeliestIndexAndQuals`: the first kind with the largest positive quality sum, or the
@@ -626,19 +632,21 @@ fn is_active(
     if pileup.len() >= arguments.callable_depth {
         *callable_sites += 1;
     }
+    // Without a normal sample no read's sample is looked up: all of them are the tumour's.
     let is_normal = |pe: &&gatk_engine::pileup::PileupElement<'_>| {
-        sample_name(pe.read, header).is_some_and(|s| arguments.normal_samples.contains(&s))
+        !arguments.normal_samples.is_empty()
+            && gatk_engine::read_group::attribute(pe.read, header, "SM")
+                .is_some_and(|sample| arguments.normal_samples.iter().any(|s| s == sample))
     };
-    let tumor_pileup: Vec<&gatk_engine::pileup::PileupElement<'_>> =
-        pileup.iter().filter(|pe| !is_normal(pe)).collect();
     // `f1R2CountsCollector.process(tumorPileup, ref)`, with `getKmerAround(position, 1)`: no k-mer
     // where the contig's end cuts the window short.
     if let Some((collector, bases)) = f1r2 {
         let position = context.position as usize;
         let kmer = (position >= 2 && position < bases.len())
             .then(|| String::from_utf8_lossy(&bases[position - 2..=position]).to_ascii_uppercase());
-        let elements: Vec<crate::collect_f1r2_counts::Element> = tumor_pileup
+        let elements: Vec<crate::collect_f1r2_counts::Element> = pileup
             .iter()
+            .filter(|pe| !is_normal(pe))
             .map(|pe| {
                 crate::collect_f1r2_counts::Element::from_pileup(
                     pe,
@@ -648,8 +656,8 @@ fn is_active(
             .collect();
         collector.process(&elements, kmer.as_deref());
     }
-    tumor.accumulate(
-        &tumor_pileup,
+    let tumor_depth = tumor.accumulate(
+        pileup.iter().filter(|pe| !is_normal(pe)),
         context.position,
         ref_base,
         arguments.pcr_snv_qual,
@@ -658,7 +666,7 @@ fn is_active(
     let best_tumor = tumor.likeliest();
     let alt_quals: Vec<u8> = tumor.buffers[best_tumor].iter().map(|&q| q as u8).collect();
     let tumor_log_odds =
-        log_likelihood_ratio((tumor_pileup.len() - alt_quals.len()) as i32, &alt_quals, 1);
+        log_likelihood_ratio((tumor_depth - alt_quals.len()) as i32, &alt_quals, 1);
     if tumor_log_odds < arguments.initial_log_odds {
         return Ok(0.0);
     }
@@ -671,10 +679,8 @@ fn is_active(
         return Ok(1.0);
     }
     if !arguments.normal_samples.is_empty() && !arguments.genotype_germline_sites {
-        let normal_pileup: Vec<&gatk_engine::pileup::PileupElement<'_>> =
-            pileup.iter().filter(|pe| is_normal(pe)).collect();
-        normal.accumulate(
-            &normal_pileup,
+        let normal_depth = normal.accumulate(
+            pileup.iter().filter(|pe| is_normal(pe)),
             context.position,
             ref_base,
             arguments.pcr_snv_qual,
@@ -684,7 +690,7 @@ fn is_active(
         if best_normal == best_tumor {
             let normal_alt_count = normal.buffers[best_normal].len();
             let normal_qual_sum = normal.qual_sum(best_normal);
-            if normal_alt_count as f64 > normal_pileup.len() as f64 * MAX_ALT_FRACTION_IN_NORMAL
+            if normal_alt_count as f64 > normal_depth as f64 * MAX_ALT_FRACTION_IN_NORMAL
                 && normal_qual_sum > MAX_NORMAL_QUAL_SUM
             {
                 return Ok(0.0);
@@ -1209,23 +1215,27 @@ fn prepare_region(
     let genotyping_region = assembly
         .region_for_genotyping_mut()
         .expect("a trimmed set has its region");
-    genotyping_region.retain_reads(|r| r.read_bases.len() >= MINIMUM_READ_LENGTH_AFTER_TRIMMING);
-    let genotyping_region = genotyping_region.clone();
+    // The reads go to the likelihoods; past them only the region's spans are read.
+    let reads = genotyping_region.take_reads();
+    let genotyping_region = genotyping_region.without_reads();
 
     let mut by_sample: Vec<Vec<BamRecord>> = vec![Vec::new(); context.samples.len()];
-    for read in genotyping_region.reads() {
-        let sample = sample_name(read, context.header);
+    for read in reads {
+        if read.read_bases.len() < MINIMUM_READ_LENGTH_AFTER_TRIMMING {
+            continue;
+        }
+        let sample = sample_name(&read, context.header);
         let index = context
             .samples
             .iter()
             .position(|s| Some(s) == sample.as_ref())
             .ok_or_else(|| calling("a read of no known sample"))?;
-        by_sample[index].push(read.clone());
+        by_sample[index].push(read);
     }
     let mut haplotypes: Vec<Haplotype> = assembly.haplotype_list().to_vec();
     let mut likelihoods = context
         .likelihood_engine
-        .compute_read_likelihoods(&haplotypes, context.header, context.samples, &by_sample)
+        .compute_read_likelihoods_owned(&haplotypes, context.header, context.samples, by_sample)
         .map_err(calling)?;
     likelihoods
         .switch_to_natural_log()
@@ -1271,7 +1281,10 @@ fn prepare_region(
         .map_err(calling)?;
     }
     // `uncollapsedReadLikelihoods.alleles()`, which the bamout writes.
-    let initial_haplotypes = haplotypes.clone();
+    let initial_haplotypes = match context.bamout {
+        Some(_) => haplotypes.clone(),
+        None => Vec::new(),
+    };
     // `AlleleFilteringMutect`, on the natural-log matrix.
     if let Some(filter) = &arguments.filter_alleles {
         let alt_pseudocount = if arguments.min_af == 0.0 {
@@ -1339,7 +1352,12 @@ fn genotype_region(
         i64::from(padded.start),
         &context.contig_bases[padded.start as usize - 1..padded.end as usize],
     );
-    let realigned: Vec<BamRecord> = likelihoods.sample_evidence(0).unwrap_or(&[]).to_vec();
+    // Kept for the reference model, the only one to read them once genotyping has the matrix.
+    let realigned: Vec<BamRecord> = if arguments.emit_reference_confidence {
+        likelihoods.sample_evidence(0).unwrap_or(&[]).to_vec()
+    } else {
+        Vec::new()
+    };
     // The bamout reads the matrix as genotyping receives it, before any normalization.
     let mut bamout_tags = context.bamout.map(|_| {
         (
@@ -1462,16 +1480,15 @@ fn remove_unmarked_duplicates(
         return Ok(());
     }
     let kept: Vec<BamRecord> = region
-        .reads()
-        .iter()
+        .take_reads()
+        .into_iter()
         .enumerate()
         .filter(|(i, _)| !duplicates.contains(i))
-        .map(|(_, r)| r.clone())
+        .map(|(_, r)| r)
         .collect();
-    let header_owned = header;
     region.clear_reads();
     region
-        .add_all(kept, header_owned)
+        .add_all(kept, header)
         .map_err(|e| calling(format!("{e:?}")))
 }
 

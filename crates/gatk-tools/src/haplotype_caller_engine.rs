@@ -365,11 +365,12 @@ fn pls_as_gls_in_place(likelihoods: &mut [f64]) {
 fn is_alt_before_assembly(element: &PileupElement<'_>, ref_base: u8) -> bool {
     element.base() != ref_base
         || element.is_deletion()
-        || element.is_before_deletion_start()
-        || element.is_after_deletion_end()
-        || element.is_before_insertion()
-        || element.is_after_insertion()
-        || element.is_next_to_soft_clip()
+        || !element.is_inside_current_cigar()
+            && (element.is_before_deletion_start()
+                || element.is_after_deletion_end()
+                || element.is_before_insertion()
+                || element.is_after_insertion()
+                || element.is_next_to_soft_clip())
 }
 
 /// `AlignmentUtils.countHighQualitySoftClips`: soft-clipped bases of quality above the threshold.
