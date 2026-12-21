@@ -136,6 +136,7 @@
   },
   {
    "name": "HaplotypeCaller",
+   "reps": 2,
    "group": "call",
    "needs": [
     "ApplyBQSR"
