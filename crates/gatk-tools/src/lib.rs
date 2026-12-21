@@ -237,6 +237,7 @@ pub mod sv_concordance;
 pub mod sv_contig_alignments;
 pub mod sv_discovery;
 pub mod sv_evidence;
+pub mod sv_evidence_text;
 pub mod sv_feature_codecs;
 pub mod sv_kmer;
 pub mod sv_novel_adjacency;
