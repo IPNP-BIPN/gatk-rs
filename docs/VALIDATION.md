@@ -115,7 +115,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | ComposeSTRTableFile | gatk-rs | oracle-backed | 12 suite | 0 suite | 22/22 (100.0%) | 2 | 2071 probes (+0), 0/5 diverge | 5 | 2 | none | tests, held-out, masks unmeasured |
 | Concordance | gatk-rs | oracle-backed | 84 suite | 0 suite | 16/16 (100.0%) | 2 | 2516 probes (+17), 0/7 diverge | 4 | 0 | none | tests, masks unmeasured |
 | CondenseDepthEvidence | gatk-rs | oracle-backed | 18 suite | 0 suite | 18/18 (100.0%) | 2 | 2047 probes (+35), 0/9 diverge | 2 | 4 | none | tests, held-out, masks unmeasured |
-| ConvertCountsToDepthFile | gatk-rs | oracle-backed | 118 suite | 20 suite | 21/21 (100.0%) | 2 | not measured | 2 | 4 | none | tests, held-out, fuzzer, masks unmeasured |
+| ConvertCountsToDepthFile | gatk-rs | oracle-backed | 75 suite | 5 suite | 21/21 (100.0%) | 2 | not measured | 2 | 4 | none | tests, held-out, fuzzer, masks unmeasured |
 | ConvertHaplotypeDatabaseToVcf | picard-rs | oracle-backed | not vendored | not vendored | 12/12 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | ConvertHeaderlessHadoopBamShardToBam | gatk-rs | oracle-backed | 21 suite | 0 suite | 12/12 (100.0%) | 2 | 985 probes (+2), 0/6 diverge | 5 | 0 | none | tests, masks unmeasured |
 | ConvertSequencingArtifactToOxoG | picard-rs | oracle-backed | not vendored | not vendored | 13/13 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
@@ -138,10 +138,10 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | CrosscheckFingerprints | picard-rs | oracle-backed | not vendored | not vendored | 24/24 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | CrosscheckReadGroupFingerprints | picard-rs | oracle-backed | not vendored | not vendored | 20/20 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | DenoiseReadCounts | gatk-rs | oracle-backed | 18 suite | 0 suite | 6/6 (100.0%) | 2 | 1458 probes (+0), 0/3 diverge | 8 | 0 | none | tests, masks unmeasured |
-| DepthOfCoverage | gatk-rs | oracle-backed | 60 suite | 0 suite | 20/20 (100.0%) | 2 | 3023 probes (+74), 0/14 diverge | 2 | 1 | none | tests, held-out, masks unmeasured |
+| DepthOfCoverage | gatk-rs | oracle-backed | 82 suite | 0 suite | 20/20 (100.0%) | 2 | 3023 probes (+74), 0/14 diverge | 3 | 0 | none | tests, masks unmeasured |
 | DetermineGermlineContigPloidy | gatk-rs | oracle-backed | 306 suite | 150 suite | 18/18 (100.0%) | 2 | 1046 probes (+2), 0/4 diverge | 4 | 0 | none | tests, masks unmeasured |
 | DiscoverVariantsFromContigAlignmentsSAMSpark | gatk-rs | oracle-backed | 96 | 12 | 19/19 (100.0%) | 2 | 3995 probes (+6), 0/12 diverge | 7 | 0 | none | tests, masks unmeasured |
-| DownsampleByDuplicateSet | gatk-rs | oracle-backed | 62 suite | 20 suite | 18/18 (100.0%) | 2 | 1955 probes (+0), 0/9 diverge | 2 | 3 | none | tests, held-out, masks unmeasured |
+| DownsampleByDuplicateSet | gatk-rs | oracle-backed | 76 suite | 22 suite | 18/18 (100.0%) | 2 | 1955 probes (+0), 0/9 diverge | 2 | 3 | none | tests, held-out, masks unmeasured |
 | DownsampleSam | picard-rs | oracle-backed | not vendored | not vendored | 13/13 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | DumpTabixIndex | gatk-rs | oracle-backed | 11 suite | 0 suite | 7/7 (100.0%) | 2 | 1015 probes (+2), 0/5 diverge | 3 | 0 | none | tests, masks unmeasured |
 | EstimateLibraryComplexity | picard-rs | oracle-backed | not vendored | not vendored | 14/14 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
@@ -180,7 +180,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | GatherBQSRReports | gatk-rs | oracle-backed | 9 suite | 0 suite | 6/6 (100.0%) | 2 | 1907 probes (+0), 0/3 diverge | 2 | 0 | none | tests, masks unmeasured |
 | GatherBamFiles | gatk-rs | oracle-backed | 28 suite | 0 suite | 11/11 (100.0%) | 2 | not measured | 4 | 0 | none | tests, fuzzer, masks unmeasured |
 | GatherNormalArtifactData | gatk-rs | oracle-backed | 11 suite | 0 suite | 6/6 (100.0%) | 2 | 1106 probes (+0), 0/3 diverge | 2 | 0 | none | tests, masks unmeasured |
-| GatherPileupSummaries | gatk-rs | oracle-backed | 74 suite | 20 suite | 6/6 (100.0%) | 2 | 1199 probes (+2), 0/6 diverge | 5 | 0 | none | tests, masks unmeasured |
+| GatherPileupSummaries | gatk-rs | oracle-backed | 17 suite | 0 suite | 6/6 (100.0%) | 2 | 1199 probes (+2), 0/6 diverge | 5 | 0 | none | tests, masks unmeasured |
 | GatherTranches | gatk-rs | oracle-backed | 11 suite | 0 suite | 8/8 (100.0%) | 2 | 1113 probes (+2), 0/7 diverge | 4 | 0 | none | tests, masks unmeasured |
 | GatherVcfs | gatk-rs | oracle-backed | 28 suite | 0 suite | 34/34 (100.0%) | 2 | not measured | 8 | 0 | none | tests, fuzzer, masks unmeasured |
 | GatherVcfsCloud | gatk-rs | oracle-backed | 36309 suite | 0 suite | 11/11 (100.0%) | 2 | 1047 probes (+2), 0/5 diverge | 2 | 0 | none | tests, masks unmeasured |
@@ -208,7 +208,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | IndexFeatureFile | gatk-rs | oracle-backed | 36278 suite | 0 suite | 8/8 (100.0%) | 2 | 1219 probes (+10), 0/9 diverge | 5 | 0 | none | tests, masks unmeasured |
 | IntervalListToBed | picard-rs | oracle-backed | not vendored | not vendored | 8/8 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | IntervalListTools | picard-rs | oracle-backed | not vendored | not vendored | 34/34 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
-| JointGermlineCNVSegmentation | gatk-rs | oracle-backed | 257 suite | 0 suite | 22/22 (100.0%) | 2 | 4190 probes (+0), 0/10 diverge | 7 | 2 | none | tests, held-out, masks unmeasured |
+| JointGermlineCNVSegmentation | gatk-rs | oracle-backed | 258 suite | 0 suite | 22/22 (100.0%) | 2 | 4190 probes (+0), 0/10 diverge | 7 | 2 | none | tests, held-out, masks unmeasured |
 | LearnReadOrientationModel | gatk-rs | oracle-backed | 22 suite | 0 suite | 12/12 (100.0%) | 2 | 1836 probes (+2), 0/6 diverge | 2 | 0 | none | tests, masks unmeasured |
 | LeftAlignAndTrimVariants | gatk-rs | oracle-backed | 128 suite | 0 suite | 22/22 (100.0%) | 2 | 2810 probes (+3), 0/15 diverge | 4 | 0 | none | tests, masks unmeasured |
 | LeftAlignIndels | gatk-rs | oracle-backed | 40 suite | 0 suite | 19/19 (100.0%) | 2 | 2385 probes (+0), 0/7 diverge | 6 | 0 | none | tests, masks unmeasured |
@@ -278,9 +278,9 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | RevertBaseQualityScores | gatk-rs | oracle-backed | 49 suite | 0 suite | 19/19 (100.0%) | 2 | 2187 probes (+0), 0/7 diverge | 4 | 0 | none | tests, masks unmeasured |
 | RevertOriginalBaseQualitiesAndAddMateCigar | picard-rs | oracle-backed | not vendored | not vendored | 15/15 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | RevertSam | picard-rs | oracle-backed | not vendored | not vendored | 21/21 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
-| RevertSamSpark | gatk-rs | oracle-backed | 130 suite | 41 suite | 28/28 (100.0%) | 2 | 2632 probes (+8), 0/18 diverge | 4 | 2 | none | tests, held-out, masks unmeasured |
+| RevertSamSpark | gatk-rs | oracle-backed | 84 | 21 | 28/28 (100.0%) | 2 | 2632 probes (+8), 0/18 diverge | 4 | 2 | none | tests, held-out, masks unmeasured |
 | SVAnnotate | gatk-rs | oracle-backed | 15 suite | 0 suite | 18/18 (100.0%) | 2 | 2777 probes (+2), 0/9 diverge | 4 | 6 | none | tests, held-out, masks unmeasured |
-| SVCluster | gatk-rs | oracle-backed | 256 suite | 0 suite | 24/24 (100.0%) | 2 | 3563 probes (+0), 0/11 diverge | 5 | 5 | none | tests, held-out, masks unmeasured |
+| SVCluster | gatk-rs | oracle-backed | 257 suite | 0 suite | 24/24 (100.0%) | 2 | 3563 probes (+0), 0/11 diverge | 5 | 5 | none | tests, held-out, masks unmeasured |
 | SVConcordance | gatk-rs | oracle-backed | 10 suite | 0 suite | 40/40 (100.0%) | 2 | 3011 probes (+3), 0/8 diverge | 6 | 6 | none | tests, held-out, masks unmeasured |
 | SVStratify | gatk-rs | oracle-backed | 286 suite | 0 suite | 16/16 (100.0%) | 2 | 2739 probes (+1), 0/9 diverge | 8 | 5 | none | tests, held-out, masks unmeasured |
 | SamFormatConverter | picard-rs | oracle-backed | not vendored | not vendored | 9/9 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
@@ -1058,11 +1058,11 @@ counts.tsv, written by the REFERENCE's own CollectReadCounts: this tool is the n
 
 Suites: `depth-of-coverage`.
 
-Inputs: `reads.bai`, `reads.bam`.
+Inputs: `doc_genes.refseq`, `reads.bai`, `reads.bam`.
 
-Held out: `--calculate-coverage-over-genes`.
+Held out: none.
 
-A SMALL window, chr1:101-200, because every base of the interval is a row whether a read reaches it or not: the corpus's usual chr1:1-6000 would make a corpus file of six thousand rows per accepted row of the array. The three table omissions are held at TRUE. The files they would write carry quantiles computed in a partitioned data store this port does not carry, so the port refuses a run that asks for them; holding them true is what makes the array measure the per-base table rather than that refusal, and it narrows the claim to exactly that file. --output-format is held at CSV and --partition-type at `sample` for the same reason: the other format is a padded table and the other partitions are the read group, the library and the centre, none of which this port writes. --calculate-coverage-over-genes is held out: it writes a per-gene table that is not written here either. --min-base-quality and --max-base-quality carry values INSIDE the byte range. Outside it the parser refuses two different ways, which the tool's own golden measures. --include-deletions is held at FALSE: it adds a sixth column, D, to every base-count field, and the ported counter has the five bases and no deletion slot, so the port refuses the run rather than writing a table a column short. --start, --stop and --nBins carry values inside their declared ranges, and --exclude-intervals a window OFF the reads as well as one inside them. The generator steps each numeric argument below its minimum and the shared exclusion covers the whole window, so twenty-two of twenty-three rows measured a parser refusal rather than the counting.
+A SMALL window, chr1:101-200, because every base of the interval is a row whether a read reaches it or not: the corpus's usual chr1:1-6000 would make a corpus file of six thousand rows per accepted row of the array. --omit-locus-table and --omit-per-sample-statistics are held at TRUE: the array compares the per-base file, and the cumulative tables and per-sample summaries are measured by the depth-of-coverage suite. --omit-interval-statistics is held at FALSE, because every row carries --calculate-coverage-over-genes and the parser refuses the two together. --output-format is held at CSV and --partition-type at `sample` for the same reason: the other format is a padded table and the other partitions are the read group, the library and the centre, none of which this port writes. --calculate-coverage-over-genes is doc_genes.refseq, whose genes the fixture places around both windows and the exclusion. The array compares the per-base file and the run; the gene and interval tables themselves are measured by the depth-of-coverage suite. --min-base-quality and --max-base-quality carry values INSIDE the byte range. Outside it the parser refuses two different ways, which the tool's own golden measures. --include-deletions is held at FALSE: it adds a sixth column, D, to every base-count field, and the ported counter has the five bases and no deletion slot, so the port refuses the run rather than writing a table a column short. --start, --stop and --nBins carry values inside their declared ranges, and --exclude-intervals a window OFF the reads as well as one inside them. The generator steps each numeric argument below its minimum and the shared exclusion covers the whole window, so twenty-two of twenty-three rows measured a parser refusal rather than the counting.
 
 ### DetermineGermlineContigPloidy
 
