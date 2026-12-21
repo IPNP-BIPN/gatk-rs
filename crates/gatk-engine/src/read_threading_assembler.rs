@@ -1100,8 +1100,8 @@ fn cleanup_seq_graph(
 
 /// `ReadThreadingGraph.determineNonUniqueKmers` over the reference is not empty.
 fn has_non_unique_kmers(sequence: &[u8], kmer_size: usize) -> bool {
-    let mut seen = std::collections::HashSet::new();
-    sequence.windows(kmer_size).any(|kmer| !seen.insert(kmer))
+    let mut kmers = crate::read_threading_graph::RepeatedKmers::default();
+    !kmers.find(sequence, kmer_size).is_empty()
 }
 
 /// `pathIsTooDivergentFromReference`: the CIGAR has an N.

@@ -41,6 +41,13 @@ use crate::priority_queue::PriorityQueue;
 mod dangling_ends;
 pub mod junction_trees;
 
+/// A vertex's edges, held in the vertex until there are three: nearly every vertex of an assembly
+/// graph has one way in and one way out.
+pub(crate) type EdgeList = smallvec::SmallVec<[usize; 2]>;
+
+/// A k-mer's bases, held in place up to 32 (HaplotypeCaller's own are 10 and 25).
+pub type Kmer = smallvec::SmallVec<[u8; 32]>;
+
 /// `ANONYMOUS_SAMPLE`: the sample every sequence added without one belongs to, the reference's
 /// included.
 pub const ANONYMOUS_SAMPLE: &str = "XXX_UNNAMED_XXX";
@@ -78,11 +85,12 @@ pub enum GraphError {
     Alignment(crate::alignment_utils::AlignmentError),
 }
 
-/// `MultiDeBruijnVertex`: a k-mer's bases and the debugging text `buildGraphIfNecessary` appends to.
+/// `MultiDeBruijnVertex`: a k-mer's bases and the debugging text, `+` once `buildGraphIfNecessary`
+/// has found the k-mer tracked.
 #[derive(Debug, Clone)]
 pub struct Vertex {
-    pub sequence: Vec<u8>,
-    pub additional_info: String,
+    pub sequence: Kmer,
+    pub additional_info: &'static str,
 }
 
 impl Vertex {
@@ -165,6 +173,71 @@ impl Edge {
     }
 }
 
+/// `determineNonUniqueKmers`: the k-mers of a sequence that came earlier in it, one sequence after
+/// another. A k-mer of A, C, G and T alone is two bits a base, which tells k-mers apart as their
+/// bytes do; anything else is compared as bytes.
+#[derive(Default)]
+pub(crate) struct RepeatedKmers {
+    /// An open-addressing set of codes. A slot belongs to the sequence whose number it carries, so
+    /// nothing is cleared between sequences.
+    slots: Vec<(u64, u64)>,
+    sequence: u64,
+    repeated: Vec<usize>,
+}
+
+impl RepeatedKmers {
+    /// Where each repeated k-mer of `bases` starts.
+    pub(crate) fn find(&mut self, bases: &[u8], k: usize) -> &[usize] {
+        self.repeated.clear();
+        if bases.len() < k {
+            return &self.repeated;
+        }
+        if !(1..=31).contains(&k) || !bases.iter().all(|b| matches!(b, b'A' | b'C' | b'G' | b'T')) {
+            let mut seen = FxHashSet::default();
+            let starts = 0..=bases.len() - k;
+            self.repeated
+                .extend(starts.filter(|&i| !seen.insert(&bases[i..i + k])));
+            return &self.repeated;
+        }
+        // At most half full, so a probe ends.
+        let size = (2 * bases.len()).next_power_of_two();
+        if self.slots.len() < size {
+            self.slots = vec![(0, 0); size];
+            self.sequence = 0;
+        }
+        self.sequence += 1;
+        let last = self.slots.len() - 1;
+        let mask = (1u64 << (2 * k)) - 1;
+        let mut code = 0u64;
+        for (i, base) in bases.iter().enumerate() {
+            let bits = match base {
+                b'A' => 0,
+                b'C' => 1,
+                b'G' => 2,
+                _ => 3,
+            };
+            code = ((code << 2) | bits) & mask;
+            if i + 1 < k {
+                continue;
+            }
+            // Fibonacci hashing: the product's high half spreads the code over the slots.
+            let mut slot = (code.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize & last;
+            loop {
+                if self.slots[slot].1 != self.sequence {
+                    self.slots[slot] = (code, self.sequence);
+                    break;
+                }
+                if self.slots[slot].0 == code {
+                    self.repeated.push(i + 1 - k);
+                    break;
+                }
+                slot = (slot + 1) & last;
+            }
+        }
+        &self.repeated
+    }
+}
+
 /// `SequenceForKmers`.
 #[derive(Debug, Clone)]
 struct SequenceForKmers {
@@ -187,15 +260,17 @@ pub struct ReadThreadingGraph {
     /// removing from a `LinkedHashMap` or an array-backed set does.
     vertex_alive: Vec<bool>,
     edge_alive: Vec<bool>,
-    outgoing: Vec<Vec<usize>>,
-    incoming: Vec<Vec<usize>>,
+    /// How many vertices are still in the graph, `vertexSet().size()`.
+    live_vertices: usize,
+    outgoing: Vec<EdgeList>,
+    incoming: Vec<EdgeList>,
     /// `pending`, a `LinkedHashMap` from sample to its sequences.
     pending: Vec<(String, Vec<SequenceForKmers>)>,
     /// `kmerToVertexMap`, a `LinkedHashMap`: the entries in insertion order (`None` once removed),
     /// and an index into them.
     /// The vertex of each tracked k-mer, whose sequence is the k-mer.
     kmer_entries: Vec<Option<usize>>,
-    kmer_index: FxHashMap<Vec<u8>, usize>,
+    kmer_index: FxHashMap<Kmer, usize>,
     non_unique: FxHashSet<Vec<u8>>,
     reference_path: Option<Vec<usize>>,
     ref_source: Option<Vec<u8>>,
@@ -228,6 +303,7 @@ impl ReadThreadingGraph {
             edges: Vec::new(),
             vertex_alive: Vec::new(),
             edge_alive: Vec::new(),
+            live_vertices: 0,
             outgoing: Vec::new(),
             incoming: Vec::new(),
             pending: Vec::new(),
@@ -301,7 +377,7 @@ impl ReadThreadingGraph {
     }
 
     pub fn vertex_count(&self) -> usize {
-        self.vertex_ids().count()
+        self.live_vertices
     }
 
     pub fn edge_count(&self) -> usize {
@@ -431,7 +507,7 @@ impl ReadThreadingGraph {
         }
         self.already_built = true;
         for vertex in self.kmer_entries.iter().flatten() {
-            self.vertices[*vertex].additional_info.push('+');
+            self.vertices[*vertex].additional_info = "+";
         }
         Ok(())
     }
@@ -440,44 +516,13 @@ impl ReadThreadingGraph {
     fn determine_non_uniques(&self) -> FxHashSet<Vec<u8>> {
         let k = self.kmer_size;
         let mut non_unique = FxHashSet::default();
-        // One set for every sequence, cleared between them: it keeps its buckets.
-        let mut seen = FxHashSet::default();
-        let mut seen_codes = FxHashSet::default();
+        let mut repeats = RepeatedKmers::default();
         for (_, sequences) in &self.pending {
             for sequence in sequences {
                 // `determineNonUniqueKmers` starts at 0, not at `start`.
-                if sequence.stop < k {
-                    continue;
-                }
                 let bases = &sequence.sequence[..sequence.stop];
-                // A k-mer of A, C, G and T alone is two bits a base, which tells k-mers apart as
-                // their bytes do; anything else is compared as bytes.
-                if (1..=31).contains(&k)
-                    && bases.iter().all(|b| matches!(b, b'A' | b'C' | b'G' | b'T'))
-                {
-                    seen_codes.clear();
-                    let mask = (1u64 << (2 * k)) - 1;
-                    let mut code = 0u64;
-                    for (i, base) in bases.iter().enumerate() {
-                        let bits = match base {
-                            b'A' => 0,
-                            b'C' => 1,
-                            b'G' => 2,
-                            _ => 3,
-                        };
-                        code = ((code << 2) | bits) & mask;
-                        if i + 1 >= k && !seen_codes.insert(code) {
-                            non_unique.insert(bases[i + 1 - k..=i].to_vec());
-                        }
-                    }
-                    continue;
-                }
-                seen.clear();
-                for i in 0..=sequence.stop - k {
-                    let kmer = &sequence.sequence[i..i + k];
-                    if !seen.insert(kmer) {
-                        non_unique.insert(kmer.to_vec());
-                    }
+                for &start in repeats.find(bases, k) {
+                    non_unique.insert(bases[start..start + k].to_vec());
                 }
             }
         }
@@ -603,20 +648,29 @@ impl ReadThreadingGraph {
 
     /// `createVertex`: a new vertex, tracked unless its k-mer is non-unique or already tracked.
     fn create_vertex(&mut self, kmer: &[u8]) -> usize {
-        let vertex = self.vertices.len();
-        self.vertices.push(Vertex {
-            sequence: kmer.to_vec(),
-            additional_info: String::new(),
-        });
-        self.vertex_alive.push(true);
-        self.outgoing.push(Vec::new());
-        self.incoming.push(Vec::new());
-        if !self.non_unique.contains(kmer) && !self.kmer_index.contains_key(kmer) {
-            self.kmer_index
-                .insert(kmer.to_vec(), self.kmer_entries.len());
-            self.kmer_entries.push(Some(vertex));
+        let sequence = Kmer::from_slice(kmer);
+        let vertex = self.push_vertex(sequence.clone());
+        if !self.non_unique.contains(kmer) {
+            if let std::collections::hash_map::Entry::Vacant(slot) = self.kmer_index.entry(sequence)
+            {
+                slot.insert(self.kmer_entries.len());
+                self.kmer_entries.push(Some(vertex));
+            }
         }
         vertex
+    }
+
+    /// `addVertex(new MultiDeBruijnVertex(sequence))`.
+    fn push_vertex(&mut self, sequence: Kmer) -> usize {
+        self.vertices.push(Vertex {
+            sequence,
+            additional_info: "",
+        });
+        self.vertex_alive.push(true);
+        self.live_vertices += 1;
+        self.outgoing.push(EdgeList::new());
+        self.incoming.push(EdgeList::new());
+        self.vertices.len() - 1
     }
 
     /// `extendChainByOne`.
@@ -787,8 +841,8 @@ impl ReadThreadingGraph {
         }
         self.edge_alive[edge] = false;
         let Edge { source, target, .. } = self.edges[edge];
-        self.outgoing[source].retain(|&e| e != edge);
-        self.incoming[target].retain(|&e| e != edge);
+        self.outgoing[source].retain(|e| *e != edge);
+        self.incoming[target].retain(|e| *e != edge);
     }
 
     /// `AbstractReadThreadingGraph.removeVertex`: JGraphT's (its edges first, then the vertex),
@@ -797,7 +851,7 @@ impl ReadThreadingGraph {
         if !self.vertex_alive[vertex] {
             return;
         }
-        let touching: Vec<usize> = self.outgoing[vertex]
+        let touching: EdgeList = self.outgoing[vertex]
             .iter()
             .chain(self.incoming[vertex].iter())
             .copied()
@@ -806,6 +860,7 @@ impl ReadThreadingGraph {
             self.remove_edge(edge);
         }
         self.vertex_alive[vertex] = false;
+        self.live_vertices -= 1;
         if let Some(entry) = self.kmer_index.remove(&self.vertices[vertex].sequence) {
             self.kmer_entries[entry] = None;
         }
@@ -882,7 +937,7 @@ impl ReadThreadingGraph {
     /// `getAdditionalSequence(v)`: the whole k-mer at a source, else its last base.
     pub fn additional_sequence(&self, vertex: usize) -> Vec<u8> {
         if self.in_degree(vertex) == 0 {
-            self.vertices[vertex].sequence.clone()
+            self.vertices[vertex].sequence.to_vec()
         } else {
             vec![self.vertices[vertex].suffix()]
         }
@@ -908,20 +963,13 @@ impl ReadThreadingGraph {
 
     /// `getAdditionalSequence(v, true)`: the whole k-mer.
     fn additional_sequence_as_source(&self, vertex: usize) -> Vec<u8> {
-        self.vertices[vertex].sequence.clone()
+        self.vertices[vertex].sequence.to_vec()
     }
 
     /// `addVertex` and `addEdge(source, target)` for the symbolic end the junction trees need: the
     /// edge factory's default edge, multiplicity one and not on the reference.
     fn add_symbolic_end(&mut self, sink: usize) -> usize {
-        let vertex = self.vertices.len();
-        self.vertices.push(Vertex {
-            sequence: vec![b'_'],
-            additional_info: String::new(),
-        });
-        self.vertex_alive.push(true);
-        self.outgoing.push(Vec::new());
-        self.incoming.push(Vec::new());
+        let vertex = self.push_vertex(Kmer::from_slice(b"_"));
         let edge = self.edges.len();
         self.add_edge(sink, vertex, false, 1);
         edge
@@ -1008,7 +1056,7 @@ pub fn chain_bases(graph: &ReadThreadingGraph, chain: &Chain) -> Vec<u8> {
     let mut bases = graph
         .vertex(graph.edge(chain.edges[0]).source)
         .sequence
-        .clone();
+        .to_vec();
     for &edge in &chain.edges {
         bases.push(graph.vertex(graph.edge(edge).target).suffix());
     }
@@ -1305,7 +1353,7 @@ mod tests {
         graph.build_graph_if_necessary().unwrap();
         let acgt = graph
             .vertex_ids()
-            .filter(|&v| graph.vertex(v).sequence == b"ACGT")
+            .filter(|&v| graph.vertex(v).sequence[..] == *b"ACGT")
             .count();
         assert_eq!(acgt, 2);
         assert!(graph.kmer_to_vertex().all(|(k, _)| k != b"ACGT"));
