@@ -672,7 +672,7 @@ fn compare_vcf(found: &Found, text: &[u8], report: &mut Report) {
     // them; htsjdk-rs reads the reference's bytes.
     let filled: Vec<_> = text
         .split('\n')
-        .map(gatk_engine::vcf_text::fill_empty_list_elements)
+        .map(|line| gatk_engine::vcf_text::fill_empty_list_elements(line, |_| true))
         .collect();
     let filled = filled.join("\n");
     if filled != text {

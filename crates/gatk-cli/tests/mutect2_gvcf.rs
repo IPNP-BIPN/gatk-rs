@@ -174,7 +174,7 @@ fn every_run_matches_the_golden_in_the_dumps_order() {
             .map(|line| {
                 format!(
                     "{}\n",
-                    gatk_engine::vcf_text::fill_empty_list_elements(line)
+                    gatk_engine::vcf_text::fill_empty_list_elements(line, |_| true)
                 )
             })
             .collect();
