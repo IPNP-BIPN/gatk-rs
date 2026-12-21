@@ -11,6 +11,8 @@ use std::collections::binary_heap::{BinaryHeap, PeekMut};
 use std::io::{BufRead, BufReader, BufWriter, Seek, Write};
 use std::path::PathBuf;
 
+use htsjdk_bam::record::BamRecord;
+
 /// How an item goes to a run on disk and comes back.
 pub trait Spill: Sized {
     /// About what the item holds in memory, which is what the budget counts.
@@ -197,24 +199,210 @@ impl<T: Spill, F: Fn(&T, &T) -> Ordering + Copy> Iterator for Sorted<T, F> {
     }
 }
 
-/// A read goes to a run as its BAM record, length prefix included.
-impl Spill for htsjdk_bam::record::BamRecord {
+/// A read on its way through a sort to the file it is written to: its BAM record, length prefix
+/// included, which is what a run on disk holds and what a BAM is written from. Spark's shuffle
+/// carries a read the same way, through `SAMRecordSparkCodec`.
+#[derive(Clone)]
+pub enum SortedRead {
+    Encoded {
+        /// [`file_order`] of the read, at hand for the comparisons it settles.
+        place: u64,
+        bytes: Box<[u8]>,
+    },
+    /// A read that does not encode, for whoever writes it to refuse.
+    Whole(Box<BamRecord>),
+}
+
+/// The fields of a BAM record, from its length prefix on.
+const REFERENCE_INDEX: usize = 4;
+const POSITION: usize = 8;
+const NAME_LENGTH: usize = 12;
+const MAPPING_QUALITY: usize = 13;
+const CIGAR_LENGTH: usize = 16;
+const FLAGS: usize = 18;
+const MATE_REFERENCE_INDEX: usize = 24;
+const MATE_POSITION: usize = 28;
+const INSERT_SIZE: usize = 32;
+const NAME: usize = 36;
+
+const REVERSE: u16 = 0x10;
+
+/// `SAMRecordCoordinateComparator.fileOrderCompare` as the order of a number: the reference index,
+/// then the start, and every read without a reference last, whatever its start.
+fn file_order(reference_index: i32, alignment_start: i32) -> u64 {
+    if reference_index == -1 {
+        return u64::MAX;
+    }
+    let ordered = |value: i32| u64::from((value as u32) ^ (1 << 31));
+    (ordered(reference_index) << 32) | ordered(alignment_start)
+}
+
+fn int(bytes: &[u8], at: usize) -> i32 {
+    i32::from_le_bytes(std::array::from_fn(|byte| bytes[at + byte]))
+}
+
+fn short(bytes: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([bytes[at], bytes[at + 1]])
+}
+
+impl SortedRead {
+    pub fn new(record: BamRecord) -> Self {
+        // A read's own size to the byte, near enough, so the buffer is not grown and then cut.
+        let mut bytes = Vec::with_capacity(
+            NAME + 8
+                + record.read_name.len()
+                + 4 * record.cigar.elements.len()
+                + 2 * record.read_bases.len()
+                + 128,
+        );
+        match record.encode_into(&mut bytes) {
+            Ok(()) => SortedRead::Encoded {
+                place: file_order(record.reference_index, record.alignment_start),
+                bytes: bytes.into_boxed_slice(),
+            },
+            Err(_) => SortedRead::Whole(Box::new(record)),
+        }
+    }
+
+    /// The BAM record's bytes, unless it has none.
+    pub fn encoded(&self) -> Option<&[u8]> {
+        match self {
+            SortedRead::Encoded { bytes, .. } => Some(bytes),
+            SortedRead::Whole(_) => None,
+        }
+    }
+
+    pub fn into_record(self) -> BamRecord {
+        match self {
+            SortedRead::Encoded { bytes, .. } => match BamRecord::decode(&bytes) {
+                Ok(Some((record, _))) => record,
+                _ => unreachable!("a read this run encoded decodes"),
+            },
+            SortedRead::Whole(record) => *record,
+        }
+    }
+
+    /// Where the read lies, as `BAMIndexer.processAlignment` asks for it: its reference index, its
+    /// start and its end, and whether it is unmapped.
+    pub fn span(&self) -> (i32, i32, i32, bool) {
+        match self {
+            SortedRead::Encoded { bytes, .. } => {
+                let start = int(bytes, POSITION) + 1;
+                let unmapped = short(bytes, FLAGS) & 0x4 != 0;
+                let cigar = &bytes[NAME + usize::from(bytes[NAME_LENGTH])..]
+                    [..4 * usize::from(short(bytes, CIGAR_LENGTH))];
+                let end = if unmapped {
+                    0
+                } else {
+                    let length: u32 = cigar
+                        .chunks_exact(4)
+                        .map(|element| int(element, 0) as u32)
+                        .filter(|element| {
+                            htsjdk_bam::cigar::Op::from_binary(element & 0xf)
+                                .is_some_and(|op| op.consumes_reference_bases())
+                        })
+                        .map(|element| element >> 4)
+                        .sum();
+                    start + length as i32 - 1
+                };
+                (int(bytes, REFERENCE_INDEX), start, end, unmapped)
+            }
+            SortedRead::Whole(record) => (
+                record.reference_index,
+                record.alignment_start,
+                record.alignment_end(),
+                record.read_unmapped(),
+            ),
+        }
+    }
+
+    /// The bytes of two encoded reads: the orders below are read off them as far as they go.
+    fn both<'a>(&'a self, other: &'a Self) -> Option<[&'a [u8]; 2]> {
+        Some([self.encoded()?, other.encoded()?])
+    }
+
+    /// `SAMRecordCoordinateComparator.compare`.
+    pub fn by_coordinate(&self, other: &Self) -> Ordering {
+        if let (SortedRead::Encoded { place: a, .. }, SortedRead::Encoded { place: b, .. }) =
+            (self, other)
+        {
+            if a != b {
+                return a.cmp(b);
+            }
+        }
+        if let Some(reads) = self.both(other) {
+            let [a, b] = reads.map(fields);
+            if a.flags & REVERSE == b.flags & REVERSE {
+                let [left, right] = reads.map(name);
+                if left != right {
+                    return left.cmp(right);
+                }
+            }
+            return htsjdk_bam::coordinate::compare(&a, &b);
+        }
+        htsjdk_bam::coordinate::compare(&self.clone().into_record(), &other.clone().into_record())
+    }
+
+    /// `SAMRecordQueryNameComparator.compare`, whose last tie-break is a tag.
+    pub fn by_query_name(&self, other: &Self) -> Ordering {
+        if let Some(reads) = self.both(other) {
+            let [left, right] = reads.map(name);
+            let [a, b] = reads.map(fields);
+            let order = left
+                .cmp(right)
+                .then_with(|| htsjdk_bam::query_name::compare(&a, &b));
+            if order != Ordering::Equal {
+                return order;
+            }
+        }
+        htsjdk_bam::query_name::compare(&self.clone().into_record(), &other.clone().into_record())
+    }
+}
+
+/// An encoded read's name, its terminator aside.
+fn name(bytes: &[u8]) -> &[u8] {
+    &bytes[NAME..NAME + usize::from(bytes[NAME_LENGTH]) - 1]
+}
+
+/// What the two comparators read of an encoded read but its name and its `HI` tag, which a read
+/// without either ties on.
+fn fields(bytes: &[u8]) -> BamRecord {
+    BamRecord {
+        flags: short(bytes, FLAGS),
+        reference_index: int(bytes, REFERENCE_INDEX),
+        alignment_start: int(bytes, POSITION) + 1,
+        mapping_quality: bytes[MAPPING_QUALITY],
+        mate_reference_index: int(bytes, MATE_REFERENCE_INDEX),
+        mate_alignment_start: int(bytes, MATE_POSITION) + 1,
+        inferred_insert_size: int(bytes, INSERT_SIZE),
+        ..BamRecord::default()
+    }
+}
+
+impl Spill for SortedRead {
     fn footprint(&self) -> usize {
-        // The heap behind the fields, and an allocator's header for each of them.
-        self.read_name.len()
-            + self.read_bases.len()
-            + self.base_qualities.len()
-            + 8 * self.cigar.elements.len()
-            // The size of the block a read from a file still holds: counting its tags would
-            // decode every one of them.
-            + self.tags.binary_size().unwrap_or(0)
-            + 64
+        match self {
+            // An allocator's header beside the bytes.
+            SortedRead::Encoded { bytes, .. } => bytes.len() + 16,
+            SortedRead::Whole(record) => {
+                std::mem::size_of::<BamRecord>()
+                    + record.read_name.len()
+                    + record.read_bases.len()
+                    + record.base_qualities.len()
+            }
+        }
     }
 
     fn spill(&self, out: &mut Vec<u8>) -> std::io::Result<()> {
-        self.encode_into(out).map_err(|error| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{error:?}"))
-        })
+        match self {
+            SortedRead::Encoded { bytes, .. } => {
+                out.extend_from_slice(bytes);
+                Ok(())
+            }
+            SortedRead::Whole(record) => record.encode_into(out).map_err(|error| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{error:?}"))
+            }),
+        }
     }
 
     fn unspill(input: &mut impl BufRead) -> std::io::Result<Option<Self>> {
@@ -223,14 +411,13 @@ impl Spill for htsjdk_bam::record::BamRecord {
             return Ok(None);
         }
         input.read_exact(&mut length)?;
-        let mut bytes = length.to_vec();
-        bytes.resize(4 + u32::from_le_bytes(length) as usize, 0);
+        let mut bytes = vec![0; 4 + u32::from_le_bytes(length) as usize].into_boxed_slice();
+        bytes[..4].copy_from_slice(&length);
         input.read_exact(&mut bytes[4..])?;
-        match htsjdk_bam::record::BamRecord::decode(&bytes) {
-            Ok(Some((record, _))) => Ok(Some(record)),
-            Ok(None) => Err(std::io::ErrorKind::UnexpectedEof.into()),
-            Err(error) => Err(std::io::Error::other(format!("{error:?}"))),
-        }
+        Ok(Some(SortedRead::Encoded {
+            place: file_order(int(&bytes, REFERENCE_INDEX), int(&bytes, POSITION) + 1),
+            bytes,
+        }))
     }
 }
 
@@ -342,29 +529,101 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_read_comes_back_from_a_run_as_it_went() {
-        let mut record = htsjdk_bam::record::BamRecord {
+    /// Reads that tie on all but one field each, in every pair, with and without a reference.
+    fn reads() -> Vec<BamRecord> {
+        let mut read = BamRecord {
             read_name: "q1".to_string(),
+            flags: 0x41,
+            alignment_start: 100,
+            mapping_quality: 7,
+            mate_alignment_start: 200,
+            inferred_insert_size: 150,
+            cigar: htsjdk_bam::cigar::Cigar::decode(&[2 << 4, (3 << 4) | 2, (2 << 4) | 4]).unwrap(),
             read_bases: b"ACGT".to_vec(),
             base_qualities: vec![30, 31, 32, 33],
             ..Default::default()
         };
-        record.tags.insert(
+        read.tags.insert(
             htsjdk_bam::tag::Tag::new(b"RG"),
             htsjdk_bam::tag::TagValue::Str("rg".to_string()),
         );
+        let changes: [fn(&mut BamRecord); 13] = [
+            |_| {},
+            |read| read.read_name = "q10".to_string(),
+            |read| read.read_name = "é".to_string(),
+            |read| read.flags = 0x51,
+            |read| read.flags = 0x81,
+            |read| read.flags = 0x4,
+            |read| read.alignment_start = 0,
+            |read| read.reference_index = 1,
+            |read| (read.reference_index, read.alignment_start) = (-1, 0),
+            |read| (read.reference_index, read.alignment_start) = (-1, 5),
+            |read| read.mapping_quality = 200,
+            |read| (read.mate_reference_index, read.mate_alignment_start) = (-1, 0),
+            |read| {
+                read.tags.insert(
+                    htsjdk_bam::tag::Tag::new(b"HI"),
+                    htsjdk_bam::tag::TagValue::Int(2),
+                );
+            },
+        ];
+        let changed = |change: &fn(&mut BamRecord)| {
+            let mut read = read.clone();
+            change(&mut read);
+            read
+        };
+        changes.iter().map(changed).collect()
+    }
+
+    #[test]
+    fn a_read_comes_back_from_a_run_as_it_went() {
+        let reads = reads();
         let mut bytes = Vec::new();
-        record.spill(&mut bytes).unwrap();
-        record.spill(&mut bytes).unwrap();
-        let mut input = std::io::BufReader::new(bytes.as_slice());
-        for _ in 0..2 {
-            let back = htsjdk_bam::record::BamRecord::unspill(&mut input).unwrap();
-            assert_eq!(back.as_ref(), Some(&record));
+        for read in &reads {
+            SortedRead::new(read.clone()).spill(&mut bytes).unwrap();
         }
-        assert!(htsjdk_bam::record::BamRecord::unspill(&mut input)
-            .unwrap()
-            .is_none());
+        let mut input = std::io::BufReader::new(bytes.as_slice());
+        for read in &reads {
+            let back = SortedRead::unspill(&mut input).unwrap().unwrap();
+            let span = (
+                read.reference_index,
+                read.alignment_start,
+                read.alignment_end(),
+                read.read_unmapped(),
+            );
+            assert_eq!(back.span(), span);
+            assert_eq!(&back.into_record(), read);
+        }
+        assert!(SortedRead::unspill(&mut input).unwrap().is_none());
         assert_eq!(input.bytes().count(), 0);
+    }
+
+    #[test]
+    fn encoded_reads_take_the_orders_of_their_records() {
+        let reads = reads();
+        let mut sorted: Vec<SortedRead> = reads.iter().cloned().map(SortedRead::new).collect();
+        assert!(sorted.iter().all(|read| read.encoded().is_some()));
+        // One that does not encode takes its place among them all the same.
+        let mut whole = reads.clone();
+        whole.push(BamRecord {
+            read_name: "q".repeat(300),
+            ..reads[0].clone()
+        });
+        sorted.push(SortedRead::new(whole[whole.len() - 1].clone()));
+        assert!(sorted[sorted.len() - 1].encoded().is_none());
+        for (a, left) in whole.iter().zip(&sorted) {
+            for (b, right) in whole.iter().zip(&sorted) {
+                assert_eq!(
+                    left.by_coordinate(right),
+                    htsjdk_bam::coordinate::compare(a, b),
+                    "{a:?} against {b:?}"
+                );
+                assert_eq!(
+                    left.by_query_name(right),
+                    htsjdk_bam::query_name::compare(a, b),
+                    "{a:?} against {b:?}"
+                );
+            }
+        }
     }
 }

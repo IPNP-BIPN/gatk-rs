@@ -1244,6 +1244,18 @@ impl Iterator for Records<'_> {
 }
 
 impl Records<'_> {
+    /// Where in the file the next record starts, for a traversal from Disq's split start; to be
+    /// asked from the first record on, as it is only known of blocks inflated one at a time.
+    pub fn position(&mut self) -> Option<u64> {
+        match &mut self.kind {
+            Kind::Tail(cursor) => {
+                cursor.batched = false;
+                Some(cursor.virtual_pos())
+            }
+            _ => None,
+        }
+    }
+
     fn advance(&mut self) -> Result<Option<BamRecord>, ReadsError> {
         let source = self.source;
         match &mut self.kind {
