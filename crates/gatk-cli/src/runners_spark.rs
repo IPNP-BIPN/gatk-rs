@@ -2758,7 +2758,7 @@ fn pathseq_filter_arguments(
 fn pathseq_run_filter(
     parser: &Parser,
     tool: &str,
-    records: Vec<BamRecord>,
+    records: Traversal<'_>,
     contigs: &[String],
     arguments: &gatk_tools::pathseq_filter::FilterArguments,
 ) -> Result<gatk_tools::pathseq_filter::Filtered, Thrown> {
@@ -2772,9 +2772,13 @@ fn pathseq_run_filter(
                     "Bad input: Unknown kmer set extension in file name {path}"
                 ));
             }
-            let bytes =
-                std::fs::read(&path).map_err(|_| format!("{path} (No such file or directory)"))?;
-            filter::read_kmer_library(&path, &bytes)
+            let file = std::fs::File::open(&path)
+                .and_then(|file| Ok((file.metadata()?, file)))
+                .ok()
+                .filter(|(data, _)| !data.is_dir());
+            let (data, file) = file.ok_or_else(|| format!("{path} (No such file or directory)"))?;
+            let file = std::io::BufReader::with_capacity(1 << 20, file);
+            filter::read_kmer_library(&path, file, data.len())
         }
     });
     let load_kmers = load_kmers
@@ -2818,8 +2822,20 @@ fn pathseq_run_filter(
     let host_filter = host_filter
         .as_ref()
         .map(|run| run as &filter::HostFilter<'_>);
-    let filtered = filter::do_filter(records, contigs, arguments, load_kmers, host_filter)
-        .map_err(pathseq_task_failure)?;
+    // A refusal of the traversal, wherever it is, comes before the filter's own.
+    let mut records = traversed(records)?;
+    let mut refused = None;
+    let reads = records
+        .by_ref()
+        .map_while(|record| record.map_err(|error| refused = Some(error)).ok());
+    let filtered = filter::do_filter(reads, contigs, arguments, load_kmers, host_filter);
+    if let Some(error) = refused.or_else(|| match &filtered {
+        Ok(_) => None,
+        Err(_) => records.find_map(Result::err),
+    }) {
+        return Err(error);
+    }
+    let filtered = filtered.map_err(pathseq_task_failure)?;
     if let Some(path) = argument(parser, "filter-metrics") {
         let headers = [
             crate::command_line::expanded(tool, parser),
@@ -2849,10 +2865,14 @@ pub fn pathseq_pipeline_spark(parser: &Parser) -> Outcome {
     }
     let filter_arguments = pathseq_filter_arguments(parser)?;
     let filter_reads = read_filter(parser, &filters, &header)?;
-    let records = gatk_tools::read_walker::traverse(&source, &intervals, &filter_reads)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
     let contigs: Vec<String> = header.sequences.iter().map(|s| s.name.clone()).collect();
-    let filtered = pathseq_run_filter(parser, tool, records, &contigs, &filter_arguments)?;
+    let filtered = pathseq_run_filter(
+        parser,
+        tool,
+        (&source, &intervals, &filter_reads),
+        &contigs,
+        &filter_arguments,
+    )?;
     let total = filtered.paired.len() + filtered.unpaired.len();
 
     // `repartition`, which moves pairs as a whole.
@@ -2979,10 +2999,14 @@ pub fn pathseq_filter_spark(parser: &Parser) -> Outcome {
     } = spark_startup(parser, tool)?;
     let arguments = pathseq_filter_arguments(parser)?;
     let filter_reads = read_filter(parser, &filters, &header)?;
-    let records = gatk_tools::read_walker::traverse(&source, &intervals, &filter_reads)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
     let contigs: Vec<String> = header.sequences.iter().map(|s| s.name.clone()).collect();
-    let filtered = pathseq_run_filter(parser, tool, records, &contigs, &arguments)?;
+    let filtered = pathseq_run_filter(
+        parser,
+        tool,
+        (&source, &intervals, &filter_reads),
+        &contigs,
+        &arguments,
+    )?;
 
     let mut cleared = header.clone();
     cleared.sequences.clear();

@@ -15,6 +15,8 @@
 //! set, so a read that lost its mate loses the mate flags too.
 
 use std::collections::{HashSet, VecDeque};
+use std::hash::BuildHasherDefault;
+use std::io::Read;
 
 use gatk_engine::java_hash::JavaHashMap;
 use gatk_engine::java_random::JavaRandom;
@@ -137,7 +139,7 @@ pub enum KmerLibrary {
     Set {
         kmer_size: usize,
         mask: Kmer,
-        values: HashSet<i64>,
+        values: HashSet<i64, BuildHasherDefault<KmerHasher>>,
     },
     Bloom {
         kmer_size: usize,
@@ -180,48 +182,68 @@ impl LongBloomFilter {
 /// `SVUtils.FNV64_DEFAULT_SEED`.
 const FNV64_DEFAULT_SEED: i64 = 14695981039346656037u64 as i64;
 
-/// Kryo's fixed-width reads and its reference marker, over the bytes of a k-mer file.
-struct Input<'a> {
-    bytes: &'a [u8],
-    at: usize,
+/// A k-mer's place in the set: every read of the input is looked up once a base.
+#[derive(Default)]
+pub struct KmerHasher(u64);
+
+impl std::hash::Hasher for KmerHasher {
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("a k-mer is hashed as the long it is")
+    }
+
+    fn write_i64(&mut self, kmer: i64) {
+        let spread = (kmer as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = spread ^ (spread >> 32);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
 }
 
-impl Input<'_> {
-    fn take(&mut self, count: usize) -> Result<&[u8], String> {
-        let end = self
-            .at
-            .checked_add(count)
-            .filter(|end| *end <= self.bytes.len());
-        let end = end.ok_or_else(|| "Buffer underflow.".to_string())?;
-        let taken = &self.bytes[self.at..end];
-        self.at = end;
-        Ok(taken)
+/// Kryo's fixed-width reads and its reference marker, over a k-mer file.
+struct Input<R>(R);
+
+impl<R: Read> Input<R> {
+    fn bytes<const N: usize>(&mut self) -> Result<[u8; N], String> {
+        let mut bytes = [0; N];
+        match self.0.read_exact(&mut bytes) {
+            Ok(()) => Ok(bytes),
+            Err(_) => Err("Buffer underflow.".to_string()),
+        }
+    }
+
+    fn take(&mut self, count: usize) -> Result<Vec<u8>, String> {
+        let mut taken = Vec::new();
+        match self.0.by_ref().take(count as u64).read_to_end(&mut taken) {
+            Ok(read) if read == count => Ok(taken),
+            _ => Err("Buffer underflow.".to_string()),
+        }
     }
 
     fn int(&mut self) -> Result<i32, String> {
-        let bytes = self.take(4)?;
-        Ok(i32::from_be_bytes(bytes.try_into().expect("four bytes")))
+        self.bytes().map(i32::from_be_bytes)
     }
 
     fn long(&mut self) -> Result<i64, String> {
-        let bytes = self.take(8)?;
-        Ok(i64::from_be_bytes(bytes.try_into().expect("eight bytes")))
+        self.bytes().map(i64::from_be_bytes)
     }
 
     fn marker(&mut self) -> Result<(), String> {
-        self.take(1).map(|_| ())
+        self.bytes::<1>().map(|_| ())
     }
 }
 
-/// `PSKmerUtils.readKmerFilter`: the extension chooses the class.
-pub fn read_kmer_library(path: &str, bytes: &[u8]) -> Result<KmerLibrary, String> {
-    let mut input = Input { bytes, at: 0 };
+/// `PSKmerUtils.readKmerFilter`: the extension chooses the class. `size` is the file's.
+pub fn read_kmer_library(path: &str, file: impl Read, size: u64) -> Result<KmerLibrary, String> {
+    let mut input = Input(file);
     if path.ends_with(".hss") {
         input.marker()?;
         let kmer_size = input.int()? as usize;
         let mask = Kmer(input.long()? as u64);
         input.marker()?;
-        let mut values = HashSet::new();
+        // The file is eight bytes a k-mer and little else: a table grown to them is held twice.
+        let mut values = HashSet::with_capacity_and_hasher(size as usize / 8, Default::default());
         for _ in 0..input.int()? {
             let _capacity = input.int()?;
             for _ in 0..input.int()? {
@@ -251,7 +273,7 @@ pub fn read_kmer_library(path: &str, bytes: &[u8]) -> Result<KmerLibrary, String
         } else {
             bucket_array_size
         };
-        buckets.push(input.take(size as usize)?.to_vec());
+        buckets.push(input.take(size as usize)?);
     }
     Ok(KmerLibrary::Bloom {
         kmer_size,
@@ -332,7 +354,7 @@ fn survives_host_alignment(
     if contig.is_some_and(|contig| ignored.contains(contig)) {
         return true;
     }
-    match record.tags.get(Tag::new(b"NM")) {
+    match record.tags.find(Tag::new(b"NM")).as_deref() {
         Some(TagValue::Int(nm)) => {
             matches_less_deletions_of(&record.cigar.elements, *nm as i32) < min_identity
         }
@@ -346,27 +368,28 @@ fn reverse_complement(bases: &[u8]) -> Vec<u8> {
 }
 
 /// `clearReadAlignment`.
-fn cleared(record: &BamRecord) -> BamRecord {
-    // A reverse read stays as it is: the reference reverses `getBases()`, which is a copy.
-    let mut out = BamRecord {
-        read_name: record.read_name.clone(),
-        read_bases: record.read_bases.clone(),
-        base_qualities: record.base_qualities.clone(),
-        ..BamRecord::default()
-    };
+fn cleared(record: BamRecord) -> BamRecord {
     let mut flags = 0x4u16;
-    if read::is_paired(record) {
+    if read::is_paired(&record) {
         flags |= 0x1 | 0x8;
-        if read::is_first_of_pair(record) {
+        if read::is_first_of_pair(&record) {
             flags |= 0x40;
-        } else if read::is_second_of_pair(record) {
+        } else if read::is_second_of_pair(&record) {
             flags |= 0x80;
         }
     }
-    out.flags = flags;
-    if let Some(group) = record.tags.get(Tag::new(b"RG")) {
-        out.tags.insert(Tag::new(b"RG"), group.clone());
+    // A reverse read stays as it is: the reference reverses `getBases()`, which is a copy.
+    let mut out = BamRecord {
+        flags,
+        ..BamRecord::default()
+    };
+    let group = Tag::new(b"RG");
+    if let Some(value) = record.tags.find(group) {
+        out.tags.insert(group, value.into_owned());
     }
+    out.read_name = record.read_name;
+    out.read_bases = record.read_bases;
+    out.base_qualities = record.base_qualities;
     out
 }
 
@@ -812,94 +835,102 @@ fn filter_duplicate_sequences(reads: Vec<BamRecord>) -> Vec<BamRecord> {
         .collect()
 }
 
+/// The transformers and the read filters between the two host filters: whether the read goes on.
+fn passes_quality(record: &mut BamRecord, arguments: &FilterArguments) -> Result<bool, String> {
+    trim_adapters(
+        record,
+        arguments.max_adapter_mismatches,
+        arguments.min_adapter_length,
+    );
+    mask_simple_repeats(record, 29, 29, 30);
+    mask_simple_repeats(record, 87, 89, 100);
+    dust(
+        record,
+        arguments.dust_mask,
+        arguments.dust_window,
+        arguments.dust_t,
+    )?;
+    clip_low_quality(record, arguments.read_trim_threshold);
+    if (record.read_bases.len() as i32) < arguments.min_read_length {
+        return Ok(false);
+    }
+    // `BaseQualityReadTransformer`.
+    if record.base_qualities.len() == record.read_bases.len() {
+        for at in 0..record.read_bases.len() {
+            if (record.base_qualities[at] as i8 as i32) < arguments.quality_threshold {
+                record.read_bases[at] = b'N';
+            }
+        }
+    }
+    let ambiguous = gatk_readfilter::Parameterized::AmbiguousBase {
+        max_fraction: 0.05,
+        max_bases: Some(arguments.max_ambiguous_bases),
+    };
+    Ok(ambiguous.decide(record).unwrap_or(false))
+}
+
+/// `ContainsKmerReadFilter`: whether `threshold` of the read's k-mers are the host's.
+fn is_host(library: &KmerLibrary, bases: &[u8], threshold: i32) -> bool {
+    let mut found = 0;
+    kmerize(bases, library.kmer_size(), 1).any(|kmer| {
+        found += i32::from(library.contains(kmer));
+        found >= threshold && found > 0
+    })
+}
+
 /// `PSFilter.doFilter`, with `load` opening the k-mer file on the first read that needs it, as the
 /// task's filter does. `ambiguous` and the rest stay arguments for the caller's read filters.
+///
+/// Only the reads that are not the host's are held, from the first step that needs them together.
 pub fn do_filter(
-    reads: Vec<BamRecord>,
+    reads: impl Iterator<Item = BamRecord>,
     contigs: &[String],
     arguments: &FilterArguments,
     load_kmers: Option<&dyn Fn() -> Result<KmerLibrary, String>>,
     host_filter: Option<&HostFilter<'_>>,
 ) -> Result<Filtered, String> {
     let mut metrics = FilterMetrics::default();
-    let mut reads: Vec<BamRecord> = reads
-        .into_iter()
-        .filter(|record| !read::is_secondary_alignment(record))
-        .filter(|record| !read::is_supplementary_alignment(record))
-        .collect();
-    metrics.primary = reads.len() as i64;
-    if arguments.aligned_input {
-        reads.retain(|record| {
-            survives_host_alignment(
-                record,
+    let mut library: Option<Result<KmerLibrary, String>> = None;
+    let mut kept = Vec::new();
+    for record in reads {
+        if read::is_secondary_alignment(&record) || read::is_supplementary_alignment(&record) {
+            continue;
+        }
+        metrics.primary += 1;
+        if arguments.aligned_input
+            && !survives_host_alignment(
+                &record,
                 contigs,
                 &arguments.contigs_to_ignore,
                 arguments.min_identity,
             )
-        });
-    }
-    metrics.after_prealigned_host = reads.len() as i64;
-    let mut reads: Vec<BamRecord> = reads.iter().map(cleared).collect();
-    reads.iter_mut().for_each(strip_mate_number);
-
-    if !arguments.skip_filters {
-        let mut kept = Vec::with_capacity(reads.len());
-        for mut record in reads {
-            trim_adapters(
-                &mut record,
-                arguments.max_adapter_mismatches,
-                arguments.min_adapter_length,
-            );
-            mask_simple_repeats(&mut record, 29, 29, 30);
-            mask_simple_repeats(&mut record, 87, 89, 100);
-            dust(
-                &mut record,
-                arguments.dust_mask,
-                arguments.dust_window,
-                arguments.dust_t,
-            )?;
-            clip_low_quality(&mut record, arguments.read_trim_threshold);
-            if (record.read_bases.len() as i32) < arguments.min_read_length {
-                continue;
-            }
-            // `BaseQualityReadTransformer`.
-            if record.base_qualities.len() == record.read_bases.len() {
-                for at in 0..record.read_bases.len() {
-                    if (record.base_qualities[at] as i8 as i32) < arguments.quality_threshold {
-                        record.read_bases[at] = b'N';
+        {
+            continue;
+        }
+        metrics.after_prealigned_host += 1;
+        let mut record = cleared(record);
+        strip_mate_number(&mut record);
+        if !arguments.skip_filters && !passes_quality(&mut record, arguments)? {
+            continue;
+        }
+        metrics.after_quality += 1;
+        if let Some(load) = load_kmers {
+            match library.get_or_insert_with(load) {
+                Ok(library) => {
+                    if is_host(library, &record.read_bases, arguments.host_kmer_threshold) {
+                        continue;
                     }
                 }
-            }
-            let ambiguous = gatk_readfilter::Parameterized::AmbiguousBase {
-                max_fraction: 0.05,
-                max_bases: Some(arguments.max_ambiguous_bases),
-            };
-            if ambiguous.decide(&record).unwrap_or(false) {
-                kept.push(record);
+                // Refused below: a read the filters above refuse comes first.
+                Err(_) => continue,
             }
         }
-        reads = kept;
+        kept.push(record);
     }
-    metrics.after_quality = reads.len() as i64;
-
-    if let Some(load) = load_kmers {
-        if !reads.is_empty() {
-            let library = load()?;
-            let size = library.kmer_size();
-            reads.retain(|record| {
-                let mut found = 0;
-                for kmer in kmerize(&record.read_bases, size, 1) {
-                    if library.contains(kmer) {
-                        found += 1;
-                        if found >= arguments.host_kmer_threshold {
-                            return false;
-                        }
-                    }
-                }
-                true
-            });
-        }
+    if let Some(library) = library {
+        library?;
     }
+    let mut reads = kept;
     if let Some(run) = host_filter {
         reads = run(reads)?;
     }
@@ -911,7 +942,10 @@ pub fn do_filter(
     }
     metrics.after_deduplication = reads.len() as i64;
 
-    let reads: Vec<BamRecord> = set_pair_flags(reads, guess).iter().map(cleared).collect();
+    let reads: Vec<BamRecord> = set_pair_flags(reads, guess)
+        .into_iter()
+        .map(cleared)
+        .collect();
     let (paired, unpaired) = paired_and_unpaired(reads, guess);
     metrics.final_paired = paired.len() as i64;
     Ok(Filtered {
