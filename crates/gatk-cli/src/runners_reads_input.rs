@@ -207,6 +207,18 @@ pub(crate) fn validate_reads_dictionaries(
 /// then, and holds what it needs of it.
 pub(crate) struct Scratch(pub(crate) std::path::PathBuf);
 
+impl Scratch {
+    /// A name of its own, where nothing is yet.
+    pub(crate) fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Scratch(std::env::temp_dir().join(format!(
+            ".gatk-rs-reads.{}.{}.bam",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        )))
+    }
+}
+
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
@@ -221,13 +233,8 @@ pub(crate) fn write_scratch(
     indexed: bool,
 ) -> Result<(Scratch, Option<Vec<u8>>), Thrown> {
     use std::io::Write;
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let failure = |error: String| Thrown::non_user(PORT_FAILURE, error);
-    let scratch = Scratch(std::env::temp_dir().join(format!(
-        ".gatk-rs-reads.{}.{}.bam",
-        std::process::id(),
-        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    )));
+    let scratch = Scratch::new();
     let file = std::io::BufWriter::with_capacity(
         1 << 20,
         std::fs::File::create(&scratch.0).map_err(|error| failure(error.to_string()))?,

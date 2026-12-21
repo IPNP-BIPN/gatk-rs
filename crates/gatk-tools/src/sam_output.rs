@@ -264,6 +264,7 @@ pub fn write_file<T, E>(
 /// through `rewrite`, then to `path` through [`write_bam_file`], so neither the reads nor the BAM
 /// are held. The first refusal, the traversal's or `rewrite`'s, ends the run and leaves `path` as
 /// it was, as writing only once the whole traversal had been rewritten did.
+#[allow(clippy::too_many_arguments)]
 pub fn rewrite_to<E>(
     path: &std::path::Path,
     header: &SamHeader,
@@ -272,6 +273,7 @@ pub fn rewrite_to<E>(
     create_index: bool,
     level: u32,
     deflater: htsjdk_bgzf::Deflater,
+    md5: bool,
 ) -> Result<Written, RewriteError<E>> {
     rewrite_some_to(
         path,
@@ -281,10 +283,12 @@ pub fn rewrite_to<E>(
         create_index,
         level,
         deflater,
+        md5,
     )
 }
 
 /// [`rewrite_to`] where `rewrite` may also drop a read, by answering `false`.
+#[allow(clippy::too_many_arguments)]
 pub fn rewrite_some_to<E>(
     path: &std::path::Path,
     header: &SamHeader,
@@ -293,6 +297,7 @@ pub fn rewrite_some_to<E>(
     create_index: bool,
     level: u32,
     deflater: htsjdk_bgzf::Deflater,
+    md5: bool,
 ) -> Result<Written, RewriteError<E>> {
     let mut refusal = None;
     let rewritten = records.into_iter().filter_map(|record| {
@@ -310,9 +315,7 @@ pub fn rewrite_some_to<E>(
             }
         }
     });
-    // shortcut: always hashed, as these tools did before `write_bam_file` learnt to skip it; pass
-    // `--create-output-bam-md5` down if the hash shows in a rewrite tool's profile.
-    let written = write_bam_file(path, header, rewritten, create_index, level, deflater, true);
+    let written = write_bam_file(path, header, rewritten, create_index, level, deflater, md5);
     match (written, refusal) {
         (Err(_), Some(error)) => Err(RewriteError::Refusal(error)),
         (Err(error), None) => Err(RewriteError::Traversal(error)),
@@ -402,6 +405,7 @@ mod tests {
             false,
             2,
             htsjdk_bgzf::Deflater::Jdk,
+            true,
         )
         .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), whole);
@@ -428,6 +432,7 @@ mod tests {
             false,
             2,
             htsjdk_bgzf::Deflater::Jdk,
+            true,
         );
         assert!(matches!(result, Err(RewriteError::Refusal("refused"))));
         assert!(!path.exists());
@@ -453,6 +458,7 @@ mod tests {
             false,
             2,
             htsjdk_bgzf::Deflater::Jdk,
+            true,
         )
         .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), whole);

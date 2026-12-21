@@ -600,6 +600,7 @@ pub fn add_flow_snv_quality_with(
 
 /// [`add_flow_snv_quality_with`] straight to `output`, a read at a time, dropping the reads
 /// `apply` does not keep: see [`crate::sam_output::rewrite_some_to`].
+#[allow(clippy::too_many_arguments)]
 pub fn add_flow_snv_quality_to(
     output: &std::path::Path,
     source: &gatk_engine::reads::ReadsDataSource,
@@ -608,6 +609,7 @@ pub fn add_flow_snv_quality_to(
     settings: &Settings,
     level: u32,
     deflater: htsjdk_bgzf::Deflater,
+    md5: bool,
 ) -> Result<
     crate::sam_output::Written,
     crate::sam_output::RewriteError<crate::flow_based_read::FlowReadError>,
@@ -626,5 +628,6 @@ pub fn add_flow_snv_quality_to(
         create_index,
         level,
         deflater,
+        md5,
     )
 }

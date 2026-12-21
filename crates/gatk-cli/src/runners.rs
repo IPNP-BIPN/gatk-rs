@@ -2683,39 +2683,14 @@ fn print_reads_from(
         command_line: &command_line,
         version: crate::TOOLKIT_VERSION,
     };
-    let (level, deflater) = output_compression(parser);
-    if output.ends_with(".sam") || output.ends_with(".cram") {
-        // Text and CRAM are re-encoded from the finished BAM by `createSAMWriter`'s rules.
-        let (bam, bai) =
-            gatk_tools::print_reads::print_reads_with(&source, &options, &filter, level, deflater)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?;
-        return write_bam(parser, output, &bam, bai);
-    }
-    // `createSAMWriter` reads `--output-cram-version` for a BAM too, before the file exists.
-    reads_output::cram_minor_version(parser)?;
-    let written = gatk_tools::print_reads::print_reads_to(
-        std::path::Path::new(&output),
-        &source,
-        &options,
-        &filter,
-        level,
-        deflater,
-        flag(parser, "create-output-bam-md5"),
-    )
-    .map_err(|error| Thrown::user(format!("{error:?}")))?
-    .map_err(|error| {
-        Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
-    })?;
-    if let Some(bai) = written.index {
-        reads_output::write_file(&reads_output::bam_index_path(output), &bai)?;
-    }
-    if let Some(md5) = written.md5 {
-        // The digest APPENDS where the index replaces: `out.bam` is checksummed by `out.bam.md5`,
-        // and the file is the thirty-two hex characters and nothing else.
-        reads_output::write_file(&format!("{output}.md5"), md5.as_bytes())?;
-    }
     // The tool returns nothing, so `handleResult` prints nothing.
-    Ok(None)
+    reads_output::write_walked(parser, output, |path, level, deflater, md5| {
+        gatk_tools::print_reads::print_reads_to(
+            path, &source, &options, &filter, level, deflater, md5,
+        )
+        .map_err(|error| Thrown::user(format!("{error:?}")))?
+        .map_err(|error| could_not_write(output, error))
+    })
 }
 
 /// The `.idx` a VCF WRITER builds, which is not the one `IndexFeatureFile` builds from the file.
@@ -3419,7 +3394,6 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
         command_line: &command_line,
         version: crate::TOOLKIT_VERSION,
     };
-    let (level, deflater) = output_compression(parser);
     // The failure follows the CLASS rather than being assumed: the transformer throws a
     // `GATKException`, which leaves exit 3 and is printed as a stack trace rather than as
     // `A USER ERROR has occurred`.
@@ -3436,9 +3410,9 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
             message: Some(error.message()),
         },
     };
-    if output.ends_with(".sam") || output.ends_with(".cram") {
-        // Text and CRAM are re-encoded from the finished BAM by `createSAMWriter`'s rules.
-        let (bam, bai) = gatk_tools::apply_bqsr::apply_bqsr_with(
+    reads_output::write_walked(parser, &output, |path, level, deflater, md5| {
+        gatk_tools::apply_bqsr::apply_bqsr_to(
+            path,
             &source,
             &recal_text,
             &bqsr,
@@ -3446,28 +3420,11 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
             &filter,
             level,
             deflater,
+            md5,
         )
-        .map_err(refused)?;
-        return write_bam(parser, &output, &bam, bai);
-    }
-    // `createSAMWriter` reads `--output-cram-version` for a BAM too, before the file exists.
-    reads_output::cram_minor_version(parser)?;
-    let written = gatk_tools::apply_bqsr::apply_bqsr_to(
-        std::path::Path::new(&output),
-        &source,
-        &recal_text,
-        &bqsr,
-        &options,
-        &filter,
-        level,
-        deflater,
-        flag(parser, "create-output-bam-md5"),
-    )
-    .map_err(refused)?
-    .map_err(|error| {
-        Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
-    })?;
-    write_bam_companions(parser, &output, written)
+        .map_err(refused)?
+        .map_err(|error| could_not_write(&output, error))
+    })
 }
 
 /// `ApplyBQSRArgumentCollection` as the parser read it, which ApplyBQSR and ApplyBQSRSpark share.
@@ -14532,44 +14489,25 @@ pub fn fix_misencoded_base_quality_reads(parser: &Parser) -> Outcome {
         command_line: &command_line,
         version: crate::TOOLKIT_VERSION,
     };
-    let (level, deflater) = output_compression(parser);
     let refused =
         |refusal: gatk_tools::fix_misencoded_base_quality_reads::MisencodedError| Thrown {
             failure: Failure::User,
             exception: refusal.class(),
             message: Some(refusal.message()),
         };
-    if output.ends_with(".sam") || output.ends_with(".cram") {
-        // Text and CRAM are re-encoded from the finished BAM by `createSAMWriter`'s rules.
-        let outcome =
-            gatk_tools::fix_misencoded_base_quality_reads::fix_misencoded_base_quality_reads_with(
-                &source, &options, &filter, level, deflater,
-            )
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
-        let (bytes, bai) = outcome.map_err(refused)?;
-        return write_bam(parser, &output, &bytes, bai);
-    }
-    // `createSAMWriter` reads `--output-cram-version` for a BAM too, before the file exists.
-    reads_output::cram_minor_version(parser)?;
-    let written =
+    reads_output::write_walked(parser, &output, |path, level, deflater, md5| {
         gatk_tools::fix_misencoded_base_quality_reads::fix_misencoded_base_quality_reads_to(
-            std::path::Path::new(&output),
-            &source,
-            &options,
-            &filter,
-            level,
-            deflater,
-        );
-    match written {
-        Ok(written) => write_bam_companions(parser, &output, written),
-        Err(gatk_tools::sam_output::RewriteError::Traversal(error)) => {
-            Err(Thrown::user(format!("{error:?}")))
-        }
-        Err(gatk_tools::sam_output::RewriteError::Io(error)) => {
-            Err(Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))
-        }
-        Err(gatk_tools::sam_output::RewriteError::Refusal(refusal)) => Err(refused(refusal)),
-    }
+            path, &source, &options, &filter, level, deflater, md5,
+        )
+        .map_err(|error| {
+            rewrite_failure(
+                &output,
+                error,
+                |error| Thrown::user(format!("{error:?}")),
+                refused,
+            )
+        })
+    })
 }
 
 /// `UnmarkDuplicates.apply`, which clears one flag bit and writes the read back.
@@ -14597,35 +14535,19 @@ pub fn unmark_duplicates(parser: &Parser) -> Outcome {
         command_line: &command_line,
         version: crate::TOOLKIT_VERSION,
     };
-    let (level, deflater) = output_compression(parser);
-    if output.ends_with(".sam") || output.ends_with(".cram") {
-        // Text and CRAM are re-encoded from the finished BAM by `createSAMWriter`'s rules.
-        let (bytes, bai) = gatk_tools::unmark_duplicates::unmark_duplicates_with(
-            &source, &options, &filter, level, deflater,
+    reads_output::write_walked(parser, &output, |path, level, deflater, md5| {
+        gatk_tools::unmark_duplicates::unmark_duplicates_to(
+            path, &source, &options, &filter, level, deflater, md5,
         )
-        .map_err(reads_traversal_error)?;
-        return write_bam(parser, &output, &bytes, bai);
-    }
-    // `createSAMWriter` reads `--output-cram-version` for a BAM too, before the file exists.
-    reads_output::cram_minor_version(parser)?;
-    let written = gatk_tools::unmark_duplicates::unmark_duplicates_to(
-        std::path::Path::new(&output),
-        &source,
-        &options,
-        &filter,
-        level,
-        deflater,
-    );
-    match written {
-        Ok(written) => write_bam_companions(parser, &output, written),
-        Err(gatk_tools::sam_output::RewriteError::Traversal(error)) => {
-            Err(reads_traversal_error(error))
-        }
-        Err(gatk_tools::sam_output::RewriteError::Io(error)) => {
-            Err(Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))
-        }
-        Err(gatk_tools::sam_output::RewriteError::Refusal(never)) => match never {},
-    }
+        .map_err(|error| {
+            rewrite_failure(
+                &output,
+                error,
+                reads_traversal_error,
+                |never| match never {},
+            )
+        })
+    })
 }
 
 /// `RevertBaseQualityScores`, which is `UnmarkDuplicates`' plumbing with an abort in the middle.
@@ -14655,7 +14577,6 @@ pub fn revert_base_quality_scores(parser: &Parser) -> Outcome {
         command_line: &command_line,
         version: crate::TOOLKIT_VERSION,
     };
-    let (level, deflater) = output_compression(parser);
     // Two exceptions, two handlers: the tool's own `UserException` is decorated and exits at
     // two, while `fastqToPhred`'s `IllegalArgumentException` is a bug rather than a refusal and
     // prints its class before the message at three.
@@ -14666,40 +14587,12 @@ pub fn revert_base_quality_scores(parser: &Parser) -> Outcome {
             Thrown::non_user(refusal.class(), refusal.message())
         }
     };
-    if !output.ends_with(".sam") && !output.ends_with(".cram") {
-        // A BAM is written as the reads come; text and CRAM still go through the finished bytes.
-        // `createSAMWriter` reads `--output-cram-version` for a BAM too, before the file exists.
-        reads_output::cram_minor_version(parser)?;
-        let written = match gatk_tools::revert_base_quality_scores::revert_base_quality_scores_to(
-            std::path::Path::new(&output),
-            &source,
-            &options,
-            &filter,
-            level,
-            deflater,
-            flag(parser, "create-output-bam-md5"),
-        ) {
-            Ok(written) => written,
-            Err(gatk_tools::sam_output::RewriteError::Traversal(error)) => {
-                return Err(reads_traversal_error(error))
-            }
-            Err(gatk_tools::sam_output::RewriteError::Refusal(refusal)) => {
-                return Err(refused(refusal))
-            }
-            Err(gatk_tools::sam_output::RewriteError::Io(error)) => {
-                return Err(could_not_write(&output, error))
-            }
-        };
-        return write_bam_companions(parser, &output, written);
-    }
-    let run = gatk_tools::revert_base_quality_scores::revert_base_quality_scores_with(
-        &source, &options, &filter, level, deflater,
-    )
-    .map_err(reads_traversal_error)?;
-    match run {
-        Ok((bytes, bai)) => write_bam(parser, &output, &bytes, bai),
-        Err(refusal) => Err(refused(refusal)),
-    }
+    reads_output::write_walked(parser, &output, |path, level, deflater, md5| {
+        gatk_tools::revert_base_quality_scores::revert_base_quality_scores_to(
+            path, &source, &options, &filter, level, deflater, md5,
+        )
+        .map_err(|error| rewrite_failure(&output, error, reads_traversal_error, refused))
+    })
 }
 
 /// `AddOriginalAlignmentTags`, the first of the archetype that writes TAGS rather than changing
@@ -14728,40 +14621,16 @@ pub fn add_original_alignment_tags(parser: &Parser) -> Outcome {
         command_line: &command_line,
         version: crate::TOOLKIT_VERSION,
     };
-    let (level, deflater) = output_compression(parser);
-    if output.ends_with(".sam") || output.ends_with(".cram") {
-        // Text and CRAM are re-encoded from the finished BAM by `createSAMWriter`'s rules.
-        let run = gatk_tools::add_original_alignment_tags::add_original_alignment_tags_with(
-            &source, &options, &filter, level, deflater,
+    reads_output::write_walked(parser, &output, |path, level, deflater, md5| {
+        gatk_tools::add_original_alignment_tags::add_original_alignment_tags_to(
+            path, &source, &options, &filter, level, deflater, md5,
         )
-        .map_err(reads_traversal_error)?;
-        return match run {
-            Ok((bytes, bai)) => write_bam(parser, &output, &bytes, bai),
-            Err(refusal) => Err(Thrown::non_user(refusal.class(), refusal.message())),
-        };
-    }
-    // `createSAMWriter` reads `--output-cram-version` for a BAM too, before the file exists.
-    reads_output::cram_minor_version(parser)?;
-    let written = gatk_tools::add_original_alignment_tags::add_original_alignment_tags_to(
-        std::path::Path::new(&output),
-        &source,
-        &options,
-        &filter,
-        level,
-        deflater,
-    );
-    match written {
-        Ok(written) => write_bam_companions(parser, &output, written),
-        Err(gatk_tools::sam_output::RewriteError::Traversal(error)) => {
-            Err(reads_traversal_error(error))
-        }
-        Err(gatk_tools::sam_output::RewriteError::Io(error)) => {
-            Err(Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))
-        }
-        Err(gatk_tools::sam_output::RewriteError::Refusal(refusal)) => {
-            Err(Thrown::non_user(refusal.class(), refusal.message()))
-        }
-    }
+        .map_err(|error| {
+            rewrite_failure(&output, error, reads_traversal_error, |refusal| {
+                Thrown::non_user(refusal.class(), refusal.message())
+            })
+        })
+    })
 }
 
 /// `AddFlowBaseQuality`: a record transform whose per-read work is the flow matrix of
@@ -14795,39 +14664,12 @@ pub fn add_flow_base_quality(parser: &Parser) -> Outcome {
         replace_quality_mode: flag(parser, "replace-quality-mode"),
         flow: flow_arguments(parser),
     };
-    let (level, deflater) = output_compression(parser);
-    if output.ends_with(".sam") || output.ends_with(".cram") {
-        // Text and CRAM are re-encoded from the finished BAM by `createSAMWriter`'s rules.
-        let run = gatk_tools::add_flow_base_quality::add_flow_base_quality_with(
-            &source, &options, &filter, &settings, level, deflater,
+    reads_output::write_walked(parser, &output, |path, level, deflater, md5| {
+        gatk_tools::add_flow_base_quality::add_flow_base_quality_to(
+            path, &source, &options, &filter, &settings, level, deflater, md5,
         )
-        .map_err(reads_traversal_error)?;
-        return match run {
-            Ok((bytes, bai)) => write_bam(parser, &output, &bytes, bai),
-            Err(refusal) => Err(flow_refusal(refusal)),
-        };
-    }
-    // `createSAMWriter` reads `--output-cram-version` for a BAM too, before the file exists.
-    reads_output::cram_minor_version(parser)?;
-    let written = gatk_tools::add_flow_base_quality::add_flow_base_quality_to(
-        std::path::Path::new(&output),
-        &source,
-        &options,
-        &filter,
-        &settings,
-        level,
-        deflater,
-    );
-    match written {
-        Ok(written) => write_bam_companions(parser, &output, written),
-        Err(gatk_tools::sam_output::RewriteError::Traversal(error)) => {
-            Err(reads_traversal_error(error))
-        }
-        Err(gatk_tools::sam_output::RewriteError::Io(error)) => {
-            Err(Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))
-        }
-        Err(gatk_tools::sam_output::RewriteError::Refusal(refusal)) => Err(flow_refusal(refusal)),
-    }
+        .map_err(|error| rewrite_failure(&output, error, reads_traversal_error, flow_refusal))
+    })
 }
 
 /// `AddFlowSNVQuality`: the sibling of `AddFlowBaseQuality` over the same flow matrix, whose
@@ -14869,39 +14711,12 @@ pub fn add_flow_snv_quality(parser: &Parser) -> Outcome {
         output_quality_attribute: scalar(parser, "output-quality-attribute"),
         flow: flow_arguments(parser),
     };
-    let (level, deflater) = output_compression(parser);
-    if output.ends_with(".sam") || output.ends_with(".cram") {
-        // Text and CRAM are re-encoded from the finished BAM by `createSAMWriter`'s rules.
-        let run = gatk_tools::add_flow_snv_quality::add_flow_snv_quality_with(
-            &source, &options, &filter, &settings, level, deflater,
+    reads_output::write_walked(parser, &output, |path, level, deflater, md5| {
+        gatk_tools::add_flow_snv_quality::add_flow_snv_quality_to(
+            path, &source, &options, &filter, &settings, level, deflater, md5,
         )
-        .map_err(reads_traversal_error)?;
-        return match run {
-            Ok((bytes, bai)) => write_bam(parser, &output, &bytes, bai),
-            Err(refusal) => Err(flow_refusal(refusal)),
-        };
-    }
-    // `createSAMWriter` reads `--output-cram-version` for a BAM too, before the file exists.
-    reads_output::cram_minor_version(parser)?;
-    let written = gatk_tools::add_flow_snv_quality::add_flow_snv_quality_to(
-        std::path::Path::new(&output),
-        &source,
-        &options,
-        &filter,
-        &settings,
-        level,
-        deflater,
-    );
-    match written {
-        Ok(written) => write_bam_companions(parser, &output, written),
-        Err(gatk_tools::sam_output::RewriteError::Traversal(error)) => {
-            Err(reads_traversal_error(error))
-        }
-        Err(gatk_tools::sam_output::RewriteError::Io(error)) => {
-            Err(Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))
-        }
-        Err(gatk_tools::sam_output::RewriteError::Refusal(refusal)) => Err(flow_refusal(refusal)),
-    }
+        .map_err(|error| rewrite_failure(&output, error, reads_traversal_error, flow_refusal))
+    })
 }
 
 /// `FlowPairHMMAlignReadsToHaplotypes` with the `FlowBased` engine: every read scored against
@@ -16287,7 +16102,6 @@ pub fn left_align_indels(parser: &Parser) -> Outcome {
         command_line: &command_line,
         version: crate::TOOLKIT_VERSION,
     };
-    let (level, deflater) = output_compression(parser);
     let dictionary = gatk_tools::reference_walker::dictionary(&reference);
     // `MissingContigInSequenceDictionary`, raised by the per-read reference query: the
     // dictionary it prints is the REFERENCE's, which is why this is formatted here. Measured on
@@ -16300,52 +16114,23 @@ pub fn left_align_indels(parser: &Parser) -> Outcome {
         )),
         other => reads_traversal_error(other),
     };
-    if !output.ends_with(".sam") && !output.ends_with(".cram") {
-        // A BAM is written as the reads come; text and CRAM still go through the finished bytes.
-        // `createSAMWriter` reads `--output-cram-version` for a BAM too, before the file exists.
-        reads_output::cram_minor_version(parser)?;
-        let written = match gatk_tools::left_align_indels::left_align_indels_to(
-            std::path::Path::new(&output),
+    reads_output::write_walked(parser, &output, |path, level, deflater, md5| {
+        gatk_tools::left_align_indels::left_align_indels_to(
+            path,
             &source,
             &mut reference,
             &options,
             &filter,
             level,
             deflater,
-            flag(parser, "create-output-bam-md5"),
-        ) {
-            Ok(written) => written,
-            Err(gatk_tools::sam_output::RewriteError::Traversal(error)) => {
-                return Err(traversal_failure(error))
-            }
-            Err(gatk_tools::sam_output::RewriteError::Refusal(error)) => {
-                return Err(Thrown::non_user(
-                    "java.lang.IllegalArgumentException",
-                    format!("{error:?}"),
-                ))
-            }
-            Err(gatk_tools::sam_output::RewriteError::Io(error)) => {
-                return Err(could_not_write(&output, error))
-            }
-        };
-        return write_bam_companions(parser, &output, written);
-    }
-    let run = gatk_tools::left_align_indels::left_align_indels_with(
-        &source,
-        &mut reference,
-        &options,
-        &filter,
-        level,
-        deflater,
-    )
-    .map_err(traversal_failure)?;
-    match run {
-        Ok((bytes, bai)) => write_bam(parser, &output, &bytes, bai),
-        Err(error) => Err(Thrown::non_user(
-            "java.lang.IllegalArgumentException",
-            format!("{error:?}"),
-        )),
-    }
+            md5,
+        )
+        .map_err(|error| {
+            rewrite_failure(&output, error, traversal_failure, |error| {
+                Thrown::non_user("java.lang.IllegalArgumentException", format!("{error:?}"))
+            })
+        })
+    })
 }
 
 /// `DumpTabixIndex`, which is no walker at all: a `.tbi` in, its text out.
@@ -16435,13 +16220,9 @@ pub fn read_anonymizer(parser: &Parser) -> Outcome {
         )),
         other => reads_traversal_error(other),
     };
-    let (level, deflater) = output_compression(parser);
-    if !output.ends_with(".sam") && !output.ends_with(".cram") {
-        // A BAM is written as the reads come; text and CRAM still go through the finished bytes.
-        // `createSAMWriter` reads `--output-cram-version` for a BAM too, before the file exists.
-        reads_output::cram_minor_version(parser)?;
-        let written = gatk_tools::read_anonymizer::read_anonymizer_to(
-            std::path::Path::new(&output),
+    reads_output::write_walked(parser, &output, |path, level, deflater, md5| {
+        gatk_tools::read_anonymizer::read_anonymizer_to(
+            path,
             &source,
             &mut reference,
             &arguments,
@@ -16449,23 +16230,11 @@ pub fn read_anonymizer(parser: &Parser) -> Outcome {
             &filter,
             level,
             deflater,
-            flag(parser, "create-output-bam-md5"),
+            md5,
         )
         .map_err(traversal_failure)?
-        .map_err(|error| could_not_write(&output, error))?;
-        return write_bam_companions(parser, &output, written);
-    }
-    let (bytes, bai) = gatk_tools::read_anonymizer::read_anonymizer_with(
-        &source,
-        &mut reference,
-        &arguments,
-        &options,
-        &filter,
-        level,
-        deflater,
-    )
-    .map_err(traversal_failure)?;
-    write_bam(parser, &output, &bytes, bai)
+        .map_err(|error| could_not_write(&output, error))
+    })
 }
 
 /// `PrintFileDiagnostics`, which chooses an analyzer by the input's EXTENSION and nothing else.
@@ -16675,7 +16444,6 @@ pub fn clip_reads(parser: &Parser) -> Outcome {
         command_line: &command_line,
         version: crate::TOOLKIT_VERSION,
     };
-    let (level, deflater) = output_compression(parser);
     let clip_failure = |error| match error {
         // Both of these are `RuntimeException`s rather than the tool's own refusal, so the class is
         // printed and the run ends at three.
@@ -16687,56 +16455,27 @@ pub fn clip_reads(parser: &Parser) -> Outcome {
             Thrown::non_user("java.lang.IllegalArgumentException", format!("{error:?}"))
         }
     };
-    if !output.ends_with(".sam") && !output.ends_with(".cram") {
-        // A BAM is written as the reads come; text and CRAM still go through the finished bytes.
-        // `createSAMWriter` reads `--output-cram-version` for a BAM too, before the file exists.
-        reads_output::cram_minor_version(parser)?;
-        let run = gatk_tools::clip_reads::clip_reads_to(
-            std::path::Path::new(&output),
+    let mut statistics = String::new();
+    reads_output::write_walked(parser, &output, |path, level, deflater, md5| {
+        let (written, clipped) = gatk_tools::clip_reads::clip_reads_to(
+            path,
             &source,
             &options,
             &arguments_for_clip,
             &filter,
             level,
             deflater,
-            flag(parser, "create-output-bam-md5"),
-        );
-        let (written, statistics) = match run {
-            Ok(run) => run,
-            Err(gatk_tools::sam_output::RewriteError::Traversal(error)) => {
-                return Err(reads_traversal_error(error))
-            }
-            Err(gatk_tools::sam_output::RewriteError::Refusal(error)) => {
-                return Err(clip_failure(error))
-            }
-            Err(gatk_tools::sam_output::RewriteError::Io(error)) => {
-                return Err(could_not_write(&output, error))
-            }
-        };
-        if let Some(path) = argument(parser, "output-statistics") {
-            std::fs::write(&path, &statistics).map_err(|error| {
-                Thrown::non_user(PORT_FAILURE, format!("could not write {path}: {error}"))
-            })?;
-        }
-        write_bam_companions(parser, &output, written)?;
-        return Ok(Some(statistics));
-    }
-    let run = gatk_tools::clip_reads::clip_reads_with(
-        &source,
-        &options,
-        &arguments_for_clip,
-        &filter,
-        level,
-        deflater,
-    )
-    .map_err(reads_traversal_error)?;
-    let (bytes, bai, statistics) = run.map_err(clip_failure)?;
+            md5,
+        )
+        .map_err(|error| rewrite_failure(&output, error, reads_traversal_error, clip_failure))?;
+        statistics = clipped;
+        Ok(written)
+    })?;
     if let Some(path) = argument(parser, "output-statistics") {
         std::fs::write(&path, &statistics).map_err(|error| {
             Thrown::non_user(PORT_FAILURE, format!("could not write {path}: {error}"))
         })?;
     }
-    write_bam(parser, &output, &bytes, bai)?;
     // `onTraversalSuccess` returns the clipping statistics, which `handleResult` prints.
     Ok(Some(statistics))
 }
@@ -17347,6 +17086,21 @@ fn write_bam(
     bai: Option<Vec<u8>>,
 ) -> Result<Option<String>, Thrown> {
     reads_output::write_reads(parser, output, bytes, bai)
+}
+
+/// Why a read-at-a-time rewrite stopped, in the words of the tool it is for.
+fn rewrite_failure<E>(
+    output: &str,
+    error: gatk_tools::sam_output::RewriteError<E>,
+    traversal: impl FnOnce(gatk_engine::reads::ReadsError) -> Thrown,
+    refused: impl FnOnce(E) -> Thrown,
+) -> Thrown {
+    use gatk_tools::sam_output::RewriteError;
+    match error {
+        RewriteError::Traversal(error) => traversal(error),
+        RewriteError::Refusal(error) => refused(error),
+        RewriteError::Io(error) => could_not_write(output, error),
+    }
 }
 
 /// A BAM written a read at a time that could not be, in [`reads_output::write_file`]'s words.
