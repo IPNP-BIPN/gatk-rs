@@ -109,30 +109,30 @@
  ],
  "steps": [
   {
-   "name": "MarkDuplicates",
+   "name": "MarkDuplicatesSpark",
    "group": "prep",
    "needs": [],
    "timeout": 3000,
-   "args": "-I {data}/HG002.chr20.bam -O {out}/md.bam -M {out}/md.metrics --TMP_DIR /work/tmp"
+   "args": "-I {data}/HG002.chr20.bam -O {out}/md.bam -M {out}/md.metrics --spark-master local[{threads}] --tmp-dir /work/tmp"
   },
   {
    "name": "BaseRecalibrator",
    "group": "prep",
    "needs": [
-    "MarkDuplicates"
+    "MarkDuplicatesSpark"
    ],
    "timeout": 3000,
-   "args": "-R {data}/chr20.fasta -I {in}/MarkDuplicates/md.bam --known-sites {data}/dbsnp157.chr20.vcf.gz -O {out}/recal.table"
+   "args": "-R {data}/chr20.fasta -I {in}/MarkDuplicatesSpark/md.bam --known-sites {data}/dbsnp157.chr20.vcf.gz -O {out}/recal.table"
   },
   {
    "name": "ApplyBQSR",
    "group": "prep",
    "needs": [
-    "MarkDuplicates",
+    "MarkDuplicatesSpark",
     "BaseRecalibrator"
    ],
    "timeout": 3000,
-   "args": "-R {data}/chr20.fasta -I {in}/MarkDuplicates/md.bam --bqsr-recal-file {in}/BaseRecalibrator/recal.table -O {out}/bqsr.bam"
+   "args": "-R {data}/chr20.fasta -I {in}/MarkDuplicatesSpark/md.bam --bqsr-recal-file {in}/BaseRecalibrator/recal.table -O {out}/bqsr.bam"
   },
   {
    "name": "HaplotypeCaller",

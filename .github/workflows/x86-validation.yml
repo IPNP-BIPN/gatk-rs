@@ -96,13 +96,13 @@ jobs:
         run: HC_ARGS="--pair-hmm-implementation LOGLESS_CACHING" tools/validation/pipeline.sh "$OUT/gatk-logless" "$GATK"
 
       - name: The port, chained
-        run: tools/validation/pipeline.sh "$OUT/port" "$PWD/target/release/gatk"
+        run: tools/validation/pipeline.sh "$OUT/port" "$PWD/target/release/gatk-rs"
 
       - name: The port, each step on GATK's input
         run: |
-          tools/validation/pipeline.sh "$OUT/port-on-gatk-fastest" "$PWD/target/release/gatk" "$OUT/gatk-fastest"
+          tools/validation/pipeline.sh "$OUT/port-on-gatk-fastest" "$PWD/target/release/gatk-rs" "$OUT/gatk-fastest"
           if [ -d "$OUT/gatk-logless" ]; then
-            tools/validation/pipeline.sh "$OUT/port-on-gatk-logless" "$PWD/target/release/gatk" "$OUT/gatk-logless"
+            tools/validation/pipeline.sh "$OUT/port-on-gatk-logless" "$PWD/target/release/gatk-rs" "$OUT/gatk-logless"
           fi
 
       # The port's emulation of GKL's AVX PairHMM (perf/gkl-pairhmm), once the tree has it: both
@@ -114,7 +114,7 @@ jobs:
         run: |
           for v in avx2 avx512; do  # software, so both run on every host
             GATK_RS_GKL_PAIRHMM=$v HC_ARGS="--pair-hmm-implementation AVX_LOGLESS_CACHING" \
-              tools/validation/pipeline.sh "$OUT/port-$v" "$PWD/target/release/gatk"
+              tools/validation/pipeline.sh "$OUT/port-$v" "$PWD/target/release/gatk-rs"
           done
 
       # GKL's kernels against the port's emulation of them, pair by pair, through GKL's real JNI
