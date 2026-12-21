@@ -11,13 +11,17 @@ use htsjdk_bam::record::BamRecord;
 
 /// The `@RG` line the read's `RG` attribute names, if the header declares it.
 pub fn resolve<'a>(record: &BamRecord, header: &'a SamHeader) -> Option<&'a ReadGroup> {
-    let id = record.tags.iter().find_map(|(tag, value)| {
-        (tag.name() == *b"RG").then_some(match value {
-            htsjdk_bam::tag::TagValue::Str(text) => text.as_str(),
-            _ => "",
-        })
-    })?;
-    header.read_groups.iter().find(|group| group.id == id)
+    // Looked up in the tags as read, which decoding the whole list would undo: a record written
+    // back with its list made has every tag encoded again.
+    let rg = htsjdk_bam::tag::Tag::new(b"RG");
+    if !record.tags.contains(rg) {
+        return None;
+    }
+    // A value that is not a string is the empty identifier.
+    record.tags.with_str(rg, |id| {
+        let id = id.unwrap_or("");
+        header.read_groups.iter().find(|group| group.id == id)
+    })
 }
 
 /// One field of the resolved `@RG` line.
