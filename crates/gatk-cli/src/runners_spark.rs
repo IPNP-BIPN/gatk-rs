@@ -410,21 +410,34 @@ fn spark_traversal_source(
 /// as the `IllegalArgumentException` itself rather than a GATK error.
 pub fn count_variants_spark(parser: &Parser) -> Outcome {
     let (variant, intervals) = variant_spark_startup(parser, false)?;
-    let (codec, text) = open_feature_input(&variant)?;
-    let features: Vec<Locus> = gatk_tools::feature_codec::features(&text, codec)
-        .into_iter()
-        .map(|(feature, _)| Locus {
+    // What a traversal keeps is one feature's answer after another's, so they count one at a time.
+    let count_of = |feature: htsjdk_tribble::index_write::Feature| {
+        let feature = Locus {
             contig: feature.contig,
             start: feature.start,
             stop: feature.end,
-        })
-        .collect();
-    let count = gatk_tools::count_variants::count(&features, intervals.as_deref(), true, &variant)
-        .map_err(|error| Thrown {
-            failure: Failure::User,
-            exception: error.class(),
-            message: Some(error.message()),
-        })?;
+        };
+        gatk_engine::variant_source::traverse(&[feature], intervals.as_deref()).len()
+    };
+    let count: usize = if crate::bcf::is_bcf(&variant) {
+        let (codec, text) = open_feature_input(&variant)?;
+        text.split_inclusive('\n')
+            .filter_map(|line| gatk_tools::feature_codec::feature_of_line(line, codec))
+            .map(count_of)
+            .sum()
+    } else {
+        let (codec, mut lines) = open_feature_stream(&variant)?;
+        let (mut count, mut line) = (0, String::new());
+        while lines
+            .next_line(&mut line)
+            .map_err(|_| not_block_compressed(&variant))?
+        {
+            if let Some(feature) = gatk_tools::feature_codec::feature_of_line(&line, codec) {
+                count += count_of(feature);
+            }
+        }
+        count
+    };
     gatk_tools::tool_stdout::println(&count.to_string());
     spark_output(parser, &count.to_string())?;
     Ok(None)
