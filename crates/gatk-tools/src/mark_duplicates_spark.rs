@@ -1504,6 +1504,7 @@ impl Answers {
         let tag = Tag::new(&DUPLICATE_TYPE);
         let value = &mut self.values[self.groups[ordinal as usize] as usize];
         record.flags &= !DUPLICATE;
+        read::order_tags(record);
         record.tags.remove(tag);
         let mut count = NO_OPTICAL_MARKER;
         match *value {

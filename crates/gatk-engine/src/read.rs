@@ -141,3 +141,138 @@ pub fn has_read_group(read: &BamRecord) -> bool {
     // Asked of the block itself: iterating would parse every tag of every read.
     read.tags.contains(Tag::new(b"RG"))
 }
+
+/// Puts the tags of a read that still holds them as its aligner wrote them in htsjdk's order, for
+/// a caller about to change one of them.
+///
+/// A change makes `SAMRecord` write every tag from its list, which is in the order of the names.
+/// The list costs an allocation a tag; the block sorted as it lies gives the same bytes for none.
+/// What only the list can answer for, a name twice or an `H`, is left to it.
+pub fn order_tags(read: &mut BamRecord) {
+    // Past this many, the record is encoded with its cigar in a tag it does not have.
+    if !read.tags.holds_raw() || read.cigar.elements.len() > usize::from(u16::MAX) {
+        return;
+    }
+    let mut encoded = Vec::with_capacity(512);
+    if read.encode_into(&mut encoded).is_err() {
+        return;
+    }
+    // The tags are what is left of the record.
+    let tags = 36
+        + usize::from(encoded[12])
+        + 4 * read.cigar.elements.len()
+        + read.read_bases.len().div_ceil(2)
+        + read.read_bases.len();
+    let Some(ordered) = ordered_tags(&encoded[tags..]) else {
+        return;
+    };
+    // `Tags` reads a block lazily only as part of a record: the shortest there is, with no name,
+    // no cigar and no bases.
+    let mut shell = Vec::with_capacity(37 + ordered.len());
+    shell.extend_from_slice(&(33 + ordered.len() as i32).to_le_bytes());
+    shell.extend_from_slice(&[0; 33]);
+    shell[12] = 1;
+    shell.extend_from_slice(&ordered);
+    if let Ok(Some((shell, _))) = BamRecord::decode(&shell) {
+        read.tags = shell.tags;
+    }
+}
+
+/// A BAM record's tags sorted by name, or `None` where a name comes twice or a type is not one
+/// whose width is known here.
+fn ordered_tags(block: &[u8]) -> Option<Vec<u8>> {
+    let mut tags: Vec<(Tag, &[u8])> = Vec::with_capacity(16);
+    let mut rest = block;
+    while !rest.is_empty() {
+        let width = match *rest.get(2)? {
+            b'A' | b'c' | b'C' => 1,
+            b's' | b'S' => 2,
+            b'i' | b'I' | b'f' => 4,
+            b'Z' => rest[3..].iter().position(|&byte| byte == 0)? + 1,
+            b'B' => {
+                let element = match *rest.get(3)? {
+                    b'c' | b'C' => 1,
+                    b's' | b'S' => 2,
+                    b'i' | b'I' | b'f' => 4,
+                    _ => return None,
+                };
+                let count = u32::from_le_bytes(rest.get(4..8)?.try_into().ok()?);
+                5 + element * count as usize
+            }
+            _ => return None,
+        };
+        let (tag, after) = rest.split_at_checked(3 + width)?;
+        tags.push((Tag::new(&[tag[0], tag[1]]), tag));
+        rest = after;
+    }
+    tags.sort_unstable_by_key(|(name, _)| *name);
+    if tags.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return None;
+    }
+    Some(
+        tags.iter()
+            .flat_map(|(_, tag)| tag.iter().copied())
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use htsjdk_bam::tag::TagValue;
+
+    /// A record of one name, a cigar, three bases and these tags, as a file holds it.
+    fn read(tags: &[u8]) -> BamRecord {
+        let mut bytes = BamRecord {
+            read_name: "r1".into(),
+            cigar: htsjdk_bam::cigar::Cigar::decode(&[3 << 4]).unwrap(),
+            read_bases: b"ACG".to_vec(),
+            base_qualities: vec![30; 3],
+            ..BamRecord::default()
+        }
+        .encode()
+        .unwrap();
+        bytes.extend_from_slice(tags);
+        let length = bytes.len() as i32 - 4;
+        bytes[..4].copy_from_slice(&length.to_le_bytes());
+        BamRecord::decode(&bytes).unwrap().unwrap().0
+    }
+
+    #[test]
+    fn ordered_tags_write_what_the_list_writes_after_a_change() {
+        let blocks: [&[u8]; 8] = [
+            b"",
+            b"NMC\x01MDZ101\0ASC\x65RGZg1\0",
+            // An integer wider than it need be, and arrays of both kinds.
+            b"XSi\x05\0\0\0NMC\x01BCBs\x02\0\0\0\x01\0\x02\0ZZf\0\0\x80?AABf\x01\0\0\0\0\0\x80?",
+            // One name twice, a hexadecimal value: for the list.
+            b"NMC\x01ASC\x02NMC\x03",
+            b"XXH1F\0ASC\x02",
+            // In order already, and holding the tag that goes.
+            b"ASC\x02DTZLB\0",
+            b"RGZg1\0DTZLB\0ASC\x02",
+            b"YTACXTZ\0",
+        ];
+        for block in blocks {
+            for change in [None, Some("SQ")] {
+                let changed = |mut read: BamRecord| {
+                    read.tags.remove(Tag::new(b"DT"));
+                    if let Some(kind) = change {
+                        read.tags
+                            .insert(Tag::new(b"DT"), TagValue::Str(kind.into()));
+                    }
+                    read
+                };
+                let mut ordered = read(block);
+                order_tags(&mut ordered);
+                let (ordered, listed) = (changed(ordered), changed(read(block)));
+                assert_eq!(
+                    ordered.encode().unwrap(),
+                    listed.encode().unwrap(),
+                    "{block:?}"
+                );
+                assert_eq!(ordered, listed, "{block:?}");
+            }
+        }
+    }
+}

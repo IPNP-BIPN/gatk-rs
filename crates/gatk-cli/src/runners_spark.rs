@@ -3877,11 +3877,15 @@ fn revert_record(
 
     if restore_qualities {
         // `getOriginalBaseQualities`: an empty `OQ` is none, and stays on the read.
-        if let Some(TagValue::Str(original)) = record.tags.get(Tag::new(b"OQ")) {
-            if !original.is_empty() {
-                record.base_qualities = htsjdk_bam::fastq::fastq_to_phred(original);
-                record.tags.remove(Tag::new(b"OQ"));
-            }
+        let original = record.tags.with_str(Tag::new(b"OQ"), |original| {
+            original
+                .filter(|original| !original.is_empty())
+                .map(htsjdk_bam::fastq::fastq_to_phred)
+        });
+        if let Some(original) = original {
+            gatk_engine::read::order_tags(record);
+            record.base_qualities = original;
+            record.tags.remove(Tag::new(b"OQ"));
         }
     }
     if !keep_duplicates {
@@ -3890,21 +3894,31 @@ fn revert_record(
     if keep_alignment {
         return Ok(());
     }
+    // The tags are written from their list once the cigar goes or one of them does.
+    if !record.cigar.is_empty() || !attributes.is_empty() {
+        gatk_engine::read::order_tags(record);
+    }
     if record.flags & REVERSE != 0 {
         // `SAMRecord.reverseComplement(true)`, whose default lists name these four tags.
         htsjdk_bam::sequence::reverse_complement(&mut record.read_bases);
         htsjdk_bam::sequence::reverse_qualities(&mut record.base_qualities);
         for name in [b"E2", b"SQ"] {
-            if let Some(TagValue::Str(text)) = record.tags.get(Tag::new(name)) {
-                let mut bytes = text.clone().into_bytes();
-                htsjdk_bam::sequence::reverse_complement(&mut bytes);
-                let text = String::from_utf8_lossy(&bytes).into_owned();
+            let text = record.tags.with_str(Tag::new(name), |text| {
+                text.map(|text| {
+                    let mut bytes = text.as_bytes().to_vec();
+                    htsjdk_bam::sequence::reverse_complement(&mut bytes);
+                    String::from_utf8_lossy(&bytes).into_owned()
+                })
+            });
+            if let Some(text) = text {
                 record.tags.insert(Tag::new(name), TagValue::Str(text));
             }
         }
         for name in [b"OQ", b"U2"] {
-            if let Some(TagValue::Str(text)) = record.tags.get(Tag::new(name)) {
-                let text: String = text.chars().rev().collect();
+            let text = record.tags.with_str(Tag::new(name), |text| {
+                text.map(|text| text.chars().rev().collect::<String>())
+            });
+            if let Some(text) = text {
                 record.tags.insert(Tag::new(name), TagValue::Str(text));
             }
         }
