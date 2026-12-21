@@ -11,8 +11,12 @@
 //! `...utils.read.markduplicates` and its `sparkrecords` (GATK 4.6.2.0), and
 //! `picard.sam.markduplicates.util.OpticalDuplicateFinder` and `picard.sam.util.ReadNameParser`.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::BufRead;
+use std::path::PathBuf;
 
+use crate::external_sort::{ExternalSorter, Spill};
 use gatk_engine::read;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
@@ -467,10 +471,14 @@ fn location(name: &str, regex: &ReadNameRegex) -> Location {
 }
 
 /// What a `Fragment` or a `Pair` holds once the name has been parsed.
-#[derive(Debug, Clone, Copy)]
-struct Scored<'a> {
-    partition: usize,
-    name: &'a str,
+#[derive(Debug, Clone)]
+struct Scored {
+    /// Its `ReadsKey`; a fragment's is the first half.
+    key: (i64, i64),
+    /// The span of reads it comes from, and that span's name as [`Answers`] numbers it.
+    span: u32,
+    group: u32,
+    name: Box<str>,
     score: i16,
     first_reverse: bool,
     second_reverse: bool,
@@ -480,7 +488,7 @@ struct Scored<'a> {
     end: i32,
 }
 
-impl Scored<'_> {
+impl Scored {
     /// `Pair.getOrientationForOpticalDuplicates`, as far as `handlePairs` looks: an FR and an RF
     /// are the two it counts apart, and any other is neither.
     fn optical_orientation(&self) -> Option<bool> {
@@ -493,8 +501,7 @@ impl Scored<'_> {
 }
 
 /// `PAIRED_ENDS_SCORE_COMPARATOR`, the location reversed; `max` keeps the later of two equal.
-fn better(first: &Scored, second: &Scored) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
+fn better(first: &Scored, second: &Scored) -> Ordering {
     let located = |a: &Scored, b: &Scored| -> Ordering {
         if a.first_reverse != b.first_reverse {
             return if a.first_reverse {
@@ -508,7 +515,7 @@ fn better(first: &Scored, second: &Scored) -> std::cmp::Ordering {
             .cmp(&b.location.tile)
             .then(a.location.x.cmp(&b.location.x))
             .then(a.location.y.cmp(&b.location.y))
-            .then_with(|| a.name.cmp(b.name))
+            .then_with(|| a.name.cmp(&b.name))
     };
     first.score.cmp(&second.score).then(located(second, first))
 }
@@ -694,21 +701,20 @@ pub fn library_index(header: &SamHeader) -> Vec<String> {
     libraries
 }
 
-/// What the grouping reads off a mapped read, so the read itself need not be held while the rest
-/// of the file is gathered: its name and the flags the name order looks at, the keys its starts
-/// give, its scores, and the refusal the grouping raises when it reaches the read, if any.
-pub struct Summary {
-    /// Where the name starts in its [`Summaries`]' arena, and how long it is.
-    name: u64,
-    name_length: u16,
-    /// The read's place in the traversal, which finds it again for a refusal that prints it.
+/// What the grouping reads off a read, so the read itself need not be held while the rest of the
+/// file is gathered: its name and the flags the name order looks at, the keys its starts give, its
+/// scores, and the refusal the grouping raises when it reaches the read, if any.
+#[derive(Default)]
+struct Summary {
+    partition: u32,
+    name: Box<str>,
+    /// The read's place in the traversal, which finds it again for its verdict and for a refusal
+    /// that prints it.
     ordinal: u64,
+    /// The span of neighbours by name it was read in, where the reads come grouped.
+    span: u32,
     flags: u16,
     hit_index: Option<i64>,
-    non_primary: bool,
-    has_mapped_mate: bool,
-    reverse: bool,
-    first_of_pair: bool,
     reference_index: i32,
     unclipped_start: i32,
     /// A fragment's own start and end, which flow mode keys on instead.
@@ -721,6 +727,194 @@ pub struct Summary {
     failure: Option<Box<TaskFailure>>,
 }
 
+impl Summary {
+    fn has(&self, bit: u16) -> bool {
+        self.flags & bit != 0
+    }
+
+    fn non_primary(&self) -> bool {
+        self.has(SECONDARY | SUPPLEMENTARY)
+    }
+
+    /// [`has_mapped_mate`] of the read.
+    fn has_mapped_mate(&self) -> bool {
+        self.has(PAIRED) && !self.has(MATE_UNMAPPED)
+    }
+
+    fn fragment_key(&self, start: i32) -> i64 {
+        fragment_key(start, self.has(REVERSE), self.reference_index, self.library)
+    }
+}
+
+fn take<const N: usize>(input: &mut impl BufRead) -> std::io::Result<[u8; N]> {
+    let mut bytes = [0; N];
+    input.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn put_text(out: &mut Vec<u8>, text: &str) {
+    out.extend_from_slice(&(text.len() as u32).to_le_bytes());
+    out.extend_from_slice(text.as_bytes());
+}
+
+fn take_text(input: &mut impl BufRead) -> std::io::Result<String> {
+    let mut bytes = vec![0; u32::from_le_bytes(take(input)?) as usize];
+    input.read_exact(&mut bytes)?;
+    String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
+impl Spill for Summary {
+    fn footprint(&self) -> usize {
+        // The name, and an allocator's header.
+        self.name.len() + 16
+    }
+
+    fn spill(&self, out: &mut Vec<u8>) -> std::io::Result<()> {
+        put_text(out, &self.name);
+        out.extend_from_slice(&self.ordinal.to_le_bytes());
+        out.extend_from_slice(&self.hit_index.unwrap_or_default().to_le_bytes());
+        for field in [
+            self.partition as i32,
+            self.span as i32,
+            self.reference_index,
+            self.unclipped_start,
+            self.start,
+            self.end,
+            self.read_group,
+        ] {
+            out.extend_from_slice(&field.to_le_bytes());
+        }
+        for field in [self.flags as i16, self.score, self.fragment_score] {
+            out.extend_from_slice(&field.to_le_bytes());
+        }
+        let late = self
+            .failure
+            .as_ref()
+            .map(|failure| 1 + u8::from(failure.late));
+        out.extend_from_slice(&[
+            self.library,
+            u8::from(self.hit_index.is_some()),
+            late.unwrap_or(0),
+        ]);
+        if let Some(failure) = &self.failure {
+            put_text(out, &failure.message);
+        }
+        Ok(())
+    }
+
+    fn unspill(input: &mut impl BufRead) -> std::io::Result<Option<Self>> {
+        if input.fill_buf()?.is_empty() {
+            return Ok(None);
+        }
+        let name = take_text(input)?.into_boxed_str();
+        let ordinal = u64::from_le_bytes(take(input)?);
+        let hit_index = i64::from_le_bytes(take(input)?);
+        let fixed: [u8; 37] = take(input)?;
+        let int = |at: usize| i32::from_le_bytes(std::array::from_fn(|byte| fixed[4 * at + byte]));
+        let short = |at: usize| i16::from_le_bytes([fixed[28 + 2 * at], fixed[29 + 2 * at]]);
+        let [library, hit, failed] = [fixed[34], fixed[35], fixed[36]];
+        let failure = if failed == 0 {
+            None
+        } else {
+            Some(Box::new(TaskFailure {
+                message: take_text(input)?,
+                late: failed == 2,
+            }))
+        };
+        Ok(Some(Summary {
+            partition: int(0) as u32,
+            name,
+            ordinal,
+            span: int(1) as u32,
+            flags: short(0) as u16,
+            hit_index: (hit != 0).then_some(hit_index),
+            reference_index: int(2),
+            unclipped_start: int(3),
+            start: int(4),
+            end: int(5),
+            score: short(1),
+            fragment_score: short(2),
+            library,
+            read_group: int(6),
+            failure,
+        }))
+    }
+}
+
+impl Spill for Scored {
+    fn footprint(&self) -> usize {
+        self.name.len() + 16
+    }
+
+    fn spill(&self, out: &mut Vec<u8>) -> std::io::Result<()> {
+        put_text(out, &self.name);
+        out.extend_from_slice(&self.key.0.to_le_bytes());
+        out.extend_from_slice(&self.key.1.to_le_bytes());
+        for field in [
+            self.span as i32,
+            self.group as i32,
+            self.read_group,
+            self.end,
+        ] {
+            out.extend_from_slice(&field.to_le_bytes());
+        }
+        out.extend_from_slice(&self.score.to_le_bytes());
+        out.extend_from_slice(
+            &[self.first_reverse, self.second_reverse, self.was_flipped].map(u8::from),
+        );
+        Ok(())
+    }
+
+    /// The location is not kept: none is parsed before the group is whole.
+    fn unspill(input: &mut impl BufRead) -> std::io::Result<Option<Self>> {
+        if input.fill_buf()?.is_empty() {
+            return Ok(None);
+        }
+        let name = take_text(input)?.into_boxed_str();
+        let key = (
+            i64::from_le_bytes(take(input)?),
+            i64::from_le_bytes(take(input)?),
+        );
+        let [span, group] = [take(input)?, take(input)?].map(u32::from_le_bytes);
+        let [read_group, end] = [take(input)?, take(input)?].map(i32::from_le_bytes);
+        let score = i16::from_le_bytes(take(input)?);
+        let [first_reverse, second_reverse, was_flipped] = take(input)?.map(|byte| byte != 0);
+        Ok(Some(Scored {
+            key,
+            span,
+            group,
+            name,
+            score,
+            first_reverse,
+            second_reverse,
+            was_flipped,
+            read_group,
+            location: Location::NONE,
+            end,
+        }))
+    }
+}
+
+/// A key alone.
+impl Spill for i64 {
+    fn footprint(&self) -> usize {
+        0
+    }
+
+    fn spill(&self, out: &mut Vec<u8>) -> std::io::Result<()> {
+        out.extend_from_slice(&self.to_le_bytes());
+        Ok(())
+    }
+
+    fn unspill(input: &mut impl BufRead) -> std::io::Result<Option<Self>> {
+        if input.fill_buf()?.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(i64::from_le_bytes(take(input)?)))
+    }
+}
+
 /// `SAMRecordQueryNameComparator`'s tie-break, the `HI` tag.
 pub fn hit_index(record: &BamRecord) -> Option<i64> {
     match record.tags.find(Tag::new(b"HI")).as_deref() {
@@ -729,78 +923,101 @@ pub fn hit_index(record: &BamRecord) -> Option<i64> {
     }
 }
 
-/// One partition's [`Summary`]s, their names held end to end in one arena rather than one
-/// allocation each.
-#[derive(Default)]
+/// What each of the grouping's sorts holds in memory before it spills to the temporary directory.
+const SORT_BUDGET: usize = 64 << 20;
+
+type Order<T> = fn(&T, &T) -> Ordering;
+
+/// Every read's [`Summary`], partitions in order, on its way to one group a name.
 pub struct Summaries {
-    reads: Vec<Summary>,
-    names: Vec<u8>,
+    reads: ExternalSorter<Summary, Order<Summary>>,
+    /// The keys of the empty fragments, `EmptyFragment`s being a mapped mate's.
+    empty_fragments: ExternalSorter<i64, Order<i64>>,
+    last_empty: Option<i64>,
+    directory: PathBuf,
+    grouped: bool,
+    /// Where the reads come grouped: the partition and name of the open span, and its number.
+    open: (u32, String),
+    spans: u32,
+    count: u64,
 }
 
 impl Summaries {
-    /// [`summarize`] `record` onto the end.
+    /// `grouped` where each partition's reads come with a name's together, which leaves them in
+    /// their order; otherwise there is one partition, in `querynameSortReadsIfNecessary`'s.
+    pub fn new(grouped: bool, directory: PathBuf) -> Self {
+        let order: Order<Summary> = if grouped {
+            |a, b| (a.partition, &a.name).cmp(&(b.partition, &b.name))
+        } else {
+            query_name_order
+        };
+        Summaries {
+            reads: ExternalSorter::new(order, SORT_BUDGET, &directory),
+            empty_fragments: ExternalSorter::new(i64::cmp, SORT_BUDGET / 2, &directory),
+            last_empty: None,
+            directory,
+            grouped,
+            open: (0, String::new()),
+            spans: 0,
+            count: 0,
+        }
+    }
+
+    /// The next read of the traversal. `libraries` is [`library_index`] of the same header.
     pub fn push(
         &mut self,
+        partition: usize,
         record: &BamRecord,
-        ordinal: u64,
         header: &SamHeader,
         arguments: &MarkArguments,
         libraries: &[String],
-    ) {
-        let mut summary = summarize(record, ordinal, header, arguments, libraries);
-        summary.name = self.names.len() as u64;
-        summary.name_length = record.read_name.len() as u16;
-        self.names.extend_from_slice(record.read_name.as_bytes());
-        self.reads.push(summary);
-    }
-
-    /// `querynameSortReadsIfNecessary`'s sort, stable as Spark's `TimSort` is.
-    pub fn sort_by_query_name(&mut self) {
-        let names = &self.names;
-        self.reads.sort_by(|a, b| query_name_order(a, b, names));
+    ) -> std::io::Result<()> {
+        let partition = partition as u32;
+        let mut summary = summarize(record, header, arguments, libraries);
+        summary.partition = partition;
+        summary.name = record.read_name.as_str().into();
+        summary.ordinal = self.count;
+        self.count += 1;
+        if !summary.has(UNMAPPED) {
+            // `spanByKey`: neighbours by name, so a name that comes back later is another group.
+            if self.grouped
+                && (self.spans == 0 || (self.open.0, &*self.open.1) != (partition, &*summary.name))
+            {
+                self.open = (partition, record.read_name.clone());
+                self.spans += 1;
+            }
+            summary.span = self.spans;
+            if !summary.non_primary() && summary.failure.is_none() && summary.has_mapped_mate() {
+                let key = summary.fragment_key(summary.unclipped_start);
+                if self.last_empty.replace(key) != Some(key) {
+                    self.empty_fragments.push(key)?;
+                }
+            }
+        }
+        self.reads.push(summary)
     }
 }
 
-/// A summary's name, in the arena of its [`Summaries`].
-fn name_in<'a>(arena: &'a [u8], summary: &Summary) -> &'a str {
-    let bytes = &arena[summary.name as usize..][..usize::from(summary.name_length)];
-    // Copied from a `String`, so it is UTF-8.
-    std::str::from_utf8(bytes).unwrap_or_default()
-}
-
-/// A mapped read's [`Summary`]. `libraries` is [`library_index`] of the same header.
+/// A read's [`Summary`], for its caller to place. `libraries` is [`library_index`] of the same
+/// header.
 ///
 /// The refusals are the ones the grouping makes reading a primary: the read group first, then a
 /// flow fragment's ends. A secondary or supplementary read is looked at for its name alone.
 fn summarize(
     record: &BamRecord,
-    ordinal: u64,
     header: &SamHeader,
     arguments: &MarkArguments,
     libraries: &[String],
 ) -> Summary {
     let mut summary = Summary {
-        name: 0,
-        name_length: 0,
-        ordinal,
         flags: record.flags,
         hit_index: hit_index(record),
-        non_primary: read::is_secondary_alignment(record)
-            || read::is_supplementary_alignment(record),
-        has_mapped_mate: has_mapped_mate(record),
-        reverse: read::is_reverse_strand(record),
-        first_of_pair: read::is_first_of_pair(record),
         reference_index: record.reference_index,
-        unclipped_start: 0,
-        start: 0,
         end: INSIGNIFICANT_END,
-        score: 0,
-        fragment_score: 0,
-        library: 0,
         read_group: -1,
-        failure: None,
+        ..Summary::default()
     };
-    if summary.non_primary {
+    if summary.has(UNMAPPED) || summary.non_primary() {
         return summary;
     }
     let library = match library_of(record, header) {
@@ -820,12 +1037,12 @@ fn summarize(
     summary.start = summary.unclipped_start;
     summary.fragment_score = summary.score;
     let flow = &arguments.flow;
-    if summary.has_mapped_mate || !flow.enabled() {
+    if summary.has_mapped_mate() || !flow.enabled() {
         return summary;
     }
     // `FlowModeFragment`, which keys on a start of its own.
     let ends = || -> Result<(i32, i32, i16), TaskFailure> {
-        let reverse = summary.reverse;
+        let reverse = summary.has(REVERSE);
         let start = if reverse {
             flow_read_end(record, false, header, flow)?
         } else {
@@ -858,24 +1075,23 @@ fn summarize(
     summary
 }
 
+const PAIRED: u16 = 0x1;
+const UNMAPPED: u16 = 0x4;
+const MATE_UNMAPPED: u16 = 0x8;
+const REVERSE: u16 = 0x10;
+const FIRST: u16 = 0x40;
+const SECOND: u16 = 0x80;
+const SECONDARY: u16 = 0x100;
+const SUPPLEMENTARY: u16 = 0x800;
+
 /// `SAMRecordQueryNameComparator.compare` over two summaries, as `htsjdk_bam::query_name::compare`
 /// takes it over the reads.
-fn query_name_order(a: &Summary, b: &Summary, names: &[u8]) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    const PAIRED: u16 = 0x1;
-    const NEGATIVE_STRAND: u16 = 0x10;
-    const FIRST: u16 = 0x40;
-    const SECOND: u16 = 0x80;
-    const SECONDARY: u16 = 0x100;
-    const SUPPLEMENTARY: u16 = 0x800;
-    let name =
-        |summary: &Summary| &names[summary.name as usize..][..usize::from(summary.name_length)];
-    let cmp = name(a).cmp(name(b));
+fn query_name_order(a: &Summary, b: &Summary) -> Ordering {
+    let cmp = a.name.cmp(&b.name);
     if cmp != Ordering::Equal {
         return cmp;
     }
-    let has = |summary: &Summary, bit: u16| summary.flags & bit != 0;
-    let (a_paired, b_paired) = (has(a, PAIRED), has(b, PAIRED));
+    let (a_paired, b_paired) = (a.has(PAIRED), b.has(PAIRED));
     if a_paired || b_paired {
         if !a_paired {
             return Ordering::Greater;
@@ -883,24 +1099,16 @@ fn query_name_order(a: &Summary, b: &Summary, names: &[u8]) -> std::cmp::Orderin
         if !b_paired {
             return Ordering::Less;
         }
-        if has(a, FIRST) && has(b, SECOND) {
+        if a.has(FIRST) && b.has(SECOND) {
             return Ordering::Less;
         }
-        if has(a, SECOND) && has(b, FIRST) {
+        if a.has(SECOND) && b.has(FIRST) {
             return Ordering::Greater;
         }
     }
-    for (bit, a_after) in [
-        (NEGATIVE_STRAND, true),
-        (SECONDARY, true),
-        (SUPPLEMENTARY, true),
-    ] {
-        if has(a, bit) != has(b, bit) {
-            return if has(a, bit) == a_after {
-                Ordering::Greater
-            } else {
-                Ordering::Less
-            };
+    for bit in [REVERSE, SECONDARY, SUPPLEMENTARY] {
+        if a.has(bit) != b.has(bit) {
+            return a.has(bit).cmp(&b.has(bit));
         }
     }
     match (a.hit_index, b.hit_index) {
@@ -911,248 +1119,233 @@ fn query_name_order(a: &Summary, b: &Summary, names: &[u8]) -> std::cmp::Orderin
     }
 }
 
-/// `transformToDuplicateNames`: for each partition, the names that are not duplicates, with what
-/// `mark` reads off each, over the summaries of its mapped reads, which must be grouped by name.
+/// The verdict on each name as the grouping finds it, by the number of the name's group.
+struct Verdicts {
+    values: Vec<i32>,
+    /// The first name given a second time, as a map filled in the reference's order finds it.
+    repeated: Option<(u32, Box<str>)>,
+}
+
+/// The value of a name that is not among those the grouping keeps: its reads are duplicates.
+const NOT_KEPT: i32 = i32::MIN;
+
+impl Verdicts {
+    /// The name of `group` is not a duplicate. `at` orders the names given twice.
+    fn keep(&mut self, at: u32, group: u32, name: &str, value: i32) {
+        let held = &mut self.values[group as usize];
+        if *held == NOT_KEPT {
+            *held = value;
+        } else if self.repeated.as_ref().is_none_or(|(first, _)| at < *first) {
+            self.repeated = Some((at, name.into()));
+        }
+    }
+}
+
+/// Why the grouping refused a span.
+enum Refusal {
+    Task(TaskFailure),
+    /// More than two primaries, by their ordinals.
+    Primaries(u32, Vec<u64>),
+}
+
+/// The items of `sorted` in runs of neighbours that `same` holds together, a run at a time.
+fn next_run<T>(
+    sorted: &mut std::iter::Peekable<impl Iterator<Item = std::io::Result<T>>>,
+    run: &mut Vec<T>,
+    same: impl Fn(&T, &T) -> bool,
+) -> std::io::Result<bool> {
+    run.clear();
+    let Some(first) = sorted.next().transpose()? else {
+        return Ok(false);
+    };
+    run.push(first);
+    while let Some(item) =
+        sorted.next_if(|item| item.as_ref().map_or(true, |item| same(&run[0], item)))
+    {
+        run.push(item?);
+    }
+    Ok(true)
+}
+
+/// `transformToDuplicateNames`: the names that are not duplicates, with what `mark` reads off
+/// each, and the reads of each name.
 ///
 /// `render` prints a partition's reads by their ordinals, for the refusal of a name with more than
 /// two primaries.
 ///
-/// `splitByType` is three sorted lists rather than a map of lists: the keys of the empty fragments,
-/// the fragments and the pairs, each sorted stably by key so a key's entries keep their order.
+/// `splitByType` is three sorts rather than a map of lists: the keys of the empty fragments, the
+/// fragments and the pairs, a key's entries in the order of their spans.
 fn names_of_non_duplicates(
-    partitions: Vec<Summaries>,
+    summaries: Summaries,
     arguments: &MarkArguments,
     optical: bool,
     render: &mut dyn FnMut(usize, &[u64]) -> Vec<String>,
-) -> Result<Vec<NameTable>, TaskFailure> {
-    let mut empty_fragments: Vec<i64> = Vec::new();
-    let mut fragments: Vec<(i64, Scored)> = Vec::new();
-    // A key's pairs in the order they came, kept by the index beside each through an unstable sort.
-    let mut pairs: Vec<((i64, i64), u32, Scored)> = Vec::new();
-    let mut names: Vec<(usize, &str, i32)> = Vec::new();
-    // The names stay, in their arenas, for as long as the grouping names reads; the summaries go
-    // once the pairs are found.
-    let partitions_count = partitions.len();
-    let (reads, arenas): (Vec<Vec<Summary>>, Vec<Vec<u8>>) = partitions
-        .into_iter()
-        .map(|summaries| (summaries.reads, summaries.names))
-        .unzip();
-    for (partition, (summaries, arena)) in reads.iter().zip(&arenas).enumerate() {
-        let name = |summary: &Summary| name_in(arena, summary);
-        // `spanByKey`: neighbours by name, so a name that comes back later is another group.
-        for span in summaries.chunk_by(|a, b| name(a) == name(b)) {
-            let mut had_non_primary = None;
-            let mut primaries: Vec<&Summary> = Vec::new();
-            for summary in span {
-                if summary.non_primary {
-                    had_non_primary = Some(summary);
-                    continue;
+) -> std::io::Result<Result<(Vec<u32>, Vec<i32>), TaskFailure>> {
+    // shortcut: u32 numbers, so at most 4 G names.
+    let mut groups = vec![0u32; summaries.count as usize];
+    let mut verdicts = Verdicts {
+        values: Vec::new(),
+        repeated: None,
+    };
+    let grouped = summaries.grouped;
+    let by_key: Order<Scored> = |a, b| (a.key, a.span).cmp(&(b.key, b.span));
+    let mut fragments = ExternalSorter::new(by_key, SORT_BUDGET, &summaries.directory);
+    let mut pairs = ExternalSorter::new(by_key, SORT_BUDGET, &summaries.directory);
+    let mut refusal: Option<(u32, Refusal)> = None;
+    let mut reads = summaries.reads.finish()?.peekable();
+    let mut run = Vec::new();
+    while next_run(&mut reads, &mut run, |a, b| {
+        a.partition == b.partition && a.name == b.name
+    })? {
+        let group = verdicts.values.len() as u32;
+        verdicts.values.push(NOT_KEPT);
+        for summary in &run {
+            groups[summary.ordinal as usize] = group;
+        }
+        run.retain(|summary| !summary.has(UNMAPPED));
+        for reads in run.chunk_by(|a, b| a.span == b.span) {
+            let span = if grouped { reads[0].span } else { group };
+            let refused = span_of(
+                reads,
+                (span, group),
+                &mut verdicts,
+                &mut fragments,
+                &mut pairs,
+            )?;
+            if let Some(refused) = refused {
+                if refusal.as_ref().is_none_or(|(first, _)| span < *first) {
+                    refusal = Some((span, refused));
                 }
-                if let Some(failure) = &summary.failure {
-                    return Err((**failure).clone());
-                }
-                if summary.has_mapped_mate {
-                    empty_fragments.push(fragment_key(
-                        summary.unclipped_start,
-                        summary.reverse,
-                        summary.reference_index,
-                        summary.library,
-                    ));
-                } else {
-                    let key = fragment_key(
-                        summary.start,
-                        summary.reverse,
-                        summary.reference_index,
-                        summary.library,
-                    );
-                    fragments.push((
-                        key,
-                        Scored {
-                            partition,
-                            name: name(summary),
-                            score: summary.fragment_score,
-                            first_reverse: summary.reverse,
-                            second_reverse: false,
-                            was_flipped: false,
-                            read_group: -1,
-                            location: Location::NONE,
-                            end: summary.end,
-                        },
-                    ));
-                }
-                primaries.push(summary);
             }
-            if primaries.is_empty() {
-                if let Some(read) = had_non_primary {
-                    names.push((partition, name(read), NO_OPTICAL_MARKER));
-                }
+        }
+    }
+    drop(reads);
+    match refusal {
+        Some((_, Refusal::Task(failure))) => return Ok(Err(failure)),
+        Some((_, Refusal::Primaries(partition, ordinals))) => {
+            return Ok(Err(early(format!(
+                "MarkDuplicatesSpark only supports singleton fragments and pairs. We found the \
+                 following group with >2 primary reads: ( {} number of reads). \n{}.",
+                ordinals.len(),
+                render(partition as usize, &ordinals)
+                    .iter()
+                    .map(|read| format!("indexpair[{partition},{read}]"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ))));
+        }
+        None => {}
+    }
+
+    let same_key = |a: &Scored, b: &Scored| a.key == b.key;
+    let mut keep = |scored: &Scored, value: i32| {
+        verdicts.keep(u32::MAX, scored.group, &scored.name, value);
+    };
+    let mut run = Vec::new();
+    if !fragments.is_empty() {
+        let mut fragments = fragments.finish()?.peekable();
+        let mut empty = summaries.empty_fragments.finish()?;
+        let mut reached = empty.next().transpose()?;
+        while next_run(&mut fragments, &mut run, same_key)? {
+            let key = run[0].key.0;
+            while reached.is_some_and(|empty| empty < key) {
+                reached = empty.next().transpose()?;
+            }
+            if reached == Some(key) {
                 continue;
             }
-            if primaries.len() > 2 {
-                let ordinals: Vec<u64> = primaries.iter().map(|summary| summary.ordinal).collect();
-                return Err(early(format!(
-                    "MarkDuplicatesSpark only supports singleton fragments and pairs. We found the \
-                     following group with >2 primary reads: ( {} number of reads). \n{}.",
-                    primaries.len(),
-                    render(partition, &ordinals)
-                        .iter()
-                        .map(|read| format!("indexpair[{partition},{read}]"))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                )));
-            }
-            let mates: Vec<&Summary> = primaries
-                .iter()
-                .copied()
-                .filter(|summary| summary.has_mapped_mate)
-                .collect();
-            match mates[..] {
-                [read1, read2] => {
-                    let (key, scored) = new_pair(read1, read2, partition, name(read1));
-                    pairs.push((key, pairs.len() as u32, scored));
-                }
-                [only] => names.push((partition, name(only), NO_OPTICAL_MARKER)),
-                _ => {}
+            let group = std::mem::take(&mut run);
+            if arguments.flow.end_location_significant {
+                handle_fragments_with_end(group, arguments, &mut keep);
+            } else {
+                handle_fragments(group, arguments, &mut keep);
             }
         }
     }
-
-    empty_fragments.sort_unstable();
-    empty_fragments.dedup();
-    fragments.sort_by_key(|(key, _)| *key);
-    for group in fragments.chunk_by(|a, b| a.0 == b.0) {
-        if empty_fragments.binary_search(&group[0].0).is_ok() {
-            continue;
-        }
-        let group: Vec<Scored> = group.iter().map(|(_, scored)| *scored).collect();
-        if arguments.flow.end_location_significant {
-            handle_fragments_with_end(group, arguments, &mut names);
-        } else {
-            names.push(handle_fragments(group, arguments));
-        }
+    let mut pairs = pairs.finish()?.peekable();
+    while next_run(&mut pairs, &mut run, same_key)? {
+        handle_pairs(&mut run, arguments, optical, &mut keep);
     }
-    drop(fragments);
-    drop(empty_fragments);
-    drop(reads);
-    // shortcut: u32 indices, so at most 4 G pairs.
-    pairs.sort_unstable_by_key(|(key, at, _)| (*key, *at));
-    for group in pairs.chunk_by(|a, b| a.0 == b.0) {
-        let group: Vec<Scored> = group.iter().map(|(_, _, scored)| *scored).collect();
-        handle_pairs(group, arguments, optical, &mut names);
+    if let Some((_, name)) = verdicts.repeated {
+        return Ok(Err(TaskFailure {
+            message: format!(
+                "Detected multiple mark duplicate records objects corresponding to read \
+                 with name '{name}', this could be the result of the file sort order being \
+                 incorrect or that a previous tool has let readnames span multiple \
+                 partitions"
+            ),
+            late: true,
+        }));
     }
-    drop(pairs);
-    NameTable::of(names, partitions_count)
+    Ok(Ok((groups, verdicts.values)))
 }
 
-/// FNV-1a, which places a name in a [`NameTable`]; any hash would do, this one is short and fixed.
-fn name_hash(name: &[u8]) -> u64 {
-    name.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
-    })
-}
-
-/// One partition's names that are not duplicates, and what `mark` reads off each: the names end to
-/// end in one arena, and an entry each sorted by hash, which a read finds by binary search.
-#[derive(Default)]
-struct NameTable {
-    names: Vec<u8>,
-    entries: Vec<NameEntry>,
-}
-
-struct NameEntry {
-    hash: u64,
-    name: u64,
-    value: i32,
-    length: u16,
-}
-
-impl NameTable {
-    /// The tables of `names`, partition by partition. A name given twice for one partition is
-    /// refused; the one named is the first given a second time, as a map filled in order finds it.
-    fn of(
-        names: Vec<(usize, &str, i32)>,
-        partitions: usize,
-    ) -> Result<Vec<NameTable>, TaskFailure> {
-        // shortcut: u32 indices, so at most 4 G names.
-        let mut order: Vec<(u32, u64, &str, u32, i32)> = names
-            .into_iter()
-            .enumerate()
-            .map(|(at, (partition, name, value))| {
-                let hash = name_hash(name.as_bytes());
-                (partition as u32, hash, name, at as u32, value)
-            })
-            .collect();
-        // The given order last, so equal names keep it without a stable sort's buffer.
-        order.sort_unstable_by(|a, b| (a.0, a.1, a.2, a.3).cmp(&(b.0, b.1, b.2, b.3)));
-        let repeated = order
-            .windows(2)
-            .filter(|pair| (pair[0].0, pair[0].2) == (pair[1].0, pair[1].2))
-            .min_by_key(|pair| pair[1].3);
-        if let Some(pair) = repeated {
-            let name = pair[1].2;
-            return Err(TaskFailure {
-                message: format!(
-                    "Detected multiple mark duplicate records objects corresponding to read \
-                     with name '{name}', this could be the result of the file sort order being \
-                     incorrect or that a previous tool has let readnames span multiple \
-                     partitions"
-                ),
-                late: true,
-            });
-        }
-        let mut tables: Vec<NameTable> = (0..partitions).map(|_| NameTable::default()).collect();
-        for (partition, hash, name, _, value) in order {
-            let table = &mut tables[partition as usize];
-            table.entries.push(NameEntry {
-                hash,
-                name: table.names.len() as u64,
-                value,
-                length: name.len() as u16,
-            });
-            table.names.extend_from_slice(name.as_bytes());
-        }
-        Ok(tables)
+/// One span's mapped reads: its fragment or its pair, or its name kept where it has neither.
+fn span_of(
+    reads: &[Summary],
+    (span, group): (u32, u32),
+    verdicts: &mut Verdicts,
+    fragments: &mut ExternalSorter<Scored, Order<Scored>>,
+    pairs: &mut ExternalSorter<Scored, Order<Scored>>,
+) -> std::io::Result<Option<Refusal>> {
+    let primaries = || reads.iter().filter(|summary| !summary.non_primary());
+    if let Some(failure) = primaries().find_map(|summary| summary.failure.as_ref()) {
+        return Ok(Some(Refusal::Task((**failure).clone())));
     }
-
-    fn get_mut(&mut self, name: &str) -> Option<&mut i32> {
-        let hash = name_hash(name.as_bytes());
-        let NameTable { names, entries } = self;
-        let from = entries.partition_point(|entry| entry.hash < hash);
-        entries[from..]
-            .iter_mut()
-            .take_while(|entry| entry.hash == hash)
-            .find(|entry| {
-                &names[entry.name as usize..][..usize::from(entry.length)] == name.as_bytes()
-            })
-            .map(|entry| &mut entry.value)
+    let count = primaries().count();
+    if count > 2 {
+        let ordinals = primaries().map(|summary| summary.ordinal).collect();
+        return Ok(Some(Refusal::Primaries(reads[0].partition, ordinals)));
     }
+    for summary in primaries().filter(|summary| !summary.has_mapped_mate()) {
+        fragments.push(Scored {
+            key: (summary.fragment_key(summary.start), 0),
+            span,
+            group,
+            name: summary.name.clone(),
+            score: summary.fragment_score,
+            first_reverse: summary.has(REVERSE),
+            second_reverse: false,
+            was_flipped: false,
+            read_group: -1,
+            location: Location::NONE,
+            end: summary.end,
+        })?;
+    }
+    let mut mates = primaries().filter(|summary| summary.has_mapped_mate());
+    match (mates.next(), mates.next()) {
+        (Some(read1), Some(read2)) => pairs.push(new_pair(read1, read2, (span, group)))?,
+        (Some(only), None) => verdicts.keep(span, group, &only.name, NO_OPTICAL_MARKER),
+        // Secondary and supplementary reads alone.
+        _ if count == 0 => verdicts.keep(span, group, &reads[0].name, NO_OPTICAL_MARKER),
+        _ => {}
+    }
+    Ok(None)
 }
 
 /// `handleFragments`: the best of them, once the names are parsed.
-fn handle_fragments<'a>(
-    fragments: Vec<Scored<'a>>,
+fn handle_fragments(
+    mut fragments: Vec<Scored>,
     arguments: &MarkArguments,
-) -> (usize, &'a str, i32) {
-    let located: Vec<Scored> = fragments
-        .into_iter()
-        .map(|fragment| Scored {
-            location: location(fragment.name, &arguments.read_name_regex),
-            ..fragment
-        })
-        .collect();
-    let kept = &located[best(&located)];
-    (kept.partition, kept.name, NO_OPTICAL_MARKER)
+    keep: &mut impl FnMut(&Scored, i32),
+) {
+    if fragments.len() > 1 {
+        for fragment in &mut fragments {
+            fragment.location = location(&fragment.name, &arguments.read_name_regex);
+        }
+    }
+    keep(&fragments[best(&fragments)], NO_OPTICAL_MARKER);
 }
 
 /// `handleFragmentsWithEndPosition`: by end, then runs whose ends lie within the uncertainty of
 /// the run so far, a best from each. An insignificant end goes with whichever run is open.
-fn handle_fragments_with_end<'a>(
-    mut fragments: Vec<Scored<'a>>,
+fn handle_fragments_with_end(
+    mut fragments: Vec<Scored>,
     arguments: &MarkArguments,
-    names: &mut Vec<(usize, &'a str, i32)>,
+    keep: &mut impl FnMut(&Scored, i32),
 ) {
     if let [only] = &fragments[..] {
-        names.push((only.partition, only.name, 0));
+        keep(only, 0);
         return;
     }
     fragments.sort_by_key(|fragment| fragment.end);
@@ -1175,24 +1368,19 @@ fn handle_fragments_with_end<'a>(
             low = low.min(end - uncertainty);
             high = high.max(end + uncertainty);
         } else {
-            names.push(handle_fragments(std::mem::take(&mut run), arguments));
+            handle_fragments(std::mem::take(&mut run), arguments, keep);
             low = end - uncertainty;
             high = end + uncertainty;
         }
         run.push(fragment);
     }
     if !run.is_empty() {
-        names.push(handle_fragments(run, arguments));
+        handle_fragments(run, arguments, keep);
     }
 }
 
 /// `Pair`'s constructor: the read further left first, with FR forced when both start alike.
-fn new_pair<'a>(
-    read1: &Summary,
-    read2: &Summary,
-    partition: usize,
-    name: &'a str,
-) -> ((i64, i64), Scored<'a>) {
+fn new_pair(read1: &Summary, read2: &Summary, (span, group): (u32, u32)) -> Scored {
     let (start1, start2) = (read1.unclipped_start, read2.unclipped_start);
     let (index1, index2) = (read1.reference_index, read2.reference_index);
     let in_order = if index1 != index2 {
@@ -1205,53 +1393,49 @@ fn new_pair<'a>(
     } else {
         (read2, read1)
     };
-    if index1 == index2 && start1 == start2 && first.reverse && !second.reverse {
+    if index1 == index2 && start1 == start2 && first.has(REVERSE) && !second.has(REVERSE) {
         std::mem::swap(&mut first, &mut second);
     }
-    let key = (
-        fragment_key(
-            first.unclipped_start,
-            first.reverse,
-            first.reference_index,
-            first.library,
+    Scored {
+        key: (
+            first.fragment_key(first.unclipped_start),
+            pair_key(
+                second.unclipped_start,
+                second.has(REVERSE),
+                second.reference_index,
+            ),
         ),
-        pair_key(
-            second.unclipped_start,
-            second.reverse,
-            second.reference_index,
-        ),
-    );
-    let scored = Scored {
-        partition,
-        name,
+        span,
+        group,
+        name: read1.name.clone(),
         score: read1.score.wrapping_add(read2.score),
-        first_reverse: first.reverse,
-        second_reverse: second.reverse,
-        was_flipped: second.first_of_pair,
+        first_reverse: first.has(REVERSE),
+        second_reverse: second.has(REVERSE),
+        was_flipped: second.has(FIRST),
         // The FIRST read's in the template's order, not the leftmost's.
         read_group: read1.read_group,
         location: Location::NONE,
         end: INSIGNIFICANT_END,
-    };
-    (key, scored)
+    }
 }
 
 /// `handlePairs`, and `countOpticalDuplicates` under it. One pair is settled before any name is
 /// parsed; FR and RF are counted apart only when both are there.
-fn handle_pairs<'a>(
-    mut pairs: Vec<Scored<'a>>,
+fn handle_pairs(
+    pairs: &mut [Scored],
     arguments: &MarkArguments,
     optical: bool,
-    names: &mut Vec<(usize, &'a str, i32)>,
+    keep: &mut impl FnMut(&Scored, i32),
 ) {
-    if pairs.len() == 1 {
-        names.push((pairs[0].partition, pairs[0].name, 0));
+    if let [only] = pairs {
+        keep(only, 0);
         return;
     }
-    for pair in &mut pairs {
-        pair.location = location(pair.name, &arguments.read_name_regex);
+    for pair in pairs.iter_mut() {
+        pair.location = location(&pair.name, &arguments.read_name_regex);
     }
-    let kept = best(&pairs);
+    let pairs = &*pairs;
+    let kept = best(pairs);
     let mut count = |members: &[usize]| {
         let list: Vec<&Scored> = members.iter().map(|index| &pairs[*index]).collect();
         let keeper = members.iter().position(|index| *index == kept);
@@ -1266,8 +1450,7 @@ fn handle_pairs<'a>(
             if *flag {
                 total += 1;
                 if optical {
-                    let flagged = list[position];
-                    names.push((flagged.partition, flagged.name, OPTICAL_DUPLICATE_MARKER));
+                    keep(list[position], OPTICAL_DUPLICATE_MARKER);
                 }
             }
         }
@@ -1284,58 +1467,58 @@ fn handle_pairs<'a>(
     } else {
         count(&(0..pairs.len()).collect::<Vec<_>>())
     };
-    names.push((pairs[kept].partition, pairs[kept].name, total));
+    keep(&pairs[kept], total);
 }
 
-/// The names that are not duplicates, partition by partition, and what marking a read of each
-/// takes: `MarkDuplicatesSpark.mark` once the grouping has answered.
+/// The names that are not duplicates, the reads of each, and what marking them takes:
+/// `MarkDuplicatesSpark.mark` once the grouping has answered.
 pub struct Answers {
-    names: Vec<NameTable>,
+    /// The number of each read's name, by the read's place in the traversal, and each name's value.
+    groups: Vec<u32>,
+    values: Vec<i32>,
     tagging: Tagging,
     mark_unmapped_mates: bool,
 }
 
-/// The grouping over every mapped read's [`Summary`], partitions in order, each grouped by name.
+/// The grouping over every read's [`Summary`].
 ///
-/// `render` prints a partition's reads by their ordinals, for the refusal that shows them.
+/// `render` prints a partition's reads by their ordinals, for the refusal that shows them. The
+/// outer error is a sort that could not spill to its directory or read back what it had.
 pub fn answers(
-    partitions: Vec<Summaries>,
+    summaries: Summaries,
     arguments: &MarkArguments,
     render: &mut dyn FnMut(usize, &[u64]) -> Vec<String>,
-) -> Result<Answers, TaskFailure> {
+) -> std::io::Result<Result<Answers, TaskFailure>> {
     let optical = arguments.tagging != Tagging::DontTag;
-    Ok(Answers {
-        names: names_of_non_duplicates(partitions, arguments, optical, render)?,
+    let names = names_of_non_duplicates(summaries, arguments, optical, render)?;
+    Ok(names.map(|(groups, values)| Answers {
+        groups,
+        values,
         tagging: arguments.tagging,
         mark_unmapped_mates: !arguments.dont_mark_unmapped_mates,
-    })
+    }))
 }
 
 impl Answers {
-    /// Marks one read of `partition`, the reads of a partition in their order, and returns the
-    /// optical count it carries for the metrics.
+    /// Marks the traversal's read `ordinal` and returns the optical count it carries for the
+    /// metrics.
     ///
     /// The verdict is the name's, so the reads of a name are marked alike whatever order they
     /// come in; only which of them carries the count depends on it, and the metrics only sum it.
-    pub fn mark(&mut self, partition: usize, record: &mut BamRecord) -> i32 {
+    pub fn mark(&mut self, ordinal: u64, record: &mut BamRecord) -> i32 {
         let tag = Tag::new(&DUPLICATE_TYPE);
-        let answers = &mut self.names[partition];
+        let value = &mut self.values[self.groups[ordinal as usize] as usize];
         record.flags &= !DUPLICATE;
         record.tags.remove(tag);
         let mut count = NO_OPTICAL_MARKER;
-        match answers.get_mut(record.read_name.as_str()) {
-            Some(value) if *value == OPTICAL_DUPLICATE_MARKER => {
+        match *value {
+            OPTICAL_DUPLICATE_MARKER => {
                 record.flags |= DUPLICATE;
                 record
                     .tags
                     .insert(tag, TagValue::Str(SEQUENCING.to_string()));
             }
-            Some(value) => {
-                if self.mark_unmapped_mates || !read::is_unmapped(record) {
-                    count = std::mem::replace(value, NO_OPTICAL_MARKER);
-                }
-            }
-            None => {
+            NOT_KEPT => {
                 let unmapped_pair = read::is_unmapped(record)
                     && (!read::is_paired(record) || read::mate_is_unmapped(record));
                 if !unmapped_pair && (self.mark_unmapped_mates || !read::is_unmapped(record)) {
@@ -1343,6 +1526,11 @@ impl Answers {
                     if self.tagging == Tagging::All {
                         record.tags.insert(tag, TagValue::Str(LIBRARY.to_string()));
                     }
+                }
+            }
+            _ => {
+                if self.mark_unmapped_mates || !read::is_unmapped(record) {
+                    count = std::mem::replace(value, NO_OPTICAL_MARKER);
                 }
             }
         }
@@ -1363,37 +1551,30 @@ pub fn mark(
     arguments: &MarkArguments,
 ) -> Result<Marked, TaskFailure> {
     let libraries = library_index(header);
-    let mut ordinal = 0u64;
-    let summaries: Vec<Summaries> = partitions
-        .iter()
-        .map(|reads| {
-            let mut summaries = Summaries::default();
-            for record in reads {
-                if !read::is_unmapped(record) {
-                    summaries.push(record, ordinal, header, arguments, &libraries);
-                }
-                ordinal += 1;
-            }
+    let unsorted = |error| early(format!("could not sort the reads: {error}"));
+    let mut summaries = Summaries::new(true, std::env::temp_dir());
+    for (partition, reads) in partitions.iter().enumerate() {
+        for record in reads {
             summaries
-        })
-        .collect();
+                .push(partition, record, header, arguments, &libraries)
+                .map_err(unsorted)?;
+        }
+    }
     let mut verdicts = {
-        let flat: Vec<&BamRecord> = partitions.iter().flatten().collect();
         let mut render = |_: usize, ordinals: &[u64]| -> Vec<String> {
             ordinals
                 .iter()
-                .map(|at| gatk_engine::assembly_region::render_read(flat[*at as usize], header))
+                .filter_map(|at| partitions.iter().flatten().nth(*at as usize))
+                .map(|read| gatk_engine::assembly_region::render_read(read, header))
                 .collect()
         };
-        answers(summaries, arguments, &mut render)?
+        answers(summaries, arguments, &mut render).map_err(unsorted)??
     };
     let mut reads = Vec::new();
     let mut optical_counts = Vec::new();
-    for (partition, records) in partitions.into_iter().enumerate() {
-        for mut record in records {
-            optical_counts.push(verdicts.mark(partition, &mut record));
-            reads.push(record);
-        }
+    for (ordinal, mut record) in (0..).zip(partitions.into_iter().flatten()) {
+        optical_counts.push(verdicts.mark(ordinal, &mut record));
+        reads.push(record);
     }
     Ok(Marked {
         reads,
@@ -1666,14 +1847,17 @@ mod tests {
                 }
             }
         }
-        let mut summaries = Summaries::default();
-        for read in &reads {
-            summaries.push(read, 0, &header, &arguments, &[]);
-        }
-        for (left, a) in reads.iter().zip(&summaries.reads) {
-            for (right, b) in reads.iter().zip(&summaries.reads) {
+        let summaries: Vec<Summary> = reads
+            .iter()
+            .map(|read| Summary {
+                name: read.read_name.as_str().into(),
+                ..summarize(read, &header, &arguments, &[])
+            })
+            .collect();
+        for (left, a) in reads.iter().zip(&summaries) {
+            for (right, b) in reads.iter().zip(&summaries) {
                 assert_eq!(
-                    query_name_order(a, b, &summaries.names),
+                    query_name_order(a, b),
                     htsjdk_bam::query_name::compare(left, right),
                     "{:#x} {:?} against {:#x} {:?}",
                     left.flags,

@@ -5511,21 +5511,21 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
     // The first pass: what the grouping reads off each mapped read. A refusal of the traversal
     // comes before the refusals of the arguments, as when the reads were gathered first.
     let libraries = md::library_index(&header);
-    let mut summaries: Vec<md::Summaries> = Vec::new();
-    let mut ordinal = 0u64;
+    let directory = argument(parser, "tmp-dir")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let mut summaries = md::Summaries::new(grouped, directory);
     let mut hit_indices = false;
     for at in 0..sources.len() {
         let partition = if grouped { at } else { 0 };
-        summaries.resize_with(partition + 1, Default::default);
         for record in traversal(at)? {
             let record = record?;
             hit_indices |= md::hit_index(&record).is_some();
             if let Ok(settings) = &settings {
-                if !gatk_engine::read::is_unmapped(&record) {
-                    summaries[partition].push(&record, ordinal, &header, settings, &libraries);
-                }
+                summaries
+                    .push(partition, &record, &header, settings, &libraries)
+                    .map_err(unsorted_reads)?;
             }
-            ordinal += 1;
         }
     }
     let settings = settings?;
@@ -5537,10 +5537,6 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
              requires reads to be labeled with read group tags, please add read groups tags to \
              your reads",
         ));
-    }
-    if !grouped {
-        // The sort is stable, as Spark's `TimSort` is.
-        summaries[0].sort_by_query_name();
     }
     // A refusal that prints the reads of a name finds them by a third traversal.
     let mut render = |_: usize, ordinals: &[u64]| -> Vec<String> {
@@ -5570,25 +5566,20 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
         eprintln!("ERROR Executor - Exception in task 0.0 in stage {stage}.0 (TID {task})");
         Thrown::non_user("org.apache.spark.SparkException", failure.message)
     };
-    let mut answers = md::answers(summaries, &settings, &mut render).map_err(failure)?;
+    let mut answers = md::answers(summaries, &settings, &mut render)
+        .map_err(unsorted_reads)?
+        .map_err(failure)?;
 
     // The second pass: each read marked, counted for the metrics, and kept unless removed.
     let mut metrics = md::Metrics::default();
-    let traversed = (0..sources.len()).flat_map(
-        |at| -> Box<dyn Iterator<Item = (usize, Result<BamRecord, Thrown>)> + '_> {
-            let partition = if grouped { at } else { 0 };
-            match traversal(at) {
-                Ok(records) => Box::new(records.map(move |record| (partition, record))),
-                Err(error) => Box::new(std::iter::once((partition, Err(error)))),
-            }
-        },
-    );
-    let marked = traversed.filter_map(|(partition, record)| {
+    let traversed = (0..sources.len())
+        .flat_map(|at| traversal(at).unwrap_or_else(|error| Box::new(std::iter::once(Err(error)))));
+    let marked = (0..).zip(traversed).filter_map(|(ordinal, record)| {
         let mut record = match record {
             Ok(record) => record,
             Err(error) => return Some(Err(error)),
         };
-        let optical = answers.mark(partition, &mut record);
+        let optical = answers.mark(ordinal, &mut record);
         metrics.add(&record, optical, &header);
         let removed = if remove_all {
             gatk_engine::read::is_duplicate(&record)
