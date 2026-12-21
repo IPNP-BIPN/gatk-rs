@@ -1142,28 +1142,28 @@ fn sets_traversal_bounds(tool: &str) -> bool {
     )
 }
 
-/// A SAM text or CRAM input as the BAM the reads source reads, written to a scratch file a record
-/// or a container at a time and unlinked once open: neither the input nor the BAM is held.
+/// A SAM text or CRAM input as the reads source reads it, the file never held: text as a scratch
+/// BAM written a line at a time and unlinked once open, a CRAM as [`reads_input::cram_source`].
 struct Transcoded {
-    /// The scratch BAM, open and named after the input.
+    /// Named after the input, with the file's own header, not the one the BAM writer stamps a sort
+    /// order onto.
     source: ReadsDataSource,
-    /// The start of its inflated stream, which is all a refusal of the stream looks at.
+    /// The start of its inflated BAM stream, which is all a refusal of the stream looks at.
     inflated_start: Vec<u8>,
-    /// Its `.bai`, built where the CRAM has an index of its own: a SAM text file has none.
-    bai: Option<Vec<u8>>,
-    /// The file's own header, not the one the BAM writer stamps a sort order onto.
-    header: SamHeader,
 }
 
 /// `SamReaderFactory.open` for the two formats that are not BAM: `None` for a BAM, a block
 /// compressed or empty file, a file that cannot be read, and text that does not parse as SAM
 /// (whose refusal is `read_walker_refusal`'s). A CRAM with no `--reference` is refused as GATK
-/// refuses it, and a CRAM that does not decode is refused here, before anything else is asked.
+/// refuses it, and one that does not decode where the traversal reaches it.
 fn transcode_reads(parser: &Parser, path: &std::path::Path) -> Result<Option<Transcoded>, Thrown> {
     let Some(start) = gatk_engine::reads::file_start(path) else {
         return Ok(None);
     };
-    let (scratch, header, bai, pending) = if start.starts_with(b"CRAM") {
+    let failure = |error: gatk_engine::reads::ReadsError| {
+        Thrown::non_user(PORT_FAILURE, format!("{error:?}"))
+    };
+    if start.starts_with(b"CRAM") {
         let Some(reference) = argument(parser, "reference") else {
             // `GATKTool.initializeReads`, before the CRAM is opened.
             return Err(Thrown::user(
@@ -1171,17 +1171,8 @@ fn transcode_reads(parser: &Parser, path: &std::path::Path) -> Result<Option<Tra
                  with the -R command line argument.",
             ));
         };
-        let cram_refusal = |error: htsjdk_cram::reader::CramError| {
-            Thrown::non_user(error.java_exception(), error.message())
-        };
-        let Ok(file) = gatk_engine::reads::open_path(path) else {
-            return Ok(None);
-        };
-        // The header alone, read again by the transcode below.
-        let reads_header =
-            htsjdk_cram::reader::CramReader::from_read(std::io::BufReader::new(file))
-                .map_err(cram_refusal)?
-                .header;
+        let indexed = gatk_engine::reads::find_index(path).is_some();
+        let source = reads_input::cram_source(path, Some(reference), indexed)?;
         // `initializeReference` and then `validateCRAMDictionaryAgainstReference`, which asks the
         // reference to carry every contig the reads name, all before the traversal decodes a read.
         if let Some(dictionary) = reference_dictionary(parser)? {
@@ -1190,7 +1181,7 @@ fn transcode_reads(parser: &Parser, path: &std::path::Path) -> Result<Option<Tra
                     "reference",
                     &dictionary.sequences,
                     "reads",
-                    &reads_header.sequences,
+                    &source.header().sequences,
                     true,
                     false,
                 )
@@ -1201,49 +1192,31 @@ fn transcode_reads(parser: &Parser, path: &std::path::Path) -> Result<Option<Tra
                 })?;
             }
         }
-        let indexed = gatk_engine::reads::find_index(path).is_some();
-        reads_input::transcode_cram(path, Some(&reference), indexed)?
-    } else if start.is_empty()
+        let (empty, _) = reads_input::write_scratch(source.header(), std::iter::empty(), false)?;
+        let inflated_start = gatk_engine::reads::inflated_start(&empty.0).map_err(failure)?;
+        return Ok(Some(Transcoded {
+            source,
+            inflated_start,
+        }));
+    }
+    if start.is_empty()
         || start.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC)
         || gatk_tools::read_walker_refusal::is_block_compressed(&start)
     {
         return Ok(None);
-    } else {
-        match reads_input::transcode_sam(path)? {
-            Some(transcoded) => transcoded,
-            None => return Ok(None),
-        }
-    };
-    // The whole CRAM decoded before the traversal, as htsjdk's `read_all` did here.
-    if let Some(refusal) = pending {
-        return Err(refusal);
     }
-    let failure = |error: gatk_engine::reads::ReadsError| {
-        Thrown::non_user(PORT_FAILURE, format!("{error:?}"))
+    let Some((scratch, header)) = reads_input::transcode_sam(path)? else {
+        return Ok(None);
     };
     let inflated_start = gatk_engine::reads::inflated_start(&scratch.0).map_err(failure)?;
     let source = ReadsDataSource::open_unindexed(&scratch.0)
         .map_err(failure)?
-        .named(path);
-    drop(scratch);
+        .named(path)
+        .with_header(header);
     Ok(Some(Transcoded {
         source,
         inflated_start,
-        bai,
-        header,
     }))
-}
-
-/// The reads source over a [`Transcoded`] input: its BAM, its `.bai` when it has one, and the
-/// file's own header.
-fn transcoded_source(transcoded: Transcoded) -> Result<ReadsDataSource, Thrown> {
-    let mut source = transcoded.source;
-    if let Some(bai) = &transcoded.bai {
-        source
-            .load_index_bytes(bai)
-            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?;
-    }
-    Ok(source.with_header(transcoded.header))
 }
 
 /// `validateSequenceDictionaries`, which the argument turns off wholesale. The master block
@@ -1330,23 +1303,13 @@ fn open_walker_reads(
         }
         _ => None,
     };
-    // The open scratch BAM apart from what is asked of it later: its start, `.bai` and header.
-    let (mut transcoded_source, transcoded) = match transcoded {
-        Some(Transcoded {
-            source,
-            inflated_start,
-            bai,
-            header,
-        }) => (Some(source), Some((inflated_start, bai, header))),
-        None => (None, None),
-    };
     let compressed = transcoded.is_some()
         || bytes
             .as_deref()
             .map(gatk_tools::read_walker_refusal::is_block_compressed)
             .unwrap_or(false);
     let decompressed = match (&transcoded, &bytes, compressed) {
-        (Some((inflated_start, _, _)), _, _) => Some(inflated_start.clone()),
+        (Some(transcoded), _, _) => Some(transcoded.inflated_start.clone()),
         (None, None, _) => None,
         (None, Some(bytes), false) => Some(bytes.clone()),
         (None, Some(_), true) => gatk_engine::reads::inflated_start(path).ok(),
@@ -1399,11 +1362,8 @@ fn open_walker_reads(
     };
     let source = if deferred_parse_refusal.is_some() {
         None
-    } else if let (Some(mut source), Some(_)) = (transcoded_source.take(), &decompressed) {
-        if let Some(index) = &index {
-            let _ = source.load_index(index);
-        }
-        Some(source)
+    } else if let Some(transcoded) = transcoded {
+        Some(transcoded.source)
     } else if let (Some(_), true, Some(_)) = (bytes, compressed, decompressed) {
         // The answer is `open`'s or its fallback's: a header that does not parse is the
         // fallback's refusal, and an index that does not parse is no index.
@@ -1425,17 +1385,6 @@ fn open_walker_reads(
             None => ReadsDataSource::open_unindexed(path)
                 .map_err(|error| Thrown::user(format!("{error:?}")))?,
         })
-    };
-    let source = match (source, transcoded) {
-        (Some(mut source), Some((_, bai, header))) => {
-            if let Some(bai) = &bai {
-                source
-                    .load_index_bytes(bai)
-                    .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?;
-            }
-            Some(source.with_header(header))
-        }
-        (source, _) => source,
     };
     Ok((source, index, deferred_parse_refusal))
 }
@@ -2626,8 +2575,8 @@ pub fn print_reads(parser: &Parser) -> Outcome {
     {
         if let Some(transcoded) = transcode_reads(parser, path)? {
             read_index(parser, 1, bytes.starts_with(b"CRAM"), false)?;
-            let indexed = transcoded.bai.is_some();
-            let source = transcoded_source(transcoded)?;
+            let source = transcoded.source;
+            let indexed = source.has_index();
             return print_reads_from(parser, &resolved_filters, &output, source, indexed, None);
         }
     }
@@ -3380,7 +3329,7 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
     } else {
         bytes.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC)
     };
-    // A CRAM is indexed like a BAM: by its `.crai`, which the transcode turns into a `.bai`.
+    // A CRAM is indexed like a BAM: by its `.crai`.
     let is_cram = bytes.starts_with(b"CRAM");
     let indexable = is_binary || is_cram;
     let named_index = read_index(parser, 1, indexable, compressed)?;
@@ -3392,7 +3341,7 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
     // An index that is not one is refused by its MAGIC, and the refusal WAITS: `initializeReads`
     // opens the file, `initializeIntervals` runs next, and a query that does not resolve is
     // refused before anything asks the index what it is.
-    let ((mut source, undecoded), bad_index) = match &index {
+    let (mut source, bad_index) = match &index {
         // A BAM is opened as PrintReads opens it, the header only; the index is loaded after, and
         // a refusal of it leaves the source unindexed.
         Some(index) if is_binary => {
@@ -3404,12 +3353,12 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_default()
             });
-            ((source, None), bad_index)
+            (source, bad_index)
         }
-        Some(index) => match reads_input::open_reads_deferred(parser, path, Some(index)) {
+        Some(index) => match open_reads(parser, path, Some(index)) {
             Ok(source) => (source, None),
             Err(_) => (
-                reads_input::open_reads_deferred(parser, path, None)?,
+                open_reads(parser, path, None)?,
                 Some(
                     index
                         .file_name()
@@ -3419,14 +3368,11 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
             ),
         },
         None if is_binary => (
-            (
-                ReadsDataSource::open_unindexed(path)
-                    .map_err(|error| Thrown::user(format!("{error:?}")))?,
-                None,
-            ),
+            ReadsDataSource::open_unindexed(path)
+                .map_err(|error| Thrown::user(format!("{error:?}")))?,
             None,
         ),
-        None => (reads_input::open_reads_deferred(parser, path, None)?, None),
+        None => (open_reads(parser, path, None)?, None),
     };
 
     let header = source.header().clone();
@@ -3473,10 +3419,6 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
         command_line: &command_line,
         version: crate::TOOLKIT_VERSION,
     };
-    // A CRAM that does not decode is refused where the traversal reaches the container.
-    if let Some(refusal) = undecoded {
-        return Err(refusal);
-    }
     let (level, deflater) = output_compression(parser);
     // The failure follows the CLASS rather than being assumed: the transformer throws a
     // `GATKException`, which leaves exit 3 and is printed as a stack trace rather than as
@@ -18939,7 +18881,7 @@ pub fn compare_base_qualities(parser: &Parser) -> Outcome {
     let read = |path: &str| -> Result<Vec<htsjdk_bam::record::BamRecord>, Thrown> {
         let path = std::path::Path::new(path);
         let source = match transcode_reads(parser, path)? {
-            Some(transcoded) => transcoded_source(transcoded)?,
+            Some(transcoded) => transcoded.source,
             None => gatk_engine::reads::ReadsDataSource::open_unindexed(path)
                 .map_err(|error| Thrown::user(format!("{error:?}")))?,
         };
@@ -32078,7 +32020,7 @@ pub use interpreter_tools_runner::{
 #[path = "runners_filter_alignment_artifacts.rs"]
 mod filter_alignment_artifacts_runner;
 #[path = "runners_reads_input.rs"]
-mod reads_input;
+pub(crate) mod reads_input;
 pub use filter_alignment_artifacts_runner::filter_alignment_artifacts;
 use reads_input::open_reads;
 

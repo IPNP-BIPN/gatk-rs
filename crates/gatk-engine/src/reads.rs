@@ -653,14 +653,12 @@ pub fn inflated_start(path: &Path) -> Result<Vec<u8>, ReadsError> {
 /// The file is read where a query needs it: a traversal holds a block and the record it is
 /// decoding, whatever the size of the file.
 pub struct ReadsDataSource {
-    compressed: CompressedFile,
+    /// The BAM, which a [`Decoded`] source has only once something asked for it.
+    bam: std::sync::OnceLock<Bam>,
+    decoded: Option<Decoded>,
     header: SamHeader,
-    /// Where the records start in the inflated stream, which is the header's length.
-    records_start: usize,
     /// The path the BAM was opened from, which a `RuntimeEOFException` names.
     path: String,
-    /// One entry per reference sequence: its bins' chunks and its linear index.
-    index: Vec<ReferenceIndex>,
     /// The virtual pointer no record before which is read: Disq's guessed first record for a
     /// Spark tool, and 0, which clips nothing, for everything else.
     split_start: u64,
@@ -671,6 +669,35 @@ pub struct ReadsDataSource {
     /// The other inputs when `--input` named more than one: this source is the first, its header
     /// the merged one, and its traversals `MergingSamRecordIterator`'s over every input.
     merge: Option<Box<Merge>>,
+}
+
+struct Bam {
+    compressed: CompressedFile,
+    /// Where the records start in the inflated stream, which is the header's length.
+    records_start: usize,
+    /// One entry per reference sequence: its bins' chunks and its linear index.
+    index: Vec<ReferenceIndex>,
+}
+
+/// A file's records, decoded as they are asked for.
+pub type DecodedRecords = Box<dyn Iterator<Item = Result<BamRecord, ReadsError>>>;
+
+/// Decodes a file from its start: every record in file order, or at least the records that overlap
+/// the intervals.
+pub type Decode =
+    Box<dyn Fn(Option<&[QueryInterval]>) -> Result<DecodedRecords, ReadsError> + Send + Sync>;
+
+/// Writes the same records as a BAM and opens it, with its index when the file has one.
+pub type Transcode = Box<dyn Fn() -> Result<ReadsDataSource, ReadsError> + Send + Sync>;
+
+/// How a file that is not a BAM is read: decoded where one traversal of it is enough, transcoded
+/// to a BAM where random access is wanted.
+struct Decoded {
+    decode: Decode,
+    transcode: Transcode,
+    indexed: bool,
+    /// Whether an interval query was already answered by decoding; a second one transcodes.
+    queried: std::sync::Mutex<bool>,
 }
 
 /// What `SamFileHeaderMerger` maps an input's ids to, for the records `MergingSamRecordIterator`
@@ -709,8 +736,63 @@ impl ReadsDataSource {
     /// `samtools index` command rather than falling back to a linear scan.
     pub fn open(bam: &Path, bai: &Path) -> Result<ReadsDataSource, ReadsError> {
         let mut source = Self::open_unindexed(bam)?;
-        source.index = Self::read_reference_indexes(bai)?;
+        source.load_index(bai)?;
         Ok(source)
+    }
+
+    fn from_bam(bam: Bam, header: SamHeader, path: &Path) -> ReadsDataSource {
+        ReadsDataSource {
+            bam: bam.into(),
+            decoded: None,
+            header,
+            path: path.display().to_string(),
+            split_start: 0,
+            traverse_unmapped: false,
+            merge: None,
+        }
+    }
+
+    /// A source over the file at `path` that is not a BAM, `header` being the file's own and
+    /// `indexed` whether it can be queried by interval.
+    pub fn decoded(
+        path: &Path,
+        header: SamHeader,
+        indexed: bool,
+        decode: Decode,
+        transcode: Transcode,
+    ) -> ReadsDataSource {
+        ReadsDataSource {
+            bam: std::sync::OnceLock::new(),
+            decoded: Some(Decoded {
+                decode,
+                transcode,
+                indexed,
+                queried: std::sync::Mutex::new(false),
+            }),
+            header,
+            path: path.display().to_string(),
+            split_start: 0,
+            traverse_unmapped: false,
+            merge: None,
+        }
+    }
+
+    /// The BAM, made now if this is a [`Decoded`] source nothing asked it of before.
+    fn bam(&self) -> Result<&Bam, ReadsError> {
+        if let (None, Some(decoded)) = (self.bam.get(), &self.decoded) {
+            // Held while transcoding, so that threads asking at once transcode once.
+            let _transcoding = decoded.queried.lock().expect("no query panicked");
+            if self.bam.get().is_none() {
+                let made = (decoded.transcode)()?.bam.into_inner();
+                let _ = self.bam.set(made.expect("a transcoded source is a BAM"));
+            }
+        }
+        Ok(self.bam.get().expect("a source is a BAM or decoded"))
+    }
+
+    /// How to decode the records, while that is cheaper than going through a BAM.
+    fn decoding(&self) -> Option<&Decoded> {
+        self.decoded.as_ref().filter(|_| self.bam.get().is_none())
     }
 
     /// The half of `setTraversalBounds` that says whether the unplaced unmapped reads are wanted.
@@ -773,36 +855,39 @@ impl ReadsDataSource {
     ///
     /// Only the header is read, as `SamReaderFactory.open` reads it: a damaged block further on is
     /// refused when a traversal reaches it, and one an indexed query never reaches is never read.
-    pub fn open_unindexed(bam: &Path) -> Result<ReadsDataSource, ReadsError> {
-        let compressed = CompressedFile::open(bam)?;
+    pub fn open_unindexed(path: &Path) -> Result<ReadsDataSource, ReadsError> {
+        let compressed = CompressedFile::open(path)?;
         let (header, records_start) = read_header(&compressed)?;
-        Ok(ReadsDataSource {
+        let bam = Bam {
             compressed,
-            header,
             records_start,
-            path: bam.display().to_string(),
             index: Vec::new(),
-            split_start: 0,
-            traverse_unmapped: false,
-            merge: None,
-        })
+        };
+        Ok(Self::from_bam(bam, header, path))
     }
 
     /// The `.bai` [`Self::open`] reads. On a refusal the source stays unindexed.
     pub fn load_index(&mut self, bai: &Path) -> Result<(), ReadsError> {
-        self.index = Self::read_reference_indexes(bai)?;
-        Ok(())
+        self.set_index(Self::read_reference_indexes(bai)?)
     }
 
     /// [`Self::load_index`] from `.bai` bytes already in memory.
     pub fn load_index_bytes(&mut self, bai: &[u8]) -> Result<(), ReadsError> {
-        self.index = Self::parse_reference_indexes(bai)?;
+        self.set_index(Self::parse_reference_indexes(bai)?)
+    }
+
+    fn set_index(&mut self, index: Vec<ReferenceIndex>) -> Result<(), ReadsError> {
+        self.bam()?;
+        self.bam.get_mut().expect("just made").index = index;
         Ok(())
     }
 
     /// Whether an index was loaded, so that an interval query can be answered.
     pub fn has_index(&self) -> bool {
-        !self.index.is_empty()
+        match (self.bam.get(), &self.decoded) {
+            (None, Some(decoded)) => decoded.indexed,
+            (bam, _) => bam.is_some_and(|bam| !bam.index.is_empty()),
+        }
     }
 
     /// The header the tool sees, in place of the one the BAM bytes carry: a source transcoded
@@ -835,16 +920,12 @@ impl ReadsDataSource {
         let _ = std::fs::remove_file(&scratch);
         let compressed = opened?;
         let (header, records_start) = read_header(&compressed)?;
-        Ok(ReadsDataSource {
+        let bam = Bam {
             compressed,
-            header,
             records_start,
-            path: path.display().to_string(),
             index: Vec::new(),
-            split_start: 0,
-            traverse_unmapped: false,
-            merge: None,
-        })
+        };
+        Ok(Self::from_bam(bam, header, path))
     }
 
     pub fn header(&self) -> &SamHeader {
@@ -866,8 +947,8 @@ impl ReadsDataSource {
     }
 
     /// `BinningIndexContent.getChunksOverlapping` then `Chunk.optimizeChunkList`.
-    fn chunks_overlapping(&self, interval: &QueryInterval) -> Vec<Chunk> {
-        let Some(reference) = self.index.get(interval.reference_index as usize) else {
+    fn chunks_overlapping(bam: &Bam, interval: &QueryInterval) -> Vec<Chunk> {
+        let Some(reference) = bam.index.get(interval.reference_index as usize) else {
             return Vec::new();
         };
         let Some(wanted) = region_to_bins(interval.start, interval.end) else {
@@ -939,10 +1020,30 @@ impl ReadsDataSource {
             return Ok(self.records(Kind::Done));
         }
 
+        if let Some(decoded) = self.decoding() {
+            if !decoded.indexed {
+                return Ok(self.records(Kind::Done));
+            }
+            // A walker asks once, for all its intervals. A caller asking again is seeking about,
+            // which decodes a whole container each time, so it is given the BAM.
+            let first = (from, to) == (0, u64::MAX)
+                && !std::mem::replace(
+                    &mut *decoded.queried.lock().expect("no query panicked"),
+                    true,
+                );
+            if first {
+                return Ok(self.records(Kind::Decoded {
+                    records: (decoded.decode)(Some(&optimized))?,
+                    filter: Some(IntervalFilter::new(&optimized, false)),
+                }));
+            }
+        }
+
         // BAMFileReader.getFileSpan: one span per interval, merged with minimumOffset 0.
+        let bam = self.bam()?;
         let mut spans = Vec::new();
         for interval in &optimized {
-            spans.extend(self.chunks_overlapping(interval));
+            spans.extend(Self::chunks_overlapping(bam, interval));
         }
         let span = optimize_chunk_list(&spans, 0);
         Ok(self.records(Kind::Chunks {
@@ -968,6 +1069,7 @@ impl ReadsDataSource {
     }
 
     fn query_unmapped_one(&self) -> Result<Records<'_>, ReadsError> {
+        let bam = self.bam()?;
         let start = match self.start_of_last_linear_bin() {
             Some(pointer) => pointer,
             // Disq (a source with a split start is one Disq cut) asks the index for the last
@@ -976,7 +1078,7 @@ impl ReadsDataSource {
             // No mapped reads in the file, so start at the first record.
             None => self.first_record_pointer()?,
         };
-        let cursor = BlockCursor::seek(&self.compressed, start, u64::MAX)?;
+        let cursor = BlockCursor::seek(&bam.compressed, start, u64::MAX)?;
         Ok(self.records(Kind::Unmapped {
             cursor,
             reached: false,
@@ -991,7 +1093,7 @@ impl ReadsDataSource {
     /// no read may align to the last sequences in the dictionary.
     pub fn start_of_last_linear_bin(&self) -> Option<u64> {
         let mut last = None;
-        for reference in &self.index {
+        for reference in &self.bam().ok()?.index {
             if let Some(&offset) = reference.linear.last() {
                 last = Some(offset);
             }
@@ -1004,11 +1106,12 @@ impl ReadsDataSource {
     /// The header can span BGZF blocks, so this walks blocks counting decompressed bytes rather
     /// than assuming the records start in the first one.
     fn first_record_pointer(&self) -> Result<u64, ReadsError> {
-        let header_end = self.records_start;
+        let bam = self.bam()?;
+        let header_end = bam.records_start;
         let mut consumed = 0usize;
         let mut address = 0u64;
-        let mut blocks = self.compressed.blocks_from(0);
-        while address < self.compressed.len() {
+        let mut blocks = bam.compressed.blocks_from(0);
+        while address < bam.compressed.len() {
             let Some(block) = blocks.next_block().map_err(malformed)? else {
                 break;
             };
@@ -1033,14 +1136,21 @@ impl ReadsDataSource {
     }
 
     fn records_all_one(&self) -> Result<Records<'_>, ReadsError> {
+        if let Some(decoded) = self.decoding() {
+            return Ok(self.records(Kind::Decoded {
+                records: (decoded.decode)(None)?,
+                filter: None,
+            }));
+        }
+        let bam = self.bam()?;
         if self.split_start != 0 {
-            let mut cursor = BlockCursor::seek(&self.compressed, self.split_start, u64::MAX)?;
+            let mut cursor = BlockCursor::seek(&bam.compressed, self.split_start, u64::MAX)?;
             cursor.batched = true;
             return Ok(self.records(Kind::Tail(cursor)));
         }
         Ok(self.records(Kind::Stream(Stream::new(
-            &self.compressed,
-            self.records_start,
+            &bam.compressed,
+            bam.records_start,
         )?)))
     }
 
@@ -1232,6 +1342,11 @@ enum Kind<'a> {
         cursor: BlockCursor<'a>,
         reached: bool,
     },
+    /// A file that is not a BAM, through the interval filter when there is one.
+    Decoded {
+        records: DecodedRecords,
+        filter: Option<IntervalFilter>,
+    },
     /// Several inputs' records, merged.
     Merge(Box<Merging<'a>>),
     Done,
@@ -1258,6 +1373,19 @@ impl Records<'_> {
             Kind::Merge(merging) => merging.next_record(),
             Kind::Stream(stream) => stream.next_record(),
             Kind::Tail(cursor) => cursor.next_record().map_err(|e| source.name_the_file(e)),
+            Kind::Decoded { records, filter } => loop {
+                let Some(record) = records.next().transpose()? else {
+                    return Ok(None);
+                };
+                match filter
+                    .as_mut()
+                    .map(|filter| filter.compare_to_filter(&record))
+                {
+                    None | Some(FilterState::MatchesFilter) => return Ok(Some(record)),
+                    Some(FilterState::ContinueIteration) => {}
+                    Some(FilterState::StopIteration) => return Ok(None),
+                }
+            },
             Kind::Unmapped { cursor, reached } => loop {
                 let Some(record) = cursor.next_record().map_err(|e| source.name_the_file(e))?
                 else {
@@ -1291,7 +1419,7 @@ impl Records<'_> {
                         }
                         None => (chunk.start, chunk.end),
                     };
-                    let reading = BlockCursor::seek(&source.compressed, start, end)?;
+                    let reading = BlockCursor::seek(&source.bam()?.compressed, start, end)?;
                     *cursor = Some((reading, end));
                     continue;
                 };
@@ -1386,8 +1514,8 @@ impl Stream {
 impl ReadsDataSource {
     /// A BAM and, under intervals, its `.bai`, inflating the header's blocks and no others: the
     /// whole file inflated at once is what a split exists to avoid.
-    pub fn open_for_splits(bam: &Path, bai: Option<&Path>) -> Result<ReadsDataSource, ReadsError> {
-        let compressed = CompressedFile::open(bam)?;
+    pub fn open_for_splits(path: &Path, bai: Option<&Path>) -> Result<ReadsDataSource, ReadsError> {
+        let compressed = CompressedFile::open(path)?;
         let mut inflated = Vec::new();
         let mut blocks = compressed.blocks_from(0);
         let (header, records_start) = loop {
@@ -1409,16 +1537,12 @@ impl ReadsDataSource {
             Some(bai) => Self::read_reference_indexes(bai)?,
             None => Vec::new(),
         };
-        Ok(ReadsDataSource {
+        let bam = Bam {
             compressed,
-            header,
             records_start,
-            path: bam.display().to_string(),
             index,
-            split_start: 0,
-            traverse_unmapped: false,
-            merge: None,
-        })
+        };
+        Ok(Self::from_bam(bam, header, path))
     }
 
     /// `BamSource.getPathChunks`: a chunk for each split, or none for a split no record starts in,
@@ -1433,7 +1557,8 @@ impl ReadsDataSource {
         split_size: i32,
         use_nio: bool,
     ) -> Result<Vec<Option<Chunk>>, DisqSplitError> {
-        let splits = disq_path_splits(self.compressed.len() as i64, split_size, use_nio);
+        let compressed = &self.bam()?.compressed;
+        let splits = disq_path_splits(compressed.len() as i64, split_size, use_nio);
         let sbi_path = format!("{}.sbi", self.path);
         if Path::new(&sbi_path).exists() {
             let bytes = std::fs::read(&sbi_path).map_err(|e| ReadsError::Io(e.to_string()))?;
@@ -1443,12 +1568,12 @@ impl ReadsDataSource {
                 .map(|(start, end)| sbi_chunk(&offsets, start, end))
                 .collect());
         }
-        let blocks = block_table(&self.compressed)?;
+        let blocks = block_table(compressed)?;
         let total = blocks
             .last()
             .map_or(0, |block| block.linear as usize + block.size as usize);
-        let mut stream = InflatedStream::new(&self.compressed, &blocks, total);
-        let mut window = ByteWindow::new(&self.compressed);
+        let mut stream = InflatedStream::new(compressed, &blocks, total);
+        let mut window = ByteWindow::new(compressed);
         let lengths: Vec<i32> = self.header.sequences.iter().map(|s| s.length).collect();
         let mut partitions = Vec::with_capacity(splits.len());
         for (start, end) in splits {
@@ -1497,8 +1622,9 @@ impl ReadsDataSource {
         let mut blocks = Vec::new();
         let mut address = 0u64;
         let mut linear = 0u64;
-        let mut reader = self.compressed.blocks_from(0);
-        while address < self.compressed.len() {
+        let compressed = &self.bam()?.compressed;
+        let mut reader = compressed.blocks_from(0);
+        while address < compressed.len() {
             let Some(block) = reader.next_block().map_err(malformed)? else {
                 break;
             };
@@ -1510,7 +1636,7 @@ impl ReadsDataSource {
             linear += block.data.len() as u64;
             address += block.block_compressed_size as u64;
         }
-        let mut stream = InflatedStream::new(&self.compressed, &blocks, linear as usize);
+        let mut stream = InflatedStream::new(compressed, &blocks, linear as usize);
         let lengths: Vec<i32> = self.header.sequences.iter().map(|s| s.length).collect();
         let mut index = 0usize;
         'blocks: for block in &blocks {
@@ -1527,7 +1653,7 @@ impl ReadsDataSource {
             }
         }
         // Nothing accepted: past every block, so nothing is read.
-        self.split_start = vfp::make_file_pointer(self.compressed.len(), 0).map_err(malformed)?;
+        self.split_start = vfp::make_file_pointer(compressed.len(), 0).map_err(malformed)?;
         Ok(self)
     }
 }
