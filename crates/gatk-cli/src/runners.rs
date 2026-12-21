@@ -4763,6 +4763,12 @@ fn input_refusal(error: gatk_tools::check_reference_compatibility::InputError) -
 /// bucket's fraction, so one uncounted sample makes every row NaN; and the rows come out in a
 /// `HashMap`'s iteration order, which is neither the header's nor alphabetical.
 pub fn calculate_mixing_fractions(parser: &Parser) -> Outcome {
+    streamed_walk(parser, |stream| {
+        calculate_mixing_fractions_run(parser, stream)
+    })
+}
+
+fn calculate_mixing_fractions_run(parser: &Parser, stream: bool) -> Outcome {
     use gatk_tools::calculate_mixing_fractions as mixing;
 
     let VariantWalkerStart {
@@ -4770,7 +4776,11 @@ pub fn calculate_mixing_fractions(parser: &Parser) -> Outcome {
         text,
         intervals,
         ..
-    } = variant_walker_startup(parser, "CalculateMixingFractions")?;
+    } = if stream {
+        variant_walker_startup_streamed(parser, "CalculateMixingFractions")?.0
+    } else {
+        variant_walker_startup(parser, "CalculateMixingFractions")?
+    };
     // `-L` is the traversal and the driving variants are queried by interval, so an input with no
     // index is refused before a record is read. Measured on two rows of this tool's array, where
     // the reference refused and the port answered with a table of NaN.
@@ -4803,71 +4813,83 @@ pub fn calculate_mixing_fractions(parser: &Parser) -> Outcome {
     // while the port counted the lot.
     let resolved = resolve_read_filters(parser, "CalculateMixingFractions")?;
 
-    // The sites first, then each read counted at the sites it can land on, a read at a time: a
-    // read is filtered to the variant's contig by its reference INDEX, the index being the reads
-    // header's, not the VCF's.
-    struct Site<'a> {
-        sample: String,
-        contig: &'a str,
-        start: i32,
-        alt_base: u8,
-    }
+    // The site a variant is counted at, the sample whose bucket it fills, and its alternate base.
+    let site = |variant: &htsjdk_vcf::variant::VariantContext| {
+        if !mixing::is_biallelic_singleton_het_snp(variant) {
+            return None;
+        }
+        let sample = mixing::variant_sample(variant)?;
+        let alternate = variant
+            .alleles
+            .iter()
+            .find(|allele| !allele.is_reference())?;
+        let alt_base = alternate.base_string().bytes().next()?;
+        Some((sample, variant.start as i32, alt_base))
+    };
     let mut counts: std::collections::HashMap<String, mixing::AltAndTotalReadCounts> =
         std::collections::HashMap::new();
-    let spans = gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref());
-    let mut sites: Vec<Site> = Vec::new();
-    for variant in &file.records {
-        // `-L` bounds the traversal, so a site outside it is never applied and its reads never
-        // counted -- which is one of the ways every row of the table becomes NaN.
-        if let Some(spans) = spans {
-            let inside = spans.iter().any(|interval| {
-                interval.contig == variant.contig
-                    && variant.start as i32 >= interval.start
-                    && variant.start as i32 <= interval.end
-            });
-            if !inside {
+    if stream {
+        let sources = indexed_reads(parser)?;
+        let mut windows = read_windows(parser, &resolved, &sources)?;
+        for variant in driven(&input, &file, intervals.as_deref(), false)? {
+            let variant = variant?;
+            let Some((sample, start, alt_base)) = site(&variant) else {
                 continue;
+            };
+            let bucket = counts.entry(sample).or_default();
+            let locus = gatk_engine::interval::SimpleInterval {
+                contig: variant.contig.clone(),
+                start,
+                end: start,
+            };
+            for window in &mut windows {
+                let reads = window.query(&locus).map_err(|_| streamed_run_restart())?;
+                let found = mixing::site_counts(reads, start, alt_base);
+                bucket.alt += found.alt;
+                bucket.total += found.total;
             }
         }
-        if !mixing::is_biallelic_singleton_het_snp(variant) {
-            continue;
-        }
-        let Some(sample) = mixing::variant_sample(variant) else {
-            continue;
-        };
-        let alternate = variant.alleles.iter().find(|allele| !allele.is_reference());
-        let Some(alt_base) = alternate
-            .map(|allele| allele.base_string())
-            .and_then(|bases| bases.as_bytes().first().copied())
-        else {
-            continue;
-        };
-        counts.entry(sample.clone()).or_default();
-        sites.push(Site {
-            sample,
-            contig: &variant.contig,
-            start: variant.start as i32,
-            alt_base,
-        });
-    }
-    let index = gatk_tools::site_index::SiteIndex::new(
-        sites
+    } else {
+        // The sites first, then each read counted at the sites it covers, a read at a time.
+        let spans = gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref());
+        let sites: Vec<_> = file
+            .records
             .iter()
-            .enumerate()
-            .map(|(i, site)| (site.contig, site.start, i)),
-    );
-    each_input_read(parser, &resolved, |contig, read| {
-        let (low, high) = mixing::reachable_starts(read);
-        for i in index.starting_in(contig, low, high) {
-            let site = &sites[i];
-            let found = mixing::site_counts(std::slice::from_ref(read), site.start, site.alt_base);
-            let bucket = counts
-                .get_mut(&site.sample)
-                .expect("every site's sample has a bucket");
-            bucket.alt += found.alt;
-            bucket.total += found.total;
+            .filter(|variant| {
+                // `-L` bounds the traversal, so a site outside it is never applied and its reads
+                // never counted -- which is one of the ways every row of the table becomes NaN.
+                spans.is_none_or(|spans| {
+                    spans.iter().any(|interval| {
+                        interval.contig == variant.contig
+                            && variant.start as i32 >= interval.start
+                            && variant.start as i32 <= interval.end
+                    })
+                })
+            })
+            .filter_map(|variant| Some((variant.contig.as_str(), site(variant)?)))
+            .collect();
+        for (_, (sample, ..)) in &sites {
+            counts.entry(sample.clone()).or_default();
         }
-    })?;
+        let index = gatk_tools::site_index::SiteIndex::new(
+            sites
+                .iter()
+                .enumerate()
+                .map(|(i, (contig, (_, start, _)))| (*contig, *start, i)),
+        );
+        each_input_read(parser, &resolved, |contig, read| {
+            let (low, high) = mixing::overlapped_starts(read);
+            for i in index.starting_in(contig, low, high) {
+                let (sample, start, alt_base) = &sites[i].1;
+                let found = mixing::site_counts(std::slice::from_ref(read), *start, *alt_base);
+                let bucket = counts
+                    .get_mut(sample)
+                    .expect("every site's sample has a bucket");
+                bucket.alt += found.alt;
+                bucket.total += found.total;
+            }
+        })?;
+    }
 
     let rows = mixing::mixing_fractions(&file.header.samples, &counts)
         .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?;
@@ -5062,6 +5084,42 @@ fn each_input_read(
     Ok(())
 }
 
+/// Every `-I` with the index beside it, for a streamed run that asks for the reads at each of its
+/// sites; one with none, or whose index is named, is the whole run's.
+fn indexed_reads(parser: &Parser) -> Result<Vec<ReadsDataSource>, Thrown> {
+    if !arguments(parser, "read-index").is_empty() {
+        return Err(streamed_run_restart());
+    }
+    arguments(parser, "input")
+        .iter()
+        .map(|path| {
+            let path = std::path::Path::new(path);
+            let index = gatk_engine::reads::find_index(path)?;
+            ReadsDataSource::open(path, &index).ok()
+        })
+        .collect::<Option<_>>()
+        .ok_or_else(streamed_run_restart)
+}
+
+/// A window on each of `sources`, through the tool's read filters.
+#[allow(clippy::type_complexity)]
+fn read_windows<'a>(
+    parser: &'a Parser,
+    resolved: &'a [gatk_tools::filter_resolution::ResolvedFilter],
+    sources: &'a [ReadsDataSource],
+) -> Result<
+    Vec<gatk_engine::reads::ReadWindow<'a, impl Fn(&htsjdk_bam::record::BamRecord) -> bool + 'a>>,
+    Thrown,
+> {
+    sources
+        .iter()
+        .map(|source| {
+            let filter = read_filter(parser, resolved, source.header())?;
+            Ok(gatk_engine::reads::ReadWindow::new(source, filter))
+        })
+        .collect()
+}
+
 /// `AnnotateVcfWithBamDepth.apply`: one Integer INFO field per record, counted off the reads.
 ///
 /// The sibling of [`annotate_vcf_with_expected_allele_fraction`], and the difference between them
@@ -5073,6 +5131,12 @@ fn each_input_read(
 /// record's whole span, is not a duplicate, is mapped, passes vendor quality and is longer than
 /// one base.
 pub fn annotate_vcf_with_bam_depth(parser: &Parser) -> Outcome {
+    streamed_walk(parser, |stream| {
+        annotate_vcf_with_bam_depth_run(parser, stream)
+    })
+}
+
+fn annotate_vcf_with_bam_depth_run(parser: &Parser, stream: bool) -> Outcome {
     use gatk_tools::annotate_vcf_with_bam_depth as depth;
 
     let VariantWalkerStart {
@@ -5080,7 +5144,11 @@ pub fn annotate_vcf_with_bam_depth(parser: &Parser) -> Outcome {
         text,
         intervals,
         ..
-    } = variant_walker_startup(parser, "AnnotateVcfWithBamDepth")?;
+    } = if stream {
+        variant_walker_startup_streamed(parser, "AnnotateVcfWithBamDepth")?.0
+    } else {
+        variant_walker_startup(parser, "AnnotateVcfWithBamDepth")?
+    };
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
@@ -5108,6 +5176,82 @@ pub fn annotate_vcf_with_bam_depth(parser: &Parser) -> Outcome {
             });
         }
     };
+    let mut header = file.header.clone();
+    let declares = header.lines.iter().any(|line| {
+        matches!(line, htsjdk_vcf::header::HeaderLine::Compound { key, id, .. }
+            if key == "INFO" && id == depth::BAM_DEPTH)
+    });
+    if !declares {
+        header.lines.push(htsjdk_vcf::header::HeaderLine::Compound {
+            key: "INFO".to_string(),
+            id: depth::BAM_DEPTH.to_string(),
+            number: htsjdk_vcf::header::Cardinality::Fixed(1),
+            line_type: htsjdk_vcf::header::LineType::Integer,
+            description: "pooled bam depth".to_string(),
+            extra: Vec::new(),
+        });
+    }
+    if flag(parser, "add-output-vcf-command-line") {
+        header
+            .lines
+            .push(htsjdk_vcf::header::HeaderLine::Unstructured {
+                key: "source".to_string(),
+                value: "AnnotateVcfWithBamDepth".to_string(),
+            });
+        if let Some(command_line) = command_line_header_line(parser, "AnnotateVcfWithBamDepth") {
+            header.lines.push(command_line);
+        }
+    }
+
+    let keep = variant_output_filter(parser, intervals.as_deref())?;
+    apply_sites_only(parser, &mut header, &mut []);
+    let sites_only = flag(parser, "sites-only-vcf-output");
+    let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&header);
+    let mut writer = VariantStreamWriter::create(parser, &output, &header.write(), None)?;
+    let mut write = |mut record: htsjdk_vcf::variant::VariantContext| -> Result<(), Thrown> {
+        if !keep(&record) {
+            return Ok(());
+        }
+        if sites_only {
+            record.genotypes = Vec::new().into();
+        }
+        writer.write(&encoder, &record)
+    };
+    fn counted<'a>(contig: &'a str, read: &htsjdk_bam::record::BamRecord) -> depth::Read<'a> {
+        depth::Read {
+            contig,
+            start: read.alignment_start,
+            // `getEnd()`: the start plus the cigar's reference length, less one.
+            end: read.alignment_start + read.cigar.reference_length() as i32 - 1,
+            flags: read.flags,
+        }
+    }
+    if stream {
+        let sources = indexed_reads(parser)?;
+        let mut windows = read_windows(parser, &resolved, &sources)?;
+        for record in driven(&input, &file, intervals.as_deref(), false)? {
+            let record = record?.into_owned();
+            // A read that contains the record contains its start.
+            let start = gatk_engine::interval::SimpleInterval {
+                contig: record.contig.clone(),
+                start: record.start as i32,
+                end: record.start as i32,
+            };
+            let mut count = 0;
+            for window in &mut windows {
+                let reads = window.query(&start).map_err(|_| streamed_run_restart())?;
+                count += reads
+                    .iter()
+                    .filter(|read| {
+                        depth::counts_towards_depth(&counted(&record.contig, read), &record)
+                    })
+                    .count() as i32;
+            }
+            write(depth::annotate(record, count))?;
+        }
+        writer.finish(parser)?;
+        return Ok(None);
+    }
     let spans = gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref());
     let inside: Vec<bool> = file
         .records
@@ -5135,13 +5279,7 @@ pub fn annotate_vcf_with_bam_depth(parser: &Parser) -> Outcome {
                 .map(|(index, record)| (record.contig.as_str(), record.start as i32, index)),
         );
         each_input_read(parser, &resolved, |contig, read| {
-            let read = depth::Read {
-                contig,
-                start: read.alignment_start,
-                // `getEnd()`: the start plus the cigar's reference length, less one.
-                end: read.alignment_start + read.cigar.reference_length() as i32 - 1,
-                flags: read.flags,
-            };
+            let read = counted(contig, read);
             for index in sites.starting_in(contig, read.start, read.end) {
                 if depth::counts_towards_depth(&read, &records[index]) {
                     depths[index] += 1;
@@ -5149,51 +5287,12 @@ pub fn annotate_vcf_with_bam_depth(parser: &Parser) -> Outcome {
             }
         })?;
     }
-    let mut written: Vec<htsjdk_vcf::variant::VariantContext> = std::mem::take(&mut file.records)
-        .into_iter()
-        .enumerate()
-        .filter(|&(index, _)| inside[index])
-        .map(|(index, record)| depth::annotate(record, depths[index]))
-        .collect();
-
-    let declares = file.header.lines.iter().any(|line| {
-        matches!(line, htsjdk_vcf::header::HeaderLine::Compound { key, id, .. }
-            if key == "INFO" && id == depth::BAM_DEPTH)
-    });
-    if !declares {
-        file.header
-            .lines
-            .push(htsjdk_vcf::header::HeaderLine::Compound {
-                key: "INFO".to_string(),
-                id: depth::BAM_DEPTH.to_string(),
-                number: htsjdk_vcf::header::Cardinality::Fixed(1),
-                line_type: htsjdk_vcf::header::LineType::Integer,
-                description: "pooled bam depth".to_string(),
-                extra: Vec::new(),
-            });
-    }
-    if flag(parser, "add-output-vcf-command-line") {
-        file.header
-            .lines
-            .push(htsjdk_vcf::header::HeaderLine::Unstructured {
-                key: "source".to_string(),
-                value: "AnnotateVcfWithBamDepth".to_string(),
-            });
-        if let Some(command_line) = command_line_header_line(parser, "AnnotateVcfWithBamDepth") {
-            file.header.lines.push(command_line);
+    for (index, record) in std::mem::take(&mut file.records).into_iter().enumerate() {
+        if inside[index] {
+            write(depth::annotate(record, depths[index]))?;
         }
     }
-
-    let keep = variant_output_filter(parser, intervals.as_deref())?;
-    written.retain(|record| keep(record));
-    apply_sites_only(parser, &mut file.header, &mut written);
-    let rendered =
-        htsjdk_vcf::vcf_file::write_vcf(&file.header, &written).map_err(|error| Thrown {
-            failure: Failure::User,
-            exception: "org.broadinstitute.hellbender.exceptions.UserException",
-            message: Some(format!("{error:?}")),
-        })?;
-    write_variant_output(parser, &output, &rendered)?;
+    writer.finish(parser)?;
     Ok(None)
 }
 

@@ -219,13 +219,13 @@ pub fn site_counts(reads: &[BamRecord], start: i32, alt_base: u8) -> AltAndTotal
     counts
 }
 
-/// The starts [`site_counts`] can count `read` at: the walk starts one base before the read and
-/// can step one past its end, and a site anywhere else is dropped. A tool streaming its reads past
-/// the sites asks only these.
-pub fn reachable_starts(read: &BamRecord) -> (i32, i32) {
+/// The starts of the sites whose `ReadsContext` holds `read`, those it overlaps: what a tool
+/// streaming its reads past the sites hands [`site_counts`]. The walk itself can step one past the
+/// read's end, and would count a read that ends right before the site.
+pub fn overlapped_starts(read: &BamRecord) -> (i32, i32) {
     (
-        read.alignment_start - 1,
-        read.alignment_start + read.cigar.reference_length() as i32,
+        read.alignment_start,
+        read.alignment_start + read.cigar.reference_length() as i32 - 1,
     )
 }
 
@@ -415,10 +415,11 @@ mod tests {
         assert!(rows[0].1.is_nan());
     }
 
-    /// A read counts nowhere outside [`reachable_starts`], whatever its cigar: clips, insertions,
-    /// deletions, skips, a leading deletion and no cigar at all.
+    /// A read counts nowhere outside [`overlapped_starts`] but one past its end, whatever its cigar:
+    /// clips, insertions, deletions, skips, a leading deletion and no cigar at all. A site there is
+    /// not one whose `ReadsContext` holds the read: on NA12878's chr20, GATK 4.7.0.0 counts none.
     #[test]
-    fn a_read_counts_only_inside_its_reachable_starts() {
+    fn a_read_counts_only_at_the_sites_it_overlaps() {
         use htsjdk_bam::text_parse::parse_cigar;
         for cigar in [
             "",
@@ -439,9 +440,10 @@ mod tests {
                 cigar: parsed,
                 ..BamRecord::default()
             };
-            let (low, high) = reachable_starts(&read);
+            let (low, high) = overlapped_starts(&read);
+            assert_eq!(high, 49 + read.cigar.reference_length() as i32, "{cigar}");
             for start in 0..300 {
-                if start < low || start > high {
+                if start < low || start > high + 1 {
                     assert_eq!(
                         site_counts(std::slice::from_ref(&read), start, b'A').total,
                         0,

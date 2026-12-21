@@ -1200,6 +1200,92 @@ fn translate(
     }
 }
 
+/// [`ReadsDataSource::query`] for a walker's own intervals, which mostly move forward: the reads
+/// are read once and held while they can overlap, where a query for each would read the blocks
+/// around it again. An interval that goes back or far ahead starts from the index.
+pub struct ReadWindow<'a, K> {
+    source: &'a ReadsDataSource,
+    /// The reads asked for, applied to each as it is read.
+    keep: K,
+    records: Option<Records<'a>>,
+    contig: String,
+    /// The least start the reads held answer for, and the last position `records` reads to.
+    from: i32,
+    to: i32,
+    /// Where the last read read starts.
+    at: i32,
+    held: Vec<BamRecord>,
+}
+
+/// How far a [`ReadWindow`] asks the index for at once.
+const WINDOW_SPAN: i32 = 1 << 20;
+
+/// How far ahead a [`ReadWindow`] reads on rather than start from the index, whose linear part
+/// has a pointer every 16,384 bases.
+const WINDOW_GAP: i32 = 2 << 14;
+
+impl<'a, K: Fn(&BamRecord) -> bool> ReadWindow<'a, K> {
+    pub fn new(source: &'a ReadsDataSource, keep: K) -> Self {
+        ReadWindow {
+            source,
+            keep,
+            records: None,
+            contig: String::new(),
+            from: 0,
+            to: 0,
+            at: 0,
+            held: Vec::new(),
+        }
+    }
+
+    /// The kept reads of `source.query(&[interval])`, in its order.
+    pub fn query(&mut self, interval: &SimpleInterval) -> Result<&[BamRecord], ReadsError> {
+        if interval.end < interval.start {
+            // Not an interval a window has an answer to: the index's.
+            self.contig.clear();
+            self.held = self.source.query(std::slice::from_ref(interval))?;
+            self.held.retain(|read| (self.keep)(read));
+            return Ok(&self.held);
+        }
+        let wanted = convert_simple_interval_to_query_interval(interval, &self.source.header)?;
+        if self.contig != interval.contig
+            || interval.start < self.from
+            || interval.end > self.to
+            || i64::from(interval.start) > i64::from(self.at) + i64::from(WINDOW_GAP)
+        {
+            self.held.clear();
+            self.contig.clone_from(&interval.contig);
+            self.to = interval.end.max(interval.start.saturating_add(WINDOW_SPAN));
+            self.at = interval.start;
+            self.records = Some(self.source.query_iter(&[SimpleInterval {
+                contig: interval.contig.clone(),
+                start: interval.start,
+                end: self.to,
+            }])?);
+        }
+        self.from = interval.start;
+        self.held
+            .retain(|read| compare_interval_to_record(&wanted, read) != IntervalComparison::After);
+        let past = |read: &BamRecord| {
+            compare_interval_to_record(&wanted, read) == IntervalComparison::Before
+        };
+        while self.at <= interval.end {
+            let Some(read) = self.records.as_mut().and_then(Iterator::next).transpose()? else {
+                self.at = self.to;
+                break;
+            };
+            self.at = read.alignment_start;
+            if (self.keep)(&read)
+                && compare_interval_to_record(&wanted, &read) != IntervalComparison::After
+            {
+                self.held.push(read);
+            }
+        }
+        let within = self.held.partition_point(|read| !past(read));
+        Ok(&self.held[..within])
+    }
+}
+
 /// The records a query, a chunk or a traversal reads, a record at a time, in the order the
 /// `Vec` forms return them: those are this collected.
 pub struct Records<'a> {
