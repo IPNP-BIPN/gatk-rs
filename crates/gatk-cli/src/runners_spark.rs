@@ -1072,7 +1072,7 @@ pub fn calc_metadata_spark(parser: &Parser) -> Outcome {
 /// `ExtractSVEvidenceSpark`: the metadata and the high-coverage regions first, whatever becomes of
 /// the classification, then the evidence as a text file directory.
 pub fn extract_sv_evidence_spark(parser: &Parser) -> Outcome {
-    use gatk_tools::read_metadata::MetadataArguments;
+    use gatk_tools::read_metadata::{MetadataArguments, ReadPartitions};
     let SparkStart {
         source,
         header,
@@ -1082,17 +1082,6 @@ pub fn extract_sv_evidence_spark(parser: &Parser) -> Outcome {
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
-    let input = arguments(parser, "input").remove(0);
-    let split = match number_or(parser, "bam-partition-size", 0) {
-        0 => 32 * 1024 * 1024,
-        size => i64::from(size),
-    };
-    if std::fs::metadata(&input).is_ok_and(|file| file.len() as i64 > split) {
-        return Err(Thrown::user(format!(
-            "{input} is larger than one partition, and this port reports a single partition's \
-             evidence."
-        )));
-    }
     let arguments_read = sv_evidence::EvidenceArguments {
         metadata: MetadataArguments {
             min_evidence_mapq: number_or(parser, "min-evidence-mapq", 20) as u8,
@@ -1118,9 +1107,14 @@ pub fn extract_sv_evidence_spark(parser: &Parser) -> Outcome {
             "The reads must be coordinate sorted.",
         ));
     }
-    let records = gatk_tools::read_walker::traverse(&source, &intervals, &|_| true)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
-    let metadata = sv_read_metadata(parser, &header, &records, &arguments_read.metadata)?;
+    // `getUnfilteredReads`, a partition at a time at each of the three stages.
+    let reads = disq_reads(parser, &source, &intervals)?;
+    let partition = |partition: usize| {
+        reads
+            .reads(partition)
+            .map_err(|error| Thrown::user(format!("{error:?}")))
+    };
+    let metadata = sv_partitioned_metadata(parser, &header, &reads, &arguments_read.metadata)?;
     let write_text = |path: &str, text: String| {
         std::fs::write(path, text).map_err(|error| {
             Thrown::user(format!(
@@ -1138,23 +1132,30 @@ pub fn extract_sv_evidence_spark(parser: &Parser) -> Outcome {
         .iter()
         .map(|sequence| sequence.length)
         .collect();
-    let ignored =
-        sv_evidence::high_coverage_intervals(&records, &metadata, &lengths, &arguments_read);
+    let mut finder = sv_evidence::CoverageFinder::new(&metadata, &lengths, &arguments_read);
+    for number in 0..reads.count() {
+        finder.add_partition(&partition(number)?);
+    }
+    let ignored = finder.finish();
     if let Some(path) = argument(parser, "high-coverage-intervals") {
         write_text(&path, sv_evidence::high_coverage_bed(&ignored, &metadata))?;
     }
-    let lines = sv_evidence::classify(&records, &metadata, &ignored, &arguments_read.metadata)
-        .map_err(|message| evidence_task_failure(&message))?;
-    let mut text = String::new();
-    for line in lines {
-        text.push_str(&line);
-        text.push('\n');
-    }
+    // `saveAsTextFile`: a file per partition, an empty one included.
     let directory = std::path::Path::new(&output);
-    std::fs::create_dir_all(directory)
-        .and_then(|()| std::fs::write(directory.join("part-00000"), &text))
-        .and_then(|()| std::fs::write(directory.join("_SUCCESS"), b""))
-        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
+    let failed = |error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}"));
+    std::fs::create_dir_all(directory).map_err(failed)?;
+    for number in 0..reads.count() {
+        let records = partition(number)?;
+        let lines = sv_evidence::classify(&records, &metadata, &ignored, &arguments_read.metadata)
+            .map_err(|message| evidence_task_failure(&message))?;
+        let mut text = String::new();
+        for line in lines {
+            text.push_str(&line);
+            text.push('\n');
+        }
+        std::fs::write(directory.join(format!("part-{number:05}")), &text).map_err(failed)?;
+    }
+    std::fs::write(directory.join("_SUCCESS"), b"").map_err(failed)?;
     Ok(None)
 }
 
@@ -1822,19 +1823,6 @@ fn sv_metadata_failure(failure: gatk_tools::read_metadata::MetadataFailure) -> T
         MetadataFailure::NoReads => Thrown::non_user("java.lang.ArithmeticException", "/ by zero"),
         MetadataFailure::Order(error) => Thrown::user(format!("{error:?}")),
     }
-}
-
-/// `buildMetadata` as far as the file, which each tool writes where it writes the rest.
-fn sv_read_metadata(
-    parser: &Parser,
-    header: &SamHeader,
-    records: &[BamRecord],
-    arguments_read: &gatk_tools::read_metadata::MetadataArguments,
-) -> Result<gatk_tools::read_metadata::ReadMetadata, Thrown> {
-    use gatk_tools::read_metadata::ReadMetadata;
-    let ignored_contigs = cross_contigs_to_ignore(parser, header)?;
-    ReadMetadata::with_arguments(header, records, arguments_read, ignored_contigs)
-        .map_err(sv_metadata_failure)
 }
 
 /// `buildMetadata`, over as many partitions as Disq cut.

@@ -866,18 +866,6 @@ fn is_different_by_ks(fractions: &[f32], n_counts: i64, sample: &[i64], m_counts
     false
 }
 
-/// `findGenomewideHighCoverageIntervalsToIgnore`, over one partition.
-pub fn high_coverage_intervals(
-    records: &[BamRecord],
-    metadata: &ReadMetadata,
-    contig_lengths: &[i32],
-    arguments: &EvidenceArguments,
-) -> Vec<SvInterval> {
-    let mut finder = CoverageFinder::new(metadata, contig_lengths, arguments);
-    finder.add_partition(records);
-    finder.finish()
-}
-
 /// `findGenomewideHighCoverageIntervalsToIgnore`, whose `reduceByKey` sums the arrays of a window
 /// over the partitions that reached it, and whose driver sorts what comes back, so that nothing here
 /// shows the order of the shuffle.
