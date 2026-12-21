@@ -19,9 +19,7 @@
 use gatk_engine::allele_frequency_calculator::{AlleleFrequencyCalculator, Priors};
 use gatk_engine::locus_iterator::AlignmentContext;
 use gatk_engine::math_utils::{max_element_index, qual_to_prob};
-use gatk_engine::pair_hmm::approximate_log10_sum_log10;
 use gatk_engine::pileup::PileupElement;
-use gatk_engine::qual_quantizer::qual_to_prob_log10;
 use gatk_engine::read_pileup::ReadPileup;
 use htsjdk_bam::cigar::Op;
 use htsjdk_bam::header::SamHeader;
@@ -130,6 +128,8 @@ pub struct ActiveRegionEvaluator {
     calculator: AlleleFrequencyCalculator,
     engine: GenotypingEngine,
     samples: Vec<String>,
+    // What each pileup element adds to each genotype, per quality and alternate-ness.
+    terms: crate::reference_confidence_model::RefVsAnyTerms,
 }
 
 impl ActiveRegionEvaluator {
@@ -170,6 +170,7 @@ impl ActiveRegionEvaluator {
             calculator,
             engine,
             samples,
+            terms: crate::reference_confidence_model::RefVsAnyTerms::new(ploidy),
         }
     }
 
@@ -211,18 +212,46 @@ impl ActiveRegionEvaluator {
                 original_active_prob: 0.0,
             });
         }
-        // `splitContextBySampleName`: the one sample takes the whole pileup; otherwise each sample
-        // with reads, in the pileup's sample order.
-        let split: Vec<(String, ReadPileup<'_>)> = if self.samples.len() == 1 {
-            vec![(
-                self.samples[0].clone(),
-                ReadPileup::new(
-                    &context.contig,
-                    context.position,
-                    context.pileup.elements.clone(),
-                ),
-            )]
+        let mut soft_clips = RunningAverage::default();
+        // `splitContextBySampleName`: the one sample takes the whole pileup, as is; its genotype
+        // is read back only for its likelihoods, which are the PLs over -10.
+        let (prob, first_gls) = if self.samples.len() == 1 {
+            let mut first_gls =
+                self.ref_vs_any_likelihoods(&context.pileup, ref_base, &mut soft_clips);
+            pls_as_gls_in_place(&mut first_gls);
+            let prob = self
+                .calculator
+                .calculate_single_sample_biallelic_non_ref_posterior(&first_gls, true);
+            (prob, first_gls)
         } else {
+            self.multi_sample_prob(context, ref_base, header, &mut soft_clips)?
+        };
+        let mean = soft_clips.mean();
+        let kind = if mean > AVERAGE_HQ_SOFTCLIPS_HQ_BASES_THRESHOLD {
+            ActivityType::HighQualitySoftClips
+        } else {
+            ActivityType::None
+        };
+        let max = max_element_index(&first_gls, 0, first_gls.len());
+        Ok(ActivityState {
+            prob,
+            kind,
+            result_value: Some(mean),
+            original_active_prob: first_gls[max] - first_gls[0],
+        })
+    }
+
+    /// [`Self::is_active`] past the split, with more than one sample: the active probability and
+    /// the first genotype's likelihoods.
+    fn multi_sample_prob(
+        &mut self,
+        context: &AlignmentContext<'_>,
+        ref_base: u8,
+        header: &SamHeader,
+        soft_clips: &mut RunningAverage,
+    ) -> Result<(f64, Vec<f64>), EngineError> {
+        // Each sample with reads, in the pileup's sample order.
+        let split: Vec<(String, ReadPileup<'_>)> = {
             context
                 .pileup
                 .split_by_sample(header, None)
@@ -235,10 +264,9 @@ impl ActiveRegionEvaluator {
                 .collect()
         };
 
-        let mut soft_clips = RunningAverage::default();
         let mut genotypes = Vec::with_capacity(split.len());
         for (sample, pileup) in &split {
-            let likelihoods = self.ref_vs_any_likelihoods(pileup, ref_base, &mut soft_clips);
+            let likelihoods = self.ref_vs_any_likelihoods(pileup, ref_base, soft_clips);
             let mut genotype = Genotype::new(sample, vec![Allele::no_call(); self.ploidy]);
             genotype.pl = Some(gls_to_pls(&likelihoods));
             genotypes.push(genotype);
@@ -261,34 +289,19 @@ impl ActiveRegionEvaluator {
                 Some(out) => qual_to_prob(-10.0 * out.log10_p_error),
             }
         };
-        let mean = soft_clips.mean();
-        let kind = if mean > AVERAGE_HQ_SOFTCLIPS_HQ_BASES_THRESHOLD {
-            ActivityType::HighQualitySoftClips
-        } else {
-            ActivityType::None
-        };
-        let max = max_element_index(&first_gls, 0, first_gls.len());
-        Ok(ActivityState {
-            prob,
-            kind,
-            result_value: Some(mean),
-            original_active_prob: first_gls[max] - first_gls[0],
-        })
+        Ok((prob, first_gls))
     }
 
     /// `calcGenotypeLikelihoodsOfRefVsAny(ploidy, pileup, refBase, minBaseQual, hqSoftClips,
     /// false, activeRegionAltMultiplier)`.
     fn ref_vs_any_likelihoods(
-        &self,
+        &mut self,
         pileup: &ReadPileup<'_>,
         ref_base: u8,
         soft_clips: &mut RunningAverage,
     ) -> Vec<f64> {
         let count = self.ploidy + 1;
-        let log10_ploidy = jmath::math::log10(self.ploidy as f64);
-        let log10_one_third = -jmath::math::log10(3.0);
-        // `log10(i)` and `log10(j)` per element in the reference; the same values, computed once.
-        let log10_counts: Vec<f64> = (0..count).map(|k| jmath::math::log10(k as f64)).collect();
+        let log10_ploidy = self.terms.log10_ploidy;
         let mut likelihoods = vec![0.0; count];
         let mut read_count = 0usize;
         for element in &pileup.elements {
@@ -304,33 +317,13 @@ impl ActiveRegionEvaluator {
             }
             read_count += 1;
             let is_alt = is_alt_before_assembly(element, ref_base);
-            let qual_to_error_log10 = f64::from(qual) * -0.1;
-            let (reference, non_ref) = if is_alt {
-                (
-                    qual_to_error_log10 + log10_one_third,
-                    qual_to_prob_log10(qual),
-                )
-            } else {
-                (
-                    qual_to_prob_log10(qual),
-                    qual_to_error_log10 + log10_one_third,
-                )
-            };
             let weight = if is_alt {
                 self.arguments.active_region_alt_multiplier
             } else {
                 1.0
             };
-            likelihoods[0] += weight * (reference + log10_ploidy);
-            likelihoods[count - 1] += weight * (non_ref + log10_ploidy);
-            let mut j = count as i64 - 2;
-            for (i, slot) in likelihoods.iter_mut().enumerate().take(count - 1).skip(1) {
-                *slot += weight
-                    * approximate_log10_sum_log10(
-                        reference + log10_counts[j as usize],
-                        non_ref + log10_counts[i],
-                    );
-                j -= 1;
+            for (slot, term) in likelihoods.iter_mut().zip(self.terms.get(qual, is_alt)) {
+                *slot += weight * term;
             }
             if is_alt && element.is_next_to_soft_clip() {
                 soft_clips.add(f64::from(count_high_quality_soft_clips(
@@ -349,13 +342,23 @@ impl ActiveRegionEvaluator {
 
 /// `GenotypeLikelihoods.fromPLs(pls).getAsVector()`.
 fn gls_of(genotype: &Genotype) -> Vec<f64> {
-    genotype
-        .pl
-        .as_ref()
-        .expect("a PL")
+    gls_from_pls(genotype.pl.as_ref().expect("a PL"))
+}
+
+fn gls_from_pls(pls: &[i32]) -> Vec<f64> {
+    pls.iter().map(|&pl| f64::from(pl) / -10.0).collect()
+}
+
+/// `gls_from_pls(&gls_to_pls(likelihoods))`, written over the likelihoods.
+fn pls_as_gls_in_place(likelihoods: &mut [f64]) {
+    let adjust = likelihoods
         .iter()
-        .map(|&pl| f64::from(pl) / -10.0)
-        .collect()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+    for value in likelihoods {
+        let pl = ((-10.0 * (*value - adjust)) + 0.5).floor() as i32;
+        *value = f64::from(pl) / -10.0;
+    }
 }
 
 /// `ReferenceConfidenceModel.isAltBeforeAssembly`.
@@ -387,4 +390,27 @@ pub fn count_high_quality_soft_clips(read: &BamRecord, threshold: u8) -> i32 {
         }
     }
     count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_in_place_gls_are_the_rounded_pls_read_back() {
+        let cases: [&[f64]; 5] = [
+            &[0.0, -1.25, -7.5],
+            &[-3.3, -0.04, -12.0],
+            &[-0.05, -0.05],
+            &[-1e300, -2.0, -4.0, -8.0],
+            &[f64::NEG_INFINITY, -1.0, -2.0],
+        ];
+        for case in cases {
+            let mut got = case.to_vec();
+            pls_as_gls_in_place(&mut got);
+            let expected = gls_from_pls(&gls_to_pls(case));
+            let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&got), bits(&expected), "{case:?}");
+        }
+    }
 }

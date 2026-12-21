@@ -948,6 +948,7 @@ fn reference_model_for_no_variation(
             override_softclip_fragment_check: false,
             track_hardclipped_reads: false,
             headerless_reads: false,
+            record_softclip_span: true,
         },
         context.header,
         context.samples,

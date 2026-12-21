@@ -19,7 +19,7 @@ use htsjdk_bam::tag::{Tag, TagValue};
 use crate::alignment_utils::{left_align_indels, trim_cigar_by_bases, AlignmentError};
 use crate::allele_likelihoods::AlleleLikelihoods;
 use crate::cigar_builder::{CigarBuilder, CigarError};
-use crate::clipping::{hard_clip_soft_clipped_bases, ClipError};
+use crate::clipping::{hard_clip_soft_clipped_bases_cow, ClipError};
 use crate::haplotype::Haplotype;
 use crate::smith_waterman::{SmithWatermanAligner, SwOverhangStrategy, SwParameters};
 
@@ -128,7 +128,7 @@ pub fn create_read_aligned_to_ref(
         .cigar()
         .ok_or_else(|| RealignmentError::Illegal("haplotype without a cigar".to_string()))?;
     let minus_soft_clips =
-        hard_clip_soft_clipped_bases(original, None, 0).map_err(RealignmentError::Clip)?;
+        hard_clip_soft_clipped_bases_cow(original, None, 0).map_err(RealignmentError::Clip)?;
     let soft_clipped_bases = original.read_bases.len() - minus_soft_clips.read_bases.len();
     let alignment = aligner.align(
         &haplotype.bases(),

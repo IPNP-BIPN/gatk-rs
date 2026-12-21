@@ -524,7 +524,7 @@ pub fn assign_genotype_likelihoods_full(
                     }
                     fresh
                 }
-                _ => marginal.clone(),
+                _ => marginal,
             };
             // `annotateReadLikelihoodsWithSupportedAlleles(call, readAlleleLikelihoods)`, for the
             // bamout: the matrix the annotations read, marginalized to the call's alleles.
@@ -542,7 +542,7 @@ pub fn assign_genotype_likelihoods_full(
                 Some(annotator) => {
                     // `prepareReadAlleleLikelihoodsForAnnotation`: the genotyping matrix, with the
                     // filtered reads overlapping the call added at no likelihood.
-                    let mut for_annotation = annotation_base.clone();
+                    let mut for_annotation = annotation_base;
                     if call.alleles.len() != for_annotation.number_of_alleles() {
                         for_annotation.update_non_ref_allele_likelihoods(&call.alleles);
                     }

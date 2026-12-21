@@ -907,7 +907,7 @@ impl<'a, 'h: 'a, 'r: 's, 's> ShardWalk<'a, 'h, 'r, 's> {
                 }
             }
             let ready = cutter.ready_len();
-            cutter.add(&locus, || is_active(&locus.interval, context))?;
+            cutter.add(locus, || is_active(&locus.interval, context))?;
             if cutter.ready_len() > ready {
                 covered_after.push(None);
             }
