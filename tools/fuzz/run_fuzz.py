@@ -44,6 +44,13 @@ RNG_SEED = 20261105
 MINIMIZE_PER_TOOL = 1
 
 
+def findings_of(tool):
+    """Where a tool's findings go: beside its array's folder, so Picard's `UpdateVcfSequenceDictionary`
+    and GATK's `UpdateVCFSequenceDictionary` stay two files on a case-insensitive disk too."""
+    array = run_array.array_file(tool, 2)
+    return FINDINGS / ("picard" if array is not None and array.parent.name == "picard" else "") / f"{tool}.json"
+
+
 def seed_file(tool, array, path):
     """The array's rows, plus what the driver needs to write them as `run_array.as_cli` would."""
     held = array.get("excluded", [])
@@ -55,8 +62,11 @@ def seed_file(tool, array, path):
             domains.setdefault(name, [])
             if value not in domains[name]:
                 domains[name].append(value)
+    fixtures = json.loads((REPO / "tools" / "coverage" / "fixtures.json").read_text())
     lines = [
         "\t".join(["positional", *run_array.positional_values(tool)]),
+        # run_array.writable_copies, which the driver repeats per case: the corpus is read-only.
+        "\t".join(["writable", *fixtures.get("per_tool", {}).get(tool, {}).get("$writable", [])]),
         "\t".join(["tagged", *run_array.tagged_arguments(tool)]),
         "\t".join(["lists", *run_array.list_arguments(tool)]),
     ]
@@ -142,9 +152,9 @@ def run(options):
     The findings go to tools/fuzz/findings/<tool>.json: the summary, the kept cases and the
     distinct divergences. Returns 0.
     """
-    array_path = run_array.ARRAYS / f"{options.tool}.t{options.t}.json"
-    if not array_path.exists():
-        raise SystemExit(f"no array at {array_path}; generate it with covering.py")
+    array_path = run_array.array_file(options.tool, options.t)
+    if array_path is None:
+        raise SystemExit(f"no t={options.t} array for {options.tool}; generate it with covering.py")
     array = json.loads(array_path.read_text())
     run_array.FIXTURES_DIR = options.fixtures_dir
     config = (
@@ -164,7 +174,12 @@ def run(options):
                 run_array.build_fixtures(workdir)
             seeds, varied = seed_file(options.tool, array, workdir / "fuzz" / "seed.txt")
             print(f"{options.tool}: {seeds} seed rows from the t={options.t} array")
-            fields, kept = fuzz(options.tool, workdir, options.iterations, options.timeout)
+            # A tool under `$seeds_only` replays its array and is not mutated: a mutant can leave
+            # the array's constraints, and for FuncotatorDataSourceDownloader that is a download.
+            fixtures = json.loads((REPO / "tools" / "coverage" / "fixtures.json").read_text())
+            seeds_only = fixtures.get("per_tool", {}).get(options.tool, {}).get("$seeds_only", False)
+            iterations = 0 if seeds_only else options.iterations
+            fields, kept = fuzz(options.tool, workdir, iterations, options.timeout)
 
             divergences = []
             minimized = 0
@@ -193,7 +208,7 @@ def run(options):
     summary = {
         "tool": options.tool,
         "t": options.t,
-        "iterations": options.iterations,
+        "iterations": iterations,
         "seeds": seeds,
         "probes_from_seeds": int(fields["probes_from_seeds"]),
         "probes_total": int(fields["probes_total"]),
@@ -206,8 +221,8 @@ def run(options):
         summary["divergence_classes"] = len(divergences)
         summary["minimized"] = minimized
 
-    FINDINGS.mkdir(parents=True, exist_ok=True)
-    (FINDINGS / f"{options.tool}.json").write_text(json.dumps(
+    findings_of(options.tool).parent.mkdir(parents=True, exist_ok=True)
+    findings_of(options.tool).write_text(json.dumps(
         {"summary": summary, "kept": kept, "divergences": divergences}, indent=1) + "\n")
     print(json.dumps(summary))
     for d in divergences[:5]:
@@ -220,7 +235,8 @@ def run(options):
 def merge(directory):
     """Fold per-tool findings into the committed measurement the reports read."""
     tools = {}
-    for path in sorted(Path(directory).glob("*.json")):
+    # Recursive: Picard's tools sit one folder down, and so does each shard's downloaded artefact.
+    for path in sorted(Path(directory).rglob("*.json")):
         summary = json.loads(path.read_text())["summary"]
         if "failed" in summary:
             print(f"not merged, the driver failed: {summary['tool']}: {summary['failed'][:120]}")
@@ -279,7 +295,7 @@ def shard(options):
     """
     k, n = (int(x) for x in options.shard.split("/"))
     measured = json.loads((REPO / "tools" / "coverage" / "measured.json").read_text())["tools"]
-    tools = sorted(t for t in measured if (run_array.ARRAYS / f"{t}.t{options.t}.json").exists())
+    tools = sorted(t for t in measured if run_array.array_file(t, options.t) is not None)
     mine = tools[k::n]
     failed = []
     # mkdtemp rather than TemporaryDirectory: the container writes the fixtures as root, and from
@@ -295,8 +311,8 @@ def shard(options):
                 run(options)
             except (SystemExit, Exception) as error:  # noqa: BLE001
                 failed.append(tool)
-                FINDINGS.mkdir(parents=True, exist_ok=True)
-                (FINDINGS / f"{tool}.json").write_text(json.dumps(
+                findings_of(tool).parent.mkdir(parents=True, exist_ok=True)
+                findings_of(tool).write_text(json.dumps(
                     {"summary": {"tool": tool, "failed": str(error)[:500]}}, indent=1) + "\n")
                 print(f"{tool}: FAILED {error}")
     finally:
@@ -308,7 +324,7 @@ def shard(options):
     # A divergence fails the shard, after its findings are written for the artefact to carry.
     diverged = []
     for tool in mine:
-        found = FINDINGS / f"{tool}.json"
+        found = findings_of(tool)
         summary = json.loads(found.read_text())["summary"] if found.exists() else {}
         if summary.get("diverged"):
             diverged.append(f"{tool} {summary['diverged']}/{summary.get('replayed')}")

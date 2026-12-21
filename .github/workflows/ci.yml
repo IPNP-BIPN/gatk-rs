@@ -1188,7 +1188,14 @@ jobs:
             docker build --platform linux/amd64 -t gatk-rs-oracle:4.7.0.0 tools/oracle
           fi
 
-      - name: Run each limit's suites twice
+      - name: The Broad's image, where a witness under `$past_the_interpreter` runs its reference
+        # A limit on a covering-array mask is proven on witness rows (prove_limits.py), and the
+        # scorer's runs python, which only that image carries. 8.5 GB unpacked.
+        run: |
+          sudo rm -rf /usr/local/lib/android
+          docker pull "$(python3 -c 'import json; print(json.load(open("tools/conformance/manifest.json"))["oracle_with_r"]["image"])')"
+
+      - name: Run each limit's suites twice, and each array limit's witness rows
         run: |
           lscpu | grep -E 'Model name|Architecture'
           python3 tools/reports/prove_limits.py --out limit-proofs.json

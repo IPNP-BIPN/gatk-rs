@@ -155,6 +155,195 @@
       ]
     },
     {
+      "id": "array-wall-clock",
+      "title": "The covering arrays' outputs and refusals carry the wall clock",
+      "tools": [
+        "BQSRPipelineSpark",
+        "BwaSpark",
+        "CollectAllelicCountsSpark",
+        "CollectBaseDistributionByCycleSpark",
+        "CollectInsertSizeMetricsSpark",
+        "CollectMultipleMetricsSpark",
+        "CollectQualityYieldMetricsSpark",
+        "CpxVariantReInterpreterSpark",
+        "DiscoverVariantsFromContigAlignmentsSAMSpark",
+        "ExtractSVEvidenceSpark",
+        "HaplotypeCaller",
+        "HaplotypeCallerSpark",
+        "MarkDuplicatesSpark",
+        "MeanQualityByCycleSpark",
+        "Mutect2",
+        "PathSeqFilterSpark",
+        "PathSeqPipelineSpark",
+        "PathSeqScoreSpark",
+        "PileupSpark",
+        "PrintVariantsSpark",
+        "QualityScoreDistributionSpark",
+        "ReadsPipelineSpark",
+        "ReferenceBlockConcordance",
+        "SvDiscoverFromLocalAssemblyContigAlignmentsSpark"
+      ],
+      "rules": [
+        "run_array:start-time",
+        "run_array:error-log-time",
+        "run_array:tribble-mtime"
+      ],
+      "verdict": "byte-identical outside a metrics file's `# Started on` value, a log line's time of day and a Tribble index's record of when the file the row wrote was last modified",
+      "proof": [
+        "`CommandLineProgram.getMetricsFile` writes `new Date()` as `# Started on`, log4j heads a",
+        "line with `%d{HH:mm:ss.SSS}`, and a Tribble index records `File.lastModified()` of the",
+        "file it indexes, which the row has just written. Each witness row below is the",
+        "reference run twice in the pinned image by `tools/reports/prove_limits.py`: what it",
+        "wrote differs, and what the array compares does not."
+      ],
+      "witness": [
+        {
+          "tool": "ReferenceBlockConcordance",
+          "row": 0
+        },
+        {
+          "tool": "PileupSpark",
+          "row": 2
+        },
+        {
+          "tool": "HaplotypeCaller",
+          "row": 3
+        }
+      ]
+    },
+    {
+      "id": "array-spark-task",
+      "title": "A Spark refusal names the task, stage and TID the scheduler reached",
+      "tools": [
+        "BQSRPipelineSpark",
+        "BwaSpark",
+        "CollectAllelicCountsSpark",
+        "CpxVariantReInterpreterSpark",
+        "DiscoverVariantsFromContigAlignmentsSAMSpark",
+        "ExtractSVEvidenceSpark",
+        "HaplotypeCallerSpark",
+        "MarkDuplicatesSpark",
+        "PileupSpark",
+        "PrintVariantsSpark",
+        "ReadsPipelineSpark",
+        "SvDiscoverFromLocalAssemblyContigAlignmentsSpark"
+      ],
+      "rules": [
+        "run_array:error-spark-task"
+      ],
+      "verdict": "byte-identical in the refusal's message; the task, stage and TID numbers in front of it are set aside",
+      "proof": [
+        "`Executor` logs `Exception in task <p>.<a> in stage <s>.<a> (TID <n>)`, numbered by the",
+        "partitions `local[*]` cut and the jobs run before, so by the host's CPU count. The",
+        "witness runs the reference twice with 1 and 4 CPUs (`tools/reports/prove_limits.py`)."
+      ],
+      "witness": [
+        {
+          "tool": "PileupSpark",
+          "row": 2,
+          "cpus": [
+            1,
+            4
+          ]
+        }
+      ]
+    },
+    {
+      "id": "array-identity-hash-order",
+      "title": "Two outputs are written in an order identity hashes decide",
+      "tools": [
+        "CollectF1R2Counts",
+        "LocalAssembler",
+        "Mutect2"
+      ],
+      "rules": [
+        "run_array:histogram-columns",
+        "run_array:unordered-traversals"
+      ],
+      "verdict": "byte-identical once CollectF1R2Counts' histogram columns are put in label order and LocalAssembler's traversals are sorted in one orientation",
+      "proof": [
+        "CollectF1R2Counts' depth-one histograms come out of a map keyed by a pair holding an",
+        "enum, whose hash is an identity hash; LocalAssembler keeps its traversals in a",
+        "`HashSet<Traversal>` hashed by its contigs' identity hashes. The witnesses run the",
+        "reference twice (`tools/reports/prove_limits.py`), LocalAssembler's with 1 and 4 CPUs: on",
+        "native x86-64 (run 50627869058, AMD EPYC 9V74) eight runs with the same CPUs drew one order."
+      ],
+      "witness": [
+        {
+          "tool": "CollectF1R2Counts",
+          "row": 0
+        },
+        {
+          "tool": "LocalAssembler",
+          "row": 0,
+          "cpus": [
+            1,
+            4
+          ]
+        }
+      ]
+    },
+    {
+      "id": "array-scorer-pickle",
+      "title": "A trained scorer's pickle holds its frames and a temporary file's name",
+      "tools": [
+        "TrainVariantAnnotationsModel"
+      ],
+      "rules": [
+        "run_array:scorer-pickle"
+      ],
+      "verdict": "byte-identical outside the pickle's frame markers and the random digits of the script's temporary file",
+      "proof": [
+        "The scorer is pickled by the reference's python with protocol framing, and the",
+        "pickled script names a `File.createTempFile` path whose digits are random. The witness",
+        "runs the reference twice (`tools/reports/prove_limits.py`)."
+      ],
+      "witness": [
+        {
+          "tool": "TrainVariantAnnotationsModel",
+          "row": 0
+        }
+      ]
+    },
+    {
+      "id": "bgzf-deflate",
+      "title": "gatk-rs deflates BGZF with flate2, so a digest of compressed bytes is not GATK's",
+      "tools": [],
+      "rules": [
+        "run_array:md5-of-compressed"
+      ],
+      "verdict": "a decision, not an instability: the BGZF file is compared inflated, and its .md5 is checked to be the digest of the file beside it rather than compared to the reference's",
+      "proof": [
+        "gatk-rs writes BGZF through noodles-bgzf and flate2 since 71963853 (htsjdk-rs decision",
+        "0056: files are read and written by a library), where GATK deflates through GKL or the",
+        "JDK. The inflated bytes are GATK's; the compressed bytes, and any digest of them",
+        "(`--create-output-variant-md5`, `--create-output-bam-md5`), are not. On run 49658985117",
+        "every `.vcf.gz.md5` written through `VcfStream` differed and every other line of those rows",
+        "matched; the BAM writers still on htsjdk's deflater matched theirs."
+      ]
+    },
+    {
+      "id": "pairhmm-log10-cpu",
+      "title": "GATK's PairHMM likelihoods depend on the CPU's Math.log10",
+      "tools": [
+        "HaplotypeBasedVariantRecaller"
+      ],
+      "rules": [
+        "run_array:pairhmm-log10-ulp"
+      ],
+      "verdict": "bio-identical: the likelihood matrix agrees to 12 decimals; the calls and every other output are compared as written",
+      "proof": [
+        "LoglessPairHMM returns Math.log10(sum) - Math.log10(2^1020). HotSpot's Math.log10 is a correctly",
+        "rounded stub on x86-64 and fdlibm on arm64; the port takes fdlibm's on every target (82cd2c09),",
+        "so its output does not depend on the machine. Near 10^290 one ulp of the first log10 is 5.7e-14.",
+        "Measured 2026-12-16 on fuzz case `--pcr-indel-model=HOSTILE` (hbvr_reads.bam, LOGLESS_CACHING):",
+        "gatk-rs-oracle:4.7.0.0 (x86-64, Temurin 17.0.19) writes -16.521042908945788 for read V:10;",
+        "the same jar on arm64 (eclipse-temurin:17-jre, 17.0.21.1, native) writes -16.521042908945844,",
+        "which is the port's, and the two Java runs differ on no other line of the matrix's 104.",
+        "The reference does not reproduce itself across CPUs, so no port can match both."
+      ]
+    },
+    {
       "id": "jexl-read-filter",
       "title": "--read-filter JexlExpressionReadTagValueFilter is refused",
       "tools": [],

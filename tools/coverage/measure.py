@@ -125,20 +125,26 @@ def main(argv):
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, options.jobs)) as pool:
         results = list(pool.map(measure_one, options.tool))
 
-    tools = {}
+    tools, failed = {}, []
     # In the order the tools were named, whatever order they finished in.
     for tool, result in zip(options.tool, results):
         print(result.stdout[-4000:])
-        if result.returncode != 0:
-            print(result.stderr[-2000:])
-            raise SystemExit(f"the array run failed for {tool}")
         match = None
         for line in result.stdout.split("\n"):
             found = SUMMARY.match(line.strip())
             if found:
                 match = found
-        if match is None:
-            raise SystemExit(f"no summary line for {tool}")
+        # A run that fails is reported, and the others are still written: one tool's crash used to
+        # leave every tool's measurement, the masks that fired included, unwritten.
+        if result.returncode != 0 or match is None:
+            print(result.stderr[-2000:])
+            print(f"::error::the array run failed for {tool}")
+            failed.append(tool)
+            # The committed entry stands for a t=2 run that failed, so the tool is not dropped.
+            committed = json.loads(MEASURED.read_text()).get(section(options.t), {}) if MEASURED.exists() else {}
+            if tool in committed and not options.fragment:
+                tools[tool] = committed[tool]
+            continue
         tools[tool] = {
             "rows": int(match["rows"]),
             "accepted": int(match["rows"]) - int(match["rejected"]),
@@ -154,10 +160,10 @@ def main(argv):
     if options.fragment:
         Path(options.fragment).write_text(json.dumps({"t": options.t, "tools": tools}, indent=2) + "\n")
         print(f"wrote {options.fragment}: {len(tools)} tools")
-        return gate(tools)
+        return gate(tools) or (1 if failed else 0)
     write(options.t, tools)
     print(f"wrote {MEASURED.relative_to(REPO)}: {len(tools)} tools at t={options.t}")
-    return gate(tools)
+    return gate(tools) or (1 if failed else 0)
 
 
 def gate(tools):

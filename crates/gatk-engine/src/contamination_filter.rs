@@ -84,7 +84,7 @@ impl ContaminationError {
             ContaminationError::IndexOutOfRange { .. } => {
                 Some("java.lang.ArrayIndexOutOfBoundsException")
             }
-            ContaminationError::NonFiniteSum(_) => None,
+            ContaminationError::NonFiniteSum(error) => Some(error.class()),
         }
     }
 
@@ -93,7 +93,7 @@ impl ContaminationError {
             ContaminationError::IndexOutOfRange { index, length } => {
                 Some(format!("Index {index} out of bounds for length {length}"))
             }
-            ContaminationError::NonFiniteSum(_) => None,
+            ContaminationError::NonFiniteSum(error) => Some(error.message().to_string()),
         }
     }
 }
