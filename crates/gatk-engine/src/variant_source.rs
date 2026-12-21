@@ -110,6 +110,28 @@ pub fn traverse<'a, T: Located>(
         return features.iter().collect();
     };
 
+    // Each contig's features in file order, with the furthest stop reached so far: over a contig
+    // sorted by start, the features an interval can overlap begin at the first that reaches it and
+    // end at the first that starts after it. An unsorted contig is scanned whole.
+    struct Contig<'a, T> {
+        features: Vec<&'a T>,
+        reached: Vec<i32>,
+        sorted: bool,
+    }
+    let mut contigs: std::collections::HashMap<&str, Contig<T>> = Default::default();
+    for feature in features {
+        let contig = contigs.entry(feature.contig()).or_insert(Contig {
+            features: Vec::new(),
+            reached: Vec::new(),
+            sorted: true,
+        });
+        let last = contig.features.last();
+        contig.sorted &= last.is_none_or(|last| last.start() <= feature.start());
+        let reached = contig.reached.last().copied().unwrap_or(i32::MIN);
+        contig.reached.push(reached.max(feature.stop()));
+        contig.features.push(feature);
+    }
+
     let mut emitted: Vec<&'a T> = Vec::new();
     let mut previous: Option<&SimpleInterval> = None;
 
@@ -124,7 +146,20 @@ pub fn traverse<'a, T: Located>(
             Some(&intervals[index - 1])
         };
 
-        for feature in features {
+        let Some(contig) = contigs.get(current.contig.as_str()) else {
+            continue;
+        };
+        let first = if contig.sorted {
+            contig
+                .reached
+                .partition_point(|reached| *reached < current.start)
+        } else {
+            0
+        };
+        for &feature in &contig.features[first..] {
+            if contig.sorted && feature.start() > current.end {
+                break;
+            }
             if !current.overlaps(feature.contig(), feature.start(), feature.stop()) {
                 continue;
             }
@@ -146,4 +181,53 @@ pub fn traverse<'a, T: Located>(
 
     // The final expression, with no `return`, is the function's value.
     emitted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct At(&'static str, i32, i32);
+    impl Located for At {
+        fn contig(&self) -> &str {
+            self.0
+        }
+        fn start(&self) -> i32 {
+            self.1
+        }
+        fn stop(&self) -> i32 {
+            self.2
+        }
+    }
+
+    /// The features found through the sorted contigs are the ones a scan of every feature finds, a
+    /// long one that later short ones hide included, on a sorted contig and on an unsorted one.
+    #[test]
+    fn each_interval_finds_what_a_scan_would() {
+        let features = [
+            At("1", 5, 5),
+            At("1", 10, 400),
+            At("1", 12, 12),
+            At("1", 300, 310),
+            At("2", 90, 95),
+            At("2", 20, 30),
+        ];
+        let interval = |contig: &str, start, end| SimpleInterval {
+            contig: contig.to_string(),
+            start,
+            end,
+        };
+        let intervals = [
+            interval("1", 1, 4),
+            interval("1", 11, 12),
+            interval("1", 200, 305),
+            interval("2", 25, 92),
+            interval("3", 1, 9),
+        ];
+        let starts: Vec<i32> = traverse(&features, Some(&intervals))
+            .iter()
+            .map(|feature| feature.1)
+            .collect();
+        assert_eq!(starts, [10, 12, 300, 90, 20]);
+    }
 }
