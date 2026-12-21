@@ -986,13 +986,14 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
     } else {
         read_walker_startup(parser, tool)?
     };
-    let mut pipeline_reads = None;
+    let traverses_unmapped = source.traverses_unmapped();
+    let mut source = source;
     let header = if pipeline {
         let (reads, reads_header) = super::spark_runners::reads_pipeline_reads(
             parser, &source, &header, &intervals, &filters,
         )?;
         annotation_broadcast_refusal(parser)?;
-        pipeline_reads = Some(reads);
+        source = reads;
         reads_header
     } else {
         if spark {
@@ -1074,10 +1075,10 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
 
     // `getAllIntervalsForReference` over the reads' dictionary when no `-L` was given.
-    let has_user_intervals = !intervals.is_empty() || source.traverses_unmapped();
+    let has_user_intervals = !intervals.is_empty() || traverses_unmapped;
     // `-L unmapped` alone leaves an EMPTY list of user intervals, not none.
     let traversal: Vec<gatk_engine::interval::SimpleInterval> =
-        if intervals.is_empty() && !source.traverses_unmapped() {
+        if intervals.is_empty() && !traverses_unmapped {
             header
                 .sequences
                 .iter()
@@ -1090,7 +1091,12 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         };
 
     // `makePreReadFilterTransformer`, then the filters.
-    let filter = read_filter(parser, &filters, &header)?;
+    let filter: super::Filter<'_> = if pipeline {
+        // The tool's own came before the duplicates were marked.
+        Box::new(super::standard_hc_read_filter(&header)?)
+    } else {
+        read_filter(parser, &filters, &header)?
+    };
     let transform_mapping_quality = flag(parser, "transform-dragen-mapping-quality");
     let prepare = |mut read: htsjdk_bam::record::BamRecord| -> Result<_, Thrown> {
         // `AssemblyRegionWalkerSpark` takes `getReads` as they are: neither transformer is the
@@ -1112,10 +1118,10 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
     // With an index each shard is queried, and a read the transformers refuse refuses when the
     // traversal reaches it, its class kept here.
     let refused = std::cell::RefCell::new(None);
-    let (mut reads, queried) = match pipeline_reads {
-        Some(given) => (given, false),
-        None if spark => (super::prepare_reads(&source, &prepare)?, false),
-        None => super::assembly_region_reads(&source, &prepare)?,
+    let (mut reads, queried) = if spark {
+        (super::prepare_reads(&source, &prepare)?, false)
+    } else {
+        super::assembly_region_reads(&source, &prepare)?
     };
 
     // `DragstrParamUtils.parse(hcArgs.likelihoodArgs.dragstrParams)`.

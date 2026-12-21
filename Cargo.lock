@@ -1289,6 +1289,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "sha2",
+ "tempfile",
  "ureq",
  "zip",
 ]

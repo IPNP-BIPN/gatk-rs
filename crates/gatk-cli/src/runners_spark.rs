@@ -3404,13 +3404,9 @@ fn bwa_engine(parser: &Parser, header: &SamHeader) -> Result<(SamHeader, String)
     Ok((aligned_header, image))
 }
 
-/// `ReadAligner`, past its construction.
-fn bwa_align(
-    reads: &[BamRecord],
-    paired: bool,
-    image: &str,
-    header: &SamHeader,
-) -> Result<Vec<BamRecord>, Thrown> {
+/// `new ReadAligner`, which the executor makes before it takes a read: the image, unless the
+/// aligner refuses.
+fn bwa_aligner(paired: bool, image: &str, header: &SamHeader) -> Result<Vec<u8>, Thrown> {
     // `BwaMemIndexCache.getInstance` comes first in the constructor, in the executor.
     let bytes = std::fs::read(image)
         .ok()
@@ -3425,8 +3421,17 @@ fn bwa_align(
             "Input must be queryname sorted unless you use single-ended alignment mode.",
         ));
     }
-    let threads = bwa_threads();
-    gatk_tools::bwa_aligner::align(reads, paired, &bytes, header, threads)
+    Ok(bytes)
+}
+
+/// `ReadAligner`, past its construction.
+fn bwa_align(
+    reads: &[BamRecord],
+    paired: bool,
+    aligner: &[u8],
+    header: &SamHeader,
+) -> Result<Vec<BamRecord>, Thrown> {
+    gatk_tools::bwa_aligner::align(reads, paired, aligner, header, bwa_threads())
         .map_err(|message| evidence_task_failure(&message))
 }
 
@@ -3447,13 +3452,14 @@ pub fn bwa_spark(parser: &Parser) -> Outcome {
     let (aligned_header, image) = bwa_engine(parser, &header)?;
     let filter = read_filter(parser, &filters, &aligned_header)?;
     let paired = !flag(parser, "single-end-alignment");
+    let aligner = bwa_aligner(paired, &image, &aligned_header)?;
     let reads = if paired {
         gatk_tools::read_walker::traverse(&source, &intervals, &|_| true)
     } else {
         gatk_tools::read_walker::traverse(&source, &intervals, &filter)
     }
     .map_err(|error| Thrown::user(format!("{error:?}")))?;
-    let aligned = bwa_align(&reads, paired, &image, &aligned_header)?;
+    let aligned = bwa_align(&reads, paired, &aligner, &aligned_header)?;
     let kept: Vec<_> = if paired {
         aligned.into_iter().filter(|read| filter(read)).collect()
     } else {
@@ -3487,9 +3493,10 @@ pub fn bwa_and_mark_duplicates_pipeline_spark(parser: &Parser) -> Outcome {
     })?;
     let (aligned_header, image) = bwa_engine(parser, &header)?;
     let filter = read_filter(parser, &filters, &aligned_header)?;
+    let aligner = bwa_aligner(true, &image, &aligned_header)?;
     let reads = gatk_tools::read_walker::traverse(&source, &intervals, &|_| true)
         .map_err(|error| Thrown::user(format!("{error:?}")))?;
-    let aligned: Vec<_> = bwa_align(&reads, true, &image, &aligned_header)?
+    let aligned: Vec<_> = bwa_align(&reads, true, &aligner, &aligned_header)?
         .into_iter()
         .filter(|read| filter(read))
         .collect();
@@ -4825,10 +4832,7 @@ pub fn compare_duplicates_spark(parser: &Parser) -> Outcome {
                 filter(r)
             })
             .map_err(traversal)?;
-        let directory = argument(parser, "tmp-dir")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        compared_bam(reads, &contigs, &header, &libraries, directory)
+        compared_bam(reads, &contigs, &header, &libraries, tmp_dir(parser))
     };
     let first = compared(&source, &filter, &header)?;
     let second = compared(&second_source, &keep_all, &second_header)?;
@@ -5447,46 +5451,45 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
     let contigs = &contigs;
     // The reads of one input, as `getReads` gives them. The marking goes over them twice, once for
     // the names that are not duplicates and once to mark and write, so they are never all held.
-    let traversal =
-        |at: usize| -> Result<Box<dyn Iterator<Item = Result<BamRecord, Thrown>> + '_>, Thrown> {
-            let own = &own_headers[at];
-            let translate = move |record: &mut BamRecord| {
-                let index = |old: i32| match usize::try_from(old) {
-                    Ok(at) => own
-                        .sequences
-                        .get(at)
-                        .and_then(|sequence| contigs.get(sequence.name.as_str()).copied())
-                        .unwrap_or(old),
-                    Err(_) => old,
-                };
-                record.reference_index = index(record.reference_index);
-                record.mate_reference_index = index(record.mate_reference_index);
+    let traversal = |at: usize| -> Result<Reads<'_>, Thrown> {
+        let own = &own_headers[at];
+        let translate = move |record: &mut BamRecord| {
+            let index = |old: i32| match usize::try_from(old) {
+                Ok(at) => own
+                    .sequences
+                    .get(at)
+                    .and_then(|sequence| contigs.get(sequence.name.as_str()).copied())
+                    .unwrap_or(old),
+                Err(_) => old,
             };
-            let translating = merged.merged_dictionaries;
-            let filter = &filter;
-            let records = gatk_tools::read_walker::traverse_iter(
-                &sources[at],
-                &intervals,
-                false,
-                move |record: &BamRecord| {
-                    if translating {
-                        let mut record = record.clone();
-                        translate(&mut record);
-                        filter(&record)
-                    } else {
-                        filter(record)
-                    }
-                },
-            )
-            .map_err(traversal_failure)?;
-            Ok(Box::new(records.map(move |record| {
-                let mut record = record.map_err(traversal_failure)?;
-                if translating {
-                    translate(&mut record);
-                }
-                Ok(record)
-            })))
+            record.reference_index = index(record.reference_index);
+            record.mate_reference_index = index(record.mate_reference_index);
         };
+        let translating = merged.merged_dictionaries;
+        let filter = &filter;
+        let records = gatk_tools::read_walker::traverse_iter(
+            &sources[at],
+            &intervals,
+            false,
+            move |record: &BamRecord| {
+                if translating {
+                    let mut record = record.clone();
+                    translate(&mut record);
+                    filter(&record)
+                } else {
+                    filter(record)
+                }
+            },
+        )
+        .map_err(traversal_failure)?;
+        Ok(Box::new(records.map(move |record| {
+            let mut record = record.map_err(traversal_failure)?;
+            if translating {
+                translate(&mut record);
+            }
+            Ok(record)
+        })))
+    };
 
     let (remove_all, remove_sequencing) = (
         flag(parser, "remove-all-duplicates"),
@@ -5503,52 +5506,6 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
     // are grouped, when each input is one.
     let grouped = header.attributes.get("SO") == Some("queryname")
         || header.attributes.get("GO") == Some("query");
-    // The first pass: what the grouping reads off each mapped read. A refusal of the traversal
-    // comes before the refusals of the arguments, as when the reads were gathered first.
-    let libraries = md::library_index(&header);
-    let directory = argument(parser, "tmp-dir")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let mut summaries = md::Summaries::new(grouped, directory);
-    let mut hit_indices = false;
-    for at in 0..sources.len() {
-        let partition = if grouped { at } else { 0 };
-        for record in traversal(at)? {
-            let record = record?;
-            hit_indices |= md::hit_index(&record).is_some();
-            if let Ok(settings) = &settings {
-                summaries
-                    .push(partition, &record, &header, settings, &libraries)
-                    .map_err(unsorted_reads)?;
-            }
-        }
-    }
-    let settings = settings?;
-
-    // `getHeaderReadGroupIndexMap`, on the driver.
-    if header.read_groups.is_empty() {
-        return Err(Thrown::user(
-            "Bad input: Sam file header missing Read Group fields. MarkDuplicatesSpark currently \
-             requires reads to be labeled with read group tags, please add read groups tags to \
-             your reads",
-        ));
-    }
-    // A refusal that prints the reads of a name finds them by a third traversal.
-    let mut render = |_: usize, ordinals: &[u64]| -> Vec<String> {
-        let mut found: Vec<Option<String>> = vec![None; ordinals.len()];
-        let mut ordinal = 0u64;
-        for at in 0..sources.len() {
-            for record in traversal(at).into_iter().flatten().flatten() {
-                for (slot, wanted) in found.iter_mut().zip(ordinals) {
-                    if *wanted == ordinal {
-                        *slot = Some(gatk_engine::assembly_region::render_read(&record, &header));
-                    }
-                }
-                ordinal += 1;
-            }
-        }
-        found.into_iter().map(Option::unwrap_or_default).collect()
-    };
     let failure = |failure: gatk_tools::mark_duplicates_spark::TaskFailure| {
         // Measured on one partition: a queryname sort of its own takes two stages and a task,
         // and the zip comes two stages and a task after the grouping.
@@ -5561,9 +5518,15 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
         eprintln!("ERROR Executor - Exception in task 0.0 in stage {stage}.0 (TID {task})");
         Thrown::non_user("org.apache.spark.SparkException", failure.message)
     };
-    let mut answers = md::answers(summaries, &settings, &mut render)
-        .map_err(unsorted_reads)?
-        .map_err(failure)?;
+    let (mut answers, hit_indices) = mark_verdicts(
+        parser,
+        &header,
+        grouped,
+        sources.len(),
+        &traversal,
+        settings,
+        failure,
+    )?;
 
     // The second pass: each read marked, counted for the metrics, and kept unless removed.
     let mut metrics = md::Metrics::default();
@@ -5587,23 +5550,10 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
         };
         (!removed).then_some(Ok(record))
     });
-    // The marked reads come in the input's order, where the reference's come in the name order.
-    // The coordinate sort is stable, so the two only differ between reads it ties; those share a
-    // name and every flag, which the name order ties as well, except through the `HI` tag. When a
-    // read carries one, the name order is restored first.
     let mut sorted = header.clone();
     sorted.set_sort_order("coordinate");
     let (written, sort_order) = disq_header(&sorted);
-    let taken = if !grouped && hit_indices {
-        let by_name = take_reads(parser, Some("queryname"), marked, &output)?;
-        let by_name = partition_reads(by_name, 1, None, &output)?.filter_map(|part| match part {
-            Ok((_, record)) => record.map(|record| Ok(record.into_record())),
-            Err(error) => Some(Err(error)),
-        });
-        take_reads(parser, sort_order.as_deref(), by_name, &output)?
-    } else {
-        take_reads(parser, sort_order.as_deref(), marked, &output)?
-    };
+    let taken = sort_marked(parser, marked, !grouped && hit_indices, &output)?;
     if let Some(path) = argument(parser, "metrics-file") {
         let headers = vec![
             crate::command_line::expanded(tool, parser),
@@ -5618,6 +5568,93 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
     let parts = partition_reads(taken, recommended_reducers(parser), None, &output)?;
     write_spark_partitions(parser, &written, sort_order.as_deref(), parts, &output)?;
     Ok(None)
+}
+
+/// The reads of a traversal, one at a time.
+type Reads<'a> = Box<dyn Iterator<Item = Result<BamRecord, Thrown>> + 'a>;
+
+/// `MarkDuplicatesSpark.mark` as far as its verdicts, over the reads of each input, which it asks
+/// for again rather than hold them; with whether any read carries the `HI` tag.
+fn mark_verdicts<'a>(
+    parser: &Parser,
+    header: &SamHeader,
+    grouped: bool,
+    inputs: usize,
+    traversal: &dyn Fn(usize) -> Result<Reads<'a>, Thrown>,
+    settings: Result<gatk_tools::mark_duplicates_spark::MarkArguments, Thrown>,
+    failure: impl Fn(gatk_tools::mark_duplicates_spark::TaskFailure) -> Thrown,
+) -> Result<(gatk_tools::mark_duplicates_spark::Answers, bool), Thrown> {
+    use gatk_tools::mark_duplicates_spark as md;
+    // The first pass: what the grouping reads off each mapped read. A refusal of the traversal
+    // comes before the refusals of the arguments, as when the reads were gathered first.
+    let libraries = md::library_index(header);
+    let mut summaries = md::Summaries::new(grouped, tmp_dir(parser));
+    let mut hit_indices = false;
+    for at in 0..inputs {
+        let partition = if grouped { at } else { 0 };
+        for record in traversal(at)? {
+            let record = record?;
+            hit_indices |= md::hit_index(&record).is_some();
+            if let Ok(settings) = &settings {
+                summaries
+                    .push(partition, &record, header, settings, &libraries)
+                    .map_err(unsorted_reads)?;
+            }
+        }
+    }
+    let settings = settings?;
+
+    // `getHeaderReadGroupIndexMap`, on the driver.
+    if header.read_groups.is_empty() {
+        return Err(Thrown::user(
+            "Bad input: Sam file header missing Read Group fields. MarkDuplicatesSpark currently \
+             requires reads to be labeled with read group tags, please add read groups tags to \
+             your reads",
+        ));
+    }
+    // A refusal that prints the reads of a name finds them by a third traversal.
+    let mut render = |_: usize, ordinals: &[u64]| -> Vec<String> {
+        let mut found: Vec<Option<String>> = vec![None; ordinals.len()];
+        let mut ordinal = 0u64;
+        for at in 0..inputs {
+            for record in traversal(at).into_iter().flatten().flatten() {
+                for (slot, wanted) in found.iter_mut().zip(ordinals) {
+                    if *wanted == ordinal {
+                        *slot = Some(gatk_engine::assembly_region::render_read(&record, header));
+                    }
+                }
+                ordinal += 1;
+            }
+        }
+        found.into_iter().map(Option::unwrap_or_default).collect()
+    };
+    let answers = md::answers(summaries, &settings, &mut render)
+        .map_err(unsorted_reads)?
+        .map_err(failure)?;
+    Ok((answers, hit_indices))
+}
+
+/// The marked reads into the coordinate sort.
+///
+/// They come in the input's order, where the reference's come in the name order. The coordinate
+/// sort is stable, so the two only differ between reads it ties; those share a name and every
+/// flag, which the name order ties as well, except through the `HI` tag. Where a read carries one,
+/// the name order is restored first: `by_name`.
+fn sort_marked(
+    parser: &Parser,
+    marked: impl Iterator<Item = Result<BamRecord, Thrown>>,
+    by_name: bool,
+    output: &str,
+) -> Result<Taken, Thrown> {
+    if !by_name {
+        return take_reads(parser, Some("coordinate"), marked, output);
+    }
+    let by_name = take_reads(parser, Some("queryname"), marked, output)?;
+    let by_name = partition_reads(by_name, 1, None, output)?.filter_map(|part| match part {
+        Ok((_, record)) => record.map(|record| Ok(record.into_record())),
+        Err(error) => Some(Err(error)),
+    });
+    take_reads(parser, Some("coordinate"), by_name, output)
 }
 
 /// A refusal of the traversal, as `getReads` raises it.
@@ -5680,14 +5717,16 @@ fn mark_arguments(
 /// table of their own, written if asked, and put through the caller's filters at their defaults.
 /// The duplicates stay: only `MarkDuplicatesSpark.runTool` removes any, and `new
 /// OpticalDuplicateFinder()` is the default regex and distance whatever the tool was given.
+///
+/// Between two steps the reads lie in `--tmp-dir`, and the caller is handed the last of those
+/// files, which holds every read: the caller's filters are for it to put them through.
 pub(super) fn reads_pipeline_reads(
     parser: &Parser,
     source: &ReadsDataSource,
     header: &SamHeader,
     intervals: &[gatk_engine::interval::SimpleInterval],
     filters: &[gatk_tools::filter_resolution::ResolvedFilter],
-) -> Result<(Vec<BamRecord>, SamHeader), Thrown> {
-    use gatk_tools::mark_duplicates_spark as md;
+) -> Result<(ReadsDataSource, SamHeader), Thrown> {
     spark_known_sites(parser)?;
     // `BwaSparkEngine`'s header is what follows the alignment.
     let engine = if flag(parser, "align") {
@@ -5697,50 +5736,55 @@ pub(super) fn reads_pipeline_reads(
     };
     let header = engine.as_ref().map_or(header, |(aligned, _)| aligned);
     let filter = read_filter(parser, filters, header)?;
-    let mut records = match &engine {
+    let aligned: Option<Vec<BamRecord>> = match &engine {
         Some((aligned, image)) if !flag(parser, "single-end-alignment") => {
             // After alignment, since filtering does not know about pairs.
+            let aligner = bwa_aligner(true, image, aligned)?;
             let reads = gatk_tools::read_walker::traverse(source, intervals, &|_| true)
                 .map_err(|error| Thrown::user(format!("{error:?}")))?;
-            bwa_align(&reads, true, image, aligned)?
-                .into_iter()
-                .filter(|read| filter(read))
-                .collect()
+            let reads = bwa_align(&reads, true, &aligner, aligned)?;
+            Some(reads.into_iter().filter(|read| filter(read)).collect())
         }
         Some((aligned, image)) => {
+            let aligner = bwa_aligner(false, image, aligned)?;
             let reads = gatk_tools::read_walker::traverse(source, intervals, &filter)
                 .map_err(|error| Thrown::user(format!("{error:?}")))?;
-            bwa_align(&reads, false, image, aligned)?
+            Some(bwa_align(&reads, false, &aligner, aligned)?)
         }
-        None => gatk_tools::read_walker::traverse(source, intervals, &filter)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?,
+        None => None,
     };
-    drop(filter);
+    let reads = |_| -> Result<Reads<'_>, Thrown> {
+        Ok(match &aligned {
+            Some(reads) => Box::new(reads.iter().cloned().map(Ok)),
+            None => Box::new(traversed((source, intervals, &filter))?),
+        })
+    };
     let settings = mark_arguments(
         parser,
         parser,
         false,
         Some("<optimized capture of last three ':' separated fields as numeric values>"),
         100,
-    )?;
-    if header.read_groups.is_empty() {
-        return Err(Thrown::user(
-            "Bad input: Sam file header missing Read Group fields. MarkDuplicatesSpark currently \
-             requires reads to be labeled with read group tags, please add read groups tags to \
-             your reads",
-        ));
-    }
+    );
     let grouped = header.attributes.get("SO") == Some("queryname")
         || header.attributes.get("GO") == Some("query");
-    if !grouped {
-        records.sort_by(htsjdk_bam::query_name::compare);
-    }
-    let marked = md::mark(vec![records], header, &settings).map_err(|failure| {
+    let failure = |failure: gatk_tools::mark_duplicates_spark::TaskFailure| {
         eprintln!("ERROR Executor - Exception in task 0.0 in stage 1.0 (TID 1)");
         Thrown::non_user("org.apache.spark.SparkException", failure.message)
-    })?;
-    let mut sorted = marked.reads;
-    sorted.sort_by(htsjdk_bam::coordinate::compare);
+    };
+    let (mut answers, hit_indices) =
+        mark_verdicts(parser, header, grouped, 1, &reads, settings, failure)?;
+    let marked = (0..).zip(reads(0)?).map(|(ordinal, record)| {
+        let mut record = record?;
+        answers.mark(ordinal, &mut record);
+        Ok(record)
+    });
+    let mut reads_header = header.clone();
+    reads_header.set_sort_order("coordinate");
+    let scratch = tmp_dir(parser).display().to_string();
+    let sorted = sort_marked(parser, marked, !grouped && hit_indices, &scratch)?;
+    let sorted = partition_reads(sorted, 1, None, &scratch)?;
+    let marked = scratch_reads(parser, &reads_header, sorted)?;
 
     let mut for_table = Vec::new();
     for name in [
@@ -5756,37 +5800,48 @@ pub(super) fn reads_pipeline_reads(
             negated: false,
         });
     }
-    let table_filter = read_filter(parser, &for_table, header)?;
-    let table_reads: Vec<BamRecord> = sorted
-        .iter()
-        .filter(|record| table_filter(record))
-        .cloned()
-        .collect();
-    drop(table_filter);
-    let table = super::recalibration_table_over(
-        parser,
-        header,
-        super::RecalibrationReads::Chosen(&table_reads),
-    )
-    .map_err(table_task_failure)?;
+    let table = super::recalibration_table(parser, &marked, header, &[], &for_table)
+        .map_err(table_task_failure)?;
     tables_combine(header)?;
-    let finished = recalibrated(
+    let finished = gatk_tools::apply_bqsr::with_transformer(
         header,
         &table,
         &super::apply_bqsr_arguments(parser),
-        &sorted,
-    )?;
+        |apply| {
+            let recalibrated = traversed((&marked, &[], &|_| true))?.map(|record| {
+                let record = apply(&record?).map_err(apply_bqsr_thrown)?;
+                Ok((0, Some(Written::Given(std::borrow::Cow::Owned(record)))))
+            });
+            scratch_reads(parser, &reads_header, recalibrated)
+        },
+    )
+    .map_err(apply_bqsr_thrown)??;
+    drop(marked);
     if let Some(output_bam) = argument(parser, "output-bam") {
-        write_spark_reads(parser, header, &finished, &output_bam, true, None)?;
+        let every = traversed((&finished, &[], &|_| true))?;
+        write_spark_sorted(parser, header, every, &output_bam, None)?;
     }
-    let caller_filter = super::standard_hc_read_filter(header)?;
-    let for_caller: Vec<BamRecord> = finished
-        .into_iter()
-        .filter(|record| caller_filter(record))
-        .collect();
-    let mut reads_header = header.clone();
-    reads_header.set_sort_order("coordinate");
-    Ok((for_caller, reads_header))
+    Ok((finished, reads_header))
+}
+
+/// Reads in coordinate order as a source of their own, over a file of `--tmp-dir` that is gone once
+/// the source is.
+fn scratch_reads<'a>(
+    parser: &Parser,
+    header: &SamHeader,
+    parts: impl Iterator<Item = Part<'a>>,
+) -> Result<ReadsDataSource, Thrown> {
+    let lost = |error: String| Thrown::non_user(PORT_FAILURE, error);
+    let directory =
+        tempfile::tempdir_in(tmp_dir(parser)).map_err(|error| lost(error.to_string()))?;
+    let path = directory.path().join("reads.bam").display().to_string();
+    let (_, deflater) = output_compression(parser);
+    let order = Some("coordinate");
+    write_bam_parts(header, order, parts, &path, (true, None), (0, deflater))?;
+    // Unlinked with its directory on the way out, and open until then.
+    let index = format!("{path}.bai");
+    ReadsDataSource::open(std::path::Path::new(&path), std::path::Path::new(&index))
+        .map_err(|error| lost(format!("{error:?}")))
 }
 
 /// `GATKSparkTool.writeReads` through `ReadsSparkSink` and Disq, as described above.
@@ -6006,6 +6061,10 @@ fn write_spark_partitions<'a>(
     write_spark_indexed(parser, header, sort_order, parts, output, indices)
 }
 
+fn write_failure(what: &str, error: String) -> Thrown {
+    Thrown::non_user(PORT_FAILURE, format!("could not write {what}: {error}"))
+}
+
 /// [`write_spark_partitions`], told which of the `.bai` and the `.sbi` to write.
 ///
 /// The reads are written as they come, to a scratch file renamed over `output` once they all are,
@@ -6020,10 +6079,8 @@ fn write_spark_indexed<'a>(
 ) -> Result<(), Thrown> {
     use std::io::Write;
     let (level, deflater) = output_compression(parser);
-    let failed = |what: &str, error: String| {
-        Thrown::non_user(PORT_FAILURE, format!("could not write {what}: {error}"))
-    };
-    let mut parts = parts.into_iter().peekable();
+    let failed = write_failure;
+    let parts = parts.into_iter();
     if flag(parser, "sharded-output") {
         let directory = std::path::Path::new(output);
         std::fs::create_dir_all(directory).map_err(|error| failed(output, error.to_string()))?;
@@ -6073,8 +6130,8 @@ fn write_spark_indexed<'a>(
         return write_disq_cram(parser, header, &collect_partitions(parts)?, output);
     }
 
-    let path = std::path::Path::new(output);
     if output.ends_with(".sam") {
+        let path = std::path::Path::new(output);
         // Disq's SAM writer: the text, whatever the partitions, and no index of any kind.
         let name_of = |index: i32| -> &str {
             usize::try_from(index)
@@ -6108,10 +6165,34 @@ fn write_spark_indexed<'a>(
         return written.map_err(|error| failed(output, error.to_string()));
     }
 
+    let granularity = number_or(parser, "splitting-index-granularity", 4096).max(1) as u64;
+    write_bam_parts(
+        header,
+        sort_order,
+        parts,
+        output,
+        (write_bai, write_sbi.then_some(granularity)),
+        (level, deflater),
+    )
+}
+
+/// The BAM of [`write_spark_indexed`]: the `.bai` beside a coordinate-sorted one, if asked, and the
+/// `.sbi` of a granularity.
+fn write_bam_parts<'a>(
+    header: &SamHeader,
+    sort_order: Option<&str>,
+    parts: impl IntoIterator<Item = Part<'a>>,
+    output: &str,
+    (write_bai, splitting): (bool, Option<u64>),
+    (level, deflater): (u32, htsjdk_bgzf::Deflater),
+) -> Result<(), Thrown> {
+    use std::io::Write;
+    let failed = write_failure;
+    let mut parts = parts.into_iter().peekable();
     // Each partition's records, whose offsets the splitting index records relative to the whole
     // file. `SBIIndexMerger` keeps every part's own offsets, counted from that part's first
     // record, shifted to where the part starts.
-    let granularity = number_or(parser, "splitting-index-granularity", 4096).max(1) as u64;
+    let granularity = splitting.unwrap_or(u64::MAX);
     // shortcut: the index is the one `BuildBamIndex` reads off the whole file; Disq merges one per
     // part with `BAMIndexMerger`, which is the same index on every array row measured so far.
     // Port the merger if a multi-partition row ever disagrees.
@@ -6120,7 +6201,7 @@ fn write_spark_indexed<'a>(
     });
     let mut sbi = htsjdk_bam::sbi::SbiIndexWriter::new(1);
     let mut records = 0u64;
-    let written = gatk_tools::sam_output::write_file(path, |out| {
+    let written = gatk_tools::sam_output::write_file(std::path::Path::new(output), |out| {
         let io = |error: std::io::Error| failed(output, error.to_string());
         // The header part: a header-only BAM without its terminator.
         let mut header_part =
@@ -6212,7 +6293,7 @@ fn write_spark_indexed<'a>(
         std::fs::write(format!("{output}.bai"), indexer.finish())
             .map_err(|error| failed(&format!("{output}.bai"), error.to_string()))?;
     }
-    if write_sbi {
+    if splitting.is_some() {
         let terminator_offset = length << 16;
         let file_length = length + gatk_engine::bgzf::EOF_BLOCK.len() as u64;
         let mut index = sbi
@@ -6345,6 +6426,11 @@ enum Taken {
     AsRead(Vec<BamRecord>),
 }
 
+/// `--tmp-dir`, else the system's.
+fn tmp_dir(parser: &Parser) -> std::path::PathBuf {
+    argument(parser, "tmp-dir").map_or_else(std::env::temp_dir, std::path::PathBuf::from)
+}
+
 /// Every read, into a stable sort with [`sort_comparator`]. Any other order is written as it was
 /// read.
 ///
@@ -6361,11 +6447,8 @@ fn take_reads(
             .collect::<Result<_, _>>()
             .map(Taken::AsRead);
     };
-    let directory = argument(parser, "tmp-dir")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
     let mut sorter =
-        gatk_tools::external_sort::ExternalSorter::new(compare, SORT_BUDGET, directory);
+        gatk_tools::external_sort::ExternalSorter::new(compare, SORT_BUDGET, tmp_dir(parser));
     for record in records {
         sorter
             .push(SortedRead::new(record?))
@@ -7038,14 +7121,4 @@ fn apply_bqsr_thrown(error: gatk_tools::apply_bqsr::ApplyBqsrError) -> Thrown {
         exception: error.java_class(),
         message: Some(error.message()),
     }
-}
-
-fn recalibrated(
-    header: &SamHeader,
-    recal_text: &str,
-    arguments: &gatk_engine::bqsr_transformer::ApplyBqsrArguments,
-    records: &[BamRecord],
-) -> Result<Vec<BamRecord>, Thrown> {
-    gatk_tools::apply_bqsr::recalibrate(header, recal_text, arguments, records)
-        .map_err(apply_bqsr_thrown)
 }

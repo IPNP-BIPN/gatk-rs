@@ -195,27 +195,6 @@ fn base_recalibrator_counted<R: std::borrow::Borrow<BamRecord> + Send>(
     report(engine, arguments, quantizing_levels)
 }
 
-/// The table over reads something else has already chosen, which is what a pipeline hands
-/// `BaseRecalibratorSparkFn`.
-pub fn table_of_reads(
-    header: &htsjdk_bam::header::SamHeader,
-    records: &[BamRecord],
-    contig_bases: &mut ContigBases<'_>,
-    known_sites: &KnownSites,
-    arguments: &EngineArguments,
-    quantizing_levels: i32,
-) -> Result<String, BaseRecalibratorError> {
-    let engine = count_here(
-        header,
-        records.iter().map(Ok),
-        contig_bases,
-        Bases::new(arguments, WINDOW),
-        known_sites,
-        arguments,
-    )?;
-    report(engine, arguments, quantizing_levels)
-}
-
 /// The counting pass on this thread, read by read in the traversal's order.
 fn count_here<R: std::borrow::Borrow<BamRecord>>(
     header: &htsjdk_bam::header::SamHeader,

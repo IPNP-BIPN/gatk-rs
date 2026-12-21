@@ -16714,37 +16714,6 @@ pub fn base_recalibrator(parser: &Parser) -> Outcome {
     Ok(Some("SUCCESS".to_string()))
 }
 
-/// The recalibration table's text, from the reads a startup produced: `BaseRecalibrator`'s
-/// traversal and `BaseRecalibratorSparkFn`'s one partition are the same engine over the same
-/// known sites, each read joined with the sites overlapping its own span.
-pub(crate) fn recalibration_table(
-    parser: &Parser,
-    source: &ReadsDataSource,
-    header: &SamHeader,
-    intervals: &[gatk_engine::interval::SimpleInterval],
-    filters: &[gatk_tools::filter_resolution::ResolvedFilter],
-) -> Result<String, Thrown> {
-    recalibration_table_over(
-        parser,
-        header,
-        RecalibrationReads::Traversal {
-            source,
-            intervals,
-            filters,
-        },
-    )
-}
-
-/// What the counting pass reads: the walker's own traversal, or what a pipeline already chose.
-pub(crate) enum RecalibrationReads<'a> {
-    Traversal {
-        source: &'a ReadsDataSource,
-        intervals: &'a [gatk_engine::interval::SimpleInterval],
-        filters: &'a [gatk_tools::filter_resolution::ResolvedFilter],
-    },
-    Chosen(&'a [BamRecord]),
-}
-
 /// One `--known-sites` file's loci, streamed: a bgzipped one (`Mills.vcf.gz`, dbSNP, the
 /// best-practices form) is inflated as it is read rather than held whole (#1453).
 ///
@@ -16875,10 +16844,15 @@ fn read_known_sites(
     }
 }
 
-pub(crate) fn recalibration_table_over(
+/// The recalibration table's text, from the reads a startup produced: `BaseRecalibrator`'s
+/// traversal and `BaseRecalibratorSparkFn`'s one partition are the same engine over the same
+/// known sites, each read joined with the sites overlapping its own span.
+pub(crate) fn recalibration_table(
     parser: &Parser,
+    source: &ReadsDataSource,
     header: &SamHeader,
-    reads: RecalibrationReads<'_>,
+    intervals: &[gatk_engine::interval::SimpleInterval],
+    filters: &[gatk_tools::filter_resolution::ResolvedFilter],
 ) -> Result<String, Thrown> {
     let reference_path = argument(parser, "reference").ok_or_else(|| {
         Thrown::command_line("Argument reference was missing: Argument 'reference' is required")
@@ -16955,32 +16929,16 @@ pub(crate) fn recalibration_table_over(
         use_original_base_qualities: flag(parser, "use-original-qualities"),
     };
     let quantizing_levels = number_or(parser, "quantizing-levels", 16);
-    match reads {
-        RecalibrationReads::Traversal {
-            source,
-            intervals,
-            filters,
-        } => {
-            let filter = read_filter(parser, filters, header)?;
-            gatk_tools::base_recalibrator::base_recalibrator(
-                source,
-                &mut bases,
-                &known_sites,
-                &arguments_for_engine,
-                quantizing_levels,
-                &filter,
-                intervals,
-            )
-        }
-        RecalibrationReads::Chosen(records) => gatk_tools::base_recalibrator::table_of_reads(
-            header,
-            records,
-            &mut bases,
-            &known_sites,
-            &arguments_for_engine,
-            quantizing_levels,
-        ),
-    }
+    let filter = read_filter(parser, filters, header)?;
+    gatk_tools::base_recalibrator::base_recalibrator(
+        source,
+        &mut bases,
+        &known_sites,
+        &arguments_for_engine,
+        quantizing_levels,
+        &filter,
+        intervals,
+    )
     .map_err(|error| match error {
         // A read failure is the reference's own exception, class and all: the EOF on a record body
         // is `RuntimeEOFException` at status three, not a user banner carrying a Rust debug string.
