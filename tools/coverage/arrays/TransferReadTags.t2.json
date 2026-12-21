@@ -85,9 +85,9 @@
       "source": "none"
     }
   ],
-  "rows": 19,
-  "tuples_total": 2377,
-  "tuples_covered": 2377,
+  "rows": 21,
+  "tuples_total": 2513,
+  "tuples_covered": 2513,
   "tuples_forbidden": 0,
   "constraint_notes": [],
   "coverage": 1.0,
@@ -277,8 +277,8 @@
         "--sequence-dictionary": "fixture[0]",
         "--sites-only-vcf-output": "false",
         "--tmp-dir": "fixture[0]",
-        "--unmapped-sam": "fixture[1]",
-        "--use-jdk-deflater": "true"
+        "--unmapped-sam": "fixture[2]",
+        "--use-jdk-deflater": "false"
       },
       "arguments": [
         "--add-output-sam-program-record=false",
@@ -313,8 +313,8 @@
         "--sequence-dictionary=/work/fixtures/matching.dict",
         "--sites-only-vcf-output=false",
         "--tmp-dir=/work/tmp",
-        "--unmapped-sam=/work/fixtures/reads.bam",
-        "--use-jdk-deflater=true"
+        "--unmapped-sam=/work/fixtures/reads.sam",
+        "--use-jdk-deflater=false"
       ]
     },
     {
@@ -352,8 +352,8 @@
         "--sequence-dictionary": "fixture[1]",
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[1]",
-        "--unmapped-sam": "fixture[0]",
-        "--use-jdk-deflater": "false"
+        "--unmapped-sam": "fixture[3]",
+        "--use-jdk-deflater": "true"
       },
       "arguments": [
         "--add-output-sam-program-record=false",
@@ -388,8 +388,8 @@
         "--sequence-dictionary=/work/fixtures/other.dict",
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp2",
-        "--unmapped-sam=/work/fixtures/umi.bam",
-        "--use-jdk-deflater=false"
+        "--unmapped-sam=/work/fixtures/reads.cram",
+        "--use-jdk-deflater=true"
       ]
     },
     {
@@ -427,8 +427,8 @@
         "--sequence-dictionary": "fixture[1]",
         "--sites-only-vcf-output": "false",
         "--tmp-dir": "fixture[0]",
-        "--unmapped-sam": "fixture[0]",
-        "--use-jdk-deflater": "false"
+        "--unmapped-sam": "fixture[1]",
+        "--use-jdk-deflater": "true"
       },
       "arguments": [
         "--add-output-sam-program-record=false",
@@ -463,8 +463,8 @@
         "--sequence-dictionary=/work/fixtures/other.dict",
         "--sites-only-vcf-output=false",
         "--tmp-dir=/work/tmp",
-        "--unmapped-sam=/work/fixtures/umi.bam",
-        "--use-jdk-deflater=false"
+        "--unmapped-sam=/work/fixtures/reads.bam",
+        "--use-jdk-deflater=true"
       ]
     },
     {
@@ -502,8 +502,8 @@
         "--sequence-dictionary": "fixture[0]",
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[1]",
-        "--unmapped-sam": "fixture[1]",
-        "--use-jdk-deflater": "true"
+        "--unmapped-sam": "fixture[2]",
+        "--use-jdk-deflater": "false"
       },
       "arguments": [
         "--add-output-sam-program-record=false",
@@ -538,8 +538,8 @@
         "--sequence-dictionary=/work/fixtures/matching.dict",
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp2",
-        "--unmapped-sam=/work/fixtures/reads.bam",
-        "--use-jdk-deflater=true"
+        "--unmapped-sam=/work/fixtures/reads.sam",
+        "--use-jdk-deflater=false"
       ]
     },
     {
@@ -577,8 +577,8 @@
         "--sequence-dictionary": "fixture[0]",
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[1]",
-        "--unmapped-sam": "fixture[0]",
-        "--use-jdk-deflater": "true"
+        "--unmapped-sam": "fixture[3]",
+        "--use-jdk-deflater": "false"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -613,14 +613,14 @@
         "--sequence-dictionary=/work/fixtures/matching.dict",
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp2",
-        "--unmapped-sam=/work/fixtures/umi.bam",
-        "--use-jdk-deflater=true"
+        "--unmapped-sam=/work/fixtures/reads.cram",
+        "--use-jdk-deflater=false"
       ]
     },
     {
       "row": 7,
       "labels": {
-        "--add-output-sam-program-record": "true",
+        "--add-output-sam-program-record": "false",
         "--add-output-vcf-command-line": "true",
         "--cloud-index-prefetch-buffer": "fixture[1]",
         "--cloud-prefetch-buffer": "fixture[0]",
@@ -652,11 +652,11 @@
         "--sequence-dictionary": "fixture[1]",
         "--sites-only-vcf-output": "false",
         "--tmp-dir": "fixture[0]",
-        "--unmapped-sam": "fixture[1]",
-        "--use-jdk-deflater": "false"
+        "--unmapped-sam": "fixture[0]",
+        "--use-jdk-deflater": "true"
       },
       "arguments": [
-        "--add-output-sam-program-record=true",
+        "--add-output-sam-program-record=false",
         "--add-output-vcf-command-line=true",
         "--cloud-index-prefetch-buffer=0",
         "--cloud-prefetch-buffer=40",
@@ -688,8 +688,8 @@
         "--sequence-dictionary=/work/fixtures/other.dict",
         "--sites-only-vcf-output=false",
         "--tmp-dir=/work/tmp",
-        "--unmapped-sam=/work/fixtures/reads.bam",
-        "--use-jdk-deflater=false"
+        "--unmapped-sam=/work/fixtures/umi.bam",
+        "--use-jdk-deflater=true"
       ]
     },
     {
@@ -727,8 +727,8 @@
         "--sequence-dictionary": "fixture[0]",
         "--sites-only-vcf-output": "false",
         "--tmp-dir": "fixture[1]",
-        "--unmapped-sam": "fixture[0]",
-        "--use-jdk-deflater": "false"
+        "--unmapped-sam": "fixture[1]",
+        "--use-jdk-deflater": "true"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -763,8 +763,8 @@
         "--sequence-dictionary=/work/fixtures/matching.dict",
         "--sites-only-vcf-output=false",
         "--tmp-dir=/work/tmp2",
-        "--unmapped-sam=/work/fixtures/umi.bam",
-        "--use-jdk-deflater=false"
+        "--unmapped-sam=/work/fixtures/reads.bam",
+        "--use-jdk-deflater=true"
       ]
     },
     {
@@ -802,7 +802,7 @@
         "--sequence-dictionary": "fixture[0]",
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
-        "--unmapped-sam": "fixture[1]",
+        "--unmapped-sam": "fixture[2]",
         "--use-jdk-deflater": "true"
       },
       "arguments": [
@@ -838,7 +838,7 @@
         "--sequence-dictionary=/work/fixtures/matching.dict",
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
-        "--unmapped-sam=/work/fixtures/reads.bam",
+        "--unmapped-sam=/work/fixtures/reads.sam",
         "--use-jdk-deflater=true"
       ]
     },
@@ -851,7 +851,7 @@
         "--cloud-prefetch-buffer": "fixture[1]",
         "--create-output-bam-index": "true",
         "--create-output-bam-md5": "true",
-        "--create-output-variant-index": "true",
+        "--create-output-variant-index": "false",
         "--create-output-variant-md5": "true",
         "--disable-bam-index-caching": "false",
         "--disable-read-filter": "fixture[1]",
@@ -877,8 +877,8 @@
         "--sequence-dictionary": "fixture[1]",
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
-        "--unmapped-sam": "fixture[1]",
-        "--use-jdk-deflater": "true"
+        "--unmapped-sam": "fixture[3]",
+        "--use-jdk-deflater": "false"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
@@ -887,7 +887,7 @@
         "--cloud-prefetch-buffer=0",
         "--create-output-bam-index=true",
         "--create-output-bam-md5=true",
-        "--create-output-variant-index=true",
+        "--create-output-variant-index=false",
         "--create-output-variant-md5=true",
         "--disable-bam-index-caching=false",
         "--disable-read-filter=MappedReadFilter",
@@ -913,8 +913,8 @@
         "--sequence-dictionary=/work/fixtures/other.dict",
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
-        "--unmapped-sam=/work/fixtures/reads.bam",
-        "--use-jdk-deflater=true"
+        "--unmapped-sam=/work/fixtures/reads.cram",
+        "--use-jdk-deflater=false"
       ]
     },
     {
@@ -952,7 +952,7 @@
         "--sequence-dictionary": "fixture[0]",
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
-        "--unmapped-sam": "fixture[0]",
+        "--unmapped-sam": "fixture[2]",
         "--use-jdk-deflater": "true"
       },
       "arguments": [
@@ -988,7 +988,7 @@
         "--sequence-dictionary=/work/fixtures/matching.dict",
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
-        "--unmapped-sam=/work/fixtures/umi.bam",
+        "--unmapped-sam=/work/fixtures/reads.sam",
         "--use-jdk-deflater=true"
       ]
     },
@@ -1027,7 +1027,7 @@
         "--sequence-dictionary": "fixture[0]",
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
-        "--unmapped-sam": "fixture[0]",
+        "--unmapped-sam": "fixture[1]",
         "--use-jdk-deflater": "true"
       },
       "arguments": [
@@ -1063,7 +1063,7 @@
         "--sequence-dictionary=/work/fixtures/matching.dict",
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
-        "--unmapped-sam=/work/fixtures/umi.bam",
+        "--unmapped-sam=/work/fixtures/reads.bam",
         "--use-jdk-deflater=true"
       ]
     },
@@ -1073,19 +1073,19 @@
         "--add-output-sam-program-record": "true",
         "--add-output-vcf-command-line": "true",
         "--cloud-index-prefetch-buffer": "fixture[0]",
-        "--cloud-prefetch-buffer": "fixture[0]",
+        "--cloud-prefetch-buffer": "fixture[1]",
         "--create-output-bam-index": "true",
         "--create-output-bam-md5": "true",
-        "--create-output-variant-index": "true",
-        "--create-output-variant-md5": "true",
-        "--disable-bam-index-caching": "true",
-        "--disable-read-filter": "fixture[0]",
+        "--create-output-variant-index": "false",
+        "--create-output-variant-md5": "false",
+        "--disable-bam-index-caching": "false",
+        "--disable-read-filter": "fixture[1]",
         "--disable-sequence-dictionary-validation": "true",
         "--disable-tool-default-read-filters": "true",
-        "--exclude-intervals": "fixture[0]",
+        "--exclude-intervals": "fixture[1]",
         "--input": "fixture[0]",
-        "--interval-exclusion-padding": "fixture[0]",
-        "--interval-merging-rule": "ALL",
+        "--interval-exclusion-padding": "fixture[1]",
+        "--interval-merging-rule": "OVERLAPPING_ONLY",
         "--interval-padding": "fixture[0]",
         "--interval-set-rule": "INTERSECTION",
         "--intervals": "fixture[0]",
@@ -1098,7 +1098,7 @@
         "--read-tags": "fixture[0]",
         "--read-validation-stringency": "STRICT",
         "--reference": "fixture[0]",
-        "--seconds-between-progress-updates": "fixture[0]",
+        "--seconds-between-progress-updates": "fixture[1]",
         "--sequence-dictionary": "fixture[0]",
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
@@ -1109,19 +1109,19 @@
         "--add-output-sam-program-record=true",
         "--add-output-vcf-command-line=true",
         "--cloud-index-prefetch-buffer=-1",
-        "--cloud-prefetch-buffer=40",
+        "--cloud-prefetch-buffer=0",
         "--create-output-bam-index=true",
         "--create-output-bam-md5=true",
-        "--create-output-variant-index=true",
-        "--create-output-variant-md5=true",
-        "--disable-bam-index-caching=true",
-        "--disable-read-filter=WellformedReadFilter",
+        "--create-output-variant-index=false",
+        "--create-output-variant-md5=false",
+        "--disable-bam-index-caching=false",
+        "--disable-read-filter=MappedReadFilter",
         "--disable-sequence-dictionary-validation=true",
         "--disable-tool-default-read-filters=true",
-        "--exclude-intervals=chr1:1-500",
+        "--exclude-intervals=chr1:400-600",
         "--input=/work/fixtures/qname.bam",
-        "--interval-exclusion-padding=0",
-        "--interval-merging-rule=ALL",
+        "--interval-exclusion-padding=50",
+        "--interval-merging-rule=OVERLAPPING_ONLY",
         "--interval-padding=0",
         "--interval-set-rule=INTERSECTION",
         "--intervals=chr1:1-1000",
@@ -1134,7 +1134,7 @@
         "--read-tags=RX",
         "--read-validation-stringency=STRICT",
         "--reference=/work/fixtures/reference.fasta",
-        "--seconds-between-progress-updates=10.0",
+        "--seconds-between-progress-updates=60.0",
         "--sequence-dictionary=/work/fixtures/matching.dict",
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
@@ -1146,7 +1146,7 @@
       "row": 14,
       "labels": {
         "--add-output-sam-program-record": "true",
-        "--add-output-vcf-command-line": "true",
+        "--add-output-vcf-command-line": "false",
         "--cloud-index-prefetch-buffer": "fixture[0]",
         "--cloud-prefetch-buffer": "fixture[0]",
         "--create-output-bam-index": "true",
@@ -1163,9 +1163,9 @@
         "--interval-merging-rule": "ALL",
         "--interval-padding": "fixture[0]",
         "--interval-set-rule": "UNION",
-        "--intervals": "fixture[1]",
+        "--intervals": "fixture[0]",
         "--inverted-read-filter": "fixture[0]",
-        "--lenient": "true",
+        "--lenient": "false",
         "--max-variants-per-shard": "outside_min",
         "--output": "fixture[0]",
         "--read-filter": "fixture[0]",
@@ -1178,11 +1178,11 @@
         "--sites-only-vcf-output": "true",
         "--tmp-dir": "fixture[0]",
         "--unmapped-sam": "fixture[0]",
-        "--use-jdk-deflater": "true"
+        "--use-jdk-deflater": "false"
       },
       "arguments": [
         "--add-output-sam-program-record=true",
-        "--add-output-vcf-command-line=true",
+        "--add-output-vcf-command-line=false",
         "--cloud-index-prefetch-buffer=-1",
         "--cloud-prefetch-buffer=40",
         "--create-output-bam-index=true",
@@ -1199,9 +1199,9 @@
         "--interval-merging-rule=ALL",
         "--interval-padding=0",
         "--interval-set-rule=UNION",
-        "--intervals=chr1:50000-60000",
+        "--intervals=chr1:1-1000",
         "--inverted-read-filter=FirstOfPairReadFilter",
-        "--lenient=true",
+        "--lenient=false",
         "--max-variants-per-shard=-1",
         "--output=/work/out/tagged.bam",
         "--read-filter=GoodCigarReadFilter",
@@ -1214,7 +1214,7 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp",
         "--unmapped-sam=/work/fixtures/umi.bam",
-        "--use-jdk-deflater=true"
+        "--use-jdk-deflater=false"
       ]
     },
     {
@@ -1242,7 +1242,7 @@
         "--inverted-read-filter": "fixture[0]",
         "--lenient": "true",
         "--max-variants-per-shard": "outside_min",
-        "--output": "fixture[0]",
+        "--output": "fixture[1]",
         "--read-filter": "fixture[0]",
         "--read-index": "fixture[0]",
         "--read-tags": "fixture[0]",
@@ -1278,7 +1278,7 @@
         "--inverted-read-filter=FirstOfPairReadFilter",
         "--lenient=true",
         "--max-variants-per-shard=-1",
-        "--output=/work/out/tagged.bam",
+        "--output=/work/out/tagged2.bam",
         "--read-filter=GoodCigarReadFilter",
         "--read-index=<unset>",
         "--read-tags=RX",
@@ -1380,29 +1380,29 @@
         "--create-output-variant-md5": "true",
         "--disable-bam-index-caching": "true",
         "--disable-read-filter": "fixture[0]",
-        "--disable-sequence-dictionary-validation": "true",
+        "--disable-sequence-dictionary-validation": "false",
         "--disable-tool-default-read-filters": "true",
         "--exclude-intervals": "fixture[0]",
         "--input": "fixture[0]",
         "--interval-exclusion-padding": "fixture[0]",
         "--interval-merging-rule": "ALL",
-        "--interval-padding": "fixture[0]",
+        "--interval-padding": "fixture[1]",
         "--interval-set-rule": "UNION",
-        "--intervals": "fixture[0]",
+        "--intervals": "fixture[1]",
         "--inverted-read-filter": "fixture[0]",
         "--lenient": "true",
         "--max-variants-per-shard": "default",
         "--output": "fixture[0]",
-        "--read-filter": "fixture[0]",
+        "--read-filter": "fixture[1]",
         "--read-index": "fixture[0]",
-        "--read-tags": "fixture[0]",
+        "--read-tags": "fixture[1]",
         "--read-validation-stringency": "STRICT",
         "--reference": "fixture[0]",
         "--seconds-between-progress-updates": "fixture[0]",
         "--sequence-dictionary": "fixture[0]",
         "--sites-only-vcf-output": "false",
         "--tmp-dir": "fixture[0]",
-        "--unmapped-sam": "fixture[0]",
+        "--unmapped-sam": "fixture[3]",
         "--use-jdk-deflater": "true"
       },
       "arguments": [
@@ -1416,29 +1416,29 @@
         "--create-output-variant-md5=true",
         "--disable-bam-index-caching=true",
         "--disable-read-filter=WellformedReadFilter",
-        "--disable-sequence-dictionary-validation=true",
+        "--disable-sequence-dictionary-validation=false",
         "--disable-tool-default-read-filters=true",
         "--exclude-intervals=chr1:1-500",
         "--input=/work/fixtures/qname.bam",
         "--interval-exclusion-padding=0",
         "--interval-merging-rule=ALL",
-        "--interval-padding=0",
+        "--interval-padding=100",
         "--interval-set-rule=UNION",
-        "--intervals=chr1:1-1000",
+        "--intervals=chr1:50000-60000",
         "--inverted-read-filter=FirstOfPairReadFilter",
         "--lenient=true",
         "--max-variants-per-shard=0",
         "--output=/work/out/tagged.bam",
-        "--read-filter=GoodCigarReadFilter",
+        "--read-filter=MappedReadFilter",
         "--read-index=<unset>",
-        "--read-tags=RX",
+        "--read-tags=MI",
         "--read-validation-stringency=STRICT",
         "--reference=/work/fixtures/reference.fasta",
         "--seconds-between-progress-updates=10.0",
         "--sequence-dictionary=/work/fixtures/matching.dict",
         "--sites-only-vcf-output=false",
         "--tmp-dir=/work/tmp",
-        "--unmapped-sam=/work/fixtures/umi.bam",
+        "--unmapped-sam=/work/fixtures/reads.cram",
         "--use-jdk-deflater=true"
       ]
     },
@@ -1514,6 +1514,156 @@
         "--sites-only-vcf-output=true",
         "--tmp-dir=/work/tmp2",
         "--unmapped-sam=/work/fixtures/umi.bam",
+        "--use-jdk-deflater=true"
+      ]
+    },
+    {
+      "row": 19,
+      "labels": {
+        "--add-output-sam-program-record": "true",
+        "--add-output-vcf-command-line": "true",
+        "--cloud-index-prefetch-buffer": "fixture[0]",
+        "--cloud-prefetch-buffer": "fixture[0]",
+        "--create-output-bam-index": "true",
+        "--create-output-bam-md5": "true",
+        "--create-output-variant-index": "true",
+        "--create-output-variant-md5": "true",
+        "--disable-bam-index-caching": "true",
+        "--disable-read-filter": "fixture[0]",
+        "--disable-sequence-dictionary-validation": "true",
+        "--disable-tool-default-read-filters": "true",
+        "--exclude-intervals": "fixture[0]",
+        "--input": "fixture[0]",
+        "--interval-exclusion-padding": "fixture[0]",
+        "--interval-merging-rule": "ALL",
+        "--interval-padding": "fixture[0]",
+        "--interval-set-rule": "UNION",
+        "--intervals": "fixture[0]",
+        "--inverted-read-filter": "fixture[0]",
+        "--lenient": "true",
+        "--max-variants-per-shard": "outside_min",
+        "--output": "fixture[0]",
+        "--read-filter": "fixture[0]",
+        "--read-index": "fixture[0]",
+        "--read-tags": "fixture[0]",
+        "--read-validation-stringency": "STRICT",
+        "--reference": "fixture[0]",
+        "--seconds-between-progress-updates": "fixture[0]",
+        "--sequence-dictionary": "fixture[0]",
+        "--sites-only-vcf-output": "true",
+        "--tmp-dir": "fixture[0]",
+        "--unmapped-sam": "fixture[1]",
+        "--use-jdk-deflater": "true"
+      },
+      "arguments": [
+        "--add-output-sam-program-record=true",
+        "--add-output-vcf-command-line=true",
+        "--cloud-index-prefetch-buffer=-1",
+        "--cloud-prefetch-buffer=40",
+        "--create-output-bam-index=true",
+        "--create-output-bam-md5=true",
+        "--create-output-variant-index=true",
+        "--create-output-variant-md5=true",
+        "--disable-bam-index-caching=true",
+        "--disable-read-filter=WellformedReadFilter",
+        "--disable-sequence-dictionary-validation=true",
+        "--disable-tool-default-read-filters=true",
+        "--exclude-intervals=chr1:1-500",
+        "--input=/work/fixtures/qname.bam",
+        "--interval-exclusion-padding=0",
+        "--interval-merging-rule=ALL",
+        "--interval-padding=0",
+        "--interval-set-rule=UNION",
+        "--intervals=chr1:1-1000",
+        "--inverted-read-filter=FirstOfPairReadFilter",
+        "--lenient=true",
+        "--max-variants-per-shard=-1",
+        "--output=/work/out/tagged.bam",
+        "--read-filter=GoodCigarReadFilter",
+        "--read-index=<unset>",
+        "--read-tags=RX",
+        "--read-validation-stringency=STRICT",
+        "--reference=/work/fixtures/reference.fasta",
+        "--seconds-between-progress-updates=10.0",
+        "--sequence-dictionary=/work/fixtures/matching.dict",
+        "--sites-only-vcf-output=true",
+        "--tmp-dir=/work/tmp",
+        "--unmapped-sam=/work/fixtures/reads.bam",
+        "--use-jdk-deflater=true"
+      ]
+    },
+    {
+      "row": 20,
+      "labels": {
+        "--add-output-sam-program-record": "true",
+        "--add-output-vcf-command-line": "true",
+        "--cloud-index-prefetch-buffer": "fixture[0]",
+        "--cloud-prefetch-buffer": "fixture[0]",
+        "--create-output-bam-index": "true",
+        "--create-output-bam-md5": "true",
+        "--create-output-variant-index": "true",
+        "--create-output-variant-md5": "true",
+        "--disable-bam-index-caching": "true",
+        "--disable-read-filter": "fixture[0]",
+        "--disable-sequence-dictionary-validation": "true",
+        "--disable-tool-default-read-filters": "true",
+        "--exclude-intervals": "fixture[0]",
+        "--input": "fixture[0]",
+        "--interval-exclusion-padding": "fixture[0]",
+        "--interval-merging-rule": "ALL",
+        "--interval-padding": "fixture[0]",
+        "--interval-set-rule": "UNION",
+        "--intervals": "fixture[0]",
+        "--inverted-read-filter": "fixture[0]",
+        "--lenient": "true",
+        "--max-variants-per-shard": "default",
+        "--output": "fixture[1]",
+        "--read-filter": "fixture[0]",
+        "--read-index": "fixture[0]",
+        "--read-tags": "fixture[0]",
+        "--read-validation-stringency": "STRICT",
+        "--reference": "fixture[0]",
+        "--seconds-between-progress-updates": "fixture[0]",
+        "--sequence-dictionary": "fixture[1]",
+        "--sites-only-vcf-output": "true",
+        "--tmp-dir": "fixture[0]",
+        "--unmapped-sam": "fixture[2]",
+        "--use-jdk-deflater": "true"
+      },
+      "arguments": [
+        "--add-output-sam-program-record=true",
+        "--add-output-vcf-command-line=true",
+        "--cloud-index-prefetch-buffer=-1",
+        "--cloud-prefetch-buffer=40",
+        "--create-output-bam-index=true",
+        "--create-output-bam-md5=true",
+        "--create-output-variant-index=true",
+        "--create-output-variant-md5=true",
+        "--disable-bam-index-caching=true",
+        "--disable-read-filter=WellformedReadFilter",
+        "--disable-sequence-dictionary-validation=true",
+        "--disable-tool-default-read-filters=true",
+        "--exclude-intervals=chr1:1-500",
+        "--input=/work/fixtures/qname.bam",
+        "--interval-exclusion-padding=0",
+        "--interval-merging-rule=ALL",
+        "--interval-padding=0",
+        "--interval-set-rule=UNION",
+        "--intervals=chr1:1-1000",
+        "--inverted-read-filter=FirstOfPairReadFilter",
+        "--lenient=true",
+        "--max-variants-per-shard=0",
+        "--output=/work/out/tagged2.bam",
+        "--read-filter=GoodCigarReadFilter",
+        "--read-index=<unset>",
+        "--read-tags=RX",
+        "--read-validation-stringency=STRICT",
+        "--reference=/work/fixtures/reference.fasta",
+        "--seconds-between-progress-updates=10.0",
+        "--sequence-dictionary=/work/fixtures/other.dict",
+        "--sites-only-vcf-output=true",
+        "--tmp-dir=/work/tmp",
+        "--unmapped-sam=/work/fixtures/reads.sam",
         "--use-jdk-deflater=true"
       ]
     }

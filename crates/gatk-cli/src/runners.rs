@@ -1307,7 +1307,7 @@ type OpenedReads = (
 );
 
 /// [`read_walker_startup_with`]'s `initializeReads` for the `at`th of `count` inputs.
-fn open_reads(
+fn open_walker_reads(
     parser: &Parser,
     input: &str,
     at: usize,
@@ -1443,8 +1443,8 @@ fn open_reads(
     Ok((source, index, deferred_parse_refusal))
 }
 
-/// More than one `--input`: each opened as [`open_reads`] opens one, then one source over all of
-/// them, the header `SamFileHeaderMerger` makes of theirs and the records
+/// More than one `--input`: each opened as [`open_walker_reads`] opens one, then one source over all
+/// of them, the header `SamFileHeaderMerger` makes of theirs and the records
 /// `MergingSamRecordIterator` merges. The index is there only when every input has one, which is
 /// when `ReadsPathDataSource.indicesAvailable` is true.
 fn merged_reads(
@@ -1458,7 +1458,7 @@ fn merged_reads(
     let mut index = None;
     let mut deferred = None;
     for (at, input) in inputs.iter().enumerate() {
-        let (source, found, refusal) = open_reads(
+        let (source, found, refusal) = open_walker_reads(
             parser,
             input,
             at,
@@ -1559,7 +1559,7 @@ fn read_walker_startup_with(
     let reference = reference_dictionary(parser)?;
 
     let (source, index, deferred_parse_refusal) = if inputs.len() == 1 {
-        open_reads(parser, &inputs[0], 0, 1, intervals_given, master.is_none())?
+        open_walker_reads(parser, &inputs[0], 0, 1, intervals_given, master.is_none())?
     } else {
         merged_reads(parser, &inputs, intervals_given, master.is_none())?
     };
@@ -3380,8 +3380,12 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
     } else {
         bytes.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC)
     };
-    let named_index = read_index(parser, 1, is_binary, compressed)?;
-    let index = if is_binary {
+    // A CRAM is indexed like a BAM: by its `.crai`, which the transcode turns into a `.bai`.
+    let is_cram = bytes.starts_with(b"CRAM");
+    drop(bytes);
+    let indexable = is_binary || is_cram;
+    let named_index = read_index(parser, 1, indexable, compressed)?;
+    let index = if indexable {
         named_index.or_else(|| gatk_engine::reads::find_index(path))
     } else {
         None
@@ -3389,12 +3393,11 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
     // An index that is not one is refused by its MAGIC, and the refusal WAITS: `initializeReads`
     // opens the file, `initializeIntervals` runs next, and a query that does not resolve is
     // refused before anything asks the index what it is.
-    let (mut source, bad_index) = match &index {
-        Some(index) => match ReadsDataSource::open(path, index) {
+    let ((mut source, undecoded), bad_index) = match &index {
+        Some(index) => match reads_input::open_reads_deferred(parser, path, Some(index)) {
             Ok(source) => (source, None),
             Err(_) => (
-                ReadsDataSource::open_unindexed(path)
-                    .map_err(|error| Thrown::user(format!("{error:?}")))?,
+                reads_input::open_reads_deferred(parser, path, None)?,
                 Some(
                     index
                         .file_name()
@@ -3403,11 +3406,7 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
                 ),
             ),
         },
-        None => (
-            ReadsDataSource::open_unindexed(path)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?,
-            None,
-        ),
+        None => (reads_input::open_reads_deferred(parser, path, None)?, None),
     };
 
     let header = source.header().clone();
@@ -3422,14 +3421,13 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
     let (intervals, traverse_unmapped) = interval_arguments(parser, &best)?
         .map(|parameters| (parameters.intervals, parameters.traverse_unmapped))
         .unwrap_or_default();
-    if !flag(parser, "disable-sequence-dictionary-validation") {
-        if let Some(master) = &master {
-            validate_against_master(master, "reads", &header.sequences)?;
-            if let Some(reference) = &reference {
-                validate_against_master(master, "reference", &reference.sequences)?;
-            }
-        }
-    }
+    reads_input::validate_reads_dictionaries(
+        parser,
+        master.as_ref(),
+        reference.as_ref(),
+        &header,
+        is_cram,
+    )?;
     // `traversalIsBounded` is intervals OR unmapped reads, so `-L unmapped` alone needs the index.
     if (!intervals.is_empty() || traverse_unmapped) && index.is_none() {
         return Err(Thrown::user(
@@ -3455,6 +3453,10 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
         command_line: &command_line,
         version: crate::TOOLKIT_VERSION,
     };
+    // A CRAM that does not decode is refused where the traversal reaches the container.
+    if let Some(refusal) = undecoded {
+        return Err(refusal);
+    }
     let (level, deflater) = output_compression(parser);
     let (bam, bai) = gatk_tools::apply_bqsr::apply_bqsr_with(
         &source,
@@ -5020,9 +5022,7 @@ fn each_input_read(
     mut each: impl FnMut(&str, &htsjdk_bam::record::BamRecord),
 ) -> Result<(), Thrown> {
     for path in arguments(parser, "input") {
-        let source =
-            gatk_engine::reads::ReadsDataSource::open_unindexed(std::path::Path::new(&path))
-                .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        let source = open_reads(parser, std::path::Path::new(&path), None)?;
         let header = source.header().clone();
         let filter = read_filter(parser, resolved, &header)?;
         for read in gatk_tools::read_walker::traverse_iter(&source, &[], false, &filter)
@@ -9199,9 +9199,7 @@ pub fn validate_basic_somatic_short_mutations(parser: &Parser) -> Outcome {
     let resolved = resolve_read_filters(parser, "ValidateBasicSomaticShortMutations")?;
     let mut reads: Vec<(String, htsjdk_bam::record::BamRecord)> = Vec::new();
     for path in arguments(parser, "input") {
-        let source =
-            gatk_engine::reads::ReadsDataSource::open_unindexed(std::path::Path::new(&path))
-                .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        let source = open_reads(parser, std::path::Path::new(&path), None)?;
         let header = source.header().clone();
         let filter = read_filter(parser, &resolved, &header)?;
         for read in gatk_tools::read_walker::traverse(&source, &[], &filter)
@@ -18106,9 +18104,8 @@ pub fn transfer_read_tags(parser: &Parser) -> Outcome {
         )
     })?;
     let read_tags = arguments(parser, "read-tags");
-    let unmapped =
-        gatk_engine::reads::ReadsDataSource::open_unindexed(std::path::Path::new(&unmapped_path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+    // `new ReadsPathDataSource(unmappedSamFile.toPath())`: no reference reaches it.
+    let unmapped = reads_input::open_reads_without_reference(std::path::Path::new(&unmapped_path))?;
 
     let command_line = crate::command_line::expanded("TransferReadTags", parser);
     let options = gatk_tools::sam_output::Options {
@@ -20778,11 +20775,11 @@ pub fn variant_annotator(parser: &Parser) -> Outcome {
     let reads = match reads_paths.first() {
         Some(path) => {
             let path = std::path::Path::new(path);
-            let source = match gatk_engine::reads::find_index(path) {
-                Some(index) => gatk_engine::reads::ReadsDataSource::open(path, &index),
-                None => gatk_engine::reads::ReadsDataSource::open_unindexed(path),
-            }
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            let source = open_reads(
+                parser,
+                path,
+                gatk_engine::reads::find_index(path).as_deref(),
+            )?;
             let indexed = gatk_engine::reads::find_index(path).is_some();
             Some((source, indexed))
         }
@@ -31785,7 +31782,10 @@ pub use interpreter_tools_runner::{
 /// `FilterAlignmentArtifacts`, whose realignment is not ported and whose walker is.
 #[path = "runners_filter_alignment_artifacts.rs"]
 mod filter_alignment_artifacts_runner;
+#[path = "runners_reads_input.rs"]
+mod reads_input;
 pub use filter_alignment_artifacts_runner::filter_alignment_artifacts;
+use reads_input::open_reads;
 
 /// `StructuralVariantDiscoverer`: a read walker over the alignments of assembled contigs.
 ///
