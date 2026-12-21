@@ -68,8 +68,21 @@ pub(crate) struct VcfStream {
 impl VcfStream {
     /// The output opened and its header written, with the md5 and index the arguments ask for.
     pub(crate) fn open(parser: &Parser, output: &str, header_text: &str) -> VcfStream {
-        let create_index = super::flag(parser, "create-output-variant-index");
-        let create_md5 = super::flag(parser, "create-output-variant-md5");
+        Self::open_as(parser, output, header_text, false)
+    }
+
+    /// [`Self::open`] for `VariantsSparkSink`'s single file, [`super::spark_runners`]'
+    /// `write_spark_vcf`: the header in blocks of its own, an index only beside a block compressed
+    /// file, and no md5.
+    pub(crate) fn open_spark(parser: &Parser, output: &str, header_text: &str) -> VcfStream {
+        Self::open_as(parser, output, header_text, true)
+    }
+
+    fn open_as(parser: &Parser, output: &str, header_text: &str, spark: bool) -> VcfStream {
+        let block_compressed = output.ends_with(".gz") || output.ends_with(".bgz");
+        let create_index =
+            super::flag(parser, "create-output-variant-index") && (!spark || block_compressed);
+        let create_md5 = super::flag(parser, "create-output-variant-md5") && !spark;
         let (level, _) = super::output_compression(parser);
         let special = std::fs::metadata(output).is_ok_and(|meta| !meta.is_file());
         let partial = if special {
@@ -82,7 +95,11 @@ impl VcfStream {
         } else {
             match index_feature_file::index_kind(output) {
                 index_feature_file::IndexKind::Tabix => {
-                    let path = super::java_absolute_path(output);
+                    let path = if spark {
+                        output.to_string()
+                    } else {
+                        super::java_absolute_path(output)
+                    };
                     match index_feature_file::codec_for(output) {
                         Some(codec) => Index::Tabix(Box::new(TabixStream::new(codec, &path))),
                         None => {
@@ -123,7 +140,7 @@ impl VcfStream {
                     written: 0,
                     md5: create_md5.then(Md5::new),
                 };
-                stream.body = Some(if output.ends_with(".gz") || output.ends_with(".bgz") {
+                stream.body = Some(if block_compressed {
                     Body::Block(Box::new(gatk_engine::bgzf::writer(counted, level)))
                 } else {
                     Body::Plain(counted)
@@ -133,6 +150,11 @@ impl VcfStream {
         }
         for line in header_text.split_inclusive('\n') {
             stream.write_line(line);
+        }
+        if let (true, Some(Body::Block(writer))) = (spark, &mut stream.body) {
+            if let Err(error) = writer.flush() {
+                stream.failed.get_or_insert(error);
+            }
         }
         stream
     }

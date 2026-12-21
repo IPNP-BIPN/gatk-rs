@@ -33,7 +33,6 @@ use gatk_engine::pair_hmm_likelihood_engine::LikelihoodEngineArguments;
 use gatk_engine::smith_waterman::SmithWatermanJavaAligner;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
-use htsjdk_vcf::variant::VariantContext;
 
 use crate::genotyping_engine::{Configuration, GenotypePriors, GenotypingEngine};
 use crate::haplotype_caller_engine::{ActiveRegionEvaluator, ActivityType, IsActiveArguments};
@@ -123,10 +122,6 @@ pub struct HaplotypeCallerArguments {
 pub struct HaplotypeCallerError {
     pub class: String,
     pub message: String,
-    /// The calls of the regions before the failing one. The reference has already handed them to
-    /// its writer, and closes it in a `finally`, so an error the writer raises over them is the
-    /// one the run reports.
-    pub calls_before: Vec<VariantContext>,
     /// Raised as the engine is built, before the VCF writer exists: nothing is written.
     pub at_startup: bool,
     /// Raised as the side outputs close, after the traversal: the run writes its header alone.
@@ -138,7 +133,6 @@ impl HaplotypeCallerError {
         HaplotypeCallerError {
             class: class.to_string(),
             message: message.into(),
-            calls_before: Vec::new(),
             at_startup: false,
             closing: false,
         }
@@ -235,51 +229,10 @@ fn thrown_class(message: &str) -> Option<&str> {
 }
 
 /// The run: `reads` already filtered and in coordinate order, `intervals` the traversal
-/// intervals, and `contig_bases` a contig's whole sequence by name.
-#[allow(clippy::too_many_arguments)]
-pub fn call_variants(
-    reads: &WalkerReads<'_>,
-    header: &SamHeader,
-    intervals: &[SimpleInterval],
-    arguments: &HaplotypeCallerArguments,
-    annotator: &AnnotatorEngine,
-    contig_bases: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
-    random: &mut JavaRandom,
-    assembly_variants: Option<&std::sync::Mutex<crate::assembly_variants_out::AssemblyVariantsOut>>,
-) -> Result<Vec<VariantContext>, HaplotypeCallerError> {
-    let mut calls = Vec::new();
-    let outcome = call_variants_to(
-        reads,
-        header,
-        intervals,
-        arguments,
-        annotator,
-        contig_bases,
-        random,
-        assembly_variants,
-        &mut |region_calls| {
-            calls.extend(
-                region_calls
-                    .into_iter()
-                    .map(RefRecord::into_variant_context),
-            )
-        },
-    );
-    match outcome {
-        Ok(()) => Ok(calls),
-        Err(mut error) => {
-            if !error.closing {
-                error.calls_before = calls;
-            }
-            Err(error)
-        }
-    }
-}
-
-/// [`call_variants`], handing each region's calls to `sink` as they are made, so that a writer
-/// can take them without the run's calls ever being held together (#1452). The error's
-/// `calls_before` is empty: the sink has had them. Hom-ref sites come as [`RefRecord::Site`], for
-/// the GVCF block combiner to fold without building their records.
+/// intervals, and `contig_bases` a contig's whole sequence by name. Each region's calls go to
+/// `sink` as they are made, so that a writer can take them without the run's calls ever being
+/// held together (#1452). Hom-ref sites come as [`RefRecord::Site`], for the GVCF block combiner
+/// to fold without building their records.
 #[allow(clippy::too_many_arguments)]
 pub fn call_variants_to(
     reads: &WalkerReads<'_>,
@@ -287,7 +240,7 @@ pub fn call_variants_to(
     intervals: &[SimpleInterval],
     arguments: &HaplotypeCallerArguments,
     annotator: &AnnotatorEngine,
-    contig_bases: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
+    contig_bases: &mut crate::mutect2::ContigBases<'_>,
     random: &mut JavaRandom,
     assembly_variants: Option<&std::sync::Mutex<crate::assembly_variants_out::AssemblyVariantsOut>>,
     sink: &mut dyn FnMut(Vec<RefRecord>),
@@ -404,7 +357,7 @@ fn call_variants_into(
     intervals: &[SimpleInterval],
     arguments: &HaplotypeCallerArguments,
     annotator: &AnnotatorEngine,
-    contig_bases: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
+    contig_bases: &mut crate::mutect2::ContigBases<'_>,
     random: &mut JavaRandom,
     pd_engine: Option<&gatk_engine::pair_hmm_likelihood_engine::PairHmmLikelihoodEngine>,
     pd_results: Option<&std::sync::Mutex<String>>,

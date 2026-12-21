@@ -470,8 +470,19 @@ fn prepare_reads(
     source: &ReadsDataSource,
     prepare: &PrepareRead<'_>,
 ) -> Result<Vec<BamRecord>, Thrown> {
+    let mut kept = Vec::new();
+    for_each_prepared(source, prepare, |read| kept.push(read))?;
+    Ok(kept)
+}
+
+/// [`prepare_reads`], each read handed to `keep` instead of held.
+fn for_each_prepared(
+    source: &ReadsDataSource,
+    prepare: &PrepareRead<'_>,
+    mut keep: impl FnMut(BamRecord),
+) -> Result<(), Thrown> {
     let reads_error = |error: gatk_engine::reads::ReadsError| Thrown::user(format!("{error:?}"));
-    let (mut kept, mut refused) = (Vec::new(), None);
+    let mut refused = None;
     for read in source.records_all().map_err(reads_error)? {
         let read = read.map_err(reads_error)?;
         if refused.is_some() {
@@ -480,13 +491,10 @@ fn prepare_reads(
         match prepare(read) {
             Err(thrown) => refused = Some(thrown),
             Ok(None) => {}
-            Ok(Some(read)) => kept.push(read),
+            Ok(Some(read)) => keep(read),
         }
     }
-    match refused {
-        Some(thrown) => Err(thrown),
-        None => Ok(kept),
-    }
+    refused.map_or(Ok(()), Err)
 }
 
 /// The reads an `AssemblyRegionWalker` holds, and whether it holds none because each shard is
