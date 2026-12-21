@@ -1436,7 +1436,7 @@ impl ReadsDataSource {
                 .map(|(start, end)| sbi_chunk(&offsets, start, end))
                 .collect());
         }
-        let blocks = block_table(&self.compressed)?;
+        let blocks = block_table(&self.compressed, u64::MAX)?;
         let total = blocks
             .last()
             .map_or(0, |block| block.linear as usize + block.size as usize);
@@ -1481,54 +1481,71 @@ impl ReadsDataSource {
     /// within ten of it is never read: the reads are lost, not refused. No accepted position in
     /// the first ten million is a partition with no reads.
     ///
-    /// Every block is inflated before the guess starts, as when the blocks were collected whole,
-    /// so a damaged block is refused here wherever it lies; only their lengths are kept.
+    /// Only the blocks the guess looks at are inflated: a damaged one after them is refused when
+    /// the traversal comes to it.
     ///
     /// shortcut: one partition, which is what a file under the split size gets; a larger file is
     /// split and each split guesses its own start, which [`Self::disq_partitions`] does.
     pub fn with_disq_split_start(mut self) -> Result<ReadsDataSource, ReadsError> {
-        let mut blocks = Vec::new();
-        let mut address = 0u64;
-        let mut linear = 0u64;
-        let mut reader = self.compressed.blocks_from(0);
-        while address < self.compressed.len() {
-            let Some(block) = reader.next_block().map_err(malformed)? else {
-                break;
-            };
-            blocks.push(BlockEntry {
-                address,
-                linear,
-                size: block.data.len() as u32,
-            });
-            linear += block.data.len() as u64;
-            address += block.block_compressed_size as u64;
-        }
-        let mut stream = InflatedStream::new(&self.compressed, &blocks, linear as usize);
+        self.split_start = match self.guessed_start(GUESSED_FIRST)? {
+            Some(start) => start,
+            // Nothing accepted: past every block, so nothing is read.
+            None => match self.guessed_start(u64::MAX)? {
+                Some(start) => start,
+                None => vfp::make_file_pointer(self.compressed.len(), 0).map_err(malformed)?,
+            },
+        };
+        Ok(self)
+    }
+
+    /// The first position the guesser accepts, over the blocks that hold the first `limit`
+    /// inflated bytes. `None` too where the end of those blocks had a say, short of the file's.
+    fn guessed_start(&self, limit: u64) -> Result<Option<u64>, ReadsError> {
+        let blocks = match block_table(&self.compressed, limit) {
+            Ok(blocks) => blocks,
+            // A file with something else than a block in it is refused in the reader's words.
+            Err(_) => inflated_block_table(&self.compressed)?,
+        };
+        let total = blocks
+            .last()
+            .map_or(0, |block| block.linear + u64::from(block.size));
+        let mut stream = InflatedStream::new(&self.compressed, &blocks, total as usize);
         let lengths: Vec<i32> = self.header.sequences.iter().map(|s| s.length).collect();
-        let mut index = 0usize;
-        'blocks: for block in &blocks {
-            for up in 0..block.size as usize {
-                index += 1;
-                if index > 10_000_000 {
-                    break 'blocks;
-                }
-                if guess_chain(&mut stream, &lengths, block.linear as usize + up)? {
-                    self.split_start =
-                        vfp::make_file_pointer(block.address, up as u32).map_err(malformed)?;
-                    return Ok(self);
+        let positions = blocks
+            .iter()
+            .flat_map(|block| (0..block.size).map(move |up| (block, up)));
+        for (block, up) in positions.take(MAX_READ_SIZE) {
+            match guess_chain(&mut stream, &lengths, block.linear as usize + up as usize)? {
+                Chain::Refused => {}
+                Chain::Ended(_) if total >= limit => return Ok(None),
+                Chain::Ended(false) => {}
+                Chain::Ended(true) | Chain::Accepted => {
+                    return vfp::make_file_pointer(block.address, up)
+                        .map(Some)
+                        .map_err(malformed);
                 }
             }
         }
-        // Nothing accepted: past every block, so nothing is read.
-        self.split_start = vfp::make_file_pointer(self.compressed.len(), 0).map_err(malformed)?;
-        Ok(self)
+        Ok(None)
     }
 }
+
+/// How much of the inflated file the first guess looks at: a header, and some.
+const GUESSED_FIRST: u64 = 16 << 20;
 
 /// What the guesser reads: the decompressed stream, addressed from its first byte.
 trait GuessedStream {
     fn total(&self) -> usize;
     fn bytes(&mut self, at: usize, length: usize) -> Result<&[u8], ReadsError>;
+}
+
+/// `BamRecordGuesser.checkRecordStart`'s answers.
+enum Chain {
+    /// Ten records chain.
+    Accepted,
+    /// The stream ends first, which accepts the position after at least one record.
+    Ended(bool),
+    Refused,
 }
 
 /// `BamRecordGuesser.checkRecordStart`: ten records chaining from `at`, or the end of the
@@ -1537,15 +1554,15 @@ fn guess_chain(
     flat: &mut impl GuessedStream,
     lengths: &[i32],
     mut at: usize,
-) -> Result<bool, ReadsError> {
+) -> Result<Chain, ReadsError> {
     for successful in 0..10 {
         match guess_record(flat, lengths, at)? {
             Guess::Start(next) => at = next,
-            Guess::NoStart => return Ok(false),
-            Guess::Eof => return Ok(successful > 0),
+            Guess::NoStart => return Ok(Chain::Refused),
+            Guess::Eof => return Ok(Chain::Ended(successful > 0)),
         }
     }
-    Ok(true)
+    Ok(Chain::Accepted)
 }
 
 enum Guess {
@@ -1740,8 +1757,29 @@ impl<'a> ByteWindow<'a> {
     }
 }
 
-/// The file's blocks, read from their headers and trailers with nothing inflated.
-fn block_table(data: &CompressedFile) -> Result<Vec<BlockEntry>, ReadsError> {
+/// [`block_table`] of the whole file from its blocks inflated, whose refusals are the reader's.
+fn inflated_block_table(data: &CompressedFile) -> Result<Vec<BlockEntry>, ReadsError> {
+    let mut blocks = Vec::new();
+    let (mut address, mut linear) = (0u64, 0u64);
+    let mut reader = data.blocks_from(0);
+    while address < data.len() {
+        let Some(block) = reader.next_block().map_err(malformed)? else {
+            break;
+        };
+        blocks.push(BlockEntry {
+            address,
+            linear,
+            size: block.data.len() as u32,
+        });
+        linear += block.data.len() as u64;
+        address += block.block_compressed_size as u64;
+    }
+    Ok(blocks)
+}
+
+/// The file's blocks up to the one that ends the first `limit` inflated bytes, read from their
+/// headers and trailers with nothing inflated.
+fn block_table(data: &CompressedFile, limit: u64) -> Result<Vec<BlockEntry>, ReadsError> {
     let mut window = ByteWindow::new(data);
     let mut blocks = Vec::new();
     let mut address = 0usize;
@@ -1749,7 +1787,7 @@ fn block_table(data: &CompressedFile) -> Result<Vec<BlockEntry>, ReadsError> {
     let malformed = |address: usize| {
         ReadsError::Malformed(format!("no BGZF block where one was due at {address}"))
     };
-    while (address as u64) < data.len() {
+    while (address as u64) < data.len() && linear < limit {
         let head = window
             .get(address as u64, 12)?
             .ok_or(malformed(address))?
@@ -1776,7 +1814,7 @@ fn block_table(data: &CompressedFile) -> Result<Vec<BlockEntry>, ReadsError> {
         }
         let compressed = size.ok_or(malformed(address))? + 1;
         let trailer = window
-            .get((address + compressed - 4) as u64, 4)?
+            .get((address + compressed).saturating_sub(4) as u64, 4)?
             .ok_or(malformed(address))?;
         let inflated = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
         blocks.push(BlockEntry {
@@ -2003,7 +2041,10 @@ fn first_read_in_split(
             if index > MAX_READ_SIZE {
                 return Ok(None);
             }
-            if guess_chain(stream, lengths, linear + up)? {
+            if matches!(
+                guess_chain(stream, lengths, linear + up)?,
+                Chain::Accepted | Chain::Ended(true)
+            ) {
                 let pointer = |address: i64, offset: u32| {
                     vfp::make_file_pointer(address as u64, offset)
                         .map_err(|e| ReadsError::Malformed(format!("{e:?}")))
