@@ -70,6 +70,8 @@ fn role(tool: &str, name: Option<&str>, url: &str) -> Role {
         Some("data-sources-path") => Role::Remote,
         // CreateSequenceDictionary's `--URI` is text written into `UR:`, never opened.
         Some("URI" | "UR") => Role::Remote,
+        // The endpoint HtsgetReader asks for a ticket, not a file.
+        Some("url") if tool == "HtsgetReader" => Role::Remote,
         Some(name) if is_output(name) => Role::Output,
         _ => Role::Unknown,
     }
@@ -176,6 +178,10 @@ mod tests {
             Role::Unknown
         );
         assert_eq!(role("PrintReads", Some("O"), "gs://b/y.bam"), Role::Output);
+        assert_eq!(
+            role("HtsgetReader", Some("url"), "https://host/"),
+            Role::Remote
+        );
         assert_eq!(
             role("HaplotypeCaller", Some("bam-output"), "gs://b/y.bam"),
             Role::Output
