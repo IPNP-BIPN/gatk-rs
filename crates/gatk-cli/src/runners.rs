@@ -30022,10 +30022,13 @@ fn load_stratification_engine(
 /// * **the consequences are added to the record's own attributes**, each a sorted list of names,
 ///   and `PREDICTED_INTERGENIC` is written whenever a GTF was given, as a flag that a `false` drops.
 pub fn sv_annotate(parser: &Parser) -> Outcome {
-    use gatk_tools::sv_annotate as annotate;
-    use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType};
-    use htsjdk_vcf::variant::Value;
-
+    let streamed = variants_streamed(parser, "SVAnnotate", |file| {
+        let (header, annotator) = sv_annotator(parser, &file.header).ok()?;
+        Some((header, move |record| annotator(record).ok().map(Some)))
+    });
+    if streamed.is_some() {
+        return Ok(None);
+    }
     let VariantWalkerStart {
         input,
         text,
@@ -30035,13 +30038,59 @@ pub fn sv_annotate(parser: &Parser) -> Outcome {
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
+    let file = htsjdk_vcf::reader::read_vcf(&text)
+        .map_err(|failure| Thrown::user(format!("{:?}", failure.error)))?;
+    let (mut header, annotator) = sv_annotator(parser, &file.header)?;
+
+    let mut written: Vec<htsjdk_vcf::variant::VariantContext> = Vec::new();
+    let mut failure = None;
+    for record in variants_in_traversal(&file.records, intervals.as_deref(), &input)? {
+        match annotator(record.clone()) {
+            Ok(annotated) => written.push(annotated),
+            Err(error) => {
+                failure = Some(error);
+                break;
+            }
+        }
+    }
+    apply_sites_only(parser, &mut header, &mut written);
+    let out = write_vcf_honouring_lenient(parser, &header, &written)?;
+    write_variant_output(parser, &output, &out)?;
+    match failure {
+        Some(error) => Err(error),
+        // `onTraversalSuccess` returns null, so `handleResult` prints nothing.
+        None => Ok(None),
+    }
+}
+
+/// `SVAnnotate.onTraversalStart` over the input's header: the output's, and `apply`, which gives a
+/// record back with its consequences.
+#[allow(clippy::type_complexity)]
+fn sv_annotator(
+    parser: &Parser,
+    header_in: &htsjdk_vcf::VcfHeader,
+) -> Result<
+    (
+        htsjdk_vcf::VcfHeader,
+        impl Fn(
+            htsjdk_vcf::variant::VariantContext,
+        ) -> Result<htsjdk_vcf::variant::VariantContext, Thrown>,
+    ),
+    Thrown,
+> {
+    use gatk_tools::sv_annotate as annotate;
+    use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType};
+    use htsjdk_vcf::variant::Value;
+
     let promoter_window = scalar(parser, "promoter-window-length")
         .and_then(|value| value.parse().ok())
         .unwrap_or(1000);
     let max_breakend_len = scalar(parser, "max-breakend-as-cnv-length")
         .and_then(|value| value.parse().ok())
         .unwrap_or(-1);
-    let illegal = |message: String| Thrown::non_user("java.lang.IllegalArgumentException", message);
+    fn illegal(message: String) -> Thrown {
+        Thrown::non_user("java.lang.IllegalArgumentException", message)
+    }
     let refused = |error: annotate::AnnotateError| match error {
         annotate::AnnotateError::CpxWithoutIntervals
         | annotate::AnnotateError::CpxWithoutType
@@ -30052,9 +30101,7 @@ pub fn sv_annotate(parser: &Parser) -> Outcome {
         annotate::AnnotateError::InvalidInterval { .. } => illegal(error.message()),
     };
 
-    let file = htsjdk_vcf::reader::read_vcf(&text)
-        .map_err(|failure| Thrown::user(format!("{:?}", failure.error)))?;
-    let contigs: Vec<String> = sequence_dictionary_of(&file.header)
+    let contigs: Vec<String> = sequence_dictionary_of(header_in)
         .into_iter()
         .map(|(name, _)| name)
         .collect();
@@ -30071,20 +30118,22 @@ pub fn sv_annotate(parser: &Parser) -> Outcome {
         })
     };
     let gtf = argument(parser, "protein-coding-gtf");
-    let transcripts = match &gtf {
-        Some(path) => annotate::transcripts_from_gtf(&read(path)?, &contigs),
-        None => Vec::new(),
+    let gtf = match &gtf {
+        Some(path) => {
+            let transcripts = annotate::transcripts_from_gtf(&read(path)?, &contigs);
+            Some(annotate::GtfIntervalTrees::new(transcripts, promoter_window).map_err(refused)?)
+        }
+        None => None,
     };
-    for transcript in &transcripts {
-        annotate::promoter_interval(transcript, promoter_window).map_err(refused)?;
-    }
     let bed = argument(parser, "non-coding-bed");
     let non_coding = match &bed {
-        Some(path) => annotate::non_coding_from_bed(&read(path)?, &contigs).map_err(refused)?,
-        None => Vec::new(),
+        Some(path) => Some(annotate::non_coding_tree(
+            annotate::non_coding_from_bed(&read(path)?, &contigs).map_err(refused)?,
+        )),
+        None => None,
     };
 
-    let mut header = file.header.clone();
+    let mut header = header_in.clone();
     let list = |id: &str, text: &str| HeaderLine::Compound {
         key: "INFO".to_string(),
         id: id.to_string(),
@@ -30130,145 +30179,120 @@ pub fn sv_annotate(parser: &Parser) -> Outcome {
         .lines
         .extend(default_tool_vcf_header_lines(parser, "SVAnnotate"));
 
-    let finish = |written: &[htsjdk_vcf::variant::VariantContext]| -> Result<(), Thrown> {
-        let mut header = header.clone();
-        let mut records = written.to_vec();
-        apply_sites_only(parser, &mut header, &mut records);
-        let out = write_vcf_honouring_lenient(parser, &header, &records)?;
-        write_variant_output(parser, &output, &out)
-    };
-    let attribute = |record: &htsjdk_vcf::variant::VariantContext, key: &str| {
-        record
-            .attributes
-            .iter()
-            .find(|(name, _)| name == key)
-            .map(|(_, value)| value.clone())
-    };
-    let text_of = |value: &Value| match value {
-        Value::Str(text) => text.clone(),
-        other => other.format().unwrap_or_default(),
-    };
-
-    let kept = variants_in_traversal(&file.records, intervals.as_deref(), &input)?;
-    let mut written: Vec<htsjdk_vcf::variant::VariantContext> = Vec::new();
-    for record in kept {
-        let outcome = (|| -> Result<htsjdk_vcf::variant::VariantContext, Thrown> {
-            // `getSVType`.
-            let alternates = record.alternate_alleles();
-            if alternates.len() > 1 {
-                let names: Vec<String> = alternates.iter().map(|a| a.display_string()).collect();
-                return Err(illegal(format!(
-                    "Expected single ALT allele, found multiple: [{}]",
-                    names.join(", ")
-                )));
-            }
-            let alt = alternates[0].display_string();
-            let is_breakpoint = alt.len() > 1 && (alt.contains('[') || alt.contains(']'));
-            let sv_type = if is_breakpoint {
-                if attribute(record, "CPX_INTERVALS").is_some() {
-                    annotate::SvType::Cpx
-                } else {
-                    annotate::SvType::Bnd
-                }
-            } else if alternates[0].is_symbolic() {
-                let symbol = alt.replace(['<', '>'], "");
-                let first = symbol.split(':').next().unwrap_or_default().to_string();
-                annotate::sv_type_named(&first).ok_or_else(|| {
-                    illegal(format!(
-                        "No enum constant org.broadinstitute.hellbender.tools.spark.sv.utils.GATKSVVCFConstants.StructuralVariantAnnotationType.{first}"
-                    ))
-                })?
-            } else {
-                return Err(illegal(format!(
-                    "Unexpected ALT allele: {alt}. Expected breakpoint or symbolic ALT allele representing a structural variant record."
-                )));
-            };
-            // `getComplexSubtype`.
-            let complex_type = match attribute(record, "CPX_TYPE") {
-                None => None,
-                Some(value) => {
-                    let name = text_of(&value);
-                    if !gatk_tools::sv_call_record::COMPLEX_SUBTYPES.contains(&name.as_str()) {
-                        let error =
-                            gatk_tools::sv_call_record::SvRecordError::InvalidComplexSubtype {
-                                subtype: name,
-                            };
-                        return Err(illegal(error.message()));
-                    }
-                    annotate::complex_subtype(&name)
-                }
-            };
-            let int = |key: &str, default: i32| -> Result<i32, Thrown> {
-                match attribute(record, key) {
-                    None | Some(Value::Missing) => Ok(default),
-                    Some(value) => {
-                        let text = text_of(&value);
-                        text.parse().map_err(|_| {
-                            Thrown::non_user(
-                                "java.lang.NumberFormatException",
-                                format!("For input string: \"{text}\""),
-                            )
-                        })
-                    }
-                }
-            };
-            let variant = annotate::Variant {
-                id: record.id.clone(),
-                contig: record.contig.clone(),
-                position: record.start as i32,
-                end: record.stop as i32,
-                sv_type,
-                sv_length: int("SVLEN", 0)?,
-                contig2: attribute(record, "CHR2").map(|value| text_of(&value)),
-                end2: match attribute(record, "END2") {
-                    None => None,
-                    Some(_) => Some(int("END2", record.start as i32)?),
-                },
-                strands: attribute(record, "STRANDS").map(|value| text_of(&value)),
-                complex_type,
-                complex_intervals: match attribute(record, "CPX_INTERVALS") {
-                    None => Vec::new(),
-                    Some(Value::List(items)) => items.iter().map(text_of).collect(),
-                    Some(value) => vec![text_of(&value)],
-                },
-            };
-            let annotation = annotate::annotate_structural_variant(
-                &variant,
-                &transcripts,
-                &non_coding,
-                gtf.is_some(),
-                bed.is_some(),
-                promoter_window,
-                max_breakend_len,
-            )
-            .map_err(refused)?;
-            let mut out = record.clone();
-            for (consequence, names) in annotation.consequences {
-                out.attributes.retain(|(key, _)| *key != consequence);
-                out.attributes.push((
-                    consequence,
-                    Value::List(names.into_iter().map(Value::Str).collect()),
-                ));
-            }
-            if let Some(intergenic) = annotation.intergenic {
-                out.attributes
-                    .retain(|(key, _)| key != annotate::INTERGENIC);
-                out.attributes
-                    .push((annotate::INTERGENIC.to_string(), Value::Bool(intergenic)));
-            }
-            Ok(out)
-        })();
-        match outcome {
-            Ok(annotated) => written.push(annotated),
-            Err(error) => {
-                finish(&written)?;
-                return Err(error);
-            }
+    let annotator = move |record: htsjdk_vcf::variant::VariantContext| {
+        let attribute = |record: &htsjdk_vcf::variant::VariantContext, key: &str| {
+            record
+                .attributes
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.clone())
+        };
+        let text_of = |value: &Value| match value {
+            Value::Str(text) => text.clone(),
+            other => other.format().unwrap_or_default(),
+        };
+        // `getSVType`.
+        let alternates = record.alternate_alleles();
+        if alternates.len() > 1 {
+            let names: Vec<String> = alternates.iter().map(|a| a.display_string()).collect();
+            return Err(illegal(format!(
+                "Expected single ALT allele, found multiple: [{}]",
+                names.join(", ")
+            )));
         }
-    }
-    finish(&written)?;
-    // `onTraversalSuccess` returns null, so `handleResult` prints nothing.
-    Ok(None)
+        let alt = alternates[0].display_string();
+        let is_breakpoint = alt.len() > 1 && (alt.contains('[') || alt.contains(']'));
+        let sv_type = if is_breakpoint {
+            if attribute(&record, "CPX_INTERVALS").is_some() {
+                annotate::SvType::Cpx
+            } else {
+                annotate::SvType::Bnd
+            }
+        } else if alternates[0].is_symbolic() {
+            let symbol = alt.replace(['<', '>'], "");
+            let first = symbol.split(':').next().unwrap_or_default().to_string();
+            annotate::sv_type_named(&first).ok_or_else(|| {
+                illegal(format!(
+                    "No enum constant org.broadinstitute.hellbender.tools.spark.sv.utils.GATKSVVCFConstants.StructuralVariantAnnotationType.{first}"
+                ))
+            })?
+        } else {
+            return Err(illegal(format!(
+                "Unexpected ALT allele: {alt}. Expected breakpoint or symbolic ALT allele representing a structural variant record."
+            )));
+        };
+        // `getComplexSubtype`.
+        let complex_type = match attribute(&record, "CPX_TYPE") {
+            None => None,
+            Some(value) => {
+                let name = text_of(&value);
+                if !gatk_tools::sv_call_record::COMPLEX_SUBTYPES.contains(&name.as_str()) {
+                    let error = gatk_tools::sv_call_record::SvRecordError::InvalidComplexSubtype {
+                        subtype: name,
+                    };
+                    return Err(illegal(error.message()));
+                }
+                annotate::complex_subtype(&name)
+            }
+        };
+        let int = |key: &str, default: i32| -> Result<i32, Thrown> {
+            match attribute(&record, key) {
+                None | Some(Value::Missing) => Ok(default),
+                Some(value) => {
+                    let text = text_of(&value);
+                    text.parse().map_err(|_| {
+                        Thrown::non_user(
+                            "java.lang.NumberFormatException",
+                            format!("For input string: \"{text}\""),
+                        )
+                    })
+                }
+            }
+        };
+        let variant = annotate::Variant {
+            id: record.id.clone(),
+            contig: record.contig.clone(),
+            position: record.start as i32,
+            end: record.stop as i32,
+            sv_type,
+            sv_length: int("SVLEN", 0)?,
+            contig2: attribute(&record, "CHR2").map(|value| text_of(&value)),
+            end2: match attribute(&record, "END2") {
+                None => None,
+                Some(_) => Some(int("END2", record.start as i32)?),
+            },
+            strands: attribute(&record, "STRANDS").map(|value| text_of(&value)),
+            complex_type,
+            complex_intervals: match attribute(&record, "CPX_INTERVALS") {
+                None => Vec::new(),
+                Some(Value::List(items)) => items.iter().map(text_of).collect(),
+                Some(value) => vec![text_of(&value)],
+            },
+        };
+        let annotation = annotate::annotate_structural_variant(
+            &variant,
+            gtf.as_ref(),
+            non_coding.as_ref(),
+            max_breakend_len,
+        )
+        .map_err(refused)?;
+        let mut out = record;
+        for (consequence, names) in annotation.consequences {
+            out.attributes.retain(|(key, _)| *key != consequence);
+            out.attributes.push((
+                consequence,
+                Value::List(names.into_iter().map(Value::Str).collect()),
+            ));
+        }
+        if let Some(intergenic) = annotation.intergenic {
+            out.attributes
+                .retain(|(key, _)| key != annotate::INTERGENIC);
+            out.attributes
+                .push((annotate::INTERGENIC.to_string(), Value::Bool(intergenic)));
+        }
+        Ok(out)
+    };
+    Ok((header, annotator))
 }
 
 /// `ReferenceBlockConcordance`: two GVCFs' reference blocks as three histograms.
