@@ -14894,6 +14894,7 @@ pub fn unmark_duplicates(parser: &Parser) -> Outcome {
         &filter,
         level,
         deflater,
+        flag(parser, "create-output-bam-md5"),
     );
     match written {
         Ok(written) => write_bam_companions(parser, &output, written),
@@ -15028,6 +15029,7 @@ pub fn add_original_alignment_tags(parser: &Parser) -> Outcome {
         &filter,
         level,
         deflater,
+        flag(parser, "create-output-bam-md5"),
     );
     match written {
         Ok(written) => write_bam_companions(parser, &output, written),
