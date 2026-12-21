@@ -1092,7 +1092,7 @@ fn prepare_region(
 ) -> Result<Prepared, Mutect2Error> {
     let arguments = context.arguments;
     // `cleanOverlappingReadPairs(..., false, pcrSnvQual / 2, pcrIndelQual / 2)`.
-    let mut reads = region.reads().to_vec();
+    let mut reads = region.take_reads();
     clean_overlapping_read_pairs_with_indels(
         &mut reads,
         context.samples,
@@ -1102,7 +1102,6 @@ fn prepare_region(
         Some((arguments.pcr_indel_qual / 2) as u8),
     )
     .map_err(|e| calling(format!("{e:?}")))?;
-    region.clear_reads();
     region
         .add_all(reads, context.header)
         .map_err(|e| calling(format!("{e:?}")))?;
@@ -1181,10 +1180,17 @@ fn prepare_region(
     if trimmed.variant_span.is_none() {
         return reference_model_for_no_variation(region, context).map(Prepared::Done);
     }
-    let variant_region = context
-        .trimmer
-        .variant_region(&trimmed, &region, context.header)
-        .map_err(|e| calling(format!("{e:?}")))?;
+    // Past here only the reference model reads the region's reads.
+    let variant_region = if arguments.emit_reference_confidence {
+        context
+            .trimmer
+            .variant_region(&trimmed, &region, context.header)
+    } else {
+        context
+            .trimmer
+            .variant_region_moving_reads(&trimmed, &mut region, context.header)
+    }
+    .map_err(|e| calling(format!("{e:?}")))?;
     let mut assembly = untrimmed
         .trim_to(variant_region)
         .map_err(|e| calling(format!("{e:?}")))?;
@@ -1571,9 +1577,6 @@ fn call_mutations(
                 )
             })
             .collect();
-        let mut log_likelihoods = fragments
-            .marginalize(&new_to_old)
-            .map_err(|e| illegal(format!("{e:?}")))?;
         let overlap = SimpleInterval::new(&merged.contig, merged.start, merged.end)
             .and_then(|span| {
                 span.expand_within_contig(arguments.informative_read_overlap_margin, contig_length)
@@ -1585,9 +1588,13 @@ fn call_mutations(
             .iter()
             .position(|s| s.name == overlap.contig)
             .map(|i| i as i32);
-        log_likelihoods.retain_evidence(|f: &Fragment| {
-            Some(f.contig_index) == contig_index && f.start <= overlap.end && overlap.start <= f.end
-        });
+        let mut log_likelihoods = fragments
+            .marginalize_retaining(&new_to_old, |f: &Fragment| {
+                Some(f.contig_index) == contig_index
+                    && f.start <= overlap.end
+                    && overlap.start <= f.end
+            })
+            .map_err(|e| illegal(format!("{e:?}")))?;
         if arguments.emit_reference_confidence {
             log_likelihoods.add_non_reference_allele();
         }
@@ -1747,11 +1754,10 @@ fn call_mutations(
             .marginalize(&trim_map)
             .map_err(|e| illegal(format!("{e:?}")))?;
         let mut read_alleles = log_read_likelihoods
-            .marginalize(&new_to_old)
+            .marginalize_retaining(&new_to_old, |r: &BamRecord| {
+                overlap.overlaps(&overlap.contig, read_utils::start(r), read_utils::end(r))
+            })
             .map_err(|e| illegal(format!("{e:?}")))?;
-        read_alleles.retain_evidence(|r: &BamRecord| {
-            overlap.overlaps(&overlap.contig, read_utils::start(r), read_utils::end(r))
-        });
         if arguments.emit_reference_confidence {
             read_alleles.add_non_reference_allele();
         }

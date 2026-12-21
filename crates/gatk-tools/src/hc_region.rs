@@ -501,10 +501,21 @@ pub fn prepare_region(
                     }
                     return Err(RegionAssemblyError::NoVariationPresent);
                 }
-                context
-                    .trimmer
-                    .variant_region(&trimmed, &region, context.header)
-                    .map_err(|e| calling(format!("{e:?}")))?
+                // Past here only the reference model and the ramps read the region's reads.
+                let done_with_reads =
+                    !context.genotyping.emit_reference_confidence && context.off_ramp.is_none();
+                if done_with_reads {
+                    context.trimmer.variant_region_moving_reads(
+                        &trimmed,
+                        &mut region,
+                        context.header,
+                    )
+                } else {
+                    context
+                        .trimmer
+                        .variant_region(&trimmed, &region, context.header)
+                }
+                .map_err(|e| calling(format!("{e:?}")))?
             }
         };
         let assembly = untrimmed

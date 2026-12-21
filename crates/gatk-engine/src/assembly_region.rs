@@ -44,6 +44,8 @@ use crate::clipping::{self, ClipError};
 use crate::interval::{trim_interval_to_contig, SimpleInterval};
 use crate::read;
 use crate::read_utils;
+use std::borrow::Cow;
+
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 
@@ -430,6 +432,28 @@ impl AssemblyRegion {
         padded_span: &SimpleInterval,
         header: &SamHeader,
     ) -> Result<AssemblyRegion, RegionError> {
+        let reads = self.reads.iter().map(Cow::Borrowed);
+        self.trim_reads(reads, span, padded_span, header)
+    }
+
+    /// [`Self::trim`] of a region whose reads nothing asks for again: they move to the trimmed one.
+    pub fn trim_moving_reads(
+        &mut self,
+        span: &SimpleInterval,
+        padded_span: &SimpleInterval,
+        header: &SamHeader,
+    ) -> Result<AssemblyRegion, RegionError> {
+        let reads = std::mem::take(&mut self.reads);
+        self.trim_reads(reads.into_iter().map(Cow::Owned), span, padded_span, header)
+    }
+
+    fn trim_reads<'r>(
+        &self,
+        reads: impl Iterator<Item = Cow<'r, BamRecord>>,
+        span: &SimpleInterval,
+        padded_span: &SimpleInterval,
+        header: &SamHeader,
+    ) -> Result<AssemblyRegion, RegionError> {
         if !padded_span.contains(span) {
             return Err(RegionError::RequestedPaddedDoesNotContain);
         }
@@ -451,13 +475,21 @@ impl AssemblyRegion {
         result.headerless_reads = self.headerless_reads;
 
         let mut trimmed: Vec<BamRecord> = Vec::new();
-        for record in &self.reads {
-            let clipped = clipping::hard_clip_to_region(
-                record,
-                self.clip_header(header),
-                new_padded.start,
-                new_padded.end,
-            )
+        let clip_header = self.clip_header(header);
+        for record in reads {
+            // What the clip empties, dropped below, without the empty copy it answers.
+            if read_utils::start(&record) > new_padded.end
+                || read_utils::end(&record) < new_padded.start
+            {
+                continue;
+            }
+            let (start, end) = (new_padded.start, new_padded.end);
+            let clipped = match record {
+                Cow::Borrowed(read) => clipping::hard_clip_to_region(read, clip_header, start, end),
+                Cow::Owned(read) => {
+                    clipping::hard_clip_to_region_owned(read, clip_header, start, end)
+                }
+            }
             .map_err(RegionError::Clip)?;
             // `GATKRead.isEmpty()` is "no bases", which is what hard-clipping a read out of the
             // region leaves behind, and the overlap test is redone because clipping moves the

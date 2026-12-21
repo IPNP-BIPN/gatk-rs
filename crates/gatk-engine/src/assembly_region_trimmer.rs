@@ -240,6 +240,21 @@ impl AssemblyRegionTrimmer {
             .map_err(TrimmerError::Region)
     }
 
+    /// [`Self::variant_region`] of a region whose reads nothing asks for again.
+    pub fn variant_region_moving_reads(
+        &self,
+        result: &TrimResult,
+        region: &mut AssemblyRegion,
+        header: &SamHeader,
+    ) -> Result<AssemblyRegion, TrimmerError> {
+        let (Some(variant), Some(padded)) = (&result.variant_span, &result.padded_span) else {
+            return Err(TrimmerError::NoVariation);
+        };
+        region
+            .trim_moving_reads(variant, padded, header)
+            .map_err(TrimmerError::Region)
+    }
+
     /// `Result.nonVariantLeftFlankRegion()`: the whole region without variation, the part before
     /// the variant span padded by `assemblyRegionPadding`, or nothing.
     pub fn non_variant_left_flank_region(

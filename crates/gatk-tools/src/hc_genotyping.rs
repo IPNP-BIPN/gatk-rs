@@ -368,9 +368,6 @@ pub fn assign_genotype_likelihoods_full(
                 )
             })
             .collect();
-        let mut marginal = read_likelihoods
-            .marginalize(&new_to_old)
-            .map_err(|e| refused(format!("{e:?}")))?;
         let overlap = SimpleInterval::new(&merged.contig, merged.start, merged.end)
             .and_then(|span| {
                 span.expand_within_contig(arguments.informative_read_overlap_margin, contig_length)
@@ -390,7 +387,9 @@ pub fn assign_genotype_likelihoods_full(
                 )
             }
         };
-        marginal.retain_evidence(qualifies);
+        let mut marginal = read_likelihoods
+            .marginalize_retaining(&new_to_old, qualifies)
+            .map_err(|e| refused(format!("{e:?}")))?;
         for reads in shared_filtered.iter_mut() {
             reads.retain(qualifies);
         }
@@ -510,15 +509,14 @@ pub fn assign_genotype_likelihoods_full(
             let annotation_base = match &arguments.contamination {
                 Some(contamination) if !contamination.use_filtered_reads_for_annotations => {
                     let mut fresh = read_likelihoods
-                        .marginalize(&new_to_old)
+                        .marginalize_retaining(&new_to_old, |read| {
+                            overlap.overlaps(
+                                &overlap.contig,
+                                read_utils::start(read),
+                                read_utils::end(read),
+                            )
+                        })
                         .map_err(|e| refused(format!("{e:?}")))?;
-                    fresh.retain_evidence(|read| {
-                        overlap.overlaps(
-                            &overlap.contig,
-                            read_utils::start(read),
-                            read_utils::end(read),
-                        )
-                    });
                     if arguments.emit_reference_confidence {
                         fresh.add_non_reference_allele();
                     }

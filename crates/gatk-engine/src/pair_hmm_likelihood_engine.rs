@@ -724,31 +724,30 @@ fn find_number_of_repetitions(
 /// `ReadLikelihoodCalculationEngine.findTandemRepeatUnits(readBases, offset)`: the repeat unit
 /// around `offset` and its length in units, capped at `MAX_REPEAT_LENGTH`.
 pub fn find_tandem_repeat_units(bases: &[u8], offset: usize) -> (&[u8], i32) {
-    let mut max_bw = 0;
-    let mut best_bw_unit = &bases[offset..=offset];
-    for str_len in 1..=MAX_STR_UNIT_LENGTH {
-        if offset + 1 < str_len {
-            break;
-        }
-        let unit = &bases[offset + 1 - str_len..offset + 1];
-        max_bw = find_number_of_repetitions(unit, &bases[..offset + 1], false);
-        if max_bw > 1 {
+    // A unit found twice has its first (or last) base again one unit away, which settles most
+    // lengths without comparing units.
+    let (before, after) = bases.split_at(offset + 1);
+    let mut max_bw = 1;
+    let mut best_bw_unit = &before[offset..];
+    for str_len in 1..=MAX_STR_UNIT_LENGTH.min(before.len() / 2) {
+        let unit = &before[before.len() - str_len..];
+        if before[offset] == before[offset - str_len]
+            && *unit == before[before.len() - 2 * str_len..before.len() - str_len]
+        {
+            max_bw = find_number_of_repetitions(unit, before, false);
             best_bw_unit = unit;
             break;
         }
     }
     let mut best_unit = best_bw_unit;
     let mut max_rl = max_bw;
-    if offset < bases.len() - 1 {
-        let mut best_fw_unit = &bases[offset + 1..offset + 2];
-        let mut max_fw = 0;
-        for str_len in 1..=MAX_STR_UNIT_LENGTH {
-            if offset + str_len + 1 > bases.len() {
-                break;
-            }
-            let unit = &bases[offset + 1..offset + str_len + 1];
-            max_fw = find_number_of_repetitions(unit, &bases[offset + 1..], true);
-            if max_fw > 1 {
+    if !after.is_empty() {
+        let mut best_fw_unit = &after[..1];
+        let mut max_fw = 1;
+        for str_len in 1..=MAX_STR_UNIT_LENGTH.min(after.len() / 2) {
+            let unit = &after[..str_len];
+            if after[0] == after[str_len] && *unit == after[str_len..2 * str_len] {
+                max_fw = find_number_of_repetitions(unit, after, true);
                 best_fw_unit = unit;
                 break;
             }
@@ -758,7 +757,7 @@ pub fn find_tandem_repeat_units(bases: &[u8], offset: usize) -> (&[u8], i32) {
         } else {
             // The backward unit may still be part of the forward one: `TTCTT(C) CCC` at (C) is
             // `(TTC)2` backwards and `(C)3` forwards, and is `(C)4`.
-            let backwards = find_number_of_repetitions(best_fw_unit, &bases[..offset + 1], false);
+            let backwards = find_number_of_repetitions(best_fw_unit, before, false);
             max_rl = max_fw + backwards;
         }
         best_unit = best_fw_unit;

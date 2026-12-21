@@ -317,9 +317,9 @@ impl<E: Clone + PartialEq, A: AlleleType> AlleleLikelihoods<E, A> {
         }
     }
 
-    /// `changeEvidence`, for one piece of evidence: the likelihoods stay, the evidence is replaced.
-    pub fn replace_evidence(&mut self, sample_index: usize, evidence_index: usize, replacement: E) {
-        self.evidence_by_sample[sample_index][evidence_index] = replacement;
+    /// One piece of evidence to change in place, as `changeEvidence` does: its likelihoods stay.
+    pub fn evidence_mut(&mut self, sample_index: usize, evidence_index: usize) -> &mut E {
+        &mut self.evidence_by_sample[sample_index][evidence_index]
     }
 
     /// `addEvidence(evidenceBySample, initialLikelihood)` for one sample: each new piece of
@@ -840,27 +840,69 @@ impl<E: Clone + PartialEq, A: AlleleType> AlleleLikelihoods<E, A> {
         &self,
         new_to_old: &[(B, Vec<A>)],
     ) -> Result<AlleleLikelihoods<E, B>, LikelihoodsError> {
+        self.marginalize_as(new_to_old, |evidence| Some(evidence.clone()))
+    }
+
+    /// [`Self::marginalize`], then [`Self::retain_evidence`]: the evidence dropped is never copied.
+    pub fn marginalize_retaining<B: AlleleType>(
+        &self,
+        new_to_old: &[(B, Vec<A>)],
+        keep: impl Fn(&E) -> bool,
+    ) -> Result<AlleleLikelihoods<E, B>, LikelihoodsError> {
+        self.marginalize_as(new_to_old, |evidence| {
+            keep(evidence).then(|| evidence.clone())
+        })
+    }
+
+    /// [`Self::marginalize`] for a caller that reads the likelihoods alone.
+    pub fn marginalize_without_evidence<B: AlleleType>(
+        &self,
+        new_to_old: &[(B, Vec<A>)],
+    ) -> Result<AlleleLikelihoods<(), B>, LikelihoodsError> {
+        self.marginalize_as(new_to_old, |_| Some(()))
+    }
+
+    /// The marginal likelihoods over what `evidence` makes of each piece of evidence, those it
+    /// answers `None` for left out.
+    fn marginalize_as<F: Clone + PartialEq, B: AlleleType>(
+        &self,
+        new_to_old: &[(B, Vec<A>)],
+        evidence: impl Fn(&E) -> Option<F>,
+    ) -> Result<AlleleLikelihoods<F, B>, LikelihoodsError> {
+        let mut old_indices: Vec<Vec<usize>> = Vec::with_capacity(new_to_old.len());
+        for (_, old_alleles) in new_to_old {
+            // `IllegalArgumentException("missing old allele ...")`.
+            let indices: Option<Vec<usize>> = old_alleles
+                .iter()
+                .map(|old| self.index_of_allele(old))
+                .collect();
+            old_indices.push(indices.ok_or(LikelihoodsError::UnknownSample(String::new()))?);
+        }
         let mut new_values: Vec<Vec<Vec<f64>>> = Vec::with_capacity(self.number_of_samples());
-        for sample in 0..self.number_of_samples() {
-            let evidence_count = self.sample_evidence_count(sample);
-            let mut sample_values: Vec<Vec<f64>> = Vec::with_capacity(new_to_old.len());
-            for (_, old_alleles) in new_to_old {
-                let mut row = vec![f64::NEG_INFINITY; evidence_count];
-                for old in old_alleles {
-                    let Some(old_index) = self.index_of_allele(old) else {
-                        // `IllegalArgumentException("missing old allele ...")`.
-                        return Err(LikelihoodsError::UnknownSample(String::new()));
-                    };
-                    for (evidence, slot) in row.iter_mut().enumerate() {
-                        let value = self.value(sample, old_index, evidence);
-                        if value > *slot {
-                            *slot = value;
+        let mut new_evidence: Vec<Vec<F>> = Vec::with_capacity(self.number_of_samples());
+        for (all, values) in self.evidence_by_sample.iter().zip(&self.values) {
+            let (kept, evidence): (Vec<usize>, Vec<F>) = all
+                .iter()
+                .enumerate()
+                .filter_map(|(index, item)| Some((index, evidence(item)?)))
+                .unzip();
+            let sample_values = old_indices
+                .iter()
+                .map(|indices| {
+                    let mut row = vec![f64::NEG_INFINITY; kept.len()];
+                    for &old_index in indices {
+                        let old_row = &values[old_index];
+                        for (slot, &index) in row.iter_mut().zip(&kept) {
+                            if old_row[index] > *slot {
+                                *slot = old_row[index];
+                            }
                         }
                     }
-                }
-                sample_values.push(row);
-            }
+                    row
+                })
+                .collect();
             new_values.push(sample_values);
+            new_evidence.push(evidence);
         }
 
         let new_alleles: Vec<B> = new_to_old
@@ -870,7 +912,7 @@ impl<E: Clone + PartialEq, A: AlleleType> AlleleLikelihoods<E, A> {
         let mut result = AlleleLikelihoods::new(
             self.samples.clone(),
             AlleleList::new(&new_alleles),
-            self.evidence_by_sample.clone(),
+            new_evidence,
             new_values,
         )?;
         // `result.isNaturalLog = isNaturalLog`, which the informative threshold depends on.
