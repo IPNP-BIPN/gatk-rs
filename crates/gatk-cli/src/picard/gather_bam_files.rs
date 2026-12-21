@@ -14,7 +14,7 @@ use gatk_tools::main_entry::{Thrown, PORT_FAILURE, PORT_LIMITATION};
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 
-use super::add_comments_to_bam::block_copy;
+use super::add_comments_to_bam::{termination, Head};
 use super::{absolute, assert_readable, assert_writable, thrown};
 use crate::runners::{argument, arguments, flag, is_coordinate_sorted, output_compression};
 
@@ -42,23 +42,15 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
     let failed = |path: &str, error: std::io::Error| {
         Thrown::non_user(PORT_FAILURE, format!("{path}: {error}"))
     };
-    // Written as it is gathered, as `gatherWithBlockCopying` does: no input is held whole but one
-    // past the first, whose header block has to be cut from its records.
+    // Written as it is gathered, as `gatherWithBlockCopying` does: no input is held whole.
     let mut out = std::io::BufWriter::with_capacity(
         1 << 20,
         std::fs::File::create(&output).map_err(|error| failed(&output, error))?,
     );
     for (index, input) in inputs.iter().enumerate() {
         let mut file = std::fs::File::open(input).map_err(|error| failed(input, error))?;
-        let length = file.metadata().map_err(|error| failed(input, error))?.len();
-        // `check_termination` looks no further back than the last 64 KiB.
-        let tail_length = length.min(1 << 16);
-        let mut tail = vec![0u8; tail_length as usize];
-        file.seek(std::io::SeekFrom::Start(length - tail_length))
-            .and_then(|_| file.read_exact(&mut tail))
-            .map_err(|error| failed(input, error))?;
-        let termination = gatk_engine::bgzf::check_termination(&tail);
-        if termination == gatk_engine::bgzf::FileTermination::Defective {
+        let (length, ending) = termination(&mut file).map_err(|error| failed(input, error))?;
+        if ending == gatk_engine::bgzf::FileTermination::Defective {
             return Err(thrown(
                 "htsjdk.samtools.SAMException",
                 format!(
@@ -67,19 +59,19 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
                 ),
             ));
         }
+        let end = if ending == gatk_engine::bgzf::FileTermination::HasTerminatorBlock {
+            length - gatk_engine::bgzf::EOF_BLOCK.len() as u64
+        } else {
+            length
+        };
         if index == 0 {
-            // `block_copy` with no header to skip: the bytes up to the terminator, as they are.
-            let end = if termination == gatk_engine::bgzf::FileTermination::HasTerminatorBlock {
-                length - gatk_engine::bgzf::EOF_BLOCK.len() as u64
-            } else {
-                length
-            };
+            // No header to skip: the bytes up to the terminator, as they are.
             file.seek(std::io::SeekFrom::Start(0))
                 .and_then(|_| std::io::copy(&mut (&mut file).take(end), &mut out))
                 .map_err(|error| failed(&output, error))?;
         } else {
-            let bam = std::fs::read(input).map_err(|error| failed(input, error))?;
-            block_copy(&bam, true, true, compression, &mut out)
+            Head::read(&mut file)
+                .and_then(|head| head.copy_records(&mut file, end, compression, &mut out))
                 .map_err(|error| Thrown::non_user(PORT_FAILURE, error))?;
         }
     }
