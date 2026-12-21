@@ -13617,8 +13617,10 @@ pub fn cram_issue_8768_detector(parser: &Parser) -> Outcome {
         let matrix = htsjdk_cram::substitution_matrix::SubstitutionMatrix::from_encoded(
             compression.preservation.substitution_matrix,
         );
+        // With the tags', or each tag of each record would have its encoding made anew.
         let readers = RecordReaders::new(&compression.encodings)
-            .map_err(|error| Thrown::non_user(PORT_FAILURE, error.message()))?;
+            .map_err(|error| Thrown::non_user(PORT_FAILURE, error.message()))?
+            .with_tags(compression);
         let (mut bases, mut mismatches) = (0i64, 0i64);
         for slice in &container.slices {
             let blocks = slice.block_bytes();
@@ -13672,17 +13674,21 @@ pub fn cram_issue_8768_detector(parser: &Parser) -> Outcome {
                 for block in
                     htsjdk_bam::alignment_block::alignment_blocks(&cigar, record.alignment_start)
                 {
-                    for i in 0..block.length {
-                        let read_base = read_bases.get((block.read_start - 1 + i) as usize);
-                        let reference_base =
-                            reference_bases.get((block.reference_start - first + i) as usize);
-                        if let (Some(read_base), Some(reference_base)) = (read_base, reference_base)
-                        {
-                            if !htsjdk_bam::sequence::bases_equal(*read_base, *reference_base) {
-                                mismatches += 1;
-                            }
-                        }
-                    }
+                    // From where the reference starts, for a block placed before the contig.
+                    let before = (first - block.reference_start).max(0);
+                    let of_read = read_bases
+                        .iter()
+                        .skip((block.read_start - 1 + before) as usize);
+                    let of_reference = reference_bases
+                        .iter()
+                        .skip((block.reference_start + before - first) as usize);
+                    mismatches += of_read
+                        .zip(of_reference)
+                        .take((block.length - before).max(0) as usize)
+                        .filter(|(base, reference)| {
+                            !htsjdk_bam::sequence::bases_equal(**base, **reference)
+                        })
+                        .count() as i64;
                 }
             }
         }
