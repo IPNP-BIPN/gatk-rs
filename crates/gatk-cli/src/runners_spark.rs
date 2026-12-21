@@ -1031,7 +1031,7 @@ pub(super) fn oversized_read_refusal(
 /// `CalcMetadataSpark.runTool`: every read, with no read filter, into one statistics block per
 /// partition Disq cut.
 pub fn calc_metadata_spark(parser: &Parser) -> Outcome {
-    use gatk_tools::read_metadata::{MetadataArguments, MetadataBuilder, ReadPartitions};
+    use gatk_tools::read_metadata::{MetadataArguments, MetadataBuilder};
     let SparkStart {
         source,
         header,
@@ -1045,14 +1045,7 @@ pub fn calc_metadata_spark(parser: &Parser) -> Outcome {
     // one statistics block per partition Disq cut, a partition at a time.
     let reads = disq_reads(parser, &source, &intervals)?;
     let mut builder = MetadataBuilder::new(&header, MetadataArguments::default(), Vec::new());
-    for partition in 0..reads.count() {
-        let records = reads
-            .reads(partition)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
-        builder
-            .add_partition(&records)
-            .map_err(sv_metadata_failure)?;
-    }
+    add_disq_partitions(&mut builder, &reads)?;
     let metadata = builder.finish().map_err(sv_metadata_failure)?;
     let bytes = if flag(parser, "write-as-binary") {
         metadata.flushed_binary()
@@ -1432,30 +1425,44 @@ impl gatk_tools::read_metadata::ReadPartitions for DisqReads<'_> {
     }
 
     fn reads(&self, partition: usize) -> Result<Vec<BamRecord>, gatk_engine::reads::ReadsError> {
-        let Some(chunk) = &self.chunks[partition] else {
-            return Ok(Vec::new());
-        };
-        let unmapped = self.source.traverses_unmapped();
-        if self.intervals.is_empty() && !unmapped {
-            return self.source.read_chunk(chunk);
-        }
-        // With traversal parameters, `-L unmapped` alone queries no mapped reads at all.
-        let mut reads = if self.intervals.is_empty() {
-            Vec::new()
-        } else {
-            self.source
-                .query_within(self.intervals, chunk.start, chunk.end)?
-        };
-        // The unplaced reads, whole, go to the one partition whose span holds the index's last
-        // linear bin; a file with no such bin gives none to any partition.
-        if unmapped {
-            if let Some(last) = self.source.start_of_last_linear_bin() {
-                if chunk.start <= last && last < chunk.end {
-                    reads.extend(self.source.query_unmapped()?);
-                }
+        self.iter(partition)?.collect()
+    }
+}
+
+impl<'a> DisqReads<'a> {
+    /// A partition's reads as they are read.
+    fn iter(
+        &self,
+        partition: usize,
+    ) -> Result<
+        impl Iterator<Item = Result<BamRecord, gatk_engine::reads::ReadsError>> + 'a,
+        gatk_engine::reads::ReadsError,
+    > {
+        let source = self.source;
+        let unmapped = source.traverses_unmapped();
+        let (mut mapped, mut tail) = (None, None);
+        if let Some(chunk) = &self.chunks[partition] {
+            // With traversal parameters, `-L unmapped` alone queries no mapped reads at all.
+            if !self.intervals.is_empty() {
+                mapped = Some(source.query_within_iter(self.intervals, chunk.start, chunk.end)?);
+            } else if !unmapped {
+                mapped = Some(source.read_chunk_iter(chunk));
             }
+            // The unplaced reads, whole, go to the one partition whose span holds the index's last
+            // linear bin; a file with no such bin gives none to any partition.
+            tail = source
+                .start_of_last_linear_bin()
+                .filter(|last| unmapped && (chunk.start..chunk.end).contains(last));
         }
-        Ok(reads)
+        // The tail is opened once the mapped reads have run out, whose refusals come first.
+        let tail = tail.into_iter().flat_map(move |_| {
+            let (reads, refusal) = match source.query_unmapped_iter() {
+                Ok(reads) => (Some(reads), None),
+                Err(error) => (None, Some(Err(error))),
+            };
+            reads.into_iter().flatten().chain(refusal)
+        });
+        Ok(mapped.into_iter().flatten().chain(tail))
     }
 }
 
@@ -1825,6 +1832,30 @@ fn sv_metadata_failure(failure: gatk_tools::read_metadata::MetadataFailure) -> T
     }
 }
 
+/// Every partition into `builder`, its reads taken as they come. A read refused anywhere in a
+/// partition comes ahead of what the partition's statistics refuse.
+fn add_disq_partitions(
+    builder: &mut gatk_tools::read_metadata::MetadataBuilder,
+    reads: &DisqReads<'_>,
+) -> Result<(), Thrown> {
+    let refused = |error| Thrown::user(format!("{error:?}"));
+    for partition in 0..reads.chunks.len() {
+        let mut failure = None;
+        let mut records = reads
+            .iter(partition)
+            .map_err(refused)?
+            .map_while(|record| record.map_err(|error| failure = Some(refused(error))).ok());
+        let added = builder.add_partition(&mut records);
+        records.by_ref().for_each(drop);
+        drop(records);
+        if let Some(thrown) = failure {
+            return Err(thrown);
+        }
+        added.map_err(sv_metadata_failure)?;
+    }
+    Ok(())
+}
+
 /// `buildMetadata`, over as many partitions as Disq cut.
 fn sv_partitioned_metadata(
     parser: &Parser,
@@ -1832,17 +1863,10 @@ fn sv_partitioned_metadata(
     reads: &DisqReads<'_>,
     arguments_read: &gatk_tools::read_metadata::MetadataArguments,
 ) -> Result<gatk_tools::read_metadata::ReadMetadata, Thrown> {
-    use gatk_tools::read_metadata::{MetadataBuilder, ReadPartitions};
+    use gatk_tools::read_metadata::MetadataBuilder;
     let ignored_contigs = cross_contigs_to_ignore(parser, header)?;
     let mut builder = MetadataBuilder::new(header, *arguments_read, ignored_contigs);
-    for partition in 0..reads.count() {
-        let records = reads
-            .reads(partition)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
-        builder
-            .add_partition(&records)
-            .map_err(sv_metadata_failure)?;
-    }
+    add_disq_partitions(&mut builder, reads)?;
     builder.finish().map_err(sv_metadata_failure)
 }
 
@@ -6421,17 +6445,18 @@ fn disq_partition_sizes(
     intervals: &[gatk_engine::interval::SimpleInterval],
     filter: &dyn Fn(&BamRecord) -> bool,
 ) -> Result<Vec<usize>, Thrown> {
-    use gatk_tools::read_metadata::ReadPartitions;
     let reads = disq_reads(parser, source, intervals)?;
-    if reads.count() == 1 {
+    if reads.chunks.len() == 1 {
         return Ok(Vec::new());
     }
-    (0..reads.count())
+    let refused = |error| Thrown::user(format!("{error:?}"));
+    (0..reads.chunks.len())
         .map(|partition| {
-            reads
-                .reads(partition)
-                .map(|records| records.iter().filter(|record| filter(record)).count())
-                .map_err(|error| Thrown::user(format!("{error:?}")))
+            let mut count = 0;
+            for record in reads.iter(partition).map_err(refused)? {
+                count += usize::from(filter(&record.map_err(refused)?));
+            }
+            Ok(count)
         })
         .collect()
 }
