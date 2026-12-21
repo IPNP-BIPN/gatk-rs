@@ -6037,7 +6037,9 @@ fn write_spark_indexed<'a>(
                             .map_err(|error| failed(&format!("{output}.sbi"), error))?;
                     }
                     if let (Some(indexer), Some((read, chunk))) = (&mut indexer, last.take()) {
-                        index_read(indexer, &read, chunk, output)?;
+                        index_read(indexer, header, &read, chunk).map_err(|error| {
+                            failed(&format!("{output}.bai"), format!("{error:?}"))
+                        })?;
                     }
                     stream.write_all(&encoded).map_err(io)?;
                     if indexing {
@@ -6059,7 +6061,8 @@ fn write_spark_indexed<'a>(
                     end: length << 16,
                     ..chunk
                 };
-                index_read(indexer, &read, chunk, output)?;
+                index_read(indexer, header, &read, chunk)
+                    .map_err(|error| failed(&format!("{output}.bai"), format!("{error:?}")))?;
             }
         }
         if let Some(Err(_)) = parts.peek() {
@@ -6154,14 +6157,14 @@ fn write_disq_cram(
     })
 }
 
-/// `BAMIndexer.processAlignment` for a read `BuildBamIndex` read back. A read past the binning
-/// scheme's span is refused, as `computeIndexingBin` throws for it.
+/// `BAMIndexer.processAlignment` for a read `BuildBamIndex` read back, which refuses a read past
+/// the binning scheme in `BuildBamIndex`'s words.
 fn index_read(
     indexer: &mut htsjdk_bam::index::BamIndexer,
+    header: &SamHeader,
     read: &BamRecord,
     chunk: htsjdk_bam::index::Chunk,
-    output: &str,
-) -> Result<(), Thrown> {
+) -> Result<(), htsjdk_bam::build_index::BuildIndexError> {
     indexer
         .process(
             read.reference_index,
@@ -6170,11 +6173,12 @@ fn index_read(
             read.read_unmapped(),
             chunk,
         )
-        .map_err(|error| {
-            Thrown::non_user(
-                PORT_FAILURE,
-                format!("could not write {output}.bai: {error:?}"),
-            )
+        .map_err(|_| {
+            let names: Vec<String> = header.sequences.iter().map(|s| s.name.clone()).collect();
+            htsjdk_bam::build_index::BuildIndexError::Index(format!(
+                "Exception creating BAM index for record {}",
+                htsjdk_bam::text::sam_string(read, &names)
+            ))
         })
 }
 
