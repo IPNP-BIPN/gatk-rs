@@ -948,13 +948,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: The reference with R there to run its scripts
-        # gatk-rs-oracle has no Rscript on purpose, so this suite names the Broad's published image
+        # gatk-rs-oracle has no Rscript and no python on purpose, so these suites name the Broad's image
         # of the release, pinned by digest in the manifest's `oracle_with_r`. A separate image means
         # a separate pull, about 2.4 GB, which is why it is not in the `oracle` matrix.
         timeout-minutes: 30
         run: |
           docker pull "$(python3 -c 'import json; print(json.load(open("tools/conformance/manifest.json"))["oracle_with_r"]["image"])')"
-          python3 tools/conformance/run_suite.py --suites r-plots
+          python3 tools/conformance/run_suite.py --suites "default-read-filters r-plots"
 
       - name: The port against what the reference just did
         # No PNG byte is compared: see tools/conformance/manifest.json. The dump is read directly,
