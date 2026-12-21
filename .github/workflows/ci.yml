@@ -681,36 +681,36 @@ jobs:
             suites: "hc-annotated-calls hc-phasing hc-region-assembly hc-call-region hc-end-to-end"
           - group: oracle-backed
             index: "67/74"
-            slug: "hc-gvcf-end-to-end-hc-dragen-end-to-end-hc-disable-optimizations-callers-all-annotations-mutect2-gvcf"
-            suites: "hc-gvcf-end-to-end hc-dragen-end-to-end hc-disable-optimizations callers-all-annotations mutect2-gvcf"
+            slug: "hc-draw-order-hc-gvcf-end-to-end-hc-dragen-end-to-end-hc-disable-optimizations-callers-all-annotations"
+            suites: "hc-draw-order hc-gvcf-end-to-end hc-dragen-end-to-end hc-disable-optimizations callers-all-annotations"
           - group: oracle-backed
             index: "68/74"
-            slug: "mutect2-mitochondria-hc-pedigree-hc-linked-graph-hc-flow-hc-allele-filtering"
-            suites: "mutect2-mitochondria hc-pedigree hc-linked-graph hc-flow hc-allele-filtering"
+            slug: "mutect2-gvcf-mutect2-mitochondria-hc-pedigree-hc-linked-graph-hc-flow"
+            suites: "mutect2-gvcf mutect2-mitochondria hc-pedigree hc-linked-graph hc-flow"
           - group: oracle-backed
             index: "69/74"
-            slug: "mutect2-end-to-end-ramps-end-to-end-hc-pileup-hc-pdhmm-hc-alleles"
-            suites: "mutect2-end-to-end ramps-end-to-end hc-pileup hc-pdhmm hc-alleles"
+            slug: "hc-allele-filtering-mutect2-end-to-end-ramps-end-to-end-hc-pileup-hc-pdhmm"
+            suites: "hc-allele-filtering mutect2-end-to-end ramps-end-to-end hc-pileup hc-pdhmm"
           - group: oracle-backed
             index: "70/74"
-            slug: "hc-bamout-hc-debug-outputs-hc-error-correction-hc-resources-hc-ploidy"
-            suites: "hc-bamout hc-debug-outputs hc-error-correction hc-resources hc-ploidy"
+            slug: "hc-alleles-hc-bamout-hc-debug-outputs-hc-error-correction-hc-resources"
+            suites: "hc-alleles hc-bamout hc-debug-outputs hc-error-correction hc-resources"
           - group: oracle-backed
             index: "71/74"
-            slug: "hc-contamination-mutect2-resources-mutect2-f1r2-mutect2-permutect-hc-allele-graphs"
-            suites: "hc-contamination mutect2-resources mutect2-f1r2 mutect2-permutect hc-allele-graphs"
+            slug: "hc-ploidy-hc-contamination-mutect2-resources-mutect2-f1r2-mutect2-permutect"
+            suites: "hc-ploidy hc-contamination mutect2-resources mutect2-f1r2 mutect2-permutect"
           - group: oracle-backed
             index: "72/74"
-            slug: "mutect2-dragstr-spark-walkers-htsget-reader-interpreter-tools-genomicsdb-import"
-            suites: "mutect2-dragstr spark-walkers htsget-reader interpreter-tools genomicsdb-import"
+            slug: "hc-allele-graphs-mutect2-dragstr-spark-walkers-htsget-reader-interpreter-tools"
+            suites: "hc-allele-graphs mutect2-dragstr spark-walkers htsget-reader interpreter-tools"
           - group: oracle-backed
             index: "73/74"
-            slug: "genomicsdb-query-sv-evidence-sv-partitions-gcnv-frozen-nvscorevariants"
-            suites: "genomicsdb-query sv-evidence sv-partitions gcnv-frozen nvscorevariants"
+            slug: "genomicsdb-import-genomicsdb-query-sv-evidence-sv-partitions-gcnv-frozen"
+            suites: "genomicsdb-import genomicsdb-query sv-evidence sv-partitions gcnv-frozen"
           - group: oracle-backed
             index: "74/74"
-            slug: "vets-isolation-forest-port-limitations"
-            suites: "vets-isolation-forest port-limitations"
+            slug: "nvscorevariants-vets-isolation-forest-port-limitations"
+            suites: "nvscorevariants vets-isolation-forest port-limitations"
     steps:
       - uses: actions/checkout@v7
 

@@ -7583,6 +7583,28 @@
       ]
     },
     {
+      "id": "hc-draw-order",
+      "status": "oracle-backed",
+      "title": "HaplotypeCaller's draws from the generator, in the reference's order",
+      "harness": "tools/readfilter-conformance",
+      "tools": [
+        "HaplotypeCaller"
+      ],
+      "why": "The positional downsampler and QualByDepth draw from the one generator a JVM keeps, and the reference pulls reads lazily, so a deep start's draws fall between the QD draws of the regions called before it and after it. One sample over one random contig: a homozygous SNP every 150 bases, each called at a QD above 35 so each draws, and nine starts holding 56 to 70 reads at offsets that put an active region, then an inactive one, just before their draws; three carry a het SNP whose depths move with the reads the downsampler keeps. Three runs in one JVM, the generator never reset: the whole contig, two intervals with a stack in the gap between them, and one interval with a stack in the padding after it. Before four stacks the reads are thinned so the two reads before the stack start far apart.",
+      "compare": {
+        "mode": "lines"
+      },
+      "expect_rows": 5,
+      "expect_contains": [],
+      "cases": [
+        {
+          "dump": "HcDrawOrderDump",
+          "golden": "crates/gatk-tools/tests/data/hc_draw_order.txt.gz",
+          "why": "Written by the dump on a developer's arm64 JVM against the 4.7.0.0 jar with the suite's Java properties, which is not a source of goldens: the oracle job of the PR that adds it is what checks it, and its artefact replaces it if they differ. Five rows: the contig, the SAM text and three outputs."
+        }
+      ]
+    },
+    {
       "id": "hc-gvcf-end-to-end",
       "status": "oracle-backed",
       "title": "HaplotypeCaller in reference-confidence mode, end to end",
