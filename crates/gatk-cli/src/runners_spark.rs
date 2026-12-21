@@ -5864,9 +5864,12 @@ fn write_spark_sorted(
     output: &str,
     sketch: Option<Sketch>,
 ) -> Result<(), Thrown> {
+    let compare = sort_comparator(header.attributes.get("SO"));
+    if compare.is_none() && streams_spark_output(parser, output) {
+        return write_spark_streamed(parser, header, records.into_iter(), output);
+    }
     let (header, sort_order) = disq_header(header);
     let reducers = recommended_reducers(parser);
-    let compare = sort_comparator(sort_order.as_deref());
     // The sketch's reservoirs are fed in input order, as the reads are taken.
     let mut sketching = match (&sketch, compare) {
         (Some(sketch), Some(compare)) if reducers > 1 => {
