@@ -1448,7 +1448,7 @@ impl ReadsDataSource {
                 .map(|(start, end)| sbi_chunk(&offsets, start, end))
                 .collect());
         }
-        let blocks = block_table(&self.compressed, u64::MAX)?;
+        let blocks = readers_block_table(&self.compressed, u64::MAX)?;
         let total = blocks
             .last()
             .map_or(0, |block| block.linear as usize + block.size as usize);
@@ -1513,11 +1513,7 @@ impl ReadsDataSource {
     /// The first position the guesser accepts, over the blocks that hold the first `limit`
     /// inflated bytes. `None` too where the end of those blocks had a say, short of the file's.
     fn guessed_start(&self, limit: u64) -> Result<Option<u64>, ReadsError> {
-        let blocks = match block_table(&self.compressed, limit) {
-            Ok(blocks) => blocks,
-            // A file with something else than a block in it is refused in the reader's words.
-            Err(_) => inflated_block_table(&self.compressed)?,
-        };
+        let blocks = readers_block_table(&self.compressed, limit)?;
         let total = blocks
             .last()
             .map_or(0, |block| block.linear + u64::from(block.size));
@@ -1769,8 +1765,12 @@ impl<'a> ByteWindow<'a> {
     }
 }
 
-/// [`block_table`] of the whole file from its blocks inflated, whose refusals are the reader's.
-fn inflated_block_table(data: &CompressedFile) -> Result<Vec<BlockEntry>, ReadsError> {
+/// [`block_table`], or, for a file with something else than a block in it, what the reader makes of
+/// it: its refusal, or the blocks it inflates.
+fn readers_block_table(data: &CompressedFile, limit: u64) -> Result<Vec<BlockEntry>, ReadsError> {
+    if let Ok(blocks) = block_table(data, limit) {
+        return Ok(blocks);
+    }
     let mut blocks = Vec::new();
     let (mut address, mut linear) = (0u64, 0u64);
     let mut reader = data.blocks_from(0);
