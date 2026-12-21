@@ -10570,65 +10570,115 @@ pub fn get_normal_artifact_data(parser: &Parser) -> Outcome {
         .unwrap_or(artifact::DEFAULT_ERROR_PROBABILITY);
 
     let filter = read_filter(parser, &filters, &header)?;
-    let records = gatk_tools::read_walker::traverse(&source, &intervals, &|_| true)
-        .map_err(reads_traversal_error)?;
-    let applied = gatk_tools::locus_walker::traverse(
-        &records,
-        &header,
-        None,
-        // `hasUserSuppliedIntervals`: `-L unmapped` alone is an EMPTY list of intervals, which
-        // the locus iterator refuses, rather than none.
-        if intervals.is_empty() && !source.traverses_unmapped() {
-            None
-        } else {
-            Some(&intervals)
-        },
-        gatk_tools::locus_walker::Options {
-            max_depth_per_sample: number_or(parser, "max-depth-per-sample", 0),
-            ..gatk_tools::locus_walker::Options::default()
-        },
-        &filter,
-    )
-    .map_err(locus_traversal_error)?;
+    let options = gatk_tools::locus_walker::Options {
+        max_depth_per_sample: number_or(parser, "max-depth-per-sample", 0),
+        ..gatk_tools::locus_walker::Options::default()
+    };
+    // `hasUserSuppliedIntervals`: `-L unmapped` alone is an EMPTY list of intervals, which the
+    // locus iterator refuses, rather than none.
+    let bounds = if intervals.is_empty() && !source.traverses_unmapped() {
+        None
+    } else {
+        Some(&intervals[..])
+    };
 
-    let reference_sequences = gatk_tools::reference_walker::dictionary(&reference).sequences;
-    let mut generator = gatk_engine::java_random::JavaRandom::gatk();
-    let mut rows = Vec::new();
-    for one in &applied {
-        // `ReadUtils.getSampleName` per element, against the list: a read with no read group has
-        // no sample, which is in neither list and therefore counts as tumour, exactly as the
-        // reference's `contains(null)` on a list of names does.
-        let is_normal = |element: &gatk_engine::pileup::PileupElement| {
-            gatk_engine::read_pileup::sample_name(element.read, &header)
-                .is_some_and(|sample| normal_samples.contains(&sample))
+    // `ReadUtils.getSampleName` against the list, once per `@RG`: the first with an id is the one
+    // `getReadGroup` finds. A read with no read group has no sample, which is in neither list and
+    // therefore counts as tumour, exactly as the reference's `contains(null)` on a list of names.
+    let mut groups: std::collections::HashMap<&str, bool> = std::collections::HashMap::new();
+    for group in &header.read_groups {
+        groups.entry(group.id.as_str()).or_insert_with(|| {
+            let sample = group.attributes.get("SM");
+            sample.is_some_and(|sample| normal_samples.iter().any(|normal| normal == sample))
+        });
+    }
+    let is_normal = |element: &gatk_engine::pileup::PileupElement| {
+        let group = element
+            .read
+            .tags
+            .iter()
+            .find(|(tag, _)| tag.name() == *b"RG");
+        matches!(group, Some((_, htsjdk_bam::tag::TagValue::Str(id)))
+            if groups.get(id.as_str()) == Some(&true))
+    };
+    let sequences = gatk_tools::reference_walker::dictionary(&reference).sequences;
+    let mut window = BaseWindow::default();
+    // One locus: its row, if it leaves one.
+    let mut step = |one: &gatk_tools::locus_walker::Applied<'_>,
+                    generator: &mut gatk_engine::java_random::JavaRandom,
+                    rows: &mut Vec<artifact::NormalArtifactRecord>|
+     -> Result<(), Thrown> {
+        let (contig, position) = (&one.context.contig, one.context.position);
+        let Some(length) = sequences
+            .iter()
+            .find(|sequence| sequence.name == *contig)
+            .map(|sequence| sequence.length)
+        else {
+            return Err(Thrown::user(format!(
+                "Contig {contig} not present in the sequence dictionary {}\n",
+                gatk_tools::sequence_dictionary::pretty_print(&sequences)
+            )));
         };
-        let normal = one.context.pileup.filtered(is_normal);
-        let tumor = one.context.pileup.filtered(|element| !is_normal(element));
-
-        let bases = reference
-            .query(
-                &one.context.contig,
-                one.context.position,
-                one.context.position,
-            )
-            .map_err(|error| match error {
-                gatk_engine::reference::ReferenceError::UnknownContig(contig) => {
-                    Thrown::user(format!(
-                        "Contig {contig} not present in the sequence dictionary {}\n",
-                        gatk_tools::sequence_dictionary::pretty_print(&reference_sequences)
-                    ))
-                }
-                other => Thrown::user(format!("{other:?}")),
-            })?;
-        let Some(base) = bases.first().copied() else {
-            continue;
+        let base = match window.bases(&mut reference, contig, position, position, length as usize) {
+            Some(bases) => bases.first().copied(),
+            None => reference
+                .query(contig, position, position)
+                .map_err(|error| Thrown::user(format!("{error:?}")))?
+                .first()
+                .copied(),
         };
-        if let artifact::Outcome::Kept(record) =
-            artifact::apply(&normal, &tumor, base, error_probability, || {
-                generator.next_double()
-            })
-        {
+        let Some(base) = base else {
+            return Ok(());
+        };
+        let elements = &one.context.pileup.elements;
+        let normal_size = elements.iter().filter(|one| is_normal(one)).count();
+        let applied = artifact::apply_counts(
+            &artifact::counts_of(elements.iter().filter(|one| is_normal(one)), base),
+            normal_size,
+            || artifact::counts_of(elements.iter().filter(|one| !is_normal(one)), base),
+            elements.len() - normal_size,
+            error_probability,
+            || generator.next_double(),
+        );
+        if let artifact::Outcome::Kept(record) = applied {
             rows.push(*record);
+        }
+        Ok(())
+    };
+
+    // A locus at a time when the traversal allows it; any refusal is answered by the whole-list
+    // path below, from a fresh draw, which refuses as it always did.
+    let mut rows = Vec::new();
+    let mut done = false;
+    if gatk_tools::locus_walker::streams(&options) && !source.traverses_unmapped() {
+        let mut generator = gatk_engine::java_random::JavaRandom::gatk();
+        let reads =
+            gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &|_: &BamRecord| {
+                true
+            })
+            .map_err(reads_traversal_error)?;
+        done = gatk_tools::locus_walker::for_each_streamed(
+            reads,
+            &header,
+            None,
+            bounds,
+            options,
+            &filter,
+            gatk_tools::locus_walker::SEGMENT_READS,
+            |one| step(&one, &mut generator, &mut rows).is_ok(),
+        )
+        .is_ok();
+    }
+    if !done {
+        rows.clear();
+        let mut generator = gatk_engine::java_random::JavaRandom::gatk();
+        let records = gatk_tools::read_walker::traverse(&source, &intervals, &|_| true)
+            .map_err(reads_traversal_error)?;
+        for one in
+            &gatk_tools::locus_walker::traverse(&records, &header, None, bounds, options, &filter)
+                .map_err(locus_traversal_error)?
+        {
+            step(one, &mut generator, &mut rows)?;
         }
     }
 
