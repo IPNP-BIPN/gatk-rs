@@ -9940,7 +9940,18 @@ fn sv_depth_intervals(list: &str) -> Result<Vec<(String, i32, i32)>, Thrown> {
 /// * **a difference inside the traversal is wrapped** as a `GATKException` naming the record the
 ///   walker was on, and one in the last group is the plain user error.
 pub fn vcf_comparator(parser: &Parser) -> Outcome {
+    match vcf_comparator_run(parser, true) {
+        Err(thrown) if thrown.exception == STREAMED_RUN_RESTART => {
+            vcf_comparator_run(parser, false)
+        }
+        outcome => outcome,
+    }
+}
+
+fn vcf_comparator_run(parser: &Parser, stream: bool) -> Outcome {
     use gatk_tools::vcf_comparator as comparator;
+    use htsjdk_vcf::variant::VariantContext;
+    use std::io::Write;
 
     let _ = resolve_read_filters(parser, "VCFComparator")?;
     // `GATKAnnotationPluginDescriptor.validateAndResolvePlugins`, while the command line is parsed.
@@ -9965,12 +9976,19 @@ pub fn vcf_comparator(parser: &Parser) -> Outcome {
             "Argument variant was missing: Argument 'variant' is required",
         ));
     }
-    let driving = multi_variant::open(
-        inputs,
-        !flag(parser, "disable-sequence-dictionary-validation"),
-    )?;
+    let cross_validate = !flag(parser, "disable-sequence-dictionary-validation");
+    let (driving, mut readers) = match stream
+        .then(|| multi_variant::open_streamed(inputs.clone(), cross_validate))
+        .flatten()
+    {
+        Some((driving, readers)) => (driving, Some(readers)),
+        None => (multi_variant::open(inputs, cross_validate)?, None),
+    };
     let VariantWalkerStart { intervals, .. } = driving.startup(parser)?;
-    let contigs = driving.merged.contigs();
+    // The streamed merge knows no `-L`: the inputs are read whole instead.
+    if readers.is_some() && intervals.is_some() {
+        return Err(streamed_run_restart());
+    }
 
     // `onTraversalStart`: the count, then the tag, then the annotation engine.
     let names: Vec<String> = driving
@@ -9981,17 +9999,6 @@ pub fn vcf_comparator(parser: &Parser) -> Outcome {
     comparator::check_inputs(&names).map_err(|error| Thrown::user(error.message()))?;
 
     let spans = gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref());
-    let inputs: Vec<comparator::Input> = driving
-        .reached(intervals.as_deref())?
-        .into_iter()
-        .zip(&driving.inputs)
-        .map(|(records, input)| comparator::Input {
-            name: input.input.name().to_string(),
-            samples: input.file.header.samples.clone(),
-            records: records.into_iter().cloned().collect(),
-        })
-        .collect();
-
     let number = |name: &str, default: i32| number_or(parser, name, default);
     let real = |name: &str, default: f64| {
         scalar(parser, name)
@@ -10062,12 +10069,53 @@ pub fn vcf_comparator(parser: &Parser) -> Outcome {
             None => Ok(()),
         }
     };
-    match comparator::compare(&inputs, &contigs, spans, reference.as_deref(), &options) {
-        Ok(finished) => {
-            write_thrown(&finished.thrown)?;
-            for warning in finished.warnings {
-                eprintln!("WARN  VCFComparator - {warning}");
-            }
+    let sources: Vec<(&str, &[String])> = driving
+        .inputs
+        .iter()
+        .map(|input| (input.input.name(), input.file.header.samples.as_slice()))
+        .collect();
+    let mut refusal = None;
+    let mut records: Box<
+        dyn Iterator<Item = Result<(usize, VariantContext), comparator::Failure>>,
+    > = match readers.take() {
+        Some(readers) => Box::new(driving.stream(readers).map(|record| {
+            record.map_err(|_| {
+                refusal = Some(streamed_run_restart());
+                comparator::Failure::Limitation(String::new())
+            })
+        })),
+        None => {
+            let (records, failure) = driving.merged(intervals.as_deref())?;
+            let records = records
+                .into_iter()
+                .map(|(input, record)| Ok((input, record.clone())));
+            refusal = failure;
+            let stop = refusal
+                .is_some()
+                .then(|| Err(comparator::Failure::Limitation(String::new())));
+            Box::new(records.chain(stop))
+        }
+    };
+    // Each warning is logged as it is made: a run can make millions.
+    let mut log = std::io::BufWriter::new(std::io::stderr().lock());
+    let compared = comparator::compare_merged(
+        &sources,
+        &mut records,
+        spans,
+        reference.as_deref(),
+        &options,
+        &mut |warning| {
+            let _ = writeln!(log, "WARN  VCFComparator - {warning}");
+        },
+    );
+    drop(records);
+    drop(log);
+    if let Some(refusal) = refusal {
+        return Err(refusal);
+    }
+    match compared {
+        Ok(thrown) => {
+            write_thrown(&thrown)?;
             Ok(None)
         }
         Err(stopped) => Err(
@@ -10078,18 +10126,7 @@ pub fn vcf_comparator(parser: &Parser) -> Outcome {
                 }
                 // `MultiVariantWalker.traverse` wraps whatever `apply` throws, naming the record it
                 // was on, and the cause is not what prints.
-                (Ok(()), _, Some((input, index))) => {
-                    let record = &inputs[input].records[index];
-                    Thrown::non_user(
-                        "org.broadinstitute.hellbender.exceptions.GATKException",
-                        format!(
-                            "Exception thrown at {}:{} {}",
-                            record.contig,
-                            record.start,
-                            java_variant_context_string(record, &inputs[input].name)
-                        ),
-                    )
-                }
+                (Ok(()), _, Some((input, record))) => driving.apply_failure(input, &record),
                 (Ok(()), comparator::Failure::User(message), None) => Thrown::user(message),
                 (Ok(()), comparator::Failure::Runtime { class, message }, None) => {
                     Thrown::non_user(class, message)
