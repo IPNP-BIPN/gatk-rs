@@ -22032,6 +22032,138 @@ pub(crate) fn output_filter_has_intervals(parser: &Parser) -> Result<(), Thrown>
     Ok(())
 }
 
+/// `-L` over a file sorted as its intervals are, whose traversal is then the file's own order less
+/// the records no interval reaches.
+struct SortedSpans<'a> {
+    /// Each contig's intervals, in order.
+    contigs: Vec<(&'a str, &'a [gatk_engine::interval::SimpleInterval])>,
+}
+
+impl<'a> SortedSpans<'a> {
+    /// `None` when the intervals are not sorted and apart, contig by contig.
+    fn new(intervals: &'a [gatk_engine::interval::SimpleInterval]) -> Option<Self> {
+        let mut contigs: Vec<(&str, &[_])> = Vec::new();
+        for spans in intervals.chunk_by(|a, b| a.contig == b.contig) {
+            let contig = spans[0].contig.as_str();
+            if contigs.iter().any(|(name, _)| *name == contig)
+                || spans.windows(2).any(|pair| pair[0].end >= pair[1].start)
+            {
+                return None;
+            }
+            contigs.push((contig, spans));
+        }
+        Some(SortedSpans { contigs })
+    }
+
+    fn reach(&self, contig: &str, start: i64, stop: i64) -> bool {
+        let Some((_, spans)) = self.contigs.iter().find(|(name, _)| *name == contig) else {
+            return false;
+        };
+        let next = spans.partition_point(|span| i64::from(span.end) < start);
+        spans
+            .get(next)
+            .is_some_and(|span| i64::from(span.start) <= stop)
+    }
+
+    /// Whether a record line's POS and REF settle that no interval reaches it, so that the line
+    /// need not be decoded: only an INFO `END` can take a record past its REF.
+    fn miss(&self, line: &str) -> bool {
+        let mut fields = line.splitn(6, '\t');
+        let (Some(contig), Some(position), Some(_), Some(reference), Some(_), Some(rest)) = (
+            fields.next(),
+            fields.next().and_then(|text| text.parse::<i64>().ok()),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            return false;
+        };
+        !self.reach(contig, position, position + reference.len() as i64 - 1)
+            && !rest.contains("END=")
+    }
+}
+
+/// A variant walker over one file with its records read, mapped and written one at a time, for a
+/// traversal in the file's own order.
+///
+/// `start` makes, of the input as its header alone, the output's header and the function from a
+/// record to what the tool writes for it, if anything. `None` on any refusal, having written
+/// nothing, so that the tool then reads the whole file and refuses in its own words and order.
+fn variants_streamed<A>(
+    parser: &Parser,
+    tool: &str,
+    start: impl FnOnce(&htsjdk_vcf::reader::VcfFile) -> Option<(htsjdk_vcf::VcfHeader, A)>,
+) -> Option<()>
+where
+    A: FnMut(
+        htsjdk_vcf::variant::VariantContext,
+    ) -> Option<Option<htsjdk_vcf::variant::VariantContext>>,
+{
+    use htsjdk_vcf::encoder::{MissingFields, VcfEncoder};
+
+    let (walker, stream) = variant_walker_startup_streamed(parser, tool).ok()?;
+    let (lines, header_lines) = stream?;
+    let intervals = walker.intervals.as_deref();
+    let spans = match gatk_engine::variant_source::intervals_for_traversal(intervals) {
+        Some(_) if !has_feature_index(&walker.input) => return None,
+        Some(intervals) => Some(SortedSpans::new(intervals)?),
+        None => None,
+    };
+    let output = argument(parser, "output")?;
+    let file = htsjdk_vcf::reader::read_vcf(&walker.text).ok()?;
+    let (mut header, mut apply) = start(&file)?;
+    let keep = variant_output_filter(parser, intervals).ok()?;
+    let sites_only = flag(parser, "sites-only-vcf-output");
+    apply_sites_only(parser, &mut header, &mut []);
+
+    let missing = if flag(parser, "lenient") {
+        MissingFields::Allow
+    } else {
+        MissingFields::Refuse
+    };
+    let encoder = VcfEncoder::new(&header).with_missing_fields(missing);
+    let mut writer = VariantStreamWriter::create(parser, &output, &header.write(), None).ok()?;
+    let mut line = String::new();
+    let mut contig = 0;
+    let records = crate::vcf_stream::Records::new(
+        crate::vcf_stream::Body::Stream(lines),
+        &file,
+        header_lines,
+    )
+    .skipping(|line| spans.as_ref().is_some_and(|spans| spans.miss(line)));
+    for record in records {
+        let record = record.ok()?;
+        if let Some(spans) = &spans {
+            if !spans.reach(&record.contig, record.start, record.stop) {
+                continue;
+            }
+            // Contigs in another order than the intervals' are traversed in the intervals'.
+            let before = contig;
+            contig = (spans.contigs.iter()).position(|(name, _)| *name == record.contig)?;
+            if contig < before {
+                return None;
+            }
+        }
+        let Some(mut out) = apply(record)? else {
+            continue;
+        };
+        if !keep(&out) {
+            continue;
+        }
+        if sites_only {
+            out.genotypes = Vec::new().into();
+        }
+        line.clear();
+        encoder.encode_into(&out, &mut line).ok()?;
+        line.push('\n');
+        writer
+            .write_line(&gatk_engine::vcf_text::fill_empty_list_elements(&line))
+            .ok()?;
+    }
+    writer.finish(parser).ok()
+}
+
 /// `--sites-only-vcf-output`, which builds the writer with `DO_NOT_WRITE_GENOTYPES`.
 ///
 /// A header with no samples is what that writes: the `#CHROM` line stops at INFO and no record
@@ -26004,6 +26136,17 @@ pub fn example_multi_feature_walker(parser: &Parser) -> Outcome {
 pub fn calculate_average_combined_annotations(parser: &Parser) -> Outcome {
     use gatk_tools::calculate_average_combined_annotations as average;
 
+    let annotations = arguments(parser, "summed-annotation-to-divide");
+    let streamed = variants_streamed(parser, "CalculateAverageCombinedAnnotations", |file| {
+        let header = average::header_with_averages(&file.header, &annotations).ok()?;
+        let annotations = &annotations;
+        Some((header, move |record| {
+            average::apply(&record, annotations).ok().map(Some)
+        }))
+    });
+    if streamed.is_some() {
+        return Ok(None);
+    }
     let VariantWalkerStart {
         input,
         text,
@@ -26013,7 +26156,6 @@ pub fn calculate_average_combined_annotations(parser: &Parser) -> Outcome {
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
-    let annotations = arguments(parser, "summed-annotation-to-divide");
     let refused = |error: average::AverageError| Thrown {
         failure: Failure::User,
         exception: "org.broadinstitute.hellbender.exceptions.UserException",
