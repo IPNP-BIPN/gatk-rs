@@ -29491,12 +29491,26 @@ pub(crate) fn encode_vcf_until_refused(
     records: &[htsjdk_vcf::variant::VariantContext],
 ) -> (String, Option<Thrown>) {
     use htsjdk_vcf::encoder::{MissingFields, VcfEncoder};
+    use htsjdk_vcf::header::{Cardinality, HeaderLine};
     let missing = if lenient {
         MissingFields::Allow
     } else {
         MissingFields::Refuse
     };
     let encoder = VcfEncoder::new(header).with_missing_fields(missing);
+    let single: std::collections::HashSet<&str> = header
+        .lines
+        .iter()
+        .filter_map(|line| match line {
+            HeaderLine::Compound {
+                key,
+                id,
+                number: Cardinality::Fixed(1),
+                ..
+            } if key == "INFO" => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
     let mut out = header.write();
     for record in records {
         let written = out.len();
@@ -29511,7 +29525,9 @@ pub(crate) fn encode_vcf_until_refused(
         // list element (`AS_MQ=57.52,`) is written `.`, as VCF 4.5 §1 and §1.6.1.8 require
         // (zaeleus/noodles#514). Same value: both mean missing.
         if let std::borrow::Cow::Owned(filled) =
-            gatk_engine::vcf_text::fill_empty_list_elements(&out[written..])
+            gatk_engine::vcf_text::fill_empty_list_elements(&out[written..], |key| {
+                !single.contains(key)
+            })
         {
             out.truncate(written);
             out.push_str(&filled);
@@ -31999,6 +32015,37 @@ mod on_the_fly_index_tests {
         let mut whole = OnTheFlyIndex::new();
         whole.add_text(&lines.concat());
         assert_eq!(whole.at, written);
+    }
+}
+
+#[cfg(test)]
+mod empty_list_element_tests {
+    use super::*;
+
+    /// An empty element of a list is written `.` (decision 0056); the commas of a `Number=1` value,
+    /// the qualities FlowFeatureMapper copies from `t0`, are data. Written text reads back and
+    /// writes the same.
+    #[test]
+    fn only_a_lists_empty_element_is_written_as_missing() {
+        const HEADER: &str = "##fileformat=VCFv4.2\n\
+            ##INFO=<ID=AS_MQ,Number=A,Type=Float,Description=\"MQ\">\n\
+            ##INFO=<ID=t0,Number=1,Type=String,Description=\"copy-attr: t0\">\n\
+            #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
+        let write = |info: &str| {
+            let text = format!("{HEADER}chr1\t10\t.\tA\tC,G\t.\t.\t{info}\n");
+            let file = htsjdk_vcf::reader::read_vcf(&text).expect("a VCF");
+            write_vcf_strict_or_lenient(false, &file.header, &file.records)
+                .unwrap_or_else(|_| panic!("{info}: refused"))
+        };
+        for (info, written) in [
+            ("AS_MQ=57.52,", "AS_MQ=57.52,."),
+            ("AS_MQ=57.52,.", "AS_MQ=57.52,."),
+            ("t0=,7@9,,/3<", "t0=,7@9,,/3<"),
+        ] {
+            let text = write(info);
+            assert!(text.ends_with(&format!("\t{written}\n")), "{info}: {text}");
+            assert_eq!(write(written), text, "{info}");
+        }
     }
 }
 

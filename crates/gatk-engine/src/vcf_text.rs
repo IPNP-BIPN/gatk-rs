@@ -17,9 +17,9 @@ use std::borrow::Cow;
 /// Header lines and lines without an INFO column come back unchanged. FORMAT values are not
 /// touched: no golden written by GATK has an empty element there.
 ///
-/// shortcut: the rewrite does not look at the header, so a `Number=1` String value holding `a,,b`
-/// would become `a,.,b`; no golden has one, make it header-aware if one turns up.
-pub fn fill_empty_list_elements(line: &str) -> Cow<'_, str> {
+/// `is_list` says whether an INFO key holds a list. A key the header declares `Number=1` does not: its
+/// commas are data, as in the base qualities of FlowFeatureMapper's `t0=,7@9`.
+pub fn fill_empty_list_elements(line: &str, is_list: impl Fn(&str) -> bool) -> Cow<'_, str> {
     if line.starts_with('#') {
         return Cow::Borrowed(line);
     }
@@ -29,7 +29,7 @@ pub fn fill_empty_list_elements(line: &str) -> Cow<'_, str> {
     let fixed: Vec<String> = info
         .split(';')
         .map(|entry| match entry.split_once('=') {
-            Some((key, v)) if v.contains(',') => {
+            Some((key, v)) if v.contains(',') && is_list(key) => {
                 let v: Vec<&str> = v
                     .split(',')
                     .map(|e| if e.is_empty() { "." } else { e })
@@ -50,7 +50,11 @@ pub fn fill_empty_list_elements(line: &str) -> Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
-    use super::fill_empty_list_elements as fill;
+    use std::borrow::Cow;
+
+    fn fill(line: &str) -> Cow<'_, str> {
+        super::fill_empty_list_elements(line, |key| key != "t0")
+    }
 
     fn info(i: &str) -> String {
         format!("chr1\t10\t.\tA\tC,<NON_REF>\t.\t.\t{i}\tGT\t0/1")
@@ -65,11 +69,15 @@ mod tests {
 
     #[test]
     fn everything_else_is_left_alone() {
-        for i in ["NS=", "DB", "AS_MQ=57.52,60.00", "."] {
-            assert!(
-                matches!(fill(&info(i)), std::borrow::Cow::Borrowed(_)),
-                "{i}"
-            );
+        for i in [
+            "NS=",
+            "DB",
+            "AS_MQ=57.52,60.00",
+            "AS_MQ=57.52,.",
+            ".",
+            "t0=,7@9,,/3<",
+        ] {
+            assert!(matches!(fill(&info(i)), Cow::Borrowed(_)), "{i}");
         }
         let header = "##INFO=<ID=AS_MQ,Number=A,Type=Float,Description=\"a,\">";
         assert_eq!(fill(header), header);

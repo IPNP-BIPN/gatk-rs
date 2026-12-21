@@ -134,8 +134,8 @@ an empty element where an alternate allele has no data (`AS_MQ=57.52,`, the empt
     `allele_specific_strand_bias.rs`, so this rule does not reach it.
 - **Not covered.** The Picard tools (MergeVcfs, SortVcf, SplitVcfs, …) write through htsjdk-rs
   directly, so they keep an input's empty element, as Picard 3.5.0 does.
-- **Limit.** The rewrite does not read the header, so a `Number=1` String holding `a,,b` would be
-  written `a,.,b`. No golden has one.
+- **Not a list.** A key the header declares `Number=1` is written as GATK writes it, whatever commas
+  it holds: FlowFeatureMapper copies the base qualities of `t0` (`t0=,7@9`) into such a key.
 - **Goldens.** Only `mutect2_gvcf` carries it (`AS_MQ`, two records). Its test fills the golden's
   empty elements and nothing else, and `noodles_reader.rs` checks that every other VCF in the
   goldens parses strictly.
