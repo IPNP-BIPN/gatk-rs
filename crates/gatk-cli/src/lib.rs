@@ -23,6 +23,7 @@ mod bcf;
 pub mod command_line;
 pub mod definitions;
 pub mod picard;
+pub mod remote;
 pub mod runners;
 pub mod variant_bridge;
 pub mod vcf_stream;
