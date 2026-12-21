@@ -502,7 +502,7 @@ fn call_variants_into(
                 arguments.non_random_downsampling,
             )
         } else {
-            reads.to_vec()
+            (0..reads.len()).collect()
         }
     };
     let downsampler = Downsampler {

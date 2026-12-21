@@ -324,8 +324,27 @@ pub fn overlaps_shard(record: &BamRecord, shard: &ReadShard, header: &SamHeader)
 pub struct Downsampler<'d> {
     /// Whether `next` starts a new batch after `previous`, in a batch that began with `first`.
     pub new_batch: &'d dyn Fn(&BamRecord, &BamRecord, &BamRecord) -> bool,
-    /// The downsampler over one batch, drawing from the generator it is handed.
-    pub run: &'d dyn Fn(&[BamRecord], &mut JavaRandom) -> Vec<BamRecord>,
+    /// The downsampler over one batch, drawing from the generator it is handed: the places in the
+    /// batch of the reads it keeps, in the order it hands them out.
+    pub run: &'d dyn Fn(&[BamRecord], &mut JavaRandom) -> Vec<usize>,
+}
+
+/// The reads a downsampler kept of a batch, moved out of it, a batch it changed going to `log`.
+fn kept_reads(
+    batch: Vec<BamRecord>,
+    kept: &[usize],
+    log: Option<&RefCell<PileLog>>,
+) -> std::collections::VecDeque<BamRecord> {
+    if kept.iter().copied().eq(0..batch.len()) {
+        return batch.into();
+    }
+    if let Some(log) = log {
+        log.borrow_mut().add(&batch, kept);
+    }
+    let mut batch: Vec<Option<BamRecord>> = batch.into_iter().map(Some).collect();
+    kept.iter()
+        .map(|&place| batch[place].take().expect("a read is kept once"))
+        .collect()
 }
 
 /// A stream through a [`Downsampler`], a batch at a time.
@@ -389,26 +408,18 @@ impl PileLog {
             .collect()
     }
 
-    fn add(&mut self, batch: &[BamRecord], out: &[BamRecord]) {
+    fn add(&mut self, batch: &[BamRecord], kept: &[usize]) {
         let id = self.batches;
         self.batches += 1;
-        let input = Self::keys(batch);
-        let mut rank: HashMap<&PileKey, u32> = HashMap::new();
-        for (place, key) in Self::keys(out).iter().enumerate() {
-            let at = input
-                .iter()
-                .find(|k| *k == key)
-                .expect("a kept read is a batch read");
-            rank.insert(at, place as u32);
+        let mut rank: Vec<Option<u32>> = vec![None; batch.len()];
+        for (out, &place) in kept.iter().enumerate() {
+            rank[place] = Some(out as u32);
         }
-        for key in &input {
-            self.by_start.entry(key.0).or_default().push((
-                key.1.clone(),
-                key.2,
-                key.3,
-                id,
-                rank.get(key).copied(),
-            ));
+        for (key, rank) in Self::keys(batch).into_iter().zip(rank) {
+            self.by_start
+                .entry(key.0)
+                .or_default()
+                .push((key.1, key.2, key.3, id, rank));
         }
     }
 
@@ -500,13 +511,8 @@ impl<R: std::borrow::BorrowMut<JavaRandom>> Iterator for Downsampled<'_, R> {
                     .expect("just peeked"),
             );
         }
-        let out = (self.downsampler.run)(&batch, self.random.borrow_mut());
-        if let Some(log) = &self.log {
-            if out.len() != batch.len() {
-                log.borrow_mut().add(&batch, &out);
-            }
-        }
-        self.out = out.into();
+        let kept = (self.downsampler.run)(&batch, self.random.borrow_mut());
+        self.out = kept_reads(batch, &kept, self.log.as_deref());
         self.next()
     }
 }
@@ -650,7 +656,7 @@ impl Gated<'_> {
                     }
                     if stop_at_draws {
                         let mut trial = random.clone();
-                        let out = (downsampler.run)(&batch, &mut trial);
+                        let kept = (downsampler.run)(&batch, &mut trial);
                         if trial != *random {
                             let start = read_utils::start(&batch[0]);
                             self.held_back = Some(batch);
@@ -659,24 +665,15 @@ impl Gated<'_> {
                                 after: self.last[0],
                             };
                         }
-                        self.take(&batch, out);
+                        self.out = kept_reads(batch, &kept, self.log.as_deref());
                         continue;
                     }
                     batch
                 }
             };
-            let out = (downsampler.run)(&batch, random);
-            self.take(&batch, out);
+            let kept = (downsampler.run)(&batch, random);
+            self.out = kept_reads(batch, &kept, self.log.as_deref());
         }
-    }
-
-    fn take(&mut self, batch: &[BamRecord], out: Vec<BamRecord>) {
-        if let Some(log) = &self.log {
-            if out.len() != batch.len() {
-                log.borrow_mut().add(batch, &out);
-            }
-        }
-        self.out = out.into();
     }
 }
 
