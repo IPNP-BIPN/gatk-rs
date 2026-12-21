@@ -8834,6 +8834,12 @@ fn push_supporting_dictionary(
 }
 
 pub fn calculate_genotype_posteriors(parser: &Parser) -> Outcome {
+    streamed_walk(parser, |stream| {
+        calculate_genotype_posteriors_run(parser, stream)
+    })
+}
+
+fn calculate_genotype_posteriors_run(parser: &Parser, stream: bool) -> Outcome {
     use gatk_tools::calculate_genotype_posteriors as posteriors;
 
     let VariantWalkerStart {
@@ -8841,18 +8847,34 @@ pub fn calculate_genotype_posteriors(parser: &Parser) -> Outcome {
         text,
         codec: _,
         intervals,
-    } = variant_walker_startup(parser, "CalculateGenotypePosteriors")?;
+    } = if stream {
+        variant_walker_startup_streamed(parser, "CalculateGenotypePosteriors")?.0
+    } else {
+        variant_walker_startup(parser, "CalculateGenotypePosteriors")?
+    };
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
-    // Every supporting callset, read whole: `featureContext.getValues` asks each of them for the
-    // records at the driving record's locus, and only those with the SAME START are used.
+    // Every supporting callset, read beside the traversal or whole: `featureContext.getValues` asks
+    // each of them for the records at the driving record's locus, and only those with the SAME
+    // START are used.
+    let mut streamed_callsets: Vec<VcfInput> = Vec::new();
     let mut supporting: Vec<(String, posteriors::Record)> = Vec::new();
     let mut supporting_dictionaries: Vec<Vec<htsjdk_bam::header::SequenceRecord>> = Vec::new();
     // Only a supporting record at a driving record's start is ever used, so only those are kept:
     // a whole chr20 of gnomAD held decoded was 9 GiB.
     let wanted = driving_starts(&text);
     for path in arguments(parser, "supporting-callsets") {
+        if stream {
+            let callset = VcfInput::streamed(&path).ok_or_else(streamed_run_restart)?;
+            push_supporting_dictionary(
+                &mut supporting_dictionaries,
+                &callset.file.header.lines,
+                &path,
+            );
+            streamed_callsets.push(callset);
+            continue;
+        }
         if let Some((lines, records)) = (!crate::bcf::is_bcf(&path))
             .then(|| streamed_supporting(&path, wanted.as_ref()))
             .flatten()
@@ -9015,125 +9037,6 @@ pub fn calculate_genotype_posteriors(parser: &Parser) -> Outcome {
     let missing_reference_samples = number_or(parser, "num-reference-samples-if-no-call", 0);
     let skip_population_priors = flag(parser, "skip-population-priors");
 
-    let located: Vec<LocatedRecord> = file
-        .records
-        .iter()
-        .enumerate()
-        .map(|(index, record)| LocatedRecord {
-            index,
-            contig: record.contig.clone(),
-            start: record.start as i32,
-            stop: record.stop as i32,
-        })
-        .collect();
-    if gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref()).is_some()
-        && !has_feature_index(&input)
-    {
-        return Err(Thrown {
-            failure: Failure::User,
-            exception: "org.broadinstitute.hellbender.exceptions.UserException",
-            message: Some(format!(
-                "Input {input} must support random access to enable traversal by intervals. \
-                 If it's a file, please index it using the bundled tool IndexFeatureFile"
-            )),
-        });
-    }
-
-    let mut written: Vec<htsjdk_vcf::variant::VariantContext> = Vec::new();
-    for located in gatk_engine::variant_source::traverse(&located, intervals.as_deref()) {
-        // The family priors first, and only over a biallelic record.
-        let family;
-        let original = if !skip_family_priors && file.records[located.index].alleles.len() == 2 {
-            family = gatk_tools::family_priors::calculate_posterior_gls(
-                &file.records[located.index],
-                &trios,
-                de_novo_prior,
-            )
-            .map_err(Thrown::user)?;
-            &family
-        } else {
-            &file.records[located.index]
-        };
-        // `calculateChromosomeCounts(builder, false)` on every record, whatever the priors do next.
-        let mut bridged = crate::variant_bridge::to_engine(original);
-        gatk_tools::select_variants::calculate_chromosome_counts(&mut bridged.record.variant);
-        let mut vc = crate::variant_bridge::from_engine(original, &bridged.record);
-        if skip_population_priors {
-            written.push(vc);
-            continue;
-        }
-
-        let record = gatk_tools::calculate_genotype_posteriors::record_from_vc(&vc);
-        let matching: Vec<posteriors::Record> = supporting_at
-            .get(&(vc.contig.clone(), record.start))
-            .cloned()
-            .unwrap_or_default();
-        let answer = posteriors::calculate_posterior_probs(
-            &record,
-            &matching,
-            if matching.is_empty() {
-                missing_reference_samples
-            } else {
-                0
-            },
-            &options,
-        );
-
-        if let Some(prior) = &answer.prior {
-            vc.attributes.retain(|(key, _)| key != "PG");
-            vc.attributes.push((
-                "PG".to_string(),
-                htsjdk_vcf::variant::Value::Str(
-                    prior
-                        .iter()
-                        .map(|value| value.to_string())
-                        .collect::<Vec<_>>()
-                        .join(","),
-                ),
-            ));
-        }
-        for called in &answer.genotypes {
-            let Some(genotype) = vc
-                .genotypes
-                .iter_mut()
-                .find(|genotype| genotype.sample_name == called.sample)
-            else {
-                continue;
-            };
-            // A genotype with neither PP nor real PLs is copied through as it is, so a `./.`
-            // keeps its no-call alleles instead of losing them to the index lookup below.
-            let Some(values) = &called.posteriors else {
-                continue;
-            };
-            genotype.alleles = posteriors::called_alleles(called, &original.alleles);
-            if let Some(gq) = called.gq {
-                genotype.gq = Some(gq);
-            }
-            if called.stripped {
-                genotype.ad = None;
-                genotype.dp = None;
-                genotype.pl = None;
-                genotype.extended.clear();
-            }
-            genotype.extended.retain(|(key, _)| key != "PP");
-            genotype.extended.push((
-                "PP".to_string(),
-                htsjdk_vcf::variant::Value::Str(
-                    values
-                        .iter()
-                        .map(|value| value.to_string())
-                        .collect::<Vec<_>>()
-                        .join(","),
-                ),
-            ));
-        }
-        // `calculateChromosomeCounts(builder, true)` again, over the recalled genotypes.
-        if answer.prior.is_some() {
-            gatk_tools::population_priors::chromosome_counts(&mut vc);
-        }
-        written.push(vc);
-    }
-
     // The two header lines the tool adds, plus the three the RECOMPUTATION needs: every record goes
     // through `calculateChromosomeCounts`, so `AC`, `AF` and `AN` are written whether the input
     // declared them or not. Measured on every accepted row of this tool's array, where the port
@@ -9234,19 +9137,136 @@ pub fn calculate_genotype_posteriors(parser: &Parser) -> Outcome {
     // `##reference` line the reference never writes. Measured on every accepted row here.
 
     let keep = variant_output_filter(parser, intervals.as_deref())?;
-    written.retain(|record| keep(record));
-    if flag(parser, "sites-only-vcf-output") {
+    let sites_only = flag(parser, "sites-only-vcf-output");
+    if sites_only {
         header.samples.clear();
-        for record in &mut written {
+    }
+    let records: Driven = if stream {
+        driven(&input, &file, intervals.as_deref(), false)?
+    } else {
+        Box::new(
+            variants_in_traversal(&file.records, intervals.as_deref(), &input)?
+                .into_iter()
+                .map(|record| Ok(std::borrow::Cow::Borrowed(record))),
+        )
+    };
+    let mut callsets: Vec<FeatureLookup> = streamed_callsets
+        .iter_mut()
+        .map(|callset| FeatureLookup::new(callset, &file.header))
+        .collect();
+    let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&header);
+    let mut writer = VariantStreamWriter::create(parser, &output, &header.write(), None)?;
+    let mut write = |mut record: htsjdk_vcf::variant::VariantContext| -> Result<(), Thrown> {
+        if !keep(&record) {
+            return Ok(());
+        }
+        if sites_only {
             record.genotypes.clear();
         }
+        writer.write(&encoder, &record)
+    };
+    for driving in records {
+        let driving = &*driving?;
+        // The family priors first, and only over a biallelic record.
+        let family;
+        let original = if !skip_family_priors && driving.alleles.len() == 2 {
+            family =
+                gatk_tools::family_priors::calculate_posterior_gls(driving, &trios, de_novo_prior)
+                    .map_err(Thrown::user)?;
+            &family
+        } else {
+            driving
+        };
+        // `calculateChromosomeCounts(builder, false)` on every record, whatever the priors do next.
+        let mut bridged = crate::variant_bridge::to_engine(original);
+        gatk_tools::select_variants::calculate_chromosome_counts(&mut bridged.record.variant);
+        let mut vc = crate::variant_bridge::from_engine(original, &bridged.record);
+        if skip_population_priors {
+            write(vc)?;
+            continue;
+        }
+
+        let record = gatk_tools::calculate_genotype_posteriors::record_from_vc(&vc);
+        let mut matching: Vec<posteriors::Record> = supporting_at
+            .get(&(vc.contig.clone(), record.start))
+            .cloned()
+            .unwrap_or_default();
+        for callset in &mut callsets {
+            callset.reach(&vc)?;
+            matching.extend(
+                callset
+                    .starting_at(&vc)
+                    .into_iter()
+                    .map(posteriors::record_from_vc),
+            );
+        }
+        let answer = posteriors::calculate_posterior_probs(
+            &record,
+            &matching,
+            if matching.is_empty() {
+                missing_reference_samples
+            } else {
+                0
+            },
+            &options,
+        )
+        .map_err(|refusal| Thrown::user(refusal.message(&vc.contig)))?;
+
+        if let Some(prior) = &answer.prior {
+            vc.attributes.retain(|(key, _)| key != "PG");
+            vc.attributes.push((
+                "PG".to_string(),
+                htsjdk_vcf::variant::Value::Str(
+                    prior
+                        .iter()
+                        .map(|value| value.to_string())
+                        .collect::<Vec<_>>()
+                        .join(","),
+                ),
+            ));
+        }
+        for called in &answer.genotypes {
+            let Some(genotype) = vc
+                .genotypes
+                .iter_mut()
+                .find(|genotype| genotype.sample_name == called.sample)
+            else {
+                continue;
+            };
+            // A genotype with neither PP nor real PLs is copied through as it is, so a `./.`
+            // keeps its no-call alleles instead of losing them to the index lookup below.
+            let Some(values) = &called.posteriors else {
+                continue;
+            };
+            genotype.alleles = posteriors::called_alleles(called, &original.alleles);
+            if let Some(gq) = called.gq {
+                genotype.gq = Some(gq);
+            }
+            if called.stripped {
+                genotype.ad = None;
+                genotype.dp = None;
+                genotype.pl = None;
+                genotype.extended.clear();
+            }
+            genotype.extended.retain(|(key, _)| key != "PP");
+            genotype.extended.push((
+                "PP".to_string(),
+                htsjdk_vcf::variant::Value::Str(
+                    values
+                        .iter()
+                        .map(|value| value.to_string())
+                        .collect::<Vec<_>>()
+                        .join(","),
+                ),
+            ));
+        }
+        // `calculateChromosomeCounts(builder, true)` again, over the recalled genotypes.
+        if answer.prior.is_some() {
+            gatk_tools::population_priors::chromosome_counts(&mut vc);
+        }
+        write(vc)?;
     }
-    let text = htsjdk_vcf::vcf_file::write_vcf(&header, &written).map_err(|error| Thrown {
-        failure: Failure::User,
-        exception: "org.broadinstitute.hellbender.exceptions.UserException",
-        message: Some(format!("{error:?}")),
-    })?;
-    write_variant_output(parser, &output, &text)?;
+    writer.finish(parser)?;
     Ok(None)
 }
 

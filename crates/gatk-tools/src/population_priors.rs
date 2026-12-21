@@ -59,7 +59,8 @@ impl PopulationPriors {
             &matching,
             self.num_ref_if_missing,
             &OPTIONS,
-        );
+        )
+        .map_err(|refusal| refusal.message(&vc.contig))?;
         let mut out = vc.clone();
         for called in &answer.genotypes {
             let Some(genotype) = out

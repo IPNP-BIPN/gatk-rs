@@ -315,6 +315,24 @@ fn remap_alleles(record: &Record, common_ref: &Allele) -> Vec<Allele> {
         .collect()
 }
 
+/// `getAlleleCounts`' refusal: a record at `start` whose AC or MLEAC has not one value for each
+/// alternate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CountMismatch {
+    pub start: i32,
+}
+
+impl CountMismatch {
+    /// The `UserException`'s message, for a record of `contig`.
+    pub fn message(&self, contig: &str) -> String {
+        format!(
+            "Variant does not contain the same number of MLE allele counts as alternate alleles \
+             for record at {contig}:{}",
+            self.start
+        )
+    }
+}
+
 /// `addAlleleCounts`: MLEAC first unless `use_ac`, then AC, then the genotypes themselves.
 ///
 /// Each count is keyed by the allele as `remapped` onto the common reference, so a panel that
@@ -324,7 +342,7 @@ pub fn add_allele_counts(
     record: &Record,
     remapped: &[Allele],
     use_ac: bool,
-) {
+) -> Result<(), CountMismatch> {
     let allele_counts: Vec<i32> = if record.attributes.contains_key("MLEAC") && !use_ac {
         record.attribute_ints("MLEAC").expect("an MLEAC")
     } else if record.attributes.contains_key("AC") {
@@ -334,6 +352,11 @@ pub fn add_allele_counts(
             .map(|index| record.called_chr_count(index))
             .collect()
     };
+    if allele_counts.len() + 1 != record.alleles.len() {
+        return Err(CountMismatch {
+            start: record.start,
+        });
+    }
     let alternate_sum: i32 = allele_counts.iter().sum();
 
     for (index, allele) in record.alleles.iter().enumerate() {
@@ -350,6 +373,7 @@ pub fn add_allele_counts(
         };
         *counts.entry(remapped[index].clone()).or_insert(0) += count;
     }
+    Ok(())
 }
 
 /// What one record comes out as.
@@ -381,7 +405,7 @@ pub fn calculate_posterior_probs(
     resources: &[Record],
     num_ref_samples_from_missing_resources: i32,
     options: &Options,
-) -> Posteriors {
+) -> Result<Posteriors, CountMismatch> {
     let use_discovered_ac_for_missing = !options.ignore_input_samples_for_missing_resources
         && (record.genotypes.len() >= MIN_SAMPLES_TO_USE_INPUTS
             || num_ref_samples_from_missing_resources != 0);
@@ -403,7 +427,7 @@ pub fn calculate_posterior_probs(
                 resource,
                 &resource_remapped,
                 !options.use_mleac,
-            );
+            )?;
         }
     }
     if (options.use_input_samples_allele_counts && !resources.is_empty())
@@ -414,7 +438,7 @@ pub fn calculate_posterior_probs(
             record,
             &remapped,
             !options.use_mleac,
-        );
+        )?;
     }
 
     *total_allele_counts.entry(common_ref.clone()).or_insert(0) +=
@@ -531,14 +555,14 @@ pub fn calculate_posterior_probs(
     // A hom-ref block keeps its counts and gains no prior.
     let is_hom_ref_block =
         record.alternates().len() == 1 && record.alleles.iter().any(Allele::is_non_ref);
-    Posteriors {
+    Ok(Posteriors {
         prior: if is_hom_ref_block {
             None
         } else {
             Some(gls_to_pls(&prior))
         },
         genotypes: called,
-    }
+    })
 }
 
 /// `MathUtils.maxElementIndex`, which keeps the FIRST maximum.
@@ -616,9 +640,10 @@ pub fn apply(
     } else {
         0
     };
-    Some(calculate_posterior_probs(
-        record, &matching, num_ref, options,
-    ))
+    Some(
+        calculate_posterior_probs(record, &matching, num_ref, options)
+            .expect("a count for every alternate"),
+    )
 }
 
 /// One record as the posteriors read it: the alleles, the counts in INFO, and the genotypes.
