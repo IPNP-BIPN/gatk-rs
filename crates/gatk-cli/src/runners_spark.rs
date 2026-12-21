@@ -5102,82 +5102,87 @@ pub fn collect_multiple_metrics_spark(parser: &Parser) -> Outcome {
         ];
     }
 
-    let allow_all = |_: &BamRecord| true;
-    let mut reads = None;
+    // `validateCollector`, naming the first enum constant's own class: every collector asks for the
+    // same order of the same header.
+    let insert_size = |collector: &String| collector == "CollectInsertSizeMetrics";
+    let order = start.header.attributes.get("SO").unwrap_or("unsorted");
+    if order != "coordinate" {
+        let constant = if insert_size(&collectors[0]) { 1 } else { 2 };
+        return Err(Thrown::user(format!(
+            "Input \"org.broadinstitute.hellbender.tools.spark.pipelines.metrics.\
+             CollectMultipleMetricsSpark$SparkCollectors${constant}\" has sort order \
+             \"{order}\" but \"coordinate\" is required.If you believe the file to be \
+             sorted correctly, use assume-sorted=true"
+        )));
+    }
+
+    // One traversal feeds every collector asked for; what each writes or refuses comes after it, in
+    // the order asked. `InsertSizeMetricsCollector.getDefaultReadFilters`; its
+    // `MappingQualityReadFilter` is parameterised at nought and keeps every read.
+    let chain = gatk_tools::plugin_ownership::default_filters("CollectInsertSizeMetricsSpark")
+        .unwrap_or_default()
+        .iter()
+        .filter(|name| **name != "MappingQualityReadFilter")
+        .map(|name| gatk_tools::filter_resolution::ResolvedFilter {
+            name: name.to_string(),
+            negated: false,
+        })
+        .collect::<Vec<_>>();
+    let filter = read_filter(parser, &chain, &start.header)?;
+    let headers = vec![
+        crate::command_line::expanded(tool, parser),
+        format!("Started on: {}", java_display_now()),
+    ];
+    let mut failure = None;
+    let mut any = false;
+    let mut yields = gatk_tools::spark_metrics::QualityYield::default();
+    let mut reads =
+        gatk_tools::read_walker::traverse_iter(&start.source, &start.intervals, false, |_| true)
+            .map_err(|error| Thrown::user(format!("{error:?}")))?
+            .map_while(|record| {
+                record
+                    .map_err(|error| failure = Some(Thrown::user(format!("{error:?}"))))
+                    .ok()
+            })
+            .inspect(|read| yields.add(read, false));
+    let inserts = collectors.iter().any(insert_size).then(|| {
+        gatk_tools::spark_metrics::insert_size(
+            reads.by_ref().filter(&filter).inspect(|_| any = true),
+            &start.header,
+            &insert_size_settings(parser),
+            &headers,
+        )
+    });
+    reads.by_ref().for_each(drop);
+    drop(reads);
+    if let Some(thrown) = failure {
+        return Err(thrown);
+    }
+    let yields = yields.finish(&headers);
+
     // The stage and task the next job takes: an aggregate is one, and `isEmpty` one more.
     let mut stage = 0;
     for collector in &collectors {
-        let insert_size = collector == "CollectInsertSizeMetrics";
-        // `validateCollector`, naming the enum constant's own class, and with the output's name
-        // chosen first.
-        let order = start.header.attributes.get("SO").unwrap_or("unsorted");
-        if order != "coordinate" {
-            let constant = if insert_size { 1 } else { 2 };
-            return Err(Thrown::user(format!(
-                "Input \"org.broadinstitute.hellbender.tools.spark.pipelines.metrics.\
-                 CollectMultipleMetricsSpark$SparkCollectors${constant}\" has sort order \
-                 \"{order}\" but \"coordinate\" is required.If you believe the file to be \
-                 sorted correctly, use assume-sorted=true"
-            )));
-        }
-        if reads.is_none() {
-            let records =
-                gatk_tools::read_walker::traverse(&start.source, &start.intervals, &allow_all)
-                    .map_err(|error| Thrown::user(format!("{error:?}")))?;
-            let headers = vec![
-                crate::command_line::expanded(tool, parser),
-                format!("Started on: {}", java_display_now()),
-            ];
-            reads = Some((records, headers));
-        }
-        let Some((records, headers)) = &reads else {
-            unreachable!("the reads were just traversed");
-        };
-        if insert_size {
-            // `InsertSizeMetricsCollector.getDefaultReadFilters`; its `MappingQualityReadFilter`
-            // is parameterised at nought and keeps every read.
-            let chain =
-                gatk_tools::plugin_ownership::default_filters("CollectInsertSizeMetricsSpark")
-                    .unwrap_or_default()
-                    .iter()
-                    .filter(|name| **name != "MappingQualityReadFilter")
-                    .map(|name| gatk_tools::filter_resolution::ResolvedFilter {
-                        name: name.to_string(),
-                        negated: false,
-                    })
-                    .collect::<Vec<_>>();
-            let filter = read_filter(parser, &chain, &start.header)?;
-            let kept = records
-                .iter()
-                .filter(|read| filter(read))
-                .cloned()
-                .collect::<Vec<_>>();
-            if kept.is_empty() {
-                return Err(Thrown::non_user(
-                    "org.broadinstitute.hellbender.exceptions.GATKException",
-                    "No valid reads found in input file.",
-                ));
-            }
-            let text = gatk_tools::spark_metrics::insert_size(
-                &kept,
-                &start.header,
-                &insert_size_settings(parser),
-                headers,
-            )
-            .map_err(|message| {
-                let task = stage + 1;
-                eprintln!("ERROR Executor - Exception in task 0.0 in stage {task}.0 (TID {task})");
-                Thrown::non_user("org.apache.spark.SparkException", message)
-            })?;
-            if let Some(text) = text {
-                write_multiple_metrics(&format!("{base}.insertSizeMetrics.txt"), &text)?;
-            }
-            stage += 2;
-        } else {
-            let text = gatk_tools::spark_metrics::quality_yield(records.iter(), false, headers);
-            write_multiple_metrics(&format!("{base}.qualityYieldMetrics.txt"), &text)?;
+        let Some(inserts) = inserts.as_ref().filter(|_| insert_size(collector)) else {
+            write_multiple_metrics(&format!("{base}.qualityYieldMetrics.txt"), &yields)?;
             stage += 1;
+            continue;
+        };
+        if !any {
+            return Err(Thrown::non_user(
+                "org.broadinstitute.hellbender.exceptions.GATKException",
+                "No valid reads found in input file.",
+            ));
         }
+        let text = inserts.as_ref().map_err(|message| {
+            let task = stage + 1;
+            eprintln!("ERROR Executor - Exception in task 0.0 in stage {task}.0 (TID {task})");
+            Thrown::non_user("org.apache.spark.SparkException", message.clone())
+        })?;
+        if let Some(text) = text {
+            write_multiple_metrics(&format!("{base}.insertSizeMetrics.txt"), text)?;
+        }
+        stage += 2;
     }
     Ok(None)
 }
