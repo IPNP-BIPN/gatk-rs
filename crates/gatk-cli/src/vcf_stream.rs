@@ -12,6 +12,7 @@ use htsjdk_vcf::reader::VcfFile;
 use htsjdk_vcf::record_parse::{decode_line_with, InfoTypes, RecordError};
 use htsjdk_vcf::variant::VariantContext;
 use htsjdk_vcf::VcfHeader;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 /// Where the header ends: just past the `#CHROM` line, or `None` when there is none.
@@ -236,6 +237,83 @@ impl Iterator for Records<'_> {
     }
 }
 
+/// A sorted feature file read along a traversal sorted as it is, holding only the records around
+/// the one at hand: what `FeatureContext.getValues` is to a walker.
+pub struct FeatureWindow<'a> {
+    records: Records<'a>,
+    /// The file's contigs, in its header's order.
+    contigs: Vec<String>,
+    /// The records read and not yet passed, with their contig's rank.
+    window: VecDeque<(usize, VariantContext)>,
+    /// The rank and start of the last record read, and of the last query.
+    read: (usize, i64),
+    asked: (usize, i64),
+    finished: bool,
+}
+
+impl<'a> FeatureWindow<'a> {
+    pub fn new(records: Records<'a>, contigs: Vec<String>) -> Self {
+        FeatureWindow {
+            records,
+            contigs,
+            window: VecDeque::new(),
+            read: (0, 0),
+            asked: (0, 0),
+            finished: false,
+        }
+    }
+
+    /// The records overlapping `start..=stop` of `contig`, in file order. `None` when the file
+    /// cannot be read, or when it or the queries are not sorted as its header's contigs are: the
+    /// caller then reads the file whole.
+    pub fn overlapping(
+        &mut self,
+        contig: &str,
+        start: i64,
+        stop: i64,
+    ) -> Option<impl Iterator<Item = &VariantContext>> {
+        if self.contigs.is_empty() {
+            return None;
+        }
+        // A contig the file does not declare has no records in it.
+        let rank = self.contigs.iter().position(|name| name == contig);
+        if let Some(rank) = rank {
+            if (rank, start) < self.asked {
+                return None;
+            }
+            self.asked = (rank, start);
+            self.window
+                .retain(|(at, record)| *at == rank && record.stop >= start);
+            while !self.finished && self.read <= (rank, stop) {
+                let Some(record) = self.records.next() else {
+                    self.finished = true;
+                    break;
+                };
+                let record = record.ok()?;
+                let at = self
+                    .contigs
+                    .iter()
+                    .position(|name| *name == record.contig)?;
+                if (at, record.start) < self.read {
+                    return None;
+                }
+                self.read = (at, record.start);
+                if at > rank || (at == rank && record.stop >= start) {
+                    self.window.push_back((at, record));
+                }
+            }
+        }
+        Some(
+            self.window
+                .iter()
+                .filter(move |(at, record)| {
+                    Some(*at) == rank && record.start <= stop && start <= record.stop
+                })
+                .map(|(_, record)| record),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,5 +358,36 @@ mod tests {
         assert_eq!(count, lines);
         let file = htsjdk_vcf::reader::read_vcf(&header).unwrap();
         check(Records::new(Body::Stream(reader), &file, count).collect());
+    }
+
+    /// Each query sees the records over it, a long one included, however many contigs the file
+    /// has between them, and a query or a file that goes back is refused.
+    #[test]
+    fn a_feature_window_follows_a_sorted_traversal() {
+        let header = "##fileformat=VCFv4.2\n##contig=<ID=1>\n##contig=<ID=2>\n##contig=<ID=3>\n\
+                      ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n\
+                      #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
+        let file = htsjdk_vcf::reader::read_vcf(header).unwrap();
+        let contigs = || ["1", "2", "3"].map(str::to_string).to_vec();
+        let body = "1\t10\t.\tA\t<DEL>\t.\t.\tEND=50\n1\t20\t.\tA\tC\t.\t.\t.\n\
+                    2\t5\t.\tA\tC\t.\t.\t.\n3\t7\t.\tACG\tA\t.\t.\t.\n";
+        let records = |body: &'static str| Records::new(Body::Text(body.lines()), &file, 6);
+        let mut window = FeatureWindow::new(records(body), contigs());
+        let mut starts = |contig, start, stop| -> Option<Vec<i64>> {
+            let found = window.overlapping(contig, start, stop)?;
+            Some(found.map(|record| record.start).collect())
+        };
+        assert_eq!(starts("1", 1, 5), Some(vec![]));
+        assert_eq!(starts("1", 20, 22), Some(vec![10, 20]));
+        assert_eq!(starts("1", 40, 40), Some(vec![10]));
+        assert_eq!(starts("3", 9, 9), Some(vec![7]));
+        assert_eq!(starts("4", 9, 9), Some(vec![]));
+        assert_eq!(starts("2", 5, 5), None);
+
+        let mut unsorted = FeatureWindow::new(
+            records("1\t20\t.\tA\tC\t.\t.\t.\n1\t10\t.\tA\tC\t.\t.\t.\n"),
+            contigs(),
+        );
+        assert!(unsorted.overlapping("1", 30, 30).is_none());
     }
 }

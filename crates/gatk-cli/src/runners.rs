@@ -10905,10 +10905,9 @@ pub fn collect_f1r2_counts(parser: &Parser) -> Outcome {
 /// genotype, holding `FRACTION` and `BETA` and nothing else. The germline resource is queried by
 /// overlap and only its FIRST record is read, its `AF` values summed.
 pub fn create_somatic_panel_of_normals(parser: &Parser) -> Outcome {
-    use gatk_tools::create_somatic_panel_of_normals as pon;
-    use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType};
-    use htsjdk_vcf::variant::Value;
-
+    if create_somatic_panel_of_normals_streamed(parser).is_some() {
+        return Ok(Some("SUCCESS".to_string()));
+    }
     let VariantWalkerStart {
         input,
         text,
@@ -10918,14 +10917,6 @@ pub fn create_somatic_panel_of_normals(parser: &Parser) -> Outcome {
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
-    let min_sample_count = number_or(
-        parser,
-        "min-sample-count",
-        pon::DEFAULT_MIN_SAMPLE_COUNT as i32,
-    );
-    let max_germline_probability = scalar(parser, "max-germline-probability")
-        .and_then(|text| text.parse::<f64>().ok())
-        .unwrap_or(pon::DEFAULT_MAX_GERMLINE_PROBABILITY);
     let germline = match argument(parser, "germline-resource") {
         Some(path) => Some(feature_variants(&path)?.0),
         None => None,
@@ -10933,7 +10924,81 @@ pub fn create_somatic_panel_of_normals(parser: &Parser) -> Outcome {
 
     let file = htsjdk_vcf::reader::read_vcf(&text)
         .map_err(|failure| Thrown::user(format!("{:?}", failure.error)))?;
-    let samples = file.header.samples.clone();
+    let Some(mut header) = panel_header(parser, &file) else {
+        // `setSequenceDictionary(null)`, after `createVCFWriter` opened the file and before the
+        // header was written: `closeTool` closes a writer that wrote nothing.
+        write_variant_output(parser, &output, "")?;
+        return Err(Thrown::non_user(
+            "java.lang.NullPointerException",
+            "Cannot invoke \"htsjdk.samtools.SAMSequenceDictionary.getSequences()\" because \
+             \"dictionary\" is null",
+        ));
+    };
+
+    let site = panel_site(parser, file.header.samples.len());
+    let mut written: Vec<htsjdk_vcf::variant::VariantContext> = Vec::new();
+    for record in variants_in_traversal(&file.records, intervals.as_deref(), &input)? {
+        let known = germline.iter().flatten().find(|candidate| {
+            candidate.contig == record.contig
+                && candidate.start <= record.stop
+                && record.start <= candidate.stop
+        });
+        written.extend(site(record, known));
+    }
+
+    apply_sites_only(parser, &mut header, &mut written);
+    let out = write_vcf_honouring_lenient(parser, &header, &written)?;
+    write_variant_output(parser, &output, &out)?;
+    Ok(Some("SUCCESS".to_string()))
+}
+
+/// [`create_somatic_panel_of_normals`] with neither file held. `None` on any refusal.
+fn create_somatic_panel_of_normals_streamed(parser: &Parser) -> Option<()> {
+    let resource = match argument(parser, "germline-resource") {
+        Some(path) => Some(open_vcf_stream(&path)?),
+        None => None,
+    };
+    let (known_file, mut known) = match resource {
+        Some((file, lines, header_lines)) => (Some(file), Some((lines, header_lines))),
+        None => (None, None),
+    };
+    variants_streamed(parser, "CreateSomaticPanelOfNormals", |file| {
+        let mut germline = match (&known_file, known.take()) {
+            (Some(file), Some((lines, header_lines))) => {
+                Some(crate::vcf_stream::FeatureWindow::new(
+                    crate::vcf_stream::Records::new(
+                        crate::vcf_stream::Body::Stream(lines),
+                        file,
+                        header_lines,
+                    ),
+                    header_contigs(&file.header),
+                ))
+            }
+            _ => None,
+        };
+        let site = panel_site(parser, file.header.samples.len());
+        Some((
+            panel_header(parser, file)?,
+            move |record: htsjdk_vcf::variant::VariantContext| {
+                let known = match &mut germline {
+                    Some(germline) => germline
+                        .overlapping(&record.contig, record.start, record.stop)?
+                        .next(),
+                    None => None,
+                };
+                Some(site(&record, known))
+            },
+        ))
+    })
+}
+
+/// The panel's header: the tool's lines, one per normal sample, and the input's contigs, without
+/// which there is `None`.
+fn panel_header(
+    parser: &Parser,
+    file: &htsjdk_vcf::reader::VcfFile,
+) -> Option<htsjdk_vcf::VcfHeader> {
+    use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType};
 
     let mut header = htsjdk_vcf::header::VcfHeader::new();
     header.lines.extend(default_tool_vcf_header_lines(
@@ -10956,7 +11021,7 @@ pub fn create_somatic_panel_of_normals(parser: &Parser) -> Outcome {
         description: "Beta distribution parameters to fit artifact allele fractions".to_string(),
         extra: Vec::new(),
     });
-    for sample in &samples {
+    for sample in &file.header.samples {
         let line = HeaderLine::Unstructured {
             key: "normal_sample".to_string(),
             value: sample.clone(),
@@ -10975,14 +11040,7 @@ pub fn create_somatic_panel_of_normals(parser: &Parser) -> Outcome {
         })
         .collect();
     if contigs.is_empty() {
-        // `setSequenceDictionary(null)`, after `createVCFWriter` opened the file and before the
-        // header was written: `closeTool` closes a writer that wrote nothing.
-        write_variant_output(parser, &output, "")?;
-        return Err(Thrown::non_user(
-            "java.lang.NullPointerException",
-            "Cannot invoke \"htsjdk.samtools.SAMSequenceDictionary.getSequences()\" because \
-             \"dictionary\" is null",
-        ));
+        return None;
     }
     for (index, fields) in contigs.iter().enumerate() {
         let field = |key: &str| {
@@ -11011,26 +11069,30 @@ pub fn create_somatic_panel_of_normals(parser: &Parser) -> Outcome {
             fields: rebuilt,
         });
     }
+    Some(header)
+}
 
-    let finish = |written: &[htsjdk_vcf::variant::VariantContext]| -> Result<(), Thrown> {
-        let mut header = header.clone();
-        let mut records = written.to_vec();
-        apply_sites_only(parser, &mut header, &mut records);
-        let out = write_vcf_honouring_lenient(parser, &header, &records)?;
-        write_variant_output(parser, &output, &out)
-    };
+/// The panel's record for a site and the germline resource's first record over it, if the site
+/// belongs in the panel.
+fn panel_site(
+    parser: &Parser,
+    samples: usize,
+) -> impl Fn(
+    &htsjdk_vcf::variant::VariantContext,
+    Option<&htsjdk_vcf::variant::VariantContext>,
+) -> Option<htsjdk_vcf::variant::VariantContext> {
+    use gatk_tools::create_somatic_panel_of_normals as pon;
+    use htsjdk_vcf::variant::Value;
 
-    let germline_frequency = |record: &htsjdk_vcf::variant::VariantContext| -> f64 {
-        let Some(resource) = germline.as_ref() else {
-            return 0.0;
-        };
-        let Some(first) = resource.iter().find(|candidate| {
-            candidate.contig == record.contig
-                && candidate.start <= record.stop
-                && record.start <= candidate.stop
-        }) else {
-            return 0.0;
-        };
+    let min_sample_count = number_or(
+        parser,
+        "min-sample-count",
+        pon::DEFAULT_MIN_SAMPLE_COUNT as i32,
+    );
+    let max_germline_probability = scalar(parser, "max-germline-probability")
+        .and_then(|text| text.parse::<f64>().ok())
+        .unwrap_or(pon::DEFAULT_MAX_GERMLINE_PROBABILITY);
+    let germline_frequency = |first: &htsjdk_vcf::variant::VariantContext| -> f64 {
         // `getAttributeAsDoubleList(vc, AF, 0.0)`: a missing value reads as the default.
         let text_of = |value: &Value| value.format().unwrap_or_default();
         let values: Vec<String> = match first.attributes.iter().find(|(key, _)| key == "AF") {
@@ -11049,10 +11111,7 @@ pub fn create_somatic_panel_of_normals(parser: &Parser) -> Outcome {
             })
             .sum()
     };
-
-    let kept = variants_in_traversal(&file.records, intervals.as_deref(), &input)?;
-    let mut written: Vec<htsjdk_vcf::variant::VariantContext> = Vec::new();
-    for record in kept {
+    move |record, known| {
         record.genotypes.decode();
         let site = pon::Site {
             contig: record.contig.clone(),
@@ -11074,14 +11133,12 @@ pub fn create_somatic_panel_of_normals(parser: &Parser) -> Outcome {
         };
         let entries = pon::build_panel(
             std::slice::from_ref(&site),
-            samples.len(),
-            |_| germline_frequency(record),
+            samples,
+            |_| known.map_or(0.0, germline_frequency),
             min_sample_count.max(0) as usize,
             max_germline_probability,
         );
-        let Some(entry) = entries.into_iter().next() else {
-            continue;
-        };
+        let entry = entries.into_iter().next()?;
         let mut out = htsjdk_vcf::variant::VariantContext::new(
             &record.contig,
             record.start,
@@ -11098,11 +11155,45 @@ pub fn create_somatic_panel_of_normals(parser: &Parser) -> Outcome {
                 ]),
             ),
         ];
-        written.push(out);
+        Some(out)
     }
+}
 
-    finish(&written)?;
-    Ok(Some("SUCCESS".to_string()))
+/// A VCF's header, and the stream of its records after that many lines of it. `None` for what
+/// cannot be read as one, which the whole-file reader then refuses.
+fn open_vcf_stream(
+    path: &str,
+) -> Option<(
+    htsjdk_vcf::reader::VcfFile,
+    crate::vcf_stream::LineReader,
+    usize,
+)> {
+    if crate::bcf::is_bcf(path) {
+        return None;
+    }
+    let (codec, mut lines) = open_feature_stream(path).ok()?;
+    if codec != gatk_tools::feature_codec::Codec::Vcf {
+        return None;
+    }
+    crate::bcf::note_vcf(path);
+    let (header, header_lines) = lines.read_header().ok()?;
+    let file = htsjdk_vcf::reader::read_vcf(&header).ok()?;
+    Some((file, lines, header_lines))
+}
+
+/// The contigs a header declares, in its order.
+fn header_contigs(header: &htsjdk_vcf::VcfHeader) -> Vec<String> {
+    header
+        .lines
+        .iter()
+        .filter_map(|line| match line {
+            htsjdk_vcf::header::HeaderLine::Contig { fields, .. } => fields
+                .iter()
+                .find(|(key, _)| key == "ID")
+                .map(|(_, id)| id.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// `SplitCRAM`, a `CommandLineProgram` that cuts a CRAM at container boundaries.
