@@ -264,7 +264,7 @@ fn the_writer_sorts_a_coordinate_tie_by_name() {
     let path = std::path::Path::new("tie.bam");
     let source = gatk_engine::reads::ReadsDataSource::from_bam_bytes(path, &bam).expect("a source");
     let options = gatk_tools::sam_output::Options::default();
-    let (written, _) = gatk_tools::downsample_by_duplicate_set::downsample_with(
+    let ((written, _), refusal) = gatk_tools::downsample_by_duplicate_set::downsample_with(
         &source,
         &options,
         &|_| true,
@@ -273,8 +273,8 @@ fn the_writer_sorts_a_coordinate_tie_by_name() {
         &Arguments::keeping(1.0),
     )
     .expect("a traversal")
-    .expect("well-formed MI tags")
-    .expect("a run that is not refused");
+    .expect("well-formed MI tags");
+    assert_eq!(refusal, None, "a run that is not refused");
     let names: Vec<String> = gatk_engine::reads::ReadsDataSource::from_bam_bytes(path, &written)
         .and_then(|source| source.iter_all())
         .expect("the written BAM")

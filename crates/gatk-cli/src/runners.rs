@@ -26041,42 +26041,24 @@ fn is_allele_in_list(
     }
 }
 
-/// `FilterVariantTranches`: a CNN-scored VCF filtered at the scores its own resource sites reach.
-///
-/// The cutoffs, the band names and the header lines are [`gatk_tools::filter_variant_tranches`],
-/// where a golden measures them. The runner adds the two passes over the input and what the
-/// resources contribute:
-///
-/// * **the tranches are validated first**, SNP then indel, then the writer is opened and the
-///   header written: every input line in sorted order, the FILTER lines dropped under
-///   `--invalidate-previous-filters`, a line per tranche band, the samples as a `TreeSet`, and the
-///   tool's default lines. An input without the score's INFO line is refused there;
-/// * **the first pass** counts the records carrying the score by type, and takes a record's OWN
-///   score once, at the first resource record overlapping it that shares its start and one of its
-///   alternates (`isAlleleInList`). A record that is not a SNP counts as an indel there;
-/// * **the second pass** sets the band on a filtered record and `PASS` on every record left with
-///   no filter, so a record that came in as `.` goes out as `PASS`.
-///
-/// A resource is queried by interval, so one without an index is refused at its first query. A
-/// refusal after the header leaves the file with the header alone, since `closeTool` closes the
-/// writer in a `finally`. A score written as a list is a `ClassCastException` in the reference and
-/// a refusal of the port's own here.
+/// One contig's (start, file index) pairs, sorted, and its longest record's length.
+type ContigStarts = (Vec<(i64, usize)>, i64);
+
 /// A VCF's records by contig, sorted by start, answering "which overlap [start, stop]" in the
 /// records' file order, as a scan over all of them does.
 struct OverlapIndex<'a> {
-    /// Per contig: (start, file index) sorted, and the longest record on it.
-    contigs: std::collections::HashMap<&'a str, (Vec<(i64, usize)>, i64)>,
+    contigs: std::collections::HashMap<&'a str, ContigStarts>,
     records: &'a [htsjdk_vcf::variant::VariantContext],
 }
 
 impl<'a> OverlapIndex<'a> {
     fn new(records: &'a [htsjdk_vcf::variant::VariantContext]) -> Self {
-        let mut contigs: std::collections::HashMap<&str, (Vec<(i64, usize)>, i64)> =
+        let mut contigs: std::collections::HashMap<&str, ContigStarts> =
             std::collections::HashMap::new();
         for (index, record) in records.iter().enumerate() {
             let entry = contigs.entry(record.contig.as_str()).or_default();
-            entry.0.push((record.start as i64, index));
-            entry.1 = entry.1.max(record.stop as i64 - record.start as i64);
+            entry.0.push((record.start, index));
+            entry.1 = entry.1.max(record.stop - record.start);
         }
         for (starts, _) in contigs.values_mut() {
             starts.sort_unstable();
@@ -26100,13 +26082,33 @@ impl<'a> OverlapIndex<'a> {
             .iter()
             .take_while(|(other, _)| *other <= stop)
             .map(|(_, index)| *index)
-            .filter(|index| self.records[*index].stop as i64 >= start)
+            .filter(|index| self.records[*index].stop >= start)
             .collect();
         hits.sort_unstable();
         hits.into_iter().map(|index| &self.records[index]).collect()
     }
 }
 
+/// `FilterVariantTranches`: a CNN-scored VCF filtered at the scores its own resource sites reach.
+///
+/// The cutoffs, the band names and the header lines are [`gatk_tools::filter_variant_tranches`],
+/// where a golden measures them. The runner adds the two passes over the input and what the
+/// resources contribute:
+///
+/// * **the tranches are validated first**, SNP then indel, then the writer is opened and the
+///   header written: every input line in sorted order, the FILTER lines dropped under
+///   `--invalidate-previous-filters`, a line per tranche band, the samples as a `TreeSet`, and the
+///   tool's default lines. An input without the score's INFO line is refused there;
+/// * **the first pass** counts the records carrying the score by type, and takes a record's OWN
+///   score once, at the first resource record overlapping it that shares its start and one of its
+///   alternates (`isAlleleInList`). A record that is not a SNP counts as an indel there;
+/// * **the second pass** sets the band on a filtered record and `PASS` on every record left with
+///   no filter, so a record that came in as `.` goes out as `PASS`.
+///
+/// A resource is queried by interval, so one without an index is refused at its first query. A
+/// refusal after the header leaves the file with the header alone, since `closeTool` closes the
+/// writer in a `finally`. A score written as a list is a `ClassCastException` in the reference and
+/// a refusal of the port's own here.
 pub fn filter_variant_tranches(parser: &Parser) -> Outcome {
     use gatk_tools::filter_variant_tranches as tranches;
     use gatk_tools::remove_nearby_indels::{variant_type, VariantType};
@@ -32068,9 +32070,7 @@ mod overlap_index_tests {
                     let scan: Vec<_> = records
                         .iter()
                         .filter(|other| {
-                            other.contig == contig
-                                && (other.start as i64) <= stop
-                                && (other.stop as i64) >= start
+                            other.contig == contig && other.start <= stop && other.stop >= start
                         })
                         .collect();
                     assert_eq!(
