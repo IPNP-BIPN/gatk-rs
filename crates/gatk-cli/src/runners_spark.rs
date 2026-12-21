@@ -3849,11 +3849,9 @@ fn revert_out_header(
     out
 }
 
-fn read_group_of(record: &BamRecord) -> Option<&str> {
-    match record.tags.get(htsjdk_bam::tag::Tag::new(b"RG")) {
-        Some(htsjdk_bam::tag::TagValue::Str(id)) => Some(id),
-        _ => None,
-    }
+/// `f` of the read group a record names, with its other tags left undecoded.
+fn read_group_of<T>(record: &BamRecord, f: impl FnOnce(Option<&str>) -> T) -> T {
+    record.tags.with_str(htsjdk_bam::tag::Tag::new(b"RG"), f)
 }
 
 /// `RevertSamSpark.revertReads`, one record.
@@ -3995,7 +3993,7 @@ fn sanitize_reads(
     for group in &header.read_groups {
         let reads: Vec<&BamRecord> = records
             .iter()
-            .filter(|record| read_group_of(record) == Some(group.id.as_str()))
+            .filter(|record| read_group_of(record, |id| id == Some(group.id.as_str())))
             .take(10000)
             .collect();
         if quality_offset_applies(&reads)? {
@@ -4063,7 +4061,7 @@ fn sanitize_reads(
 
             for record in chosen {
                 let mut record = record.clone();
-                if read_group_of(&record).is_some_and(|id| illumina.contains(id)) {
+                if read_group_of(&record, |id| id.is_some_and(|id| illumina.contains(id))) {
                     // `ILLUMINA_TO_PHRED_SUBTRAHEND`. Solexa's lowest values go negative, which
                     // `setBaseQualities` refuses inside a task.
                     for quality in &mut record.base_qualities {
@@ -4253,7 +4251,11 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
     // `--attributes-to-clear RG`, or a read that never had one, fails the first task.
     let looks_up_group =
         (sanitize && !driver.read_groups.is_empty()) || flag(parser, "output-by-readgroup");
-    if looks_up_group && records.iter().any(|record| read_group_of(record).is_none()) {
+    if looks_up_group
+        && records
+            .iter()
+            .any(|record| read_group_of(record, |id| id.is_none()))
+    {
         eprintln!("ERROR Executor - Exception in task 0.0 in stage 0.0 (TID 0)");
         return Err(Thrown::non_user(
             "org.apache.spark.SparkException",
@@ -4313,7 +4315,7 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
             .map(|partition| {
                 partition
                     .iter()
-                    .filter(|record| read_group_of(record) == Some(id.as_str()))
+                    .filter(|record| read_group_of(record, |own| own == Some(id.as_str())))
                     .cloned()
                     .collect()
             })
@@ -4689,11 +4691,17 @@ fn compared_bam(
         if bam.refusal.is_some() {
             continue;
         }
-        let group = read_group_of(&record);
-        let known = group.and_then(|id| header.read_groups.iter().find(|rg| rg.id == id));
-        let Some(known) = known else {
-            bam.refusal = Some((record.read_name.clone(), group.map(str::to_string)));
-            continue;
+        let known = read_group_of(&record, |group| {
+            group
+                .and_then(|id| header.read_groups.iter().find(|rg| rg.id == id))
+                .ok_or_else(|| group.map(str::to_string))
+        });
+        let known = match known {
+            Ok(known) => known,
+            Err(group) => {
+                bam.refusal = Some((record.read_name.clone(), group));
+                continue;
+            }
         };
         let library = known.attributes.get("LB").unwrap_or(UNKNOWN_LIBRARY);
         let index = libraries.iter().position(|l| l == library).unwrap_or(0);
