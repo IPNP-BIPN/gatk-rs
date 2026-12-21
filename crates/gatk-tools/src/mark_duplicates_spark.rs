@@ -202,9 +202,8 @@ fn end_marked_uncertain(record: &BamRecord) -> bool {
 
 /// `FlowBasedReadUtils.getReadFlowOrder`: the read's group's, else the first group's that has one.
 fn flow_order<'a>(record: &BamRecord, header: &'a SamHeader) -> Option<&'a str> {
-    read_group_of(record)
-        .and_then(|id| header.read_groups.iter().find(|rg| rg.id == id))
-        .and_then(|group| group.attributes.get("FO"))
+    group_index(record, header)
+        .and_then(|group| header.read_groups[group].attributes.get("FO"))
         .or_else(|| {
             header
                 .read_groups
@@ -656,26 +655,26 @@ fn optical_duplicates_with_graph(
     flags
 }
 
-/// `MarkDuplicatesSparkUtils.getLibraryForRead`, and the two refusals behind it.
-fn library_of<'a>(record: &BamRecord, header: &'a SamHeader) -> Result<&'a str, TaskFailure> {
-    let group = read_group_of(record);
-    match group.and_then(|id| header.read_groups.iter().find(|rg| rg.id == id)) {
-        Some(known) => Ok(known.attributes.get("LB").unwrap_or(UNKNOWN_LIBRARY)),
-        None => Err(early(missing_read_group(record))),
-    }
+/// The library of one of the header's read groups.
+fn library_name(header: &SamHeader, group: usize) -> &str {
+    let attributes = &header.read_groups[group].attributes;
+    attributes.get("LB").unwrap_or(UNKNOWN_LIBRARY)
 }
 
-fn read_group_of(record: &BamRecord) -> Option<&str> {
-    match record.tags.get(Tag::new(b"RG")) {
-        Some(TagValue::Str(id)) => Some(id),
-        _ => None,
-    }
+/// The header's read group a read names, by its place, with the read's other tags left alone.
+fn group_index(record: &BamRecord, header: &SamHeader) -> Option<usize> {
+    record.tags.with_str(Tag::new(b"RG"), |id| {
+        id.and_then(|id| header.read_groups.iter().position(|rg| rg.id == id))
+    })
 }
 
 /// `UserException.ReadMissingReadGroup` and `HeaderMissingReadGroup`.
 fn missing_read_group(record: &BamRecord) -> String {
     let name = &record.read_name;
-    match read_group_of(record) {
+    match record
+        .tags
+        .with_str(Tag::new(b"RG"), |id| id.map(str::to_string))
+    {
         None => format!(
             "SAM/BAM/CRAM file (unknown) is malformed: Read {name} is missing the read group (RG) \
              tag, which is required by the GATK.  Please use \
@@ -1020,18 +1019,14 @@ fn summarize(
     if summary.has(UNMAPPED) || summary.non_primary() {
         return summary;
     }
-    let library = match library_of(record, header) {
-        Ok(library) => library,
-        Err(failure) => {
-            summary.failure = Some(Box::new(failure));
-            return summary;
-        }
+    // `MarkDuplicatesSparkUtils.getLibraryForRead`, and the two refusals behind it.
+    let Some(group) = group_index(record, header) else {
+        summary.failure = Some(Box::new(early(missing_read_group(record))));
+        return summary;
     };
+    let library = library_name(header, group);
     summary.library = libraries.iter().position(|l| l == library).unwrap_or(0) as u8;
-    // The read group is found by the same lookup as the library, so it is there.
-    summary.read_group = read_group_of(record)
-        .and_then(|id| header.read_groups.iter().position(|rg| rg.id == id))
-        .map_or(-1, |index| i32::from(index as i16));
+    summary.read_group = i32::from(group as i16);
     summary.unclipped_start = stranded_unclipped_start(record);
     summary.score = score(record, arguments.scoring);
     summary.start = summary.unclipped_start;
@@ -1720,10 +1715,8 @@ pub struct Metrics {
 impl Metrics {
     /// One marked read, with the optical count [`Answers::mark`] returned for it.
     pub fn add(&mut self, record: &BamRecord, optical: i32, header: &SamHeader) {
-        let library = read_group_of(record)
-            .and_then(|id| header.read_groups.iter().find(|rg| rg.id == id))
-            .and_then(|group| group.attributes.get("LB"))
-            .unwrap_or(UNKNOWN_LIBRARY);
+        let library = group_index(record, header)
+            .map_or(UNKNOWN_LIBRARY, |group| library_name(header, group));
         if !self.rows.contains_key(library) {
             self.rows.insert(
                 library.to_string(),
