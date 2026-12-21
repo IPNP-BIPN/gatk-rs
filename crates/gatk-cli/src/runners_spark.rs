@@ -4515,10 +4515,8 @@ fn fragment_key(start: i32, reverse: bool, reference_index: i32, library: u8) ->
 
 /// One read of a compared BAM, as much of it as `getDupes` looks at: its group, the fields
 /// `ReadCoordinateComparator` orders a group by and its name. Only duplicates are kept whole,
-/// encoded: every read on chr20 did not fit in 14.6 GB.
+/// encoded.
 struct Compared {
-    /// Where the name starts in [`ComparedBam::names`].
-    name: u64,
     key: i64,
     start: i32,
     reference_index: i32,
@@ -4526,23 +4524,108 @@ struct Compared {
     mate_reference_index: i32,
     mate_alignment_start: i32,
     inferred_insert_size: i32,
-    /// Index into [`ComparedBam::duplicate_at`], or `u32::MAX` for a read that is not a duplicate.
-    duplicate: u32,
     flags: u16,
     mapping_quality: u8,
     /// A BAM read name is at most 254 bytes.
     name_length: u8,
+    /// The name, then a duplicate's BAM record; no record for any other read.
+    bytes: Box<[u8]>,
 }
+
+impl Compared {
+    fn group(&self) -> (i64, i32) {
+        (self.key, self.start)
+    }
+
+    fn name(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.name_length)]
+    }
+
+    /// The read as `ReadCoordinateComparator` sees it: every field it reads, and nothing else.
+    fn skeleton(&self) -> BamRecord {
+        BamRecord {
+            read_name: String::from_utf8_lossy(self.name()).into_owned(),
+            flags: self.flags,
+            reference_index: self.reference_index,
+            alignment_start: self.alignment_start,
+            mapping_quality: self.mapping_quality,
+            mate_reference_index: self.mate_reference_index,
+            mate_alignment_start: self.mate_alignment_start,
+            inferred_insert_size: self.inferred_insert_size,
+            ..BamRecord::default()
+        }
+    }
+
+    /// A duplicate as `getDupes` sees it. Spark's shuffle hands it every read through
+    /// `SAMRecordSparkCodec`, BAM encoding then decoding, and this is the same round trip.
+    fn duplicate(&self) -> Option<BamRecord> {
+        let bytes = &self.bytes[usize::from(self.name_length)..];
+        (!bytes.is_empty()).then(|| {
+            let (record, _) = BamRecord::decode(bytes)
+                .ok()
+                .flatten()
+                .expect("a duplicate this run encoded decodes");
+            record
+        })
+    }
+}
+
+impl gatk_tools::external_sort::Spill for Compared {
+    fn footprint(&self) -> usize {
+        // The bytes, and an allocator's header.
+        self.bytes.len() + 16
+    }
+
+    fn spill(&self, out: &mut Vec<u8>) -> std::io::Result<()> {
+        out.extend_from_slice(&(self.bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.key.to_le_bytes());
+        for field in [
+            self.start,
+            self.reference_index,
+            self.alignment_start,
+            self.mate_reference_index,
+            self.mate_alignment_start,
+            self.inferred_insert_size,
+        ] {
+            out.extend_from_slice(&field.to_le_bytes());
+        }
+        out.extend_from_slice(&self.flags.to_le_bytes());
+        out.extend_from_slice(&[self.mapping_quality, self.name_length]);
+        out.extend_from_slice(&self.bytes);
+        Ok(())
+    }
+
+    fn unspill(input: &mut impl std::io::BufRead) -> std::io::Result<Option<Self>> {
+        if input.fill_buf()?.is_empty() {
+            return Ok(None);
+        }
+        let mut fixed = [0u8; 40];
+        input.read_exact(&mut fixed)?;
+        let int = |at: usize| i32::from_le_bytes(std::array::from_fn(|byte| fixed[at + byte]));
+        let mut bytes = vec![0; int(0) as usize].into_boxed_slice();
+        input.read_exact(&mut bytes)?;
+        Ok(Some(Compared {
+            key: i64::from_le_bytes(std::array::from_fn(|byte| fixed[4 + byte])),
+            start: int(12),
+            reference_index: int(16),
+            alignment_start: int(20),
+            mate_reference_index: int(24),
+            mate_alignment_start: int(28),
+            inferred_insert_size: int(32),
+            flags: u16::from_le_bytes([fixed[36], fixed[37]]),
+            mapping_quality: fixed[38],
+            name_length: fixed[39],
+            bytes,
+        }))
+    }
+}
+
+type CompareGroup = fn(&Compared, &Compared) -> std::cmp::Ordering;
 
 /// One BAM's reads as [`Compared`], sorted by group: the key, then the start, a group's reads in
 /// the order the traversal gave them, which is the order `cogroup` hands them to `getDupes`.
-#[derive(Default)]
 struct ComparedBam {
-    reads: Vec<Compared>,
-    names: Vec<u8>,
-    /// The duplicates, each as its BAM record, and where each starts.
-    duplicate_bytes: Vec<u8>,
-    duplicate_at: Vec<u64>,
+    reads: gatk_tools::external_sort::ExternalSorter<Compared, CompareGroup>,
     /// Every read the traversal gave, and how many of them are duplicates.
     count: usize,
     duplicates: usize,
@@ -4550,42 +4633,21 @@ struct ComparedBam {
     refusal: Option<(String, Option<String>)>,
 }
 
-impl ComparedBam {
-    fn name(&self, read: &Compared) -> &[u8] {
-        &self.names[read.name as usize..][..usize::from(read.name_length)]
+/// The next of `cogroup`'s groups, in key order; none once the reads have run out.
+fn next_group(
+    reads: &mut std::iter::Peekable<impl Iterator<Item = std::io::Result<Compared>>>,
+) -> std::io::Result<Option<Vec<Compared>>> {
+    let Some(first) = reads.next().transpose()? else {
+        return Ok(None);
+    };
+    let at = first.group();
+    let mut group = vec![first];
+    while let Some(read) =
+        reads.next_if(|read| read.as_ref().map_or(true, |read| read.group() == at))
+    {
+        group.push(read?);
     }
-
-    /// The read as `ReadCoordinateComparator` sees it: every field it reads, and nothing else.
-    fn skeleton(&self, read: &Compared) -> BamRecord {
-        BamRecord {
-            read_name: String::from_utf8_lossy(self.name(read)).into_owned(),
-            flags: read.flags,
-            reference_index: read.reference_index,
-            alignment_start: read.alignment_start,
-            mapping_quality: read.mapping_quality,
-            mate_reference_index: read.mate_reference_index,
-            mate_alignment_start: read.mate_alignment_start,
-            inferred_insert_size: read.inferred_insert_size,
-            ..BamRecord::default()
-        }
-    }
-
-    /// A duplicate as `getDupes` sees it. Spark's shuffle hands it every read through
-    /// `SAMRecordSparkCodec`, BAM encoding then decoding, and this is the same round trip.
-    fn duplicate(&self, read: &Compared) -> BamRecord {
-        let at = self.duplicate_at[read.duplicate as usize] as usize;
-        let (record, _) = BamRecord::decode(&self.duplicate_bytes[at..])
-            .ok()
-            .flatten()
-            .expect("a duplicate this run encoded decodes");
-        record
-    }
-
-    /// `cogroup`'s groups, in key order.
-    fn groups(&self) -> impl Iterator<Item = &[Compared]> {
-        self.reads
-            .chunk_by(|one, other| (one.key, one.start) == (other.key, other.start))
-    }
+    Ok(Some(group))
 }
 
 /// The reads of one BAM by the MarkDuplicates key, then by start: `splitByStart` under `cogroup`.
@@ -4597,10 +4659,28 @@ fn compared_bam(
     contigs: &[i32],
     header: &SamHeader,
     libraries: &[String],
-) -> Result<ComparedBam, gatk_engine::reads::ReadsError> {
-    let mut bam = ComparedBam::default();
+    directory: std::path::PathBuf,
+) -> Result<ComparedBam, Thrown> {
+    let malformed = |error: String| {
+        Thrown::user(format!(
+            "{:?}",
+            gatk_engine::reads::ReadsError::Malformed(error)
+        ))
+    };
+    let mut bam = ComparedBam {
+        reads: gatk_tools::external_sort::ExternalSorter::new(
+            |one, other| one.group().cmp(&other.group()),
+            SORT_BUDGET,
+            directory,
+        ),
+        count: 0,
+        duplicates: 0,
+        refusal: None,
+    };
+    let mut bytes = Vec::new();
     for record in reads {
-        let record = compared_read(record?, contigs);
+        let record = record.map_err(|error| Thrown::user(format!("{error:?}")))?;
+        let record = compared_read(record, contigs);
         let duplicate = gatk_engine::read::is_duplicate(&record);
         bam.count += 1;
         bam.duplicates += usize::from(duplicate);
@@ -4627,79 +4707,72 @@ fn compared_bam(
             reference,
             index as u8,
         );
-        let duplicate = if duplicate {
-            bam.duplicate_at.push(bam.duplicate_bytes.len() as u64);
+        bytes.clear();
+        bytes.extend_from_slice(record.read_name.as_bytes());
+        if duplicate {
             record
-                .encode_into(&mut bam.duplicate_bytes)
-                .map_err(|error| gatk_engine::reads::ReadsError::Malformed(format!("{error:?}")))?;
-            (bam.duplicate_at.len() - 1) as u32
-        } else {
-            u32::MAX
-        };
-        bam.reads.push(Compared {
-            name: bam.names.len() as u64,
-            key,
-            start,
-            reference_index: record.reference_index,
-            alignment_start: record.alignment_start,
-            mate_reference_index: record.mate_reference_index,
-            mate_alignment_start: record.mate_alignment_start,
-            inferred_insert_size: record.inferred_insert_size,
-            duplicate,
-            flags: record.flags,
-            mapping_quality: record.mapping_quality,
-            name_length: record.read_name.len() as u8,
-        });
-        bam.names.extend_from_slice(record.read_name.as_bytes());
+                .encode_into(&mut bytes)
+                .map_err(|error| malformed(format!("{error:?}")))?;
+        }
+        bam.reads
+            .push(Compared {
+                key,
+                start,
+                reference_index: record.reference_index,
+                alignment_start: record.alignment_start,
+                mate_reference_index: record.mate_reference_index,
+                mate_alignment_start: record.mate_alignment_start,
+                inferred_insert_size: record.inferred_insert_size,
+                flags: record.flags,
+                mapping_quality: record.mapping_quality,
+                name_length: record.read_name.len() as u8,
+                bytes: bytes.as_slice().into(),
+            })
+            .map_err(unsorted_reads)?;
     }
-    // Stable, so a group's reads stay in traversal order.
-    bam.reads.sort_by_key(|read| (read.key, read.start));
     Ok(bam)
 }
 
+/// Reads whose sort could not spill to the temporary directory, or read back what it spilled.
+fn unsorted_reads(error: std::io::Error) -> Thrown {
+    Thrown::non_user(PORT_FAILURE, format!("could not sort the reads: {error}"))
+}
+
 /// `CompareDuplicatesSpark.getDupes`.
-fn match_type(
-    first: &ComparedBam,
-    one: &[Compared],
-    second: &ComparedBam,
-    other: &[Compared],
-) -> MatchType {
+fn match_type(one: &[Compared], other: &[Compared]) -> MatchType {
     if one.len() != other.len() {
         return MatchType::SizeUnequal;
     }
-    let sorted = |bam: &ComparedBam, reads: &[Compared]| -> Vec<usize> {
+    let sorted = |reads: &[Compared]| -> Vec<usize> {
         let mut order: Vec<usize> = (0..reads.len()).collect();
         if reads.len() > 1 {
-            let skeletons: Vec<BamRecord> = reads.iter().map(|read| bam.skeleton(read)).collect();
+            let skeletons: Vec<BamRecord> = reads.iter().map(Compared::skeleton).collect();
             order.sort_by(|&a, &b| {
                 gatk_engine::read_utils::compare_read_coordinate(&skeletons[a], &skeletons[b])
             });
         }
         order
     };
-    let (first_order, second_order) = (sorted(first, one), sorted(second, other));
+    let (first_order, second_order) = (sorted(one), sorted(other));
     if first_order
         .iter()
         .zip(&second_order)
-        .any(|(&a, &b)| first.name(&one[a]) != second.name(&other[b]))
+        .any(|(&a, &b)| one[a].name() != other[b].name())
     {
         return MatchType::ReadMismatch;
     }
     // Sets, so a read marked twice over counts once; equal is every field equal, as in `getDupes`.
-    let marked = |bam: &ComparedBam, reads: &[Compared], order: &[usize]| {
+    let marked = |reads: &[Compared], order: &[usize]| {
         let mut dupes: Vec<BamRecord> = Vec::new();
-        for read in order.iter().map(|&i| &reads[i]) {
-            if read.duplicate != u32::MAX {
-                let record = bam.duplicate(read);
-                if !dupes.contains(&record) {
-                    dupes.push(record);
-                }
+        for record in order.iter().filter_map(|&i| reads[i].duplicate()) {
+            if !dupes.contains(&record) {
+                dupes.push(record);
             }
         }
         dupes
     };
-    let first_dupes = marked(first, one, &first_order);
-    let second_dupes = marked(second, other, &second_order);
+    let first_dupes = marked(one, &first_order);
+    let second_dupes = marked(other, &second_order);
     if first_dupes.len() != second_dupes.len() {
         return MatchType::DiffNumDupes;
     }
@@ -4757,7 +4830,10 @@ pub fn compare_duplicates_spark(parser: &Parser) -> Outcome {
                 filter(r)
             })
             .map_err(traversal)?;
-        compared_bam(reads, &contigs, &header, &libraries).map_err(traversal)
+        let directory = argument(parser, "tmp-dir")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        compared_bam(reads, &contigs, &header, &libraries, directory)
     };
     let first = compared(&source, &filter, &header)?;
     let second = compared(&second_source, &keep_all, &second_header)?;
@@ -4818,23 +4894,23 @@ pub fn compare_duplicates_spark(parser: &Parser) -> Outcome {
     // fails first: `Objects.hash` of the long key.
     let reducers = number_or(parser, "num-reducers", 0).max(1);
     let mut counts = [0usize; MATCH_TYPES.len()];
-    let mut differing: Vec<(&[Compared], &[Compared])> = Vec::new();
+    // The names of the reads in a group that differs, which only the mismatch BAMs ask for.
+    let mut names: std::collections::HashSet<Box<[u8]>> = std::collections::HashSet::new();
     let mut lost: Option<i64> = None;
-    let mut others = second.groups().peekable();
-    for one in first.groups() {
-        let at = (one[0].key, one[0].start);
-        while others
-            .peek()
-            .is_some_and(|other| (other[0].key, other[0].start) < at)
-        {
-            others.next();
+    let mut ones = first.reads.finish().map_err(unsorted_reads)?.peekable();
+    let mut others = second.reads.finish().map_err(unsorted_reads)?.peekable();
+    let mut other = next_group(&mut others).map_err(unsorted_reads)?;
+    while let Some(one) = next_group(&mut ones).map_err(unsorted_reads)? {
+        let at = one[0].group();
+        while other.as_ref().is_some_and(|other| other[0].group() < at) {
+            other = next_group(&mut others).map_err(unsorted_reads)?;
         }
-        match others.peek() {
-            Some(other) if (other[0].key, other[0].start) == at => {
-                let kind = match_type(&first, one, &second, other);
+        match &other {
+            Some(other) if other[0].group() == at => {
+                let kind = match_type(&one, other);
                 counts[kind as usize] += 1;
-                if kind != MatchType::Equal {
-                    differing.push((one, other));
+                if kind != MatchType::Equal && output.is_some() {
+                    names.extend(one.iter().chain(other).map(|read| read.name().into()));
                 }
             }
             _ => {
@@ -4858,11 +4934,6 @@ pub fn compare_duplicates_spark(parser: &Parser) -> Outcome {
     }
 
     if let (Some(output), Some(output2)) = (&output, &output2) {
-        let mut names: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
-        for (one, other) in &differing {
-            names.extend(one.iter().map(|read| first.name(read)));
-            names.extend(other.iter().map(|read| second.name(read)));
-        }
         // `setAttribute("in", ...)` lands on the `@HD` the reads were read under, behind `SO`.
         let (mut written, sort_order) = disq_header(&header);
         written.attributes.set("in", "original read file source");

@@ -7,7 +7,7 @@
 //! in the run, so the merged order is exactly that of one stable sort of the whole input.
 
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::binary_heap::{BinaryHeap, PeekMut};
 use std::io::{BufRead, BufReader, BufWriter, Seek, Write};
 use std::path::PathBuf;
 
@@ -182,20 +182,18 @@ impl<T: Spill, F: Fn(&T, &T) -> Ordering + Copy> Iterator for Sorted<T, F> {
     type Item = std::io::Result<T>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let Head { item, run, compare } = self.heap.pop()?;
-        match self.sources[run].next() {
-            Ok(Some(next)) => self.heap.push(Head {
-                item: next,
-                run,
-                compare,
-            }),
-            Ok(None) => {}
+        // The next item takes the place of the one before it, and sinks no further than it must: a
+        // run in order with its neighbours keeps the top.
+        let mut head = self.heap.peek_mut()?;
+        match self.sources[head.run].next() {
+            Ok(Some(next)) => Some(Ok(std::mem::replace(&mut head.item, next))),
+            Ok(None) => Some(Ok(PeekMut::pop(head).item)),
             Err(error) => {
+                drop(head);
                 self.heap.clear();
-                return Some(Err(error));
+                Some(Err(error))
             }
         }
-        Some(Ok(item))
     }
 }
 
