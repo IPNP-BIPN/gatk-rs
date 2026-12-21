@@ -706,7 +706,14 @@ fn call_variants_into(
             || detection.debug_stdout
             || arguments.assembler.graph_output.is_some()
             || arguments.haplotype_histogram_output.is_some()
-            || arguments.assembler.debug_graph_transformations;
+            || arguments.assembler.debug_graph_transformations
+            || arguments.likelihoods.results_file.is_some()
+            || arguments.assembly.capture_assembly_failure_bam.is_some()
+            || arguments
+                .genotyping
+                .filter_alleles
+                .as_ref()
+                .is_some_and(|filter| filter.write_filtering_graphs);
         let threads = if sequential {
             1
         } else {

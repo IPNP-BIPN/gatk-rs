@@ -444,7 +444,13 @@ fn call_variants_with(
         let sequential = assembly_variants.is_some()
             || detection.debug_stdout
             || arguments.assembler.graph_output.is_some()
-            || arguments.assembler.debug_graph_transformations;
+            || arguments.assembler.debug_graph_transformations
+            || arguments.likelihoods.results_file.is_some()
+            || arguments.assembly.capture_assembly_failure_bam.is_some()
+            || arguments
+                .filter_alleles
+                .as_ref()
+                .is_some_and(|filter| filter.write_filtering_graphs);
         let threads = if sequential {
             1
         } else {
@@ -2157,26 +2163,26 @@ const MIN_FRACTION_OF_MATCHING_BASES: f64 = 0.9;
 /// boundary (nine tenths of the bases matching) has that clip hard-clipped away. `contig` is the
 /// read's contig's whole sequence, `None` when the dictionary does not hold it.
 pub fn palindrome_artifact_clip(
-    read: &BamRecord,
+    read: BamRecord,
     header: &SamHeader,
     contig: Option<&[u8]>,
 ) -> Result<BamRecord, String> {
-    let Some(boundary) = read_utils::adaptor_boundary(read) else {
-        return Ok(read.clone());
+    let Some(boundary) = read_utils::adaptor_boundary(&read) else {
+        return Ok(read);
     };
-    if !read::is_proper_pair(read) {
-        return Ok(read.clone());
+    if !read::is_proper_pair(&read) {
+        return Ok(read);
     }
     let elements = &read.cigar.elements;
     let (Some(first), Some(last)) = (elements.first(), elements.last()) else {
-        return Ok(read.clone());
+        return Ok(read);
     };
     let upstream = read.inferred_insert_size > 0;
     let clip_like = |op: htsjdk_bam::cigar::Op| {
         matches!(op, htsjdk_bam::cigar::Op::S | htsjdk_bam::cigar::Op::I)
     };
     if (upstream && !clip_like(first.op)) || (!upstream && !clip_like(last.op)) {
-        return Ok(read.clone());
+        return Ok(read);
     }
     let artifact = if upstream { first.length } else { last.length } as i32;
     let length = read.read_bases.len() as i32;
@@ -2192,15 +2198,15 @@ pub fn palindrome_artifact_clip(
         boundary + compared
     };
     let Some(bases) = contig else {
-        return Ok(read.clone());
+        return Ok(read);
     };
     if ref_start < 1 || ref_end > bases.len() as i32 {
-        return Ok(read.clone());
+        return Ok(read);
     }
-    if (upstream && ref_start < read_utils::start(read))
-        || (!upstream && read_utils::end(read) < ref_end)
+    if (upstream && ref_start < read_utils::start(&read))
+        || (!upstream && read_utils::end(&read) < ref_end)
     {
-        return Ok(read.clone());
+        return Ok(read);
     }
     let mut matches = 0i32;
     let mut index = if upstream { compared - 1 } else { length - 1 };
@@ -2222,7 +2228,7 @@ pub fn palindrome_artifact_clip(
         index -= 1;
     }
     if f64::from(matches) / f64::from(compared) >= MIN_FRACTION_OF_MATCHING_BASES {
-        let mut clipper = gatk_engine::clipping::ReadClipper::new(read, Some(header));
+        let mut clipper = gatk_engine::clipping::ReadClipper::new(&read, Some(header));
         clipper.add_op(if upstream {
             gatk_engine::clipping::ClippingOp {
                 start: 0,
@@ -2238,6 +2244,6 @@ pub fn palindrome_artifact_clip(
             .clip_read(gatk_engine::clipping::ClippingRepresentation::HardclipBases)
             .map_err(|e| format!("{e:?}"))
     } else {
-        Ok(read.clone())
+        Ok(read)
     }
 }

@@ -478,7 +478,7 @@ pub fn mutect2(parser: &Parser) -> Outcome {
             .ok()
             .and_then(|i| header.sequences.get(i))
             .and_then(|sequence| shared_bases(&sequence.name).ok());
-        m2::palindrome_artifact_clip(&read, &header, bases.as_ref().map(|bases| bases.as_slice()))
+        m2::palindrome_artifact_clip(read, &header, bases.as_ref().map(|bases| bases.as_slice()))
             .map(Some)
             .map_err(|e| Thrown::non_user(PORT_FAILURE, e))
     };
