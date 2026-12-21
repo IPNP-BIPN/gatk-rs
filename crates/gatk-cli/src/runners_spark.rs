@@ -3043,12 +3043,16 @@ pub fn find_bad_genomic_kmers_spark(parser: &Parser) -> Outcome {
     let mut reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
-    let mut chunks = Vec::new();
+    let mut contigs = Vec::new();
     for sequence in &dictionary.sequences {
         let bases = reference
             .query(&sequence.name, 1, sequence.length)
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
-        kmers::chunk_contig(&bases, k, &mut chunks);
+        contigs.push(bases);
+    }
+    let mut chunks = Vec::new();
+    for bases in &contigs {
+        kmers::chunk_contig(bases, k, &mut chunks);
     }
     if k < 0 {
         return Err(illegal("provided kmer size is non positive"));
@@ -3089,11 +3093,12 @@ pub fn find_bad_genomic_kmers_spark(parser: &Parser) -> Outcome {
                 "String index out of range: 0",
             ),
             kmers::KmerFailure::Table(failed) => {
-                Thrown::non_user("java.lang.IllegalStateException", failed.0)
+                Thrown::non_user("java.lang.IllegalStateException", failed.message())
             }
         })?;
-        kill_list = kmers::uniquify(&kill_list, &extra)
-            .map_err(|failed| Thrown::non_user("java.lang.IllegalStateException", failed.0))?;
+        kill_list = kmers::uniquify(&kill_list, &extra).map_err(|failed| {
+            Thrown::non_user("java.lang.IllegalStateException", failed.message())
+        })?;
     }
     std::fs::write(&output, kmers::kmers_file(&kill_list, k)).map_err(|error| {
         Thrown::user(format!(

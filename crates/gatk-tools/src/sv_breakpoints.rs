@@ -93,7 +93,15 @@ const ILLEGAL_ARGUMENT: &str = "java.lang.IllegalArgumentException";
 
 impl From<HopscotchFailed> for Failure {
     fn from(failed: HopscotchFailed) -> Failure {
-        Failure::Task(format!("{ILLEGAL_STATE}: {}", failed.0))
+        match failed {
+            HopscotchFailed::State(message) => Failure::Task(format!("{ILLEGAL_STATE}: {message}")),
+            // The runner says of a limitation that the message is the port's own.
+            HopscotchFailed::Endless => Failure::Limitation(
+                "GATK's hash table never returns from an insertion this run needs \
+                 (broadinstitute/gatk#9592)."
+                    .to_string(),
+            ),
+        }
     }
 }
 
