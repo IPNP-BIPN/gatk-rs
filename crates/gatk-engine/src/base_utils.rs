@@ -75,6 +75,21 @@ const COMPLEMENT: [u8; 256] = {
     table
 };
 
+/// [`simple_base_to_base_index`] of a base's [`simple_complement`], in one look-up.
+pub fn complement_base_index(base: u8) -> i32 {
+    COMPLEMENT_INDEX[base as usize] as i32
+}
+
+const COMPLEMENT_INDEX: [i8; 256] = {
+    let mut table = [0i8; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        table[byte] = BASE_INDEX[COMPLEMENT[byte] as usize];
+        byte += 1;
+    }
+    table
+};
+
 /// `BaseUtils.simpleReverseComplement`.
 pub fn simple_reverse_complement(bases: &[u8]) -> Vec<u8> {
     bases.iter().rev().map(|b| simple_complement(*b)).collect()

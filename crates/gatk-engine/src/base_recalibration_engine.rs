@@ -197,16 +197,19 @@ pub fn calculate_is_snp_or_indel(
         let length = element.length as usize;
         match element.op {
             Op::M | Op::Eq | Op::X => {
-                for _ in 0..length {
+                let bases = &record.read_bases[read_pos..][..length];
+                let reference = &reference_bases[ref_pos..][..length];
+                for ((mark, base), reference) in snp[read_pos..][..length]
+                    .iter_mut()
+                    .zip(bases)
+                    .zip(reference)
+                {
                     // `BaseUtils.basesAreEqual`, which upper-cases both sides.
-                    let equal =
-                        record.read_bases[read_pos].eq_ignore_ascii_case(&reference_bases[ref_pos]);
-                    let value = if equal { 0 } else { 1 };
-                    snp[read_pos] = value;
-                    events += value;
-                    read_pos += 1;
-                    ref_pos += 1;
+                    *mark = i32::from(!base.eq_ignore_ascii_case(reference));
+                    events += *mark;
                 }
+                read_pos += length;
+                ref_pos += length;
             }
             Op::D => {
                 let index = if reverse {
@@ -378,11 +381,12 @@ fn skip_into(
     skip: &mut Vec<bool>,
 ) {
     known_sites_into(record, known_sites, skip);
-    for (i, known) in skip.iter_mut().enumerate() {
-        let base = record.read_bases[i];
-        let regular = matches!(base.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T');
-        let quality = record.base_qualities.get(i).copied().unwrap_or(0) as i32;
-        *known = !regular || quality < preserve_qscores_less_than || *known;
+    // A base past the qualities is of quality 0.
+    let qualities = record.base_qualities.iter().chain(std::iter::repeat(&0));
+    for ((known, base), &quality) in skip.iter_mut().zip(&record.read_bases).zip(qualities) {
+        let base = base.to_ascii_uppercase();
+        let regular = (base == b'A') | (base == b'C') | (base == b'G') | (base == b'T');
+        *known |= !regular | (i32::from(quality) < preserve_qscores_less_than);
     }
 }
 
@@ -651,12 +655,7 @@ impl BaseRecalibrationEngine {
         };
         covariates
             .context
-            .substitution_keys(
-                read,
-                Some(header),
-                &mut scratch.context_buffers,
-                &mut scratch.context,
-            )
+            .substitution_keys(read, Some(header), &mut scratch.context)
             .map_err(EngineError::Covariate)?;
         covariates
             .cycle
@@ -682,6 +681,17 @@ impl BaseRecalibrationEngine {
         let [_, quality_tally, context_tally, cycle_tally] = &mut self.tally[..] else {
             unreachable!("one tally a table");
         };
+        if fractions.is_none()
+            && count_marks(
+                [quality_tally, context_tally, cycle_tally],
+                read_group,
+                substitution,
+                &read.base_qualities,
+                scratch,
+            )
+        {
+            return Ok(());
+        }
         for offset in 0..read.read_bases.len() {
             if scratch.skip[offset] {
                 continue;
@@ -997,7 +1007,6 @@ struct Scratch {
     is_deletion: Vec<i32>,
     skip: Vec<bool>,
     context: Vec<i32>,
-    context_buffers: crate::covariates::ContextScratch,
     cycle: Vec<i32>,
     /// A header and the read group key of each of its `@RG` lines, in its order.
     read_groups: Option<(*const SamHeader, Vec<i32>)>,
@@ -1017,6 +1026,69 @@ impl Errors<'_> {
             Errors::Fractions(fractions) => fractions[event.ordinal()][offset],
         }
     }
+}
+
+/// Counts a whole read into the quality, context and cycle tallies: what [`increment`] makes of it
+/// base by base when it takes every base as it stands, which is checked once here for the read.
+/// `false`, with nothing counted, when it might not.
+fn count_marks(
+    [quality_tally, context_tally, cycle_tally]: [&mut Tally; 3],
+    read_group: i32,
+    event: i32,
+    qualities: &[u8],
+    scratch: &Scratch,
+) -> bool {
+    let bases = scratch.skip.len();
+    let highest = |keys: &[i32]| keys.iter().copied().max().unwrap_or(-1);
+    let (context, cycle) = (highest(&scratch.context), highest(&scratch.cycle));
+    let quality = qualities.iter().copied().max().unwrap_or(0);
+    if qualities.len() != bases || quality > i8::MAX as u8 {
+        return false;
+    }
+    let (Some(by_quality), Some(by_context), Some(by_cycle)) = (
+        quality_tally.rows(0, read_group, quality, event, bases),
+        context_tally.rows(context, read_group, quality, event, bases),
+        cycle_tally.rows(cycle, read_group, quality, event, bases),
+    ) else {
+        return false;
+    };
+    // Qualities come in runs, and a cell added to again at once waits for its own last store, so a
+    // run is added up first.
+    let (mut run, mut of_run) = (0, 0);
+    let keys = scratch.context.iter().zip(&scratch.cycle);
+    for (((&skip, &mark), (&context, &cycle)), &quality) in scratch
+        .skip
+        .iter()
+        .zip(&scratch.is_snp)
+        .zip(keys)
+        .zip(qualities)
+    {
+        if skip {
+            continue;
+        }
+        let quality = usize::from(quality);
+        let count = 1 | (Count::from(mark != 0) << 32);
+        if quality != of_run {
+            by_quality.cells[of_run] += run;
+            (run, of_run) = (0, quality);
+        }
+        run += count;
+        if context >= 0 {
+            by_context.cells[context as usize * by_context.row + quality] += count;
+        }
+        if cycle >= 0 {
+            by_cycle.cells[cycle as usize * by_cycle.row + quality] += count;
+        }
+    }
+    by_quality.cells[of_run] += run;
+    true
+}
+
+/// A tally's cells for one event and read group: `key * row + quality` for a key of the outermost
+/// dimension, 0 where the table has none.
+struct Rows<'a> {
+    cells: &'a mut [Count],
+    row: usize,
 }
 
 /// [`increment_datum`] into the engine's [`Tally`] where it counts (see there), every key is inside
@@ -1149,6 +1221,37 @@ impl Tally {
             return None;
         }
         self.cell(keys)
+    }
+
+    /// The cells that `bases` bases of one read are counted into, their keys being at most
+    /// `highest` and `quality`, with the bases counted in already; `None` where
+    /// [`counted_cell`](Self::counted_cell) could refuse one of them.
+    fn rows(
+        &mut self,
+        highest: i32,
+        read_group: i32,
+        quality: u8,
+        event: i32,
+        bases: usize,
+    ) -> Option<Rows<'_>> {
+        let pending = self.pending + bases as u64;
+        if !self.counting || pending > u64::from(u32::MAX) {
+            return None;
+        }
+        let keys = [read_group, i32::from(quality), highest.max(0), event];
+        let place = if self.dimensions.len() == 4 {
+            self.cell(&keys).is_some()
+        } else {
+            self.cell(&[keys[0], keys[1], keys[3]]).is_some()
+        };
+        if !place {
+            return None;
+        }
+        self.pending = pending;
+        Some(Rows {
+            cells: &mut self.cells[event as usize][read_group as usize * self.dimensions[1]..],
+            row: self.row,
+        })
     }
 
     /// The cell for `keys`; `None` for a key outside its dimension or a table of another shape.

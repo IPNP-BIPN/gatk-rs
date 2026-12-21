@@ -43,8 +43,7 @@ use htsjdk_bam::header::{ReadGroup, SamHeader};
 use htsjdk_bam::record::BamRecord;
 
 use crate::covariates::{
-    ContextScratch, CovariateError, ReadGroupCovariate, StandardCovariateList,
-    NUM_REQUIRED_COVARITES,
+    CovariateError, ReadGroupCovariate, StandardCovariateList, LENGTH_BITS, NUM_REQUIRED_COVARITES,
 };
 use crate::math_utils::{fast_round, qual_to_prob};
 use crate::qual_quantizer::{bound_qual, QuantizationInfo, MAX_SAM_QUAL_SCORE, MIN_USABLE_Q_SCORE};
@@ -275,9 +274,8 @@ pub struct BqsrReadTransformer<'a> {
     /// The last read's group in the header and its key, which the next read's usually is.
     last_group: Option<(*const ReadGroup, i32)>,
     /// The context and the cycle keys of the read being recalibrated, which are the special
-    /// covariates' substitution keys in their order, and the context's buffers.
+    /// covariates' substitution keys in their order.
     special_keys: [Vec<i32>; 2],
-    context_scratch: ContextScratch,
 }
 
 /// One read group's terms of the estimate, computed when first needed: the posterior by reported
@@ -290,6 +288,12 @@ struct Estimates {
     read_group: Option<(SharedDatum, f64)>,
     posterior: Vec<f64>,
     specials: [(Vec<f64>, usize); 2],
+    /// One more than the quality a base is given, by its reported quality, cycle key and context:
+    /// all that the terms above come to, so that a base like one met before is one look-up. Zero is
+    /// not known yet. Empty when it would be too large to be worth it.
+    answers: Vec<u8>,
+    /// The contexts of a row of `answers`: a context key without its length bits, after a -1.
+    contexts: usize,
 }
 
 impl Estimates {
@@ -306,10 +310,17 @@ impl Estimates {
             }
             (cells, width)
         };
+        let specials = [row(NUM_REQUIRED_COVARITES), row(NUM_REQUIRED_COVARITES + 1)];
+        let [(_, context_width), (_, cycle_width)] = specials;
+        let contexts = (context_width >> LENGTH_BITS) + 2;
+        let answers = quality_dimension * cycle_width * contexts;
         Estimates {
             read_group,
             posterior: vec![f64::NAN; quality_dimension],
-            specials: [row(NUM_REQUIRED_COVARITES), row(NUM_REQUIRED_COVARITES + 1)],
+            specials,
+            // Zeroed pages, of which only those of the qualities and cycles met are ever mapped.
+            answers: vec![0; if answers <= 1 << 25 { answers } else { 0 }],
+            contexts,
         }
     }
 }
@@ -361,7 +372,6 @@ impl<'a> BqsrReadTransformer<'a> {
             estimates: Default::default(),
             last_group: None,
             special_keys: Default::default(),
-            context_scratch: ContextScratch::default(),
         })
     }
 
@@ -397,12 +407,7 @@ impl<'a> BqsrReadTransformer<'a> {
         let [context_keys, cycle_keys] = &mut self.special_keys;
         self.covariates
             .context
-            .substitution_keys(
-                &read,
-                Some(self.header),
-                &mut self.context_scratch,
-                context_keys,
-            )
+            .substitution_keys(&read, Some(self.header), context_keys)
             .map_err(BqsrError::Covariate)?;
         self.covariates
             .cycle
@@ -516,21 +521,39 @@ impl<'a> BqsrReadTransformer<'a> {
             read_group: _,
             posterior: posteriors,
             specials: [(context_terms, context_width), (cycle_terms, cycle_width)],
+            answers,
+            contexts,
         } = slab;
-        // Indexed rather than iterated because the loop both reads and writes the slot, and the
-        // reference's own `continue` leaves it untouched.
-        #[allow(clippy::needless_range_loop)]
-        for offset in 0..recalibrated.len() {
-            let quality = recalibrated[offset];
-            if (quality as i32) < self.preserve_q_less_than {
+        // The matrix's bounds: a quality past the read's bases has no keys.
+        assert!(
+            recalibrated
+                .iter()
+                .skip(read_length)
+                .all(|&quality| i32::from(quality) < self.preserve_q_less_than),
+            "index out of bounds"
+        );
+        // A read clipped to nothing has 0 for its keys, which is no context's.
+        let answers = match context_keys.first() {
+            Some(0) => &mut [][..],
+            _ => &mut answers[..],
+        };
+        for ((slot, &context_key), &cycle_key) in
+            recalibrated.iter_mut().zip(context_keys).zip(cycle_keys)
+        {
+            let quality = *slot;
+            if i32::from(quality) < self.preserve_q_less_than {
                 continue;
             }
-            // The matrix's bounds: a quality past the read's bases has no keys.
-            assert!(offset < read_length, "index out of bounds");
-            let reported = quality as i32;
+            let row = usize::from(quality) * *cycle_width + (cycle_key + 1) as usize;
+            let context = (context_key + (1 << LENGTH_BITS)) >> LENGTH_BITS;
+            let mut answer = answers.get_mut(row * *contexts + context as usize);
+            if let Some(&mut known @ 1..) = answer {
+                *slot = known - 1;
+                continue;
+            }
+            let reported = i32::from(quality);
             // A key of -1 is skipped and its datum stays absent, which is why the first bases of
             // a read, which have no context, are recalibrated from fewer covariates.
-            let (context_key, cycle_key) = (context_keys[offset], cycle_keys[offset]);
             let q = quality as usize;
             let (context_cell, cycle_cell) = ((context_key + 1) as usize, (cycle_key + 1) as usize);
             let raw = if q < posteriors.len()
@@ -568,10 +591,14 @@ impl<'a> BqsrReadTransformer<'a> {
             let quantized = self.quantized_quals[bounded_integer_qual(raw) as usize];
             // Quantized twice when the static mapping is on, which the reference's own TODO calls
             // out and this port keeps.
-            recalibrated[offset] = match &self.static_quantized_mapping {
+            *slot = match &self.static_quantized_mapping {
                 None => quantized,
                 Some(mapping) => mapping[quantized as usize],
             };
+            if let Some(answer) = &mut answer {
+                // 255 stays unknown, and is computed each time.
+                **answer = slot.wrapping_add(1);
+            }
         }
         read.base_qualities = recalibrated;
         Ok(read)
@@ -610,13 +637,9 @@ fn set_tag(read: &mut BamRecord, name: &[u8; 2], value: &str) {
     );
 }
 
-/// Only a tag the read holds: removing one decodes the list, and a read with its list made is
-/// written with every tag encoded again.
+/// `setAttribute(name, null)`, which writes the tags anew, sorted, whether the read holds it or not.
 fn clear_tag(read: &mut BamRecord, name: &[u8; 2]) {
-    let tag = htsjdk_bam::tag::Tag::new(name);
-    if read.tags.contains(tag) {
-        read.tags.remove(tag);
-    }
+    read.tags.remove(htsjdk_bam::tag::Tag::new(name));
 }
 
 /// `QualityUtils.MAX_SAM_QUAL_SCORE`, re-exported so a reader of this module sees the ceiling the
@@ -634,6 +657,18 @@ mod tests {
         Rc::new(RefCell::new(
             RecalDatum::new(observations, mismatches, quality).unwrap(),
         ))
+    }
+
+    #[test]
+    fn clearing_a_tag_the_read_does_not_hold_still_sorts_the_others() {
+        let mut bytes = BamRecord::default().encode().unwrap();
+        bytes.extend_from_slice(b"XSZa\0NMZb\0");
+        let size = bytes.len() as i32 - 4;
+        bytes[..4].copy_from_slice(&size.to_le_bytes());
+        let (mut read, _) = BamRecord::decode(&bytes).unwrap().unwrap();
+        assert_eq!(read.encode().unwrap(), bytes);
+        clear_tag(&mut read, b"BI");
+        assert!(read.encode().unwrap().ends_with(b"NMZb\0XSZa\0"));
     }
 
     #[test]

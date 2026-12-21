@@ -38,7 +38,10 @@
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 
-use crate::base_utils::{base_index_to_simple_base, simple_base_to_base_index, simple_complement};
+use crate::base_utils::{
+    base_index_to_simple_base, complement_base_index, simple_base_to_base_index,
+    simple_reverse_complement,
+};
 use crate::clipping::{clip_low_qual_ends, ClipError, ClippingRepresentation};
 use crate::read;
 use crate::read_group;
@@ -55,7 +58,7 @@ pub const UNKNOWN_OR_ERROR_CONTEXT_CODE: i32 = -1;
 pub const CUSHION_FOR_INDELS: i32 = 4;
 
 /// The four bits of a context key that hold the context's length.
-const LENGTH_BITS: i32 = 4;
+pub(crate) const LENGTH_BITS: i32 = 4;
 
 /// The mask for those four bits.
 const LENGTH_MASK: i32 = 15;
@@ -411,13 +414,6 @@ impl QualityScoreCovariate {
     }
 }
 
-/// The buffers [`ContextCovariate::substitution_keys`] keeps from read to read.
-#[derive(Debug, Default)]
-pub struct ContextScratch {
-    bases: Vec<u8>,
-    contexts: Vec<i32>,
-}
-
 /// `ContextCovariate`: the read's own preceding bases, not the reference's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextCovariate {
@@ -521,19 +517,20 @@ impl ContextCovariate {
         record: &BamRecord,
         header: Option<&SamHeader>,
     ) -> Result<Vec<u8>, CovariateError> {
-        let mut out = Vec::new();
-        self.stranded_clipped_into(record, header, &mut out)?;
-        Ok(out)
+        let bases = self.clipped_bases(record, header)?;
+        Ok(if read::is_reverse_strand(record) {
+            simple_reverse_complement(&bases)
+        } else {
+            bases.into_owned()
+        })
     }
 
-    /// [`ContextCovariate::stranded_clipped_bytes`] into `out`, which it empties first.
-    fn stranded_clipped_into(
+    /// The bases with N over the low-quality tail, which are none when the tail is the whole read.
+    fn clipped_bases<'r>(
         &self,
-        record: &BamRecord,
+        record: &'r BamRecord,
         header: Option<&SamHeader>,
-        out: &mut Vec<u8>,
-    ) -> Result<(), CovariateError> {
-        out.clear();
+    ) -> Result<std::borrow::Cow<'r, [u8]>, CovariateError> {
         // Neither end at or below the tail threshold, compared as Java's signed bytes: the clip
         // has nothing to cut and would hand back a copy of the whole read, of which only the
         // bases are wanted.
@@ -544,26 +541,17 @@ impl ContextCovariate {
                 .is_some_and(|&quality| quality as i8 > self.low_qual_tail as i8)
         };
         let length = record.read_bases.len();
-        let bases = if length > 0 && above(0) && above(length - 1) {
-            std::borrow::Cow::Borrowed(&record.read_bases[..])
-        } else {
-            std::borrow::Cow::Owned(
-                clip_low_qual_ends(
-                    record,
-                    header,
-                    self.low_qual_tail,
-                    ClippingRepresentation::WriteNs,
-                )
-                .map_err(CovariateError::Clip)?
-                .read_bases,
-            )
-        };
-        if read::is_reverse_strand(record) {
-            out.extend(bases.iter().rev().map(|&base| simple_complement(base)));
-        } else {
-            out.extend_from_slice(&bases);
+        if length > 0 && above(0) && above(length - 1) {
+            return Ok(std::borrow::Cow::Borrowed(&record.read_bases));
         }
-        Ok(())
+        let clipped = clip_low_qual_ends(
+            record,
+            header,
+            self.low_qual_tail,
+            ClippingRepresentation::WriteNs,
+        )
+        .map_err(CovariateError::Clip)?;
+        Ok(std::borrow::Cow::Owned(clipped.read_bases))
     }
 
     /// The mismatch keys [`ContextCovariate::record_values`] writes, by read offset, into `keys`
@@ -573,26 +561,21 @@ impl ContextCovariate {
         &self,
         record: &BamRecord,
         header: Option<&SamHeader>,
-        scratch: &mut ContextScratch,
         keys: &mut Vec<i32>,
     ) -> Result<(), CovariateError> {
-        let ContextScratch {
-            bases: stranded_clipped_bases,
-            contexts: context_at_each_cycle,
-        } = scratch;
-        self.stranded_clipped_into(record, header, stranded_clipped_bases)?;
-        read_context_into(
-            stranded_clipped_bases,
-            self.mismatches_context_size,
-            self.mismatches_key_mask,
-            context_at_each_cycle,
-        );
+        let bases = self.clipped_bases(record, header)?;
         keys.clear();
         keys.resize(record.read_bases.len(), 0);
-        let negative_strand = read::is_reverse_strand(record);
-        let length = stranded_clipped_bases.len();
-        for (i, context_key) in context_at_each_cycle.iter().enumerate() {
-            keys[stranded_offset(negative_strand, i, length)] = *context_key;
+        let (size, mask) = (self.mismatches_context_size, self.mismatches_key_mask);
+        let of_bases = &mut keys[..bases.len()];
+        // Each strand its own loop: the contexts of a reversed read are read from its far end, and
+        // written from there.
+        if read::is_reverse_strand(record) {
+            let indices = bases.iter().rev().map(|&base| complement_base_index(base));
+            read_context_into(indices, size, mask, of_bases.iter_mut().rev());
+        } else {
+            let indices = bases.iter().map(|&base| simple_base_to_base_index(base));
+            read_context_into(indices, size, mask, of_bases.iter_mut());
         }
         Ok(())
     }
@@ -690,78 +673,38 @@ pub fn context_from_key(key: i32) -> Result<String, CovariateError> {
 
 /// `getReadContextAtEachPosition`: the preceding n-base context at every position of the read.
 ///
-/// Two things here are the reference's rather than the obvious implementation's.
-///
-/// **The list can be shorter than the read.** The first `contextSize - 1` positions have no context
-/// and get -1, and if the read is shorter than the context size the function returns there, with
-/// one entry per base and no key at all. The callers index it by `i` up to the read's length, which
-/// is safe only because those two counts coincide.
-///
-/// **The recovery after an N walks backwards.** When the very first context contains a non-ACGT
-/// base the key is -1, and the loop that rebuilds it starts at `contextSize - 1` and walks *down*
-/// while the bases are ACGT, filling the key from the high bits down. It is not a restart from the
-/// N: it is the same key, assembled from the other end.
+/// The reference makes the first key with `keyFromContext`, rebuilds it backwards when that context
+/// holds a base that is not ACGT, and counts a penalty down after every such base. What comes out is
+/// `keyFromContext` of the `context_size` bases ending at each position, and -1 where there are not
+/// that many.
 pub fn read_context_at_each_position(bases: &[u8], context_size: i32, mask: i32) -> Vec<i32> {
-    let mut keys = Vec::with_capacity(bases.len());
-    read_context_into(bases, context_size, mask, &mut keys);
+    let mut keys = vec![0; bases.len()];
+    let indices = bases.iter().map(|&base| simple_base_to_base_index(base));
+    read_context_into(indices, context_size, mask, keys.iter_mut());
     keys
 }
 
-/// [`read_context_at_each_position`] into `keys`, which it empties first.
-fn read_context_into(bases: &[u8], context_size: i32, mask: i32, keys: &mut Vec<i32>) {
-    keys.clear();
-    let read_length = bases.len() as i32;
-
-    // The first contextSize-1 bases have nothing in front of them.
-    let mut i = 1;
-    while i < context_size && i <= read_length {
-        keys.push(UNKNOWN_OR_ERROR_CONTEXT_CODE);
-        i += 1;
-    }
-
-    if read_length < context_size {
-        return;
-    }
-
+/// [`read_context_at_each_position`] of the bases of these indices, into `keys`.
+///
+/// A base moves the key along by one base, so after `context_size` bases in a row nothing older is
+/// left in it.
+#[inline(always)]
+fn read_context_into<'k>(
+    indices: impl Iterator<Item = i32>,
+    context_size: i32,
+    mask: i32,
+    keys: impl Iterator<Item = &'k mut i32>,
+) {
     let new_base_offset = 2 * (context_size - 1) + LENGTH_BITS;
-
-    let mut current_key = key_from_context(&bases[0..context_size as usize]);
-    keys.push(current_key);
-
-    // A non-ACGT base in the first context: rebuild the key from the penalty position downwards.
-    let mut current_n_penalty = 0;
-    if current_key == -1 {
-        current_key = 0;
-        current_n_penalty = context_size - 1;
-        let mut offset = new_base_offset;
-        loop {
-            let base_index = simple_base_to_base_index(bases[current_n_penalty as usize]);
-            if base_index == -1 {
-                break;
-            }
-            current_key |= base_index << offset;
-            offset -= 2;
-            current_n_penalty -= 1;
-        }
-    }
-
-    for current_index in context_size..read_length {
-        let base_index = simple_base_to_base_index(bases[current_index as usize]);
-        if base_index == -1 {
-            current_n_penalty = context_size;
-            current_key = 0;
+    let (mut key, mut bases_in_a_row) = (0, 0);
+    for (index, slot) in indices.zip(keys) {
+        key = ((key >> 2) & mask) | (index.max(0) << new_base_offset);
+        bases_in_a_row = if index < 0 { 0 } else { bases_in_a_row + 1 };
+        *slot = if bases_in_a_row < context_size {
+            UNKNOWN_OR_ERROR_CONTEXT_CODE
         } else {
-            current_key = (current_key >> 2) & mask;
-            current_key |= base_index << new_base_offset;
-            current_key |= context_size;
-        }
-
-        if current_n_penalty == 0 {
-            keys.push(current_key);
-        } else {
-            current_n_penalty -= 1;
-            keys.push(-1);
-        }
+            key | context_size
+        };
     }
 }
 
@@ -815,7 +758,17 @@ impl CycleCovariate {
     ) -> Result<(), CovariateError> {
         keys.clear();
         let (first, increment) = first_cycle_and_increment(record);
-        for i in 0..record.read_bases.len() as i32 {
+        let length = record.read_bases.len() as i32;
+        // The cycles step away from zero or towards it, so when neither end is refused none is.
+        if length > 0
+            && [first, first + (length - 1) * increment]
+                .iter()
+                .all(|&cycle| key_from_cycle(cycle, self.maximum_cycle_value).is_ok())
+        {
+            keys.extend((0..length).map(|i| cycle_key_value(first + i * increment)));
+            return Ok(());
+        }
+        for i in 0..length {
             keys.push(key_from_cycle(
                 first + i * increment,
                 self.maximum_cycle_value,
@@ -889,18 +842,19 @@ pub fn cycle_from_key(key: i32) -> i32 {
 /// The check is on the **absolute** value and so is the message, which is why refusing cycle -501
 /// reports "a larger cycle (501)".
 pub fn key_from_cycle(cycle: i32, max_cycle: i32) -> Result<i32, CovariateError> {
-    let mut result = cycle.abs();
+    let result = cycle.abs();
     if result > max_cycle {
         return Err(CovariateError::CycleTooBig {
             maximum: max_cycle,
             cycle: result,
         });
     }
-    result <<= 1;
-    if cycle < 0 {
-        result += 1;
-    }
-    Ok(result)
+    Ok(cycle_key_value(cycle))
+}
+
+/// [`key_from_cycle`] for a cycle within the maximum: the sign in the low bit.
+fn cycle_key_value(cycle: i32) -> i32 {
+    (cycle.abs() << 1) + i32::from(cycle < 0)
 }
 
 /// One of the four, named the way the report names them.
@@ -1156,5 +1110,24 @@ mod tests {
         // And with a context of two the second position gets a real key.
         let keys = read_context_at_each_position(b"AC", 2, create_mask(2));
         assert_eq!(keys, vec![-1, 66]);
+    }
+
+    #[test]
+    fn each_context_is_the_key_of_the_bases_that_end_there() {
+        let bases: Vec<u8> = (0..400u32)
+            .map(|i| b"ACGTacgt*NACGTACGTACGTAC"[(i.wrapping_mul(2654435761) >> 27) as usize % 24])
+            .collect();
+        for size in [1, 2, 3, 13] {
+            for bases in [&bases[..], &bases[..1], &bases[..2], &[]] {
+                let keys = read_context_at_each_position(bases, size, create_mask(size));
+                let expected: Vec<i32> = (1..=bases.len())
+                    .map(|end| match end.checked_sub(size as usize) {
+                        Some(start) => key_from_context(&bases[start..end]),
+                        None => -1,
+                    })
+                    .collect();
+                assert_eq!(keys, expected);
+            }
+        }
     }
 }
