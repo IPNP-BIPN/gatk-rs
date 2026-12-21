@@ -185,12 +185,8 @@ fn gather_blocks(
             .metadata()
             .map_err(|error| unreadable(path, error))?
             .len() as usize;
-        // `check_termination` looks at no more than the last block's worth of the file.
-        let tail = length.min(htsjdk_bgzf::MAX_COMPRESSED_BLOCK_SIZE);
-        let mut end_bytes = vec![0; tail];
-        file.seek(std::io::SeekFrom::Start((length - tail) as u64))
-            .and_then(|_| file.read_exact(&mut end_bytes))
-            .and_then(|()| file.seek(std::io::SeekFrom::Start(0)).map(|_| ()))
+        let end_bytes = super::last_block_bytes(&mut file)
+            .and_then(|bytes| file.seek(std::io::SeekFrom::Start(0)).map(|_| bytes))
             .map_err(|error| unreadable(path, error))?;
         let (termination, _) = check(&end_bytes);
         if termination == FileTermination::Defective {

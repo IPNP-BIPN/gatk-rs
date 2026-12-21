@@ -467,6 +467,17 @@ pub(crate) fn vcf_lines(path: &str) -> Option<crate::vcf_stream::LineReader> {
     Some(crate::vcf_stream::LineReader::new(reader, false))
 }
 
+/// The end of a file that `check_termination` looks at: the last block's worth, or all of it.
+pub(crate) fn last_block_bytes(file: &mut std::fs::File) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek};
+    let length = file.metadata()?.len();
+    let tail = length.min(htsjdk_bgzf::MAX_COMPRESSED_BLOCK_SIZE as u64);
+    let mut bytes = vec![0; tail as usize];
+    file.seek(std::io::SeekFrom::Start(length - tail))?;
+    file.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
 /// [`write_vcf_with_dictionary`] fed one record at a time, for a Picard tool that need not hold
 /// its records.
 ///
@@ -479,6 +490,27 @@ pub(crate) struct VcfStream<'a> {
     encoder: htsjdk_vcf::encoder::VcfEncoder<'a>,
 }
 
+/// The writer of a [`VcfStream`], after the header's text.
+pub(crate) fn line_writer(
+    parser: &Parser,
+    output: &str,
+    header: &str,
+    index: bool,
+    dictionary: Option<Vec<(String, i32)>>,
+) -> Option<crate::runners::VariantStreamWriter> {
+    let block_compressed = output.ends_with(".gz") || output.ends_with(".bgz");
+    let has_dictionary = header
+        .lines()
+        .take_while(|line| line.starts_with("##"))
+        .any(|line| line.starts_with("##contig="));
+    if index && !block_compressed && !has_dictionary {
+        return None;
+    }
+    let writer =
+        crate::runners::VariantStreamWriter::create_as(parser, output, header, index, false);
+    Some(writer.ok()?.picard(dictionary))
+}
+
 impl<'a> VcfStream<'a> {
     pub(crate) fn create(
         parser: &Parser,
@@ -487,21 +519,8 @@ impl<'a> VcfStream<'a> {
         index: bool,
         dictionary: Option<Vec<(String, i32)>>,
     ) -> Option<Self> {
-        let text = header.write();
-        let block_compressed = output.ends_with(".gz") || output.ends_with(".bgz");
-        let has_dictionary = text
-            .lines()
-            .take_while(|line| line.starts_with("##"))
-            .any(|line| line.starts_with("##contig="));
-        if index && !block_compressed && !has_dictionary {
-            return None;
-        }
-        let writer =
-            crate::runners::VariantStreamWriter::create_as(parser, output, &text, index, false)
-                .ok()?
-                .picard(dictionary);
         Some(VcfStream {
-            writer,
+            writer: line_writer(parser, output, &header.write(), index, dictionary)?,
             encoder: htsjdk_vcf::encoder::VcfEncoder::new(header),
         })
     }
