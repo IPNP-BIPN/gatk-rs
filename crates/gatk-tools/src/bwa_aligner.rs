@@ -455,6 +455,9 @@ pub struct ContigAligner {
 
 impl ContigAligner {
     pub fn from_image(image: &[u8], z_dropoff: i32) -> Result<ContigAligner, String> {
+        // Off, bwa-mem4's skip of a seed inside a longer one, which takes the longer one to have been
+        // extended first. Past some 690 bases the seeds are scored again, and it may not have been.
+        std::env::set_var("BWA4_NO_SKIP_CONTAINED", "1");
         let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
         let prefix = directory.path().join("reference");
         write_index(image, &prefix)?;

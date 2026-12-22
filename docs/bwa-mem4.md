@@ -45,6 +45,10 @@ contig alignment of the SV pipeline. Both are separate work that would call the 
 
 ## Known limits
 
+- bwa-mem4 does not extend a seed that lies in a longer one of its chain, taking the longer one to
+  have been extended first. From some 690 bases on, bwa scores the seeds again and extends them by
+  that score, so the longer one may come second and the answer differ. `ContigAligner`, which aligns
+  assembled contigs, turns this off (`BWA4_NO_SKIP_CONTAINED`); the tools that align reads do not.
 - `MC` is dropped. Only bwa-mem4's CLI emits it, and the JNI has no field for it.
 - An image that is not an image kills the reference's JVM, so no row measures that refusal.
 - `PathSeqPipelineSpark` adds scores one partition per input. Past
