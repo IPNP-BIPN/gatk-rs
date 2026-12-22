@@ -67,6 +67,8 @@ pub(crate) struct VcfStream {
     index: Index,
     dictionary: Vec<(String, i32)>,
     level: u32,
+    /// An empty INFO list element is written `.`: see `docs/known-limits.md` section 5.
+    lists: gatk_engine::vcf_text::ListFiller,
     /// The first write that failed, reported when the file is finished.
     failed: Option<std::io::Error>,
 }
@@ -137,6 +139,7 @@ impl VcfStream {
                 })
                 .collect(),
             level,
+            lists: gatk_engine::vcf_text::ListFiller::new(header_text),
             failed: None,
         };
         match std::fs::File::create(&stream.partial) {
@@ -179,6 +182,7 @@ impl VcfStream {
             return;
         }
         let Some(body) = &mut self.body else { return };
+        let line = &*self.lists.line(line);
         let written = match body {
             Body::Plain(counted) => {
                 if let Index::Tribble(index) = &mut self.index {

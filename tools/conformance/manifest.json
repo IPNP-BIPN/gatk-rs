@@ -6974,6 +6974,7 @@
     {
       "id": "default-read-filters",
       "status": "oracle-backed",
+      "oracle": "oracle_with_r",
       "title": "every GATKTool's default read filters, in the order getDefaultReadFilters() returns them",
       "harness": "tools/argument-conformance",
       "tools": [],
@@ -6985,7 +6986,7 @@
         {
           "dump": "DefaultReadFiltersDump",
           "golden": "crates/gatk-tools/tests/data/default_read_filters.txt.gz",
-          "why": "Measured locally with the gatk-package-4.7.0.0-local.jar on OpenJDK 17 (arm64). The dump holds class names only and no arithmetic, so it does not depend on the architecture. 129 GATKTools; the Spark tools are no GATKTool and are not listed."
+          "why": "Measured locally with the gatk-package-4.7.0.0-local.jar on OpenJDK 17 (arm64). The dump holds class names only and no arithmetic, so it does not depend on the architecture. Run in the Broad's image, which has the python that ExamplePostTraversalPythonExecutor's constructor looks for; the pinned image has none, so the tool cannot be built there. 129 GATKTools; the Spark tools are no GATKTool and are not listed."
         }
       ]
     },

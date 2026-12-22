@@ -7,6 +7,11 @@ dumps must differ with the rules taken off (the reference does not reproduce its
 agree with the rules on (nothing outside them moves). A limit that fails either is not proven on
 this host. The result is printed per limit with the host's CPU, and written to `--out` as JSON.
 
+Identity hashes are not redrawn in every run: HotSpot seeds each thread's generator the same way in
+every JVM, so two runs on one quiet machine can draw the same ones, however often they are repeated.
+A limit or a witness that rests on them names a `java_options` pair, the JVM options of each run; its
+second run takes the JVM's other generator, and what moves is what identity hashes decide.
+
 CI runs it on a native x86-64 runner, so the proof no longer rests on an emulated container.
 
     python3 tools/reports/prove_limits.py --out limit-proofs.json
@@ -40,11 +45,11 @@ def host():
     return {"machine": platform.machine(), "cpu": cpu or platform.processor()}
 
 
-def run_twice(manifest, suite, workdir):
-    """Both dumps of every case, each from its own run of the suite."""
+def run_twice(manifest, suite, workdir, java_options):
+    """Both dumps of every case, each from its own run of the suite, under its own JVM options."""
     runs = []
-    for attempt in (1, 2):
-        run_suite.run_suite(manifest, suite, workdir)
+    for attempt, options in enumerate(java_options, 1):
+        run_suite.run_suite(manifest, dict(suite, java_tool_options=options), workdir)
         kept = {}
         for case in suite["cases"]:
             dump = run_suite.PENDING_DIR / f"{suite['id']}.{case['dump']}.txt"
@@ -59,8 +64,9 @@ def witness_twice(witness, fixtures, workdir):
     """One covering-array row of the reference run twice: what it wrote as written, and as compared.
 
     A limit on a covering-array mask (`run_array:<rule>`) names `witness` rows, each
-    `{"tool", "row"}` of the tool's t=2 array and optionally `"cpus": [a, b]`, the CPUs each run
-    gets, for an instability that moves from host to host rather than from run to run.
+    `{"tool", "row"}` of the tool's t=2 array and optionally `"cpus": [a, b]` or `"java_options":
+    [a, b]`, the CPUs each run gets or its JVM options, for an instability that moves from host to
+    host rather than from run to run.
     """
     sys.path.insert(0, str(REPO / "tools" / "coverage"))
     import run_array
@@ -78,12 +84,14 @@ def witness_twice(witness, fixtures, workdir):
         run_array.build_gcnv(fixtures)
         (fixtures / ".gcnv").touch()
     runs = []
-    for cpus in witness.get("cpus", [None, None]):
+    for cpus, options in zip(witness.get("cpus", [None, None]), witness.get("java_options", ["", ""])):
         seen = {}
 
         def spy(command, **kwargs):
             if cpus is not None and command[:2] == ["docker", "run"]:
                 command = command[:2] + ["--cpus", str(cpus)] + command[2:]
+            if options and command[:2] == ["docker", "run"]:
+                command = command[:2] + ["-e", f"JAVA_TOOL_OPTIONS={options}"] + command[2:]
             seen["result"] = real_run(command, **kwargs)
             return seen["result"]
 
@@ -133,8 +141,7 @@ def main(argv):
             masks = {r.split("run_array:", 1)[1] for r in limit.get("rules", []) if "run_array:" in r}
             verdicts = []
             for witness in limit["witness"]:
-                # An identity-hash order is drawn per JVM, and two runs can draw the same one
-                # (LocalAssembler row 0 did on run 49776438188): a witness gets WITNESS_TRIES pairs.
+                # Two runs can still answer alike: a witness gets WITNESS_TRIES pairs.
                 for _ in range(WITNESS_TRIES):
                     first, second = witness_twice(witness, fixtures, Path(workdir) / "array")
                     if (first["written"], first["error"]) != (second["written"], second["error"]):
@@ -160,12 +167,11 @@ def main(argv):
                       if set(s.get("tools", [])) & set(limit["tools"])
                       and rules & {r["rule"] for r in s.get("compare", {}).get("rules", [])}]
             verdicts = []
-            # Identity hashes are drawn per JVM, and two runs can draw the same ones (hc-debug-outputs
-            # did on run 50667221613): a suite gets WITNESS_TRIES pairs to show the instability.
+            # Two runs can still answer alike: a suite gets WITNESS_TRIES pairs to show the instability.
             for _ in range(WITNESS_TRIES):
                 verdicts = []
                 for suite in suites:
-                    first, second = run_twice(manifest, suite, workdir)
+                    first, second = run_twice(manifest, suite, workdir, limit.get("java_options", ["", ""]))
                     bare = dict(suite["compare"], rules=[r for r in suite["compare"].get("rules", []) if r["rule"] not in rules])
                     for dump in first:
                         unstable = not comparator.compare_case(str(second[dump]), str(first[dump]), bare)[0]
