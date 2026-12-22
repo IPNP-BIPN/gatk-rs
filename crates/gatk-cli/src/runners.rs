@@ -13752,12 +13752,15 @@ pub fn fasta_alternate_reference_maker(parser: &Parser) -> Outcome {
 /// `--alleles`, with `--force-call-filtered-alleles`: the records to force-call.
 pub(crate) fn given_alleles(
     parser: &Parser,
-) -> Result<Option<(Vec<htsjdk_vcf::variant::VariantContext>, bool)>, Thrown> {
+) -> Result<Option<gatk_tools::given_alleles::GivenAlleles>, Thrown> {
     let Some(path) = argument(parser, "alleles") else {
         return Ok(None);
     };
     let (records, _) = feature_variants(&path)?;
-    Ok(Some((records, flag(parser, "force-call-filtered-alleles"))))
+    Ok(Some(gatk_tools::given_alleles::GivenAlleles::new(
+        records,
+        flag(parser, "force-call-filtered-alleles"),
+    )))
 }
 
 /// The callers' variant resources: the overlap annotator's names with their records (the

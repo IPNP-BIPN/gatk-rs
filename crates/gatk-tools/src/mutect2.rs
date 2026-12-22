@@ -99,7 +99,7 @@ pub struct Mutect2Arguments {
     /// `PileupDetectionArgumentCollection`.
     pub pileup_detection: crate::pileup_based_alleles::PileupDetectionArguments,
     /// `--alleles`' records, and `--force-call-filtered-alleles`.
-    pub given_alleles: Option<(Vec<VariantContext>, bool)>,
+    pub given_alleles: Option<crate::given_alleles::GivenAlleles>,
     /// `--bam-output` and how it is written.
     pub bamout: Option<crate::haplotype_caller::BamoutArguments>,
     /// `--assembly-region-out`.
@@ -392,18 +392,10 @@ fn call_variants_with(
                     random,
                     &mut |locus, context| {
                         // A locus a usable given record overlaps is active, and nothing else is counted.
-                        let forced =
-                            arguments
-                                .given_alleles
-                                .as_ref()
-                                .is_some_and(|(records, force)| {
-                                    crate::given_alleles::forced_at(
-                                        records,
-                                        &locus.contig,
-                                        locus.start,
-                                        *force,
-                                    )
-                                });
+                        let forced = arguments
+                            .given_alleles
+                            .as_ref()
+                            .is_some_and(|alleles| alleles.forced_at(&locus.contig, locus.start));
                         if detection.use_pileup_detection {
                             let ref_base = bases[locus.start as usize - 1];
                             loci.extend(context.and_then(|context| {
@@ -1253,12 +1245,11 @@ fn prepare_region(
     remove_unmarked_duplicates(&mut region, context.header)?;
     // The given events: the usable records over the padded span, split, wherever they start.
     let given = match &arguments.given_alleles {
-        Some((records, force_call_filtered)) => crate::given_alleles::given_events(
-            records,
+        Some(alleles) => crate::given_alleles::given_events(
+            alleles,
             &region.span().contig,
             region.padded_span(),
             i32::MIN,
-            *force_call_filtered,
         )
         .map_err(calling)?,
         None => Vec::new(),

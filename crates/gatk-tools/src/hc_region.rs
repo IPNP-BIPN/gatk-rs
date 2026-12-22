@@ -123,7 +123,7 @@ pub struct CallRegionContext<'a> {
     /// `--use-pdhmm`: partially determined haplotypes and the engine that scores them.
     pub pd: Option<PdContext<'a>>,
     /// `--alleles`: the records, and `--force-call-filtered-alleles`.
-    pub given_alleles: Option<(&'a [htsjdk_vcf::variant::VariantContext], bool)>,
+    pub given_alleles: Option<&'a crate::given_alleles::GivenAlleles>,
     /// `--bam-output`.
     pub bamout: Option<&'a std::sync::Mutex<crate::haplotype_bam_writer::HaplotypeBamWriter>>,
     /// `--keep-rg`: reads of any other read group are filtered before genotyping.
@@ -234,8 +234,8 @@ pub fn prepare_region(
     // The given events: the records over the padded span, split; HaplotypeCaller keeps those
     // starting in the region, the ramped engine every one.
     let given: Vec<gatk_engine::event_map::Event> = match context.given_alleles {
-        Some((records, force_call_filtered)) => crate::given_alleles::given_events(
-            records,
+        Some(alleles) => crate::given_alleles::given_events(
+            alleles,
             &region.span().contig,
             region.padded_span(),
             if context.genotyping.ramped_engine {
@@ -243,7 +243,6 @@ pub fn prepare_region(
             } else {
                 region.span().start
             },
-            force_call_filtered,
         )
         .map_err(calling)?,
         None => Vec::new(),

@@ -56,7 +56,7 @@ pub struct HaplotypeCallerArguments {
     /// `--use-pdhmm` and its switches.
     pub pdhmm: Option<PdhmmArguments>,
     /// `--alleles`' records, and `--force-call-filtered-alleles`.
-    pub given_alleles: Option<(Vec<htsjdk_vcf::variant::VariantContext>, bool)>,
+    pub given_alleles: Option<crate::given_alleles::GivenAlleles>,
     /// `--bam-output` and how it is written.
     pub bamout: Option<BamoutArguments>,
     /// `--assembly-region-out`.
@@ -530,13 +530,8 @@ fn call_variants_into(
             -> gatk_engine::assembly_region_iterator::ActivityAnswer = &mut |locus, context| {
             let ref_base = bases[locus.start as usize - 1];
             // A locus a usable given record overlaps is active, before anything else.
-            if let Some((records, force_call_filtered)) = &arguments.given_alleles {
-                if crate::given_alleles::forced_at(
-                    records,
-                    &locus.contig,
-                    locus.start,
-                    *force_call_filtered,
-                ) {
+            if let Some(alleles) = &arguments.given_alleles {
+                if alleles.forced_at(&locus.contig, locus.start) {
                     if detection.use_pileup_detection {
                         loci.borrow_mut().extend(context.and_then(|context| {
                             crate::pileup_based_alleles::LocusSummary::new(
@@ -650,10 +645,7 @@ fn call_variants_into(
             assembly_variants,
             alm,
             assembly_state,
-            given_alleles: arguments
-                .given_alleles
-                .as_ref()
-                .map(|(records, force)| (records.as_slice(), *force)),
+            given_alleles: arguments.given_alleles.as_ref(),
             pd: match (&arguments.pdhmm, pd_engine) {
                 (Some(pdhmm), Some(engine)) if !genotyping.ramped_engine => {
                     Some(crate::hc_region::PdContext {
