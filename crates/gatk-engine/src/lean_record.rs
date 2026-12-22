@@ -645,7 +645,7 @@ mod tests {
     fn a_marked_read_is_written_as_the_record_marked() {
         let mut lean = Lean::new(Fields {
             bases: false,
-            tags: &[],
+            tags: &[*b"RG"],
         });
         let dt = Tag::new(b"DT");
         let mut kept = 0;
@@ -748,7 +748,7 @@ mod tests {
     fn a_read_kept_as_its_bytes_is_written_as_them() {
         let mut lean = Lean::new(Fields {
             bases: false,
-            tags: &[],
+            tags: &[*b"RG"],
         });
         let encoded = |bytes: &[u8]| BamRecord::decode(bytes).unwrap().unwrap().0.encode();
         let mut kept = 0;
