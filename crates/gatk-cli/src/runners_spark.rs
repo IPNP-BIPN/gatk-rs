@@ -6761,6 +6761,7 @@ fn write_spark_indexed(
             for part in parts {
                 let Some(record) = part?.1 else { continue };
                 let record = record.into_record();
+                gatk_engine::read::ask_for_quality_string(&record);
                 let line = htsjdk_bam::text::write_alignment(
                     &record,
                     name_of(record.reference_index),

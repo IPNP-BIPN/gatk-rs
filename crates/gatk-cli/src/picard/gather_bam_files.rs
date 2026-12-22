@@ -182,6 +182,9 @@ pub(super) fn write_reads(
     };
     assert_presorted(header, records, &name)?;
     let bytes = if output.ends_with(".sam") {
+        records
+            .iter()
+            .for_each(gatk_engine::read::ask_for_quality_string);
         htsjdk_bam::sam_file::write_sam(header, records)
             .ok_or_else(|| Thrown::non_user(PORT_FAILURE, "records failed to encode as SAM"))?
             .into_bytes()

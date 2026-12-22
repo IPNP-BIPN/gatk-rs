@@ -10,9 +10,9 @@ const BASES: &str = "ACGTTGCA";
 const SHORT: &str = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:600\n\
                      @RG\tID:g1\tSM:s\tLB:l1\tPL:ILLUMINA\tPU:u1\n";
 
-/// Runs `args` over `sam`, where `{in}` and `{out}` stand for it and for an output, `{ref}` and
-/// `{sites}` for a reference and for no known site: the exit status, the standard error and the
-/// output, empty where there is none.
+/// Runs `args` over `sam`, where `{in}` and `{out}` stand for it and for an output, `{bam}` and
+/// `{sam}` for one of that name, `{ref}` and `{sites}` for a reference and for no known site: the
+/// exit status, the standard error and the output, empty where there is none.
 fn run(case: &str, sam: &str, args: &[&str]) -> (i32, String, String) {
     let dir = std::env::temp_dir().join(format!("gatk-cli-reads-{case}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -34,6 +34,7 @@ fn run(case: &str, sam: &str, args: &[&str]) -> (i32, String, String) {
             "{in}" => path("in.sam"),
             "{out}" => path("out"),
             "{bam}" => path("out.bam"),
+            "{sam}" => path("out.sam"),
             "{ref}" => path("ref.fasta"),
             "{sites}" => path("sites.vcf"),
             arg => arg.to_string(),
@@ -601,6 +602,26 @@ fn a_negative_quality_is_not_counted_and_not_given_to_a_read() {
         let (status, stderr, _) = run(&command.split(' ').collect::<Vec<_>>());
         assert_eq!(status, 3, "{command}: {stderr}");
         assert!(stderr.contains(refusal), "{command}: {stderr}");
+    }
+}
+
+/// SAM text has no character for a quality above 93.
+#[test]
+fn a_quality_no_character_stands_for_is_not_written_as_text() {
+    let sam = matching(9, "10M", 10, "RG:Z:g1");
+    let refusal = "java.lang.IllegalArgumentException: Cannot encode phred score: 200";
+    for tool in [
+        "PrintReadsSpark",
+        "RevertSamSpark",
+        "SortSamSpark",
+        "MarkDuplicatesSpark",
+        "PrintReads",
+    ] {
+        let args = [tool, "-I", "{in}", "-O", "{sam}"];
+        let high = |read: &mut htsjdk_bam::record::BamRecord| read.base_qualities[5] = 200;
+        let (status, stderr, _) = run_bam("text", &sam, high, &args);
+        assert_eq!(status, 3, "{tool}: {stderr}");
+        assert!(stderr.contains(refusal), "{tool}: {stderr}");
     }
 }
 

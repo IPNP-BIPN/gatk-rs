@@ -22,6 +22,7 @@ use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::Tag;
 
 use crate::java_exception::throw;
+use crate::read_pileup::MAX_SAM_QUAL_SCORE;
 
 /// The SAM flag bits, as `SAMFlag` defines them.
 pub mod flags {
@@ -136,6 +137,18 @@ pub fn set_base_qualities(read: &mut BamRecord, qualities: Vec<u8>) {
         );
     }
     read.base_qualities = qualities;
+}
+
+/// `SAMRecord.getBaseQualityString()` for a line of SAM text, which has no character for a quality
+/// above 93.
+pub fn ask_for_quality_string(read: &BamRecord) {
+    let mut qualities = read.base_qualities.iter();
+    if let Some(quality) = qualities.find(|quality| **quality > MAX_SAM_QUAL_SCORE) {
+        throw(
+            "java.lang.IllegalArgumentException",
+            format!("Cannot encode phred score: {quality}"),
+        );
+    }
 }
 
 pub fn mapping_quality(read: &BamRecord) -> u8 {
