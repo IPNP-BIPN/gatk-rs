@@ -666,6 +666,8 @@ pub struct ReadsDataSource {
     /// ends with the unplaced unmapped reads. Like the reference's, it is part of the traversal
     /// bounds the data source holds rather than an argument of each traversal.
     traverse_unmapped: bool,
+    /// [`Self::sort_tags`] was called.
+    sorts_tags: bool,
     /// The other inputs when `--input` named more than one: this source is the first, its header
     /// the merged one, and its traversals `MergingSamRecordIterator`'s over every input.
     merge: Option<Box<Merge>>,
@@ -748,6 +750,7 @@ impl ReadsDataSource {
             path: path.display().to_string(),
             split_start: 0,
             traverse_unmapped: false,
+            sorts_tags: false,
             merge: None,
         }
     }
@@ -773,6 +776,7 @@ impl ReadsDataSource {
             path: path.display().to_string(),
             split_start: 0,
             traverse_unmapped: false,
+            sorts_tags: false,
             merge: None,
         }
     }
@@ -798,6 +802,15 @@ impl ReadsDataSource {
     /// The half of `setTraversalBounds` that says whether the unplaced unmapped reads are wanted.
     pub fn set_traverse_unmapped(&mut self, traverse_unmapped: bool) {
         self.traverse_unmapped = traverse_unmapped;
+    }
+
+    /// For a tool that sets a tag of every read, which is then written with its tags in htsjdk's
+    /// order: a BAM's records are put in it before they are decoded, and need no parsing for it.
+    pub fn sort_tags(&mut self) {
+        self.sorts_tags = true;
+        for other in self.merge.iter_mut().flat_map(|merge| &mut merge.others) {
+            other.sort_tags();
+        }
     }
 
     /// Whether a walker's traversal of this source ends with the unplaced unmapped reads.
@@ -1155,7 +1168,11 @@ impl ReadsDataSource {
     }
 
     fn records<'a>(&'a self, kind: Kind<'a>) -> Records<'a> {
-        Records { source: self, kind }
+        Records {
+            source: self,
+            kind,
+            sorter: self.sorts_tags.then(TagSorter::default),
+        }
     }
 
     /// `ReadsPathDataSource` over several inputs: `first` and `others` in the order they were
@@ -1322,6 +1339,7 @@ fn translate(
 pub struct Records<'a> {
     source: &'a ReadsDataSource,
     kind: Kind<'a>,
+    sorter: Option<TagSorter>,
 }
 
 enum Kind<'a> {
@@ -1368,11 +1386,14 @@ impl Iterator for Records<'_> {
 impl Records<'_> {
     fn advance(&mut self) -> Result<Option<BamRecord>, ReadsError> {
         let source = self.source;
+        let sorter = &mut self.sorter;
         match &mut self.kind {
             Kind::Done => Ok(None),
             Kind::Merge(merging) => merging.next_record(),
-            Kind::Stream(stream) => stream.next_record(),
-            Kind::Tail(cursor) => cursor.next_record().map_err(|e| source.name_the_file(e)),
+            Kind::Stream(stream) => stream.next_record(sorter),
+            Kind::Tail(cursor) => cursor
+                .next_record(sorter)
+                .map_err(|e| source.name_the_file(e)),
             Kind::Decoded { records, filter } => loop {
                 let Some(record) = records.next().transpose()? else {
                     return Ok(None);
@@ -1387,7 +1408,9 @@ impl Records<'_> {
                 }
             },
             Kind::Unmapped { cursor, reached } => loop {
-                let Some(record) = cursor.next_record().map_err(|e| source.name_the_file(e))?
+                let Some(record) = cursor
+                    .next_record(sorter)
+                    .map_err(|e| source.name_the_file(e))?
                 else {
                     return Ok(None);
                 };
@@ -1427,7 +1450,9 @@ impl Records<'_> {
                     *cursor = None;
                     continue;
                 }
-                let Some(record) = reading.next_record().map_err(|e| source.name_the_file(e))?
+                let Some(record) = reading
+                    .next_record(sorter)
+                    .map_err(|e| source.name_the_file(e))?
                 else {
                     *cursor = None;
                     continue;
@@ -1486,7 +1511,10 @@ impl Stream {
         Ok(())
     }
 
-    fn next_record(&mut self) -> Result<Option<BamRecord>, ReadsError> {
+    fn next_record(
+        &mut self,
+        sorter: &mut Option<TagSorter>,
+    ) -> Result<Option<BamRecord>, ReadsError> {
         self.fill(4)?;
         let have = &self.buffer[self.at..];
         if have.is_empty() {
@@ -1500,7 +1528,7 @@ impl Stream {
                 self.fill(4 + length as usize)?;
             }
         }
-        match BamRecord::decode(&self.buffer[self.at..]) {
+        match BamRecord::decode(sorted_tags(sorter, &self.buffer[self.at..])) {
             Ok(None) => Ok(None),
             Ok(Some((record, used))) => {
                 self.at += used;
@@ -2327,7 +2355,10 @@ impl<'a> BlockCursor<'a> {
         Ok(read)
     }
 
-    fn next_record(&mut self) -> Result<Option<BamRecord>, ReadsError> {
+    fn next_record(
+        &mut self,
+        sorter: &mut Option<TagSorter>,
+    ) -> Result<Option<BamRecord>, ReadsError> {
         // A record whole in the block at hand meets no boundary, so no read below can come up
         // short on it: it is decoded where it lies rather than copied out first.
         let at_hand = &self.block[self.offset.min(self.block.len())..];
@@ -2335,7 +2366,7 @@ impl<'a> BlockCursor<'a> {
             let block_size = i32::from_le_bytes(*length);
             if block_size >= FIXED_BLOCK_SIZE as i32 && at_hand.len() >= 4 + block_size as usize {
                 let end = 4 + block_size as usize;
-                let decoded = decoded(&at_hand[..end]);
+                let decoded = decoded(sorted_tags(sorter, &at_hand[..end]));
                 self.offset += end;
                 return decoded;
             }
@@ -2343,7 +2374,7 @@ impl<'a> BlockCursor<'a> {
         let mut bytes = std::mem::take(&mut self.scratch);
         bytes.clear();
         let record = match self.gather_record(&mut bytes) {
-            Ok(true) => decoded(&bytes),
+            Ok(true) => decoded(sorted_tags(sorter, &bytes)),
             Ok(false) => Ok(None),
             Err(error) => Err(error),
         };
@@ -2395,6 +2426,77 @@ impl<'a> BlockCursor<'a> {
     }
 }
 
+/// The buffers of [`ReadsDataSource::sort_tags`], kept from read to read.
+#[derive(Default)]
+struct TagSorter {
+    /// Each tag's name, as the number htsjdk orders it by, and where its bytes are.
+    tags: Vec<(i16, std::ops::Range<usize>)>,
+    sorted: Vec<u8>,
+}
+
+/// The record `bytes` begin with, its tags sorted when there is a sorter and they are not; else, or
+/// when they cannot be told apart, `bytes` as they are.
+fn sorted_tags<'b>(sorter: &'b mut Option<TagSorter>, bytes: &'b [u8]) -> &'b [u8] {
+    let Some(sorter) = sorter else {
+        return bytes;
+    };
+    match sorter.sort(bytes) {
+        Some(()) => &sorter.sorted,
+        None => bytes,
+    }
+}
+
+impl TagSorter {
+    fn sort(&mut self, bytes: &[u8]) -> Option<()> {
+        let length = |at: usize| -> Option<usize> {
+            let word = bytes.get(at..at + 4)?.try_into().expect("four bytes");
+            usize::try_from(i32::from_le_bytes(word)).ok()
+        };
+        let record = bytes.get(..length(0)?.checked_add(4)?)?;
+        let cigar = u16::from_le_bytes(record.get(16..18)?.try_into().expect("two bytes"));
+        let read_length = length(20)?;
+        let start = (4 + FIXED_BLOCK_SIZE + usize::from(record[12]) + 4 * usize::from(cigar))
+            .checked_add(read_length.div_ceil(2) + read_length)?;
+        self.tags.clear();
+        let mut in_order = true;
+        let mut at = start;
+        while at < record.len() {
+            let value = record.get(at + 3..)?;
+            let width = |kind: u8| match kind {
+                b'A' | b'c' | b'C' => Some(1usize),
+                b's' | b'S' => Some(2),
+                b'i' | b'I' | b'f' => Some(4),
+                _ => None,
+            };
+            let width = match record[at + 2] {
+                b'Z' => value.iter().position(|&byte| byte == 0)? + 1,
+                b'B' => width(*value.first()?)?
+                    .checked_mul(length(at + 4)?)?
+                    .checked_add(5)?,
+                kind => width(kind)?,
+            };
+            if width > value.len() {
+                return None;
+            }
+            let name = i16::from_le_bytes([record[at], record[at + 1]]);
+            in_order &= self.tags.last().is_none_or(|(last, _)| *last < name);
+            self.tags.push((name, at..at + 3 + width));
+            at += 3 + width;
+        }
+        if in_order {
+            return None;
+        }
+        // Of tags of one name the last read is the one kept, so they stay in the order read.
+        self.tags.sort_by_key(|(name, _)| *name);
+        self.sorted.clear();
+        self.sorted.extend_from_slice(&record[..start]);
+        for (_, tag) in &self.tags {
+            self.sorted.extend_from_slice(&record[tag.clone()]);
+        }
+        Some(())
+    }
+}
+
 /// `BAMRecordCodec.decode` on one record's bytes, its length word first.
 fn decoded(bytes: &[u8]) -> Result<Option<BamRecord>, ReadsError> {
     match BamRecord::decode(bytes) {
@@ -2407,6 +2509,59 @@ fn decoded(bytes: &[u8]) -> Result<Option<BamRecord>, ReadsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sorted_tags_are_the_list_a_changed_record_writes() {
+        let plain = BamRecord {
+            read_name: "read".to_string(),
+            read_bases: b"ACG".to_vec(),
+            base_qualities: vec![30; 3],
+            ..BamRecord::default()
+        }
+        .encode()
+        .unwrap();
+        let record = |tags: &[&[u8]]| {
+            let mut bytes = plain.clone();
+            bytes.extend_from_slice(&tags.concat());
+            let size = bytes.len() as i32 - 4;
+            bytes[..4].copy_from_slice(&size.to_le_bytes());
+            bytes
+        };
+        let changed = |bytes: &[u8]| {
+            let (mut read, _) = BamRecord::decode(bytes).unwrap().unwrap();
+            read.tags.remove(htsjdk_bam::tag::Tag::new(b"BI"));
+            read.encode().unwrap()
+        };
+        let array = [&b"MLBS"[..], &2i32.to_le_bytes(), &[1, 0, 2, 0]].concat();
+        let tags: [&[u8]; 6] = [
+            b"XSi\x05\0\0\0",
+            &array,
+            b"RGZgroup\0",
+            b"NMC\x01",
+            b"MDZ3\0",
+            b"XAAq",
+        ];
+        for (count, sorts) in [(6, true), (1, false), (0, false)] {
+            let bytes = record(&tags[..count]);
+            let mut sorter = Some(TagSorter::default());
+            // What follows the record is the next one's, and is left alone.
+            let after = [&bytes[..], b"next"].concat();
+            let sorted = sorted_tags(&mut sorter, &after);
+            assert_eq!(sorted.len(), bytes.len() + if sorts { 0 } else { 4 });
+            assert_eq!(changed(sorted), changed(&bytes));
+        }
+        let repeated = record(&[b"XSAa", b"NMAb", b"XSAc"]);
+        let mut sorter = Some(TagSorter::default());
+        let sorted = changed(sorted_tags(&mut sorter, &repeated));
+        assert_eq!(sorted, changed(&repeated));
+        assert!(sorted.ends_with(b"NMAbXSAc"));
+        // Tags that end past the record, or of no known type, are the decoder's to refuse.
+        for broken in [&b"XSAaNMZb"[..], b"XSAaNMQb", b"XSAaNMi\x01", b"XSAaN"] {
+            let bytes = record(&[broken]);
+            let mut sorter = Some(TagSorter::default());
+            assert_eq!(sorted_tags(&mut sorter, &bytes), &bytes[..]);
+        }
+    }
 
     /// Records cut across blocks at awkward places come back as they went in, whether a record
     /// sits whole in its block (decoded in place) or crosses into the next (gathered); a body
@@ -2440,7 +2595,7 @@ mod tests {
             let mut cursor = BlockCursor::seek(&compressed, 0, u64::MAX).unwrap();
             let mut got = Vec::new();
             let end = loop {
-                match cursor.next_record() {
+                match cursor.next_record(&mut None) {
                     Ok(Some(record)) => got.push(record.encode().unwrap()),
                     other => break other.map(|_| ()),
                 }

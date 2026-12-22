@@ -3384,6 +3384,8 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
     source.set_traverse_unmapped(traverse_unmapped);
     let filter = read_filter(parser, &resolved_filters, &header)?;
 
+    // Every read has its `BI` and `BD` cleared, and is written with its tags in order.
+    source.sort_tags();
     let bqsr = apply_bqsr_arguments(parser);
 
     let command_line = crate::command_line::expanded("ApplyBQSR", parser);

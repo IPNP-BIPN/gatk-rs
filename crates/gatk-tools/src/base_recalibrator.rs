@@ -152,8 +152,9 @@ fn default_workers() -> usize {
         .unwrap_or(0)
 }
 
-/// Past this many counting threads, decoding the BAM on one thread is the limit.
-const MAX_WORKERS: usize = 6;
+/// Past this many counting threads, decoding the BAM on one thread is the limit: two keep up with
+/// it on chr20, and each more holds tables and batches of its own.
+const MAX_WORKERS: usize = 3;
 /// Reads per batch handed to a counting thread.
 const BATCH: usize = 1024;
 
