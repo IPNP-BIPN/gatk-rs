@@ -126,6 +126,8 @@ pub enum CovariateError {
     /// The reference's `ArrayIndexOutOfBoundsException`: the low-quality clip indexes the quality
     /// array by the read's length, and a read with bases and no qualities runs off the end.
     Clip(ClipError),
+    /// The same exception for a read of this many bases that has more original qualities.
+    QualityPastRead(usize),
 }
 
 impl CovariateError {
@@ -152,7 +154,9 @@ impl CovariateError {
                 "org.broadinstitute.hellbender.exceptions.UserException"
             }
             CovariateError::NoReadGroupInHeader => "java.lang.NullPointerException",
-            CovariateError::Clip(_) => "java.lang.ArrayIndexOutOfBoundsException",
+            CovariateError::Clip(_) | CovariateError::QualityPastRead(_) => {
+                "java.lang.ArrayIndexOutOfBoundsException"
+            }
         }
     }
 
@@ -182,6 +186,9 @@ impl CovariateError {
                     .to_string()
             }
             CovariateError::Clip(_) => "Index out of bounds".to_string(),
+            CovariateError::QualityPastRead(length) => {
+                format!("Index {length} out of bounds for length {length}")
+            }
         }
     }
 }
@@ -935,6 +942,9 @@ impl StandardCovariateList {
         values.set_covariate_index(READ_GROUP_COVARIATE_DEFAULT_INDEX);
         self.read_group
             .record_values(record, header, values, record_indel_values)?;
+        if record.base_qualities.len() > record.read_bases.len() {
+            return Err(CovariateError::QualityPastRead(record.read_bases.len()));
+        }
         values.set_covariate_index(BASE_QUALITY_COVARIATE_DEFAULT_INDEX);
         self.quality_score
             .record_values(record, values, record_indel_values);

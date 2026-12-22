@@ -1595,50 +1595,6 @@ impl Mark {
     }
 }
 
-/// The marked reads with, for each, the optical count `mark` leaves in its transient attribute.
-pub struct Marked {
-    pub reads: Vec<BamRecord>,
-    optical_counts: Vec<i32>,
-}
-
-/// `MarkDuplicatesSpark.mark`, over partitions already ordered and grouped by name, in memory.
-pub fn mark(
-    partitions: Vec<Vec<BamRecord>>,
-    header: &SamHeader,
-    arguments: &MarkArguments,
-) -> Result<Marked, TaskFailure> {
-    let libraries = library_index(header);
-    let unsorted = |error| early(format!("could not sort the reads: {error}"));
-    let mut summaries = Summaries::new(true, std::env::temp_dir());
-    for (partition, reads) in partitions.iter().enumerate() {
-        for record in reads {
-            summaries
-                .push(partition, record, header, arguments, &libraries)
-                .map_err(unsorted)?;
-        }
-    }
-    let mut verdicts = {
-        let mut render = |_: usize, ordinals: &[u64]| -> Vec<String> {
-            ordinals
-                .iter()
-                .filter_map(|at| partitions.iter().flatten().nth(*at as usize))
-                .map(|read| gatk_engine::assembly_region::render_read(read, header))
-                .collect()
-        };
-        answers(summaries, arguments, &mut render).map_err(unsorted)??
-    };
-    let mut reads = Vec::new();
-    let mut optical_counts = Vec::new();
-    for (ordinal, mut record) in (0..).zip(partitions.into_iter().flatten()) {
-        optical_counts.push(verdicts.mark(ordinal, &mut record));
-        reads.push(record);
-    }
-    Ok(Marked {
-        reads,
-        optical_counts,
-    })
-}
-
 const DUPLICATE: u16 = 0x400;
 
 /// `GATKDuplicationMetrics`.
@@ -1846,16 +1802,6 @@ impl Metrics {
         file.histograms.extend(histogram);
         file.write()
     }
-}
-
-/// `generateMetrics` and `saveMetricsRDD`: a row for each library the header names or a read fell
-/// in, by name, and a histogram when exactly one library held reads.
-pub fn metrics_file(marked: &Marked, header: &SamHeader, headers: &[String]) -> String {
-    let mut metrics = Metrics::default();
-    for (record, optical) in marked.reads.iter().zip(&marked.optical_counts) {
-        metrics.add(record, read::is_duplicate(record), *optical, header);
-    }
-    metrics.file(header, headers)
 }
 
 #[cfg(test)]

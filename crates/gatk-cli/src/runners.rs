@@ -2568,6 +2568,7 @@ pub fn create_hadoop_bam_splitting_index(parser: &Parser) -> Outcome {
             IndexError::NotCoordinateSorted => bad_input(
                 "Cannot create a .bai index for a file that isn't coordinate sorted.".to_string(),
             ),
+            IndexError::Read(class, message) => Thrown::non_user(class, message),
             error => Thrown::user(error.message()),
         })?;
         // The companion's name REPLACES the index's extension, so `reads.bam.sbi` becomes
@@ -3901,6 +3902,13 @@ fn locus_traversal_error(error: gatk_tools::locus_walker::LocusWalkerError) -> T
             "java.lang.IllegalArgumentException",
             "BUG: GenomeLoc in Alignment context is null",
         ),
+        // A read of a group the header does not declare, which `WellformedReadFilter` lets through.
+        gatk_tools::locus_walker::LocusWalkerError::States(
+            error @ gatk_engine::read_states::ReadStateError::UndeclaredSample(_),
+        ) => {
+            let error = gatk_engine::assembly_region_walker::WalkerError::from(error);
+            Thrown::non_user(error.class(), error.message())
+        }
         error => Thrown::user(format!("{error:?}")),
     }
 }
@@ -16729,6 +16737,10 @@ pub fn base_recalibrator(parser: &Parser) -> Outcome {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
     let table = recalibration_table(parser, &source, &header, &intervals, &filters)?;
+    let table = table.map_err(|error| match error.java_class() {
+        class if class.contains(".UserException") => Thrown::user(error.message()),
+        class => Thrown::non_user(class, error.message()),
+    })?;
     std::fs::write(&output, table).map_err(|error| {
         Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
     })?;
@@ -16869,13 +16881,15 @@ fn read_known_sites(
 /// The recalibration table's text, from the reads a startup produced: `BaseRecalibrator`'s
 /// traversal and `BaseRecalibratorSparkFn`'s one partition are the same engine over the same
 /// known sites, each read joined with the sites overlapping its own span.
+///
+/// The engine's own refusal is apart: `BaseRecalibratorSparkFn` raises it inside a task.
 pub(crate) fn recalibration_table(
     parser: &Parser,
     source: &ReadsDataSource,
     header: &SamHeader,
     intervals: &[gatk_engine::interval::SimpleInterval],
     filters: &[gatk_tools::filter_resolution::ResolvedFilter],
-) -> Result<String, Thrown> {
+) -> Result<Result<String, gatk_engine::base_recalibration_engine::EngineError>, Thrown> {
     let reference_path = argument(parser, "reference").ok_or_else(|| {
         Thrown::command_line("Argument reference was missing: Argument 'reference' is required")
     })?;
@@ -16952,7 +16966,7 @@ pub(crate) fn recalibration_table(
     };
     let quantizing_levels = number_or(parser, "quantizing-levels", 16);
     let filter = read_filter(parser, filters, header)?;
-    gatk_tools::base_recalibrator::base_recalibrator(
+    let table = gatk_tools::base_recalibrator::base_recalibrator(
         source,
         &mut bases,
         &known_sites,
@@ -16960,20 +16974,22 @@ pub(crate) fn recalibration_table(
         quantizing_levels,
         &filter,
         intervals,
-    )
-    .map_err(|error| match error {
+    );
+    let error = match table {
+        Ok(table) => return Ok(Ok(table)),
+        Err(gatk_tools::base_recalibrator::BaseRecalibratorError::Engine(error)) => {
+            return Ok(Err(error))
+        }
+        Err(gatk_tools::base_recalibrator::BaseRecalibratorError::Reads(error)) => error,
+    };
+    Err(match error {
         // A read failure is the reference's own exception, class and all: the EOF on a record body
         // is `RuntimeEOFException` at status three, not a user banner carrying a Rust debug string.
-        gatk_tools::base_recalibrator::BaseRecalibratorError::Reads(
-            gatk_engine::reads::ReadsError::ContigNotInDictionary(contig),
-        ) => Thrown::user(format!(
+        gatk_engine::reads::ReadsError::ContigNotInDictionary(contig) => Thrown::user(format!(
             "Contig {contig} not present in the sequence dictionary {}\n",
             gatk_tools::sequence_dictionary::pretty_print(&dictionary.sequences)
         )),
-        gatk_tools::base_recalibrator::BaseRecalibratorError::Reads(error) => {
-            reads_traversal_error(error)
-        }
-        other => Thrown::user(other.message()),
+        error => reads_traversal_error(error),
     })
 }
 

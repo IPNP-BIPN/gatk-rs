@@ -119,9 +119,31 @@ pub enum EngineError {
     Covariate(CovariateError),
     Nested(NestedArrayError),
     Datum(RecalDatumError),
+    /// What a read that cannot be prepared for the counting makes a class of the reference's throw.
+    Unprepared {
+        class: &'static str,
+        message: String,
+    },
 }
 
 impl EngineError {
+    /// The Java class the reference throws, which decides the exit code.
+    pub fn java_class(&self) -> &'static str {
+        match self {
+            EngineError::ArrayLengthMismatch | EngineError::UnsupportedCigarOperator(_) => {
+                "org.broadinstitute.hellbender.exceptions.GATKException"
+            }
+            EngineError::NoPlatform(_) => {
+                "org.broadinstitute.hellbender.exceptions.UserException$MalformedRead"
+            }
+            EngineError::Covariate(error) => error.java_class(),
+            EngineError::RoundToZeroPlaces | EngineError::Nested(_) | EngineError::Datum(_) => {
+                "java.lang.IllegalArgumentException"
+            }
+            EngineError::Unprepared { class, .. } => class,
+        }
+    }
+
     pub fn message(&self) -> String {
         match self {
             EngineError::ArrayLengthMismatch => {
@@ -137,6 +159,7 @@ impl EngineError {
             EngineError::Covariate(error) => error.message(),
             EngineError::Nested(error) => error.message(),
             EngineError::Datum(error) => error.message(),
+            EngineError::Unprepared { message, .. } => message.clone(),
         }
     }
 }
@@ -457,7 +480,22 @@ impl BaseRecalibrationEngine {
         let mut is_deletion = vec![0i32; length];
         // `queryAndPrefetch(read.getContig(), read.getStart(), read.getEnd())`: the read's own span.
         let span_start = crate::read_utils::start(&read).max(1) as usize - 1;
-        let span_end = (crate::read_utils::end(&read) as usize).min(reference.contig_length);
+        let span_end = crate::read_utils::end(&read) as usize;
+        if span_end > reference.contig_length {
+            let contig = usize::try_from(read.reference_index)
+                .ok()
+                .and_then(|index| header.sequences.get(index))
+                .map_or("*", |sequence| sequence.name.as_str());
+            return Err(EngineError::Unprepared {
+                class: "htsjdk.samtools.SAMException",
+                message: format!(
+                    "Query asks for data past end of contig. Query contig {contig} start:{} \
+                     stop:{span_end} contigLength:{}",
+                    span_start + 1,
+                    reference.contig_length
+                ),
+            });
+        }
         let reference_bases = reference.slice(span_start, span_end);
         let n_errors = calculate_is_snp_or_indel(
             &read,
@@ -554,26 +592,31 @@ impl BaseRecalibrationEngine {
     /// `makeReadTransform()`: four transforms in this order.
     fn transform(&self, read: &BamRecord, header: &SamHeader) -> Result<BamRecord, EngineError> {
         let mut out = read.clone();
-        // `consolidateCigar`, which collapses zero-length and repeated elements.
-        // `new CigarBuilder()`, whose no-argument form keeps deletions at the ends.
-        let mut builder = crate::cigar_builder::CigarBuilder::new(false);
-        let mut consolidated = Ok(out.cigar.clone());
-        for element in &out.cigar.elements {
-            if builder.add(*element).is_err() {
-                consolidated = Err(());
-                break;
-            }
-        }
-        if consolidated.is_ok() {
-            if let Ok(cigar) = builder.make(true) {
-                out.cigar = cigar;
-            }
-        }
+        // `consolidateCigar`, which collapses zero-length and repeated elements and drops deletions
+        // at the ends, whose bases the start then no longer counts.
+        let mut builder = crate::cigar_builder::CigarBuilder::default();
+        let consolidated = (out.cigar.elements.iter())
+            .try_for_each(|element| builder.add(*element))
+            .and_then(|()| builder.make(false));
+        out.cigar = consolidated.map_err(|error| EngineError::Unprepared {
+            class: "java.lang.IllegalStateException",
+            message: error.message().to_string(),
+        })?;
         if self.arguments.default_base_qualities >= 0
             && out.base_qualities.len() < out.read_bases.len()
         {
             out.base_qualities =
                 vec![self.arguments.default_base_qualities as u8; out.read_bases.len()];
+        }
+        if self.arguments.use_original_base_qualities {
+            let original = crate::read_utils::original_base_qualities(&out);
+            let original = original.map_err(|message| EngineError::Unprepared {
+                class: "java.lang.IllegalArgumentException",
+                message,
+            })?;
+            if let Some(original) = original {
+                out.base_qualities = original;
+            }
         }
         // Both clips hand back a copy of the read when they have nothing to cut, which is most
         // reads: no soft clip and an adaptor boundary outside the read (or none). Such a read is

@@ -24,14 +24,15 @@
 //! # The sort order is read from the header's claim and nothing else
 //!
 //! A header saying `queryname` and one saying `unsorted` are refused by the same message, and no
-//! record is looked at. A file whose header says `coordinate` over records that are not is
-//! indexed without complaint, which htsjdk's own writer will not produce and this port does not
-//! guard against either.
+//! record is looked at. A file whose header says `coordinate` over records that are not is indexed
+//! until a read goes back to an earlier reference, which [`Indexer`] refuses; two reads out of
+//! order on one reference are indexed without complaint.
 
 use std::io::Read;
 
 use gatk_engine::bgzf::decompress_all;
 use gatk_engine::lean_record::{Fields, Lean};
+use gatk_engine::reads::decode_record;
 use htsjdk_bam::build_index::BuildIndexError;
 use htsjdk_bam::index::{BamIndexer, Chunk};
 use htsjdk_bam::reader::{BamStreamError, BamStreamReader};
@@ -44,6 +45,8 @@ pub enum IndexError {
     NotBam,
     /// The header's `SO` is not `coordinate`.
     NotCoordinateSorted,
+    /// A read that cannot be indexed, by the class of what htsjdk raises.
+    Read(&'static str, String),
     /// The file is a BAM the reader could not finish. No run in the golden reaches it: what the
     /// reference does with a truncated BAM is not measured here.
     Unreadable(String),
@@ -53,6 +56,7 @@ impl IndexError {
     pub fn java_class(&self) -> &str {
         match self {
             IndexError::NotBam | IndexError::NotCoordinateSorted => "htsjdk.samtools.SAMException",
+            IndexError::Read(class, _) => class,
             IndexError::Unreadable(_) => "htsjdk.samtools.SAMFormatException",
         }
     }
@@ -63,9 +67,54 @@ impl IndexError {
             IndexError::NotCoordinateSorted => {
                 "Input bam file must be sorted by coordinate".to_string()
             }
-            IndexError::Unreadable(detail) => detail.clone(),
+            IndexError::Read(_, detail) | IndexError::Unreadable(detail) => detail.clone(),
         }
     }
+}
+
+/// `BAMIndexer`, which refuses a read of any reference but the one it has come to, or none, as well
+/// as a read past the binning scheme.
+pub struct Indexer {
+    indexer: BamIndexer,
+    reference: i32,
+}
+
+impl Indexer {
+    pub fn new(sequence_lengths: Vec<i32>) -> Self {
+        Indexer {
+            indexer: BamIndexer::new(sequence_lengths),
+            reference: 0,
+        }
+    }
+
+    /// `processAlignment` of a read that lies from `start` to `end`. `None` where it is refused.
+    pub fn process(
+        &mut self,
+        reference: i32,
+        (start, end): (i32, i32),
+        unmapped: bool,
+        chunk: Chunk,
+    ) -> Option<()> {
+        self.reference = self.reference.max(reference);
+        if reference < self.reference && start != htsjdk_bam::bin::NO_ALIGNMENT_START {
+            return None;
+        }
+        self.indexer
+            .process(reference, start, end, unmapped, chunk)
+            .ok()
+    }
+
+    pub fn finish(self) -> Vec<u8> {
+        self.indexer.finish()
+    }
+}
+
+/// What `BAMIndexer.processAlignment` says of a read it refuses.
+pub fn not_indexed(record: &BamRecord, names: &[String]) -> String {
+    format!(
+        "Exception creating BAM index for record {}",
+        htsjdk_bam::text::sam_string(record, names)
+    )
 }
 
 /// `FileExtensions.BAI_INDEX`.
@@ -92,7 +141,6 @@ pub fn is_bam(file: &[u8]) -> bool {
 
 /// `doWork()`: the index of one file, its reads indexed as they are read, or the refusal it earns.
 pub fn build(file: impl Read) -> Result<Vec<u8>, IndexError> {
-    let unreadable = |error: BuildIndexError| IndexError::Unreadable(format!("{error:?}"));
     // `bam.type()` is decided by what the reader could open, so a file that is not bgzf at all is
     // not a BAM either: a sam file fails to decompress and earns the same refusal as one that
     // decompresses without the magic.
@@ -111,7 +159,7 @@ pub fn build(file: impl Read) -> Result<Vec<u8>, IndexError> {
     if header.text.attributes.get("SO") != Some("coordinate") {
         return Err(IndexError::NotCoordinateSorted);
     }
-    index_reads(&mut reader, header.binary_sequences).map_err(unreadable)
+    index_reads(&mut reader, header.binary_sequences)
 }
 
 /// `BAMIndexer` over the reads `reader` stands at the first of, as
@@ -119,10 +167,11 @@ pub fn build(file: impl Read) -> Result<Vec<u8>, IndexError> {
 fn index_reads(
     reader: &mut htsjdk_bgzf::BgzfReader<impl Read>,
     sequences: Vec<(String, i32)>,
-) -> Result<Vec<u8>, BuildIndexError> {
-    let truncated = |_| BuildIndexError::Truncated;
+) -> Result<Vec<u8>, IndexError> {
+    let unreadable = |error: BuildIndexError| IndexError::Unreadable(format!("{error:?}"));
+    let truncated = |_| unreadable(BuildIndexError::Truncated);
     let (names, lengths): (Vec<String>, Vec<i32>) = sequences.into_iter().unzip();
-    let mut indexer = BamIndexer::new(lengths);
+    let mut indexer = Indexer::new(lengths);
     let mut bytes = Vec::new();
     // Of a read, the index takes where it lies.
     let mut lean = Lean::new(Fields {
@@ -142,9 +191,10 @@ fn index_reads(
         bytes.resize(4 + size.max(0) as usize, 0);
         reader.read_exact(&mut bytes[4..]).map_err(truncated)?;
         let end = reader.virtual_pos();
-        let whole = || -> Result<BamRecord, BuildIndexError> {
-            let (record, _) = BamRecord::decode(&bytes)?.ok_or(BuildIndexError::Truncated)?;
-            Ok(record)
+        let whole = || match decode_record(&bytes) {
+            Ok(Some((record, _))) => Ok(record),
+            Ok(None) => Err(unreadable(BuildIndexError::Truncated)),
+            Err(error) => Err(unreadable(error.into())),
         };
         let decoded;
         let record = match lean.decode(&bytes) {
@@ -154,20 +204,24 @@ fn index_reads(
                 &decoded
             }
         };
-        indexer
-            .process(
-                record.reference_index,
-                record.alignment_start,
-                record.alignment_end(),
-                record.read_unmapped(),
-                Chunk { start, end },
-            )
-            .or_else(|_| {
-                Err(BuildIndexError::Index(format!(
-                    "Exception creating BAM index for record {}",
-                    htsjdk_bam::text::sam_string(&whole()?, &names)
-                )))
-            })?;
+        for index in [record.reference_index, record.mate_reference_index] {
+            if usize::try_from(index).is_ok_and(|index| index >= names.len()) {
+                return Err(IndexError::Read(
+                    "java.lang.IllegalArgumentException",
+                    format!("Reference name for '{index}' not found in sequence dictionary."),
+                ));
+            }
+        }
+        let indexed = indexer.process(
+            record.reference_index,
+            (record.alignment_start, record.alignment_end()),
+            record.read_unmapped(),
+            Chunk { start, end },
+        );
+        if indexed.is_none() {
+            let refusal = not_indexed(&whole()?, &names);
+            return Err(IndexError::Read("htsjdk.samtools.SAMException", refusal));
+        }
     }
     Ok(indexer.finish())
 }

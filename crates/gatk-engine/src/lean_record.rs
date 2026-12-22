@@ -52,6 +52,10 @@ fn sections(bytes: &[u8]) -> Option<Sections<'_>> {
     let (cigar, rest) = rest.split_at_checked(4 * usize::from(short(bytes, 16)))?;
     let (bases, rest) = rest.split_at_checked(length.div_ceil(2))?;
     let (qualities, tags) = rest.split_at_checked(length)?;
+    // `xSyN`, which another in the tags may stand for: `decode_record` can say.
+    if cigar.len() == 8 && int(cigar, 0) & 0xf == 4 && int(cigar, 4) & 0xf == 3 {
+        return None;
+    }
     Some(Sections {
         name,
         cigar,
@@ -294,10 +298,7 @@ impl Lean {
         }
         record.read_bases.resize(length, b'N');
         record.base_qualities.clear();
-        // All 0xFF is how a file spells no qualities.
-        if qualities.iter().any(|&quality| quality != 0xff) {
-            record.base_qualities.extend_from_slice(qualities);
-        }
+        record.base_qualities.extend_from_slice(given(qualities));
         Some(&self.record)
     }
 }
@@ -398,15 +399,33 @@ pub fn unchanged(bytes: &[u8], record: &BamRecord) -> Option<Box<[u8]>> {
 
 /// The read without its `dropped`, whether it has one or not.
 pub fn without(dropped: Tag, bytes: &[u8], record: &BamRecord) -> Option<Box<[u8]>> {
-    let tags = sections(bytes)?.tags;
+    let Sections {
+        qualities, tags, ..
+    } = sections(bytes)?;
+    if partly_given(qualities) {
+        return None;
+    }
     let mut out = Vec::with_capacity(bytes.len());
     out.extend_from_slice(&bytes[..bytes.len() - tags.len()]);
     Listed::new(tags)?.write(|name| name == dropped, &mut out)?;
     written_alike(bytes, record).then(|| out.into())
 }
 
-/// The read group a record names, its qualities, of which `0xFF` throughout are none, and how many
-/// bases it has. `None` where only the record's own reader can say.
+/// The qualities of a record: a first of `0xFF` says that there are none, whatever follows it.
+fn given(qualities: &[u8]) -> &[u8] {
+    match qualities.first() {
+        Some(0xff) => &[],
+        _ => qualities,
+    }
+}
+
+/// Whether some follow such a first, which a read that is decoded loses.
+fn partly_given(qualities: &[u8]) -> bool {
+    given(qualities).is_empty() && qualities.iter().any(|&quality| quality != 0xff)
+}
+
+/// The read group a record names, its qualities if it has them, and how many bases it has. `None`
+/// where only the record's own reader can say.
 pub fn group_and_qualities(bytes: &[u8]) -> Option<(Option<&str>, &[u8], usize)> {
     let Sections {
         qualities,
@@ -422,9 +441,7 @@ pub fn group_and_qualities(bytes: &[u8]) -> Option<(Option<&str>, &[u8], usize)>
         }
         rest = after;
     }
-    let given = qualities.iter().any(|&quality| quality != 0xff);
-    let bases = qualities.len();
-    Some((group, if given { qualities } else { &[] }, bases))
+    Some((group, given(qualities), qualities.len()))
 }
 
 /// The complement of both bases of each packed byte, the second first.
@@ -467,7 +484,8 @@ pub fn unplaced(
         tags,
     } = sections(bytes)?;
     let listed = Listed::new(tags)?;
-    if name.last() != Some(&0) || cigar.is_empty() && dropped.is_empty() {
+    if name.last() != Some(&0) || cigar.is_empty() && dropped.is_empty() || partly_given(qualities)
+    {
         return None;
     }
     let original = Tag::new(b"OQ");

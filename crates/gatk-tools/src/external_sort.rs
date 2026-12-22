@@ -386,7 +386,7 @@ impl SortedRead {
 
     pub fn into_record(self) -> BamRecord {
         match self {
-            SortedRead::Encoded { bytes, .. } => match BamRecord::decode(&bytes) {
+            SortedRead::Encoded { bytes, .. } => match gatk_engine::reads::decode_record(&bytes) {
                 Ok(Some((record, _))) => record,
                 _ => unreachable!("a read this run encoded decodes"),
             },

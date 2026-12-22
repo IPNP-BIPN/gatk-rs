@@ -1,0 +1,288 @@
+//! What GATK 4.7.0.0 refuses, or sees otherwise than the file spells it, in the reads of the tools
+//! that decode no more of a read than they look at. Every expected answer was measured there.
+
+const HEADER: &str = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:100000\n\
+                      @SQ\tSN:chr2\tLN:50000\n@RG\tID:g1\tSM:s\tLB:l1\n";
+const READ: &str = "chr1\t1000\t60\t10M\t*\t0\t0\tACGTACGTAC\t??????????\tRG:Z:g1";
+
+/// What eight bases of the reference repeat over, 600 bases long, and a header with that contig.
+const BASES: &str = "ACGTTGCA";
+const SHORT: &str = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:600\n\
+                     @RG\tID:g1\tSM:s\tLB:l1\tPL:ILLUMINA\tPU:u1\n";
+
+/// Runs `args` over `sam`, where `{in}` and `{out}` stand for it and for an output, `{ref}` and
+/// `{sites}` for a reference and for no known site: the exit status, the standard error and the
+/// output, empty where there is none.
+fn run(case: &str, sam: &str, args: &[&str]) -> (i32, String, String) {
+    let dir = std::env::temp_dir().join(format!("gatk-cli-reads-{case}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let path = |name: &str| dir.join(name).to_string_lossy().to_string();
+    let sites = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
+    for (name, text) in [
+        ("in.sam", sam),
+        ("ref.fasta", &format!(">chr1\n{}\n", BASES.repeat(75))),
+        ("ref.fasta.fai", "chr1\t600\t6\t600\t601\n"),
+        ("ref.dict", "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:600\n"),
+        ("sites.vcf", sites),
+    ] {
+        std::fs::write(path(name), text).expect("an input");
+    }
+    let args: Vec<String> = args
+        .iter()
+        .map(|arg| match *arg {
+            "{in}" => path("in.sam"),
+            "{out}" => path("out"),
+            "{bam}" => path("out.bam"),
+            "{ref}" => path("ref.fasta"),
+            "{sites}" => path("sites.vcf"),
+            arg => arg.to_string(),
+        })
+        .collect();
+    let outcome = gatk_cli::run(&args);
+    let output = std::fs::read_to_string(path("out"))
+        .or_else(|_| std::fs::read_to_string(path("out.qualityYieldMetrics.txt")))
+        .unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    (outcome.status, outcome.stderr, output)
+}
+
+#[test]
+fn quality_yield_wants_a_coordinate_order() {
+    let sam = format!("{HEADER}a\t0\t{READ}\n").replace("SO:coordinate", "SO:queryname");
+    let args = [
+        "CollectQualityYieldMetricsSpark",
+        "-I",
+        "{in}",
+        "-O",
+        "{out}",
+    ];
+    let (status, stderr, _) = run("order", &sam, &args);
+    assert_eq!(status, 2, "{stderr}");
+    let refusal = "has sort order \"queryname\" but \"coordinate\" is required.If you believe the \
+                   file to be sorted correctly, use assume-sorted=true";
+    assert!(stderr.contains(refusal), "{stderr}");
+}
+
+#[test]
+fn more_libraries_than_a_key_holds_are_refused() {
+    let groups: String = (0..256)
+        .map(|at| format!("@RG\tID:x{at}\tSM:s\tLB:x{at}\n"))
+        .collect();
+    let sam = format!("{HEADER}{groups}a\t0\t{READ}\n");
+    let args = ["MarkDuplicatesSpark", "-I", "{in}", "-O", "{bam}"];
+    let (status, stderr, _) = run("libraries", &sam, &args);
+    assert_eq!(status, 3, "{stderr}");
+    let refusal = "Detected too many read libraries among read groups header, currently \
+                   MarkDuplicatesSpark only supports up to 256 unique readgroup libraries but 257 \
+                   were found";
+    assert!(stderr.contains(refusal), "{stderr}");
+}
+
+#[test]
+fn original_qualities_that_are_none_are_refused() {
+    let space = format!("{HEADER}a\t0\t{READ}\tOQ:Z:IIII IIIII\n");
+    let short = format!("{HEADER}a\t0\t{READ}\tOQ:Z:IIIIIII\n");
+    let distribution = "QualityScoreDistributionSpark";
+    let index = "java.lang.ArrayIndexOutOfBoundsException: Index 7 out of bounds for length 7";
+    for (case, sam, tool, output, refusal) in [
+        (
+            "revert",
+            &space,
+            "RevertSamSpark",
+            "{bam}",
+            "Invalid fastq character:  ",
+        ),
+        (
+            "cycle",
+            &space,
+            "MeanQualityByCycleSpark",
+            "{out}",
+            "Invalid fastq character:  ",
+        ),
+        (
+            "score",
+            &space,
+            distribution,
+            "{out}",
+            "Invalid fastq character:  ",
+        ),
+        ("short", &short, distribution, "{out}", index),
+    ] {
+        let (status, stderr, _) = run(case, sam, &[tool, "-I", "{in}", "-O", output]);
+        assert_eq!(status, 3, "{case}: {stderr}");
+        assert!(stderr.contains(refusal), "{case}: {stderr}");
+    }
+}
+
+#[test]
+fn collect_multiple_metrics_yields_the_original_qualities() {
+    let end = |flags, start, mate, length, original| {
+        format!(
+            "a\t{flags}\tchr1\t{start}\t60\t10M\t=\t{mate}\t{length}\tACGTACGTAC\t??????????\t\
+             RG:Z:g1\tOQ:Z:{original}\n"
+        )
+    };
+    let pair = |original| {
+        let (first, second) = (
+            end(99, 1000, 1200, 210, "IIIIIIIIII"),
+            end(147, 1200, 1000, -210, original),
+        );
+        format!("{HEADER}{first}{second}")
+    };
+    let args = ["CollectMultipleMetricsSpark", "-I", "{in}", "-O", "{out}"];
+    let (status, stderr, output) = run("yield", &pair("IIIIIIIIII"), &args);
+    assert_eq!(status, 0, "{stderr}");
+    // Twenty bases, all of them Q30 and more, and 20 * 40 / 20 of equivalent yield.
+    let row = output.lines().find(|line| line.starts_with("2\t"));
+    assert_eq!(
+        row,
+        Some("2\t2\t10\t20\t20\t20\t20\t20\t20\t40\t40"),
+        "{output}"
+    );
+
+    let (status, stderr, _) = run("no-yield", &pair("IIII IIIII"), &args);
+    assert_eq!(status, 3, "{stderr}");
+    assert!(stderr.contains("Invalid fastq character:  "), "{stderr}");
+}
+
+/// A read of `length` bases that are the reference's from `start` on.
+fn matching(start: usize, cigar: &str, length: usize, tags: &str) -> String {
+    let bases: String = (BASES.chars().cycle().skip(start - 1).take(length)).collect();
+    let qualities = "?".repeat(length);
+    format!("{SHORT}a\t0\tchr1\t{start}\t60\t{cigar}\t*\t0\t0\t{bases}\t{qualities}\t{tags}\n")
+}
+
+/// `BaseRecalibratorSpark` with the original qualities where there are any.
+const RECALIBRATE: [&str; 11] = [
+    "BaseRecalibratorSpark",
+    "-I",
+    "{in}",
+    "-R",
+    "{ref}",
+    "--known-sites",
+    "{sites}",
+    "-O",
+    "{out}",
+    "--use-original-qualities",
+    "true",
+];
+
+/// The one row of the quality score table.
+fn quality_row(table: &str) -> Vec<&str> {
+    let rows = table
+        .lines()
+        .skip_while(|line| !line.contains(":RecalTable1:"));
+    rows.skip(2)
+        .take(1)
+        .flat_map(str::split_whitespace)
+        .collect()
+}
+
+#[test]
+fn a_read_is_recalibrated_as_it_was_prepared() {
+    for (case, sam, quality) in [
+        ("plain", matching(9, "10M", 10, "RG:Z:g1"), "30"),
+        (
+            "original",
+            matching(9, "10M", 10, "RG:Z:g1\tOQ:Z:IIIIIIIIII"),
+            "40",
+        ),
+        // Deletions at the ends are dropped, and the start stays.
+        ("leading", matching(9, "2D10M", 10, "RG:Z:g1"), "30"),
+        ("trailing", matching(9, "10M2D", 10, "RG:Z:g1"), "30"),
+    ] {
+        let (status, stderr, table) = run(case, &sam, &RECALIBRATE);
+        assert_eq!(status, 0, "{case}: {stderr}");
+        let empirical = format!("{quality}.0000");
+        let row = ["u1", quality, "M", &empirical, "10", "0.00"];
+        assert_eq!(quality_row(&table), row, "{case}");
+    }
+}
+
+#[test]
+fn what_a_recalibration_task_refuses_is_the_jobs_failure() {
+    let long = matching(9, "501M", 501, "RG:Z:g1");
+    let cycle =
+        "The maximum allowed value for the cycle is 500, but a larger cycle (501) was detected.";
+    for (case, sam, refusal) in [
+        (
+            "past-the-end",
+            &matching(596, "10M", 10, "RG:Z:g1"),
+            "Query asks for data past end of contig. Query contig chr1 start:596 stop:605 \
+             contigLength:600",
+        ),
+        (
+            "clipped",
+            &matching(9, "10S", 10, "RG:Z:g1"),
+            "cigar is completely soft-clipped",
+        ),
+        ("cycle", &long, cycle),
+        (
+            "no-group",
+            &matching(9, "10M", 10, "RG:Z:none"),
+            "java.lang.NullPointerException",
+        ),
+        (
+            "no-quality",
+            &matching(9, "10M", 10, "RG:Z:g1\tOQ:Z:IIII IIIII"),
+            "Invalid fastq character:  ",
+        ),
+        (
+            "past-the-read",
+            &matching(9, "10M", 10, "RG:Z:g1\tOQ:Z:IIIIIIIIIII"),
+            "Index 10 out of bounds for length 10",
+        ),
+    ] {
+        let (status, stderr, _) = run(case, sam, &RECALIBRATE);
+        assert_eq!(status, 3, "{case}: {stderr}");
+        assert!(stderr.contains(refusal), "{case}: {stderr}");
+    }
+
+    let (_, _, table) = run("table", &matching(9, "10M", 10, "RG:Z:g1"), &RECALIBRATE);
+    let path = std::env::temp_dir().join(format!("gatk-cli-reads-table-{}", std::process::id()));
+    std::fs::write(&path, table).expect("the table");
+    let table = path.to_string_lossy().to_string();
+    let args = [
+        "ApplyBQSRSpark",
+        "-I",
+        "{in}",
+        "-O",
+        "{bam}",
+        "-bqsr",
+        &table,
+    ];
+    let (status, stderr, _) = run("apply", &long, &args);
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(status, 3, "{stderr}");
+    assert!(stderr.contains(cycle), "{stderr}");
+}
+
+#[test]
+fn a_pileup_refuses_reads_it_cannot_place_as_a_task() {
+    for (case, sam) in [
+        ("undeclared", matching(9, "10M", 10, "RG:Z:none")),
+        ("deletion", matching(9, "2D10M", 10, "RG:Z:g1")),
+    ] {
+        let args = ["PileupSpark", "-I", "{in}", "-R", "{ref}", "-O", "{out}"];
+        let (status, stderr, _) = run(case, &sam, &args);
+        assert_eq!(status, 3, "{case}: {stderr}");
+    }
+}
+
+/// The writer of a single BAM asks for the references in order, for its index, and no more.
+#[test]
+fn a_bam_whose_references_go_back_is_not_indexed() {
+    let read = |contig: &str, start: u32| {
+        format!("a\t0\t{contig}\t{start}\t60\t10M\t*\t0\t0\tACGTACGTAC\t??????????\tRG:Z:g1\n")
+    };
+    let args = ["PrintReadsSpark", "-I", "{in}", "-O", "{bam}"];
+    let back = format!("{HEADER}{}{}", read("chr2", 500), read("chr1", 1000));
+    let (status, stderr, _) = run("references", &back, &args);
+    assert_eq!(status, 3, "{stderr}");
+    let refusal = "Exception creating BAM index for record a";
+    assert!(stderr.contains(refusal), "{stderr}");
+    let positions = format!("{HEADER}{}{}", read("chr1", 1200), read("chr1", 1000));
+    let (status, stderr, _) = run("positions", &positions, &args);
+    assert_eq!(status, 0, "{stderr}");
+}

@@ -44,9 +44,11 @@ use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
+use htsjdk_bam::cigar::{Cigar, CigarElement, Op};
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::reader::BamReader;
-use htsjdk_bam::record::BamRecord;
+use htsjdk_bam::record::{cg_tag, is_sentinel_cigar, BamRecord, DecodeError, MAX_CIGAR_OPERATORS};
+use htsjdk_bam::tag::TagValue;
 use htsjdk_bgzf::read::BgzfReader;
 use htsjdk_bgzf::vfp;
 
@@ -1442,7 +1444,7 @@ impl Stream {
                 self.fill(4 + length as usize)?;
             }
         }
-        match BamRecord::decode(&self.buffer[self.at..]) {
+        match decode_record(&self.buffer[self.at..]) {
             Ok(None) => Ok(None),
             Ok(Some((record, used))) => {
                 self.at += used;
@@ -2383,9 +2385,40 @@ impl<'a> BlockCursor<'a> {
     }
 }
 
+/// `BamRecord::decode`, and the two fields a record can hold elsewhere or not at all: a CIGAR of
+/// more operators than a record counts is in its `CG` tag, behind one of the same lengths, and a
+/// first quality of 0xFF says that there are none, whatever follows it.
+pub fn decode_record(bytes: &[u8]) -> Result<Option<(BamRecord, usize)>, DecodeError> {
+    let Some((mut record, used)) = BamRecord::decode(bytes)? else {
+        return Ok(None);
+    };
+    if record.base_qualities.first() == Some(&0xff) {
+        record.base_qualities.clear();
+    }
+    if is_sentinel_cigar(&record.cigar, record.read_bases.len() as u32) {
+        if let Some(TagValue::IntArray { values, .. }) = record.tags.get(cg_tag()) {
+            let operators = values.iter().map(|&value| {
+                let value = value as u32;
+                Some(CigarElement {
+                    length: value >> 4,
+                    op: Op::from_binary(value & 0xf)?,
+                })
+            });
+            let long: Option<Vec<_>> = operators.collect();
+            // shortcut: a tag that is no such CIGAR stays a tag, where htsjdk refuses the read once
+            // its CIGAR is asked for; refuse it here if a file with one is ever met.
+            if let Some(long) = long.filter(|long| long.len() > MAX_CIGAR_OPERATORS) {
+                record.cigar = Cigar::new(long);
+                record.tags.remove(cg_tag());
+            }
+        }
+    }
+    Ok(Some((record, used)))
+}
+
 /// `BAMRecordCodec.decode` on one record's bytes, its length word first.
 fn decoded(bytes: &[u8]) -> Result<Option<BamRecord>, ReadsError> {
-    match BamRecord::decode(bytes) {
+    match decode_record(bytes) {
         Ok(Some((record, _))) => Ok(Some(record)),
         Ok(None) => Ok(None),
         Err(e) => Err(ReadsError::Malformed(format!("{e:?}"))),
@@ -2395,6 +2428,43 @@ fn decoded(bytes: &[u8]) -> Result<Option<BamRecord>, ReadsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GATK 4.7.0.0's CountBasesSpark leaves the second read out: a read with no qualities is not
+    /// well formed.
+    #[test]
+    fn a_long_cigar_comes_out_of_its_tag_and_no_quality_follows_a_first_that_is_none() {
+        let operators = |count: u32| {
+            let element = |at: u32| CigarElement {
+                length: 1,
+                op: [Op::M, Op::I][at as usize % 2],
+            };
+            Cigar::new((0..count).map(element).collect())
+        };
+        let read = |cigar: Cigar| BamRecord {
+            read_name: "long".to_string(),
+            reference_index: 0,
+            alignment_start: 1000,
+            read_bases: vec![b'A'; cigar.read_length() as usize],
+            base_qualities: vec![30; cigar.read_length() as usize],
+            cigar,
+            ..BamRecord::default()
+        };
+        let mut lean = Lean::new(lean_record::Fields {
+            bases: true,
+            tags: &[],
+        });
+        let long = read(operators(MAX_CIGAR_OPERATORS as u32 + 1));
+        let bytes = long.encode().unwrap();
+        assert_eq!(decode_record(&bytes).unwrap().unwrap().0, long);
+        assert!(lean.decode(&bytes).is_none());
+
+        let mut short = read(operators(4));
+        short.base_qualities = vec![0xff, 30, 30, 30];
+        let bytes = short.encode().unwrap();
+        short.base_qualities.clear();
+        assert_eq!(decode_record(&bytes).unwrap().unwrap().0, short);
+        assert_eq!(**lean.decode(&bytes).unwrap(), short);
+    }
 
     /// Records cut across blocks at awkward places come back as they went in, whether a record
     /// sits whole in its block (decoded in place) or crosses into the next (gathered); a body

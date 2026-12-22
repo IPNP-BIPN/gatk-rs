@@ -21,6 +21,7 @@
 
 use htsjdk_bam::cigar::{Cigar, Op};
 use htsjdk_bam::record::BamRecord;
+use htsjdk_bam::tag::Tag;
 
 use crate::read;
 
@@ -312,6 +313,20 @@ fn indel_qualities(record: &BamRecord, tag: [u8; 2]) -> Option<Vec<u8>> {
         }
         _ => None,
     }
+}
+
+/// `getOriginalBaseQualities`: an absent or an empty `OQ` is none, and one that holds no quality is
+/// refused with the message of the `IllegalArgumentException` out of `SAMUtils.fastqToPhred`.
+pub fn original_base_qualities(record: &BamRecord) -> Result<Option<Vec<u8>>, String> {
+    let phred = |character: char| match u8::try_from(character) {
+        Ok(byte @ 33..=126) => Ok(byte - 33),
+        _ => Err(format!("Invalid fastq character: {character}")),
+    };
+    record.tags.with_str(Tag::new(b"OQ"), |text| {
+        text.filter(|text| !text.is_empty())
+            .map(|text| text.chars().map(phred).collect())
+            .transpose()
+    })
 }
 
 /// `ReadUtils.getBaseInsertionQualities`.

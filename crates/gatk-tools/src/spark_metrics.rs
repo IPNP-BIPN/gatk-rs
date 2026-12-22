@@ -23,16 +23,21 @@ const SUPPLEMENTARY: u16 = 0x800;
 /// `MetricsReadFilter`, whose secondary and supplementary checks no argument turns off.
 pub fn metrics_read_filter(record: &BamRecord, pf_only: bool, aligned_only: bool) -> bool {
     (!pf_only || record.flags & FAILS_VENDOR_QUALITY == 0)
-        && (!aligned_only || record.flags & UNMAPPED == 0)
+        && (!aligned_only || !gatk_engine::read::is_unmapped(record))
         && record.flags & (SECONDARY | SUPPLEMENTARY) == 0
 }
 
-/// `ReadUtils.getOriginalBaseQualities`: an absent or empty `OQ` is none.
-fn original_qualities(record: &BamRecord) -> Option<Vec<u8>> {
-    record.tags.with_str(Tag::new(b"OQ"), |text| {
-        text.filter(|text| !text.is_empty())
-            .map(htsjdk_bam::fastq::fastq_to_phred)
-    })
+/// The original qualities, or what a task that reads them fails with.
+pub fn original_qualities(record: &BamRecord) -> Result<Option<Vec<u8>>, String> {
+    gatk_engine::read_utils::original_base_qualities(record)
+        .map_err(|message| format!("java.lang.IllegalArgumentException: {message}"))
+}
+
+/// What Java's array access throws at `index`.
+fn out_of_bounds(index: i64, length: usize) -> String {
+    format!(
+        "java.lang.ArrayIndexOutOfBoundsException: Index {index} out of bounds for length {length}"
+    )
 }
 
 fn second_of_pair(record: &BamRecord) -> bool {
@@ -146,14 +151,14 @@ impl MeanQualities {
 pub fn mean_quality_by_cycle<R: std::borrow::Borrow<BamRecord>>(
     records: impl Iterator<Item = R>,
     headers: &[String],
-) -> String {
+) -> Result<String, String> {
     let (mut qualities, mut originals) = (MeanQualities::default(), MeanQualities::default());
     for record in records {
         let record = record.borrow();
         let reverse = record.flags & REVERSE != 0;
         let second = second_of_pair(record);
         qualities.add(&record.base_qualities, reverse, second);
-        if let Some(original) = original_qualities(record) {
+        if let Some(original) = original_qualities(record)? {
             originals.add(&original, reverse, second);
         }
     }
@@ -163,7 +168,7 @@ pub fn mean_quality_by_cycle<R: std::borrow::Borrow<BamRecord>>(
         file.histograms
             .push(originals.histogram("MEAN_ORIGINAL_QUALITY"));
     }
-    file.write()
+    Ok(file.write())
 }
 
 /// `QualityScoreDistributionSpark`, over reads already filtered.
@@ -173,14 +178,18 @@ pub fn quality_score_distribution<R: std::borrow::Borrow<BamRecord>>(
     records: impl Iterator<Item = R>,
     include_no_calls: bool,
     headers: &[String],
-) -> String {
+) -> Result<String, String> {
     // Four tables taken in turn: a run of one quality in one table would have each count wait for
     // the one before it.
     let mut lanes = [[0u64; 128]; 4];
     let mut original_counts = [0u64; 128];
     for record in records {
         let record = record.borrow();
-        let original = original_qualities(record);
+        let original = original_qualities(record)?;
+        // `qCounts` is indexed by a signed byte.
+        if let Some(quality) = record.base_qualities.iter().find(|q| !q.is_ascii()) {
+            return Err(out_of_bounds(i64::from(*quality as i8), 128));
+        }
         let calls = record.read_bases.len() == record.base_qualities.len()
             && !record.read_bases.iter().fold(false, |seen, base| {
                 seen | matches!(base, b'N' | b'n' | b'.')
@@ -202,7 +211,10 @@ pub fn quality_score_distribution<R: std::borrow::Borrow<BamRecord>>(
             if include_no_calls || !matches!(base, b'N' | b'n' | b'.') {
                 lanes[0][usize::from(*quality)] += 1;
                 if let Some(original) = &original {
-                    original_counts[usize::from(original[index])] += 1;
+                    let original = original
+                        .get(index)
+                        .ok_or_else(|| out_of_bounds(index as i64, original.len()))?;
+                    original_counts[usize::from(*original)] += 1;
                 }
             }
         }
@@ -225,7 +237,7 @@ pub fn quality_score_distribution<R: std::borrow::Borrow<BamRecord>>(
     if !originals.bins.is_empty() {
         file.histograms.push(originals);
     }
-    file.write()
+    Ok(file.write())
 }
 
 /// `BaseDistributionByCycleMetrics`.
@@ -378,19 +390,24 @@ pub fn quality_yield<R: std::borrow::Borrow<BamRecord>>(
     records: impl Iterator<Item = R>,
     use_original: bool,
     headers: &[String],
-) -> String {
+) -> Result<String, String> {
     let mut yields = QualityYield::default();
     for record in records {
-        yields.add(record.borrow(), use_original);
+        let record = record.borrow();
+        let original = match use_original {
+            true => original_qualities(record)?,
+            false => None,
+        };
+        yields.add(record, original.as_deref());
     }
-    yields.finish(headers)
+    Ok(yields.finish(headers))
 }
 
 impl QualityYield {
-    pub fn add(&mut self, record: &BamRecord, use_original: bool) {
+    /// Counts `record`, by its `original` qualities where they are asked for and there.
+    pub fn add(&mut self, record: &BamRecord, original: Option<&[u8]>) {
         let length = record.read_bases.len() as i64;
-        let original = use_original.then(|| original_qualities(record)).flatten();
-        let qualities = original.as_deref().unwrap_or(&record.base_qualities);
+        let qualities = original.unwrap_or(&record.base_qualities);
         // Sums of one read's bytes, which 32 bits hold.
         let sum = |of: fn(u8) -> u32| i64::from(qualities.iter().map(|q| of(*q)).sum::<u32>());
         let equivalent = sum(u32::from);
@@ -762,6 +779,25 @@ mod tests {
     use super::*;
     use htsjdk_bam::tag::TagValue;
 
+    #[test]
+    fn a_read_without_a_place_is_not_aligned_whatever_its_flag() {
+        let placed = BamRecord {
+            reference_index: 0,
+            alignment_start: 7,
+            ..BamRecord::default()
+        };
+        assert!(metrics_read_filter(&placed, false, true));
+        for (reference_index, alignment_start) in [(-1, 7), (0, 0)] {
+            let read = BamRecord {
+                reference_index,
+                alignment_start,
+                ..BamRecord::default()
+            };
+            assert!(!metrics_read_filter(&read, false, true));
+            assert!(metrics_read_filter(&read, false, false));
+        }
+    }
+
     /// Reads of every length from none to 40, on either strand, of either end, with no-calls,
     /// lower case and an `OQ` in some.
     fn reads() -> Vec<BamRecord> {
@@ -834,7 +870,7 @@ mod tests {
             for no_calls in [false, true] {
                 let (mut counts, mut originals) = ([0u64; 128], [0u64; 128]);
                 for read in &reads {
-                    let original = original_qualities(read);
+                    let original = original_qualities(read).unwrap();
                     for (index, quality) in read.base_qualities.iter().enumerate() {
                         if no_calls || !matches!(read.read_bases[index], b'N' | b'n' | b'.') {
                             counts[usize::from(*quality)] += 1;
@@ -844,7 +880,7 @@ mod tests {
                         }
                     }
                 }
-                let text = quality_score_distribution(reads.iter(), no_calls, &[]);
+                let text = quality_score_distribution(reads.iter(), no_calls, &[]).unwrap();
                 let mut rows = 0;
                 for line in text.lines() {
                     let fields: Vec<&str> = line.split('\t').collect();
@@ -859,7 +895,7 @@ mod tests {
                 assert!(rows > 80, "{text}");
             }
             let mut yields = QualityYield::default();
-            reads.iter().for_each(|read| yields.add(read, false));
+            reads.iter().for_each(|read| yields.add(read, None));
             let passing = |read: &&BamRecord| read.flags & FAILS_VENDOR_QUALITY == 0;
             let count = |least: u8, pf: bool| {
                 reads
