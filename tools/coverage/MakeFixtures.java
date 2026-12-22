@@ -2305,6 +2305,12 @@ public class MakeFixtures {
                 writer.close();
             }
         }
+        // Not beside its CRAM's name, where every tool that opens the CRAM would pick it up.
+        try (final htsjdk.samtools.seekablestream.SeekableStream cram =
+                     new htsjdk.samtools.seekablestream.SeekablePathStream(dir.resolve("multislice.cram"));
+             final OutputStream crai = Files.newOutputStream(dir.resolve("diagnostics.crai"))) {
+            htsjdk.samtools.CRAMCRAIIndexer.writeIndex(cram, crai);
+        }
     }
 
     static void twoGroups(final Path bam) {
@@ -7090,7 +7096,7 @@ public class MakeFixtures {
         Files.writeString(dir.resolve("sv_cnv_two_samples.vcf"),
                 vcfHead + columns + "s\tt\n" + calls.replace("\n", "\t0/1:1:40\n"), StandardCharsets.UTF_8);
         final String truthColumns = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
-        Files.writeString(dir.resolve("sv_truth.vcf"),
+        Files.writeString(dir.resolve("sv_truth_breakpoints.vcf"),
                 vcfHead + truthColumns
                         + "chr1\t1100\ttruthA\tN\t<DEL>\t.\t.\tEND=2000;SVTYPE=DEL\n"
                         + "chr2\t100\ttruthB\tN\t<INS>\t.\t.\tEND=100;SVTYPE=INS\n"

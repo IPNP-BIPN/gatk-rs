@@ -5,7 +5,7 @@
  * BAI branch is the one with a format of its own: `TextualBAMIndexWriter`, which no other tool
  * reaches.
  *
- * Nine behaviours this is built to catch.
+ * Twelve behaviours this is built to catch.
  *
  *   - THE ANALYZER IS CHOSEN BY THE EXTENSION and nothing else, and anything unrecognised is a
  *     RuntimeException naming the raw argument rather than the resolved path;
@@ -22,14 +22,20 @@
  *     and unaligned counts rather than a file offset;
  *   - THE LINEAR INDEX PRINTS ONLY ITS NON-ZERO ENTRIES, so the numbers in the left column skip;
  *   - THE NO-COORDINATE COUNT IS THE LAST LINE, and it is printed even when it is zero;
- *   - AND THE CRAI BRANCH PRINTS A HEADER LINE AND ONE LINE PER ENTRY, which is
- *     `CRAIEntry.toString`, a different shape from the file it read.
+ *   - THE CRAI BRANCH PRINTS A HEADER LINE AND ONE LINE PER ENTRY, which is
+ *     `CRAIEntry.toString`, a different shape from the file it read;
+ *   - THE CRAM BRANCH DESCRIBES EVERY CONTAINER, SLICE AND BLOCK, and sums the compressed blocks per
+ *     data series and per tag, in the order each was first met;
+ *   - `--count-limit` COUNTS CONTAINERS, the end-of-file one included, and the totals are those of
+ *     the containers printed;
+ *   - AND A CRAM CUT SHORT LEAVES THE REPORT OF THE CONTAINERS BEFORE THE CUT, with no totals.
  *
  * Output:
  *
  *     fixture\t<label>\t<the input file, base64>
  *     report\t<label>=<the whole report, escaped>
  *     error\t<label>\t<exception class>:<message>
+ *     partial\t<label>=<what a refused run left in the report>
  *
  * Usage: PrintFileDiagnosticsDump
  */
@@ -81,6 +87,62 @@ public class PrintFileDiagnosticsDump {
         run(dir, "bai", bai);
         run(dir, "crai", crai);
         run(dir, "unsupported", other);
+
+        // Containers of one contig, of two, and of unmapped reads, two slices to a container, with
+        // tags of three types.
+        final Path cram = dir.resolve("reads.cram");
+        buildCram(dir, cram);
+        System.out.printf("fixture\tcram\t%s%n", RecordTransformDump.base64(cram));
+        run(dir, "cram", cram);
+        run(dir, "cram-limit", cram, "--count-limit", "2");
+        run(dir, "cram-none", cram, "--count-limit", "0");
+
+        // The same file with its end missing, one with a changed byte, and one that is no CRAM.
+        final byte[] bytes = Files.readAllBytes(cram);
+        // The cuts fall before a block, in a block's checksum, in its content and in the file header.
+        final Path cut = dir.resolve("cut.cram");
+        for (final int length : new int[] {bytes.length * 3 / 4, bytes.length / 2, bytes.length / 4, 100}) {
+            Files.write(cut, Arrays.copyOf(bytes, length));
+            run(dir, "cram-cut-" + length, cut);
+        }
+        final Path changed = dir.resolve("changed.cram");
+        final byte[] wrong = bytes.clone();
+        wrong[bytes.length * 3 / 4] ^= 1;
+        Files.write(changed, wrong);
+        run(dir, "cram-changed", changed);
+        final Path text = dir.resolve("text.cram");
+        Files.writeString(text, "not a cram\n", StandardCharsets.UTF_8);
+        run(dir, "cram-text", text);
+        run(dir, "cram-absent", dir.resolve("absent.cram"));
+    }
+
+    static void buildCram(final Path dir, final Path file) throws Exception {
+        final Path dict = MultiFeatureWalkerDump.writeDictionary(dir, "diagnostics",
+                List.of("chr1", "chr2"));
+        final SAMFileHeader header = CRAMIssue8768DetectorDump.readHeader(dict);
+        try (final java.io.OutputStream out = Files.newOutputStream(file)) {
+            final htsjdk.samtools.CRAMContainerStreamWriter writer = CRAMIssue8768DetectorDump.writer(
+                    file, dir.resolve("diagnostics.fasta"), header, out, 3, 2);
+            writer.writeHeader();
+            for (int index = 0; index < 15; index++) {
+                final SAMRecord record = CRAMIssue8768DetectorDump.read(header, "read" + index,
+                        index < 8 ? "chr1" : "chr2", 1 + 7 * (index % 8), CRAMIssue8768DetectorDump.MATCHING);
+                record.setAttribute("XI", index);
+                record.setAttribute("XZ", "text" + index);
+                if (index % 2 == 0) {
+                    record.setAttribute("XB", new byte[] {1, 2, (byte) index});
+                }
+                if (index > 11) {
+                    record.setReadUnmappedFlag(true);
+                    record.setReferenceIndex(SAMRecord.NO_ALIGNMENT_REFERENCE_INDEX);
+                    record.setAlignmentStart(SAMRecord.NO_ALIGNMENT_START);
+                    record.setCigarString("*");
+                    record.setMappingQuality(0);
+                }
+                writer.writeAlignment(record);
+            }
+            writer.finish(true);
+        }
     }
 
     static byte[] gzipped(final String text) throws Exception {
@@ -91,14 +153,21 @@ public class PrintFileDiagnosticsDump {
         return bytes.toByteArray();
     }
 
-    static void run(final Path dir, final String label, final Path input) throws Exception {
+    static void run(final Path dir, final String label, final Path input, final String... more)
+            throws Exception {
         final Path out = dir.resolve("report-" + label + ".txt");
+        final List<String> arguments = new java.util.ArrayList<>(
+                List.of("-I", input.toString(), "-O", out.toString()));
+        arguments.addAll(Arrays.asList(more));
         try {
-            new PrintFileDiagnostics().instanceMain(new String[] {
-                    "-I", input.toString(), "-O", out.toString()});
+            new PrintFileDiagnostics().instanceMain(arguments.toArray(new String[0]));
         } catch (final Exception | AssertionError e) {
             System.out.printf("error\t%s\t%s:%s%n", label, e.getClass().getName(),
                     ReferenceQueryDump.escape(masked(String.valueOf(e.getMessage()), dir)));
+            if (Files.exists(out)) {
+                System.out.printf("partial\t%s=%s%n", label,
+                        ReferenceQueryDump.escape(masked(Files.readString(out), dir)));
+            }
             return;
         }
         if (Files.exists(out)) {

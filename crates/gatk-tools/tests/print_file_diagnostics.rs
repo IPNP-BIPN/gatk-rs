@@ -8,16 +8,16 @@
 //!  * **the BAI report, whole**: bin summaries, hexadecimal chunk offsets, the metadata bin, the
 //!    linear index and the no-coordinate count;
 //!  * **the empty reference's spacing**, `n_bin=0` where every other line writes `n_bin= 4`;
-//!  * **and the refusal for an extension no analyzer claims**, which quotes the raw argument.
-//!
-//! # What this port does not do
-//!
-//! The CRAM analyzer, and the CRAI one. The golden records the CRAI report, which is three lines
-//! of `CRAIEntry.toString` under a header; reading a `.crai` needs the CRAM crate and the report
-//! itself carries no arithmetic, so it waits for the CRAM bricks.
+//!  * **the CRAI report**, a header and one line per entry;
+//!  * **the CRAM report, whole**: containers of one contig, of two and of unmapped reads, two slices
+//!    to a container, their encodings, their blocks and the totals, with and without a count limit;
+//!  * **and the refusals**: an extension no analyzer claims, which quotes the raw argument, and a
+//!    CRAM cut short, changed or not a CRAM, with what the report holds by then.
 
 use gatk_corpus as corpus;
-use gatk_tools::print_file_diagnostics::{analyzer_for, bai_report, Analyzer, DiagnosticsError};
+use gatk_tools::print_file_diagnostics::{
+    analyzer_for, bai_report, crai_report, cram_report, Analyzer, DiagnosticsError,
+};
 
 fn golden() -> String {
     corpus::read_golden(
@@ -54,6 +54,16 @@ fn refusal(text: &str, label: &str) -> String {
         text.lines()
             .find_map(|line| line.strip_prefix(prefix.as_str()))
             .unwrap_or_else(|| panic!("the golden carries error/{label}")),
+    )
+}
+
+/// `<class>:<message>`, with Java's `null` where there is no message.
+fn thrown(error: &DiagnosticsError) -> String {
+    let message = error.message();
+    format!(
+        "{}:{}",
+        error.java_class(),
+        message.as_deref().unwrap_or("null")
     )
 }
 
@@ -111,25 +121,62 @@ fn the_analyzer_is_chosen_by_the_name() {
             raw: "<dir>/notes.txt".to_string()
         }
     );
-    assert_eq!(
-        format!("{}:{}", error.java_class(), error.message()),
-        refusal(&text, "unsupported")
-    );
+    assert_eq!(thrown(&error), refusal(&text, "unsupported"));
 }
 
-/// The CRAI report is in the golden for a later brick: its shape is recorded here so the port that
-/// writes it has something to answer to.
 #[test]
-fn the_crai_report_is_measured_and_not_yet_written() {
+fn the_crai_report_matches_the_golden() {
     let text = golden();
-    let crai = report(&text, "crai");
-    assert!(crai.starts_with(
-        "\nSeqId AlignmentStart AlignmentSpan ContainerOffset SliceOffset SliceSize\n"
-    ));
-    assert_eq!(
-        crai.lines()
-            .filter(|line| line.starts_with('0') || line.starts_with('1'))
-            .count(),
-        3
-    );
+    let mut ours = Vec::new();
+    crai_report(fixture(&text, "crai").as_slice(), &mut ours).expect("a crai the tool reads");
+    assert_eq!(String::from_utf8(ours).unwrap(), report(&text, "crai"));
+}
+
+/// The report over `cram`, and the refusal as the golden spells one.
+fn cram(name: &str, cram: &[u8], limit: i64) -> (String, Option<String>) {
+    let mut ours = Vec::new();
+    let refusal = cram_report(name, cram, limit, &mut ours)
+        .err()
+        .map(|error| thrown(&error));
+    (String::from_utf8(ours).unwrap(), refusal)
+}
+
+#[test]
+fn the_cram_report_matches_the_golden() {
+    let text = golden();
+    let bytes = fixture(&text, "cram");
+    for (label, limit) in [("cram", 1000), ("cram-limit", 2), ("cram-none", 0)] {
+        let (ours, refusal) = cram("<dir>/reads.cram", &bytes, limit);
+        assert_eq!(refusal, None, "{label}");
+        assert_eq!(ours, report(&text, label), "{label}");
+    }
+}
+
+/// What is written before the refusal stays in the report.
+#[test]
+fn a_damaged_cram_is_refused_where_the_reference_refuses_it() {
+    let text = golden();
+    let bytes = fixture(&text, "cram");
+    let mut changed = bytes.clone();
+    changed[bytes.len() * 3 / 4] ^= 1;
+    // The cuts fall before a block, in a block's checksum, in its content and in the file header.
+    let cuts = [bytes.len() * 3 / 4, bytes.len() / 2, bytes.len() / 4, 100]
+        .map(|length| (format!("cram-cut-{length}"), "cut", &bytes[..length]));
+    let others = [
+        ("cram-changed".to_string(), "changed", &changed[..]),
+        ("cram-text".to_string(), "text", &b"not a cram\n"[..]),
+    ];
+    for (label, name, bytes) in cuts.into_iter().chain(others) {
+        let (ours, found) = cram(&format!("<dir>/{name}.cram"), bytes, 1000);
+        assert_eq!(found, Some(refusal(&text, &label)), "{label}");
+        let prefix = format!("partial\t{label}=");
+        let partial = text
+            .lines()
+            .find_map(|line| line.strip_prefix(prefix.as_str()));
+        assert_eq!(
+            ours,
+            unescape(partial.expect("the golden carries it")),
+            "{label}"
+        );
+    }
 }

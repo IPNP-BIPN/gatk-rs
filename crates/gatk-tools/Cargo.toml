@@ -21,6 +21,7 @@ gatk-fermilite = { path = "../gatk-fermilite" }
 clap.workspace = true
 tempfile = "3"
 htsjdk-bam.workspace = true
+htsjdk-cram.workspace = true
 # CheckTerminatorBlock is the tool's decision over the termination check this carries.
 htsjdk-bgzf.workspace = true
 # IndexFeatureFile writes a tribble index, which htsjdk-rs already builds byte for byte.

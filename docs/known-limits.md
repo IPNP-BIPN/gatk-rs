@@ -31,7 +31,7 @@ There are 107 construction sites over 20 files, and about 45 more reasons reach 
 | kind | what is refused |
 |---|---|
 | formats | CRAM in and out of Picard-origin and Spark tools (being closed: see the release checklist); BCF in VcfFormatConverter; HDF5 counts and panels of normals; block-compressed and `.bci` SV evidence; Funcotator `vcf`/`simpleXSV` data sources; an indexless `--features-file` |
-| engine features | some GATK read filters; `-L unmapped`; more than one `--input` where GATK merges them; block gathering in GatherVcfs; a Spark cluster master; Spark sort sampling over several partitions; PrintFileDiagnostics analyzers |
+| engine features | some GATK read filters; `-L unmapped`; more than one `--input` where GATK merges them; block gathering in GatherVcfs; a Spark cluster master; Spark sort sampling over several partitions |
 | second algorithms | `--pedigree` family priors (CalculateGenotypePosteriors, VariantEval, VariantAnnotator); FlowBasedHMM and FlowFeatureMapper's GVCF writer; CpxVariantInterpreter; SVCluster `DEFRAGMENT_CNV`; FilterAlignmentArtifacts realignment; the PathSeq Bloom filter |
 | PairHMM | only `LOGLESS_CACHING` (the pure-Java order); every other `-pairHMM` value is refused |
 | DepthOfCoverage | the TABLE format, `--partition-type` beyond sample, gene coverage, `--include-deletions`, partitioned quantiles |
@@ -148,6 +148,17 @@ an empty element where an alternate allele has no data (`AS_MQ=57.52,`, the empt
 genome (2.63 G bases) its `CompareBaseQualities` writes `-156.2881` as the `%total` of the equal
 qualities; the port writes the percentage, and the same counts. `DepthOfCoverage` takes its quartiles
 with the same sum. Fix open upstream: broadinstitute/gatk#9146.
+
+## 6. Covering arrays that compare refusals only
+
+An array row the reference refuses is compared like any other, so a tool can stand at share 1.000
+with no accepted run behind it. Two do, because no row of theirs can be accepted offline in the
+pinned image. `compare_measured.py` fails CI when a tool goes from some accepted rows to none.
+
+| tool | why | what compares an accepted run |
+|---|---|---|
+| NVScoreVariants | the image has no python, so the import in `onStartup` fails before an input is opened | the `nvscorevariants` CI job, in the Broad image ([nvscorevariants.md](nvscorevariants.md)) |
+| ParallelCopyGCSDirectoryIntoHDFSSpark | `runTool` demands `gs://` and `hdfs://` paths, then connects to an HDFS name node and lists the bucket | nothing: past those two refusals the port stops with its own `PortLimitation` (section 1) |
 
 ## Compressed size of block-compressed VCFs
 
