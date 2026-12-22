@@ -21730,7 +21730,11 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Outcome {
     let mut lines: Vec<HeaderLine> = file.header.lines.clone();
     lines.extend(default_tool_vcf_header_lines(parser, "GenotypeGVCFs"));
     lines.retain(|line| !matches!(line, HeaderLine::Unstructured { key, .. } if key.starts_with("GVCFBlock")));
-    lines.extend(catalogue::descriptions(&resolved, false, false));
+    lines.extend(catalogue::descriptions(
+        &resolved,
+        false,
+        annotations.keep_combined,
+    ));
     // The engine's overlap line for `--dbsnp`; the tool adds the same line again further down.
     if dbsnp.is_some() {
         lines.extend(htsjdk_vcf::standard_header_lines::standard_info_line("DB"));
