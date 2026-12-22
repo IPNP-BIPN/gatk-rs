@@ -202,6 +202,7 @@ fn intervals_specified(parser: &Parser) -> bool {
 
 /// `validateSequenceDictionaries`: the reference against the reads, and nothing else.
 fn validate_reference_against_reads(
+    parser: &Parser,
     reference: &SamHeader,
     reads: &SamHeader,
 ) -> Result<(), Thrown> {
@@ -210,7 +211,7 @@ fn validate_reference_against_reads(
         &reference.sequences,
         "reads",
         &reads.sequences,
-        false,
+        cram_input(parser),
         false,
     )
     .map_err(|refusal| Thrown {
@@ -302,7 +303,7 @@ pub(super) fn spark_startup(parser: &Parser, tool: &str) -> Result<SparkStart, T
         || (tool == "ReadsPipelineSpark" && flag(parser, "align"));
     if !aligning && !flag(parser, "disable-sequence-dictionary-validation") {
         if let Some(reference) = &reference {
-            validate_reference_against_reads(reference, &header)?;
+            validate_reference_against_reads(parser, reference, &header)?;
         }
     }
 
@@ -477,7 +478,7 @@ fn variant_spark_startup(
         };
     if !flag(parser, "disable-sequence-dictionary-validation") {
         if let (Some(reference), Some(reads)) = (&reference, &reads) {
-            validate_reference_against_reads(reference, reads)?;
+            validate_reference_against_reads(parser, reference, reads)?;
         }
     }
 
@@ -2539,7 +2540,7 @@ pub fn pathseq_score_spark(parser: &Parser) -> Outcome {
     }
     if !flag(parser, "disable-sequence-dictionary-validation") {
         if let (Some(reference), Some(reads)) = (&reference, &reads) {
-            validate_reference_against_reads(reference, reads)?;
+            validate_reference_against_reads(parser, reference, reads)?;
         }
     }
     if reads.is_some() {
@@ -3031,7 +3032,7 @@ pub fn find_bad_genomic_kmers_spark(parser: &Parser) -> Outcome {
     interval_arguments(parser, &dictionary)?;
     if !flag(parser, "disable-sequence-dictionary-validation") {
         if let Some(reads) = &reads {
-            validate_reference_against_reads(&dictionary, reads)?;
+            validate_reference_against_reads(parser, &dictionary, reads)?;
         }
     }
     let output = argument(parser, "output").ok_or_else(|| {
@@ -5277,7 +5278,7 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
     };
     if !flag(parser, "disable-sequence-dictionary-validation") {
         if let Some(reference) = &reference {
-            validate_reference_against_reads(reference, &header)?;
+            validate_reference_against_reads(parser, reference, &header)?;
         }
     }
     let output = argument(parser, "output").ok_or_else(|| {
@@ -6458,12 +6459,11 @@ fn spark_output(parser: &Parser, text: &str) -> Result<(), Thrown> {
 /// number on standard output is the tool's own line, with no `Tool returned:` above it.
 pub fn count_reads_spark(parser: &Parser) -> Outcome {
     let SparkStart {
-        mut source,
+        source,
         header,
         intervals,
         filters,
     } = spark_startup(parser, "CountReadsSpark")?;
-    only_counts(&mut source, &filters);
     let filter = read_filter(parser, &filters, &header)?;
     let count = gatk_tools::count_reads::count_reads(&source, &intervals, &filter)
         .map_err(reads_traversal_error)?;
@@ -6475,12 +6475,11 @@ pub fn count_reads_spark(parser: &Parser) -> Outcome {
 /// `CountBasesSpark.runTool`: the read lengths folded into a sum, printed the same way.
 pub fn count_bases_spark(parser: &Parser) -> Outcome {
     let SparkStart {
-        mut source,
+        source,
         header,
         intervals,
         filters,
     } = spark_startup(parser, "CountBasesSpark")?;
-    only_counts(&mut source, &filters);
     let filter = read_filter(parser, &filters, &header)?;
     let count = gatk_tools::count_reads::count_bases(&source, &intervals, &filter)
         .map_err(reads_traversal_error)?;
@@ -6494,12 +6493,11 @@ pub fn count_bases_spark(parser: &Parser) -> Outcome {
 /// One partition merges nothing, so the aggregate is the walker's sum record by record.
 pub fn flag_stat_spark(parser: &Parser) -> Outcome {
     let SparkStart {
-        mut source,
+        source,
         header,
         intervals,
         filters,
     } = spark_startup(parser, "FlagStatSpark")?;
-    only_counts(&mut source, &filters);
     let filter = read_filter(parser, &filters, &header)?;
     // A read at a time, as `FlagStat` reads them: a refusal partway is the same refusal.
     let records = gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &filter)

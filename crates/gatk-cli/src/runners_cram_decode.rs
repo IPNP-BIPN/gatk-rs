@@ -142,6 +142,8 @@ impl Decoder {
         if self.counted && !passes(&preservation.tag_id_dictionary) {
             return Err(left("tags to look at"));
         }
+        let mut tags = preservation.tag_id_dictionary.iter().flatten();
+        let arrays = tags.any(|[_, _, ty]| *ty == b'B');
         let mut container = Container::default();
         noodles_cram::io::Reader::new(bytes).read_container(&mut container)?;
         let compression = container.compression_header()?;
@@ -191,6 +193,14 @@ impl Decoder {
             };
             let first = out.len();
             for record in records.iter() {
+                if self.counted && arrays {
+                    // noodles has read all of a read's tags but how many an array holds.
+                    self.tags.clear();
+                    for field in record.data().iter() {
+                        let (tag, value) = field?;
+                        self.tags.push(tag.into(), &value)?;
+                    }
+                }
                 let tags = (!self.counted).then_some(&mut self.tags);
                 out.push(bam_record(&record, &self.header, region, tags)?);
             }
@@ -597,8 +607,13 @@ impl TagBlock {
             ($subtype:literal, $values:expr) => {{
                 let mut bytes = vec![$subtype];
                 bytes.extend_from_slice(&($values.len() as u32).to_le_bytes());
+                let mut count = 0;
                 for value in $values.iter() {
                     bytes.extend_from_slice(&value?.to_le_bytes());
+                    count += 1;
+                }
+                if count != $values.len() {
+                    return Err(left("an array of another length"));
                 }
                 self.put(tag, b'B', &bytes)
             }};

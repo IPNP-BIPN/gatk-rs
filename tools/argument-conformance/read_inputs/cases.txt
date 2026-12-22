@@ -170,6 +170,8 @@ count-kinds-flags|FlagStat -I inputs/kinds.cram -R inputs/r.fasta -O {out}/o.txt
 count-kinds-unfiltered|FlagStat -I inputs/kinds.cram -R inputs/r.fasta --disable-tool-default-read-filters true -O {out}/o.txt
 count-kinds-filters|FlagStat -I inputs/kinds.cram -R inputs/r.fasta --read-filter NotDuplicateReadFilter --read-filter MappingQualityReadFilter --minimum-mapping-quality 40 -O {out}/o.txt
 count-substitution-code|CountReads -I inputs/substitution_code.cram -R inputs/r.fasta -O {out}/o.txt
+count-array-count|CountReads -I inputs/array_count.cram -R inputs/r.fasta -O {out}/o.txt
+cram-array-count|PrintReads -I inputs/array_count.cram -R inputs/r.fasta -O {out}/o.bam
 long-cigar|PrintReads -I inputs/long_cigar.bam -O {out}/o.sam
 long-cigar-bam|PrintReads -I inputs/long_cigar.bam -O {out}/o.bam
 long-cigar-text|PrintReads -I read-inputs/long-cigar/o.sam -O {out}/o.bam
