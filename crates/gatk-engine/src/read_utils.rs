@@ -306,12 +306,11 @@ pub const BQSR_BASE_DELETION_QUALITIES: [u8; 2] = *b"BD";
 /// Returns `None` where the reference returns null, which is what makes the caller fall back to
 /// the flat default rather than to an empty array.
 fn indel_qualities(record: &BamRecord, tag: [u8; 2]) -> Option<Vec<u8>> {
-    match record.tags.get(htsjdk_bam::tag::Tag::new(&tag)) {
-        Some(htsjdk_bam::tag::TagValue::Str(text)) => {
-            Some(text.bytes().map(|b| b.wrapping_sub(33)).collect())
-        }
-        _ => None,
-    }
+    // Read where the tags lie: the list a lookup decodes would be copied with the read from then on.
+    let tag = htsjdk_bam::tag::Tag::new(&tag);
+    (record.tags).with_str(tag, |text| {
+        text.map(|text| text.bytes().map(|b| b.wrapping_sub(33)).collect())
+    })
 }
 
 /// `ReadUtils.getBaseInsertionQualities`.

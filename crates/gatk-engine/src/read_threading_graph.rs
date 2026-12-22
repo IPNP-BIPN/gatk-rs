@@ -106,6 +106,8 @@ impl Vertex {
 pub struct Edge {
     pub source: usize,
     pub target: usize,
+    /// The target's last base, which every base of every read is held against.
+    suffix: u8,
     pub is_ref: bool,
     pub multiplicity: i32,
     current_single_sample: i32,
@@ -123,7 +125,13 @@ enum Kept {
 }
 
 impl Edge {
-    fn new(source: usize, target: usize, is_ref: bool, multiplicity: i32, capacity: usize) -> Edge {
+    fn new(
+        (source, target): (usize, usize),
+        suffix: u8,
+        is_ref: bool,
+        multiplicity: i32,
+        capacity: usize,
+    ) -> Edge {
         let single_sample = if capacity == 1 {
             Kept::One(multiplicity)
         } else {
@@ -134,6 +142,7 @@ impl Edge {
         Edge {
             source,
             target,
+            suffix,
             is_ref,
             multiplicity,
             current_single_sample: multiplicity,
@@ -683,12 +692,11 @@ impl ReadThreadingGraph {
         is_ref: bool,
     ) -> Result<usize, GraphError> {
         let next_base = sequence[kmer_start + self.kmer_size - 1];
-        for position in 0..self.outgoing[previous].len() {
-            let edge = self.outgoing[previous][position];
-            let target = self.edges[edge].target;
-            if self.vertices[target].suffix() == next_base {
-                self.edges[edge].inc_multiplicity(count);
-                return Ok(target);
+        for &edge in &self.outgoing[previous] {
+            let edge = &mut self.edges[edge];
+            if edge.suffix == next_base {
+                edge.inc_multiplicity(count);
+                return Ok(edge.target);
             }
         }
 
@@ -718,8 +726,8 @@ impl ReadThreadingGraph {
     fn add_edge(&mut self, source: usize, target: usize, is_ref: bool, multiplicity: i32) {
         let edge = self.edges.len();
         self.edges.push(Edge::new(
-            source,
-            target,
+            (source, target),
+            self.vertices[target].suffix(),
             is_ref,
             multiplicity,
             self.pruning_samples,
@@ -1397,7 +1405,7 @@ mod tests {
 
     #[test]
     fn the_pruning_multiplicity_keeps_the_largest_per_sample_counts() {
-        let mut edge = Edge::new(0, 1, false, 3, 2);
+        let mut edge = Edge::new((0, 1), b'A', false, 3, 2);
         edge.flush_single_sample_multiplicity();
         edge.inc_multiplicity(1);
         edge.flush_single_sample_multiplicity();
