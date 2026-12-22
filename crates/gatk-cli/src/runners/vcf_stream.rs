@@ -12,12 +12,14 @@ use std::path::Path;
 
 use gatk_engine::bgzf::WriterExt as _;
 
-use gatk_tools::index_feature_file::{self, TabixStream};
+use gatk_tools::index_feature_file::{self, DisqTabix, TabixStream};
 use md5::{Digest, Md5};
 
 use gatk_barclay::Parser;
 use gatk_tools::main_entry::{Failure, Thrown, PORT_FAILURE};
 use gatk_tools::output_file::Scratch;
+
+use super::spark_runners::evidence_task_failure as task_failure;
 
 /// The file's bytes as they reach it, counted and, when asked, digested.
 struct Counted {
@@ -56,6 +58,8 @@ enum Index {
     None,
     Tribble(super::OnTheFlyIndex),
     Tabix(Box<TabixStream>),
+    /// Disq's, and where the records start.
+    Disq(Box<DisqTabix>, u64),
 }
 
 pub(crate) struct VcfStream {
@@ -66,6 +70,7 @@ pub(crate) struct VcfStream {
     index: Index,
     dictionary: Vec<(String, i32)>,
     level: u32,
+    spark: bool,
     /// An empty INFO list element is written `.`: see `docs/known-limits.md` section 5.
     lists: gatk_engine::vcf_text::ListFiller,
     /// The first write that failed, reported when the file is finished.
@@ -78,9 +83,9 @@ impl VcfStream {
         Self::open_as(parser, output, header_text, false)
     }
 
-    /// [`Self::open`] for `VariantsSparkSink`'s single file, [`super::spark_runners`]'
-    /// `write_spark_vcf`: the header in blocks of its own, an index only beside a block compressed
-    /// file, and no md5.
+    /// [`Self::open`] for `VariantsSparkSink`'s single file, which Disq joins from its parts: the
+    /// header in blocks of its own, an index only beside a block compressed file, no md5, and the
+    /// name taken from what had it.
     pub(crate) fn open_spark(parser: &Parser, output: &str, header_text: &str) -> VcfStream {
         Self::open_as(parser, output, header_text, true)
     }
@@ -110,12 +115,11 @@ impl VcfStream {
         // pipe has nothing to read.
         let index = if !create_index {
             Index::None
+        } else if spark {
+            let contigs = dictionary.iter().flatten().map(|(name, _)| name.clone());
+            Index::Disq(Box::new(DisqTabix::new(contigs.collect())), 0)
         } else if block_compressed {
-            let path = if spark {
-                output.to_string()
-            } else {
-                super::java_absolute_path(output)
-            };
+            let path = super::java_absolute_path(output);
             let codec = index_feature_file::Codec::Vcf;
             Index::Tabix(Box::new(TabixStream::new(codec, &path)))
         } else {
@@ -127,6 +131,7 @@ impl VcfStream {
             index,
             dictionary: dictionary.unwrap_or_default(),
             level,
+            spark,
             lists: gatk_engine::vcf_text::ListFiller::new(header_text),
             failed,
         };
@@ -159,8 +164,15 @@ impl VcfStream {
             stream.write_line(line);
         }
         if let (true, Some((_, Body::Block(writer)))) = (spark, &mut stream.body) {
-            if let Err(error) = writer.flush() {
-                stream.failed.get_or_insert(error);
+            match (
+                writer.flush().and_then(|()| writer.file_pointer()),
+                &mut stream.index,
+            ) {
+                (Ok(records), Index::Disq(_, start)) => *start = records,
+                (Ok(_), _) => {}
+                (Err(error), _) => {
+                    stream.failed.get_or_insert(error);
+                }
             }
         }
         stream
@@ -188,12 +200,18 @@ impl VcfStream {
                 counted.write_all(line.as_bytes())
             }
             Body::Block(writer) => {
-                if let Index::Tabix(index) = &mut self.index {
+                if !matches!(self.index, Index::None) {
                     if let Some(feature) =
                         index_feature_file::feature_of_line(line, index_feature_file::Codec::Vcf)
                     {
                         match writer.file_pointer() {
-                            Ok(offset) => index.add(feature, offset as i64),
+                            Ok(offset) => match &mut self.index {
+                                Index::Tabix(index) => index.add(feature, offset as i64),
+                                Index::Disq(index, start) => {
+                                    index.add(&feature, (offset - *start) as i64);
+                                }
+                                _ => {}
+                            },
                             Err(error) => {
                                 self.failed = Some(error);
                                 return;
@@ -249,9 +267,18 @@ impl VcfStream {
         } = counted;
         file.flush().map_err(could_not)?;
         drop(file);
-        scratch
-            .put_in_place(Path::new(&output))
-            .map_err(could_not)?;
+        if let Index::Disq(index, _) = &self.index {
+            // Disq's tasks make the index as they write the records, before any file has its name.
+            if let Some(cause) = index.refusal() {
+                return Err(task_failure(cause));
+            }
+        }
+        let place = if self.spark {
+            Scratch::take_name
+        } else {
+            Scratch::put_in_place
+        };
+        place(scratch, Path::new(&output)).map_err(could_not)?;
         if let Some(md5) = md5 {
             let digest = u128::from_be_bytes(md5.finalize().into());
             super::write_file(
@@ -260,9 +287,10 @@ impl VcfStream {
             )?;
         }
         let companion = index_feature_file::default_output(&output);
-        if !matches!(self.index, Index::None) {
+        if !self.spark && !matches!(self.index, Index::None) {
             index_can_follow(&output)?;
         }
+        let end = end.unwrap_or(0);
         let index = match self.index {
             Index::None => return Ok(()),
             Index::Tribble(index) => index.finish(
@@ -271,9 +299,10 @@ impl VcfStream {
                 written as i64,
                 super::modified_millis(&output),
             ),
-            Index::Tabix(index) => index
-                .finish(end.unwrap_or(0), self.level)
-                .map_err(refused)?,
+            Index::Tabix(index) => index.finish(end, self.level).map_err(refused)?,
+            Index::Disq(index, start) => index
+                .finish(start, end - start as i64, self.level)
+                .map_err(|cause| task_failure(&cause))?,
         };
         std::fs::write(&companion, index).map_err(|error| {
             Thrown::non_user(

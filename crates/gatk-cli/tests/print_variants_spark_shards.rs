@@ -216,3 +216,100 @@ fn an_output_that_disq_has_no_format_for_is_refused() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Disq's index lists every contig of the header, with or without a variant. It takes them in their
+/// order, so it refuses variants that pass one over, and those that are not sorted.
+#[test]
+fn the_index_of_the_variants_is_over_every_contig() {
+    let dir = std::env::temp_dir().join(format!("gatk-cli-tabix-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let path = |name: &str| dir.join(name).to_string_lossy().to_string();
+    let (input, output) = (path("in.vcf"), path("out.vcf.gz"));
+    let print = |sites: &str, more: &[&str]| {
+        let mut text = "##fileformat=VCFv4.2\n".to_string();
+        for (contig, length) in [("chr1", 20000), ("chr2", 10000), ("chr3", 5000)] {
+            text += &format!("##contig=<ID={contig},length={length}>\n");
+        }
+        text += "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
+        for site in sites.split(' ') {
+            text += &format!("{}\t.\tA\tC\t.\t.\t.\n", site.replace(':', "\t"));
+        }
+        std::fs::write(&input, text).expect("the variants");
+        let args = ["PrintVariantsSpark", "-V", &input, "-O", &output];
+        let args = [&args[..], more].concat();
+        gatk_cli::run(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>())
+    };
+    let (jump, back) = (
+        "chr1:9000 chr1:12000 chr1:50 chr2:100 chr1:300 chr2:50",
+        "chr1:50 chr1:9000 chr1:300 chr2:100 chr2:50",
+    );
+    let feature = |contig: usize, start: i32, offset: i32| {
+        format!(
+            "(TabixFeature{{referenceIndex={contig}, start={start}, end={start}, \
+             featureStartFilePosition={offset}, featureEndFilePosition=-1}})"
+        )
+    };
+    for (sites, refusal) in [
+        (
+            "chr1:50 chr3:100",
+            " added out of order currentReferenceIndex: 0, referenceIndex:2".to_string(),
+        ),
+        (
+            jump,
+            format!(
+                "Features added out of order: previous {} > next {}",
+                feature(1, 100, 45),
+                feature(1, 50, 66)
+            ),
+        ),
+        (
+            back,
+            format!(
+                "Features added out of order: previous {} > next {}",
+                feature(0, 9000, 20),
+                feature(0, 300, 42)
+            ),
+        ),
+    ] {
+        let outcome = print(sites, &[]);
+        assert_eq!(outcome.status, 3, "{sites}: {}", outcome.stderr);
+        assert!(outcome.stderr.contains(&refusal), "{}", outcome.stderr);
+        assert!(!std::path::Path::new(&output).exists(), "{sites}");
+        let outcome = print(sites, &["--create-output-variant-index", "false"]);
+        assert_eq!(outcome.status, 0, "{sites}: {}", outcome.stderr);
+        std::fs::remove_file(&output).expect("the output");
+    }
+
+    let ints = |ints: &[i32]| -> Vec<u8> { ints.iter().flat_map(|n| n.to_le_bytes()).collect() };
+    let at = |at: &[u64]| -> Vec<u8> { at.iter().flat_map(|n| n.to_le_bytes()).collect() };
+    // The records start in the second block, and end before the one that closes the file.
+    let one = |bin: i32, chunk: [u64; 2], windows: &[u64]| {
+        let windows = [ints(&[windows.len() as i32]), at(windows)].concat();
+        [ints(&[1, bin, 1]), at(&chunk), windows].concat()
+    };
+    let none = || ints(&[0, 0]);
+    for sites in ["chr2:100 chr3:100", "chr1:17000"] {
+        let outcome = print(sites, &[]);
+        assert_eq!(outcome.status, 0, "{sites}: {}", outcome.stderr);
+        let written = std::fs::read(&output).expect("the output");
+        let start = u64::from(u16::from_le_bytes([written[16], written[17]])) + 1;
+        let end = (written.len() - gatk_engine::bgzf::EOF_BLOCK.len()) as u64;
+        let index = std::fs::read(path("out.vcf.gz.tbi")).expect("the index");
+        let index = gatk_engine::bgzf::decompress_all(&index).expect("the blocks");
+        let (start, second, end) = (start << 16, (start << 16) + 21, end << 16);
+        let contents = match sites {
+            // The empty window before it is given where the records start.
+            "chr1:17000" => [one(4682, [start, end], &[start, start]), none(), none()],
+            _ => [
+                none(),
+                one(4681, [start, second], &[start]),
+                one(4681, [second, end], &[second]),
+            ],
+        };
+        let head = ints(&[3, 2, 1, 2, 0, i32::from(b'#'), 0, 15]);
+        let names = b"chr1\0chr2\0chr3\0".to_vec();
+        let body = [b"TBI\x01".to_vec(), head, names, contents.concat()].concat();
+        assert_eq!(index, body, "{sites}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

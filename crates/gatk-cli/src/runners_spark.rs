@@ -583,10 +583,10 @@ pub fn print_variants_spark(parser: &Parser) -> Outcome {
     })?;
     let shard_size = shard_size(parser, "variantShardSize", 10000)?;
     let shuffle = flag(parser, "shuffle");
-    // With no `-L` every record is kept and the block question never arises; a plain-text output
-    // is the header and the records, which can go out as they are read.
-    if intervals.is_none() && !shuffle && output.ends_with(".vcf") {
-        let streamed = print_variants_streamed(&variant, &output, other.as_ref(), shard_size);
+    // With no `-L` every record is kept and the block question never arises: the header and the
+    // records can go out as they are read.
+    if intervals.is_none() && !shuffle && refuse_vcf_name(&output).is_ok() {
+        let streamed = print_variants_streamed(parser, &variant, other.as_ref(), shard_size);
         if let Some(outcome) = streamed {
             return outcome;
         }
@@ -694,8 +694,8 @@ pub fn print_variants_spark(parser: &Parser) -> Outcome {
     let failed = |error: String| {
         Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
     };
-    let header_text = file.header.write();
-    let mut records_text = String::new();
+    let mut out = vcf_stream::VcfStream::open_spark(parser, &output, &file.header.write());
+    let mut line = String::new();
     let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&file.header);
     let at = |locus: &&Locus| (place(locus), locus.start, locus.stop);
     // shortcut: GATK names the whole `VariantContext`.
@@ -712,14 +712,15 @@ pub fn print_variants_spark(parser: &Parser) -> Outcome {
             // These are the loci themselves; their place is the record's.
             let index = (locus as *const Locus as usize - loci.as_ptr() as usize)
                 / std::mem::size_of::<Locus>();
+            line.clear();
             encoder
-                .encode_into(&file.records[index], &mut records_text)
+                .encode_into(&file.records[index], &mut line)
                 .map_err(|error| failed(format!("{error:?}")))?;
-            records_text.push('\n');
+            line.push('\n');
+            out.write_line(&line);
         }
     }
-
-    write_spark_vcf(parser, &output, &header_text, &records_text)
+    out.finish().map(|()| None)
 }
 
 /// `VariantsSparkSink`'s refusal of a BCF, by its name.
@@ -764,19 +765,17 @@ fn variants_dictionary(text: &str, other: Option<&SamHeader>) -> Option<SamHeade
     }
 }
 
-/// [`print_variants_spark`] with no `-L` and a plain-text output: each record encoded and written
-/// as it is read, into a scratch file put in place at the end. `None`, with nothing left behind,
-/// wherever the whole path answers otherwise than with the file: a reader's refusal,
-/// samples (which the reference never writes), no record at all, one that no shard holds or that
-/// is not in the order of the shards, the encoder's refusal or a file that cannot be created. The
-/// whole path then gives that answer in its own words.
+/// [`print_variants_spark`] with no `-L`: each record encoded and written as it is read. `None`,
+/// with nothing left behind, wherever the whole path answers otherwise than with the file: a
+/// reader's refusal, samples (which the reference never writes), no record at all, one that no
+/// shard holds or that is not in the order of the shards, or the encoder's refusal. The whole path
+/// then gives that answer in its own words.
 fn print_variants_streamed(
+    parser: &Parser,
     variant: &str,
-    output: &str,
     other: Option<&SamHeader>,
     shard_size: i32,
 ) -> Option<Outcome> {
-    use std::io::Write;
     let (codec, mut reader) = open_feature_stream(variant).ok()?;
     if codec != gatk_tools::feature_codec::Codec::Vcf {
         return None;
@@ -790,97 +789,32 @@ fn print_variants_streamed(
     let contigs: std::collections::HashMap<_, _> = (dictionary.sequences.iter().enumerate())
         .map(|(place, sequence)| (&sequence.name, (place, i64::from(sequence.length))))
         .collect();
-    let mut last = (0, 0);
-    let path = std::path::Path::new(output);
-    let (scratch, file_out) = gatk_tools::output_file::Scratch::create(path).ok()?;
-    let mut out = std::io::BufWriter::with_capacity(1 << 20, file_out);
+    let mut last = None;
+    let output = argument(parser, "output")?;
+    let mut out = vcf_stream::VcfStream::open_spark(parser, &output, &file.header.write());
     let encoder = htsjdk_vcf::encoder::VcfEncoder::new(&file.header);
     let mut line = String::new();
-    let mut any = false;
-    let header_text = file.header.write();
-    let lists = gatk_engine::vcf_text::ListFiller::new(&header_text);
-    let write_all = || -> Option<()> {
-        out.write_all(header_text.as_bytes()).ok()?;
-        let records = crate::vcf_stream::Records::new(
-            crate::vcf_stream::Body::Stream(reader),
-            &file,
-            header_lines,
-        );
-        for record in records {
-            line.clear();
-            let record = record.ok()?;
-            let (place, length) = *contigs.get(&record.contig)?;
-            if (place, record.start) < last
-                || !(1..=length).contains(&record.start)
-                || record.stop - record.start >= i64::from(shard_size)
-            {
-                return None;
-            }
-            last = (place, record.start);
-            encoder.encode_into(&record, &mut line).ok()?;
-            line.push('\n');
-            out.write_all(lists.line(&line).as_bytes()).ok()?;
-            any = true;
+    let records = crate::vcf_stream::Records::new(
+        crate::vcf_stream::Body::Stream(reader),
+        &file,
+        header_lines,
+    );
+    for record in records {
+        line.clear();
+        let record = record.ok()?;
+        let (place, length) = *contigs.get(&record.contig)?;
+        if last > Some((place, record.start))
+            || !(1..=length).contains(&record.start)
+            || record.stop - record.start >= i64::from(shard_size)
+        {
+            return None;
         }
-        out.flush().ok()
-    };
-    let written = write_all();
-    drop(out);
-    if written.is_none() || !any {
-        return None;
+        last = Some((place, record.start));
+        encoder.encode_into(&record, &mut line).ok()?;
+        line.push('\n');
+        out.write_line(&line);
     }
-    Some(
-        (scratch.put_in_place(path))
-            .map(|()| None)
-            .map_err(|error| {
-                Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
-            }),
-    )
-}
-
-/// `VariantsSparkSink.writeVariants`: the header and the records as two parts, block compressed by
-/// name, with the index Disq finalizes.
-pub(super) fn write_spark_vcf(
-    parser: &Parser,
-    output: &str,
-    header_text: &str,
-    records_text: &str,
-) -> Outcome {
-    let failed = |error: String| {
-        Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
-    };
-    let records_text = &*gatk_engine::vcf_text::ListFiller::new(header_text).text(records_text);
-    let block_compressed = output.ends_with(".gz") || output.ends_with(".bgz");
-    if !block_compressed {
-        std::fs::write(output, format!("{header_text}{records_text}"))
-            .map_err(|error| failed(error.to_string()))?;
-        return Ok(None);
-    }
-    let (level, _) = output_compression(parser);
-    let part = |text: &str| -> Result<Vec<u8>, Thrown> {
-        let mut stream = gatk_engine::bgzf::writer(Vec::new(), level);
-        std::io::Write::write_all(&mut stream, text.as_bytes())
-            .map_err(|error| failed(error.to_string()))?;
-        stream
-            .into_inner_without_terminator()
-            .map_err(|error| failed(error.to_string()))
-    };
-    let mut bytes = part(header_text)?;
-    bytes.extend_from_slice(&part(records_text)?);
-    bytes.extend_from_slice(&gatk_engine::bgzf::EOF_BLOCK);
-    std::fs::write(output, &bytes).map_err(|error| failed(error.to_string()))?;
-
-    if flag(parser, "create-output-variant-index") {
-        // Disq finalizes the index at the position the records end, BEFORE the terminator it
-        // appends, where `IndexFeatureFile` reads the whole file and ends the last chunk after it.
-        let source = index_feature_file::Source::new(output);
-        let records_end = bytes.len() - gatk_engine::bgzf::EOF_BLOCK.len();
-        let index = index_feature_file::build_vcf_tabix(&bytes[..records_end], &source, level)
-            .map_err(|refusal| Thrown::user(refusal.message()))?;
-        let name = format!("{output}.tbi");
-        std::fs::write(&name, index).map_err(|error| failed(error.to_string()))?;
-    }
-    Ok(None)
+    last.map(|_| out.finish().map(|()| None))
 }
 
 /// `PileupSpark.processAlignments`: `Pileup`'s line per locus, without its deletion filter, saved

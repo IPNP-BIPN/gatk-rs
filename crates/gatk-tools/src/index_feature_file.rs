@@ -63,7 +63,7 @@ use htsjdk_tribble::index::{IntervalChrIndex, TribbleIndex, INTERVAL_TREE, LINEA
 use htsjdk_tribble::index_write::{
     BalanceApproach, BuiltIndex, DynamicIndexCreator, Feature, LinearIndexCreator,
 };
-use htsjdk_tribble::tabix::{FeatureRef, TabixFormat, TabixIndexCreator};
+use htsjdk_tribble::tabix::{FeatureRef, TabixFormat, TabixIndex, TabixIndexCreator};
 
 /// `OPTIMAL_GVCF_INDEX_BIN_SIZE`.
 pub const OPTIMAL_GVCF_INDEX_BIN_SIZE: i32 = 128_000;
@@ -461,15 +461,122 @@ impl TabixStream {
                 path: self.path.clone(),
                 detail: format!("{}: {}", error.java_class(), error.message()),
             })?;
-        // `TabixIndex.write` composes the body and hands it to a `BlockCompressedOutputStream`;
-        // the framing is done here rather than through `write_with` because the level is the
-        // RUN's and not htsjdk's, and htsjdk's own writer answers for htsjdk's default.
-        let mut writer = gatk_engine::bgzf::writer(Vec::new(), level);
-        std::io::Write::write_all(&mut writer, &index.write_body())
-            .expect("a vector never fails to be written to");
-        Ok(writer
-            .finish()
-            .expect("a vector never fails to be written to"))
+        Ok(written(&index, level))
+    }
+}
+
+/// `TabixIndex.write` composes the body and hands it to a `BlockCompressedOutputStream`; the
+/// framing is done here rather than through `write_with` because the level is the RUN's and not
+/// htsjdk's, and htsjdk's own writer answers for htsjdk's default.
+fn written(index: &TabixIndex, level: u32) -> Vec<u8> {
+    let mut writer = gatk_engine::bgzf::writer(Vec::new(), level);
+    std::io::Write::write_all(&mut writer, &index.write_body())
+        .expect("a vector never fails to be written to");
+    writer
+        .finish()
+        .expect("a vector never fails to be written to")
+}
+
+/// The index that Disq gives a VCF. `AllRefsTabixIndexCreator` makes it of the records alone, over
+/// the contigs of the header, and `TabixIndexMerger` moves it behind the header.
+/// shortcut: one part; of several, the first that has a window gives its pointer.
+pub struct DisqTabix {
+    contigs: Vec<String>,
+    creator: TabixIndexCreator,
+    /// The first contig that has a record, by its place.
+    first: usize,
+    /// The last record: its contig's place, its start, its end and its offset.
+    last: Option<(usize, i32, i32, i64)>,
+    refusal: Option<String>,
+}
+
+impl DisqTabix {
+    pub fn new(contigs: Vec<String>) -> DisqTabix {
+        DisqTabix {
+            refusal: (contigs.is_empty()).then(|| "object cannot be null.".to_string()),
+            contigs,
+            creator: TabixIndexCreator::new(TabixFormat::VCF),
+            first: 0,
+            last: None,
+        }
+    }
+
+    /// `offset` is counted from where the records start.
+    pub fn add(&mut self, feature: &Feature, offset: i64) {
+        if self.refusal.is_some() {
+            return;
+        }
+        let Feature {
+            contig, start, end, ..
+        } = feature;
+        let last = self.last.map(|(place, ..)| place);
+        let place = (last.filter(|&place| self.contigs[place] == *contig))
+            .or_else(|| self.contigs.iter().position(|name| name == contig));
+        let next = place.filter(|&place| last.is_none_or(|last| [last, last + 1].contains(&place)));
+        let Some(next) = next else {
+            let number = |place: Option<usize>| place.map_or(-1, |place| place as i64);
+            // shortcut: GATK names the whole `VariantContext`.
+            self.refusal = Some(format!(
+                "Sequence {contig}:{start}-{end} added out of order currentReferenceIndex: {}, \
+                 referenceIndex:{}",
+                number(last),
+                number(place),
+            ));
+            return;
+        };
+        let this = (next, *start, *end, offset);
+        if let Some(last) = self.last.filter(|last| (last.0, last.1) > (next, *start)) {
+            let [previous, next] = [last, this].map(|(place, start, end, offset)| {
+                format!(
+                    "TabixFeature{{referenceIndex={place}, start={start}, end={end}, \
+                     featureStartFilePosition={offset}, featureEndFilePosition=-1}}"
+                )
+            });
+            self.refusal = Some(format!(
+                "Features added out of order: previous ({previous}) > next ({next})"
+            ));
+            return;
+        }
+        let entry = FeatureRef {
+            contig,
+            start: *start,
+            end: *end,
+            description: contig,
+            sequence_length: 0,
+        };
+        self.refusal = (self.creator.add_feature(entry, offset).err()).map(|error| error.message());
+        self.first = last.map_or(next, |_| self.first);
+        self.last = Some(this);
+    }
+
+    /// Why a task cannot make this index.
+    pub fn refusal(&self) -> Option<&str> {
+        self.refusal.as_deref()
+    }
+
+    /// The index of records that start at `records` and take up `length`.
+    pub fn finish(self, records: u64, length: i64, level: u32) -> Result<Vec<u8>, String> {
+        if let Some(refusal) = self.refusal {
+            return Err(refusal);
+        }
+        let made = self.creator.finish(length);
+        let mut index = made.map_err(|error| error.message())?;
+        // An empty window before the first record is moved with the others.
+        index.resolve_pointers(|pointer| records + pointer);
+        let mut contents = index.indices.into_iter().flatten();
+        index.indices = (0..self.contigs.len())
+            .map(|place| {
+                let empty = htsjdk_bam::index::IndexContent {
+                    reference_sequence: place as i32,
+                    bins: Vec::new(),
+                    linear_index: Vec::new(),
+                };
+                let content = (place >= self.first).then(|| contents.next()).flatten();
+                Some(content.unwrap_or(empty))
+            })
+            .collect();
+        index.sequence_names = self.contigs;
+        Ok(written(&index, level))
     }
 }
 
