@@ -328,6 +328,22 @@ pub(super) fn spark_startup(parser: &Parser, tool: &str) -> Result<SparkStart, T
     // `getUnfilteredReads` hands Disq the traversal parameters, unmapped bit included, whatever
     // kind of Spark tool asks.
     source.set_traverse_unmapped(traverse_unmapped);
+    // None of these asks for a CIGAR, and htsjdk refuses one that its `CG` tag belies only when it
+    // is asked for, as an interval or a filter may still do.
+    let counts = matches!(
+        tool,
+        "CollectBaseDistributionByCycleSpark"
+            | "CollectQualityYieldMetricsSpark"
+            | "CountBasesSpark"
+            | "CountReadsSpark"
+            | "FlagStatSpark"
+            | "MeanQualityByCycleSpark"
+            | "QualityScoreDistributionSpark"
+    );
+    let every_read = |filter: &ResolvedFilter| filter.name == "AllowAllReadsReadFilter";
+    if counts && intervals.is_empty() && filters.iter().all(every_read) {
+        source.leave_cigars();
+    }
 
     Ok(SparkStart {
         source,

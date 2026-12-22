@@ -53,6 +53,7 @@ use htsjdk_bgzf::read::BgzfReader;
 use htsjdk_bgzf::vfp;
 
 use crate::interval::SimpleInterval;
+use crate::java_exception::{throw, JavaException};
 use crate::lean_record::{self, AsRead, Lean};
 
 /// `BAMFileConstants.FIXED_BLOCK_SIZE`: the part of a record before its name.
@@ -673,6 +674,9 @@ pub struct ReadsDataSource {
     /// ends with the unplaced unmapped reads. Like the reference's, it is part of the traversal
     /// bounds the data source holds rather than an argument of each traversal.
     traverse_unmapped: bool,
+    /// Whether the CIGAR of each read is asked for, which is when htsjdk refuses one of a BAM that
+    /// its `CG` tag belies.
+    asks_for_cigars: bool,
     /// The other inputs when `--input` named more than one: this source is the first, its header
     /// the merged one, and its traversals `MergingSamRecordIterator`'s over every input.
     merge: Option<Box<Merge>>,
@@ -721,6 +725,14 @@ impl ReadsDataSource {
     /// The half of `setTraversalBounds` that says whether the unplaced unmapped reads are wanted.
     pub fn set_traverse_unmapped(&mut self, traverse_unmapped: bool) {
         self.traverse_unmapped = traverse_unmapped;
+    }
+
+    /// The reads are for a caller that asks for the CIGAR of none.
+    pub fn leave_cigars(&mut self) {
+        self.asks_for_cigars = false;
+        if let Some(merge) = &mut self.merge {
+            merge.others.iter_mut().for_each(Self::leave_cigars);
+        }
     }
 
     /// Whether a walker's traversal of this source ends with the unplaced unmapped reads.
@@ -789,6 +801,7 @@ impl ReadsDataSource {
             index: Vec::new(),
             split_start: 0,
             traverse_unmapped: false,
+            asks_for_cigars: true,
             merge: None,
         })
     }
@@ -841,6 +854,8 @@ impl ReadsDataSource {
             index: Vec::new(),
             split_start: 0,
             traverse_unmapped: false,
+            // Only a `BAMRecord` looks for its CIGAR in the tag.
+            asks_for_cigars: false,
             merge: None,
         })
     }
@@ -1294,6 +1309,9 @@ impl<'a> Records<'a> {
         decode: &mut impl FnMut(&[u8]) -> Result<Option<T>, ReadsError>,
     ) -> Option<Result<T, ReadsError>> {
         let next = self.advance(decode);
+        if let (Ok(Some(record)), true) = (&next, self.source.asks_for_cigars) {
+            ask_for_cigar(record.borrow());
+        }
         if !matches!(next, Ok(Some(_))) {
             // An error ends the traversal, as the `Vec` forms' `?` did.
             self.kind = Kind::Done;
@@ -1379,6 +1397,9 @@ impl<'a> Records<'a> {
                 let Some(filter) = filter else {
                     return Ok(Some(record));
                 };
+                if source.asks_for_cigars {
+                    ask_for_cigar(record.borrow());
+                }
                 match filter.compare_to_filter(record.borrow()) {
                     FilterState::MatchesFilter => return Ok(Some(record)),
                     FilterState::ContinueIteration => {}
@@ -1489,6 +1510,7 @@ impl ReadsDataSource {
             index,
             split_start: 0,
             traverse_unmapped: false,
+            asks_for_cigars: true,
             merge: None,
         })
     }
@@ -2387,7 +2409,8 @@ impl<'a> BlockCursor<'a> {
 
 /// `BamRecord::decode`, and the two fields a record can hold elsewhere or not at all: a CIGAR of
 /// more operators than a record counts is in its `CG` tag, behind one of the same lengths, and a
-/// first quality of 0xFF says that there are none, whatever follows it.
+/// first quality of 0xFF says that there are none, whatever follows it. A tag that holds no such
+/// CIGAR stays one, for [`ask_for_cigar`] to refuse.
 pub fn decode_record(bytes: &[u8]) -> Result<Option<(BamRecord, usize)>, DecodeError> {
     let Some((mut record, used)) = BamRecord::decode(bytes)? else {
         return Ok(None);
@@ -2395,25 +2418,66 @@ pub fn decode_record(bytes: &[u8]) -> Result<Option<(BamRecord, usize)>, DecodeE
     if record.base_qualities.first() == Some(&0xff) {
         record.base_qualities.clear();
     }
-    if is_sentinel_cigar(&record.cigar, record.read_bases.len() as u32) {
-        if let Some(TagValue::IntArray { values, .. }) = record.tags.get(cg_tag()) {
-            let operators = values.iter().map(|&value| {
-                let value = value as u32;
-                Some(CigarElement {
-                    length: value >> 4,
-                    op: Op::from_binary(value & 0xf)?,
-                })
-            });
-            let long: Option<Vec<_>> = operators.collect();
-            // shortcut: a tag that is no such CIGAR stays a tag, where htsjdk refuses the read once
-            // its CIGAR is asked for; refuse it here if a file with one is ever met.
-            if let Some(long) = long.filter(|long| long.len() > MAX_CIGAR_OPERATORS) {
-                record.cigar = Cigar::new(long);
-                record.tags.remove(cg_tag());
-            }
-        }
+    if let Ok(Some(long)) = cigar_in_tag(&record) {
+        record.cigar = long;
+        record.tags.remove(cg_tag());
     }
     Ok(Some((record, used)))
+}
+
+/// `BAMRecord.extractCigarFromCGAttribute`: the CIGAR in the `CG` tag of a record whose own stands
+/// for one, if it does, or what it throws at a tag that is no such CIGAR.
+fn cigar_in_tag(record: &BamRecord) -> Result<Option<Cigar>, JavaException> {
+    let sentinel = &record.cigar;
+    if !is_sentinel_cigar(sentinel, record.read_bases.len() as u32) {
+        return Ok(None);
+    }
+    let Some(TagValue::IntArray { values, .. }) = record.tags.get(cg_tag()) else {
+        return Ok(None);
+    };
+    let operators = values.iter().map(|&value| {
+        let (length, op) = (value as u32 >> 4, value as u32 & 0xf);
+        let element = Op::from_binary(op).map(|op| CigarElement { length, op });
+        element.ok_or_else(|| JavaException {
+            class: "java.lang.IllegalArgumentException",
+            message: format!("Unrecognized CigarOperator: {op}"),
+        })
+    });
+    let long = Cigar::new(operators.collect::<Result<_, _>>()?);
+    let count = long.num_elements();
+    let lengths = [
+        (
+            "reference",
+            sentinel.reference_length(),
+            long.reference_length(),
+        ),
+        ("read", sentinel.read_length(), long.read_length()),
+    ];
+    let refusal = if count <= MAX_CIGAR_OPERATORS {
+        format!(
+            "Only Cigar with > {MAX_CIGAR_OPERATORS} operators should be placed in CG tag. Found \
+             {count} operators. "
+        )
+    } else if let Some((name, short, long)) = lengths.iter().find(|(_, short, long)| short != long)
+    {
+        format!(
+            "Sentinel cigar and CG cigar should have the same {name} length. Found {short} and \
+             {long}."
+        )
+    } else {
+        return Ok(Some(long));
+    };
+    Err(JavaException {
+        class: "java.lang.IllegalStateException",
+        message: format!("{refusal}\n Here's the Cigar:\n{}", long.to_text()),
+    })
+}
+
+/// `BAMRecord.getCigar` for the first time, which throws where the `CG` tag belies the CIGAR.
+pub fn ask_for_cigar(record: &BamRecord) {
+    if let Err(JavaException { class, message }) = cigar_in_tag(record) {
+        throw(class, message);
+    }
 }
 
 /// `BAMRecordCodec.decode` on one record's bytes, its length word first.
@@ -2464,6 +2528,41 @@ mod tests {
         short.base_qualities.clear();
         assert_eq!(decode_record(&bytes).unwrap().unwrap().0, short);
         assert_eq!(**lean.decode(&bytes).unwrap(), short);
+
+        // What htsjdk throws at a tag that is no CIGAR of the lengths the record's own gives it.
+        let mut lying = read(Cigar::decode(&[(10 << 4) | 4, (10 << 4) | 3]).unwrap());
+        let tag = |first: i32, count: usize| {
+            let mut values = vec![0; count];
+            values[0] = first;
+            values
+        };
+        let most = MAX_CIGAR_OPERATORS;
+        for (values, refusal) in [
+            (
+                tag(5 << 4, 2),
+                "Only Cigar with > 65535 operators should be placed in CG tag. Found 2 operators. \
+                 \n Here's the Cigar:\n5M0M",
+            ),
+            (
+                tag(0, most + 1),
+                "Sentinel cigar and CG cigar should have the same reference length. Found 10 and \
+                 0.\n Here's the Cigar:\n0M0M",
+            ),
+            (
+                tag((10 << 4) | 2, most + 1),
+                "Sentinel cigar and CG cigar should have the same read length. Found 10 and 0.\n \
+                 Here's the Cigar:\n10D0M",
+            ),
+            (vec![15], "Unrecognized CigarOperator: 15"),
+        ] {
+            let unsigned = true;
+            let tag = TagValue::IntArray { values, unsigned };
+            lying.tags.insert(cg_tag(), tag);
+            let back = decode_record(&lying.encode().unwrap()).unwrap().unwrap().0;
+            assert_eq!(back, lying);
+            let message = cigar_in_tag(&back).err().unwrap().message;
+            assert!(message.starts_with(refusal), "{message:.200}");
+        }
     }
 
     /// Records cut across blocks at awkward places come back as they went in, whether a record

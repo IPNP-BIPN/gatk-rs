@@ -546,6 +546,36 @@ fn a_read_with_no_interval_is_not_anonymized() {
     }
 }
 
+/// htsjdk refuses a CIGAR that its `CG` tag belies once it is asked for, and looks for one in the
+/// tags of a BAM alone.
+#[test]
+fn a_cigar_its_tag_belies_is_refused_where_one_is_asked_for() {
+    let sam = matching(100, "10S10N", 10, "RG:Z:g1\tCG:B:I,80,80");
+    let refusal = "java.lang.IllegalStateException: Only Cigar with > 65535 operators should be \
+                   placed in CG tag. Found 2 operators. \n Here's the Cigar:\n5M5M";
+    let lax = &["--disable-tool-default-read-filters", "true"][..];
+    let print = &["PrintReadsSpark", "-I", "{in}", "-O", "{bam}"][..];
+    let mark = &["MarkDuplicatesSpark", "-I", "{in}", "-O", "{bam}"][..];
+    let bases = &["CountBasesSpark", "-I", "{in}"][..];
+    for (args, more, expected) in [
+        (print, &[][..], 3),
+        (mark, &[], 3),
+        (bases, &[], 3),
+        (bases, lax, 0),
+        (&["CountReadsSpark", "-I", "{in}"], &[], 0),
+        (&["CountReads", "-I", "{in}"], lax, 3),
+    ] {
+        let (status, stderr, _) = run_bam("belied", &sam, |_| {}, &[args, more].concat());
+        assert_eq!(status, expected, "{args:?}: {stderr}");
+        assert!(
+            status == 0 || stderr.contains(refusal),
+            "{args:?}: {stderr}"
+        );
+    }
+    let (status, stderr, _) = run("spelled", &sam, print);
+    assert_eq!(status, 0, "{stderr}");
+}
+
 /// `CollectAllelicCounts` names its sample before the traversal looks at its depth, and the Spark
 /// tools look at the depth before anything of their own.
 #[test]

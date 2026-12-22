@@ -32,7 +32,7 @@ use std::io::Read;
 
 use gatk_engine::bgzf::decompress_all;
 use gatk_engine::lean_record::{Fields, Lean};
-use gatk_engine::reads::decode_record;
+use gatk_engine::reads::{ask_for_cigar, decode_record};
 use htsjdk_bam::build_index::BuildIndexError;
 use htsjdk_bam::index::{BamIndexer, Chunk};
 use htsjdk_bam::reader::{BamStreamError, BamStreamReader};
@@ -201,6 +201,7 @@ fn index_reads(
             Some(record) => record.as_ref(),
             None => {
                 decoded = whole()?;
+                ask_for_cigar(&decoded);
                 &decoded
             }
         };
