@@ -33299,6 +33299,7 @@ mod dictionary_path_tests {
             super::dictionary_path("/r/hg38.20.21.2bit"),
             "/r/hg38.20.21.dict"
         );
+        assert_eq!(super::dictionary_path("/r/out"), "/r/out.dict");
     }
 }
 
