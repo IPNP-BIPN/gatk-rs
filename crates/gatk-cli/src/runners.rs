@@ -164,27 +164,45 @@ pub fn print_bgzf_block_information(parser: &Parser) -> Outcome {
     let input = argument(parser, "bgzf-file").ok_or_else(|| {
         Thrown::command_line("Argument bgzf-file was missing: Argument 'bgzf-file' is required")
     })?;
-    let bytes = std::fs::read(&input).map_err(|_| {
-        Thrown::user(
-            gatk_tools::print_bgzf_block_information::Refusal::DoesNotExist {
-                path: input.clone(),
-            }
-            .message(),
-        )
-    })?;
+    let mut file = std::fs::File::open(&input)
+        .map(|file| std::io::BufReader::with_capacity(1 << 17, file))
+        .and_then(|mut file| {
+            std::io::BufRead::fill_buf(&mut file)
+                .map(|_| ())
+                .map(|()| file)
+        })
+        .map_err(|_| {
+            Thrown::user(
+                gatk_tools::print_bgzf_block_information::Refusal::DoesNotExist {
+                    path: input.clone(),
+                }
+                .message(),
+            )
+        })?;
     let name = std::path::Path::new(&input)
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_else(|| input.clone());
-    let (report, refusal) = gatk_tools::print_bgzf_block_information::report(&bytes, &name, &input);
-    match argument(parser, "output") {
-        Some(path) => std::fs::write(&path, report).map_err(|error| {
-            Thrown::non_user(PORT_FAILURE, format!("could not write {path}: {error}"))
-        })?,
-        // With no output the report is written to `System.out` as the blocks are read, and a
-        // refusal comes after what was printed.
-        None => print!("{report}"),
+    let output = argument(parser, "output");
+    // With no output the report is written to `System.out` as the blocks are read, and a refusal
+    // comes after what was printed.
+    let written = match &output {
+        Some(path) => {
+            std::fs::File::create(path).map(|file| Box::new(file) as Box<dyn std::io::Write>)
+        }
+        None => Ok(Box::new(std::io::stdout().lock()) as Box<dyn std::io::Write>),
     }
+    .and_then(|out| {
+        let mut out = std::io::BufWriter::new(out);
+        let refusal =
+            gatk_tools::print_bgzf_block_information::report(&mut file, &name, &input, &mut out)?;
+        std::io::Write::flush(&mut out)?;
+        Ok(refusal)
+    });
+    let refusal = written.map_err(|error| {
+        let path = output.as_deref().unwrap_or("the standard output");
+        Thrown::non_user(PORT_FAILURE, format!("could not write {path}: {error}"))
+    })?;
     match refusal {
         Some(refusal) => Err(Thrown::user(refusal.message())),
         // `doWork` returns 0, which `handleResult` prints.
