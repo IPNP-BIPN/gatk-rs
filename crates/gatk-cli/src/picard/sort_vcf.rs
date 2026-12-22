@@ -268,13 +268,13 @@ fn next_line(reader: &mut impl BufRead) -> Option<Option<(i32, i64, String)>> {
     )))
 }
 
-/// `getSampleNamesInOrder()`, which is sorted.
+/// `getSampleNamesInOrder()`, which is sorted. A tab at the end of the line names no sample.
 fn samples(text: &str) -> Vec<String> {
-    let mut names: Vec<String> = text
-        .lines()
+    let columns = (text.lines())
         .find(|line| line.starts_with("#CHROM"))
-        .map(|line| line.split('\t').skip(9).map(str::to_string).collect())
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .trim_end_matches('\t');
+    let mut names: Vec<String> = columns.split('\t').skip(9).map(str::to_string).collect();
     names.sort();
     names
 }

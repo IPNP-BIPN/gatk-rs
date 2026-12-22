@@ -19,20 +19,36 @@
 use super::*;
 use gatk_tools::{sv_breakpoints, sv_evidence};
 
-/// [`reference_dictionary`] for a Spark tool, whose `ReferenceFileSparkSource` refuses a missing
-/// FASTA by the path as given rather than by its `file://` URI.
+/// [`reference_dictionary`] for a Spark tool, whose `ReferenceFileSparkSource` names a FASTA by the
+/// path as given rather than by its `file://` URI, and never asks for its index.
 fn spark_reference_dictionary(parser: &Parser) -> Result<Option<SamHeader>, Thrown> {
-    if let Some(path) = argument(parser, "reference") {
-        if !std::path::Path::new(&path).exists() {
-            return Err(Thrown {
-                failure: Failure::User,
-                exception:
-                    "org.broadinstitute.hellbender.exceptions.UserException$MissingReference",
-                message: Some(format!("The specified fasta file ({path}) does not exist.")),
-            });
-        }
+    let Some(path) = argument(parser, "reference") else {
+        return Ok(None);
+    };
+    let refused = |exception, message| Thrown {
+        failure: Failure::User,
+        exception,
+        message: Some(message),
+    };
+    if !std::path::Path::new(&path).exists() {
+        return Err(refused(
+            "org.broadinstitute.hellbender.exceptions.UserException$MissingReference",
+            format!("The specified fasta file ({path}) does not exist."),
+        ));
     }
-    reference_dictionary(parser)
+    // `AbstractFastaSequenceFile.findSequenceDictionary`, which takes either name.
+    let beside = [dictionary_path(&path)?, format!("{path}.dict")];
+    let Some(dictionary) = (beside.iter()).find(|name| std::path::Path::new(name).exists()) else {
+        return Err(refused(
+            "org.broadinstitute.hellbender.exceptions.UserException$MissingReferenceDictFile",
+            format!(
+                "Fasta dict file for reference {path} does not exist. Please see \
+                 https://gatk.broadinstitute.org/hc/articles/360035531652-FASTA-Reference-genome-format \
+                 for help creating it."
+            ),
+        ));
+    };
+    dictionary_at(&path, dictionary).map(Some)
 }
 
 /// `LibraryIdGenerator.UNKNOWN_LIBRARY`.
@@ -2578,7 +2594,7 @@ pub fn pathseq_score_spark(parser: &Parser) -> Outcome {
     spark_context(parser)?;
     // `initializeToolInputs` runs before `runTool`: the reference, `--input` for its dictionary,
     // and the intervals against the best of the two, which none at all cannot resolve.
-    let reference = reference_dictionary(parser)?;
+    let reference = spark_reference_dictionary(parser)?;
     let reads = match arguments(parser, "input").first() {
         Some(input) => Some(spark_reads_header(parser, input)?.header().clone()),
         None => None,

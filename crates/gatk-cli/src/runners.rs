@@ -1042,10 +1042,14 @@ fn reference_dictionary(parser: &Parser) -> Result<Option<SamHeader>, Thrown> {
     if !path.ends_with(".2bit") {
         missing_companion_refusal(&path)?;
     }
-    let dictionary = dictionary_path(&path)?;
-    let text = std::fs::read_to_string(&dictionary)
-        .map_err(|_| Thrown::user(gatk_tools::read_walker_refusal::cannot_read(&path, false)))?;
-    Ok(Some(htsjdk_bam::reader::parse_header_text(&text)))
+    dictionary_at(&path, &dictionary_path(&path)?).map(Some)
+}
+
+/// What the `.dict` file `dictionary` of the reference `path` holds.
+fn dictionary_at(path: &str, dictionary: &str) -> Result<SamHeader, Thrown> {
+    let text = std::fs::read_to_string(dictionary)
+        .map_err(|_| Thrown::user(gatk_tools::read_walker_refusal::cannot_read(path, false)))?;
+    Ok(htsjdk_bam::reader::parse_header_text(&text))
 }
 
 /// `--sequence-dictionary`: the MASTER dictionary, read off a `.dict` file.
@@ -4852,27 +4856,20 @@ fn write_beside(
 /// replaced by `.dict`, and a name with no extension of that kind refused. A `.2bit` reference's
 /// dictionary sits beside it the same way (`X.20.21.2bit`, `X.20.21.dict`).
 fn dictionary_path(output: &str) -> Result<String, Thrown> {
-    [
-        ".fasta",
-        ".fa",
-        ".fna",
-        ".fasta.gz",
-        ".fa.gz",
-        ".fna.gz",
-        ".2bit",
-    ]
-    .iter()
-    .find_map(|extension| output.strip_suffix(extension))
-    .map(|stem| format!("{stem}.dict"))
-    .ok_or_else(|| {
-        Thrown::non_user(
-            "java.lang.IllegalArgumentException",
-            format!(
-                "File is not a supported reference file type: {}",
-                java_absolute_path(output)
-            ),
-        )
-    })
+    let plain = output.strip_suffix(".gz").unwrap_or(output);
+    ([".fasta", ".fas", ".fa", ".fna", ".txt"].iter())
+        .find_map(|extension| plain.strip_suffix(extension))
+        .or_else(|| output.strip_suffix(".2bit"))
+        .map(|stem| format!("{stem}.dict"))
+        .ok_or_else(|| {
+            Thrown::non_user(
+                "java.lang.IllegalArgumentException",
+                format!(
+                    "File is not a supported reference file type: {}",
+                    java_absolute_path(output)
+                ),
+            )
+        })
 }
 
 pub(crate) fn write_file(path: &str, bytes: &[u8]) -> Result<(), Thrown> {
@@ -19465,9 +19462,8 @@ fn variants_to_table_run(parser: &Parser, stream: bool) -> Outcome {
         if genotype_fields.is_empty() && allele_specific_genotype_fields.is_empty() {
             Vec::new()
         } else {
-            let mut names = samples_in_file_order(&text);
+            let mut names = file.header.samples.clone();
             names.sort();
-            names.dedup();
             names
         };
     if samples.is_empty()
@@ -19661,19 +19657,6 @@ fn vcf_declarations(text: &str) -> VcfDeclarations {
         ids.push(id);
     }
     declared
-}
-
-/// The sample names, in the order the `#CHROM` line writes them.
-fn samples_in_file_order(text: &str) -> Vec<String> {
-    text.lines()
-        .find(|line| line.starts_with("#CHROM"))
-        .map(|line| {
-            line.split('\t')
-                .skip(9)
-                .map(|name| name.to_string())
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 /// `CompareBaseQualities`, which is no GATK tool at all.

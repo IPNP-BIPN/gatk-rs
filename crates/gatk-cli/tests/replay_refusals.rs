@@ -74,6 +74,15 @@ fn the_reference_refuses_these_inputs() {
                 at("bare.dict")
             ),
         ),
+        // `ReferenceFileSparkSource` looks for a dictionary only, and asks no index.
+        (
+            vec!["CountReadsSpark", "-I", &bam, "-R", &bare],
+            format!(
+                "Fasta dict file for reference {bare} does not exist. Please see \
+                 https://gatk.broadinstitute.org/hc/articles/360035531652-FASTA-Reference-genome-format \
+                 for help creating it."
+            ),
+        ),
         // Several inputs, which the port does not merge here: the reference is asked for first.
         (
             vec!["PrintReads", "-I", &bam, "-I", "x.cram", "-O", &out],
@@ -132,6 +141,36 @@ fn the_reference_refuses_these_inputs() {
         assert_eq!(refusal(&arguments), (2, message), "{tool}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What GATK takes: a Spark tool's FASTA with a dictionary and no index, and a column line that ends
+/// with a tab, which names no sample.
+#[test]
+fn the_reference_takes_these_inputs() {
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/calibrate_dragstr_parallel");
+    let dir = std::env::temp_dir().join(format!("replay-taken-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = |name: &str| dir.join(name).display().to_string();
+    let (bam, fasta) = (data.join("reads.bam"), at("bare.fasta"));
+    for name in ["fasta", "dict"] {
+        std::fs::copy(
+            data.join(format!("reference.{name}")),
+            at(&format!("bare.{name}")),
+        )
+        .unwrap();
+    }
+    std::fs::write(at("in.vcf"), VCF.replace("\ts1\n", "\ts1\t\n")).unwrap();
+    let (vcf, table) = (at("in.vcf"), at("table"));
+    let bam = bam.display().to_string();
+    for arguments in [
+        vec!["CountReadsSpark", "-I", &bam, "-R", &fasta],
+        vec!["VariantsToTable", "-V", &vcf, "-GF", "RD", "-O", &table],
+    ] {
+        assert_eq!(refusal(&arguments), (0, String::new()), "{}", arguments[0]);
+    }
+    let table = std::fs::read_to_string(table).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(table, "s1.RD\ts2.RD\nNA\t2\n");
 }
 
 /// `MendelianViolation.isViolation` asks a called child for its second allele, so a haploid one
