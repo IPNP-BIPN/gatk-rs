@@ -90,6 +90,11 @@ pub struct RecalibrationArguments {
     pub low_qual_tail: u8,
     /// `--binary-tag-name`, which no covariate reads: only the argument table carries it.
     pub binary_tag_name: Option<String>,
+    /// `--mismatches-default-quality`, `--deletions-default-quality` and
+    /// `--insertions-default-quality`, bytes which no covariate reads either.
+    pub mismatches_default_quality: i8,
+    pub deletions_default_quality: i8,
+    pub insertions_default_quality: i8,
 }
 
 impl Default for RecalibrationArguments {
@@ -100,6 +105,9 @@ impl Default for RecalibrationArguments {
             maximum_cycle_value: 500,
             low_qual_tail: 2,
             binary_tag_name: None,
+            mismatches_default_quality: -1,
+            deletions_default_quality: 45,
+            insertions_default_quality: 45,
         }
     }
 }

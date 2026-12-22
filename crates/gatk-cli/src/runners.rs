@@ -16957,6 +16957,9 @@ pub(crate) fn recalibration_table(
             // The bits of a Java byte: below zero, no tail is low.
             low_qual_tail: number_or(parser, "low-quality-tail", 2) as u8,
             binary_tag_name: argument(parser, "binary-tag-name"),
+            mismatches_default_quality: number_or(parser, "mismatches-default-quality", -1) as i8,
+            deletions_default_quality: number_or(parser, "deletions-default-quality", 45) as i8,
+            insertions_default_quality: number_or(parser, "insertions-default-quality", 45) as i8,
         },
         enable_baq: flag(parser, "enable-baq"),
         compute_indel_bqsr_tables: flag(parser, "compute-indel-bqsr-tables"),

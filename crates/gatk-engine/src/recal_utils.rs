@@ -80,9 +80,18 @@ pub fn generate_argument_table(
         "indels_context_size",
         Value::Int(arguments.indels_context_size as i64),
     );
-    row("mismatches_default_quality", Value::Int(-1));
-    row("deletions_default_quality", Value::Int(45));
-    row("insertions_default_quality", Value::Int(45));
+    row(
+        "mismatches_default_quality",
+        Value::Int(arguments.mismatches_default_quality.into()),
+    );
+    row(
+        "deletions_default_quality",
+        Value::Int(arguments.deletions_default_quality.into()),
+    );
+    row(
+        "insertions_default_quality",
+        Value::Int(arguments.insertions_default_quality.into()),
+    );
     row(
         "maximum_cycle_value",
         Value::Int(arguments.maximum_cycle_value as i64),

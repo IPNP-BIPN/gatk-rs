@@ -517,6 +517,15 @@ fn parse_arguments(
             ("binary_tag_name", value) => {
                 arguments.binary_tag_name = value.map(str::to_string);
             }
+            ("mismatches_default_quality", Some(value)) => {
+                arguments.mismatches_default_quality = value.parse().unwrap_or(-1);
+            }
+            ("deletions_default_quality", Some(value)) => {
+                arguments.deletions_default_quality = value.parse().unwrap_or(45);
+            }
+            ("insertions_default_quality", Some(value)) => {
+                arguments.insertions_default_quality = value.parse().unwrap_or(45);
+            }
             ("quantizing_levels", Some(value)) => {
                 quantizing_levels = value.parse().unwrap_or(16);
             }

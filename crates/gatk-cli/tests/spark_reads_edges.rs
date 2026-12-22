@@ -358,7 +358,7 @@ fn a_value_no_task_looks_at_is_refused_on_the_command_line() {
     }
 }
 
-/// What GATK throws after the last read, on the driver, and the byte its table spells.
+/// What GATK throws after the last read, on the driver, and the bytes its table spells.
 #[test]
 fn the_table_is_made_of_the_arguments_as_given() {
     let sam = matching(9, "10M", 10, "RG:Z:g1");
@@ -374,14 +374,21 @@ fn the_table_is_made_of_the_arguments_as_given() {
         assert_eq!((status, table.as_str()), (3, ""), "{levels}: {stderr}");
         assert!(stderr.contains(refusal), "{levels}: {stderr}");
     }
-    let args = [&RECALIBRATE[..], &["--low-quality-tail", "-1"]].concat();
-    let (status, stderr, table) = run("tail", &sam, &args);
-    assert_eq!(status, 0, "{stderr}");
-    let tail = table
-        .lines()
-        .find(|line| line.starts_with("low_quality_tail"));
-    let tail = tail.and_then(|line| line.split_whitespace().nth(1));
-    assert_eq!(tail, Some("-1"));
+    for (name, value) in [
+        ("low-quality-tail", "-1"),
+        ("mismatches-default-quality", "10"),
+        ("deletions-default-quality", "-5"),
+        ("insertions-default-quality", "30"),
+    ] {
+        let option = format!("--{name}");
+        let args = [&RECALIBRATE[..], &[&option[..], value]].concat();
+        let (status, stderr, table) = run("byte", &sam, &args);
+        assert_eq!(status, 0, "{stderr}");
+        let name = name.replace('-', "_");
+        let row = table.lines().find(|line| line.starts_with(&name));
+        let spelled = row.and_then(|line| line.split_whitespace().nth(1));
+        assert_eq!(spelled, Some(value), "{name}");
+    }
 }
 
 /// `-L unmapped` alone leaves no shard for a read to be missing from.
