@@ -211,3 +211,21 @@ cram-flipped|PrintReads -I inputs/ten_flipped.cram -R inputs/r.fasta -O {out}/o.
 cram-flipped-count|CountReads -I inputs/ten_flipped.cram -R inputs/r.fasta
 cram-flipped-query|PrintReads -I inputs/ten_flipped.cram -R inputs/r.fasta -L chr1:3000-3100 -O {out}/o.sam
 cram-cut|PrintReads -I inputs/ten_cut.cram -R inputs/r.fasta -O {out}/o.sam
+text-valid|PrintReads -I inputs/text_valid.sam --disable-read-filter WellformedReadFilter -O {out}/o.sam
+text-valid-bam|PrintReads -I inputs/text_valid.sam --disable-read-filter WellformedReadFilter -O {out}/o.bam
+text-valid-lenient|PrintReads -I inputs/text_valid.sam --disable-read-filter WellformedReadFilter -VS LENIENT -O {out}/o.sam
+text-valid-strict|PrintReads -I inputs/text_valid.sam --disable-read-filter WellformedReadFilter -VS STRICT -O {out}/o.sam
+text-tags|PrintReads -I inputs/text_tags.sam --disable-read-filter WellformedReadFilter -O {out}/o.sam
+text-tags-bam|PrintReads -I inputs/text_tags.sam --disable-read-filter WellformedReadFilter -O {out}/o.bam
+text-tags-strict|PrintReads -I inputs/text_tags.sam --disable-read-filter WellformedReadFilter -VS STRICT -O {out}/o.sam
+text-names|PrintReads -I inputs/text_names.sam -O {out}/o.sam
+text-names-strict|CountReads -I inputs/text_names.sam -VS STRICT
+text-blank|PrintReads -I inputs/text_blank.sam -O {out}/o.sam
+text-position|PrintReads -I inputs/text_position.sam -O {out}/o.sam
+text-position-bqsr|BaseRecalibrator -I inputs/text_position.sam -R inputs/r.fasta --known-sites inputs/known.vcf -O {out}/o.table
+text-quality|PrintReads -I inputs/text_quality.sam -O {out}/o.sam
+text-tag-name|PrintReads -I inputs/text_tag_name.sam -O {out}/o.sam
+text-cigar|PrintReads -I inputs/text_cigar.sam -O {out}/o.sam
+text-unplaced|PrintReads -I inputs/text_unplaced.sam -O {out}/o.sam
+text-unplaced-bam|PrintReads -I inputs/text_unplaced.sam -O {out}/o.bam
+text-empty-name|PrintReads -I inputs/text_empty_name.sam -O {out}/o.sam

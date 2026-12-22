@@ -5,8 +5,25 @@
 
 use super::*;
 use gatk_engine::reads::QueryInterval;
+use gatk_tools::read_walker_refusal::{ILLEGAL_ARGUMENT, SAM_FORMAT};
+use htsjdk_bam::tag::{Tag, TagValue};
+use htsjdk_bam::text_parse::{self, ParseError, ValidationStringency};
 use std::io::{BufRead, Read};
 use std::path::Path;
+
+/// `--read-validation-stringency`, or a Picard-style tool's own argument, which defaults to STRICT
+/// where the engine's defaults to SILENT.
+pub(crate) fn stringency(parser: &Parser) -> ValidationStringency {
+    let given = |name| argument(parser, name);
+    match given("read-validation-stringency")
+        .or_else(|| given("VALIDATION_STRINGENCY"))
+        .as_deref()
+    {
+        Some("STRICT") => ValidationStringency::Strict,
+        Some("LENIENT") => ValidationStringency::Lenient,
+        _ => ValidationStringency::Silent,
+    }
+}
 
 /// The reads at `path` as a [`ReadsDataSource`], `index` being what the caller found beside them.
 ///
@@ -20,7 +37,7 @@ pub(crate) fn open_reads(
     path: &Path,
     index: Option<&Path>,
 ) -> Result<ReadsDataSource, Thrown> {
-    open(path, index, || {
+    open(path, index, stringency(parser), || {
         argument(parser, "reference").map(Some).ok_or_else(|| {
             Thrown::user(
                 "A reference file is required when using CRAM files.  A reference is specified \
@@ -32,13 +49,17 @@ pub(crate) fn open_reads(
 
 /// [`open_reads`] for a tool that opens its reads with a bare `new ReadsPathDataSource(path)`,
 /// which is given no reference: a CRAM decodes until a slice needs one, and is refused there.
-pub(crate) fn open_reads_without_reference(path: &Path) -> Result<ReadsDataSource, Thrown> {
-    open(path, None, || Ok(None))
+pub(crate) fn open_reads_without_reference(
+    path: &Path,
+    stringency: ValidationStringency,
+) -> Result<ReadsDataSource, Thrown> {
+    open(path, None, stringency, || Ok(None))
 }
 
 fn open(
     path: &Path,
     index: Option<&Path>,
+    stringency: ValidationStringency,
     cram_reference: impl FnOnce() -> Result<Option<String>, Thrown>,
 ) -> Result<ReadsDataSource, Thrown> {
     let as_bam = || {
@@ -62,7 +83,7 @@ fn open(
     if magic == b"CRAM" {
         return cram_source(path, cram_reference()?, index, false);
     }
-    sam_source(path)?.map_or_else(as_bam, Ok)
+    sam_source(path, stringency)?.map_or_else(as_bam, Ok)
 }
 
 thread_local! {
@@ -109,13 +130,16 @@ pub(crate) fn cram_source(
     ))
 }
 
-/// The SAM text at `path` as a source, `None` when it has no header that parses or its first record
-/// does not. Only those are read here.
-pub(crate) fn sam_source(path: &Path) -> Result<Option<ReadsDataSource>, Thrown> {
-    let Some(mut text) = SamText::open(path)? else {
+/// The SAM text at `path` as a source, `None` when its header is not text or its first line is
+/// neither one of a header nor a record. Only those are read here.
+pub(crate) fn sam_source(
+    path: &Path,
+    stringency: ValidationStringency,
+) -> Result<Option<ReadsDataSource>, Thrown> {
+    let Some(mut text) = SamText::open(path, stringency)? else {
         return Ok(None);
     };
-    if matches!(text.next(), Some(Err(_))) {
+    if text.number == 1 && matches!(text.next(), Some(Err(_))) {
         return Ok(None);
     }
     let at = path.to_path_buf();
@@ -124,7 +148,7 @@ pub(crate) fn sam_source(path: &Path) -> Result<Option<ReadsDataSource>, Thrown>
         text.header,
         false,
         move |_, _| {
-            SamText::open(&at)?
+            SamText::open(&at, stringency)?
                 .ok_or_else(|| Thrown::non_user(PORT_FAILURE, "the SAM text changed"))
         },
     )))
@@ -765,13 +789,14 @@ impl Read for Containers {
     }
 }
 
-/// The records of SAM text read a line at a time, as `read_sam` reads it whole: the header is the
-/// leading `@` lines and blank lines are skipped. A line that does not parse ends them.
+/// The records of SAM text read a line at a time: the header is the leading `@` lines. A line that
+/// does not parse ends them.
 struct SamText {
     reader: std::io::BufReader<htsjdk_nio::Input>,
     path: std::path::PathBuf,
     header: SamHeader,
     contigs: std::collections::HashMap<String, i32>,
+    stringency: ValidationStringency,
     /// The next line, empty at the end, and its number from one.
     line: Vec<u8>,
     number: usize,
@@ -779,7 +804,7 @@ struct SamText {
 
 impl SamText {
     /// `None` for a file whose header is not text.
-    fn open(path: &Path) -> Result<Option<SamText>, Thrown> {
+    fn open(path: &Path, stringency: ValidationStringency) -> Result<Option<SamText>, Thrown> {
         let file =
             gatk_engine::reads::open_path(path).map_err(|error| Thrown::user(error.to_string()))?;
         let mut reader = std::io::BufReader::with_capacity(1 << 20, file);
@@ -798,15 +823,20 @@ impl SamText {
             path: path.to_path_buf(),
             header,
             contigs,
+            stringency,
             line,
             number: text.lines().count() + 1,
         }))
     }
 
-    /// The record of the line, `None` for a blank one.
-    fn parsed(&self) -> Result<Option<htsjdk_bam::record::BamRecord>, Thrown> {
-        use htsjdk_bam::text_parse::ParseError;
-        let refused = |reason: String| {
+    /// The record of the line. At a stringency other than STRICT `SAMLineParser` reads on from most
+    /// of what it finds wrong. `parse_line_with` does so for the first columns alone, so the bases,
+    /// the qualities and the tags are read here.
+    fn parsed(&self) -> Result<htsjdk_bam::record::BamRecord, Thrown> {
+        let refused = |(class, reason): (&'static str, String)| {
+            if class != SAM_FORMAT {
+                return Thrown::non_user(class, reason);
+            }
             let refusal = gatk_tools::read_walker_refusal::Refusal::NotSamText {
                 reason,
                 file: Some(self.path.display().to_string()),
@@ -817,42 +847,173 @@ impl SamText {
             };
             Thrown::non_user(refusal.exception(), refusal.message())
         };
-        let line = std::str::from_utf8(&self.line).map_err(|error| refused(error.to_string()))?;
-        // `str::lines`, which `read_sam` splits by, drops a trailing `\r`.
-        let line = line.trim_end_matches('\n').trim_end_matches('\r');
-        if line.is_empty() {
-            return Ok(None);
+        let format = |reason: &str| Err(refused((SAM_FORMAT, reason.to_string())));
+        let strict = self.stringency == ValidationStringency::Strict;
+        let line = match std::str::from_utf8(&self.line) {
+            Ok(line) => line.trim_end_matches('\n').trim_end_matches('\r'),
+            Err(error) => return format(&error.to_string()),
+        };
+        // `StringUtil.split` drops one empty field from the end.
+        let line = line.strip_suffix('\t').unwrap_or(line);
+        let mut tabs = line.match_indices('\t').map(|(at, _)| at);
+        let (Some(bases), Some(qualities)) = (tabs.nth(8), tabs.next()) else {
+            return format("Not enough fields");
+        };
+        let tags = tabs.next();
+        let first = &line[..bases];
+        let bases = &line[bases + 1..qualities];
+        let qualities = &line[qualities + 1..tags.unwrap_or(line.len())];
+
+        let contig = |name: &str| self.contigs.get(name).copied();
+        let unread = if bases.is_empty() { "" } else { "*" };
+        let mandatory = format!("{first}\t{unread}\t{qualities}\t");
+        let mut record = text_parse::parse_line_with(&mandatory, contig, self.stringency)
+            .map_err(|error| refused(line_refusal(error)))?;
+        let column = |at| first.split('\t').nth(at).unwrap_or_default();
+        for (at, title, index) in [
+            (2, "RNAME", record.reference_index),
+            (6, "MRNM", record.mate_reference_index),
+        ] {
+            let name = column(at);
+            if index >= 0 || matches!(name, "*" | "=") {
+                continue;
+            }
+            if strict && !self.contigs.is_empty() {
+                return format(&format!("{title} '{name}' not found in any SQ record"));
+            }
+            // On no contig the header has, a mapped read is one the default filters drop.
+            if at == 2 && !record.read_unmapped() {
+                break;
+            }
+            // shortcut: refused as it is read, where GATK counts it and refuses to write it.
+            return Err(refused((
+                ILLEGAL_ARGUMENT,
+                format!("Reference index for '{name}' not found in sequence dictionary."),
+            )));
         }
-        htsjdk_bam::text_parse::parse_line(line, |name| self.contigs.get(name).copied())
-            .map(Some)
-            .map_err(|error| {
-                refused(match error {
-                    ParseError::NotEnoughFields(_) => "Not enough fields".to_string(),
-                    // shortcut: the port's own words for the other reasons, until one is pinned.
-                    error => format!("{error:?}"),
-                })
-            })
+        // shortcut: GATK keeps any number until the read is written to a BAM.
+        if column(4).parse::<u8>().is_err() {
+            return format("MAPQ should be < 256.");
+        }
+        if bases != "*" {
+            if strict && !bases.bytes().all(text_parse::is_valid_read_base) {
+                return format("Invalid character in read bases");
+            }
+            // `SAMUtils.normalizeBases`.
+            let normal = bases.bytes().map(|base| match base.to_ascii_uppercase() {
+                b'.' => b'N',
+                base => base,
+            });
+            record.read_bases.extend(normal);
+        }
+        if qualities != "*" {
+            if let Some(bad) = qualities.chars().find(|bad| !('!'..='~').contains(bad)) {
+                let reason = format!("Invalid fastq character: {bad}");
+                return Err(refused((ILLEGAL_ARGUMENT, reason)));
+            }
+        }
+        let tags = tags.map(|at| line[at + 1..].split('\t'));
+        for (at, field) in tags.into_iter().flatten().enumerate() {
+            let read = match field {
+                "" => Err(line_refusal(ParseError::EmptyField(11 + at))),
+                field => tag(field),
+            };
+            match read {
+                Ok((name, value)) => record.tags.insert(name, value),
+                Err(refusal) if strict || refusal.0 != SAM_FORMAT => return Err(refused(refusal)),
+                // `reportErrorParsingLine`, and the tag is left out.
+                Err(_) => {}
+            }
+        }
+        Ok(record)
     }
+}
+
+/// `TextTagCodec.decode`: the parser's, which has no words for a tag without a type or a name of two
+/// letters, and wraps a value around where the array it is in has no place for it.
+fn tag(field: &str) -> Result<(Tag, TagValue), (&'static str, String)> {
+    let format = |reason: String| Err((SAM_FORMAT, reason));
+    let Some((name, typed)) = field.split_once(':') else {
+        return format(format!("Not enough fields in tag '{field}'"));
+    };
+    if name.len() != 2 {
+        // `SAMTag.makeBinaryTag`, which is asked once the value is read.
+        tag(&format!("XX:{typed}"))?;
+        let reason = format!("String tag does not have length() == 2: {name}");
+        return Err((ILLEGAL_ARGUMENT, reason));
+    }
+    let tag = text_parse::parse_tag(field).map_err(line_refusal)?;
+    let range = match field.get(2..7) {
+        Some(":B:c,") => -128..=127,
+        Some(":B:C,") => 0..=255,
+        Some(":B:s,") => -32_768..=32_767,
+        Some(":B:S,") => 0..=65_535,
+        Some(":B:i,") => i64::from(i32::MIN)..=i64::from(i32::MAX),
+        Some(":B:I,") => 0..=i64::from(u32::MAX),
+        _ => return Ok(tag),
+    };
+    let fits = |value: &&str| {
+        value
+            .parse::<i64>()
+            .is_ok_and(|value| range.contains(&value))
+    };
+    match field[7..].split(',').find(|value| !fits(value)) {
+        Some(value) => format(format!(
+            "Value for element of array tag of type {} is out of allowed range: {value}",
+            &field[5..6]
+        )),
+        None => Ok(tag),
+    }
+}
+
+/// What `SAMLineParser` throws for a line the parser refuses: the class and, where that is its own,
+/// the reason its message gives.
+fn line_refusal(error: ParseError) -> (&'static str, String) {
+    let reason = match error {
+        ParseError::NotEnoughFields(_) => "Not enough fields".to_string(),
+        ParseError::EmptyField(at) => format!("Empty field at position {at} (zero-based)"),
+        // shortcut: `SamFlagField` has words of its own for a flag of no notation it knows.
+        ParseError::BadInteger { field, .. } => format!("Non-numeric value in {field} column"),
+        ParseError::InvalidReadBase(_) => "Invalid character in read bases".to_string(),
+        ParseError::Inconsistent(reason) | ParseError::BadTag(reason) => reason,
+        ParseError::BadCigar(cigar) => return (ILLEGAL_ARGUMENT, cigar_refusal(&cigar)),
+    };
+    (SAM_FORMAT, reason)
+}
+
+/// Why `TextCigarCodec.decode` refuses `cigar`: its first element without a length, or without an
+/// operator there is.
+fn cigar_refusal(cigar: &str) -> String {
+    let mut rest = cigar;
+    while let Some(at) = rest.find(|byte: char| !byte.is_ascii_digit()) {
+        let operator = rest[at..].chars().next().expect("what was found");
+        if at == 0 {
+            break;
+        }
+        if !"MIDNSHP=X".contains(operator) {
+            return format!("Unrecognized CigarOperator: {}", u32::from(operator));
+        }
+        rest = &rest[at + 1..];
+    }
+    format!("Malformed CIGAR string: {cigar}")
 }
 
 impl Iterator for SamText {
     type Item = Result<htsjdk_bam::record::BamRecord, Thrown>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        while !self.line.is_empty() {
-            let parsed = self.parsed();
-            self.line.clear();
-            self.number += 1;
-            if parsed.is_ok() {
-                if let Err(error) = self.reader.read_until(b'\n', &mut self.line) {
-                    return Some(Err(Thrown::user(error.to_string())));
-                }
-            }
-            if let Some(record) = parsed.transpose() {
-                return Some(record);
+        if self.line.is_empty() {
+            return None;
+        }
+        let parsed = self.parsed();
+        self.line.clear();
+        self.number += 1;
+        if parsed.is_ok() {
+            if let Err(error) = self.reader.read_until(b'\n', &mut self.line) {
+                return Some(Err(Thrown::user(error.to_string())));
             }
         }
-        None
+        Some(parsed)
     }
 }
 
@@ -904,17 +1065,19 @@ mod tests {
     use super::*;
 
     /// SAM text read a line at a time, decoded or transcoded, is the records and the header
-    /// `read_sam` reads whole, blank lines and `\r\n` included, up to a line that is not SAM.
+    /// `read_sam` reads whole, `\r\n` included, up to a line that is not SAM.
     #[test]
     fn sam_text_is_the_records_read_sam_reads() {
         let text = "@HD\tVN:1.6\tSO:coordinate\r\n@SQ\tSN:chr1\tLN:100000\n@RG\tID:0\tSM:s\n\
-                    a\t0\tchr1\t10\t60\t4M\t*\t0\t0\tACGT\tIIII\tRG:Z:0\r\n\n\
+                    a\t0\tchr1\t10\t60\t4M\t*\t0\t0\tACGT\tIIII\tRG:Z:0\r\n\
                     b\t16\tchr1\t20\t60\t4M\t*\t0\t0\tACGT\tIIII\tRG:Z:0\n\
                     c\t4\t*\t0\t0\t*\t*\t0\t0\tACGT\tIIII";
         let path =
             std::env::temp_dir().join(format!("gatk-rs-reads-input-{}.sam", std::process::id()));
         std::fs::write(&path, text).unwrap();
-        let source = sam_source(&path).unwrap().expect("SAM text");
+        let source = sam_source(&path, ValidationStringency::Silent)
+            .unwrap()
+            .expect("SAM text");
         let (expected_header, expected) =
             htsjdk_bam::sam_file::read_sam(&text.replace('\r', "")).unwrap();
         assert_eq!(source.header(), &expected_header);
@@ -923,7 +1086,9 @@ mod tests {
         assert_eq!(take_decode_refusal(), None);
 
         std::fs::write(&path, format!("{text}\nd\t4\n")).unwrap();
-        let source = sam_source(&path).unwrap().expect("SAM text");
+        let source = sam_source(&path, ValidationStringency::Silent)
+            .unwrap()
+            .expect("SAM text");
         assert!(source.iter_all().is_err());
         let _ = std::fs::remove_file(&path);
         let refusal = take_decode_refusal().unwrap();
@@ -931,7 +1096,7 @@ mod tests {
         assert_eq!(
             refusal.message.unwrap(),
             format!(
-                "Error parsing text SAM file. Not enough fields; File {}; Line 8\nLine: d\t4",
+                "Error parsing text SAM file. Not enough fields; File {}; Line 7\nLine: d\t4",
                 path.display()
             )
         );
@@ -1078,7 +1243,7 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("gatk-rs-reads-input-{}.vcf", std::process::id()));
         std::fs::write(&path, "##fileformat=VCFv4.2\n#CHROM\tPOS\n").unwrap();
-        let source = sam_source(&path).unwrap();
+        let source = sam_source(&path, ValidationStringency::Silent).unwrap();
         let _ = std::fs::remove_file(&path);
         assert!(source.is_none());
     }

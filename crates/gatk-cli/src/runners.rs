@@ -1260,7 +1260,9 @@ fn transcode_reads(
     {
         return Ok(None);
     }
-    reads_input::sam_source(path)?.map(transcoded).transpose()
+    reads_input::sam_source(path, reads_input::stringency(parser))?
+        .map(transcoded)
+        .transpose()
 }
 
 fn read_walker_startup(parser: &Parser, tool: &str) -> Result<ReadWalkerStart, Thrown> {
@@ -17746,7 +17748,10 @@ pub fn transfer_read_tags(parser: &Parser) -> Outcome {
     })?;
     let read_tags = arguments(parser, "read-tags");
     // `new ReadsPathDataSource(unmappedSamFile.toPath())`: no reference reaches it.
-    let unmapped = reads_input::open_reads_without_reference(std::path::Path::new(&unmapped_path))?;
+    let unmapped = reads_input::open_reads_without_reference(
+        std::path::Path::new(&unmapped_path),
+        htsjdk_bam::text_parse::ValidationStringency::Silent,
+    )?;
 
     let command_line = crate::command_line::expanded("TransferReadTags", parser);
     let options = gatk_tools::sam_output::Options {
@@ -18307,7 +18312,7 @@ pub fn compare_base_qualities(parser: &Parser) -> Outcome {
         if argument(parser, "reference").is_some() {
             reads_input::open_reads(parser, path, None)
         } else {
-            reads_input::open_reads_without_reference(path)
+            reads_input::open_reads_without_reference(path, reads_input::stringency(parser))
         }
     };
     let (left, right) = (open(&first)?, open(&second)?);
