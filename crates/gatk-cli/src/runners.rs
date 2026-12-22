@@ -16745,7 +16745,7 @@ fn ground_truth_scorer_traverse(
         rows.extend_from_slice(rq.as_bytes());
         quoted_integers(rows, &haplotype.key);
         rows.push(b',');
-        rows.extend_from_slice(String::from_utf8_lossy(&clipped.read_bases).as_bytes());
+        rows.extend_from_slice(base_text(&clipped.read_bases).as_bytes());
         for score in [score, normalized] {
             rows.push(b',');
             rows.extend_from_slice(gatk_engine::tsv_table::java_double_to_string(score).as_bytes());
@@ -16812,14 +16812,42 @@ fn quoted_column(row: &mut Vec<u8>, write: impl FnOnce(&mut Vec<u8>)) {
     row.push(b'"');
 }
 
+/// `String::from_utf8_lossy` of bases, which are ASCII but in a broken file: the check for that
+/// goes through them several at a time.
+fn base_text(bases: &[u8]) -> std::borrow::Cow<'_, str> {
+    match std::str::from_utf8(bases) {
+        Ok(text) => text.into(),
+        Err(_) => String::from_utf8_lossy(bases),
+    }
+}
+
+/// `write!` into memory, which takes everything.
+fn print_to(row: &mut Vec<u8>, text: std::fmt::Arguments) {
+    std::io::Write::write_fmt(row, text).expect("memory takes everything");
+}
+
 /// [`quoted_column`] of integers, most of them a single digit.
 fn quoted_integers<T: Copy + Into<i32>>(row: &mut Vec<u8>, values: &[T]) {
     quoted_column(row, |row| {
+        // As digits first, which the compiler writes many at once, and one by one where a value
+        // is not one.
+        let start = row.len();
+        row.resize(start + 2 * values.len(), b',');
+        let mut digits = true;
+        for ([digit, _], value) in row[start..].as_chunks_mut().0.iter_mut().zip(values) {
+            let value: i32 = (*value).into();
+            digits &= (0..=9).contains(&value);
+            *digit = b'0'.wrapping_add(value as u8);
+        }
+        if digits {
+            return;
+        }
+        row.truncate(start);
         for value in values {
             match (*value).into() {
                 digit @ 0..=9 => row.extend_from_slice(&[b'0' + digit as u8, b',']),
                 digit @ -9..=-1 => row.extend_from_slice(&[b'-', b'0' - digit as u8, b',']),
-                other => row.extend_from_slice(format!("{other},").as_bytes()),
+                other => print_to(row, format_args!("{other},")),
             }
         }
     });

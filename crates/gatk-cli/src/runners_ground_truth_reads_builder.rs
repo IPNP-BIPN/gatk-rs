@@ -129,9 +129,9 @@ fn reference_haplotype(
     false_snp_compensation: bool,
 ) -> Result<(Vec<u8>, i32), Thrown> {
     let mut bases = gtrb::oriented(reference, reverse(read));
-    let read_bases = gtrb::oriented(&softclipped_bases(read), reverse(read));
     let mut length = length;
     if false_snp_compensation {
+        let read_bases = gtrb::oriented(&softclipped_bases(read), reverse(read));
         let first_h = *bases.first().ok_or_else(|| {
             Thrown::non_user(
                 "java.lang.ArrayIndexOutOfBoundsException",
@@ -195,7 +195,8 @@ type Span = (String, i32, i32);
 /// The translation tables, read the first time an ancestor and a contig need one.
 struct Translators {
     base: String,
-    tables: Vec<(String, gtrb::Translator)>,
+    /// By ancestor and contig.
+    tables: Vec<(&'static str, String, gtrb::Translator)>,
 }
 
 /// The files a read is looked up in: every thread has its own handles.
@@ -251,25 +252,21 @@ fn query(
 }
 
 impl Translators {
-    fn position(&mut self, ancestor: &str, contig: &str, from: i32) -> Result<i32, Thrown> {
-        let key = format!("{ancestor}.{contig}.csv");
-        if !self.tables.iter().any(|(k, _)| *k == key) {
-            let path = format!("{}{key}", self.base);
+    fn position(&mut self, ancestor: &'static str, contig: &str, from: i32) -> Result<i32, Thrown> {
+        let mut tables = self.tables.iter();
+        let known = tables.position(|(a, c, _)| *a == ancestor && c == contig);
+        if known.is_none() {
+            let path = format!("{}{ancestor}.{contig}.csv", self.base);
             let text = std::fs::read_to_string(&path).map_err(|_| {
                 Thrown::non_user(
                     PORT_LIMITATION,
                     format!("{path}: an unreadable translation table is not ported. This message is the port's own and not GATK's."),
                 )
             })?;
-            self.tables
-                .push((key.clone(), gtrb::Translator::parse(&text)));
+            let table = gtrb::Translator::parse(&text);
+            self.tables.push((ancestor, contig.to_string(), table));
         }
-        let table = &self
-            .tables
-            .iter()
-            .find(|(k, _)| *k == key)
-            .expect("a table")
-            .1;
+        let (_, _, table) = &self.tables[known.unwrap_or(self.tables.len() - 1)];
         table.translate(from).ok_or_else(|| {
             Thrown::non_user(
                 "java.lang.ArrayIndexOutOfBoundsException",
@@ -386,20 +383,24 @@ fn ground_truth_reads_builder_traverse(
     let sources = paths.open()?;
     let reads = gatk_tools::read_walker::traverse_iter(source, intervals, false, filter)
         .map_err(reads_traversal_error)?;
-    let row = |read: &BamRecord, sources: &mut Sources| -> Result<Option<String>, Thrown> {
+    // `apply` on one read: whether it counts, and if it does its row after those in `rows`.
+    let row = |read: &BamRecord,
+               sources: &mut Sources,
+               rows: &mut Vec<u8>|
+     -> Result<bool, Thrown> {
         if min_mq != 0.0 && f64::from(read.mapping_quality) < min_mq {
-            return Ok(None);
+            return Ok(false);
         }
         if read.flags & 0x800 != 0 && !include_supp {
-            return Ok(None);
+            return Ok(false);
         }
         if discard_softclipped && end_softclipped(read) && !end_polyt_softclipped(read) {
-            return Ok(None);
+            return Ok(false);
         }
         // `random.nextDouble() > subsamplingRatio`, which a ratio of one never passes and a
         // negative one always does.
         if ratio < 0.0 {
-            return Ok(None);
+            return Ok(false);
         }
         let info =
             gatk_tools::flow_based_read::read_group_info(read, header).map_err(flow_refusal)?;
@@ -410,7 +411,7 @@ fn ground_truth_reads_builder_traverse(
                 .map(|n| flow_read.prob(n, flow_read.max_hmer))
                 .sum();
             if quality > max_rq {
-                return Ok(None);
+                return Ok(false);
             }
         }
         let mut read_key = flow_read.key.clone();
@@ -418,26 +419,25 @@ fn ground_truth_reads_builder_traverse(
         let contig = usize::try_from(read.reference_index)
             .ok()
             .and_then(|at| header.sequences.get(at))
-            .map(|sequence| sequence.name.clone())
-            .unwrap_or_default();
+            .map_or("", |sequence| sequence.name.as_str());
         let (start, end) = (read_utils::start(read), read_utils::end(read));
-        let Some(spans) = sources.translators.translate(&contig, start, end)? else {
-            return Ok(None);
+        let Some(spans) = sources.translators.translate(contig, start, end)? else {
+            return Ok(false);
         };
         let rev = reverse(read);
         let mut scored: Vec<Scored> = Vec::new();
-        for (index, (ancestor_contig, s, e)) in spans.iter().enumerate() {
+        for (index, (contig, start, end)) in spans.into_iter().enumerate() {
             let source = match index {
                 0 => &mut sources.maternal,
                 _ => &mut sources.paternal,
             };
-            let bases = query(source, ancestor_contig, *s, *e)?;
+            let bases = query(source, &contig, start, end)?;
             let (haplotype, haplotype_length) =
-                reference_haplotype(&bases, e - s + 1, read, false_snp)?;
+                reference_haplotype(&bases, end - start + 1, read, false_snp)?;
             scored.push(Scored {
-                contig: ancestor_contig.clone(),
-                start: *s,
-                end: *e,
+                contig,
+                start,
+                end,
                 haplotype,
                 haplotype_length,
                 clipped: None,
@@ -516,7 +516,7 @@ fn ground_truth_reads_builder_traverse(
 
         // The reference's own score, then each ancestor's unless its haplotype IS the reference.
         let reference_bases = match sources.reference.as_mut() {
-            Some(source) => query(source, &contig, start, end)?,
+            Some(source) => query(source, contig, start, end)?,
             None => Vec::new(),
         };
         let (reference_haplotype_bases, _) =
@@ -534,10 +534,10 @@ fn ground_truth_reads_builder_traverse(
         }
         let (maternal_score, paternal_score) = (scored[0].score, scored[1].score);
         if min_score != 0.0 && maternal_score.min(paternal_score) > min_score {
-            return Ok(None);
+            return Ok(false);
         }
         if min_delta != 0.0 && (maternal_score - paternal_score).abs() > min_delta {
-            return Ok(None);
+            return Ok(false);
         }
 
         // `emit`.
@@ -564,18 +564,26 @@ fn ground_truth_reads_builder_traverse(
         } else {
             gtrb::DEFAULT_FILL_VALUE
         };
+        let read_flow_order = gtrb::oriented(info.flow_order.as_bytes(), rev);
+        let order = String::from_utf8_lossy(&read_flow_order);
         // Paternal first, as the reference builds them.
         let mut keys: [Vec<i32>; 2] = [Vec::new(), Vec::new()];
+        // The two mostly have the same bases, and then the same key.
+        let alike =
+            scored[0].unclipped == scored[1].unclipped && scored[0].clipped == scored[1].clipped;
         for index in [1usize, 0] {
+            if alike && index == 0 {
+                keys[0] = keys[1].clone();
+                scored[0].unclipped = scored[1].unclipped.clone();
+                scored[0].softclip_front_fill = scored[1].softclip_front_fill;
+                break;
+            }
             let sh = &mut scored[index];
-            let key = gtrb::haplotype_key(&sh.unclipped, &info.flow_order, rev).map_err(thrown)?;
+            sh.unclipped = gtrb::oriented(&sh.unclipped, rev);
+            let key = gtrb::haplotype_key(&sh.unclipped, &order).map_err(thrown)?;
             sh.softclip_front_fill = if start_softclipped(read) {
-                let clipped = gtrb::haplotype_key(
-                    sh.clipped.as_deref().unwrap_or_default(),
-                    &info.flow_order,
-                    rev,
-                )
-                .map_err(thrown)?;
+                let clipped = gtrb::oriented(sh.clipped.as_deref().unwrap_or_default(), rev);
+                let clipped = gtrb::haplotype_key(&clipped, &order).map_err(thrown)?;
                 key.len() as i64 - clipped.len() as i64
             } else {
                 0
@@ -598,8 +606,7 @@ fn ground_truth_reads_builder_traverse(
         }
         let mut sequences: [String; 2] = [String::new(), String::new()];
         for index in [1usize, 0] {
-            let sh = &scored[index];
-            let oriented = gtrb::oriented(&sh.unclipped, rev);
+            let oriented = &scored[index].unclipped;
             let count = gtrb::key_bases(&keys[index]);
             if count > oriented.len() {
                 return Err(Thrown::non_user(
@@ -608,7 +615,7 @@ fn ground_truth_reads_builder_traverse(
                 ));
             }
             let mut text = prepend.clone().unwrap_or_default();
-            text.push_str(&String::from_utf8_lossy(&oriented[..count]));
+            text.push_str(&base_text(&oriented[..count]));
             if let Some(append) = &append {
                 text.push_str(append);
             }
@@ -635,71 +642,98 @@ fn ground_truth_reads_builder_traverse(
         if rev {
             read_key.reverse();
         }
-        let read_flow_order = gtrb::oriented(info.flow_order.as_bytes(), rev);
-        let interval = |sh: &Scored| format!("{}:{}-{}", sh.contig, sh.start, sh.end);
-        let columns = [
-            read.read_name.clone(),
-            contig.clone(),
-            start.to_string(),
-            end.to_string(),
-            gatk_engine::java_format::format_decimals(paternal_score, 6),
-            gatk_engine::java_format::format_decimals(maternal_score, 6),
-            gatk_engine::java_format::format_decimals(reference_score, 6),
-            gtrb::read_key_csv(&read_key, &read_sequence, &read_flow_order).map_err(thrown)?,
-            if same {
-                gtrb::key_csv(&consensus)
-            } else {
-                gtrb::key_csv(&keys[best])
-            },
-            gtrb::key_csv(&consensus),
-            tm.clone().unwrap_or_default(),
-            read.mapping_quality.to_string(),
-            read.flags.to_string(),
-            read.cigar.to_text(),
-            String::from_utf8_lossy(&read_sequence).into_owned(),
-            sequences[1].clone(),
-            sequences[0].clone(),
-            sequences[best].clone(),
-            read_utils::unclipped_start(read).to_string(),
-            unclipped_end(read).to_string(),
-            interval(&scored[1]),
-            interval(&scored[0]),
-        ];
-        Ok(Some(columns.join(",")))
+        let read_key =
+            gtrb::read_key(&read_key, &read_sequence, &read_flow_order).map_err(thrown)?;
+        if no_output {
+            return Ok(true);
+        }
+
+        print_to(
+            rows,
+            format_args!("{},{contig},{start},{end}", read.read_name),
+        );
+        for score in [paternal_score, maternal_score, reference_score] {
+            let score = gatk_engine::java_format::format_decimals(score, 6);
+            print_to(rows, format_args!(",{score}"));
+        }
+        quoted_integers(rows, &read_key);
+        let best_key = rows.len();
+        quoted_integers(rows, if same { &consensus } else { &keys[best] });
+        if same {
+            rows.extend_from_within(best_key..);
+        } else {
+            quoted_integers(rows, &consensus);
+        }
+        print_to(
+            rows,
+            format_args!(
+                ",{},{},{},{},{},{},{},{},{},{}",
+                tm.as_deref().unwrap_or_default(),
+                read.mapping_quality,
+                read.flags,
+                read.cigar.to_text(),
+                base_text(&read_sequence),
+                sequences[1],
+                sequences[0],
+                sequences[best],
+                read_utils::unclipped_start(read),
+                unclipped_end(read),
+            ),
+        );
+        for index in [1, 0] {
+            let Scored {
+                contig, start, end, ..
+            } = &scored[index];
+            print_to(rows, format_args!(",{contig}:{start}-{end}"));
+        }
+        rows.push(b'\n');
+        Ok(true)
     };
 
-    // An end that is no failure is the traversal's stop at `--max-output-reads`.
     let mut count = 0i32;
-    let spares = Spares::default();
-    spares.with(|| Some(sources), |_| ());
+    let spare_sources = Spares::default();
+    spare_sources.put(Some(sources));
+    let spare_rows = Spares::<Vec<u8>>::default();
     let outcome = each_in_order_apart(
         threads(),
         batches(reads.map(|read| read.map_err(|error| Some(reads_traversal_error(error))))),
-        |reads: Vec<BamRecord>| {
-            spares.with(Default::default, |held: &mut Option<Sources>| {
-                let row = |read| {
-                    let sources = match held {
-                        Some(sources) => sources,
-                        None => held.insert(paths.open()?),
-                    };
-                    row(read, sources)
+        |reads| {
+            // The rows, and what became of each read: where its row ends, if it counts.
+            let mut rows = spare_rows.take(Vec::new);
+            let mut applied = Vec::with_capacity(reads.len());
+            let outcome = spare_sources.with(Default::default, |held: &mut Option<Sources>| {
+                let sources = match held {
+                    Some(sources) => sources,
+                    None => held.insert(paths.open()?),
                 };
-                reads.iter().map(row).collect::<Vec<_>>()
-            })
+                reads.iter().try_for_each(|read| {
+                    let counts = row(read, sources, &mut rows)?;
+                    applied.push(Ok(counts.then_some(rows.len())));
+                    Ok(())
+                })
+            });
+            applied.extend(outcome.err().map(Err));
+            (rows, applied)
         },
-        |rows: Vec<Result<Option<String>, Thrown>>| {
-            rows.into_iter().try_for_each(|row| {
+        |(mut rows, applied)| {
+            let mut written = 0;
+            let mut ended = Ok(());
+            for read in applied {
+                // An end that is no failure is the traversal's stop at `--max-output-reads`.
                 if max_output_reads != 0 && count >= max_output_reads {
-                    return Err(None);
+                    ended = Err(None);
+                    break;
                 }
-                if let Some(row) = row.map_err(Some)? {
-                    count += 1;
-                    if !no_output {
-                        csv.row(&row).map_err(Some)?;
-                    }
+                match read {
+                    Ok(Some(end)) => (count, written) = (count + 1, end),
+                    Ok(None) => (),
+                    Err(error) => ended = Err(Some(error)),
                 }
-                Ok(())
-            })
+            }
+            csv.rows(&rows[..written]).map_err(Some)?;
+            rows.clear();
+            spare_rows.put(rows);
+            ended
         },
     );
     outcome.or_else(|end| end.map_or(Ok(()), Err))
