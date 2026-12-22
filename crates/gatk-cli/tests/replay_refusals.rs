@@ -134,6 +134,45 @@ fn the_reference_refuses_these_inputs() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `MendelianViolation.isViolation` asks a called child for its second allele, so a haploid one
+/// stops the run (broadinstitute/gatk#7304). The evaluation of a site runs when the next one
+/// starts, whose record the message holds, genotypes decoded.
+#[test]
+fn a_haploid_child_of_a_trio_stops_the_run() {
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/calibrate_dragstr_parallel");
+    let dir = std::env::temp_dir().join(format!("replay-trio-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let vcf = "##fileformat=VCFv4.2\n\
+        ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+        ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Quality\">\n\
+        #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tkid\tmom\tdad\n\
+        chr1\t10\t.\tC\tT\t50\t.\t.\tGT:GQ\t1:50\t0/1:50\t0/1:50\n\
+        chr1\t14\t.\tC\tT\t50\t.\t.\tGT:GQ\t0/1:50\t0/0:50\t0/1:50\n";
+    std::fs::write(dir.join("in.vcf"), vcf).unwrap();
+    std::fs::write(dir.join("trio.ped"), "f kid dad mom 1 1\n").unwrap();
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_gatk-rs"))
+        .args([
+            "VariantEval",
+            "--eval",
+            "in.vcf",
+            "-ped",
+            "trio.ped",
+            "-O",
+            "out",
+        ])
+        .args(["-no-ev", "-EV", "MendelianViolationEvaluator", "-R"])
+        .arg(data.join("reference.fasta"))
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(run.status.code(), Some(3));
+    let message = String::from_utf8_lossy(&run.stderr);
+    assert!(message.contains(".GATKException: Exception thrown at chr1:14 [VC "));
+    assert!(message
+        .contains("attr={} GT=[[dad C*/T GQ 50],[kid C*/T GQ 50],[mom C*/C* GQ 50]] filters="));
+}
+
 /// `VCFHeader.setSequenceDictionary`: a source VCF, plain, compressed or binary, hands over the
 /// assembly of its contigs too.
 #[test]

@@ -1732,7 +1732,7 @@ impl Evaluator {
                         &arguments.sample_db,
                         vc,
                         arguments.mendelian_violation_qual_threshold,
-                    ));
+                    )?);
                 }
             }
             Evaluator::GenotypeFilterSummary {
@@ -2712,31 +2712,33 @@ struct FamilyViolations {
 }
 
 /// `MendelianViolation.isViolation(gMom, gDad, gChild)`. A parent that is not called makes it a
-/// parent/child pair, judged on homozygotes only.
+/// parent/child pair, judged on homozygotes only. `None` is the `IndexOutOfBoundsException` of a
+/// haploid child's `getAlleles().get(1)`.
 fn is_mendelian_violation(
     mom: &htsjdk_vcf::variant::Genotype,
     dad: &htsjdk_vcf::variant::Genotype,
     kid: &htsjdk_vcf::variant::Genotype,
-) -> bool {
+) -> Option<bool> {
     if kid.is_no_call() {
-        return false;
+        return Some(false);
     }
     if mom.is_hom_ref() && dad.is_hom_ref() && kid.is_hom_ref() {
-        return false;
+        return Some(false);
     }
+    let opposite = |parent: &htsjdk_vcf::variant::Genotype| {
+        parent.is_hom_ref() && kid.is_hom_var() || parent.is_hom_var() && kid.is_hom_ref()
+    };
     if !mom.is_called() {
-        return dad.is_hom_ref() && kid.is_hom_var() || dad.is_hom_var() && kid.is_hom_ref();
+        return Some(opposite(dad));
     }
     if !dad.is_called() {
-        return mom.is_hom_ref() && kid.is_hom_var() || mom.is_hom_var() && kid.is_hom_ref();
+        return Some(opposite(mom));
     }
-    // shortcut: a haploid child is an IndexOutOfBoundsException in the reference and no
-    // violation here; no fixture has one.
-    let (Some(first), Some(second)) = (kid.alleles.first(), kid.alleles.get(1)) else {
-        return false;
-    };
-    !(mom.alleles.contains(first) && dad.alleles.contains(second)
-        || mom.alleles.contains(second) && dad.alleles.contains(first))
+    let (first, second) = (kid.alleles.first()?, kid.alleles.get(1)?);
+    Some(
+        !(mom.alleles.contains(first) && dad.alleles.contains(second)
+            || mom.alleles.contains(second) && dad.alleles.contains(first)),
+    )
 }
 
 /// `new MendelianViolation(threshold, false, false).countFamilyViolations(db, null, vc)`: every
@@ -2750,7 +2752,7 @@ fn count_family_violations(
     db: &gatk_engine::sample_db::SampleDb,
     vc: &VariantContext,
     min_genotype_quality: f64,
-) -> FamilyViolations {
+) -> Result<FamilyViolations, EvalError> {
     let mut out = FamilyViolations::default();
     for (_, family) in db.families(None) {
         for sample in family {
@@ -2780,7 +2782,12 @@ fn count_family_violations(
                 if !(mom.is_hom_ref() && dad.is_hom_ref() && kid.is_hom_ref()) {
                     out.var_family_called += 1;
                 }
-                if is_mendelian_violation(mom, dad, kid) {
+                let violation = is_mendelian_violation(mom, dad, kid).ok_or_else(|| EvalError {
+                    class: "java.lang.IndexOutOfBoundsException".to_string(),
+                    message: "Index 1 out of bounds for length 1".to_string(),
+                    user: false,
+                })?;
+                if violation {
                     out.violations += 1;
                 }
                 out.inheritance[type_index(mom.genotype_type())]
@@ -2788,7 +2795,7 @@ fn count_family_violations(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 impl MendelianViolations {

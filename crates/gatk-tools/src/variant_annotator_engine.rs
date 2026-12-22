@@ -774,6 +774,10 @@ fn annotate_info(
             pedigree.parent_gq_threshold,
             pedigree.depth_threshold,
         )
+        .ok_or_else(|| EngineError::Runtime {
+            class: "java.lang.IndexOutOfBoundsException".to_string(),
+            message: "Index 1 out of bounds for length 1".to_string(),
+        })?
         .into_iter()
         .map(|(key, ids)| (key, Value::List(ids.into_iter().map(Value::Str).collect())))
         .collect(),

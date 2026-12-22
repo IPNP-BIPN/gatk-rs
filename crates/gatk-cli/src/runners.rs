@@ -24410,9 +24410,14 @@ impl SelectTracks<'_> {
         }
         // `invertLogic(countFamilyViolations(...) == 0, invert)` drops the record.
         if let Some(families) = &self.families {
-            if sv::has_mendelian_violation(record, families, self.mendelian_threshold)
-                == self.invert_mendelian
-            {
+            let violation = sv::has_mendelian_violation(record, families, self.mendelian_threshold);
+            let violation = violation.ok_or_else(|| {
+                Thrown::non_user(
+                    "java.lang.IndexOutOfBoundsException",
+                    "Index 1 out of bounds for length 1",
+                )
+            })?;
+            if violation == self.invert_mendelian {
                 return Ok(false);
             }
         }
@@ -28926,8 +28931,7 @@ fn java_variant_context_string(
         .join(", ");
     let genotypes = match record.genotypes.unparsed() {
         Some(text) => text.to_string(),
-        None if record.genotypes.is_empty() => "[]".to_string(),
-        None => "[...]".to_string(),
+        None => decoded_genotypes(record),
     };
     format!(
         "[VC {source} @ {position} Q{qual} of type={} alleles=[{alleles}] attr={{{attributes}}} GT={genotypes} filters={}",
@@ -31777,22 +31781,27 @@ pub(crate) fn encode_refusal(error: htsjdk_vcf::encoder::EncodeError) -> Thrown 
     }
 }
 
-/// [`java_variant_context_string`] once the genotypes have been decoded, which is
-/// `toStringDecodeGenotypes`: `GT=` is `GenotypesContext.toString()`, each genotype in sample-name
-/// order as `[sample alleles GQ DP AD PL FT {attributes}]`, the alleles of an unphased genotype
-/// sorted reference first, and every field that is absent left out.
-fn java_variant_context_string_decoded(
-    record: &htsjdk_vcf::variant::VariantContext,
-    source: &str,
-) -> String {
-    let lazy = java_variant_context_string(record, source);
+/// `GenotypesContext.toString()`: each genotype in sample-name order as
+/// `[sample alleles GQ DP AD PL FT {attributes}]`, the alleles of an unphased genotype sorted
+/// reference first, and every field that is absent left out.
+fn decoded_genotypes(record: &htsjdk_vcf::variant::VariantContext) -> String {
     let mut genotypes: Vec<&htsjdk_vcf::variant::Genotype> = record.genotypes.iter().collect();
     genotypes.sort_by(|a, b| a.sample_name.cmp(&b.sample_name));
     let rendered: Vec<String> = genotypes
         .iter()
         .map(|genotype| gatk_tools::variant_annotator_engine::java_genotype_string(genotype))
         .collect();
-    let decoded = format!("[{}]", rendered.join(","));
+    format!("[{}]", rendered.join(","))
+}
+
+/// [`java_variant_context_string`] once the genotypes have been decoded, which is
+/// `toStringDecodeGenotypes`.
+fn java_variant_context_string_decoded(
+    record: &htsjdk_vcf::variant::VariantContext,
+    source: &str,
+) -> String {
+    let lazy = java_variant_context_string(record, source);
+    let decoded = decoded_genotypes(record);
     // Everything but the genotypes is the lazy form's.
     let (head, tail) = lazy
         .split_once(" GT=")
