@@ -718,6 +718,21 @@ impl Expression {
     pub fn evaluate(&self, context: &Context) -> Result<Value, JexlError> {
         evaluate(&self.root, context)
     }
+
+    /// Whether it looks `name` up: a context without the other names answers alike.
+    pub fn reads(&self, name: &str) -> bool {
+        fn reads(node: &Node, name: &str) -> bool {
+            match node {
+                Node::Literal(_) => false,
+                Node::Identifier(read) => read == name,
+                Node::Not(inner) | Node::Negate(inner) | Node::Empty(inner) => reads(inner, name),
+                Node::And(left, right) | Node::Or(left, right) | Node::Binary(_, left, right) => {
+                    reads(left, name) || reads(right, name)
+                }
+            }
+        }
+        reads(&self.root, name)
+    }
 }
 
 fn evaluate(node: &Node, context: &Context) -> Result<Value, JexlError> {

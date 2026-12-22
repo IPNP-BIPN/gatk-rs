@@ -5799,20 +5799,23 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
     // window, a record's filters read no other record.
     let filter_chunk = |kept: Vec<htsjdk_vcf::variant::VariantContext>|
      -> Result<Vec<htsjdk_vcf::variant::VariantContext>, Thrown> {
-        let mut records: Vec<filtration::Record> = kept.iter().map(filtration_record).collect();
+        let mut records: Vec<filtration::Record> = kept
+            .iter()
+            .map(|record| filtration_record(record, &site, &genotype))
+            .collect();
         let clusters = filtration::ClusterIndex::new(&records, &tool_arguments);
         let filtered = filtration::filter_records(&records, &site, &genotype, &mask, &tool_arguments);
 
-        let mut written = kept.clone();
+        let mut written = kept;
         if allele_specific {
             // `apply` with `applyForAllele`: each alternate is filtered as a record of its own, the
             // results are merged by `addAlleleAndSiteFilters`, and the record's genotypes are never
             // filtered at all, because the split carries none.
             for (index, record) in written.iter_mut().enumerate() {
-                let original = &kept[index];
+                let original = &record.clone();
                 let mut allele_filters = Vec::new();
                 for alternate in original.alleles.iter().skip(1) {
-                    let split = filtration_record(&simple_split(original, alternate)?);
+                    let split = filtration_record(&simple_split(original, alternate)?, &site, &genotype);
                     // The neighbours a cluster test reads are the file's, around the split.
                     let saved = std::mem::replace(&mut records[index], split);
                     let one = filtration::filter_one(
@@ -6182,11 +6185,18 @@ fn simple_split(
     Ok(split)
 }
 
-/// A record as the filtering reads it: the INFO map, the genotype fields and the FILTER column.
+/// A record as the filtering reads it: the FILTER column, the genotype fields when there are
+/// genotype `expressions`, and the INFO fields those or the `site` ones look up.
 fn filtration_record(
     record: &htsjdk_vcf::variant::VariantContext,
+    site: &[gatk_tools::variant_filtration::MatchExp],
+    expressions: &[gatk_tools::variant_filtration::MatchExp],
 ) -> gatk_tools::variant_filtration::Record {
     use gatk_tools::variant_filtration as filtration;
+    let read = |name: &str| {
+        let mut all = site.iter().chain(expressions);
+        all.any(|expression| expression.expression.reads(name))
+    };
     // `VariantJEXLContext`'s fixed names come FIRST and the INFO attributes after them, because an
     // expression says `QUAL > 50` and no INFO field is called QUAL. A context of attributes alone
     // refuses the expression as an unknown variable, which reads as "the filter did not match":
@@ -6216,12 +6226,12 @@ fn filtration_record(
         "FILTER".to_string(),
         JexlValue::Str(if filtered { "1" } else { "0" }.to_string()),
     );
-    for (key, value) in &record.attributes {
+    for (key, value) in record.attributes.iter().filter(|(key, _)| read(key)) {
         if let Some(text) = value.format() {
             info.insert(key.clone(), JexlValue::Str(text));
         }
     }
-    for filter in record.filters.iter().flatten() {
+    for filter in record.filters.iter().flatten().filter(|name| read(name)) {
         info.entry(filter.clone())
             .or_insert_with(|| JexlValue::Str("1".to_string()));
     }
@@ -6231,7 +6241,11 @@ fn filtration_record(
         .map(|genotype| filtration::GenotypeFields {
             // `GenotypeJEXLContext`: `GQ` and `DP` the genotype's own, `GT`, `FT` and the `is*`
             // names, then its other fields; the record's context lies underneath.
-            fields: gatk_tools::select_variants::genotype_jexl_context(genotype),
+            fields: if expressions.is_empty() {
+                filtration::Context::new()
+            } else {
+                gatk_tools::select_variants::genotype_jexl_context(genotype)
+            },
             // `getFilters().split(";")`, asked only of a genotype `isFiltered()` says is one.
             filters: genotype
                 .filters
