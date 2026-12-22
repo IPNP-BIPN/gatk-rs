@@ -283,7 +283,7 @@ pub struct Sites {
 struct Site {
     /// The first record there that the tool applies, in the file's order.
     change: Option<Change>,
-    /// `isMasked`: any mask record starting there, filtered or not.
+    /// `isMasked`: any SNP of the mask there, filtered or not.
     masked: bool,
 }
 
@@ -332,7 +332,9 @@ impl Sites {
 
     /// The next record of `--snp-mask`.
     pub fn mask(&mut self, variant: &VariantContext) {
-        self.site(variant).masked = true;
+        if is_snp(variant) {
+            self.site(variant).masked = true;
+        }
     }
 }
 
