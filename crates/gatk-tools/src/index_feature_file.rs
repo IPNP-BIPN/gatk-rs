@@ -158,8 +158,12 @@ fn wrapped(error: &htsjdk_tribble::index_write::CreateError) -> String {
 /// directory.
 pub fn java_file_uri(path: &str) -> String {
     let absolute = std::env::current_dir().unwrap_or_default().join(path);
-    let mut out = String::from("file://");
+    let mut out = String::from("file:///");
     for byte in absolute.to_string_lossy().bytes() {
+        // A `Path` keeps no empty name: `a//b` is `a/b`.
+        if byte == b'/' && out.ends_with('/') {
+            continue;
+        }
         let keep = byte.is_ascii_alphanumeric() || b"/-_.!~*'()@&=+$,;:".contains(&byte);
         if keep {
             out.push(byte as char);

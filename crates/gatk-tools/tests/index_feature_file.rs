@@ -255,6 +255,7 @@ fn the_header_names_the_file_by_its_uri() {
             "/data of 2026/a.vcf",
             "file:///data%20of%202026/a.vcf".to_string(),
         ),
+        ("//data//./a.vcf", "file:///data/./a.vcf".to_string()),
         (
             "a.vcf",
             format!("{}a.vcf", gatk_tools::index_feature_file::java_file_uri("")),
