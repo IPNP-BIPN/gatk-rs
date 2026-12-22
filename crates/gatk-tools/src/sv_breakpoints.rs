@@ -1020,7 +1020,7 @@ fn kmer_kill_set(arguments: &Arguments) -> Result<Hopscotch<Kmer>, Failure> {
 
 /// `BufferedReader.readLine` over a whole file: `\n`, `\r` and `\r\n`, and no line after a last
 /// terminator.
-fn java_lines(text: &str) -> Vec<&str> {
+pub(crate) fn java_lines(text: &str) -> Vec<&str> {
     let mut lines = Vec::new();
     let bytes = text.as_bytes();
     let (mut from, mut at) = (0, 0);

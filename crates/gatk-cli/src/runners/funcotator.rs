@@ -564,6 +564,7 @@ struct TableSource {
 
 enum Table {
     Vcf(ds::VcfSource, FeatureQueries),
+    Keyed(ds::KeyedTable),
 }
 
 impl DataSource {
@@ -601,6 +602,7 @@ impl Table {
     fn source(&self) -> &ds::Source {
         match self {
             Table::Vcf(vcf, _) => &vcf.source,
+            Table::Keyed(table) => &table.source,
         }
     }
 }
@@ -626,11 +628,13 @@ impl GencodeSource {
 }
 
 impl TableSource {
-    /// `createFuncotations`, for a `record` that `variant` is under the contig name the sources use.
+    /// `createFuncotations`, for a `record` that `variant` is under the contig name the sources use,
+    /// and for a transcript with these `funcotations`.
     fn funcotations(
         &mut self,
         record: &htsjdk_vcf::variant::VariantContext,
         variant: &fe::Variant,
+        funcotations: &[fe::Funcotation],
     ) -> Result<Vec<fe::Funcotation>, Thrown> {
         let contig = queried_contig(self.b37, &variant.contig);
         let found = match &mut self.table {
@@ -638,6 +642,7 @@ impl TableSource {
                 let records = features.records(&contig, variant.start, variant.end)?;
                 vcf.funcotations(record, &records)
             }
+            Table::Keyed(table) => table.funcotations(&variant.alternates, funcotations),
         };
         let found = found.map_err(engine_thrown)?;
         Ok(self.table.source().finish(found, &variant.alternates))
@@ -675,13 +680,10 @@ fn create_factories(
 ) -> Result<Vec<DataSource>, Thrown> {
     let mut out = Vec::new();
     for source in found {
-        match source.kind {
-            fs::SourceType::Gencode => {}
-            fs::SourceType::Vcf => {
-                let vcf = vcf_source(source, settings)?;
-                out.push(DataSource::table(source.is_b37(), vcf));
-                continue;
-            }
+        let table = match source.kind {
+            fs::SourceType::Gencode => None,
+            fs::SourceType::Vcf => Some(vcf_source(source, settings)?),
+            fs::SourceType::SimpleXsv => Some(keyed_table(source, settings)?),
             _ => {
                 return Err(Thrown::non_user(
                     PORT_LIMITATION,
@@ -691,6 +693,10 @@ fn create_factories(
                     ),
                 ));
             }
+        };
+        if let Some(table) = table {
+            out.push(DataSource::table(source.is_b37(), table));
+            continue;
         }
         let gtf_path = &source.file;
         let fasta_path = named_file(
@@ -762,6 +768,30 @@ fn vcf_source(source: &FoundSource, settings: &FactorySettings) -> Result<Table,
     let (name, version) = (&source.properties["name"], &source.properties["version"]);
     let vcf = ds::VcfSource::new(name, version, &file.header.lines, &settings.overrides);
     Ok(Table::Vcf(vcf, features))
+}
+
+/// `createSimpleXsvDataSource`, whose file `PathLineIterator` reads: inflated when its name says it
+/// is compressed.
+fn keyed_table(source: &FoundSource, settings: &FactorySettings) -> Result<Table, Thrown> {
+    let path = source.file.display().to_string();
+    let uri = java_file_uri(&path);
+    let refused = |_| Thrown::user(format!("Error reading {uri}"));
+    let bytes = std::fs::read(&source.file).map_err(refused)?;
+    let text = if gatk_tools::sv_feature_codecs::has_block_compressed_extension(&path) {
+        gunzip(&bytes).map_err(refused)?
+    } else {
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    if text.is_empty() {
+        return Err(Thrown {
+            failure: Failure::Other,
+            exception: "java.util.NoSuchElementException",
+            message: None,
+        });
+    }
+    ds::KeyedTable::new(&source.properties, &uri, &text, &settings.overrides)
+        .map(Table::Keyed)
+        .map_err(engine_thrown)
 }
 
 /// `splitAnnotationArgsIntoMap`: `KEY:VALUE` pairs into a `LinkedHashMap`.
@@ -1889,7 +1919,8 @@ pub fn funcotator(parser: &Parser) -> Outcome {
                 continue;
             };
             for transcript in map.transcripts() {
-                map.add(&transcript, &source.funcotations(record, &variant)?);
+                let found = source.funcotations(record, &variant, map.get(&transcript))?;
+                map.add(&transcript, &found);
             }
         }
         // `createFuncotations(vc, inputMetadata, INPUT_VCF)`: every attribute must be declared.
