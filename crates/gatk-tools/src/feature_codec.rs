@@ -112,12 +112,17 @@ fn file_head(path: &str) -> Option<Vec<u8>> {
 /// Every feature of the file with the byte offset its line starts at, which is what the creators
 /// index against.
 pub fn features(text: &str, codec: Codec) -> Vec<(Feature, i64)> {
+    features_by(text, |line| feature_of_line(line, codec))
+}
+
+/// [`features`] with the line's decoding handed in.
+pub fn features_by(text: &str, decode: impl Fn(&str) -> Option<Feature>) -> Vec<(Feature, i64)> {
     let mut found = Vec::new();
     let mut offset: i64 = 0;
     for line in text.split_inclusive('\n') {
         let start_of_line = offset;
         offset += line.len() as i64;
-        if let Some(feature) = feature_of_line(line, codec) {
+        if let Some(feature) = decode(line) {
             found.push((feature, start_of_line));
         }
     }
@@ -151,17 +156,14 @@ pub fn feature_of_line(line: &str, codec: Codec) -> Option<Feature> {
                 end,
             })
         }
+        // Its fields part at a tab or at a run of spaces, which the shared codec knows.
         Codec::Bed => {
-            if count < 3 {
-                return None;
-            }
-            let start: i32 = columns[1].parse().ok()?;
-            let end: i32 = columns[2].parse().ok()?;
-            // BEDCodec turns a half-open zero-based interval into a closed one-based one.
+            use htsjdk_tribble::bed::{decode, StartOffset};
+            let feature = decode(trimmed, StartOffset::One).ok()??;
             Some(Feature {
-                contig: columns[0].to_string(),
-                start: start + 1,
-                end,
+                contig: feature.contig,
+                start: feature.start,
+                end: feature.end,
             })
         }
     }
@@ -175,6 +177,16 @@ fn end_attribute(info: &str) -> Option<i32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_bed_line_parts_at_a_run_of_spaces_too() {
+        let feature = super::feature_of_line("20  10022000    10026000    2", super::Codec::Bed);
+        let feature = feature.expect("a feature");
+        assert_eq!(
+            (feature.contig.as_str(), feature.start, feature.end),
+            ("20", 10_022_001, 10_026_000)
+        );
+    }
+
     /// `BCF2Codec.canDecode` reads the raw magic: an uncompressed BCF 2.x is claimed whatever its
     /// name, and a BCF 1 is not.
     #[test]

@@ -504,26 +504,15 @@ fn ploidy_regions(
     let (_, text) = open_feature_input(&path)?;
     let mut regions = Vec::new();
     for line in text.lines() {
-        if line.trim().is_empty()
-            || line.starts_with('#')
-            || line.starts_with("track")
-            || line.starts_with("browser")
+        let feature = match htsjdk_tribble::bed::decode(line, htsjdk_tribble::bed::StartOffset::One)
         {
-            continue;
-        }
-        let fields: Vec<&str> = line.split('\t').collect();
-        let contig = fields[0].to_string();
-        let start = fields
-            .get(1)
-            .and_then(|f| f.trim().parse::<i32>().ok())
-            .unwrap_or(0)
-            + 1;
-        let end = fields
-            .get(2)
-            .and_then(|f| f.trim().parse::<i32>().ok())
-            .unwrap_or(0);
+            Ok(Some(feature)) => feature,
+            Ok(None) => continue,
+            Err(error) => return Err(refuse(Thrown::non_user(error.class(), error.message()))),
+        };
+        let (contig, start, end) = (feature.contig, feature.start, feature.end);
         let place = format!("{contig}:{start}-{end}");
-        let count = match fields.get(3).and_then(|f| f.trim().parse::<i64>().ok()) {
+        let count = match feature.name.parse::<i64>().ok() {
             Some(count) if count <= i64::from(i32::MAX) && count >= i64::from(i32::MIN) => count,
             _ => {
                 return Err(refuse(Thrown::non_user(
