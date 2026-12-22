@@ -97,6 +97,11 @@ use htsjdk_vcf::variant::{Genotype, Value, VariantContext};
 use crate::genotyping_engine::EngineError;
 use crate::reference_confidence_model::{RefRecord, RefSite, RefSites};
 
+mod fold;
+mod lines;
+pub use fold::Folded;
+pub use lines::{AddLine, RecordLines};
+
 /// `VCFConstants.MAX_GENOTYPE_QUAL`.
 pub const MAX_GENOTYPE_QUAL: i32 = 99;
 /// `GVCFWriter.GVCF_BLOCK`.
@@ -579,6 +584,7 @@ impl HomRefBlock {
         Ok(())
     }
 
+    /// `HomRefBlock.add`'s two checks of where a record starts: at the base after the block's end.
     fn ends_before(&self, position: i64) -> Result<(), EngineError> {
         if position > self.end + 1 {
             return Err(illegal_argument(format!(
@@ -644,71 +650,6 @@ impl HomRefBlock {
         (self.dps).extend(sites[..count].iter().map(|site| site.depth().max(0)));
         self.end += count as i64;
         Ok(count)
-    }
-
-    /// Whether this block, open where `next` starts, would have gone on with the records `next` was
-    /// made of without it; `None` when that takes the records to tell.
-    fn goes_on_in(&self, next: &HomRefBlock) -> Option<bool> {
-        if !self.is_contiguous(&next.starting) {
-            return Some(false);
-        }
-        let (Some(pls), Some(next_pls)) = (&self.min_pls, &next.min_pls) else {
-            return None;
-        };
-        let known =
-            next.starting.start == self.end + 1 && self.min_pps.is_none() && next.min_pps.is_none();
-        // No two bands overlap, so `next`'s GQs are all in this one's or all out of it.
-        let band = |block: &HomRefBlock| (block.min_gq_bound, block.max_gq_bound);
-        known.then(|| {
-            band(self) == band(next) && self.ploidy == next.ploidy && pls.len() == next_pls.len()
-        })
-    }
-
-    /// Goes on with the records of `next`, as [`Self::goes_on_in`] says it does.
-    fn join(&mut self, next: HomRefBlock) -> Result<(), EngineError> {
-        let min = self.min_pls.as_mut().expect("both have PLs");
-        for (slot, pl) in min.iter_mut().zip(next.min_pls.iter().flatten()) {
-            *slot = (*slot).min(*pl);
-        }
-        self.min_gq = calculate_gq_from_pls(min)?;
-        self.dps.extend(next.dps);
-        self.end = next.end;
-        Ok(())
-    }
-
-    /// The line `VcfEncoder` writes of [`Self::into_variant_context`]'s record, its newline
-    /// included, after what `out` holds. `false`, with nothing written, for a block with more to it
-    /// than one of the reference model's.
-    fn write_line(&self, genotype: bool, out: &mut String) -> bool {
-        use std::fmt::Write as _;
-        let site = &self.starting;
-        let (Some(pls), None, Some(min_dp)) = (&self.min_pls, &self.min_pps, self.dps.iter().min())
-        else {
-            return false;
-        };
-        let plain = site.id == "." && !site.has_log10_p_error() && site.filters.is_none();
-        if !plain || self.ploidy == 0 || self.min_gq < 0 {
-            return false;
-        }
-        let (contig, start, end) = (&site.contig, site.start, self.end);
-        let reference = self.reference.display_string();
-        // Writing to a `String` never fails.
-        let _ = write!(
-            out,
-            "{contig}\t{start}\t.\t{reference}\t<NON_REF>\t.\t.\tEND={end}"
-        );
-        if genotype {
-            out.push_str("\tGT:DP:GQ:MIN_DP:PL\t0");
-            (1..self.ploidy).for_each(|_| out.push_str("/0"));
-            let gq = self.min_gq.min(MAX_GENOTYPE_QUAL);
-            let _ = write!(out, ":{}:{gq}:{min_dp}", median_dp(&self.dps));
-            for (index, pl) in pls.iter().enumerate() {
-                out.push(if index == 0 { ':' } else { ',' });
-                let _ = write!(out, "{pl}");
-            }
-        }
-        out.push('\n');
-        true
     }
 
     /// `GVCFBlock.toVariantContext(sampleName, floorBlocks)` with
@@ -786,6 +727,7 @@ impl HomRefBlock {
         self.is_next_to(&vc.contig, vc.start, vc.stop)
     }
 
+    /// [`Self::is_contiguous`] of a record with this span.
     fn is_next_to(&self, contig: &str, start: i64, stop: i64) -> bool {
         contig == self.starting.contig && start <= self.end + 1 && self.starting.start - 1 <= stop
     }
@@ -801,60 +743,13 @@ pub struct ReblockingOptions {
 }
 
 /// A record a combiner is done with.
+///
+/// The Java queues a block's record. Here the block itself waits, until it is asked for as a record
+/// or as a line, which does not take the record.
 #[derive(Debug, Clone)]
 enum Ready {
     Record(VariantContext),
     Block(HomRefBlock),
-}
-
-/// Adds a record's line to those there, its newline included, or refuses it.
-pub type AddLine<'l, E> = &'l (dyn Fn(VariantContext, &mut String) -> Result<(), E> + Sync);
-
-/// How the records of a file become its lines, for a [`BlockCombiner`].
-pub struct RecordLines<'l, E> {
-    add: AddLine<'l, E>,
-    /// The sample the file's blocks are of, none when it has sites only, if the encoder writes them
-    /// as [`HomRefBlock::write_line`] does.
-    blocks: Option<Option<&'l str>>,
-}
-
-impl<'l, E> RecordLines<'l, E> {
-    /// `add` writes what `VcfEncoder` does for `header`.
-    pub fn new(header: &'l VcfHeader, add: AddLine<'l, E>) -> Self {
-        let declared = header.has_info_line("END")
-            && (["GT", "DP", "GQ", MIN_DP_FORMAT_KEY, "PL"].iter())
-                .all(|key| header.has_format_line(key));
-        let blocks = match header.samples.as_slice() {
-            [] => Some(None),
-            [sample] => Some(Some(sample.as_str())),
-            _ => None,
-        };
-        RecordLines {
-            add,
-            blocks: blocks.filter(|_| declared),
-        }
-    }
-}
-
-/// A region's records folded on any thread, as if none had come before: [`BlockCombiner::fold`]
-/// makes it and [`BlockCombiner::append`] puts it in its place.
-pub struct Folded {
-    /// The records before the first call, for when a deletion of the region before covers some.
-    lead: Vec<RefRecord>,
-    /// The first block they make, which the one open before may go on in.
-    first: Option<HomRefBlock>,
-    /// What there is once that one is over.
-    rest: Option<Rest>,
-    sample_name: Option<String>,
-}
-
-struct Rest {
-    lines: String,
-    /// Where the line of the first call starts.
-    first_call: Option<usize>,
-    open: Option<HomRefBlock>,
-    next_available_start: i64,
-    contig_of_next_available_start: Option<String>,
 }
 
 /// `GVCFBlockCombiner`, with `ReblockingGVCFBlockCombiner.addHomRefSite` when `reblocking` is set.
@@ -1245,122 +1140,6 @@ impl BlockCombiner {
         }
     }
 
-    /// A region's records folded apart from those before it, on any thread, with the lines of all
-    /// that is over in it but its first block, which one open before may go on in. The records come
-    /// back when they have to be submitted in their turn: one is refused, the first is a block's and
-    /// not a site, or they are reblocked.
-    ///
-    /// Of what the combiner keeps from the records before, two things matter to a region: the block
-    /// that is open, until a record does not go on in it, and the end of the last variant, until a
-    /// record is past it or is a variant itself.
-    pub fn fold<E>(
-        &self,
-        mut records: Vec<RefRecord>,
-        lines: &RecordLines<'_, E>,
-    ) -> Result<Folded, Vec<RefRecord>> {
-        if self.reblocking.is_some() {
-            return Err(records);
-        }
-        let bands = self.partitions.clone();
-        let mut apart = BlockCombiner::new(bands, self.floor_blocks, None);
-        let (mut first, mut over, mut text) = (None, false, String::new());
-        // The first call: which record, and where its line starts.
-        let mut call = None;
-        for (at, record) in records.iter().enumerate() {
-            let is_first = apart.sample_name.is_none();
-            if apart.submit_from_model(record).is_err() {
-                return Err(records);
-            }
-            // Its record may have no GQ or PLs to tell whether a block before goes on in it.
-            if is_first && apart.current_block.is_some() && matches!(record, RefRecord::Call(_)) {
-                return Err(records);
-            }
-            let is_call = call.is_none() && apart.next_available_start != -1;
-            let ready = std::mem::take(&mut apart.to_output);
-            let last = ready.len().wrapping_sub(1);
-            for (index, one) in ready.into_iter().enumerate() {
-                if is_call && index == last {
-                    call = Some((at, text.len()));
-                }
-                match one {
-                    Ready::Block(block) if !over => first = Some(block),
-                    one => {
-                        if apart.write_line(one, lines, &mut text).is_err() {
-                            return Err(records);
-                        }
-                    }
-                }
-                over = true;
-            }
-        }
-        if !over {
-            first = apart.current_block.take();
-        }
-        records.truncate(call.map_or(usize::MAX, |(at, _)| at));
-        Ok(Folded {
-            lead: records,
-            first,
-            rest: over.then_some(Rest {
-                lines: text,
-                first_call: call.map(|(_, line)| line),
-                open: apart.current_block,
-                next_available_start: apart.next_available_start,
-                contig_of_next_available_start: apart.contig_of_next_available_start,
-            }),
-            sample_name: apart.sample_name,
-        })
-    }
-
-    /// Submits the records `folded` was made of; the lines that go after what is ready are handed
-    /// back.
-    pub fn append(&mut self, folded: Folded) -> Result<String, EngineError> {
-        let (mut rest, mut lines) = (folded.rest, String::new());
-        if self.sample_name.is_none() {
-            self.sample_name = folded.sample_name;
-        }
-        if let Some(first) = folded.first {
-            let covered = self.next_available_start >= first.starting.start
-                && self.contig_of_next_available_start.as_ref() == Some(&first.starting.contig);
-            let goes_on = match &self.current_block {
-                _ if covered => None,
-                Some(open) => open.goes_on_in(&first),
-                None => Some(false),
-            };
-            match goes_on {
-                Some(true) => {
-                    let open = self.current_block.as_mut();
-                    open.expect("it goes on").join(first)?;
-                }
-                Some(false) => {
-                    self.emit_current_block();
-                    self.current_block = Some(first);
-                }
-                None => {
-                    for record in &folded.lead {
-                        self.submit_from_model(record)?;
-                    }
-                    // What is left of the rest starts at the first call.
-                    rest = rest.and_then(|mut rest| {
-                        rest.lines.drain(..rest.first_call?);
-                        Some(rest)
-                    });
-                }
-            }
-            if goes_on.is_some() {
-                self.next_available_start = -1;
-                self.contig_of_next_available_start = None;
-            }
-        }
-        if let Some(rest) = rest {
-            self.emit_current_block();
-            lines = rest.lines;
-            self.current_block = rest.open;
-            self.next_available_start = rest.next_available_start;
-            self.contig_of_next_available_start = rest.contig_of_next_available_start;
-        }
-        Ok(lines)
-    }
-
     /// `consumeFinalizedItems`. `std::mem::take` moves the queue out and leaves an empty one,
     /// the Java's copy-then-`clear()`.
     pub fn drain(&mut self) -> Vec<VariantContext> {
@@ -1368,16 +1147,8 @@ impl BlockCombiner {
         ready.into_iter().map(|one| self.record(one)).collect()
     }
 
-    /// [`Self::drain`], the records' lines added to `out`, up to the first that is refused.
-    pub fn drain_lines<E>(
-        &mut self,
-        lines: &RecordLines<'_, E>,
-        out: &mut String,
-    ) -> Result<(), E> {
-        let ready = std::mem::take(&mut self.to_output);
-        (ready.into_iter()).try_for_each(|one| self.write_line(one, lines, out))
-    }
-
+    /// The record the Java queues: for a block,
+    /// `currentBlock.toVariantContext(sampleName, floorBlocks)`.
     fn record(&self, ready: Ready) -> VariantContext {
         match ready {
             Ready::Record(vc) => vc,
@@ -1387,23 +1158,6 @@ impl BlockCombiner {
                 block.into_variant_context(sample, self.floor_blocks)
             }
         }
-    }
-
-    fn write_line<E>(
-        &self,
-        ready: Ready,
-        lines: &RecordLines<'_, E>,
-        out: &mut String,
-    ) -> Result<(), E> {
-        if let (Ready::Block(block), Some(sample), false) =
-            (&ready, lines.blocks, self.floor_blocks)
-        {
-            let its_own = sample.is_none_or(|name| Some(name) == self.sample_name.as_deref());
-            if its_own && block.write_line(sample.is_some(), out) {
-                return Ok(());
-            }
-        }
-        (lines.add)(self.record(ready), out)
     }
 
     /// `signalEndOfInput`.
