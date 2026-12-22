@@ -7,7 +7,9 @@
 
 use gatk_engine::interval::SimpleInterval;
 use gatk_engine::variant_source::intervals_for_traversal;
-use htsjdk_vcf::genotype_parse::{parse_genotypes, GenotypeContext};
+use htsjdk_vcf::genotype_parse::{
+    parse_genotypes, DeferredVcfGenotypes, GenotypeContext, VcfGenotypeSource,
+};
 use htsjdk_vcf::genotypes_context::GenotypesContext;
 use htsjdk_vcf::header_parse::VcfVersion;
 use htsjdk_vcf::reader::VcfFile;
@@ -118,6 +120,8 @@ pub struct Records<'a> {
     skip: Option<Skip<'a>>,
     /// The genotype columns are passed over: the records are sites.
     sites: bool,
+    /// Where a deferred parse reads the header from, and the last record's contig.
+    deferred: Option<(Arc<VcfGenotypeSource>, Arc<str>)>,
     traversal: Option<Traversal>,
 }
 
@@ -139,6 +143,7 @@ impl<'a> Records<'a> {
             }),
             skip: None,
             sites: false,
+            deferred: None,
             traversal: None,
         }
     }
@@ -158,6 +163,19 @@ impl<'a> Records<'a> {
     /// refused.
     pub fn sites(mut self) -> Self {
         self.sites = true;
+        self
+    }
+
+    /// The same records, whose genotypes are not parsed until something looks at them, for a tool
+    /// that copies them through: the reference never parses those, so a malformed sample column is
+    /// copied rather than refused. A deferred block that fails to parse makes its `Deref` panic, so
+    /// this is not for a tool that reads genotypes. Samples not in sorted order are parsed at the
+    /// read, as `parseVCFLine` does.
+    pub fn deferring(mut self, file: &VcfFile) -> Self {
+        self.deferred = self.samples_were_already_sorted.then(|| {
+            let source = VcfGenotypeSource::new(file.header.clone(), file.codec_version);
+            (source, Arc::from(""))
+        });
         self
     }
 
@@ -268,6 +286,22 @@ impl Records<'_> {
         self.line_number += 1;
         let mut variant = decoded.variant;
         if let Some(block) = decoded.genotype_block.filter(|_| !self.sites) {
+            if let Some((source, contig)) = &mut self.deferred {
+                // The codec's state a late parse quotes: the line read last.
+                source.advance(self.line_number, line);
+                if **contig != *variant.contig {
+                    *contig = Arc::from(variant.contig.as_str());
+                }
+                let parser = DeferredVcfGenotypes::on_shared_contig(
+                    source,
+                    variant.alleles.clone(),
+                    Arc::clone(contig),
+                    variant.start,
+                );
+                variant.genotypes =
+                    GenotypesContext::deferred_vcf(block, self.samples.clone(), parser);
+                return Ok(Some(variant));
+            }
             let context = GenotypeContext {
                 line,
                 header: self.header,

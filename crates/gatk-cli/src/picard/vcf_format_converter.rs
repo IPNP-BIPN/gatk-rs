@@ -65,7 +65,7 @@ fn streamed(parser: &Parser, input: &str, output: &str, create_index: bool) -> O
     }
     output_type(output).ok()?;
     let mut out = VcfStream::create(parser, output, &file.header, create_index, None)?;
-    for record in Records::new(Body::Stream(lines), &file, header_lines) {
+    for record in Records::new(Body::Stream(lines), &file, header_lines).deferring(&file) {
         out.write(&record.ok()?)?;
     }
     out.finish(parser)

@@ -13,9 +13,9 @@
 //! * The input is read with `next_block`'s checks on every block, as `decompress_all` reads it,
 //!   and split into lines at `\n`, which no UTF-8 sequence contains, so the lossy decoding of
 //!   each piece is the lossy decoding of the whole.
-//! * Each piece is parsed as the header followed by its lines, so every record is parsed against
-//!   the same header as in the whole file; only a refusal's line number would differ, and a
-//!   refusal is the exact path's.
+//! * Every record is parsed against the header, as in the whole file; only a refusal's line number
+//!   would differ, and a refusal is the exact path's. The sample columns are copied, never parsed,
+//!   as Picard copies them.
 //! * Each record is encoded with the header's encoder, as `write_vcf` encodes it, after the
 //!   header's own text.
 //! * A text file's `.idx` is [`OnTheFlyIndex`], which the exact path's index is built by too.
@@ -45,10 +45,10 @@ use crate::runners::{
     argument, dictionary_from_any, flag, header_dictionary, java_absolute_path, modified_millis,
     output_compression, OnTheFlyIndex,
 };
+use crate::vcf_stream::{Body, Records};
 
-/// How much text each parse takes: enough that the header parsed again with every piece is lost
-/// in it, little enough that the records of one piece are a few megabytes.
-const PIECE: usize = 1 << 22;
+/// How much text is read at a time.
+const PIECE: usize = 1 << 20;
 
 /// The run, streamed. `false` when the exact path has to answer instead; nothing is left behind.
 pub(super) fn split(parser: &Parser, input: &str, snp_output: &str, indel_output: &str) -> bool {
@@ -91,7 +91,8 @@ fn run(
 
     let mut lines = Lines::open(input)?;
     let header_text = lines.header()?;
-    let header = read_vcf(&header_text).ok()?.header;
+    let file = read_vcf(&header_text).ok()?;
+    let header = &file.header;
     let has_dictionary = header
         .lines
         .iter()
@@ -99,7 +100,7 @@ fn run(
     if create_index && given.is_none() && !has_dictionary {
         return None;
     }
-    let encoder = VcfEncoder::new(&header);
+    let encoder = VcfEncoder::new(header);
     let written_header = header.write();
 
     let (level, deflater) = output_compression(parser);
@@ -111,21 +112,19 @@ fn run(
     snps.write(&written_header)?;
     indels.write(&written_header)?;
 
-    let mut text = header_text.clone();
     let mut line = String::new();
     while let Some(piece) = lines.piece(PIECE)? {
-        text.truncate(header_text.len());
-        text.push_str(&piece);
-        for record in &read_vcf(&text).ok()?.records {
+        for record in Records::new(Body::Text(piece.lines()), &file, 0).deferring(&file) {
+            let record = record.ok()?;
             // The indel test runs first, though no record can answer both.
-            let sink = match record_type(record) {
+            let sink = match record_type(&record) {
                 RecordType::Indel => &mut indels,
                 RecordType::Snp => &mut snps,
                 _ if strict => return None,
                 _ => continue,
             };
             line.clear();
-            encoder.encode_into(record, &mut line).ok()?;
+            encoder.encode_into(&record, &mut line).ok()?;
             line.push('\n');
             sink.write(&line)?;
         }
@@ -238,11 +237,11 @@ impl Lines {
 /// One output: a scratch file renamed into place once it is complete, and its index as it grows.
 struct Sink {
     temp: String,
-    body: Body,
+    body: Written,
     index: Index,
 }
 
-enum Body {
+enum Written {
     Text(BufWriter<File>),
     Block(Box<BgzfWriter<BufWriter<File>>>),
 }
@@ -265,7 +264,7 @@ impl Sink {
         // blocks in flight anyway, and one thread is what the reference uses.
         let (body, index) = if let Some((level, _)) = compression {
             (
-                Body::Block(Box::new(gatk_engine::bgzf::writer(file, level))),
+                Written::Block(Box::new(gatk_engine::bgzf::writer(file, level))),
                 if create_index {
                     Index::Tabix(TabixIndexCreator::new(TabixFormat::VCF), Order::default())
                 } else {
@@ -274,7 +273,7 @@ impl Sink {
             )
         } else {
             (
-                Body::Text(file),
+                Written::Text(file),
                 if create_index {
                     Index::Tribble(OnTheFlyIndex::new())
                 } else {
@@ -292,7 +291,7 @@ impl Sink {
     /// Text that ends in a newline: the header, or one record.
     fn write(&mut self, text: &str) -> Option<()> {
         match (&mut self.body, &mut self.index) {
-            (Body::Text(file), index) => {
+            (Written::Text(file), index) => {
                 if let Index::Tribble(index) = index {
                     for line in text.split_inclusive('\n') {
                         index.add_line(line);
@@ -300,7 +299,7 @@ impl Sink {
                 }
                 file.write_all(text.as_bytes()).ok()
             }
-            (Body::Block(writer), index) => {
+            (Written::Block(writer), index) => {
                 if let Index::Tabix(creator, order) = index {
                     for line in text.split_inclusive('\n') {
                         let Some(feature) = feature_of_line(line, Codec::Vcf) else {
@@ -333,7 +332,7 @@ impl Sink {
         dictionary: &[(String, i32)],
     ) -> Option<()> {
         match (self.body, self.index) {
-            (Body::Text(file), index) => {
+            (Written::Text(file), index) => {
                 let file = file.into_inner().ok()?;
                 let size = file.metadata().ok()?.len() as i64;
                 drop(file);
@@ -345,7 +344,7 @@ impl Sink {
                 }
                 Some(())
             }
-            (Body::Block(writer), index) => {
+            (Written::Block(writer), index) => {
                 let file = writer.finish().ok()?.into_inner().ok()?;
                 let size = file.metadata().ok()?.len();
                 drop(file);

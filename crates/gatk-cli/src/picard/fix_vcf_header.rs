@@ -72,7 +72,11 @@ fn streamed(
     let file = htsjdk_vcf::reader::read_vcf(&text).ok()?;
     let mut out = VcfStream::create(parser, output, &header, true, None)?;
     let bcf = crate::bcf::is_bcf(output);
-    for record in Records::new(Body::Stream(lines), &file, header_lines) {
+    let mut records = Records::new(Body::Stream(lines), &file, header_lines);
+    if !bcf {
+        records = records.deferring(&file);
+    }
+    for record in records {
         let record = record.ok()?;
         out.write(&record)?;
         if bcf {

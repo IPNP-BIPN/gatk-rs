@@ -48,7 +48,11 @@ fn streamed(
     let mut header = file.header.clone();
     header.samples = wanted.clone();
     let mut out = VcfStream::create(parser, output, &header, create_index, None)?;
-    for record in Records::new(Body::Stream(lines), &file, header_lines) {
+    let mut records = Records::new(Body::Stream(lines), &file, header_lines);
+    if wanted.is_empty() {
+        records = records.sites();
+    }
+    for record in records {
         let mut record = record.ok()?;
         record
             .genotypes
