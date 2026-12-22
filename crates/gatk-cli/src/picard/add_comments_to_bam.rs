@@ -3,15 +3,18 @@
 //! `BamFileIoUtils.reheaderBamFile` asserts the INPUT writable before it copies a block, because
 //! the copy is written for the in-place case too: a corpus mounted read-only refuses every BAM.
 
-use std::io::{BufRead, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 
 use gatk_barclay::Parser;
 use gatk_engine::bgzf::{check_termination, FileTermination, WriterExt as _};
 use gatk_tools::add_comments_to_bam::{is_refused_by_name, CommentError};
 use gatk_tools::main_entry::{Thrown, PORT_FAILURE};
+use gatk_tools::read_walker_refusal::RUNTIME_EOF;
 
 use super::{absolute, assert_readable, assert_writable, thrown};
-use crate::runners::{argument, arguments, flag, is_coordinate_sorted, output_compression};
+use crate::runners::{
+    argument, arguments, flag, is_coordinate_sorted, output_compression, reads_traversal_error,
+};
 
 pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> {
     let input = argument(parser, "INPUT").unwrap_or_default();
@@ -40,6 +43,8 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
         }
         (length, _) => length,
     };
+    // Before the output is touched, which may be the input.
+    let head = Head::read(&input)?;
     // In place, the open file outlives its name, which the output then takes.
     if std::fs::canonicalize(&input).ok() == std::fs::canonicalize(&output).ok() {
         std::fs::remove_file(&output).map_err(|error| failed(&output, error))?;
@@ -47,14 +52,9 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
     let mut out = std::io::BufWriter::new(
         std::fs::File::create(&output).map_err(|error| failed(&output, error))?,
     );
-    reheader(
-        &mut bam,
-        end,
-        &comments,
-        output_compression(parser),
-        &mut out,
-    )
-    .map_err(|error| Thrown::non_user(PORT_FAILURE, error))?;
+    let compression = output_compression(parser);
+    reheader(head, &mut bam, end, &comments, compression, &mut out)
+        .map_err(|error| Thrown::non_user(PORT_FAILURE, error))?;
     out.flush().map_err(|error| failed(&output, error))?;
     drop(out);
     // shortcut: CREATE_MD5_FILE and CREATE_INDEX are only reachable on a writable input, which the
@@ -92,19 +92,18 @@ pub(super) fn termination(bam: &mut std::fs::File) -> std::io::Result<(u64, File
 /// `BamFileIoUtils.reheaderBamFile`: the new header compressed as the run compresses, then the
 /// input's records block-copied, up to `end`.
 fn reheader(
+    mut head: Head,
     bam: &mut std::fs::File,
     end: u64,
     comments: &[String],
     compression: (u32, htsjdk_bgzf::Deflater),
     out: &mut impl Write,
 ) -> Result<(), String> {
-    let head = Head::read(bam)?;
-    let mut header = head.header()?;
     for comment in comments {
-        header.add_comment(comment);
+        head.header.add_comment(comment);
     }
     let block =
-        htsjdk_bam::writer::write_bam_header_block(&header).map_err(|e| format!("{e:?}"))?;
+        htsjdk_bam::writer::write_bam_header_block(&head.header).map_err(|e| format!("{e:?}"))?;
     let header_plain = gatk_engine::bgzf::decompress_all(&block).map_err(|e| format!("{e:?}"))?;
     out.write_all(&compress(&header_plain, compression)?)
         .map_err(|e| format!("{e:?}"))?;
@@ -123,48 +122,52 @@ pub(super) fn compress(
         .map_err(|e| format!("{e:?}"))
 }
 
-/// The start of a BAM: the blocks up to and including the one its first record starts in.
+/// The start of a BAM: its header, and what the block its first record starts in holds past it.
 pub(super) struct Head {
-    /// Those blocks, inflated.
-    plain: Vec<u8>,
-    /// Where the first record starts in `plain`, which is its end when there is no record.
-    first_record: usize,
+    header: htsjdk_bam::header::SamHeader,
+    /// Inflated; empty when there is no record.
+    records: Vec<u8>,
     /// Where the next block is in the file.
     next_block: u64,
 }
 
 impl Head {
-    pub(super) fn read(bam: &mut std::fs::File) -> Result<Head, String> {
-        let failed = |error: std::io::Error| format!("{error:?}");
-        bam.seek(SeekFrom::Start(0)).map_err(failed)?;
-        let mut reader = gatk_engine::bgzf::Reader::new(std::io::BufReader::new(bam));
-        let mut plain = Vec::new();
-        let mut next_block = 0;
-        loop {
-            let data = reader.fill_buf().map_err(failed)?;
-            let read = data.len();
-            plain.extend_from_slice(data);
-            reader.consume(read);
-            // At the end the reader is past the terminator, which is still to be copied.
-            if read > 0 {
-                next_block = reader.position();
+    /// Refuses what has no whole header in the words of `findVirtualOffsetOfFirstRecordInBam`, so
+    /// that it is never taken for a BAM without records.
+    pub(super) fn read(path: &str) -> Result<Head, Thrown> {
+        use gatk_engine::reads::{bam_header, ReadsError};
+        let (header, first_record) =
+            bam_header(std::path::Path::new(path)).map_err(|error| match error {
+                // Its `catch` of an `IOException`.
+                ReadsError::Thrown {
+                    class: class @ "java.io.IOException",
+                    message,
+                } => thrown(RUNTIME_EOF, format!("{class}: {message}")),
+                error => reads_traversal_error(error),
+            })?;
+        let failed = |error: String| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}"));
+        let bam = std::fs::File::open(path).map_err(|error| failed(error.to_string()))?;
+        let mut blocks = htsjdk_bgzf::BgzfReader::new(std::io::BufReader::new(bam));
+        let (mut inflated, mut records, mut next_block) = (0, Vec::new(), 0);
+        // A header that fills its block leaves the first record to the next one.
+        while inflated <= first_record {
+            let Some(block) = blocks.next_block().map_err(|e| failed(format!("{e:?}")))? else {
+                break;
+            };
+            // The terminator, which is still to be copied.
+            if block.data.is_empty() {
+                continue;
             }
-            // A record at a block's very end starts the next one.
-            let first_record = header_length(&plain).filter(|&length| length < plain.len());
-            if read == 0 || first_record.is_some() {
-                return Ok(Head {
-                    first_record: first_record.unwrap_or(plain.len()),
-                    next_block,
-                    plain,
-                });
-            }
+            next_block = block.block_address + block.block_compressed_size as u64;
+            let header = (first_record - inflated).min(block.data.len());
+            inflated += block.data.len();
+            records = block.data[header..].to_vec();
         }
-    }
-
-    fn header(&self) -> Result<htsjdk_bam::header::SamHeader, String> {
-        let reader =
-            htsjdk_bam::reader::BamReader::new(&self.plain).map_err(|e| format!("{e:?}"))?;
-        Ok(reader.header.text.clone())
+        Ok(Head {
+            header,
+            records,
+            next_block,
+        })
     }
 
     /// `BamFileIoUtils.blockCopyBamFile` past the termination check and without the header: the
@@ -179,9 +182,8 @@ impl Head {
         out: &mut impl Write,
     ) -> Result<(), String> {
         let failed = |error: std::io::Error| format!("{error:?}");
-        let records = &self.plain[self.first_record..];
-        if !records.is_empty() {
-            out.write_all(&compress(records, compression)?)
+        if !self.records.is_empty() {
+            out.write_all(&compress(&self.records, compression)?)
                 .map_err(failed)?;
         }
         bam.seek(SeekFrom::Start(self.next_block)).map_err(failed)?;
@@ -189,20 +191,4 @@ impl Head {
         std::io::copy(&mut bam.take(rest), out).map_err(failed)?;
         Ok(())
     }
-}
-
-/// The length of a BAM header from its first bytes, once they hold all of its lengths.
-fn header_length(plain: &[u8]) -> Option<usize> {
-    let int = |at: usize| {
-        plain
-            .get(at..at + 4)
-            .map(|b| i32::from_le_bytes(b.try_into().unwrap()).max(0) as usize)
-    };
-    let mut at = 8 + int(4)?;
-    let references = int(at)?;
-    at += 4;
-    for _ in 0..references {
-        at += 4 + int(at)? + 4;
-    }
-    Some(at)
 }

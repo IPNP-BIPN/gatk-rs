@@ -70,8 +70,8 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
                 .and_then(|_| std::io::copy(&mut (&mut file).take(end), &mut out))
                 .map_err(|error| failed(&output, error))?;
         } else {
-            Head::read(&mut file)
-                .and_then(|head| head.copy_records(&mut file, end, compression, &mut out))
+            Head::read(input)?
+                .copy_records(&mut file, end, compression, &mut out)
                 .map_err(|error| Thrown::non_user(PORT_FAILURE, error))?;
         }
     }

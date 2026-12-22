@@ -18183,7 +18183,7 @@ pub fn gtf_to_bed(parser: &Parser) -> Outcome {
 /// row 9 of `UnmarkDuplicates`' array, where a BAM is handed the OTHER BAM's index: the query
 /// lands mid-file, the next record's length reads as zero, and the port answered a user banner
 /// where the reference answered `htsjdk.samtools.SAMFormatException: Invalid record length: 0`.
-fn reads_traversal_error(error: gatk_engine::reads::ReadsError) -> Thrown {
+pub(crate) fn reads_traversal_error(error: gatk_engine::reads::ReadsError) -> Thrown {
     use gatk_engine::reads::ReadsError;
     match error {
         ReadsError::Malformed(detail) => {
