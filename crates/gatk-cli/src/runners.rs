@@ -29129,11 +29129,16 @@ fn donor_header(donor: &str) -> Result<SamHeader, Thrown> {
 /// a cluster is collapsed inside `apply` of the record that closed it, and at the end only by the
 /// final flush.
 pub fn sv_cluster(parser: &Parser) -> Outcome {
-    let mut walker = SvClusterWalker::start(parser, "SVCluster", Vec::new())?;
+    sv_cluster_run(parser, true).or_else(|_| sv_cluster_run(parser, false))
+}
+
+fn sv_cluster_run(parser: &Parser, stream: bool) -> Outcome {
+    let mut walker = SvClusterWalker::start(parser, "SVCluster", Vec::new(), stream)?;
     let mut engine = walker.engine(sv_cluster_linkage(parser));
     let traversed = walker.traverse(|walker, mut record| {
         let member = walker.member(&mut record)?;
-        walker.add_and_build(&mut engine, member, &record)
+        walker.add_and_build(&mut engine, member, &record)?;
+        walker.settle(&record, || engine.first_held())
     });
     if let Err(error) = traversed.and_then(|()| walker.build_all(engine.flush())) {
         return walker.refuse(error);
@@ -29160,6 +29165,10 @@ pub fn sv_cluster(parser: &Parser) -> Outcome {
 /// Each stratum's engine closes its clusters as `SVCluster`'s does, at a new contig of its own
 /// included, and the engines are flushed at the end in the `HashMap` order the strata already have.
 pub fn grouped_sv_cluster(parser: &Parser) -> Outcome {
+    grouped_sv_cluster_run(parser, true).or_else(|_| grouped_sv_cluster_run(parser, false))
+}
+
+fn grouped_sv_cluster_run(parser: &Parser, stream: bool) -> Outcome {
     use gatk_tools::grouped_sv_cluster as grouped;
     use htsjdk_vcf::variant::Value;
 
@@ -29172,7 +29181,7 @@ pub fn grouped_sv_cluster(parser: &Parser) -> Outcome {
         description: "Stratum ID".to_string(),
         extra: Vec::new(),
     };
-    let mut walker = SvClusterWalker::start(parser, "GroupedSVCluster", vec![strat_line])?;
+    let mut walker = SvClusterWalker::start(parser, "GroupedSVCluster", vec![strat_line], stream)?;
     let config = argument(parser, "stratify-config").ok_or_else(|| {
         Thrown::command_line(
             "Argument stratify-config was missing: Argument 'stratify-config' is required",
@@ -29245,7 +29254,7 @@ pub fn grouped_sv_cluster(parser: &Parser) -> Outcome {
                         member.genotypes,
                         &member.filters,
                     )
-                    .map_err(|_| walker.wrapped(record, true))
+                    .map_err(|_| walker.wrapped(record, true))?;
             }
             1 => {
                 let name = matches[0].name.clone();
@@ -29258,10 +29267,13 @@ pub fn grouped_sv_cluster(parser: &Parser) -> Outcome {
                     .iter_mut()
                     .find(|(stratum, _)| *stratum == name)
                     .expect("a bucket per stratum");
-                walker.add_and_build(&mut bucket.1, member, record)
+                walker.add_and_build(&mut bucket.1, member, record)?;
             }
-            _ => Err(walker.wrapped(record, true)),
+            _ => return Err(walker.wrapped(record, true)),
         }
+        walker.settle(record, || {
+            buckets.iter().filter_map(|(_, engine)| engine.first_held())
+        })
     });
     if let Err(error) = traversed {
         return walker.refuse(error);
@@ -29389,6 +29401,12 @@ struct SvClusterWalker<'p> {
     input: String,
     /// The driving variants, until [`Self::traverse`] walks them.
     driving: Option<multi_variant::DrivingVariants>,
+    /// Of a streamed run: each input's records left in its file, and the output written as its
+    /// records are settled.
+    readers: Vec<(crate::vcf_stream::LineReader, usize)>,
+    sink: Option<vcf_stream::VcfStream>,
+    /// Where the output has been written to: every record that starts before it.
+    settled: (usize, i64),
     intervals: Option<Vec<gatk_engine::interval::SimpleInterval>>,
     output: String,
     algorithm: gatk_tools::sv_cluster::Algorithm,
@@ -29424,6 +29442,7 @@ impl<'p> SvClusterWalker<'p> {
         parser: &'p Parser,
         tool: &str,
         extra: Vec<htsjdk_vcf::header::HeaderLine>,
+        stream: bool,
     ) -> Result<Self, Thrown> {
         use gatk_tools::sv_collapser as collapser;
         use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType};
@@ -29436,11 +29455,18 @@ impl<'p> SvClusterWalker<'p> {
             ));
         }
         let cross_validate = !flag(parser, "disable-sequence-dictionary-validation");
-        let driving = multi_variant::open(inputs, cross_validate)?;
+        let (driving, readers) = if stream {
+            multi_variant::open_streamed(inputs, cross_validate).ok_or_else(streamed_run_restart)?
+        } else {
+            (multi_variant::open(inputs, cross_validate)?, Vec::new())
+        };
         let VariantWalkerStart { intervals, .. } = driving.startup(parser)?;
         // Under `-L` each input is asked for an index here, before the writer exists, as the data
         // source's construction does.
         if gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref()).is_some() {
+            if stream {
+                return Err(streamed_run_restart());
+            }
             driving.reached(intervals.as_deref())?;
         }
         let output = argument(parser, "output").ok_or_else(|| {
@@ -29572,10 +29598,17 @@ impl<'p> SvClusterWalker<'p> {
         });
         let mut written = header.clone();
         apply_sites_only(parser, &mut written, &mut []);
+        if stream && !streams_to(parser, &output, &written) {
+            return Err(streamed_run_restart());
+        }
+        let sink = stream.then(|| vcf_stream::VcfStream::open(parser, &output, &written.write()));
         Ok(SvClusterWalker {
             parser,
             input: String::new(),
             driving: Some(driving),
+            readers,
+            sink,
+            settled: (0, i64::MIN),
             intervals,
             output,
             algorithm,
@@ -29613,6 +29646,14 @@ impl<'p> SvClusterWalker<'p> {
             .iter()
             .map(|input| input.input.name().to_string())
             .collect();
+        if self.sink.is_some() {
+            for item in driving.stream(std::mem::take(&mut self.readers)) {
+                let (input, record) = item.map_err(|_| streamed_run_restart())?;
+                self.input.clone_from(&names[input]);
+                apply(self, std::borrow::Cow::Owned(record))?;
+            }
+            return Ok(());
+        }
         let (order, failure) = driving.merged(self.intervals.as_deref())?;
         for (input, record) in order {
             self.input.clone_from(&names[input]);
@@ -29642,7 +29683,7 @@ impl<'p> SvClusterWalker<'p> {
     /// `SVClusterWalker.apply` up to `applyRecord`: the conversion, and `--fast-mode`'s carriers.
     ///
     /// A record the traversal owns gives its genotypes up rather than copying them: it is a
-    /// streamed run's, whose refusals are never shown (see [`Self::streamed_or_whole`]).
+    /// streamed run's, whose refusals are never shown.
     fn member(
         &self,
         record: &mut std::borrow::Cow<'_, htsjdk_vcf::variant::VariantContext>,
@@ -29802,10 +29843,54 @@ impl<'p> SvClusterWalker<'p> {
         self.pending.push(gatk_tools::sv_call_record::to_variant(
             &call, alleles, genotypes, filters,
         ));
-        if self.pending.len() >= 1024 {
+        if self.sink.is_none() && self.pending.len() >= 1024 {
             self.encode_pending();
         }
         Ok(())
+    }
+
+    /// Of a streamed run, once in a while: the records built are written up to where one still to
+    /// come may start, which is `record`, just applied, or the first call an engine still holds.
+    fn settle<'m, I: IntoIterator<Item = &'m gatk_tools::sv_collapser::Member>>(
+        &mut self,
+        record: &htsjdk_vcf::variant::VariantContext,
+        held: impl FnOnce() -> I,
+    ) -> Result<(), Thrown> {
+        if self.sink.is_none() || self.pending.len() < 1024 {
+            return Ok(());
+        }
+        let first = (held().into_iter())
+            .map(|member| {
+                let call = &member.call;
+                (
+                    self.contig_index(&call.contig_a),
+                    i64::from(call.position_a),
+                )
+            })
+            .fold((self.contig_index(&record.contig), record.start), Ord::min);
+        self.encode_pending();
+        self.write_settled(first)
+    }
+
+    /// The records built that sort before `end`, written: by contig then start, stably.
+    fn write_settled(&mut self, end: (usize, i64)) -> Result<(), Thrown> {
+        self.built
+            .sort_by_key(|(contig, start, _)| (*contig, *start));
+        let sink = self.sink.as_mut().expect("a streamed run");
+        let settled = (self.built).partition_point(|(contig, start, _)| (*contig, *start) < end);
+        for (contig, start, line) in self.built.drain(..settled) {
+            // A record that belongs among the ones already written needs the whole sort.
+            let (true, Ok(line)) = ((contig, start) >= self.settled, line) else {
+                return Err(streamed_run_restart());
+            };
+            sink.write_line(&line);
+        }
+        self.settled = self.settled.max(end);
+        Ok(())
+    }
+
+    fn contig_index(&self, contig: &str) -> usize {
+        (self.sequences.iter().position(|(name, _)| name == contig)).unwrap_or(usize::MAX)
     }
 
     /// The pending records encoded, each to its own line, in the order they were built.
@@ -29820,11 +29905,7 @@ impl<'p> SvClusterWalker<'p> {
         let mut pending = std::mem::take(&mut self.pending);
         apply_sites_only(self.parser, &mut self.written.clone(), &mut pending);
         for record in pending {
-            let contig = self
-                .sequences
-                .iter()
-                .position(|(name, _)| *name == record.contig)
-                .unwrap_or(usize::MAX);
+            let contig = self.contig_index(&record.contig);
             let start = record.start;
             let mut line = String::new();
             let encoded = match encoder.encode_into(&record, &mut line) {
@@ -29839,8 +29920,12 @@ impl<'p> SvClusterWalker<'p> {
     }
 
     /// `closeTool` after a refusal: the writer was opened with its header, and the sorting buffer
-    /// is never flushed into it.
-    fn refuse(&self, error: Thrown) -> Outcome {
+    /// is never flushed into it. A streamed run leaves the refusal to the whole one.
+    fn refuse(&mut self, error: Thrown) -> Outcome {
+        if let Some(sink) = self.sink.take() {
+            sink.abandon();
+            return Err(error);
+        }
         self.write(Vec::new())?;
         Err(error)
     }
@@ -29856,6 +29941,15 @@ impl<'p> SvClusterWalker<'p> {
     /// record in that order the writer refuses is the refusal, and nothing is written.
     fn finish(&mut self) -> Result<(), Thrown> {
         self.encode_pending();
+        if self.sink.is_some() {
+            let written = self.write_settled((usize::MAX, i64::MAX));
+            let sink = self.sink.take().expect("a streamed run");
+            if written.is_err() || !self.built.is_empty() {
+                sink.abandon();
+                return Err(streamed_run_restart());
+            }
+            return sink.finish();
+        }
         let mut built = std::mem::take(&mut self.built);
         built.sort_by_key(|(contig, start, _)| (*contig, *start));
         let mut out = self.written.write();
