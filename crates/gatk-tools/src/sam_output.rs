@@ -1361,18 +1361,14 @@ mod tests {
     #[test]
     fn a_read_that_cannot_be_copied_is_refused_as_one_written() {
         let far = 536_870_913;
-        for (place, words) in [
+        let not_indexed = "Exception when processing alignment for BAM index";
+        for (place, indexed, words) in [
             // Before the read that it follows, too far for the bin of a record, and for an index.
-            ((0, 1), "Alignments added out of order"),
-            ((1, far), "Encode"),
-            (
-                (2, far),
-                "Exception when processing alignment for BAM index",
-            ),
-            (
-                (1, 200_000),
-                "Exception when processing alignment for BAM index",
-            ),
+            ((0, 1), true, "Alignments added out of order"),
+            ((1, far), false, "Read position too high for BAI bin"),
+            ((1, far), true, not_indexed),
+            ((2, far), true, not_indexed),
+            ((1, 200_000), true, not_indexed),
         ] {
             for at in [40, 6_000] {
                 let mut reads: Vec<Vec<u8>> = (0..at).map(|i| read(i, 0, 5 + i as i32)).collect();
@@ -1389,7 +1385,7 @@ mod tests {
                     let source = ReadsDataSource::from_bam_bytes(path, &bam(&reads)).unwrap();
                     for lean in [false, true] {
                         let [written, copied] =
-                            written_and_copied(&source, &[], lean, true, refused);
+                            written_and_copied(&source, &[], lean, indexed, refused);
                         assert_eq!(written, copied, "{place:?} {at} {after:?} {lean}");
                         // The reader has not handed it out when it refuses the one after it.
                         let error = written.unwrap_err();

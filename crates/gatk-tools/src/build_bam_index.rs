@@ -200,6 +200,8 @@ fn index_reads(
         tags: validation.map_or(&[], |_| const { &[*b"RG"] }),
     });
     let mut read = 0;
+    // What refuses a read, which the iterator hands out once it has read the next.
+    let mut refusal = None;
     loop {
         // The chunk spans the record's own bytes, its length word included.
         let start = reader.virtual_pos();
@@ -241,6 +243,9 @@ fn index_reads(
                 .check(record, read, true)
                 .map_err(|refusal| IndexError::Read(SAM_FORMAT, refusal))?;
         }
+        if refusal.is_some() {
+            break;
+        }
         let indexed = indexer.process(
             record.reference_index,
             (record.alignment_start, record.alignment_end()),
@@ -248,9 +253,9 @@ fn index_reads(
             Chunk { start, end },
         );
         if indexed.is_none() {
-            let refusal = not_indexed(&whole()?, &names);
-            return Err(IndexError::Read("htsjdk.samtools.SAMException", refusal));
+            let message = not_indexed(&whole()?, &names);
+            refusal = Some(IndexError::Read("htsjdk.samtools.SAMException", message));
         }
     }
-    Ok(indexer.finish())
+    refusal.map_or_else(|| Ok(indexer.finish()), Err)
 }

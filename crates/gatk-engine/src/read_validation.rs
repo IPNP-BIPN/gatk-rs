@@ -338,16 +338,19 @@ impl Validation {
     pub fn errors(&self, read: &BamRecord, decodes_cigar: bool) -> Vec<Invalid> {
         let name = |index| Some(self.sequence(index)?.0.as_str());
         let names = [name(read.reference_index), name(read.mate_reference_index)];
-        self.errors_as_named(read, names, decodes_cigar && !read.read_bases.is_empty())
+        let decodes_cigar = decodes_cigar && !read.read_bases.is_empty();
+        self.errors_as_named(read, names, decodes_cigar, self.strict && !self.of_cram)
     }
 
     /// [`Self::errors`] of a read whose reference and mate's reference have `names`, which SAM text
-    /// may give where the header does not know them.
+    /// may give where the header does not know them. `first_only` is `isValid`'s own argument, for
+    /// which all that is wrong with the flags stands.
     pub fn errors_as_named(
         &self,
         read: &BamRecord,
         [reference, mate]: [Option<&str>; 2],
         decodes_cigar: bool,
+        first_only: bool,
     ) -> Vec<Invalid> {
         let mut errors = Vec::new();
         let flag = |mask| read.flags & mask != 0;
@@ -442,9 +445,8 @@ impl Validation {
                 ));
             }
         }
-        // STRICT asks for the first alone, and a read group that is no text is refused as it is asked
-        // for.
-        if self.strict && !errors.is_empty() {
+        // A read group that is no text is refused as it is asked for.
+        if first_only && !errors.is_empty() {
             return errors;
         }
         crate::read::read_group(read, |id| {

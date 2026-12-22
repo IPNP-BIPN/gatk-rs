@@ -1093,7 +1093,7 @@ impl SamText {
             text_parse::parse_cigar(cigar).map_err(|error| refused(line_refusal(error)))?;
 
         if let Some(validation) = &self.validation {
-            let errors = validation.errors_as_named(&record, [reference, mate], true);
+            let errors = validation.errors_as_named(&record, [reference, mate], true, false);
             let (of_cigar, errors): (Vec<_>, Vec<_>) =
                 errors.into_iter().partition(|error| error.of_cigar);
             validation
