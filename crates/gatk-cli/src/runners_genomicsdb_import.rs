@@ -997,17 +997,25 @@ fn raw_sample_value_the_reader_loses(line: &str, strings: &[String]) -> Option<S
 /// A reader of `path` from the first record tabix's linear index at `index` says can overlap
 /// `contig:start`; `None` when there is no index or it does not say, and the read starts at the
 /// header. The records before the interval that it still reads are filtered as any others.
-///
-/// shortcut: a hand parse of the `.tbi` and a seek of the BGZF file under a fresh reader, since
-/// the htsjdk-rs pin has neither a tabix reader nor a BGZF seek; htsjdk-rs #327 (perf/sprint-io)
-/// has both, and the pin bump replaces this.
 pub(crate) fn seek_to(
     path: &str,
     index: &str,
     contig: &str,
     start: i32,
 ) -> Option<crate::vcf_stream::LineReader> {
-    use std::io::{Read, Seek};
+    let contigs = linear_index(index)?;
+    let (_, offsets) = contigs.iter().find(|(name, _)| name == contig)?;
+    open_at(path, offsets, start)
+}
+
+/// The contigs of the `.tbi` at `index`, in the order its file holds them, each with where the
+/// first record overlapping each of its 16,384-base windows is (0 for an empty window).
+///
+/// shortcut: a hand parse of the `.tbi` and a seek of the BGZF file under a fresh reader, since
+/// the htsjdk-rs pin has neither a tabix reader nor a BGZF seek; htsjdk-rs #327 (perf/sprint-io)
+/// has both, and the pin bump replaces this.
+pub(crate) fn linear_index(index: &str) -> Option<Vec<(String, Vec<u64>)>> {
+    use std::io::Read;
     let mut bytes = Vec::new();
     htsjdk_bgzf::read::BgzfReader::new(std::fs::File::open(index).ok()?)
         .read_to_end(&mut bytes)
@@ -1031,12 +1039,11 @@ pub(crate) fn seek_to(
         .split('\0')
         .filter(|name| !name.is_empty())
         .collect();
-    let wanted = names.iter().position(|name| *name == contig)?;
-    let names = names.len();
-    if usize::try_from(references).ok()? != names {
+    if usize::try_from(references).ok()? != names.len() {
         return None;
     }
-    for reference in 0..names {
+    let mut contigs = Vec::with_capacity(names.len());
+    for name in names {
         let bins = int(take(4)?);
         for _ in 0..bins {
             take(4)?;
@@ -1044,27 +1051,37 @@ pub(crate) fn seek_to(
             take(chunks * 16)?;
         }
         let windows = usize::try_from(int(take(4)?)).ok()?;
-        let offsets = take(windows * 8)?;
-        if reference != wanted {
-            continue;
-        }
-        let window = (usize::try_from(start.max(1) - 1).ok()? >> 14).min(windows.checked_sub(1)?);
-        // An empty window may hold 0: the last earlier one that is not.
-        let offset = (0..=window)
-            .rev()
-            .map(|w| u64::from_le_bytes(offsets[w * 8..w * 8 + 8].try_into().expect("eight")))
-            .find(|offset| *offset != 0)?;
-        let mut file = std::fs::File::open(path).ok()?;
-        file.seek(std::io::SeekFrom::Start(offset >> 16)).ok()?;
-        let mut reader = std::io::BufReader::new(htsjdk_bgzf::read::BgzfReader::new(file));
-        std::io::copy(
-            &mut (&mut reader).take(offset & 0xffff),
-            &mut std::io::sink(),
-        )
-        .ok()?;
-        return Some(crate::vcf_stream::LineReader::new(Box::new(reader), true));
+        let offsets = take(windows * 8)?
+            .chunks_exact(8)
+            .map(|offset| u64::from_le_bytes(offset.try_into().expect("eight bytes")))
+            .collect();
+        contigs.push((name.to_string(), offsets));
     }
-    None
+    Some(contigs)
+}
+
+/// A reader of `path` from the first record that can overlap `start`, by its contig's `offsets`.
+pub(crate) fn open_at(
+    path: &str,
+    offsets: &[u64],
+    start: i32,
+) -> Option<crate::vcf_stream::LineReader> {
+    use std::io::{Read, Seek};
+    let window = (usize::try_from(start.max(1) - 1).ok()? >> 14).min(offsets.len().checked_sub(1)?);
+    // An empty window may hold 0: the last earlier one that is not.
+    let offset = *offsets[..=window]
+        .iter()
+        .rev()
+        .find(|offset| **offset != 0)?;
+    let mut file = std::fs::File::open(path).ok()?;
+    file.seek(std::io::SeekFrom::Start(offset >> 16)).ok()?;
+    let mut reader = std::io::BufReader::new(htsjdk_bgzf::read::BgzfReader::new(file));
+    std::io::copy(
+        &mut (&mut reader).take(offset & 0xffff),
+        &mut std::io::sink(),
+    )
+    .ok()?;
+    Some(crate::vcf_stream::LineReader::new(Box::new(reader), true))
 }
 
 /// `reader.query(contig, start, end)` through the `NoMnpIterator`, then the conversion: the

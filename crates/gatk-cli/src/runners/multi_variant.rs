@@ -157,21 +157,18 @@ pub(super) fn reached_records<'a>(
         }
         // With an interval on a contig the file holds before the first interval's, the file is read
         // from its start.
-        let index = format!("{path}.tbi");
         let first = &spans[0];
-        let contigs = tabix_contigs(&index).unwrap_or_default();
-        let place = |contig: &str| contigs.iter().position(|one| one == contig);
+        let contigs = super::genomicsdb_import_runner::linear_index(&format!("{path}.tbi"))
+            .unwrap_or_default();
+        let place = |contig: &str| contigs.iter().position(|(name, _)| name == contig);
         if let Some(at) = place(&first.contig) {
             if spans
                 .iter()
                 .all(|span| place(&span.contig).is_none_or(|p| p >= at))
             {
-                if let Some(seeked) = super::genomicsdb_import_runner::seek_to(
-                    path,
-                    &index,
-                    &first.contig,
-                    first.start,
-                ) {
+                if let Some(seeked) =
+                    super::genomicsdb_import_runner::open_at(path, &contigs[at].1, first.start)
+                {
                     lines = seeked;
                 }
             }
@@ -179,21 +176,6 @@ pub(super) fn reached_records<'a>(
     }
     crate::vcf_stream::Records::new(crate::vcf_stream::Body::Stream(lines), file, header_lines)
         .within(intervals)
-}
-
-/// The contigs a `.tbi` names, which are in the order its file holds them.
-fn tabix_contigs(index: &str) -> Option<Vec<String>> {
-    use std::io::Read;
-    let mut bytes = Vec::new();
-    htsjdk_bgzf::read::BgzfReader::new(std::fs::File::open(index).ok()?)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    // The magic, the number of contigs, six settings, then the names and their length in bytes.
-    let length = u32::from_le_bytes(bytes.get(32..36)?.try_into().ok()?) as usize;
-    let names = std::str::from_utf8(bytes.get(36..36 + length)?).ok()?;
-    bytes
-        .starts_with(b"TBI\x01")
-        .then(|| names.split_terminator('\0').map(String::from).collect())
 }
 
 /// The opened inputs' dictionaries cross-checked unless `cross_validate` is off, and merged.
@@ -489,10 +471,6 @@ mod tests {
                 .collect()
         };
         let site = |contig: &str, start| (contig.to_string(), start);
-        assert_eq!(
-            super::tabix_contigs(&format!("{path}.tbi")).unwrap(),
-            ["b", "a"]
-        );
         assert_eq!(
             reached(&[("a", 50_000, 51_000)]),
             Some(vec![site("a", 50_000), site("a", 51_000)])

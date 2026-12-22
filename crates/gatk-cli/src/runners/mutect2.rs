@@ -336,6 +336,20 @@ pub fn mutect2_modes(parser: &mut Parser) -> Result<(), Thrown> {
 }
 
 pub fn mutect2(parser: &Parser) -> Outcome {
+    // The run that starts again draws the numbers the first drew.
+    let random = gatk_random().clone();
+    match mutect2_run(parser, true) {
+        Err(thrown) if thrown.exception == STREAMED_RUN_RESTART => {
+            *gatk_random() = random;
+            mutect2_run(parser, false)
+        }
+        outcome => outcome,
+    }
+}
+
+/// The tool, its resources read near the loci asked about when `near` says so and an index allows
+/// it, else held.
+fn mutect2_run(parser: &Parser, near: bool) -> Outcome {
     refuse_unported(parser)?;
     match scalar(parser, "likelihood-calculation-engine").as_deref() {
         None | Some("PairHMM") | Some("FlowBased") | Some("FlowBasedHMM") => {}
@@ -670,15 +684,7 @@ pub fn mutect2(parser: &Parser) -> Outcome {
         flow_collapse_partial_mode: flag(parser, "flow-assembly-collapse-partial-mode"),
         filter_alleles: super::haplotype_caller::allele_filter_arguments(parser),
         default_af,
-        germline_resource: match argument(parser, "germline-resource") {
-            Some(path) => resource(&path, &traversal)?,
-            None => Default::default(),
-        },
         max_population_af: double_or(parser, "max-population-af", 0.01),
-        panel_of_normals: match argument(parser, "panel-of-normals") {
-            Some(path) => resource(&path, &traversal)?,
-            None => Default::default(),
-        },
         genotype_pon_sites: flag(parser, "genotype-pon-sites"),
         permutect: permutect_datasets(parser, &header, &normal_samples)?.map(std::sync::Mutex::new),
         f1r2: argument(parser, "f1r2-tar-gz").map(|_| gatk_tools::collect_f1r2_counts::Args {
@@ -715,6 +721,14 @@ pub fn mutect2(parser: &Parser) -> Outcome {
         emit_reference_confidence,
         somatic_ref_confidence:
             gatk_tools::reference_confidence_model::SomaticRefConfidence::from_min_af(min_af),
+    };
+    let feature_input = |name: &str| match argument(parser, name) {
+        Some(path) => resource(&path, &traversal, near),
+        None => Ok(Default::default()),
+    };
+    let resources = m2::Resources {
+        germline: feature_input("germline-resource")?,
+        panel_of_normals: feature_input("panel-of-normals")?,
     };
     let annotator = gatk_tools::variant_annotator_engine::Engine {
         resolved: resolved.clone(),
@@ -757,6 +771,7 @@ pub fn mutect2(parser: &Parser) -> Outcome {
         &header,
         &traversal,
         &arguments,
+        &resources,
         &annotator,
         &mut contig_bases,
         &mut random,
@@ -797,6 +812,7 @@ pub fn mutect2(parser: &Parser) -> Outcome {
             (output.calls, output.callable_sites, None)
         }
         Err(error) if error.class == "PortLimitation" => return Err(limitation(&error.message)),
+        Err(error) if error.class == m2::RESOURCE_UNREAD => return Err(streamed_run_restart()),
         Err(error) => (
             error.calls_before,
             0,
@@ -1063,20 +1079,100 @@ fn reaches(spans: &[(i32, i32)], start: i32, end: i32) -> bool {
         .is_some_and(|&(span_start, _)| span_start <= end)
 }
 
-/// `--germline-resource` or `--panel-of-normals`: the records that can overlap the traversal,
-/// each kept only for what Mutect2 asks of it ([`gatk_tools::mutect2::slim`]). A chromosome of
-/// gnomAD is five million records, and `FeatureDataSource` decodes only the ones its index
-/// finds near a query.
+/// `--germline-resource` or `--panel-of-normals`, each record kept only for what Mutect2 asks of it
+/// ([`m2::slim`]). A chromosome of gnomAD is five million records, and `FeatureDataSource` decodes
+/// only the ones its index finds near a query: with `near` and a tabix index, so does this. Else the
+/// records that can overlap the traversal are held.
 fn resource(
     path: &str,
     traversal: &[gatk_engine::interval::SimpleInterval],
-) -> Result<gatk_tools::mutect2::Resource, Thrown> {
-    Ok(gatk_tools::mutect2::Resource::new(
-        match resource_near(path, traversal) {
-            Some(records) => records,
-            None => resource_records(path)?,
-        },
-    ))
+    near: bool,
+) -> Result<m2::Resource, Thrown> {
+    if let Some(indexed) = near.then(|| IndexedResource::open(path)).flatten() {
+        return Ok(m2::Resource::near(Box::new(indexed)));
+    }
+    Ok(m2::Resource::held(match resource_near(path, traversal) {
+        Some(records) => records,
+        None => resource_records(path)?,
+    }))
+}
+
+/// A tabix-indexed VCF read from wherever Mutect2's loci are.
+struct IndexedResource {
+    path: String,
+    /// Each contig's linear index.
+    index: std::collections::HashMap<String, Vec<u64>>,
+    /// The header, which the records being read borrow: one per run.
+    file: &'static htsjdk_vcf::reader::VcfFile,
+    header_lines: usize,
+    contig: String,
+    records: Option<crate::vcf_stream::Records<'static>>,
+}
+
+impl IndexedResource {
+    /// `None` for a file that is not read this way.
+    fn open(path: &str) -> Option<Self> {
+        let index = super::genomicsdb_import_runner::linear_index(&format!("{path}.tbi"))?;
+        let (codec, mut reader) = super::open_feature_stream(path).ok()?;
+        if codec != gatk_tools::feature_codec::Codec::Vcf {
+            return None;
+        }
+        let (header, header_lines) = reader.read_header().ok()?;
+        Some(IndexedResource {
+            path: path.to_string(),
+            index: index.into_iter().collect(),
+            file: Box::leak(Box::new(htsjdk_vcf::reader::read_vcf(&header).ok()?)),
+            header_lines,
+            contig: String::new(),
+            records: None,
+        })
+    }
+}
+
+impl m2::IndexedRecords for IndexedResource {
+    fn seek(&mut self, contig: &str, start: i32) -> Result<(), String> {
+        use crate::vcf_stream::{Body, Records};
+        self.contig = contig.to_string();
+        // A contig the index does not name has no record.
+        self.records = match self.index.get(contig) {
+            None => None,
+            Some(offsets) if offsets.is_empty() => None,
+            Some(offsets) => {
+                let reader = super::genomicsdb_import_runner::open_at(&self.path, offsets, start)
+                    .ok_or_else(|| {
+                    format!("{} cannot be read at {contig}:{start}", self.path)
+                })?;
+                Some(Records::new(
+                    Body::Stream(reader),
+                    self.file,
+                    self.header_lines,
+                ))
+            }
+        };
+        Ok(())
+    }
+
+    fn next(&mut self, floor: i64) -> Result<Option<htsjdk_vcf::variant::VariantContext>, String> {
+        use crate::vcf_stream::Taken;
+        let Some(records) = &mut self.records else {
+            return Ok(None);
+        };
+        let contig = self.contig.as_bytes();
+        // A line of another contig ends this one's; one that ends before `floor` is passed over.
+        let mut take = |line: &str| match line_span(line.as_bytes()) {
+            Some((name, ..)) if name != contig => Some(true),
+            Some((_, _, end)) if i64::from(end) < floor => Some(false),
+            _ => None,
+        };
+        loop {
+            match records.next_with(&mut take) {
+                None | Some(Ok(Taken::Line(true))) => return Ok(None),
+                Some(Ok(Taken::Line(false))) => {}
+                Some(Ok(Taken::Record(record))) => return Ok(Some(record)),
+                Some(Err(failure)) => return Err(format!("{failure:?}")),
+            }
+        }
+    }
 }
 
 /// How far from an interval a resource record is still decoded. The queries are all inside the
@@ -1125,34 +1221,29 @@ fn traversal_spans(traversal: &[gatk_engine::interval::SimpleInterval]) -> Spans
     spans
 }
 
-/// Whether a VCF data line can overlap the traversal, from its text: its end is its start plus its
-/// reference length, unless an `END` or a symbolic allele says otherwise, which keeps the line.
+/// Whether a VCF data line can overlap the traversal, from its text.
 fn near_traversal(line: &[u8], spans: &Spans) -> bool {
+    line_span(line).is_none_or(|(contig, start, end)| {
+        spans
+            .get(contig)
+            .is_some_and(|contig| reaches(contig, start, end))
+    })
+}
+
+/// A VCF data line's contig, start and end, from its text: the end is the start plus the reference
+/// length, unless an `END` or a symbolic allele says otherwise, which leaves it open.
+fn line_span(line: &[u8]) -> Option<(&[u8], i32, i32)> {
     let mut fields = line.split(|byte| *byte == b'\t');
-    let (Some(contig), Some(position), _, Some(reference), Some(alternate)) = (
-        fields.next(),
-        fields.next(),
-        fields.next(),
-        fields.next(),
-        fields.next(),
-    ) else {
-        return true;
-    };
-    let Some(start) = std::str::from_utf8(position)
-        .ok()
-        .and_then(|text| text.parse::<i32>().ok())
-    else {
-        return true;
-    };
+    let contig = fields.next()?;
+    let start: i32 = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
+    let (reference, alternate) = (fields.nth(1)?, fields.next()?);
     let info = fields.nth(2).unwrap_or_default();
     let end = if alternate.contains(&b'<') || info.windows(4).any(|window| window == b"END=") {
         i32::MAX
     } else {
         start.saturating_add(reference.len() as i32 - 1)
     };
-    spans
-        .get(contig)
-        .is_some_and(|contig| reaches(contig, start, end))
+    Some((contig, start, end))
 }
 
 /// A feature input the engine queries, read whole: a path that is not there is refused as
