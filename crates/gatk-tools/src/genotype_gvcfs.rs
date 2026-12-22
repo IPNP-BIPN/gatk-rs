@@ -91,12 +91,17 @@ pub enum Dbsnp {
 /// A sorted VCF's records in file order; an `Err` is a record that could not be read.
 pub type DbsnpRecords = Box<dyn Iterator<Item = Result<VariantContext, String>>>;
 
+/// The same records from no later than the first one that starts at or after a position of a
+/// contig, by the file's index; `None` when it does not say.
+pub type DbsnpSeek = Box<dyn Fn(&str, i64) -> Option<DbsnpRecords>>;
+
 /// The records of a sorted `--dbsnp` read as the sites asked about advance, holding only the
 /// first record past the last site. Sites must come contig by contig and, on a contig, in
 /// increasing order; a site behind the cursor, or a file whose contigs or positions are out of
 /// that order, is an `Err` (the caller's to answer from the index), never a wrong answer.
 pub struct DbsnpCursor {
     records: DbsnpRecords,
+    seek: DbsnpSeek,
     /// The record read past the last site, not yet asked for.
     ahead: Option<VariantContext>,
     /// The contig asked about, the last start asked for there, and whether a record of that
@@ -142,7 +147,23 @@ impl DbsnpCursor {
     }
 
     fn starting_at(&mut self, contig: &str, start: i64) -> Result<Vec<VariantContext>, String> {
-        if self.contig.as_deref() != Some(contig) {
+        let here = self.contig.as_deref() == Some(contig);
+        if here && start == self.start {
+            return Ok(self.found.clone());
+        }
+        if here && start > self.start {
+            // Read on.
+        } else if let Some(records) = (self.seek)(contig, start) {
+            self.records = records;
+            (self.ahead, self.last) = (None, None);
+            self.passed.clear();
+            self.contig = Some(contig.to_string());
+            self.reached = false;
+        } else if here {
+            return Err(format!(
+                "{contig}:{start} asked about behind the --dbsnp cursor"
+            ));
+        } else {
             // A contig already gone past may have had records the cursor skipped.
             if self.passed.contains(contig) {
                 return Err(format!(
@@ -153,13 +174,6 @@ impl DbsnpCursor {
                 self.passed.insert(previous);
             }
             self.reached = false;
-            self.start = i64::MIN;
-        } else if start == self.start {
-            return Ok(self.found.clone());
-        } else if start < self.start {
-            return Err(format!(
-                "{contig}:{start} asked about behind the --dbsnp cursor"
-            ));
         }
         self.start = start;
         let mut found = Vec::new();
@@ -171,8 +185,8 @@ impl DbsnpCursor {
                     break;
                 }
                 // A record skipped: its contig, asked about later, answers `Err`.
-                // shortcut: a contig with sites but no records skips the rest of the file, and
-                // a later contig then answers `Err`; a per-contig index seek would avoid that.
+                // shortcut: without an index to seek by, a contig with sites but no records skips
+                // the rest of the file, and a later contig then answers `Err`.
                 self.passed.insert(record.contig);
                 continue;
             }
@@ -190,6 +204,15 @@ impl DbsnpCursor {
     }
 }
 
+impl std::fmt::Debug for Dbsnp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Dbsnp::Index { .. } => "Dbsnp::Index",
+            Dbsnp::Cursor(_) => "Dbsnp::Cursor",
+        })
+    }
+}
+
 impl Dbsnp {
     pub fn new(records: impl IntoIterator<Item = VariantContext>) -> Dbsnp {
         let mut dbsnp = Dbsnp::Index {
@@ -203,10 +226,12 @@ impl Dbsnp {
         dbsnp
     }
 
-    /// A cursor over `records`, a sorted file's in its order.
-    pub fn cursor(records: DbsnpRecords) -> Dbsnp {
+    /// A cursor over `records`, a sorted file's in its order, and over `seek`'s when a site is the
+    /// first of its contig or behind the last one.
+    pub fn cursor(records: DbsnpRecords, seek: DbsnpSeek) -> Dbsnp {
         Dbsnp::Cursor(Box::new(std::cell::RefCell::new(DbsnpCursor {
             records,
+            seek,
             ahead: None,
             contig: None,
             start: i64::MIN,
@@ -1141,7 +1166,10 @@ mod dbsnp_tests {
     #[test]
     fn the_cursor_answers_as_the_index_does() {
         let index = Dbsnp::new(records());
-        let cursor = Dbsnp::cursor(Box::new(records().into_iter().map(Ok)));
+        let cursor = Dbsnp::cursor(
+            Box::new(records().into_iter().map(Ok)),
+            Box::new(|_, _| None),
+        );
         let sites = [
             ("chr1", 5),
             ("chr1", 10),
@@ -1168,10 +1196,49 @@ mod dbsnp_tests {
         assert!(cell.borrow().ahead.is_none());
     }
 
+    /// With an index to seek by, a contig's first site is found from there: contigs skipped, come
+    /// back to or without a record do not stop it.
+    #[test]
+    fn the_cursor_seeks_a_contigs_first_site() {
+        let index = Dbsnp::new(records());
+        let cursor = Dbsnp::cursor(
+            Box::new(std::iter::empty()),
+            Box::new(|contig, start| {
+                let mut from = records().into_iter().skip_while({
+                    let contig = contig.to_string();
+                    move |record| record.contig != contig || record.start < start - 3
+                });
+                let first = from.next()?;
+                Some(Box::new(std::iter::once(first).chain(from).map(Ok)) as DbsnpRecords)
+            }),
+        );
+        for (contig, start) in [
+            ("chr3", 7),
+            ("chr1", 12),
+            ("chr1", 30),
+            ("chrX", 1),
+            ("chr2", 41),
+            ("chr1", 12),
+            ("chr1", 10),
+        ] {
+            let want = ids(index.starting_at(contig, start));
+            assert_eq!(
+                ids(cursor.starting_at(contig, start)),
+                want,
+                "{contig}:{start}"
+            );
+        }
+    }
+
     /// A site behind the cursor, or on a contig it has left or skipped, is refused, not answered.
     #[test]
     fn a_site_the_cursor_has_passed_is_refused() {
-        let cursor = || Dbsnp::cursor(Box::new(records().into_iter().map(Ok)));
+        let cursor = || {
+            Dbsnp::cursor(
+                Box::new(records().into_iter().map(Ok)),
+                Box::new(|_, _| None),
+            )
+        };
         let behind = cursor();
         assert_eq!(ids(behind.starting_at("chr1", 12)), ["rs3"]);
         assert!(behind.starting_at("chr1", 10).is_err());
@@ -1190,7 +1257,10 @@ mod dbsnp_tests {
         // A file out of order is refused once the cursor meets it.
         let mut unsorted = records();
         unsorted.swap(2, 3);
-        let unsorted = Dbsnp::cursor(Box::new(unsorted.into_iter().map(Ok)));
+        let unsorted = Dbsnp::cursor(
+            Box::new(unsorted.into_iter().map(Ok)),
+            Box::new(|_, _| None),
+        );
         assert!(unsorted.starting_at("chr1", 31).is_err());
     }
 }
