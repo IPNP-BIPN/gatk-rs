@@ -25,8 +25,9 @@ The first release. Reference: **GATK 4.7.0.0** (`0cde69eed303`), with Picard 3.5
   [docs/known-limits.md](docs/known-limits.md).
 - HaplotypeCaller and Mutect2's default PairHMM (`FASTEST_AVAILABLE`) is Fulcrum Genomics' fgkl
   kernel in double precision, on the widest backend the CPU has (AVX-512, AVX2, NEON or scalar),
-  chosen at run time. It gives the Java-order kernel's records and GIAB metrics on every measured
-  input, 1.3× to 2.45× faster (PR #1734, [docs/fgkl-and-lorikeet.md](docs/fgkl-and-lorikeet.md)).
+  chosen at run time. It gives the Java-order kernel's records and GIAB metrics on every
+  measured input but HG002 chr20, where 16 Mutect2 records of 138,285 and one GVCF record of 10.8
+  million move; 1.3× to 2.45× faster (PR #1734, [docs/fgkl-and-lorikeet.md](docs/fgkl-and-lorikeet.md)).
   `LOGLESS_CACHING` (Java order) and `AVX_LOGLESS_CACHING` (GKL's kernel, GATK's own default on AVX
   hosts) are selected by name; `GATK_RS_FGKL_PAIRHMM=widest-float` is opt-in and moves QUAL, PL and AD
   at some sites.

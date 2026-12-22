@@ -4,8 +4,9 @@
 //!
 //! By default it runs in double precision on the widest backend the CPU has, chosen at run time:
 //! AVX-512, then AVX2, then NEON, then scalar. It is not bit-identical to `LoglessPairHMM`: on the
-//! goldens, the 4 Mb GIAB window and full chr20 it gave the same records and GIAB metrics, and only
-//! debug likelihood dumps differ, in their last digits (docs/fgkl-and-lorikeet.md).
+//! goldens, the 4 Mb GIAB window and full chr20 it gave the same records and GIAB metrics. On
+//! another full chr20 it moved 16 Mutect2 records (`ECNTH` mostly, two FILTERs) and one GVCF record,
+//! where ties of the Java order are broken here (docs/fgkl-and-lorikeet.md).
 //!
 //! `GATK_RS_FGKL_PAIRHMM=<backend>-<precision>` picks another configuration. `<backend>` is
 //! `widest`, `scalar`, `neon`, `avx2` or `avx512`; `<precision>` is `double` or `float`. **Float**

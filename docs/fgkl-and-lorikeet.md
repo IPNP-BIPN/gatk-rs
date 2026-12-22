@@ -11,7 +11,8 @@ Issue #1391.
   2026-12-09, PR #1734). Measured under decision 0056 (calls, not bytes; see
   [below](#pairhmm-under-decision-0056)). In double precision, scalar or vector, it gives the same
   HaplotypeCaller and Mutect2 records as the Java-order kernel in every golden, on the 4 Mb GIAB
-  window and on full chr20 of NA12878, and the same GIAB metrics; only debug likelihood dumps differ,
+  window and on full chr20 of NA12878, and the same GIAB metrics. On full chr20 of HG002 it does not:
+  16 Mutect2 records and one GVCF record move ([below](#calls)). In the goldens only debug likelihood dumps differ,
   in their last digits. With it HaplotypeCaller runs **1.30×** faster on the window on x86-64
   (Mutect2 **1.43×**) and **2.45×** on full chr20 on an Apple M4 Max, where the PairHMM is a larger
   share of the work. Single precision is a little faster but moves some QUAL, PL and AD values and
@@ -44,6 +45,8 @@ results: the throwaway branch `claude/fgkl-pairhmm-bench`, CI runs 48333943907 a
 | HaplotypeCaller and Mutect2 goldens (28 test files, every `assert_eq!` softened so each lists all its differences; x86-64) | No VCF record differs. Only debug likelihood dumps differ, in their last digits (8 assertions) | 4 records in 4 cases: DRAGEN `chr1:700` GQ 46→45, PL 48→47; Mutect2 `ECNTH` in 3 cases | 2 records in 2 cases (Mutect2), one shared with fgkl float |
 | HaplotypeCaller, 4 Mb window (NA12878 chr20:10–14 Mb, 6,474 records; x86-64 and macOS) | Identical | Identical | 3 PLs differ by 1 |
 | HaplotypeCaller, full chr20 (130,946 records; macOS) | Identical (scalar and NEON double) | 26 sites: QUAL, PL, AD, DP and rank sums; no GT | 47 sites: the same kind; no GT |
+| HaplotypeCaller `-ERC GVCF`, HG002 full chr20 (10,797,380 records; macOS) | 1 record: 2 PLs of `<NON_REF>` (NEON; below) | Not run | Not run |
+| Mutect2 tumor-only, HG002 full chr20 (138,285 records; macOS), then FilterMutectCalls | 16 records: `ECNTH` at 15, AD, DP and TLOD at 1; then 2 FILTER changes (NEON; below) | Not run | Not run |
 | Mutect2 tumor-only, 4 Mb window (6,538 records), then FilterMutectCalls | Identical | `ECNTH` at 56 sites; after FilterMutectCalls 12 FILTER changes (11 `clustered_events`, 1 `germline`) and GERMQ ±1 at 56 | `ECNTH` at 60 sites, TLOD at 6; 12 FILTER changes |
 
 The port's two kernels reproduce GATK 4.7.0.0 on the window, record for record: the Java-order kernel
@@ -57,7 +60,19 @@ near-tie), or pushes a value over a rounding boundary. Mutect2's `ECNTH` counts 
 allele's best-supported haplotype, so it follows those reorderings, and FilterMutectCalls'
 `clustered_events` reads it (`--max-events-in-haplotype`, default 2). In double precision fgkl differs
 from the Java kernel only in the last bits of some likelihoods (its final `log10`, and FMA in the
-vector backends), and nothing downstream moved.
+vector backends). Nothing downstream moved on the inputs above.
+
+Records move on HG002 chr20, macOS. In `Mutect2` tumor-only, 16 of 138,285: `ECNTH` at 15 sites, and
+one read more in AD, DP and TLOD at chr20:31062247. After FilterMutectCalls 58 records differ, and
+two go from PASS to `clustered_events` (chr20:57561898 and 57561937). At the four sites checked,
+GATK 4.7.0.0 run on that machine gives the Java-order kernel's records. The likelihoods agree to 7 digits; near-ties decide.
+
+One record moves in the GVCF (`-ERC GVCF`) of HG002 chr20, 10,797,380 records on
+macOS. At chr20:31054766 the last two PLs, `T`/`<NON_REF>` and `<NON_REF>`/`<NON_REF>`, are
+8782,8483 with fgkl's double kernel, scalar or NEON. They are 8801,8505 with the Java-order kernel
+and with GATK 4.7.0.0 run on that machine, and 9035,8775 with the GKL port. For one read, two alleles
+tie exactly in the Java kernel and differ by 5.7·10⁻¹⁴ in fgkl's. `<NON_REF>` takes the median of the
+alleles strictly below the best, so the second allele enters it: -4.89 in place of -7.14.
 
 ### GIAB
 
