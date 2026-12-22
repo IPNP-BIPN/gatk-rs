@@ -486,6 +486,9 @@ fn malformed_in_a_task(rethrown: bool, message: &str) -> Thrown {
     super::spark_runners::evidence_task_failure(&format!("{MALFORMED_READ}: {message}"))
 }
 
+/// What `SparkSharder` says of a read longer than a shard.
+const TOO_LONG: &str = "Max size of locatable exceeded.";
+
 /// The engine a Spark task built, refusing there what the walker refuses on the driver.
 fn spark_task_failure(spark: bool, message: &str) -> bool {
     spark && message == "Unable to perform flow based operations without the flow order"
@@ -1577,8 +1580,15 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
                 let sharded =
                     spark::reads_per_shard(&contigs, &traversal, sizes, shuffle, &header, reads);
                 for shard in sharded {
-                    let (shard, reads) =
-                        shard.map_err(|refusal| misread(false).unwrap_or(refusal))?;
+                    let (shard, reads) = shard.map_err(|refusal| {
+                        misread(false).unwrap_or_else(|| match refusal.message {
+                            // A `UserException` too, which this tool throws again.
+                            Some(message) if !pipeline && message.starts_with(TOO_LONG) => {
+                                Thrown::user(message)
+                            }
+                            _ => refusal,
+                        })
+                    })?;
                     if reads.is_empty() && !spark::in_order(&places) {
                         arguments.shards_without_reads.push(shard);
                     }

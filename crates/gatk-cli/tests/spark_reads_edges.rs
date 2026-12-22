@@ -513,6 +513,15 @@ fn the_regions_of_a_strict_caller_are_not_shuffled() {
         let expected = if refusal.is_empty() { 0 } else { 3 };
         assert_eq!(status, expected, "{reads}: {stderr}");
         assert!(stderr.contains(refusal), "{reads}: {stderr}");
+        // Without a shuffle the first job meets the long read, and its user error is thrown again.
+        if refusal == too_long {
+            let args = args.iter().map(|arg| arg.replace("--shuffle", "--strict"));
+            let args: Vec<_> = args.collect();
+            let args: Vec<_> = args.iter().map(String::as_str).collect();
+            let (status, stderr, _) = run_bam("regions", &sam, |_| {}, &args);
+            assert_eq!(status, 2, "{stderr}");
+            assert!(stderr.contains(refusal), "{stderr}");
+        }
     }
 }
 
