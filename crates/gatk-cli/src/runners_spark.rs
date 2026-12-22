@@ -17,8 +17,13 @@
 //! * one input only, for the tools that do not merge, and `--read-index` names nothing: Disq finds
 //!   the index beside the BAM itself.
 use super::*;
+use gatk_engine::lean_record::{AsRead, Fields, Lean};
+use gatk_engine::reads::{ReadsError, Records};
 use gatk_tools::external_sort::SortedRead;
+use gatk_tools::filter_resolution::ResolvedFilter;
 use gatk_tools::{sv_breakpoints, sv_evidence};
+use std::borrow::Borrow;
+use std::rc::Rc;
 
 /// [`reference_dictionary`] for a Spark tool, whose `ReferenceFileSparkSource` refuses a missing
 /// FASTA by the path as given rather than by its `file://` URI.
@@ -1438,19 +1443,17 @@ impl gatk_tools::read_metadata::ReadPartitions for DisqReads<'_> {
     }
 
     fn reads(&self, partition: usize) -> Result<Vec<BamRecord>, gatk_engine::reads::ReadsError> {
-        self.iter(partition)?.collect()
+        self.iter(partition, |records| records)?.collect()
     }
 }
 
 impl<'a> DisqReads<'a> {
-    /// A partition's reads as they are read.
-    fn iter(
+    /// A partition's reads as they are read, by `read`.
+    fn iter<T: 'a, R: Iterator<Item = Result<T, ReadsError>> + 'a>(
         &self,
         partition: usize,
-    ) -> Result<
-        impl Iterator<Item = Result<BamRecord, gatk_engine::reads::ReadsError>> + 'a,
-        gatk_engine::reads::ReadsError,
-    > {
+        read: impl Fn(Records<'a>) -> R + 'a,
+    ) -> Result<impl Iterator<Item = Result<T, ReadsError>> + 'a, ReadsError> {
         let source = self.source;
         let unmapped = source.traverses_unmapped();
         let (mut mapped, mut tail) = (None, None);
@@ -1467,10 +1470,11 @@ impl<'a> DisqReads<'a> {
                 .start_of_last_linear_bin()
                 .filter(|last| unmapped && (chunk.start..chunk.end).contains(last));
         }
+        let mapped = mapped.map(&read);
         // The tail is opened once the mapped reads have run out, whose refusals come first.
         let tail = tail.into_iter().flat_map(move |_| {
             let (reads, refusal) = match source.query_unmapped_iter() {
-                Ok(reads) => (Some(reads), None),
+                Ok(reads) => (Some(read(reads)), None),
                 Err(error) => (None, Some(Err(error))),
             };
             reads.into_iter().flatten().chain(refusal)
@@ -1868,7 +1872,7 @@ fn add_disq_partitions(
     for partition in 0..reads.chunks.len() {
         let mut failure = None;
         let mut records = reads
-            .iter(partition)
+            .iter(partition, |records| records.lean(NO_BASES))
             .map_err(refused)?
             .map_while(|record| record.map_err(|error| failure = Some(refused(error))).ok());
         let added = builder.add_partition(&mut records);
@@ -3381,10 +3385,18 @@ pub fn print_reads_spark(parser: &Parser) -> Outcome {
     })?;
     let filter = read_filter(parser, &filters, &header)?;
     if streams_spark_output(parser, &output) {
-        let records = gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &filter)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?
-            .map(|record| record.map_err(|error| Thrown::user(format!("{error:?}"))));
-        write_spark_streamed(parser, &header, records, &output)?;
+        let refused = |error: ReadsError| Thrown::user(format!("{error:?}"));
+        if looks_at_no_more(&filters) {
+            let records =
+                gatk_tools::read_walker::traverse_as_read(&source, &intervals, NO_BASES, &filter);
+            let records = records
+                .map_err(refused)?
+                .map(|record| record.map_err(refused));
+            write_spark_streamed(parser, &header, records, &output)?;
+        } else {
+            let records = traversed((&source, &intervals, &filter))?;
+            write_spark_streamed(parser, &header, records, &output)?;
+        }
         return Ok(None);
     }
     let records = gatk_tools::read_walker::traverse(&source, &intervals, &filter)
@@ -3738,7 +3750,12 @@ pub fn sort_sam_spark(parser: &Parser) -> Outcome {
     let mut sorted = header.clone();
     sorted.set_sort_order(&order);
     let traversal = (&source, &intervals[..], filter);
-    let (records, sketch) = sketched_reads(parser, &sorted, traversal, 15)?;
+    let mut lean = looks_at_no_more(&filters).then(|| Lean::new(NO_BASES));
+    let next = move |records: &mut Records| match &mut lean {
+        Some(lean) => records.next_as_read(lean),
+        None => records.next().map(|record| record.map(AsRead::from)),
+    };
+    let (records, sketch) = sketched_reads(parser, &sorted, traversal, 15, next)?;
     write_spark_sorted(parser, &sorted, records, &output, Some(sketch))?;
     Ok(None)
 }
@@ -3907,7 +3924,6 @@ fn revert_record(
                 .map(htsjdk_bam::fastq::fastq_to_phred)
         });
         if let Some(original) = original {
-            gatk_engine::read::order_tags(record);
             record.base_qualities = original;
             record.tags.remove(Tag::new(b"OQ"));
         }
@@ -3917,10 +3933,6 @@ fn revert_record(
     }
     if keep_alignment {
         return Ok(());
-    }
-    // The tags are written from their list once the cigar goes or one of them does.
-    if !record.cigar.is_empty() || !attributes.is_empty() {
-        gatk_engine::read::order_tags(record);
     }
     if record.flags & REVERSE != 0 {
         // `SAMRecord.reverseComplement(true)`, whose default lists name these four tags.
@@ -4255,6 +4267,8 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
                 &source,
                 &intervals,
                 &filter,
+                // The tags are written from their list once the cigar goes or one of them does.
+                |cigar| !keep_alignment && (cigar != 0 || !attributes.is_empty()),
                 revert,
                 file,
             )?;
@@ -4377,12 +4391,14 @@ fn write_reverted_streamed(
     source: &gatk_engine::reads::ReadsDataSource,
     intervals: &[gatk_engine::interval::SimpleInterval],
     filter: &dyn Fn(&BamRecord) -> bool,
+    changed: impl Fn(u16) -> bool + Copy,
     revert: impl Fn(BamRecord) -> Result<BamRecord, Thrown>,
     output: &str,
 ) -> Result<(), Thrown> {
-    let mut records = gatk_tools::read_walker::traverse_iter(source, intervals, false, filter)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?
-        .map(|record| record.map_err(|error| Thrown::user(format!("{error:?}"))));
+    let mut records =
+        gatk_tools::read_walker::traverse_with_ordered_tags(source, intervals, changed, filter)
+            .map_err(|error| Thrown::user(format!("{error:?}")))?
+            .map(|record| record.map_err(|error| Thrown::user(format!("{error:?}"))));
     // The directory the writer needs, which the run it replaces made only once every read was
     // reverted: on a refusal of a read it is removed again.
     let mut created = None;
@@ -4519,22 +4535,30 @@ fn contig_map(own: &SamHeader, first: &SamHeader) -> Vec<i32> {
 
 /// `removeNonReadGroupAttributes`, then the read as the first BAM's header sees it: the tool
 /// looks a read's contig up there by name, whichever BAM the read came from ([`contig_map`]).
-fn compared_read(mut record: BamRecord, contigs: &[i32]) -> BamRecord {
+fn compared_read(record: BamRecord, contigs: &[i32]) -> BamRecord {
+    let mut record = with_group_alone(record);
+    [record.reference_index, record.mate_reference_index] = reindexed(&record, contigs);
+    record
+}
+
+fn with_group_alone(mut record: BamRecord) -> BamRecord {
     let group = htsjdk_bam::tag::Tag::new(b"RG");
     let kept = record.tags.get(group).cloned();
     record.tags = htsjdk_bam::tag::Tags::new();
     if let Some(value) = kept {
         record.tags.insert(group, value);
     }
-    let reindexed = |index: i32| {
+    record
+}
+
+/// A read's contig and its mate's, by the first BAM's header.
+fn reindexed(record: &BamRecord, contigs: &[i32]) -> [i32; 2] {
+    [record.reference_index, record.mate_reference_index].map(|index| {
         usize::try_from(index)
             .ok()
             .and_then(|index| contigs.get(index).copied())
             .unwrap_or(gatk_engine::read::NO_ALIGNMENT_REFERENCE_INDEX)
-    };
-    record.reference_index = reindexed(record.reference_index);
-    record.mate_reference_index = reindexed(record.mate_reference_index);
-    record
+    })
 }
 
 /// `ReadUtils.getStrandedUnclippedStart`.
@@ -4697,7 +4721,7 @@ fn next_group(
 /// A read whose group the first header cannot answer for fails `mapToPair` later, once the counts
 /// are printed: the first such read is kept, and every read is still counted.
 fn compared_bam(
-    reads: impl Iterator<Item = Result<BamRecord, gatk_engine::reads::ReadsError>>,
+    reads: Glances<ReadsError>,
     contigs: &[i32],
     header: &SamHeader,
     libraries: &[String],
@@ -4721,8 +4745,13 @@ fn compared_bam(
     };
     let mut bytes = Vec::new();
     for record in reads {
-        let record = record.map_err(|error| Thrown::user(format!("{error:?}")))?;
-        let record = compared_read(record, contigs);
+        let mut record = record.map_err(|error| Thrown::user(format!("{error:?}")))?;
+        let places = reindexed(&record, contigs);
+        // The same for two BAMs of one dictionary, where the read stays as it is.
+        if places != [record.reference_index, record.mate_reference_index] {
+            let record = Rc::make_mut(&mut record);
+            [record.reference_index, record.mate_reference_index] = places;
+        }
         let duplicate = gatk_engine::read::is_duplicate(&record);
         bam.count += 1;
         bam.duplicates += usize::from(duplicate);
@@ -4758,7 +4787,7 @@ fn compared_bam(
         bytes.clear();
         bytes.extend_from_slice(record.read_name.as_bytes());
         if duplicate {
-            record
+            with_group_alone(BamRecord::clone(&record))
                 .encode_into(&mut bytes)
                 .map_err(|error| malformed(format!("{error:?}")))?;
         }
@@ -4871,17 +4900,17 @@ pub fn compare_duplicates_spark(parser: &Parser) -> Outcome {
         }
     }
     let traversal = |error| Thrown::user(format!("{error:?}"));
-    let compared = |source, filter: &Filter, own: &SamHeader| {
+    let compared = |source, filters: &[ResolvedFilter], filter: &Filter, own: &SamHeader| {
         let contigs = contig_map(own, &header);
-        let reads =
-            gatk_tools::read_walker::traverse_iter(source, &intervals, false, |r: &BamRecord| {
-                filter(r)
-            })
-            .map_err(traversal)?;
+        let fields = Fields {
+            bases: true,
+            ..NO_BASES
+        };
+        let reads = glanced(filters, (source, &intervals, filter), fields).map_err(traversal)?;
         compared_bam(reads, &contigs, &header, &libraries, tmp_dir(parser))
     };
-    let first = compared(&source, &filter, &header)?;
-    let second = compared(&second_source, &keep_all, &second_header)?;
+    let first = compared(&source, &filters, &filter, &header)?;
+    let second = compared(&second_source, &[], &keep_all, &second_header)?;
     if first.count != second.count {
         return Err(Thrown::user(format!(
             "input bams have different numbers of mapped reads: {},{}",
@@ -5046,7 +5075,8 @@ pub fn compare_duplicates_spark(parser: &Parser) -> Outcome {
 fn spark_metric_text(
     parser: &Parser,
     tool: &str,
-    compute: impl FnOnce(&mut dyn Iterator<Item = BamRecord>, &[String]) -> String,
+    fields: Fields,
+    compute: impl FnOnce(&mut dyn Iterator<Item = Rc<BamRecord>>, &[String]) -> String,
 ) -> Result<(String, SamHeader), Thrown> {
     let SparkStart {
         source,
@@ -5060,7 +5090,7 @@ fn spark_metric_text(
         format!("Started on: {}", java_display_now()),
     ];
     let mut failure = None;
-    let mut reads = gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &filter)
+    let mut reads = glanced(&filters, (&source, &intervals, &filter), fields)
         .map_err(|error| Thrown::user(format!("{error:?}")))?
         .map_while(|record| {
             record
@@ -5127,11 +5157,17 @@ pub fn mean_quality_by_cycle_spark(parser: &Parser) -> Outcome {
         flag(parser, "pfReadsOnly"),
         flag(parser, "alignedReadsOnly"),
     );
-    let text = spark_metric_text(parser, "MeanQualityByCycleSpark", |reads, headers| {
-        let kept = reads
-            .filter(|record| gatk_tools::spark_metrics::metrics_read_filter(record, pf, aligned));
-        gatk_tools::spark_metrics::mean_quality_by_cycle(kept, headers)
-    })?;
+    let text = spark_metric_text(
+        parser,
+        "MeanQualityByCycleSpark",
+        QUALITIES,
+        |reads, headers| {
+            let kept = reads.filter(|record| {
+                gatk_tools::spark_metrics::metrics_read_filter(record, pf, aligned)
+            });
+            gatk_tools::spark_metrics::mean_quality_by_cycle(kept, headers)
+        },
+    )?;
     save_spark_metrics_and_chart(
         parser,
         &text.0,
@@ -5148,11 +5184,21 @@ pub fn quality_score_distribution_spark(parser: &Parser) -> Outcome {
         flag(parser, "alignedReadsOnly"),
     );
     let no_calls = flag(parser, "includeNoCalls");
-    let text = spark_metric_text(parser, "QualityScoreDistributionSpark", |reads, headers| {
-        let kept = reads
-            .filter(|record| gatk_tools::spark_metrics::metrics_read_filter(record, pf, aligned));
-        gatk_tools::spark_metrics::quality_score_distribution(kept, no_calls, headers)
-    })?;
+    let fields = Fields {
+        bases: true,
+        ..QUALITIES
+    };
+    let text = spark_metric_text(
+        parser,
+        "QualityScoreDistributionSpark",
+        fields,
+        |reads, headers| {
+            let kept = reads.filter(|record| {
+                gatk_tools::spark_metrics::metrics_read_filter(record, pf, aligned)
+            });
+            gatk_tools::spark_metrics::quality_score_distribution(kept, no_calls, headers)
+        },
+    )?;
     save_spark_metrics_and_chart(
         parser,
         &text.0,
@@ -5171,6 +5217,10 @@ pub fn collect_base_distribution_by_cycle_spark(parser: &Parser) -> Outcome {
     let text = spark_metric_text(
         parser,
         "CollectBaseDistributionByCycleSpark",
+        Fields {
+            bases: true,
+            ..NO_BASES
+        },
         |reads, headers| {
             let kept = reads.filter(|record| {
                 gatk_tools::spark_metrics::metrics_read_filter(record, pf, aligned)
@@ -5191,6 +5241,7 @@ pub fn collect_quality_yield_metrics_spark(parser: &Parser) -> Outcome {
     let text = spark_metric_text(
         parser,
         "CollectQualityYieldMetricsSpark",
+        QUALITIES,
         |reads, headers| gatk_tools::spark_metrics::quality_yield(reads, original, headers),
     )?;
     save_spark_metrics(parser, &text.0)?;
@@ -5265,18 +5316,20 @@ pub fn collect_multiple_metrics_spark(parser: &Parser) -> Outcome {
     let mut failure = None;
     let mut any = false;
     let mut yields = gatk_tools::spark_metrics::QualityYield::default();
-    let mut reads =
-        gatk_tools::read_walker::traverse_iter(&start.source, &start.intervals, false, |_| true)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?
-            .map_while(|record| {
-                record
-                    .map_err(|error| failure = Some(Thrown::user(format!("{error:?}"))))
-                    .ok()
-            })
-            .inspect(|read| yields.add(read, false));
+    let mut reads = glanced(&[], (&start.source, &start.intervals, &|_| true), NO_BASES)
+        .map_err(|error| Thrown::user(format!("{error:?}")))?
+        .map_while(|record| {
+            record
+                .map_err(|error| failure = Some(Thrown::user(format!("{error:?}"))))
+                .ok()
+        })
+        .inspect(|read| yields.add(read, false));
     let inserts = collectors.iter().any(insert_size).then(|| {
         gatk_tools::spark_metrics::insert_size(
-            reads.by_ref().filter(&filter).inspect(|_| any = true),
+            reads
+                .by_ref()
+                .filter(|read| filter(read))
+                .inspect(|_| any = true),
             &start.header,
             &insert_size_settings(parser),
             &headers,
@@ -5345,15 +5398,18 @@ pub fn collect_insert_size_metrics_spark(parser: &Parser) -> Outcome {
     ];
     let mut failure = None;
     let mut any = false;
-    let mut reads =
-        gatk_tools::read_walker::traverse_iter(&start.source, &start.intervals, false, &filter)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?
-            .map_while(|record| {
-                record
-                    .map_err(|error| failure = Some(Thrown::user(format!("{error:?}"))))
-                    .ok()
-            })
-            .inspect(|_| any = true);
+    let mut reads = glanced(
+        &start.filters,
+        (&start.source, &start.intervals, &filter),
+        NO_BASES,
+    )
+    .map_err(|error| Thrown::user(format!("{error:?}")))?
+    .map_while(|record| {
+        record
+            .map_err(|error| failure = Some(Thrown::user(format!("{error:?}"))))
+            .ok()
+    })
+    .inspect(|_| any = true);
     let settings = insert_size_settings(parser);
     let folded =
         gatk_tools::spark_metrics::insert_size(&mut reads, &start.header, &settings, &headers);
@@ -5497,9 +5553,9 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
     let contigs = &contigs;
     // The reads of one input, as `getReads` gives them. The marking goes over them twice, once for
     // the names that are not duplicates and once to mark and write, so they are never all held.
-    let traversal = |at: usize| -> Result<Reads<'_>, Thrown> {
+    let translate = |at: usize| {
         let own = &own_headers[at];
-        let translate = move |record: &mut BamRecord| {
+        move |record: &mut BamRecord| {
             let index = |old: i32| match usize::try_from(old) {
                 Ok(at) => own
                     .sequences
@@ -5510,28 +5566,46 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
             };
             record.reference_index = index(record.reference_index);
             record.mate_reference_index = index(record.mate_reference_index);
-        };
-        let translating = merged.merged_dictionaries;
-        let filter = &filter;
-        let records = gatk_tools::read_walker::traverse_iter(
-            &sources[at],
-            &intervals,
-            false,
+        }
+    };
+    let translating = merged.merged_dictionaries;
+    let kept: Vec<_> = (0..sources.len())
+        .map(|at| {
+            let filter = &filter;
             move |record: &BamRecord| {
                 if translating {
                     let mut record = record.clone();
-                    translate(&mut record);
+                    translate(at)(&mut record);
                     filter(&record)
                 } else {
                     filter(record)
                 }
-            },
+            }
+        })
+        .collect();
+    let glance = |at: usize, fields: Fields| -> Result<Glances<'_, Thrown>, Thrown> {
+        let records = glanced(&filters, (&sources[at], &intervals, &kept[at]), fields)
+            .map_err(traversal_failure)?;
+        Ok(Box::new(records.map(move |record| {
+            let mut record = record.map_err(traversal_failure)?;
+            if translating {
+                translate(at)(Rc::make_mut(&mut record));
+            }
+            Ok(record)
+        })))
+    };
+    let traversal = |at: usize| -> Result<Reads<'_>, Thrown> {
+        let records = gatk_tools::read_walker::traverse_with_ordered_tags(
+            &sources[at],
+            &intervals,
+            |_| true,
+            &kept[at],
         )
         .map_err(traversal_failure)?;
         Ok(Box::new(records.map(move |record| {
             let mut record = record.map_err(traversal_failure)?;
             if translating {
-                translate(&mut record);
+                translate(at)(&mut record);
             }
             Ok(record)
         })))
@@ -5569,7 +5643,7 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
         &header,
         grouped,
         sources.len(),
-        &traversal,
+        (&glance, &traversal),
         settings,
         failure,
     )?;
@@ -5626,7 +5700,10 @@ fn mark_verdicts<'a>(
     header: &SamHeader,
     grouped: bool,
     inputs: usize,
-    traversal: &dyn Fn(usize) -> Result<Reads<'a>, Thrown>,
+    (glance, traversal): (
+        &dyn Fn(usize, Fields) -> Result<Glances<'a, Thrown>, Thrown>,
+        &dyn Fn(usize) -> Result<Reads<'a>, Thrown>,
+    ),
     settings: Result<gatk_tools::mark_duplicates_spark::MarkArguments, Thrown>,
     failure: impl Fn(gatk_tools::mark_duplicates_spark::TaskFailure) -> Thrown,
 ) -> Result<(gatk_tools::mark_duplicates_spark::Answers, bool), Thrown> {
@@ -5636,9 +5713,13 @@ fn mark_verdicts<'a>(
     let libraries = md::library_index(header);
     let mut summaries = md::Summaries::new(grouped, tmp_dir(parser));
     let mut hit_indices = false;
+    let fields = Fields {
+        bases: settings.as_ref().is_ok_and(md::MarkArguments::reads_bases),
+        ..MARKED_BY
+    };
     for at in 0..inputs {
         let partition = if grouped { at } else { 0 };
-        for record in traversal(at)? {
+        for record in glance(at, fields)? {
             let record = record?;
             hit_indices |= md::hit_index(&record).is_some();
             if let Ok(settings) = &settings {
@@ -5799,10 +5880,36 @@ pub(super) fn reads_pipeline_reads(
         }
         None => None,
     };
+    let malformed = |error: ReadsError| Thrown::user(format!("{error:?}"));
+    let glance = |_, fields| -> Result<Glances<'_, Thrown>, Thrown> {
+        Ok(match &aligned {
+            Some(reads) => Box::new(reads.iter().map(|read| Ok(Rc::new(read.clone())))),
+            None => {
+                let reads = glanced(filters, (source, intervals, &filter), fields);
+                Box::new(
+                    reads
+                        .map_err(malformed)?
+                        .map(move |read| read.map_err(malformed)),
+                )
+            }
+        })
+    };
     let reads = |_| -> Result<Reads<'_>, Thrown> {
         Ok(match &aligned {
             Some(reads) => Box::new(reads.iter().cloned().map(Ok)),
-            None => Box::new(traversed((source, intervals, &filter))?),
+            None => {
+                let reads = gatk_tools::read_walker::traverse_with_ordered_tags(
+                    source,
+                    intervals,
+                    |_| true,
+                    &filter,
+                );
+                Box::new(
+                    reads
+                        .map_err(malformed)?
+                        .map(move |read| read.map_err(malformed)),
+                )
+            }
         })
     };
     let settings = mark_arguments(
@@ -5818,8 +5925,15 @@ pub(super) fn reads_pipeline_reads(
         eprintln!("ERROR Executor - Exception in task 0.0 in stage 1.0 (TID 1)");
         Thrown::non_user("org.apache.spark.SparkException", failure.message)
     };
-    let (mut answers, hit_indices) =
-        mark_verdicts(parser, header, grouped, 1, &reads, settings, failure)?;
+    let (mut answers, hit_indices) = mark_verdicts(
+        parser,
+        header,
+        grouped,
+        1,
+        (&glance, &reads),
+        settings,
+        failure,
+    )?;
     let marked = (0..).zip(reads(0)?).map(|(ordinal, record)| {
         let mut record = record?;
         answers.mark(ordinal, &mut record);
@@ -5940,14 +6054,14 @@ fn streams_spark_output(parser: &Parser, output: &str) -> bool {
 fn write_spark_streamed(
     parser: &Parser,
     header: &SamHeader,
-    mut records: impl Iterator<Item = Result<BamRecord, Thrown>>,
+    mut records: impl Iterator<Item = Result<impl Into<Written<'static>>, Thrown>>,
     output: &str,
 ) -> Result<(), Thrown> {
     let (header, sort_order) = disq_header(header);
     let read_failed = std::cell::Cell::new(false);
     let parts = std::iter::once(Ok((0, None))).chain(records.by_ref().map(|record| {
         record
-            .map(|record| (0, Some(Written::Given(std::borrow::Cow::Owned(record)))))
+            .map(|record| (0, Some(record.into())))
             .inspect_err(|_| read_failed.set(true))
     }));
     match write_spark_partitions(parser, &header, sort_order.as_deref(), parts, output) {
@@ -5961,7 +6075,7 @@ fn write_spark_streamed(
 fn write_spark_sorted(
     parser: &Parser,
     header: &SamHeader,
-    records: impl IntoIterator<Item = Result<BamRecord, Thrown>>,
+    records: impl IntoIterator<Item = Result<impl Into<Written<'static>>, Thrown>>,
     output: &str,
     sketch: Option<Sketch>,
 ) -> Result<(), Thrown> {
@@ -5978,7 +6092,8 @@ fn write_spark_sorted(
         }
         _ => None,
     };
-    let records = records.into_iter().inspect(|record| {
+    let records = records.into_iter().map(|record| record.map(Into::into));
+    let records = records.inspect(|record| {
         if let (Some(sketching), Ok(record)) = (sketching.as_mut(), record) {
             sketching.push(record);
         }
@@ -6045,7 +6160,8 @@ fn disq_header(header: &SamHeader) -> (SamHeader, Option<String>) {
 /// partition that may hold nothing, which `--sharded-output` still writes a part for.
 type Part<'a> = Result<(usize, Option<Written<'a>>), Thrown>;
 
-/// A read to write: as the tool holds it, or as a sort gives it back, encoded already.
+/// A read to write: as the tool holds it, or encoded already, by a sort or in the input.
+#[derive(Clone)]
 enum Written<'a> {
     Given(std::borrow::Cow<'a, BamRecord>),
     Sorted(SortedRead),
@@ -6056,6 +6172,27 @@ impl Written<'_> {
         match self {
             Written::Given(record) => record.into_owned(),
             Written::Sorted(read) => read.into_record(),
+        }
+    }
+}
+
+impl From<BamRecord> for Written<'_> {
+    fn from(record: BamRecord) -> Self {
+        Written::Given(std::borrow::Cow::Owned(record))
+    }
+}
+
+impl From<AsRead> for Written<'_> {
+    fn from(read: AsRead) -> Self {
+        Written::Sorted(read.into())
+    }
+}
+
+impl From<Written<'_>> for SortedRead {
+    fn from(read: Written) -> Self {
+        match read {
+            Written::Given(record) => SortedRead::new(record.into_owned()),
+            Written::Sorted(read) => read,
         }
     }
 }
@@ -6469,7 +6606,7 @@ enum Taken {
         gatk_tools::external_sort::ExternalSorter<SortedRead, Compare>,
         Compare,
     ),
-    AsRead(Vec<BamRecord>),
+    AsRead(Vec<Written<'static>>),
 }
 
 /// `--tmp-dir`, else the system's.
@@ -6484,21 +6621,17 @@ fn tmp_dir(parser: &Parser) -> std::path::PathBuf {
 fn take_reads(
     parser: &Parser,
     sort_order: Option<&str>,
-    records: impl IntoIterator<Item = Result<BamRecord, Thrown>>,
+    records: impl IntoIterator<Item = Result<impl Into<Written<'static>>, Thrown>>,
     output: &str,
 ) -> Result<Taken, Thrown> {
+    let records = records.into_iter().map(|record| record.map(Into::into));
     let Some(compare) = sort_comparator(sort_order) else {
-        return records
-            .into_iter()
-            .collect::<Result<_, _>>()
-            .map(Taken::AsRead);
+        return records.collect::<Result<_, _>>().map(Taken::AsRead);
     };
     let mut sorter =
         gatk_tools::external_sort::ExternalSorter::new(compare, SORT_BUDGET, tmp_dir(parser));
     for record in records {
-        sorter
-            .push(SortedRead::new(record?))
-            .map_err(sort_failure(output))?;
+        sorter.push(record?.into()).map_err(sort_failure(output))?;
     }
     Ok(Taken::Sorting(sorter, compare))
 }
@@ -6558,19 +6691,15 @@ struct Followed {
 }
 
 /// The tool's reads and their [`Sketch`] for a write sorted to `header`. Over a whole file the
-/// reads are read by the cursor that reads Disq's chunks, so one traversal does for both.
-fn sketched_reads<'a>(
+/// reads are read by the cursor that reads Disq's chunks, so one traversal does for both; `next`
+/// is what takes them from it.
+fn sketched_reads<'a, T: Borrow<BamRecord> + From<BamRecord> + 'a>(
     parser: &'a Parser,
     header: &SamHeader,
     traversal: Traversal<'a>,
     shift: i32,
-) -> Result<
-    (
-        Box<dyn Iterator<Item = Result<BamRecord, Thrown>> + 'a>,
-        Sketch<'a>,
-    ),
-    Thrown,
-> {
+    mut next: impl FnMut(&mut Records<'a>) -> Option<Result<T, ReadsError>> + 'a,
+) -> Result<(Box<dyn Iterator<Item = Result<T, Thrown>> + 'a>, Sketch<'a>), Thrown> {
     let (source, intervals, filter) = traversal;
     let mut sketch = Sketch {
         shift,
@@ -6600,7 +6729,7 @@ fn sketched_reads<'a>(
             let mut end = 0;
             let records = std::iter::from_fn(move || loop {
                 let at = records.position().unwrap_or(0);
-                let Some(record) = records.next() else {
+                let Some(record) = next(&mut records) else {
                     if chunks.peek().is_some() {
                         followed.strayed.set(true);
                     }
@@ -6622,14 +6751,15 @@ fn sketched_reads<'a>(
                         }
                     }
                 }
-                if filter(&record) {
+                if filter(record.borrow()) {
                     return Some(Ok(record));
                 }
             });
             return Ok((Box::new(records), sketch));
         }
     }
-    Ok((Box::new(traversed(traversal)?), sketch))
+    let records = traversed(traversal)?.map(|record| record.map(T::from));
+    Ok((Box::new(records), sketch))
 }
 
 /// The reads of each partition Disq cuts the input into, as the tool's traversal keeps them; empty
@@ -6648,7 +6778,7 @@ fn disq_partition_sizes(
     (0..reads.chunks.len())
         .map(|partition| {
             let mut count = 0;
-            for record in reads.iter(partition).map_err(refused)? {
+            for record in reads.iter(partition, |records| records).map_err(refused)? {
                 count += usize::from(filter(&record.map_err(refused)?));
             }
             Ok(count)
@@ -6711,7 +6841,7 @@ impl Sketching {
 
     /// The next read in input order; past the sizes counted, the last partition takes it and
     /// [`Sketching::finish`] finds the count does not add up.
-    fn push(&mut self, record: &BamRecord) {
+    fn push(&mut self, record: &Written<'static>) {
         let at = match &mut self.inputs {
             Inputs::Counted {
                 sizes,
@@ -6726,7 +6856,7 @@ impl Sketching {
             }
             Inputs::Followed(followed) => followed.current.get(),
         };
-        self.reservoirs[at].push_with(|| SortedRead::new(record.clone()));
+        self.reservoirs[at].push_with(|| record.clone().into());
         self.seen += 1;
     }
 
@@ -6786,9 +6916,7 @@ fn partition_reads(
 ) -> Result<Box<dyn Iterator<Item = Part<'static>>>, Thrown> {
     let (sorter, compare) = match taken {
         Taken::AsRead(records) => {
-            let records = records
-                .into_iter()
-                .map(|record| Ok((0, Some(Written::Given(std::borrow::Cow::Owned(record))))));
+            let records = records.into_iter().map(|record| Ok((0, Some(record))));
             return Ok(Box::new(std::iter::once(Ok((0, None))).chain(records)));
         }
         Taken::Sorting(sorter, compare) => (sorter, compare),
@@ -6870,7 +6998,8 @@ pub fn count_reads_spark(parser: &Parser) -> Outcome {
         filters,
     } = spark_startup(parser, "CountReadsSpark")?;
     let filter = read_filter(parser, &filters, &header)?;
-    let count = gatk_tools::count_reads::count_reads(&source, &intervals, &filter)
+    let count = glanced(&filters, (&source, &intervals, &filter), NO_BASES)
+        .and_then(|mut reads| reads.try_fold(0, |count, read| read.map(|_| count + 1)))
         .map_err(|error| Thrown::user(format!("{error:?}")))?;
     gatk_tools::tool_stdout::println(&count.to_string());
     spark_output(parser, &gatk_tools::count_reads::output(count))?;
@@ -6886,7 +7015,10 @@ pub fn count_bases_spark(parser: &Parser) -> Outcome {
         filters,
     } = spark_startup(parser, "CountBasesSpark")?;
     let filter = read_filter(parser, &filters, &header)?;
-    let count = gatk_tools::count_reads::count_bases(&source, &intervals, &filter)
+    let count = glanced(&filters, (&source, &intervals, &filter), NO_BASES)
+        .and_then(|mut reads| {
+            reads.try_fold(0, |count, read| Ok(count + read?.read_bases.len() as i64))
+        })
         .map_err(|error| Thrown::user(format!("{error:?}")))?;
     gatk_tools::tool_stdout::println(&count.to_string());
     spark_output(parser, &gatk_tools::count_reads::output(count))?;
@@ -6905,7 +7037,7 @@ pub fn flag_stat_spark(parser: &Parser) -> Outcome {
     } = spark_startup(parser, "FlagStatSpark")?;
     let filter = read_filter(parser, &filters, &header)?;
     // A read at a time, as `FlagStat` reads them: a refusal partway is the same refusal.
-    let records = gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &filter)
+    let records = glanced(&filters, (&source, &intervals, &filter), NO_BASES)
         .map_err(|error| Thrown::user(format!("{error:?}")))?;
     let mut status = gatk_tools::counting_walkers::FlagStatus::default();
     for record in records {
@@ -7097,6 +7229,64 @@ fn traversed<'a>(
     )
 }
 
+/// Reads each held no longer than it is looked at.
+type Glances<'a, E> = Box<dyn Iterator<Item = Result<Rc<BamRecord>, E>> + 'a>;
+
+/// What a caller asks for that looks at a read's flags, places, cigar, qualities, length and group.
+const NO_BASES: Fields = Fields {
+    bases: false,
+    tags: &[*b"RG"],
+};
+
+/// [`NO_BASES`] and the tags `MarkDuplicatesSpark` groups reads by.
+const MARKED_BY: Fields = Fields {
+    bases: false,
+    tags: &[*b"RG", *b"HI", *b"tm"],
+};
+
+/// [`NO_BASES`] and the original qualities.
+const QUALITIES: Fields = Fields {
+    bases: false,
+    tags: &[*b"RG", *b"OQ"],
+};
+
+/// The tool's reads for a caller that looks at `fields` of each and lets it go. The `filters`
+/// behind `filter` may look at more where the command line names them: the reads are whole then.
+fn glanced<'a>(
+    filters: &[ResolvedFilter],
+    (source, intervals, filter): Traversal<'a>,
+    fields: Fields,
+) -> Result<Glances<'a, ReadsError>, ReadsError> {
+    use gatk_tools::read_walker::{traverse_iter, traverse_lean};
+    Ok(match looks_at_no_more(filters) {
+        true => Box::new(traverse_lean(source, intervals, fields, filter)?),
+        false => {
+            let reads = traverse_iter(source, intervals, false, filter)?;
+            Box::new(reads.map(|read| read.map(Rc::new)))
+        }
+    })
+}
+
+/// Whether `filters` look at no more of a read than [`NO_BASES`] holds, as the tools' own do.
+fn looks_at_no_more(filters: &[ResolvedFilter]) -> bool {
+    const LEAN: [&str; 11] = [
+        "AllowAllReadsReadFilter",
+        "FirstOfPairReadFilter",
+        "MappedReadFilter",
+        "MappingQualityReadFilter",
+        "NonZeroFragmentLengthReadFilter",
+        "NotDuplicateReadFilter",
+        "NotSecondaryAlignmentReadFilter",
+        "NotSupplementaryAlignmentReadFilter",
+        "PairedReadFilter",
+        "ProperlyPairedReadFilter",
+        "WellformedReadFilter",
+    ];
+    filters
+        .iter()
+        .all(|filter| LEAN.contains(&filter.name.as_str()))
+}
+
 /// `result`, unless the traversal refuses a read: the port read every read before it looked at
 /// anything else, so that refusal comes first.
 fn after_traversal<T>(
@@ -7132,7 +7322,8 @@ fn write_recalibrated(
         recal_text,
         &super::apply_bqsr_arguments(parser),
         |apply| {
-            let (mut records, sketch) = sketched_reads(parser, header, traversal, shift)?;
+            let (mut records, sketch) =
+                sketched_reads(parser, header, traversal, shift, Records::next)?;
             let recalibrated = std::iter::from_fn(|| {
                 let record = match records.next()? {
                     Ok(record) => record,

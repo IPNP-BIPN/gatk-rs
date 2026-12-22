@@ -35,9 +35,11 @@
 //! record filter. Records are decompressed by `htsjdk-bgzf` and decoded by `htsjdk-bam`, which
 //! are this programme's own ports, because what a record *is* is htsjdk's decision.
 
+use std::borrow::Borrow;
 use std::collections::VecDeque;
 use std::io::{BufReader, Read};
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -49,6 +51,7 @@ use htsjdk_bgzf::read::BgzfReader;
 use htsjdk_bgzf::vfp;
 
 use crate::interval::SimpleInterval;
+use crate::lean_record::{self, AsRead, Lean};
 
 /// `BAMFileConstants.FIXED_BLOCK_SIZE`: the part of a record before its name.
 const FIXED_BLOCK_SIZE: usize = 32;
@@ -1234,16 +1237,63 @@ impl Iterator for Records<'_> {
     type Item = Result<BamRecord, ReadsError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let next = self.advance();
+        self.next_as(&mut decoded)
+    }
+}
+
+impl<'a> Records<'a> {
+    /// The records with their tags in htsjdk's order, for a caller that sets or drops one of every
+    /// read `changed` says so of, by its number of cigar elements: see [`lean_record::ordered`].
+    pub fn with_ordered_tags(
+        mut self,
+        changed: impl Fn(u16) -> bool + 'a,
+    ) -> impl Iterator<Item = Result<BamRecord, ReadsError>> + 'a {
+        let mut scratch = Vec::new();
+        let mut decode = move |bytes: &[u8]| {
+            let cigar = bytes.get(16..18).map(|n| u16::from_le_bytes([n[0], n[1]]));
+            let ordered = match cigar.is_some_and(&changed) {
+                true => lean_record::ordered(bytes, &mut scratch),
+                false => None,
+            };
+            decoded(ordered.unwrap_or(bytes))
+        };
+        std::iter::from_fn(move || self.next_as(&mut decode))
+    }
+
+    /// The records with no more in them than `fields`, all one that is decoded into again: for a
+    /// caller that looks at a read and lets it go.
+    pub fn lean(
+        mut self,
+        fields: lean_record::Fields,
+    ) -> impl Iterator<Item = Result<Rc<BamRecord>, ReadsError>> + 'a {
+        let mut lean = Lean::new(fields);
+        let mut decode = move |bytes: &[u8]| match lean.decode(bytes) {
+            Some(record) => Ok(Some(record.clone())),
+            None => Ok(decoded(bytes)?.map(Rc::new)),
+        };
+        std::iter::from_fn(move || self.next_as(&mut decode))
+    }
+
+    /// The next record as [`AsRead`], by a `lean` that holds what the caller looks at.
+    pub fn next_as_read(&mut self, lean: &mut Lean) -> Option<Result<AsRead, ReadsError>> {
+        self.next_as(&mut |bytes| match AsRead::new(bytes, lean) {
+            Some(read) => Ok(Some(read)),
+            None => Ok(decoded(bytes)?.map(AsRead::from)),
+        })
+    }
+
+    fn next_as<T: Borrow<BamRecord> + From<BamRecord>>(
+        &mut self,
+        decode: &mut impl FnMut(&[u8]) -> Result<Option<T>, ReadsError>,
+    ) -> Option<Result<T, ReadsError>> {
+        let next = self.advance(decode);
         if !matches!(next, Ok(Some(_))) {
             // An error ends the traversal, as the `Vec` forms' `?` did.
             self.kind = Kind::Done;
         }
         next.transpose()
     }
-}
 
-impl Records<'_> {
     /// Where in the file the next record starts, for a traversal from Disq's split start; to be
     /// asked from the first record on, as it is only known of blocks inflated one at a time.
     pub fn position(&mut self) -> Option<u64> {
@@ -1256,20 +1306,28 @@ impl Records<'_> {
         }
     }
 
-    fn advance(&mut self) -> Result<Option<BamRecord>, ReadsError> {
+    /// The next record, from `decode` where it is read from its blocks.
+    fn advance<T: Borrow<BamRecord> + From<BamRecord>>(
+        &mut self,
+        decode: &mut impl FnMut(&[u8]) -> Result<Option<T>, ReadsError>,
+    ) -> Result<Option<T>, ReadsError> {
         let source = self.source;
         match &mut self.kind {
             Kind::Done => Ok(None),
-            Kind::Merge(merging) => merging.next_record(),
-            Kind::Stream(stream) => stream.next_record(),
-            Kind::Tail(cursor) => cursor.next_record().map_err(|e| source.name_the_file(e)),
+            Kind::Merge(merging) => Ok(merging.next_record()?.map(T::from)),
+            Kind::Stream(stream) => Ok(stream.next_record()?.map(T::from)),
+            Kind::Tail(cursor) => cursor
+                .next_record(decode)
+                .map_err(|e| source.name_the_file(e)),
             Kind::Unmapped { cursor, reached } => loop {
-                let Some(record) = cursor.next_record().map_err(|e| source.name_the_file(e))?
+                let Some(record) = cursor
+                    .next_record(decode)
+                    .map_err(|e| source.name_the_file(e))?
                 else {
                     return Ok(None);
                 };
                 if !*reached {
-                    if record.reference_index != -1 {
+                    if record.borrow().reference_index != -1 {
                         continue;
                     }
                     *reached = true;
@@ -1304,7 +1362,9 @@ impl Records<'_> {
                     *cursor = None;
                     continue;
                 }
-                let Some(record) = reading.next_record().map_err(|e| source.name_the_file(e))?
+                let Some(record) = reading
+                    .next_record(decode)
+                    .map_err(|e| source.name_the_file(e))?
                 else {
                     *cursor = None;
                     continue;
@@ -1312,7 +1372,7 @@ impl Records<'_> {
                 let Some(filter) = filter else {
                     return Ok(Some(record));
                 };
-                match filter.compare_to_filter(&record) {
+                match filter.compare_to_filter(record.borrow()) {
                     FilterState::MatchesFilter => return Ok(Some(record)),
                     FilterState::ContinueIteration => {}
                     FilterState::StopIteration => return Ok(None),
@@ -2247,7 +2307,10 @@ impl<'a> BlockCursor<'a> {
         Ok(read)
     }
 
-    fn next_record(&mut self) -> Result<Option<BamRecord>, ReadsError> {
+    fn next_record<T>(
+        &mut self,
+        decode: &mut impl FnMut(&[u8]) -> Result<Option<T>, ReadsError>,
+    ) -> Result<Option<T>, ReadsError> {
         // A record whole in the block at hand meets no boundary, so no read below can come up
         // short on it: it is decoded where it lies rather than copied out first.
         let at_hand = &self.block[self.offset.min(self.block.len())..];
@@ -2255,15 +2318,15 @@ impl<'a> BlockCursor<'a> {
             let block_size = i32::from_le_bytes(*length);
             if block_size >= FIXED_BLOCK_SIZE as i32 && at_hand.len() >= 4 + block_size as usize {
                 let end = 4 + block_size as usize;
-                let decoded = decoded(&at_hand[..end]);
+                let record = decode(&at_hand[..end]);
                 self.offset += end;
-                return decoded;
+                return record;
             }
         }
         let mut bytes = std::mem::take(&mut self.scratch);
         bytes.clear();
         let record = match self.gather_record(&mut bytes) {
-            Ok(true) => decoded(&bytes),
+            Ok(true) => decode(&bytes),
             Ok(false) => Ok(None),
             Err(error) => Err(error),
         };
@@ -2360,7 +2423,7 @@ mod tests {
             let mut cursor = BlockCursor::seek(&compressed, 0, u64::MAX).unwrap();
             let mut got = Vec::new();
             let end = loop {
-                match cursor.next_record() {
+                match cursor.next_record(&mut decoded) {
                     Ok(Some(record)) => got.push(record.encode().unwrap()),
                     other => break other.map(|_| ()),
                 }

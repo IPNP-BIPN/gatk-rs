@@ -11,6 +11,7 @@ use std::collections::binary_heap::{BinaryHeap, PeekMut};
 use std::io::{BufRead, BufReader, BufWriter, Seek, Write};
 use std::path::PathBuf;
 
+use gatk_engine::lean_record::AsRead;
 use htsjdk_bam::record::BamRecord;
 
 /// How an item goes to a run on disk and comes back.
@@ -245,7 +246,22 @@ fn short(bytes: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([bytes[at], bytes[at + 1]])
 }
 
+impl From<AsRead> for SortedRead {
+    fn from(read: AsRead) -> Self {
+        read.into_parts()
+            .map_or_else(SortedRead::new, SortedRead::encoding)
+    }
+}
+
 impl SortedRead {
+    /// A read of these bytes, its length first.
+    fn encoding(bytes: Box<[u8]>) -> Self {
+        SortedRead::Encoded {
+            place: file_order(int(&bytes, REFERENCE_INDEX), int(&bytes, POSITION) + 1),
+            bytes,
+        }
+    }
+
     pub fn new(record: BamRecord) -> Self {
         // A read's own size to the byte, near enough, so the buffer is not grown and then cut.
         let mut bytes = Vec::with_capacity(
@@ -414,10 +430,7 @@ impl Spill for SortedRead {
         let mut bytes = vec![0; 4 + u32::from_le_bytes(length) as usize].into_boxed_slice();
         bytes[..4].copy_from_slice(&length);
         input.read_exact(&mut bytes[4..])?;
-        Ok(Some(SortedRead::Encoded {
-            place: file_order(int(&bytes, REFERENCE_INDEX), int(&bytes, POSITION) + 1),
-            bytes,
-        }))
+        Ok(Some(SortedRead::encoding(bytes)))
     }
 }
 

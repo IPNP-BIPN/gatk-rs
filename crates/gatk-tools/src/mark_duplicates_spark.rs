@@ -91,6 +91,13 @@ pub struct MarkArguments {
     pub flow: FlowArguments,
 }
 
+impl MarkArguments {
+    /// Whether [`Summaries::push`] looks at a read's bases, not at their number alone.
+    pub fn reads_bases(&self) -> bool {
+        self.scoring == Scoring::FlowSumOfBaseQualities || self.flow.enabled()
+    }
+}
+
 /// The flow half of `MarkDuplicatesSparkArgumentCollection`.
 #[derive(Debug, Clone, Default)]
 pub struct FlowArguments {
@@ -1504,7 +1511,6 @@ impl Answers {
         let tag = Tag::new(&DUPLICATE_TYPE);
         let value = &mut self.values[self.groups[ordinal as usize] as usize];
         record.flags &= !DUPLICATE;
-        read::order_tags(record);
         record.tags.remove(tag);
         let mut count = NO_OPTICAL_MARKER;
         match *value {

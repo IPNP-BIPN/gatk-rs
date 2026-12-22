@@ -15,10 +15,14 @@
 //!    source is bounded before the traversal starts, and unplaced unmapped reads are excluded
 //!    unless the user asked for them by name.
 
+use std::borrow::Borrow;
+use std::rc::Rc;
+
 use gatk_engine::context::ReferenceContext;
 use gatk_engine::interval::SimpleInterval;
+use gatk_engine::lean_record::{AsRead, Fields, Lean};
 use gatk_engine::read;
-use gatk_engine::reads::{ReadsDataSource, ReadsError};
+use gatk_engine::reads::{ReadsDataSource, ReadsError, Records};
 use gatk_engine::reference::ReferenceFileSource;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
@@ -103,10 +107,67 @@ pub fn traverse_iter<'a, F>(
     source: &'a ReadsDataSource,
     intervals: &[SimpleInterval],
     traverse_unmapped: bool,
-    mut filter: F,
+    filter: F,
 ) -> Result<impl Iterator<Item = Result<BamRecord, ReadsError>> + 'a, ReadsError>
 where
     F: FnMut(&BamRecord) -> bool + 'a,
+{
+    traverse_as(
+        source,
+        intervals,
+        traverse_unmapped,
+        |records| records,
+        filter,
+    )
+}
+
+/// [`traverse_iter`], the reads as [`Records::lean`] gives them. `filter` looks at `fields` too.
+pub fn traverse_lean<'a>(
+    source: &'a ReadsDataSource,
+    intervals: &[SimpleInterval],
+    fields: Fields,
+    filter: impl FnMut(&BamRecord) -> bool + 'a,
+) -> Result<impl Iterator<Item = Result<Rc<BamRecord>, ReadsError>> + 'a, ReadsError> {
+    let lean = move |records: Records<'a>| records.lean(fields);
+    traverse_as(source, intervals, false, lean, filter)
+}
+
+/// [`traverse_iter`], the reads as [`Records::next_as_read`] gives them. `filter` looks at
+/// `fields`.
+pub fn traverse_as_read<'a>(
+    source: &'a ReadsDataSource,
+    intervals: &[SimpleInterval],
+    fields: Fields,
+    filter: impl FnMut(&BamRecord) -> bool + 'a,
+) -> Result<impl Iterator<Item = Result<AsRead, ReadsError>> + 'a, ReadsError> {
+    let as_read = move |mut records: Records<'a>| {
+        let mut lean = Lean::new(fields);
+        std::iter::from_fn(move || records.next_as_read(&mut lean))
+    };
+    traverse_as(source, intervals, false, as_read, filter)
+}
+
+/// [`traverse_iter`], the reads as [`Records::with_ordered_tags`] gives them.
+pub fn traverse_with_ordered_tags<'a>(
+    source: &'a ReadsDataSource,
+    intervals: &[SimpleInterval],
+    changed: impl Fn(u16) -> bool + Copy + 'a,
+    filter: impl FnMut(&BamRecord) -> bool + 'a,
+) -> Result<impl Iterator<Item = Result<BamRecord, ReadsError>> + 'a, ReadsError> {
+    let ordered = move |records: Records<'a>| records.with_ordered_tags(changed);
+    traverse_as(source, intervals, false, ordered, filter)
+}
+
+fn traverse_as<'a, T, R>(
+    source: &'a ReadsDataSource,
+    intervals: &[SimpleInterval],
+    traverse_unmapped: bool,
+    read: impl Fn(Records<'a>) -> R + 'a,
+    mut filter: impl FnMut(&BamRecord) -> bool + 'a,
+) -> Result<impl Iterator<Item = Result<T, ReadsError>> + 'a, ReadsError>
+where
+    T: Borrow<BamRecord> + 'a,
+    R: Iterator<Item = Result<T, ReadsError>> + 'a,
 {
     let traverse_unmapped = traverse_unmapped || source.traverses_unmapped();
     let bounded = !intervals.is_empty() || traverse_unmapped;
@@ -118,7 +179,7 @@ where
         Some(source.query_iter(intervals)?)
     };
     let mut unmapped = (bounded && traverse_unmapped).then_some(());
-    let mut current = first;
+    let mut current = first.map(&read);
     let records = std::iter::from_fn(move || loop {
         if let Some(records) = &mut current {
             if let Some(record) = records.next() {
@@ -133,7 +194,7 @@ where
         }
         unmapped.take()?;
         match source.query_unmapped_iter() {
-            Ok(records) => current = Some(records),
+            Ok(records) => current = Some(read(records)),
             Err(error) => return Some(Err(error)),
         }
         // `unmapped` is spent, so the next pass that finds `current` empty ends the traversal.
@@ -142,7 +203,7 @@ where
     // none, which is every tool measured here. The order is kept because a tool that declares one
     // changes what the filter sees, not only what apply sees.
     Ok(records.filter(move |read| match read {
-        Ok(read) => filter(read),
+        Ok(read) => filter(read.borrow()),
         Err(_) => true,
     }))
 }

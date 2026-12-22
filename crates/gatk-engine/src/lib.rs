@@ -79,6 +79,7 @@ pub mod jexl;
 pub mod kbest_haplotype;
 pub mod kernel_segmenter;
 pub mod kryo;
+pub mod lean_record;
 pub mod locus_iterator;
 pub mod locus_shards;
 pub mod mann_whitney;
