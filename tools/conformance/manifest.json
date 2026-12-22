@@ -8896,6 +8896,7 @@
         "CheckPileup",
         "ClipReads",
         "CompareBaseQualities",
+        "CountBases",
         "CountReads",
         "CountReadsSpark",
         "FixMisencodedBaseQualityReads",

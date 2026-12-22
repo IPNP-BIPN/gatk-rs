@@ -912,9 +912,9 @@ struct Bam {
 pub type DecodedRecords = Box<dyn Iterator<Item = Result<BamRecord, ReadsError>>>;
 
 /// Decodes a file from its start: every record in file order, or at least the records that overlap
-/// the intervals.
+/// the intervals. The flag says that they are only counted: [`ReadsDataSource::only_count`].
 pub type Decode =
-    Box<dyn Fn(Option<&[QueryInterval]>) -> Result<DecodedRecords, ReadsError> + Send + Sync>;
+    Box<dyn Fn(Option<&[QueryInterval]>, bool) -> Result<DecodedRecords, ReadsError> + Send + Sync>;
 
 /// Writes the same records as a BAM and opens it, with its index when the file has one.
 pub type Transcode = Box<dyn Fn() -> Result<ReadsDataSource, ReadsError> + Send + Sync>;
@@ -927,6 +927,7 @@ struct Decoded {
     indexed: bool,
     /// Whether an interval query was already answered by decoding; a second one transcodes.
     queried: std::sync::Mutex<bool>,
+    counted: bool,
 }
 
 /// What `SamFileHeaderMerger` maps an input's ids to, for the records `MergingSamRecordIterator`
@@ -998,6 +999,7 @@ impl ReadsDataSource {
                 transcode,
                 indexed,
                 queried: std::sync::Mutex::new(false),
+                counted: false,
             }),
             header,
             path: named_path(path),
@@ -1037,6 +1039,16 @@ impl ReadsDataSource {
         self.sorts_tags = true;
         for other in self.merge.iter_mut().flat_map(|merge| &mut merge.others) {
             other.sort_tags();
+        }
+    }
+
+    /// For a tool that only counts reads. A file that is decoded is read and checked as whole as for
+    /// any other tool, but its records may hold no name, no tag but the read group, and an `N` for
+    /// each base; the flags, places, cigar, qualities and insert size are their own.
+    pub fn only_count(&mut self) {
+        // Several inputs are merged by the names too.
+        if let (Some(decoded), None) = (&mut self.decoded, &self.merge) {
+            decoded.counted = true;
         }
     }
 
@@ -1309,7 +1321,7 @@ impl ReadsDataSource {
                 );
             if first {
                 return Ok(self.records(Kind::Decoded {
-                    records: (decoded.decode)(Some(&optimized))?,
+                    records: (decoded.decode)(Some(&optimized), decoded.counted)?,
                     filter: Some(IntervalFilter::new(&optimized, false)),
                 }));
             }
@@ -1424,7 +1436,7 @@ impl ReadsDataSource {
     fn records_all_one(&self) -> Result<Records<'_>, ReadsError> {
         if let Some(decoded) = self.decoding() {
             return Ok(self.records(Kind::Decoded {
-                records: (decoded.decode)(None)?,
+                records: (decoded.decode)(None, decoded.counted)?,
                 filter: None,
             }));
         }

@@ -119,11 +119,11 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | ConvertHaplotypeDatabaseToVcf | picard-rs | oracle-backed | not vendored | not vendored | 12/12 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | ConvertHeaderlessHadoopBamShardToBam | gatk-rs | oracle-backed | 21 suite | 0 suite | 15/15 (100.0%) | 2 | 985 probes (+2), 0/6 diverge | 6 | 0 | none | tests |
 | ConvertSequencingArtifactToOxoG | picard-rs | oracle-backed | not vendored | not vendored | 13/13 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
-| CountBases | gatk-rs | oracle-backed | 50 suite | 0 suite | 21/21 (100.0%) | 2 | 2112 probes (+25), 0/12 diverge | 5 | 0 | none | tests |
+| CountBases | gatk-rs | oracle-backed | 53 suite | 0 suite | 21/21 (100.0%) | 2 | 2112 probes (+25), 0/12 diverge | 5 | 0 | none | tests |
 | CountBasesInReference | gatk-rs | oracle-backed | 191 suite | 0 suite | 19/19 (100.0%) | 2 | 2047 probes (+0), 0/6 diverge | 4 | 0 | none | tests |
 | CountBasesSpark | gatk-rs | oracle-backed | 6 | 0 | 20/20 (100.0%) | 2 | 2096 probes (+16), 0/12 diverge | 5 | 0 | none | tests |
 | CountFalsePositives | gatk-rs | oracle-backed | 14 suite | 0 suite | 23/23 (100.0%) | 2 | 2431 probes (+4), 0/10 diverge | 4 | 0 | none | tests |
-| CountReads | gatk-rs | oracle-backed | 36680 suite | 6 suite | 21/21 (100.0%) | 2 | 2111 probes (+25), 0/12 diverge | 5 | 0 | none | tests |
+| CountReads | gatk-rs | oracle-backed | 36689 suite | 6 suite | 21/21 (100.0%) | 2 | 2111 probes (+25), 0/12 diverge | 5 | 0 | none | tests |
 | CountReadsSpark | gatk-rs | oracle-backed | 15 | 1 | 20/20 (100.0%) | 2 | 2036 probes (+16), 0/10 diverge | 5 | 0 | none | tests |
 | CountVariants | gatk-rs | oracle-backed | 36432 suite | 12 suite | 32/32 (100.0%) | 2 | 2299 probes (+2), 0/9 diverge | 9 | 0 | none | tests |
 | CountVariantsSpark | gatk-rs | oracle-backed | 7 | 0 | 21/21 (100.0%) | 2 | 1680 probes (+19), 0/13 diverge | 7 | 0 | none | tests |
@@ -170,7 +170,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | FixMateInformation | picard-rs | oracle-backed | not vendored | not vendored | 12/12 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | FixMisencodedBaseQualityReads | gatk-rs | oracle-backed | 55 suite | 0 suite | 21/21 (100.0%) | 2 | 2161 probes (+25), 0/12 diverge | 5 | 0 | run_array:md5-of-compressed | tests, quarantine |
 | FixVcfHeader | gatk-rs | oracle-backed | 26 suite | 0 suite | 19/19 (100.0%) | 2 | 975 probes (+6), 0/11 diverge | 8 | 0 | run_array:tribble-mtime | tests, quarantine |
-| FlagStat | gatk-rs | oracle-backed | 36 suite | 0 suite | 21/21 (100.0%) | 2 | 2125 probes (+25), 0/12 diverge | 5 | 0 | none | tests |
+| FlagStat | gatk-rs | oracle-backed | 78 suite | 0 suite | 21/21 (100.0%) | 2 | 2125 probes (+25), 0/12 diverge | 5 | 0 | none | tests |
 | FlagStatSpark | gatk-rs | oracle-backed | 5 | 1 | 20/20 (100.0%) | 2 | 2113 probes (+16), 0/12 diverge | 5 | 0 | none | tests |
 | FlowFeatureMapper | gatk-rs | oracle-backed | 197 suite | 0 suite | 26/26 (100.0%) | 2 | 3261 probes (+3), 0/13 diverge | 4 | 0 | none | tests |
 | FlowPairHMMAlignReadsToHaplotypes | gatk-rs | oracle-backed | 16 suite | 0 suite | 38/38 (100.0%) | 2 | 2872 probes (+0), 0/13 diverge | 8 | 0 | none | tests |
@@ -259,7 +259,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | PrintDistantMates | gatk-rs | oracle-backed | 87 suite | 0 suite | 19/19 (100.0%) | 2 | 2227 probes (+0), 0/9 diverge | 4 | 0 | run_array:md5-of-compressed | tests, quarantine |
 | PrintFileDiagnostics | gatk-rs | oracle-backed | 81 suite | 0 suite | 6/6 (100.0%) | 2 | 968 probes (+0), 0/4 diverge | 5 | 0 | none | tests |
 | PrintReadCounts | gatk-rs | oracle-backed | 44 suite | 0 suite | 18/18 (100.0%) | 2 | 2351 probes (+1), 0/9 diverge | 5 | 1 | none | tests, held-out |
-| PrintReads | gatk-rs | oracle-backed | 36813 suite | 18 suite | 21/21 (100.0%) | 2 | 2377 probes (+12), 0/13 diverge | 6 | 0 | run_array:md5-of-compressed | tests, quarantine |
+| PrintReads | gatk-rs | oracle-backed | 36877 suite | 18 suite | 21/21 (100.0%) | 2 | 2377 probes (+12), 0/13 diverge | 6 | 0 | run_array:md5-of-compressed | tests, quarantine |
 | PrintReadsHeader | gatk-rs | oracle-backed | 19 suite | 0 suite | 19/19 (100.0%) | 2 | 1811 probes (+0), 0/6 diverge | 4 | 0 | none | tests |
 | PrintReadsSpark | gatk-rs | oracle-backed | 27 | 11 | 25/25 (100.0%) | 2 | 2332 probes (+4), 0/11 diverge | 6 | 0 | none | tests |
 | PrintSVEvidence | gatk-rs | oracle-backed | 27 suite | 0 suite | 17/17 (100.0%) | 2 | 2287 probes (+0), 0/9 diverge | 7 | 2 | none | tests, held-out |
@@ -998,7 +998,7 @@ Held out: none.
 
 ### CountBases
 
-Suites: `count-reads-and-bases`, `counting-walkers`.
+Suites: `count-reads-and-bases`, `counting-walkers`, `read-inputs`.
 
 Inputs: `reads.bai`, `reads.bam`, `reads.vcf`, `reads2.bai`, `reads2.bam`.
 
