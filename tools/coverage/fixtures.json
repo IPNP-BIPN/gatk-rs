@@ -372,14 +372,15 @@
         "write, and the fragment and row-bounds names are numbered in the comparison because they hold a UUID,",
         "a thread id and the wall clock. The arguments held out with no value are the ones the port refuses",
         "with its own message or that Barclay refuses beside --variant, which would measure that refusal on",
-        "every row that carries them: an update and its interval list, the sample map, --header, the feature",
-        "reader bypass, the contig merge and consolidation over batches. The refusals are in GenomicsDBImportDump.",
+        "every row that carries them: an update and its interval list, the sample map, --header,",
+        "the contig merge and consolidation over batches. The refusals are in GenomicsDBImportDump.",
         "By name: --genomicsdb-update-workspace-path, --output-interval-list-to-file, --sample-name-map,",
-        "--validate-sample-name-map, --header, --bypass-feature-reader, --avoid-nio,",
+        "--validate-sample-name-map, --header, --avoid-nio,",
         "--merge-contigs-into-num-partitions and --consolidate are those the port refuses or Barclay refuses",
         "beside --variant; --read-filter and --disable-read-filter name read filters for a tool that reads no",
         "reads.",
-        "Returned to the array (#1454 criteria, 2026-12-16): --variant gains <unset> and --sample-name-map is unset, gdb.sample_map (A and B as their headers name them) or gdb_renamed.sample_map (B imported as C); Barclay's mutex forbids the map beside --variant, and neither is the missing-input refusal, also forbidden. --validate-sample-name-map is unset or true: GATK hands it to GenomicsDB, which only warns at a renamed sample. --header is unset or gdb_a.g.vcf, beside a sample map only for now. --consolidate is unset or true, in a single batch only for now. --read-filter GoodCigarReadFilter and --disable-read-filter WellformedReadFilter reach no read but are written into vcfheader.vcf's command line. Still out: an update workspace and its interval list, the feature-reader bypass and --avoid-nio, which needs it, and the contig merge, all refused by the port."
+        "Returned to the array (#1454 criteria, 2026-12-16): --variant gains <unset> and --sample-name-map is unset, gdb.sample_map (A and B as their headers name them) or gdb_renamed.sample_map (B imported as C); Barclay's mutex forbids the map beside --variant, and neither is the missing-input refusal, also forbidden. --validate-sample-name-map is unset or true: GATK hands it to GenomicsDB, which only warns at a renamed sample. --header is unset or gdb_a.g.vcf, beside a sample map only for now. --consolidate is unset or true, in a single batch only for now. --read-filter GoodCigarReadFilter and --disable-read-filter WellformedReadFilter reach no read but are written into vcfheader.vcf's command line. Still out: an update workspace and its interval list, --avoid-nio, which needs --header, and the contig merge.",
+        "--bypass-feature-reader is unset or true, over the block-compressed copies of the two samples only: it refuses any other input."
       ],
       "$lists": [
         "--variant"
@@ -387,6 +388,7 @@
       "--variant": [
         "/work/fixtures/gdb_a.g.vcf /work/fixtures/gdb_b.g.vcf",
         "/work/fixtures/gdb_a.g.vcf",
+        "/work/fixtures/gdb_a.g.vcf.gz /work/fixtures/gdb_b.g.vcf.gz",
         "<unset>"
       ],
       "--genomicsdb-workspace-path": [
@@ -452,7 +454,10 @@
         "true"
       ],
       "--header": [],
-      "--bypass-feature-reader": [],
+      "--bypass-feature-reader": [
+        "<unset>",
+        "true"
+      ],
       "--avoid-nio": [],
       "--merge-contigs-into-num-partitions": [],
       "--consolidate": []
@@ -26293,6 +26298,66 @@
         "--sample-name-map": "/work/fixtures/gdb_renamed.sample_map"
       },
       "why": "Barclay's mutex: --variant and --sample-name-map refuse each other whenever both are given."
+    },
+    {
+      "tools": [
+        "GenomicsDBImport"
+      ],
+      "forbid": {
+        "--variant": "/work/fixtures/gdb_a.g.vcf.gz /work/fixtures/gdb_b.g.vcf.gz",
+        "--sample-name-map": "/work/fixtures/gdb.sample_map"
+      },
+      "why": "Barclay's mutex: --variant and --sample-name-map refuse each other whenever both are given."
+    },
+    {
+      "tools": [
+        "GenomicsDBImport"
+      ],
+      "forbid": {
+        "--variant": "/work/fixtures/gdb_a.g.vcf.gz /work/fixtures/gdb_b.g.vcf.gz",
+        "--sample-name-map": "/work/fixtures/gdb_renamed.sample_map"
+      },
+      "why": "Barclay's mutex: --variant and --sample-name-map refuse each other whenever both are given."
+    },
+    {
+      "tools": [
+        "GenomicsDBImport"
+      ],
+      "forbid": {
+        "--bypass-feature-reader": "true",
+        "--variant": "/work/fixtures/gdb_a.g.vcf /work/fixtures/gdb_b.g.vcf"
+      },
+      "why": "The native reader takes block-compressed inputs only, and refuses these before it reads one."
+    },
+    {
+      "tools": [
+        "GenomicsDBImport"
+      ],
+      "forbid": {
+        "--bypass-feature-reader": "true",
+        "--variant": "/work/fixtures/gdb_a.g.vcf"
+      },
+      "why": "The native reader takes block-compressed inputs only, and refuses these before it reads one."
+    },
+    {
+      "tools": [
+        "GenomicsDBImport"
+      ],
+      "forbid": {
+        "--bypass-feature-reader": "true",
+        "--sample-name-map": "/work/fixtures/gdb.sample_map"
+      },
+      "why": "The native reader takes block-compressed inputs only, and refuses these before it reads one."
+    },
+    {
+      "tools": [
+        "GenomicsDBImport"
+      ],
+      "forbid": {
+        "--bypass-feature-reader": "true",
+        "--sample-name-map": "/work/fixtures/gdb_renamed.sample_map"
+      },
+      "why": "The native reader takes block-compressed inputs only, and refuses these before it reads one."
     },
     {
       "tools": [

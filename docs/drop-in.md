@@ -139,7 +139,7 @@ The first two are bugs, reported for fixing; they are listed here until they are
 `--input` is refused.
 
 **Joint calling.**
-- GenomicsDBImport refuses 19 options, among them `--bypass-feature-reader` and
+- GenomicsDBImport refuses 18 options, among them
   `--merge-contigs-into-num-partitions`, `--consolidate` over an update, and remote workspaces.
   `--genomicsdb-update-workspace-path` adds samples to a workspace this port or GATK wrote.
 - GenotypeGVCFs refuses annotations it does not finalize yet, by name, and the deprecated `RAW_MQ`

@@ -7845,6 +7845,12 @@ public class MakeFixtures {
                             path, new htsjdk.variant.vcf.VCFCodec(),
                             htsjdk.tribble.index.IndexFactory.IndexBalanceApproach.FOR_SEEK_TIME)
                     .write(Paths.get(path + ".idx"));
+            // --bypass-feature-reader takes block-compressed inputs with an index only.
+            try (final OutputStream out = new BlockCompressedOutputStream(new File(path + ".gz"))) {
+                Files.copy(path, out);
+            }
+            new org.broadinstitute.hellbender.tools.IndexFeatureFile()
+                    .instanceMain(new String[] {"-I", path + ".gz"});
         }
         // GenomicsDBImport --sample-name-map: the two samples as their headers name them, and B
         // imported as C, which a map may do and --validate-sample-name-map only warns about.

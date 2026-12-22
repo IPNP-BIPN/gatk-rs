@@ -299,20 +299,24 @@ fn workspace_intervals(workspace: &Path) -> Vec<gatk_engine::interval::SimpleInt
         .collect()
 }
 
-/// The sample names of a `callset.json` this port would have written, in row order; `None` for
-/// any other file.
-fn existing_callsets(text: &str) -> Option<Vec<String>> {
-    let names: Vec<String> = text
-        .lines()
-        .filter_map(|line| line.trim_start().strip_prefix("\"sample_name\": \""))
-        .map(|rest| {
-            rest.trim_end_matches(',')
-                .trim_end_matches('"')
-                .replace("\\\"", "\"")
-                .replace("\\\\", "\\")
-        })
-        .collect();
-    (gdb::callset_json(&names) == text).then_some(names)
+/// The samples and streams of a `callset.json` this port would have written, in row order; `None`
+/// for any other file.
+fn existing_callsets(text: &str) -> Option<Vec<(String, String)>> {
+    let values = |key: &str| -> Vec<String> {
+        let prefix = format!("\"{key}\": \"");
+        text.lines()
+            .filter_map(|line| line.trim_start().strip_prefix(&prefix))
+            .map(|rest| {
+                rest.trim_end_matches(',')
+                    .trim_end_matches('"')
+                    .replace("\\\"", "\"")
+                    .replace("\\\\", "\\")
+            })
+            .collect()
+    };
+    let streams = values("stream_name").into_iter();
+    let callsets: Vec<_> = values("sample_name").into_iter().zip(streams).collect();
+    (gdb::callset_json(&callsets) == text).then_some(callsets)
 }
 
 /// `VariantArrayInfo::get_max_valid_row_idx` and the lowest `lb_row_idx`, over an array's
@@ -597,14 +601,26 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
         }
     }
 
-    // What the native library does for these, this port has not carried.
-    if bypass {
-        return Err(limitation(
-            "--bypass-feature-reader has the native library read the inputs itself, through \
-             htslib's parser rather than htsjdk's, which this port does not carry.",
-        ));
-    }
-    if number(parser, "merge-contigs-into-num-partitions") != 0 {
+    if !incremental && number(parser, "merge-contigs-into-num-partitions") != 0 {
+        // `assertIntervalsCoverEntireContigs`.
+        for interval in &intervals {
+            let length = dictionary
+                .sequences
+                .iter()
+                .find(|sequence| sequence.name == interval.contig)
+                .map_or(0, |sequence| sequence.length);
+            if interval.start != 1 || interval.end < length {
+                return Err(Thrown::user(format!(
+                    "--merge-contigs-into-num-partitions requires that entire contigs be \
+                     specified for input intervals. Input interval contained: Contig:{contig}, \
+                     Start:{}, End:{} while reference contig was: Contig:{contig}, Start:1, \
+                     End:{length}",
+                    interval.start,
+                    interval.end,
+                    contig = interval.contig
+                )));
+            }
+        }
         return Err(limitation(
             "--merge-contigs-into-num-partitions lays several contigs into one array, which this \
              port has not measured.",
@@ -633,7 +649,16 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
     // workspace's own, read back rather than rewritten.
     let mut first_row = 0i64;
     let mut lowest_bound = 0i64;
-    let mut existing: Vec<String> = Vec::new();
+    let mut existing: Vec<(String, String)> = Vec::new();
+    // Under `--bypass-feature-reader` the native library reads the file itself and names it.
+    let callsets = samples.iter().map(|sample| {
+        let stream = if bypass {
+            sample.path.clone()
+        } else {
+            format!("{}_stream", sample.name)
+        };
+        (sample.name.clone(), stream)
+    });
     let mut original_callset = Vec::new();
     if let Some(path) = &update_path {
         check_uri(update_workspace.as_deref().unwrap_or_default())?;
@@ -669,7 +694,7 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
                 limitation("An existing callset.json this port would not have written is not read.")
             })?;
         // `checkDuplicateCallsetsForIncrementalImport`.
-        for name in &existing {
+        for (name, _) in &existing {
             if let Some(sample) = samples.iter().find(|sample| &sample.name == name) {
                 return Err(Thrown::non_user(
                     "org.genomicsdb.exception.GenomicsDBException",
@@ -713,8 +738,7 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
                 "A vidmap.json that is not the one its vcfheader.vcf makes is not updated.",
             ));
         }
-        let mut names = existing.clone();
-        names.extend(samples.iter().map(|sample| sample.name.clone()));
+        existing.extend(callsets);
         let workspace = Workspace {
             path: path.clone(),
             finished: false,
@@ -725,7 +749,7 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
         };
         write_file(
             &path.join("callset.json"),
-            gdb::callset_json(&names).as_bytes(),
+            gdb::callset_json(&existing).as_bytes(),
         )?;
         (path.clone(), workspace)
     } else {
@@ -742,10 +766,9 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
         };
         write_file(&workspace_path.join("__tiledb_workspace.tdb"), &[])?;
 
-        let names: Vec<String> = samples.iter().map(|sample| sample.name.clone()).collect();
         write_file(
             &workspace_path.join("callset.json"),
-            gdb::callset_json(&names).as_bytes(),
+            gdb::callset_json(&callsets.collect::<Vec<_>>()).as_bytes(),
         )?;
         write_file(
             &workspace_path.join("vidmap.json"),
@@ -819,6 +842,7 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
                     interval,
                     first_row + row as i64,
                     contig.offset,
+                    bypass,
                     &failure,
                 )?);
             }
@@ -1051,9 +1075,10 @@ fn seek_to(
     None
 }
 
-/// `reader.query(contig, start, end)` through the `NoMnpIterator`, then the conversion: the
-/// sample's cells in the interval, read from its file a record at a time. A refusal is set in
-/// `failure` and ends the cells with an `Err` the loader passes back.
+/// `reader.query(contig, start, end)` through the `NoMnpIterator`, which `bypass` goes without as
+/// the native reader does, then the conversion: the sample's cells in the interval, read from its
+/// file a record at a time. A refusal is set in `failure` and ends the cells with an `Err` the
+/// loader passes back.
 ///
 /// A record line on another contig or past the interval is never decoded, as the reference's
 /// index query never reads it; every line is checked for a value the reader loses, as the
@@ -1066,6 +1091,7 @@ fn sample_cells<'a>(
     interval: &'a gatk_engine::interval::SimpleInterval,
     row: i64,
     contig_offset: i64,
+    bypass: bool,
     failure: &'a std::cell::RefCell<Option<Thrown>>,
 ) -> Result<Box<dyn Iterator<Item = Result<gdb::Cell, String>> + 'a>, Thrown> {
     let (file, strings) = opened;
@@ -1180,7 +1206,9 @@ fn sample_cells<'a>(
                 continue;
             }
             restore_written_ft(&mut record);
-            if gatk_tools::reference_confidence_merger::is_unmixed_mnp_ignoring_non_ref(&record) {
+            if !bypass
+                && gatk_tools::reference_confidence_merger::is_unmixed_mnp_ignoring_non_ref(&record)
+            {
                 done = true;
                 return refuse(Thrown::user(format!(
                     "Bad input: GenomicsDBImport does not support GVCFs with MNPs. MNP found at \

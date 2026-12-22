@@ -437,17 +437,18 @@ impl VidMap {
     }
 }
 
-/// `GenomicsDBCallsetsMapProto`, one row per sample in the sorted order of the sample map.
-pub fn callset_json(samples: &[String]) -> String {
+/// `GenomicsDBCallsetsMapProto`, one row per sample in the sorted order of the sample map: its name
+/// and the stream it came from, which is the file itself under `--bypass-feature-reader`.
+pub fn callset_json(samples: &[(String, String)]) -> String {
     let entries: Vec<String> = samples
         .iter()
         .enumerate()
-        .map(|(row, sample)| {
+        .map(|(row, (sample, stream))| {
             format!(
                 "{{\n    \"sample_name\": {},\n    \"row_idx\": \"{row}\",\n    \
                  \"idx_in_file\": \"0\",\n    \"stream_name\": {}\n  }}",
                 json_string(sample),
-                json_string(&format!("{sample}_stream"))
+                json_string(stream)
             )
         })
         .collect();
