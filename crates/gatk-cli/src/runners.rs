@@ -15656,6 +15656,7 @@ pub fn flow_pairhmm_align_reads_to_haplotypes(parser: &Parser) -> Outcome {
 /// The GVCF reference-confidence mode is not ported.
 pub fn flow_feature_mapper(parser: &Parser) -> Outcome {
     use gatk_tools::flow_feature_mapper as mapper;
+    use gatk_tools::in_order;
     use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType};
     use htsjdk_vcf::variant::Value;
     let ReadWalkerStart {
@@ -15874,8 +15875,28 @@ pub fn flow_feature_mapper(parser: &Parser) -> Outcome {
 
     apply_sites_only(parser, &mut vcf_header, &mut []);
     let encoder = lenient_encoder(flag(parser, "lenient"), &vcf_header);
-    let write = |feature: &mapper::MappedFeature, out: &mut String| -> Result<(), Thrown> {
-        let read = &feature.entry.read;
+    // What every record says of its feature, the first two once the reads over it are counted.
+    const KEYS: [&str; 12] = [
+        "X_FILTERED_COUNT",
+        "X_READ_COUNT",
+        "X_RN",
+        "X_SCORE",
+        "X_FLAGS",
+        "X_MAPQ",
+        "X_CIGAR",
+        "X_FC1",
+        "X_FC2",
+        "X_LENGTH",
+        "X_EDIST",
+        "X_INDEX",
+    ];
+    // A feature's record but for its counts, written by way of `record`, which is made once for
+    // many features and has the keys.
+    let uncounted = |record: &mut htsjdk_vcf::variant::VariantContext,
+                     entry: &mapper::ReadWithReference,
+                     feature: &mapper::MappedFeature|
+     -> Result<UncountedRecord, Thrown> {
+        let read = &entry.read;
         let reference_allele = htsjdk_vcf::allele::Allele::create(&[feature.ref_base], true)
             .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?;
         let alternate_bases: &[u8] =
@@ -15886,35 +15907,32 @@ pub fn flow_feature_mapper(parser: &Parser) -> Outcome {
             };
         let alternate = htsjdk_vcf::allele::Allele::create(alternate_bases, false)
             .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?;
-        let mut record = htsjdk_vcf::variant::VariantContext::new(
-            &feature.entry.contig,
-            feature.start as i64,
-            vec![reference_allele, alternate],
-        );
+        record.contig.clear();
+        record.contig.push_str(&entry.contig);
+        record.start = i64::from(feature.start);
+        record.alleles.clear();
+        record.alleles.extend([reference_allele, alternate]);
         let int = |value: i32| Value::Int(i64::from(value));
-        let mut attributes: Vec<(String, Value)> = vec![
-            ("X_RN".to_string(), Value::Str(read.read_name.clone())),
-            (
-                "X_SCORE".to_string(),
-                Value::Str(gatk_engine::java_format::format_decimals(feature.score, 5)),
-            ),
-            ("X_FLAGS".to_string(), Value::Int(i64::from(read.flags))),
-            (
-                "X_MAPQ".to_string(),
-                Value::Int(i64::from(read.mapping_quality)),
-            ),
-            ("X_CIGAR".to_string(), Value::Str(read.cigar.to_text())),
-            ("X_READ_COUNT".to_string(), int(feature.read_count)),
-            ("X_FILTERED_COUNT".to_string(), int(feature.filtered_count)),
-            ("X_FC1".to_string(), int(feature.non_ident_m_bases_on_read)),
-            ("X_FC2".to_string(), int(feature.features_on_read)),
-            (
-                "X_LENGTH".to_string(),
-                Value::Int(read.read_bases.len() as i64),
-            ),
-            ("X_EDIST".to_string(), int(feature.ref_edit_distance)),
-            ("X_INDEX".to_string(), int(feature.index)),
+        let score = gatk_engine::java_format::format_decimals(feature.score, 5);
+        let values = [
+            Value::Missing,
+            Value::Missing,
+            Value::Str(read.read_name.clone()),
+            Value::Str(score),
+            Value::Int(i64::from(read.flags)),
+            Value::Int(i64::from(read.mapping_quality)),
+            Value::Str(read.cigar.to_text()),
+            int(feature.non_ident_m_bases_on_read),
+            int(feature.features_on_read),
+            Value::Int(read.read_bases.len() as i64),
+            int(feature.ref_edit_distance),
+            int(feature.index),
         ];
+        let attributes = &mut record.attributes;
+        attributes.truncate(KEYS.len());
+        for ((_, place), value) in attributes.iter_mut().zip(values) {
+            *place = value;
+        }
         if settings.smq_size.is_some() {
             attributes.push(("X_SMQ_LEFT".to_string(), int(feature.smq_left)));
             attributes.push(("X_SMQ_RIGHT".to_string(), int(feature.smq_right)));
@@ -15969,18 +15987,52 @@ pub fn flow_feature_mapper(parser: &Parser) -> Outcome {
         if feature.adjacent_ref_diff {
             attributes.push(("X_ADJACENT_REF_DIFF".to_string(), Value::Bool(true)));
         }
-        record.attributes = attributes;
-        encoder.encode_into(&record, out).map_err(encode_refusal)?;
-        out.push('\n');
-        Ok(())
+        // Where the counts go, two characters that nothing in the record holds.
+        let held = |mark| {
+            let mut values = attributes.iter().map(|(_, value)| value);
+            values.any(|value| matches!(value, Value::Str(text) if text.contains(mark)))
+        };
+        let mut unheld = ('\0'..).filter(|mark| !held(*mark));
+        let marks = [(); 2].map(|()| unheld.next().expect("more characters than a read holds"));
+        for ((_, place), mark) in attributes.iter_mut().zip(marks) {
+            *place = Value::Str(mark.to_string());
+        }
+        let mut line = String::with_capacity(256);
+        encoder
+            .encode_into(record, &mut line)
+            .map_err(encode_refusal)?;
+        line.push('\n');
+        Ok(UncountedRecord { line, marks })
     };
 
-    let mut text = vcf_header.write();
-    let mut mapping = mapper::Mapper::new(&header, &settings);
-    let mut contigs: std::collections::HashMap<i32, std::rc::Rc<str>> = Default::default();
-    for read in gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &filter)
-        .map_err(reads_traversal_error)?
-    {
+    // `HaplotypeCallerEngine.makeVCFWriter` and this tool build their writer with
+    // `GATKVariantContextUtils.createVCFWriter`, which knows nothing of `--max-variants-per-shard`.
+    let mut out = vcf_stream::VcfStream::open(parser, &output, &vcf_header.write());
+    let mut line = String::new();
+    let mut write = |features: Vec<mapper::Counted<Result<UncountedRecord, Thrown>>>| {
+        for feature in features {
+            let record = feature.made?;
+            line.clear();
+            let mut rest = record.line.as_str();
+            let counts = [feature.filtered_count, feature.read_count];
+            for (mark, count) in record.marks.into_iter().zip(counts) {
+                // Not there where `--copy-attr` made another value of that key.
+                if let Some((before, after)) = rest.split_once(mark) {
+                    line.push_str(before);
+                    line.push_str(&count.to_string());
+                    rest = after;
+                }
+            }
+            line.push_str(rest);
+            out.write_line(&line);
+        }
+        Ok(())
+    };
+    let mut contigs: std::collections::HashMap<i32, std::sync::Arc<str>> = Default::default();
+    let reads = gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &filter)
+        .map_err(reads_traversal_error)?;
+    let reads = reads.filter(|read| !matches!(read, Ok(read) if !settings.takes(read)));
+    let entries = reads.map(|read| {
         let read = read.map_err(reads_traversal_error)?;
         let contig = contigs
             .entry(read.reference_index)
@@ -15999,20 +16051,50 @@ pub fn flow_feature_mapper(parser: &Parser) -> Outcome {
                 .map_err(|error| Thrown::user(format!("{error:?}")))?,
             None => Vec::new(),
         };
-        let entry = mapper::ReadWithReference {
+        Ok(mapper::ReadWithReference {
             read,
             contig,
+            end,
             reference: bases,
-        };
-        for feature in mapping.add(entry).map_err(flow_refusal)? {
-            write(&feature, &mut text)?;
-        }
-    }
-    for feature in mapping.finish().map_err(flow_refusal)? {
-        write(&feature, &mut text)?;
-    }
-    write_unsharded_variant_output(parser, &output, &text)?;
+        })
+    });
+    let mut mapping = mapper::Mapper::new(&settings);
+    in_order::each_in_order_apart(
+        in_order::threads(),
+        in_order::batches(entries),
+        |entries: Vec<mapper::ReadWithReference>| {
+            let mut record = htsjdk_vcf::variant::VariantContext::new("", 0, Vec::new());
+            record.attributes = KEYS.map(|key| (key.to_string(), Value::Missing)).to_vec();
+            let mut scored = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let features = mapper::scored_features(&entry, &header, &settings);
+                let made = features.map(|features| {
+                    let features = features.iter();
+                    let made = features
+                        .map(|feature| (feature.start, uncounted(&mut record, &entry, feature)));
+                    made.collect()
+                });
+                scored.push((mapper::QueuedRead::from(entry), made));
+            }
+            scored
+        },
+        |scored| {
+            for (read, features) in scored {
+                write(mapping.add(read, features).map_err(flow_refusal)?)?;
+            }
+            Ok(())
+        },
+    )?;
+    write(mapping.finish().map_err(flow_refusal)?)?;
+    out.finish()?;
     Ok(None)
+}
+
+/// A record of `FlowFeatureMapper` with a mark where its filtered count goes, and another where its
+/// read count goes.
+struct UncountedRecord {
+    line: String,
+    marks: [char; 2],
 }
 
 /// A floating-point argument with the tool's own default where it was not given.
@@ -25001,20 +25083,6 @@ fn write_variant_output_indexed_by(
         write_variant_file(parser, &name, &shard_text, index, md5, dictionary.clone())?;
     }
     Ok(())
-}
-
-/// [`write_variant_output`] for a tool that builds its writer with
-/// `GATKVariantContextUtils.createVCFWriter`, which knows nothing of `--max-variants-per-shard`:
-/// `HaplotypeCallerEngine.makeVCFWriter` and `FlowFeatureMapper` both do.
-fn write_unsharded_variant_output(parser: &Parser, output: &str, text: &str) -> Result<(), Thrown> {
-    write_variant_file(
-        parser,
-        output,
-        &gatk_engine::vcf_text::fill_text(text),
-        flag(parser, "create-output-variant-index"),
-        flag(parser, "create-output-variant-md5"),
-        None,
-    )
 }
 
 /// A plain `.vcf` written as its records come, as [`write_variant_file`] writes the same text with

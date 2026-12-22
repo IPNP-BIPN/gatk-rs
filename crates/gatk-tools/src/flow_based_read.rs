@@ -247,6 +247,16 @@ pub struct FlowRead {
     pub valid: bool,
 }
 
+/// What `applyClipping` leaves of a read: some of its flows, and of the first and the last of them
+/// perhaps not every base.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Clipping {
+    pub flows: std::ops::Range<usize>,
+    /// How many bases the first flow loses, whose cells `shiftColumnUp` moves up by as many rows.
+    first_loses: i32,
+    last_loses: i32,
+}
+
 impl FlowRead {
     /// `getProb`: the cell for an hmer of that length, capped at one.
     pub fn prob(&self, flow: usize, hmer: i32) -> f64 {
@@ -257,6 +267,32 @@ impl FlowRead {
         } else {
             1.0
         }
+    }
+
+    /// The clipping that takes nothing.
+    pub fn unclipped(&self) -> Clipping {
+        Clipping {
+            flows: 0..self.key.len(),
+            first_loses: 0,
+            last_loses: 0,
+        }
+    }
+
+    /// [`prob`](Self::prob) of the read `clipping` would leave, for the `flow`th of its flows.
+    pub fn clipped_prob(&self, clipping: &Clipping, flow: usize, hmer: i32) -> f64 {
+        let flow = clipping.flows.start + flow;
+        let mut row = hmer.min(self.max_hmer);
+        if flow == clipping.flows.start {
+            row += clipping.first_loses;
+        }
+        if flow + 1 == clipping.flows.end {
+            row += clipping.last_loses;
+        }
+        // Rows moved up leave zeros.
+        if row > self.max_hmer {
+            return 0.0;
+        }
+        self.prob(flow, row)
     }
 
     /// The matrix by its rows: the flows' cells for no base, for one, and so on.
@@ -368,33 +404,44 @@ impl FlowRead {
         read_length: i32,
         minimal_read_length: i32,
     ) -> Result<(), FlowReadError> {
-        let key = self.key.iter().copied();
-        let (clip_left, left_hmer_clip) = find_clipping(clip_left_base, key.clone());
-        let (clip_right, right_hmer_clip) = find_clipping(clip_right_base, key.rev());
-        if read_length - clip_left_base - clip_right_base < minimal_read_length {
-            self.valid = false;
-        } else {
-            self.apply_clipping(
-                clip_left,
-                left_hmer_clip,
-                clip_right,
-                right_hmer_clip,
-                spread,
-            )?;
-            self.valid = true;
+        let clipping = self.base_clipping(
+            clip_left_base,
+            clip_right_base,
+            read_length,
+            minimal_read_length,
+        )?;
+        self.valid = clipping.is_some();
+        if let Some(clipping) = clipping {
+            self.apply_clipping(&clipping, spread);
         }
         Ok(())
     }
 
-    /// `applyClipping`: whole flows off each end, then the hmer clip off the flow left at the edge.
-    fn apply_clipping(
-        &mut self,
-        mut clip_left: i32,
-        left_hmer_clip: i32,
-        mut clip_right: i32,
-        right_hmer_clip: i32,
-        spread: bool,
-    ) -> Result<(), FlowReadError> {
+    /// The clipping [`apply_base_clipping`](Self::apply_base_clipping) applies, or `None` where it
+    /// marks the read invalid.
+    pub fn base_clipping(
+        &self,
+        clip_left_base: i32,
+        clip_right_base: i32,
+        read_length: i32,
+        minimal_read_length: i32,
+    ) -> Result<Option<Clipping>, FlowReadError> {
+        if read_length - clip_left_base - clip_right_base < minimal_read_length {
+            return Ok(None);
+        }
+        let key = self.key.iter().copied();
+        let left = find_clipping(clip_left_base, key.clone());
+        let right = find_clipping(clip_right_base, key.rev());
+        self.clipping(left, right).map(Some)
+    }
+
+    /// What `applyClipping` leaves, given how many flows go off each end and how many bases of the
+    /// flow that is then at the edge.
+    fn clipping(
+        &self,
+        (mut clip_left, left_hmer_clip): (i32, i32),
+        (mut clip_right, right_hmer_clip): (i32, i32),
+    ) -> Result<Clipping, FlowReadError> {
         let length = self.key.len() as i32;
         if clip_left < 0 || clip_right < 0 || clip_left >= length || clip_right >= length {
             return Err(FlowReadError::thrown(
@@ -417,24 +464,20 @@ impl FlowRead {
                 ),
             ));
         }
-        let key_at = |key: &[i32], at: i32| -> Result<i32, FlowReadError> {
-            if at < 0 || at >= key.len() as i32 {
-                Err(FlowReadError::out_of_bounds(at as i64, key.len()))
-            } else {
-                Ok(key[at as usize])
-            }
+        let (left_edge, right_edge) = (clip_left, length - 1 - clip_right);
+        let left_at = |at: i32| -> Result<i32, FlowReadError> {
+            let hmer = usize::try_from(at).ok().and_then(|at| self.key.get(at));
+            let hmer = hmer.ok_or_else(|| FlowReadError::out_of_bounds(at as i64, self.key.len()));
+            Ok(hmer? - if at == left_edge { left_hmer_clip } else { 0 })
         };
-        self.key[clip_left as usize] -= left_hmer_clip;
-        let mut shift_left = true;
-        while key_at(&self.key, clip_left)? == 0 {
+        while left_at(clip_left)? == 0 {
             clip_left += 1;
-            shift_left = false;
         }
-        self.key[(length - clip_right - 1) as usize] -= right_hmer_clip;
-        let mut shift_right = true;
-        while key_at(&self.key, length - 1 - clip_right)? == 0 {
+        let right_at = |at: i32| -> Result<i32, FlowReadError> {
+            Ok(left_at(at)? - if at == right_edge { right_hmer_clip } else { 0 })
+        };
+        while right_at(length - 1 - clip_right)? == 0 {
             clip_right += 1;
-            shift_right = false;
         }
         let end = length - clip_right;
         if clip_left > end {
@@ -443,41 +486,46 @@ impl FlowRead {
                 format!("{clip_left} > {end}"),
             ));
         }
-        self.keep_flows(clip_left as usize, end as usize);
-        if shift_left {
-            self.shift_column_up(0, left_hmer_clip)?;
+        // An edge that has moved on is at a flow that keeps all its bases.
+        let (first_kept, last_kept) = (clip_left == left_edge, end - 1 == right_edge);
+        // `shiftColumnUp` on the first column or the last of a read left without any.
+        if clip_left == end && (first_kept || last_kept) {
+            let column = if first_kept { 0 } else { -1 };
+            return Err(FlowReadError::out_of_bounds(column, 0));
         }
-        if shift_right {
-            let last = self.key.len() as i64 - 1;
-            if last < 0 {
-                return Err(FlowReadError::out_of_bounds(last, 0));
-            }
-            self.shift_column_up(last as usize, right_hmer_clip)?;
+        Ok(Clipping {
+            flows: clip_left as usize..end as usize,
+            first_loses: if first_kept { left_hmer_clip } else { 0 },
+            last_loses: if last_kept { right_hmer_clip } else { 0 },
+        })
+    }
+
+    /// `applyClipping`: whole flows off each end, then bases off the hmers left at the edges.
+    fn apply_clipping(&mut self, clipping: &Clipping, spread: bool) {
+        self.keep_flows(clipping.flows.start, clipping.flows.end);
+        if let Some(last) = self.key.len().checked_sub(1) {
+            self.lose_bases(0, clipping.first_loses);
+            self.lose_bases(last, clipping.last_loses);
         }
         if spread {
             self.spread(find_first_non_zero(&self.key));
             self.spread(find_last_non_zero(&self.key));
         }
-        Ok(())
     }
 
-    /// `shiftColumnUp`.
-    fn shift_column_up(&mut self, column: usize, shift: i32) -> Result<(), FlowReadError> {
-        if self.key.is_empty() {
-            return Err(FlowReadError::out_of_bounds(column as i64, 0));
+    /// Takes `lost` bases off a flow's hmer. Its cells move up by as many rows (`shiftColumnUp`),
+    /// and leave zeros.
+    fn lose_bases(&mut self, flow: usize, lost: i32) {
+        self.key[flow] -= lost;
+        let flows = self.key.len();
+        for row in 0..=self.max_hmer {
+            let from = row + lost;
+            self.matrix[row as usize * flows + flow] = if from <= self.max_hmer {
+                self.matrix[from as usize * flows + flow]
+            } else {
+                0.0
+            };
         }
-        let rows = self.max_hmer + 1;
-        let cell = |row: i32| row as usize * self.key.len() + column;
-        for i in 0..(rows - shift).max(0) {
-            self.matrix[cell(i)] = self.matrix[cell(i + shift)];
-        }
-        for i in (rows - shift)..rows {
-            if i < 0 {
-                return Err(FlowReadError::out_of_bounds(i as i64, rows as usize));
-            }
-            self.matrix[cell(i)] = 0.0;
-        }
-        Ok(())
     }
 
     /// `spreadFlowLengthProbsAcrossCountsAtFlow`.
