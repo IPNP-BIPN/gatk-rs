@@ -294,7 +294,7 @@ impl VcfSource {
 }
 
 /// `Utils.split`: the pieces `delimiter` parts, less the empty ones at the end.
-fn split(text: &str, delimiter: &str) -> Vec<String> {
+pub(crate) fn split(text: &str, delimiter: &str) -> Vec<String> {
     if text.is_empty() {
         return vec![String::new()];
     }

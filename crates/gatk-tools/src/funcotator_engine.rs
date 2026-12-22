@@ -95,10 +95,12 @@ pub struct Gene {
     pub transcripts: Vec<Transcript>,
 }
 
-/// One GTF line, as the codec's base data reads it.
+/// One GTF line, as `GencodeGtfFeatureBaseData` holds it.
 #[derive(Debug, Clone)]
 struct GtfLine {
     contig: String,
+    source: String,
+    /// The feature's type, in lower case.
     feature: String,
     span: Span,
     strand: Strand,
@@ -106,59 +108,143 @@ struct GtfLine {
 }
 
 impl GtfLine {
+    /// The last value given for a key, or for one Ensembl's files have in its place.
     fn attribute(&self, key: &str) -> Option<&str> {
-        self.attributes
-            .iter()
-            .find(|(name, _)| name == key)
+        let ensembl = match key {
+            "gene_type" => "gene_biotype",
+            "transcript_type" => "transcript_biotype",
+            _ => key,
+        };
+        let mut attributes = self.attributes.iter().rev();
+        attributes
+            .find(|(name, _)| name == key || name == ensembl)
             .map(|(_, value)| value.as_str())
+    }
+
+    fn text(&self, key: &str) -> String {
+        self.attribute(key).unwrap_or_default().to_string()
     }
 }
 
-/// What reading a GENCODE GTF can go wrong with.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GtfError(pub String);
+fn malformed_gtf(message: String) -> EngineError {
+    EngineError {
+        class: "org.broadinstitute.hellbender.exceptions.UserException$MalformedFile",
+        message: format!("Unknown file is malformed: {message}"),
+    }
+}
 
-fn parse_gtf_line(line: &str) -> Result<GtfLine, GtfError> {
+/// `GencodeGtfFeature`'s constructor.
+fn parse_gtf_line(line: &str, line_number: usize) -> Result<GtfLine, EngineError> {
+    let unexpected = |value: &str| EngineError {
+        class: "java.lang.IllegalArgumentException",
+        message: format!("Unexpected value: {value}"),
+    };
     let fields: Vec<&str> = line.split('\t').collect();
     if fields.len() != 9 {
-        return Err(GtfError(format!(
-            "Found an invalid number of columns in the given GTF file: {line}"
+        return Err(malformed_gtf(format!(
+            "Found an invalid number of columns in the given GTF file on line {line_number} - Given: {} Expected: 9 : {line}",
+            fields.len()
         )));
     }
-    let number = |text: &str| {
-        text.parse::<i32>()
-            .map_err(|_| GtfError(format!("Could not parse a position: {line}")))
+    let feature = fields[2].to_lowercase();
+    if !matches!(
+        &*feature,
+        "gene"
+            | "transcript"
+            | "selenocysteine"
+            | "exon"
+            | "cds"
+            | "start_codon"
+            | "stop_codon"
+            | "utr"
+    ) {
+        return Err(unexpected(fields[2]));
+    }
+    let position = |text: &str| {
+        text.parse::<i32>().map_err(|_| {
+            malformed_gtf("Cannot read integer value for start/end position!".to_string())
+        })
     };
+    let span = Span::new(position(fields[3])?, position(fields[4])?);
     let strand = match fields[6] {
         "+" => Strand::Positive,
         "-" => Strand::Negative,
-        _ => return Err(GtfError(format!("Unsupported strand: {line}"))),
+        other => return Err(unexpected(other)),
     };
+    if !matches!(fields[7], "0" | "1" | "2" | ".") {
+        return Err(unexpected(fields[7]));
+    }
     let mut attributes = Vec::new();
     for part in fields[8].split(';') {
-        let part = part.trim();
-        if part.is_empty() {
+        if part.trim().is_empty() {
             continue;
         }
-        let (key, value) = part.split_once(' ').unwrap_or((part, ""));
-        attributes.push((key.to_string(), value.trim().trim_matches('"').to_string()));
+        let (key, value) = part.trim().split_once(' ').ok_or_else(|| {
+            malformed_gtf(format!(
+                "Extraneous optional field data - not in a key/value pair: {part}"
+            ))
+        })?;
+        let value = value.trim().replace('"', "");
+        if value.contains(' ') {
+            return Err(EngineError {
+                class: "org.broadinstitute.hellbender.exceptions.UserException",
+                message: format!(
+                    "Expected a key/value pair but found several values {key}/{value}"
+                ),
+            });
+        }
+        if key == "exon_number" && value.parse::<i32>().is_err() {
+            return Err(malformed_gtf(format!(
+                "Could not convert field value into integer: {value}"
+            )));
+        }
+        attributes.push((key.to_string(), value));
     }
     Ok(GtfLine {
         contig: fields[0].to_string(),
-        feature: fields[2].to_string(),
-        span: Span::new(number(fields[3])?, number(fields[4])?),
+        source: fields[1].to_string(),
+        feature,
+        span,
         strand,
         attributes,
+    })
+}
+
+/// The version of a GTF that `GencodeGtfCodec` takes, by its name and its header of five lines.
+/// `EnsemblGtfCodec` takes any other.
+pub fn gencode_version(file_name: &str, text: &str) -> Option<i32> {
+    let header = [
+        "description:",
+        "provider: GENCODE",
+        "contact: gencode",
+        "format: gtf",
+        "date:",
+    ];
+    let lines: Vec<&str> = (text.lines())
+        .map_while(|line| line.strip_prefix("##"))
+        .take(header.len() + 1)
+        .collect();
+    let sound = lines.len() == header.len()
+        && (lines.iter().zip(header)).all(|(line, start)| line.starts_with(start));
+    if !sound || !file_name.to_lowercase().starts_with("gencode") {
+        return None;
+    }
+    lines[0].split("version ").skip(1).find_map(|rest| {
+        let digits = rest.find(|c: char| !c.is_ascii_digit());
+        rest[..digits.unwrap_or(rest.len())].parse().ok()
     })
 }
 
 /// A transcript still being read: itself, its exons, and the leaf features not yet attached.
 type OpenTranscript = (Transcript, Vec<Exon>, Vec<GtfLine>);
 
-/// `GencodeGtfCodec.decode` over a whole file: the five header lines, then each gene with its
+/// `AbstractGtfCodec.decode` over a whole file, of a GENCODE version or of Ensembl: each gene with its
 /// transcripts, each transcript with its exons, and each CDS, codon and UTR attached to the exon
 /// that CONTAINS it (a UTR goes to the transcript).
-pub fn parse_gencode_gtf(text: &str) -> Result<Vec<Gene>, GtfError> {
+///
+/// What the codec refuses is refused here whichever gene it is in: an index, without which GATK reads
+/// no gene, is made by that codec over them all.
+pub fn parse_gtf(text: &str, gencode: Option<i32>) -> Result<Vec<Gene>, EngineError> {
     let mut genes: Vec<Gene> = Vec::new();
     let mut current: Option<(Gene, Option<OpenTranscript>)> = None;
     let flush_transcript = |gene: &mut Gene, transcript: Option<OpenTranscript>| {
@@ -169,10 +255,10 @@ pub fn parse_gencode_gtf(text: &str) -> Result<Vec<Gene>, GtfError> {
                         return true;
                     }
                     match leaf.feature.as_str() {
-                        "CDS" => exon.cds = Some(leaf.span),
+                        "cds" => exon.cds = Some(leaf.span),
                         "start_codon" => exon.start_codon = Some(leaf.span),
                         "stop_codon" => exon.stop_codon = Some(leaf.span),
-                        "UTR" => transcript.utrs.push(leaf.span),
+                        "utr" => transcript.utrs.push(leaf.span),
                         _ => {}
                     }
                     false
@@ -182,13 +268,28 @@ pub fn parse_gencode_gtf(text: &str) -> Result<Vec<Gene>, GtfError> {
             gene.transcripts.push(transcript);
         }
     };
-    for line in text.lines() {
-        if line.starts_with('#') || line.is_empty() {
+    for (at, line) in text.lines().enumerate() {
+        if line.starts_with("##") || gencode.is_none() && line.starts_with("#!") {
+            // The codec answers a comment with nothing, and what it had read is gone.
+            current = None;
             continue;
         }
-        let parsed = parse_gtf_line(line)?;
+        let parsed = parse_gtf_line(line, at + 1)?;
         match parsed.feature.as_str() {
             "gene" => {
+                // `validateFeature`, which only the gene goes through.
+                let has = |keys: &[&str]| keys.iter().all(|key| parsed.attribute(key).is_some());
+                let valid = has(&["gene_id", "gene_type", "gene_name"])
+                    && gencode.is_none_or(|version| {
+                        matches!(&*parsed.source, "ENSEMBL" | "HAVANA")
+                            && (version >= 26 || has(&["gene_status", "transcript_status"]))
+                            && (version >= 21
+                                || has(&["transcript_id", "transcript_type", "transcript_name"]))
+                    });
+                if !valid {
+                    let gene = format!("Decoded feature is not valid: {line}");
+                    return Err(malformed_gtf(gene));
+                }
                 if let Some((mut gene, transcript)) = current.take() {
                     flush_transcript(&mut gene, transcript);
                     genes.push(gene);
@@ -204,7 +305,9 @@ pub fn parse_gencode_gtf(text: &str) -> Result<Vec<Gene>, GtfError> {
             }
             "transcript" => {
                 let Some((gene, transcript)) = current.as_mut() else {
-                    return Err(GtfError(format!("A transcript before any gene: {line}")));
+                    return Err(malformed_gtf(format!(
+                        "A transcript before any gene: {line}"
+                    )));
                 };
                 flush_transcript(gene, transcript.take());
                 let tags = parsed
@@ -218,13 +321,10 @@ pub fn parse_gencode_gtf(text: &str) -> Result<Vec<Gene>, GtfError> {
                         contig: parsed.contig.clone(),
                         span: parsed.span,
                         strand: parsed.strand,
-                        transcript_id: parsed.attribute("transcript_id").unwrap_or("").to_string(),
-                        transcript_type: parsed
-                            .attribute("transcript_type")
-                            .unwrap_or("")
-                            .to_string(),
-                        gene_name: parsed.attribute("gene_name").unwrap_or("").to_string(),
-                        gene_type: parsed.attribute("gene_type").unwrap_or("").to_string(),
+                        transcript_id: parsed.text("transcript_id"),
+                        transcript_type: parsed.text("transcript_type"),
+                        gene_name: parsed.text("gene_name"),
+                        gene_type: parsed.text("gene_type"),
                         level: parsed.attribute("level").and_then(|v| v.parse().ok()),
                         tags,
                         exons: Vec::new(),
@@ -236,7 +336,9 @@ pub fn parse_gencode_gtf(text: &str) -> Result<Vec<Gene>, GtfError> {
             }
             "exon" => {
                 let Some((_, Some((_, exons, _)))) = current.as_mut() else {
-                    return Err(GtfError(format!("An exon before any transcript: {line}")));
+                    return Err(malformed_gtf(format!(
+                        "An exon before any transcript: {line}"
+                    )));
                 };
                 exons.push(Exon {
                     span: parsed.span,
@@ -244,7 +346,7 @@ pub fn parse_gencode_gtf(text: &str) -> Result<Vec<Gene>, GtfError> {
                         .attribute("exon_number")
                         .and_then(|v| v.parse().ok())
                         .unwrap_or(-1),
-                    gene_type: parsed.attribute("gene_type").unwrap_or("").to_string(),
+                    gene_type: parsed.text("gene_type"),
                     cds: None,
                     start_codon: None,
                     stop_codon: None,
@@ -252,7 +354,9 @@ pub fn parse_gencode_gtf(text: &str) -> Result<Vec<Gene>, GtfError> {
             }
             _ => {
                 let Some((_, Some((_, _, leaves)))) = current.as_mut() else {
-                    return Err(GtfError(format!("A feature before any transcript: {line}")));
+                    return Err(malformed_gtf(format!(
+                        "A feature before any transcript: {line}"
+                    )));
                 };
                 leaves.push(parsed);
             }
@@ -1060,6 +1164,8 @@ pub struct Factory {
     pub three_prime_flank: i32,
     pub splice_site_window: i32,
     pub prefer_mane: bool,
+    /// Its GTF is Ensembl's, whose transcripts are all taken, `basic` or not.
+    pub ensembl: bool,
     pub segment_funcotation: bool,
     pub min_bases_for_segment: i32,
     /// The overrides this factory supports, by full field name.
@@ -1278,7 +1384,8 @@ impl Factory {
             let transcripts: Vec<&Transcript> = if self.prefer_mane {
                 mane_and_basic_transcripts(variant, &gene.transcripts)
             } else {
-                gene.transcripts.iter().filter(|t| is_basic(t)).collect()
+                let taken = |t: &&Transcript| self.ensembl || is_basic(t);
+                gene.transcripts.iter().filter(taken).collect()
             };
             list.extend(self.helper(variant, alternate, reference, &transcripts)?);
         }
@@ -3262,9 +3369,8 @@ pub fn vcf_funcotation(
     manual: &[(String, String)],
     included: &[String],
 ) -> String {
-    let existing: Vec<&str> = existing
-        .map(|text| text.split(',').collect())
-        .unwrap_or_default();
+    let existing = existing.map(|text| crate::funcotator_data_sources::split(text, ","));
+    let existing = existing.unwrap_or_default();
     let mut out = String::new();
     for (index, alternate) in alternates.iter().enumerate() {
         if let Some(previous) = existing.get(index) {
@@ -4934,6 +5040,53 @@ mod b37_tests {
         ] {
             assert_eq!(hg19_to_b37_contig(hg19), b37);
         }
+    }
+}
+
+#[cfg(test)]
+mod gtf_tests {
+    use super::{gencode_version, parse_gtf};
+
+    /// A gene's lines, in the keys of GENCODE's files or of Ensembl's.
+    fn gene(kind: &str, extra: &str) -> String {
+        let ids = format!("gene_id \"g\"; gene_name \"G\"; gene_{kind} \"lincRNA\";{extra}");
+        let transcript = format!("transcript_{kind} \"antisense\"; transcript_id \"t\";");
+        [
+            ("gene", ""),
+            ("transcript", &*transcript),
+            ("exon", "exon_number \"2\";"),
+        ]
+        .map(|(feature, more)| format!("1\tHAVANA\t{feature}\t5\t9\t.\t-\t.\t{ids} {more}\n"))
+        .concat()
+    }
+
+    #[test]
+    fn a_gtf_is_gencode_s_by_its_name_and_header_or_ensembl_s() {
+        let header = "##description: evidence-based (version 28), mapped\n##provider: GENCODE\n\
+                      ##contact: gencode-help@ebi.ac.uk\n##format: gtf\n##date: 2018-03-23\n";
+        assert_eq!(gencode_version("Gencode.v28.gtf", header), Some(28));
+        assert_eq!(gencode_version("v28.gtf", header), None);
+        assert_eq!(gencode_version("gencode.v28.gtf", &header[..60]), None);
+
+        let ensembl = format!("#!genome-build x\n{}", gene("biotype", ""));
+        let genes = parse_gtf(&ensembl, None).unwrap();
+        let transcript = &genes[0].transcripts[0];
+        assert_eq!(transcript.gene_type, "lincRNA");
+        assert_eq!(transcript.transcript_type, "antisense");
+        assert_eq!(transcript.exons[0].number, 2);
+        // `#!` begins no comment of GENCODE's, whose old genes also have a status.
+        let refusal = |text: &str, version| parse_gtf(text, version).unwrap_err();
+        assert!(refusal(&ensembl, Some(28)).message.contains("columns"));
+        let gencode = gene("type", "");
+        assert_eq!(parse_gtf(&gencode, Some(28)).unwrap(), genes);
+        assert!(refusal(&gencode, Some(19)).message.contains("not valid"));
+        // The gene a comment follows is lost, and Ensembl's untranslated regions are refused.
+        assert_eq!(parse_gtf(&format!("{gencode}##\n"), None).unwrap(), []);
+        let region = gencode.replace("\texon\t", "\tfive_prime_utr\t");
+        assert_eq!(
+            refusal(&region, None).message,
+            "Unexpected value: five_prime_utr"
+        );
     }
 }
 
