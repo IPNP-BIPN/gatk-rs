@@ -196,6 +196,27 @@ fn the_statuses_are_the_reference_ones() {
         run.stderr
     );
 
+    // SAM text given a `--read-index` is refused as it is opened, before the interval that no
+    // dictionary holds and before the index, which is not one.
+    let sam = dir.join("reads.sam");
+    std::fs::write(&sam, "@SQ\tSN:chr1\tLN:1000\n").expect("the fixture");
+    let run = gatk_cli::run(&[
+        "CountReads".to_string(),
+        "--input".to_string(),
+        sam.to_string_lossy().to_string(),
+        "--read-index".to_string(),
+        plain.to_string_lossy().to_string(),
+        "-L".to_string(),
+        "chr2:1-1000".to_string(),
+    ]);
+    assert_eq!(run.status, main_entry::exit_status(Failure::Other));
+    assert!(
+        run.stderr
+            .contains("java.lang.RuntimeException: Cannot use index file with textual SAM file"),
+        "{}",
+        run.stderr
+    );
+
     // A path that does not exist is the user's, which is status two.
     let run = gatk_cli::run(&[
         "CountReads".to_string(),
