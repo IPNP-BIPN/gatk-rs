@@ -924,6 +924,10 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
     let records = gatk_tools::read_walker::traverse(&source, &intervals, &filter)
         .map_err(|error| Thrown::user(format!("{error:?}")))?;
     no_reads_refusal(parser, &records, &whole, shard_size)?;
+    // `getDownsamplingInfo`, asked for once the shards are cut and before the tool's own work.
+    options
+        .downsampling_info()
+        .map_err(super::locus_traversal_error)?;
     oversized_read_refusal(parser, &records, &header, shard_size)?;
     let shards = shards_of(&whole, shard_size);
 
@@ -3423,6 +3427,10 @@ pub fn collect_allelic_counts_spark(parser: &Parser) -> Outcome {
     let records = gatk_tools::read_walker::traverse(&source, &intervals, &filter)
         .map_err(|error| Thrown::user(format!("{error:?}")))?;
     no_reads_refusal(parser, &records, &intervals, shard_size)?;
+    // `getDownsamplingInfo`, asked for once the shards are cut and before the tool's own work.
+    options
+        .downsampling_info()
+        .map_err(super::locus_traversal_error)?;
     let sample = sample_name(&header)?;
     oversized_read_refusal(parser, &records, &header, shard_size)?;
     let mut applied = Vec::new();

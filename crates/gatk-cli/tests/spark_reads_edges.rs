@@ -461,3 +461,63 @@ fn a_quality_no_count_holds_is_refused_under_a_called_base_alone() {
     let refusal = "Index -56 out of bounds for length 128";
     assert!(stderr.contains(refusal), "{stderr}");
 }
+
+/// `CollectAllelicCounts` names its sample before the traversal looks at its depth, and the Spark
+/// tools look at the depth before anything of their own.
+#[test]
+fn a_bad_depth_and_two_samples_are_refused_in_the_order_the_tool_meets_them() {
+    let one = matching(9, "10M", 10, "RG:Z:g1");
+    let two = one.replacen("a\t0", "@RG\tID:g2\tSM:t\tLB:l1\na\t0", 1);
+    let depth = "Argument max-depth-per-sample has a bad value: -1. should be a positive number";
+    let samples = "The input header contains more than one unique sample name: s, t";
+    for (tool, sam, interval, value, expected, refusal) in [
+        ("CollectAllelicCounts", &two, "chr1:1-50", "-1", 3, samples),
+        ("CollectAllelicCounts", &two, "chr1:1-50", "0", 3, samples),
+        ("CollectAllelicCounts", &one, "chr1:1-50", "-1", 1, depth),
+        (
+            "CollectAllelicCountsSpark",
+            &two,
+            "chr1:1-50",
+            "-1",
+            1,
+            depth,
+        ),
+        (
+            "CollectAllelicCountsSpark",
+            &two,
+            "chr1:1-50",
+            "0",
+            3,
+            samples,
+        ),
+        (
+            "CollectAllelicCountsSpark",
+            &one,
+            "unmapped",
+            "-1",
+            1,
+            depth,
+        ),
+        ("PileupSpark", &one, "unmapped", "-1", 1, depth),
+    ] {
+        let args = [
+            tool,
+            "-I",
+            "{in}",
+            "-R",
+            "{ref}",
+            "-O",
+            "{out}",
+            "-L",
+            interval,
+            "--max-depth-per-sample",
+            value,
+        ];
+        let (status, stderr, _) = run_bam("depths", sam, |_| {}, &args);
+        assert_eq!(status, expected, "{tool} {interval} {value}: {stderr}");
+        assert!(
+            stderr.contains(refusal),
+            "{tool} {interval} {value}: {stderr}"
+        );
+    }
+}
