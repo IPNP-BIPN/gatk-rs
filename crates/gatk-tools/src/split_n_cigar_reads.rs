@@ -40,6 +40,8 @@
 //! The transform runs **after** the read filters, and this tool's only filter is `ALLOW_ALL_READS`,
 //! so a read whose cigar disagrees with its bases is split and written like any other.
 
+use std::ops::Range;
+
 use gatk_engine::cigar_utils;
 use gatk_engine::clipping;
 use gatk_engine::overhang_fixing_manager::{
@@ -50,7 +52,7 @@ use gatk_engine::reads::{ReadsDataSource, ReadsError};
 use htsjdk_bam::cigar::{Cigar, CigarElement, Op};
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
-use htsjdk_bam::tag::{Tag, TagValue};
+use htsjdk_bam::tag::{Tag, TagValue, Tags};
 
 use crate::external_sort::SortedRead;
 use crate::sam_output::{header_for_sam_writer, sorter_as_written, Options};
@@ -152,14 +154,24 @@ pub fn split_n_cigar_read(
     header: &SamHeader,
     secondary_alignments: bool,
 ) -> Result<SplitFamily, SplitError> {
-    let mut split_reads: Vec<BamRecord> = Vec::with_capacity(2);
-
     // A secondary alignment is passed to the manager whole, and its mate information is still
     // repaired: the split is what it is spared, not the traversal.
-    if !secondary_alignments && read::is_secondary_alignment(&record) {
+    let spared = !secondary_alignments && read::is_secondary_alignment(&record);
+    if spared || record.cigar.elements.iter().all(|e| e.op != Op::N) {
         return Ok((vec![record], Vec::new()));
     }
+    if is_plain(&record.cigar)
+        && record.read_bases.len() == record.cigar.read_length() as usize
+        && !read::is_unmapped(&record)
+    {
+        return Ok(split_plain(record));
+    }
+    split_by_clipping(record, header)
+}
 
+/// [`split_n_cigar_read`] of any other read.
+fn split_by_clipping(record: BamRecord, header: &SamHeader) -> Result<SplitFamily, SplitError> {
+    let mut split_reads: Vec<BamRecord> = Vec::with_capacity(2);
     let mut section_has_match = false;
     let mut first_cigar_index = 0usize;
     let mut splices: Vec<(i32, i32)> = Vec::new();
@@ -172,7 +184,7 @@ pub fn split_n_cigar_read(
         if op == Op::N {
             if section_has_match {
                 let (piece, splice) =
-                    split_read_based_on_cigar(&record, first_cigar_index, i, header, true)?;
+                    split_read_based_on_cigar(record.clone(), first_cigar_index, i, header, true)?;
                 if let Some(splice) = splice {
                     splices.push(splice);
                 }
@@ -191,11 +203,83 @@ pub fn split_n_cigar_read(
     let elements = record.cigar.elements.len();
     if first_cigar_index < elements && section_has_match {
         let (piece, _) =
-            split_read_based_on_cigar(&record, first_cigar_index, elements, header, false)?;
+            split_read_based_on_cigar(record, first_cigar_index, elements, header, false)?;
         split_reads.push(piece);
     }
 
     Ok((split_reads, splices))
+}
+
+/// Whether each indel and each `N` of a cigar stands between two `M`, with soft clips at most at its
+/// two ends. The clipper then answers each section as it stands, with the rest of the read as soft
+/// clips around it, so that no clipping is needed to know it.
+fn is_plain(cigar: &Cigar) -> bool {
+    let mut aligned = &cigar.elements[..];
+    if let [first, rest @ ..] = aligned {
+        aligned = if first.op == Op::S { rest } else { aligned };
+    }
+    if let [rest @ .., last] = aligned {
+        aligned = if last.op == Op::S { rest } else { aligned };
+    }
+    // A read of one or two bases is never clipped.
+    cigar.read_length() > 2
+        && cigar.elements.iter().all(|element| element.length > 0)
+        && aligned.len() % 2 == 1
+        && aligned.iter().enumerate().all(|(i, element)| match i % 2 {
+            0 => element.op == Op::M,
+            _ => matches!(element.op, Op::I | Op::D | Op::N),
+        })
+}
+
+/// The elements `section` of a cigar, with the bases on both sides soft clipped.
+fn clipped_to(cigar: &Cigar, section: Range<usize>) -> Cigar {
+    let elements = &cigar.elements;
+    let clip = |rest: &[CigarElement]| {
+        let bases = rest
+            .iter()
+            .filter(|element| element.op.consumes_read_bases());
+        let length: u32 = bases.map(|element| element.length).sum();
+        (length > 0).then_some(CigarElement { length, op: Op::S })
+    };
+    let mut clipped = Vec::with_capacity(section.len() + 2);
+    clipped.extend(clip(&elements[..section.start]));
+    let after = clip(&elements[section.end..]);
+    clipped.extend_from_slice(&elements[section]);
+    clipped.extend(after);
+    Cigar::new(clipped)
+}
+
+/// [`split_n_cigar_read`] of a read whose cigar [`is_plain`].
+fn split_plain(mut record: BamRecord) -> SplitFamily {
+    let cigar = std::mem::take(&mut record.cigar);
+    let mut sections = cigar
+        .elements
+        .split(|element| element.op == Op::N)
+        .peekable();
+    let mut pieces = Vec::with_capacity(2);
+    let mut splices = Vec::with_capacity(1);
+    let (mut from, mut start) = (0, record.alignment_start);
+    while let Some(section) = sections.next() {
+        let to = from + section.len();
+        let mut piece = match sections.peek() {
+            Some(_) => record.clone(),
+            None => std::mem::take(&mut record),
+        };
+        piece.cigar = clipped_to(&cigar, from..to);
+        piece.alignment_start = start;
+        pieces.push(piece);
+        start += section
+            .iter()
+            .filter(|element| element.op.consumes_reference_bases())
+            .map(|element| element.length as i32)
+            .sum::<i32>();
+        if let Some(skipped) = cigar.elements.get(to) {
+            splices.push((start, start + skipped.length as i32 - 1));
+            start += skipped.length as i32;
+        }
+        from = to + 1;
+    }
+    (pieces, splices)
 }
 
 /// `splitReadBasedOnCigar`: one section of the read, with everything else soft clipped.
@@ -204,7 +288,7 @@ pub fn split_n_cigar_read(
 /// `cigar_end_index`, whose **untrimmed** end is used on purpose, so deletions at the end of the
 /// section do not move the splice.
 pub fn split_read_based_on_cigar(
-    record: &BamRecord,
+    record: BamRecord,
     cigar_start_index: usize,
     cigar_end_index: usize,
     header: &SamHeader,
@@ -225,7 +309,7 @@ pub fn split_read_based_on_cigar(
         return Err(SplitError::CannotSplit(record.cigar.to_text()));
     }
 
-    let start_ref_index = gatk_engine::read_utils::unclipped_start(record)
+    let start_ref_index = gatk_engine::read_utils::unclipped_start(&record)
         + cigar_utils::count_ref_bases_and_clips(&elements[0..first]);
     let stop_ref_index =
         start_ref_index + cigar_utils::count_ref_bases_and_clips(&elements[first..second]) - 1;
@@ -385,13 +469,22 @@ fn split_and_sort(
             }
             // The MC tag is rewritten to what the mate's cigar will become, worked out by running
             // the split over an artificial read carrying that cigar and nothing else.
-            if let Some(TagValue::Str(mate_cigar)) = record.tags.get(Tag::new(MATE_CIGAR_TAG)) {
-                let predicted = predicted_mate_cigar(mate_cigar, header, arguments)?;
-                if predicted != *mate_cigar {
-                    record
-                        .tags
-                        .insert(Tag::new(MATE_CIGAR_TAG), TagValue::Str(predicted));
-                }
+            let predicted = record
+                .tags
+                .with_str(Tag::new(MATE_CIGAR_TAG), |mate_cigar| {
+                    let cigar = mate_cigar.filter(|cigar| !stays_as_it_is(cigar))?;
+                    let predicted = predicted_mate_cigar(cigar, header, arguments);
+                    (predicted.as_deref() != Ok(cigar)).then_some(predicted)
+                });
+            let predicted = predicted.transpose()?;
+            if pass == 0 {
+                // Nothing of this pass is written: it goes by the reads' bases and cigars.
+                record.tags = Tags::new();
+                record.base_qualities = Vec::new();
+            } else if let Some(predicted) = predicted {
+                record
+                    .tags
+                    .insert(Tag::new(MATE_CIGAR_TAG), TagValue::Str(predicted));
             }
             manager.set_predicted_mate_information(&mut record);
 
@@ -432,6 +525,21 @@ pub enum SplitToolError {
     Split(SplitError),
 }
 
+/// Whether [`predicted_mate_cigar`] answers a cigar with its own text: it has no `N`, and is written
+/// as [`Cigar::to_text`] would write it.
+fn stays_as_it_is(cigar: &str) -> bool {
+    let mut digits = 0;
+    let elements = cigar.bytes().all(|byte| match byte {
+        b'0' if digits == 0 => false,
+        b'0'..=b'9' => {
+            digits += 1;
+            digits < 10
+        }
+        _ => std::mem::take(&mut digits) > 0 && b"MIDSHP=X".contains(&byte),
+    });
+    cigar == "*" || elements && digits == 0 && !cigar.is_empty()
+}
+
 /// The cigar a mate's `MC` tag will hold after the mate is itself split.
 ///
 /// The reference builds an artificial read carrying that cigar, splits it with the manager left out
@@ -441,10 +549,14 @@ fn predicted_mate_cigar(
     header: &SamHeader,
     arguments: &SplitArguments,
 ) -> Result<String, SplitToolError> {
-    if !mate_cigar.contains('N') {
-        return Ok(parse_cigar(mate_cigar).to_text());
+    let cigar = parse_cigar(mate_cigar);
+    let Some(first) = cigar.elements.iter().position(|e| e.op == Op::N) else {
+        return Ok(cigar.to_text());
+    };
+    if is_plain(&cigar) {
+        return Ok(clipped_to(&cigar, 0..first).to_text());
     }
-    let mut artificial = artificial_read(mate_cigar);
+    let mut artificial = artificial_read(cigar);
     if arguments.refactor_ndn_cigar_reads {
         artificial.cigar = refactor_ndn_to_n(&artificial.cigar);
     }
@@ -456,8 +568,7 @@ fn predicted_mate_cigar(
 
 /// `ArtificialReadUtils.createArtificialRead(header, cigar)`: a read at the first contig's first
 /// base whose bases and qualities are as long as the cigar says.
-fn artificial_read(cigar_text: &str) -> BamRecord {
-    let cigar = parse_cigar(cigar_text);
+fn artificial_read(cigar: Cigar) -> BamRecord {
     let length = cigar.read_length() as usize;
     BamRecord {
         read_name: "read".to_string(),
@@ -535,6 +646,44 @@ mod tests {
             refactor_ndn_to_n(&cigar("3M2N1I2N4M")).to_text(),
             "3M2N1I2N4M"
         );
+    }
+
+    /// Every cigar of up to five of these elements, with and without soft clips around them: those
+    /// that are cut without the clipper are cut as it cuts them, the mate's cigar too.
+    #[test]
+    fn a_plain_cigar_is_split_as_the_clipper_splits_it() {
+        let header = SamHeader::default();
+        let choices = ["", "2S", "1M", "4M", "3I", "2D", "7N"];
+        let mut plain = 0;
+        for case in 0..4 * 7usize.pow(5) {
+            let part = |place: u32| choices[case / 4 / 7usize.pow(place) % 7];
+            let middle: String = (0..5).map(part).collect();
+            let (before, after) = (["", "2S"][case % 2], ["", "2S"][case / 2 % 2]);
+            let cigar = parse_cigar(&format!("{before}{middle}{after}"));
+            if !is_plain(&cigar) || cigar.elements.iter().all(|e| e.op != Op::N) {
+                continue;
+            }
+            plain += 1;
+            let mut record = artificial_read(cigar.clone());
+            record.alignment_start = 100;
+            let clipped = split_by_clipping(record.clone(), &header).expect("a read to split");
+            assert_eq!(split_plain(record), clipped, "{}", cigar.to_text());
+            let first = cigar.elements.iter().position(|e| e.op == Op::N);
+            let predicted = clipped_to(&cigar, 0..first.expect("an N"));
+            assert_eq!(predicted, clipped.0[0].cigar);
+        }
+        assert!(plain > 200, "{plain}");
+    }
+
+    #[test]
+    fn only_a_mate_cigar_without_an_n_stays_as_it_is() {
+        for same in ["*", "100M", "5S10M3I2D8=1X4H"] {
+            assert!(stays_as_it_is(same), "{same}");
+            assert_eq!(parse_cigar(same).to_text(), same);
+        }
+        for other in ["", "5M10N5M", "05M", "0M", "M", "5M3", "5Z", "1234567890M"] {
+            assert!(!stays_as_it_is(other), "{other}");
+        }
     }
 
     #[test]
