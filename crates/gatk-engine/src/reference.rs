@@ -158,6 +158,15 @@ impl ReferenceFileSource {
         Ok(bases)
     }
 
+    /// A whole contig upper-cased and with its IUPAC codes kept, as htsjdk's own
+    /// `ReferenceSource` hands it to a CRAM.
+    pub fn contig_bases(&mut self, contig: &str) -> Option<Vec<u8>> {
+        let length = self.length_of(contig)?;
+        let mut bases = self.reader.query(contig, 1, length as i64).ok()?;
+        bases.make_ascii_uppercase();
+        Some(bases)
+    }
+
     /// [`ReferenceFileSource::query`] for a caller whose queries mostly move forward a little at
     /// a time: each miss reads a mebibase ahead, and the queries inside it are answered from it.
     /// The flattening is base by base, so a slice of a longer query is the shorter query; a
@@ -240,6 +249,20 @@ mod tests {
                 b.query(contig, start, stop).unwrap()
             );
         }
+    }
+
+    #[test]
+    fn a_whole_contig_keeps_its_ambiguity_codes() {
+        let dir = std::env::temp_dir().join(format!("gatk-contig-bases-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fasta = dir.join("r.fasta");
+        std::fs::write(&fasta, ">c\nacgt\nRYn\n").unwrap();
+        std::fs::write(dir.join("r.fasta.fai"), "c\t7\t3\t4\t5\n").unwrap();
+        let mut source = ReferenceFileSource::open(&fasta).unwrap();
+        assert_eq!(source.contig_bases("c").unwrap(), b"ACGTRYN");
+        assert_eq!(source.query("c", 1, 7).unwrap(), b"ACGTNNN");
+        assert_eq!(source.contig_bases("d"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

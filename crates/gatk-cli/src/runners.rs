@@ -1215,6 +1215,33 @@ fn sets_traversal_bounds(tool: &str) -> bool {
     )
 }
 
+/// The reference a CRAM is decoded or written against: htsjdk-rs's own reader, or the engine's for
+/// a block-compressed FASTA, which that one does not open.
+// shortcut: a whole contig of a `.fasta.gz` is held at a time (250 MB at most for a human one),
+// upgrade when htsjdk-rs's `FastaReference` reads a `.gzi` itself.
+pub(crate) fn cram_reference(path: &str) -> Box<dyn htsjdk_cram::reader::ReferenceSource> {
+    struct BlockCompressed {
+        source: gatk_engine::reference::ReferenceFileSource,
+        held: Option<(String, std::sync::Arc<Vec<u8>>)>,
+    }
+    impl htsjdk_cram::reader::ReferenceSource for BlockCompressed {
+        fn sequence_bases(&mut self, name: &str) -> Option<std::sync::Arc<Vec<u8>>> {
+            if self.held.as_ref().is_none_or(|(held, _)| held != name) {
+                let bases = self.source.contig_bases(name)?;
+                self.held = Some((name.to_string(), std::sync::Arc::new(bases)));
+            }
+            self.held.as_ref().map(|(_, bases)| bases.clone())
+        }
+    }
+    let path = std::path::Path::new(path);
+    if path.extension().is_some_and(|extension| extension == "gz") {
+        if let Ok(source) = gatk_engine::reference::ReferenceFileSource::open(path) {
+            return Box::new(BlockCompressed { source, held: None });
+        }
+    }
+    Box::new(htsjdk_cram::reader::FastaReference::open(path))
+}
+
 /// A SAM text or CRAM input as the in-memory BAM the reads source reads.
 struct Transcoded {
     /// BGZF BAM bytes.
@@ -1264,8 +1291,8 @@ fn transcode_reads(
                 })?;
             }
         }
-        let mut fasta = htsjdk_cram::reader::FastaReference::open(std::path::Path::new(&reference));
-        let records = reader.read_all(&mut fasta).map_err(cram_refusal)?;
+        let mut fasta = cram_reference(&reference);
+        let records = reader.read_all(fasta.as_mut()).map_err(cram_refusal)?;
         let indexed = gatk_engine::reads::find_index(path).is_some();
         (reader.header, records, indexed)
     } else if bytes.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC)
@@ -1762,13 +1789,12 @@ fn streamed_count_reads(parser: &Parser) -> Result<Option<i64>, Thrown> {
             else {
                 return Ok(None);
             };
-            let mut fasta =
-                htsjdk_cram::reader::FastaReference::open(std::path::Path::new(&reference));
+            let mut fasta = cram_reference(&reference);
             let header = reader.header.clone();
             prepare(&header)?;
             let filter = read_filter(parser, &filters, &header)?;
             loop {
-                match reader.next_container(&mut fasta) {
+                match reader.next_container(fasta.as_mut()) {
                     Ok(Some(records)) => {
                         count += records.iter().filter(|record| filter(record)).count() as i64
                     }

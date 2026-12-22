@@ -6186,7 +6186,7 @@ fn write_disq_cram(
     let parts =
         argument(parser, "output-shard-tmp-dir").unwrap_or_else(|| format!("{output}.parts/"));
     let header_id = format!("{parts}/header");
-    let mut source = htsjdk_cram::reader::FastaReference::open(std::path::Path::new(&reference));
+    let mut source = cram_reference(&reference);
     let refused = |error: htsjdk_cram::reader::CramError| {
         Thrown::non_user(error.java_exception(), error.message())
     };
@@ -6194,10 +6194,16 @@ fn write_disq_cram(
     let options = super::reads_output::cram_options(1);
     // A writer given no records writes its header and the terminator; a partition's containers
     // are what a writer of the same header writes between the two.
-    let empty =
-        htsjdk_cram::writer::write_cram_with(header, &[], &header_id, &mut source, options, false)
-            .map_err(refused)?
-            .0;
+    let empty = htsjdk_cram::writer::write_cram_with(
+        header,
+        &[],
+        &header_id,
+        source.as_mut(),
+        options,
+        false,
+    )
+    .map_err(refused)?
+    .0;
     // `CramIO.ZERO_F_EOF_MARKER`, the version 3 terminator every writer ends with.
     let eof = 38;
     let header_length = empty.len() - eof;
@@ -6207,7 +6213,7 @@ fn write_disq_cram(
             header,
             partition,
             &header_id,
-            &mut source,
+            source.as_mut(),
             options,
             false,
         )
