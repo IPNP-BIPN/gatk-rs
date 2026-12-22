@@ -324,9 +324,10 @@ pub fn check_config(
             });
         }
     }
-    let number: fn(&str) -> bool = |value| value.parse::<i32>().is_ok();
+    type Check = fn(&str) -> bool;
+    let number: Check = |value| value.parse::<i32>().is_ok();
     let boolean = |value: &str| matches!(&*value.trim().to_lowercase(), "true" | "false");
-    let typed: &[(&str, fn(&str) -> bool)] = match source_type {
+    let typed: &[(&str, Check)] = match source_type {
         SourceType::SimpleXsv => &[
             ("xsv_key_column", number),
             ("xsv_permissive_cols", boolean),

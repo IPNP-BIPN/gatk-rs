@@ -2630,11 +2630,11 @@ impl SequenceComparison {
 
     /// `isFrameshift` over the two alleles.
     fn frame_shift(&self) -> bool {
-        self.reference_allele
+        !self
+            .reference_allele
             .len()
             .abs_diff(self.alternate_allele.len())
-            % 3
-            != 0
+            .is_multiple_of(3)
     }
 }
 

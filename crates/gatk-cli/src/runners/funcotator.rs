@@ -591,7 +591,7 @@ struct TableSource {
 }
 
 enum Table {
-    Vcf(ds::VcfSource, FeatureQueries),
+    Vcf(ds::VcfSource, Box<FeatureQueries>),
     Keyed(ds::KeyedTable),
     /// With what its first query is refused with, when it has no index.
     Located(ds::LocatedTable, Option<Thrown>),
@@ -809,7 +809,7 @@ fn vcf_source(source: &FoundSource, settings: &FactorySettings) -> Result<Table,
         ));
     }
     let vcf = ds::VcfSource::new(name, version, &file.header.lines, &settings.overrides);
-    Ok(Table::Vcf(vcf, features))
+    Ok(Table::Vcf(vcf, Box::new(features)))
 }
 
 /// `createSimpleXsvDataSource`, whose file `PathLineIterator` reads: inflated when its name says it
