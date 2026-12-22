@@ -85,6 +85,8 @@
 //! - `x as i32` and `x as usize` are casts. From a float they truncate toward zero and saturate
 //!   at the type's bounds, with NaN going to 0, which is what Java's `(int)` cast does too.
 
+use std::borrow::Cow;
+
 use htsjdk_vcf::allele::Allele;
 use htsjdk_vcf::genotypes_context::GenotypesContext;
 use htsjdk_vcf::header::{HeaderLine, VcfHeader};
@@ -671,6 +673,7 @@ pub struct ReblockingOptions {
 /// The Java has a subclass override `addHomRefSite`; here one type carries an `Option` of the
 /// reblocking settings and `add_hom_ref_site` dispatches on it. The rest of the reblocking
 /// combiner (its buffer) is [`ReblockingWriter`], which feeds this one.
+#[derive(Clone)]
 pub struct BlockCombiner {
     partitions: Vec<(i32, i32)>,
     floor_blocks: bool,
@@ -915,6 +918,11 @@ impl BlockCombiner {
     /// Anything else closes the open block, is queued as it is, and sets the marker that drops
     /// the hom-ref records it covers.
     pub fn submit(&mut self, vc: VariantContext) -> Result<(), EngineError> {
+        self.submit_record(Cow::Owned(vc))
+    }
+
+    /// [`submit`](Self::submit), a borrowed record copied only when it is queued as it is.
+    fn submit_record(&mut self, vc: Cow<'_, VariantContext>) -> Result<(), EngineError> {
         if vc.genotypes.is_empty() {
             return Err(illegal_argument(
                 "GVCF assumes that the VariantContext has genotypes".to_string(),
@@ -948,7 +956,7 @@ impl BlockCombiner {
             self.emit_current_block();
             self.next_available_start = vc.stop;
             self.contig_of_next_available_start = Some(vc.contig.clone());
-            self.to_output.push(vc);
+            self.to_output.push(vc.into_owned());
         }
         Ok(())
     }
@@ -1166,10 +1174,13 @@ pub fn move_start(vc: &mut VariantContext, new_start: i64, reference: &mut dyn R
 /// The Java's combiner is one subclass holding both the reference buffer and the blocking; here
 /// the buffer half is this type and the blocking half is the [`BlockCombiner`] it submits to,
 /// whose output is collected in `written` instead of going to a `VariantContextWriter`.
+#[derive(Clone)]
 pub struct ReblockingWriter {
     pub combiner: BlockCombiner,
     /// `homRefBlockBuffer`: reference records held back, kept sorted by start.
     buffer: Vec<VariantContext>,
+    /// No buffered record stops after it.
+    furthest: i64,
     /// `vcfOutputEnd`: the last position handed to the combiner on this contig, 0 for none.
     vcf_output_end: i64,
     /// `bufferEnd`: the furthest stop of a record added to the buffer since the last flush.
@@ -1188,6 +1199,7 @@ impl ReblockingWriter {
         ReblockingWriter {
             combiner: BlockCombiner::new(partitions, floor_blocks, Some(options)),
             buffer: Vec::new(),
+            furthest: 0,
             vcf_output_end: 0,
             buffer_end: 0,
             current_contig: None,
@@ -1206,8 +1218,8 @@ impl ReblockingWriter {
     ///     return null;
     /// }
     /// ```
-    pub fn vcf_output_end(&self) -> Option<(String, i64)> {
-        let contig = self.current_contig.clone()?;
+    pub fn vcf_output_end(&self) -> Option<(&str, i64)> {
+        let contig = self.current_contig.as_deref()?;
         (self.vcf_output_end != 0).then_some((contig, self.vcf_output_end))
     }
 
@@ -1227,8 +1239,7 @@ impl ReblockingWriter {
     /// combiner finished.
     fn submit_to_combiner(&mut self, vc: VariantContext) -> Result<(), EngineError> {
         self.combiner.submit(vc)?;
-        let drained = self.combiner.drain();
-        self.written.extend(drained);
+        self.written.append(&mut self.combiner.to_output);
         Ok(())
     }
 
@@ -1260,7 +1271,7 @@ impl ReblockingWriter {
     /// ```
     pub fn add(
         &mut self,
-        vc: VariantContext,
+        mut vc: VariantContext,
         reference: &mut dyn ReferenceBase,
     ) -> Result<(), EngineError> {
         if vc.start > vc.stop {
@@ -1286,15 +1297,19 @@ impl ReblockingWriter {
             }
             Some(_) => {}
         }
-        // `newHomRefBlock`, a copy of the record that only a reference record goes on to use.
-        let mut new_block = vc.clone();
-        let g = &vc.genotypes[0];
-        let hom_ref = is_hom_ref_reblocking(g);
-        if hom_ref && vc.start <= self.vcf_output_end {
-            if vc.stop <= self.vcf_output_end {
+        let (variant_start, variant_end) = (vc.start, vc.stop);
+        let hom_ref = is_hom_ref_reblocking(&vc.genotypes[0]);
+        if hom_ref && variant_start <= self.vcf_output_end {
+            if variant_end <= self.vcf_output_end {
                 return Ok(());
             }
-            move_start(&mut new_block, self.vcf_output_end + 1, reference);
+            // The record is `newHomRefBlock` from here on; the walk below reads the span it had.
+            move_start(&mut vc, self.vcf_output_end + 1, reference);
+        }
+        // A reference record past every buffered one, as nearly all are, cuts none of them and is
+        // the last: the walk would find nothing to do.
+        if hom_ref && variant_start > self.furthest {
+            return self.push_block(vc, variant_start);
         }
 
         // `completedBlocks` and `tailBuffer`. The Java collects the builders themselves and
@@ -1303,8 +1318,6 @@ impl ReblockingWriter {
         // records while it runs.
         let mut completed: Vec<usize> = Vec::new();
         let mut tails: Vec<VariantContext> = Vec::new();
-        let variant_start = vc.start;
-        let variant_end = vc.stop;
         let mut index = 0;
         while index < self.buffer.len() {
             let block_start = self.buffer[index].start;
@@ -1313,10 +1326,11 @@ impl ReblockingWriter {
             // only the path after the loop does.
             if block_start > variant_end {
                 if !hom_ref {
-                    self.submit_to_combiner(vc.clone())?;
+                    self.submit_to_combiner(vc)?;
                     self.vcf_output_end = self.vcf_output_end.max(variant_end);
                 } else {
-                    self.buffer.push(new_block);
+                    self.furthest = self.furthest.max(variant_end);
+                    self.buffer.push(vc);
                 }
                 self.remove_completed(&completed);
                 self.buffer.extend(tails);
@@ -1326,12 +1340,13 @@ impl ReblockingWriter {
             // "then trim out overlap".
             let mut block_end = self.buffer[index].stop;
             if block_end >= variant_start {
-                block_end = self.trim_block(&vc, index, &mut completed, &mut tails, reference)?;
+                let span = (variant_start, variant_end);
+                block_end = self.trim_block(span, index, &mut completed, &mut tails, reference)?;
             }
             // "only flush ref blocks if we're outputting a variant"
             if block_start < variant_start && !hom_ref {
-                let block = self.buffer[index].clone();
-                self.submit_to_combiner(block)?;
+                (self.combiner).submit_record(Cow::Borrowed(&self.buffer[index]))?;
+                self.written.append(&mut self.combiner.to_output);
                 self.vcf_output_end = block_end;
                 completed.push(index);
             }
@@ -1339,48 +1354,54 @@ impl ReblockingWriter {
         }
         self.remove_completed(&completed);
         if hom_ref {
-            // `ReblockGVCF.isHomRefBlock(vc)`: one ALT and it is `<NON_REF>`.
-            let is_block = vc.alleles.len() == 2 && is_non_ref(&vc.alleles[1]);
-            if is_block && new_block.start < self.vcf_output_end {
-                return Err(EngineError::Runtime {
-                    class: "java.lang.IllegalStateException".to_string(),
-                    message: format!(
-                        "Reference positions added to buffer should not overlap positions already \
-                         output to VCF. {} overlaps position {}:{} already emitted.",
-                        vc.start,
-                        self.current_contig.clone().unwrap_or_default(),
-                        self.vcf_output_end
-                    ),
-                });
-            }
-            self.buffer_end = self.buffer_end.max(new_block.stop);
-            self.buffer.push(new_block);
-        } else if self.buffer_end >= vc.stop || self.buffer.is_empty() {
+            self.push_block(vc, variant_start)?;
+        } else if self.buffer_end >= variant_end || self.buffer.is_empty() {
             // The Java's `else if` has no `else`: a variant meeting neither test is not handed
             // over on this path.
-            self.submit_to_combiner(vc.clone())?;
-            self.vcf_output_end = self.vcf_output_end.max(vc.stop);
+            self.submit_to_combiner(vc)?;
+            self.vcf_output_end = self.vcf_output_end.max(variant_end);
         }
         self.buffer.extend(tails);
         self.sort_buffer();
         Ok(())
     }
 
-    /// `homRefBlockBuffer.removeAll(completedBlocks)`, by position in the buffer.
+    /// A reference record, which started at `start`, put at the end of the buffer.
+    fn push_block(&mut self, block: VariantContext, start: i64) -> Result<(), EngineError> {
+        // `ReblockGVCF.isHomRefBlock(vc)`: one ALT and it is `<NON_REF>`.
+        let is_block = block.alleles.len() == 2 && is_non_ref(&block.alleles[1]);
+        if is_block && block.start < self.vcf_output_end {
+            return Err(EngineError::Runtime {
+                class: "java.lang.IllegalStateException".to_string(),
+                message: format!(
+                    "Reference positions added to buffer should not overlap positions already \
+                     output to VCF. {start} overlaps position {}:{} already emitted.",
+                    self.current_contig.clone().unwrap_or_default(),
+                    self.vcf_output_end
+                ),
+            });
+        }
+        self.buffer_end = self.buffer_end.max(block.stop);
+        self.furthest = self.furthest.max(block.stop);
+        self.buffer.push(block);
+        Ok(())
+    }
+
+    /// `homRefBlockBuffer.removeAll(completedBlocks)`, by position in the buffer, ascending.
     ///
     /// `retain` keeps the elements its closure answers `true` for, in order; the closure counts
     /// the positions itself.
     fn remove_completed(&mut self, completed: &[usize]) {
         let mut index = 0;
         self.buffer.retain(|_| {
-            let keep = !completed.contains(&index);
+            let keep = completed.binary_search(&index).is_err();
             index += 1;
             keep
         });
     }
 
     /// `trimBlockToVariant`: remove the overlap between the buffered block at `index` and the
-    /// record `vc`, returning the block's new end.
+    /// record of that span, returning the block's new end.
     ///
     /// Three shapes:
     ///
@@ -1395,16 +1416,14 @@ impl ReblockingWriter {
     /// `builder.stop(..)` do, so the written `END` follows.
     fn trim_block(
         &mut self,
-        vc: &VariantContext,
+        (variant_start, variant_end): (i64, i64),
         index: usize,
         completed: &mut Vec<usize>,
         tails: &mut Vec<VariantContext>,
         reference: &mut dyn ReferenceBase,
     ) -> Result<i64, EngineError> {
         let block_start = self.buffer[index].start;
-        let variant_end = vc.stop;
         let mut block_end = self.buffer[index].stop;
-        let variant_start = vc.start;
         if block_end > variant_end && block_start < variant_start {
             let mut tail = self.buffer[index].clone();
             move_start(&mut tail, variant_end + 1, reference);
@@ -1418,12 +1437,9 @@ impl ReblockingWriter {
             let builder = &mut self.buffer[index];
             put_attribute(builder, "END", Value::Int(variant_start - 1));
             builder.stop = variant_start - 1;
-        } else if vc.contig == self.buffer[index].contig
-            && vc.start <= block_start
-            && block_end <= vc.stop
-        {
+        } else if variant_start <= block_start && block_end <= variant_end {
             // `variantContextToOutput.contains(new SimpleInterval(currentContig, blockStart,
-            // blockEnd))`: a buffered block is always on the current contig.
+            // blockEnd))`: the record, like every buffered block, is on the current contig.
             // "if block is entirely overlapped by VC to output, then remove it from the buffer"
             completed.push(index);
         } else {
@@ -1482,6 +1498,7 @@ impl ReblockingWriter {
             self.vcf_output_end = stop;
         }
         self.buffer_end = 0;
+        self.furthest = 0;
         Ok(())
     }
 

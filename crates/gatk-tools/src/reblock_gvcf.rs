@@ -23,6 +23,8 @@
 //! `addRefBlockIfNecessary`'s "renormalisation" of the new block's PLs zeroes the first entry and
 //! then subtracts that zero from the rest, which leaves them as they were.
 
+use std::borrow::Cow;
+
 use gatk_annotation::catalogue::{Entry, Kind};
 use gatk_engine::genotype_index::{genotypes_in_canonical_order, subsetted_pl_indices};
 use htsjdk_vcf::allele::Allele;
@@ -283,7 +285,7 @@ impl Reblocker {
         }
     }
 
-    fn vcf_output_end(&self) -> Option<(String, i64)> {
+    fn vcf_output_end(&self) -> Option<(&str, i64)> {
         self.writer.vcf_output_end()
     }
 
@@ -344,7 +346,7 @@ impl Reblocker {
                     return Ok(());
                 }
             }
-            let genotype = original.genotypes[0].clone();
+            let genotype = &original.genotypes[0];
             if self.arguments.drop_low_quals
                 && genotype
                     .gq
@@ -386,17 +388,17 @@ impl Reblocker {
             return self.add(original, reference);
         }
 
-        let mut result = original.clone();
+        let mut result = Cow::Borrowed(&original);
         if self.arguments.drop_low_quals
             && attribute_int(&original, "DP", 0)? > 0
             && !self.is_monomorphic_call_with_alts(&original)
         {
-            let Some(regenotyped) = self.genotyping.calculate_genotypes(&original)? else {
+            let Some(mut regenotyped) = self.genotyping.calculate_genotypes(&original)? else {
                 return Ok(());
             };
-            let attributes = self.subset_annotations_if_necessary(&original, &regenotyped)?;
-            result = regenotyped;
-            result.attributes = attributes;
+            regenotyped.attributes =
+                self.subset_annotations_if_necessary(&original, &regenotyped)?;
+            result = Cow::Owned(regenotyped);
         }
 
         if self.should_be_reblocked(&result)? {
