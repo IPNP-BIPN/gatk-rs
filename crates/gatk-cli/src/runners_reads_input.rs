@@ -122,12 +122,18 @@ pub(crate) fn cram_source(
     let index = index.map(|index| cram_index(index, &header)).transpose()?;
     let indexed = index.is_some();
     let at = path.to_path_buf();
-    Ok(decoded_source(path, header, indexed, move |intervals| {
-        let query = index.as_ref().zip(intervals);
-        let query = query.map(|(index, intervals)| Query::new(index, intervals));
-        let needs_end = !(disq && index.is_some());
-        Ok(cram_records(&at, reference.as_deref(), query, needs_end))
-    }))
+    Ok(decoded_source(
+        path,
+        header,
+        indexed,
+        move |intervals, counted| {
+            let query = index.as_ref().zip(intervals);
+            let query = query.map(|(index, intervals)| Query::new(index, intervals));
+            let needs_end = !(disq && index.is_some());
+            let reference = reference.as_deref();
+            Ok(cram_records(&at, reference, query, needs_end, counted))
+        },
+    ))
 }
 
 /// The SAM text at `path` as a source, `None` when its first record does not parse. Only that and
@@ -141,9 +147,12 @@ pub(crate) fn sam_source(
         return Ok(None);
     }
     let at = path.to_path_buf();
-    Ok(Some(decoded_source(path, text.header, false, move |_| {
-        SamText::open(&at, stringency)
-    })))
+    Ok(Some(decoded_source(
+        path,
+        text.header,
+        false,
+        move |_, _| SamText::open(&at, stringency),
+    )))
 }
 
 /// The file at `path` as a source: decoded where it is traversed, and transcoded to a scratch BAM
@@ -152,7 +161,7 @@ fn decoded_source<I>(
     path: &Path,
     header: SamHeader,
     indexed: bool,
-    records: impl Fn(Option<&[QueryInterval]>) -> Result<I, Thrown> + Send + Sync + 'static,
+    records: impl Fn(Option<&[QueryInterval]>, bool) -> Result<I, Thrown> + Send + Sync + 'static,
 ) -> ReadsDataSource
 where
     I: Iterator<Item = Result<htsjdk_bam::record::BamRecord, Thrown>> + 'static,
@@ -166,9 +175,9 @@ where
     };
     let records = std::sync::Arc::new(records);
     let (decoded, decode_refused) = (records.clone(), refused.clone());
-    let decode = move |intervals: Option<&[QueryInterval]>| {
+    let decode = move |intervals: Option<&[QueryInterval]>, counted| {
         let refused = decode_refused.clone();
-        let records = decoded(intervals).map_err(&refused)?;
+        let records = decoded(intervals, counted).map_err(&refused)?;
         Ok(
             Box::new(records.map(move |record| record.map_err(&refused)))
                 as gatk_engine::reads::DecodedRecords,
@@ -177,7 +186,7 @@ where
     let own_header = header.clone();
     let transcode = move || {
         let mut refusal = None;
-        let records = records(None)
+        let records = records(None, false)
             .map_err(&refused)?
             .map_while(|record| record.map_err(|error| refusal = Some(error)).ok());
         let (scratch, bai) = write_scratch(&own_header, records, indexed).map_err(&refused)?;
@@ -349,7 +358,7 @@ pub(crate) fn cram_refusal(error: htsjdk_cram::reader::CramError) -> Thrown {
 const CRAM_THREADS: usize = 2;
 
 /// A CRAM decoded against `reference` one container at a time, ending with its refusal if it has
-/// one.
+/// one. Reads that are only `counted` may hold no more than `ReadsDataSource::only_count` says.
 ///
 /// [`cram_decode`](super::cram_decode) decodes the containers of one reference it is certain of,
 /// and htsjdk-cram the others, and the rest of the file once they are more: what makes a container
@@ -359,6 +368,7 @@ fn cram_records(
     reference: Option<&str>,
     query: Option<Query>,
     needs_end: bool,
+    counted: bool,
 ) -> impl Iterator<Item = Result<htsjdk_bam::record::BamRecord, Thrown>> {
     let (path, reference) = (path.to_path_buf(), reference.map(str::to_string));
     let (sender, containers) = std::sync::mpsc::sync_channel(1);
@@ -382,7 +392,8 @@ fn cram_records(
             let header = htsjdk_cram::reader::CramReader::from_read(&preamble[..])
                 .map_err(cram_refusal)?
                 .header;
-            let decoder = || super::cram_decode::Decoder::new(&header, Path::new(reference));
+            let decoder =
+                || super::cram_decode::Decoder::new(&header, Path::new(reference), counted);
             decoders = decoder().zip(decoder());
         }
         let (mut certain, mut uncertain) = (0, 0);

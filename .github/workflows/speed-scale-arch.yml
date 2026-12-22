@@ -15,6 +15,10 @@ on:
       platform:
         required: true
         type: string
+      # What bench.py --plan printed: `group/step` words.
+      steps:
+        required: true
+        type: string
 
 jobs:
   image:
@@ -96,91 +100,91 @@ jobs:
   prep:
     needs: [image, port]
     uses: ./.github/workflows/speed-scale-group.yml
-    with: {group: prep, arch: "${{ inputs.arch }}", runner: "${{ inputs.runner }}", platform: "${{ inputs.platform }}"}
+    with: {group: prep, arch: "${{ inputs.arch }}", runner: "${{ inputs.runner }}", platform: "${{ inputs.platform }}", steps: "${{ inputs.steps }}"}
 
   prep-b:
     needs: prep
     if: ${{ !cancelled() }}
     uses: ./.github/workflows/speed-scale-group.yml
-    with: {group: prep-b, arch: "${{ inputs.arch }}", runner: "${{ inputs.runner }}", platform: "${{ inputs.platform }}"}
+    with: {group: prep-b, arch: "${{ inputs.arch }}", runner: "${{ inputs.runner }}", platform: "${{ inputs.platform }}", steps: "${{ inputs.steps }}"}
 
   haplotypecaller:
     needs: prep
     if: ${{ !cancelled() }}
     uses: ./.github/workflows/speed-scale-group.yml
-    with: {group: haplotypecaller, arch: "${{ inputs.arch }}", runner: "${{ inputs.runner }}", platform: "${{ inputs.platform }}"}
+    with: {group: haplotypecaller, arch: "${{ inputs.arch }}", runner: "${{ inputs.runner }}", platform: "${{ inputs.platform }}", steps: "${{ inputs.steps }}"}
 
   haplotypecaller-b:
     needs: prep
     if: ${{ !cancelled() }}
     uses: ./.github/workflows/speed-scale-group.yml
-    with: {group: haplotypecaller-b, arch: "${{ inputs.arch }}", runner: "${{ inputs.runner }}", platform: "${{ inputs.platform }}"}
+    with: {group: haplotypecaller-b, arch: "${{ inputs.arch }}", runner: "${{ inputs.runner }}", platform: "${{ inputs.platform }}", steps: "${{ inputs.steps }}"}
 
   joint:
     needs: haplotypecaller
     if: ${{ !cancelled() }}
     uses: ./.github/workflows/speed-scale-group.yml
-    with: {group: joint, arch: "${{ inputs.arch }}", runner: "${{ inputs.runner }}", platform: "${{ inputs.platform }}"}
+    with: {group: joint, arch: "${{ inputs.arch }}", runner: "${{ inputs.runner }}", platform: "${{ inputs.platform }}", steps: "${{ inputs.steps }}"}
 
   joint-b:
     needs: joint
     if: ${{ !cancelled() }}
     uses: ./.github/workflows/speed-scale-group.yml
-    with: {group: joint-b, arch: "${{ inputs.arch }}", runner: "${{ inputs.runner }}", platform: "${{ inputs.platform }}"}
+    with: {group: joint-b, arch: "${{ inputs.arch }}", runner: "${{ inputs.runner }}", platform: "${{ inputs.platform }}", steps: "${{ inputs.steps }}"}
 
   mutect2:
     needs: prep
     if: ${{ !cancelled() }}
     uses: ./.github/workflows/speed-scale-group.yml
-    with: {group: mutect2, arch: "${{ inputs.arch }}", runner: "${{ inputs.runner }}", platform: "${{ inputs.platform }}"}
+    with: {group: mutect2, arch: "${{ inputs.arch }}", runner: "${{ inputs.runner }}", platform: "${{ inputs.platform }}", steps: "${{ inputs.steps }}"}
 
   mutect2-b:
     needs: mutect2
     if: ${{ !cancelled() }}
     uses: ./.github/workflows/speed-scale-group.yml
-    with: {group: mutect2-b, arch: "${{ inputs.arch }}", runner: "${{ inputs.runner }}", platform: "${{ inputs.platform }}"}
+    with: {group: mutect2-b, arch: "${{ inputs.arch }}", runner: "${{ inputs.runner }}", platform: "${{ inputs.platform }}", steps: "${{ inputs.steps }}"}
 
   cnv:
     needs: prep
     if: ${{ !cancelled() }}
     uses: ./.github/workflows/speed-scale-group.yml
-    with: {group: cnv, arch: "${{ inputs.arch }}", runner: "${{ inputs.runner }}", platform: "${{ inputs.platform }}"}
+    with: {group: cnv, arch: "${{ inputs.arch }}", runner: "${{ inputs.runner }}", platform: "${{ inputs.platform }}", steps: "${{ inputs.steps }}"}
 
   cnv-b:
     needs: cnv
     if: ${{ !cancelled() }}
     uses: ./.github/workflows/speed-scale-group.yml
-    with: {group: cnv-b, arch: "${{ inputs.arch }}", runner: "${{ inputs.runner }}", platform: "${{ inputs.platform }}"}
+    with: {group: cnv-b, arch: "${{ inputs.arch }}", runner: "${{ inputs.runner }}", platform: "${{ inputs.platform }}", steps: "${{ inputs.steps }}"}
 
   bwa:
     needs: [image, port]
     if: ${{ !cancelled() }}
     uses: ./.github/workflows/speed-scale-group.yml
-    with: {group: bwa, arch: "${{ inputs.arch }}", runner: "${{ inputs.runner }}", platform: "${{ inputs.platform }}"}
+    with: {group: bwa, arch: "${{ inputs.arch }}", runner: "${{ inputs.runner }}", platform: "${{ inputs.platform }}", steps: "${{ inputs.steps }}"}
 
   sv:
     needs: bwa
     if: ${{ !cancelled() }}
     uses: ./.github/workflows/speed-scale-group.yml
-    with: {group: sv, arch: "${{ inputs.arch }}", runner: "${{ inputs.runner }}", platform: "${{ inputs.platform }}"}
+    with: {group: sv, arch: "${{ inputs.arch }}", runner: "${{ inputs.runner }}", platform: "${{ inputs.platform }}", steps: "${{ inputs.steps }}"}
 
   late:
     needs: [joint, mutect2, bwa]
     if: ${{ !cancelled() }}
     uses: ./.github/workflows/speed-scale-group.yml
-    with: {group: late, arch: "${{ inputs.arch }}", runner: "${{ inputs.runner }}", platform: "${{ inputs.platform }}"}
+    with: {group: late, arch: "${{ inputs.arch }}", runner: "${{ inputs.runner }}", platform: "${{ inputs.platform }}", steps: "${{ inputs.steps }}"}
 
   late-b:
     needs: joint
     if: ${{ !cancelled() }}
     uses: ./.github/workflows/speed-scale-group.yml
-    with: {group: late-b, arch: "${{ inputs.arch }}", runner: "${{ inputs.runner }}", platform: "${{ inputs.platform }}"}
+    with: {group: late-b, arch: "${{ inputs.arch }}", runner: "${{ inputs.runner }}", platform: "${{ inputs.platform }}", steps: "${{ inputs.steps }}"}
 
   python-b:
     needs: cnv
     if: ${{ !cancelled() }}
     uses: ./.github/workflows/speed-scale-group.yml
-    with: {group: python-b, arch: "${{ inputs.arch }}", runner: "${{ inputs.runner }}", platform: "${{ inputs.platform }}"}
+    with: {group: python-b, arch: "${{ inputs.arch }}", runner: "${{ inputs.runner }}", platform: "${{ inputs.platform }}", steps: "${{ inputs.steps }}"}
 
   # The groups that read only the pinned data, side by side.
   independent:
@@ -190,7 +194,7 @@ jobs:
       matrix:
         group: [reads-a, reads-b, reads-c, spark-a, spark-b, cram, variants, flow, assays, cohort, sv-calls, assembly, pathseq, network, python]
     uses: ./.github/workflows/speed-scale-group.yml
-    with: {group: "${{ matrix.group }}", arch: "${{ inputs.arch }}", runner: "${{ inputs.runner }}", platform: "${{ inputs.platform }}"}
+    with: {group: "${{ matrix.group }}", arch: "${{ inputs.arch }}", runner: "${{ inputs.runner }}", platform: "${{ inputs.platform }}", steps: "${{ inputs.steps }}"}
 
   table:
     name: One table

@@ -24,6 +24,30 @@ fn unescape(field: &str) -> String {
         .replace('\0', "\\")
 }
 
+/// What a BAM holds past its header: the bytes of each record in hexadecimal, on a line of its own.
+fn records(compressed: &[u8]) -> String {
+    let bam = gatk_engine::bgzf::decompress_all(compressed).expect("a BAM");
+    let int = |at: usize| u32::from_le_bytes(std::array::from_fn(|byte| bam[at + byte])) as usize;
+    let mut at = 8 + int(4);
+    let references = int(at);
+    at += 4;
+    for _ in 0..references {
+        at += 8 + int(at);
+    }
+    let mut records = Vec::new();
+    while at < bam.len() {
+        let record = &bam[at + 4..at + 4 + int(at)];
+        at += 4 + record.len();
+        records.push(
+            record
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>(),
+        );
+    }
+    records.join("\n")
+}
+
 #[test]
 fn every_case_is_the_reference_s_answer() {
     let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -102,7 +126,10 @@ fn every_case_is_the_reference_s_answer() {
                 .map(|line| line[2].as_str())
                 .collect();
             let bytes = std::fs::read(format!("{dir}/{file}")).unwrap_or_default();
-            let produced: String = bytes.iter().map(|byte| char::from(*byte)).collect();
+            let produced = match file.ends_with(".bam") {
+                true => records(&bytes),
+                false => bytes.iter().map(|byte| char::from(*byte)).collect(),
+            };
             let produced: Vec<&str> = produced
                 .split('\n')
                 .filter(|line| !line.starts_with("@PG") && !line.starts_with("##"))

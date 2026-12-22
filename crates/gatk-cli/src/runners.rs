@@ -117,7 +117,9 @@ pub fn index_feature_file(parser: &Parser) -> Outcome {
     source.timestamp = modified_millis(&input);
     // A `.gz` name read a line at a time, when nothing below would refuse it: the decoding and
     // the output name are checked on the way, and any refusal is left to the run below.
-    let level = index_tabix_level();
+    // A `.tbi` is deflated by flate2 whatever `--use-jdk-deflater` says: the deflater decides only
+    // the compressed bytes, not what the index holds.
+    let level = configured_level();
     if input.ends_with(".gz")
         && index_feature_file::index_kind(&input) == index_feature_file::IndexKind::Tabix
         && index_feature_file::check_output(&input, &name, &input).is_ok()
@@ -254,13 +256,12 @@ pub fn print_bgzf_block_information(parser: &Parser) -> Outcome {
     }
 }
 
-/// The level [`index_feature_file`] writes a `.tbi` at.
+/// The BGZF level of every file a run writes, unless a Picard tool is told its own.
 ///
-/// A `.tbi` is a BGZF file deflated by flate2 whatever `--use-jdk-deflater` says: the deflater
-/// decides only the compressed bytes, not what the index holds. The LEVEL is GATKConfig's, which
-/// is two rather than htsjdk's five: `Main` installs it as a system property before any tool runs,
-/// so every block-compressed file a real invocation writes uses it (#1032).
-fn index_tabix_level() -> u32 {
+/// It is GATKConfig's, which is two rather than htsjdk's five: `Main` installs it as a system
+/// property before any tool runs, so every block-compressed file a real invocation writes uses it
+/// (#1032).
+pub(crate) fn configured_level() -> u32 {
     gatk_tools::gatk_config::compression_level(
         std::env::var(gatk_tools::gatk_config::COMPRESSION_LEVEL)
             .ok()
@@ -637,6 +638,55 @@ pub(crate) fn pedigree_thrown(error: gatk_engine::sample_db::PedigreeError) -> T
         Thrown::user(error.message)
     } else {
         Thrown::non_user(error.class, error.message)
+    }
+}
+
+/// Whether `filters`, as the tools' own do, look at no more of a read than its fields, its cigar,
+/// its qualities, its length and its read group.
+fn looks_at_no_more(filters: &[gatk_tools::filter_resolution::ResolvedFilter]) -> bool {
+    const LEAN: [&str; 11] = [
+        "AllowAllReadsReadFilter",
+        "FirstOfPairReadFilter",
+        "MappedReadFilter",
+        "MappingQualityReadFilter",
+        "NonZeroFragmentLengthReadFilter",
+        "NotDuplicateReadFilter",
+        "NotSecondaryAlignmentReadFilter",
+        "NotSupplementaryAlignmentReadFilter",
+        "PairedReadFilter",
+        "ProperlyPairedReadFilter",
+        "WellformedReadFilter",
+    ];
+    filters
+        .iter()
+        .all(|filter| LEAN.contains(&filter.name.as_str()))
+}
+
+/// What `filters` are to `gatk_tools::sam_output::copy_to` as `lean`. Only `WellformedReadFilter` asks
+/// for a tag, and so does the validation of every read when it is not SILENT.
+fn lean(
+    parser: &Parser,
+    filters: &[gatk_tools::filter_resolution::ResolvedFilter],
+) -> Option<&'static [[u8; 2]]> {
+    const GROUP: &[[u8; 2]] = &[*b"RG"];
+    let silent = argument(parser, "read-validation-stringency").is_none_or(|it| it == "SILENT");
+    let asks = |filter: &gatk_tools::filter_resolution::ResolvedFilter| {
+        filter.name == "WellformedReadFilter"
+    };
+    let tags = match silent && !filters.iter().any(asks) {
+        true => &[],
+        false => GROUP,
+    };
+    looks_at_no_more(filters).then_some(tags)
+}
+
+/// Tells the source of a tool that only counts its reads so, unless a filter looks at more of them.
+fn only_counts(
+    source: &mut ReadsDataSource,
+    filters: &[gatk_tools::filter_resolution::ResolvedFilter],
+) {
+    if looks_at_no_more(filters) {
+        source.only_count();
     }
 }
 
@@ -1672,11 +1722,12 @@ pub fn count_reads(parser: &Parser) -> Outcome {
     // The plugin descriptor is validated while the command line is PARSED, so its refusals come
     // before the input is even opened.
     let ReadWalkerStart {
-        source,
+        mut source,
         header,
         intervals,
         filters,
     } = read_walker_startup(parser, "CountReads")?;
+    only_counts(&mut source, &filters);
 
     let filter = read_filter(parser, &filters, &header)?;
     let count = gatk_tools::count_reads::count_reads(&source, &intervals, &filter)
@@ -2608,7 +2659,8 @@ pub fn create_hadoop_bam_splitting_index(parser: &Parser) -> Outcome {
 
     if flag(parser, "create-bai") {
         // Only the `.bai` path reads the records, so only it cares how they are sorted.
-        let bai = build(open_file(&input).map_err(cannot_read)?).map_err(|error| match error {
+        let reads = open_file(&input).map_err(cannot_read)?;
+        let bai = build(reads, reads_input::stringency(parser)).map_err(|error| match error {
             IndexError::NotCoordinateSorted => bad_input(
                 "Cannot create a .bai index for a file that isn't coordinate sorted.".to_string(),
             ),
@@ -2637,13 +2689,7 @@ pub fn create_hadoop_bam_splitting_index(parser: &Parser) -> Outcome {
 /// on both (#1032).
 pub(crate) fn output_compression(parser: &Parser) -> (u32, htsjdk_bgzf::Deflater) {
     // A Picard tool's `COMPRESSION_LEVEL` and `USE_JDK_DEFLATER` are the same two settings.
-    let level = crate::picard::compression_level(parser).unwrap_or_else(|| {
-        gatk_tools::gatk_config::compression_level(
-            std::env::var(gatk_tools::gatk_config::COMPRESSION_LEVEL)
-                .ok()
-                .as_deref(),
-        )
-    });
+    let level = crate::picard::compression_level(parser).unwrap_or_else(configured_level);
     let deflater = if flag(parser, "use-jdk-deflater") || flag(parser, "USE_JDK_DEFLATER") {
         htsjdk_bgzf::Deflater::Jdk
     } else {
@@ -2682,10 +2728,23 @@ pub fn print_reads(parser: &Parser) -> Outcome {
     // The tool returns nothing, so `handleResult` prints nothing.
     reads_output::write_walked(parser, &output, |path, level, deflater, md5| {
         gatk_tools::print_reads::print_reads_to(
-            path, &source, &options, &filter, level, deflater, md5,
+            path,
+            &source,
+            &options,
+            &filter,
+            lean(parser, &filters),
+            level,
+            deflater,
+            md5,
         )
-        .map_err(reads_traversal_error)?
-        .map_err(|error| could_not_write(&output, error))
+        .map_err(|error| {
+            rewrite_failure(
+                &output,
+                error,
+                reads_traversal_error,
+                |never| match never {},
+            )
+        })
     })
 }
 
@@ -3383,11 +3442,12 @@ fn number_or(parser: &Parser, long_name: &str, default: i32) -> i32 {
 /// what is printed.
 pub fn count_bases(parser: &Parser) -> Outcome {
     let ReadWalkerStart {
-        source,
+        mut source,
         header,
         intervals,
         filters,
     } = read_walker_startup(parser, "CountBases")?;
+    only_counts(&mut source, &filters);
 
     let filter = read_filter(parser, &filters, &header)?;
     let count = gatk_tools::count_reads::count_bases(&source, &intervals, &filter)
@@ -3407,11 +3467,12 @@ pub fn count_bases(parser: &Parser) -> Outcome {
 /// is on a different one, so the traversal carries the header's names rather than the indices.
 pub fn flag_stat(parser: &Parser) -> Outcome {
     let ReadWalkerStart {
-        source,
+        mut source,
         header,
         intervals,
         filters,
     } = read_walker_startup(parser, "FlagStat")?;
+    only_counts(&mut source, &filters);
 
     let filter = read_filter(parser, &filters, &header)?;
     let mut status = gatk_tools::counting_walkers::FlagStatus::default();
@@ -15443,7 +15504,14 @@ pub fn unmark_duplicates(parser: &Parser) -> Outcome {
     };
     reads_output::write_walked(parser, &output, |path, level, deflater, md5| {
         gatk_tools::unmark_duplicates::unmark_duplicates_to(
-            path, &source, &options, &filter, level, deflater, md5,
+            path,
+            &source,
+            &options,
+            &filter,
+            lean(parser, &filters),
+            level,
+            deflater,
+            md5,
         )
         .map_err(|error| {
             rewrite_failure(
@@ -17054,7 +17122,7 @@ pub fn left_align_indels(parser: &Parser) -> Outcome {
     // dictionary it prints is the REFERENCE's, which is why this is formatted here. Measured on
     // row 6 of this tool's array, where the reads are on `chr1` and `--reference` is the fasta
     // that carries `chrOther`; the port answered a `SAMFormatException` at three.
-    let traversal_failure = |error| match error {
+    let reference_failure = |error| match error {
         gatk_engine::reads::ReadsError::ContigNotInDictionary(contig) => Thrown::user(format!(
             "Contig {contig} not present in the sequence dictionary {}\n",
             gatk_tools::sequence_dictionary::pretty_print(&dictionary.sequences)
@@ -17062,19 +17130,24 @@ pub fn left_align_indels(parser: &Parser) -> Outcome {
         other => reads_traversal_error(other),
     };
     reads_output::write_walked(parser, &output, |path, level, deflater, md5| {
+        use gatk_tools::left_align_indels::Refusal;
         gatk_tools::left_align_indels::left_align_indels_to(
             path,
             &source,
             &mut reference,
             &options,
             &filter,
+            lean(parser, &filters),
             level,
             deflater,
             md5,
         )
         .map_err(|error| {
-            rewrite_failure(&output, error, traversal_failure, |error| {
-                Thrown::non_user("java.lang.IllegalArgumentException", format!("{error:?}"))
+            rewrite_failure(&output, error, reads_traversal_error, |error| match error {
+                Refusal::Reference(error) => reference_failure(error),
+                Refusal::Alignment(error) => {
+                    Thrown::non_user("java.lang.IllegalArgumentException", format!("{error:?}"))
+                }
             })
         })
     })

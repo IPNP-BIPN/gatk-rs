@@ -27,15 +27,22 @@
 //! observable in a single run's output, and is reproduced anyway.
 
 use std::cmp::Ordering;
+use std::collections::VecDeque;
+use std::rc::Rc;
 
-use gatk_engine::reads::ReadsError;
+use gatk_engine::lean_record::{place, Fields, Lean};
+use gatk_engine::reads::{decoded, ReadsDataSource, ReadsError};
+use htsjdk_bam::bin;
 use htsjdk_bam::header::{ProgramRecord, SamHeader};
+use htsjdk_bam::index::{BamIndexer, Chunk};
 use htsjdk_bam::record::BamRecord;
-use htsjdk_bam::writer::BamWriter;
+use htsjdk_bam::writer::{BamWriter, WriteError};
+use htsjdk_bgzf::BgzfWriter;
 
 use gatk_engine::interval::SimpleInterval;
 
 use crate::external_sort::{ExternalSorter, SortedRead};
+use crate::read_walker::{parts, traverse_iter};
 
 /// The arguments a read-writing tool has in common. Only those that change the output bytes.
 ///
@@ -292,26 +299,18 @@ pub fn write_stream<W: std::io::Write + Send>(
     level: u32,
     deflater: htsjdk_bgzf::Deflater,
 ) -> Result<(W, Option<Vec<u8>>), ReadsError> {
-    use std::sync::mpsc;
     let create_index = create_index && indexes(header);
-    let (to_writer, batches) = mpsc::sync_channel::<Vec<BamRecord>>(2);
-    // Written batches come back, so that the records are freed by the thread that made them.
-    let (to_refill, written) = mpsc::channel::<Vec<BamRecord>>();
-    std::thread::scope(|scope| {
-        let writing = scope.spawn(move || {
+    on_two_threads(
+        |mut batches: Batches<BamRecord>| {
             let mut writer = BamWriter::with_compression(out, header, level, deflater)
                 .map_err(|e| ReadsError::Io(e.to_string()))?;
             if create_index {
                 writer = writer.with_index();
             }
-            for batch in batches {
-                for record in &batch {
-                    writer
-                        .write(record)
-                        .map_err(|e| ReadsError::Malformed(format!("{e:?}")))?;
+            while let Some(batch) = batches.next() {
+                for record in batch {
+                    writer.write(record).map_err(not_written)?;
                 }
-                // Refused only once the records are all made.
-                let _ = to_refill.send(batch);
             }
             if create_index {
                 let (bam, bai) = writer
@@ -322,41 +321,81 @@ pub fn write_stream<W: std::io::Write + Send>(
                 let bam = writer.finish().map_err(|e| ReadsError::Io(e.to_string()))?;
                 Ok((bam, None))
             }
-        });
+        },
+        |hand_over| {
+            let (mut batch, mut bases) = (Vec::new(), 0);
+            for record in records {
+                match record {
+                    Ok(record) => {
+                        bases += record.read_bases.len();
+                        batch.push(record);
+                    }
+                    Err(error) => {
+                        hand_over(batch);
+                        return Some(error);
+                    }
+                }
+                if batch.len() == BATCH || bases >= BATCH_BASES {
+                    bases = 0;
+                    batch = hand_over(batch)?;
+                }
+            }
+            hand_over(batch);
+            None
+        },
+    )
+}
 
-        let mut refusal = None;
-        let (mut batch, mut bases) = (Vec::new(), 0);
-        for record in records {
-            match record {
-                Ok(record) => {
-                    bases += record.read_bases.len();
-                    batch.push(record);
-                }
-                Err(error) => {
-                    refusal = Some(error);
-                    break;
-                }
-            }
-            if batch.len() == BATCH || bases >= BATCH_BASES {
-                let mut next = written.try_recv().unwrap_or_default();
-                next.clear();
-                bases = 0;
-                if to_writer.send(std::mem::replace(&mut batch, next)).is_err() {
-                    // The writer has stopped, and says why below.
-                    break;
-                }
-            }
-        }
-        if !batch.is_empty() {
-            let _ = to_writer.send(batch);
-        }
+/// What [`BamWriter`] refused.
+fn not_written(error: WriteError) -> ReadsError {
+    ReadsError::Malformed(format!("{error:?}"))
+}
+
+/// What one thread makes and another writes, a batch at a time. `make` hands a batch over for an
+/// empty one, or for none once the writer has stopped, and answers what ended it early, if anything
+/// did. The writer's error comes first: it is about something made before that.
+fn on_two_threads<T: Send, R: Send>(
+    write: impl FnOnce(Batches<T>) -> Result<R, ReadsError> + Send,
+    make: impl FnOnce(&mut dyn FnMut(Vec<T>) -> Option<Vec<T>>) -> Option<ReadsError>,
+) -> Result<R, ReadsError> {
+    use std::sync::mpsc;
+    let (to_writer, made) = mpsc::sync_channel(2);
+    let (to_maker, written) = mpsc::channel();
+    let batches = Batches {
+        made,
+        written: to_maker,
+        batch: Vec::new(),
+    };
+    std::thread::scope(|scope| {
+        let writing = scope.spawn(move || write(batches));
+        let refusal = make(&mut |batch| {
+            let mut next = written.try_recv().unwrap_or_default();
+            next.clear();
+            to_writer.send(batch).is_ok().then_some(next)
+        });
         drop(to_writer);
-        // The writer's error first: it is about a record that came before the refusal.
         let written = writing
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
         refusal.map_or(Ok(written), Err)
     })
+}
+
+/// The batches [`on_two_threads`] gives the writer. A written one goes back, so that what it holds
+/// is freed by the thread that made it.
+struct Batches<T> {
+    made: std::sync::mpsc::Receiver<Vec<T>>,
+    written: std::sync::mpsc::Sender<Vec<T>>,
+    batch: Vec<T>,
+}
+
+impl<T> Batches<T> {
+    fn next(&mut self) -> Option<&[T]> {
+        let batch = self.made.recv().ok()?;
+        // Refused only once everything is made.
+        let _ = self.written.send(std::mem::replace(&mut self.batch, batch));
+        Some(&self.batch)
+    }
 }
 
 /// `SAMTextWriter`: the header, then a line per record.
@@ -430,17 +469,229 @@ pub fn write_bam_file(
         order.check(&record)?;
         Ok(record)
     });
+    write_hashed(path, md5, |out| {
+        if is_text(path) {
+            return Ok((write_text(out, header, records)?, None));
+        }
+        write_stream(out, header, records, create_index, level, deflater)
+    })
+}
+
+/// [`rewrite_to`] over the reads of `source` that `filter` keeps, for a tool that writes most of
+/// them as they came: `as_is` answers the flags to write such a read with, and nothing for one that
+/// takes `rewrite`.
+///
+/// The former are copied as bytes from a BAM to a BAM, which is all htsjdk does with a record nobody
+/// changed: it writes a bin of its own, and what follows the fixed fields as it was read. `lean`
+/// says that the filter looks at no more of a read than its fields, its cigar, its qualities, its
+/// length and these tags, so that the rest need not be decoded.
+#[allow(clippy::too_many_arguments)]
+pub fn copy_to<E>(
+    path: &std::path::Path,
+    header: &SamHeader,
+    source: &ReadsDataSource,
+    intervals: &[SimpleInterval],
+    filter: &dyn Fn(&BamRecord) -> bool,
+    lean: Option<&'static [[u8; 2]]>,
+    as_is: impl Fn(&BamRecord) -> Option<u16>,
+    mut rewrite: impl FnMut(&mut BamRecord) -> Result<(), E>,
+    create_index: bool,
+    level: u32,
+    deflater: htsjdk_bgzf::Deflater,
+    md5: bool,
+) -> Result<Written, RewriteError<E>> {
+    if !source.is_bam() || is_text(path) {
+        let records = traverse_iter(source, intervals, false, filter);
+        let records = records.map_err(RewriteError::Traversal)?;
+        return rewrite_to(
+            path,
+            header,
+            records,
+            rewrite,
+            create_index,
+            level,
+            deflater,
+            md5,
+        );
+    }
+    let parts = parts(source, intervals, false).map_err(RewriteError::Traversal)?;
+    let mut lean = lean.map(|tags| Lean::new(Fields { bases: false, tags }));
+    let mut order = SortCheck::new(header, path);
+    let mut refusal = None;
+    // Makes of the bytes of `read` in `batch`, from `at` on, those to write.
+    let mut keep = |read: &BamRecord, batch: &mut Vec<u8>, at: usize| {
+        let reference = usize::try_from(read.reference_index).ok();
+        let reference = reference.and_then(|index| header.sequences.get(index));
+        // `BAMRecordCodec.warnIfReferenceIsTooLargeForBinField`.
+        let no_bin = reference.is_some_and(|reference| reference.length > bin::BIN_GENOMIC_SPAN);
+        let bin = match read.alignment_start {
+            start if start != bin::NO_ALIGNMENT_START && !no_bin => {
+                bin::compute_indexing_bin(start, read.alignment_end())
+            }
+            _ => Ok(0),
+        };
+        if let (Some(flags), Ok(bin)) = (as_is(read), bin) {
+            order.check(read)?;
+            batch[at + 14..at + 16].copy_from_slice(&(bin as u16).to_le_bytes());
+            batch[at + 18..at + 20].copy_from_slice(&flags.to_le_bytes());
+            return Ok(());
+        }
+        let mut read = decoded(&batch[at..])?.expect("a read just decoded");
+        rewrite(&mut read).map_err(|error| {
+            refusal = Some(error);
+            refused()
+        })?;
+        order.check(&read)?;
+        batch.truncate(at);
+        let encoded = match no_bin {
+            true => read.encode_with_bin_into(0, batch),
+            false => read.encode_into(batch),
+        };
+        encoded.map_err(|error| not_written(WriteError::Encode(error)))
+    };
+    let make = |hand_over: &mut dyn FnMut(Vec<u8>) -> Option<Vec<u8>>| {
+        let mut batch = Vec::new();
+        // How much of `batch` is reads to write: the read at hand comes after them.
+        let mut kept = 0;
+        let mut stopped = None;
+        for records in parts {
+            let mut records = match records {
+                Ok(records) => records,
+                Err(error) => {
+                    stopped = Some(error);
+                    break;
+                }
+            };
+            // Where the last reads start that the reader still holds: when it refuses the one after
+            // them, they are not written, and none of them was refused.
+            let held = records.held();
+            let mut starts = VecDeque::new();
+            let mut left = usize::MAX;
+            while left > 0 {
+                left -= 1;
+                let read = records.next_as(&mut |bytes| {
+                    batch.truncate(kept);
+                    batch.extend_from_slice(bytes);
+                    match lean.as_mut().and_then(|lean| lean.decode(bytes)) {
+                        Some(read) => Ok(Some(read.clone())),
+                        None => Ok(decoded(bytes)?.map(Rc::new)),
+                    }
+                });
+                let read = match read {
+                    Some(Ok(read)) => read,
+                    Some(Err(error)) => {
+                        kept = starts.front().copied().unwrap_or(kept);
+                        stopped = Some(error);
+                        break;
+                    }
+                    None => break,
+                };
+                starts.push_back(kept);
+                if starts.len() > held {
+                    starts.pop_front();
+                }
+                if stopped.is_none() && filter(&read) {
+                    match keep(&read, &mut batch, kept) {
+                        Ok(()) => kept = batch.len(),
+                        Err(error) => {
+                            stopped = Some(error);
+                            left = held;
+                        }
+                    }
+                }
+                let out_of_hand = starts.front().copied().unwrap_or(kept);
+                if out_of_hand >= BATCH_BASES {
+                    let rest = batch.split_off(out_of_hand);
+                    batch = hand_over(batch)?;
+                    batch.extend_from_slice(&rest);
+                    kept -= out_of_hand;
+                    starts.iter_mut().for_each(|start| *start -= out_of_hand);
+                }
+            }
+            if stopped.is_some() {
+                break;
+            }
+        }
+        batch.truncate(kept);
+        hand_over(batch);
+        stopped
+    };
+    let create_index = create_index && indexes(header);
+    let written = write_hashed(path, md5, |out| {
+        let write = |batches| write_encoded(out, header, batches, create_index, level, deflater);
+        on_two_threads(write, make)
+    });
+    rewritten(written, refusal)
+}
+
+/// The BAM [`BamWriter`] writes of records, from the bytes it would encode them to.
+fn write_encoded<W: std::io::Write + Send>(
+    out: W,
+    header: &SamHeader,
+    mut batches: Batches<u8>,
+    create_index: bool,
+    level: u32,
+    deflater: htsjdk_bgzf::Deflater,
+) -> Result<(W, Option<Vec<u8>>), ReadsError> {
+    use std::io::Write;
+    let io = |error: std::io::Error| ReadsError::Io(error.to_string());
+    let written = |error| not_written(WriteError::Io(error));
+    // Only a whole file gives what `BamWriter` writes for the header.
+    let empty = BamWriter::new(Vec::new(), header).and_then(BamWriter::finish);
+    let start = gatk_engine::bgzf::decompress_all(&empty.map_err(io)?);
+    let mut bgzf = BgzfWriter::with_deflater(out, level, deflater);
+    bgzf.write_all(&start.expect("what was just compressed"))
+        .map_err(io)?;
+    let lengths = || header.sequences.iter().map(|sequence| sequence.length);
+    let mut indexer = create_index.then(|| BamIndexer::new(lengths().collect()));
+    while let Some(mut batch) = batches.next() {
+        while let Some(length) = batch.first_chunk() {
+            let (read, rest) = batch.split_at(4 + u32::from_le_bytes(*length) as usize);
+            batch = rest;
+            let Some(indexer) = &mut indexer else {
+                bgzf.write_all(read).map_err(written)?;
+                continue;
+            };
+            let start = bgzf.logical_file_pointer().map_err(written)?;
+            bgzf.write_all(read).map_err(written)?;
+            let end = bgzf.logical_file_pointer().map_err(written)?;
+            let (reference, first, last, unmapped) = place(read).expect("a read decoded before");
+            let chunk = Chunk { start, end };
+            let indexed = indexer.process(reference, first, last, unmapped, chunk);
+            if indexed.is_err() {
+                // `BamWriter` refuses it too, and has the words.
+                let read = decoded(read)?.expect("a read decoded before");
+                let writer = BamWriter::new(Vec::new(), header).map_err(io)?;
+                let refused = writer.with_index().write(&read);
+                return Err(not_written(refused.expect_err("a read refused before")));
+            }
+        }
+    }
+    bgzf.finish().map_err(io)?;
+    let index = indexer
+        .map(|indexer| indexer.finish_resolving(|pointer| bgzf.resolve_file_pointer(pointer)));
+    Ok((bgzf.into_inner().map_err(io)?, index))
+}
+
+/// Whether `SAMFileWriterFactory.makeWriter` writes SAM text at `path`.
+fn is_text(path: &std::path::Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "sam")
+}
+
+type Out<'a> = Md5Writer<&'a mut (dyn std::io::Write + Send)>;
+
+/// [`write_file`] of what `write` leaves in a file it hands back, with the index beside it.
+fn write_hashed(
+    path: &std::path::Path,
+    md5: bool,
+    write: impl FnOnce(Out<'_>) -> Result<(Out<'_>, Option<Vec<u8>>), ReadsError>,
+) -> Result<Result<Written, std::io::Error>, ReadsError> {
     let written = write_file(path, |out| {
-        let out = Md5Writer {
+        let (out, index) = write(Md5Writer {
             inner: out,
             // Hashing every byte costs as much as a tenth of the deflate, so only when asked.
             md5: md5.then(<md5::Md5 as md5::Digest>::new),
-        };
-        let (out, index) = if path.extension().is_some_and(|extension| extension == "sam") {
-            (write_text(out, header, records)?, None)
-        } else {
-            write_stream(out, header, records, create_index, level, deflater)?
-        };
+        })?;
         let md5 = out.md5.map(|md5| {
             format!(
                 "{:032x}",
@@ -795,5 +1046,244 @@ mod tests {
         }
         let (expected, expected_bai) = writer.finish_with_index().unwrap();
         assert!(bam == expected && bai == Some(expected_bai));
+    }
+
+    fn header() -> SamHeader {
+        let mut header = SamHeader::new();
+        header.set_sort_order("coordinate");
+        header.sequences = [("a", 1_000_000), ("b", 1_000), ("long", 600_000_000)]
+            .map(|(name, length)| htsjdk_bam::header::SequenceRecord::new(name, length))
+            .to_vec();
+        header
+    }
+
+    /// Read `i`, of 10 bases, at a place or at none.
+    fn read(i: usize, reference_index: i32, alignment_start: i32) -> Vec<u8> {
+        let cigar = [10 << 4];
+        let cigar = &cigar[..usize::from(alignment_start > 0)];
+        let mut bytes = Vec::new();
+        BamRecord {
+            read_name: format!("r{i}"),
+            flags: [0x100, 0x400, 0, 0, 0, 0, 0][i % 7] | u16::from(cigar.is_empty()) << 2,
+            mapping_quality: if i.is_multiple_of(50) { 7 } else { 60 },
+            reference_index,
+            alignment_start,
+            cigar: htsjdk_bam::Cigar::decode(cigar).unwrap(),
+            read_bases: b"ACGTACGTAC".to_vec(),
+            base_qualities: vec![30; 10],
+            ..BamRecord::default()
+        }
+        .encode_with_bin_into(0, &mut bytes)
+        .unwrap();
+        bytes.extend_from_slice(b"XSi\x05\0\0\0RGZg1\0NMC\0");
+        let length = bytes.len() as i32 - 4;
+        bytes[..4].copy_from_slice(&length.to_le_bytes());
+        bytes
+    }
+
+    /// The BAM of these reads. It is not compressed: a damaged read leaves the others where the
+    /// index of the BAM without the damage says that they are.
+    fn bam(reads: &[Vec<u8>]) -> Vec<u8> {
+        use std::io::Write;
+        let empty = write_records_with(&header(), &[], false, 0, htsjdk_bgzf::Deflater::Jdk);
+        let start = gatk_engine::bgzf::decompress_all(&empty.unwrap().0).unwrap();
+        let mut bgzf = BgzfWriter::with_deflater(Vec::new(), 0, htsjdk_bgzf::Deflater::Jdk);
+        bgzf.write_all(&start).unwrap();
+        bgzf.write_all(&reads.concat()).unwrap();
+        bgzf.into_inner().unwrap()
+    }
+
+    /// What a tool makes of a source that unmarks the reads, but for those of mapping quality 7 which
+    /// it rewrites until it refuses the `refused`th: read by read, and with the others copied.
+    #[allow(clippy::type_complexity)]
+    fn written_and_copied(
+        source: &ReadsDataSource,
+        intervals: &[SimpleInterval],
+        lean: bool,
+        create_index: bool,
+        refused: usize,
+    ) -> [Result<(Vec<u8>, Option<Vec<u8>>), String>; 2] {
+        const GROUP: &[[u8; 2]] = &[*b"RG"];
+        let header = source.header();
+        let filter = |read: &BamRecord| read.flags & 0x100 == 0;
+        let as_is = |read: &BamRecord| (read.mapping_quality != 7).then_some(read.flags & !0x400);
+        let deflater = htsjdk_bgzf::Deflater::Jdk;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.bam");
+        [false, true].map(|copied| {
+            let mut seen = 0;
+            let rewrite = |read: &mut BamRecord| {
+                if let Some(flags) = as_is(read) {
+                    read.flags = flags;
+                    return Ok(());
+                }
+                seen += 1;
+                read.mapping_quality = 8;
+                if seen == refused {
+                    Err("the tool's")
+                } else {
+                    Ok(())
+                }
+            };
+            let written = if copied {
+                copy_to(
+                    &path,
+                    header,
+                    source,
+                    intervals,
+                    &filter,
+                    lean.then_some(GROUP),
+                    as_is,
+                    rewrite,
+                    create_index,
+                    1,
+                    deflater,
+                    true,
+                )
+            } else {
+                traverse_iter(source, intervals, false, &filter)
+                    .map_err(RewriteError::Traversal)
+                    .and_then(|reads| {
+                        rewrite_to(
+                            &path,
+                            header,
+                            reads,
+                            rewrite,
+                            create_index,
+                            1,
+                            deflater,
+                            true,
+                        )
+                    })
+            };
+            let written = written.map_err(|error| format!("{error:?}"))?;
+            let bam = std::fs::read(&path).unwrap();
+            assert_eq!(written.md5, Some(crate::gather_bam_files::md5_file(&bam)));
+            std::fs::remove_file(&path).unwrap();
+            Ok((bam, written.index))
+        })
+    }
+
+    #[test]
+    fn a_read_copied_is_the_read_written() {
+        let mut reads: Vec<Vec<u8>> = (0..12_000).map(|i| read(i, 0, 10 * i as i32 + 1)).collect();
+        reads.extend((0..90).map(|i| read(i, 1, 10 * i as i32 + 1)));
+        // On a reference too long for a bin, and of no place.
+        reads.extend((0..90).map(|i| read(i, 2, 10 * i as i32 + 1)));
+        reads.extend((0..90).map(|i| read(i, -1, 0)));
+        let whole = bam(&reads);
+        let bai = htsjdk_bam::build_bam_index(&whole).unwrap();
+        let path = std::path::Path::new("in.bam");
+        let interval = |contig: &str, start, end| SimpleInterval {
+            contig: contig.to_string(),
+            start,
+            end,
+        };
+        let some = [
+            interval("a", 10_001, 40_000),
+            interval("a", 90_001, 90_100),
+            interval("b", 500, 700),
+        ];
+        let mut answers = std::collections::BTreeSet::new();
+        // Each with one of the reads that it rewrites: the third, or the only one of no place.
+        for (intervals, unmapped, rewritten) in [
+            (&[][..], false, 150),
+            (&some, false, 1_150),
+            (&some, true, 1_150),
+            (&[], true, 12_230),
+        ] {
+            let damages = (0..5).flat_map(|after| [0, 1, 2].map(|part| (rewritten + after, part)));
+            for damage in [None].into_iter().chain(damages.map(Some)) {
+                let mut reads = reads.clone();
+                if let Some((at, part)) = damage {
+                    // Its reference, the length of its name, or the type of its last tag.
+                    let at = &mut reads[at];
+                    let part = [4, 12, at.len() - 2][part];
+                    at[part] = b'q';
+                }
+                let mut source = ReadsDataSource::from_bam_bytes(path, &bam(&reads)).unwrap();
+                source.load_index_bytes(&bai).unwrap();
+                source.set_traverse_unmapped(unmapped);
+                for (lean, refused) in [(true, 0), (false, 0), (true, 1), (true, 3), (false, 3)] {
+                    let [written, copied] =
+                        written_and_copied(&source, intervals, lean, refused != 1, refused);
+                    assert!(
+                        written == copied,
+                        "{intervals:?} {unmapped} {damage:?} {lean} {refused}: {:?} {:?}",
+                        written.as_ref().map(|(bam, _)| bam.len()),
+                        copied.as_ref().map(|(bam, _)| bam.len())
+                    );
+                    answers.insert(written.map_or_else(|error| error, |_| String::new()));
+                }
+            }
+        }
+        // All of it, the tool's refusal, and at least one of the reader's.
+        assert!(answers.contains(""), "{answers:?}");
+        assert!(answers.contains("Refusal(\"the tool's\")"), "{answers:?}");
+        assert!(answers.len() > 2, "{answers:?}");
+    }
+
+    #[test]
+    fn a_read_that_cannot_be_copied_is_refused_as_one_written() {
+        let far = 536_870_913;
+        for (place, words) in [
+            // Before the read that it follows, too far for the bin of a record, and for an index.
+            ((0, 1), "Alignments added out of order"),
+            ((1, far), "Encode"),
+            (
+                (2, far),
+                "Exception when processing alignment for BAM index",
+            ),
+        ] {
+            for at in [40, 6_000] {
+                let mut reads: Vec<Vec<u8>> = (0..at).map(|i| read(i, 0, 5 + i as i32)).collect();
+                reads.push(read(1, place.0, place.1));
+                // The tool refuses the next of those that follow it, and the reader what ends them.
+                let refused = 1 + (0..at).filter(|i| i % 50 == 0 && i % 7 != 0).count();
+                for after in [None, Some(0), Some(1), Some(5_000)] {
+                    let mut reads = reads.clone();
+                    if let Some(after) = after {
+                        reads.resize(at + 1 + after, read(50, 2, far));
+                        reads.push(vec![1, 0, 0, 0]);
+                    }
+                    let path = std::path::Path::new("in.bam");
+                    let source = ReadsDataSource::from_bam_bytes(path, &bam(&reads)).unwrap();
+                    for lean in [false, true] {
+                        let [written, copied] =
+                            written_and_copied(&source, &[], lean, true, refused);
+                        assert_eq!(written, copied, "{place:?} {at} {after:?} {lean}");
+                        // The reader has not handed it out when it refuses the one after it.
+                        let error = written.unwrap_err();
+                        assert_eq!(error.contains(words), after != Some(0), "{error}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The damaged BAMs whose refusals are measured on GATK, and the whole ones beside them.
+    #[test]
+    fn the_bams_of_the_read_inputs_are_copied_as_they_are_written() {
+        let inputs = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tools/argument-conformance/read_inputs");
+        let mut compared = 0;
+        for input in std::fs::read_dir(inputs).unwrap() {
+            let input = input.unwrap().path();
+            // The bytes that only a copy keeps are in this one.
+            if input.extension().is_none_or(|kind| kind != "bam")
+                || input.ends_with("odd_bytes.bam")
+            {
+                continue;
+            }
+            let Ok(source) = ReadsDataSource::open_unindexed(&input) else {
+                continue;
+            };
+            for lean in [false, true] {
+                let [written, copied] = written_and_copied(&source, &[], lean, false, 0);
+                assert!(written == copied, "{} {lean}", input.display());
+            }
+            compared += 1;
+        }
+        assert!(compared > 10, "{compared}");
     }
 }

@@ -925,9 +925,9 @@ struct Bam {
 pub type DecodedRecords = Box<dyn Iterator<Item = Result<BamRecord, ReadsError>>>;
 
 /// Decodes a file from its start: every record in file order, or at least the records that overlap
-/// the intervals.
+/// the intervals. The flag says that they are only counted: [`ReadsDataSource::only_count`].
 pub type Decode =
-    Box<dyn Fn(Option<&[QueryInterval]>) -> Result<DecodedRecords, ReadsError> + Send + Sync>;
+    Box<dyn Fn(Option<&[QueryInterval]>, bool) -> Result<DecodedRecords, ReadsError> + Send + Sync>;
 
 /// Writes the same records as a BAM and opens it, with its index when the file has one.
 pub type Transcode = Box<dyn Fn() -> Result<ReadsDataSource, ReadsError> + Send + Sync>;
@@ -940,6 +940,7 @@ struct Decoded {
     indexed: bool,
     /// Whether an interval query was already answered by decoding; a second one transcodes.
     queried: std::sync::Mutex<bool>,
+    counted: bool,
 }
 
 /// What `SamFileHeaderMerger` maps an input's ids to, for the records `MergingSamRecordIterator`
@@ -1012,6 +1013,7 @@ impl ReadsDataSource {
                 transcode,
                 indexed,
                 queried: std::sync::Mutex::new(false),
+                counted: false,
             }),
             header,
             path: named_path(path),
@@ -1061,6 +1063,21 @@ impl ReadsDataSource {
         if let Some(merge) = &mut self.merge {
             merge.others.iter_mut().for_each(Self::leave_cigars);
         }
+    }
+
+    /// For a tool that only counts reads. A file that is decoded is read and checked as whole as for
+    /// any other tool, but its records may hold no name, no tag but the read group, and an `N` for
+    /// each base; the flags, places, cigar, qualities and insert size are their own.
+    pub fn only_count(&mut self) {
+        // Several inputs are merged by the names too.
+        if let (Some(decoded), None) = (&mut self.decoded, &self.merge) {
+            decoded.counted = true;
+        }
+    }
+
+    /// Whether the records come from the bytes of one BAM, as they are there.
+    pub fn is_bam(&self) -> bool {
+        self.merge.is_none() && self.decoding().is_none() && !self.sorts_tags
     }
 
     /// Whether a walker's traversal of this source ends with the unplaced unmapped reads.
@@ -1221,8 +1238,7 @@ impl ReadsDataSource {
             }
             read => read?,
         };
-        if let Some(record) = &record {
-            let record: &BamRecord = record.borrow();
+        if let Some(record) = record.as_ref().map(T::borrow) {
             let known = -1..self.header.sequences.len() as i32;
             for index in [record.reference_index, record.mate_reference_index] {
                 if !known.contains(&index) {
@@ -1335,7 +1351,7 @@ impl ReadsDataSource {
                 );
             if first {
                 return Ok(self.records(Kind::Decoded {
-                    records: (decoded.decode)(Some(&optimized))?,
+                    records: (decoded.decode)(Some(&optimized), decoded.counted)?,
                     filter: Some(IntervalFilter::new(&optimized, false)),
                 }));
             }
@@ -1450,7 +1466,7 @@ impl ReadsDataSource {
     fn records_all_one(&self) -> Result<Records<'_>, ReadsError> {
         if let Some(decoded) = self.decoding() {
             return Ok(self.records(Kind::Decoded {
-                records: (decoded.decode)(None)?,
+                records: (decoded.decode)(None, decoded.counted)?,
                 filter: None,
             }));
         }
@@ -1762,37 +1778,34 @@ impl Iterator for Records<'_> {
     type Item = Result<BamRecord, ReadsError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        // `BAMFileIterator.mNextRecord`, and under a query the two iterators around it that hold a
-        // record too. A merge holds one of each input, and a CRAM or SAM text none.
-        let held = match self.kind {
-            Kind::Stream(_) | Kind::Tail(_) => 1,
-            Kind::Chunks { filter: None, .. } => 1,
-            Kind::Chunks { .. } | Kind::Unmapped { .. } => 3,
-            Kind::Decoded { .. } | Kind::Merge(_) | Kind::Done => 0,
-        };
-        let mut sorter = self.sorter.take();
-        let mut decode = |bytes: &[u8]| decoded(sorted_tags(&mut sorter, bytes));
+        let held = self.held();
+        let Records {
+            source,
+            kind,
+            sorter,
+            ahead,
+        } = self;
+        let mut decode = |bytes: &[u8]| decoded(sorted_tags(sorter, bytes));
         let next = loop {
-            match self.advance(&mut decode) {
-                Ok(Some(record)) if self.ahead.len() < held => self.ahead.push_back(record),
+            match kind.advance(source, &mut decode) {
+                Ok(Some(record)) if ahead.len() < held => ahead.push_back(record),
                 Ok(Some(record)) => {
-                    self.ahead.push_back(record);
-                    break Ok(self.ahead.pop_front());
+                    ahead.push_back(record);
+                    break Ok(ahead.pop_front());
                 }
                 Ok(None) => {
-                    self.kind = Kind::Done;
-                    break Ok(self.ahead.pop_front());
+                    *kind = Kind::Done;
+                    break Ok(ahead.pop_front());
                 }
                 Err(error) => {
                     // An error ends the traversal, as the `Vec` forms' `?` did.
-                    self.kind = Kind::Done;
-                    self.ahead.clear();
+                    *kind = Kind::Done;
+                    ahead.clear();
                     break Err(error);
                 }
             }
         };
-        self.sorter = sorter;
-        if let (Ok(Some(record)), true) = (&next, self.source.asks_for_cigars) {
+        if let (Ok(Some(record)), true) = (&next, source.asks_for_cigars) {
             ask_for_cigar(record);
         }
         next.transpose()
@@ -1850,11 +1863,27 @@ impl<'a> Records<'a> {
         self.next_as(&mut decoded)
     }
 
-    fn next_as<T: Borrow<BamRecord> + From<BamRecord>>(
+    /// How many records are read before the first is handed out: `BAMFileIterator.mNextRecord`, and
+    /// under a query the two iterators around it that hold a record too. A merge holds one of each
+    /// input, and a CRAM or SAM text none.
+    pub fn held(&self) -> usize {
+        match self.kind {
+            Kind::Stream(_) | Kind::Tail(_) => 1,
+            Kind::Chunks { filter: None, .. } => 1,
+            Kind::Chunks { .. } | Kind::Unmapped { .. } => 3,
+            Kind::Decoded { .. } | Kind::Merge(_) | Kind::Done => 0,
+        }
+    }
+
+    /// The next record as `decode` makes it of its bytes, at once: a caller that is refused the one
+    /// after takes back the last [`Self::held`], which the iterator would not have handed out yet.
+    /// `decode` is given the records too that the intervals then leave out, and none of those a
+    /// source has decoded itself, for which [`ReadsDataSource::is_bam`] is false.
+    pub fn next_as<T: Borrow<BamRecord> + From<BamRecord>>(
         &mut self,
         decode: &mut impl FnMut(&[u8]) -> Result<Option<T>, ReadsError>,
     ) -> Option<Result<T, ReadsError>> {
-        let next = self.advance(decode);
+        let next = self.kind.advance(self.source, decode);
         if let (Ok(Some(record)), true) = (&next, self.source.asks_for_cigars) {
             ask_for_cigar(record.borrow());
         }
@@ -1876,14 +1905,16 @@ impl<'a> Records<'a> {
             _ => None,
         }
     }
+}
 
+impl<'a> Kind<'a> {
     /// The next record, from `decode` where it is read from its blocks.
     fn advance<T: Borrow<BamRecord> + From<BamRecord>>(
         &mut self,
+        source: &'a ReadsDataSource,
         decode: &mut impl FnMut(&[u8]) -> Result<Option<T>, ReadsError>,
     ) -> Result<Option<T>, ReadsError> {
-        let source = self.source;
-        match &mut self.kind {
+        match self {
             Kind::Done => Ok(None),
             Kind::Merge(merging) => Ok(merging.next_record()?.map(T::from)),
             Kind::Stream(stream) => source.resolved(stream.next_record(decode)),
@@ -3148,7 +3179,7 @@ pub fn ask_for_cigar(record: &BamRecord) {
 }
 
 /// `BAMRecordCodec.decode` on one record's bytes, its length word first.
-fn decoded(bytes: &[u8]) -> Result<Option<BamRecord>, ReadsError> {
+pub fn decoded(bytes: &[u8]) -> Result<Option<BamRecord>, ReadsError> {
     match decode_record(bytes) {
         Ok(Some((record, _))) => Ok(Some(record)),
         Ok(None) => Ok(None),

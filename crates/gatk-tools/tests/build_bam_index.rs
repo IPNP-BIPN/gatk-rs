@@ -16,6 +16,7 @@
 
 use gatk_corpus as corpus;
 use gatk_tools::build_bam_index::{build, default_output, is_bam};
+use htsjdk_bam::text_parse::ValidationStringency::{Lenient, Silent, Strict};
 
 fn golden() -> String {
     corpus::read_golden(
@@ -45,7 +46,8 @@ fn every_index_matches_the_golden() {
         ("default-output", "sorted"),
         ("default-output-odd-name", "sorted"),
     ] {
-        let ours = build(&bytes(&text, "fixture", fixture)[..]).expect("a run the tool allows");
+        let ours =
+            build(&bytes(&text, "fixture", fixture)[..], Strict).expect("a run the tool allows");
         assert_eq!(ours, bytes(&text, "index", label), "{label}");
         compared += 1;
     }
@@ -78,7 +80,7 @@ fn the_three_refusals_match_the_golden() {
         ("unsorted", "unsorted"),
         ("plain-sam", "plain-sam"),
     ] {
-        let error = build(&bytes(&text, "fixture", fixture)[..]).expect_err("a refusal");
+        let error = build(&bytes(&text, "fixture", fixture)[..], Strict).expect_err("a refusal");
         assert_eq!(
             format!("{}:{}", error.java_class(), error.message()),
             row(&text, "error", label),
@@ -110,9 +112,26 @@ fn the_streamed_index_is_the_whole_files() {
     for end in header..=plain.len() {
         let file = compress(&plain[..end], 1).expect("a file");
         assert_eq!(
-            build(&file[..]).map_err(|error| error.message()),
+            build(&file[..], Strict).map_err(|error| error.message()),
             htsjdk_bam::build_index::build_bam_index(&file).map_err(|error| format!("{error:?}")),
             "{end} bytes"
         );
+    }
+}
+
+/// A tag of no type there is, which Picard 3.5.0 and `CreateHadoopBamSplittingIndex --create-bai`
+/// refuse unless the stringency is SILENT.
+#[test]
+fn a_damaged_tag_is_refused_unless_the_reads_are_not_validated() {
+    let bam = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tools/argument-conformance/read_inputs/bam_tag_type.bam"
+    );
+    let index = |stringency| build(std::fs::File::open(bam).expect("the fixture"), stringency);
+    assert_eq!(index(Silent).expect("an index").len(), 104);
+    for stringency in [Lenient, Strict] {
+        let error = index(stringency).expect_err("a refusal");
+        assert_eq!(error.java_class(), "htsjdk.samtools.SAMFormatException");
+        assert_eq!(error.message(), "Unrecognized tag type: q");
     }
 }
