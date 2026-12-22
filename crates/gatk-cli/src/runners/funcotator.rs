@@ -332,24 +332,24 @@ impl FoundSource {
             .is_some_and(|value| value.replace(' ', "").eq_ignore_ascii_case("true"))
     }
 
-    /// Its features opened, to be read `lookahead` bases ahead unless its config says how many.
-    fn features(&self, lookahead: i32) -> Result<FeatureQueries, Thrown> {
-        let own = match self.properties.get("lookAheadCacheBp") {
-            None => -1,
-            Some(value) => {
-                let value = value.replace(' ', "");
-                value.parse().map_err(|_| {
-                    let message = format!("For input string: \"{value}\"");
-                    Thrown::non_user("java.lang.NumberFormatException", message)
-                })?
-            }
+    /// How far ahead its features are read: `argument`, unless its config says.
+    fn lookahead(&self, argument: i32) -> Result<i32, Thrown> {
+        let Some(value) = self.properties.get("lookAheadCacheBp") else {
+            return Ok(argument);
         };
-        let path = self.file.display().to_string();
-        let mut features = FeatureQueries::open(&path)?;
-        let display = format!("{}:{}", self.properties["name"], absolute_path(&path));
-        feature_index_refusal(&display, &path)?;
-        features.lookahead = if own == -1 { lookahead } else { own };
-        Ok(features)
+        let value = value.replace(' ', "");
+        match value.parse() {
+            Ok(-1) => Ok(argument),
+            Ok(bases) if bases >= 0 => Ok(bases),
+            Ok(_) => Err(Thrown::non_user(
+                "java.lang.IllegalArgumentException",
+                "Query lookahead bases must be >= 0",
+            )),
+            Err(_) => Err(Thrown::non_user(
+                "java.lang.NumberFormatException",
+                format!("For input string: \"{value}\""),
+            )),
+        }
     }
 }
 
@@ -565,6 +565,8 @@ struct TableSource {
 enum Table {
     Vcf(ds::VcfSource, FeatureQueries),
     Keyed(ds::KeyedTable),
+    /// With what its first query is refused with, when it has no index.
+    Located(ds::LocatedTable, Option<Thrown>),
 }
 
 impl DataSource {
@@ -603,6 +605,7 @@ impl Table {
         match self {
             Table::Vcf(vcf, _) => &vcf.source,
             Table::Keyed(table) => &table.source,
+            Table::Located(table, _) => &table.source,
         }
     }
 }
@@ -643,6 +646,10 @@ impl TableSource {
                 vcf.funcotations(record, &records)
             }
             Table::Keyed(table) => table.funcotations(&variant.alternates, funcotations),
+            Table::Located(_, Some(unindexed)) => return Err(unindexed.clone()),
+            Table::Located(table, None) => {
+                table.funcotations(&contig, variant.start, variant.end, &variant.alternates)
+            }
         };
         let found = found.map_err(engine_thrown)?;
         Ok(self.table.source().finish(found, &variant.alternates))
@@ -684,6 +691,7 @@ fn create_factories(
             fs::SourceType::Gencode => None,
             fs::SourceType::Vcf => Some(vcf_source(source, settings)?),
             fs::SourceType::SimpleXsv => Some(keyed_table(source, settings)?),
+            fs::SourceType::LocatableXsv => Some(located_table(source, settings)?),
             _ => {
                 return Err(Thrown::non_user(
                     PORT_LIMITATION,
@@ -747,8 +755,10 @@ fn create_factories(
 /// `createVcfDataSource`: the file opened for the queries, then again by a `VCFFileReader`, which
 /// will not do without an index.
 fn vcf_source(source: &FoundSource, settings: &FactorySettings) -> Result<Table, Thrown> {
-    let features = source.features(settings.lookahead)?;
+    let lookahead = source.lookahead(settings.lookahead)?;
     let path = source.file.display().to_string();
+    let mut features = FeatureQueries::open(&path)?;
+    features.lookahead = lookahead;
     let uri = java_file_uri(&path);
     let Some(file) = features.vcf() else {
         return Err(Thrown {
@@ -759,13 +769,14 @@ fn vcf_source(source: &FoundSource, settings: &FactorySettings) -> Result<Table,
             )),
         });
     };
+    let (name, version) = (&source.properties["name"], &source.properties["version"]);
+    feature_index_refusal(&format!("{name}:{}", absolute_path(&path)), &path)?;
     if !has_feature_index(&path) {
         return Err(Thrown::non_user(
             "htsjdk.tribble.TribbleException",
             format!("An index is required, but none found., for input source: {uri}"),
         ));
     }
-    let (name, version) = (&source.properties["name"], &source.properties["version"]);
     let vcf = ds::VcfSource::new(name, version, &file.header.lines, &settings.overrides);
     Ok(Table::Vcf(vcf, features))
 }
@@ -792,6 +803,31 @@ fn keyed_table(source: &FoundSource, settings: &FactorySettings) -> Result<Table
     ds::KeyedTable::new(&source.properties, &uri, &text, &settings.overrides)
         .map(Table::Keyed)
         .map_err(engine_thrown)
+}
+
+/// `createLocatableXsvDataSource`: the table is a feature input under its config's name.
+fn located_table(source: &FoundSource, settings: &FactorySettings) -> Result<Table, Thrown> {
+    source.lookahead(settings.lookahead)?;
+    let config = java_file_uri(&source.config_path.display().to_string());
+    // `AsciiLineReader`: a character a byte.
+    let text: Option<String> = (std::fs::read(&source.file).ok())
+        .map(|bytes| bytes.iter().map(|byte| *byte as char).collect());
+    let table = text
+        .and_then(|text| ds::LocatedTable::new(&source.properties, &text, &settings.overrides))
+        .ok_or_else(|| {
+            Thrown::non_user(
+                "org.broadinstitute.hellbender.exceptions.GATKException",
+                format!("Error initializing feature reader for path {config}"),
+            )
+        })?;
+    let unindexed = !has_feature_index(&source.file.display().to_string());
+    let refusal = unindexed.then(|| {
+        Thrown::user(format!(
+            "Input {config} must support random access to enable queries by interval. If it's a \
+             file, please index it using the bundled tool IndexFeatureFile"
+        ))
+    });
+    Ok(Table::Located(table, refusal))
 }
 
 /// `splitAnnotationArgsIntoMap`: `KEY:VALUE` pairs into a `LinkedHashMap`.

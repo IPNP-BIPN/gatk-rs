@@ -2,8 +2,9 @@
 //! variant.
 //!
 //! Ported from `org.broadinstitute.hellbender.tools.funcotator` (GATK 4.7.0.0):
-//! `DataSourceFuncotationFactory`, which they share, `dataSources.vcf.VcfFuncotationFactory` and
-//! `dataSources.xsv.SimpleKeyXsvFuncotationFactory`.
+//! `DataSourceFuncotationFactory`, which they share, `dataSources.vcf.VcfFuncotationFactory`, and
+//! `dataSources.xsv`'s `SimpleKeyXsvFuncotationFactory` and `LocatableXsvFuncotationFactory`, the
+//! last with `utils.codecs.xsvLocatableTable.XsvLocatableTableCodec`.
 
 use crate::funcotator::transcript_id_without_version_number;
 use crate::funcotator_engine::{
@@ -303,6 +304,9 @@ fn split(text: &str, delimiter: &str) -> Vec<String> {
     pieces
 }
 
+/// A regular expression's `\s`.
+const BLANK: [char; 6] = [' ', '\t', '\n', '\u{b}', '\u{c}', '\r'];
+
 /// `ArrayList.remove(int)`.
 fn remove(items: &mut Vec<String>, index: i32) -> Result<String, EngineError> {
     match usize::try_from(index) {
@@ -343,10 +347,8 @@ impl KeyedTable {
         let permissive = properties["xsv_permissive_cols"].eq_ignore_ascii_case("true");
 
         let mut lines = java_lines(text).into_iter();
-        // `\s`
-        let blank = [' ', '\t', '\n', '\u{b}', '\u{c}', '\r'];
         let mut names: Vec<String> = (split(lines.next().unwrap_or_default(), delimiter).iter())
-            .map(|column| format!("{name}_{}", column.trim_matches(blank).replace(' ', "_")))
+            .map(|column| format!("{name}_{}", column.trim_matches(BLANK).replace(' ', "_")))
             .collect();
         if names.len() < 2 {
             return Err(malformed(format!(
@@ -439,6 +441,179 @@ impl KeyedTable {
             out.extend((alternates.iter()).map(|alternate| table(&fields, alternate, name)));
         }
         Ok(out)
+    }
+}
+
+/// `String.split(regex)`: the pieces between the matches, less the empty ones at the end, and the
+/// whole text without a match.
+fn split_at_matches(text: &str, delimiter: &regex::Regex) -> Vec<String> {
+    let (mut pieces, mut from) = (Vec::new(), 0);
+    // A match of nothing parts nothing before the first character.
+    for found in delimiter.find_iter(text).filter(|found| found.end() > 0) {
+        pieces.push(text[from..found.start()].to_string());
+        from = found.end();
+    }
+    if from == 0 {
+        return vec![text.to_string()];
+    }
+    pieces.push(text[from..].to_string());
+    while pieces.last().is_some_and(String::is_empty) {
+        pieces.pop();
+    }
+    pieces
+}
+
+/// `LocatableXsvFuncotationFactory`: a table with a row of values a stretch of the genome.
+pub struct LocatedTable {
+    pub source: Source,
+    /// Each contig's rows, in the file's order, which is by start or it could not be indexed.
+    rows: HashMap<String, Vec<LocatedRow>>,
+    /// What the first malformed row is refused with.
+    // shortcut: at the first query, where GATK refuses it once a query reads its block; no index is
+    // made over such a row, and GATK asks for one.
+    refused: Option<EngineError>,
+}
+
+struct LocatedRow {
+    start: i32,
+    /// The furthest end of its contig's rows up to this one.
+    reach: i32,
+    values: Vec<String>,
+}
+
+impl LocatedTable {
+    /// The table in `text`, the file that a checked config of these `properties` names. `None` for a
+    /// header the codec does not take.
+    // shortcut: a delimiter is a regular expression, and one that only Java compiles is not taken.
+    pub fn new(
+        properties: &BTreeMap<String, String>,
+        text: &str,
+        overrides: &[(String, String)],
+    ) -> Option<LocatedTable> {
+        let given = &properties["name"];
+        let name = given.trim_matches(BLANK);
+        let prefix = match name {
+            "" => String::new(),
+            name => format!("{name}_"),
+        };
+        let delimiter = match &*properties["xsv_delimiter"] {
+            "\\t" => "\t",
+            other => other,
+        };
+        let delimiter = regex::Regex::new(delimiter).ok()?;
+        let comment = if text.starts_with("@HD\tVN:") {
+            '@'
+        } else {
+            '#'
+        };
+        let lines = java_lines(text).into_iter().zip(1..);
+        let mut lines = lines.filter(|(line, _)| !line.starts_with(comment));
+        let header: Vec<String> = (split_at_matches(lines.next()?.0, &delimiter).iter())
+            .map(|column| format!("{prefix}{column}"))
+            .collect();
+        if (1..header.len()).any(|at| header[..at].contains(&header[at])) {
+            return None;
+        }
+        // A column's index, or its name where that is a number with a sign.
+        let column = |key: &str| {
+            let value = &properties[key];
+            if value.bytes().all(|digit| digit.is_ascii_digit()) {
+                return value.parse().ok().filter(|at| *at < header.len());
+            }
+            let name = format!("{prefix}{value}");
+            header.iter().position(|column| *column == name)
+        };
+        let contig = column("contig_column")?;
+        let (start, end) = (column("start_column")?, column("end_column")?);
+        if contig == start || contig == end {
+            return None;
+        }
+
+        let is_value = |at: &usize| ![contig, start, end].contains(at);
+        let read = |line: &str, number: i32| {
+            let mut row = split_at_matches(line, &delimiter);
+            if row.is_empty() {
+                return Err(EngineError {
+                    class: "org.broadinstitute.hellbender.exceptions.UserException$BadInput",
+                    message: format!(
+                        "Bad input: XSV file has a line with no delimiter at line number: {number}"
+                    ),
+                });
+            }
+            row.resize(header.len(), String::new());
+            let position = |at: usize| {
+                row[at].parse::<i32>().map_err(|_| {
+                    malformed(format!(
+                        "Could not convert value (For input string: \"{}\") from input file into a \
+                         number for Data Source: {name}",
+                        row[at]
+                    ))
+                })
+            };
+            let (from, to) = (position(start)?, position(end)?);
+            // The factory's name keeps its blanks, and the rows of another name are not its own.
+            let values = (0..row.len())
+                .filter(is_value)
+                .map(|at| match given == name {
+                    true => row[at].clone(),
+                    false => String::new(),
+                });
+            Ok((row[contig].clone(), from, to, values.collect::<Vec<_>>()))
+        };
+        let mut rows: HashMap<String, Vec<LocatedRow>> = HashMap::new();
+        let mut refused = None;
+        for (line, number) in lines {
+            match read(line, number) {
+                Ok((contig, start, end, values)) => {
+                    let rows = rows.entry(contig).or_default();
+                    let reach = rows
+                        .last()
+                        .map_or(end, |last: &LocatedRow| last.reach.max(end));
+                    rows.push(LocatedRow {
+                        start,
+                        reach,
+                        values,
+                    });
+                }
+                Err(error) => {
+                    refused = Some(error);
+                    break;
+                }
+            }
+        }
+        let fields = (0..header.len()).filter(is_value);
+        let fields = fields.map(|at| (header[at].clone(), String::new()));
+        Some(LocatedTable {
+            source: Source::new(given, &properties["version"], fields.collect(), overrides),
+            rows,
+            refused,
+        })
+    }
+
+    /// `createFuncotationsOnVariant`, over the first row its query returns.
+    pub fn funcotations(
+        &self,
+        contig: &str,
+        start: i32,
+        end: i32,
+        alternates: &[Allele],
+    ) -> Result<Vec<Funcotation>, EngineError> {
+        if let Some(error) = &self.refused {
+            return Err(error.clone());
+        }
+        // The first row that ends late enough, unless it begins too late.
+        let first = self.rows.get(contig).and_then(|rows| {
+            let at = rows.partition_point(|row| row.reach < start);
+            rows.get(at).filter(|row| row.start <= end)
+        });
+        let Some(row) = first else {
+            return Ok(Vec::new());
+        };
+        let names = self.source.fields.iter().map(|(name, _)| name.clone());
+        let fields: Vec<(String, String)> = names.zip(row.values.iter().cloned()).collect();
+        Ok((alternates.iter())
+            .map(|alternate| table(&fields, alternate, &self.source.name))
+            .collect())
     }
 }
 
@@ -582,6 +757,72 @@ mod tests {
             "Unknown file is malformed: File contains an empty line (3).  All lines must have data."
         );
         assert_eq!(refused("a,id\n1\n"), "Index 1 out of bounds for length 1");
+    }
+
+    #[test]
+    fn a_located_table_answers_with_its_first_row() {
+        let config = |name: &str, delimiter: &str| {
+            let pairs = [
+                ("name", name),
+                ("version", "1"),
+                ("xsv_delimiter", delimiter),
+                ("contig_column", "1"),
+                ("start_column", "2"),
+                ("end_column", "2"),
+            ];
+            BTreeMap::from(pairs.map(|(key, value)| (key.to_string(), value.to_string())))
+        };
+        let overrides = [("X_b".to_string(), "mine".to_string())];
+        let alternates = [Allele("T".to_string())];
+        let at = |table: &LocatedTable, contig: &str, start: i32, end: i32| {
+            let found = table.funcotations(contig, start, end, &alternates);
+            let found = table
+                .source
+                .finish(found.map_err(|e| e.message)?, &alternates);
+            let names = found[0].field_names();
+            let values = names.iter().map(|name| (found[0].field(name)).unwrap());
+            Ok::<_, String>((names.join(" "), values.collect::<Vec<_>>().join(" ")))
+        };
+        let text =
+            "# made by hand\na\tCHR\tpos\tb\n1\t7\t10\tx\n2\t7\t10\n#3\t7\t11\n4\t7\t30\ty\tz\n";
+        let table = LocatedTable::new(&config("X", "\\t"), text, &[]).unwrap();
+        assert_eq!(
+            at(&table, "7", 5, 10).unwrap(),
+            ("X_a X_b".into(), "1 x".into())
+        );
+        assert_eq!(at(&table, "7", 11, 40).unwrap().1, "4 y");
+        assert_eq!(at(&table, "7", 11, 29).unwrap().1, " ");
+        assert_eq!(at(&table, "chr7", 10, 10).unwrap().1, " ");
+        // An override needs a row.
+        let table = LocatedTable::new(&config("X", "\t"), text, &overrides).unwrap();
+        assert_eq!(at(&table, "7", 10, 10).unwrap().1, "1 mine");
+        assert_eq!(at(&table, "7", 11, 29).unwrap().1, " ");
+        // The rows of a name with a blank behind it are of another one.
+        let table = LocatedTable::new(&config("X ", "\t"), text, &[]).unwrap();
+        assert_eq!(
+            at(&table, "7", 10, 10).unwrap(),
+            ("X_a X_b".into(), " ".into())
+        );
+
+        // The delimiter is a regular expression, and `|` one that parts every character.
+        let table = LocatedTable::new(&config("X", "|"), "aCpb\n1789\n", &[]).unwrap();
+        assert_eq!(
+            at(&table, "7", 8, 8).unwrap(),
+            ("X_a X_b".into(), "1 9".into())
+        );
+
+        assert!(LocatedTable::new(&config("X", ","), text, &[]).is_none());
+        let table = LocatedTable::new(&config("X", "\t"), "a\tc\tp\n1\t2\n", &[]).unwrap();
+        assert_eq!(
+            at(&table, "9", 1, 1).unwrap_err(),
+            "Unknown file is malformed: Could not convert value (For input string: \"\") from \
+             input file into a number for Data Source: X"
+        );
+        let table = LocatedTable::new(&config("X", "\t"), "a\tc\tp\n\t\t\n", &[]).unwrap();
+        assert_eq!(
+            at(&table, "9", 1, 1).unwrap_err(),
+            "Bad input: XSV file has a line with no delimiter at line number: 2"
+        );
     }
 
     #[test]
