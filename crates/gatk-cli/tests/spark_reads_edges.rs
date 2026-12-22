@@ -91,7 +91,7 @@ fn run(case: &str, sam: &str, args: &[&str]) -> (i32, String, String) {
     let mut left = std::fs::read_dir(&dir).expect("the scratch directory");
     let partial = left.find(|entry| {
         let name = entry.as_ref().expect("an entry").file_name();
-        name.to_string_lossy().ends_with(".partial")
+        name.to_string_lossy().contains(".partial-")
     });
     assert!(partial.is_none(), "{case}: {partial:?}");
     let part = dir.join("out").join("part-r-00000.bam");
