@@ -145,3 +145,70 @@ fn two_passes_under_intervals_see_the_same_variants() {
     assert_eq!(flagged(&filtered("whole.vcf", "")), 4);
     let _ = std::fs::remove_dir_all(at(""));
 }
+
+/// Three tools that never look at a genotype write the samples' columns as they read them, whatever
+/// is in them: GATK 4.7.0.0 was seen to do so with this file.
+#[test]
+fn sample_columns_nothing_reads_are_copied_unparsed() {
+    let at = scratch("unparsed");
+    let samples = [
+        "GT:GQ:AD\t0/1:x:1,2\t1/1:07:3",
+        "AD:GT\t1,q:0/1\t.:5/z",
+        "GT:GQ\t0/1\t1/1:3:4:5",
+    ];
+    let mut calls = String::from(
+        "##fileformat=VCFv4.2\n\
+         ##ALT=<ID=DEL,Description=\"Deletion\">\n\
+         ##INFO=<ID=END,Number=1,Type=Integer,Description=\"END\">\n\
+         ##INFO=<ID=SVTYPE,Number=1,Type=String,Description=\"SVTYPE\">\n\
+         ##INFO=<ID=SVLEN,Number=1,Type=Integer,Description=\"SVLEN\">\n\
+         ##INFO=<ID=RAW_GT_COUNT,Number=3,Type=Integer,Description=\"counts\">\n\
+         ##INFO=<ID=SUM,Number=1,Type=Float,Description=\"a sum\">\n\
+         ##INFO=<ID=FUNCOTATION,Number=A,Type=String,Description=\"Functional annotation from the \
+         Funcotator tool.  Funcotation fields are: Gencode_19_hugoSymbol|\
+         Gencode_19_annotationTranscript|Gencode_19_variantClassification\">\n\
+         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
+         ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"GQ\">\n\
+         ##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"AD\">\n\
+         ##contig=<ID=chr1,length=100000>\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ta\tb\n",
+    );
+    for (start, samples) in [200, 400, 600].into_iter().zip(samples) {
+        calls += &format!(
+            "chr1\t{start}\t.\tA\t<DEL>\t50\tPASS\tEND={};SVTYPE=DEL;SVLEN=-100;\
+             RAW_GT_COUNT=1,1,1;SUM=3;FUNCOTATION=[G|TX|MISSENSE]\t{samples}\n",
+            start + 100
+        );
+    }
+    std::fs::write(at("calls.vcf"), calls).expect("an input");
+    std::fs::write(at("noncoding.bed"), "chr1\t150\t250\tENH\n").expect("an input");
+    for (tool, added) in [
+        (
+            "CalculateAverageCombinedAnnotations -summed-annotation-to-divide SUM".to_string(),
+            "AVERAGE_SUM=1.50",
+        ),
+        (
+            format!("SVAnnotate --non-coding-bed {}", at("noncoding.bed")),
+            "PREDICTED_NONCODING_BREAKPOINT=ENH",
+        ),
+        (
+            "FilterFuncotations --ref-version b37 --allele-frequency-data-source exac".to_string(),
+            "CLINSIG=NONE",
+        ),
+    ] {
+        gatk(&format!(
+            "{tool} -V {} -O {}",
+            at("calls.vcf"),
+            at("out.vcf")
+        ));
+        let written = std::fs::read_to_string(at("out.vcf")).expect("an output");
+        let records: Vec<Vec<&str>> = (written.lines())
+            .filter(|line| !line.starts_with('#'))
+            .map(|line| line.splitn(9, '\t').collect())
+            .collect();
+        assert!(records[0][7].contains(added), "{tool}");
+        let copied: Vec<&str> = records.iter().map(|record| record[8]).collect();
+        assert_eq!(copied, samples, "{tool}");
+    }
+    let _ = std::fs::remove_dir_all(at(""));
+}

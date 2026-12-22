@@ -39,7 +39,7 @@
 //! gcnvkernel GATK's own scripts (`src/python/`, verbatim), as the reference does, and the
 //! segmenter's native port (`gatk_tools::gcnv_segments`) stays a library for now.
 use super::extract_variant_annotations_runner::{
-    labelled_walker_start, looked_through, looked_up, metadata, open_resources, reduced,
+    labelled_walker_start, looked_through, looked_up, metadata, open_resources, reduced, site,
     validate_output_files, write_annotations, Columns, LabelledStart, Resource,
 };
 use super::*;
@@ -1630,7 +1630,7 @@ fn extract_rows(
     resources: &mut [Resource],
     rows: &mut Columns,
 ) -> Result<(), Thrown> {
-    let record = reduced(variant);
+    let record = reduced(variant, &start.names);
     for found in metadata(variant, &record, resources, &start.arguments, true)? {
         rows.push(extract::row(
             &record,
@@ -1653,7 +1653,7 @@ pub fn score_variant_annotations(parser: &Parser) -> Outcome {
         Columns::new(&start.sorted_labels, start.allele_specific, omit)
     };
     let first_pass = || {
-        let input = StreamedVariants::open(parser, tool)?;
+        let input = StreamedVariants::open(parser, tool, Calls::Skipped)?;
         drop(variant_output_filter(parser, input.walker.intervals.as_deref()).ok()?);
         let mut opened = open_resources(parser, true).ok()?;
         let header = &input.file.header;
@@ -1671,7 +1671,8 @@ pub fn score_variant_annotations(parser: &Parser) -> Outcome {
             &start,
             || Ok(extracted),
             |header, rescorer| {
-                let streamed = StreamedVariants::open(parser, tool).and_then(|input| {
+                let input = StreamedVariants::open(parser, tool, Calls::Copied);
+                let streamed = input.and_then(|input| {
                     let mut rescorer = rescorer.clone();
                     let (output, header) = (&start.vcf_path, header.clone());
                     let of = |record| rescorer.of(record).ok().map(Some);
@@ -1755,7 +1756,7 @@ impl Rescorer<'_> {
         use htsjdk_vcf::variant::Value;
         // What is extracted does not depend on the resources, and what they said is in the labels.
         let arguments = &self.start.arguments;
-        let found = metadata(&out, &reduced(&out), &mut [], arguments, true)?;
+        let found = metadata(&out, &site(&out), &mut [], arguments, true)?;
         if found.is_empty() {
             return Ok(out);
         }

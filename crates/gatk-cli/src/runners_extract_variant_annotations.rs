@@ -39,12 +39,16 @@ pub(super) struct Resource<'a> {
     records: FeatureLookup<'a>,
 }
 
-/// The port's reduced record, from a decoded one.
-pub(super) fn reduced(record: &htsjdk_vcf::variant::VariantContext) -> extract::Record {
+/// The port's reduced record, from a decoded one, with the annotations `names` lists.
+pub(super) fn reduced(
+    record: &htsjdk_vcf::variant::VariantContext,
+    names: &[String],
+) -> extract::Record {
     use htsjdk_vcf::variant::Value;
     let attributes = record
         .attributes
         .iter()
+        .filter(|(key, _)| names.contains(key))
         .filter_map(|(key, value)| {
             let text = match value {
                 Value::Str(text) => text.clone(),
@@ -68,8 +72,8 @@ pub(super) fn reduced(record: &htsjdk_vcf::variant::VariantContext) -> extract::
     }
 }
 
-/// [`reduced`] without its INFO, which is never read of a resource.
-fn site(record: &htsjdk_vcf::variant::VariantContext) -> extract::Record {
+/// [`reduced`] without its INFO, which only a row reads.
+pub(super) fn site(record: &htsjdk_vcf::variant::VariantContext) -> extract::Record {
     extract::Record {
         contig: record.contig.clone(),
         start: record.start as i32,
@@ -536,7 +540,7 @@ pub fn extract_variant_annotations(parser: &Parser) -> Outcome {
 /// done, and on any refusal.
 fn extract_streamed(parser: &Parser) -> Option<Outcome> {
     let prefix = argument(parser, "output")?;
-    let input = StreamedVariants::open(parser, "ExtractVariantAnnotations")?;
+    let input = StreamedVariants::open(parser, "ExtractVariantAnnotations", Calls::Skipped)?;
     let mut opened = open_resources(parser, true).ok()?;
     let file = &input.file;
     let start = labelled_walker_start(parser, &prefix, &file.header.lines, &opened).ok()?;
@@ -638,7 +642,7 @@ impl Extraction {
             names,
             ..
         } = &self.start;
-        let reduced_record = reduced(record);
+        let reduced_record = reduced(record, names);
         let unlabeled = self.maximum > 0;
         let found = metadata(record, &reduced_record, resources, arguments, unlabeled)?;
         let rows = |labeled: bool| -> Vec<extract::Row> {

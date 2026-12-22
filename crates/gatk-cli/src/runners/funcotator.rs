@@ -1947,7 +1947,7 @@ pub fn funcotator(parser: &Parser) -> Outcome {
     let streamed = if is_maf {
         funcotator_maf_streamed(parser, &output)
     } else {
-        variants_streamed(parser, "Funcotator", |input| {
+        variants_streamed(parser, "Funcotator", Calls::Read, |input| {
             let walker = &input.walker;
             let mut run =
                 FuncotatorRun::start(parser, &walker.input, &walker.text, &input.file).ok()?;
@@ -1990,7 +1990,7 @@ pub fn funcotator(parser: &Parser) -> Outcome {
 /// A MAF of the records as they are read, as [`variants_streamed`] answers.
 fn funcotator_maf_streamed(parser: &Parser, output: &str) -> Option<Result<(), Thrown>> {
     use std::io::Write as _;
-    let input = StreamedVariants::open(parser, "Funcotator")?;
+    let input = StreamedVariants::open(parser, "Funcotator", Calls::Read)?;
     let walker = &input.walker;
     let mut run = FuncotatorRun::start(parser, &walker.input, &walker.text, &input.file).ok()?;
     let path = std::path::Path::new(output);

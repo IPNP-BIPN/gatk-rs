@@ -11646,7 +11646,7 @@ pub fn create_somatic_panel_of_normals(parser: &Parser) -> Outcome {
 /// [`create_somatic_panel_of_normals`] with neither file held, as [`variants_streamed`] answers.
 fn create_somatic_panel_of_normals_streamed(parser: &Parser) -> Option<Result<(), Thrown>> {
     let output = argument(parser, "output")?;
-    let input = StreamedVariants::open(parser, "CreateSomaticPanelOfNormals")?;
+    let input = StreamedVariants::open(parser, "CreateSomaticPanelOfNormals", Calls::Read)?;
     let mut resource = match argument(parser, "germline-resource") {
         Some(path) => Some(VcfInput::streamed(&path)?),
         None => None,
@@ -23318,16 +23318,21 @@ struct StreamedVariants {
     walker: VariantWalkerStart,
     /// The input as its header alone.
     file: htsjdk_vcf::reader::VcfFile,
+    calls: Calls,
 }
 
 impl StreamedVariants {
     /// `None` on any refusal and for an input that is not read as lines, so that the tool then
     /// reads the whole file and refuses in its own words and order.
-    fn open(parser: &Parser, tool: &str) -> Option<StreamedVariants> {
+    fn open(parser: &Parser, tool: &str, calls: Calls) -> Option<StreamedVariants> {
         let (walker, lines) = variant_walker_startup_streamed(parser, tool).ok()?;
         lines?;
         let file = htsjdk_vcf::reader::read_vcf(&walker.text).ok()?;
-        Some(StreamedVariants { walker, file })
+        Some(StreamedVariants {
+            walker,
+            file,
+            calls,
+        })
     }
 
     /// `apply` over the variants of the traversal, in a reading of the file of its own. `None` as
@@ -23338,7 +23343,8 @@ impl StreamedVariants {
     ) -> Option<()> {
         let input = &self.walker.input;
         let intervals = self.walker.intervals.as_deref();
-        for record in driving_records(input, &self.file, intervals).ok()? {
+        let records = driving_records(input, &self.file, intervals).ok()?;
+        for record in self.calls.of(records, &self.file) {
             let record = record.ok()?;
             if iterated(input, record.stop) {
                 apply(record)?;
@@ -23355,6 +23361,7 @@ impl StreamedVariants {
 fn variants_streamed<A>(
     parser: &Parser,
     tool: &str,
+    calls: Calls,
     start: impl FnOnce(&StreamedVariants) -> Option<(htsjdk_vcf::VcfHeader, A)>,
 ) -> Option<Result<(), Thrown>>
 where
@@ -23363,7 +23370,7 @@ where
     ) -> Option<Option<htsjdk_vcf::variant::VariantContext>>,
 {
     let output = argument(parser, "output")?;
-    let input = StreamedVariants::open(parser, tool)?;
+    let input = StreamedVariants::open(parser, tool, calls)?;
     let (header, apply) = start(&input)?;
     put_in_place(
         parser,
@@ -27664,7 +27671,8 @@ pub fn calculate_average_combined_annotations(parser: &Parser) -> Outcome {
     let annotations = arguments(parser, "summed-annotation-to-divide");
     let streamed = || {
         let output = argument(parser, "output")?;
-        let input = StreamedVariants::open(parser, "CalculateAverageCombinedAnnotations")?;
+        let tool = "CalculateAverageCombinedAnnotations";
+        let input = StreamedVariants::open(parser, tool, Calls::Copied)?;
         let header = average::header_with_averages(&input.file.header, &annotations).ok()?;
         let writer = write_streamed(parser, &input, &output, false, header, |record| {
             average::apply(record, &annotations).ok().map(Some)
@@ -31777,7 +31785,7 @@ fn load_stratification_engine(
 /// * **the consequences are added to the record's own attributes**, each a sorted list of names,
 ///   and `PREDICTED_INTERGENIC` is written whenever a GTF was given, as a flag that a `false` drops.
 pub fn sv_annotate(parser: &Parser) -> Outcome {
-    let streamed = variants_streamed(parser, "SVAnnotate", |input| {
+    let streamed = variants_streamed(parser, "SVAnnotate", Calls::Copied, |input| {
         let (header, annotator) = sv_annotator(parser, &input.file.header).ok()?;
         Some((header, move |record| annotator(record).ok().map(Some)))
     });
@@ -32601,7 +32609,7 @@ pub fn filter_funcotations(parser: &Parser) -> Outcome {
     use gatk_tools::filter_funcotations as ff;
 
     // The two passes are two readings of the file.
-    let streamed = variants_streamed(parser, "FilterFuncotations", |input| {
+    let streamed = variants_streamed(parser, "FilterFuncotations", Calls::Copied, |input| {
         let (header, filters) = FuncotationFilters::start(parser, &input.file.header).ok()?;
         let mut hets = ff::CompoundHets::new(filters.reference);
         input.each(|record| {
