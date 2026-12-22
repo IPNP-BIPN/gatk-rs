@@ -18,10 +18,14 @@ on:
       platform:
         required: true
         type: string
+      steps:
+        required: true
+        type: string
 
 jobs:
   group:
     name: ${{ inputs.group }}
+    if: ${{ contains(format(' {0}', inputs.steps), format(' {0}/', inputs.group)) }}
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 355
     steps:
@@ -74,8 +78,10 @@ jobs:
         run: lscpu | grep -E 'Model name|Architecture|Flags' | cut -c1-200; nproc; free -g
 
       - id: steps
+        env:
+          STEPS: ${{ inputs.steps }}
         run: |
-          echo "args=$(python3 -c "import json;print(' '.join('--step ' + s['name'] for s in json.load(open('tools/speed/scale.json'))['steps'] if s['group'] == '${{ inputs.group }}'))")" >> "$GITHUB_OUTPUT"
+          echo "args=$(printf '%s\n' $STEPS | sed -n 's|^${{ inputs.group }}/|--step |p' | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
 
       - name: Measure the group
         # Three runs per side per step, alternating which goes first, and fewer where the job's
