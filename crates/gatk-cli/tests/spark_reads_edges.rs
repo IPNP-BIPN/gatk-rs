@@ -579,6 +579,23 @@ fn a_record_beyond_the_dictionary_is_an_illegal_argument() {
     }
 }
 
+/// Nor an unmapped read that has a place, which no filter dropped: the walk ends there.
+#[test]
+fn an_unmapped_read_ends_the_regions() {
+    let sam = matching(100, "10M", 10, "RG:Z:g1")
+        + "u\t4\tchr1\t300\t0\t*\t*\t0\t0\tACGTACGTAC\t??????????\tRG:Z:g1\n";
+    for tool in ["HaplotypeCaller", "Mutect2"] {
+        let args = [tool, "-I", "{in}", "-R", "{ref}", "-O", "{vcf}"];
+        let (status, stderr, _) = run_bam("unmapped", &sam, |_| {}, &args);
+        assert_eq!(status, 0, "{tool}: {stderr}");
+        let args = [&args[..], &["--disable-tool-default-read-filters", "true"]].concat();
+        let (status, stderr, _) = run_bam("unmapped", &sam, |_| {}, &args);
+        assert_eq!(status, 3, "{tool}: {stderr}");
+        let said = "java.lang.NullPointerException: Cannot invoke \"String.equals(Object)\"";
+        assert!(stderr.contains(said), "{tool}: {stderr}");
+    }
+}
+
 /// Disq reads every line of SAM text, and keeps the mapped reads that an interval overlaps and,
 /// under `unmapped`, the ones without a place. An index also gives the reads that its bins hold with
 /// no base on the reference.

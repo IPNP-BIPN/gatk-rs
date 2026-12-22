@@ -563,6 +563,15 @@ fn walk_queried<O>(
             records
                 .map(move |read| prepare(read.map_err(reads_traversal_error)?))
                 .filter_map(Result::transpose)
+                .map(|read| match read {
+                    // It has no contig, whatever its record says, and `ReadStateManager` asks.
+                    Ok(read) if gatk_engine::read::is_unmapped(&read) => Err(Thrown::non_user(
+                        "java.lang.NullPointerException",
+                        "Cannot invoke \"String.equals(Object)\" because the return value of \
+                         \"org.broadinstitute.hellbender.utils.read.GATKRead.getContig()\" is null",
+                    )),
+                    read => read,
+                })
                 .filter(move |read| {
                     read.as_ref()
                         .map_or(true, |read| overlaps_shard(read, &shard, header))
