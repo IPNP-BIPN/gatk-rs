@@ -3982,11 +3982,9 @@ pub fn pileup(parser: &Parser) -> Outcome {
             let done = gatk_tools::locus_walker::for_each_streamed(
                 reads,
                 &header,
-                None,
                 bounds,
                 options,
                 &filter,
-                gatk_tools::locus_walker::SEGMENT_READS,
                 |one| {
                     let known = known.as_ref().is_none_or(|known| {
                         known
@@ -6315,11 +6313,9 @@ pub fn collect_allelic_counts(parser: &Parser) -> Outcome {
         let done = gatk_tools::locus_walker::for_each_streamed(
             reads,
             &header,
-            None,
             bounds,
             options,
             &filter,
-            gatk_tools::locus_walker::SEGMENT_READS,
             |one| match allelic_count_at(&mut reference, minimum_base_quality, &one) {
                 Ok(count) => {
                     counts.extend(count);
@@ -6368,7 +6364,7 @@ fn allelic_count_at(
     // `referenceContext.getBase()`: the one base under the locus, upper-cased and with its
     // IUPAC codes flattened like every other reference query in this engine.
     let bases = reference
-        .query(
+        .query_windowed(
             &one.context.contig,
             one.context.position,
             one.context.position,
@@ -11273,11 +11269,9 @@ pub fn collect_f1r2_counts(parser: &Parser) -> Outcome {
         let done = gatk_tools::locus_walker::for_each_streamed(
             reads,
             &header,
-            None,
             bounds,
             options,
             &filter,
-            gatk_tools::locus_walker::SEGMENT_READS,
             |one| step(&one, &mut streamed, Some(&mut window)).is_ok(),
         );
         if done.is_ok() {
@@ -17734,11 +17728,9 @@ pub fn get_pileup_summaries(parser: &Parser) -> Outcome {
             streamed = gatk_tools::locus_walker::for_each_streamed(
                 reads,
                 &header,
-                None,
                 bounds,
                 options,
                 &filter,
-                gatk_tools::locus_walker::SEGMENT_READS,
                 |one| {
                     sites.extend(site_of(&one));
                     true
@@ -17848,22 +17840,22 @@ fn pileup_summaries_streamed(
         records,
     );
     let mut summaries = gatk_tools::get_pileup_summaries::Summaries::default();
-    gatk_tools::locus_walker::for_each_streamed(
+    gatk_tools::locus_walker::for_each_locus(
         reads,
         walk.header,
-        None,
         bounds,
         options,
         &filter,
-        gatk_tools::locus_walker::SEGMENT_READS,
-        |one| match cursor.first(&one.context.contig, one.context.position as i64) {
+        |locus| match cursor.first(locus.contig, i64::from(locus.position)) {
             Ok(Some(variant)) => {
-                summaries.add(
-                    variant,
-                    one.context.pileup.base_counts(),
-                    walk.minimum,
-                    walk.maximum,
-                );
+                if let Some(one) = locus.applied() {
+                    summaries.add(
+                        variant,
+                        one.context.pileup.base_counts(),
+                        walk.minimum,
+                        walk.maximum,
+                    );
+                }
                 true
             }
             Ok(None) => true,
@@ -18340,11 +18332,9 @@ pub fn callable_loci(parser: &Parser) -> Outcome {
         let done = gatk_tools::locus_walker::for_each_streamed(
             reads,
             &header,
-            None,
             Some(&requested),
             options,
             &filter,
-            gatk_tools::locus_walker::SEGMENT_READS,
             |one| {
                 let known = known
                     .sequences
@@ -27285,6 +27275,11 @@ pub fn ase_read_counter(parser: &Parser) -> Outcome {
         None => None,
     };
 
+    let lengths: std::collections::HashMap<String, usize> = reference
+        .iter()
+        .flat_map(|source| source.sequences().iter().cloned())
+        .collect();
+
     let filter = read_filter(parser, &filters, &header)?;
     let options = gatk_tools::locus_walker::Options {
         max_depth_per_sample: number_or(parser, "max-depth-per-sample", 0),
@@ -27427,20 +27422,53 @@ pub fn ase_read_counter(parser: &Parser) -> Outcome {
     // path below, from the header again, which refuses as it always did.
     if gatk_tools::locus_walker::streams(&options) && !source.traverses_unmapped() {
         let (mut streamed, mut queried) = (text.clone(), false);
+        // Past the first locus of a contig, which asks for the reference and the sites' index, only
+        // a locus with a site says anything: the others need no pileup.
+        let mut asked = (String::new(), 0);
+        let mut ahead = sites.iter().peekable();
+        let mut reaches = 0;
         let reads =
             gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &|_: &BamRecord| {
                 true
             })
             .map_err(reads_traversal_error)?;
-        let done = gatk_tools::locus_walker::for_each_streamed(
+        let done = gatk_tools::locus_walker::for_each_locus(
             reads,
             &header,
-            None,
             bounds,
             options,
             &filter,
-            gatk_tools::locus_walker::SEGMENT_READS,
-            |one| step(&one, &mut streamed, &mut queried).is_ok(),
+            |locus| {
+                let (contig, position) = (locus.contig, locus.position);
+                if contig == asked.0 && position as usize <= asked.1 {
+                    // The sites come in the order of the loci: `reaches` is the furthest one that
+                    // starts by here goes.
+                    while let Some(site) =
+                        ahead.next_if(|site| site.0 == contig && site.1 <= i64::from(position))
+                    {
+                        reaches = reaches.max(site.2);
+                    }
+                    if reaches < i64::from(position) {
+                        return true;
+                    }
+                }
+                let Some(one) = locus.applied() else {
+                    return true;
+                };
+                if step(&one, &mut streamed, &mut queried).is_err() {
+                    return false;
+                }
+                if contig != asked.0 {
+                    asked = (
+                        contig.to_string(),
+                        lengths.get(contig).copied().unwrap_or(0),
+                    );
+                    reaches = 0;
+                    let first = sites.partition_point(|site| site.0 < contig);
+                    ahead = sites[first..].iter().peekable();
+                }
+                true
+            },
         );
         if done.is_ok() {
             finish(&streamed)?;

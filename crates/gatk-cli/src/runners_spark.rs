@@ -839,11 +839,9 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
             let done = gatk_tools::locus_walker::for_each_streamed(
                 reads,
                 &header,
-                None,
                 Some(&shards),
                 options,
                 &|_| true,
-                gatk_tools::locus_walker::SEGMENT_READS,
                 |one| {
                     let Some(base) = window.base(reference.as_mut(), &one) else {
                         return false;
@@ -3234,11 +3232,9 @@ pub fn collect_allelic_counts_spark(parser: &Parser) -> Outcome {
         let done = gatk_tools::locus_walker::for_each_streamed(
             reads,
             &header,
-            None,
             Some(&intervals),
             options,
             &|_| true,
-            gatk_tools::locus_walker::SEGMENT_READS,
             |one| match allelic_count_at(&mut reference, minimum_base_quality, &one) {
                 Ok(count) => {
                     counts.extend(count);

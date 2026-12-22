@@ -27,6 +27,8 @@ type Ranked<T> = (usize, i64, i64, T);
 /// The side file read forward, a locus at a time.
 pub struct ForwardOverlaps<T, E, I: Iterator<Item = Result<Feature<T>, E>>> {
     ranks: HashMap<String, usize>,
+    /// The last locus's contig, which is nearly always the next one's.
+    name: String,
     input: I,
     /// The next record not yet taken: its rank, start, stop and payload.
     ahead: Option<Ranked<T>>,
@@ -46,6 +48,7 @@ impl<T, E, I: Iterator<Item = Result<Feature<T>, E>>> ForwardOverlaps<T, E, I> {
                 .enumerate()
                 .map(|(rank, name)| (name.to_string(), rank))
                 .collect(),
+            name: String::new(),
             input,
             ahead: None,
             window: Vec::new(),
@@ -78,7 +81,13 @@ impl<T, E, I: Iterator<Item = Result<Feature<T>, E>>> ForwardOverlaps<T, E, I> {
     /// The first record in file order overlapping `contig:position`. Loci must come in the order
     /// of `contigs` and of position.
     pub fn first(&mut self, contig: &str, position: i64) -> Result<Option<&T>, Stop<E>> {
-        let rank = *self.ranks.get(contig).ok_or(Stop::Disorder)?;
+        let rank = match self.last_locus {
+            Some((rank, _)) if self.name == contig => rank,
+            _ => {
+                self.name = contig.to_string();
+                *self.ranks.get(contig).ok_or(Stop::Disorder)?
+            }
+        };
         if self.last_locus.is_some_and(|last| (rank, position) < last) {
             return Err(Stop::Disorder);
         }
@@ -87,7 +96,11 @@ impl<T, E, I: Iterator<Item = Result<Feature<T>, E>>> ForwardOverlaps<T, E, I> {
             self.window.clear();
             self.contig = Some(rank);
         }
-        while let Some((at, start, stop, payload)) = self.pull()? {
+        let later = |ahead: &Ranked<T>| ahead.0 > rank || (ahead.0 == rank && ahead.1 > position);
+        while !self.ahead.as_ref().is_some_and(later) {
+            let Some((at, start, stop, payload)) = self.pull()? else {
+                break;
+            };
             if at < rank {
                 continue;
             }

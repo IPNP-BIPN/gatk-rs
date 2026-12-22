@@ -290,17 +290,8 @@ impl Window {
 
     /// Counts a read [`Window::takes`] into `columns`. Reads come in coordinate order.
     pub fn add(&mut self, read: &BamRecord, columns: &[usize]) {
-        // `isBaseInsideAdaptor`: the positions from the adaptor's boundary on are not in the pileup.
-        let (mut from, mut to) = (i32::MIN, i32::MAX);
-        if read.inferred_insert_size <= gatk_engine::locus_iterator::DEFAULT_ADAPTOR_SIZE {
-            if let Some(boundary) = gatk_engine::read_utils::adaptor_boundary(read) {
-                if gatk_engine::read::is_reverse_strand(read) {
-                    from = boundary.saturating_add(1);
-                } else {
-                    to = boundary;
-                }
-            }
-        }
+        let (from, last) = crate::locus_walker::outside_adaptor(read);
+        let to = last.saturating_add(1);
         let (mut position, mut offset) = (read.alignment_start, 0usize);
         for element in &read.cigar.elements {
             let length = element.length as usize;
