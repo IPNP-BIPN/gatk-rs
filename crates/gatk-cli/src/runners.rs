@@ -24213,7 +24213,7 @@ impl VariantStreamWriter {
                     let (level, _) = output_compression(parser);
                     let writer = gatk_engine::bgzf::writer(file, level);
                     if create_index
-                        && index_feature_file::codec_for(output)
+                        && index_feature_file::codec_by_name(output)
                             == Some(gatk_tools::feature_codec::Codec::Vcf)
                     {
                         tabix = Some(TabixStream {

@@ -75,7 +75,8 @@ pub fn codec_of(head: &[u8], file_name: &str) -> Option<Codec> {
     }
 }
 
-fn codec_by_name(file_name: &str) -> Option<Codec> {
+/// The codec a file's name asks for: what a writer goes by, whatever its output held before.
+pub fn codec_by_name(file_name: &str) -> Option<Codec> {
     let stripped = file_name
         .strip_suffix(".gz")
         .or_else(|| file_name.strip_suffix(".bgz"))

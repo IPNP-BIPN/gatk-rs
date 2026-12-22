@@ -126,4 +126,21 @@ fn every_run_matches_the_golden_in_the_dumps_order() {
             .collect();
         assert_eq!(body, section(&text, "out", case), "{case}");
     }
+
+    // An output that exists, as `mktemp` makes one, is written over whatever it holds.
+    let output = dir.join("made-before.vcf.gz");
+    std::fs::write(&output, b"").expect("an empty file");
+    let output = output.to_string_lossy().to_string();
+    let args = [
+        "HaplotypeCaller",
+        "-I",
+        &bam,
+        "-O",
+        &output,
+        "-R",
+        &reference,
+    ];
+    let outcome = gatk_cli::run(&args.map(str::to_string));
+    assert_eq!(outcome.status, 0, "{}", outcome.stderr);
+    assert!(std::path::Path::new(&format!("{output}.tbi")).exists());
 }

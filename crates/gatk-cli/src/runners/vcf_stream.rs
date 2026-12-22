@@ -83,7 +83,7 @@ impl VcfStream {
             match index_feature_file::index_kind(output) {
                 index_feature_file::IndexKind::Tabix => {
                     let path = super::java_absolute_path(output);
-                    match index_feature_file::codec_for(output) {
+                    match index_feature_file::codec_by_name(output) {
                         Some(codec) => Index::Tabix(Box::new(TabixStream::new(codec, &path))),
                         None => {
                             Index::Refused(index_feature_file::Refusal::NoSuitableCodecs { path })
