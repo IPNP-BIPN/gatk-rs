@@ -18878,6 +18878,13 @@ fn streamed_run_restart() -> Thrown {
     Thrown::non_user(STREAMED_RUN_RESTART, "the streamed traversal stopped")
 }
 
+/// [`encode_vcf_until_refused`]'s rewrite of a record (decision 0056), for one written as it comes.
+fn fill_empty_list_elements(line: &mut String) {
+    if let std::borrow::Cow::Owned(filled) = gatk_engine::vcf_text::fill_empty_list_elements(line) {
+        *line = filled;
+    }
+}
+
 /// A walker's finished records written as they come, as [`write_vcf_honouring_lenient`] and
 /// [`write_variant_output`] write them all at the end: `--variant-output-filtering`, then
 /// `--sites-only-vcf-output`, then the encoder, `--lenient` or not.
@@ -18922,6 +18929,7 @@ impl<'h> RecordSink<'h> {
             if self.encoder.encode_into(&record, &mut self.line).is_err() {
                 return false;
             }
+            fill_empty_list_elements(&mut self.line);
             self.line.push('\n');
             self.out.write_line(&self.line);
         }
@@ -27564,6 +27572,7 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
             encoder
                 .encode_into(&out, &mut line)
                 .map_err(|_| restart())?;
+            fill_empty_list_elements(&mut line);
             line.push('\n');
             stream.write_line(&line);
             Ok(())

@@ -1994,11 +1994,7 @@ impl<'a> StreamedVcf<'a> {
             }
             // The held Spark text went through this; the walker's never has.
             if self.spark {
-                if let std::borrow::Cow::Owned(filled) =
-                    gatk_engine::vcf_text::fill_empty_list_elements(&self.line)
-                {
-                    self.line = filled;
-                }
+                super::fill_empty_list_elements(&mut self.line);
             }
             self.line.push('\n');
             let line = std::mem::take(&mut self.line);

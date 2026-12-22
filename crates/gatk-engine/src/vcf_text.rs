@@ -26,6 +26,13 @@ pub fn fill_empty_list_elements(line: &str) -> Cow<'_, str> {
     let Some(info) = line.split('\t').nth(7) else {
         return Cow::Borrowed(line);
     };
+    // Almost every line has none: an empty element leaves one of these, whatever is around it.
+    let bytes = info.as_bytes();
+    if !bytes.ends_with(b",")
+        && !(bytes.windows(2)).any(|pair| matches!(pair, b"=," | b",," | b",;"))
+    {
+        return Cow::Borrowed(line);
+    }
     let fixed: Vec<String> = info
         .split(';')
         .map(|entry| match entry.split_once('=') {
@@ -61,11 +68,12 @@ mod tests {
         assert_eq!(fill(&info("AS_MQ=57.52,")), info("AS_MQ=57.52,."));
         assert_eq!(fill(&info("X=,5")), info("X=.,5"));
         assert_eq!(fill(&info("DP=3;X=1,,2;DB")), info("DP=3;X=1,.,2;DB"));
+        assert_eq!(fill(&info("X=1,;DB")), info("X=1,.;DB"));
     }
 
     #[test]
     fn everything_else_is_left_alone() {
-        for i in ["NS=", "DB", "AS_MQ=57.52,60.00", "."] {
+        for i in ["NS=", "DB", "AS_MQ=57.52,60.00", ".", "X=a=,b"] {
             assert!(
                 matches!(fill(&info(i)), std::borrow::Cow::Borrowed(_)),
                 "{i}"

@@ -42,6 +42,12 @@ impl Write for Counted {
 enum Body {
     Plain(Counted),
     Block(Box<gatk_engine::bgzf::Writer<Counted>>),
+    /// A `.bcf`, which [`crate::bcf::write_text`] writes from the whole text.
+    Bcf {
+        text: String,
+        create_index: bool,
+        create_md5: bool,
+    },
 }
 
 enum Index {
@@ -134,6 +140,14 @@ impl VcfStream {
             failed: None,
         };
         match std::fs::File::create(&stream.partial) {
+            Ok(_) if !spark && crate::bcf::is_bcf(output) => {
+                stream.index = Index::None;
+                stream.body = Some(Body::Bcf {
+                    text: String::new(),
+                    create_index,
+                    create_md5,
+                });
+            }
             Ok(file) => {
                 let counted = Counted {
                     file: std::io::BufWriter::with_capacity(1 << 20, file),
@@ -188,6 +202,10 @@ impl VcfStream {
                 }
                 writer.write_all(line.as_bytes())
             }
+            Body::Bcf { text, .. } => {
+                text.push_str(line);
+                Ok(())
+            }
         };
         if let Err(error) = written {
             self.failed = Some(error);
@@ -211,6 +229,15 @@ impl VcfStream {
         };
         let (counted, end) = match self.body.take() {
             Some(Body::Plain(counted)) => (counted, None),
+            Some(Body::Bcf {
+                text,
+                create_index,
+                create_md5,
+            }) => {
+                let dictionary = create_index.then(|| std::mem::take(&mut self.dictionary));
+                self.abandon();
+                return crate::bcf::write_text(&output, &text, dictionary.as_deref(), create_md5);
+            }
             Some(Body::Block(mut writer)) => {
                 // The index ends where the last block ends, before the empty block that closes
                 // the file.
