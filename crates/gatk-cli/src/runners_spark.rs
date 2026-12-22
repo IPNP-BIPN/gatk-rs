@@ -3490,16 +3490,12 @@ pub fn bwa_and_mark_duplicates_pipeline_spark(parser: &Parser) -> Outcome {
 }
 
 /// `PSBwaAligner`'s setters, as `bwa mem` spells them.
-fn pathseq_bwa_options(parser: &Parser) -> Vec<String> {
-    let hits = number_or(parser, "max-alternate-hits", 5000);
-    vec![
-        "-h".to_string(),
-        format!("{hits},{hits}"),
-        "-k".to_string(),
-        number_or(parser, "microbe-min-seed-length", 19).to_string(),
-        "-T".to_string(),
-        number_or(parser, "bwa-score-threshold", 30).to_string(),
-    ]
+fn pathseq_bwa_options(parser: &Parser) -> gatk_tools::bwa_aligner::AlignerOptions {
+    gatk_tools::bwa_aligner::AlignerOptions {
+        max_xa_hits: Some(number_or(parser, "max-alternate-hits", 5000)),
+        min_seed_length: Some(number_or(parser, "microbe-min-seed-length", 19)),
+        score_threshold: Some(number_or(parser, "bwa-score-threshold", 30)),
+    }
 }
 
 /// `BwaMemIndexCache.getInstance`, in the executor.
