@@ -120,9 +120,7 @@ pub fn filter_alignment_artifacts(parser: &Parser) -> Outcome {
         let sequences = source.header().sequences.clone();
         let header = source.header().clone();
         let filter = read_filter(parser, &resolved, &header)?;
-        for read in gatk_tools::read_walker::traverse(&source, &[], &filter)
-            .map_err(unreadable)?
-        {
+        for read in gatk_tools::read_walker::traverse(&source, &[], &filter).map_err(unreadable)? {
             let contig = sequences
                 .get(read.reference_index as usize)
                 .map(|sequence| sequence.name.clone())
