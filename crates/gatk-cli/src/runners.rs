@@ -2039,7 +2039,9 @@ fn check_feature_input(input: &str) -> Result<(), Thrown> {
 pub(crate) fn feature_index_refusal(display: &str, path: &str) -> Result<(), Thrown> {
     let blocked = gatk_tools::sv_feature_codecs::has_block_compressed_extension(path)
         && std::path::Path::new(path).is_file()
-        && gatk_tools::feature_codec::codec_for(path).is_some()
+        && (gatk_tools::feature_codec::codec_for(path).is_some()
+            || gatk_tools::sv_feature_codecs::find(path).is_some()
+            || gatk_tools::convert_counts_to_depth_file::can_decode(path))
         && ![".tbi", ".idx", ".idx.gz"]
             .iter()
             .any(|index| std::path::Path::new(&format!("{path}{index}")).exists());
@@ -10051,7 +10053,8 @@ fn pileup_of<'a>(
 /// never consults it. Which files come out, and what is in them when the run does not finish, is
 /// [`gatk_tools::print_read_counts`], where a golden measures it.
 pub fn print_read_counts(parser: &Parser) -> Outcome {
-    use gatk_tools::print_read_counts as counts;
+    use gatk_tools::print_read_counts::{Outputs, PrintError};
+    use gatk_tools::sv_feature_codecs as codecs;
 
     let _ = resolve_read_filters(parser, "PrintReadCounts")?;
     let input = argument(parser, "input-counts").ok_or_else(|| {
@@ -10060,137 +10063,73 @@ pub fn print_read_counts(parser: &Parser) -> Outcome {
         )
     })?;
     let prefix = argument(parser, "output-prefix").unwrap_or_default();
+    let master = master_dictionary(parser)?;
+    check_driving_feature(&input)?;
+    let refused = |error: PrintError| Thrown {
+        failure: match error {
+            PrintError::NoDictionary
+            | PrintError::WrongFeatureType { .. }
+            | PrintError::Output(_) => Failure::User,
+            _ => Failure::Other,
+        },
+        exception: error.java_class(),
+        message: Some(error.message()),
+    };
+    // The features' header's own dictionary, which the depth evidence's text form has not.
+    let mut own = None;
+    let mut binary = None;
     // `FeatureManager` asks every codec whether it can decode the path, and the two that matter
     // here answer by EXTENSION: `.counts.tsv` for the simple counts and `.rd.txt` for the depth
     // evidence. A file called `counts.tsv` has neither, so it is refused for having no codec
     // rather than read as the table it holds. Measured on four rows of this tool's array.
-    // Both codecs take the gzipped name too (`FORMAT_SUFFIX + ".gz"`), and the depth evidence has a
-    // binary form.
-    let plain = input.strip_suffix(".gz").unwrap_or(&input);
-    let binary = input.ends_with(".rd.bci");
-    if !(binary || plain.ends_with(".counts.tsv") || plain.ends_with(".rd.txt")) {
+    let (samples, records) = if gatk_tools::convert_counts_to_depth_file::can_decode(&input) {
+        let (header, sample, records) = open_counts(&input)?;
+        own = Some(header.sequences);
+        (vec![sample], records)
+    } else if input.ends_with(".rd.bci") {
+        // shortcut: a `.bci` is held whole, upgrade when one is too large for that.
+        let bytes = std::fs::read(&input).unwrap_or_default();
+        let bci =
+            gatk_tools::sv_bci::read_depth(&bytes).map_err(|error| bci_error(&input, error))?;
+        own = Some(dictionary_header(&bci.dictionary).sequences);
+        binary = Some(bci.dictionary);
+        let records: EvidenceRecords =
+            Box::new(bci.records.into_iter().map(|record| Ok(record.into())));
+        (bci.samples, records)
+    } else if codecs::find(&input).is_some() {
+        let file = open_evidence("PrintReadCounts", &input)?;
+        if file.kind != evidence_text::Kind::Depth {
+            return Err(refused(PrintError::WrongFeatureType { path: input }));
+        }
+        (file.samples, file.records)
+    } else {
         return Err(Thrown::user(format!(
             "Cannot read file://{} because no suitable codecs found",
             java_absolute_path(&input)
         )));
-    }
-    let unreadable = || {
-        Thrown::user(
-            index_feature_file::Refusal::CouldNotReadInputFile {
-                path: input.clone(),
-            }
-            .message(),
-        )
-    };
-    let bytes = std::fs::read(&input).map_err(|_| unreadable())?;
-    let bci = binary
-        .then(|| gatk_tools::sv_bci::read_depth(&bytes).map_err(|error| bci_error(&input, error)))
-        .transpose()?;
-    let text = if input.ends_with(".gz") {
-        gunzip(&bytes).map_err(|_| unreadable())?
-    } else if binary {
-        String::new()
-    } else {
-        String::from_utf8_lossy(&bytes).into_owned()
     };
 
-    // The two headers this tool accepts, told apart the way the codecs tell them apart: a SAM
-    // header begins with `@`, a depth header with its column names.
-    let mut own_dictionary = None;
-    let parsed = if let Some(bci) = bci {
-        own_dictionary = Some(bci.dictionary);
-        counts::Input::Depth(counts::DepthFile {
-            samples: bci.samples,
-            records: bci.records,
-        })
-    } else if text.starts_with('@') {
-        let header = htsjdk_bam::reader::parse_header_text(
-            &text
-                .lines()
-                .take_while(|line| line.starts_with('@'))
-                .map(|line| format!("{line}\n"))
-                .collect::<String>(),
-        );
-        let records = text
-            .lines()
-            .filter(|line| !line.starts_with('@') && !line.trim().is_empty())
-            .skip(1)
-            .filter_map(|line| {
-                let columns: Vec<&str> = line.split('\t').collect();
-                (columns.len() >= 4).then(|| counts::SimpleCount {
-                    contig: columns[0].to_string(),
-                    start: columns[1].parse().unwrap_or_default(),
-                    end: columns[2].parse().unwrap_or_default(),
-                    count: columns[3].parse().unwrap_or_default(),
-                })
-            })
-            .collect();
-        counts::Input::Counts(counts::CountsFile { header, records })
-    } else {
-        let mut lines = text.lines().filter(|line| !line.trim().is_empty());
-        let header = lines.next().unwrap_or_default();
-        counts::Input::Depth(counts::DepthFile {
-            samples: counts::depth_header_samples(header),
-            records: lines.filter_map(counts::decode_depth).collect(),
-        })
-    };
+    let features = evidence_dictionaries(std::slice::from_ref(&input), binary.iter());
+    let intervals = feature_tool_startup(parser, &features, None)?;
+    let records = evidence_within(records, &input, intervals.as_deref())?;
+    let dictionary = own
+        .or(master.map(|header| header.sequences))
+        .ok_or_else(|| refused(PrintError::NoDictionary))?;
 
-    let master = master_dictionary(parser)?.map(|header| header.sequences);
-    let features = evidence_dictionaries(std::slice::from_ref(&input), own_dictionary.iter());
-    let traversal = feature_tool_startup(parser, &features, None)?;
-    require_feature_index(&input, traversal.as_deref())?;
-    // The features' header's own dictionary first, which only the binary form has.
-    let dictionary = own_dictionary
-        .and(features.into_iter().next())
-        .map(|header| header.sequences)
-        .or(master);
-    let intervals: Vec<counts::Interval> = traversal
-        .unwrap_or_default()
-        .into_iter()
-        .map(|interval| counts::Interval {
-            contig: interval.contig,
-            start: interval.start,
-            end: interval.end,
-        })
-        .collect();
-
-    let run = counts::run(
-        &parsed,
-        dictionary.as_deref(),
+    let mut outputs = Outputs::create(
+        samples,
+        &dictionary,
         &prefix,
         argument(parser, "output-file-list").as_deref(),
-        &intervals,
-    );
-    // A refused run still WROTE: the files the tool had opened before it threw are on disk, half a
-    // header and all, which is what the golden measures and why they are written before the
-    // refusal is raised.
-    for (path, contents) in run.disk.files() {
-        // The tool's own writer refuses a path it cannot open in these words.
-        std::fs::write(&path, contents.as_bytes())
-            .map_err(|_| Thrown::user(format!("Can't open {path} for output.")))?;
+        |path| std::fs::File::create(path),
+    )
+    .map_err(refused)?;
+    for record in records {
+        if let Some(record) = record?.into_depth() {
+            outputs.write(&record).map_err(refused)?;
+        }
     }
-    if let Some(error) = &run.error {
-        // The class is borrowed from the error rather than a constant, so it is matched to one of
-        // the three the module can name: a `Thrown` holds a `&'static str`.
-        let class = match error.java_class() {
-            "org.broadinstitute.hellbender.exceptions.UserException" => {
-                "org.broadinstitute.hellbender.exceptions.UserException"
-            }
-            "java.lang.ArrayIndexOutOfBoundsException" => {
-                "java.lang.ArrayIndexOutOfBoundsException"
-            }
-            _ => "java.lang.IllegalArgumentException",
-        };
-        return Err(Thrown {
-            failure: if class == "org.broadinstitute.hellbender.exceptions.UserException" {
-                Failure::User
-            } else {
-                Failure::Other
-            },
-            exception: class,
-            message: Some(error.message()),
-        });
-    }
+    outputs.close().map_err(refused)?;
     Ok(None)
 }
 
@@ -10474,7 +10413,15 @@ pub fn collect_sv_evidence(parser: &Parser) -> Outcome {
 fn evidence_writer(path: &str) -> Result<std::io::BufWriter<std::fs::File>, Thrown> {
     std::fs::File::create(path)
         .map(std::io::BufWriter::new)
-        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))
+        .map_err(|_| {
+            Thrown::non_user(
+                "java.lang.RuntimeException",
+                format!(
+                    "Could not open output stream for {path} (as URI file://{})",
+                    java_absolute_path(path)
+                ),
+            )
+        })
 }
 
 type Sink = gatk_tools::collect_sv_evidence::EvidenceSink<std::io::BufWriter<std::fs::File>>;
@@ -25976,6 +25923,7 @@ pub fn condense_depth_evidence(parser: &Parser) -> Outcome {
     let _ = resolve_read_filters(parser, "CondenseDepthEvidence")?;
     let master = master_dictionary(parser)?;
     let reference = reference_dictionary(parser)?;
+    check_driving_feature(&input)?;
     let file = open_evidence("CondenseDepthEvidence", &input)?;
     if file.kind != evidence_text::Kind::Depth {
         return Err(Thrown::user(format!(
@@ -26039,16 +25987,8 @@ fn open_evidence(tool: &str, input: &str) -> Result<EvidenceInput, Thrown> {
     use gatk_tools::sv_feature_codecs::{self as codecs, Encoding};
 
     let limitation = |message: String| Thrown::non_user(PORT_LIMITATION, message);
-    let unreadable = || {
-        Thrown::user(
-            index_feature_file::Refusal::CouldNotReadInputFile {
-                path: java_absolute_path(input),
-            }
-            .message(),
-        )
-    };
     // `getCodecForFile` tests that the path is readable before it asks a codec anything.
-    let mut lines = crate::picard::vcf_lines(input).ok_or_else(unreadable)?;
+    let mut lines = crate::picard::vcf_lines(input).ok_or_else(|| missing_feature_input(input))?;
     let codec = codecs::find(input).ok_or_else(|| {
         limitation(format!(
             "{tool} reads {input}, which no SV evidence codec claims"
@@ -26063,7 +26003,7 @@ fn open_evidence(tool: &str, input: &str) -> Result<EvidenceInput, Thrown> {
             )));
         }
         // shortcut: a `.bci` is held whole, upgrade when one is too large for that.
-        let bytes = std::fs::read(input).map_err(|_| unreadable())?;
+        let bytes = std::fs::read(input).map_err(|_| missing_feature_input(input))?;
         let bci =
             gatk_tools::sv_bci::read(&bytes, kind).map_err(|error| bci_error(input, error))?;
         return Ok(EvidenceInput {
@@ -26097,7 +26037,7 @@ fn open_evidence(tool: &str, input: &str) -> Result<EvidenceInput, Thrown> {
         }
         samples = columns[3..].to_vec();
     }
-    let records = std::iter::from_fn(move || loop {
+    let records = read_ahead(std::iter::from_fn(move || loop {
         match lines.next_line(&mut line) {
             Ok(true) => {}
             Ok(false) => return None,
@@ -26108,13 +26048,82 @@ fn open_evidence(tool: &str, input: &str) -> Result<EvidenceInput, Thrown> {
             Ok(Some(record)) => return Some(Ok(record)),
             Err(problem) => return Some(Err(malformed(problem))),
         }
-    });
+    }));
     Ok(EvidenceInput {
         kind,
         samples,
         contigs: None,
         records: Box::new(records),
     })
+}
+
+/// The records as Tribble's iterators hand them over: each once the one after it is read, so that the
+/// last before a refused line never is.
+fn read_ahead(
+    mut records: impl Iterator<Item = Result<evidence_text::Record, Thrown>>,
+) -> impl Iterator<Item = Result<evidence_text::Record, Thrown>> {
+    let mut ahead = records.next();
+    std::iter::from_fn(move || {
+        let record = ahead.take()?;
+        if record.is_ok() {
+            ahead = records.next();
+            if let Some(Err(_)) = ahead {
+                return ahead.take();
+            }
+        }
+        Some(record)
+    })
+}
+
+/// `SimpleCountCodec` over a `.counts.tsv`, read as the walk needs it: its header, the one sample
+/// that names, and its counts, each as the depth evidence it stands for.
+fn open_counts(input: &str) -> Result<(SamHeader, String, EvidenceRecords), Thrown> {
+    use gatk_tools::convert_counts_to_depth_file as convert;
+
+    let mut lines = crate::picard::vcf_lines(input).ok_or_else(|| missing_feature_input(input))?;
+    let mut counts =
+        convert::read_counts(move |line: &mut String| lines.next_line(line)).map_err(|header| {
+            let (_, message) = convert::header_error_chain(input, &header).remove(0);
+            Thrown::non_user(
+                "org.broadinstitute.hellbender.exceptions.GATKException",
+                message,
+            )
+        })?;
+    let header = std::mem::take(&mut counts.header);
+    let sample = std::mem::take(&mut counts.sample);
+    let records = read_ahead(counts.map(|count| match count {
+        Ok(count) => Ok(count.into()),
+        Err(refused) => Err(Thrown {
+            failure: if refused.user {
+                Failure::User
+            } else {
+                Failure::Other
+            },
+            exception: refused.java_class,
+            message: Some(refused.message),
+        }),
+    }));
+    Ok((header, sample, Box::new(records)))
+}
+
+/// `FeatureManager`'s refusal of a `FeatureInput` argument that names no file.
+fn missing_feature_input(input: &str) -> Thrown {
+    Thrown::user(format!(
+        "Couldn't read file file://{}. Error was: It doesn't exist.",
+        java_absolute_path(input)
+    ))
+}
+
+/// What a `FeatureWalker` refuses of its driving file, no `FeatureInput` argument, before a codec has
+/// read it: one that is not there, by its URI alone, then a compressed one with no index.
+fn check_driving_feature(input: &str) -> Result<(), Thrown> {
+    if std::fs::File::open(input).is_err() {
+        return Err(Thrown::user(format!(
+            "file://{}",
+            java_absolute_path(input)
+        )));
+    }
+    feature_index_refusal(&absolute_path(input), input)
 }
 
 /// `FeatureDataSource.setIntervalsForTraversal`: with `-L`, which needs the file indexed, the
@@ -26328,12 +26337,11 @@ fn walker_refusal(error: gatk_engine::multi_feature_walker::WalkerError) -> Thro
 ///   not one the engine consults;
 /// * **then `onTraversalStart`**: no codec for the output's name, then a codec for another type.
 ///
-/// Refusals of the port's own: a `.counts.tsv.gz` input, a `.bci` output, an input of a type the
-/// SV evidence codecs do not name, and a malformed record, which Tribble wraps in a message naming
-/// an iterator by its identity hash.
+/// Refusals of the port's own: a `.bci` output, and an input of a type the SV evidence codecs do not
+/// name.
 pub fn convert_counts_to_depth_file(parser: &Parser) -> Outcome {
     use gatk_tools::convert_counts_to_depth_file as convert;
-    use gatk_tools::sv_feature_codecs::{self as codecs, Encoding};
+    use gatk_tools::sv_feature_codecs as codecs;
 
     let input = argument(parser, "counts-filename").ok_or_else(|| {
         Thrown::command_line(
@@ -26349,13 +26357,8 @@ pub fn convert_counts_to_depth_file(parser: &Parser) -> Outcome {
     // before the counts are opened.
     reference_dictionary(parser)?;
 
-    let text = std::fs::read_to_string(&input).map_err(|_| {
-        Thrown::user(format!(
-            "Couldn't read file file://{}. Error was: It doesn't exist.",
-            java_absolute_path(&input)
-        ))
-    })?;
-    if !input.ends_with(".counts.tsv") {
+    std::fs::File::open(&input).map_err(|_| missing_feature_input(&input))?;
+    if !convert::can_decode(&input) {
         return Err(match codecs::find(&input) {
             Some(codec) => Thrown {
                 failure: Failure::User,
@@ -26382,87 +26385,42 @@ pub fn convert_counts_to_depth_file(parser: &Parser) -> Outcome {
             None => Thrown::non_user(
                 PORT_LIMITATION,
                 format!(
-                    "{input} is not a plain .counts.tsv, and no other codec that could read it is \
-                     ported"
+                    "{input} is not a .counts.tsv, and no other codec that could read it is ported"
                 ),
             ),
         });
     }
-    let counts = convert::read_counts(&text).map_err(|header| {
-        let (_, message) = convert::header_error_chain(&input, &header).remove(0);
-        Thrown::non_user(
-            "org.broadinstitute.hellbender.exceptions.GATKException",
-            message,
-        )
-    })?;
+    let (header, sample, records) = open_counts(&input)?;
 
     // The counts header's dictionary is not one the engine collects; its index's is.
     let features: Vec<SamHeader> = index_dictionary(&input).into_iter().collect();
     let intervals = feature_tool_startup(parser, &features, None)?;
+    let records = evidence_within(records, &input, intervals.as_deref())?;
 
-    let encoding =
-        convert::check_output(&output, &format!("file://{}", java_absolute_path(&output)))
-            .map_err(|error| Thrown {
-                failure: Failure::User,
-                exception: error.java_class(),
-                message: Some(error.message()),
-            })?;
-    let sample = argument(parser, "sample-name").unwrap_or(counts.sample);
-    let records: Vec<_> = counts
-        .records
-        .iter()
-        // `FeatureIntervalIterator` skips a feature the previous interval already returned, so a
-        // count overlapping several is written once and the filter is an overlap test.
-        .filter(|count| in_traversal(intervals.as_deref(), &count.contig, count.start, count.end))
-        .map(convert::to_depth)
-        .collect();
-    match encoding {
-        Encoding::Text {
-            block_compressed: false,
-        } => write_file(&output, convert::write_text(&sample, &records).as_bytes())?,
-        Encoding::Text {
-            block_compressed: true,
-        } => {
-            // `new BlockCompressedOutputStream(path, compressionLevel)`: the tool's level and
-            // GATK's deflater; the index takes the static level, which a real run sets from
-            // GATKConfig.
-            let (index_level, deflater) = output_compression(parser);
-            let (data, index) = convert::write_block_compressed_with(
-                &sample,
-                &records,
-                &counts.header.sequences,
-                number_or(parser, "compression-level", 4) as u32,
-                index_level,
-                deflater,
-            )
-            .map_err(|error| match error {
-                convert::BlockError::Tabix(error) => {
-                    Thrown::non_user(error.java_class(), error.message())
-                }
-                convert::BlockError::Deflate(error) => {
-                    Thrown::non_user(PORT_LIMITATION, error.to_string())
-                }
-            })?;
-            write_file(&output, &data)?;
-            write_file(&format!("{output}.tbi"), &index)?;
-        }
-        Encoding::Bci => {
-            return Err(Thrown::non_user(
-                PORT_LIMITATION,
-                "ConvertCountsToDepthFile writes a .bci depth-evidence file, which is not ported",
-            ));
-        }
-    }
-    // A record the codec refused stops the traversal; `closeTool` has written what came before.
-    match counts.refused {
-        Some(refused) if refused.user => Err(Thrown {
+    convert::check_output(&output, &format!("file://{}", java_absolute_path(&output))).map_err(
+        |error| Thrown {
             failure: Failure::User,
-            exception: refused.java_class,
-            message: Some(refused.message),
-        }),
-        Some(refused) => Err(Thrown::non_user(refused.java_class, refused.message)),
-        None => Ok(None),
+            exception: error.java_class(),
+            message: Some(error.message()),
+        },
+    )?;
+    let sample = argument(parser, "sample-name").unwrap_or(sample);
+    // `new BlockCompressedOutputStream(path, compressionLevel)`: the tool's level and GATK's
+    // deflater; the index takes the static level, which a real run sets from GATKConfig.
+    let mut out = EvidenceOutput::create(
+        parser,
+        "ConvertCountsToDepthFile",
+        &output,
+        &[sample],
+        &header,
+    )?;
+    // A record the codec refuses stops the traversal with the output as it is: nothing closes it,
+    // so a compressed one lacks its last block and its index.
+    for record in records {
+        out.write(&record?)?;
     }
+    out.finish()?;
+    Ok(None)
 }
 
 /// A `.bci` that could not be read: the codec's version refusal as GATK words it, anything else

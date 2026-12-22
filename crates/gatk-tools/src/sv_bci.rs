@@ -10,7 +10,7 @@
 //! Each record names its sample and contigs by their index in the header's lists, and a depth record
 //! holds one count per sample.
 
-use crate::print_read_counts::DepthEvidence;
+use crate::condense_depth_evidence::DepthEvidence;
 use crate::sv_evidence_text::{Detail, Kind, Record};
 
 /// `BlockCompressedIntervalStream.FILE_POINTER_OFFSET`.
