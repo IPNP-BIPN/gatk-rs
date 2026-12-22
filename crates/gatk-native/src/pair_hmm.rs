@@ -10,7 +10,7 @@
 
 use gatk_engine::pair_hmm::{reads_likelihoods_given_haplotype_log10, HmmRead};
 use jni::objects::{JByteArray, JClass, JDoubleArray, JObjectArray};
-use jni::JNIEnv;
+use jni::{Env, EnvUnowned};
 
 use crate::{guard, jni_error};
 
@@ -62,16 +62,16 @@ pub fn likelihoods(reads: &[Read], haplotypes: &[Vec<u8>]) -> Result<Vec<f64>, S
     Ok(out)
 }
 
-fn byte_arrays(env: &mut JNIEnv<'_>, arrays: &JObjectArray<'_>) -> Result<Vec<Vec<u8>>, String> {
-    let n = env.get_array_length(arrays).map_err(jni_error)?;
-    let mut out = Vec::with_capacity(n as usize);
+/// A Java `byte[][]`.
+type ByteArrays<'local> = JObjectArray<'local, JByteArray<'local>>;
+
+fn byte_arrays(env: &mut Env<'_>, arrays: &ByteArrays<'_>) -> Result<Vec<Vec<u8>>, String> {
+    let n = arrays.len(env).map_err(jni_error)?;
+    let mut out = Vec::with_capacity(n);
     for index in 0..n {
-        let element = env
-            .get_object_array_element(arrays, index)
-            .map_err(jni_error)?;
-        let array = JByteArray::from(element);
+        let array = arrays.get_element(env, index).map_err(jni_error)?;
         out.push(env.convert_byte_array(&array).map_err(jni_error)?);
-        env.delete_local_ref(array).map_err(jni_error)?;
+        env.delete_local_ref(array);
     }
     Ok(out)
 }
@@ -81,14 +81,14 @@ fn byte_arrays(env: &mut JNIEnv<'_>, arrays: &JObjectArray<'_>) -> Result<Vec<Ve
 pub extern "system" fn Java_io_github_ipnpbipn_gatkrs_RustPairHmm_computeLikelihoodsNative<
     'local,
 >(
-    mut env: JNIEnv<'local>,
+    mut env: EnvUnowned<'local>,
     _class: JClass<'local>,
-    bases: JObjectArray<'local>,
-    quals: JObjectArray<'local>,
-    insertion_quals: JObjectArray<'local>,
-    deletion_quals: JObjectArray<'local>,
-    gap_continuation: JObjectArray<'local>,
-    haplotypes: JObjectArray<'local>,
+    bases: ByteArrays<'local>,
+    quals: ByteArrays<'local>,
+    insertion_quals: ByteArrays<'local>,
+    deletion_quals: ByteArrays<'local>,
+    gap_continuation: ByteArrays<'local>,
+    haplotypes: ByteArrays<'local>,
     out: JDoubleArray<'local>,
 ) {
     guard(&mut env, (), |env| {
@@ -118,15 +118,14 @@ pub extern "system" fn Java_io_github_ipnpbipn_gatkrs_RustPairHmm_computeLikelih
             .collect();
         let haplotypes = byte_arrays(env, &haplotypes)?;
         let values = likelihoods(&reads, &haplotypes)?;
-        let capacity = env.get_array_length(&out).map_err(jni_error)? as usize;
+        let capacity = out.len(env).map_err(jni_error)?;
         if capacity < values.len() {
             return Err(format!(
                 "likelihood array holds {capacity}, {} needed",
                 values.len()
             ));
         }
-        env.set_double_array_region(&out, 0, &values)
-            .map_err(jni_error)
+        out.set_region(env, 0, &values).map_err(jni_error)
     })
 }
 
