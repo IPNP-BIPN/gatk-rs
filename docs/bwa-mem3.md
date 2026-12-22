@@ -60,7 +60,7 @@ directly. The speed-up was not broken down between that and the aligner itself.
   `mask_level`, `drop_ratio`, `mask_level_redun`, `mapQ_coef_*`, `max_ins`, `max_matesw`, and the
   flags `MEM_F_ALL`, `MEM_F_NOPAIRING`, `MEM_F_NO_RESCUE` and `MEM_F_PRIMARY5`. In GATK only
   FilterAlignmentArtifacts' `RealignmentEngine` sets any of them (`-D`, `-r`, `-a`), and gatk-rs
-  does not realign through BWA there.
+  realigns there with bwa-mem4 (`ContigAligner::for_unitigs`), as it does the SV pipeline's contigs.
 - **No compat target.** fg-labs/bwa-mem3-rs#109 asks for `--compat=bwa-mem`. The measurements
   above show gatk-rs has not needed it so far: the additive `MQ`/`HN` tags are dropped by
   `applyAlignment`'s field list, and no kept field differed. That held against real bwa 0.7.19 on

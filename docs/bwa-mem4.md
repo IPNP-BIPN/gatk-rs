@@ -13,8 +13,8 @@ gatk-bwamem-jni for every tool that needs BWA-MEM:
 - `ReadsPipelineSpark --align`.
 
 Measured against the reference's JNI, every field `applyAlignment` builds agrees, except `MC`, which
-bwa-mem4 adds and the port drops. Still open: FilterAlignmentArtifacts' realignment, and the
-contig alignment of the SV pipeline. Both are separate work that would call the same aligner.
+bwa-mem4 adds and the port drops. The contig alignment of the SV pipeline and
+FilterAlignmentArtifacts' realignment came later, and call the same aligner.
 
 ## Measurements
 

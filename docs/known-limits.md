@@ -31,7 +31,7 @@ There are 107 construction sites over 20 files, and about 45 more reasons reach 
 |---|---|
 | formats | CRAM in and out of Picard-origin and Spark tools (being closed: see the release checklist); BCF in VcfFormatConverter; HDF5 counts and panels of normals; block-compressed and `.bci` SV evidence; an indexless `--features-file` |
 | engine features | some GATK read filters; `-L unmapped`; more than one `--input` where GATK merges them; block gathering in GatherVcfs; a Spark cluster master; Spark sort sampling over several partitions |
-| second algorithms | `--pedigree` family priors (CalculateGenotypePosteriors, VariantEval, VariantAnnotator); FlowBasedHMM and FlowFeatureMapper's GVCF writer; CpxVariantInterpreter; CompareReferences `FULL_ALIGNMENT`; FilterAlignmentArtifacts realignment |
+| second algorithms | `--pedigree` family priors (CalculateGenotypePosteriors, VariantEval, VariantAnnotator); FlowBasedHMM and FlowFeatureMapper's GVCF writer; CpxVariantInterpreter; CompareReferences `FULL_ALIGNMENT` |
 | DepthOfCoverage | the TABLE format, `--partition-type` beyond sample, gene coverage, `--include-deletions`, partitioned quantiles |
 | JavaScript | Nashorn JavaScript in FilterVcf (R is optional and draws every plot: docs/plots.md) |
 | unseeded randomness | Mutect2 `--genotype-germline-sites-fraction` below 1; GroundTruthReadsBuilder `--subsampling-ratio` (an unseeded `java.util.Random` has no byte to match) |
@@ -103,7 +103,6 @@ stay, and why:
 | Mutect2 `testDreamTumorNormal[2]`, `[3]`, `[7]`, and the FilterMutectCalls and LearnReadOrientationModel runs that read them | the Permutect training set is drawn with an unseeded shuffle: the reference differs from itself |
 | Funcotator (85 of 87) | they are counted as matches and are none: CI had not fetched the references' archives, so each side only failed to unpack them |
 | GenomicsDBImport `testGenomicsDBImportFileInputsAgainstCombineGVCFMergeContigsToSinglePartition` | the contig merge (section 1) |
-| FilterAlignmentArtifacts `testDreamTruthData` | the realignment (section 1) |
 | RampedHaplotypeCaller `testOfframp[0]`, `[2]` | the last digit of the haplotypes' `XS` score, a difference of `Math.log10`: HotSpot's x86-64 intrinsic is not its arm64 one, and the port writes what GATK writes on arm64 |
 | DepthOfCoverage `testGeneListAllGenesCompletelyCoveredByIntervals` | the order of a gene's transcripts (section 3) |
 | SelectVariants `testRepeatedLineSelectionAndExludeFiltered` | its input is VCF 3.3, whose header lines no reader here parses |
@@ -127,6 +126,7 @@ order of its own instead of the oracle's.
 | BwaMemIndexImageCreator | writes heap pointers under ASLR (9 bytes) | compared with them masked | #1477, [pointers-that-reach-the-output.md](pointers-that-reach-the-output.md) |
 | GenomicsDBImport | names fragments by UUID, thread and clock; writes a `Date` and an absolute path | 133 of 134 files identical | #1477 |
 | DepthOfCoverage `--calculate-coverage-over-genes` | the active genes are the keys of a `HashMap`, and `RefSeqFeature` has no `hashCode` of its own, so transcripts that end together are written in their identity hashes' order: the reference on x86-64 and on arm64 give two orders | the genes and their figures, not the order of one gene's transcripts | [depth_of_coverage.rs](../crates/gatk-tools/src/depth_of_coverage.rs) |
+| FilterAlignmentArtifacts, joint alignments of one score | they come out of a `HashSet` of lists whose elements have no `hashCode` of their own, so either may be the best: when they are on two contigs, the call is filtered with an `ALIGN_DIFF` of 0 or without the attribute | the order of broadinstitute/gatk#9618: by position | broadinstitute/gatk#9616 |
 | LocalAssembler traversals | the traversal set is hashed on its contigs' identity hashes and the transit map is keyed by identity, so the order of the GFA's `O` lines, the order of the FASTA's records under `--no-scaffolding` and the orientation kept for a traversal found from both ends are the JVM's | not the oracle's order: the port walks both in insertion order, which is GATK's with a `LinkedHashMap`. A divergence from stock GATK, accepted by the maintainer on 2026-11-30. The default FASTA is unaffected: its scaffolds are sorted by contig id | [local_assembler_engine.rs](../crates/gatk-tools/src/local_assembler_engine.rs) |
 
 ## 4. Deliberate divergences from htsjdk 5.0.0

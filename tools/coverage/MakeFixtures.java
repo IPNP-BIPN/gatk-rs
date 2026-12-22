@@ -6301,21 +6301,39 @@ public class MakeFixtures {
     /**
      * What `FilterAlignmentArtifacts` reads: a reference with its BWA-MEM image, reads, and calls.
      *
-     * `faa_ref.fasta` is two random contigs, and `faa.img` is the reference's own
-     * `BwaMemIndexImageCreator` over it. `faa.bam` (sample `tumor`) and `faa2.bam` (sample
-     * `normal`) tile both contigs with reads that copy the reference base for base, all `M`, so
-     * that NO read supports any call: the tool's realignment (the Mutect2 assembler, the PairHMM
-     * and BWA-MEM over the unitigs) then has nothing to realign, and what a row measures is the
-     * walker around it: which calls are read, which are skipped as filtered, and what the output
-     * carries. `faa.vcf` and `faa2.vcf` hold SNPs, insertions, deletions and a two-allele SNP,
-     * some of them `LowQual`, on both contigs, indexed for `-L`.
+     * `faa_ref.fasta` is two random contigs with four stretches of the first repeated: as it is on
+     * the same contig, and on the other with a base in forty changed, with a base in seventeen
+     * changed (closer than a seed of 19), and reversed with a base in thirty changed. `faa.img` is
+     * the reference's own `BwaMemIndexImageCreator` over it. `faa.vcf` and `faa2.vcf` hold SNPs,
+     * MNPs, insertions, deletions, two-allele SNPs, a `<DEL>` and a `*`, some of them `LowQual`, on
+     * both contigs, indexed for `-L`. `faa.bam` (sample `tumor`) and `faa2.bam` (sample `normal`)
+     * tile both contigs with reads that copy the reference, and add for most calls of both files a
+     * few pairs that carry an alternate, whose pileups the tool realigns. Among those pairs are
+     * soft and hard clips, tails of base quality 2, fragments shorter than a read, a base no read
+     * calls, and, over the copy with a base in forty changed, reads of the original.
      */
     static void filterAlignmentArtifactsFixtures(final Path dir) throws Exception {
         final java.util.Random random = new java.util.Random(31415L);
         final String bases = "ACGT";
         final String[] names = {"chr1", "chr2"};
         final int[] lengths = {6000, 3000};
-        final String[] sequences = new String[2];
+        final StringBuilder[] sequences = {new StringBuilder(), new StringBuilder()};
+        for (int c = 0; c < 2; c++) {
+            for (int i = 0; i < lengths[c]; i++) {
+                sequences[c].append(bases.charAt(random.nextInt(4)));
+            }
+        }
+        sequences[0].replace(5000, 5400, sequences[0].substring(3000, 3400));
+        // No copy on the other contig is exact: of two alignments of one score the reference takes
+        // either first, and answers differently when they are on two contigs.
+        for (final int[] copy : new int[][] {{4000, 600, 30}, {2300, 1200, 17}, {1500, 2000, 40}}) {
+            final String original = sequences[0].substring(copy[0], copy[0] + 400);
+            sequences[1].replace(copy[1], copy[1] + 400, copy[1] == 600
+                    ? htsjdk.samtools.util.SequenceUtil.reverseComplement(original) : original);
+            for (int i = copy[1] + 8; i < copy[1] + 400; i += copy[2]) {
+                sequences[1].setCharAt(i, bases.charAt((bases.indexOf(sequences[1].charAt(i)) + 1) % 4));
+            }
+        }
         try (final htsjdk.samtools.reference.FastaReferenceWriter reference =
                      new htsjdk.samtools.reference.FastaReferenceWriterBuilder()
                              .setFastaFile(dir.resolve("faa_ref.fasta"))
@@ -6323,93 +6341,168 @@ public class MakeFixtures {
                              .setMakeDictOutput(true)
                              .build()) {
             for (int c = 0; c < 2; c++) {
-                final StringBuilder sequence = new StringBuilder();
-                for (int i = 0; i < lengths[c]; i++) {
-                    sequence.append(bases.charAt(random.nextInt(4)));
-                }
-                sequences[c] = sequence.toString();
-                reference.startSequence(names[c]).appendBases(sequences[c]);
+                reference.startSequence(names[c]).appendBases(sequences[c].toString());
             }
         }
         new org.broadinstitute.hellbender.tools.BwaMemIndexImageCreator().instanceMain(new String[] {
                 "-I", dir.resolve("faa_ref.fasta").toString(), "-O", dir.resolve("faa.img").toString()});
-
-        for (final String[] bam : new String[][] {{"faa.bam", "tumor", "37"}, {"faa2.bam", "normal", "53"}}) {
-            final SAMFileHeader header = new SAMFileHeader();
-            final SAMSequenceDictionary dictionary = new SAMSequenceDictionary();
-            for (int c = 0; c < 2; c++) {
-                dictionary.addSequence(new SAMSequenceRecord(names[c], lengths[c]));
-            }
-            header.setSequenceDictionary(dictionary);
-            header.setSortOrder(SAMFileHeader.SortOrder.coordinate);
-            final SAMReadGroupRecord group = new SAMReadGroupRecord("rg_" + bam[1]);
-            group.setSample(bam[1]);
-            group.setLibrary("lib_" + bam[1]);
-            group.setPlatform("ILLUMINA");
-            header.addReadGroup(group);
-            final int step = Integer.parseInt(bam[2]);
-            try (final SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(true)
-                    .makeBAMWriter(header, true, dir.resolve(bam[0]).toFile())) {
-                int n = 0;
-                for (int c = 0; c < 2; c++) {
-                    for (int start = 1; start + 100 <= lengths[c]; start += step) {
-                        final SAMRecord record = new SAMRecord(header);
-                        record.setReadName(bam[1] + ":" + (n++));
-                        record.setReferenceName(names[c]);
-                        record.setAlignmentStart(start);
-                        record.setCigarString("100M");
-                        record.setMappingQuality(60);
-                        record.setReadString(sequences[c].substring(start - 1, start + 99));
-                        record.setBaseQualityString("I".repeat(100));
-                        record.setAttribute("RG", "rg_" + bam[1]);
-                        writer.addAlignment(record);
-                    }
-                }
-            }
-        }
 
         final String header = "##fileformat=VCFv4.2\n"
                 + "##FILTER=<ID=LowQual,Description=\"Low quality\">\n"
                 + "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n"
                 + "##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"Allelic depths\">\n"
                 + "##INFO=<ID=DP,Number=1,Type=Integer,Description=\"Depth\">\n"
+                + "##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n"
+                + "##ALT=<ID=DEL,Description=\"Deletion\">\n"
                 + "##contig=<ID=chr1,length=6000>\n##contig=<ID=chr2,length=3000>\n"
                 + "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ttumor\n";
+        final List<Object[]> carried = new ArrayList<>();
         for (final String[] calls : new String[][] {{"faa.vcf", "1"}, {"faa2.vcf", "2"}}) {
             final java.util.Random draw = new java.util.Random(Long.parseLong(calls[1]) * 7919L);
             final StringBuilder text = new StringBuilder(header);
             for (int c = 0; c < 2; c++) {
-                for (int position = 250 + 37 * Integer.parseInt(calls[1]); position < lengths[c] - 250;
-                     position += 180 + draw.nextInt(160)) {
-                    final char ref = sequences[c].charAt(position - 1);
-                    final char next = sequences[c].charAt(position);
-                    final char alt = bases.charAt((bases.indexOf(ref) + 1 + draw.nextInt(3)) % 4);
+                // A window past the contig's end would stop the reference.
+                for (int position = 250 + 37 * Integer.parseInt(calls[1]); position < lengths[c] - 300;
+                     position += 60 + draw.nextInt(240)) {
+                    final String ref = sequences[c].substring(position - 1, position);
+                    final int shift = 1 + draw.nextInt(3);
+                    final int length = 1 + draw.nextInt(9);
                     final double kind = draw.nextDouble();
-                    String refAllele = String.valueOf(ref);
-                    String altAllele;
-                    if (kind < 0.6) {
-                        altAllele = String.valueOf(alt);
-                    } else if (kind < 0.75) {
-                        altAllele = ref + String.valueOf(alt);
-                    } else if (kind < 0.9) {
-                        refAllele = ref + String.valueOf(next);
-                        altAllele = String.valueOf(ref);
-                    } else {
-                        altAllele = alt + "," + bases.charAt((bases.indexOf(alt) + 1) % 4 == bases.indexOf(ref)
-                                ? (bases.indexOf(alt) + 2) % 4 : (bases.indexOf(alt) + 1) % 4);
+                    String refAllele = ref;
+                    String altAllele = "" + bases.charAt((bases.indexOf(ref) + shift) % 4);
+                    String end = "";
+                    if (kind < 0.2) {
+                        altAllele = ref + altAllele.repeat(length);
+                    } else if (kind < 0.4) {
+                        refAllele = sequences[c].substring(position - 1, position + length);
+                        altAllele = ref;
+                    } else if (kind < 0.5) {
+                        altAllele += "," + bases.charAt((bases.indexOf(ref) + shift % 3 + 1) % 4);
+                    } else if (kind < 0.55) {
+                        altAllele += ",*";
+                    } else if (kind < 0.6) {
+                        altAllele = "<DEL>";
+                        end = ";END=" + (position + length);
+                    } else if (kind < 0.65) {
+                        refAllele = sequences[c].substring(position - 1, position + 1);
+                        altAllele += altAllele;
                     }
                     final String filter = draw.nextDouble() < 0.2 ? "LowQual" : "PASS";
-                    final String genotype = altAllele.contains(",") ? "1/2" : "0/1";
-                    final String depths = altAllele.contains(",") ? "10,5,4" : "12,7";
+                    final boolean two = altAllele.contains(",");
                     text.append(String.join("\t", names[c], Integer.toString(position), ".", refAllele,
                             altAllele, Integer.toString(40 + draw.nextInt(400)), filter,
-                            "DP=" + (20 + draw.nextInt(40)), "GT:AD", genotype + ":" + depths)).append('\n');
+                            "DP=" + (20 + draw.nextInt(40)) + end, "GT:AD",
+                            two ? "1/2:10,5,4" : "0/1:12,7")).append('\n');
+                    // The deletion a <DEL> stands for is what its reads carry.
+                    carried.add(end.isEmpty()
+                            ? new Object[] {c, position, refAllele.length(), altAllele.split(",")[0]}
+                            : new Object[] {c, position, 1 + length, ref});
                 }
             }
             Files.writeString(dir.resolve(calls[0]), text.toString(), StandardCharsets.UTF_8);
             new org.broadinstitute.hellbender.tools.IndexFeatureFile()
                     .instanceMain(new String[] {"-I", dir.resolve(calls[0]).toString()});
         }
+
+        for (final String[] bam : new String[][] {{"faa.bam", "tumor", "37"}, {"faa2.bam", "normal", "53"}}) {
+            final SAMFileHeader samHeader = new SAMFileHeader();
+            final SAMSequenceDictionary dictionary = new SAMSequenceDictionary();
+            for (int c = 0; c < 2; c++) {
+                dictionary.addSequence(new SAMSequenceRecord(names[c], lengths[c]));
+            }
+            samHeader.setSequenceDictionary(dictionary);
+            samHeader.setSortOrder(SAMFileHeader.SortOrder.coordinate);
+            final SAMReadGroupRecord group = new SAMReadGroupRecord("rg_" + bam[1]);
+            group.setSample(bam[1]);
+            group.setLibrary("lib_" + bam[1]);
+            group.setPlatform("ILLUMINA");
+            samHeader.addReadGroup(group);
+            final int step = Integer.parseInt(bam[2]);
+            final java.util.Random draw = new java.util.Random(step);
+            try (final SAMFileWriter writer = new SAMFileWriterFactory().setCreateIndex(true)
+                    .makeBAMWriter(samHeader, false, dir.resolve(bam[0]).toFile())) {
+                int n = 0;
+                for (int c = 0; c < 2; c++) {
+                    for (int start = 1; start + 100 <= lengths[c]; start += step) {
+                        writer.addAlignment(faaRead(samHeader, bam[1] + ":" + (n++), names[c], start, "100M",
+                                sequences[c].substring(start - 1, start + 99)));
+                    }
+                }
+                for (final Object[] call : carried) {
+                    final int c = (Integer) call[0];
+                    final int position = (Integer) call[1];
+                    final int replaced = (Integer) call[2];
+                    final String allele = (String) call[3];
+                    // Over the copy with a base in forty changed, the original's bases.
+                    final String source = c == 1 && position > 2100 && position < 2300
+                            ? sequences[1].substring(0, 2000) + sequences[0].substring(1500, 1900)
+                                    + sequences[1].substring(2400)
+                            : sequences[c].toString();
+                    final String carrier = source.substring(0, position - 1) + allele
+                            + source.substring(position - 1 + replaced);
+                    final int change = allele.length() - replaced;
+                    final boolean uncalled = draw.nextInt(8) == 0;
+                    for (int pair = draw.nextInt(4) == 0 ? 0 : 1 + draw.nextInt(6); pair > 0; pair--) {
+                        final int before = 15 + draw.nextInt(70);
+                        final int start = position - before;
+                        final StringBuilder read = new StringBuilder(carrier.substring(start - 1, start + 99));
+                        if (uncalled) {
+                            read.setCharAt(before + 12, 'N');
+                        }
+                        final int last = 99 - before;
+                        String cigar = change == 0 ? "100M" : (before + 1) + "M" + (change > 0
+                                ? change + "I" + (last - change) + "M" : -change + "D" + last + "M");
+                        int aligned = start;
+                        final int clip = draw.nextInt(6);
+                        if (clip == 0 && last > 20) {
+                            cigar = (before + 1) + "M" + last + "S";
+                        } else if (clip == 1 && change == 0 && before > 12) {
+                            aligned += 10;
+                            cigar = "5H10S90M";
+                        }
+                        final SAMRecord first = faaRead(samHeader, bam[1] + ":" + n, names[c], aligned,
+                                cigar, read.toString());
+                        final int mateStart = Math.min(lengths[c] - 150,
+                                start + new int[] {-30, 60, 300, 800}[draw.nextInt(4)]);
+                        final SAMRecord second = faaRead(samHeader, bam[1] + ":" + (n++), names[c], mateStart,
+                                "100M", sequences[c].substring(mateStart - 1, mateStart + 99));
+                        second.setReadNegativeStrandFlag(true);
+                        final boolean swapped = draw.nextBoolean();
+                        (swapped ? second : first).setFirstOfPairFlag(true);
+                        (swapped ? first : second).setSecondOfPairFlag(true);
+                        for (final SAMRecord[] mates : new SAMRecord[][] {{first, second}, {second, first}}) {
+                            mates[0].setReadPairedFlag(true);
+                            mates[0].setProperPairFlag(true);
+                            mates[0].setMateReferenceName(names[c]);
+                            mates[0].setMateAlignmentStart(mates[1].getAlignmentStart());
+                            mates[0].setMateNegativeStrandFlag(mates[1].getReadNegativeStrandFlag());
+                        }
+                        first.setInferredInsertSize(mateStart + 100 - start);
+                        second.setInferredInsertSize(start - mateStart - 100);
+                        if (draw.nextInt(5) == 0) {
+                            first.setBaseQualityString("I".repeat(88) + "#".repeat(12));
+                        }
+                        writer.addAlignment(first);
+                        writer.addAlignment(second);
+                    }
+                }
+            }
+        }
+    }
+
+    /** A read of {@link #filterAlignmentArtifactsFixtures}, its mapping quality 60 and its bases Q40. */
+    private static SAMRecord faaRead(final SAMFileHeader header, final String name, final String contig,
+                                     final int start, final String cigar, final String bases) {
+        final SAMRecord record = new SAMRecord(header);
+        record.setReadName(name);
+        record.setReferenceName(contig);
+        record.setAlignmentStart(start);
+        record.setCigarString(cigar);
+        record.setMappingQuality(60);
+        record.setReadString(bases);
+        record.setBaseQualityString("I".repeat(bases.length()));
+        record.setAttribute("RG", header.getReadGroups().get(0).getId());
+        return record;
     }
 
     /**

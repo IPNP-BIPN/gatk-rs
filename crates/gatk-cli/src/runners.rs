@@ -33869,7 +33869,7 @@ pub use interpreter_tools_runner::{
     score_variant_annotations, train_variant_annotations_model,
 };
 
-/// `FilterAlignmentArtifacts`, whose realignment is not ported and whose walker is.
+/// `FilterAlignmentArtifacts`: calls whose supporting reads map as well elsewhere.
 #[path = "runners_filter_alignment_artifacts.rs"]
 mod filter_alignment_artifacts_runner;
 pub use filter_alignment_artifacts_runner::filter_alignment_artifacts;
