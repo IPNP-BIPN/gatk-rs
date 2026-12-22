@@ -19,7 +19,8 @@
 
 use gatk_corpus as corpus;
 use gatk_tools::compare_references::{
-    build, compare_all, write_table, Md5Mode, Reference, Sequence, TableError,
+    build, compare_all, write_by_sequence_name, write_table, Md5Mode, Reference, Sequence,
+    TableError,
 };
 
 fn golden() -> String {
@@ -239,5 +240,33 @@ fn find_snps_lists_each_differing_base() {
     assert_eq!(
         find_snps_table("a.fasta", "b.fasta", &[]),
         "Sequence Name\tPosition\ta.fasta\tb.fasta\n"
+    );
+}
+
+/// A name under two MD5s prints them in the order of the reference's `HashSet<TableRow>`. The bytes
+/// are GATK 4.7.0.0's stdout on the covering array's reference.fasta and snp.fasta.
+#[test]
+fn a_names_md5s_come_out_in_the_hash_sets_order() {
+    let reference = |column: &str, md5: &str| Reference {
+        column: column.to_string(),
+        sequences: vec![Sequence {
+            name: "chr1".to_string(),
+            length: 100_000,
+            md5: Some(md5.to_string()),
+            calculated_md5: md5.to_string(),
+        }],
+    };
+    let references = [
+        reference("reference.fasta", "2e46001c07f539e7af723bd52446f3f7"),
+        reference("snp.fasta", "892fd192f2eb8361f91cdabf1f7f1fe4"),
+    ];
+    let table = build(&references, Md5Mode::UseDict).expect("a table");
+    assert_eq!(
+        write_by_sequence_name(&table, &references, true),
+        "*********************************************************\n\
+         Name \tMD5 \tReference\n\
+         chr1\n\
+         \t892fd192f2eb8361f91cdabf1f7f1fe4\tsnp.fasta\t\n\
+         \t2e46001c07f539e7af723bd52446f3f7\treference.fasta\t\n"
     );
 }

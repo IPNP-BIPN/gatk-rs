@@ -23315,6 +23315,7 @@ fn write_variant_output_indexed_by(
     let index = flag(parser, "create-output-variant-index");
     let md5 = flag(parser, "create-output-variant-md5");
     let per_shard = number_or(parser, "max-variants-per-shard", 0);
+    let text = &*gatk_engine::vcf_text::fill_text(text);
     if per_shard <= 0 {
         return write_variant_file(parser, output, text, index, md5, dictionary);
     }
@@ -23349,7 +23350,7 @@ fn write_unsharded_variant_output(parser: &Parser, output: &str, text: &str) -> 
     write_variant_file(
         parser,
         output,
-        text,
+        &gatk_engine::vcf_text::fill_text(text),
         flag(parser, "create-output-variant-index"),
         flag(parser, "create-output-variant-md5"),
         None,
@@ -23595,6 +23596,9 @@ pub(crate) struct VariantStreamWriter {
     /// A text file's `.idx`, fed as the file is written, and the header's contig lines it lists
     /// when no dictionary is given.
     tribble: Option<(OnTheFlyIndex, Vec<(String, i32)>)>,
+    /// An empty INFO list element is written `.` (`docs/known-limits.md` section 5), but by a
+    /// Picard tool, which keeps its input's.
+    lists: Option<gatk_engine::vcf_text::ListFiller>,
     line: String,
     _partial: PartialFile,
 }
@@ -23728,6 +23732,7 @@ impl VariantStreamWriter {
             index_dictionary: None,
             refuse_unstreamed_tabix: false,
             tribble,
+            lists: Some(gatk_engine::vcf_text::ListFiller::new(header)),
             line: String::new(),
             _partial: partial,
         };
@@ -23755,6 +23760,7 @@ impl VariantStreamWriter {
     pub(crate) fn picard(mut self, index_dictionary: Option<Vec<(String, i32)>>) -> Self {
         self.index_dictionary = index_dictionary;
         self.refuse_unstreamed_tabix = true;
+        self.lists = None;
         self
     }
 
@@ -23780,6 +23786,8 @@ impl VariantStreamWriter {
 
     /// One record's line, already encoded and ending in its newline.
     pub(crate) fn write_line(&mut self, line: &str) -> Result<(), Thrown> {
+        let filled = self.lists.as_ref().map(|lists| lists.line(line));
+        let line = filled.as_deref().unwrap_or(line);
         if let (Some(tabix), VariantSink::Bgzf(writer)) = (&mut self.tabix, &mut self.sink) {
             if !tabix.failed {
                 let pointer = writer
@@ -29489,6 +29497,7 @@ pub(crate) fn encode_vcf_until_refused(
     };
     let encoder = VcfEncoder::new(header).with_missing_fields(missing);
     let mut out = header.write();
+    let lists = gatk_engine::vcf_text::ListFiller::new(&out);
     for record in records {
         let written = out.len();
         let encoded = encoder
@@ -29501,9 +29510,7 @@ pub(crate) fn encode_vcf_until_refused(
         // Deliberate divergence from GATK 4.7.0.0 (decision 0056, Benjamin, 2026-12-09): an empty
         // list element (`AS_MQ=57.52,`) is written `.`, as VCF 4.5 §1 and §1.6.1.8 require
         // (zaeleus/noodles#514). Same value: both mean missing.
-        if let std::borrow::Cow::Owned(filled) =
-            gatk_engine::vcf_text::fill_empty_list_elements(&out[written..])
-        {
+        if let std::borrow::Cow::Owned(filled) = lists.line(&out[written..]) {
             out.truncate(written);
             out.push_str(&filled);
         }
@@ -31990,6 +31997,37 @@ mod on_the_fly_index_tests {
         let mut whole = OnTheFlyIndex::new();
         whole.add_text(&lines.concat());
         assert_eq!(whole.at, written);
+    }
+}
+
+#[cfg(test)]
+mod empty_list_element_tests {
+    use super::*;
+
+    /// An empty element of a list is written `.` (decision 0056); the commas of a `Number=1` value,
+    /// the qualities FlowFeatureMapper copies from `t0`, are data. Written text reads back and
+    /// writes the same.
+    #[test]
+    fn only_a_lists_empty_element_is_written_as_missing() {
+        const HEADER: &str = "##fileformat=VCFv4.2\n\
+            ##INFO=<ID=AS_MQ,Number=A,Type=Float,Description=\"MQ\">\n\
+            ##INFO=<ID=t0,Number=1,Type=String,Description=\"copy-attr: t0\">\n\
+            #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
+        let write = |info: &str| {
+            let text = format!("{HEADER}chr1\t10\t.\tA\tC,G\t.\t.\t{info}\n");
+            let file = htsjdk_vcf::reader::read_vcf(&text).expect("a VCF");
+            write_vcf_strict_or_lenient(false, &file.header, &file.records)
+                .unwrap_or_else(|_| panic!("{info}: refused"))
+        };
+        for (info, written) in [
+            ("AS_MQ=57.52,", "AS_MQ=57.52,."),
+            ("AS_MQ=57.52,.", "AS_MQ=57.52,."),
+            ("t0=,7@9,,/3<", "t0=,7@9,,/3<"),
+        ] {
+            let text = write(info);
+            assert!(text.ends_with(&format!("\t{written}\n")), "{info}: {text}");
+            assert_eq!(write(written), text, "{info}");
+        }
     }
 }
 

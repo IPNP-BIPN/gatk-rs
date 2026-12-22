@@ -184,7 +184,8 @@ fn every_run_replays_as_the_reference_ran_it() {
             .split('\t')
             .map(str::to_string)
             .collect();
-        let ran = gatk_cli::run(&argv);
+        // As the binary runs it: `--url` is the tool's, not a remote path to stage.
+        let ran = gatk_cli::remote::run_staged(&argv, gatk_cli::run);
         let mut failures = failures.lock().unwrap();
         match row("error", label) {
             Some(error) => {

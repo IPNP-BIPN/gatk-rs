@@ -131,6 +131,8 @@ def docker_run(oracle, harness, cls, props, stdout, fixtures=None, python_image=
         "docker",
         "run",
         "--rm",
+        # Set by prove_limits.py alone, for a limit whose instability it draws with a JVM option.
+        *(["-e", f"JAVA_TOOL_OPTIONS={suite['java_tool_options']}"] if (suite or {}).get("java_tool_options") else []),
         "--platform",
         oracle["platform"],
         *mounts,
