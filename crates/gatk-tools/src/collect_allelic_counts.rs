@@ -72,6 +72,22 @@ pub struct AllelicCount {
     pub alternate_nucleotide: u8,
 }
 
+/// The count's row in the file, its line end aside.
+impl std::fmt::Display for AllelicCount {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(
+            f,
+            "{}\t{}\t{}\t{}\t{}\t{}",
+            self.contig,
+            self.position,
+            self.reference_count,
+            self.alternate_count,
+            self.reference_nucleotide as char,
+            self.alternate_nucleotide as char
+        )
+    }
+}
+
 /// `collectAtLocus`, or nothing when the locus is skipped.
 ///
 /// `None` is the reference base not being one of `ACGT`, which is a warning and a return upstream,
@@ -151,15 +167,7 @@ pub fn write(
 ) -> String {
     let mut text = header(sequences, sample);
     for count in counts {
-        text.push_str(&format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\n",
-            count.contig,
-            count.position,
-            count.reference_count,
-            count.alternate_count,
-            count.reference_nucleotide as char,
-            count.alternate_nucleotide as char
-        ));
+        text.push_str(&format!("{count}\n"));
     }
     text
 }

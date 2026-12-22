@@ -3281,7 +3281,8 @@ pub fn collect_allelic_counts_spark(parser: &Parser) -> Outcome {
         let minimum_base_quality = number_or(parser, "minimum-base-quality", 20).max(0) as u8;
         let mut first: Option<BamRecord> = None;
         let mut oversized: Option<BamRecord> = None;
-        let mut counts = Vec::new();
+        use std::io::Write;
+        let mut rows = allelic_count_rows(parser)?;
         let reads = gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &filter)
             .map_err(|error| Thrown::user(format!("{error:?}")))?
             .inspect(|read| {
@@ -3306,10 +3307,7 @@ pub fn collect_allelic_counts_spark(parser: &Parser) -> Outcome {
             &|_| true,
             gatk_tools::locus_walker::SEGMENT_READS,
             |one| match allelic_count_at(&mut reference, minimum_base_quality, &one) {
-                Ok(count) => {
-                    counts.extend(count);
-                    true
-                }
+                Ok(count) => count.is_none_or(|count| writeln!(rows, "{count}").is_ok()),
                 Err(_) => false,
             },
         );
@@ -3317,7 +3315,7 @@ pub fn collect_allelic_counts_spark(parser: &Parser) -> Outcome {
             no_reads_refusal(parser, first.as_slice(), &intervals, shard_size)?;
             let sample = sample_name(&header)?;
             oversized_read_refusal(parser, oversized.as_slice(), &header, shard_size)?;
-            return write_allelic_counts(&header, &sample, &counts, &output);
+            return write_allelic_counts(&header, &sample, rows, &output);
         }
     }
 

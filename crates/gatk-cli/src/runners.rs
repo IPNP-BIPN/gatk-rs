@@ -6224,7 +6224,8 @@ pub fn collect_allelic_counts(parser: &Parser) -> Outcome {
     // A locus at a time when the traversal allows it; any refusal is answered by the whole-list
     // path below, which refuses as it always did.
     if gatk_tools::locus_walker::streams(&options) && !source.traverses_unmapped() {
-        let mut counts = Vec::new();
+        use std::io::Write;
+        let mut rows = allelic_count_rows(parser)?;
         let reads =
             gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &|_: &BamRecord| {
                 true
@@ -6239,15 +6240,12 @@ pub fn collect_allelic_counts(parser: &Parser) -> Outcome {
             &filter,
             gatk_tools::locus_walker::SEGMENT_READS,
             |one| match allelic_count_at(&mut reference, minimum_base_quality, &one) {
-                Ok(count) => {
-                    counts.extend(count);
-                    true
-                }
+                Ok(count) => count.is_none_or(|count| writeln!(rows, "{count}").is_ok()),
                 Err(_) => false,
             },
         );
         if done.is_ok() {
-            return write_allelic_counts(&header, &sample, &counts, &output);
+            return write_allelic_counts(&header, &sample, rows, &output);
         }
     }
 
@@ -6274,7 +6272,10 @@ fn allelic_counts_table(
     for one in applied {
         counts.extend(allelic_count_at(reference, minimum_base_quality, one)?);
     }
-    write_allelic_counts(header, sample, &counts, output)
+    let sequences = &header.sequences;
+    let table = gatk_tools::collect_allelic_counts::write(sequences, sample, &counts);
+    write_file(output, table.as_bytes())?;
+    Ok(None)
 }
 
 /// `AllelicCountCollector.collectAtLocus` at one locus.
@@ -6286,7 +6287,7 @@ fn allelic_count_at(
     // `referenceContext.getBase()`: the one base under the locus, upper-cased and with its
     // IUPAC codes flattened like every other reference query in this engine.
     let bases = reference
-        .query(
+        .query_windowed(
             &one.context.contig,
             one.context.position,
             one.context.position,
@@ -6318,18 +6319,35 @@ fn allelic_count_at(
     ))
 }
 
+/// Where the table's rows, one a position, wait for the end of a traversal that may refuse the run:
+/// a file in `--tmp-dir`, removed once it is closed.
+fn allelic_count_rows(parser: &Parser) -> Result<std::io::BufWriter<std::fs::File>, Thrown> {
+    let directory = argument(parser, "tmp-dir").map_or_else(std::env::temp_dir, Into::into);
+    let rows = tempfile::tempfile_in(&directory).map_err(|error| {
+        Thrown::non_user(PORT_FAILURE, format!("{}: {error}", directory.display()))
+    })?;
+    Ok(std::io::BufWriter::new(rows))
+}
+
 /// The table, with the whole `@SQ` record, M5 and UR included: `metadata.toHeader()` keeps every
 /// attribute.
 fn write_allelic_counts(
     header: &SamHeader,
     sample: &str,
-    counts: &[gatk_tools::collect_allelic_counts::AllelicCount],
+    rows: std::io::BufWriter<std::fs::File>,
     output: &str,
 ) -> Outcome {
-    write_file(
-        output,
-        gatk_tools::collect_allelic_counts::write(&header.sequences, sample, counts).as_bytes(),
-    )?;
+    use std::io::{Seek, Write};
+    let written = || -> std::io::Result<()> {
+        let mut rows = rows.into_inner()?;
+        rows.rewind()?;
+        let mut table = std::fs::File::create(output)?;
+        let sequences = &header.sequences;
+        table
+            .write_all(gatk_tools::collect_allelic_counts::header(sequences, sample).as_bytes())?;
+        std::io::copy(&mut rows, &mut table).map(drop)
+    };
+    written().map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
     Ok(None)
 }
 
