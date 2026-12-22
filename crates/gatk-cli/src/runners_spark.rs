@@ -5157,6 +5157,27 @@ fn match_type(one: &[Compared], other: &[Compared]) -> MatchType {
     MatchType::Equal
 }
 
+/// What `MarkDuplicatesSparkUtils.constructLibraryIndex` throws: it numbers the libraries with
+/// signed bytes, and finds each one's name back by its number.
+fn library_index_refusal(libraries: usize) -> Result<(), Thrown> {
+    let (exception, message) = match libraries {
+        0..=128 => return Ok(()),
+        129..=255 => (
+            "java.lang.IndexOutOfBoundsException",
+            format!("Index -128 out of bounds for length {libraries}"),
+        ),
+        _ => (
+            "org.broadinstitute.hellbender.exceptions.GATKException",
+            format!(
+                "Detected too many read libraries among read groups header, currently \
+                 MarkDuplicatesSpark only supports up to 256 unique readgroup libraries but \
+                 {libraries} were found"
+            ),
+        ),
+    };
+    Err(Thrown::non_user(exception, message))
+}
+
 /// `CompareDuplicatesSpark.runTool`: the same reads under the same marks, or which way they differ.
 ///
 /// The filter chain is `getReads()`'s, so it holds only for the first BAM; the second is read
@@ -5224,17 +5245,7 @@ pub fn compare_duplicates_spark(parser: &Parser) -> Outcome {
     }
     gatk_tools::tool_stdout::println(&format!("first and second: {first_dupes},{second_dupes}"));
 
-    if libraries.len() > 255 {
-        return Err(Thrown::non_user(
-            "org.broadinstitute.hellbender.exceptions.GATKException",
-            format!(
-                "Detected too many read libraries among read groups header, currently \
-                 MarkDuplicatesSpark only supports up to 256 unique readgroup libraries but {} \
-                 were found",
-                libraries.len()
-            ),
-        ));
-    }
+    library_index_refusal(libraries.len())?;
     for (bam, stage) in [(&first, 4), (&second, 5)] {
         let Some((name, group)) = &bam.refusal else {
             continue;
@@ -6101,17 +6112,7 @@ fn mark_verdicts<'a>(
         ));
     }
     // `constructLibraryIndex`, there too.
-    if libraries.len() > usize::from(u8::MAX) {
-        return Err(Thrown::non_user(
-            "org.broadinstitute.hellbender.exceptions.GATKException",
-            format!(
-                "Detected too many read libraries among read groups header, currently \
-                 MarkDuplicatesSpark only supports up to 256 unique readgroup libraries but {} \
-                 were found",
-                libraries.len()
-            ),
-        ));
-    }
+    library_index_refusal(libraries.len())?;
     // A refusal that prints the reads of a name finds them by a third traversal.
     let mut render = |_: usize, ordinals: &[u64]| -> Vec<String> {
         let mut found: Vec<Option<String>> = vec![None; ordinals.len()];

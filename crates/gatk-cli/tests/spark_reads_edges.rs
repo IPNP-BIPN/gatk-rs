@@ -97,17 +97,26 @@ fn quality_yield_wants_a_coordinate_order() {
 
 #[test]
 fn more_libraries_than_a_key_holds_are_refused() {
-    let groups: String = (0..256)
-        .map(|at| format!("@RG\tID:x{at}\tSM:s\tLB:x{at}\n"))
-        .collect();
-    let sam = format!("{HEADER}{groups}a\t0\t{READ}\n");
-    let args = ["MarkDuplicatesSpark", "-I", "{in}", "-O", "{bam}"];
-    let (status, stderr, _) = run("libraries", &sam, &args);
-    assert_eq!(status, 3, "{stderr}");
+    let mark = &["MarkDuplicatesSpark", "-I", "{in}", "-O", "{bam}"][..];
+    let compare = &["CompareDuplicatesSpark", "-I", "{in}", "-I2", "{in}"][..];
+    let signed = "Index -128 out of bounds for length 129";
     let refusal = "Detected too many read libraries among read groups header, currently \
                    MarkDuplicatesSpark only supports up to 256 unique readgroup libraries but 257 \
                    were found";
-    assert!(stderr.contains(refusal), "{stderr}");
+    for (args, more, expected, refusal) in [
+        (mark, 127, 0, ""),
+        (mark, 128, 3, signed),
+        (compare, 128, 3, signed),
+        (mark, 256, 3, refusal),
+    ] {
+        let groups: String = (0..more)
+            .map(|at| format!("@RG\tID:x{at}\tSM:s\tLB:x{at}\n"))
+            .collect();
+        let sam = format!("{HEADER}{groups}a\t0\t{READ}\n");
+        let (status, stderr, _) = run("libraries", &sam, args);
+        assert_eq!(status, expected, "{more}: {stderr}");
+        assert!(stderr.contains(refusal), "{more}: {stderr}");
+    }
 }
 
 #[test]
