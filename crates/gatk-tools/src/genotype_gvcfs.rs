@@ -95,7 +95,7 @@ pub type DbsnpRecords = Box<dyn FnMut(&str, i64) -> Option<Result<DbsnpLine, Str
 pub enum DbsnpLine {
     /// A record of the contig asked for, by its start, which is before the position.
     Before(i64),
-    Record(VariantContext),
+    Record(Box<VariantContext>),
 }
 
 /// The same records from no later than the first one that starts at or after a position of a
@@ -198,7 +198,7 @@ impl DbsnpCursor {
                 DbsnpLine::Record(mut record) => {
                     record.attributes = Vec::new();
                     self.follow(&record.contig, record.start)?;
-                    return Ok(Some(record));
+                    return Ok(Some(*record));
                 }
             }
         }
@@ -795,16 +795,17 @@ pub struct Engine<'a> {
 
 /// A record genotyped before the ones ahead of it are.
 pub enum Ahead {
-    /// Its call, when it makes one.
-    Called(Option<VariantContext>),
+    /// Its call.
+    Called(Box<VariantContext>),
     /// The record, whose call hangs on those before it, and the engine they left.
     InTurn(Box<(VariantContext, GenotypingEngine)>),
 }
 
 impl Engine<'_> {
     /// `records`, a sorted file's in its order, each called alone at its own start by an engine that
-    /// saw none of the records before the first. `each` is handed the answers in order. An engine
-    /// handed out with one, and `genotyping` at the end, are for [`GenotypingEngine::follow`].
+    /// saw none of the records before the first. `each` is handed the answers in order, none for a
+    /// record that makes no call. An engine handed out with one, and `genotyping` at the end, are
+    /// for [`GenotypingEngine::follow`].
     ///
     /// Two things tie a call to the ones before it: the generator, drawn from for some annotations,
     /// and the deletions emitted upstream, which keep a `*`. A record is left for its turn when it
@@ -837,9 +838,8 @@ impl Engine<'_> {
             if unsure || random != untouched {
                 let so_far = self.genotyping.clone();
                 each(Ahead::InTurn(Box::new((record, so_far))));
-            } else {
-                let called = called?.filter(|call| !is_spanning_deletion_only(call));
-                each(Ahead::Called(called));
+            } else if let Some(call) = called?.filter(|call| !is_spanning_deletion_only(call)) {
+                each(Ahead::Called(Box::new(call)));
             }
         }
         Ok(())
@@ -1423,7 +1423,7 @@ mod dbsnp_tests {
                 Ok(if record.contig == contig && record.start < from {
                     DbsnpLine::Before(record.start)
                 } else {
-                    DbsnpLine::Record(record)
+                    DbsnpLine::Record(Box::new(record))
                 })
             })
         })

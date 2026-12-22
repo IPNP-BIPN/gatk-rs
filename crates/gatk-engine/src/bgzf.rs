@@ -102,6 +102,12 @@ impl Compressor {
 /// A block for a thread to compress, and where its answer goes.
 type Uncompressed = (Vec<u8>, SyncSender<io::Result<Vec<u8>>>);
 
+/// Where a block comes back from its thread, and the marks made in it.
+type Pending<M> = (Receiver<io::Result<Vec<u8>>>, Vec<(M, u16)>);
+
+/// Marks, each with its virtual pointer.
+pub type Placed<M> = Vec<(M, u64)>;
+
 /// [`writer`]'s file, byte for byte, its blocks compressed on threads of its own when it has more
 /// than one. The place of what is written is known later: a mark made there comes back with it, in
 /// order.
@@ -116,9 +122,9 @@ pub struct ThreadedWriter<W, M> {
     here: Option<Compressor>,
     blocks: SyncSender<Uncompressed>,
     /// The blocks not written yet, in order.
-    pending: VecDeque<(Receiver<io::Result<Vec<u8>>>, Vec<(M, u16)>)>,
+    pending: VecDeque<Pending<M>>,
     most: usize,
-    placed: Vec<(M, u64)>,
+    placed: Placed<M>,
 }
 
 impl<W: Write, M> ThreadedWriter<W, M> {
@@ -214,7 +220,7 @@ impl<W: Write, M> ThreadedWriter<W, M> {
 
     /// The file ended: what it was written to, the marks not handed out yet, and the pointer after
     /// the last block, where the terminator starts.
-    pub fn finish(mut self) -> io::Result<(W, Vec<(M, u64)>, u64)> {
+    pub fn finish(mut self) -> io::Result<(W, Placed<M>, u64)> {
         self.end_block()?;
         while !self.pending.is_empty() {
             self.write_block()?;

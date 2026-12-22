@@ -80,6 +80,8 @@
 //! - `.clone()` is a deep copy, where the Java builds a new object from another (`new
 //!   VariantContextBuilder(vc)`). The Java's buffer holds mutable builders and trims them through
 //!   references; here the buffer owns its records and changes them in place.
+//! - `Cow<'_, VariantContext>` is a record either borrowed or owned. Both are read alike, and
+//!   `into_owned()` copies it only if it was borrowed.
 //! - `&mut dyn ReferenceBase` is a writable reference to "any type implementing this trait",
 //!   Java's parameter of an interface type.
 //! - `x as i32` and `x as usize` are casts. From a float they truncate toward zero and saturate
@@ -921,7 +923,11 @@ impl BlockCombiner {
         self.submit_record(Cow::Owned(vc))
     }
 
-    /// [`submit`](Self::submit), a borrowed record copied only when it is queued as it is.
+    /// [`submit`](Self::submit) of a record that may be borrowed.
+    ///
+    /// A record that is blocked is only read here: its values go into the open block. A record that
+    /// is queued as it is has to be owned, so a borrowed one is copied there and nowhere else. The
+    /// reblocking writer hands over its buffered blocks this way.
     fn submit_record(&mut self, vc: Cow<'_, VariantContext>) -> Result<(), EngineError> {
         if vc.genotypes.is_empty() {
             return Err(illegal_argument(
@@ -1179,7 +1185,9 @@ pub struct ReblockingWriter {
     pub combiner: BlockCombiner,
     /// `homRefBlockBuffer`: reference records held back, kept sorted by start.
     buffer: Vec<VariantContext>,
-    /// No buffered record stops after it.
+    /// No buffered record stops after it, so a record that starts after it overlaps none of them.
+    /// `buffer_end` does not say that: the Java leaves it as it is on one of the paths that add a
+    /// record.
     furthest: i64,
     /// `vcfOutputEnd`: the last position handed to the combiner on this contig, 0 for none.
     vcf_output_end: i64,
@@ -1237,6 +1245,12 @@ impl ReblockingWriter {
 
     /// Whether nothing of what was added reaches `start` of `contig`: a variant written there leaves
     /// the writer as it would leave one that was handed nothing before.
+    ///
+    /// This is what lets a file be reblocked in pieces. `add` looks back at three things: the
+    /// buffered records, `vcf_output_end`, which moves or drops a reference record, and `buffer_end`,
+    /// which lets a variant out. When all three lie before `start`, the variant hands over the whole
+    /// buffer and sets `vcf_output_end` to its own end. What `buffer_end` and `furthest` keep from
+    /// before is lower than any position still to come, which is all they are compared with.
     pub fn is_behind(&self, contig: &str, start: i64) -> bool {
         self.current_contig.as_deref().is_none_or(|current| {
             current == contig && start > self.vcf_output_end.max(self.buffer_end).max(self.furthest)
@@ -1314,8 +1328,10 @@ impl ReblockingWriter {
             // The record is `newHomRefBlock` from here on; the walk below reads the span it had.
             move_start(&mut vc, self.vcf_output_end + 1, reference);
         }
-        // A reference record past every buffered one, as nearly all are, cuts none of them and is
-        // the last: the walk would find nothing to do.
+        // A reference record past every buffered one, as nearly all are in a sorted file, cuts none
+        // of them and sorts after them all: the walk below would look at each and change nothing.
+        // The buffer holds every reference record since the last variant, so those walks made the
+        // time grow with the square of that distance.
         if hom_ref && variant_start > self.furthest {
             return self.push_block(vc, variant_start);
         }
@@ -1374,7 +1390,10 @@ impl ReblockingWriter {
         Ok(())
     }
 
-    /// A reference record, which started at `start`, put at the end of the buffer.
+    /// The end of `add` for a reference record: checked against what is written, then buffered.
+    ///
+    /// `block` may have been moved past what is written. The message still names the `start` it came
+    /// with, as the Java's does: `vc` there is the record, and `newHomRefBlock` the moved copy.
     fn push_block(&mut self, block: VariantContext, start: i64) -> Result<(), EngineError> {
         // `ReblockGVCF.isHomRefBlock(vc)`: one ALT and it is `<NON_REF>`.
         let is_block = block.alleles.len() == 2 && is_non_ref(&block.alleles[1]);
@@ -1395,7 +1414,10 @@ impl ReblockingWriter {
         Ok(())
     }
 
-    /// `homRefBlockBuffer.removeAll(completedBlocks)`, by position in the buffer, ascending.
+    /// `homRefBlockBuffer.removeAll(completedBlocks)`, by position in the buffer.
+    ///
+    /// The walk meets the blocks in the buffer's order, so the positions come sorted and can be
+    /// looked up by halves: a variant completes every block since the one before it.
     ///
     /// `retain` keeps the elements its closure answers `true` for, in order; the closure counts
     /// the positions itself.
@@ -1542,6 +1564,8 @@ mod tests {
         assert_eq!(calculate_gq_from_pls(&[40, 0, 10]).unwrap(), 10);
     }
 
+    /// Two writers are given the same records: one takes the short way out of `add` when it can, the
+    /// other always walks its buffer. They hold as many records after each, and write the same ones.
     #[test]
     fn a_block_past_the_buffer_goes_where_the_walk_puts_it() {
         struct Bases;
@@ -1558,31 +1582,27 @@ mod tests {
         let bands = parse_partitions(&[20, 60]).unwrap();
         let mut writer = ReblockingWriter::new(bands, false, options);
         let mut walked = writer.clone();
+        let [base, other, any] = [("A", true), ("C", false), ("<NON_REF>", false)]
+            .map(|(bases, reference)| Allele::from_str(bases, reference).unwrap());
         let mut start = 1;
         for number in 0..2_000i64 {
-            let base = Allele::create(b"A", true).unwrap();
-            let other = Allele::create(b"C", false).unwrap();
-            let non_ref = Allele::create(b"<NON_REF>", false).unwrap();
-            let (alleles, called, pl) = match number % 23 {
-                0 => (
-                    vec![base.clone(), other.clone(), non_ref],
-                    [base, other],
-                    vec![300, 0, 9],
-                ),
-                _ => (
-                    vec![base.clone(), non_ref],
-                    [base.clone(), base],
-                    vec![0, 30, 40],
-                ),
+            // One record in 23 is a variant.
+            let (alleles, called, pl) = if number % 23 == 0 {
+                (vec![&base, &other, &any], [&base, &other], [300, 0, 9])
+            } else {
+                (vec![&base, &any], [&base, &base], [0, 30, 40])
             };
-            let mut genotype = Genotype::new("s", called.to_vec());
+            let mut genotype = Genotype::new("s", called.map(Allele::clone).to_vec());
             genotype.gq = Some((number * 7 % 90) as i32);
-            genotype.pl = Some(pl);
+            genotype.pl = Some(pl.to_vec());
+            let alleles = alleles.into_iter().cloned().collect();
             let mut record = VariantContext::new("chr1", start, alleles);
             record.stop = start + number % 11;
             record.attributes = vec![("END".to_string(), Value::Int(record.stop))];
             record.genotypes = GenotypesContext::new(vec![genotype]);
+            // One record in seven is reached by the one before it.
             start = record.stop + i64::from(number % 7 != 0);
+            // No record starts after this, so this writer has no short way.
             walked.furthest = i64::MAX;
             walked.add(record.clone(), &mut Bases).unwrap();
             writer.add(record, &mut Bases).unwrap();
@@ -1591,10 +1611,8 @@ mod tests {
         writer.close().unwrap();
         walked.close().unwrap();
         assert!(writer.written.len() > 100);
-        assert_eq!(
-            format!("{:?}", writer.written),
-            format!("{:?}", walked.written)
-        );
+        let [short, long] = [&writer, &walked].map(|writer| format!("{:?}", writer.written));
+        assert_eq!(short, long);
     }
 
     #[test]

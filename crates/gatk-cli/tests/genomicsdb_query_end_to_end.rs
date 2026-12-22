@@ -216,8 +216,9 @@ fn the_callers_read_the_workspace_as_the_reference_does() {
 }
 
 /// A query cut into pieces is the query: over reference blocks and SNPs, where each piece starts from
-/// the calls the one before leaves, and over deletions with a SNP inside, where the END copies show
-/// a deletion the query is done with.
+/// the calls the one before leaves, and over deletions with a SNP inside. The import ends these before
+/// the SNP but for their first cell, so a piece that begins in one finds another end than the query,
+/// and has to be scanned again.
 #[test]
 fn a_query_on_threads_is_the_query() {
     use gatk_tools::genomicsdb_query::{ExportOptions, Workspace};
@@ -280,7 +281,7 @@ fn a_query_on_threads_is_the_query() {
         for period in 0..3_500 {
             let start = 1 + period * 100 + sample * 33;
             text += &variant("chr2", start, &long, "A");
-            text += &variant("chr2", start + 4, "A", "G");
+            text += &variant("chr2", start + 40, "A", "G");
             text += &block("chr2", start + 80, start + 99);
         }
         let path = root.join(format!("s{sample}.g.vcf")).display().to_string();

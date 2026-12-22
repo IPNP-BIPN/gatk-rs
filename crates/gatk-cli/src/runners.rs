@@ -19296,6 +19296,7 @@ fn combine_gvcfs_run(parser: &Parser, stream: bool) -> Outcome {
 /// number of their input, and a `None` after the last; `write` is handed what was made, in order,
 /// and a `None` after the last, and hands over the lines. `None`, the output abandoned, when
 /// anything stops it.
+#[allow(clippy::too_many_arguments)]
 fn walk_streamed<S: Send, M: Send>(
     driving: &multi_variant::DrivingVariants,
     readers: Vec<(crate::vcf_stream::LineReader, usize)>,
@@ -21537,7 +21538,7 @@ fn dbsnp_cursor(path: &str) -> Option<gatk_tools::genotype_gvcfs::Dbsnp> {
             let line = records.next_with(&mut before)?;
             Some(match line {
                 Ok(Taken::Line(start)) => Ok(DbsnpLine::Before(start)),
-                Ok(Taken::Record(record)) => Ok(DbsnpLine::Record(record)),
+                Ok(Taken::Record(record)) => Ok(DbsnpLine::Record(Box::new(record))),
                 Err(failure) => Err(format!("{failure:?}")),
             })
         })
@@ -21925,11 +21926,8 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Result<Outcome, Thrown
                     });
                 let mut engine = make_engine(None);
                 let mut calls = Vec::new();
-                engine.call_ahead(records.map(|record| record.map_err(failed)), |answer| {
-                    if !matches!(answer, ggvcfs::Ahead::Called(None)) {
-                        calls.push(answer);
-                    }
-                })?;
+                let records = records.map(|record| record.map_err(failed));
+                engine.call_ahead(records, |answer| calls.push(answer))?;
                 Ok(Some((calls, engine.genotyping)))
             };
             let mut unwritten = None;
@@ -21960,7 +21958,7 @@ fn genotype_gvcfs_run(parser: &Parser, streamed: bool) -> Result<Outcome, Thrown
                     let mut calls = Vec::new();
                     for answer in answers {
                         let called = match answer {
-                            ggvcfs::Ahead::Called(called) => called,
+                            ggvcfs::Ahead::Called(call) => Some(*call),
                             ggvcfs::Ahead::InTurn(record) => {
                                 let (record, before) = *record;
                                 engine.genotyping.follow(before);
