@@ -46,6 +46,25 @@ assert rules == {"identity-hashes"}, rules
 _, rules = fired(lambda: run_array.identity_hashes_masked("out.vcf", "a_id_123_seq (45)"))
 assert rules == set(), rules
 
+# A MAF's two tool lines, under three dates GATK's own set was read at (apart in each order, then in
+# one bucket): the set's order is one answer, whatever the date, and the other order is another.
+def maf_header(date, order):
+    lines = {"s": "## source=Funcotator\n",
+             "c": '## GATKCommandLine=<ID=Funcotator,CommandLine="Funcotator --output x.maf",Version="4.7.0.0",'
+                  f'Date="{date}">\n'}
+    text = "".join(lines[line] for line in order) + "##  Funcotator 4.7.0.0 | Date 20261322T081302 | x\nchr1\n"
+    return fired(lambda: run_array.without_start_time(text))
+
+
+maf_orders = {"December 23, 2026 at 2:36:51 PM CET": "sc", "December 27, 2026 at 3:31:34 AM CET": "cs",
+              "January 7, 2027 at 10:02:29 PM CET": "sc"}
+right = [maf_header(date, order) for date, order in maf_orders.items()]
+assert right[0] == right[1] == right[2] and right[0][1] == {"start-time", "maf-header-order"}, right
+assert 'Version="4.7.0.0",Date="<date>">' in right[0][0], right
+for date, order in maf_orders.items():
+    text, rules = maf_header(date, order[::-1])
+    assert text != right[0][0] and rules == {"start-time"}, (date, text, rules)
+
 # An index whose indexed file is not an output (IndexFeatureFile's) is its inflated bytes.
 import tempfile  # noqa: E402
 with tempfile.TemporaryDirectory() as tmp:

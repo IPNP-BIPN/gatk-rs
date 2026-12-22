@@ -94,7 +94,9 @@ NORMALISATIONS = {
     "match-type-order": ("mask", "the order of CompareDuplicatesSpark's MatchType counts, a HashSet of enums"),
     "scorer-pickle": ("mask", "a scorer pickle's frames and its script's temporary-file digits"),
     "bwa-image-addresses": ("mask", "a BWA-MEM index image's pointers and structure padding"),
-    "start-time": ("mask", "a metrics file's `# Started on` value, a MAF header's date, a VCF's ##GATKCommandLine Date"),
+    "start-time": ("mask", "a metrics file's `# Started on` value, a MAF header's date, a VCF's or a MAF's GATKCommandLine Date"),
+    "maf-header-order": ("decode", "a MAF's `source` and `GATKCommandLine` lines put in one order when they stand as "
+                                   "their hash codes say"),
     "identity-hashes": ("mask", "JVM identity hashes in HaplotypeCaller's debug files, and their line order"),
     "error-log-time": ("mask", "the time stamp at the head of a refusal's log line"),
     "error-spark-task": ("mask", "a Spark refusal's task, stage and TID numbers"),
@@ -876,11 +878,15 @@ def traversals_unordered(raw):
 
 
 STARTED_ON = re.compile(r"^# Started on: .*$", re.MULTILINE)
-# `##GATKCommandLine=<...,Date="<now>">`, which every VCF written with its command line carries.
-COMMAND_LINE_DATE = re.compile(r'^(##GATKCommandLine=<.*?Date=")[^"]*(")', re.MULTILINE)
+# `##GATKCommandLine=<...,Date="<now>">`, which every VCF written with its command line carries, and
+# every MAF, with a space after the `##`.
+COMMAND_LINE_DATE = re.compile(r'^(## ?GATKCommandLine=<.*?Date=")[^"]*(")', re.MULTILINE)
 # `MafOutputRenderer.writeHeader` stamps the header with `new Date()` through the pattern
 # `yyyymmdd'T'hhmmss`, which is the wall clock again (the `mm` is minutes, not the month).
 MAF_DATE = re.compile(r"^(##  Funcotator \S+ \| Date )\d{8}T\d{6}( \| )", re.MULTILINE)
+# The two lines a MAF's header takes from the tool itself, which stand last before that one.
+MAF_TOOL_LINES = re.compile(r"^(## .*\n)(## .*\n)(?=##  Funcotator )", re.MULTILINE)
+MAF_COMMAND_LINE = re.compile(r'## GATKCommandLine=<ID=(.*?),CommandLine=(.*),Version="(.*?)",Date="(.*?)">\n')
 
 
 def tar_gz_members(raw):
@@ -1237,6 +1243,45 @@ def histogram_columns_sorted(text):
     return "\n".join(lines)
 
 
+def java_hash(text):
+    """`String.hashCode` by its Javadoc's formula, as an unsigned number."""
+    units, value = text.encode("utf-16-be"), 0
+    for at in range(0, len(units), 2):
+        value = 31 * value + int.from_bytes(units[at:at + 2], "big") & 0xFFFFFFFF
+    return value
+
+
+def maf_tool_lines(text):
+    """A MAF whose `source` and `GATKCommandLine` lines stand as their hash codes say, with the two in
+    one order and a line that says so; any other text as it is.
+
+    `MafOutputRenderer` takes them out of a `HashSet` of sixteen buckets, so which comes first follows
+    from their texts, the date in one of them included, and the reference's own order changes from run
+    to run. Two lines the other way round stay as written, which differs from both sides' right order.
+    """
+    def one_order(match):
+        command, source = sorted(match.groups())
+        fields = MAF_COMMAND_LINE.fullmatch(command)
+        if not fields or not source.startswith("## source="):
+            return match[0]
+        name, line, version, date = fields.groups()
+        if line.startswith('"'):
+            line = line[1:-1].replace('\\"', '"')
+        # `VCFHeaderLine.hashCode` and `VCFSimpleHeaderLine.hashCode` (htsjdk 5.0.0).
+        values = {"ID": name, "CommandLine": line, "Version": version, "Date": date}
+        codes = (31 * java_hash("source") + java_hash(source[len("## source="):-1]),
+                 31 ** 3 * java_hash("GATKCommandLine") + 31 * java_hash(name)
+                 + sum(java_hash(key) ^ java_hash(value) for key, value in values.items()))
+        source_bucket, command_bucket = ((code ^ (code & 0xFFFFFFFF) >> 16) & 15 for code in codes)
+        # `source` is added first, so it comes first in a bucket the two share.
+        if match.groups() != ((source, command) if source_bucket <= command_bucket else (command, source)):
+            return match[0]
+        note("maf-header-order")
+        return f"{source}{command}## (as their hash codes say)\n"
+
+    return MAF_TOOL_LINES.sub(one_order, text)
+
+
 def without_start_time(text):
     """A metrics file with its wall-clock line taken out, and a MAF's and a VCF header's dates.
 
@@ -1245,6 +1290,8 @@ def without_start_time(text):
     its value replaced, which still measures that both sides write it, where, and that everything
     around it is the same; only the time of day is not compared.
     """
+    # First, since the order of a MAF's lines follows from the date the rest takes out.
+    text = maf_tool_lines(text)
     masked = STARTED_ON.sub("# Started on: <start time>", text)
     masked = COMMAND_LINE_DATE.sub(r"\g<1><date>\g<2>", masked)
     masked = MAF_DATE.sub(r"\g<1><date>\g<2>", masked)
