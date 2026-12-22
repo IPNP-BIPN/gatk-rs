@@ -27,12 +27,15 @@ fn unclipped_span(read: &BamRecord) -> (i32, i32) {
 ///
 /// Per VCF record in each interval: the haplotype group that centres it best, the reads that
 /// contain it hard clipped to the group's span, the PairHMM likelihood of each read against each
-/// haplotype (the Java `LOGLESS_CACHING` kernel; the native ones are not ported), the reads the
-/// engine disqualifies taken away, the haplotypes' events merged at each start the span holds,
+/// haplotype (the Java `LOGLESS_CACHING` kernel; the native ones are not ported), or its flow
+/// likelihood when the engine is `FlowBased`, the reads the engine disqualifies taken away, the
+/// haplotypes' events merged at each start the span holds,
 /// the likelihoods marginalized onto the merged alleles, and one block per start that is the
 /// record's own.
 pub fn haplotype_based_variant_recaller(parser: &Parser) -> Outcome {
     use gatk_engine::interval::SimpleInterval;
+    use gatk_tools::flow_based_read::{has_flow_tags, read_group_info, FlowRead};
+    use gatk_tools::flow_likelihood_engine::{FlowLikelihoodEngine, MINIMAL_READ_LENGTH};
     use gatk_tools::haplotype_based_variant_recaller as hbvr;
     let ReadWalkerStart {
         source,
@@ -125,6 +128,19 @@ pub fn haplotype_based_variant_recaller(parser: &Parser) -> Outcome {
             0.02,
         ),
     };
+    let mismapping = double_or(parser, "phred-scaled-global-read-mismapping-rate", -1.0);
+    let flow_engine = flow_engine_arguments(parser).map(|arguments| FlowLikelihoodEngine {
+        arguments,
+        log10_global_read_mismapping_rate: if mismapping < 0.0 {
+            f64::NEG_INFINITY
+        } else {
+            mismapping / -10.0
+        },
+        expected_error_rate_per_base: settings.expected_error_rate_per_base,
+        dynamic_disqualification: settings.dynamic_disqualification,
+        read_disqualification_scale: settings.read_disqualification_scale,
+    });
+    let flow_arguments = flow_arguments(parser);
     let max_mnp_distance = number_or(parser, "max-mnp-distance", 0);
     let emit_spanning_dels = !flag(parser, "disable-spanning-event-genotyping");
     let alleles_indexed = has_feature_index(&alleles_path);
@@ -211,6 +227,8 @@ pub fn haplotype_based_variant_recaller(parser: &Parser) -> Outcome {
                 .query(std::slice::from_ref(&span_interval))
                 .map_err(reads_traversal_error)?;
             let mut reads: Vec<BamRecord> = Vec::new();
+            // `getKeyLength` of each read that is a flow read, zero for any other.
+            let mut key_lengths: Vec<i32> = Vec::new();
             for record in &candidates {
                 if record.flags & 0x4 != 0 {
                     continue;
@@ -234,10 +252,39 @@ pub fn haplotype_based_variant_recaller(parser: &Parser) -> Outcome {
                 if clipped.flags & 0x4 != 0 || clipped.cigar.elements.is_empty() {
                     continue;
                 }
+                let mut key_length = 0;
+                if has_flow_tags(&clipped) {
+                    let info = read_group_info(&clipped, &header).map_err(flow_refusal)?;
+                    let mut flow =
+                        FlowRead::new(&clipped, &info.flow_order, info.max_class, &flow_arguments)
+                            .and_then(|mut flow| flow.apply_alignment().map(|()| flow))
+                            .map_err(flow_refusal)?;
+                    flow.apply_base_clipping(
+                        (span.start - clipped.alignment_start).max(0),
+                        (read_end(&clipped) - span.end).max(0),
+                        true,
+                        clipped.read_bases.len() as i32,
+                        MINIMAL_READ_LENGTH,
+                    )
+                    .map_err(flow_refusal)?;
+                    if !flow.valid {
+                        continue;
+                    }
+                    key_length = flow.key.len() as i32;
+                }
+                key_lengths.push(key_length);
                 reads.push(clipped);
             }
+            if engine == "FlowBasedHMM" && reads.first().is_some_and(has_flow_tags) {
+                return Err(Thrown::non_user(
+                    PORT_LIMITATION,
+                    "HaplotypeBasedVariantRecaller does not run the FlowBasedHMM engine. This \
+                     message is the port's own and not GATK's."
+                        .to_string(),
+                ));
+            }
             if engine != "PairHMM" {
-                if let Some(read) = reads.first() {
+                if let Some(read) = reads.first().filter(|read| !has_flow_tags(read)) {
                     return Err(Thrown::non_user(
                         "java.lang.IllegalArgumentException",
                         format!(
@@ -267,26 +314,61 @@ pub fn haplotype_based_variant_recaller(parser: &Parser) -> Outcome {
                 };
                 index_of_member.push(at);
             }
-            let engine_reads: Vec<hbvr::EngineRead> = reads
-                .iter()
-                .map(|read| {
-                    let tag = |name: &[u8; 2]| match read.tags.get(htsjdk_bam::tag::Tag::new(name))
-                    {
-                        Some(htsjdk_bam::tag::TagValue::Str(text)) => {
-                            Some(text.bytes().map(|b| b.wrapping_sub(33)).collect())
-                        }
-                        _ => None,
+            let result = if let Some(flow_engine) = &flow_engine {
+                let mut haplotypes = Vec::with_capacity(distinct.len());
+                for (at, bases) in distinct.iter().enumerate() {
+                    let member = members[index_of_member
+                        .iter()
+                        .position(|index| *index == at)
+                        .expect("every haplotype came from a record")];
+                    let failed = |error: String| {
+                        Thrown::non_user("java.lang.IllegalArgumentException", error)
                     };
-                    hbvr::EngineRead {
-                        bases: read.read_bases.clone(),
-                        quals: read.base_qualities.clone(),
-                        insertion_quals: tag(b"BI"),
-                        deletion_quals: tag(b"BD"),
-                        mapping_quality: read.mapping_quality,
-                    }
-                })
-                .collect();
-            let result = hbvr::compute_likelihoods(&distinct, &engine_reads, &settings);
+                    let mut haplotype = gatk_engine::haplotype::Haplotype::non_reference(bases)
+                        .map_err(|error| failed(format!("{error:?}")))?;
+                    haplotype.set_genome_location(span_interval.clone());
+                    haplotype
+                        .set_cigar(&member.cigar)
+                        .map_err(|error| failed(format!("{error:?}")))?;
+                    haplotypes.push(haplotype);
+                }
+                let kept: Vec<usize> = (0..reads.len()).collect();
+                let scored = flow_engine
+                    .unfiltered_read_likelihoods(
+                        &haplotypes,
+                        &header,
+                        &["sm1".to_string()],
+                        std::slice::from_ref(&reads),
+                    )
+                    .map_err(|error| Thrown::non_user(PORT_FAILURE, error.render()))?;
+                hbvr::EngineResult {
+                    likelihoods: (0..haplotypes.len())
+                        .map(|h| kept.iter().map(|&r| scored.value(0, h, r)).collect())
+                        .collect(),
+                    kept,
+                }
+            } else {
+                let engine_reads: Vec<hbvr::EngineRead> = reads
+                    .iter()
+                    .map(|read| {
+                        let tag =
+                            |name: &[u8; 2]| match read.tags.get(htsjdk_bam::tag::Tag::new(name)) {
+                                Some(htsjdk_bam::tag::TagValue::Str(text)) => {
+                                    Some(text.bytes().map(|b| b.wrapping_sub(33)).collect())
+                                }
+                                _ => None,
+                            };
+                        hbvr::EngineRead {
+                            bases: read.read_bases.clone(),
+                            quals: read.base_qualities.clone(),
+                            insertion_quals: tag(b"BI"),
+                            deletion_quals: tag(b"BD"),
+                            mapping_quality: read.mapping_quality,
+                        }
+                    })
+                    .collect();
+                hbvr::compute_likelihoods(&distinct, &engine_reads, &settings)
+            };
 
             // simplifiedAssignGenotypeLikelihood.
             let mut maps = Vec::with_capacity(members.len());
@@ -378,7 +460,7 @@ pub fn haplotype_based_variant_recaller(parser: &Parser) -> Outcome {
                         is_duplicate: read.flags & 0x400 != 0,
                         is_reverse: read.flags & 0x10 != 0,
                         mapping_quality: i32::from(read.mapping_quality),
-                        key_length: 0,
+                        key_length: key_lengths[r],
                         sample: sample_of(read),
                         unclipped_start,
                         unclipped_end,

@@ -32,7 +32,7 @@ const MAX_CATASTROPHIC_ERRORS_FOR_READ_CAP: f64 = 2.0;
 /// `ALIGNMENT_UNCERTAINTY`.
 const ALIGNMENT_UNCERTAINTY: i32 = 4;
 /// `FlowBasedRead.MINIMAL_READ_LENGTH`.
-const MINIMAL_READ_LENGTH: i32 = 10;
+pub const MINIMAL_READ_LENGTH: i32 = 10;
 
 /// `FlowBasedAlignmentArgumentCollection`: the matrix's arguments and the engine's own.
 #[derive(Debug, Clone, PartialEq)]
@@ -116,8 +116,8 @@ struct ScoredHaplotype {
 }
 
 impl FlowLikelihoodEngine {
-    /// `computeReadLikelihoods(haplotypes, header, samples, perSampleReadList, filterPoorly)`,
-    /// normalized and filtered.
+    /// `computeReadLikelihoods(haplotypes, header, samples, perSampleReadList, true)`, normalized
+    /// and filtered.
     pub fn compute_read_likelihoods(
         &self,
         haplotypes: &[Haplotype],
@@ -125,20 +125,7 @@ impl FlowLikelihoodEngine {
         samples: &[String],
         reads: &[Vec<BamRecord>],
     ) -> Result<AlleleLikelihoods<BamRecord, Haplotype>, FlowEngineError> {
-        let mut values = Vec::with_capacity(samples.len());
-        for sample_reads in reads {
-            values.push(self.sample_matrix(haplotypes, header, sample_reads)?);
-        }
-        let mut result = AlleleLikelihoods::new(
-            SampleList::new(samples),
-            AlleleList::new(haplotypes),
-            reads.to_vec(),
-            values,
-        )
-        .map_err(|e| FlowEngineError::Likelihoods(format!("{e:?}")))?;
-        result
-            .normalize_likelihoods(self.log10_global_read_mismapping_rate, true)
-            .map_err(|e| FlowEngineError::Likelihoods(format!("{e:?}")))?;
+        let mut result = self.unfiltered_read_likelihoods(haplotypes, header, samples, reads)?;
         let expected = self.expected_error_rate_per_base;
         let filling = self.arguments.flow.filling_value;
         let dynamic = self.dynamic_disqualification;
@@ -160,6 +147,31 @@ impl FlowLikelihoodEngine {
                     fixed(true)
                 }
             })
+            .map_err(|e| FlowEngineError::Likelihoods(format!("{e:?}")))?;
+        Ok(result)
+    }
+
+    /// `computeReadLikelihoods` with `filterPoorly` false: normalized, every read kept.
+    pub fn unfiltered_read_likelihoods(
+        &self,
+        haplotypes: &[Haplotype],
+        header: &SamHeader,
+        samples: &[String],
+        reads: &[Vec<BamRecord>],
+    ) -> Result<AlleleLikelihoods<BamRecord, Haplotype>, FlowEngineError> {
+        let mut values = Vec::with_capacity(samples.len());
+        for sample_reads in reads {
+            values.push(self.sample_matrix(haplotypes, header, sample_reads)?);
+        }
+        let mut result = AlleleLikelihoods::new(
+            SampleList::new(samples),
+            AlleleList::new(haplotypes),
+            reads.to_vec(),
+            values,
+        )
+        .map_err(|e| FlowEngineError::Likelihoods(format!("{e:?}")))?;
+        result
+            .normalize_likelihoods(self.log10_global_read_mismapping_rate, true)
             .map_err(|e| FlowEngineError::Likelihoods(format!("{e:?}")))?;
         Ok(result)
     }
