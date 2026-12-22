@@ -715,6 +715,18 @@ mod tests {
         }
     }
 
+    /// `new BAQ(0.2, 0.4, 3, 4)`'s answer, with gaps so likely that the band's edges weigh.
+    #[test]
+    fn nothing_lies_beyond_the_band() {
+        let (mut state, mut q) = ([0; 13], [0; 13]);
+        let (reference, query) = (b"TGGTGACC", b"GACCTACGTTAGA");
+        Baq::with_parameters(0.2, 0.4, 3, 4)
+            .hmm_glocal(reference, query, 0, 13, &[30; 13], &mut state, &mut q)
+            .expect("a BAQ");
+        assert_eq!(state, [16, 20, 24, 28, 29, 29, 29, 29, 29, 29, 29, 29, 29]);
+        assert_eq!(q, [11, 15, 7, 4, 4, 4, 4, 27, 28, 28, 29, 30, 32]);
+    }
+
     #[test]
     fn the_tag_is_the_difference_and_not_the_value() {
         // Equal quality and BAQ is the zero of the encoding.
