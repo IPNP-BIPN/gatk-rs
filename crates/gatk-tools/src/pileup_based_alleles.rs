@@ -659,7 +659,10 @@ pub fn inject_pileup_events(
     }
 
     let kmer_size = arguments.filtering_kmer_size.max(0) as usize;
-    let read_kmers = kmer_read_counts(region.hard_clipped_pileup_reads(), kmer_size);
+    // Asked for only by an event that makes more haplotypes than are kept, which few do.
+    let read_kmers = std::cell::LazyCell::new(|| {
+        kmer_read_counts(region.hard_clipped_pileup_reads(), kmer_size)
+    });
 
     let mut ordered: Vec<&Event> = good.iter().collect();
     ordered.sort_by_key(|e| e.start());
@@ -701,7 +704,7 @@ pub fn inject_pileup_events(
         }
         let kept = filter_pileup_haplotypes(
             new_haplotypes,
-            &read_kmers,
+            || &read_kmers,
             arguments.num_haplotypes_to_iterate,
             kmer_size,
         );
@@ -802,7 +805,7 @@ fn insert_allele(base: &Haplotype, event: &Event) -> Result<Option<Vec<u8>>, Str
 }
 
 /// `getKmerReadCounts`, as far as anything reads it: which k-mers some read holds.
-fn kmer_read_counts(reads: &[BamRecord], kmer_size: usize) -> std::collections::HashSet<Vec<u8>> {
+fn kmer_read_counts(reads: &[BamRecord], kmer_size: usize) -> std::collections::HashSet<&[u8]> {
     let mut kmers = std::collections::HashSet::new();
     for read in reads {
         let bases = &read.read_bases;
@@ -810,7 +813,7 @@ fn kmer_read_counts(reads: &[BamRecord], kmer_size: usize) -> std::collections::
             continue;
         }
         for i in 0..=bases.len() - kmer_size {
-            kmers.insert(bases[i..i + kmer_size].to_vec());
+            kmers.insert(&bases[i..i + kmer_size]);
         }
     }
     kmers
@@ -818,15 +821,16 @@ fn kmer_read_counts(reads: &[BamRecord], kmer_size: usize) -> std::collections::
 
 /// `filterPileupHaplotypes`: at most `count`, by the number of their distinct k-mers some read
 /// holds, ties kept as good as the last place and then ordered by bases.
-fn filter_pileup_haplotypes(
+fn filter_pileup_haplotypes<'k>(
     haplotypes: Vec<Haplotype>,
-    read_kmers: &std::collections::HashSet<Vec<u8>>,
+    read_kmers: impl FnOnce() -> &'k std::collections::HashSet<&'k [u8]>,
     count: i32,
     kmer_size: usize,
 ) -> Vec<Haplotype> {
     if haplotypes.len() as i64 <= i64::from(count) {
         return haplotypes;
     }
+    let read_kmers = read_kmers();
     let scores: Vec<i64> = haplotypes
         .iter()
         .map(|h| {
