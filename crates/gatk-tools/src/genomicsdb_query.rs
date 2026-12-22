@@ -3845,8 +3845,7 @@ mod tests {
         let mut starts = Vec::new();
         for tile in &tiles {
             starts.push(file.len() as u64);
-            // SAFETY: a pure function of the length.
-            let mut size = unsafe { compressBound(tile.len() as uLong) };
+            let mut size = compressBound(tile.len() as uLong);
             let mut compressed = vec![0u8; size as usize];
             // SAFETY: `compressed` holds `size` bytes and `tile` its length.
             let status = unsafe {
