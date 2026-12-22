@@ -15488,6 +15488,7 @@ pub fn add_flow_snv_quality(parser: &Parser) -> Outcome {
 pub fn flow_pairhmm_align_reads_to_haplotypes(parser: &Parser) -> Outcome {
     use gatk_tools::flow_based_read::{read_group_info, FlowRead};
     use gatk_tools::flow_pairhmm_align_reads_to_haplotypes as align;
+    use std::io::Write;
     let ReadWalkerStart {
         source,
         header,
@@ -15499,7 +15500,9 @@ pub fn flow_pairhmm_align_reads_to_haplotypes(parser: &Parser) -> Outcome {
     })?;
     let filter = read_filter(parser, &filters, &header)?;
     // The writer opens its file before anything else can fail.
-    write_file(&output, b"")?;
+    let output_failed =
+        |error: std::io::Error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}"));
+    let mut file = output_file::open(std::path::Path::new(&output)).map_err(output_failed)?;
     let fasta_path = argument(parser, "haplotypes").unwrap_or_default();
     let fasta = std::fs::read_to_string(&fasta_path).map_err(|error| {
         Thrown::non_user(
@@ -15563,16 +15566,20 @@ pub fn flow_pairhmm_align_reads_to_haplotypes(parser: &Parser) -> Outcome {
         })
     };
 
-    let reads = gatk_tools::read_walker::traverse(&source, &intervals, &filter)
+    let concise = flag(parser, "concise-output-format");
+    let mut reads = gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &filter)
         .map_err(reads_traversal_error)?;
-    let mut rows: Vec<(String, Vec<f64>)> = Vec::new();
-    let mut chunks: Vec<&[htsjdk_bam::record::BamRecord]> =
-        reads.chunks(align::BUFFER_SIZE_LIMIT).collect();
-    if reads.len() % align::BUFFER_SIZE_LIMIT == 0 {
-        chunks.push(&[]);
-    }
-    for chunk in chunks {
-        let (flow_order, max_class) = match chunk.first() {
+    let mut more = true;
+    let buffers = std::iter::from_fn(|| {
+        more.then(|| {
+            let buffer: Result<Vec<_>, _> = reads.by_ref().take(align::BUFFER_SIZE_LIMIT).collect();
+            // The buffer the traversal ends in is scored too, be it empty.
+            more = matches!(&buffer, Ok(reads) if reads.len() == align::BUFFER_SIZE_LIMIT);
+            buffer.map_err(reads_traversal_error)
+        })
+    });
+    let score = |reads: Vec<BamRecord>| -> Result<String, Thrown> {
+        let (flow_order, max_class) = match reads.first() {
             Some(first) => {
                 let info = read_group_info(first, &header).map_err(flow_refusal)?;
                 (cycle_order(&info.flow_order)?, info.max_class)
@@ -15595,8 +15602,8 @@ pub fn flow_pairhmm_align_reads_to_haplotypes(parser: &Parser) -> Outcome {
                 }
             }
         };
-        let mut flow_reads = Vec::with_capacity(chunk.len());
-        for read in chunk {
+        let mut flow_reads = Vec::with_capacity(reads.len());
+        for read in &reads {
             let mut flow_read =
                 FlowRead::new(read, &flow_order, max_class, &flow).map_err(flow_refusal)?;
             flow_read.apply_alignment().map_err(flow_refusal)?;
@@ -15614,20 +15621,40 @@ pub fn flow_pairhmm_align_reads_to_haplotypes(parser: &Parser) -> Outcome {
                 )
             })?);
         }
-        for (read, flow_read) in chunk.iter().zip(&flow_reads) {
-            let scores = flow_haplotypes
+        let mut rows = String::new();
+        let mut likely = 0;
+        for (read, flow_read) in reads.iter().zip(&flow_reads) {
+            let mut scorer = align::Scorer::new(flow_read, optimized, likely);
+            let scores: Vec<f64> = flow_haplotypes
                 .iter()
-                .map(|haplotype| align::exact_length_score(haplotype, flow_read, optimized))
+                .map(|haplotype| scorer.score(haplotype, 0..haplotype.key.len()))
                 .collect();
-            rows.push((read.read_name.clone(), scores));
+            likely = scorer.likely;
+            rows += &if concise {
+                align::concise_row(&read.read_name, &align::concise(&haplotypes, &scores))
+            } else {
+                align::expanded_row(&read.read_name, &scores)
+            };
+            rows.push('\n');
         }
-    }
-    let text = if flag(parser, "concise-output-format") {
-        align::concise_file(&haplotypes, &rows)
-    } else {
-        align::expanded_file(&haplotypes, &rows)
+        Ok(rows)
     };
-    write_file(&output, text.as_bytes())?;
+    let mut head = Some(if concise {
+        align::CONCISE_HEADER.to_string()
+    } else {
+        align::expanded_header(&haplotypes)
+    });
+    gatk_tools::in_order::each_in_order_apart(
+        gatk_tools::in_order::threads(),
+        buffers,
+        score,
+        |rows| {
+            let rows = rows?;
+            let head = head.take().map_or(String::new(), |head| head + "\n");
+            file.write_all((head + &rows).as_bytes())
+                .map_err(output_failed)
+        },
+    )?;
     Ok(None)
 }
 

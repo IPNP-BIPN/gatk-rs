@@ -374,9 +374,9 @@ impl FlowRead {
         read_length: i32,
         minimal_read_length: i32,
     ) -> Result<(), FlowReadError> {
-        let (clip_left, left_hmer_clip) = find_clipping(clip_left_base, &self.key);
-        let reversed: Vec<i32> = self.key.iter().rev().copied().collect();
-        let (clip_right, right_hmer_clip) = find_clipping(clip_right_base, &reversed);
+        let key = self.key.iter().copied();
+        let (clip_left, left_hmer_clip) = find_clipping(clip_left_base, key.clone());
+        let (clip_right, right_hmer_clip) = find_clipping(clip_right_base, key.rev());
         if read_length - clip_left_base - clip_right_base < minimal_read_length {
             self.valid = false;
         } else {
@@ -565,34 +565,21 @@ impl FlowRead {
     }
 }
 
-/// `FlowBasedReadUtils.findLeftClipping` over a key (or `findRightClipping` over the reversed
-/// key): the flow the clip stops in, and how many of that flow's bases it takes.
-pub fn find_clipping(base_clipping: i32, key: &[i32]) -> (i32, i32) {
+/// `FlowBasedReadUtils.findLeftClipping` over a key's hmers, or `findRightClipping` over them from
+/// the last: the flow the clip stops in, and how many of that flow's bases it takes.
+pub fn find_clipping(base_clipping: i32, key: impl Iterator<Item = i32>) -> (i32, i32) {
     if base_clipping == 0 {
         return (0, 0);
     }
-    let flow2base = key_to_base(key);
-    let mut stop_clip = 0usize;
-    for i in 0..flow2base.len() {
-        if flow2base[i] + key[i] >= base_clipping {
-            stop_clip = i;
-            break;
+    // `FlowBasedKeyCodec.getKeyToBase`: the index of the last base before the flow.
+    let mut base = -1;
+    for (flow, hmer) in key.enumerate() {
+        if base + hmer >= base_clipping {
+            return (flow as i32, base_clipping - base - 1);
         }
+        base += hmer;
     }
-    let base = flow2base.get(stop_clip).copied().unwrap_or(-1);
-    (stop_clip as i32, base_clipping - base - 1)
-}
-
-/// `FlowBasedKeyCodec.getKeyToBase`: for each flow, the index of the last base before it.
-pub fn key_to_base(key: &[i32]) -> Vec<i32> {
-    let mut result = vec![0i32; key.len()];
-    if !result.is_empty() {
-        result[0] = -1;
-    }
-    for i in 1..result.len() {
-        result[i] = result[i - 1] + key[i - 1];
-    }
-    result
+    (0, base_clipping)
 }
 
 fn find_first_non_zero(key: &[i32]) -> Option<usize> {
