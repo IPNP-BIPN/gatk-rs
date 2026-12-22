@@ -216,6 +216,17 @@ pipe's reader receives nothing (`PrintVariantsSpark` and `PrintReadsSpark`, meas
 writes into the pipe, as both do in the other tools. Over an old file or a link it does as GATK: a
 new file has the name, and what the link led to is left alone.
 
+**What a failed HaplotypeCaller or Mutect2 run leaves can end elsewhere.** The refusal and the exit
+status are GATK's, but the port drops the whole window of loci in which the walk failed, where GATK has
+written the blocks that were over before the read. Measured on small files whose read cannot be read or
+piled up in the middle of a contig:
+
+- `HaplotypeCaller -ERC GVCF`, a read beyond the dictionary: 115 records in GATK, 114 in the port; the
+  one more is the reference block `chr2:1-2700`.
+- the same with `--disable-tool-default-read-filters true`, a read that starts with a deletion: 1 record
+  (`chr1:1-4500`) and 0.
+- without `-ERC GVCF`, the same two reads: the same records, 5 and 0.
+
 ## 6. Covering arrays that compare refusals only
 
 An array row the reference refuses is compared like any other, so a tool can stand at share 1.000
@@ -244,7 +255,9 @@ run has the same sha256 on both.
 Deflate is about 2.3 s of CombineGVCFs' 40 s CPU on that gVCF (6.6 % of profile samples, macOS
 arm64). Both tools' total CPU is below GATK's: VariantFiltration in the nightly x86-64 run takes
 3.7 s against 11.8 s. Benjamin accepted this gap on 2026-12-10: up to about 1.5 % larger than GKL,
-with no write-time regression. `VariantStreamWriter` (htsjdk_bgzf with the GKL deflater, used by
+with no write-time regression. noodles-bgzf also cuts its blocks at 65,495 bytes of text and htsjdk at
+65,498, so past the first block the offsets of a `.tbi` are others, and lead to the same records
+(measured on a GVCF of 2.2 MB, 36 blocks in both). `VariantStreamWriter` (htsjdk_bgzf with the GKL deflater, used by
 SelectVariants) writes GKL's bytes until the noodles migration moves it. Goldens and the scale
 run compare decompressed content, not compressed bytes.
 
