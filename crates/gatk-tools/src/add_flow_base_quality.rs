@@ -378,15 +378,8 @@ pub fn add_base_quality_to_record(
     header: &htsjdk_bam::header::SamHeader,
     settings: &Settings,
 ) -> Result<(), crate::flow_based_read::FlowReadError> {
-    use crate::flow_based_read::{has_flow_tags, read_group_info, FlowRead, FlowReadError};
+    use crate::flow_based_read::{read_group_info, FlowRead};
     use htsjdk_bam::tag::{Tag, TagValue};
-    if !has_flow_tags(record) {
-        return Err(FlowReadError {
-            class: "java.lang.IllegalArgumentException",
-            message: "a read without flow tags".to_string(),
-            port_limitation: true,
-        });
-    }
     let info = read_group_info(record, header)?;
     // onTraversalStart: "do not trim the boundary homopolymers as the default".
     let mut flow = settings.flow.clone();

@@ -84,9 +84,21 @@ pub fn create_program_group_id(header: &SamHeader, tool_name: &str) -> String {
     }
 }
 
-/// `GATKTool.getHeaderForSAMWriter`: the reads header with the tool's `@PG` appended.
+/// `GATKTool.getHeaderForSAMWriter`: the reads header with the tool's `@PG` appended, and the
+/// `SO:unsorted` that `SAMFileWriterImpl.setHeader` gives a header without one.
 pub fn header_for_sam_writer(header: &SamHeader, tool_name: &str, options: &Options) -> SamHeader {
     let mut header = header.clone();
+    // `new SAMFileHeader()`, which an `@HD` line without a version leaves as it was.
+    if header
+        .attributes
+        .get(htsjdk_bam::header::VERSION_TAG)
+        .is_none()
+    {
+        header.attributes = SamHeader::new().attributes;
+    }
+    if header.attributes.get("SO").is_none() {
+        header.set_sort_order("unsorted");
+    }
     if !options.add_output_sam_program_record {
         return header;
     }

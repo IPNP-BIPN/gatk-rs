@@ -470,7 +470,7 @@ fn prepare_reads(
     source: &ReadsDataSource,
     prepare: &PrepareRead<'_>,
 ) -> Result<Vec<BamRecord>, Thrown> {
-    let reads_error = |error: gatk_engine::reads::ReadsError| Thrown::user(format!("{error:?}"));
+    let reads_error = |error: gatk_engine::reads::ReadsError| reads_traversal_error(error);
     let (mut kept, mut refused) = (Vec::new(), None);
     for read in source.records_all().map_err(reads_error)? {
         let read = read.map_err(reads_error)?;
@@ -1318,8 +1318,7 @@ fn open_walker_reads(
     } else if let (Some(_), true, Some(_)) = (bytes, compressed, decompressed) {
         // The answer is `open`'s or its fallback's: a header that does not parse is the
         // fallback's refusal, and an index that does not parse is no index.
-        let mut source = ReadsDataSource::open_unindexed(path)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        let mut source = ReadsDataSource::open_unindexed(path).map_err(reads_traversal_error)?;
         if let Some(index) = &index {
             let _ = source.load_index(index);
         }
@@ -1330,11 +1329,9 @@ fn open_walker_reads(
             // checks after this one run first and one of them is usually what refuses.
             Some(index) => match ReadsDataSource::open(path, index) {
                 Ok(source) => source,
-                Err(_) => ReadsDataSource::open_unindexed(path)
-                    .map_err(|error| Thrown::user(format!("{error:?}")))?,
+                Err(_) => ReadsDataSource::open_unindexed(path).map_err(reads_traversal_error)?,
             },
-            None => ReadsDataSource::open_unindexed(path)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?,
+            None => ReadsDataSource::open_unindexed(path).map_err(reads_traversal_error)?,
         })
     };
     Ok((source, index, deferred_parse_refusal))
@@ -1552,7 +1549,7 @@ pub fn count_reads(parser: &Parser) -> Outcome {
 
     let filter = read_filter(parser, &filters, &header)?;
     let count = gatk_tools::count_reads::count_reads(&source, &intervals, &filter)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        .map_err(reads_traversal_error)?;
     if let Some(output) = argument(parser, "output") {
         // `print`, not `println`: the file is the number's digits and nothing else.
         std::fs::write(&output, gatk_tools::count_reads::output(count))
@@ -2146,8 +2143,7 @@ fn reads_dictionary(
     if !is_binary {
         return Ok(Vec::new());
     }
-    let source = ReadsDataSource::open_unindexed(file)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+    let source = ReadsDataSource::open_unindexed(file).map_err(reads_traversal_error)?;
     Ok(source.header().sequences.clone())
 }
 
@@ -3083,7 +3079,7 @@ pub fn count_bases(parser: &Parser) -> Outcome {
 
     let filter = read_filter(parser, &filters, &header)?;
     let count = gatk_tools::count_reads::count_bases(&source, &intervals, &filter)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        .map_err(reads_traversal_error)?;
 
     if let Some(output) = argument(parser, "output") {
         // `print`, not `println`: the file is the number's digits and nothing else.
@@ -3109,9 +3105,9 @@ pub fn flag_stat(parser: &Parser) -> Outcome {
     let mut status = gatk_tools::counting_walkers::FlagStatus::default();
     // A read at a time: a refusal partway is the same refusal, and nothing is written before it.
     let records = gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &filter)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        .map_err(reads_traversal_error)?;
     for record in records {
-        let record = record.map_err(|error| Thrown::user(format!("{error:?}")))?;
+        let record = record.map_err(reads_traversal_error)?;
         status.add(
             &record,
             contig_name(&header, record.reference_index),
@@ -3427,6 +3423,10 @@ fn locus_traversal_error(error: gatk_tools::locus_walker::LocusWalkerError) -> T
         gatk_tools::locus_walker::LocusWalkerError::NoLoci => Thrown::non_user(
             "java.lang.IllegalArgumentException",
             "BUG: GenomeLoc in Alignment context is null",
+        ),
+        gatk_tools::locus_walker::LocusWalkerError::NoSamples => Thrown::non_user(
+            "java.lang.IllegalArgumentException",
+            "samples list must not be empty",
         ),
         error => Thrown::user(format!("{error:?}")),
     }
@@ -3858,15 +3858,22 @@ pub fn check_pileup(parser: &Parser) -> Outcome {
 
     let text = std::fs::read_to_string(&truth_path)
         .map_err(|error| Thrown::user(format!("{truth_path}: {error}")))?;
-    let mut truth: Vec<gatk_engine::sam_pileup::SamPileupFeature> = Vec::new();
-    for line in text.lines().filter(|line| !line.trim().is_empty()) {
-        let feature = gatk_engine::sam_pileup::decode(line).map_err(|error| Thrown {
-            failure: Failure::User,
-            exception: error.java_class(),
-            message: Some(error.message()),
-        })?;
-        truth.push(feature);
-    }
+    // Asked for at the first locus, which is where what refuses it is.
+    // shortcut: every line is decoded, where GATK stops a thousand bases past the last locus.
+    let truth: Result<Vec<_>, Thrown> = if has_feature_index(&truth_path) {
+        text.lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                gatk_engine::sam_pileup::decode(line)
+                    .map_err(|error| Thrown::of_class(error.java_class(), error.message()))
+            })
+            .collect()
+    } else {
+        Err(Thrown::user(format!(
+            "Input {truth_path} must support random access to enable queries by interval. If it's \
+             a file, please index it using the bundled tool IndexFeatureFile"
+        )))
+    };
 
     let filter = read_filter(parser, &filters, &header)?;
     // `hasUserSuppliedIntervals`: `-L unmapped` alone is an EMPTY list of intervals, which the
@@ -3891,12 +3898,13 @@ pub fn check_pileup(parser: &Parser) -> Outcome {
     let feature_at = |contig: &str, position: i32| {
         truth
             .iter()
+            .flatten()
             .find(|feature| feature.contig == contig && feature.position == position)
     };
 
     // A locus at a time. Anything but a clean run, a refusal or an unknown contig included, is
     // answered again from the whole traversal below, which refuses where it always did.
-    if gatk_tools::locus_walker::streams(&options) {
+    if truth.is_ok() && gatk_tools::locus_walker::streams(&options) {
         let known = gatk_tools::reference_walker::dictionary(&reference).sequences;
         let mut report = String::new();
         let mut loci = 0i64;
@@ -3975,6 +3983,10 @@ pub fn check_pileup(parser: &Parser) -> Outcome {
             unknown.context.contig,
             gatk_tools::sequence_dictionary::pretty_print(&known.sequences)
         )));
+    }
+
+    if let (Err(refusal), false) = (&truth, applied.is_empty()) {
+        return Err(refusal.clone());
     }
 
     let mut report = String::new();
@@ -4630,9 +4642,9 @@ fn each_input_read(
         let header = source.header().clone();
         let filter = read_filter(parser, resolved, &header)?;
         for read in gatk_tools::read_walker::traverse_iter(&source, &[], false, &filter)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?
+            .map_err(reads_traversal_error)?
         {
-            let read = read.map_err(|error| Thrown::user(format!("{error:?}")))?;
+            let read = read.map_err(reads_traversal_error)?;
             let contig = header
                 .sequences
                 .get(read.reference_index as usize)
@@ -8807,7 +8819,7 @@ pub fn validate_basic_somatic_short_mutations(parser: &Parser) -> Outcome {
         let header = source.header().clone();
         let filter = read_filter(parser, &resolved, &header)?;
         for read in gatk_tools::read_walker::traverse(&source, &[], &filter)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?
+            .map_err(reads_traversal_error)?
         {
             let sample = gatk_engine::read_pileup::sample_name(&read, &header).unwrap_or_default();
             reads.push((sample, read));
@@ -14006,7 +14018,7 @@ pub fn print_distant_mates(parser: &Parser) -> Outcome {
     let (bytes, bai) = gatk_tools::print_distant_mates::print_distant_mates_with(
         &source, &options, &filter, level, deflater,
     )
-    .map_err(|error| Thrown::user(format!("{error:?}")))?;
+    .map_err(reads_traversal_error)?;
     write_bam(parser, &output, &bytes, bai)
 }
 
@@ -16679,20 +16691,14 @@ pub fn gtf_to_bed(parser: &Parser) -> Outcome {
 /// lands mid-file, the next record's length reads as zero, and the port answered a user banner
 /// where the reference answered `htsjdk.samtools.SAMFormatException: Invalid record length: 0`.
 fn reads_traversal_error(error: gatk_engine::reads::ReadsError) -> Thrown {
-    match &error {
-        gatk_engine::reads::ReadsError::Malformed(detail) => {
-            let message = match detail.strip_prefix("InvalidRecordLength(") {
-                Some(rest) => format!("Invalid record length: {}", rest.trim_end_matches(')')),
-                None => detail.clone(),
-            };
-            Thrown::non_user(gatk_tools::read_walker_refusal::SAM_FORMAT, message)
+    use gatk_engine::reads::ReadsError;
+    match error {
+        ReadsError::Malformed(detail) => {
+            Thrown::non_user(gatk_tools::read_walker_refusal::SAM_FORMAT, detail)
         }
-        // A record whose LENGTH decodes and whose body is not there is a different exception in a
-        // different package: `BinaryCodec.readBytes` counts what it asked for and what it got, and
-        // names the file it was reading. Measured on row 7 of `AddOriginalAlignmentTags`' array,
-        // where reads.bam is handed pairs.bai: the seek lands mid-record, four bytes of a read
-        // name read as a length of 1178218778, and 320 bytes are left in the file.
-        gatk_engine::reads::ReadsError::PrematureEof {
+        // A record whose LENGTH decodes and whose body is not there: `BinaryCodec.readBytes`
+        // counts what it asked for and what it got, and names the file it was reading.
+        ReadsError::PrematureEof {
             expected,
             received,
             file,
@@ -16703,10 +16709,14 @@ fn reads_traversal_error(error: gatk_engine::reads::ReadsError) -> Thrown {
                  BinaryCodec in readmode; file: {file}"
             ),
         ),
-        gatk_engine::reads::ReadsError::Thrown { class, message } => {
-            Thrown::of_class(class, message.clone())
+        ReadsError::Thrown { class, message } => {
+            let bare = message.is_empty();
+            let mut thrown = Thrown::of_class(class, message);
+            thrown.message.take_if(|_| bare);
+            thrown
         }
-        other => Thrown::user(format!("{other:?}")),
+        ReadsError::Io(reason) => Thrown::user(reason),
+        ReadsError::ContigNotInDictionary(_) => Thrown::user(format!("{error:?}")),
     }
 }
 
@@ -16936,7 +16946,7 @@ pub fn get_pileup_summaries(parser: &Parser) -> Outcome {
     if !streamed {
         sites.clear();
         let records = gatk_tools::read_walker::traverse(&source, &intervals, &|_| true)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+            .map_err(reads_traversal_error)?;
         let applied =
             gatk_tools::locus_walker::traverse(&records, &header, None, bounds, options, &filter)
                 .map_err(locus_traversal_error)?;
@@ -18298,20 +18308,14 @@ fn vcf_record(
 /// The tool RETURNS its verdict: `hasNonDiagonalElements() ? 1 : 0`, which the dispatcher prints and
 /// which is not an exit status. `--throw-on-diff` turns the same fact into a refusal instead.
 pub fn compare_base_qualities(parser: &Parser) -> Outcome {
+    use gatk_tools::compare_base_qualities::{
+        compare_base_qualities_of, CompareArguments, CompareError,
+    };
     let files = parser.positional_values();
     // The parser has already refused any count but two, so this is a read of what it collected.
     let (first, second) = (files[0].clone(), files[1].clone());
 
-    let read = |path: &str| -> Result<Vec<htsjdk_bam::record::BamRecord>, Thrown> {
-        let path = std::path::Path::new(path);
-        let source = match transcode_reads(parser, path, Some((0, 1)))? {
-            Some(transcoded) => transcoded.source,
-            None => gatk_engine::reads::ReadsDataSource::open_unindexed(path)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?,
-        };
-        source.iter_all().map_err(reads_traversal_error)
-    };
-    let arguments = gatk_tools::compare_base_qualities::CompareArguments {
+    let arguments = CompareArguments {
         static_quantization_quals: arguments(parser, "static-quantized-quals")
             .iter()
             .filter_map(|value| value.parse().ok())
@@ -18320,44 +18324,53 @@ pub fn compare_base_qualities(parser: &Parser) -> Outcome {
         throw_on_diff: flag(parser, "throw-on-diff"),
     };
 
-    // Both files a read at a time. The whole-list path read the first file whole, then the
-    // second, then compared, so any refusal on the way (an open, a read, the comparison's) is left
-    // to it, and it refuses as before.
-    let open = |path: &str| {
-        gatk_engine::reads::ReadsDataSource::open_unindexed(std::path::Path::new(path)).ok()
+    let refused = |refusal: CompareError| match refusal {
+        // `--round-down-quantized` alone is the PARSER's refusal and not the tool's, so it carries
+        // the argument's name and the bad value rather than a banner of its own.
+        CompareError::RoundDownAlone => Thrown::command_line(refusal.message()),
+        CompareError::QualitiesDiffer(_) => Thrown::user(refusal.message()),
+        other => bad_input(other.message()),
     };
-    if let (Some(left), Some(right)) = (open(&first), open(&second)) {
-        if let (Ok(left), Ok(right)) = (left.records_all(), right.records_all()) {
-            let failed = std::cell::Cell::new(false);
-            let ok = |record: Result<BamRecord, _>| record.inspect_err(|_| failed.set(true)).ok();
-            let result = gatk_tools::compare_base_qualities::compare_base_qualities_of(
-                left.map_while(ok),
-                right.map_while(ok),
-                &arguments,
-            );
-            if let (Ok(result), false) = (result, failed.get()) {
-                write_report(&argument(parser, "output"), &result.report)?;
-                return Ok(Some(result.exit_code.to_string()));
-            }
-        }
+    // Before either file is opened.
+    if arguments.round_down && arguments.static_quantization_quals.is_empty() {
+        return Err(refused(CompareError::RoundDownAlone));
     }
-
-    let left = read(&first)?;
-    let right = read(&second)?;
-    let result =
-        gatk_tools::compare_base_qualities::compare_base_qualities(&left, &right, &arguments)
-            .map_err(|refusal| match refusal {
-                // `--round-down-quantized` alone is the PARSER's refusal and not the tool's, so it carries
-                // the argument's name and the bad value rather than a banner of its own.
-                gatk_tools::compare_base_qualities::CompareError::RoundDownAlone => {
-                    Thrown::command_line(refusal.message())
-                }
-                gatk_tools::compare_base_qualities::CompareError::QualitiesDiffer => {
-                    Thrown::user(refusal.message())
-                }
-                other => bad_input(other.message()),
-            })?;
-
+    let open = |path: &str| {
+        let path = std::path::Path::new(path);
+        // Picard's `REFERENCE_SEQUENCE`, which a CRAM that needs none does without.
+        if argument(parser, "reference").is_some() {
+            reads_input::open_reads(parser, path, None)
+        } else {
+            reads_input::open_reads_without_reference(path)
+        }
+    };
+    let (left, right) = (open(&first)?, open(&second)?);
+    let failure = std::cell::RefCell::new(None);
+    let read = |record: Result<BamRecord, gatk_engine::reads::ReadsError>| {
+        record
+            .map_err(|error| {
+                failure.borrow_mut().get_or_insert(error);
+            })
+            .ok()
+    };
+    let result = compare_base_qualities_of(
+        left.records_all()
+            .map_err(reads_traversal_error)?
+            .map_while(read),
+        right
+            .records_all()
+            .map_err(reads_traversal_error)?
+            .map_while(read),
+        &arguments,
+    );
+    // The comparison ended where a file did not decode, whatever it made of that.
+    if let Some(error) = failure.take() {
+        return Err(reads_traversal_error(error));
+    }
+    if let Err(CompareError::QualitiesDiffer(report)) = &result {
+        write_report(&argument(parser, "output"), report)?;
+    }
+    let result = result.map_err(refused)?;
     // The report is written where `printOutResults` writes it: the file `-O` names, or stdout.
     write_report(&argument(parser, "output"), &result.report)?;
     Ok(Some(result.exit_code.to_string()))
@@ -20691,7 +20704,7 @@ pub fn variant_annotator(parser: &Parser) -> Outcome {
                         start: vc.start as i32,
                         end: vc.stop as i32,
                     }])
-                    .map_err(|error| Thrown::user(format!("{error:?}")))?
+                    .map_err(reads_traversal_error)?
                     .into_iter()
                     .filter(|read| filter(read))
                     .collect()
@@ -22039,7 +22052,7 @@ pub(crate) fn dictionary_from_any(
     if lower.ends_with(".bam") {
         let source =
             gatk_engine::reads::ReadsDataSource::open_unindexed(std::path::Path::new(path))
-                .map_err(|error| Thrown::user(format!("{error:?}")))?;
+                .map_err(reads_traversal_error)?;
         return Ok(source.header().sequences.clone());
     }
     let text =
@@ -31573,7 +31586,7 @@ pub fn structural_variant_discoverer(parser: &Parser) -> Outcome {
     // The traversal: every read the filters keep, in file order.
     let filter = read_filter(parser, &filters, &header)?;
     let records = gatk_tools::read_walker::traverse(&source, &intervals, &filter)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        .map_err(reads_traversal_error)?;
     let reads: Vec<ContigRead> = records
         .iter()
         .map(|record| {

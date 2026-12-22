@@ -507,7 +507,7 @@ pub fn add_snv_quality_to_record(
     header: &htsjdk_bam::header::SamHeader,
     settings: &Settings,
 ) -> Result<bool, crate::flow_based_read::FlowReadError> {
-    use crate::flow_based_read::{has_flow_tags, read_group_info, FlowRead, FlowReadError};
+    use crate::flow_based_read::{read_group_info, FlowRead, FlowReadError};
     use htsjdk_bam::tag::{Tag, TagValue};
     const SUPPLEMENTARY: u16 = 0x800;
     const QC_FAIL: u16 = 0x200;
@@ -516,13 +516,6 @@ pub fn add_snv_quality_to_record(
     }
     if record.flags & QC_FAIL != 0 && !settings.include_qc_failed_reads {
         return Ok(false);
-    }
-    if !has_flow_tags(record) {
-        return Err(FlowReadError {
-            class: "java.lang.IllegalArgumentException",
-            message: "a read without flow tags".to_string(),
-            port_limitation: true,
-        });
     }
     let info = read_group_info(record, header)?;
     let flow_read = FlowRead::new(record, &info.flow_order, info.max_class, &settings.flow)?;

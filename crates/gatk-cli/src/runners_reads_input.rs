@@ -46,7 +46,7 @@ fn open(
             Some(index) => ReadsDataSource::open(path, index),
             None => ReadsDataSource::open_unindexed(path),
         }
-        .map_err(|error| Thrown::user(format!("{error:?}")))
+        .map_err(reads_traversal_error)
     };
     let mut magic = [0u8; 4];
     let read = std::fs::File::open(path)

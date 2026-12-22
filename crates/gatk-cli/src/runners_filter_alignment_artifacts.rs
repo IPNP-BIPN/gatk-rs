@@ -110,7 +110,7 @@ pub fn filter_alignment_artifacts(parser: &Parser) -> Outcome {
         let header = source.header().clone();
         let filter = read_filter(parser, &resolved, &header)?;
         for read in gatk_tools::read_walker::traverse(&source, &[], &filter)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?
+            .map_err(reads_traversal_error)?
         {
             let contig = sequences
                 .get(read.reference_index as usize)

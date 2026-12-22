@@ -97,3 +97,49 @@ index-text-intervals-apply|ApplyBQSR -I read-inputs/multi-print-bam/o.bam --read
 apply-no-table-bad-interval|ApplyBQSR -I read-inputs/multi-print-bam/o.bam -bqsr inputs/none.table -L chr9 -O {out}/o.sam
 cram-master-smaller|PrintReads -I inputs/ten.cram -R inputs/r.fasta --sequence-dictionary inputs/one.dict -O {out}/o.sam
 bam-master-smaller|PrintReads -I read-inputs/multi-print-bam/o.bam --sequence-dictionary inputs/one.dict -O {out}/o.sam
+bam-no-text|PrintReads -I inputs/bam_no_text.bam -O {out}/o.sam
+bam-reference-count|PrintReads -I inputs/bam_reference_count.bam -O {out}/o.sam
+bam-reference-name|PrintReads -I inputs/bam_reference_name.bam -O {out}/o.sam
+bam-reference-length|PrintReads -I inputs/bam_reference_length.bam -O {out}/o.sam
+bam-header-cut|PrintReads -I inputs/bam_header_cut.bam -O {out}/o.sam
+bam-text-negative|PrintReads -I inputs/bam_text_negative.bam -O {out}/o.sam
+bam-length-cut|PrintReads -I inputs/bam_length_cut.bam -O {out}/o.sam
+bam-length-negative|PrintReads -I inputs/bam_length_negative.bam -O {out}/o.sam
+bam-reference-unknown|PrintReads -I inputs/bam_reference_unknown.bam -O {out}/o.sam
+bam-operator|PrintReads -I inputs/bam_operator.bam -O {out}/o.sam
+bam-fields-past-end|PrintReads -I inputs/bam_fields_past_end.bam -O {out}/o.sam
+bam-reference-name-bqsr|BaseRecalibrator -I inputs/bam_reference_name.bam -R inputs/r.fasta --known-sites inputs/known.vcf -O {out}/o.table
+bam-reference-unknown-flagstat|FlagStat -I inputs/bam_reference_unknown.bam
+bam-record-cut-count|CountReads -I inputs/bam_record_cut2.bam
+bam-record-cut-bqsr|BaseRecalibrator -I inputs/bam_record_cut2.bam -R inputs/r.fasta --known-sites inputs/known.vcf -O {out}/o.table
+bam-record-cut-compare|CompareBaseQualities inputs/bam_record_cut2.bam inputs/ties.sam -O {out}/o.txt
+bam-ahead-1|FixMisencodedBaseQualityReads -I inputs/bam_record_cut1.bam -O {out}/o.sam
+bam-ahead-2|FixMisencodedBaseQualityReads -I inputs/bam_record_cut2.bam -O {out}/o.sam
+bam-ahead-intervals-3|FixMisencodedBaseQualityReads -I inputs/bam_record_cut3.bam --read-index inputs/bam_record_cut.bai -L chr1 -O {out}/o.sam
+bam-ahead-intervals-4|FixMisencodedBaseQualityReads -I inputs/bam_record_cut4.bam --read-index inputs/bam_record_cut.bai -L chr1 -O {out}/o.sam
+bgzf-cut|PrintReads -I inputs/bgzf_cut.bam -O {out}/o.sam
+bgzf-header-cut|PrintReads -I inputs/bgzf_header_cut.bam -O {out}/o.sam
+bgzf-edge|PrintReads -I inputs/bgzf_edge.bam -O {out}/o.sam
+bgzf-symbol|PrintReads -I inputs/bgzf_symbol.bam -O {out}/o.sam
+bgzf-checksum|PrintReads -I inputs/bgzf_checksum.bam -O {out}/o.sam
+bgzf-size|PrintReads -I inputs/bgzf_size.bam -O {out}/o.sam
+bgzf-size-negative|PrintReads -I inputs/bgzf_size_negative.bam -O {out}/o.sam
+bgzf-identifier|PrintReads -I inputs/bgzf_identifier.bam -O {out}/o.sam
+order-none|PrintReads -I inputs/no_order.sam -O {out}/o.sam
+flow-base|AddFlowBaseQuality -I inputs/flow.sam -R inputs/r.fasta -O {out}/o.sam
+flow-snv|AddFlowSNVQuality -I inputs/flow.sam -R inputs/r.fasta -O {out}/o.sam --disable-read-filter WellformedReadFilter
+flow-base-no-tags|AddFlowBaseQuality -I inputs/flow_no_tags.sam -R inputs/r.fasta -O {out}/o.sam
+flow-snv-no-tags|AddFlowSNVQuality -I inputs/flow_no_tags.sam -R inputs/r.fasta -O {out}/o.sam --disable-read-filter WellformedReadFilter
+flow-base-illumina|AddFlowBaseQuality -I inputs/flow_illumina.sam -R inputs/r.fasta -O {out}/o.sam
+flow-base-no-order|AddFlowBaseQuality -I inputs/flow_no_order.sam -R inputs/r.fasta -O {out}/o.sam
+flow-snv-no-order|AddFlowSNVQuality -I inputs/flow_no_order.sam -R inputs/r.fasta -O {out}/o.sam --disable-read-filter WellformedReadFilter
+flow-base-unknown-group|AddFlowBaseQuality -I inputs/flow_unknown_group.sam -R inputs/r.fasta -O {out}/o.sam
+flow-snv-unknown-group|AddFlowSNVQuality -I inputs/flow_unknown_group.sam -R inputs/r.fasta -O {out}/o.sam --disable-read-filter WellformedReadFilter
+flow-snv-no-group|AddFlowSNVQuality -I inputs/flow_no_group.sam -R inputs/r.fasta -O {out}/o.sam --disable-read-filter WellformedReadFilter
+pileup-columns|CheckPileup -I inputs/bgzf_checksum.bam -R inputs/r.fasta --pileup inputs/pile_columns.pileup -O {out}/o.txt
+pileup-four|CheckPileup -I inputs/bgzf_checksum.bam -R inputs/r.fasta --pileup inputs/pile_four.pileup -O {out}/o.txt
+pileup-coverage|CheckPileup -I inputs/bgzf_checksum.bam -R inputs/r.fasta --pileup inputs/pile_coverage.pileup -O {out}/o.txt
+pileup-no-samples|CheckPileup -I inputs/bam_no_text.bam -R inputs/r.fasta --pileup inputs/pile_four.pileup -O {out}/o.txt
+pileup-unindexed|CheckPileup -I inputs/bgzf_checksum.bam -R inputs/r.fasta --pileup inputs/pile_unindexed.pileup -O {out}/o.txt
+pileup-tool-no-samples|Pileup -I inputs/bam_no_text.bam -O {out}/o.txt
+compare-differ|CompareBaseQualities inputs/ten.cram inputs/ten_differ.sam -R inputs/r.fasta --throw-on-diff true -O {out}/o.txt

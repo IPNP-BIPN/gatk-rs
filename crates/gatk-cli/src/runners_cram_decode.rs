@@ -73,6 +73,11 @@ pub(super) struct Decoder {
     tags: TagBlock,
 }
 
+thread_local! {
+    /// Whether this thread is in [`Decoder::decode`], whose panics are answers and are not printed.
+    static DECODING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl Decoder {
     /// `None` for a header noodles would number otherwise.
     pub(super) fn new(header: &SamHeader, reference: &std::path::Path) -> Option<Decoder> {
@@ -108,10 +113,21 @@ impl Decoder {
 
     /// The records of the container `bytes` holds, if they are certain to be htsjdk's.
     pub(super) fn decode(&mut self, bytes: &[u8]) -> Option<Vec<BamRecord>> {
+        static HOOK: std::sync::Once = std::sync::Once::new();
+        HOOK.call_once(|| {
+            let print = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |panic| {
+                if !DECODING.get() {
+                    print(panic);
+                }
+            }));
+        });
         // noodles indexes a slice's reference by what the records say.
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.records(bytes)))
-            .ok()?
-            .ok()
+        DECODING.set(true);
+        let records =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.records(bytes)));
+        DECODING.set(false);
+        records.ok()?.ok()
     }
 
     fn records(&mut self, bytes: &[u8]) -> io::Result<Vec<BamRecord>> {

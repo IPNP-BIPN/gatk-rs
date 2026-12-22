@@ -43,9 +43,8 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use htsjdk_bam::header::SamHeader;
-use htsjdk_bam::reader::BamReader;
-use htsjdk_bam::record::BamRecord;
-use htsjdk_bgzf::read::BgzfReader;
+use htsjdk_bam::record::{BamRecord, DecodeError};
+use htsjdk_bgzf::read::{BgzfError, BgzfReader};
 use htsjdk_bgzf::vfp;
 
 use crate::interval::SimpleInterval;
@@ -387,6 +386,8 @@ pub fn minimum_offset(linear_index: &[u64], start_pos: i32) -> u64 {
 struct CompressedFile {
     file: Arc<htsjdk_nio::Input>,
     len: u64,
+    /// What `BlockCompressedInputStream` calls it in its refusals.
+    name: Arc<str>,
 }
 
 /// What `BufReader` sits on: the file from a position, read forward.
@@ -424,6 +425,7 @@ impl CompressedFile {
         Ok(CompressedFile {
             file: Arc::new(file),
             len,
+            name: named_path(path).into(),
         })
     }
 
@@ -463,6 +465,95 @@ impl CompressedFile {
 
 fn malformed(error: impl std::fmt::Debug) -> ReadsError {
     ReadsError::Malformed(format!("{error:?}"))
+}
+
+impl CompressedFile {
+    /// What `BinaryCodec` lets out of a block `BlockCompressedInputStream` refuses.
+    fn refused(&self, error: BgzfError) -> ReadsError {
+        let file = &self.name;
+        let (class, message) = match error {
+            BgzfError::PrematureEnd => (
+                "htsjdk.samtools.FileTruncatedException",
+                format!("Premature end of file: {file}"),
+            ),
+            BgzfError::IncorrectHeaderSize
+            | BgzfError::UnexpectedBlockLength(_)
+            | BgzfError::InvalidFilePointer(_)
+            | BgzfError::Io(_) => (
+                "htsjdk.samtools.util.RuntimeIOException",
+                format!("Read error; BinaryCodec in readmode; file: {file}"),
+            ),
+            BgzfError::InvalidGzipHeader => (SAM_FORMAT, "Invalid GZIP header".to_string()),
+            BgzfError::BlockSizeDisagreement { declared, .. } if declared > i32::MAX as usize => (
+                "htsjdk.samtools.util.RuntimeIOException",
+                format!(
+                    "{file} has invalid uncompressedLength: {}",
+                    declared as u32 as i32
+                ),
+            ),
+            BgzfError::BlockSizeDisagreement { .. } => {
+                (SAM_FORMAT, "Did not inflate expected amount".to_string())
+            }
+            BgzfError::CrcMismatch { .. } => (SAM_FORMAT, "CRC mismatch".to_string()),
+            // igzip's words for zlib's.
+            BgzfError::Inflate(why) => {
+                let what = if why.contains("too far back") {
+                    "lookback distance"
+                } else if why.contains("invalid literal/length code")
+                    || why.contains("invalid distance code")
+                {
+                    "deflate symbol"
+                } else {
+                    "deflate block"
+                };
+                (
+                    "java.lang.RuntimeException",
+                    format!("Invalid {what} found."),
+                )
+            }
+        };
+        ReadsError::Thrown { class, message }
+    }
+}
+
+const SAM_FORMAT: &str = "htsjdk.samtools.SAMFormatException";
+
+/// What `BAMRecordCodec.decode` throws over a record [`BamRecord::decode`] refuses.
+fn record_refused(error: DecodeError) -> ReadsError {
+    let (class, message) = match error {
+        DecodeError::InvalidRecordLength(length) => {
+            (SAM_FORMAT, format!("Invalid record length: {length}"))
+        }
+        DecodeError::UnknownCigarOperator(operator) => (
+            "java.lang.IllegalArgumentException",
+            format!("Unrecognized CigarOperator: {operator}"),
+        ),
+        // The record is as long as it says and its fields are not.
+        DecodeError::Truncated { .. } => ("java.lang.IndexOutOfBoundsException", String::new()),
+        DecodeError::MalformedTags(why) => {
+            let why = why.strip_prefix("SAMFormatException: ").unwrap_or(&why);
+            (SAM_FORMAT, why.to_string())
+        }
+    };
+    ReadsError::Thrown { class, message }
+}
+
+/// Where `BinaryCodec` runs out in a record of `length` bytes whose stream holds `received` of
+/// them: `BAMRecordCodec.decode` reads its fixed fields one by one, then the rest at once.
+fn cut_record(length: usize, received: usize) -> ReadsError {
+    let mut received = received;
+    let fields = [4, 4, 1, 1, 2, 2, 2, 4, 4, 4, 4, length - FIXED_BLOCK_SIZE];
+    for expected in fields {
+        if received < expected {
+            return ReadsError::PrematureEof {
+                expected: expected as i64,
+                received,
+                file: String::new(),
+            };
+        }
+        received -= expected;
+    }
+    unreachable!("the record is cut")
 }
 
 /// Where up to `count` blocks from `address` end, walking only frames `BgzfReader::next_block`
@@ -528,7 +619,7 @@ impl Prefetch {
                         }
                         Ok(None) => ended = true,
                         Err(error) => {
-                            refusal = Some(malformed(error));
+                            refusal = Some(file.refused(error));
                             ended = true;
                         }
                     }
@@ -564,27 +655,86 @@ impl Prefetch {
     }
 }
 
-/// `BamReader::new` over the whole inflated stream, inflating only the blocks the header spans:
-/// a `Truncated` refusal is final only once the stream has run out, which is when the whole
-/// stream would have given it. The header, and where the records start.
+/// `BAMFileReader.readHeader`, inflating only the blocks the header spans: the header, and where
+/// the records start.
 fn read_header(compressed: &CompressedFile) -> Result<(SamHeader, usize), ReadsError> {
     let mut blocks = compressed.blocks_from(0);
     let mut inflated = Vec::new();
-    let mut ended = false;
-    loop {
-        match BamReader::new(&inflated) {
-            Ok(reader) => {
-                let start = reader.records_start();
-                return Ok((reader.header.text, start));
+    // `BinaryCodec.readBytes`, whose stream the header's reader gives no name.
+    let mut at = 0;
+    let mut read = |length: i32| -> Result<Vec<u8>, ReadsError> {
+        let length = usize::try_from(length).map_err(|_| ReadsError::Thrown {
+            class: "java.lang.StringIndexOutOfBoundsException",
+            message: format!("offset 0, count {length}, length 16"),
+        })?;
+        while inflated.len() - at < length {
+            match blocks.next_block().map_err(|e| compressed.refused(e))? {
+                Some(block) => inflated.extend_from_slice(&block.data),
+                None => {
+                    return Err(ReadsError::Thrown {
+                        class: "htsjdk.samtools.util.RuntimeEOFException",
+                        message: format!(
+                            "Premature EOF. Expected {length} but only received {}; BinaryCodec in \
+                             readmode; streamed file (filename not available)",
+                            inflated.len() - at
+                        ),
+                    })
+                }
             }
-            Err(htsjdk_bam::reader::ReadError::Truncated { .. }) if !ended => {}
-            Err(error) => return Err(malformed(error)),
         }
-        match blocks.next_block().map_err(malformed)? {
-            Some(block) => inflated.extend_from_slice(&block.data),
-            None => ended = true,
+        at += length;
+        Ok(inflated[at - length..at].to_vec())
+    };
+    let int = |bytes: Vec<u8>| i32::from_le_bytes(bytes.try_into().expect("four bytes"));
+    // `BinaryCodec.readString`: a character per byte.
+    let string = |bytes: Vec<u8>| bytes.into_iter().map(char::from).collect::<String>();
+    let refused = |message: String| {
+        Err(ReadsError::Thrown {
+            class: SAM_FORMAT,
+            message: format!("{message} file {}", compressed.name),
+        })
+    };
+
+    if read(4)? != b"BAM\x01" {
+        return Err(ReadsError::Thrown {
+            class: "java.io.IOException",
+            message: "Invalid BAM file header".to_string(),
+        });
+    }
+    let length = int(read(4)?);
+    let mut header = htsjdk_bam::reader::parse_header_text(&string(read(length)?));
+    let count = int(read(4)?);
+    // The text may name no sequence, and then the binary ones are the header's.
+    let binary_only = header.sequences.is_empty();
+    if !binary_only && count != header.sequences.len() as i32 {
+        return refused(format!(
+            "Number of sequences in text header ({}) != number of sequences in binary header \
+             ({count}) for",
+            header.sequences.len()
+        ));
+    }
+    for index in 0..count.max(0) as usize {
+        let length = int(read(4)?);
+        if length <= 1 {
+            return refused("Invalid BAM file header: missing sequence name in".to_string());
+        }
+        let name = string(read(length - 1)?);
+        read(1)?;
+        let length = int(read(4)?);
+        if binary_only {
+            let record = htsjdk_bam::header::SequenceRecord::new(&name, length);
+            header.sequences.push(record);
+        } else if header.sequences[index].name != name {
+            return refused(format!(
+                "For sequence {index}, text and binary have different names in"
+            ));
+        } else if header.sequences[index].length != length {
+            return refused(format!(
+                "For sequence {index}, text and binary have different lengths in"
+            ));
         }
     }
+    Ok((header, at))
 }
 
 /// Whether `start` holds what a reader decides a stream by: the first line, and the four bytes a
@@ -614,6 +764,18 @@ pub fn file_start(path: &Path) -> Option<Vec<u8>> {
 /// `IOUtils.getPath` hands either to htsjdk.
 pub fn open_path(path: &Path) -> std::io::Result<htsjdk_nio::Input> {
     htsjdk_nio::open(&path.to_string_lossy())
+}
+
+/// What htsjdk's refusals call the file at `path`: `Path.toString`, which `GATKPath.toPath` made
+/// absolute, or the URL.
+fn named_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if htsjdk_nio::is_remote(&text) {
+        return text.into_owned();
+    }
+    let local = Path::new(text.strip_prefix("file://").unwrap_or(&text));
+    let absolute = std::path::absolute(local).unwrap_or_else(|_| local.to_path_buf());
+    absolute.display().to_string()
 }
 
 /// `std::fs::read`, for a local path or a remote URL.
@@ -752,7 +914,7 @@ impl ReadsDataSource {
             bam: bam.into(),
             decoded: None,
             header,
-            path: path.display().to_string(),
+            path: named_path(path),
             split_start: 0,
             traverse_unmapped: false,
             sorts_tags: false,
@@ -778,7 +940,7 @@ impl ReadsDataSource {
                 queried: std::sync::Mutex::new(false),
             }),
             header,
-            path: path.display().to_string(),
+            path: named_path(path),
             split_start: 0,
             traverse_unmapped: false,
             sorts_tags: false,
@@ -918,7 +1080,7 @@ impl ReadsDataSource {
     /// The source named after `path`, which a `RuntimeEOFException` prints: a BAM transcoded to
     /// a scratch file is still the input the user named.
     pub fn named(mut self, path: &Path) -> Self {
-        self.path = path.display().to_string();
+        self.path = named_path(path);
         self
     }
 
@@ -950,18 +1112,39 @@ impl ReadsDataSource {
         &self.header
     }
 
-    /// Fill in the file a `RuntimeEOFException` names, which the cursor cannot know.
-    fn name_the_file(&self, error: ReadsError) -> ReadsError {
-        match error {
-            ReadsError::PrematureEof {
+    /// A record read, its references resolved against the header as `new BAMRecord` resolves
+    /// them; or its refusal, with the file a `RuntimeEOFException` names, which the cursor cannot
+    /// know.
+    fn resolved(
+        &self,
+        read: Result<Option<BamRecord>, ReadsError>,
+    ) -> Result<Option<BamRecord>, ReadsError> {
+        let record = match read {
+            Err(ReadsError::PrematureEof {
                 expected, received, ..
-            } => ReadsError::PrematureEof {
-                expected,
-                received,
-                file: self.path.clone(),
-            },
-            other => other,
+            }) => {
+                return Err(ReadsError::PrematureEof {
+                    expected,
+                    received,
+                    file: self.path.clone(),
+                })
+            }
+            read => read?,
+        };
+        if let Some(record) = &record {
+            let known = -1..self.header.sequences.len() as i32;
+            for index in [record.reference_index, record.mate_reference_index] {
+                if !known.contains(&index) {
+                    return Err(ReadsError::Thrown {
+                        class: "java.lang.IllegalArgumentException",
+                        message: format!(
+                            "Reference name for '{index}' not found in sequence dictionary."
+                        ),
+                    });
+                }
+            }
         }
+        Ok(record)
     }
 
     /// `BinningIndexContent.getChunksOverlapping` then `Chunk.optimizeChunkList`.
@@ -1046,9 +1229,7 @@ impl ReadsDataSource {
                 message: format!(
                     "Cannot query reads data source by interval unless all files are \
                      indexed\nPlease index all input files:\n\nsamtools index {}\n",
-                    std::path::absolute(&self.path)
-                        .unwrap_or_else(|_| self.path.clone().into())
-                        .display()
+                    self.path
                 ),
             });
         }
@@ -1189,6 +1370,7 @@ impl ReadsDataSource {
             source: self,
             kind,
             sorter: self.sorts_tags.then(TagSorter::default),
+            ahead: Default::default(),
         }
     }
 
@@ -1357,10 +1539,12 @@ pub struct Records<'a> {
     source: &'a ReadsDataSource,
     kind: Kind<'a>,
     sorter: Option<TagSorter>,
+    /// The records read and not handed out: one that does not decode is refused before them.
+    ahead: std::collections::VecDeque<BamRecord>,
 }
 
 enum Kind<'a> {
-    /// The inflated stream from the first record, as `BamReader` reads it.
+    /// The inflated stream from the first record.
     Stream(Stream),
     /// From a pointer to the end of the file.
     Tail(BlockCursor<'a>),
@@ -1391,11 +1575,33 @@ impl Iterator for Records<'_> {
     type Item = Result<BamRecord, ReadsError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let next = self.advance();
-        if !matches!(next, Ok(Some(_))) {
-            // An error ends the traversal, as the `Vec` forms' `?` did.
-            self.kind = Kind::Done;
-        }
+        // `BAMFileIterator.mNextRecord`, and under a query the two iterators around it that hold a
+        // record too. A merge holds one of each input, and a CRAM or SAM text none.
+        let held = match self.kind {
+            Kind::Stream(_) | Kind::Tail(_) => 1,
+            Kind::Chunks { filter: None, .. } => 1,
+            Kind::Chunks { .. } | Kind::Unmapped { .. } => 3,
+            Kind::Decoded { .. } | Kind::Merge(_) | Kind::Done => 0,
+        };
+        let next = loop {
+            match self.advance() {
+                Ok(Some(record)) if self.ahead.len() < held => self.ahead.push_back(record),
+                Ok(Some(record)) => {
+                    self.ahead.push_back(record);
+                    break Ok(self.ahead.pop_front());
+                }
+                Ok(None) => {
+                    self.kind = Kind::Done;
+                    break Ok(self.ahead.pop_front());
+                }
+                Err(error) => {
+                    // An error ends the traversal, as the `Vec` forms' `?` did.
+                    self.kind = Kind::Done;
+                    self.ahead.clear();
+                    break Err(error);
+                }
+            }
+        };
         next.transpose()
     }
 }
@@ -1407,10 +1613,8 @@ impl Records<'_> {
         match &mut self.kind {
             Kind::Done => Ok(None),
             Kind::Merge(merging) => merging.next_record(),
-            Kind::Stream(stream) => stream.next_record(sorter),
-            Kind::Tail(cursor) => cursor
-                .next_record(sorter)
-                .map_err(|e| source.name_the_file(e)),
+            Kind::Stream(stream) => source.resolved(stream.next_record(sorter)),
+            Kind::Tail(cursor) => source.resolved(cursor.next_record(sorter)),
             Kind::Decoded { records, filter } => loop {
                 let Some(record) = records.next().transpose()? else {
                     return Ok(None);
@@ -1425,10 +1629,7 @@ impl Records<'_> {
                 }
             },
             Kind::Unmapped { cursor, reached } => loop {
-                let Some(record) = cursor
-                    .next_record(sorter)
-                    .map_err(|e| source.name_the_file(e))?
-                else {
+                let Some(record) = source.resolved(cursor.next_record(sorter))? else {
                     return Ok(None);
                 };
                 if !*reached {
@@ -1467,10 +1668,7 @@ impl Records<'_> {
                     *cursor = None;
                     continue;
                 }
-                let Some(record) = reading
-                    .next_record(sorter)
-                    .map_err(|e| source.name_the_file(e))?
-                else {
+                let Some(record) = source.resolved(reading.next_record(sorter))? else {
                     *cursor = None;
                     continue;
                 };
@@ -1487,8 +1685,7 @@ impl Records<'_> {
     }
 }
 
-/// The inflated stream from the first record, decoded as `BamReader` decodes the whole stream: a
-/// length the stream cannot honour is `Truncated` with what was left, not `RuntimeEOFException`.
+/// The inflated stream from the first record.
 struct Stream {
     blocks: Prefetch,
     buffer: Vec<u8>,
@@ -1540,19 +1737,20 @@ impl Stream {
         if have.len() >= 4 {
             let length = i32::from_le_bytes([have[0], have[1], have[2], have[3]]);
             if length >= FIXED_BLOCK_SIZE as i32 {
-                // shortcut: a damaged length reads the rest of the stream to report `have`; a
-                // block that does not inflate on the way is refused by `fill` first.
+                // shortcut: a damaged length reads the rest of the stream to report what it holds;
+                // a block that does not inflate on the way is refused by `fill` first.
                 self.fill(4 + length as usize)?;
+                let have = self.buffer.len() - self.at - 4;
+                if have < length as usize {
+                    return Err(cut_record(length as usize, have));
+                }
+                let end = self.at + 4 + length as usize;
+                let record = decoded(sorted_tags(sorter, &self.buffer[self.at..end]));
+                self.at = end;
+                return record;
             }
         }
-        match BamRecord::decode(sorted_tags(sorter, &self.buffer[self.at..])) {
-            Ok(None) => Ok(None),
-            Ok(Some((record, used))) => {
-                self.at += used;
-                Ok(Some(record))
-            }
-            Err(error) => Err(malformed(htsjdk_bam::reader::ReadError::Record(error))),
-        }
+        decoded(&self.buffer[self.at..])
     }
 }
 
@@ -1561,23 +1759,7 @@ impl ReadsDataSource {
     /// whole file inflated at once is what a split exists to avoid.
     pub fn open_for_splits(path: &Path, bai: Option<&Path>) -> Result<ReadsDataSource, ReadsError> {
         let compressed = CompressedFile::open(path)?;
-        let mut inflated = Vec::new();
-        let mut blocks = compressed.blocks_from(0);
-        let (header, records_start) = loop {
-            match BamReader::new(&inflated) {
-                Ok(reader) => {
-                    let start = reader.records_start();
-                    break (reader.header.text, start);
-                }
-                Err(htsjdk_bam::reader::ReadError::Truncated { .. }) => {}
-                Err(error) => return Err(malformed(error)),
-            }
-            let Some(block) = blocks.next_block().map_err(malformed)? else {
-                let error = BamReader::new(&inflated).err();
-                return Err(malformed(error));
-            };
-            inflated.extend_from_slice(&block.data);
-        };
+        let (header, records_start) = read_header(&compressed)?;
         let index = match bai {
             Some(bai) => Self::read_reference_indexes(bai)?,
             None => Vec::new(),
@@ -2318,10 +2500,7 @@ impl<'a> BlockCursor<'a> {
             Some(reader) if address == self.next_address && self.block_address != address => reader,
             reader => reader.insert(self.data.blocks_from(address)),
         };
-        match reader
-            .next_block()
-            .map_err(|e| ReadsError::Malformed(format!("{e:?}")))?
-        {
+        match reader.next_block().map_err(|e| self.data.refused(e))? {
             None => Ok(false),
             Some(block) => {
                 self.block_address = address;
@@ -2415,29 +2594,11 @@ impl<'a> BlockCursor<'a> {
             self.read_up_to(block_size.max(0) as usize, bytes)?;
             return Ok(true);
         }
-        // The body is read in TWO calls, and which one runs out decides the numbers the
-        // exception carries: the fixed block first, then the variable part after it. So a
-        // stream with a hundred bytes left and a length of a gigabyte reports the SECOND
-        // call, expecting the length less the fixed block and having received what was left
-        // after it.
-        let fixed = self.read_up_to(FIXED_BLOCK_SIZE, bytes)?;
-        if fixed < FIXED_BLOCK_SIZE {
-            return Err(ReadsError::PrematureEof {
-                expected: FIXED_BLOCK_SIZE as i64,
-                received: fixed,
-                file: String::new(),
-            });
-        }
-        let rest_length = block_size as usize - FIXED_BLOCK_SIZE;
-        let rest = self.read_up_to(rest_length, bytes)?;
-        if rest < rest_length {
+        let read = self.read_up_to(block_size as usize, bytes)?;
+        if read < block_size as usize {
             // The EOF here is not caught: `BinaryCodec.readBytes` raises, and the file it
             // names is filled in by the caller, which is the one that knows the path.
-            return Err(ReadsError::PrematureEof {
-                expected: rest_length as i64,
-                received: rest,
-                file: String::new(),
-            });
+            return Err(cut_record(block_size as usize, read));
         }
         Ok(true)
     }
@@ -2519,7 +2680,7 @@ fn decoded(bytes: &[u8]) -> Result<Option<BamRecord>, ReadsError> {
     match BamRecord::decode(bytes) {
         Ok(Some((record, _))) => Ok(Some(record)),
         Ok(None) => Ok(None),
-        Err(e) => Err(ReadsError::Malformed(format!("{e:?}"))),
+        Err(error) => Err(record_refused(error)),
     }
 }
 
