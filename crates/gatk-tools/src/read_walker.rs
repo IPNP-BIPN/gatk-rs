@@ -158,7 +158,8 @@ pub fn traverse_with_ordered_tags<'a>(
     traverse_as(source, intervals, false, ordered, filter)
 }
 
-fn traverse_as<'a, T, R>(
+/// [`traverse_iter`], the reads as `read` takes them from the file's records.
+pub fn traverse_as<'a, T, R>(
     source: &'a ReadsDataSource,
     intervals: &[SimpleInterval],
     traverse_unmapped: bool,

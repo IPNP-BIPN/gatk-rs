@@ -1185,6 +1185,9 @@ fn next_run<T>(
     Ok(true)
 }
 
+/// [`Answers::groups`] and [`Answers::values`].
+type Names = (Vec<u32>, Vec<i32>);
+
 /// `transformToDuplicateNames`: the names that are not duplicates, with what `mark` reads off
 /// each, and the reads of each name.
 ///
@@ -1198,7 +1201,7 @@ fn names_of_non_duplicates(
     arguments: &MarkArguments,
     optical: bool,
     render: &mut dyn FnMut(usize, &[u64]) -> Vec<String>,
-) -> std::io::Result<Result<(Vec<u32>, Vec<i32>), TaskFailure>> {
+) -> std::io::Result<Result<Names, TaskFailure>> {
     // shortcut: u32 numbers, so at most 4 G names.
     let mut groups = vec![0u32; summaries.count as usize];
     let mut verdicts = Verdicts {

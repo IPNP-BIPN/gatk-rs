@@ -186,13 +186,13 @@ pub fn quality_score_distribution<R: std::borrow::Borrow<BamRecord>>(
                 seen | matches!(base, b'N' | b'n' | b'.')
             });
         if original.is_none() && (include_no_calls || calls) {
-            let mut fours = record.base_qualities.chunks_exact(4);
-            for four in &mut fours {
+            let (fours, rest) = record.base_qualities.as_chunks::<4>();
+            for four in fours {
                 for (lane, quality) in lanes.iter_mut().zip(four) {
                     lane[usize::from(*quality)] += 1;
                 }
             }
-            for quality in fours.remainder() {
+            for quality in rest {
                 lanes[0][usize::from(*quality)] += 1;
             }
             continue;

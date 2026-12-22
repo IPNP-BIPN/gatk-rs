@@ -249,7 +249,7 @@ fn short(bytes: &[u8], at: usize) -> u16 {
 impl From<AsRead> for SortedRead {
     fn from(read: AsRead) -> Self {
         read.into_parts()
-            .map_or_else(SortedRead::new, SortedRead::encoding)
+            .map_or_else(|record| SortedRead::new(*record), SortedRead::encoding)
     }
 }
 
@@ -325,8 +325,10 @@ impl SortedRead {
                     0
                 } else {
                     let length: u32 = cigar
-                        .chunks_exact(4)
-                        .map(|element| int(element, 0) as u32)
+                        .as_chunks()
+                        .0
+                        .iter()
+                        .map(|element| u32::from_le_bytes(*element))
                         .filter(|element| {
                             htsjdk_bam::cigar::Op::from_binary(element & 0xf)
                                 .is_some_and(|op| op.consumes_reference_bases())

@@ -263,8 +263,9 @@ impl AsRead {
     }
 
     /// The bytes, or the record there are none for.
-    pub fn into_parts(self) -> Result<Box<[u8]>, BamRecord> {
-        self.bytes.ok_or_else(|| Rc::unwrap_or_clone(self.record))
+    pub fn into_parts(self) -> Result<Box<[u8]>, Box<BamRecord>> {
+        self.bytes
+            .ok_or_else(|| Box::new(Rc::unwrap_or_clone(self.record)))
     }
 }
 

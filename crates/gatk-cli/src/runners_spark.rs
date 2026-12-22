@@ -5854,7 +5854,11 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
 }
 
 /// The reads of a traversal, one at a time.
-type Reads<'a> = Box<dyn Iterator<Item = Result<BamRecord, Thrown>> + 'a>;
+type Reads<'a, T = BamRecord> = Box<dyn Iterator<Item = Result<T, Thrown>> + 'a>;
+
+/// The reads of an input, by its place among them: what is asked for of each, or each whole.
+type Glance<'r, 'a> = &'r dyn Fn(usize, Fields) -> Result<Glances<'a, Thrown>, Thrown>;
+type Traverse<'r, 'a> = &'r dyn Fn(usize) -> Result<Reads<'a>, Thrown>;
 
 /// `MarkDuplicatesSpark.mark` as far as its verdicts, over the reads of each input, which it asks
 /// for again rather than hold them; with what the coordinate sort of those reads takes.
@@ -5863,10 +5867,7 @@ fn mark_verdicts<'a>(
     header: &SamHeader,
     grouped: bool,
     inputs: usize,
-    (glance, traversal): (
-        &dyn Fn(usize, Fields) -> Result<Glances<'a, Thrown>, Thrown>,
-        &dyn Fn(usize) -> Result<Reads<'a>, Thrown>,
-    ),
+    (glance, traversal): (Glance<'_, 'a>, Traverse<'_, 'a>),
     settings: Result<gatk_tools::mark_duplicates_spark::MarkArguments, Thrown>,
     failure: impl Fn(gatk_tools::mark_duplicates_spark::TaskFailure) -> Thrown,
 ) -> Result<(gatk_tools::mark_duplicates_spark::Answers, MarkedOrder), Thrown> {
@@ -6826,11 +6827,9 @@ enum Taken<'a> {
         Compare,
     ),
     /// Coordinate-sorted as they are taken, and how many there are.
-    InPlace(SortedReads<'a>, u64),
+    InPlace(Reads<'a, SortedRead>, u64),
     AsRead(Vec<Written<'static>>),
 }
-
-type SortedReads<'a> = Box<dyn Iterator<Item = Result<SortedRead, Thrown>> + 'a>;
 
 /// `--tmp-dir`, else the system's.
 fn tmp_dir(parser: &Parser) -> std::path::PathBuf {
@@ -6922,7 +6921,7 @@ fn sketched_reads<'a, T: Borrow<BamRecord> + From<BamRecord> + 'a>(
     traversal: Traversal<'a>,
     shift: i32,
     mut next: impl FnMut(&mut Records<'a>) -> Option<Result<T, ReadsError>> + 'a,
-) -> Result<(Box<dyn Iterator<Item = Result<T, Thrown>> + 'a>, Sketch<'a>), Thrown> {
+) -> Result<(Reads<'a, T>, Sketch<'a>), Thrown> {
     let (source, intervals, filter) = traversal;
     let mut sketch = Sketch {
         shift,
@@ -6981,7 +6980,14 @@ fn sketched_reads<'a, T: Borrow<BamRecord> + From<BamRecord> + 'a>(
             return Ok((Box::new(records), sketch));
         }
     }
-    let records = traversed(traversal)?.map(|record| record.map(T::from));
+    let next = Rc::new(std::cell::RefCell::new(next));
+    let read = move |mut records: Records<'a>| {
+        let next = next.clone();
+        std::iter::from_fn(move || (next.borrow_mut())(&mut records))
+    };
+    let records = gatk_tools::read_walker::traverse_as(source, intervals, false, read, filter)
+        .map_err(refused)?
+        .map(move |record| record.map_err(refused));
     Ok((Box::new(records), sketch))
 }
 
@@ -7137,7 +7143,7 @@ fn partition_reads<'a>(
     sketched: Option<Vec<SortedRead>>,
     output: &str,
 ) -> Result<Box<dyn Iterator<Item = Part<'static>> + 'a>, Thrown> {
-    let (mut sorted, count, compare): (SortedReads, _, Compare) = match taken {
+    let (mut sorted, count, compare): (Reads<SortedRead>, _, Compare) = match taken {
         Taken::AsRead(records) => {
             let records = records.into_iter().map(|record| Ok((0, Some(record))));
             return Ok(Box::new(std::iter::once(Ok((0, None))).chain(records)));
