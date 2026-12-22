@@ -6,6 +6,7 @@
 //! or `hellbender.metrics`, under a metric class of GATK's, so they are ported from there and read
 //! one partition's reads in order.
 
+use htsjdk_bam::cigar::Cigar;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_metrics::file::{Histogram, MetricBean, MetricsFile, Value};
@@ -552,8 +553,8 @@ fn insert_size_widths(
     widths
 }
 
-/// `SamPairUtil.getPairOrientation` as htsjdk 4.2.0 has it, indexed as the unit's histograms are:
-/// no mate cigar, and a tie is `RF`.
+/// `SamPairUtil.getPairOrientation`, indexed as the unit's histograms are: 5' ends that meet are
+/// `FR`, and a forward read's mate ends where `MC` says, or where the insert size does without it.
 fn insert_size_orientation(
     record: &BamRecord,
     header: &htsjdk_bam::header::SamHeader,
@@ -587,18 +588,23 @@ fn insert_size_orientation(
     if reverse == (record.flags & MATE_REVERSE != 0) {
         return Ok(1);
     }
+    // `CoordMath.getEnd`, in Java's `int`.
+    let end = |start: i32, length: i32| start.wrapping_add(length).wrapping_sub(1);
     let (positive, negative) = if reverse {
-        (
-            i64::from(record.mate_alignment_start),
-            i64::from(record.alignment_end()),
-        )
+        (record.mate_alignment_start, record.alignment_end())
     } else {
-        (
-            i64::from(record.alignment_start),
-            i64::from(record.alignment_start) + i64::from(record.inferred_insert_size),
-        )
+        let mate_end = match record.tags.get(Tag::new(b"MC")) {
+            Some(TagValue::Str(cigar)) => {
+                let mate = Cigar::new(crate::sv_evidence::text_cigar(cigar)?);
+                end(record.mate_alignment_start, mate.reference_length() as i32)
+            }
+            // shortcut: an `MC` that is no string is read as absent, where htsjdk throws a
+            // `SAMException`, until a file has one.
+            _ => end(record.alignment_start, record.inferred_insert_size),
+        };
+        (record.alignment_start, mate_end)
     };
-    Ok(if positive < negative { 0 } else { 2 })
+    Ok(if positive <= negative { 0 } else { 2 })
 }
 
 /// `InsertSizeMetricsCollector`: the metrics file's text, or `None` when every category fell
