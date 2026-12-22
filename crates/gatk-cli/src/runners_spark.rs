@@ -4191,6 +4191,9 @@ struct QualityRange {
     lowest: u8,
     highest: u8,
     standard: bool,
+    /// What `SAMRecordSparkCodec.encode` refuses the first read with, of those whose qualities are
+    /// not as many as their bases: the 10000 come to the driver encoded.
+    refused: Option<String>,
 }
 
 impl QualityRange {
@@ -4199,6 +4202,7 @@ impl QualityRange {
         lowest: u8::MAX,
         highest: 0,
         standard: false,
+        refused: None,
     };
 
     fn is_whole(&self) -> bool {
@@ -4222,6 +4226,9 @@ impl QualityRange {
     fn offset_applies(&self) -> Result<bool, Thrown> {
         if self.reads == 0 {
             return Ok(false);
+        }
+        if let Some(message) = &self.refused {
+            return Err(evidence_task_failure(message));
         }
         let in_range = |low: u8| self.lowest >= low && self.highest <= 126;
         if self.standard && in_range(33) {
@@ -4589,13 +4596,21 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
             continue;
         }
         let of_equal_lengths = read.look(|id, qualities, bases| {
+            let given = qualities.len();
             for (_, range) in ranges
                 .iter_mut()
                 .filter(|(group, range)| Some(*group) == id && !range.is_whole())
             {
                 range.observe(qualities);
+                if given != 0 && given != bases && range.refused.is_none() {
+                    range.refused = Some(format!(
+                        "java.lang.RuntimeException: Mismatch between read length and quals length \
+                         writing read {}; read length: {bases}; quals length: {given}",
+                        read.name()
+                    ));
+                }
             }
-            qualities.len() == bases
+            given == bases
         });
         if of_equal_lengths {
             by_name.push(read.into()).map_err(sort_failure(&output))?;
@@ -6593,6 +6608,13 @@ impl Written {
         read_group_of(record, |group| {
             f(group, &record.base_qualities, record.read_bases.len())
         })
+    }
+
+    fn name(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            Written::Given(record) => record.read_name.as_str().into(),
+            Written::Sorted(read) => String::from_utf8_lossy(read.name()),
+        }
     }
 
     fn into_record(self) -> BamRecord {

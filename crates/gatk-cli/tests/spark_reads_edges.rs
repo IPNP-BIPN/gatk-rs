@@ -577,6 +577,31 @@ fn a_cigar_its_tag_belies_is_refused_where_one_is_asked_for() {
     assert_eq!(status, 0, "{stderr}");
 }
 
+/// `RevertSamSpark --sanitize` brings the first reads of each group to the driver, and a read whose
+/// original qualities are not as many as its bases does not come through.
+#[test]
+fn original_qualities_of_another_length_are_not_sanitized() {
+    let args = [
+        "RevertSamSpark",
+        "-I",
+        "{in}",
+        "-O",
+        "{bam}",
+        "--sanitize",
+        "true",
+    ];
+    for (original, length) in [("IIIII", 5), ("IIIIIIIIIIII", 12)] {
+        let sam = format!("{HEADER}a\t0\t{READ}\nx\t0\t{READ}\tOQ:Z:{original}\n");
+        let (status, stderr, _) = run("sanitize", &sam, &args);
+        assert_eq!(status, 3, "{stderr}");
+        let refusal = format!(
+            "java.lang.RuntimeException: Mismatch between read length and quals length writing \
+             read x; read length: 10; quals length: {length}"
+        );
+        assert!(stderr.contains(&refusal), "{stderr}");
+    }
+}
+
 /// The files `--output-by-readgroup` names itself are of the input's format.
 #[test]
 fn reads_are_reverted_by_read_group_into_the_format_they_came_in() {
