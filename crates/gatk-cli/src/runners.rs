@@ -31231,7 +31231,9 @@ pub fn merge_mutect2_calls_with_mc3(parser: &Parser) -> Outcome {
             ConcordanceState::FilteredTrueNegative => None,
             ConcordanceState::FilteredFalseNegative => {
                 let mut out = with_center(truth.expect("truth"));
+                // The codec's `new HashSet<>(filters)`, whose order the list takes.
                 let filters = eval.expect("eval").filters.clone().unwrap_or_default();
+                let filters = gatk_engine::java_hash::hash_set_order(&filters).unwrap_or(filters);
                 out.attributes.push((
                     mc3::M2_FILTERS_KEY.to_string(),
                     Value::List(filters.into_iter().map(Value::Str).collect()),
