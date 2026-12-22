@@ -1504,7 +1504,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
             });
         }
         super::spark_runners::no_reads_refusal(parser, &reads, &traversal, shard_size)?;
-        super::spark_runners::oversized_read_refusal(parser, &reads, &header, shard_size)?;
+        super::spark_runners::unshardable_read_refusal(parser, &reads, &header, shard_size)?;
     }
     // `makeVCFHeader`.
     let compound =

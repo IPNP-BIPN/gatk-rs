@@ -854,7 +854,7 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
     let show_verbose = flag(parser, "show-verbose");
 
     // A locus at a time over the shards, which are disjoint and in order, so their loci are each
-    // shard's in turn. A run with no read, or with one longer than a shard, and any failure, drops
+    // shard's in turn. A run with no read, or with one that no shard takes, and any failure, drops
     // its scratch file and takes the whole-list path below, which refuses as it always did. So does
     // a run with `--metadata`, whose features that path looks up.
     if gatk_tools::locus_walker::streams(&options)
@@ -873,16 +873,13 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
             let shards: Vec<gatk_engine::interval::SimpleInterval> =
                 shards_of(&whole, shard_size).collect();
             let shuffle = flag(parser, "shuffle");
-            let (any, oversized) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
+            let (any, unshardable) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
             let reads = reads.take_while(|read| {
                 if let Ok(record) = read {
                     any.set(true);
-                    let size = record.alignment_end() - record.alignment_start + 1;
-                    if !shuffle && !record.read_unmapped() && size > shard_size {
-                        oversized.set(true);
-                    }
+                    unshardable.set(!shuffle && is_unshardable(record, shard_size));
                 }
-                !oversized.get()
+                !unshardable.get()
             });
             let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
             let mut window = BaseWindow::default();
@@ -911,7 +908,7 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
             );
             let written = done.is_ok()
                 && any.get()
-                && !oversized.get()
+                && !unshardable.get()
                 && std::io::Write::flush(&mut out).is_ok();
             drop(out);
             if written {
@@ -942,7 +939,7 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
     options
         .downsampling_info()
         .map_err(super::locus_traversal_error)?;
-    oversized_read_refusal(parser, &records, &header, shard_size)?;
+    unshardable_read_refusal(parser, &records, &header, shard_size)?;
     let shards = shards_of(&whole, shard_size);
 
     let mut bases: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
@@ -1071,9 +1068,16 @@ pub(super) fn no_reads_refusal(
     Ok(())
 }
 
+/// Whether `SparkSharder` stops at `read`: it is longer than a shard, or it is unmapped and has no
+/// contig to compare with a shard's.
+fn is_unshardable(read: &BamRecord, shard_size: i32) -> bool {
+    gatk_engine::read::is_unmapped(read)
+        || read.alignment_end() - read.alignment_start + 1 > shard_size
+}
+
 /// The same partitioning filling its shards, in coordinate order and inside a task, so after
-/// anything the tool does before its first action: a read longer than a shard is refused.
-pub(super) fn oversized_read_refusal(
+/// anything the tool does before its first action: a read that `is_unshardable` is refused.
+pub(super) fn unshardable_read_refusal(
     parser: &Parser,
     records: &[BamRecord],
     header: &SamHeader,
@@ -1082,7 +1086,12 @@ pub(super) fn oversized_read_refusal(
     if flag(parser, "shuffle") {
         return Ok(());
     }
-    for record in records.iter().filter(|record| !record.read_unmapped()) {
+    for record in records {
+        if gatk_engine::read::is_unmapped(record) {
+            return Err(evidence_task_failure(
+                "Can't do comparison because Locatables' contigs not found in sequence dictionary",
+            ));
+        }
         let size = record.alignment_end() - record.alignment_start + 1;
         if size > shard_size {
             let contig = &header.sequences[record.reference_index as usize].name;
@@ -3392,14 +3401,14 @@ pub fn collect_allelic_counts_spark(parser: &Parser) -> Outcome {
     // each shard for its own reads, no downsampling and no unplaced reads. A pileup at a locus is
     // the same whichever shard asks for it, so the shards' loci in order are the intervals'
     // loci. The two refusals that look at the reads need only the first read and the first
-    // oversized one, kept as they pass; any other refusal is the whole-list path's below.
+    // one that no shard takes, kept as they pass; any other refusal is the whole-list path's below.
     if !flag(parser, "shuffle")
         && gatk_tools::locus_walker::streams(&options)
         && !source.traverses_unmapped()
     {
         let minimum_base_quality = number_or(parser, "minimum-base-quality", 20).max(0) as u8;
         let mut first: Option<BamRecord> = None;
-        let mut oversized: Option<BamRecord> = None;
+        let mut unshardable: Option<BamRecord> = None;
         use std::io::Write;
         let mut rows = allelic_count_rows(parser)?;
         let reads = gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &filter)
@@ -3409,11 +3418,8 @@ pub fn collect_allelic_counts_spark(parser: &Parser) -> Outcome {
                     if first.is_none() {
                         first = Some(read.clone());
                     }
-                    if oversized.is_none()
-                        && !read.read_unmapped()
-                        && read.alignment_end() - read.alignment_start + 1 > shard_size
-                    {
-                        oversized = Some(read.clone());
+                    if unshardable.is_none() && is_unshardable(read, shard_size) {
+                        unshardable = Some(read.clone());
                     }
                 }
             });
@@ -3433,7 +3439,7 @@ pub fn collect_allelic_counts_spark(parser: &Parser) -> Outcome {
         if done.is_ok() {
             no_reads_refusal(parser, first.as_slice(), &intervals, shard_size)?;
             let sample = sample_name(&header)?;
-            oversized_read_refusal(parser, oversized.as_slice(), &header, shard_size)?;
+            unshardable_read_refusal(parser, unshardable.as_slice(), &header, shard_size)?;
             return write_allelic_counts(&header, &sample, rows, &output);
         }
     }
@@ -3446,7 +3452,7 @@ pub fn collect_allelic_counts_spark(parser: &Parser) -> Outcome {
         .downsampling_info()
         .map_err(super::locus_traversal_error)?;
     let sample = sample_name(&header)?;
-    oversized_read_refusal(parser, &records, &header, shard_size)?;
+    unshardable_read_refusal(parser, &records, &header, shard_size)?;
     let mut applied = Vec::new();
     for interval in &intervals {
         for start in (interval.start..=interval.end).step_by(shard_size as usize) {

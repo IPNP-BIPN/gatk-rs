@@ -398,6 +398,27 @@ fn a_pileup_of_no_interval_is_empty() {
     }
 }
 
+/// The shards of the Spark walkers are compared with the contig of each read, which an unmapped one
+/// does not have.
+#[test]
+fn an_unmapped_read_stops_the_sharding() {
+    let read = "b\t4\tchr1\t120\t0\t*\t*\t0\t0\tACGTACGTAC\t??????????\tRG:Z:g1\n";
+    let sam = matching(100, "10M", 10, "RG:Z:g1") + read;
+    let args = "-I {in} -R {ref} -O {out} --disable-tool-default-read-filters true";
+    for tool in [
+        "PileupSpark",
+        "CollectAllelicCountsSpark -L chr1:1-600",
+        "HaplotypeCallerSpark",
+    ] {
+        let args: Vec<_> = tool.split(' ').chain(args.split(' ')).collect();
+        let (status, stderr, _) = run_bam("sharded", &sam, |_| {}, &args);
+        assert_eq!(status, 3, "{tool}: {stderr}");
+        let refusal =
+            "Can't do comparison because Locatables' contigs not found in sequence dictionary";
+        assert!(stderr.contains(refusal), "{tool}: {stderr}");
+    }
+}
+
 /// The writer of a single BAM asks for the references in order, for its index, and no more.
 #[test]
 fn a_bam_whose_references_go_back_is_not_indexed() {
