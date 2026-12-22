@@ -1,6 +1,8 @@
 //! What GATK 4.7.0.0 refuses, or sees otherwise than the file spells it, in the reads of the tools
 //! that decode no more of a read than they look at. Every expected answer was measured there.
 
+use htsjdk_bam::record::BamRecord;
+
 const HEADER: &str = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:100000\n\
                       @SQ\tSN:chr2\tLN:50000\n@RG\tID:g1\tSM:s\tLB:l1\n";
 const READ: &str = "chr1\t1000\t60\t10M\t*\t0\t0\tACGTACGTAC\t??????????\tRG:Z:g1";
@@ -41,10 +43,16 @@ fn run(case: &str, sam: &str, args: &[&str]) -> (i32, String, String) {
         })
         .collect();
     let outcome = gatk_cli::run(&args);
+    let bam = || -> std::io::Result<String> {
+        let bytes = std::fs::read(path("out.bam"))?;
+        let bytes = htsjdk_bgzf::read::decompress_all(&bytes).expect("a BGZF file");
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    };
     let output = std::fs::read_to_string(path("out"))
         .or_else(|_| std::fs::read_to_string(path("out.qualityYieldMetrics.txt")))
         .or_else(|_| std::fs::read_to_string(path("out/g1.sam")))
         .or_else(|_| std::fs::read_to_string(path("out/part-00000")))
+        .or_else(|_| bam())
         .unwrap_or_default();
     let mut left = std::fs::read_dir(&dir).expect("the scratch directory");
     let partial = left.find(|entry| {
@@ -60,7 +68,7 @@ fn run(case: &str, sam: &str, args: &[&str]) -> (i32, String, String) {
 fn run_bam(
     case: &str,
     sam: &str,
-    change: impl Fn(&mut htsjdk_bam::record::BamRecord),
+    change: impl Fn(&mut BamRecord),
     args: &[&str],
 ) -> (i32, String, String) {
     let (header, mut records) = htsjdk_bam::sam_file::read_sam(sam).expect("the SAM text");
@@ -759,6 +767,28 @@ fn reads_are_reverted_by_read_group_into_the_format_they_came_in() {
     assert_eq!(status, 0, "{stderr}");
     let header = "@HD\tVN:1.6\tSO:queryname\n@RG\tID:g1\tSM:s\tLB:l1\tPL:ILLUMINA\tPU:u1\n";
     assert_eq!(reverted, format!("{header}{pair}"));
+}
+
+/// The tags of a read whose alignment goes are written from their list, in its order and each
+/// integer in its smallest type, though it had no cigar and loses no tag.
+#[test]
+fn a_reverted_read_is_not_written_with_the_tags_as_they_were_read() {
+    let sam = format!("{HEADER}a\t4\t*\t0\t0\t*\t*\t0\t0\tACGT\t????\n");
+    let (read, listed) = ("NMC\x02RGZg1\0", "RGZg1\0NMc\x02");
+    let tagged = |record: &mut BamRecord| {
+        let mut bytes = record.encode().expect("a record");
+        bytes.extend_from_slice(read.as_bytes());
+        let length = bytes.len() as u32 - 4;
+        bytes[..4].copy_from_slice(&length.to_le_bytes());
+        *record = (BamRecord::decode(&bytes).expect("a record").expect("one")).0;
+    };
+    let args = ["RevertSamSpark", "-I", "{in}", "-O", "{bam}"];
+    let kept = ["--keep-alignment-information", "true"];
+    for (more, tags) in [(&[][..], listed), (&kept, read)] {
+        let (status, stderr, output) = run_bam("tags", &sam, tagged, &[&args[..], more].concat());
+        assert_eq!(status, 0, "{stderr}");
+        assert!(output.ends_with(tags), "{more:?}: {output:?}");
+    }
 }
 
 /// `CollectAllelicCounts` names its sample before the traversal looks at its depth, and the Spark

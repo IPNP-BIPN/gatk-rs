@@ -1259,16 +1259,15 @@ impl Iterator for Records<'_> {
 }
 
 impl<'a> Records<'a> {
-    /// The records with their tags in htsjdk's order, for a caller that sets or drops one of every
-    /// read `changed` says so of, by its number of cigar elements: see [`lean_record::ordered`].
+    /// The records, with their tags in htsjdk's order for a caller that has them all `changed`: see
+    /// [`lean_record::ordered`].
     pub fn with_ordered_tags(
         mut self,
-        changed: impl Fn(u16) -> bool + 'a,
+        changed: bool,
     ) -> impl Iterator<Item = Result<BamRecord, ReadsError>> + 'a {
         let mut scratch = Vec::new();
         let mut decode = move |bytes: &[u8]| {
-            let cigar = bytes.get(16..18).map(|n| u16::from_le_bytes([n[0], n[1]]));
-            let ordered = match cigar.is_some_and(&changed) {
+            let ordered = match changed {
                 true => lean_record::ordered(bytes, &mut scratch),
                 false => None,
             };

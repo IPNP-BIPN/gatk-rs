@@ -4163,6 +4163,8 @@ fn revert_record(
     record.alignment_start = 0;
     record.mapping_quality = 0;
     record.cigar = Default::default();
+    // `setCigar` drops the bytes read, whether or not there was a cigar.
+    record.tags.forget_raw();
     record.inferred_insert_size = 0;
     record.mate_reference_index = -1;
     record.mate_alignment_start = 0;
@@ -4459,8 +4461,6 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
         let bytes = name.as_bytes();
         !(bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1].is_ascii_alphanumeric())
     };
-    // The tags are written from their list once the cigar goes or one of them does.
-    let changed = |cigar| !keep_alignment && (cigar != 0 || !attributes.is_empty());
     let revert = |mut record: BamRecord| {
         revert_record(
             &mut record,
@@ -4517,7 +4517,10 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
         )
     } else {
         let records = gatk_tools::read_walker::traverse_with_ordered_tags(
-            &source, &intervals, changed, &filter,
+            &source,
+            &intervals,
+            !keep_alignment,
+            &filter,
         );
         let records = records.map_err(traversal)?;
         Box::new(records.map(|record| record.map(AsRead::from).map_err(traversal)))
@@ -5978,7 +5981,7 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
         let records = gatk_tools::read_walker::traverse_with_ordered_tags(
             &sources[at],
             &intervals,
-            |_| true,
+            true,
             &kept[at],
         )
         .map_err(traversal_failure)?;
@@ -6331,12 +6334,8 @@ pub(super) fn reads_pipeline_reads(
     };
     let reads = |_| -> Result<Reads<'_>, Thrown> {
         let (source, intervals, filter) = traversal;
-        let reads = gatk_tools::read_walker::traverse_with_ordered_tags(
-            source,
-            intervals,
-            |_| true,
-            filter,
-        );
+        let reads =
+            gatk_tools::read_walker::traverse_with_ordered_tags(source, intervals, true, filter);
         let reads = reads.map_err(malformed)?;
         Ok(Box::new(reads.map(move |read| read.map_err(malformed))))
     };

@@ -467,8 +467,7 @@ const BYTE_REVERSED: [u8; 256] = {
 /// The read as the sequencer gave it, without the `dropped` tags: of no place and no cigar, on the
 /// forward strand, its original qualities back if `restore` and if it has them, and `flags` its own.
 ///
-/// `None` for a read that would keep tags as they were read, since neither its cigar nor a tag
-/// goes, and for one whose tags are to be turned with it.
+/// `None` for a read whose tags are to be turned with it.
 pub fn unplaced(
     bytes: &[u8],
     flags: u16,
@@ -478,14 +477,13 @@ pub fn unplaced(
 ) -> Option<Box<[u8]>> {
     let Sections {
         name,
-        cigar,
         bases,
         qualities,
         tags,
+        ..
     } = sections(bytes)?;
     let listed = Listed::new(tags)?;
-    if name.last() != Some(&0) || cigar.is_empty() && dropped.is_empty() || partly_given(qualities)
-    {
+    if name.last() != Some(&0) || partly_given(qualities) {
         return None;
     }
     let original = Tag::new(b"OQ");
@@ -669,9 +667,10 @@ mod tests {
             let own = own.iter().map(String::as_bytes);
             for tags in TAGS.into_iter().chain(own) {
                 let cigar = [(length as u32) << 4];
-                let bytes = read("r1", &cigar, &letters[..length], 30, tags);
-                for case in 0..8 {
+                for case in 0..16 {
                     let (reverse, restore, drop) = (case & 1 > 0, case & 2 > 0, case & 4 > 0);
+                    let cigar = if case & 8 > 0 { &cigar[..] } else { &[] };
+                    let bytes = read("r1", cigar, &letters[..length], 30, tags);
                     let dropped = if drop { &[nm][..] } else { &[] };
                     let Some(unplaced) = unplaced(&bytes, 0x4d, reverse, restore, dropped) else {
                         continue;
@@ -693,6 +692,7 @@ mod tests {
                     if drop {
                         record.tags.remove(nm);
                     }
+                    record.tags.forget_raw();
                     let look = group_and_qualities(&unplaced).unwrap();
                     let group = match record.tags.get(Tag::new(b"RG")) {
                         Some(TagValue::Str(id)) => Some(id.as_str()),
@@ -717,7 +717,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(kept, 334);
+        assert_eq!(kept, 668);
     }
 
     #[test]

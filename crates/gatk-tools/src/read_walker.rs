@@ -152,7 +152,7 @@ pub fn traverse_as_read<'a>(
 pub fn traverse_with_ordered_tags<'a>(
     source: &'a ReadsDataSource,
     intervals: &[SimpleInterval],
-    changed: impl Fn(u16) -> bool + Copy + 'a,
+    changed: bool,
     filter: impl FnMut(&BamRecord) -> bool + 'a,
 ) -> Result<impl Iterator<Item = Result<BamRecord, ReadsError>> + 'a, ReadsError> {
     let ordered = move |records: Records<'a>| records.with_ordered_tags(changed);
