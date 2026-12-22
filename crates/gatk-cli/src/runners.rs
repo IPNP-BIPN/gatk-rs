@@ -10775,21 +10775,23 @@ pub fn create_somatic_panel_of_normals(parser: &Parser) -> Outcome {
 
 /// `SplitCRAM`, a `CommandLineProgram` that cuts a CRAM at container boundaries.
 ///
-/// Where the cuts fall is [`gatk_tools::split_cram::plan`]'s. What the runner adds is the bytes of
-/// each shard, which are htsjdk's writers rather than a copy of the input's first bytes:
+/// Where the cuts fall is [`gatk_tools::split_cram::Cuts`]'s. What the runner adds is the bytes of
+/// each shard, which are htsjdk's writers rather than a copy of the input's:
 ///
 ///   - the file definition, written back from the one read;
 ///   - the SAM header container, REBUILT: the header text is parsed and encoded again, the block is
 ///     GZIP at `Defaults.COMPRESSION_LEVEL`, which `GATKConfig` sets to two, and the container
 ///     header is `makeSAMFileHeaderContainer`'s, unmapped with one block and no landmark;
-///   - every data container as it was read, which `Container.write` reproduces for a file htsjdk
-///     wrote, its blocks keeping their compressed bytes;
-///   - and the version 3 EOF container.
+///   - every data container as `Container.write` writes one that was read
+///     ([`gatk_tools::split_cram::rewritten`]);
+///   - and the EOF container of the input's version.
 ///
-/// Nothing is printed: `doWork` returns null.
+/// One container is in memory at a time, and a damaged one leaves the shards before it. Nothing is
+/// printed: `doWork` returns null.
 pub fn split_cram(parser: &Parser) -> Outcome {
     use gatk_tools::split_cram as split;
     use htsjdk_cram::varint::{write_unsigned_itf8, write_unsigned_ltf8};
+    use std::io::Write;
 
     let input = argument(parser, "input").ok_or_else(|| {
         Thrown::command_line("Argument input was missing: Argument 'input' is required")
@@ -10826,20 +10828,20 @@ pub fn split_cram(parser: &Parser) -> Outcome {
             "Input does not have a valid CRAM header.",
         ));
     }
-    let walk = cram
-        .walk()
+    let (definition, sam_header, mut at) = cram
+        .grown(0, 0, cram_preamble)
         .ok_or_else(missing)?
+        .unwrap_or_else(|error| Err(error.into()))
         .map_err(CramWalkError::thrown)?;
-    let major = walk.definition.major;
+    let major = definition.major;
 
     // `CramIO.readSAMFileHeader`: a little-endian length, then that many bytes of text.
-    let text_length = walk
-        .sam_header
+    let text_length = sam_header
         .get(..4)
         .map(|bytes| i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]).max(0) as usize)
         .unwrap_or(0);
-    let text_end = (4 + text_length).min(walk.sam_header.len());
-    let text = String::from_utf8_lossy(walk.sam_header.get(4..text_end).unwrap_or(&[]));
+    let text_end = (4 + text_length).min(sam_header.len());
+    let text = String::from_utf8_lossy(sam_header.get(4..text_end).unwrap_or(&[]));
     let header = htsjdk_bam::reader::parse_header_text(&text);
     let encoded = header.encode_replacing_version();
 
@@ -10870,43 +10872,51 @@ pub fn split_cram(parser: &Parser) -> Outcome {
         let crc = htsjdk_cram::compression_header::crc32(&container);
         container.extend_from_slice(&crc.to_le_bytes());
     }
-    let mut preamble = walk.definition.write();
+    let mut preamble = definition.write();
     preamble.extend_from_slice(&container);
     preamble.extend_from_slice(&block);
 
-    // The data containers, as byte ranges, stopping at the EOF container the iterator does not
-    // return.
-    let containers: Vec<(std::ops::Range<usize>, i32)> = walk
-        .containers
-        .iter()
-        .filter(|one| !one.header.is_eof())
-        .map(|one| (one.range.clone(), one.header.record_count))
-        .collect();
-    let counts: Vec<i32> = containers.iter().map(|(_, count)| *count).collect();
-    let shards = split::plan(&counts, shard_records, max_output_count, &template)
-        .map_err(|error| Thrown::non_user("java.lang.IllegalArgumentException", error.message()))?;
-
-    // Each shard copied from the input a container at a time.
-    let mut next = 0usize;
-    for shard in &shards {
-        let failed = |error: std::io::Error| {
-            Thrown::non_user(PORT_FAILURE, format!("{}: {error}", shard.name))
+    let failed =
+        |error: std::io::Error| Thrown::non_user(PORT_FAILURE, format!("{template}: {error}"));
+    let mut cuts = split::Cuts::new(shard_records, max_output_count);
+    let mut out: Option<std::io::BufWriter<std::fs::File>> = None;
+    loop {
+        let (container, blocks, end) = cram
+            .container(at, major)
+            .ok_or_else(missing)?
+            .map_err(CramWalkError::thrown)?;
+        let place = if container.header.is_eof() {
+            split::Place::Nowhere
+        } else {
+            cuts.place(container.header.record_count)
         };
-        let mut out = std::io::BufWriter::with_capacity(
-            1 << 20,
-            std::fs::File::create(&shard.name).map_err(failed)?,
-        );
-        std::io::Write::write_all(&mut out, &preamble).map_err(failed)?;
-        for _ in &shard.containers {
-            let range = containers[next].0.clone();
-            let bytes = cram.bytes(range.start, range.len()).ok_or_else(missing)?;
-            std::io::Write::write_all(&mut out, &bytes).map_err(failed)?;
-            next += 1;
+        if place != split::Place::Continues {
+            if let Some(mut out) = out.take() {
+                let end = if major >= 3 {
+                    &CRAM_V3_EOF[..]
+                } else {
+                    &CRAM_V2_EOF
+                };
+                out.write_all(end).map_err(failed)?;
+                out.flush().map_err(failed)?;
+            }
         }
-        std::io::Write::write_all(&mut out, &CRAM_V3_EOF).map_err(failed)?;
-        std::io::Write::flush(&mut out).map_err(failed)?;
+        match place {
+            split::Place::Nowhere => return Ok(None),
+            split::Place::Continues => {}
+            split::Place::Opens(shard) => {
+                let name = split::format_name(&template, shard).expect("it was checked above");
+                let file = std::fs::File::create(name).map_err(failed)?;
+                let shard = out.insert(std::io::BufWriter::with_capacity(1 << 20, file));
+                shard.write_all(&preamble).map_err(failed)?;
+            }
+        }
+        let bytes = cram.bytes(at, end - at).ok_or_else(missing)?;
+        let written = split::rewritten(&container, &blocks, &bytes, major);
+        let shard = out.as_mut().expect("the first container opens one");
+        shard.write_all(&written).map_err(failed)?;
+        at = end;
     }
-    Ok(None)
 }
 
 /// A CRAM read where it is needed rather than whole: [`htsjdk_cram::file::read_file`]'s walk, one
@@ -10935,8 +10945,15 @@ struct CramContainer {
     embedded_reference: Option<i32>,
 }
 
+/// A container, the blocks it left compressed and where it ends.
+type CramBlocks = (
+    htsjdk_cram::file::ContainerWalk,
+    Vec<htsjdk_cram::file::DeferredBlock>,
+    usize,
+);
+
 /// Why a [`CramFile::walk`] stopped short of the end.
-enum CramWalkError {
+pub(crate) enum CramWalkError {
     File(htsjdk_cram::file::FileError),
     /// `Block.read`'s checksum, `java.lang.RuntimeException`.
     Checksum(String),
@@ -10995,6 +11012,34 @@ fn check_cram_blocks(
     Ok(())
 }
 
+/// [`check_cram_blocks`]' refusal alone: a cut container is for its reader to refuse.
+pub(crate) fn damaged_cram_block(
+    bytes: &[u8],
+    header: &htsjdk_cram::container::ContainerHeader,
+    major: u8,
+) -> Option<CramWalkError> {
+    check_cram_blocks(bytes, header, major)
+        .err()
+        .filter(|error| matches!(error, CramWalkError::Checksum(_)))
+}
+
+/// What a CRAM starts with: the definition, the SAM header's block and where the containers start.
+type CramPreamble = (htsjdk_cram::container::FileDefinition, Vec<u8>, usize);
+
+/// [`htsjdk_cram::file::read_preamble`], the block's checksum compared.
+pub(crate) fn cram_preamble(
+    bytes: &[u8],
+) -> Result<Result<CramPreamble, CramWalkError>, htsjdk_cram::file::FileError> {
+    use htsjdk_cram::container::{ContainerHeader, FileDefinition, FILE_DEFINITION_LENGTH};
+    let major = FileDefinition::read(bytes)?.major;
+    let container = &bytes[FILE_DEFINITION_LENGTH..];
+    let header = ContainerHeader::read(container, major)?;
+    match damaged_cram_block(container, &header, major) {
+        Some(damaged) => Ok(Err(damaged)),
+        None => htsjdk_cram::file::read_preamble(bytes).map(Ok),
+    }
+}
+
 impl CramFile {
     fn open(path: &str) -> Option<Self> {
         let file = std::fs::File::open(path).ok()?;
@@ -11032,40 +11077,44 @@ impl CramFile {
         }
     }
 
+    /// The container at `at` as `new Container` reads it, its blocks left compressed and their
+    /// checksums compared, and where it ends. `None` where the file cannot be read.
+    fn container(&mut self, at: usize, major: u8) -> Option<Result<CramBlocks, CramWalkError>> {
+        use htsjdk_cram::container::ContainerHeader;
+        let header = match self.grown(at, 0, |bytes| Ok(ContainerHeader::read(bytes, major)?))? {
+            Ok(header) => header,
+            Err(error) => return Some(Err(error.into())),
+        };
+        let size = header.byte_length + header.blocks_byte_size.max(0) as usize;
+        let read = self.grown(at, size, |bytes| {
+            // Before what does not parse: a damaged block is refused as it is read.
+            if let Some(damaged) = damaged_cram_block(bytes, &header, major) {
+                return Ok(Err(damaged));
+            }
+            let (container, blocks, length) =
+                htsjdk_cram::file::read_container_deferred(bytes, 0, major)?;
+            Ok(Ok((container, blocks, at + length)))
+        })?;
+        Some(read.unwrap_or_else(|error| Err(error.into())))
+    }
+
     /// [`htsjdk_cram::file::read_file`]'s walk, `None` where the file cannot be read.
     fn walk(&mut self) -> Option<Result<CramWalk, CramWalkError>> {
-        use htsjdk_cram::container::ContainerHeader;
-        use htsjdk_cram::file::FileError;
-        let (definition, sam_header, mut at) =
-            match self.grown(0, 0, htsjdk_cram::file::read_preamble)? {
-                Ok(preamble) => preamble,
-                Err(error) => return Some(Err(error.into())),
-            };
+        let (definition, sam_header, mut at) = match self.grown(0, 0, cram_preamble)? {
+            Ok(Ok(preamble)) => preamble,
+            Ok(Err(damaged)) => return Some(Err(damaged)),
+            Err(error) => return Some(Err(error.into())),
+        };
         let major = definition.major;
         let mut containers = Vec::new();
         loop {
-            let header = self.grown(at, 0, |bytes| {
-                ContainerHeader::read(bytes, major).map_err(FileError::from)
-            })?;
-            let header = match header {
-                Ok(header) => header,
-                Err(error) => return Some(Err(error.into())),
-            };
-            let size = header.byte_length + header.blocks_byte_size.max(0) as usize;
-            let (container, length, blocks) = match self.grown(at, size, |bytes| {
-                let (container, _, end) =
-                    htsjdk_cram::file::read_container_deferred(bytes, 0, major)?;
-                Ok((container, end, check_cram_blocks(bytes, &header, major)))
-            })? {
+            let (container, _, end) = match self.container(at, major)? {
                 Ok(read) => read,
-                Err(error) => return Some(Err(error.into())),
+                Err(error) => return Some(Err(error)),
             };
-            if let Err(error) = blocks {
-                return Some(Err(error));
-            }
-            let end = at + length;
+            let header = container.header;
             let eof = header.is_eof();
-            let clipped = at..(at + size).min(self.length);
+            let clipped = at..end.min(self.length);
             containers.push(CramContainer {
                 header,
                 range: clipped,
@@ -11094,6 +11143,12 @@ impl CramFile {
         }))
     }
 }
+
+/// `CramIO.ZERO_B_EOF_MARKER`, the version 2.1 EOF container.
+const CRAM_V2_EOF: [u8; 30] = [
+    0x0b, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xe0, 0x45, 0x4f, 0x46, 0x00, 0x00, 0x00,
+    0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x06, 0x06, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00,
+];
 
 /// `CramIO.ZERO_F_EOF_MARKER`, the version 3 EOF container.
 const CRAM_V3_EOF: [u8; 38] = [
@@ -21909,9 +21964,9 @@ fn update_vcf_sequence_dictionary_streamed(
 
 /// `SAMSequenceDictionaryExtractor.extractDictionary`, over the file kinds the corpus can hold.
 ///
-/// A `.dict` and a SAM header are the same lines; a BAM carries them in its header; a VCF declares
-/// them as `##contig`; and a FASTA has none of its own, so the dictionary is the `.dict` beside it,
-/// which is what `ReferenceSequenceFileFactory` names.
+/// A `.dict` and a SAM header are the same lines; a BAM and a CRAM carry them in their header; a VCF
+/// declares them as `##contig`; and a FASTA has none of its own, so the dictionary is the `.dict`
+/// beside it, which is what `ReferenceSequenceFileFactory` names.
 pub(crate) fn dictionary_from_any(
     path: &str,
 ) -> Result<Vec<htsjdk_bam::header::SequenceRecord>, Thrown> {
@@ -21932,6 +21987,10 @@ pub(crate) fn dictionary_from_any(
             gatk_engine::reads::ReadsDataSource::open_unindexed(std::path::Path::new(path))
                 .map_err(reads_traversal_error)?;
         return Ok(source.header().sequences.clone());
+    }
+    if lower.ends_with(".cram") {
+        let cram = reads_input::open_cram(std::path::Path::new(path))?;
+        return Ok(cram.header.sequences);
     }
     let text =
         std::fs::read_to_string(path).map_err(|error| Thrown::user(format!("{path}: {error}")))?;

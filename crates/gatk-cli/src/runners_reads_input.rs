@@ -303,7 +303,7 @@ pub(crate) fn write_scratch(
 }
 
 /// The CRAM at `path` as htsjdk-cram reads it, its header read.
-fn open_cram(path: &Path) -> Result<htsjdk_cram::reader::CramReader<'static>, Thrown> {
+pub(crate) fn open_cram(path: &Path) -> Result<htsjdk_cram::reader::CramReader<'static>, Thrown> {
     htsjdk_cram::reader::CramReader::from_read(Containers::open(path, None)?).map_err(cram_refusal)
 }
 
@@ -379,7 +379,13 @@ fn cram_records(
                                 return Ok(());
                             }
                         }
-                        _ => left.extend(bytes.unwrap_or_default()),
+                        _ => {
+                            let bytes = bytes.unwrap_or_default();
+                            if !containers.intact(&bytes) {
+                                break;
+                            }
+                            left.extend(bytes);
+                        }
                     }
                 }
                 if !left.is_empty() {
@@ -406,6 +412,9 @@ fn cram_records(
             if !containers.stopped() {
                 break;
             }
+        }
+        if let Some(damaged) = containers.damaged {
+            return Err(damaged);
         }
         if containers.cut && needs_end {
             // The end of the file where `CramContainerIterator` reads a container's header.
@@ -444,13 +453,18 @@ struct Containers {
     /// Where the next container starts, and the bytes before it still to hand over.
     at: u64,
     kept: std::ops::Range<u64>,
-    /// Whether `kept` is a whole container of one reference, or of none.
+    /// Whether `kept` is a container, and a whole one of one reference, or of none.
+    container: bool,
     single: bool,
     /// Whether reading ends before such a container.
     stops_at_single: bool,
     /// Whether no container is left to read, and whether the file ended where one was expected.
     done: bool,
     cut: bool,
+    /// The container [`Read`] is handing over, and the refusal of one that is damaged: the last,
+    /// after whose predecessors the reads end.
+    loaded: std::io::Cursor<Vec<u8>>,
+    damaged: Option<Thrown>,
 }
 
 /// `CRAMFileReader.query` over optimized intervals: what `CramSpanContainerIterator` walks.
@@ -580,9 +594,10 @@ fn cram_index(path: &Path, header: &SamHeader) -> Result<htsjdk_bam::index::BamI
 
 impl Containers {
     fn open(path: &Path, query: Option<Query>) -> Result<Self, Thrown> {
-        gatk_engine::reads::open_path(path)
+        let mut containers = gatk_engine::reads::open_path(path)
             .and_then(|file| Self::new(file, query))
-            .map_err(|error| Thrown::user(error.to_string()))
+            .map_err(|error| Thrown::user(error.to_string()))?;
+        containers.damaged.take().map_or(Ok(containers), Err)
     }
 
     fn new(file: htsjdk_nio::Input, query: Option<Query>) -> std::io::Result<Self> {
@@ -594,20 +609,39 @@ impl Containers {
             major: 0,
             at: length,
             kept: 0..length,
+            container: false,
             single: false,
             stops_at_single: false,
             done: true,
             cut: false,
+            loaded: std::io::Cursor::default(),
+            damaged: None,
         };
-        if let Some((definition, _, at)) =
-            containers.parse(0, |bytes| htsjdk_cram::file::read_preamble(bytes).ok())?
-        {
-            containers.major = definition.major;
-            containers.at = at as u64;
-            containers.kept = 0..containers.at.min(length);
-            containers.done = false;
+        match containers.parse(0, |bytes| super::cram_preamble(bytes).ok())? {
+            Some(Ok((definition, _, at))) => {
+                containers.major = definition.major;
+                containers.at = at as u64;
+                containers.kept = 0..containers.at.min(length);
+                containers.done = false;
+            }
+            Some(Err(damaged)) => containers.damaged = Some(damaged.thrown()),
+            None => {}
         }
         Ok(containers)
+    }
+
+    /// Whether the blocks of a container are the ones their checksums were made of, as `Block.read`
+    /// asks and htsjdk-cram does not.
+    fn intact(&mut self, container: &[u8]) -> bool {
+        let header = htsjdk_cram::container::ContainerHeader::read(container, self.major).ok();
+        let damaged =
+            header.and_then(|header| super::damaged_cram_block(container, &header, self.major));
+        if let Some(damaged) = damaged {
+            self.damaged = Some(damaged.thrown());
+            self.done = true;
+            self.kept = 0..0;
+        }
+        self.damaged.is_none()
     }
 
     /// What `parse` makes of the bytes from `at`, given more of them until it makes something.
@@ -638,7 +672,7 @@ impl Containers {
                 };
                 self.at = next;
             }
-            self.single = false;
+            (self.container, self.single) = (false, false);
             if self.at >= self.length {
                 (self.done, self.cut) = (true, true);
                 break;
@@ -662,6 +696,7 @@ impl Containers {
                 .is_none_or(|query| query.matches(&header))
             {
                 self.kept = self.at..end.min(self.length);
+                self.container = true;
                 self.single = header.reference_context_id >= -1 && end <= self.length;
             }
             self.at = end;
@@ -694,9 +729,21 @@ impl Containers {
 
 impl Read for Containers {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.loaded.read(buffer)?;
+        if read > 0 {
+            return Ok(read);
+        }
         self.advance()?;
         if self.stopped() {
             return Ok(0);
+        }
+        if self.container && !self.kept.is_empty() {
+            let container = self.take_kept()?;
+            if !self.intact(&container) {
+                return Ok(0);
+            }
+            self.loaded = std::io::Cursor::new(container);
+            return self.loaded.read(buffer);
         }
         let wanted = (self.kept.end - self.kept.start).min(buffer.len() as u64) as usize;
         let read = self.file.read_at(&mut buffer[..wanted], self.kept.start)?;
