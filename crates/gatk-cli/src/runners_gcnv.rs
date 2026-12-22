@@ -292,10 +292,6 @@ fn resolve_intervals(
     Ok((counts.dictionary, intervals))
 }
 
-fn intervals_specified(parser: &Parser) -> bool {
-    !arguments(parser, "intervals").is_empty() || !arguments(parser, "exclude-intervals").is_empty()
-}
-
 fn key(span: &Span) -> (String, i32, i32) {
     (span.contig.clone(), span.start, span.end)
 }
