@@ -17344,20 +17344,21 @@ fn read_known_sites(
 
 /// The sites of the known-sites `files` no sweep reads through, asked as `BaseRecalibrator` and
 /// `JoinReadsWithVariants` ask them: for what overlaps each read counted, in the traversal's order.
+/// A refusal comes with how many reads are counted before the one that met it.
 fn ask_known_sites(
     header: &SamHeader,
     reads: impl Iterator<Item = BamRecord>,
     files: &mut [feature_queries::FeatureQueries],
     known_sites: &mut gatk_tools::base_recalibrator::KnownSites,
-) -> Result<(), Thrown> {
-    for record in reads {
+) -> Result<(), (usize, Thrown)> {
+    for (before, record) in reads.enumerate() {
         let contig = usize::try_from(record.reference_index).ok();
         let contig = contig.and_then(|index| header.sequences.get(index));
         let (start, end) = (record.alignment_start, record.alignment_end());
         // A read whose span is no valid interval is handed no feature.
         if let Some(contig) = contig.filter(|_| start >= 1 && end >= start) {
             for file in files.iter_mut() {
-                file.query(&contig.name, start, end)?;
+                (file.query(&contig.name, start, end)).map_err(|refusal| (before, refusal))?;
                 for (contig, from, to) in file.taken() {
                     known_sites.push(&contig, from, to);
                 }
@@ -17417,19 +17418,20 @@ where
     let mut known_sites = gatk_tools::base_recalibrator::KnownSites::default();
     let mut asked = Vec::new();
     for path in &sites_paths {
-        if !read_known_sites(path, &mut known_sites)? {
-            asked.push(feature_queries::FeatureQueries::open(path)?.for_reads());
+        // A file without an index refuses the walker's first query; the Spark tools read it whole.
+        if !read_known_sites(path, &mut known_sites)? || walker && !has_feature_index(path) {
+            let file = feature_queries::FeatureQueries::open(path)?;
+            asked.push(if walker { file.for_reads() } else { file });
         }
     }
     let filter = read_filter(parser, filters, header)?;
-    // `FeatureDataSource` asks for the index at the first query, which is the walker's first read;
-    // the Spark tools read the sites whole.
-    let unindexed = (sites_paths.iter()).find(|path| walker && !has_feature_index(path));
-    if unindexed.is_none() && !asked.is_empty() {
+    let mut met = None;
+    if !asked.is_empty() {
         // Reads that are refused, all or from one on, are refused by the pass that counts.
         let reads = reads().into_iter().flatten().map_while(Result::ok);
-        ask_known_sites(header, reads.filter(&filter), &mut asked, &mut known_sites)?;
+        met = ask_known_sites(header, reads.filter(&filter), &mut asked, &mut known_sites).err();
     }
+    let before = met.as_ref().map_or(usize::MAX, |(before, _)| *before);
     known_sites.sort();
 
     // The contig each READ is on, whole: the counting pass compares a read's bases against the
@@ -17441,42 +17443,35 @@ where
     // and read only once the traversal has produced reads, so a row that hands a BAM the wrong
     // index AND a reference without the reads' contig answers the read failure. Querying first
     // answered the contig instead.
-    let mut bases = |wanted: &str,
-                     start: usize,
-                     end: usize|
-     -> Result<
-        (Vec<u8>, usize),
-        gatk_tools::base_recalibrator::BaseRecalibratorError,
-    > {
-        if let Some(path) = unindexed {
-            return Err(
-                gatk_tools::base_recalibrator::BaseRecalibratorError::UnindexedSites(path.clone()),
-            );
-        }
-        let length = dictionary
-            .sequences
-            .iter()
-            .find(|sequence| sequence.name == wanted)
-            .map(|sequence| sequence.length.max(0) as usize)
-            .ok_or_else(|| {
-                gatk_tools::base_recalibrator::BaseRecalibratorError::Reads(
-                    gatk_engine::reads::ReadsError::ContigNotInDictionary(wanted.to_string()),
-                )
-            })?;
-        // Zero-based and half-open, cut at the contig's end; the query is one-based and closed.
-        let end = end.min(length);
-        if start >= end {
-            return Ok((Vec::new(), length));
-        }
-        let bases = reference
-            .query(wanted, start as i32 + 1, end as i32)
-            .map_err(|error| {
-                gatk_tools::base_recalibrator::BaseRecalibratorError::Reads(
-                    gatk_engine::reads::ReadsError::Malformed(format!("{error:?}")),
-                )
-            })?;
-        Ok((bases, length))
-    };
+    let mut bases =
+        |wanted: &str,
+         start: usize,
+         end: usize|
+         -> Result<(Vec<u8>, usize), gatk_tools::base_recalibrator::BaseRecalibratorError> {
+            let length = dictionary
+                .sequences
+                .iter()
+                .find(|sequence| sequence.name == wanted)
+                .map(|sequence| sequence.length.max(0) as usize)
+                .ok_or_else(|| {
+                    gatk_tools::base_recalibrator::BaseRecalibratorError::Reads(
+                        gatk_engine::reads::ReadsError::ContigNotInDictionary(wanted.to_string()),
+                    )
+                })?;
+            // Zero-based and half-open, cut at the contig's end; the query is one-based and closed.
+            let end = end.min(length);
+            if start >= end {
+                return Ok((Vec::new(), length));
+            }
+            let bases = reference
+                .query(wanted, start as i32 + 1, end as i32)
+                .map_err(|error| {
+                    gatk_tools::base_recalibrator::BaseRecalibratorError::Reads(
+                        gatk_engine::reads::ReadsError::Malformed(format!("{error:?}")),
+                    )
+                })?;
+            Ok((bases, length))
+        };
 
     let byte = |name: &str, default: i8| {
         i8::try_from(number_or(parser, name, default.into())).unwrap_or(default)
@@ -17516,13 +17511,19 @@ where
         .and_then(|reads| {
             gatk_tools::base_recalibrator::base_recalibrator(
                 reads_header,
-                reads.filter(|read| read.as_ref().map_or(true, &filter)),
+                (reads.filter(|read| read.as_ref().map_or(true, &filter))).take(before),
                 &mut bases,
                 &known_sites,
                 &arguments_for_engine,
                 quantizing_levels,
             )
         });
+    // What a read met comes after what refuses one before it, and before the quantization.
+    use gatk_engine::base_recalibration_engine::EngineError::Quantizer;
+    use gatk_tools::base_recalibrator::BaseRecalibratorError::Engine;
+    if let (Some((_, refusal)), Ok(_) | Err(Engine(Quantizer(_)))) = (met, &table) {
+        return Err(refusal);
+    }
     let error = match table {
         Ok(table) => return Ok(Ok(table)),
         // The context sizes are looked at before the traversal, on the driver.
@@ -17539,12 +17540,6 @@ where
             return Ok(Err(error))
         }
         Err(gatk_tools::base_recalibrator::BaseRecalibratorError::Reads(error)) => error,
-        Err(unindexed) => {
-            return Err(Thrown::of_class(
-                unindexed.java_class(),
-                unindexed.message(),
-            ))
-        }
     };
     Err(match error {
         // On Spark both are a task's. `-L` names the reference's contigs, so one of those is a

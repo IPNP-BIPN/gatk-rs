@@ -15,16 +15,21 @@ const SHORT: &str = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:600\n\
 
 /// Runs `args` over `sam`, where `{in}` and `{out}` stand for it and for an output, `{bam}`, `{sam}`,
 /// `{cram}` and `{vcf}` for one of that name, `{ref}`, `{wide}` and `{turned}` for a reference of
-/// chr1, of chr1 and chr2, and of chr2 and chr1, and `{sites}` and `{unindexed}` for no known site,
-/// with an index and without: the exit status, the standard error and the output, empty where there
-/// is none.
+/// chr1, of chr1 and chr2, and of chr2 and chr1, `{sites}` and `{unindexed}` for no known site, with
+/// an index and without, and `{spoilt}` for one at chr2:5000 whose line the codec refuses: the exit
+/// status, the standard error and the output, empty where there is none.
 fn run(case: &str, sam: &str, args: &[&str]) -> (i32, String, String) {
     let dir = std::env::temp_dir().join(format!("gatk-cli-reads-{case}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     let path = |name: &str| dir.join(name).to_string_lossy().to_string();
     let sites = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
-    for (name, text) in [("in.sam", sam), ("sites.vcf", sites)] {
+    let spoilt = format!("{sites}chr2\t5000\t.\tA\tC\t50\t.\t.\n");
+    for (name, text) in [
+        ("in.sam", sam),
+        ("sites.vcf", sites),
+        ("spoilt.vcf", &spoilt),
+    ] {
         std::fs::write(path(name), text).expect("an input");
     }
     for (name, contigs) in [
@@ -44,10 +49,13 @@ fn run(case: &str, sam: &str, args: &[&str]) -> (i32, String, String) {
             std::fs::write(path(&format!("{name}.{extension}")), text).expect("a reference");
         }
     }
-    if args.contains(&"{sites}") {
-        let index = ["IndexFeatureFile", "-I", &path("sites.vcf")].map(String::from);
-        assert_eq!(gatk_cli::run(&index).status, 0, "{case}: the known sites");
+    for (sites, name) in [("{sites}", "sites.vcf"), ("{spoilt}", "spoilt.vcf")] {
+        if args.contains(&sites) {
+            let index = ["IndexFeatureFile", "-I", &path(name)].map(String::from);
+            assert_eq!(gatk_cli::run(&index).status, 0, "{case}: the known sites");
+        }
     }
+    std::fs::write(path("spoilt.vcf"), spoilt.replace("\t50\t", "\t5x\t")).expect("an input");
     let args: Vec<String> = args
         .iter()
         .map(|arg| match *arg {
@@ -61,6 +69,7 @@ fn run(case: &str, sam: &str, args: &[&str]) -> (i32, String, String) {
             "{wide}" => path("wide.fasta"),
             "{turned}" => path("turned.fasta"),
             "{sites}" | "{unindexed}" => path("sites.vcf"),
+            "{spoilt}" => path("spoilt.vcf"),
             arg => arg.to_string(),
         })
         .collect();
@@ -667,6 +676,45 @@ fn a_caller_goes_over_the_references_contigs() {
     }
 }
 
+/// A known site whose line the codec refuses is met by the first read of its contig that is no
+/// further from it than a query reads: a thousand bases in the walker, a hundred thousand on Spark.
+/// Each file is asked in the order given, so one without an index is refused first or never.
+#[test]
+fn a_spoilt_known_site_is_met_by_a_read_that_asks_for_it() {
+    let spoilt = "htsjdk.tribble.TribbleException$MalformedFeatureFile: Error parsing";
+    let unindexed = "must support random access to enable queries by interval";
+    let walker = "BaseRecalibrator -O {out} --known-sites";
+    for (args, elsewhere, further) in [
+        (format!("{walker} {{spoilt}}"), None, None),
+        (
+            format!("{walker} {{spoilt}} --known-sites {{unindexed}}"),
+            Some((2, unindexed)),
+            Some((2, unindexed)),
+        ),
+        (
+            "BaseRecalibratorSpark -O {out} --known-sites {spoilt}".to_string(),
+            None,
+            Some((3, spoilt)),
+        ),
+        (
+            "ReadsPipelineSpark -O {vcf} --known-sites {spoilt}".to_string(),
+            None,
+            Some((3, spoilt)),
+        ),
+    ] {
+        for (chr2, refusal) in [(false, elsewhere), (true, further)] {
+            let args: Vec<_> = (args.split(' '))
+                .chain(["-I", "{in}", "-R", "{wide}"])
+                .collect();
+            let (status, stderr, output) = run("spoilt", &on_two_contigs(10, chr2), &args);
+            let (expected, message) = refusal.unwrap_or((0, ""));
+            assert_eq!(status, expected, "{args:?} {chr2}: {stderr}");
+            assert!(stderr.contains(message), "{args:?} {chr2}: {stderr}");
+            assert_eq!(output.is_empty(), status != 0, "{args:?} {chr2}: {output}");
+        }
+    }
+}
+
 /// The size of the shards is looked at as they are cut, the GQ bands and the name of the VCF as it
 /// is about to be written, once the pipeline has written its reads.
 #[test]
@@ -1009,6 +1057,26 @@ fn a_cigar_its_tag_belies_is_refused_where_one_is_asked_for() {
     }
     let (status, stderr, _) = run("spelled", &sam, print);
     assert_eq!(status, 0, "{stderr}");
+}
+
+/// A read with no base on the reference has no interval to ask the known sites for, and is refused
+/// for itself before their index is missed.
+#[test]
+fn a_read_without_an_interval_asks_for_no_known_site() {
+    let args = "BaseRecalibrator -I {in} -R {ref} --known-sites {unindexed} -O {out}";
+    let args: Vec<_> = args.split(' ').collect();
+    for (cigar, expected, refusal) in [
+        (
+            "10M",
+            2,
+            "must support random access to enable queries by interval",
+        ),
+        ("10S", 3, "cigar is completely soft-clipped"),
+    ] {
+        let (status, stderr, _) = run("no-site", &matching(9, cigar, 10, "RG:Z:g1"), &args);
+        assert_eq!(status, expected, "{cigar}: {stderr}");
+        assert!(stderr.contains(refusal), "{cigar}: {stderr}");
+    }
 }
 
 /// To Java a quality of 128 or more is negative: too low to be recalibrated or counted, and refused
