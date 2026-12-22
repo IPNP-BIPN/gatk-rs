@@ -904,8 +904,8 @@ pub(crate) mod tests {
     }
 
     /// Reads by start, each of one of the samples: the reference's bases but for one here and
-    /// there, with indels, soft clips, qualities around every threshold, mates that overlap and
-    /// adaptors inside.
+    /// there and one that half of the reads share at every third, with indels, soft clips,
+    /// qualities around every threshold, mates that overlap and adaptors inside.
     pub(crate) fn random_reads(
         random: &mut JavaRandom,
         reference: &[u8],
@@ -935,10 +935,13 @@ pub(crate) mod tests {
                 let aligned = element.op.consumes_reference_bases();
                 for offset in 0..element.length as usize {
                     if element.op.consumes_read_bases() {
-                        bases.push(if aligned && pick(15) > 0 {
-                            reference[at + offset]
-                        } else {
+                        let position = at + offset;
+                        bases.push(if !aligned || pick(15) == 0 {
                             b"ACGTN"[pick(5)]
+                        } else if position % 3 == 0 && pick(2) == 0 {
+                            b"ACGT"[position % 4]
+                        } else {
+                            reference[position]
                         });
                     }
                 }
@@ -981,7 +984,6 @@ pub(crate) mod tests {
                 read_bases: bases,
                 cigar,
                 tags,
-                ..Default::default()
             });
         }
         reads.sort_by_key(|read| read.alignment_start);
@@ -1093,7 +1095,7 @@ pub(crate) mod tests {
         let (mut capped, mut called, mut informative) = (0, 0, 0);
         for round in 0..24 {
             let reference = random_bases(&mut random, 400);
-            let reads = random_reads(&mut random, &reference, &["s"], 60 + 15 * round);
+            let reads = random_reads(&mut random, &reference, &["s"], 60 + 40 * round);
             // The padded span starts at 21, the span at 41.
             let span = SimpleInterval::new("chr1", 41, 360).unwrap();
             let ref_bases = &reference[20..380];

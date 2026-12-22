@@ -363,8 +363,9 @@ fn call_variants_with(
             (arguments.given_alleles.as_ref())
                 .is_some_and(|alleles| alleles.forced_at(contig, position))
         };
-        // Only the activity looks at the pileups: none is made.
-        let by_read = arguments.f1r2.is_none() && !detection.use_pileup_detection;
+        // Only the activity and the counts of one sample look at the pileups: none is made.
+        let by_read = !detection.use_pileup_detection
+            && f1r2.as_ref().is_none_or(|f1r2| f1r2.samples().len() == 1);
         let look = |window: Window| {
             let (mut tumor, mut normal) =
                 (PileupQualBuffer::default(), PileupQualBuffer::default());
@@ -376,7 +377,7 @@ fn call_variants_with(
             };
             let reads = by_read.then(|| window.reads_as_piled_up(&partition, header));
             let answers = reads.flatten().and_then(|reads| {
-                let (mut answers, mut callable_sites) = (Vec::new(), 0);
+                let (mut answers, mut callable_sites, mut f1r2) = (Vec::new(), 0, collector());
                 for interval in window.loci() {
                     let loci = activities(
                         &reads,
@@ -387,11 +388,12 @@ fn call_variants_with(
                         forced,
                         (&mut tumor, &mut normal),
                         &mut callable_sites,
+                        f1r2.as_mut(),
                     );
                     // The walk below stops where a read is malformed.
                     answers.extend(loci.ok()?);
                 }
-                looked.callable_sites = callable_sites;
+                (looked.callable_sites, looked.f1r2) = (callable_sites, f1r2);
                 Some(answers)
             });
             if let Some(answers) = answers {
@@ -442,7 +444,7 @@ fn call_variants_with(
         };
         let before = (
             random.clone(),
-            f1r2.as_mut().map(|f1r2| f1r2.mark()),
+            f1r2.as_ref().map(|f1r2| f1r2.mark()),
             callable_sites,
         );
         let trimmer = AssemblyRegionTrimmer::new(arguments.trimmer.clone(), bases.len() as i32)
@@ -837,12 +839,9 @@ fn activity(
         *callable_sites += 1;
     }
     let is_normal = |pe: &&PileupElement<'_>| is_normal(pe.read, header, arguments);
-    // `f1R2CountsCollector.process(tumorPileup, ref)`, with `getKmerAround(position, 1)`: no k-mer
-    // where the contig's end cuts the window short.
+    // `f1R2CountsCollector.process(tumorPileup, ref)`.
     if let Some((collector, bases)) = f1r2 {
-        let position = context.position as usize;
-        let kmer = (position >= 2 && position < bases.len())
-            .then(|| String::from_utf8_lossy(&bases[position - 2..=position]).to_ascii_uppercase());
+        let kmer = kmer_around(bases, context.position);
         let elements: Vec<crate::collect_f1r2_counts::Element> = pileup
             .iter()
             .filter(|pe| !is_normal(pe))
@@ -853,7 +852,10 @@ fn activity(
                 )
             })
             .collect();
-        collector.process(&elements, kmer.as_deref());
+        let kmer = kmer
+            .as_ref()
+            .and_then(|kmer| std::str::from_utf8(kmer).ok());
+        collector.process(&elements, kmer);
     }
     let tumor_depth = tumor.accumulate(
         pileup.iter().filter(|pe| !is_normal(pe)),
@@ -873,6 +875,13 @@ fn activity(
     )
 }
 
+/// `getKmerAround(position, 1)`: none where the contig's end cuts it short.
+fn kmer_around(bases: &[u8], position: i32) -> Option<crate::collect_f1r2_counts::Context> {
+    let first = usize::try_from(position - 2).ok()?;
+    let kmer = bases.get(first..first + 3)?;
+    Some(std::array::from_fn(|i| kmer[i].to_ascii_uppercase()))
+}
+
 /// Whether a read is the normal's. Without a normal sample no read's sample is looked up: all of
 /// them are the tumour's.
 fn is_normal(read: &BamRecord, header: &SamHeader, arguments: &Mutect2Arguments) -> bool {
@@ -885,7 +894,8 @@ fn is_normal(read: &BamRecord, header: &SamHeader, arguments: &Mutect2Arguments)
 /// to, added up one read after the other ([`elements_of`]).
 ///
 /// `reads`, in the order of the pileups, hold all those over the interval, `bases` are the
-/// contig's, and `forced` says where a usable given record is.
+/// contig's, `forced` says where a usable given record is, and `f1r2` counts for the only tumour
+/// sample there is.
 #[allow(clippy::too_many_arguments)]
 fn activities(
     reads: &[&BamRecord],
@@ -896,9 +906,14 @@ fn activities(
     forced: impl Fn(&str, i32) -> bool,
     (tumor, normal): (&mut PileupQualBuffer, &mut PileupQualBuffer),
     callable_sites: &mut u64,
+    mut f1r2: Option<&mut crate::collect_f1r2_counts::Collector>,
 ) -> Result<Vec<(bool, Activity)>, MalformedRead> {
+    use crate::collect_f1r2_counts::{Element, Site};
+    let loci = (interval.start..=interval.end).count();
     // The tumour's reads over each locus, and the normal's.
-    let mut depths = vec![[0usize; 2]; (interval.start..=interval.end).count()];
+    let mut depths = vec![[0usize; 2]; loci];
+    // What the tumour's elements add up to for its F1R2 counts.
+    let mut sites = vec![Site::EMPTY; arguments.f1r2.map_or(0, |_| loci)];
     // How far into the interval each alternate is, whether it is the normal's, and what it is.
     let mut alternates: Vec<(usize, bool, usize, i8)> = Vec::new();
     for read in reads {
@@ -909,6 +924,9 @@ fn activities(
             let ref_base = bases[position as usize - 1];
             if let Some((kind, qual)) = alternate(&element, position, ref_base, arguments) {
                 alternates.push((at, of_normal, kind, qual));
+            }
+            if let (Some(args), false) = (&arguments.f1r2, of_normal) {
+                sites[at].add(&Element::from_pileup(&element, None), args);
             }
         })?;
     }
@@ -924,7 +942,8 @@ fn activities(
         }
         let [tumor_depth, normal_depth] = depths;
         let depth = tumor_depth + normal_depth;
-        if forced(&interval.contig, interval.start + at as i32) {
+        let position = interval.start + at as i32;
+        if forced(&interval.contig, position) {
             return (depth > 0, Activity::Known(1.0));
         }
         if depth == 0 {
@@ -932,6 +951,9 @@ fn activities(
         }
         if depth >= arguments.callable_depth {
             *callable_sites += 1;
+        }
+        if let Some(f1r2) = &mut f1r2 {
+            f1r2.process_site(0, &sites[at], kmer_around(bases, position));
         }
         let answer = activity_of(
             depth,
@@ -2775,6 +2797,7 @@ mod resource_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collect_f1r2_counts::{Args, Collector};
     use crate::reference_confidence_model::tests::{header, pileups, random_bases, random_reads};
     use crate::reference_confidence_model::SomaticRefConfidence;
 
@@ -2826,13 +2849,14 @@ mod tests {
         }
     }
 
-    /// Asked of the reads one after the other, every locus has the activity its pileup gives it.
+    /// Asked of the reads one after the other, every locus has the activity its pileup gives it,
+    /// and the F1R2 counts are those of the pileups.
     #[test]
     fn the_reads_tell_the_activity_their_pileups_do() {
         let mut random = JavaRandom::new(5);
         let samples = ["n", "t1", "t2"];
         let header = header(&samples);
-        let (mut active, mut inactive) = (0, 0);
+        let (mut active, mut inactive, mut alt_sites) = (0, 0, 0);
         for round in 0..36 {
             let reference = random_bases(&mut random, 400);
             let reads = random_reads(&mut random, &reference, &samples, 20 + 6 * round);
@@ -2842,7 +2866,14 @@ mod tests {
                 _ => &["n", "t2"],
             };
             let log_odds = [4.6, 0.5, -1.0, f64::NEG_INFINITY][round % 4];
-            let arguments = arguments(normal, log_odds, round % 5 == 4);
+            let mut arguments = arguments(normal, log_odds, round % 5 == 4);
+            // The F1R2 counts need the tumour to be one sample.
+            arguments.f1r2 = (round % 3 == 2).then(|| Args {
+                min_base_quality: 10,
+                ..Args::default()
+            });
+            let collector = || (arguments.f1r2).map(|args| Collector::new(args, &["t1".into()]));
+            let (mut f1r2, mut expected_f1r2) = (collector(), collector());
             // As the pileups have them, one sample's after the other's.
             let of = |sample: &'static str| {
                 let header = &header;
@@ -2863,6 +2894,7 @@ mod tests {
                 forced,
                 (&mut tumor, &mut normal),
                 &mut callable,
+                f1r2.as_mut(),
             )
             .unwrap();
             assert_eq!(answers.len(), 380);
@@ -2881,7 +2913,7 @@ mod tests {
                         &mut tumor,
                         &mut normal,
                         &mut expected_callable,
-                        None,
+                        expected_f1r2.as_mut().map(|f1r2| (f1r2, &reference[..])),
                     )
                 };
                 assert_eq!(
@@ -2895,7 +2927,11 @@ mod tests {
                 }
             }
             assert_eq!(callable, expected_callable, "round {round}");
+            let files = |f1r2: &Option<Collector>| f1r2.as_ref().map(|f1r2| f1r2.files(true));
+            assert_eq!(files(&f1r2), files(&expected_f1r2), "round {round}");
+            alt_sites += f1r2.map_or(0, |f1r2| f1r2.alt_table("t1").len());
         }
         assert!(active > 1000 && inactive > 1000, "{active} {inactive}");
+        assert!(alt_sites > 100, "{alt_sites}");
     }
 }
