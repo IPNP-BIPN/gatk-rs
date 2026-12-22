@@ -550,6 +550,8 @@ pub(crate) fn finalize_raw_data(
                 Ok(Vec::new())
             }
         }
+        // Null: the combined count is dropped with the other raw keys, unless it is to be kept.
+        "RawGtCount" => Ok(Vec::new()),
         name => {
             // Every other reducible annotation writes nothing unless its raw key is there.
             let raw_keys = entry.raw_keys.unwrap_or(&[]);
@@ -708,8 +710,12 @@ fn annotate(
         .into_iter()
         .map(|(key, value)| (key, value_of(value)))
         .collect(),
-        // With no reads, the allele-specific rank sums and MQ write nothing.
-        "AS_BaseQualityRankSumTest"
+        // With no reads, these write nothing: `RankSumTest.annotate` has no element to rank, and
+        // `RawGtCount.annotate` is null with or without them.
+        "ClippingRankSumTest"
+        | "LikelihoodRankSumTest"
+        | "RawGtCount"
+        | "AS_BaseQualityRankSumTest"
         | "AS_MappingQualityRankSumTest"
         | "AS_ReadPosRankSumTest"
         | "AS_RMSMappingQuality" => Vec::new(),
@@ -1516,5 +1522,38 @@ mod deprecated_raw_mq_tests {
             "Str(\"18.98\")"
         );
         assert_eq!(mq("RAW_MQ=2400.00;DP=20", true).unwrap(), "Str(\"12.65\")");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `-A ClippingRankSumTest` and `-A RawGtCount`, which GenotypeGVCFs' own integration tests
+    /// give: neither writes a value, and the combined count stays only when asked for.
+    #[test]
+    fn an_annotation_that_needs_reads_writes_nothing() {
+        let mut vc = VariantContext::new("20", 10, Vec::new());
+        let count = ("RAW_GT_COUNT".to_string(), Value::Str(".,1,0".to_string()));
+        vc.attributes = vec![count];
+        for (keep, kept) in [(vec![], 0), (vec!["RAW_GT_COUNT"], 1)] {
+            let engine = AnnotationEngine {
+                resolved: ["ClippingRankSumTest", "LikelihoodRankSumTest", "RawGtCount"]
+                    .map(|name| gatk_annotation::catalogue::entry(name).unwrap())
+                    .to_vec(),
+                keep_combined: false,
+                raw_keys_to_keep: keep,
+                dbsnp: None,
+                founder_ids: Vec::new(),
+                allow_old_rms: false,
+            };
+            let mut random = JavaRandom::new(1);
+            let finalized = engine
+                .finalize_annotations(vc.clone(), &vc, &mut random)
+                .unwrap();
+            assert_eq!(finalized.attributes, vc.attributes[..kept]);
+            let annotated = engine.annotate_context(finalized, false, &mut random);
+            assert_eq!(annotated.unwrap().attributes, vc.attributes[..kept]);
+        }
     }
 }
