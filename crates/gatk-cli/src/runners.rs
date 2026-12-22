@@ -15761,9 +15761,7 @@ pub fn left_align_indels(parser: &Parser) -> Outcome {
         .map_err(|error| {
             rewrite_failure(&output, error, reads_traversal_error, |error| match error {
                 Refusal::Reference(error) => reference_failure(error),
-                Refusal::Alignment(error) => {
-                    Thrown::non_user("java.lang.IllegalArgumentException", format!("{error:?}"))
-                }
+                Refusal::Alignment(error) => Thrown::non_user(error.class(), error.message()),
             })
         })
     })

@@ -167,6 +167,8 @@ align-past-end|LeftAlignIndels -I inputs/past.sam -R inputs/r.fasta -O {out}/o.s
 align-indel-past-end|LeftAlignIndels -I inputs/past_indel.sam -R inputs/r.fasta -O {out}/o.sam
 align-elsewhere|LeftAlignIndels -I inputs/elsewhere.sam -R inputs/r.fasta --read-filter ReadLengthReadFilter --max-read-length 22 -O {out}/o.sam
 align-indel-elsewhere|LeftAlignIndels -I inputs/elsewhere.sam -R inputs/r.fasta -O {out}/o.sam
+align-few-bases|LeftAlignIndels -I inputs/cigar_bases.sam -R inputs/r.fasta --disable-tool-default-read-filters true --read-filter ReadLengthReadFilter --max-read-length 10 -O {out}/o.sam
+align-many-bases|LeftAlignIndels -I inputs/cigar_bases.sam -R inputs/r.fasta --disable-tool-default-read-filters true --read-filter ReadLengthReadFilter --max-read-length 12 --min-read-length 11 -O {out}/o.sam
 cram-kinds|PrintReads -I inputs/kinds.cram -R inputs/r.fasta -O {out}/o.sam
 count-kinds|CountReads -I inputs/kinds.cram -R inputs/r.fasta -O {out}/o.txt
 count-kinds-bases|CountBases -I inputs/kinds.cram -R inputs/r.fasta -O {out}/o.txt

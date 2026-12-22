@@ -290,6 +290,12 @@ pub fn left_align_indels(
             result_right_to_left.push(cigar_element(new_match_on_left, Op::M));
             result_right_to_left.push(cigar_element(remaining_on_left, element.op));
         }
+        // `IndexRange.validate`, with which every shift ends: a cigar of more bases than the read's.
+        if read_indel.start < 0 {
+            return Err(AlignmentError::BadAlleleRanges(
+                "the range cannot contain negative indices",
+            ));
+        }
     }
 
     // Indels at the start of the cigar, which had no non-indel element to their left.
