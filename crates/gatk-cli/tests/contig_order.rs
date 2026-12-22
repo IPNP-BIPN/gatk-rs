@@ -4,14 +4,16 @@
 /// `name.vcf` and `name.vcf.gz`, indexed, whose records come on `contigs` one after another, under
 /// a header that declares `chrA` before `chrB`.
 fn vcfs(name: &str, contigs: [&str; 2]) -> [String; 2] {
+    let declared = "##contig=<ID=chrA,length=1000>\n##contig=<ID=chrB,length=1000>\n";
+    indexed(name, declared, contigs)
+}
+
+fn indexed(name: &str, declared: &str, contigs: [&str; 2]) -> [String; 2] {
     let dir = std::env::temp_dir().join(format!("gatk-cli-contig-order-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     let plain = dir.join(format!("{name}.vcf")).display().to_string();
-    let mut text = "##fileformat=VCFv4.2\n\
-                    ##contig=<ID=chrA,length=1000>\n\
-                    ##contig=<ID=chrB,length=1000>\n\
-                    #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
-        .to_string();
+    let columns = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO";
+    let mut text = format!("##fileformat=VCFv4.2\n{declared}{columns}\n");
     for contig in contigs {
         text += &format!("{contig}\t10\t.\tA\tC\t50\tPASS\t.\n");
         text += &format!("{contig}\t20\t.\tA\tC\t50\tPASS\t.\n");
@@ -86,5 +88,26 @@ fn a_concordance_over_intervals_takes_both_files_in_the_intervals_order() {
         ]);
         let text = std::fs::read_to_string(&summary).expect("the summary");
         assert!(text.contains("SNP\t4\t0\t0\t"), "{text}");
+    }
+}
+
+/// The index names the contigs of a file without `##contig` lines, and gives them no length.
+#[test]
+fn a_file_without_contig_lines_takes_its_contigs_from_its_index() {
+    for bare in indexed("bare", "", ["chrB", "chrA"]) {
+        let output = format!("{bare}.out.vcf");
+        let args = ["SelectVariants", "-V", &bare, "-L", "chrA:15-30"];
+        assert_eq!(sites(&args, &output), ["chrA:20"]);
+
+        let whole = ["SelectVariants", "-V", &bare, "-L", "chrA", "-O", &output];
+        let outcome = gatk_cli::run(&whole.map(String::from));
+        assert_eq!(outcome.status, 2);
+        assert!(
+            outcome
+                .stderr
+                .contains("chrA: Invalid interval. Contig:chrA start:1 end:0"),
+            "{}",
+            outcome.stderr
+        );
     }
 }

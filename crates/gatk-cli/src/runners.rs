@@ -1874,12 +1874,9 @@ fn follows<'a>(path: &str, order: impl Iterator<Item = &'a str>) -> bool {
     })
 }
 
-/// `IndexUtils.createSequenceDictionaryFromFeatureIndex`: the Tribble index's contig names, each
-/// at `UNKNOWN_SEQUENCE_LENGTH`, which is zero. `None` without an index or with an empty one.
+/// `IndexUtils.createSequenceDictionaryFromFeatureIndex`: the index's contig names, each at
+/// `UNKNOWN_SEQUENCE_LENGTH`, which is zero. `None` without an index or with an empty one.
 fn index_dictionary(path: &str) -> Option<SamHeader> {
-    if !index_feature_file::default_output(path).ends_with(".idx") {
-        return None;
-    }
     let names = indexed_contigs(path)?;
     if names.is_empty() {
         return None;
@@ -5484,25 +5481,17 @@ fn evaluate_info_field_concordance_run(parser: &Parser, stream: bool) -> Outcome
         message: Some(error.message()),
     })?;
 
-    let dictionary: Vec<String> = truth_input
-        .file
-        .header
-        .lines
+    let traversal = truth_input.dictionary();
+    let dictionary: Vec<String> = traversal
+        .sequences
         .iter()
-        .filter_map(|line| match line {
-            htsjdk_vcf::header::HeaderLine::Contig { fields, .. } => fields
-                .iter()
-                .find(|(key, _)| key == "ID")
-                .map(|(_, value)| value.clone()),
-            _ => None,
-        })
+        .map(|sequence| sequence.name.clone())
         .collect();
 
     // `-L` bounds the traversal, so a record outside the window is not walked at all and its
     // difference never reaches the mean. Measured on eight rows of this tool's array, where every
     // window gave the reference a different mean and the port the same one.
-    let intervals = interval_arguments(parser, &vcf_dictionary(&truth_input.text))?
-        .map(|parameters| parameters.intervals);
+    let intervals = interval_arguments(parser, &traversal)?.map(|parameters| parameters.intervals);
     // `makeTruthVariantFilter` and `makeEvalVariantFilter`, the same on both sides here.
     let kept = |record: &htsjdk_vcf::variant::VariantContext| {
         !record.is_filtered() && !gatk_tools::remove_nearby_indels::is_symbolic_or_sv(record)
@@ -7708,6 +7697,15 @@ impl VcfInput {
         })
     }
 
+    /// `FeatureDataSource.getSequenceDictionary`: the header's contigs, or else the index's.
+    fn dictionary(&self) -> SamHeader {
+        let declared = vcf_dictionary(&self.text);
+        if declared.sequences.is_empty() {
+            return index_dictionary(&self.path).unwrap_or(declared);
+        }
+        declared
+    }
+
     /// Every record in the file's order, once.
     fn records(
         &mut self,
@@ -7983,7 +7981,7 @@ fn concordance_run(parser: &Parser, stream: bool) -> Outcome {
             .iter()
             .map(|reads| reads_dictionary(parser, reads, reads_inputs))
             .collect::<Result<_, _>>()?;
-    let features = vcf_dictionary(&truth_input.text);
+    let features = truth_input.dictionary();
     let master = master_dictionary(parser)?;
     let reference = reference_dictionary(parser)?;
     if !flag(parser, "disable-sequence-dictionary-validation") {
@@ -8032,12 +8030,10 @@ fn concordance_run(parser: &Parser, stream: bool) -> Outcome {
     // truth file, and the comparator orders by the contig's index in that same dictionary.
     // Measured on three rows of this tool's array, where the port refused the interval the
     // reference walked.
-    let sequences: Vec<htsjdk_bam::header::SequenceRecord> =
-        vcf_dictionary(&truth_input.text).sequences.clone();
-
     // The comparator orders by the contig's INDEX in that dictionary, so only the names matter to
     // it; the lengths matter to `-L`, which validates against them.
-    let dictionary: Vec<String> = sequences
+    let dictionary: Vec<String> = features
+        .sequences
         .iter()
         .map(|sequence| sequence.name.clone())
         .collect();
@@ -8046,12 +8042,7 @@ fn concordance_run(parser: &Parser, stream: bool) -> Outcome {
     // window that ends before a call drops that call from the comparison entirely. Measured on a
     // row whose window is chr1:1-6000 and whose eval file calls at 6001: the reference counted one
     // false positive fewer.
-    let dictionary_header = SamHeader {
-        sequences: sequences.clone(),
-        ..SamHeader::default()
-    };
-    let intervals =
-        interval_arguments(parser, &dictionary_header)?.map(|parameters| parameters.intervals);
+    let intervals = interval_arguments(parser, &features)?.map(|parameters| parameters.intervals);
     for path in [&truth_path, &eval_path] {
         if intervals.is_some() && !has_feature_index(path) {
             return Err(Thrown {
@@ -30885,12 +30876,13 @@ fn reference_block_concordance_run(parser: &Parser, stream: bool) -> Outcome {
 
     let mut truth_input = VcfInput::open(&truth_path, stream, read_concordance_vcf)?;
     let mut eval_input = VcfInput::open(&eval_path, stream, read_concordance_vcf)?;
-    let dictionary: Vec<String> = sequence_dictionary_of(&truth_input.file.header)
-        .into_iter()
-        .map(|(name, _)| name)
+    let traversal = truth_input.dictionary();
+    let dictionary: Vec<String> = traversal
+        .sequences
+        .iter()
+        .map(|sequence| sequence.name.clone())
         .collect();
-    let intervals = interval_arguments(parser, &vcf_dictionary(&truth_input.text))?
-        .map(|parameters| parameters.intervals);
+    let intervals = interval_arguments(parser, &traversal)?.map(|parameters| parameters.intervals);
     let mut histograms = rbc::Histograms::default();
     gatk_engine::concordance_walker::concordance_stream(
         truth_input.reference_blocks(intervals.as_deref())?,
