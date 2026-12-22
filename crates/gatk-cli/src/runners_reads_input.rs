@@ -7,6 +7,7 @@ use super::*;
 use gatk_engine::read_validation::{decode_header, report, HeaderError, Validation};
 use gatk_engine::reads::{named_path, unknown_contig, QueryInterval};
 use gatk_tools::read_walker_refusal::{ILLEGAL_ARGUMENT, SAM_FORMAT};
+use gatk_tools::variant_recalibrator_model::java_parse_double;
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_bam::text_parse::{self, ParseError, ValidationStringency};
 use std::io::{BufRead, Read};
@@ -954,9 +955,9 @@ impl SamText {
 
         let not_numeric = |column| format(&format!("Non-numeric value in {column} column"));
         let int = |field: &str, column| field.parse::<i32>().map_err(|_| not_numeric(column));
-        // shortcut: `SamFlagField` reads a flag in hexadecimal, in octal and in letters too, and has
-        // words of its own for one of no notation it knows.
-        let flags: u16 = flags.parse().map_err(|_| not_numeric("FLAG"))?;
+        // shortcut: GATK keeps any number until the read is written to a BAM.
+        let flags = flag_field(flags).map_err(|reason| format(&reason))?;
+        let flags = u16::try_from(flags).map_err(|_| not_numeric("FLAG"))?;
         let flag = |mask| flags & mask != 0;
         let known = |column: &str, (name, index): (Option<&str>, i32)| match name {
             Some(name) if index as usize >= self.contigs.len() && !self.contigs.is_empty() => {
@@ -1109,8 +1110,33 @@ impl SamText {
     }
 }
 
+/// `SamFlagField.parseDefault`: a flag in decimal, in hexadecimal after `0x`, in octal after another
+/// `0`, or as the letters of its bits, which old versions of samtools write.
+fn flag_field(flag: &str) -> Result<i32, String> {
+    let number = |digits, radix| {
+        i32::from_str_radix(digits, radix).map_err(|_| "Non-numeric value in FLAG column".into())
+    };
+    let unknown = |reason: String| Err(format!("Error in FLAG column: {reason}"));
+    match flag.as_bytes() {
+        [] => unknown("Could not determine flag field type; saw an empty flag field".into()),
+        [b'0', b'x' | b'X', ..] => number(&flag[2..], 16),
+        [b'0', _, ..] => number(flag, 8),
+        [b'0'..=b'9', ..] => number(flag, 10),
+        _ => flag
+            .chars()
+            .try_fold(0, |bits, letter| match "pPuUrR12sxdS".find(letter) {
+                Some(bit) => Ok(bits | 1 << bit),
+                None if "fFmM_".contains(letter) => Ok(bits),
+                None => unknown(format!(
+                    "Unknown flag character '{letter}' in flag '{flag}'"
+                )),
+            }),
+    }
+}
+
 /// `TextTagCodec.decode`: the parser's, which has no words for a tag without a type or a name of two
-/// letters, and wraps a value around where the array it is in has no place for it.
+/// letters, takes `nan` and `inf` for numbers, and wraps a value around where the array it is in has
+/// no place for it.
 fn tag(field: &str) -> Result<(Tag, TagValue), (&'static str, String)> {
     let format = |reason: String| Err((SAM_FORMAT, reason));
     let Some((name, typed)) = field.split_once(':') else {
@@ -1127,6 +1153,17 @@ fn tag(field: &str) -> Result<(Tag, TagValue), (&'static str, String)> {
         true => field.trim_end_matches(','),
         false => field,
     };
+    // `Float.parseFloat` knows `NaN` and `Infinity`, and neither `nan` nor `inf`.
+    // shortcut: it knows a few more notations (`1.5f`, `0x1p3`) that the parser refuses.
+    let array = field[3..].strip_prefix("B:f,");
+    if let Some(floats) = array.or(field[3..].strip_prefix("f:")) {
+        if floats.split(',').any(|it| java_parse_double(it).is_none()) {
+            let tag = array.map_or("Tag", |_| "Array tag");
+            return format(format!(
+                "{tag} of type f should have single-precision floating point value"
+            ));
+        }
+    }
     let tag = text_parse::parse_tag(field).map_err(line_refusal)?;
     let range = match field.get(2..7) {
         Some(":B:c,") => -128..=127,
@@ -1157,7 +1194,6 @@ fn line_refusal(error: ParseError) -> (&'static str, String) {
     let reason = match error {
         ParseError::NotEnoughFields(_) => "Not enough fields".to_string(),
         ParseError::EmptyField(at) => format!("Empty field at position {at} (zero-based)"),
-        // shortcut: `SamFlagField` has words of its own for a flag of no notation it knows.
         ParseError::BadInteger { field, .. } => format!("Non-numeric value in {field} column"),
         ParseError::InvalidReadBase(_) => "Invalid character in read bases".to_string(),
         ParseError::Inconsistent(reason) | ParseError::BadTag(reason) => reason,
@@ -1456,6 +1492,21 @@ mod tests {
     }
 
     /// Text that is not SAM is left to the BAM open, whose refusal it was.
+    #[test]
+    fn a_flag_has_four_notations() {
+        for flag in ["1171", "0x493", "0X493", "02223", "pPrM12x_"] {
+            let expected = if flag.starts_with('p') { 0x2d3 } else { 1171 };
+            assert_eq!(flag_field(flag), Ok(expected), "{flag}");
+        }
+        for (flag, reason) in [
+            ("", "Error in FLAG column: Could not determine flag field type; saw an empty flag field"),
+            ("+4", "Error in FLAG column: Unknown flag character '+' in flag '+4'"),
+            ("08", "Non-numeric value in FLAG column"),
+        ] {
+            assert_eq!(flag_field(flag), Err(reason.to_string()));
+        }
+    }
+
     #[test]
     fn text_that_is_not_sam_is_not_a_source() {
         let path =
