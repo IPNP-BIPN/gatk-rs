@@ -4,7 +4,9 @@
 //!
 //! At each base of the region's span the reads are piled up again (re-sorted by coordinate, since
 //! realignment moved them) and the base gets either the call that starts there or a hom-ref
-//! record over `<NON_REF>`. That record's likelihoods are the less confident of two: the
+//! record over `<NON_REF>`. Everything read of a pileup is a sum over its reads, so no pileup is
+//! made here: the sums of all the bases are made together, one read after the other, each with the
+//! same terms in the same order. That record's likelihoods are the less confident of two: the
 //! ref-vs-any likelihoods of the pileup (bases of quality 6 or below ignored, a deletion counted
 //! at the reference-model deletion quality, a base alternate when it differs from the reference
 //! or is a deletion), capped by the hom-ref likelihood; and the indel likelihoods of the number
@@ -16,19 +18,17 @@
 //! array that counts soft clips but never fills them, so a read with both a soft clip and an
 //! indel ends in zero bytes.
 
-use gatk_engine::fx_hash::FxHashMap;
 use std::borrow::Cow;
 
 use gatk_engine::genotype_likelihood_calculator::gls_to_pls;
 use gatk_engine::interval::SimpleInterval;
-use gatk_engine::locus_iterator::{self, LocusIteratorOptions};
+use gatk_engine::locus_iterator::elements_of;
 use gatk_engine::pair_hmm::approximate_log10_sum_log10;
 use gatk_engine::pileup::PileupElement;
 use gatk_engine::qual_quantizer::qual_to_prob_log10;
-use gatk_engine::read_states::{DownsamplingInfo, ReadStateError, ReadStateManager};
+use gatk_engine::read_states::ReadStateError;
 use gatk_engine::read_utils;
 use htsjdk_bam::cigar::Op;
-use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_vcf::allele::Allele;
@@ -143,42 +143,66 @@ impl Default for RefConfidenceArguments {
     }
 }
 
-/// `calculateRefConfidence(refHaplotype, ..., activeRegion, readLikelihoods, ploidyModel,
-/// variantCalls)` for the one sample: `ref_bases` are the reference haplotype's, which span the
-/// region's padded span starting at `padded_start`; `evidence` is the likelihoods' evidence.
-#[allow(clippy::too_many_arguments)]
-pub fn calculate_ref_confidence(
-    ref_bases: &[u8],
-    span: &SimpleInterval,
-    padded_start: i32,
-    evidence: Vec<&BamRecord>,
-    sample: &str,
-    ploidy: usize,
-    variant_calls: &[VariantContext],
-    header: &SamHeader,
-    arguments: &RefConfidenceArguments,
-    somatic: Option<&SomaticRefConfidence>,
-    population: Option<&crate::population_priors::PopulationPriors>,
-) -> Result<Vec<VariantContext>, EngineError> {
-    Ok(calculate_ref_confidence_records(
-        ref_bases,
-        span,
-        padded_start,
-        evidence,
-        sample,
-        ploidy,
-        variant_calls,
-        header,
-        arguments,
-        somatic,
-        population,
-    )?
-    .into_iter()
-    .map(RefRecord::into_variant_context)
-    .collect())
+/// The span of a region, base by base, with the reads over it.
+struct Bases<'a> {
+    /// The reference haplotype's, which span the region's padded span.
+    ref_bases: &'a [u8],
+    /// Where the span starts among them.
+    ref_start: usize,
+    span: &'a SimpleInterval,
+    /// The call that starts at each base of the span, which takes its place: such a base is not
+    /// examined.
+    calls: Vec<Option<&'a VariantContext>>,
+    /// The likelihoods' evidence, by coordinate.
+    reads: Vec<&'a BamRecord>,
 }
 
-/// [`calculate_ref_confidence`], each hom-ref base left a [`RefSite`].
+impl<'a> Bases<'a> {
+    fn new(
+        ref_bases: &'a [u8],
+        span: &'a SimpleInterval,
+        padded_start: i32,
+        evidence: Vec<&'a BamRecord>,
+        variant_calls: &'a [VariantContext],
+    ) -> Self {
+        // Sorted as references, not copies: the same stable sort with the same comparator.
+        let mut reads = evidence;
+        reads.sort_by(|a, b| read_utils::compare_read_coordinate(a, b));
+        let starting_at = |position| {
+            overlapping_variant_context(&span.contig, position, variant_calls)
+                .filter(|call| call.start == i64::from(position))
+        };
+        Bases {
+            ref_bases,
+            ref_start: (span.start - padded_start) as usize,
+            span,
+            calls: (span.start..=span.end).map(starting_at).collect(),
+            reads,
+        }
+    }
+
+    /// What `getPileupsOverReference` piles up of a read at the bases to examine, each element with
+    /// how far into the span it is.
+    fn elements_of(
+        &self,
+        read: &'a BamRecord,
+        mut each: impl FnMut(usize, PileupElement<'a>),
+    ) -> Result<(), EngineError> {
+        let span = (self.span.start, self.span.end);
+        elements_of(read, span, |position, element| {
+            let at = (position - self.span.start) as usize;
+            if self.calls[at].is_none() {
+                each(at, element);
+            }
+        })
+        .map_err(|e| runtime(format!("{:?}", ReadStateError::Malformed(e))))
+    }
+}
+
+/// `calculateRefConfidence(refHaplotype, ..., activeRegion, readLikelihoods, ploidyModel,
+/// variantCalls)` for the one sample, each hom-ref base left a [`RefSite`]: `ref_bases` are the
+/// reference haplotype's, which span the region's padded span starting at `padded_start`;
+/// `evidence` is the likelihoods' evidence.
 #[allow(clippy::too_many_arguments)]
 pub fn calculate_ref_confidence_records(
     ref_bases: &[u8],
@@ -188,86 +212,33 @@ pub fn calculate_ref_confidence_records(
     sample: &str,
     ploidy: usize,
     variant_calls: &[VariantContext],
-    header: &SamHeader,
     arguments: &RefConfidenceArguments,
-    somatic: Option<&SomaticRefConfidence>,
     population: Option<&crate::population_priors::PopulationPriors>,
 ) -> Result<Vec<RefRecord>, EngineError> {
-    // Sorted as references, not copies: the same stable sort with the same comparator.
-    let mut reads = evidence;
-    reads.sort_by(|a, b| read_utils::compare_read_coordinate(a, b));
-    let informative = InformativeCache::for_reads(&reads);
-    let partition = vec![Some(sample.to_string())];
-    let states = ReadStateManager::new(partition.clone(), DownsamplingInfo::NONE)
-        .map_err(|e| runtime(format!("{e:?}")))?;
-    // `getPileupsOverReference`: the iterator is walked lazily, in step with the span's positions,
-    // and left where the span ends.
-    let mut contexts = locus_iterator::Contexts::new(
-        reads,
-        partition,
-        header,
-        LocusIteratorOptions {
-            include_deletions: true,
-            include_ns: false,
-        },
-        states,
-        &|_| true,
-    );
-    let failed = |e: ReadStateError| runtime(format!("{e:?}"));
-    let mut next = contexts.next().transpose().map_err(failed)?;
+    let bases = Bases::new(ref_bases, span, padded_start, evidence, variant_calls);
+    let (depths, mut likelihoods) = ref_vs_any(&bases, ploidy, arguments)?;
+    let sums = depths.iter().zip(likelihoods.chunks_exact_mut(ploidy + 1));
 
-    let global_ref_offset = span.start - padded_start;
-    let mut memo = Memo::new(ploidy, informative);
-    let (contig, sample_name): (std::sync::Arc<str>, std::sync::Arc<str>) =
+    let mut memo = Memo::new();
+    let (contig, sample): (std::sync::Arc<str>, std::sync::Arc<str>) =
         (span.contig.as_str().into(), sample.into());
-    let mut results = Vec::with_capacity(span.end as usize - span.start as usize + 1);
-    let empty: Vec<PileupElement<'_>> = Vec::new();
-    for position in span.start..=span.end {
-        let offset = position - span.start;
-        let overlapping = overlapping_variant_context(&span.contig, position, variant_calls);
-        if let Some(site) = overlapping.filter(|site| site.start == i64::from(position)) {
+    let mut results = Vec::with_capacity(bases.calls.len());
+    for ((at, call), (depths, likelihoods)) in bases.calls.iter().enumerate().zip(sums) {
+        if let Some(call) = *call {
             results.push(RefRecord::Call(match population {
-                Some(priors) => priors.apply(site).map_err(runtime)?,
-                None => site.clone(),
+                Some(priors) => priors.apply(call).map_err(runtime)?,
+                None => call.clone(),
             }));
-            continue;
-        }
-        while next
-            .as_ref()
-            .is_some_and(|context| context.contig != span.contig || context.position < position)
-        {
-            if let Some(done) = next.take() {
-                contexts.recycle(done);
-            }
-            next = contexts.next().transpose().map_err(failed)?;
-        }
-        let pileup = next
-            .as_ref()
-            .filter(|context| context.position == position)
-            .map_or(&empty, |context| &context.pileup.elements);
-        if let Some(somatic) = somatic {
-            let ref_base = ref_bases[(offset + global_ref_offset) as usize];
-            results.push(RefRecord::Call(somatic_reference_confidence_context(
-                ploidy,
-                ref_base,
-                sample,
-                pileup,
-                &span.contig,
-                position,
-                somatic,
-            )?));
             continue;
         }
         let site = reference_confidence_context(
             ploidy,
-            ref_bases,
-            &sample_name,
-            global_ref_offset,
-            pileup,
+            ref_bases[bases.ref_start + at],
+            &sample,
+            depths,
+            likelihoods,
             &contig,
-            position,
-            offset,
-            arguments,
+            span.start + at as i32,
             &mut memo,
         )?;
         results.push(match population {
@@ -280,6 +251,51 @@ pub fn calculate_ref_confidence_records(
         });
     }
     Ok(results)
+}
+
+/// [`calculate_ref_confidence_records`] under `SomaticReferenceConfidenceModel`, at Mutect2's
+/// ploidy of two.
+pub fn calculate_somatic_ref_confidence(
+    ref_bases: &[u8],
+    span: &SimpleInterval,
+    padded_start: i32,
+    evidence: Vec<&BamRecord>,
+    sample: &str,
+    variant_calls: &[VariantContext],
+    somatic: &SomaticRefConfidence,
+) -> Result<Vec<VariantContext>, EngineError> {
+    let bases = Bases::new(ref_bases, span, padded_start, evidence, variant_calls);
+    // `calcGenotypeLikelihoodsOfRefVsAny`, somatic: a base at or under the threshold is skipped
+    // unless it is a deletion, and a deletion counts at `DELETION_QUAL`.
+    let mut pileups = vec![(0i32, Vec::new()); bases.calls.len()];
+    for &read in &bases.reads {
+        bases.elements_of(read, |at, element| {
+            if !element.is_deletion() && (element.qual() as i8) <= (BASE_QUAL_THRESHOLD as i8) {
+                return;
+            }
+            let (ref_depth, alt_quals) = &mut pileups[at];
+            if element.base() != ref_bases[bases.ref_start + at] || element.is_deletion() {
+                alt_quals.push(element.qual());
+            } else {
+                *ref_depth += 1;
+            }
+        })?;
+    }
+    let sites = (bases.calls.iter()).zip(pileups).enumerate();
+    sites
+        .map(|(at, (call, (ref_depth, alt_quals)))| match call {
+            Some(call) => Ok((*call).clone()),
+            None => somatic_reference_confidence_context(
+                ref_bases[bases.ref_start + at],
+                sample,
+                ref_depth,
+                &alt_quals,
+                &span.contig,
+                span.start + at as i32,
+                somatic,
+            ),
+        })
+        .collect()
 }
 
 fn runtime(message: String) -> EngineError {
@@ -310,24 +326,19 @@ fn overlapping_variant_context<'v>(
     overlaps
 }
 
-/// `makeReferenceConfidenceVariantContext`, without priors.
+/// `makeReferenceConfidenceVariantContext`, without priors, of a base whose reads add up to these
+/// depths and likelihoods.
 #[allow(clippy::too_many_arguments)]
 fn reference_confidence_context(
     ploidy: usize,
-    ref_bases: &[u8],
+    ref_base: u8,
     sample: &std::sync::Arc<str>,
-    global_ref_offset: i32,
-    pileup: &[PileupElement<'_>],
+    depths: &Depths,
+    likelihoods: &mut [f64],
     contig: &std::sync::Arc<str>,
     position: i32,
-    offset: i32,
-    arguments: &RefConfidenceArguments,
     memo: &mut Memo,
 ) -> Result<RefSite, EngineError> {
-    let ref_offset = (offset + global_ref_offset) as usize;
-    let ref_base = ref_bases[ref_offset];
-    let result = ref_vs_any(ploidy, pileup, position, ref_base, arguments, &mut *memo)?;
-
     let ref_allele = match &memo.ref_alleles[usize::from(ref_base)] {
         Some(allele) => allele.clone(),
         None => {
@@ -340,28 +351,21 @@ fn reference_confidence_context(
 
     // `doIndelRefConfCalc`: the SNP likelihoods capped by the hom-ref one, against the indel
     // likelihoods of the informative reads, and the less confident of the two.
-    let mut capped = result.likelihoods;
-    let hom_ref = capped[0];
-    for l in &mut capped {
+    let hom_ref = likelihoods[0];
+    for l in likelihoods.iter_mut() {
         *l = l.min(hom_ref);
     }
-    let informative = reads_with_no_plausible_indels(
-        pileup,
-        ref_offset,
-        ref_bases,
-        arguments.indel_informative_depth_indel_size,
-        &mut memo.informative,
-    );
-    let (indel, indel_gq) = memo.indel[informative.min(MAX_N_INDEL_INFORMATIVE_READS)]
-        .get_or_insert_with(|| {
-            let indel = indel_likelihoods(ploidy, informative.min(MAX_N_INDEL_INFORMATIVE_READS));
-            let gq = gq_log10_from_likelihoods(0, &indel);
-            (indel, gq)
-        });
-    let worst = if *indel_gq > gq_log10_from_likelihoods(0, &capped) {
+    let capped = &*likelihoods;
+    let informative = depths.informative.min(MAX_N_INDEL_INFORMATIVE_READS);
+    let (indel, indel_gq) = memo.indel[informative].get_or_insert_with(|| {
+        let indel = indel_likelihoods(ploidy, informative);
+        let gq = gq_log10_from_likelihoods(0, &indel);
+        (indel, gq)
+    });
+    let worst = if *indel_gq > gq_log10_from_likelihoods(0, capped) {
         &indel[..]
     } else {
-        &capped[..]
+        capped
     };
     let pls = gls_to_pls(worst);
     Ok(RefSite {
@@ -371,8 +375,8 @@ fn reference_confidence_context(
         ref_allele,
         non_ref,
         ploidy,
-        ref_depth: result.ref_depth,
-        non_ref_depth: result.non_ref_depth,
+        ref_depth: depths.reference,
+        non_ref_depth: depths.non_ref,
         gq: calculate_gq_from_pls(&pls)?,
         pl: pls,
     })
@@ -382,31 +386,17 @@ fn reference_confidence_context(
 /// the somatic log odds of the alternate reads, written as `TLOD`, and no likelihoods at all, since
 /// the somatic model's `doIndelRefConfCalc` does nothing and so sets no GQ or PL.
 fn somatic_reference_confidence_context(
-    ploidy: usize,
     ref_base: u8,
     sample: &str,
-    pileup: &[PileupElement<'_>],
+    ref_depth: i32,
+    alt_quals: &[u8],
     contig: &str,
     position: i32,
     somatic: &SomaticRefConfidence,
 ) -> Result<VariantContext, EngineError> {
-    // `calcGenotypeLikelihoodsOfRefVsAny`, somatic: a base at or under the threshold is skipped
-    // unless it is a deletion, and a deletion counts at `DELETION_QUAL`.
-    let mut ref_depth = 0i32;
-    let mut alt_quals: Vec<u8> = Vec::new();
-    for element in pileup {
-        if !element.is_deletion() && (element.qual() as i8) <= (BASE_QUAL_THRESHOLD as i8) {
-            continue;
-        }
-        if element.base() != ref_base || element.is_deletion() {
-            alt_quals.push(element.qual());
-        } else {
-            ref_depth += 1;
-        }
-    }
     let log_odds = gatk_engine::mutect_engine::log_likelihood_ratio_with_prior(
         ref_depth,
-        &alt_quals,
+        alt_quals,
         1,
         somatic.af_prior,
     );
@@ -420,7 +410,7 @@ fn somatic_reference_confidence_context(
         vec![ref_allele.clone(), non_ref],
     );
     vc.stop = i64::from(position);
-    let mut genotype = Genotype::new(sample, vec![ref_allele; ploidy]);
+    let mut genotype = Genotype::new(sample, vec![ref_allele; 2]);
     genotype.ad = Some(vec![ref_depth, non_ref_depth]);
     genotype.dp = Some(ref_depth + non_ref_depth);
     // `addGenotypeData`: `MathUtils.logToLog10(lods.get(NON_REF))`.
@@ -432,12 +422,9 @@ fn somatic_reference_confidence_context(
     Ok(vc)
 }
 
-/// What every base of one `calculateRefConfidence` call shares: the per-read indel bitsets, the
-/// constants `calcGenotypeLikelihoodsOfRefVsAny` recomputes per base, and `getIndelPLs` per read
-/// count, each computed once by the reference's own functions, so with the same bits.
+/// What every base of one `calculateRefConfidence` call shares: `getIndelPLs` per read count and
+/// the alleles, each made once.
 struct Memo {
-    informative: InformativeCache,
-    terms: RefVsAnyTerms,
     // Per informative read count, `getIndelPLs` and its GQ.
     indel: Vec<Option<(Vec<f64>, f64)>>,
     non_ref: Allele,
@@ -445,59 +432,11 @@ struct Memo {
 }
 
 impl Memo {
-    fn new(ploidy: usize, informative: InformativeCache) -> Self {
+    fn new() -> Self {
         Memo {
-            informative,
-            terms: RefVsAnyTerms::new(ploidy),
             indel: vec![None; MAX_N_INDEL_INFORMATIVE_READS + 1],
             non_ref: Allele::from_str("<NON_REF>", false).expect("a symbolic allele"),
             ref_alleles: vec![None; 256],
-        }
-    }
-}
-
-/// Each read's informative bases, made the first time the read is in a pileup: by the read's slot
-/// when the reads lie side by side in one array, as a region's evidence does, else by its address.
-enum InformativeCache {
-    Slots {
-        base: usize,
-        slots: Vec<Option<Vec<bool>>>,
-    },
-    Map(FxHashMap<usize, Vec<bool>>),
-}
-
-impl InformativeCache {
-    const SIZE: usize = std::mem::size_of::<BamRecord>();
-
-    fn for_reads(reads: &[&BamRecord]) -> Self {
-        let addresses = || reads.iter().map(|r| *r as *const BamRecord as usize);
-        let (Some(low), Some(high)) = (addresses().min(), addresses().max()) else {
-            return InformativeCache::Map(FxHashMap::default());
-        };
-        let span = (high - low) / Self::SIZE + 1;
-        if span <= 2 * reads.len() && addresses().all(|a| (a - low) % Self::SIZE == 0) {
-            InformativeCache::Slots {
-                base: low,
-                slots: vec![None; span],
-            }
-        } else {
-            InformativeCache::Map(FxHashMap::default())
-        }
-    }
-
-    fn get_or_insert_with(
-        &mut self,
-        read: &BamRecord,
-        make: impl FnOnce() -> Vec<bool>,
-    ) -> &Vec<bool> {
-        let address = read as *const BamRecord as usize;
-        match self {
-            InformativeCache::Slots { base, slots } => {
-                // A read that is not one of the slotted ones has no slot, and is a bug upstream.
-                let slot = (address - *base) / Self::SIZE;
-                slots[slot].get_or_insert_with(make)
-            }
-            InformativeCache::Map(map) => map.entry(address).or_insert_with(make),
         }
     }
 }
@@ -566,89 +505,107 @@ impl RefVsAnyTerms {
     }
 }
 
-/// `RefVsAnyResult`: the likelihoods and the two depths.
-struct RefVsAny {
-    likelihoods: Vec<f64>,
-    ref_depth: i32,
-    non_ref_depth: i32,
+/// What the reads over a base add up to there, beside its likelihoods.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Depths {
+    reference: i32,
+    non_ref: i32,
+    /// Those with no plausible indel there, up to one past the cap.
+    informative: usize,
 }
 
-/// `calcGenotypeLikelihoodsOfRefVsAny(ploidy, pileup, refBase, BASE_QUAL_THRESHOLD, null, true)`.
+/// `calcGenotypeLikelihoodsOfRefVsAny(ploidy, pileup, refBase, BASE_QUAL_THRESHOLD, null, true)`
+/// and `calcNReadsWithNoPlausibleIndelsReads(pileup, ...)` of each base of the span: its depths,
+/// and its `ploidy + 1` likelihoods.
 fn ref_vs_any(
+    bases: &Bases<'_>,
     ploidy: usize,
-    pileup: &[PileupElement<'_>],
-    position: i32,
-    ref_base: u8,
     arguments: &RefConfidenceArguments,
-    memo: &mut Memo,
-) -> Result<RefVsAny, EngineError> {
+) -> Result<(Vec<Depths>, Vec<f64>), EngineError> {
     let count = ploidy + 1;
-    let log10_ploidy = memo.terms.log10_ploidy;
-    let mut result = RefVsAny {
-        likelihoods: vec![0.0; count],
-        ref_depth: 0,
-        non_ref_depth: 0,
-    };
-    let mut read_count = 0usize;
-    for element in pileup {
-        let qual = if element.is_deletion() {
-            // `getDeletionQuality(p, refBase, true)`.
-            let next = (element.offset + 1) as usize;
-            if arguments.flow_based_model && element.read.read_bases[next] == ref_base {
-                element.read.base_qualities[next]
+    let mut terms = RefVsAnyTerms::new(ploidy);
+    let mut depths = vec![Depths::default(); bases.calls.len()];
+    let mut likelihoods = vec![0.0; depths.len() * count];
+    for &read in &bases.reads {
+        // Each made once, for the first base that asks.
+        let mut informative = None;
+        let mut soft_clips = None;
+        bases.elements_of(read, |at, element| {
+            let depths = &mut depths[at];
+            let ref_offset = bases.ref_start + at;
+            let ref_base = bases.ref_bases[ref_offset];
+            // One read past the cap, no more are asked.
+            if depths.informative <= MAX_N_INDEL_INFORMATIVE_READS
+                && !element.is_before_deletion_start()
+                && !element.is_before_insertion()
+                && !element.is_deletion()
+            {
+                let offset = cigar_modified_offset(&element);
+                let bits: &Vec<bool> = informative.get_or_insert_with(|| {
+                    let max_indel_size = arguments.indel_informative_depth_indel_size;
+                    informative_bases(read, offset, bases.ref_bases, ref_offset, max_indel_size)
+                });
+                depths.informative += usize::from(bits.get(offset).copied().unwrap_or(false));
+            }
+
+            let qual = if element.is_deletion() {
+                // `getDeletionQuality(p, refBase, true)`.
+                let next = (element.offset + 1) as usize;
+                if arguments.flow_based_model && read.read_bases[next] == ref_base {
+                    read.base_qualities[next]
+                } else {
+                    arguments.ref_model_deletion_quality
+                }
             } else {
-                arguments.ref_model_deletion_quality
+                element.qual()
+            };
+            if (qual as i8) <= (BASE_QUAL_THRESHOLD as i8)
+                && (arguments.flow_based_model || !element.is_deletion())
+            {
+                return;
             }
-        } else {
-            element.qual()
-        };
-        if (qual as i8) <= (BASE_QUAL_THRESHOLD as i8)
-            && (arguments.flow_based_model || !element.is_deletion())
-        {
-            continue;
-        }
-        if !arguments.use_soft_clipped_bases {
-            let start = original_soft_clip(element.read, b"os")?;
-            let end = original_soft_clip(element.read, b"oe")?;
-            if start > position || end < position {
-                continue;
+            if !arguments.use_soft_clipped_bases {
+                let position = bases.span.start + at as i32;
+                match soft_clips.get_or_insert_with(|| original_soft_clips(read)) {
+                    Ok((start, end)) if *start <= position && position <= *end => {}
+                    _ => return,
+                }
             }
-        }
-        read_count += 1;
-        // `isAltAfterAssembly`.
-        let is_alt = element.base() != ref_base || element.is_deletion();
-        if is_alt {
-            result.non_ref_depth += 1;
-        } else {
-            result.ref_depth += 1;
-        }
-        for (slot, term) in result
-            .likelihoods
-            .iter_mut()
-            .zip(memo.terms.get(qual, is_alt))
-        {
-            *slot += term;
+            // `isAltAfterAssembly`.
+            let is_alt = element.base() != ref_base || element.is_deletion();
+            if is_alt {
+                depths.non_ref += 1;
+            } else {
+                depths.reference += 1;
+            }
+            let slots = &mut likelihoods[at * count..(at + 1) * count];
+            for (slot, term) in slots.iter_mut().zip(terms.get(qual, is_alt)) {
+                *slot += term;
+            }
+        })?;
+        if let Some(Err(error)) = soft_clips {
+            return Err(error);
         }
     }
-    let denominator = read_count as f64 * log10_ploidy;
-    for value in &mut result.likelihoods {
-        *value -= denominator;
+    for (depths, likelihoods) in depths.iter().zip(likelihoods.chunks_exact_mut(count)) {
+        let denominator = f64::from(depths.reference + depths.non_ref) * terms.log10_ploidy;
+        for value in likelihoods {
+            *value -= denominator;
+        }
     }
-    Ok(result)
+    Ok((depths, likelihoods))
 }
 
 /// `getOriginalSoftStart` and `getOriginalSoftEnd`: the `os` and `oe` tags finalization wrote.
-fn original_soft_clip(read: &BamRecord, tag: &[u8; 2]) -> Result<i32, EngineError> {
-    match read.tags.get(Tag::new(tag)) {
+fn original_soft_clips(read: &BamRecord) -> Result<(i32, i32), EngineError> {
+    let clip = |tag, name| match read.tags.get(Tag::new(tag)) {
         Some(TagValue::Int(value)) => Ok(*value as i32),
         _ => Err(EngineError::Runtime {
             class: "GATKException".to_string(),
-            message: format!(
-                "Attempt to read soft clip {} that was not saved",
-                if tag == b"os" { "start" } else { "end" }
-            ),
+            message: format!("Attempt to read soft clip {name} that was not saved"),
         }),
-    }
+    };
+    Ok((clip(b"os", "start")?, clip(b"oe", "end")?))
 }
 
 /// `getIndelPLs(ploidy, n)`, as log10 likelihoods: none informative is all zeros, otherwise each
@@ -669,37 +626,6 @@ fn indel_likelihoods(ploidy: usize, informative: usize) -> Vec<f64> {
         *slot = n * (approximate_log10_sum_log10(reference, alternate) + denominator);
     }
     likelihoods
-}
-
-/// `calcNReadsWithNoPlausibleIndelsReads`: the reads at the base with no plausible indel of up to
-/// `max_indel_size` bases, stopping at one past the cap.
-fn reads_with_no_plausible_indels(
-    pileup: &[PileupElement<'_>],
-    ref_offset: usize,
-    ref_bases: &[u8],
-    max_indel_size: usize,
-    cache: &mut InformativeCache,
-) -> usize {
-    let mut informative = 0usize;
-    for element in pileup {
-        if element.is_before_deletion_start()
-            || element.is_before_insertion()
-            || element.is_deletion()
-        {
-            continue;
-        }
-        let offset = cigar_modified_offset(element);
-        let bits = cache.get_or_insert_with(element.read, || {
-            informative_bases(element.read, offset, ref_bases, ref_offset, max_indel_size)
-        });
-        if bits.get(offset).copied().unwrap_or(false) {
-            informative += 1;
-            if informative > MAX_N_INDEL_INFORMATIVE_READS {
-                return MAX_N_INDEL_INFORMATIVE_READS;
-            }
-        }
-    }
-    informative
 }
 
 /// `getCigarModifiedOffset`: the offset counting the bases of every element before the current
@@ -946,5 +872,301 @@ fn traverse_for_indel_mismatches(
         }
         read_offset -= 1;
         ref_offset -= 1;
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use gatk_engine::java_random::JavaRandom;
+    use gatk_engine::locus_iterator::{contexts, AlignmentContext, LocusIteratorOptions};
+    use gatk_engine::read_states::{DownsamplingInfo, ReadStateManager};
+    use htsjdk_bam::header::{ReadGroup, SamHeader, SequenceRecord};
+    use htsjdk_bam::tag::Tags;
+    use std::collections::HashMap;
+
+    /// `chr1`, and a read group for each of the samples, of its name.
+    pub(crate) fn header(samples: &[&str]) -> SamHeader {
+        let mut header = SamHeader::default();
+        header.sequences.push(SequenceRecord::new("chr1", 10_000));
+        for sample in samples {
+            let mut group = ReadGroup::new(sample);
+            group.attributes.set("SM", sample);
+            header.read_groups.push(group);
+        }
+        header
+    }
+
+    pub(crate) fn random_bases(random: &mut JavaRandom, length: usize) -> Vec<u8> {
+        (0..length)
+            .map(|_| b"ACGT"[random.next_int_bound(4) as usize])
+            .collect()
+    }
+
+    /// Reads by start, each of one of the samples: the reference's bases but for one here and
+    /// there, with indels, soft clips, qualities around every threshold, mates that overlap and
+    /// adaptors inside.
+    pub(crate) fn random_reads(
+        random: &mut JavaRandom,
+        reference: &[u8],
+        samples: &[&str],
+        count: usize,
+    ) -> Vec<BamRecord> {
+        let mut pick = |bound: usize| random.next_int_bound(bound as i32) as usize;
+        let mut reads = Vec::with_capacity(count);
+        for i in 0..count {
+            let mut cigar = ["", "", "4S"][pick(3)].to_string();
+            for between in 0..1 + pick(4) {
+                if between > 0 {
+                    cigar += ["1I", "2D", "4I", "7D"][pick(4)];
+                }
+                cigar += &format!("{}M", 5 + pick(30));
+            }
+            cigar += ["", "", "3S"][pick(3)];
+            let cigar = htsjdk_bam::text_parse::parse_cigar(&cigar).expect("a cigar");
+            let span: usize = (cigar.elements.iter())
+                .filter(|e| e.op.consumes_reference_bases())
+                .map(|e| e.length as usize)
+                .sum();
+            let first = pick(reference.len() - span);
+            let mut at = first;
+            let mut bases = Vec::new();
+            for element in &cigar.elements {
+                let aligned = element.op.consumes_reference_bases();
+                for offset in 0..element.length as usize {
+                    if element.op.consumes_read_bases() {
+                        bases.push(if aligned && pick(15) > 0 {
+                            reference[at + offset]
+                        } else {
+                            b"ACGTN"[pick(5)]
+                        });
+                    }
+                }
+                if aligned {
+                    at += element.length as usize;
+                }
+            }
+            let start = first as i32 + 1;
+            // Its flags, its mate's start and the fragment's length: reverse and forward with an
+            // adaptor inside, forward with a mate that overlaps it, and unpaired.
+            let (flags, mate, fragment) = match pick(4) {
+                0 => (0x1 | 0x2 | 0x10, start + 1 + pick(20) as i32, -60),
+                1 => (0x1 | 0x2 | 0x20, start + 1, 20 + pick(60) as i32),
+                2 => (0x1 | 0x2 | 0x20, start + 1 + pick(60) as i32, 300),
+                _ => (0, 0, 0),
+            };
+            let mut tags = Tags::new();
+            let sample = samples[pick(samples.len())];
+            tags.insert(Tag::new(b"RG"), TagValue::Str(sample.to_string()));
+            tags.insert(
+                Tag::new(b"os"),
+                TagValue::Int((start + pick(9) as i32).into()),
+            );
+            tags.insert(
+                Tag::new(b"oe"),
+                TagValue::Int((start + span as i32 - 1 - pick(9) as i32).into()),
+            );
+            reads.push(BamRecord {
+                read_name: format!("r{i}"),
+                reference_index: 0,
+                alignment_start: start,
+                mapping_quality: 60,
+                flags,
+                mate_reference_index: 0,
+                mate_alignment_start: mate,
+                inferred_insert_size: fragment,
+                base_qualities: (0..bases.len())
+                    .map(|_| [2, 6, 7, 10, 11, 25, 29, 37][pick(8)])
+                    .collect(),
+                read_bases: bases,
+                cigar,
+                tags,
+                ..Default::default()
+            });
+        }
+        reads.sort_by_key(|read| read.alignment_start);
+        reads
+    }
+
+    /// The pileups of the reads, deletions in and `N`s out, by position.
+    pub(crate) fn pileups<'a>(
+        reads: impl IntoIterator<Item = &'a BamRecord>,
+        samples: &[&str],
+        header: &SamHeader,
+    ) -> HashMap<i32, AlignmentContext<'a>> {
+        let samples: Vec<Option<String>> = samples.iter().map(|s| Some(s.to_string())).collect();
+        let options = LocusIteratorOptions {
+            include_deletions: true,
+            include_ns: false,
+        };
+        let states = ReadStateManager::new(samples.clone(), DownsamplingInfo::NONE).unwrap();
+        let contexts = contexts(reads, samples, header, options, states).unwrap();
+        contexts.into_iter().map(|c| (c.position, c)).collect()
+    }
+
+    /// `calcGenotypeLikelihoodsOfRefVsAny(ploidy, pileup, refBase, BASE_QUAL_THRESHOLD, null,
+    /// true)` and `calcNReadsWithNoPlausibleIndelsReads(pileup, ...)` as the reference has them,
+    /// over a pileup.
+    fn of_pileup(
+        pileup: &[PileupElement<'_>],
+        at: usize,
+        bases: &Bases<'_>,
+        arguments: &RefConfidenceArguments,
+        terms: &mut RefVsAnyTerms,
+        cache: &mut HashMap<String, Vec<bool>>,
+    ) -> (Depths, Vec<f64>) {
+        let ref_offset = bases.ref_start + at;
+        let ref_base = bases.ref_bases[ref_offset];
+        let position = bases.span.start + at as i32;
+        let mut depths = Depths::default();
+        let mut likelihoods = vec![0.0; terms.count];
+        let mut read_count = 0usize;
+        for element in pileup {
+            let qual = if element.is_deletion() {
+                let next = (element.offset + 1) as usize;
+                if arguments.flow_based_model && element.read.read_bases[next] == ref_base {
+                    element.read.base_qualities[next]
+                } else {
+                    arguments.ref_model_deletion_quality
+                }
+            } else {
+                element.qual()
+            };
+            if qual <= BASE_QUAL_THRESHOLD && (arguments.flow_based_model || !element.is_deletion())
+            {
+                continue;
+            }
+            if !arguments.use_soft_clipped_bases {
+                let (start, end) = original_soft_clips(element.read).unwrap();
+                if start > position || end < position {
+                    continue;
+                }
+            }
+            read_count += 1;
+            let is_alt = element.base() != ref_base || element.is_deletion();
+            if is_alt {
+                depths.non_ref += 1;
+            } else {
+                depths.reference += 1;
+            }
+            for (slot, term) in likelihoods.iter_mut().zip(terms.get(qual, is_alt)) {
+                *slot += term;
+            }
+        }
+        let denominator = read_count as f64 * terms.log10_ploidy;
+        for value in &mut likelihoods {
+            *value -= denominator;
+        }
+        for element in pileup {
+            if element.is_before_deletion_start()
+                || element.is_before_insertion()
+                || element.is_deletion()
+            {
+                continue;
+            }
+            let offset = cigar_modified_offset(element);
+            let bits = (cache.entry(element.read.read_name.clone())).or_insert_with(|| {
+                let max_indel_size = arguments.indel_informative_depth_indel_size;
+                informative_bases(
+                    element.read,
+                    offset,
+                    bases.ref_bases,
+                    ref_offset,
+                    max_indel_size,
+                )
+            });
+            if bits.get(offset).copied().unwrap_or(false) {
+                depths.informative += 1;
+                if depths.informative > MAX_N_INDEL_INFORMATIVE_READS {
+                    break;
+                }
+            }
+        }
+        (depths, likelihoods)
+    }
+
+    /// Added up one read after the other, every base has what its pileup adds up to, to the bit.
+    #[test]
+    fn the_sums_of_the_reads_are_those_of_the_pileups() {
+        let mut random = JavaRandom::new(3);
+        let header = header(&["s"]);
+        let (mut capped, mut called, mut informative) = (0, 0, 0);
+        for round in 0..24 {
+            let reference = random_bases(&mut random, 400);
+            let reads = random_reads(&mut random, &reference, &["s"], 60 + 15 * round);
+            // The padded span starts at 21, the span at 41.
+            let span = SimpleInterval::new("chr1", 41, 360).unwrap();
+            let ref_bases = &reference[20..380];
+            let calls: Vec<VariantContext> = (0..round as i64 % 5)
+                .map(|i| {
+                    let start = 45 + 60 * i + i64::from(random.next_int_bound(50));
+                    let alleles = vec![
+                        Allele::create(b"ACG", true).unwrap(),
+                        Allele::create(b"A", false).unwrap(),
+                    ];
+                    let mut call = VariantContext::new("chr1", start, alleles);
+                    call.stop = start + 2;
+                    call
+                })
+                .collect();
+            let arguments = RefConfidenceArguments {
+                use_soft_clipped_bases: round % 3 != 1,
+                flow_based_model: round % 4 == 3,
+                ..RefConfidenceArguments::default()
+            };
+            let ploidy = 1 + round % 3;
+            let bases = Bases::new(ref_bases, &span, 21, reads.iter().collect(), &calls);
+            let (depths, likelihoods) = ref_vs_any(&bases, ploidy, &arguments).unwrap();
+
+            let somatic = SomaticRefConfidence::from_min_af(0.01 * f64::from(round as u8 % 2));
+            let evidence = reads.iter().collect();
+            let records = calculate_somatic_ref_confidence(
+                ref_bases, &span, 21, evidence, "s", &calls, &somatic,
+            )
+            .unwrap();
+
+            let pileups = pileups(bases.reads.iter().copied(), &["s"], &header);
+            let (mut terms, mut cache) = (RefVsAnyTerms::new(ploidy), HashMap::new());
+            for (at, call) in bases.calls.iter().enumerate() {
+                let case = format!("round {round}, base {at}");
+                let (position, ref_base) = (span.start + at as i32, ref_bases[20 + at]);
+                let pileup =
+                    (pileups.get(&position)).map_or(&[][..], |context| &context.pileup.elements);
+                let (expected, sums, record) = if let Some(call) = *call {
+                    called += 1;
+                    (Depths::default(), vec![0.0; ploidy + 1], call.clone())
+                } else {
+                    let (depths, sums) =
+                        of_pileup(pileup, at, &bases, &arguments, &mut terms, &mut cache);
+                    // The somatic sums, as the reference has them.
+                    let counted = || {
+                        pileup
+                            .iter()
+                            .filter(|e| e.is_deletion() || e.qual() > BASE_QUAL_THRESHOLD)
+                    };
+                    let alternate =
+                        |e: &&PileupElement<'_>| e.base() != ref_base || e.is_deletion();
+                    let quals: Vec<u8> = counted().filter(alternate).map(|e| e.qual()).collect();
+                    let ref_depth = (counted().count() - quals.len()) as i32;
+                    let record = somatic_reference_confidence_context(
+                        ref_base, "s", ref_depth, &quals, "chr1", position, &somatic,
+                    );
+                    (depths, sums, record.unwrap())
+                };
+                assert_eq!(depths[at], expected, "{case}");
+                let bits =
+                    |values: &[f64]| values.iter().map(|v| v.to_bits()).collect::<Vec<u64>>();
+                let got = &likelihoods[at * (ploidy + 1)..(at + 1) * (ploidy + 1)];
+                assert_eq!(bits(got), bits(&sums), "{case}");
+                assert_eq!(records[at], record, "{case}");
+                informative += usize::from(expected.informative > 0);
+                capped += usize::from(expected.informative > MAX_N_INDEL_INFORMATIVE_READS);
+            }
+        }
+        // What makes the order of the reads matter was met.
+        assert!(
+            called > 20 && capped > 100 && informative > 1000,
+            "{called} {capped} {informative}"
+        );
     }
 }

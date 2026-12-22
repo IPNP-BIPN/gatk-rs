@@ -76,7 +76,7 @@ use crate::hc_region::{
     assemble_reads, assembler_from, AssemblerArguments, RegionAssemblyArguments,
 };
 use crate::in_order::{call_regions, threads, Stages};
-use crate::reference_confidence_model::{calculate_ref_confidence, RefConfidenceArguments};
+use crate::reference_confidence_model::calculate_somatic_ref_confidence;
 use crate::variant_annotator_engine::{Engine as AnnotatorEngine, Site};
 
 /// `Mutect2Engine.MAX_ALT_FRACTION_IN_NORMAL`.
@@ -1329,21 +1329,14 @@ fn somatic_ref_confidence(
             ),
         ));
     }
-    calculate_ref_confidence(
+    calculate_somatic_ref_confidence(
         ref_bases,
         span,
         padded_start,
         evidence.iter().collect(),
         &context.samples[0],
-        2,
         calls,
-        context.header,
-        &RefConfidenceArguments {
-            flow_based_model: context.likelihood_engine.is_flow_based(),
-            ..RefConfidenceArguments::default()
-        },
-        Some(&context.arguments.somatic_ref_confidence),
-        None,
+        &context.arguments.somatic_ref_confidence,
     )
     .map_err(|e| match e {
         EngineError::Limitation(what) => failure("PortLimitation", what),

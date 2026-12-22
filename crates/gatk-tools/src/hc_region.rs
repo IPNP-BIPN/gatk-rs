@@ -1295,9 +1295,7 @@ fn finish_region(
             sample,
             context.genotyping.sample_ploidy,
             &calls,
-            context.header,
             &context.genotyping.ref_confidence,
-            None,
             context.genotyping.population.as_ref(),
         )
         .map_err(engine_failure)?,
@@ -1361,9 +1359,7 @@ fn reference_model_for_no_variation(
         sample,
         context.genotyping.sample_ploidy,
         &[],
-        context.header,
         &context.genotyping.ref_confidence,
-        None,
         context.genotyping.population.as_ref(),
     )
     .map_err(engine_failure)
