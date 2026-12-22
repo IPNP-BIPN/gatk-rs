@@ -31,6 +31,7 @@
 use std::io::Read;
 
 use gatk_engine::bgzf::decompress_all;
+use gatk_engine::lean_record::{Fields, Lean};
 use htsjdk_bam::build_index::BuildIndexError;
 use htsjdk_bam::index::{BamIndexer, Chunk};
 use htsjdk_bam::reader::{BamStreamError, BamStreamReader};
@@ -123,6 +124,11 @@ fn index_reads(
     let (names, lengths): (Vec<String>, Vec<i32>) = sequences.into_iter().unzip();
     let mut indexer = BamIndexer::new(lengths);
     let mut bytes = Vec::new();
+    // Of a read, the index takes where it lies.
+    let mut lean = Lean::new(Fields {
+        bases: false,
+        tags: &[],
+    });
     loop {
         // The chunk spans the record's own bytes, its length word included.
         let start = reader.virtual_pos();
@@ -136,7 +142,18 @@ fn index_reads(
         bytes.resize(4 + size.max(0) as usize, 0);
         reader.read_exact(&mut bytes[4..]).map_err(truncated)?;
         let end = reader.virtual_pos();
-        let (record, _) = BamRecord::decode(&bytes)?.ok_or(BuildIndexError::Truncated)?;
+        let whole = || -> Result<BamRecord, BuildIndexError> {
+            let (record, _) = BamRecord::decode(&bytes)?.ok_or(BuildIndexError::Truncated)?;
+            Ok(record)
+        };
+        let decoded;
+        let record = match lean.decode(&bytes) {
+            Some(record) => record.as_ref(),
+            None => {
+                decoded = whole()?;
+                &decoded
+            }
+        };
         indexer
             .process(
                 record.reference_index,
@@ -145,11 +162,11 @@ fn index_reads(
                 record.read_unmapped(),
                 Chunk { start, end },
             )
-            .map_err(|_| {
-                BuildIndexError::Index(format!(
+            .or_else(|_| {
+                Err(BuildIndexError::Index(format!(
                     "Exception creating BAM index for record {}",
-                    htsjdk_bam::text::sam_string(&record, &names)
-                ))
+                    htsjdk_bam::text::sam_string(&whole()?, &names)
+                )))
             })?;
     }
     Ok(indexer.finish())
