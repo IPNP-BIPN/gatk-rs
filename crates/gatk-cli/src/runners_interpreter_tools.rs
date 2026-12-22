@@ -962,11 +962,7 @@ pub fn postprocess_germline_cnv_calls(parser: &Parser) -> Outcome {
     // `loadMasterSequenceDictionary`, `initializeReference`, `initializeReads`.
     let master = master_dictionary(parser)?;
     let reference = reference_dictionary(parser)?;
-    let inputs = arguments(parser, "input");
-    let reads: Vec<Vec<SequenceRecord>> = inputs
-        .iter()
-        .map(|path| reads_dictionary(parser, path, inputs.len()))
-        .collect::<Result<_, _>>()?;
+    let reads = unread_reads_dictionary(parser)?;
 
     // `initializeIntervals`, where this tool's own override answers before any other source.
     if !arguments(parser, "intervals").is_empty()
@@ -979,33 +975,13 @@ pub fn postprocess_germline_cnv_calls(parser: &Parser) -> Outcome {
         interval_arguments(parser, &best)?;
     }
 
-    // `validateSequenceDictionaries`.
+    validate_dictionaries(
+        parser,
+        [master.as_ref(), reference.as_ref(), reads.as_ref()],
+        &[],
+        None,
+    )?;
     if !flag(parser, "disable-sequence-dictionary-validation") {
-        if let Some(master) = &master {
-            for one in &reads {
-                validate_against_master(master, "reads", one)?;
-            }
-            if let Some(reference) = &reference {
-                validate_against_master(master, "reference", &reference.sequences)?;
-            }
-        }
-        if let Some(reference) = &reference {
-            for one in &reads {
-                gatk_tools::sequence_dictionary::validate(
-                    "reference",
-                    &reference.sequences,
-                    "reads",
-                    one,
-                    false,
-                    false,
-                )
-                .map_err(|refusal| Thrown {
-                    failure: Failure::User,
-                    exception: refusal.java_class(),
-                    message: Some(refusal.message()),
-                })?;
-            }
-        }
         // The feature dictionaries are compared with the best available one, asked for even
         // where this tool has no features, which is what reads the shards on every run.
         if master.is_none() {

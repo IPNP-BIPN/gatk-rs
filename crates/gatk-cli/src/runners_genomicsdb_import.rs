@@ -568,38 +568,13 @@ pub fn genomics_db_import(parser: &Parser) -> Outcome {
     // The rest of `GATKTool.onStartup`.
     let master = master_dictionary(parser)?;
     let reference = reference_dictionary(parser)?;
-    let inputs = arguments(parser, "input");
-    let reads: Vec<Vec<htsjdk_bam::header::SequenceRecord>> = inputs
-        .iter()
-        .map(|path| reads_dictionary(parser, path, inputs.len()))
-        .collect::<Result<_, _>>()?;
-    if !flag(parser, "disable-sequence-dictionary-validation") {
-        if let Some(master) = &master {
-            for one in &reads {
-                validate_against_master(master, "reads", one)?;
-            }
-            if let Some(reference) = &reference {
-                validate_against_master(master, "reference", &reference.sequences)?;
-            }
-        }
-        if let Some(reference) = &reference {
-            for one in &reads {
-                gatk_tools::sequence_dictionary::validate(
-                    "reference",
-                    &reference.sequences,
-                    "reads",
-                    one,
-                    false,
-                    false,
-                )
-                .map_err(|refusal| Thrown {
-                    failure: Failure::User,
-                    exception: refusal.java_class(),
-                    message: Some(refusal.message()),
-                })?;
-            }
-        }
-    }
+    let reads = unread_reads_dictionary(parser)?;
+    validate_dictionaries(
+        parser,
+        [master.as_ref(), reference.as_ref(), reads.as_ref()],
+        &[],
+        None,
+    )?;
 
     if !incremental && number(parser, "merge-contigs-into-num-partitions") != 0 {
         // `assertIntervalsCoverEntireContigs`.

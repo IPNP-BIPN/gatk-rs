@@ -1251,6 +1251,14 @@ fn sets_traversal_bounds(tool: &str) -> bool {
     )
 }
 
+/// `hasCramInput`, which goes by the names: the reference must then hold every contig of the reads.
+fn cram_input(parser: &Parser) -> bool {
+    let inputs = arguments(parser, "input");
+    inputs
+        .iter()
+        .any(|input| input.to_ascii_lowercase().ends_with(".cram"))
+}
+
 /// The reference a CRAM is decoded or written against: htsjdk-rs's own reader, or the engine's for
 /// a block-compressed FASTA, which that one does not open.
 // shortcut: a whole contig of a `.fasta.gz` is held at a time (250 MB at most for a human one),
@@ -2390,123 +2398,15 @@ fn variant_walker_validation(
     codec: gatk_tools::feature_codec::Codec,
     header: SamHeader,
 ) -> Result<VariantWalkerStart, Thrown> {
-    // `--read-index` is counted against the READS inputs, and both its refusals fire while they
-    // are opened -- which a variant walker does whenever a command line names any, and before
-    // anything decides whether the dictionaries are compared at all.
-    let reads_inputs = arguments(parser, "input").len();
-    let reads_dictionaries: Vec<Vec<htsjdk_bam::header::SequenceRecord>> =
-        arguments(parser, "input")
-            .iter()
-            .map(|reads| reads_dictionary(parser, reads, reads_inputs))
-            .collect::<Result<_, _>>()?;
-
-    let master = master_dictionary(parser)?;
-    let reference = reference_dictionary(parser)?;
-    // `FeatureManager.getAllSequenceDictionaries`: a VCF with no `##contig` line reports its
-    // Tribble index's contigs at an unknown length, and one with neither reports none and is left
-    // out of every comparison below rather than compared as an empty dictionary.
-    let features = if header.sequences.is_empty() {
-        index_dictionary(&input).map(|index| index.sequences)
-    } else {
-        Some(header.sequences.clone())
+    // `VariantWalkerBase.getBestAvailableSequenceDictionary`: the driving variants' own dictionary
+    // before the master's. A VCF without a `##contig` line has the contigs of its index, at an
+    // unknown length that no interval is checked against, and any other dictionary comes before.
+    let (own, indexed) = match header.sequences.is_empty() {
+        true => (None, index_dictionary(&input)),
+        false => (Some(header), None),
     };
-    // `initializeIntervals` runs before `validateSequenceDictionaries`, so a bad `-L` is refused
-    // ahead of any dictionary mismatch.
-    // The master dictionary is validated against the features, and then again as `best available`.
-    // What `-L` resolves against is NOT the master here: a variant walker prefers the DRIVING
-    // VARIANTS' dictionary unless that one was synthesized from an index, and a VCF carrying
-    // `##contig` lines gives a real one.
-    //
-    // A VCF with no `##contig` line has its dictionary SYNTHESIZED from its Tribble index: the
-    // index's contig names at an unknown length. That one is used only when no other source has a
-    // dictionary (`VariantWalkerBase.getBestAvailableSequenceDictionary`), and an unknown length
-    // is not checked against an interval's stop, so `-L` over such a VCF is accepted.
-    let best = if header.sequences.is_empty() {
-        match master.clone().or_else(|| reference.clone()).or_else(|| {
-            reads_dictionaries.first().map(|sequences| SamHeader {
-                sequences: sequences.clone(),
-                ..SamHeader::default()
-            })
-        }) {
-            Some(other) => other,
-            None => index_dictionary(&input).unwrap_or_else(|| header.clone()),
-        }
-    } else {
-        header.clone()
-    };
-    let intervals = interval_arguments(parser, &best)?.map(|parameters| parameters.intervals);
-    // `validateSequenceDictionaries` is ONE method and the argument turns all of it off, the
-    // master block included: a guard around part of it refuses command lines the reference runs.
-    if !flag(parser, "disable-sequence-dictionary-validation") {
-        if let Some(master) = &master {
-            // The master block runs before the reference/reads/features loop, and inside it the
-            // READS come before the reference and the reference before the features.
-            for reads in &reads_dictionaries {
-                validate_against_master(master, "reads", reads)?;
-            }
-            if let Some(reference) = &reference {
-                validate_against_master(master, "reference", &reference.sequences)?;
-            }
-            if let Some(features) = &features {
-                validate_against_master(master, "features", features)?;
-            }
-        }
-        if let Some(reference) = &reference {
-            // The reference against the reads, then the reference against the features.
-            for reads in &reads_dictionaries {
-                gatk_tools::sequence_dictionary::validate(
-                    "reference",
-                    &reference.sequences,
-                    "reads",
-                    reads,
-                    false,
-                    false,
-                )
-                .map_err(|refusal| Thrown {
-                    failure: Failure::User,
-                    exception: refusal.java_class(),
-                    message: Some(refusal.message()),
-                })?;
-            }
-            if let Some(features) = &features {
-                gatk_tools::sequence_dictionary::validate(
-                    "reference",
-                    &reference.sequences,
-                    "features",
-                    features,
-                    false,
-                    false,
-                )
-                .map_err(|refusal| Thrown {
-                    failure: Failure::User,
-                    exception: refusal.java_class(),
-                    message: Some(refusal.message()),
-                })?;
-            }
-        }
-    }
-    // `GATKTool.onStartup` validates the dictionaries against each other BEFORE the traversal, and
-    // a variant walker still opens the reads when a command line names any: the pair goes through
-    // `validateDictionaries("reads", readDict, "features", featureDict)`, whose four-argument
-    // overload requires no superset and does not check the contig ordering. A corpus whose BAM and
-    // VCF share no contig is therefore refused whatever the intervals say (#1038).
-    if !flag(parser, "disable-sequence-dictionary-validation") {
-        for reads in reads_dictionaries.iter().filter(|_| features.is_some()) {
-            gatk_tools::sequence_dictionary::validate(
-                "reads",
-                reads,
-                "features",
-                features.as_deref().unwrap_or_default(),
-                false,
-                false,
-            )
-            .map_err(|refusal| Thrown {
-                failure: Failure::User,
-                exception: refusal.java_class(),
-                message: Some(refusal.message()),
-            })?;
-        }
-    }
+    let features: Vec<SamHeader> = own.iter().chain(&indexed).cloned().collect();
+    let intervals = tool_startup(parser, &features, own, indexed)?;
     // The end of `GATKTool.onStartup`, so it binds every variant walker, whether or not it writes
     // a VCF the mode could filter, and before any of its `onTraversalStart`.
     // shortcut: a feature input the runner opens after this (`--resource`, `--dbsnp`) is opened
@@ -8253,54 +8153,16 @@ fn concordance_run(parser: &Parser, stream: bool) -> Outcome {
     // available dictionary is this tool's own. Measured on a row whose `--sequence-dictionary`
     // shares no contig with the BAM the command line named: the reference refused and the port
     // walked.
-    let reads_inputs = arguments(parser, "input").len();
-    let reads_dictionaries: Vec<Vec<htsjdk_bam::header::SequenceRecord>> =
-        arguments(parser, "input")
-            .iter()
-            .map(|reads| reads_dictionary(parser, reads, reads_inputs))
-            .collect::<Result<_, _>>()?;
     let features = truth_input.dictionary();
     let master = master_dictionary(parser)?;
     let reference = reference_dictionary(parser)?;
-    if !flag(parser, "disable-sequence-dictionary-validation") {
-        if let Some(master) = &master {
-            for reads in &reads_dictionaries {
-                validate_against_master(master, "reads", reads)?;
-            }
-            if let Some(reference) = &reference {
-                validate_against_master(master, "reference", &reference.sequences)?;
-            }
-            validate_against_master(master, "features", &features.sequences)?;
-        }
-        let compare = |left_name: &str,
-                       left: &[htsjdk_bam::header::SequenceRecord],
-                       right_name: &str,
-                       right: &[htsjdk_bam::header::SequenceRecord]|
-         -> Result<(), Thrown> {
-            gatk_tools::sequence_dictionary::validate(
-                left_name, left, right_name, right, false, false,
-            )
-            .map_err(|refusal| Thrown {
-                failure: Failure::User,
-                exception: refusal.java_class(),
-                message: Some(refusal.message()),
-            })
-        };
-        if let Some(reference) = &reference {
-            for reads in &reads_dictionaries {
-                compare("reference", &reference.sequences, "reads", reads)?;
-            }
-            compare(
-                "reference",
-                &reference.sequences,
-                "features",
-                &features.sequences,
-            )?;
-        }
-        for reads in &reads_dictionaries {
-            compare("reads", reads, "features", &features.sequences)?;
-        }
-    }
+    let reads = unread_reads_dictionary(parser)?;
+    validate_dictionaries(
+        parser,
+        [master.as_ref(), reference.as_ref(), reads.as_ref()],
+        std::slice::from_ref(&features),
+        None,
+    )?;
 
     // `AbstractConcordanceWalker.getBestAvailableSequenceDictionary` is FINAL and returns the
     // TRUTH file's dictionary. Not the master, not the reference: a run whose
@@ -25519,18 +25381,25 @@ const NO_DICTIONARY_FOR_INTERVALS: &str = "We require a sequence dictionary from
      a reference file with a sequence dictionary via the -R argument or you can run the tool \
      UpdateVCFSequenceDictionary on your vcf.";
 
-/// The reads' dictionary for a tool that reads no reads: `GATKTool` opens `--input` all the same.
+/// The reads' dictionary for a tool that reads no reads: `GATKTool` opens `--input` all the same,
+/// and merges the headers of several.
 fn unread_reads_dictionary(parser: &Parser) -> Result<Option<SamHeader>, Thrown> {
     let inputs = arguments(parser, "input");
-    let mut dictionaries = inputs
-        .iter()
-        .map(|path| reads_dictionary(parser, path, inputs.len()))
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter();
-    Ok(dictionaries.next().map(|sequences| SamHeader {
-        sequences,
-        ..SamHeader::default()
-    }))
+    let headers = (inputs.iter())
+        .map(|path| {
+            let sequences = reads_dictionary(parser, path, inputs.len())?;
+            Ok(SamHeader {
+                sequences,
+                ..SamHeader::default()
+            })
+        })
+        .collect::<Result<Vec<_>, Thrown>>()?;
+    if headers.is_empty() {
+        return Ok(None);
+    }
+    gatk_tools::sam_file_header_merger::merge_for_walker(&headers)
+        .map(|merged| Some(merged.merged.header))
+        .map_err(|message| Thrown::non_user("htsjdk.samtools.SAMException", message))
 }
 
 /// `GATKTool.onStartup` for a tool that reads no reads, `features` being what
@@ -25542,6 +25411,16 @@ fn feature_tool_startup(
     features: &[SamHeader],
     best: Option<SamHeader>,
 ) -> Result<Option<Vec<gatk_engine::interval::SimpleInterval>>, Thrown> {
+    tool_startup(parser, features, best, None)
+}
+
+/// [`feature_tool_startup`], with the dictionary that is the best one when there is no other.
+fn tool_startup(
+    parser: &Parser,
+    features: &[SamHeader],
+    best: Option<SamHeader>,
+    last: Option<SamHeader>,
+) -> Result<Option<Vec<gatk_engine::interval::SimpleInterval>>, Thrown> {
     let master = master_dictionary(parser)?;
     let reference = reference_dictionary(parser)?;
     let reads = unread_reads_dictionary(parser)?;
@@ -25551,7 +25430,7 @@ fn feature_tool_startup(
         .or_else(|| reads.clone())
         .or_else(|| match features {
             [only] => Some(only.clone()),
-            _ => None,
+            _ => last,
         });
     let intervals = match &best {
         Some(header) => interval_arguments(parser, header)?.map(|parameters| parameters.intervals),
@@ -25562,36 +25441,53 @@ fn feature_tool_startup(
         }
         None => None,
     };
+    validate_dictionaries(
+        parser,
+        [master.as_ref(), reference.as_ref(), reads.as_ref()],
+        features,
+        best.as_ref(),
+    )?;
+    Ok(intervals)
+}
+
+/// `GATKTool.validateSequenceDictionaries`, which its argument turns off wholesale: the master
+/// dictionary, the reference's, the reads' and those of the feature files that have one, `best`
+/// being `getBestAvailableSequenceDictionary`. A CRAM input asks more of the first two: they must
+/// hold every contig of what they are compared with, the features aside.
+fn validate_dictionaries(
+    parser: &Parser,
+    [master, reference, reads]: [Option<&SamHeader>; 3],
+    features: &[SamHeader],
+    best: Option<&SamHeader>,
+) -> Result<(), Thrown> {
     if flag(parser, "disable-sequence-dictionary-validation") {
-        return Ok(intervals);
+        return Ok(());
     }
-    let mut pairs = vec![
-        ("master sequence dictionary", &master, "reads", &reads),
-        (
-            "master sequence dictionary",
-            &master,
-            "reference",
-            &reference,
-        ),
+    let cram = cram_input(parser);
+    let [master, reference, reads] = [
+        ("master sequence dictionary", master),
+        ("reference", reference),
+        ("reads", reads),
     ];
-    let features: Vec<Option<SamHeader>> = features.iter().cloned().map(Some).collect();
-    for feature in &features {
-        pairs.push(("master sequence dictionary", &master, "features", feature));
+    let features: Vec<_> = (features.iter())
+        .map(|feature| ("features", Some(feature)))
+        .collect();
+    let mut pairs = vec![(master, reads, cram), (master, reference, cram)];
+    pairs.extend(features.iter().map(|feature| (master, *feature, false)));
+    pairs.push((reference, reads, cram));
+    for feature in features {
+        for own in [reference, reads, ("best available", best)] {
+            pairs.push((own, feature, false));
+        }
     }
-    pairs.push(("reference", &reference, "reads", &reads));
-    for feature in &features {
-        pairs.push(("reference", &reference, "features", feature));
-        pairs.push(("reads", &reads, "features", feature));
-        pairs.push(("best available", &best, "features", feature));
-    }
-    for (left_name, left, right_name, right) in pairs {
+    for ((left_name, left), (right_name, right), superset) in pairs {
         if let (Some(left), Some(right)) = (left, right) {
             gatk_tools::sequence_dictionary::validate(
                 left_name,
                 &left.sequences,
                 right_name,
                 &right.sequences,
-                false,
+                superset,
                 false,
             )
             .map_err(|refusal| Thrown {
@@ -25601,7 +25497,7 @@ fn feature_tool_startup(
             })?;
         }
     }
-    Ok(intervals)
+    Ok(())
 }
 
 /// `getAllSequenceDictionaries` over SV evidence files: a `.bci` header's dictionary, or a text
