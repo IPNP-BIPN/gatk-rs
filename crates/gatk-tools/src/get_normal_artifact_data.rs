@@ -24,11 +24,14 @@
 //! "before a deletion start". An index at or above 4 makes the record an `INDEL`, which is how an
 //! indel becomes an allele without ever being a base.
 
+use gatk_engine::interval::SimpleInterval;
 use gatk_engine::pileup::PileupElement;
 use gatk_engine::read_pileup::ReadPileup;
 use gatk_readfilter::{self as filters, with_header, Parameterized};
+use htsjdk_bam::cigar::Op;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
+use std::collections::BTreeMap;
 
 /// `Mutect2Engine.READ_QUALITY_FILTER_THRESHOLD`.
 pub const READ_QUALITY_FILTER_THRESHOLD: i32 = 20;
@@ -127,6 +130,164 @@ pub fn counts_of<'e, 'r: 'e>(
         }
     }
     counts
+}
+
+/// One sample's [`base_counts`] at a locus and the size of its pileup.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Counted {
+    pub counts: [f64; 6],
+    pub size: i32,
+}
+
+/// The two samples' counts over a traversal, added a read at a time: they are sums over a pileup,
+/// so neither its order nor a base equal to the reference reaches them, and a read touches only the
+/// positions where it differs, starts or ends.
+pub struct Window<'a> {
+    header: &'a SamHeader,
+    normal_samples: &'a [String],
+    /// The traversal's intervals, by contig in the header, and the one the last locus was in.
+    intervals: Option<Vec<(i32, i32, i32)>>,
+    interval: usize,
+    /// The contig and start of the last read.
+    last: (i32, i32),
+    /// The tumour and the normal at the positions reads have touched from there on; a size is what
+    /// it is more than at the position before.
+    loci: BTreeMap<i32, [Counted; 2]>,
+    /// The sizes before the first of them.
+    sizes: [i32; 2],
+}
+
+impl<'a> Window<'a> {
+    /// `None` for intervals which are not in the order of the reads.
+    pub fn new(
+        header: &'a SamHeader,
+        intervals: Option<&[SimpleInterval]>,
+        normal_samples: &'a [String],
+    ) -> Option<Self> {
+        let place = |interval: &SimpleInterval| {
+            let mut contigs = header.sequences.iter();
+            let contig = contigs.position(|sequence| sequence.name == interval.contig)?;
+            Some((contig as i32, interval.start, interval.end))
+        };
+        let intervals = match intervals {
+            Some(intervals) => Some(intervals.iter().map(place).collect::<Option<Vec<_>>>()?),
+            None => None,
+        };
+        let places = intervals.iter().flatten();
+        places
+            .is_sorted_by(|one, next| (one.0, one.2) < (next.0, next.1))
+            .then_some(Window {
+                header,
+                normal_samples,
+                intervals,
+                interval: 0,
+                last: (-1, 0),
+                loci: BTreeMap::new(),
+                sizes: [0; 2],
+            })
+    }
+
+    /// Adds the next read of the traversal, with the reference from its start to its end, and hands
+    /// `visit` the normal and the tumour at the loci before it where the normal has an alternate,
+    /// in order. `None` for a read the traversal may refuse.
+    pub fn add(
+        &mut self,
+        read: &BamRecord,
+        reference: &[u8],
+        visit: &mut dyn FnMut(&Counted, &Counted),
+    ) -> Option<()> {
+        let start = (read.reference_index, read.alignment_start);
+        if start < self.last || !crate::depth_of_coverage::Window::takes(read) {
+            return None;
+        }
+        let name = gatk_engine::read_group::attribute(read, self.header, "SM")?;
+        let sample = usize::from(self.normal_samples.iter().any(|normal| normal == name));
+        let same_contig = start.0 == self.last.0;
+        self.visit_before(if same_contig { start.1 } else { i32::MAX }, visit);
+        self.last = start;
+
+        let (first, last) = crate::locus_walker::outside_adaptor(read);
+        let (mut position, mut offset) = (start.1, 0);
+        for (index, element) in read.cigar.elements.iter().enumerate() {
+            let (element_start, element_offset) = (position, offset);
+            let length = element.length as i32;
+            position += i32::from(element.op.consumes_reference_bases()) * length;
+            offset += i32::from(element.op.consumes_read_bases()) * length;
+            // A skipped base is in no pileup.
+            let (from, mut to) = (element_start.max(first), (position - 1).min(last));
+            if from > to || element.op == Op::N {
+                continue;
+            }
+            self.at(from)[sample].size += 1;
+            self.at(to + 1)[sample].size -= 1;
+            if element.op == Op::D {
+                continue;
+            }
+            if to == position - 1 {
+                let end = PileupElement::new(read, offset - 1, *element, index as i32, length - 1);
+                if end.is_before_insertion() || end.is_before_deletion_start() {
+                    let slot = if end.is_before_insertion() { 4 } else { 5 };
+                    self.at(to)[sample].counts[slot] += 1.0;
+                    to -= 1;
+                }
+            }
+            let bases = (element_offset + from - element_start) as usize;
+            let bases = &read.read_bases[bases..][..(to + 1 - from) as usize];
+            let expected = &reference[(from - start.1) as usize..];
+            for (chunk, (bases, expected)) in bases.chunks(16).zip(expected.chunks(16)).enumerate()
+            {
+                if bases == expected {
+                    continue;
+                }
+                for (at, (base, expected)) in bases.iter().zip(expected).enumerate() {
+                    let slot = gatk_engine::base_utils::simple_base_to_base_index(*base);
+                    if base != expected && slot != -1 {
+                        let locus = self.at(from + (chunk * 16 + at) as i32);
+                        locus[sample].counts[slot as usize] += 1.0;
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+
+    /// The loci after the last read.
+    pub fn finish(mut self, visit: &mut dyn FnMut(&Counted, &Counted)) {
+        self.visit_before(i32::MAX, visit);
+    }
+
+    fn at(&mut self, position: i32) -> &mut [Counted; 2] {
+        self.loci.entry(position).or_default()
+    }
+
+    fn visit_before(&mut self, position: i32, visit: &mut dyn FnMut(&Counted, &Counted)) {
+        while let Some(locus) = self.loci.first_entry() {
+            let at = (self.last.0, *locus.key());
+            if at.1 >= position {
+                return;
+            }
+            let mut samples = locus.remove();
+            for (size, sample) in self.sizes.iter_mut().zip(&mut samples) {
+                *size += sample.size;
+                sample.size = *size;
+            }
+            let [tumor, normal] = samples;
+            if normal.counts != [0.0; 6] && self.has_locus(at) {
+                visit(&normal, &tumor);
+            }
+        }
+    }
+
+    /// Whether the traversal has this locus, which comes after the last one asked for.
+    fn has_locus(&mut self, at: (i32, i32)) -> bool {
+        let Some(intervals) = &self.intervals else {
+            return true;
+        };
+        let rest = intervals[self.interval..].iter();
+        self.interval += rest.take_while(|one| (one.0, one.2) < at).count();
+        let next = intervals.get(self.interval);
+        next.is_some_and(|one| (one.0, one.1) <= at)
+    }
 }
 
 /// What one locus produced, and what it consumed.

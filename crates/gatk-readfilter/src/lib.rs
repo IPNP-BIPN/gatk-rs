@@ -348,10 +348,8 @@ pub fn mate_unmapped_and_unmapped(read: &BamRecord) -> bool {
 ///
 /// A read missing either tag passes.
 pub fn non_chimeric_original_alignment(read: &BamRecord) -> bool {
-    let oa = read.tags.iter().find(|(t, _)| t.name() == *b"OA");
-    let mate_contig = read.tags.iter().find(|(t, _)| t.name() == *b"XM");
-    match (oa, mate_contig) {
-        (Some((_, oa_value)), Some((_, mate_value))) => {
+    match (tag_value(read, b"OA"), tag_value(read, b"XM")) {
+        (Some(oa_value), Some(mate_value)) => {
             // AddOriginalAlignmentTags.getOAContig takes the first comma-separated field of OA.
             let oa_text = tag_text(oa_value);
             let contig = oa_text.split(',').next().unwrap_or("");
@@ -367,13 +365,14 @@ pub fn non_chimeric_original_alignment(read: &BamRecord) -> bool {
 /// `getAttributeAsFloat`, both of which fall back to `toString()` on whatever the record holds, so
 /// text is the common denominator rather than a simplification.
 fn tag_string<'a>(read: &'a BamRecord, name: &[u8; 2]) -> Option<&'a str> {
-    read.tags
-        .iter()
-        .find(|(tag, _)| tag.name() == *name)
-        .map(|(_, value)| tag_text(value))
+    tag_value(read, name).map(tag_text)
 }
 
 fn tag_value<'a>(read: &'a BamRecord, name: &[u8; 2]) -> Option<&'a htsjdk_bam::tag::TagValue> {
+    // Few reads have what a filter asks for, and to list the tags of the others is to parse them.
+    if !read.tags.contains(htsjdk_bam::tag::Tag::new(name)) {
+        return None;
+    }
     read.tags
         .iter()
         .find(|(tag, _)| tag.name() == *name)

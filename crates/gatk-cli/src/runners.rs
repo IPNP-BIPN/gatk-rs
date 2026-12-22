@@ -11290,69 +11290,49 @@ pub fn get_normal_artifact_data(parser: &Parser) -> Outcome {
     };
     let sequences = gatk_tools::reference_walker::dictionary(&reference).sequences;
     let mut window = BaseWindow::default();
-    // One locus: its row, if it leaves one.
-    let mut step = |one: &gatk_tools::locus_walker::Applied<'_>,
-                    generator: &mut gatk_engine::java_random::JavaRandom,
-                    rows: &mut Vec<artifact::NormalArtifactRecord>|
-     -> Result<(), Thrown> {
-        let (contig, position) = (&one.context.contig, one.context.position);
-        let Some(length) = sequences
-            .iter()
-            .find(|sequence| sequence.name == *contig)
-            .map(|sequence| sequence.length)
-        else {
-            return Err(Thrown::user(format!(
-                "Contig {contig} not present in the sequence dictionary {}\n",
-                gatk_tools::sequence_dictionary::pretty_print(&sequences)
-            )));
-        };
-        let base = match window.bases(&mut reference, contig, position, position, length as usize) {
-            Some(bases) => bases.first().copied(),
-            None => reference
-                .query(contig, position, position)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?
-                .first()
-                .copied(),
-        };
-        let Some(base) = base else {
-            return Ok(());
-        };
-        let elements = &one.context.pileup.elements;
-        let normal_size = elements.iter().filter(|one| is_normal(one)).count();
-        let applied = artifact::apply_counts(
-            &artifact::counts_of(elements.iter().filter(|one| is_normal(one)), base),
-            normal_size,
-            || artifact::counts_of(elements.iter().filter(|one| !is_normal(one)), base),
-            elements.len() - normal_size,
-            error_probability,
-            || generator.next_double(),
-        );
-        if let artifact::Outcome::Kept(record) = applied {
-            rows.push(*record);
-        }
-        Ok(())
-    };
-
-    // A locus at a time when the traversal allows it; any refusal is answered by the whole-list
+    // A read at a time when the traversal allows it; any refusal is answered by the whole-list
     // path below, from a fresh draw, which refuses as it always did.
     let mut rows = Vec::new();
     let mut done = false;
-    if gatk_tools::locus_walker::streams(&options) && !source.traverses_unmapped() {
+    let counted = artifact::Window::new(&header, bounds, &normal_samples)
+        .filter(|_| gatk_tools::locus_walker::streams(&options) && !source.traverses_unmapped());
+    if let Some(mut counted) = counted {
         let mut generator = gatk_engine::java_random::JavaRandom::gatk();
-        let reads =
-            gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &|_: &BamRecord| {
-                true
+        let mut visit = |normal: &artifact::Counted, tumor: &artifact::Counted| {
+            let applied = artifact::apply_counts(
+                &normal.counts,
+                normal.size as usize,
+                || tumor.counts,
+                tumor.size as usize,
+                error_probability,
+                || generator.next_double(),
+            );
+            if let artifact::Outcome::Kept(record) = applied {
+                rows.push(*record);
+            }
+        };
+        // The contig of the last read: its place in the header, and its length in the reference.
+        let mut contig = (usize::MAX, 0);
+        done = gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &|_: &_| true)
+            .map_err(reads_traversal_error)?
+            .into_iter()
+            .try_for_each(|read| {
+                let read = read.ok()?;
+                if !filter(&read) {
+                    return Some(());
+                }
+                let index = read.reference_index as usize;
+                let name = &header.sequences.get(index)?.name;
+                if contig.0 != index {
+                    let own = sequences.iter().find(|sequence| sequence.name == *name)?;
+                    contig = (index, own.length as usize);
+                }
+                let (start, end) = (read.alignment_start, read.alignment_end());
+                let bases = window.bases(&mut reference, name, start, end, contig.1)?;
+                counted.add(&read, bases, &mut visit)
             })
-            .map_err(reads_traversal_error)?;
-        done = gatk_tools::locus_walker::for_each_streamed(
-            reads,
-            &header,
-            bounds,
-            options,
-            &filter,
-            |one| step(&one, &mut generator, &mut rows).is_ok(),
-        )
-        .is_ok();
+            .is_some();
+        counted.finish(&mut visit);
     }
     if !done {
         rows.clear();
@@ -11363,7 +11343,42 @@ pub fn get_normal_artifact_data(parser: &Parser) -> Outcome {
             &gatk_tools::locus_walker::traverse(&records, &header, None, bounds, options, &filter)
                 .map_err(locus_traversal_error)?
         {
-            step(one, &mut generator, &mut rows)?;
+            let (contig, position) = (&one.context.contig, one.context.position);
+            let Some(length) = sequences
+                .iter()
+                .find(|sequence| sequence.name == *contig)
+                .map(|sequence| sequence.length)
+            else {
+                return Err(Thrown::user(format!(
+                    "Contig {contig} not present in the sequence dictionary {}\n",
+                    gatk_tools::sequence_dictionary::pretty_print(&sequences)
+                )));
+            };
+            let length = length as usize;
+            let base = match window.bases(&mut reference, contig, position, position, length) {
+                Some(bases) => bases.first().copied(),
+                None => reference
+                    .query(contig, position, position)
+                    .map_err(|error| Thrown::user(format!("{error:?}")))?
+                    .first()
+                    .copied(),
+            };
+            let Some(base) = base else {
+                continue;
+            };
+            let elements = &one.context.pileup.elements;
+            let normal_size = elements.iter().filter(|one| is_normal(one)).count();
+            let applied = artifact::apply_counts(
+                &artifact::counts_of(elements.iter().filter(|one| is_normal(one)), base),
+                normal_size,
+                || artifact::counts_of(elements.iter().filter(|one| !is_normal(one)), base),
+                elements.len() - normal_size,
+                error_probability,
+                || generator.next_double(),
+            );
+            if let artifact::Outcome::Kept(record) = applied {
+                rows.push(*record);
+            }
         }
     }
 
