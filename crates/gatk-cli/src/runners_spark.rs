@@ -17,7 +17,7 @@
 //! * one input only, for the tools that do not merge, and `--read-index` names nothing: Disq finds
 //!   the index beside the BAM itself.
 use super::*;
-use gatk_engine::lean_record::{AsRead, Fields, Lean};
+use gatk_engine::lean_record::{self, AsRead, Fields, Lean};
 use gatk_engine::reads::{ReadsError, Records};
 use gatk_tools::external_sort::{file_order, SortedRead};
 use gatk_tools::filter_resolution::ResolvedFilter;
@@ -3744,7 +3744,7 @@ pub fn sort_sam_spark(parser: &Parser) -> Outcome {
     let traversal = (&source, &intervals[..], filter);
     let mut lean = looks_at_no_more(&filters).then(|| Lean::new(NO_BASES));
     let next = move |records: &mut Records| match &mut lean {
-        Some(lean) => records.next_as_read(lean),
+        Some(lean) => records.next_as_read(lean, lean_record::unchanged),
         None => records.next().map(|record| record.map(AsRead::from)),
     };
     let (records, sketch) = sketched_reads(parser, &sorted, traversal, 15, next)?;
@@ -3887,6 +3887,23 @@ fn read_group_of<T>(record: &BamRecord, f: impl FnOnce(Option<&str>) -> T) -> T 
     record.tags.with_str(htsjdk_bam::tag::Tag::new(b"RG"), f)
 }
 
+const REVERSE: u16 = 0x10;
+const DUPLICATE: u16 = 0x400;
+
+/// The flags `RevertSamSpark` leaves a read whose alignment goes.
+fn reverted_flags(flags: u16, keep_duplicates: bool) -> u16 {
+    const PAIRED: u16 = 0x1;
+    const PROPER_PAIR: u16 = 0x2;
+    const UNMAPPED: u16 = 0x4;
+    const MATE_UNMAPPED: u16 = 0x8;
+    const MATE_REVERSE: u16 = 0x20;
+    const SECONDARY: u16 = 0x100;
+
+    let duplicate = if keep_duplicates { 0 } else { DUPLICATE };
+    let cleared = REVERSE | SECONDARY | PROPER_PAIR | MATE_REVERSE | duplicate;
+    (flags | UNMAPPED | PAIRED | MATE_UNMAPPED) & !cleared
+}
+
 /// `RevertSamSpark.revertReads`, one record.
 ///
 /// Not Picard's `RevertSam`: `setMateIsUnplaced` marks every read paired on its way, and
@@ -3899,14 +3916,6 @@ fn revert_record(
     attributes: &[String],
 ) -> Result<(), Thrown> {
     use htsjdk_bam::tag::{Tag, TagValue};
-    const PAIRED: u16 = 0x1;
-    const PROPER_PAIR: u16 = 0x2;
-    const UNMAPPED: u16 = 0x4;
-    const MATE_UNMAPPED: u16 = 0x8;
-    const REVERSE: u16 = 0x10;
-    const MATE_REVERSE: u16 = 0x20;
-    const SECONDARY: u16 = 0x100;
-    const DUPLICATE: u16 = 0x400;
 
     if restore_qualities {
         // `getOriginalBaseQualities`: an empty `OQ` is none, and stays on the read.
@@ -3920,13 +3929,14 @@ fn revert_record(
             record.tags.remove(Tag::new(b"OQ"));
         }
     }
-    if !keep_duplicates {
-        record.flags &= !DUPLICATE;
-    }
+    let flags = record.flags;
     if keep_alignment {
+        if !keep_duplicates {
+            record.flags &= !DUPLICATE;
+        }
         return Ok(());
     }
-    if record.flags & REVERSE != 0 {
+    if flags & REVERSE != 0 {
         // `SAMRecord.reverseComplement(true)`, whose default lists name these four tags.
         htsjdk_bam::sequence::reverse_complement(&mut record.read_bases);
         htsjdk_bam::sequence::reverse_qualities(&mut record.base_qualities);
@@ -3950,10 +3960,8 @@ fn revert_record(
                 record.tags.insert(Tag::new(name), TagValue::Str(text));
             }
         }
-        record.flags &= !REVERSE;
     }
-    record.flags |= UNMAPPED | PAIRED | MATE_UNMAPPED;
-    record.flags &= !(SECONDARY | PROPER_PAIR | MATE_REVERSE);
+    record.flags = reverted_flags(flags, keep_duplicates);
     record.reference_index = -1;
     record.alignment_start = 0;
     record.mapping_quality = 0;
@@ -4302,10 +4310,13 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
         .map(|()| record)
     };
     let traversal = |error: ReadsError| Thrown::user(format!("{error:?}"));
-    let records =
-        gatk_tools::read_walker::traverse_with_ordered_tags(&source, &intervals, changed, &filter)
-            .map_err(traversal)?
-            .map(|record| record.map_err(traversal));
+    let records = || {
+        let records = gatk_tools::read_walker::traverse_with_ordered_tags(
+            &source, &intervals, changed, &filter,
+        );
+        let records = records.map_err(traversal)?;
+        Ok::<_, Thrown>(records.map(move |record| record.map_err(traversal)))
+    };
     // One output and no read group lookup: each read is reverted, or judged, as it is written.
     let alone = match files.as_slice() {
         [(None, file)]
@@ -4321,10 +4332,40 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
     // An illegal name fails the job only once a read exists.
     let illegal = attributes.iter().any(illegal);
     if let Some(file) = alone.filter(|_| !sanitize && !illegal) {
-        let revert = |record| Ok((0, Some(Written::from(revert(record)?))));
+        let dropped: Vec<_> = attributes
+            .iter()
+            .map(|name| htsjdk_bam::tag::Tag::new(&[name.as_bytes()[0], name.as_bytes()[1]]))
+            .collect();
+        let reverted = move |bytes: &[u8], record: &BamRecord| {
+            let flags = reverted_flags(record.flags, keep_duplicates);
+            let reverse = record.flags & REVERSE != 0;
+            lean_record::unplaced(bytes, flags, reverse, restore, &dropped)
+        };
+        // Reverted in their bytes where they can be, which a SAM would only decode again.
+        let records: Reads<'_, AsRead> =
+            if file.ends_with(".bam") && !keep_alignment && looks_at_no_more(&filters) {
+                let records = gatk_tools::read_walker::traverse_as_read(
+                    &source, &intervals, NO_BASES, reverted, &filter,
+                );
+                Box::new(
+                    records
+                        .map_err(traversal)?
+                        .map(|record| record.map_err(traversal)),
+                )
+            } else {
+                Box::new(records()?.map(|record| record.map(AsRead::from)))
+            };
+        let revert = |read: AsRead| {
+            let read = match read.into_parts() {
+                Ok(bytes) => Written::Sorted(SortedRead::encoding(bytes)),
+                Err(record) => Written::from(revert(*record)?),
+            };
+            Ok((0, Some(read)))
+        };
         write_reverted_streamed(parser, &out_header(), &sort_order, records, revert, file)?;
         return Ok(None);
     }
+    let records = records()?;
 
     // Otherwise no file is begun before every read is reverted: they wait in `--tmp-dir`, by name
     // for `--sanitize`, by file for more than one. A SAM or a CRAM takes its reads as they were
@@ -5816,11 +5857,11 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
             ));
         }
         let kept = &kept[at];
-        let records = gatk_tools::read_walker::traverse_without(
+        let records = gatk_tools::read_walker::traverse_as_read(
             &sources[at],
             &intervals,
             MARKED_BY,
-            duplicate_type,
+            move |bytes, record| lean_record::without(duplicate_type, bytes, record),
             kept,
         );
         let records = records.map_err(traversal_failure)?;
@@ -6287,9 +6328,11 @@ fn write_spark_untouched(
     output: &str,
 ) -> Result<(), Thrown> {
     let refused = |error: ReadsError| Thrown::user(format!("{error:?}"));
-    let records = gatk_tools::read_walker::traverse_as_read(source, intervals, NO_BASES, filter)
-        .map_err(refused)?
-        .map(|record| record.map_err(refused));
+    let as_read = lean_record::unchanged;
+    let records =
+        gatk_tools::read_walker::traverse_as_read(source, intervals, NO_BASES, as_read, filter)
+            .map_err(refused)?
+            .map(|record| record.map_err(refused));
     write_spark_streamed(parser, header, records, output)
 }
 

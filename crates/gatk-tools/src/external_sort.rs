@@ -255,7 +255,7 @@ impl From<AsRead> for SortedRead {
 
 impl SortedRead {
     /// A read of these bytes, its length first.
-    fn encoding(bytes: Box<[u8]>) -> Self {
+    pub fn encoding(bytes: Box<[u8]>) -> Self {
         SortedRead::Encoded {
             place: file_order(int(&bytes, REFERENCE_INDEX), int(&bytes, POSITION) + 1),
             bytes,

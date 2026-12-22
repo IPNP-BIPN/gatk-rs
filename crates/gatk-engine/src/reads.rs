@@ -47,7 +47,6 @@ use std::thread::JoinHandle;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::reader::BamReader;
 use htsjdk_bam::record::BamRecord;
-use htsjdk_bam::tag::Tag;
 use htsjdk_bgzf::read::BgzfReader;
 use htsjdk_bgzf::vfp;
 
@@ -1275,27 +1274,17 @@ impl<'a> Records<'a> {
         std::iter::from_fn(move || self.next_as(&mut decode))
     }
 
-    /// The next record as [`AsRead`], by a `lean` that holds what the caller looks at.
-    pub fn next_as_read(&mut self, lean: &mut Lean) -> Option<Result<AsRead, ReadsError>> {
-        self.next_as(&mut |bytes| match AsRead::new(bytes, lean) {
+    /// The next record as [`AsRead`], by a `lean` that holds what the caller looks at and with what
+    /// `rewrite` makes of its bytes.
+    pub fn next_as_read(
+        &mut self,
+        lean: &mut Lean,
+        rewrite: impl Fn(&[u8], &BamRecord) -> Option<Box<[u8]>>,
+    ) -> Option<Result<AsRead, ReadsError>> {
+        self.next_as(&mut |bytes| match AsRead::new(bytes, lean, &rewrite) {
             Some(read) => Ok(Some(read)),
             None => Ok(decoded(bytes)?.map(AsRead::from)),
         })
-    }
-
-    /// [`Self::next_as_read`] for a caller that then marks it with a `dropped` of its own.
-    pub fn next_without(
-        &mut self,
-        dropped: Tag,
-        lean: &mut Lean,
-        scratch: &mut Vec<u8>,
-    ) -> Option<Result<AsRead, ReadsError>> {
-        self.next_as(
-            &mut |bytes| match AsRead::without(dropped, bytes, lean, scratch) {
-                Some(read) => Ok(Some(read)),
-                None => Ok(decoded(bytes)?.map(AsRead::from)),
-            },
-        )
     }
 
     fn next_as<T: Borrow<BamRecord> + From<BamRecord>>(
