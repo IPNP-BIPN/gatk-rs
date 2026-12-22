@@ -207,9 +207,9 @@ fn the_bloom_filter_holds_the_same_kmers() {
         .lines()
         .find_map(|line| line.strip_prefix("bloom\tk5-bloom\tfalse-positive-probability="))
         .expect("the probability");
-    // Two `pow`s, whose last digit is the platform's.
+    // The last digit of the first `pow` is the platform's, and is 4e-14 of the result.
     let relative = filter.theoretical_fpp(total as i64) / probability.parse::<f64>().unwrap();
-    assert!((relative - 1.0).abs() < 1e-14, "{relative}");
+    assert!((relative - 1.0).abs() < 1e-13, "{relative}");
     for fpp in [0.0, 1.0] {
         let refused = LongBloomFilter::new(1, fpp).err().expect("a refusal");
         assert_eq!(
