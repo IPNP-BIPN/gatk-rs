@@ -4607,19 +4607,22 @@
       "$why": [
         "--variant is sv_cluster_input.vcf, calls that group under every linkage (overlapping deletions",
         "with and without breakpoint evidence, duplications, subtyped insertions, an inversion, breakends",
-        "with one far end, and a depth-only DEL/DUP pair only --enable-cnv joins); and sv_calls.vcf, whose",
-        "genotypes carry no ECN, which --fast-mode's carrier test refuses. --reference is sv_reference.fasta,",
+        "with one far end, and a depth-only DEL/DUP pair only --enable-cnv joins); sv_calls.vcf, whose",
+        "genotypes carry no ECN, which --fast-mode's carrier test refuses; and sv_fragments.vcf, depth-only",
+        "calls in pieces that --algorithm DEFRAGMENT_CNV joins at one padding or the other and one sample",
+        "overlap or the other. --reference is sv_reference.fasta,",
         "the only reference the calls fit. --ploidy-table gives s2 two or one copy of chr1, read for the",
         "samples --fast-mode drops. The algorithm, the two summary strategies, the flag logic (declared and",
-        "never read), --variant-prefix and the four switches are all varied; --algorithm DEFRAGMENT_CNV is the",
-        "port's limitation and not listed. The sample-overlap arguments are held at 0, since the carrier test",
+        "never read), --variant-prefix and the four switches are all varied. The --depth-, --mixed- and",
+        "--pesr-sample-overlap arguments are held at 0, since the carrier test",
         "they need refuses the second input differently inside the linkage. The engine's read, interval and",
         "dictionary arguments are held out as for SVStratify.",
         "Returned to the array (#1454 criteria, 2026-12-16): Both --variant files are indexed in place (each declares its contigs, so the index changes nothing else). --intervals chr1:1-30000 leaves out the inversion, the breakends and the depth-only DEL/DUP pair on chr2; --exclude-intervals chr1:4000-9000 removes the two duplications, so a row with both clusters deletions and insertions only. --sequence-dictionary is unset or the reference's own .dict. --input is unset or reads.bam (chr1 at 100 kb, a subset of sv_reference.fasta), so the reads-against-reference check passes; --read-index is unset or reads.bai, inert without reads."
       ],
       "--variant": [
         "/work/fixtures/sv_cluster_input.vcf",
-        "/work/fixtures/sv_calls.vcf"
+        "/work/fixtures/sv_calls.vcf",
+        "/work/fixtures/sv_fragments.vcf"
       ],
       "--reference": [
         "/work/fixtures/sv_reference.fasta"
@@ -4634,7 +4637,8 @@
       ],
       "--algorithm": [
         "SINGLE_LINKAGE",
-        "MAX_CLIQUE"
+        "MAX_CLIQUE",
+        "DEFRAGMENT_CNV"
       ],
       "--breakpoint-summary-strategy": [
         "REPRESENTATIVE",
@@ -4696,10 +4700,12 @@
         "10000"
       ],
       "--defrag-padding-fraction": [
-        "0.25"
+        "0.25",
+        "1.0"
       ],
       "--defrag-sample-overlap": [
-        "0.8"
+        "0.8",
+        "0.4"
       ],
       "--sequence-dictionary": [
         "<unset>",

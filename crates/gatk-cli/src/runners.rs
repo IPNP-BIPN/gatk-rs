@@ -29758,23 +29758,32 @@ fn donor_header(donor: &str) -> Result<SamHeader, Thrown> {
 ///   order the engine closed their clusters in, and each record is renamed
 ///   `<prefix><8 hex digits>` in that order when `--variant-prefix` is given.
 ///
-/// `DEFRAGMENT_CNV` is another linkage and another collapser configuration, and is the port's
-/// limitation here. A failure inside `apply` is the walker's `GATKException`, a collapse included:
-/// a cluster is collapsed inside `apply` of the record that closed it, and at the end only by the
-/// final flush.
+/// `DEFRAGMENT_CNV` is another linkage, and collapses to the widest interval whatever
+/// `--breakpoint-summary-strategy` says. A failure inside `apply` is the walker's `GATKException`,
+/// a collapse included: a cluster is collapsed inside `apply` of the record that closed it, and at
+/// the end only by the final flush.
 pub fn sv_cluster(parser: &Parser) -> Outcome {
-    let mut walker = SvClusterWalker::start(parser, "SVCluster", Vec::new())?;
-    let mut engine = walker.engine(sv_cluster_linkage(parser));
-    let traversed = walker.traverse(|walker, mut record| {
-        let member = walker.member(&mut record)?;
-        walker.add_and_build(&mut engine, member, &record)
-    });
-    if let Err(error) = traversed.and_then(|()| walker.build_all(engine.flush())) {
-        return walker.refuse(error);
+    use gatk_tools::sv_cluster_engine as engine;
+    let walker = SvClusterWalker::start(parser, "SVCluster", Vec::new())?;
+    if !defragments_cnvs(parser) {
+        let engine = walker.engine(sv_cluster_linkage(parser));
+        return walker.cluster(engine);
     }
-    walker.finish()?;
-    // `onTraversalSuccess` returns null, so `handleResult` prints nothing.
-    Ok(None)
+    let linkage = engine::CnvLinkage {
+        dictionary: walker.sequences.clone(),
+        padding_fraction: double_or(parser, "defrag-padding-fraction", 0.25),
+        min_sample_overlap: double_or(parser, "defrag-sample-overlap", 0.8),
+        padding: engine::Padding::Fraction,
+    };
+    walker.cluster(engine::Engine::new(
+        engine::ClusteringType::SingleLinkage,
+        linkage,
+    ))
+}
+
+/// `--algorithm DEFRAGMENT_CNV`.
+fn defragments_cnvs(parser: &Parser) -> bool {
+    scalar(parser, "algorithm").as_deref() == Some("DEFRAGMENT_CNV")
 }
 
 /// `GroupedSVCluster`: each record clustered under the thresholds of the one stratum it falls in.
@@ -29832,6 +29841,13 @@ pub fn grouped_sv_cluster(parser: &Parser) -> Outcome {
         Ok(parameters) => parameters,
         Err(error) => return walker.refuse(error),
     };
+    // `createClusteringEngine`, for the first group.
+    if defragments_cnvs(parser) && !parameters.is_empty() {
+        return walker.refuse(Thrown::non_user(
+            "java.lang.IllegalArgumentException",
+            "Unsupported algorithm: DEFRAGMENT_CNV",
+        ));
+    }
     let engines = grouped::Engines::new(&parameters);
     if let Err(error) = grouped::validate(&engine, &engines) {
         return walker.refuse(illegal_state(error.message()));
@@ -30087,17 +30103,15 @@ impl<'p> SvClusterWalker<'p> {
         })?;
         let algorithm = match scalar(parser, "algorithm").as_deref() {
             Some("MAX_CLIQUE") => gatk_tools::sv_cluster::Algorithm::MaxClique,
-            Some("DEFRAGMENT_CNV") => {
-                return Err(Thrown::non_user(
-                    PORT_LIMITATION,
-                    "--algorithm DEFRAGMENT_CNV is a GATK feature that this port does not carry yet. This message is the port's own and not GATK's.",
-                ))
-            }
             _ => gatk_tools::sv_cluster::Algorithm::SingleLinkage,
         };
-        let breakpoints = scalar(parser, "breakpoint-summary-strategy")
-            .and_then(|name| collapser::BreakpointSummary::value_of(&name))
-            .unwrap_or(collapser::BreakpointSummary::Representative);
+        let breakpoints = if defragments_cnvs(parser) {
+            collapser::BreakpointSummary::MinStartMaxEnd
+        } else {
+            scalar(parser, "breakpoint-summary-strategy")
+                .and_then(|name| collapser::BreakpointSummary::value_of(&name))
+                .unwrap_or(collapser::BreakpointSummary::Representative)
+        };
         let alternates = match scalar(parser, "alt-allele-summary-strategy").as_deref() {
             Some("MOST_SPECIFIC_SUBTYPE") => collapser::AltAlleleSummary::MostSpecificSubtype,
             _ => collapser::AltAlleleSummary::CommonSubtype,
@@ -30333,13 +30347,28 @@ impl<'p> SvClusterWalker<'p> {
         )
     }
 
+    /// `SVCluster`'s traversal: every record into `engine`, the last flush, and the sorted write.
+    fn cluster<L: gatk_tools::sv_cluster_engine::EngineLinkage>(
+        mut self,
+        mut engine: gatk_tools::sv_cluster_engine::Engine<L>,
+    ) -> Outcome {
+        let traversed = self.traverse(|walker, mut record| {
+            let member = walker.member(&mut record)?;
+            walker.add_and_build(&mut engine, member, &record)
+        });
+        if let Err(error) = traversed.and_then(|()| self.build_all(engine.flush())) {
+            return self.refuse(error);
+        }
+        self.finish()?;
+        // `onTraversalSuccess` returns null, so `handleResult` prints nothing.
+        Ok(None)
+    }
+
     /// `applyRecord`'s `addAndFlush`, each cluster it closes collapsed and built there, so that a
     /// refusal is the traversal's wrapped one at `record`.
-    fn add_and_build(
+    fn add_and_build<L: gatk_tools::sv_cluster_engine::EngineLinkage>(
         &mut self,
-        engine: &mut gatk_tools::sv_cluster_engine::Engine<
-            gatk_tools::sv_cluster_engine::CanonicalLinkage,
-        >,
+        engine: &mut gatk_tools::sv_cluster_engine::Engine<L>,
         member: gatk_tools::sv_collapser::Member,
         record: &htsjdk_vcf::variant::VariantContext,
     ) -> Result<(), Thrown> {
