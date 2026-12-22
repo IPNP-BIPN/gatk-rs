@@ -53,10 +53,13 @@ pub(super) struct FeatureQueries {
     /// The features read since [`Self::mask`], and where the last query's begin.
     found: Vec<(String, i32, i32)>,
     last: usize,
+    /// How far past its interval a query reads.
+    lookahead: i32,
 }
 
 impl FeatureQueries {
-    /// The file opened, its header read, as `FeatureManager` opens each feature input at startup.
+    /// The file opened, its header read, as `FeatureManager` opens each feature input of a variant
+    /// walker at startup.
     pub(super) fn open(path: &str) -> Result<Self, Thrown> {
         let refused = || {
             Thrown::non_user(
@@ -179,7 +182,15 @@ impl FeatureQueries {
             cached: None,
             found,
             last: 0,
+            lookahead: LOOKAHEAD as i32,
         }
+    }
+
+    /// The same file for a read or a locus walker, or a Spark tool: `ReadWalker
+    /// .FEATURE_CACHE_LOOKAHEAD` and `FeatureDataSource.DEFAULT_QUERY_LOOKAHEAD_BASES`.
+    pub(super) fn for_reads(mut self) -> Self {
+        self.lookahead = 1000;
+        self
     }
 
     fn bcf(path: &str) -> Result<Self, Thrown> {
@@ -223,7 +234,7 @@ impl FeatureQueries {
             }
         }
         let path = &self.path;
-        let end = end.saturating_add(LOOKAHEAD as i32);
+        let end = end.saturating_add(self.lookahead);
         let unread = |error: String| {
             Thrown::non_user(
                 "org.broadinstitute.hellbender.exceptions.GATKException",
@@ -290,6 +301,28 @@ impl FeatureQueries {
             }
         }
         broken.map_or(Ok(()), Err)
+    }
+
+    /// The spans of the features overlapping `contig:start-end`.
+    pub(super) fn over(
+        &mut self,
+        contig: &str,
+        start: i32,
+        end: i32,
+    ) -> Result<Vec<(i32, i32)>, Thrown> {
+        self.query(contig, start, end)?;
+        self.found.drain(..self.last);
+        self.last = 0;
+        Ok((self.found.iter())
+            .filter(|(name, from, to)| name == contig && *from <= end && start <= *to)
+            .map(|(_, from, to)| (*from, *to))
+            .collect())
+    }
+
+    /// The features the queries since the last call read, for a caller that keeps them all.
+    pub(super) fn taken(&mut self) -> Vec<(String, i32, i32)> {
+        self.last = 0;
+        std::mem::take(&mut self.found)
     }
 
     /// The features the queries since the last call found, with those a later query inside the last
