@@ -507,6 +507,14 @@
    "derive": "tabix -s 1 -b 2 -e 2 chr20.pileup.gz",
    "sha256": "897e3b52b642cbe176d00624ff7a2a88b847f5fec175575f9cd3df567569ecd7",
    "bytes": 865
+  },
+  {
+   "name": "NA12878.chr20only.bam",
+   "image": "host",
+   "derive_comment": "The reads of a genome that is chr20 alone, as the reference and its BWA image are: none with a mate elsewhere, and no SA of an alignment elsewhere. The structural variation tools name what BWA answers by its place in the header of the reads.",
+   "derive": "{samtools} view -h NA12878.chr20.bam | awk -F'\\t' '/^@SQ/ {{ if ($2 == \"SN:chr20\") print; next }} /^@/ {{ print; next }} $7 != \"=\" && $7 != \"*\" {{ next }} {{ if (match($0, /\\tSA:Z:[^\\t]*/)) {{ rest = substr($0, RSTART + 6, RLENGTH - 6); gsub(/chr20,[^;]*;/, \"\", rest); if (rest != \"\") $0 = substr($0, 1, RSTART - 1) substr($0, RSTART + RLENGTH) }} print }}' | {samtools} view -b --no-PG -o NA12878.chr20only.bam -",
+   "sha256": "571ad3f1fdbb30aa6e1c7fc35a64a78a98fc81e7b7867c4ac3e101387fb1fd3d",
+   "bytes": 888359061
   }
  ],
  "steps_comment": "The best-practices chain on chr20. Each step reads the REFERENCE's output of the steps it needs (mounted at {in}/<step>), so both sides of every step get identical input, and a port failure upstream does not hide the steps below it. {threads} is the same on both sides: the JVM's pair-HMM and Spark threads, and the port's RAYON_NUM_THREADS. VCF writers hold --add-output-vcf-command-line false because ##GATKCommandLine carries the run's wall-clock time. `group` is the CI job a step runs in. `timeout` is seconds per side, chosen so a group's runs fit one 6-hour CI job; a side that reaches it is killed and recorded as such. Picard's MarkDuplicates runs beside MarkDuplicatesSpark on the same reads; the steps below read MarkDuplicatesSpark's output.",
@@ -1745,7 +1753,7 @@
    "needs": [
     "BwaMemIndexImageCreator"
    ],
-   "args": "-R {data}/chr20.fasta -I {data}/NA12878.chr20.bam --aligner-index-image {in}/BwaMemIndexImageCreator/chr20.img --kmers-to-ignore {prep}/kmers.txt -O {out}/contigs.sam --spark-master local[{threads}] --conf spark.ui.enabled=false",
+   "args": "-R {data}/chr20.fasta -I {data}/NA12878.chr20only.bam --aligner-index-image {in}/BwaMemIndexImageCreator/chr20.img --kmers-to-ignore {prep}/kmers.txt -O {out}/contigs.sam --spark-master local[{threads}] --conf spark.ui.enabled=false",
    "timeout": 5400,
    "prepare": "/work/port-binary/gatk-rs FindBadGenomicKmersSpark -R {data}/chr20.fasta -O {prep}/kmers.txt",
    "comment": "The k-mers to ignore are the port's, which GATK gives with the fix of broadinstitute/gatk#9592 and never without. The heap of the other steps is not enough for GATK here: it ends in an OutOfMemoryError at 3.5 GB.",
@@ -1775,8 +1783,10 @@
    "needs": [
     "FindBreakpointEvidenceSpark"
    ],
-   "args": "-R {data}/chr20.fasta -I {in}/FindBreakpointEvidenceSpark/contigs.sam --outputVCFName {out}/svd.vcf",
-   "timeout": 1800
+   "args": "-R {data}/chr20.fasta -I {prep}/contigs.sam --outputVCFName {out}/svd.vcf",
+   "timeout": 1800,
+   "prepare": "/work/port-binary/gatk-rs SortSam -I {in}/FindBreakpointEvidenceSpark/contigs.sam -O {prep}/contigs.sam -SO queryname",
+   "comment": "It takes the contigs sorted by name."
   },
   {
    "name": "StructuralVariationDiscoveryPipelineSpark",
@@ -1784,7 +1794,7 @@
    "needs": [
     "BwaMemIndexImageCreator"
    ],
-   "args": "-R {data}/chr20.fasta -I {data}/NA12878.chr20.bam --aligner-index-image {in}/BwaMemIndexImageCreator/chr20.img --kmers-to-ignore {prep}/kmers.txt --contig-sam-file {out}/contigs.sam -O {out}/variants --spark-master local[{threads}] --conf spark.ui.enabled=false",
+   "args": "-R {data}/chr20.fasta -I {data}/NA12878.chr20only.bam --aligner-index-image {in}/BwaMemIndexImageCreator/chr20.img --kmers-to-ignore {prep}/kmers.txt --contig-sam-file {out}/contigs.sam -O {out}/variants --spark-master local[{threads}] --conf spark.ui.enabled=false",
    "timeout": 7200,
    "reps": 1,
    "prepare": "/work/port-binary/gatk-rs FindBadGenomicKmersSpark -R {data}/chr20.fasta -O {prep}/kmers.txt",
@@ -2308,11 +2318,11 @@
    "name": "NVScoreVariants",
    "group": "python",
    "needs": [],
-   "args": "-R {data}/chr20.fasta -V {prep}/variants.vcf --tensor-type reference -O {out}/scored.vcf --add-output-vcf-command-line false",
+   "args": "-R {data}/chr20.fasta -V {prep}/variants.vcf --tensor-type reference -O {out}/scored.vcf",
    "timeout": 1800,
    "image": "broad",
-   "prepare": "zcat {data}/hapmap.chr20.vcf.gz | awk '/^#/ || ($2 >= 10000000 && $2 <= 10500000)' > {prep}/variants.vcf",
-   "comment": "Small on purpose: the time is PyTorch's, which both sides start."
+   "prepare": "zcat {data}/hapmap.chr20.vcf.gz | awk '/^#/ || ($2 >= 10000000 && $2 <= 10500000)' > {prep}/variants.vcf && mkdir {prep}/weights && python3 /nvscorevariants/extract_weights.py {prep}/weights && export GATK_RS_NVSCORE_WEIGHTS={prep}/weights",
+   "comment": "Small on purpose: the time is the network's. The port has its own, whose weights come out of GATK's jar."
   },
   {
    "name": "PlotDenoisedCopyRatios",

@@ -466,6 +466,7 @@ def time_step(step, options, budget=None):
         image = [
             "-v", f"{run_array.port_glibc(results.resolve())}:/work/glibc:ro",
             "-v", f"{REPO}/tools/python-tools:/python-tools:ro",
+            "-v", f"{REPO}/tools/nvscorevariants:/nvscorevariants:ro",
             "-e", f"ORACLE_CP={run_array.BROAD['classpath']}",
             "-e", f"NPY_DISABLE_CPU_FEATURES={run_array.NUMPY_WITHOUT_AVX512}",
             "--entrypoint", "sh", run_array.BROAD["image"], "-c", command,

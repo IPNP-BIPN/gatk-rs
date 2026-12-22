@@ -344,7 +344,6 @@ def genes(directory):
     write(directory, "genes.gtf", [*GENCODE, *gtf_lines()])
 
     def gff():
-        yield "##gff-version 3"
         for i, strand, transcripts in gene_models():
             for t, exons in enumerate(transcripts):
                 low, high = exons[0][0], exons[-1][1]
@@ -354,7 +353,8 @@ def genes(directory):
                 for e, (a, b) in enumerate(exons):
                     yield f"chr20\tscale\texon\t{a}\t{b}\t.\t{strand}\t.\tID=ex{i}.{t}.{e};Parent=tx{i}.{t}"
 
-    write(directory, "genes.gff3", gff())
+    # In the order of their starts, as an index wants them, and each after its parent.
+    write(directory, "genes.gff3", ["##gff-version 3", *sorted(gff(), key=lambda line: int(line.split("\t")[3]))])
     write(directory, "noncoding.bed", (f"chr20\t{120_500 + i * 13_350}\t{121_000 + i * 13_350}\tenhancer\t.\t+" for i in range(4800)))
 
 
