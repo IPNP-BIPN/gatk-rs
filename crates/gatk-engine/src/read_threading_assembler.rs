@@ -484,11 +484,12 @@ impl ReadThreadingAssembler {
     ) -> Result<Vec<SampleRead<'a>>, AssemblerError> {
         let sample =
             |read: &BamRecord| read_group::attribute(read, header, "SM").unwrap_or(NULL_SAMPLE);
+        let clip_header = region.clip_header(header);
         // `readErrorCorrector.correctReads(assemblyRegion.getReads())`. The k-mer corrector of
         // `--error-correct-reads` is never given any k-mers, so it corrects nothing.
         if self.pileup_error_correction_log_odds == f64::NEG_INFINITY {
             let reads = region.reads().iter().map(|read| {
-                let (bases, qualities) = hard_clipped(read, region.clip_header(header))?;
+                let (bases, qualities) = hard_clipped(read, clip_header)?;
                 Ok(SampleRead {
                     sample: sample(read),
                     bases,
@@ -504,7 +505,7 @@ impl ReadThreadingAssembler {
         )
         .map_err(AssemblerError::IllegalState)?;
         let reads = corrected.iter().map(|read| {
-            let (bases, qualities) = hard_clipped(read, region.clip_header(header))?;
+            let (bases, qualities) = hard_clipped(read, clip_header)?;
             Ok(SampleRead {
                 sample: sample(read),
                 bases: bases.into_owned().into(),
