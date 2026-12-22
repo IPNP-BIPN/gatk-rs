@@ -1959,7 +1959,7 @@ fn open_feature_input(input: &str) -> Result<(gatk_tools::feature_codec::Codec, 
     } else {
         String::from_utf8_lossy(&bytes).into_owned()
     };
-    let text = crate::vcf_stream::declare_pl(gatk_engine::vcf3::text(text));
+    let text = gatk_tools::feature_codec::declare_pl(gatk_engine::vcf3::text(text));
     Ok((codec, text))
 }
 
@@ -2970,6 +2970,7 @@ fn gather_shard(
     let mut dictionary = Vec::new();
     let mut samples = Vec::new();
     let mut records = Vec::new();
+    let text = gatk_tools::feature_codec::declare_pl(text);
     for line in text.lines() {
         if line.starts_with("##") {
             header.push(line.to_string());
