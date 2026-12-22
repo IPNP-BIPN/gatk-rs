@@ -7932,26 +7932,6 @@ fn plain_reference_block(
     })
 }
 
-/// One record of either side, as the concordance iterator reads it.
-struct ConcordanceLocus {
-    index: usize,
-    contig: String,
-    start: i32,
-    filtered: bool,
-}
-
-impl gatk_engine::concordance_walker::ConcordanceRecord for ConcordanceLocus {
-    fn contig(&self) -> &str {
-        &self.contig
-    }
-    fn start(&self) -> i32 {
-        self.start
-    }
-    fn is_filtered(&self) -> bool {
-        self.filtered
-    }
-}
-
 /// `Concordance.apply`: a truth callset and an evaluation one walked together.
 ///
 /// The first `AbstractConcordanceWalker` with a runner here, and what makes it one is that it
@@ -27469,7 +27449,54 @@ fn apply_allele_filter(
 /// genotypes are DECODED, since `getDataByAllele` reads each one's `AD`, so every record is
 /// re-encoded rather than copied from the file.
 pub fn numt_filter_tool(parser: &Parser) -> Outcome {
-    use gatk_tools::numt_filter::{self as numt, Record};
+    use gatk_tools::numt_filter as numt;
+    use htsjdk_vcf::variant::VariantContext;
+
+    let double = |name: &str, default: f64| {
+        scalar(parser, name)
+            .and_then(|value| value.parse::<f64>().ok())
+            .unwrap_or(default)
+    };
+    let arguments = numt::Arguments {
+        median_autosomal_coverage: double("autosomal-coverage", 0.0),
+        max_numt_autosomal_copies: double("max-numt-autosomal-copies", 4.0),
+    };
+    let filtered = |mut record: VariantContext, cutoff: i32| {
+        let reduced = numt::Record {
+            alleles: record
+                .alleles
+                .iter()
+                .map(|allele| allele.display_string())
+                .collect(),
+            allele_depths: record
+                .genotypes
+                .iter()
+                .map(|genotype| genotype.ad.clone())
+                .collect(),
+            filters: record.filters.clone().unwrap_or_default(),
+            as_filter_status: as_filter_status(&record),
+        };
+        let applied = numt::apply(&reduced, cutoff)?;
+        let status = (applied.as_filter_status != reduced.as_filter_status)
+            .then_some(applied.as_filter_status)
+            .flatten();
+        let filtered = applied.filters.len() > reduced.filters.len();
+        apply_allele_filter(&mut record, filtered, numt::FILTER_NAME, status);
+        Ok::<_, numt::NuMTError>(record)
+    };
+    let header_of = |header: &htsjdk_vcf::VcfHeader| {
+        let description = "Allele depth is below expected coverage of NuMT in autosome";
+        with_filter_line(header, numt::FILTER_NAME, description)
+    };
+
+    let streamed = variants_streamed(parser, "NuMTFilterTool", Calls::Read, |input| {
+        let cutoff = numt::cutoff_for(&arguments).ok()?;
+        let apply = move |record| filtered(record, cutoff).ok().map(Some);
+        Some((header_of(&input.file.header), apply))
+    });
+    if let Some(finished) = streamed {
+        return finished.map(|()| None);
+    }
 
     let VariantWalkerStart {
         input,
@@ -27480,72 +27507,47 @@ pub fn numt_filter_tool(parser: &Parser) -> Outcome {
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
-    let double = |name: &str, default: f64| {
-        scalar(parser, name)
-            .and_then(|value| value.parse::<f64>().ok())
-            .unwrap_or(default)
-    };
-    let arguments = numt::Arguments {
-        median_autosomal_coverage: double("autosomal-coverage", 0.0),
-        max_numt_autosomal_copies: double("max-numt-autosomal-copies", 4.0),
-    };
     let illegal = |message: String| Thrown::non_user("java.lang.IllegalArgumentException", message);
 
     let file = parsed_vcf(&input, &text)?;
     let kept = variants_in_traversal(&file.records, intervals.as_deref(), &input)?;
-    let mut header = file.header.clone();
-    if !header.has_filter_line(numt::FILTER_NAME) {
-        header.lines.push(htsjdk_vcf::header::HeaderLine::Filter {
-            id: numt::FILTER_NAME.to_string(),
-            description: "Allele depth is below expected coverage of NuMT in autosome".to_string(),
-        });
-    }
+    let mut header = header_of(&file.header);
     let cutoff = numt::cutoff_for(&arguments).map_err(|error| illegal(format!("{error:?}")))?;
     let keep = variant_output_filter(parser, intervals.as_deref())?;
     let mut written = Vec::new();
-    for original in kept {
-        let mut record = original.clone();
-        let allele_depths: Vec<Option<Vec<i32>>> = record
-            .genotypes
-            .iter()
-            .map(|genotype| genotype.ad.clone())
-            .collect();
-        let reduced = Record {
-            alleles: record
-                .alleles
-                .iter()
-                .map(|allele| allele.display_string())
-                .collect(),
-            allele_depths,
-            filters: record.filters.clone().unwrap_or_default(),
-            as_filter_status: as_filter_status(&record),
-        };
-        let applied = match numt::apply(&reduced, cutoff) {
-            Ok(applied) => applied,
+    let mut refusal = None;
+    for record in kept {
+        match filtered(record.clone(), cutoff) {
+            Ok(record) if keep(&record) => written.push(record),
+            Ok(_) => {}
             Err(error) => {
                 // `closeTool` runs in a `finally`, so the writer is closed over the header and the
                 // records it was already given.
-                apply_sites_only(parser, &mut header, &mut written);
-                let out = htsjdk_vcf::vcf_file::write_vcf(&header, &written)
-                    .map_err(|error| Thrown::user(format!("{error:?}")))?;
-                write_variant_output(parser, &output, &out)?;
-                return Err(illegal(error.message()));
+                refusal = Some(illegal(error.message()));
+                break;
             }
-        };
-        let filtered = applied.filters.len() > reduced.filters.len();
-        let status = (applied.as_filter_status != reduced.as_filter_status)
-            .then(|| applied.as_filter_status.clone())
-            .flatten();
-        apply_allele_filter(&mut record, filtered, numt::FILTER_NAME, status);
-        if keep(&record) {
-            written.push(record);
         }
     }
     apply_sites_only(parser, &mut header, &mut written);
-    let out = htsjdk_vcf::vcf_file::write_vcf(&header, &written)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+    let out = write_vcf_honouring_lenient(parser, &header, &written)?;
     write_variant_output(parser, &output, &out)?;
-    Ok(None)
+    refusal.map_or(Ok(None), Err)
+}
+
+/// The header with a filter's line, which it may have already.
+fn with_filter_line(
+    header: &htsjdk_vcf::VcfHeader,
+    name: &str,
+    description: &str,
+) -> htsjdk_vcf::VcfHeader {
+    let mut header = header.clone();
+    if !header.has_filter_line(name) {
+        header.lines.push(htsjdk_vcf::header::HeaderLine::Filter {
+            id: name.to_string(),
+            description: description.to_string(),
+        });
+    }
+    header
 }
 
 /// A genotype's `AF`, as `getAttributeAsDoubleArray` reads it: `None` when the genotype has none,
@@ -27579,102 +27581,115 @@ fn genotype_allele_fractions(genotype: &htsjdk_vcf::variant::Genotype) -> Option
 /// `MTLowHeteroplasmyFilterTool`: every low-heteroplasmy allele filtered, but only once more of
 /// them than the allowance passed every other filter.
 ///
-/// The two passes are [`gatk_tools::mt_low_heteroplasmy::run`], where a golden measures them,
+/// The two passes are [`gatk_tools::mt_low_heteroplasmy`], where a golden measures them,
 /// `--low-het-threshold` included: the field is a compile-time constant the command line never
 /// reaches. The runner adds the walk. The header gains the `mt_many_low_hets` FILTER line; the
 /// second pass reads the file afresh, so a record is re-encoded only when the file failed and its
 /// genotypes were read, and is otherwise copied from the file. A first pass refused on a genotype
-/// without `AF` leaves the file closed over its header alone.
+/// without `AF` leaves the file closed over its header alone, and a second pass refused, over the
+/// records before.
 pub fn mt_low_heteroplasmy_filter_tool(parser: &Parser) -> Outcome {
-    use gatk_tools::mt_low_heteroplasmy::{self as low_het, Record};
+    use gatk_tools::mt_low_heteroplasmy as low_het;
+    use htsjdk_vcf::variant::VariantContext;
+
+    const TOOL: &str = "MTLowHeteroplasmyFilterTool";
+    let allowed = number_or(parser, "max-allowed-low-hets", 3);
+    let reduced = |record: &VariantContext| low_het::Record {
+        alternates: record
+            .alleles
+            .iter()
+            .skip(1)
+            .map(|allele| allele.display_string())
+            .collect(),
+        allele_fractions: record
+            .genotypes
+            .iter()
+            .map(genotype_allele_fractions)
+            .collect(),
+        filters: record.filters.clone().unwrap_or_default(),
+        as_filter_status: as_filter_status(record),
+    };
+    // The second pass of a file that failed.
+    let filtered = |mut record: VariantContext| {
+        // `areAllelesArtifacts` reads every record's genotypes.
+        let before = reduced(&record);
+        let after = low_het::filtered(&before)?;
+        let status = (after.as_filter_status != before.as_filter_status)
+            .then_some(after.as_filter_status)
+            .flatten();
+        let filtered = after.filters != before.filters;
+        apply_allele_filter(&mut record, filtered, low_het::FILTER_NAME, status);
+        Ok::<_, low_het::LowHetError>(record)
+    };
+    let header_of = |header: &htsjdk_vcf::VcfHeader| {
+        let description = "All low heteroplasmy sites are filtered when at least x low het sites \
+                           pass all other filters";
+        with_filter_line(header, low_het::FILTER_NAME, description)
+    };
+
+    let streamed = || {
+        let mut counted = 0;
+        StreamedVariants::open(parser, TOOL, Calls::Read)?.each(|record| {
+            counted += i32::from(low_het::is_counted(&reduced(&record)).ok()?);
+            Some(())
+        })?;
+        let failed = counted > allowed;
+        let calls = if failed { Calls::Read } else { Calls::Copied };
+        variants_streamed(parser, TOOL, calls, |input| {
+            let apply = move |record| match failed {
+                true => filtered(record).ok().map(Some),
+                false => Some(Some(record)),
+            };
+            Some((header_of(&input.file.header), apply))
+        })
+    };
+    if let Some(finished) = streamed() {
+        return finished.map(|()| None);
+    }
 
     let VariantWalkerStart {
         input,
         text,
         intervals,
         ..
-    } = variant_walker_startup(parser, "MTLowHeteroplasmyFilterTool")?;
+    } = variant_walker_startup(parser, TOOL)?;
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
-    let arguments = low_het::Arguments {
-        max_allowed_low_hets: number_or(parser, "max-allowed-low-hets", 3),
-    };
-
     let file = parsed_vcf(&input, &text)?;
     let kept = variants_in_traversal(&file.records, intervals.as_deref(), &input)?;
-    let mut header = file.header.clone();
-    if !header.has_filter_line(low_het::FILTER_NAME) {
-        header.lines.push(htsjdk_vcf::header::HeaderLine::Filter {
-            id: low_het::FILTER_NAME.to_string(),
-            description: "All low heteroplasmy sites are filtered when at least x low het sites \
-                          pass all other filters"
-                .to_string(),
-        });
-    }
-    // The records as the module reads them, from clones: the first pass's decoding does not reach
-    // the second pass, which reads the file again.
-    let reduced: Vec<Record> = kept
-        .iter()
-        .map(|record| {
-            let copy = (*record).clone();
-            Record {
-                alternates: copy
-                    .alleles
-                    .iter()
-                    .skip(1)
-                    .map(|allele| allele.display_string())
-                    .collect(),
-                allele_fractions: copy
-                    .genotypes
-                    .iter()
-                    .map(genotype_allele_fractions)
-                    .collect(),
-                filters: copy.filters.clone().unwrap_or_default(),
-                as_filter_status: as_filter_status(&copy),
-            }
-        })
-        .collect();
+    let mut header = header_of(&file.header);
     let keep = variant_output_filter(parser, intervals.as_deref())?;
-    let results = match low_het::run(&reduced, &arguments) {
-        Ok(results) => results,
-        Err(error) => {
-            let mut none: Vec<htsjdk_vcf::variant::VariantContext> = Vec::new();
-            apply_sites_only(parser, &mut header, &mut none);
-            let out = htsjdk_vcf::vcf_file::write_vcf(&header, &none)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?;
-            write_variant_output(parser, &output, &out)?;
-            let class = match error {
-                low_het::LowHetError::NoAlleleFraction => "java.lang.NullPointerException",
-                low_het::LowHetError::Filter(_) => "java.lang.IllegalArgumentException",
-            };
-            return Err(Thrown::non_user(class, error.message()));
-        }
-    };
-    // The file failed exactly when a record changed: failing takes more unfiltered low sites than
-    // the allowance, and each of those is then an artifact.
-    let failed = results != reduced;
     let mut written = Vec::new();
-    for ((original, before), after) in kept.iter().zip(&reduced).zip(&results) {
-        let mut record = (*original).clone();
-        if failed {
-            // `areAllelesArtifacts` reads every record's genotypes once the file has failed.
-            record.genotypes.decode();
-            let filtered = after.filters != before.filters;
-            let status = (after.as_filter_status != before.as_filter_status)
-                .then(|| after.as_filter_status.clone())
-                .flatten();
-            apply_allele_filter(&mut record, filtered, low_het::FILTER_NAME, status);
+    let mut passes = || -> Result<(), low_het::LowHetError> {
+        let mut counted = 0;
+        for record in &kept {
+            // A copy: what the first pass decodes does not reach the second, which reads the file
+            // again.
+            counted += i32::from(low_het::is_counted(&reduced(&(*record).clone()))?);
         }
-        if keep(&record) {
-            written.push(record);
+        for record in &kept {
+            let mut record = (*record).clone();
+            if counted > allowed {
+                record = filtered(record)?;
+            }
+            if keep(&record) {
+                written.push(record);
+            }
         }
-    }
+        Ok(())
+    };
+    let outcome = passes();
     apply_sites_only(parser, &mut header, &mut written);
-    let out = htsjdk_vcf::vcf_file::write_vcf(&header, &written)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+    let out = write_vcf_honouring_lenient(parser, &header, &written)?;
     write_variant_output(parser, &output, &out)?;
-    Ok(None)
+    outcome.map(|()| None).map_err(|error| {
+        let class = match error {
+            low_het::LowHetError::NoAlleleFraction => "java.lang.NullPointerException",
+            low_het::LowHetError::Filter(_) => "java.lang.IllegalArgumentException",
+        };
+        Thrown::non_user(class, error.message())
+    })
 }
 
 /// `FeatureManager`'s inputs: a `LinkedHashMap` keyed by `FeatureInput`, whose equality is the raw
@@ -32411,10 +32426,14 @@ pub fn combine_segment_breakpoints(parser: &Parser) -> Outcome {
 /// * **every record's one genotype carries EVERY allele of the site** and the M2 depths, or MC3's
 ///   `NREF`/`NALT` where M2 has no record.
 pub fn merge_mutect2_calls_with_mc3(parser: &Parser) -> Outcome {
+    streamed_first(|stream| merge_mutect2_calls_run(parser, stream))
+}
+
+fn merge_mutect2_calls_run(parser: &Parser, stream: bool) -> Outcome {
     use gatk_engine::concordance_walker::ConcordanceState;
     use gatk_tools::merge_mutect2_mc3 as mc3;
     use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType};
-    use htsjdk_vcf::variant::Value;
+    use htsjdk_vcf::variant::{Value, VariantContext};
 
     let _ = resolve_read_filters(parser, "MergeMutect2CallsWithMC3")?;
     let required = |name: &str| {
@@ -32427,18 +32446,17 @@ pub fn merge_mutect2_calls_with_mc3(parser: &Parser) -> Outcome {
     let truth_path = required("truth")?;
     let eval_path = required("evaluation")?;
     let output = required("output")?;
-    let (_, truth_file) = feature_vcf(&truth_path)?;
-    let (_, eval_file) = feature_vcf(&eval_path)?;
-    let truth_dictionary = vcf_dictionary(&truth_file.header.write());
+    let mut truth_input = VcfInput::open(&truth_path, stream, feature_vcf)?;
+    let mut eval_input = VcfInput::open(&eval_path, stream, feature_vcf)?;
+    let truth_dictionary = vcf_dictionary(&truth_input.text);
     let intervals = concordance_walker_startup(parser, &truth_path, &eval_path, truth_dictionary)?;
-    let dictionary: Vec<String> = sequence_dictionary_of(&truth_file.header)
+    let dictionary: Vec<String> = sequence_dictionary_of(&truth_input.file.header)
         .into_iter()
         .map(|(name, _)| name)
         .collect();
 
     // `onTraversalStart`.
-    let tumor = eval_file
-        .header
+    let tumor = (eval_input.file.header)
         .lines
         .iter()
         .find_map(|line| match line {
@@ -32451,7 +32469,7 @@ pub fn merge_mutect2_calls_with_mc3(parser: &Parser) -> Outcome {
                 "Cannot invoke \"htsjdk.variant.vcf.VCFHeaderLine.getValue()\" because the return value of \"htsjdk.variant.vcf.VCFHeader.getMetaDataLine(String)\" is null",
             )
         })?;
-    let mut header = truth_file.header.clone();
+    let mut header = truth_input.file.header.clone();
     let compound = |key: &str, id: &str, number: Cardinality, line_type: LineType, text: &str| {
         HeaderLine::Compound {
             key: key.to_string(),
@@ -32501,62 +32519,14 @@ pub fn merge_mutect2_calls_with_mc3(parser: &Parser) -> Outcome {
     }
     header.samples = vec![tumor.clone()];
 
-    // The walk, with no filter on either side.
-    let loci = |file: &htsjdk_vcf::reader::VcfFile| -> Vec<ConcordanceLocus> {
-        file.records
-            .iter()
-            .enumerate()
-            .filter(|(_, record)| {
-                in_traversal(
-                    intervals.as_deref(),
-                    &record.contig,
-                    record.start as i32,
-                    record.stop as i32,
-                )
-            })
-            .map(|(index, record)| ConcordanceLocus {
-                index,
-                contig: record.contig.clone(),
-                start: record.start as i32,
-                filtered: record.is_filtered(),
-            })
-            .collect()
+    let missing_genotype = || {
+        Thrown::non_user(
+            "java.lang.NullPointerException",
+            "Cannot invoke \"htsjdk.variant.variantcontext.Genotype.getAD()\" because the return value of \"htsjdk.variant.variantcontext.VariantContext.getGenotype(String)\" is null",
+        )
     };
-    // The walk answers with positions in these lists, which `-L` has thinned out of the files.
-    let truth_loci = loci(&truth_file);
-    let eval_loci = loci(&eval_file);
-    let steps = gatk_engine::concordance_walker::concordance(
-        &truth_loci,
-        &eval_loci,
-        &dictionary,
-        |truth, eval| {
-            let truth = &truth_file.records[truth.index];
-            let eval = &eval_file.records[eval.index];
-            match truth.alternate_alleles().first() {
-                None => false,
-                Some(alternate) => {
-                    truth.reference() == eval.reference()
-                        && eval.alternate_alleles().contains(alternate)
-                }
-            }
-        },
-    );
-
-    let finish = |written: &[htsjdk_vcf::variant::VariantContext]| -> Result<(), Thrown> {
-        let mut header = header.clone();
-        let mut records = written.to_vec();
-        apply_sites_only(parser, &mut header, &mut records);
-        let out = write_vcf_honouring_lenient(parser, &header, &records)?;
-        write_variant_output(parser, &output, &out)
-    };
-    let mut written: Vec<htsjdk_vcf::variant::VariantContext> = Vec::new();
-    for step in steps {
-        let truth = step
-            .truth
-            .map(|index| &truth_file.records[truth_loci[index].index]);
-        let eval = step
-            .eval
-            .map(|index| &eval_file.records[eval_loci[index].index]);
+    // What a step of the walk writes.
+    let merged = |truth: Option<&VariantContext>, eval: Option<&VariantContext>, state| {
         let int_attribute = |record: &htsjdk_vcf::variant::VariantContext, key: &str| {
             record
                 .attributes
@@ -32567,16 +32537,11 @@ pub fn merge_mutect2_calls_with_mc3(parser: &Parser) -> Outcome {
                 .unwrap_or(0)
         };
         let depths = match eval {
-            Some(eval) => {
-                let Some(genotype) = eval.genotypes.iter().find(|g| g.sample_name == tumor) else {
-                    finish(&written)?;
-                    return Err(Thrown::non_user(
-                        "java.lang.NullPointerException",
-                        "Cannot invoke \"htsjdk.variant.variantcontext.Genotype.getAD()\" because the return value of \"htsjdk.variant.variantcontext.VariantContext.getGenotype(String)\" is null",
-                    ));
-                };
-                genotype.ad.clone()
-            }
+            Some(eval) => (eval.genotypes.iter())
+                .find(|genotype| genotype.sample_name == tumor)
+                .ok_or_else(missing_genotype)?
+                .ad
+                .clone(),
             None => {
                 let truth = truth.expect("a step with no eval has truth");
                 Some(vec![
@@ -32605,7 +32570,7 @@ pub fn merge_mutect2_calls_with_mc3(parser: &Parser) -> Outcome {
                 .push((mc3::CENTERS_KEY.to_string(), Value::List(centers)));
             out
         };
-        let record = match step.state {
+        let record = match state {
             ConcordanceState::TruePositive => Some(with_center(truth.expect("truth"))),
             ConcordanceState::FalsePositive => {
                 let m2 = eval.expect("eval");
@@ -32635,12 +32600,52 @@ pub fn merge_mutect2_calls_with_mc3(parser: &Parser) -> Outcome {
                 Some(out)
             }
         };
-        if let Some(mut record) = record {
+        Ok::<_, Thrown>(record.map(|mut record| {
             record.genotypes = vec![genotype].into();
-            written.push(record);
-        }
+            record
+        }))
+    };
+
+    if stream && !streams_to(parser, &output, &header) {
+        return Err(streamed_run_restart());
     }
-    finish(&written)?;
+
+    // The walk, with no filter on either side.
+    apply_sites_only(parser, &mut header, &mut []);
+    let mut sink = stream.then(|| RecordSink::open(parser, &output, &header));
+    let mut written: Vec<VariantContext> = Vec::new();
+    let walked = gatk_engine::concordance_walker::concordance_stream(
+        truth_input.traversed(intervals.as_deref(), Calls::Skipped)?,
+        eval_input.traversed(intervals.as_deref(), Calls::Read)?,
+        &dictionary,
+        |truth, eval| match truth.alternate_alleles().first() {
+            None => false,
+            Some(alternate) => {
+                truth.reference() == eval.reference()
+                    && eval.alternate_alleles().contains(alternate)
+            }
+        },
+        |truth, eval, state| {
+            written.extend(merged(truth.as_ref(), eval.as_ref(), state)?);
+            if let Some(sink) = &mut sink {
+                if !sink.write(&mut written, &|_| true) {
+                    return Err(streamed_run_restart());
+                }
+            }
+            Ok(())
+        },
+    );
+    if let Some(sink) = sink {
+        return match walked {
+            Ok(()) => sink.finish(),
+            Err(_) => sink.restart(),
+        };
+    }
+    // `closeTool` closes the writer over what it was given, whatever ended the walk.
+    apply_sites_only(parser, &mut header, &mut written);
+    let out = write_vcf_honouring_lenient(parser, &header, &written)?;
+    write_variant_output(parser, &output, &out)?;
+    walked?;
     // `onTraversalSuccess` returns null, so `handleResult` prints nothing.
     Ok(None)
 }

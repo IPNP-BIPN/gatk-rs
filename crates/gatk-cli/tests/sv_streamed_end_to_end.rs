@@ -1,7 +1,8 @@
-//! The SV call tools read, cluster and write a record at a time where the whole input used to be
-//! held. A run into a pipe still holds it, so the others are compared with that one, over all the
-//! input and under intervals that keep every record. The input is longer than the batches the
-//! streamed runs write in, its calls overlap, and two of the clusters stay open across a batch.
+//! The SV call tools and the mitochondrial filters read, cluster and write a record at a time where
+//! the whole input used to be held. A run into a pipe still holds it, so the SV tools' others are
+//! compared with that one, over all the input and under intervals that keep every record. The input
+//! is longer than the batches the streamed runs write in, its calls overlap, and two of the clusters
+//! stay open across a batch.
 
 use std::path::Path;
 
@@ -54,6 +55,80 @@ fn calls(path: &Path, name: &str, count: usize, shift: usize) {
     std::fs::write(path, text).expect("the calls");
 }
 
+/// One sample's copy-number segments, near the other samples' on both contigs.
+fn segments(path: &Path, sample: usize, count: usize) {
+    let mut text = format!(
+        "##fileformat=VCFv4.2\n\
+         ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n\
+         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+         ##FORMAT=<ID=CN,Number=1,Type=Integer,Description=\"Copy number\">\n\
+         ##FORMAT=<ID=QS,Number=1,Type=Integer,Description=\"Quality\">\n\
+         ##contig=<ID=chr1,length=600000>\n##contig=<ID=chr2,length=600000>\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts{sample}\n"
+    );
+    for contig in ["chr1", "chr2"] {
+        for call in 0..count {
+            let start = 1000 + call * 390 + sample * 40;
+            let length = 150 + (call * 37 + sample * 11) % 800;
+            let (kind, copies) = [("DEL", 1), ("DUP", 3)][(call / 7 + sample / 3) % 2];
+            text += &format!(
+                "{contig}\t{start}\t.\tN\t<{kind}>\t.\t.\tEND={}\tGT:CN:QS\t0/1:{copies}:{}\n",
+                start + length,
+                10 + (call + sample) % 40
+            );
+        }
+    }
+    std::fs::write(path, text).expect("the segments");
+}
+
+#[test]
+fn a_streamed_mitochondrial_filter_decides_on_the_whole_file() {
+    let dir = std::env::temp_dir().join(format!("gatk-cli-mt-streamed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let at = |name: &str| dir.join(name).display().to_string();
+    // The depth and the fraction, in thousandths, of the one alternate of each call.
+    let calls: Vec<(usize, usize)> = (0..2000).map(|n| (n % 90, n * 7 % 250)).collect();
+    let mut text = String::from(
+        "##fileformat=VCFv4.2\n\
+         ##INFO=<ID=AS_FilterStatus,Number=A,Type=String,Description=\"By allele\">\n\
+         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+         ##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"Depths\">\n\
+         ##FORMAT=<ID=AF,Number=A,Type=Float,Description=\"Fractions\">\n\
+         ##contig=<ID=chrM,length=16569>\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ta\n",
+    );
+    for (index, (depth, fraction)) in calls.iter().enumerate() {
+        text += &format!(
+            "chrM\t{}\t.\tA\tC\t.\tPASS\tAS_FilterStatus=SITE\tGT:AD:AF\t0/1:500,{depth}:0.{fraction:03}\n",
+            index * 8 + 1
+        );
+    }
+    std::fs::write(at("calls.vcf"), text).expect("the calls");
+    let marked = |arguments: &str, filter: &str| -> Vec<bool> {
+        let (input, output) = (at("calls.vcf"), at("out.vcf"));
+        gatk(&format!("{arguments} -V {input} -O {output}"));
+        let text = std::fs::read_to_string(&output).expect("an output");
+        (text.lines().filter(|line| !line.starts_with('#')))
+            .map(|line| line.split('\t').nth(6) == Some(filter))
+            .collect()
+    };
+    let low: Vec<bool> = calls.iter().map(|(_, fraction)| *fraction < 100).collect();
+    let low_sites = low.iter().filter(|low| **low).count();
+    let tool = "MTLowHeteroplasmyFilterTool --max-allowed-low-hets";
+    let name = "mt_many_low_hets";
+    assert!(marked(&format!("{tool} {}", low_sites - 1), name) == low);
+    assert!(marked(&format!("{tool} {low_sites}"), name) == [false; 2000]);
+
+    let numt = marked("NuMTFilterTool --autosomal-coverage 10", "possible_numt");
+    let cutoff = (0..90)
+        .find(|depth| !numt[*depth])
+        .expect("a depth that passes");
+    assert!(cutoff > 0);
+    let shallow: Vec<bool> = calls.iter().map(|(depth, _)| *depth < cutoff).collect();
+    assert!(numt == shallow);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_streamed_run_writes_what_a_whole_one_does() {
     let dir = std::env::temp_dir().join(format!("gatk-cli-sv-streamed-{}", std::process::id()));
@@ -82,6 +157,16 @@ fn a_streamed_run_writes_what_a_whole_one_does() {
         "clustering.tsv",
         "NAME\tRECIPROCAL_OVERLAP\tSIZE_SIMILARITY\tBREAKEND_WINDOW\tSAMPLE_OVERLAP\nsmall\t0.5\t0.0\t500\t0.0\nlarge\t0.8\t0.0\t1000\t0.0\n",
     );
+    let mut pedigree = String::new();
+    let mut joint = String::new();
+    for sample in 0..4 {
+        let name = format!("s{sample}.vcf");
+        segments(Path::new(&at(&name)), sample, 1500);
+        pedigree += &format!("f{sample}\ts{sample}\t0\t0\t{}\t0\n", 1 + sample % 2);
+        joint += &format!(" -V {}", at(&name));
+        gatk(&format!("IndexFeatureFile -I {}", at(&name)));
+    }
+    write("cohort.ped", &pedigree);
     for input in ["calls.vcf", "truth.vcf"] {
         gatk(&format!("IndexFeatureFile -I {}", at(input)));
     }
@@ -105,6 +190,10 @@ fn a_streamed_run_writes_what_a_whole_one_does() {
         (
             "concordance",
             format!("SVConcordance --sequence-dictionary {dictionary} --evaluation {calls} --truth {truth}"),
+        ),
+        (
+            "joint",
+            format!("JointGermlineCNVSegmentation -R {reference}{joint} --pedigree {}", at("cohort.ped")),
         ),
     ] {
         let arguments = format!("{arguments} --add-output-vcf-command-line false");
