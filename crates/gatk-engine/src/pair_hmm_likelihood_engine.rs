@@ -126,6 +126,9 @@ pub struct LikelihoodEngineArguments {
     /// `AVX_LOGLESS_CACHING(_OMP)`: GKL's native kernel ([`crate::pairhmm_gkl`]) instead of the
     /// Java one.
     pub native_pair_hmm: Option<crate::pairhmm_gkl::Native>,
+    /// `FASTEST_AVAILABLE`, the reference's default: fgkl's kernel ([`crate::pairhmm_fgkl`])
+    /// instead of the Java-order one.
+    pub fgkl_pair_hmm: bool,
 }
 
 impl Default for LikelihoodEngineArguments {
@@ -144,6 +147,7 @@ impl Default for LikelihoodEngineArguments {
             dragstr_params: None,
             results_file: None,
             native_pair_hmm: None,
+            fgkl_pair_hmm: false,
         }
     }
 }
@@ -362,14 +366,25 @@ impl PairHmmLikelihoodEngine {
                     values[..hmm_reads.len()].copy_from_slice(answers);
                 }
             } else if !hmm_reads.is_empty() {
-                // Every haplotype against the reads, each resuming from the columns of the earlier
-                // haplotype it shares the longest prefix with: the same bits as one pair at a time.
+                // Every haplotype against the reads at once. The Java-order kernel resumes each
+                // from the columns of the earlier haplotype it shares the longest prefix with: the
+                // same bits as one pair at a time. It also runs where fgkl refuses the reads.
                 let views: Vec<&[u8]> = haplotype_bases.iter().map(Vec::as_slice).collect();
-                let mut flat = vec![0.0; views.len() * hmm_reads.len()];
-                reads_likelihoods_given_haplotypes_log10(&views, &hmm_reads, &mut flat);
-                for (values, answers) in sample_values.iter_mut().zip(flat.chunks(hmm_reads.len()))
+                if !(self.arguments.fgkl_pair_hmm
+                    && crate::pairhmm_fgkl::reads_likelihoods_given_haplotypes_log10(
+                        crate::pairhmm_fgkl::kernel(),
+                        &views,
+                        &hmm_reads,
+                        &mut sample_values,
+                    ))
                 {
-                    values[..hmm_reads.len()].copy_from_slice(answers);
+                    let mut flat = vec![0.0; views.len() * hmm_reads.len()];
+                    reads_likelihoods_given_haplotypes_log10(&views, &hmm_reads, &mut flat);
+                    for (values, answers) in
+                        sample_values.iter_mut().zip(flat.chunks(hmm_reads.len()))
+                    {
+                        values[..hmm_reads.len()].copy_from_slice(answers);
+                    }
                 }
             }
             // The checks and the results file in the reference's order: read by read.

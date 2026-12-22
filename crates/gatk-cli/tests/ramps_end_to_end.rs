@@ -148,6 +148,10 @@ fn every_ramp_matches_the_golden_in_the_dumps_order() {
                 &pre_filter,
                 "-L",
                 "chr1:1150-1350",
+                // Its zip holds the raw read likelihoods, which the default kernel (fgkl, double)
+                // gives a few last digits apart: compared on the oracle's kernel (PR #1734).
+                "--pair-hmm-implementation",
+                "LOGLESS_CACHING",
             ],
         ),
         (
