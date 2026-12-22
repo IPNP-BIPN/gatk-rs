@@ -313,6 +313,16 @@ fn a_run_that_fails_past_its_output_writes_it_once() {
         let found = written.iter().filter(|line| line.starts_with("chr1\t"));
         assert_eq!(found.count(), records, "{}: {written:?}", args[0]);
     }
+
+    // The same standard output by a link, sent to a file: opened again, it goes on where it was on
+    // macOS.
+    symlink("/dev/stdout", path("link")).expect("a link");
+    let sent = std::fs::File::create(path("sent")).expect("a file");
+    let mut command = gatk(&tranches[..tranches.len() - 1]);
+    let ran = command.arg(path("link")).stdout(sent).status();
+    assert_eq!(ran.expect("a run").code(), Some(2));
+    let written = lines(&std::fs::read(path("sent")).expect("the output"));
+    assert_eq!(written.len(), 1, "{written:?}");
     let _ = std::fs::remove_dir_all(path(""));
 }
 

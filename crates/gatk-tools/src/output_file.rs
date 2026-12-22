@@ -10,7 +10,7 @@ use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::sv_feature_codecs::has_block_compressed_extension;
 
@@ -27,12 +27,20 @@ pub fn filled() -> usize {
 /// Whether `output` is not a file of its own: a pipe, a device, or this process's own standard
 /// output, which stays `/dev/stdout` when the shell sent it to a regular file.
 pub fn special(output: &Path) -> bool {
-    ["/dev/stdout", "/dev/stderr"]
-        .map(Path::new)
-        .contains(&output)
-        || output.starts_with("/dev/fd")
-        || output.starts_with("/proc")
-        || std::fs::metadata(output).is_ok_and(|meta| !meta.is_file())
+    names(output).any(|name| {
+        ["/dev/stdout", "/dev/stderr", "/dev/fd", "/proc"]
+            .iter()
+            .any(|own| name.starts_with(own))
+    }) || std::fs::metadata(output).is_ok_and(|meta| !meta.is_file())
+}
+
+/// The name of `output`, then that of each file it leads to through its links.
+fn names(output: &Path) -> impl Iterator<Item = PathBuf> {
+    std::iter::successors(Some(output.to_path_buf()), |name| {
+        Some(name.parent()?.join(name.read_link().ok()?))
+    })
+    // Linux gives up there on links that lead back to themselves.
+    .take(40)
 }
 
 /// `VariantContextWriterBuilder.OutputType`: what a writer of variants puts in a file.
@@ -75,7 +83,7 @@ pub fn variant_format(output: &str) -> Option<VariantFormat> {
 /// `output` opened as the reference opens it: made when it is not there, emptied when it is.
 pub fn open(output: &Path) -> io::Result<Box<dyn Write>> {
     let special = special(output);
-    let opened: Box<dyn Write> = if output == Path::new("/dev/stdout") {
+    let opened: Box<dyn Write> = if names(output).any(|name| name == Path::new("/dev/stdout")) {
         // Not opened again: on Linux that would start over what is already in the file.
         Box::new(io::stdout())
     } else {
