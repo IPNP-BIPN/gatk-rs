@@ -576,14 +576,6 @@
       "why": "The germline sites are sampled by an unseeded generator."
     },
     {
-      "file": "crates/gatk-tools/src/permutect_dataset.rs",
-      "match": "cut by Collections.shuffle without a generator",
-      "tools": "Mutect2",
-      "arguments": "--permutect-training-dataset or --permutect-test-dataset with a read set above its downsampling count",
-      "reason": "no-stable-bytes",
-      "why": "Collections.shuffle without a Random draws from a clock-seeded one."
-    },
-    {
       "file": "crates/gatk-tools/src/sv_breakpoints.rs",
       "match": "fermi-lite aborts on interval",
       "tools": "FindBreakpointEvidenceSpark, StructuralVariationDiscoveryPipelineSpark",

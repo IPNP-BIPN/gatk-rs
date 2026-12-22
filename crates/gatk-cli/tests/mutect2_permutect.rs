@@ -73,6 +73,24 @@ fn write_bam(dir: &std::path::Path, sam: &str, name: &str) -> String {
         .to_string()
 }
 
+/// Each datum of a dataset: its reference reads, its alternate reads, and its other lines.
+fn data(text: &str) -> Vec<[Vec<&str>; 3]> {
+    let mut lines = text.lines();
+    let mut data = Vec::new();
+    while let Some(label) = lines.next() {
+        let mut said = vec![label];
+        said.extend(lines.by_ref().take(3));
+        let counts: Vec<usize> = (lines.next().expect("the counts").split(' '))
+            .map(|count| count.parse().expect("a count"))
+            .collect();
+        let refs = lines.by_ref().take(counts[0]).collect();
+        let alts = lines.by_ref().take(counts[1]).collect();
+        said.extend(lines.by_ref().take(3));
+        data.push([refs, alts, said]);
+    }
+    data
+}
+
 #[test]
 fn every_run_matches_the_golden_in_the_dumps_order() {
     let text = golden();
@@ -220,6 +238,56 @@ fn every_run_matches_the_golden_in_the_dumps_order() {
             let written = std::fs::read_to_string(case_dir.join(name))
                 .unwrap_or_else(|_| panic!("{case}: {name} was written"));
             assert_eq!(written, unescape(content), "{case}: {name}");
+        }
+    }
+
+    // Above a downsampling count GATK draws the reads it keeps without a seed, so no golden can hold
+    // them: the port keeps as many, the same ones at every run, and its calls do not move.
+    let cut = |name: &str| {
+        let (output, dataset) = (dir.join(format!("{name}.vcf")), dir.join(name));
+        let (called, reads) = (output.display().to_string(), dataset.display().to_string());
+        let args = [
+            &["Mutect2", "-I", &paired, "-R", &reference, "-O", &called][..],
+            &["--permutect-test-dataset", &reads],
+            &[
+                "--permutect-ref-downsample",
+                "3",
+                "--permutect-alt-downsample",
+                "2",
+            ],
+        ];
+        let outcome = gatk_cli::run(
+            &args
+                .concat()
+                .iter()
+                .map(|arg| arg.to_string())
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(outcome.status, 0, "{}", outcome.stderr);
+        let calls = std::fs::read_to_string(output).expect("the calls");
+        let golden = section(&text, "out", "test");
+        assert_eq!(
+            calls
+                .lines()
+                .filter(|line| !line.starts_with('#'))
+                .collect::<Vec<_>>(),
+            golden
+                .lines()
+                .filter(|line| !line.starts_with('#'))
+                .collect::<Vec<_>>()
+        );
+        std::fs::read_to_string(dataset).expect("the dataset")
+    };
+    let whole = std::fs::read_to_string(dir.join("test").join("test.dataset")).expect("the reads");
+    let (first, second) = (cut("cut-1"), cut("cut-2"));
+    assert_eq!(first, second);
+    assert_ne!(data(&whole), data(&first));
+    assert_eq!(data(&whole).len(), data(&first).len());
+    for (all, kept) in data(&whole).iter().zip(&data(&first)) {
+        assert_eq!(all[2], kept[2]);
+        for (set, count) in [(0, 3), (1, 2)] {
+            assert_eq!(kept[set].len(), all[set].len().min(count));
+            assert!(kept[set].iter().all(|read| all[set].contains(read)));
         }
     }
 }

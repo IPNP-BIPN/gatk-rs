@@ -1939,14 +1939,7 @@ fn call_mutations(
                     &haplotype_refs,
                     contig_index,
                 )
-                .map_err(|e| match e {
-                    crate::permutect_dataset::DatasetError::Limitation(what) => {
-                        failure("PortLimitation", what)
-                    }
-                    crate::permutect_dataset::DatasetError::Runtime { class, message } => {
-                        failure(&class, message)
-                    }
-                })?;
+                .map_err(|e| failure(&e.class, e.message))?;
         }
         // `annotateReadLikelihoodsWithSupportedAlleles(trimmedCall, trimmedLikelihoods,
         // Fragment::getReads)`, for the bamout.

@@ -14,8 +14,8 @@
 //!    panel's `PON` flag, and on a queue per variant type that an artifact fills and a variant
 //!    drains; a variant's alternate reads are downsampled to `Random(1).nextInt(5, 20)`;
 //!  * a read set larger than its downsampling count is cut by `Collections.shuffle` WITHOUT a
-//!    generator, so the reference's own output then changes from run to run. The port refuses that
-//!    case rather than answer with one of the possible outputs;
+//!    generator, so the reads the reference keeps change from run to run. The port keeps as many,
+//!    drawn from a seed: one of the reference's possible outputs, and always the same one;
 //!  * the tumour samples are a `HashSet`, so with two tumours the reads come in that set's order;
 //!  * `read-groups.table` lists a `HashMap` of the read group ids, in its iteration order;
 //!  * the variant features are written `%.2f` from their `float` values, the log likelihoods
@@ -86,15 +86,15 @@ impl Label {
     }
 }
 
-/// What a datum refuses, in the reference's classes, or the port's own limitation.
+/// What a datum refuses, in the reference's classes.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DatasetError {
-    Runtime { class: String, message: String },
-    Limitation(String),
+pub struct DatasetError {
+    pub class: String,
+    pub message: String,
 }
 
 fn runtime(class: &str, message: impl Into<String>) -> DatasetError {
-    DatasetError::Runtime {
+    DatasetError {
         class: class.to_string(),
         message: message.into(),
     }
@@ -120,6 +120,10 @@ pub struct DatasetEngine {
     pub truth: Option<Vec<VariantContext>>,
     queues: [VecDeque<i32>; 3],
     random: JavaRandom,
+    /// What draws the reads kept of a set above its downsampling count. GATK's draw has no seed, so
+    /// each of its runs keeps other reads: this is one of its answers, the same at every run
+    /// (broadinstitute/gatk#9591), and its own, so that no call depends on a dataset.
+    draws: JavaRandom,
     pub text: String,
 }
 
@@ -130,6 +134,7 @@ impl DatasetEngine {
             truth,
             queues: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
             random: JavaRandom::new(1),
+            draws: JavaRandom::gatk(),
             text: String::new(),
         }
     }
@@ -434,6 +439,7 @@ fn add_datum(
         arguments,
         &alt_downsample,
         read_groups,
+        &mut engine.draws,
     )?;
 
     for n in 0..num_alt {
@@ -515,6 +521,7 @@ type ReadVector = Vec<Option<i64>>;
 
 /// `FeaturizedReadSets.getReadVectors` for the tumour: in the call's allele order, each allele's
 /// informative best reads over the samples, downsampled, then featurized.
+#[allow(clippy::too_many_arguments)]
 fn read_vectors(
     vc: &VariantContext,
     samples: &[String],
@@ -523,6 +530,7 @@ fn read_vectors(
     arguments: &DatasetArguments,
     alt_downsample: &[(Allele, usize)],
     read_groups: &[String],
+    draws: &mut JavaRandom,
 ) -> Result<Vec<Vec<ReadVector>>, DatasetError> {
     let allele_count = reads.number_of_alleles();
     let mut by_allele: Vec<Vec<BamRecord>> = vec![Vec::new(); allele_count];
@@ -541,7 +549,7 @@ fn read_vectors(
             by_allele[index].push(evidence[best.evidence_index].clone());
         }
     }
-    for (index, reads_of_allele) in by_allele.iter().enumerate() {
+    for (index, reads_of_allele) in by_allele.iter_mut().enumerate() {
         let allele = reads.get_allele(index).expect("an allele");
         let downsample = if allele.is_reference() {
             arguments.max_ref_count
@@ -552,12 +560,8 @@ fn read_vectors(
                 .map_or(arguments.max_alt_count, |(_, n)| *n)
         };
         if reads_of_allele.len() > downsample {
-            return Err(DatasetError::Limitation(format!(
-                "a Permutect read set of {} reads above its downsampling count of {downsample} is \
-                 cut by Collections.shuffle without a generator, which the reference does not \
-                 reproduce from run to run.",
-                reads_of_allele.len()
-            )));
+            crate::variant_recalibrator_model::shuffle(reads_of_allele, draws);
+            reads_of_allele.truncate(downsample);
         }
     }
     // `bestHaplotypes`: each fragment's reads, the later put winning.
