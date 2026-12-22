@@ -19188,9 +19188,24 @@ fn combine_gvcfs_run(parser: &Parser, stream: bool) -> Outcome {
     });
     let mut source = ReferenceBases(&mut reference);
     let break_bands = number_or(parser, "break-bands-at-multiples-of", 0) as i64;
+    let held_inputs: Vec<combine::Input> = (driving.inputs.iter())
+        .map(|input| combine::Input {
+            name: input.input.name().to_string(),
+            // The merged header names every input's samples.
+            samples: (input.file.header.samples.iter())
+                .filter_map(|sample| samples.iter().position(|merged| merged == sample))
+                .collect(),
+        })
+        .collect();
+    let decoders: Vec<_> = (driving.inputs.iter())
+        .map(|input| crate::vcf_stream::LineDecoder::new(&input.file))
+        .collect();
     let closing = combine::Closing {
         merger,
         base_pair_resolution: flag(parser, "convert-to-base-pair-resolution") || break_bands == 1,
+        inputs: &held_inputs,
+        samples: samples.len(),
+        decode: &|input, line| decoders[input].decode(line, 0, false).ok().flatten(),
     };
     let mut walker = combine::Walker::new(
         combine::Arguments {
@@ -19208,6 +19223,8 @@ fn combine_gvcfs_run(parser: &Parser, stream: bool) -> Outcome {
         &mut source,
         contigs,
         user_intervals,
+        &held_inputs,
+        samples.len(),
     );
 
     let failed = |failure: combine::Failure| match failure {
@@ -19225,27 +19242,50 @@ fn combine_gvcfs_run(parser: &Parser, stream: bool) -> Outcome {
     };
     if let Some(readers) = readers.take() {
         apply_sites_only(parser, &mut header, &mut []);
+        let declared: Option<std::collections::HashSet<String>> =
+            (!flag(parser, "lenient")).then(|| {
+                let formats = header.lines.iter().filter_map(|line| match line {
+                    HeaderLine::Compound { key, id, .. } if key == "FORMAT" => Some(id.clone()),
+                    _ => None,
+                });
+                formats.collect()
+            });
         return walk_streamed(
             &driving,
             readers,
             intervals.as_deref(),
             RecordSink::open(parser, &output, &header),
             &keep,
+            |piece, input, traversal| {
+                use crate::vcf_stream::{Body, Records, Taken};
+                let samples = held_inputs[input].samples.len();
+                let mut blocks = combine::Blocks::new(input, samples, declared.as_ref());
+                let file = &driving.inputs[input].file;
+                let mut records =
+                    Records::new(Body::Text(piece.lines()), file, 0).through(traversal);
+                std::iter::from_fn(|| records.next_with(&mut |line| blocks.held(line)))
+                    .map(|taken| {
+                        Ok(std::sync::Arc::new(match taken? {
+                            Taken::Line(block) => block,
+                            Taken::Record(record) => combine::Held::new(input, record),
+                        }))
+                    })
+                    .collect()
+            },
             |sites: Vec<combine::Site>, encoding| {
                 (sites.iter()).try_fold(String::new(), |lines, site| {
                     encoding.of([closing.merge(site).ok()?], lines)
                 })
             },
             |record, hand_over| {
-                let Some((input, record)) = record else {
+                let Some((_, record)) = record else {
                     walker.finish().ok()?;
                     if walker.cut_blocks {
                         warn_of_cut_blocks();
                     }
                     return hand_over(std::mem::take(&mut walker.sites));
                 };
-                let source = driving.inputs[input].input.name().to_string();
-                walker.accept(combine::Sourced { record, source }).ok()?;
+                walker.accept(record).ok()?;
                 match walker.sites.len() >= 128 {
                     true => hand_over(std::mem::take(&mut walker.sites)),
                     false => Some(()),
@@ -19268,10 +19308,8 @@ fn combine_gvcfs_run(parser: &Parser, stream: bool) -> Outcome {
         accepted
     };
     for (input, record) in order {
-        let accepted = walker.accept(combine::Sourced {
-            record: record.clone(),
-            source: driving.inputs[input].input.name().to_string(),
-        });
+        let held = combine::Held::new(input, record.clone());
+        let accepted = walker.accept(std::sync::Arc::new(held));
         merged(&mut walker, accepted).map_err(|_| driving.apply_failure(input, record))?;
     }
     if let Some(thrown) = failure {
@@ -19291,38 +19329,40 @@ fn combine_gvcfs_run(parser: &Parser, stream: bool) -> Outcome {
 }
 
 /// A multi-variant walker's traversal over its inputs as they are read, its output written as it
-/// goes. The threads decode the records and make the output's lines (`make`, of what `walk` hands
-/// over). `walk` between them, on the calling thread, is handed the records in order with the
-/// number of their input, and a `None` after the last; `write` is handed what was made, in order,
-/// and a `None` after the last, and hands over the lines. `None`, the output abandoned, when
-/// anything stops it.
+/// goes. The threads read the records of a piece of an input's lines (`decode`, given the input's
+/// number) and make the output's lines (`make`, of what `walk` hands over). `walk` between them, on
+/// the calling thread, is handed the records in order with the number of their input, and a `None`
+/// after the last; `write` is handed what was made, in order, and a `None` after the last, and
+/// hands over the lines. `None`, the output abandoned, when anything stops it.
 #[allow(clippy::too_many_arguments)]
-fn walk_streamed<S: Send, M: Send>(
+fn walk_streamed<R: gatk_tools::multi_variant::Located + Send, S: Send, M: Send>(
     driving: &multi_variant::DrivingVariants,
     readers: Vec<(crate::vcf_stream::LineReader, usize)>,
     intervals: Option<&[gatk_engine::interval::SimpleInterval]>,
     mut sink: RecordSink,
     keep: &VariantOutputFilter,
+    decode: impl Fn(
+            &str,
+            usize,
+            Option<crate::vcf_stream::Traversal>,
+        ) -> Result<Vec<R>, crate::vcf_stream::Failure>
+        + Sync,
     make: impl Fn(S, &RecordLines) -> Option<M> + Sync,
-    mut walk: impl FnMut(
-        Option<(usize, htsjdk_vcf::variant::VariantContext)>,
-        &mut dyn FnMut(S) -> Option<()>,
-    ) -> Option<()>,
+    mut walk: impl FnMut(Option<(usize, R)>, &mut dyn FnMut(S) -> Option<()>) -> Option<()>,
     mut write: impl FnMut(Option<M>, &RecordLines, &mut dyn FnMut(String)) -> Option<()>,
 ) -> Option<Outcome> {
-    use crate::vcf_stream::{decode_piece, made_ahead, piece_size, Failure, Pieces};
+    use crate::vcf_stream::{made_ahead, piece_size, Failure, Pieces};
     use gatk_tools::in_order::{threads, with_pool, write_behind, Numbered};
     enum Job<S> {
         /// The piece of that number of an input.
         Decode(usize, usize),
         Make(S),
     }
-    enum Answer<M> {
-        Decoded(Result<Option<Vec<htsjdk_vcf::variant::VariantContext>>, Failure>),
+    enum Answer<R, M> {
+        Decoded(Result<Option<Vec<R>>, Failure>),
         Made(Option<M>),
     }
-    let files: Vec<_> = driving.inputs.iter().map(|input| &input.file).collect();
-    let size = piece_size(files.len());
+    let size = piece_size(driving.inputs.len());
     let inputs: Vec<_> = (driving.reached_readers(readers, intervals)?.into_iter())
         .map(|(lines, traversal)| {
             let pieces = Pieces::new(lines, traversal.clone(), size);
@@ -19337,9 +19377,7 @@ fn walk_streamed<S: Send, M: Send>(
     let work = |job: Job<S>| match job {
         Job::Decode(input, number) => {
             let (pieces, traversal) = &inputs[input];
-            let decode = |piece: Result<String, Failure>| {
-                decode_piece(&piece?, files[input], traversal.clone())
-            };
+            let decode = |piece: Result<String, Failure>| decode(&piece?, input, traversal.clone());
             Answer::Decoded(pieces.take(number).map(decode).transpose())
         }
         Job::Make(found) => Answer::Made(make(found, &encoding)),
@@ -19347,7 +19385,7 @@ fn walk_streamed<S: Send, M: Send>(
     let threads = threads();
     // Enough of each for every thread to have the next job; more inputs keep fewer pieces each.
     let most = 2 * threads;
-    let ahead = most.div_ceil(files.len().max(1));
+    let ahead = most.div_ceil(inputs.len().max(1));
     let out = sink.out.as_mut().expect("an unfinished file");
     let write_lines = |lines: String| {
         for line in lines.split_inclusive('\n') {
@@ -19356,7 +19394,7 @@ fn walk_streamed<S: Send, M: Send>(
     };
     with_pool(threads, work, |pool| {
         write_behind(write_lines, |write_lines| -> Option<()> {
-            let records = driving.merge((0..files.len()).map(|input| {
+            let records = driving.merge((0..inputs.len()).map(|input| {
                 made_ahead(
                     ahead,
                     move |number| pool.put(Job::Decode(input, number)),
@@ -19792,6 +19830,9 @@ fn reblock_gvcf_run(parser: &Parser, stream: bool) -> Outcome {
             intervals.as_deref(),
             RecordSink::open(parser, &output, &header),
             &keep,
+            |piece, input, traversal| {
+                crate::vcf_stream::decode_piece(piece, &driving.inputs[input].file, traversal)
+            },
             make,
             |record, hand_over| match record {
                 Some((_, record)) => cuts.take(record).map_or(Some(()), hand_over),

@@ -8,7 +8,7 @@
 
 use gatk_barclay::{Parser, Value};
 use gatk_tools::main_entry::{Failure, Thrown};
-use gatk_tools::multi_variant::{self as engine, FeatureInput, Merged, Refusal};
+use gatk_tools::multi_variant::{self as engine, FeatureInput, Located, Merged, Refusal};
 use htsjdk_bam::header::SamHeader;
 use htsjdk_vcf::variant::VariantContext;
 
@@ -412,24 +412,26 @@ impl DrivingVariants {
     }
 
     /// The inputs' records in the merged order, each with the number of its input.
-    pub fn merge<'a, I>(
+    pub fn merge<'a, R, I>(
         &self,
         inputs: impl Iterator<Item = I>,
-    ) -> impl Iterator<
-        Item = Result<(usize, VariantContext), engine::MergeStop<crate::vcf_stream::Failure>>,
-    > + 'a
+    ) -> impl Iterator<Item = Result<(usize, R), engine::MergeStop<crate::vcf_stream::Failure>>> + 'a
     where
-        I: Iterator<Item = Result<VariantContext, crate::vcf_stream::Failure>> + 'a,
+        R: Located + 'a,
+        I: Iterator<Item = Result<R, crate::vcf_stream::Failure>> + 'a,
     {
-        let contigs = self.merged.contigs();
+        let contigs: std::sync::Arc<[String]> = self.merged.contigs().into();
         let keyed = inputs.map(|records| {
             let contigs = contigs.clone();
+            // The last record's contig, and its place in the dictionary.
+            let (mut contig, mut place) = (String::new(), None);
             records.map(move |record| {
                 record.map(|record| {
-                    (
-                        engine::key_of(&contigs, &record.contig, record.start),
-                        record,
-                    )
+                    if record.contig() != contig {
+                        contig = record.contig().to_string();
+                        place = engine::key_of(&contigs, &contig, 0).0;
+                    }
+                    ((place, record.start()), record)
                 })
             })
         });

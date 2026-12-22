@@ -124,17 +124,77 @@ pub enum Failure {
 /// Which record lines [`Records::skipping`] passes over.
 type Skip<'a> = Box<dyn FnMut(&str) -> bool + Send + 'a>;
 
+/// What a file's record lines are decoded with, built once: `decode_line` rebuilds the header's INFO
+/// types for every line.
+pub struct LineDecoder<'a> {
+    header: &'a VcfHeader,
+    info_types: InfoTypes,
+    version: VcfVersion,
+    samples: Arc<[String]>,
+    samples_were_already_sorted: bool,
+}
+
+impl<'a> LineDecoder<'a> {
+    pub fn new(file: &'a VcfFile) -> Self {
+        let header = &file.header;
+        LineDecoder {
+            header,
+            info_types: InfoTypes::new(header),
+            version: file.codec_version,
+            samples: Arc::from(header.samples.clone()),
+            samples_were_already_sorted: header.samples.windows(2).all(|pair| {
+                htsjdk_vcf::genotype_type::compare_sample_names(&pair[0], &pair[1])
+                    != std::cmp::Ordering::Greater
+            }),
+        }
+    }
+
+    /// The record of `line`, which `line_number` lines come before; `None` for a `#` line. A record
+    /// of `sites` is without its genotypes, which are not parsed.
+    pub fn decode(
+        &self,
+        line: &str,
+        line_number: usize,
+        sites: bool,
+    ) -> Result<Option<VariantContext>, Failure> {
+        let decoded = decode_line_with(
+            line,
+            self.header,
+            &self.info_types,
+            line_number,
+            self.version,
+        )
+        .map_err(Failure::Record)?;
+        let Some(decoded) = decoded else {
+            return Ok(None);
+        };
+        let mut variant = decoded.variant;
+        if let Some(block) = decoded.genotype_block.filter(|_| !sites) {
+            let context = GenotypeContext {
+                line,
+                header: self.header,
+                version: self.version,
+                contig: &variant.contig,
+                pos: variant.start,
+                line_number: line_number + 1,
+            };
+            let genotypes =
+                parse_genotypes(&block, &variant.alleles, &context).map_err(Failure::Record)?;
+            variant.genotypes = GenotypesContext::lazy(genotypes, block, self.samples.clone());
+            if !self.samples_were_already_sorted {
+                variant.genotypes.decode();
+            }
+        }
+        Ok(Some(variant))
+    }
+}
+
 /// The records after a header `read_vcf` established from `header_lines` lines of text.
 pub struct Records<'a> {
     body: Body<'a>,
     line: String,
-    header: &'a VcfHeader,
-    /// The header's INFO types, built once: `decode_line` rebuilds them for every line.
-    info_types: InfoTypes,
-    version: VcfVersion,
+    decoder: LineDecoder<'a>,
     line_number: usize,
-    samples: Arc<[String]>,
-    samples_were_already_sorted: bool,
     /// A record line this answers `true` for is counted and passed over without being decoded.
     skip: Option<Skip<'a>>,
     /// The genotype columns are passed over: the records are sites.
@@ -145,19 +205,11 @@ pub struct Records<'a> {
 impl<'a> Records<'a> {
     /// `body` is what follows the header, which was `header_lines` lines long.
     pub fn new(body: Body<'a>, file: &'a VcfFile, header_lines: usize) -> Self {
-        let header = &file.header;
         Records {
             body,
             line: String::new(),
-            header,
-            info_types: InfoTypes::new(header),
-            version: file.codec_version,
+            decoder: LineDecoder::new(file),
             line_number: header_lines,
-            samples: Arc::from(header.samples.clone()),
-            samples_were_already_sorted: header.samples.windows(2).all(|pair| {
-                htsjdk_vcf::genotype_type::compare_sample_names(&pair[0], &pair[1])
-                    != std::cmp::Ordering::Greater
-            }),
             skip: None,
             sites: false,
             traversal: None,
@@ -274,37 +326,10 @@ impl Records<'_> {
 
     /// The record of `self.line`: `None` for a `#` line, which is not counted.
     fn decode(&mut self) -> Result<Option<VariantContext>, Failure> {
-        let line = self.line.as_str();
-        let decoded = decode_line_with(
-            line,
-            self.header,
-            &self.info_types,
-            self.line_number,
-            self.version,
-        )
-        .map_err(Failure::Record)?;
-        let Some(decoded) = decoded else {
-            return Ok(None);
-        };
-        self.line_number += 1;
-        let mut variant = decoded.variant;
-        if let Some(block) = decoded.genotype_block.filter(|_| !self.sites) {
-            let context = GenotypeContext {
-                line,
-                header: self.header,
-                version: self.version,
-                contig: &variant.contig,
-                pos: variant.start,
-                line_number: self.line_number,
-            };
-            let genotypes =
-                parse_genotypes(&block, &variant.alleles, &context).map_err(Failure::Record)?;
-            variant.genotypes = GenotypesContext::lazy(genotypes, block, self.samples.clone());
-            if !self.samples_were_already_sorted {
-                variant.genotypes.decode();
-            }
-        }
-        Ok(Some(variant))
+        let (line, sites) = (&self.line, self.sites);
+        let decoded = self.decoder.decode(line, self.line_number, sites)?;
+        self.line_number += usize::from(decoded.is_some());
+        Ok(decoded)
     }
 }
 
