@@ -360,7 +360,17 @@ fn named_file(
     field: &str,
 ) -> Result<std::path::PathBuf, Thrown> {
     let directory = config.parent().expect("a config sits in a directory");
-    let path = directory.join(&properties[field]);
+    let name = &properties[field];
+    if name.contains("://") {
+        return Err(Thrown::non_user(
+            PORT_LIMITATION,
+            format!(
+                "The data source {} is remote ({name}), and this port reads local ones only. This message is the port's own and not GATK's.",
+                properties["name"]
+            ),
+        ));
+    }
+    let path = directory.join(name);
     let problem = match std::fs::metadata(&path) {
         Err(_) => format!("{field} does not exist"),
         Ok(meta) if !meta.is_file() => format!(" {field} is not a regular file"),
@@ -567,6 +577,7 @@ enum Table {
     Keyed(ds::KeyedTable),
     /// With what its first query is refused with, when it has no index.
     Located(ds::LocatedTable, Option<Thrown>),
+    Cosmic(ds::Cosmic),
 }
 
 impl DataSource {
@@ -606,6 +617,7 @@ impl Table {
             Table::Vcf(vcf, _) => &vcf.source,
             Table::Keyed(table) => &table.source,
             Table::Located(table, _) => &table.source,
+            Table::Cosmic(cosmic) => &cosmic.source,
         }
     }
 }
@@ -650,6 +662,7 @@ impl TableSource {
             Table::Located(table, None) => {
                 table.funcotations(&contig, variant.start, variant.end, &variant.alternates)
             }
+            Table::Cosmic(cosmic) => cosmic.funcotations(variant, funcotations),
         };
         let found = found.map_err(engine_thrown)?;
         Ok(self.table.source().finish(found, &variant.alternates))
@@ -692,20 +705,17 @@ fn create_factories(
             fs::SourceType::Vcf => Some(vcf_source(source, settings)?),
             fs::SourceType::SimpleXsv => Some(keyed_table(source, settings)?),
             fs::SourceType::LocatableXsv => Some(located_table(source, settings)?),
-            _ => {
-                return Err(Thrown::non_user(
-                    PORT_LIMITATION,
-                    format!(
-                        "The data source {} is of type {}, which this port does not read. This message is the port's own and not GATK's.",
-                        source.properties["name"], source.properties["type"]
-                    ),
-                ));
-            }
+            fs::SourceType::Cosmic => Some(Table::Cosmic(ds::Cosmic::new(
+                &source.properties["version"],
+                &source.file,
+                &settings.overrides,
+            ))),
         };
         if let Some(table) = table {
             out.push(DataSource::table(source.is_b37(), table));
             continue;
         }
+        source.lookahead(settings.lookahead)?;
         let gtf_path = &source.file;
         let fasta_path = named_file(
             &source.config_path,
