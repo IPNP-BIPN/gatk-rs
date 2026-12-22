@@ -12,7 +12,10 @@
 //! `scalar`, `neon`, `avx2` or `avx512`; `<precision>` is `float` (the default, and the faster) or
 //! `double`. None changes a call.
 
-use crate::pair_hmm::{reads_likelihoods_given_haplotypes_log10, HmmRead, Kernel};
+use crate::idle::{part, spread};
+use crate::pair_hmm::{
+    cells, reads_likelihoods_given_haplotypes_log10, HmmRead, Kernel, JAVA_ORDER_PART,
+};
 use fgkl_pairhmm::{Backend, Config, PairHmm, Precision, ReadRef};
 use std::sync::LazyLock;
 
@@ -40,6 +43,9 @@ pub const FEWEST_HAPLOTYPES: usize = 16;
 
 /// The reads considered for the next lane: as good as all of them, on the regions measured.
 const NEAR: usize = 64;
+
+/// The cells fgkl computes in a few milliseconds.
+const FGKL_PART: usize = 1 << 24;
 
 /// The kernel `GATK_RS_FGKL_PAIRHMM` names, or `widest-float` when it is unset.
 ///
@@ -107,17 +113,25 @@ pub fn reads_likelihoods_to_normalize(
             gcp: r.gap_continuation,
         })
         .collect();
-    let mut flat = vec![0.0; refs.len() * haplotypes.len()];
-    if !bounded
-        || kernel()
-            .compute_log10_likelihoods(&refs, haplotypes, &mut flat)
-            .is_err()
-    {
+    if !bounded {
         return false;
     }
+    let together = part(reads.len(), cells(reads, haplotypes), FGKL_PART);
+    let answered = spread(refs.chunks(together.next_multiple_of(32)), |refs| {
+        let mut flat = vec![0.0; refs.len() * haplotypes.len()];
+        kernel()
+            .compute_log10_likelihoods(refs, haplotypes, &mut flat)
+            .map(|_| flat)
+    });
+    let Ok(answered) = answered.into_iter().collect::<Result<Vec<_>, _>>() else {
+        return false;
+    };
     // The reads that stay, each with a bit per haplotype to compute again.
     let mut again: Vec<(usize, Vec<u64>)> = Vec::with_capacity(reads.len());
-    for (r, row) in flat.chunks(haplotypes.len()).enumerate() {
+    let rows = answered
+        .iter()
+        .flat_map(|flat| flat.chunks(haplotypes.len()));
+    for (r, row) in rows.enumerate() {
         for (values, &value) in out.iter_mut().zip(row) {
             values[r] = value;
         }
@@ -148,7 +162,7 @@ pub fn reads_likelihoods_to_normalize(
     // A vector of reads at a time: the longest left, then those of about its length whose
     // haplotypes differ least from the vector's.
     again.sort_by_key(|(r, _)| reads[*r].bases.len());
-    let mut answers = Vec::new();
+    let mut groups: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
     while let Some((first, mut wanted)) = again.pop() {
         let mut group = vec![first];
         while group.len() < Kernel::best().lanes() && !again.is_empty() {
@@ -170,11 +184,21 @@ pub fn reads_likelihoods_to_normalize(
         let wanted: Vec<usize> = (0..haplotypes.len())
             .filter(|&a| wanted[a / 64] >> (a % 64) & 1 == 1)
             .collect();
-        let some_haplotypes: Vec<&[u8]> = wanted.iter().map(|&a| haplotypes[a]).collect();
-        let some_reads: Vec<HmmRead<'_>> = group.iter().map(|&r| reads[r]).collect();
-        answers.clear();
-        answers.resize(wanted.len() * group.len(), 0.0);
-        reads_likelihoods_given_haplotypes_log10(&some_haplotypes, &some_reads, &mut answers);
+        groups.push((group, wanted));
+    }
+    // Something like half of the cells are computed again.
+    let together = part(groups.len(), cells(reads, haplotypes), 2 * JAVA_ORDER_PART);
+    let answered = spread(groups.chunks(together), |groups| {
+        let answers = groups.iter().map(|(group, wanted)| {
+            let some_haplotypes: Vec<&[u8]> = wanted.iter().map(|&a| haplotypes[a]).collect();
+            let some_reads: Vec<HmmRead<'_>> = group.iter().map(|&r| reads[r]).collect();
+            let mut answers = vec![0.0; wanted.len() * group.len()];
+            reads_likelihoods_given_haplotypes_log10(&some_haplotypes, &some_reads, &mut answers);
+            answers
+        });
+        answers.collect::<Vec<_>>()
+    });
+    for ((group, wanted), answers) in groups.iter().zip(answered.iter().flatten()) {
         for (&a, answers) in wanted.iter().zip(answers.chunks(group.len())) {
             for (&r, &answer) in group.iter().zip(answers) {
                 out[a][r] = answer;

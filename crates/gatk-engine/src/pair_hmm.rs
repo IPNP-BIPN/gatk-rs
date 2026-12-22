@@ -447,6 +447,18 @@ pub fn reads_likelihoods_given_haplotypes_log10(
     reads_likelihoods_given_haplotypes_log10_with(Kernel::best(), haplotypes, reads, out);
 }
 
+/// The cells the Java-order kernels compute in a few milliseconds.
+pub const JAVA_ORDER_PART: usize = 1 << 22;
+
+/// The cells of `reads` against `haplotypes`.
+pub fn cells(reads: &[HmmRead<'_>], haplotypes: &[&[u8]]) -> usize {
+    let rows: usize = reads.iter().map(|read| read.bases.len()).sum();
+    rows * haplotypes
+        .iter()
+        .map(|haplotype| haplotype.len())
+        .sum::<usize>()
+}
+
 /// [`reads_likelihoods_given_haplotypes_log10`] on a named kernel.
 ///
 /// # Panics

@@ -131,7 +131,9 @@ impl<J, R> Board<J, R> {
         while !state.stop {
             let Some((number, job)) = state.jobs.pop_front() else {
                 state.idle += 1;
+                let idle = gatk_engine::idle::Idle::default();
                 state = self.jobs.wait(state).expect("no job runs under the lock");
+                drop(idle);
                 state.idle -= 1;
                 continue;
             };

@@ -68,6 +68,7 @@ pub mod haplotype_alignment;
 pub mod haplotype_filter;
 pub mod histogram;
 pub mod hopscotch;
+pub mod idle;
 pub mod interval;
 pub mod interval_args;
 pub mod interval_arguments;

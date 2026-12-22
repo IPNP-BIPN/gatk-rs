@@ -34,7 +34,11 @@ use crate::allele_list::{AlleleList, SampleList};
 use crate::clipping::{hard_clip_soft_clipped_bases_cow, ClipError};
 use crate::dragstr::{dragstr_impute, DragstrError, DragstrParams};
 use crate::haplotype::Haplotype;
-use crate::pair_hmm::{fast_round, reads_likelihoods_given_haplotypes_log10, HmmRead};
+use crate::idle::{part, spread};
+use crate::pair_hmm::{
+    cells, fast_round, reads_likelihoods_given_haplotypes_log10, HmmRead, JAVA_ORDER_PART,
+};
+use crate::partially_determined::PartiallyDetermined;
 use crate::read_utils::{base_deletion_qualities, base_insertion_qualities};
 use crate::tsv_table::java_double_to_string;
 
@@ -390,12 +394,23 @@ impl PairHmmLikelihoodEngine {
                         &mut sample_values,
                     ))
                 {
-                    let mut flat = vec![0.0; views.len() * hmm_reads.len()];
-                    reads_likelihoods_given_haplotypes_log10(&views, &hmm_reads, &mut flat);
-                    for (values, answers) in
-                        sample_values.iter_mut().zip(flat.chunks(hmm_reads.len()))
+                    let together =
+                        part(hmm_reads.len(), cells(&hmm_reads, &views), JAVA_ORDER_PART)
+                            .next_multiple_of(32);
+                    let answered = spread(hmm_reads.chunks(together), |reads| {
+                        let mut flat = vec![0.0; views.len() * reads.len()];
+                        reads_likelihoods_given_haplotypes_log10(&views, reads, &mut flat);
+                        flat
+                    });
+                    let starts = (0..hmm_reads.len()).step_by(together);
+                    for ((from, reads), flat) in
+                        starts.zip(hmm_reads.chunks(together)).zip(&answered)
                     {
-                        values[..hmm_reads.len()].copy_from_slice(answers);
+                        for (values, answers) in
+                            sample_values.iter_mut().zip(flat.chunks(reads.len()))
+                        {
+                            values[from..from + reads.len()].copy_from_slice(answers);
+                        }
                     }
                 }
             }
@@ -622,8 +637,8 @@ impl PairHmmLikelihoodEngine {
                     )
                 })
                 .collect();
-            let mut answers = Vec::with_capacity(haplotypes.len());
-            for (haplotype, pd) in haplotype_bases.iter().zip(&pd) {
+            let views: Vec<&[u8]> = haplotype_bases.iter().map(Vec::as_slice).collect();
+            let answer = |(haplotype, pd): (&Vec<u8>, &&PartiallyDetermined)| {
                 let extent = &pd.determined_extent;
                 let margin = overlap_range + 1;
                 let near: Vec<usize> = (0..hmm_reads.len())
@@ -642,8 +657,14 @@ impl PairHmmLikelihoodEngine {
                 for (r, answer) in near.into_iter().zip(scored) {
                     row[r] = answer;
                 }
-                answers.push(row);
-            }
+                row
+            };
+            let together = part(views.len(), cells(&hmm_reads, &views), JAVA_ORDER_PART);
+            let parts = haplotype_bases.chunks(together).zip(pd.chunks(together));
+            let answered = spread(parts, |(haplotypes, pd)| {
+                haplotypes.iter().zip(pd).map(answer).collect::<Vec<_>>()
+            });
+            let mut answers: Vec<_> = answered.into_iter().flatten().collect();
             for (r, read) in hmm_reads.iter().enumerate() {
                 for (a, haplotype) in haplotype_bases.iter().enumerate() {
                     let likelihood = std::mem::replace(&mut answers[a][r], Ok(0.0))
