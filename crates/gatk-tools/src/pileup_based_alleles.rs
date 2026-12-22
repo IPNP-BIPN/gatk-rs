@@ -188,10 +188,11 @@ impl LocusSummary {
 /// tag, or `calculateSamNmTag` over the reference) less the indel bases, per thousand aligned
 /// bases.
 pub fn mismatch_percentage(read: &BamRecord, contig_bases: &[u8]) -> i32 {
-    if let Some(TagValue::Int(value)) = read.tags.get(Tag::new(&MISMATCH_BASES_PERCENTAGE_TAG)) {
+    let tag = |name| read.tags.find(Tag::new(name));
+    if let Some(TagValue::Int(value)) = tag(&MISMATCH_BASES_PERCENTAGE_TAG).as_deref() {
         return *value as i32;
     }
-    let nm = match read.tags.get(Tag::new(b"NM")) {
+    let nm = match tag(b"NM").as_deref() {
         Some(TagValue::Int(value)) => *value as i32,
         _ => {
             let blocks =
@@ -339,8 +340,7 @@ fn is_bad_pileup_read(
         return true;
     }
     if arguments.bad_read_secondary_or_supplementary
-        && (read.flags & flags::NOT_PRIMARY_ALIGNMENT != 0
-            || read.tags.get(Tag::new(b"SA")).is_some())
+        && (read.flags & flags::NOT_PRIMARY_ALIGNMENT != 0 || read.tags.contains(Tag::new(b"SA")))
     {
         return true;
     }

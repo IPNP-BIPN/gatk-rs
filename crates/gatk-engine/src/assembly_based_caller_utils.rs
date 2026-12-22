@@ -380,12 +380,10 @@ fn adjust_quals_of_overlapping_paired_fragments(
 /// `ReadUtils.getBaseInsertionQualities` and `getBaseDeletionQualities`: the tag's phred+33
 /// string, or `DEFAULT_INSERTION_DELETION_QUAL` (45) at every base when the read has none.
 fn indel_qualities(read: &BamRecord, tag: &[u8; 2]) -> Vec<u8> {
-    match read.tags.get(htsjdk_bam::tag::Tag::new(tag)) {
-        Some(htsjdk_bam::tag::TagValue::Str(text)) => {
-            text.bytes().map(|b| b.wrapping_sub(33)).collect()
-        }
-        _ => vec![45; read.read_bases.len()],
-    }
+    read.tags.with_str(Tag::new(tag), |text| match text {
+        Some(text) => text.bytes().map(|b| b.wrapping_sub(33)).collect(),
+        None => vec![45; read.read_bases.len()],
+    })
 }
 
 /// `ReadUtils.setInsertionBaseQualities` and `setDeletionBaseQualities`: the qualities written

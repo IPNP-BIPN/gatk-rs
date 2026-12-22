@@ -26,6 +26,8 @@
 //! Each filter below therefore records which GATKRead accessor it goes through, and the accessors
 //! are implemented once, in [`read`], rather than inlined per filter.
 
+use std::borrow::Cow;
+
 use htsjdk_bam::cigar::Op;
 use htsjdk_bam::record::BamRecord;
 
@@ -348,36 +350,22 @@ pub fn mate_unmapped_and_unmapped(read: &BamRecord) -> bool {
 ///
 /// A read missing either tag passes.
 pub fn non_chimeric_original_alignment(read: &BamRecord) -> bool {
-    let oa = read.tags.iter().find(|(t, _)| t.name() == *b"OA");
-    let mate_contig = read.tags.iter().find(|(t, _)| t.name() == *b"XM");
-    match (oa, mate_contig) {
-        (Some((_, oa_value)), Some((_, mate_value))) => {
-            // AddOriginalAlignmentTags.getOAContig takes the first comma-separated field of OA.
-            let oa_text = tag_text(oa_value);
-            let contig = oa_text.split(',').next().unwrap_or("");
-            contig == tag_text(mate_value)
-        }
-        _ => true,
-    }
+    let Some(oa) = tag_value(read, b"OA") else {
+        return true;
+    };
+    tag_value(read, b"XM").is_none_or(|mate_contig| {
+        // AddOriginalAlignmentTags.getOAContig takes the first comma-separated field of OA.
+        tag_text(&oa).split(',').next().unwrap_or("") == tag_text(&mate_contig)
+    })
 }
 
-/// A tag's value as text, absent when the record does not carry the tag.
-///
-/// The reference reaches every tag these filters read through `getAttributeAsInteger` or
-/// `getAttributeAsFloat`, both of which fall back to `toString()` on whatever the record holds, so
-/// text is the common denominator rather than a simplification.
-fn tag_string<'a>(read: &'a BamRecord, name: &[u8; 2]) -> Option<&'a str> {
-    read.tags
-        .iter()
-        .find(|(tag, _)| tag.name() == *name)
-        .map(|(_, value)| tag_text(value))
-}
-
-fn tag_value<'a>(read: &'a BamRecord, name: &[u8; 2]) -> Option<&'a htsjdk_bam::tag::TagValue> {
-    read.tags
-        .iter()
-        .find(|(tag, _)| tag.name() == *name)
-        .map(|(_, value)| value)
+/// A tag's value, absent when the record does not carry the tag: looked for where the tags lie,
+/// since a read whose list of tags has been made costs every later copy of it a string a tag.
+fn tag_value<'a>(
+    read: &'a BamRecord,
+    name: &[u8; 2],
+) -> Option<Cow<'a, htsjdk_bam::tag::TagValue>> {
+    read.tags.find(htsjdk_bam::tag::Tag::new(name))
 }
 
 /// `getAttributeAsInteger`: `None` when absent, `Some(None)` where the reference throws
@@ -387,7 +375,7 @@ fn tag_value<'a>(read: &'a BamRecord, name: &[u8; 2]) -> Option<&'a htsjdk_bam::
 /// above `Integer.MAX_VALUE`, which is a `Long`.
 fn attribute_as_integer(read: &BamRecord, name: &[u8; 2]) -> Option<Option<i32>> {
     use htsjdk_bam::tag::TagValue;
-    Some(match tag_value(read, name)? {
+    Some(match &*tag_value(read, name)? {
         TagValue::Int(value) => i32::try_from(*value).ok(),
         TagValue::Char(c) => (*c as char).to_string().parse().ok(),
         TagValue::Str(text) => text.parse().ok(),
@@ -398,7 +386,7 @@ fn attribute_as_integer(read: &BamRecord, name: &[u8; 2]) -> Option<Option<i32>>
 /// `getAttributeAsFloat`: a `Float` is itself, anything else `Float.parseFloat(value.toString())`.
 fn attribute_as_float(read: &BamRecord, name: &[u8; 2]) -> Option<Option<f32>> {
     use htsjdk_bam::tag::TagValue;
-    Some(match tag_value(read, name)? {
+    Some(match &*tag_value(read, name)? {
         TagValue::Float(value) => Some(*value),
         TagValue::Int(value) => value.to_string().parse().ok(),
         TagValue::Char(c) => (*c as char).to_string().parse().ok(),
@@ -407,6 +395,11 @@ fn attribute_as_float(read: &BamRecord, name: &[u8; 2]) -> Option<Option<f32>> {
     })
 }
 
+/// A tag's value as text.
+///
+/// The reference reaches every tag these filters read through `getAttributeAsInteger` or
+/// `getAttributeAsFloat`, both of which fall back to `toString()` on whatever the record holds, so
+/// text is the common denominator rather than a simplification.
 fn tag_text(value: &htsjdk_bam::tag::TagValue) -> &str {
     match value {
         htsjdk_bam::tag::TagValue::Str(text) => text,
@@ -679,7 +672,7 @@ impl Parameterized {
                 // `readGroup != null && rg.equals(this.readGroup)`: the argument is checked for
                 // null, the read's group is not. A read with no RG tag therefore throws a
                 // NullPointerException rather than being filtered out, and the corpus carries one.
-                tag_string(read, b"RG").map(|group| group == keep)
+                tag_value(read, b"RG").map(|group| tag_text(&group) == keep)
             }
             Parameterized::NotOpticalDuplicate => {
                 // `MarkDuplicatesSparkUtils.OPTICAL_DUPLICATE_TOTAL_ATTRIBUTE_NAME` is "OD".
@@ -1014,13 +1007,11 @@ pub mod with_header {
             return true;
         }
         // The read's own PU tag wins over the read group's, which is what getPlatformUnit does.
-        let own = read.tags.iter().find_map(|(tag, value)| {
-            (tag.name() == *b"PU").then_some(match value {
-                htsjdk_bam::tag::TagValue::Str(text) => text.as_str(),
-                _ => "",
-            })
-        });
-        let unit = own.or_else(|| attribute(read, header, "PU"));
+        let own = tag_value(read, b"PU");
+        let unit = own
+            .as_deref()
+            .map(tag_text)
+            .or_else(|| attribute(read, header, "PU"));
         match unit {
             Some(value) => !blacklist.iter().any(|b| b == value),
             None => true,

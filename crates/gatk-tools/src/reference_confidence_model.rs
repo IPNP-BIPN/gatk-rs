@@ -746,7 +746,7 @@ impl<'a> RefVsAny<'_, 'a> {
 
 /// `getOriginalSoftStart` and `getOriginalSoftEnd`: the `os` and `oe` tags finalization wrote.
 fn original_soft_clips(read: &BamRecord) -> Result<(i32, i32), EngineError> {
-    let clip = |tag, name| match read.tags.get(Tag::new(tag)) {
+    let clip = |tag, name| match read.tags.find(Tag::new(tag)).as_deref() {
         Some(TagValue::Int(value)) => Ok(*value as i32),
         _ => Err(EngineError::Runtime {
             class: "GATKException".to_string(),

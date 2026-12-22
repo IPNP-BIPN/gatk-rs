@@ -1391,15 +1391,10 @@ fn fails_genotyping_filters(
     unclipped_read_length(read) < READ_LENGTH_FILTER_THRESHOLD
         || read.mapping_quality < mapping_quality_threshold
         || !gatk_readfilter::mate_on_same_contig_or_no_mapped_mate(read)
-        || keep_rg.is_some_and(|keep| read_group(read) != Some(keep))
-}
-
-/// The read's `RG`.
-fn read_group(read: &BamRecord) -> Option<&str> {
-    match read.tags.get(htsjdk_bam::tag::Tag::new(b"RG")) {
-        Some(htsjdk_bam::tag::TagValue::Str(group)) => Some(group.as_str()),
-        _ => None,
-    }
+        || keep_rg.is_some_and(|keep| {
+            let tag = htsjdk_bam::tag::Tag::new(b"RG");
+            read.tags.with_str(tag, |group| group != Some(keep))
+        })
 }
 
 /// The `finalizeRegion` switches HaplotypeCaller passes.

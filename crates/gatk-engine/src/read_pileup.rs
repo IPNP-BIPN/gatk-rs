@@ -203,10 +203,8 @@ impl<'a> ReadPileup<'a> {
 
 /// `GATKRead.getReadGroup`.
 fn read_group_of(read: &BamRecord) -> Option<String> {
-    match read.tags.get(htsjdk_bam::tag::Tag::new(b"RG")) {
-        Some(htsjdk_bam::tag::TagValue::Str(id)) => Some(id.clone()),
-        _ => None,
-    }
+    let tag = htsjdk_bam::tag::Tag::new(b"RG");
+    read.tags.with_str(tag, |id| id.map(str::to_string))
 }
 
 /// `ReadUtils.getSampleName`: the read group's `SM`, or null if either the group or the field is
