@@ -34,4 +34,4 @@ jobs:
       - run: cargo build --release --manifest-path measure/deflate/Cargo.toml
 
       - run: |
-          { lscpu | grep 'Model name'; measure/deflate/target/release/deflaters /tmp/scale-data/NA12878.chr20.bam 256 5; } | tee -a "$GITHUB_STEP_SUMMARY"
+          { lscpu | grep 'Model name'; measure/deflate/target/release/deflaters /tmp/scale-data/NA12878.chr20.bam 256 5 2>&1; } | tee -a "$GITHUB_STEP_SUMMARY"

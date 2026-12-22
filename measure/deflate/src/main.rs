@@ -4,6 +4,7 @@
 //! file's own blocks through every inflater. The codecs take turns within a round, so a slow spell
 //! of the machine falls on all of them. A first round, not timed, checks what each one writes.
 
+use std::hash::Hasher;
 use std::hint::black_box;
 use std::io::Read;
 
@@ -259,16 +260,18 @@ fn main() {
     println!("| deflate | MiB/s, median | range | size |\n|---|---|---|---|");
     let mut packed_sizes = Vec::new();
     for (name, codec) in &mut deflaters {
-        let mut size = 0;
+        let (mut size, mut hash) = (0, std::hash::DefaultHasher::new());
         for block in raw.chunks(BLOCK) {
             let mut packed = Vec::new();
             codec(block, &mut packed);
             size += packed.len();
+            hash.write(&packed);
             let mut back = vec![0; block.len()];
             inflate(&packed, &mut back);
             assert!(back == block, "{name} writes what does not read back");
         }
         packed_sizes.push(size as f64 / raw.len() as f64);
+        eprintln!("{name}: {size} bytes, {:016x}", hash.finish());
     }
     let mut times = vec![Vec::new(); deflaters.len()];
     for _ in 0..rounds {

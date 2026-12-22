@@ -14,3 +14,5 @@ isal-sys = "0.5.3"
 libc = "0.2"
 libdeflate-sys = "=1.26.1"
 libz-rs-sys = "=0.6.8"
+# libz-rs-sys 0.6.8 does not build with a later zlib-rs.
+zlib-rs = "=0.6.8"
