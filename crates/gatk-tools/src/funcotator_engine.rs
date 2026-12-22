@@ -756,7 +756,7 @@ pub struct GencodeFuncotation {
 }
 
 impl GencodeFuncotation {
-    fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         GencodeFuncotation {
             hugo_symbol: None,
             ncbi_build: None,

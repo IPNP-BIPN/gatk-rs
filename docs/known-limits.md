@@ -29,7 +29,7 @@ There are 107 construction sites over 20 files, and about 45 more reasons reach 
 
 | kind | what is refused |
 |---|---|
-| formats | CRAM in and out of Picard-origin and Spark tools (being closed: see the release checklist); BCF in VcfFormatConverter; HDF5 counts and panels of normals; block-compressed and `.bci` SV evidence; Funcotator's `simpleXSV`, `locatableXSV` and `cosmic` data sources; an indexless `--features-file` |
+| formats | CRAM in and out of Picard-origin and Spark tools (being closed: see the release checklist); BCF in VcfFormatConverter; HDF5 counts and panels of normals; block-compressed and `.bci` SV evidence; Funcotator's `locatableXSV` and `cosmic` data sources; an indexless `--features-file` |
 | engine features | some GATK read filters; `-L unmapped`; more than one `--input` where GATK merges them; block gathering in GatherVcfs; a Spark cluster master; Spark sort sampling over several partitions |
 | second algorithms | `--pedigree` family priors (CalculateGenotypePosteriors, VariantEval, VariantAnnotator); FlowBasedHMM and FlowFeatureMapper's GVCF writer; CpxVariantInterpreter; CompareReferences `FULL_ALIGNMENT`; FilterAlignmentArtifacts realignment |
 | DepthOfCoverage | the TABLE format, `--partition-type` beyond sample, gene coverage, `--include-deletions`, partitioned quantiles |

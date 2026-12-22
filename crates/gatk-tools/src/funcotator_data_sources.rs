@@ -2,14 +2,18 @@
 //! variant.
 //!
 //! Ported from `org.broadinstitute.hellbender.tools.funcotator` (GATK 4.7.0.0):
-//! `DataSourceFuncotationFactory`, which they share, and `dataSources.vcf.VcfFuncotationFactory`.
+//! `DataSourceFuncotationFactory`, which they share, `dataSources.vcf.VcfFuncotationFactory` and
+//! `dataSources.xsv.SimpleKeyXsvFuncotationFactory`.
 
+use crate::funcotator::transcript_id_without_version_number;
 use crate::funcotator_engine::{
     java_string_compare, put, table, Allele, EngineError, Funcotation, TableFuncotation,
 };
+use crate::sv_breakpoints::java_lines;
 use gatk_engine::java_hash::JavaHashMap;
 use htsjdk_vcf::header::{Cardinality, HeaderLine, LineType};
 use htsjdk_vcf::variant::{Value, VariantContext};
+use std::collections::{BTreeMap, HashMap};
 
 /// What every one of them has: `DataSourceFuncotationFactory`.
 pub struct Source {
@@ -283,6 +287,161 @@ impl VcfSource {
     }
 }
 
+/// `Utils.split`: the pieces `delimiter` parts, less the empty ones at the end.
+fn split(text: &str, delimiter: &str) -> Vec<String> {
+    if text.is_empty() {
+        return vec![String::new()];
+    }
+    let mut pieces: Vec<String> = if delimiter.is_empty() {
+        text.chars().map(String::from).collect()
+    } else {
+        text.split(delimiter).map(String::from).collect()
+    };
+    while pieces.last().is_some_and(String::is_empty) {
+        pieces.pop();
+    }
+    pieces
+}
+
+/// `ArrayList.remove(int)`.
+fn remove(items: &mut Vec<String>, index: i32) -> Result<String, EngineError> {
+    match usize::try_from(index) {
+        Ok(at) if at < items.len() => Ok(items.remove(at)),
+        _ => Err(EngineError {
+            class: "java.lang.IndexOutOfBoundsException",
+            message: format!("Index {index} out of bounds for length {}", items.len()),
+        }),
+    }
+}
+
+fn malformed(message: String) -> EngineError {
+    EngineError {
+        class: "org.broadinstitute.hellbender.exceptions.UserException$MalformedFile",
+        message: format!("Unknown file is malformed: {message}"),
+    }
+}
+
+/// `SimpleKeyXsvFuncotationFactory`: a table with a row of values a gene or a transcript.
+pub struct KeyedTable {
+    pub source: Source,
+    names: Vec<String>,
+    of_transcripts: bool,
+    rows: HashMap<String, Vec<String>>,
+}
+
+impl KeyedTable {
+    /// The table in `text`, the file at `uri` that a checked config of these `properties` names.
+    pub fn new(
+        properties: &BTreeMap<String, String>,
+        uri: &str,
+        text: &str,
+        overrides: &[(String, String)],
+    ) -> Result<KeyedTable, EngineError> {
+        let (name, delimiter) = (&properties["name"], &properties["xsv_delimiter"]);
+        let key_column = properties["xsv_key_column"].parse().unwrap_or_default();
+        let of_transcripts = properties["xsv_key"] == "TRANSCRIPT_ID";
+        let permissive = properties["xsv_permissive_cols"].eq_ignore_ascii_case("true");
+
+        let mut lines = java_lines(text).into_iter();
+        // `\s`
+        let blank = [' ', '\t', '\n', '\u{b}', '\u{c}', '\r'];
+        let mut names: Vec<String> = (split(lines.next().unwrap_or_default(), delimiter).iter())
+            .map(|column| format!("{name}_{}", column.trim_matches(blank).replace(' ', "_")))
+            .collect();
+        if names.len() < 2 {
+            return Err(malformed(format!(
+                "Data Source is badly formatted ({uri}) - contains too few columns ({})!  Is the \
+                 delimiter specified incorrectly?",
+                names.len()
+            )));
+        }
+        remove(&mut names, key_column)?;
+
+        let mut rows = HashMap::new();
+        let (mut number, mut empty) = (2, false);
+        for line in lines {
+            // An empty line is one too many only when another follows it.
+            if line.is_empty() && !empty {
+                empty = true;
+                continue;
+            }
+            if empty {
+                return Err(malformed(format!(
+                    "File contains an empty line ({number}).  All lines must have data."
+                )));
+            }
+            let mut row = split(line, delimiter);
+            let mut key = remove(&mut row, key_column)?;
+            if of_transcripts {
+                key = transcript_id_without_version_number(&key);
+            }
+            let (found, wanted) = (row.len(), names.len());
+            if found != wanted && !permissive {
+                return Err(malformed(format!(
+                    "Data Source is badly formatted ({uri}) - row {number} does not contain the \
+                     same number of columns as header ({found} != {wanted})!"
+                )));
+            }
+            if found > wanted {
+                row.pop();
+            } else {
+                row.resize(wanted, String::new());
+            }
+            rows.insert(key, row);
+            number += 1;
+        }
+
+        let mut fields = Vec::new();
+        for column in &names {
+            put(&mut fields, column, String::new());
+        }
+        Ok(KeyedTable {
+            source: Source::new(name, &properties["version"], fields, overrides),
+            names,
+            of_transcripts,
+            rows,
+        })
+    }
+
+    /// `createFuncotationsOnVariant`, for the genes or transcripts of the GENCODE `funcotations`.
+    pub fn funcotations(
+        &self,
+        alternates: &[Allele],
+        funcotations: &[Funcotation],
+    ) -> Result<Vec<Funcotation>, EngineError> {
+        let mut out = Vec::new();
+        for funcotation in funcotations {
+            let Funcotation::Gencode(gencode) = funcotation else {
+                continue;
+            };
+            let transcript = || gencode.annotation_transcript.as_deref();
+            let key = if self.of_transcripts {
+                transcript().map(transcript_id_without_version_number)
+            } else {
+                gencode.hugo_symbol.clone()
+            };
+            let mut fields = self.source.fields.clone();
+            if let Some(row) = key.and_then(|key| self.rows.get(&key)) {
+                // A row of two columns too many has lost one of them.
+                if row.len() != self.names.len() {
+                    return Err(EngineError {
+                        class: "org.broadinstitute.hellbender.exceptions.UserException$BadInput",
+                        message: "Bad input: Field names and Field values are of different \
+                                  lengths!  This must not be!"
+                            .to_string(),
+                    });
+                }
+                for (column, value) in self.names.iter().zip(row) {
+                    put(&mut fields, column, value.clone());
+                }
+            }
+            let name = &self.source.name;
+            out.extend((alternates.iter()).map(|alternate| table(&fields, alternate, name)));
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,6 +510,78 @@ mod tests {
             found(&source, variant, "1\t100\t.\tG\tT\t.\t.\tZZ=1;AF=1\n").unwrap_err(),
             "Bad input: Metadata was not valid for the given field names.  Unmatched fields: X_ZZ"
         );
+    }
+
+    #[test]
+    fn a_keyed_table_has_a_row_a_gene() {
+        let config = |delimiter: &str, key: &str, permissive: &str| {
+            let pairs = [
+                ("name", "X"),
+                ("version", "1"),
+                ("xsv_delimiter", delimiter),
+                ("xsv_key_column", "1"),
+                ("xsv_key", key),
+                ("xsv_permissive_cols", permissive),
+            ];
+            BTreeMap::from(pairs.map(|(key, value)| (key.to_string(), value.to_string())))
+        };
+        let read = |properties: &BTreeMap<String, String>, text: &str| {
+            KeyedTable::new(properties, "file:///t", text, &[]).map_err(|error| error.message)
+        };
+        let gene = |hugo: &str, transcript: &str| {
+            let mut gene = crate::funcotator_engine::GencodeFuncotation::empty();
+            gene.hugo_symbol = Some(hugo.to_string());
+            gene.annotation_transcript = Some(transcript.to_string());
+            Funcotation::Gencode(Box::new(gene))
+        };
+        let alternates = [Allele("T".to_string())];
+        let values = |table: &KeyedTable, gene: Funcotation| -> Result<String, String> {
+            let found = table.funcotations(&alternates, &[gene]);
+            let found = found.map_err(|error| error.message)?;
+            let names = found[0].field_names();
+            let values: Vec<String> = (names.iter())
+                .map(|name| format!("{name}={}", found[0].field(name).unwrap()))
+                .collect();
+            Ok(values.join(" "))
+        };
+
+        // The last row of a gene wins, short rows are filled, and one column too many goes.
+        let text = " A b \tgene\tC\n1\tG1\t2\n3\tG1\n4\tG2\t5\t6\n7\tG3\t8\t9\t10\n\n";
+        let table = read(&config("\t", "GENE_NAME", " true"), text);
+        assert_eq!(
+            table.err().unwrap(),
+            "Unknown file is malformed: Data Source is badly formatted (file:///t) - row 3 does not \
+             contain the same number of columns as header (1 != 2)!"
+        );
+        let table = read(&config("\t", "GENE_NAME", "TRUE"), text).unwrap();
+        assert_eq!(values(&table, gene("G1", "")).unwrap(), "X_A_b=3 X_C=");
+        assert_eq!(values(&table, gene("G2", "")).unwrap(), "X_A_b=4 X_C=5");
+        assert_eq!(values(&table, gene("G4", "")).unwrap(), "X_A_b= X_C=");
+        assert_eq!(
+            values(&table, gene("G3", "")).unwrap_err(),
+            "Bad input: Field names and Field values are of different lengths!  This must not be!"
+        );
+
+        // A transcript is known without its version on either side.
+        let text = "a,id\n1,ENST1.4\n";
+        let table = read(&config(",", "TRANSCRIPT_ID", "false"), text).unwrap();
+        assert_eq!(values(&table, gene("", "ENST1.7")).unwrap(), "X_a=1");
+
+        let refused = |text: &str| {
+            read(&config(",", "GENE_NAME", "false"), text)
+                .err()
+                .unwrap()
+        };
+        assert_eq!(
+            refused("a\tid\n"),
+            "Unknown file is malformed: Data Source is badly formatted (file:///t) - contains too \
+             few columns (1)!  Is the delimiter specified incorrectly?"
+        );
+        assert_eq!(
+            refused("a,id\n1,G\n\n2,H\n"),
+            "Unknown file is malformed: File contains an empty line (3).  All lines must have data."
+        );
+        assert_eq!(refused("a,id\n1\n"), "Index 1 out of bounds for length 1");
     }
 
     #[test]
