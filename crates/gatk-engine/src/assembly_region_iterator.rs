@@ -337,7 +337,7 @@ pub fn unfilled_regions<C: Located>(
     args: &AssemblyRegionArgs,
     header: &SamHeader,
     is_active: &mut dyn FnMut(&EmittedLocus, Option<&C>) -> ActivityAnswer,
-) -> Result<Vec<AssemblyRegion>, RegionError> {
+) -> Result<Vec<CutRegion>, RegionError> {
     let mut cutter = RegionCutter::new(shard, args, header);
     for_each_interval_context(
         contexts,
@@ -348,14 +348,53 @@ pub fn unfilled_regions<C: Located>(
     cutter.finish()
 }
 
+/// A region cut and not filled yet, by its contig's place in the header: a contig has hundreds of
+/// thousands of them, which an [`AssemblyRegion`] each and its two contig names made six times
+/// larger.
+#[derive(Debug, Clone, Copy)]
+pub struct CutRegion {
+    contig: u32,
+    active: (i32, i32),
+    padded: (i32, i32),
+    is_active: bool,
+}
+
+impl CutRegion {
+    pub fn is_active(&self) -> bool {
+        self.is_active
+    }
+
+    pub fn padded_span(&self, header: &SamHeader) -> SimpleInterval {
+        self.interval(self.padded, header)
+    }
+
+    fn interval(&self, (start, end): (i32, i32), header: &SamHeader) -> SimpleInterval {
+        SimpleInterval {
+            contig: header.sequences[self.contig as usize].name.clone(),
+            start,
+            end,
+        }
+    }
+
+    fn region(&self, header: &SamHeader) -> Result<AssemblyRegion, RegionError> {
+        AssemblyRegion::new(
+            self.interval(self.active, header),
+            self.padded_span(header),
+            self.is_active,
+        )
+    }
+}
+
 /// [`unfilled_regions`]' state, fed one locus at a time, so a traversal that walks a shard's loci
 /// a window at a time keeps one profile across the windows.
 pub struct RegionCutter<'a> {
     args: &'a AssemblyRegionArgs,
     header: &'a SamHeader,
     profile: ActivityProfile,
+    /// The shard's contig in the header, 0 for one the header lacks: cutting it is refused.
+    contig: u32,
     pending: std::collections::VecDeque<AssemblyRegion>,
-    ready: Vec<AssemblyRegion>,
+    ready: Vec<CutRegion>,
 }
 
 impl<'a> RegionCutter<'a> {
@@ -365,15 +404,15 @@ impl<'a> RegionCutter<'a> {
             .first()
             .map(|interval| interval.contig.clone())
             .unwrap_or_default();
-        let contig_length = header
+        let place = header
             .sequences
             .iter()
-            .find(|sequence| sequence.name == contig)
-            .map(|sequence| sequence.length)
-            .unwrap_or(i32::MAX);
+            .position(|sequence| sequence.name == contig);
+        let contig_length = place.map_or(i32::MAX, |place| header.sequences[place].length);
         RegionCutter {
             args,
             header,
+            contig: place.unwrap_or(0) as u32,
             profile: ActivityProfile::band_pass(
                 args.max_prob_propagation_distance,
                 args.active_prob_threshold,
@@ -435,10 +474,20 @@ impl<'a> RegionCutter<'a> {
             };
             if is_after(&here, front.padded_span(), self.header) == Some(true) {
                 let region = self.pending.pop_front().expect("just peeked");
-                self.ready.push(region);
+                self.ready.push(self.cut(&region));
             }
         }
         Ok(())
+    }
+
+    fn cut(&self, region: &AssemblyRegion) -> CutRegion {
+        let (active, padded) = (region.span(), region.padded_span());
+        CutRegion {
+            contig: self.contig,
+            active: (active.start, active.end),
+            padded: (padded.start, padded.end),
+            is_active: region.is_active(),
+        }
     }
 
     /// How many regions are ready and not yet taken.
@@ -447,16 +496,17 @@ impl<'a> RegionCutter<'a> {
     }
 
     /// The first `count` ready regions, taken out.
-    pub fn take_ready(&mut self, count: usize) -> Vec<AssemblyRegion> {
+    pub fn take_ready(&mut self, count: usize) -> Vec<CutRegion> {
         self.ready.drain(..count).collect()
     }
 
     /// Out of loci: close the profile with forceConversion, then drain the queue.
-    pub fn finish(mut self) -> Result<Vec<AssemblyRegion>, RegionError> {
+    pub fn finish(mut self) -> Result<Vec<CutRegion>, RegionError> {
         if !self.profile.is_empty() {
             self.push_popped(true)?;
         }
-        self.ready.extend(self.pending.drain(..));
+        let rest: Vec<CutRegion> = self.pending.iter().map(|region| self.cut(region)).collect();
+        self.ready.extend(rest);
         Ok(self.ready)
     }
 }
@@ -468,7 +518,7 @@ impl<'a> RegionCutter<'a> {
 /// the region being filled needs: a read is gone once it is behind the region and not in it.
 pub struct RegionFiller<'h, I: Iterator<Item = BamRecord>> {
     reads: std::iter::Peekable<I>,
-    ready: std::vec::IntoIter<AssemblyRegion>,
+    ready: std::vec::IntoIter<CutRegion>,
     force_active: bool,
     header: &'h SamHeader,
     previous_region_reads: Vec<BamRecord>,
@@ -477,7 +527,7 @@ pub struct RegionFiller<'h, I: Iterator<Item = BamRecord>> {
 impl<'h, I: Iterator<Item = BamRecord>> RegionFiller<'h, I> {
     pub fn new(
         reads: I,
-        ready: Vec<AssemblyRegion>,
+        ready: Vec<CutRegion>,
         force_active: bool,
         header: &'h SamHeader,
     ) -> RegionFiller<'h, I> {
@@ -524,7 +574,7 @@ impl<'h, I: Iterator<Item = BamRecord>> RegionFiller<'h, I> {
         // span, in this order: those are the only ones copied.
         self.previous_region_reads = match self.ready.as_slice().first() {
             Some(next) => {
-                let next = next.padded_span();
+                let next = next.padded_span(header);
                 region
                     .reads()
                     .iter()
@@ -556,7 +606,7 @@ impl<'s> RegionFiller<'_, Box<dyn Iterator<Item = BamRecord> + 's>> {
     pub fn extend(
         &mut self,
         reads: Box<dyn Iterator<Item = BamRecord> + 's>,
-        regions: Vec<AssemblyRegion>,
+        regions: Vec<CutRegion>,
     ) {
         let rest: Vec<BamRecord> = std::mem::replace(
             &mut self.reads,
@@ -570,7 +620,7 @@ impl<'s> RegionFiller<'_, Box<dyn Iterator<Item = BamRecord> + 's>> {
             .ready
             .as_slice()
             .iter()
-            .cloned()
+            .copied()
             .chain(regions)
             .collect::<Vec<_>>()
             .into_iter();
@@ -581,8 +631,8 @@ impl<I: Iterator<Item = BamRecord>> Iterator for RegionFiller<'_, I> {
     type Item = Result<TraversedRegion, RegionError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let region = self.ready.next()?;
-        Some(self.fill(region))
+        let region = self.ready.next()?.region(self.header);
+        Some(region.and_then(|region| self.fill(region)))
     }
 }
 

@@ -35,10 +35,10 @@
 //! `WellformedReadFilter` **and** `ReadFilterLibrary.MappedReadFilter`. An unmapped read parked at
 //! its mate's coordinate reaches a `ReadWalker` and never reaches this traversal.
 
-use crate::assembly_region::{AssemblyRegion, RegionError};
+use crate::assembly_region::RegionError;
 use crate::assembly_region_iterator::{
-    assembly_regions, group_intervals_by_contig, ActivityAnswer, AssemblyRegionArgs, ReadShard,
-    RegionCutter, RegionFiller, TraversedRegion,
+    assembly_regions, group_intervals_by_contig, ActivityAnswer, AssemblyRegionArgs, CutRegion,
+    ReadShard, RegionCutter, RegionFiller, TraversedRegion,
 };
 use crate::interval::SimpleInterval;
 use crate::java_random::JavaRandom;
@@ -889,6 +889,10 @@ impl<'a, 'h: 'a, 'r: 's, 's> ShardWalk<'a, 'h, 'r, 's> {
                 if self.release_before(after, needs_reads) {
                     return Ok(true);
                 }
+                None => continue,
+            };
+            if self.release_before(after, needs_reads) {
+                return Ok(true);
             }
         }
     }
@@ -971,7 +975,7 @@ impl<'a, 'h: 'a, 'r: 's, 's> ShardWalk<'a, 'h, 'r, 's> {
     }
 
     /// The regions handed to the filler, with the reads of those the tool reads.
-    fn release(&mut self, regions: Vec<AssemblyRegion>, needs_reads: &dyn Fn(bool) -> bool) {
+    fn release(&mut self, regions: Vec<CutRegion>, needs_reads: &dyn Fn(bool) -> bool) {
         self.released += regions.len();
         let slot = self.failure.clone();
         let fill = move |read: Result<BamRecord, String>| {
@@ -988,12 +992,12 @@ impl<'a, 'h: 'a, 'r: 's, 's> ShardWalk<'a, 'h, 'r, 's> {
                     .iter()
                     .filter(|region| self.args.force_active || needs_reads(region.is_active()))
                 {
-                    let span = region.padded_span();
+                    let span = region.padded_span(self.header);
                     match needed.last_mut() {
                         Some(last) if last.contig == span.contig && span.start <= last.end + 1 => {
                             last.end = last.end.max(span.end);
                         }
-                        _ => needed.push(span.clone()),
+                        _ => needed.push(span),
                     }
                 }
                 let input: ReadStream<'s> = match needed.last() {
