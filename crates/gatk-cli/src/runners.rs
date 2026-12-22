@@ -6065,18 +6065,29 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
     // window, a record's filters read no other record.
     let mut filter_chunk = |kept: Vec<htsjdk_vcf::variant::VariantContext>|
      -> Result<Vec<htsjdk_vcf::variant::VariantContext>, Thrown> {
+        // `apply` with `applyForAllele`: each alternate is filtered as a record of its own, which
+        // has no filter yet.
+        let mut splits = Vec::new();
+        if allele_specific {
+            for record in &kept {
+                let alternates = record.alleles.iter().skip(1);
+                let split = alternates.map(|alternate| simple_split(record, alternate));
+                splits.push(split.collect::<Result<Vec<_>, _>>()?);
+            }
+        }
         let mut mask = filtration::Mask::default();
         if let Some(features) = &mut mask_features {
-            for record in &kept {
-                // A record that has the mask's filter already is not asked about.
-                let filtered = !tool_arguments.invalidate_previous_filters
-                    && (record.filters.iter().flatten()).any(|name| *name == tool_arguments.mask_name);
-                if !filtered {
-                    let extension = tool_arguments.mask_extension;
-                    let start = (record.start as i32).saturating_sub(extension).max(1);
-                    let stop = (record.stop as i32).saturating_add(extension);
-                    features.query(&record.contig, start, stop)?;
-                }
+            // A record that has the mask's filter already is not asked about.
+            let masked = |record: &htsjdk_vcf::variant::VariantContext| {
+                !tool_arguments.invalidate_previous_filters
+                    && (record.filters.iter().flatten()).any(|name| *name == tool_arguments.mask_name)
+            };
+            let whole = kept.iter().filter(|record| !allele_specific && !masked(record));
+            for record in whole.chain(splits.iter().flatten()) {
+                let extension = tool_arguments.mask_extension;
+                let start = (record.start as i32).saturating_sub(extension).max(1);
+                let stop = (record.stop as i32).saturating_add(extension);
+                features.query(&record.contig, start, stop)?;
             }
             mask = features.mask();
         }
@@ -6089,15 +6100,13 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
 
         let mut written = kept;
         if allele_specific {
-            // `apply` with `applyForAllele`: each alternate is filtered as a record of its own, the
-            // results are merged by `addAlleleAndSiteFilters`, and the record's genotypes are never
-            // filtered at all, because the split carries none.
+            // The alternates' results are merged by `addAlleleAndSiteFilters`, and the record's
+            // genotypes are never filtered at all, because the split carries none.
             for (index, record) in written.iter_mut().enumerate() {
                 let original = &record.clone();
                 let mut allele_filters = Vec::new();
-                for alternate in original.alleles.iter().skip(1) {
-                    let split = simple_split(original, alternate)?;
-                    let split = filtration_record(&split, &site, &genotype, genotypes);
+                for split in &splits[index] {
+                    let split = filtration_record(split, &site, &genotype, genotypes);
                     // The neighbours a cluster test reads are the file's, around the split.
                     let saved = std::mem::replace(&mut records[index], split);
                     let one = filtration::filter_one(
