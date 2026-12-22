@@ -11,10 +11,10 @@
 //! partition can hold, because a batch's insert-size statistics decide the pairs in it. Nothing of
 //! a read aligned on its own depends on its batch, whose size is then BWA's own.
 
-use std::cell::{Cell, OnceCell};
 use std::io::BufRead;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::{Mutex, OnceLock};
 
 use clap::Parser;
 use htsjdk_bam::cigar::Cigar;
@@ -142,23 +142,24 @@ impl Answers<'_> {
 
 /// An image as `bwa mem` takes it: the index of its contigs, on disk once it is asked for.
 pub struct Index {
-    image: Cell<Vec<u8>>,
-    built: OnceCell<Result<tempfile::TempDir, String>>,
+    image: Mutex<Vec<u8>>,
+    built: OnceLock<Result<tempfile::TempDir, String>>,
 }
 
 impl Index {
     pub fn new(image: Vec<u8>) -> Self {
         Index {
-            image: Cell::new(image),
-            built: OnceCell::new(),
+            image: Mutex::new(image),
+            built: OnceLock::new(),
         }
     }
 
     fn prefix(&self) -> Result<std::path::PathBuf, String> {
         let build = || {
+            let mut image = self.image.lock().map_err(|error| error.to_string())?;
             let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
             let fasta = directory.path().join("reference.fa");
-            std::fs::write(&fasta, fasta_from_image(&self.image.take())?)
+            std::fs::write(&fasta, fasta_from_image(&std::mem::take(&mut *image))?)
                 .map_err(|error| error.to_string())?;
             let index = IndexCommand::try_parse_from(["index", &*fasta.to_string_lossy()])
                 .map_err(|error| error.to_string())?;
