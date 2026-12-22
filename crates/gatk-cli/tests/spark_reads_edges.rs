@@ -644,6 +644,8 @@ fn a_negative_quality_is_not_counted_and_not_given_to_a_read() {
         "ReadAnonymizer -I {in} -R {ref} -O {bam}",
         "ClipReads -I {in} -O {bam} -CT 1-3 -CR WRITE_Q0S",
         "ClipReads -I {in} -O {bam} -CT 1-3 -CR HARDCLIP_BASES",
+        // The read starts before the padded region, and is cut there.
+        "HaplotypeCaller -I {in} -R {ref} -O {out} -L chr1:112-120 --force-active true",
     ] {
         let (status, stderr, _) = run(&command.split(' ').collect::<Vec<_>>());
         assert_eq!(status, 3, "{command}: {stderr}");

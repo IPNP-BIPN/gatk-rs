@@ -375,8 +375,10 @@ pub fn hard_clip_bases_owned(
     });
     record.read_bases.truncate(end);
     record.read_bases.drain(..copy_start);
-    record.base_qualities.truncate(end);
-    record.base_qualities.drain(..copy_start);
+    let mut kept = std::mem::take(&mut record.base_qualities);
+    kept.truncate(end);
+    kept.drain(..copy_start);
+    read::set_base_qualities(&mut record, kept);
     if let Some(indel) = indel {
         for (tag, quals) in indel {
             if quals.len() < end {
