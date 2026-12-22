@@ -265,6 +265,33 @@ fn a_mask_is_read_in_every_format() {
     }
 }
 
+/// Of each alternate the mask is asked as of a record that has no filter, whatever its record's are.
+#[test]
+fn a_mask_is_asked_for_each_allele_of_a_record_it_filtered_before() {
+    let path = scratch("mask-alleles");
+    let input = INPUT.replace("\tC\t50\t.\t", "\tC,G\t50\tM\t");
+    std::fs::write(path("in.vcf"), input).expect("the input");
+    std::fs::write(path("mask.bed"), features("bed")).expect("a mask");
+    index(&path("mask.bed"), &features("bed"));
+    let (input, mask, out) = (path("in.vcf"), path("mask.bed"), path("out.vcf"));
+    for (more, expected) in [
+        (&[][..], ["SITE|SITE", "M|M"]),
+        (&["--filter-not-in-mask"], ["M|M", "SITE|SITE"]),
+    ] {
+        let mut args = vec!["VariantFiltration", "-V", &input, "-O", &out];
+        args.extend(["--mask", &mask, "--mask-name", "M"]);
+        args.extend(["--apply-allele-specific-filters"].iter().chain(more));
+        let (status, stderr) = run(&args);
+        assert_eq!(status, 0, "{more:?}: {stderr}");
+        for (record, status) in columns(&out).iter().zip(expected) {
+            let status = format!("AS_FilterStatus={status}");
+            let mut fields = record[7].split(';');
+            assert!(fields.any(|field| field == status), "{more:?}: {record:?}");
+        }
+        assert_eq!(columns(&out).len(), 2, "{more:?}");
+    }
+}
+
 /// Nothing is masked by a file that cannot be read, and the run says so; a line past what the
 /// queries read is nobody's business.
 #[test]

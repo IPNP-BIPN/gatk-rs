@@ -802,7 +802,7 @@ pub(super) fn write_spark_vcf(
         // appends, where `IndexFeatureFile` reads the whole file and ends the last chunk after it.
         let source = index_feature_file::Source::new(output);
         let records_end = bytes.len() - gatk_engine::bgzf::EOF_BLOCK.len();
-        let index = index_feature_file::build_tabix(&bytes[..records_end], &source, output, level)
+        let index = index_feature_file::build_vcf_tabix(&bytes[..records_end], &source, level)
             .map_err(|refusal| Thrown::user(refusal.message()))?;
         let name = format!("{output}.tbi");
         std::fs::write(&name, index).map_err(|error| failed(error.to_string()))?;
@@ -825,7 +825,7 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
         intervals,
         filters,
     } = spark_startup(parser, "PileupSpark")?;
-    let metadata = super::open_pileup_metadata(parser)?;
+    let mut metadata = super::open_pileup_metadata(parser)?;
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
@@ -974,16 +974,6 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
             &|_| true,
         )
         .map_err(locus_task_failure)?;
-        // Every locus queries the metadata inside `saveAsTextFile`'s job, so a source without an
-        // index fails the job, which leaves the output directory it had made, empty.
-        if !applied.is_empty() && super::pileup_metadata_unqueryable(&metadata).is_some() {
-            std::fs::create_dir_all(&output)
-                .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
-            return Err(Thrown::non_user(
-                "org.apache.spark.SparkException",
-                "Job aborted.",
-            ));
-        }
         for one in &applied {
             let base = bases
                 .get(&one.context.contig)
@@ -991,8 +981,23 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
                 .map(|base| *base as char)
                 .unwrap_or('N');
             // `saveAsTextFile` ends every record with a newline of its own, after the tool's.
+            let (contig, position) = (&one.context.contig, one.context.position);
+            // Every locus queries the metadata inside `saveAsTextFile`'s job, so a source that
+            // refuses, as one without an index does, fails the job, which leaves the output
+            // directory it had made, empty.
             let features =
-                super::pileup_features(&metadata, &one.context.contig, one.context.position)?;
+                super::pileup_features(&mut metadata, contig, position).or_else(|refusal| {
+                    if refusal.exception == PORT_LIMITATION {
+                        return Err(refusal);
+                    }
+                    std::fs::create_dir_all(&output).map_err(|error| {
+                        Thrown::non_user(PORT_FAILURE, format!("{output}: {error}"))
+                    })?;
+                    Err(Thrown::non_user(
+                        "org.apache.spark.SparkException",
+                        "Job aborted.",
+                    ))
+                })?;
             text.push_str(&gatk_tools::pileup::line_unfiltered(
                 &one.context.pileup,
                 base,
@@ -2501,13 +2506,6 @@ pub fn cpx_variant_re_interpreter_spark(parser: &Parser) -> Outcome {
 
 /// `new FeatureDataSource<>(path, ...)` on a VCF, whose refusal of a missing file names it as a URI.
 fn sv_feature_file(path: &str) -> Result<htsjdk_vcf::reader::VcfFile, Thrown> {
-    if !std::path::Path::new(path).exists() {
-        let absolute = std::path::absolute(path).unwrap_or_else(|_| std::path::PathBuf::from(path));
-        return Err(Thrown::user(format!(
-            "Couldn't read file file://{}. Error was: It doesn't exist.",
-            absolute.display()
-        )));
-    }
     let (_, text) = open_feature_input(path)?;
     htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
         failure: Failure::User,
@@ -6476,11 +6474,15 @@ pub(super) fn reads_pipeline_reads(
             negated: false,
         });
     }
-    let mut refused = None;
-    let counted = marked()?.map_while(|read| read.map_err(|error| refused = Some(error)).ok());
-    let counted = (&reads_header, || Ok(counted.map(Ok)));
+    let refused = std::cell::Cell::new(None);
+    let refuse = |thrown: Thrown| refused.set(Some(thrown));
+    let counted = || {
+        let reads = marked().map_err(refuse).into_iter().flatten();
+        Ok(reads.map_while(|read| read.map_err(refuse).ok()).map(Ok))
+    };
+    let counted = (&reads_header, counted);
     let table = super::recalibration_table_of(parser, counted, header, &for_table, false);
-    if let Some(thrown) = refused {
+    if let Some(thrown) = refused.take() {
         return Err(thrown);
     }
     let table = table?.map_err(table_task_failure)?;

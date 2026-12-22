@@ -8,14 +8,16 @@
 //!  * **the bgzipped file gives the table the plain one gives**, which is the table the oracle
 //!    corpus checks for the plain VCF;
 //!  * **the sites are actually read**: no sites at all gives another table;
-//!  * **and a bgzipped file with no `.tbi` is refused in GATK's words**, as GATK refuses it.
+//!  * **a bgzipped file with no `.tbi` is refused in GATK's words**, as GATK refuses it;
+//!  * **and a line the codec refuses ends the run where a query reads it, and nowhere else**, as in
+//!    the other tools that ask a track by query (Pileup, VariantEval).
 
 use gatk_tools::main_entry::{self, Failure};
 
 const LENGTH: usize = 3000;
 
-fn scratch() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join("gatk-cli-base-recalibrator-known-sites-gz");
+fn scratch(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     dir
@@ -165,7 +167,7 @@ fn recalibrate(dir: &std::path::Path, name: &str, sites: &str) -> (i32, String) 
 
 #[test]
 fn a_bgzipped_known_sites_file_gives_the_plain_files_table() {
-    let dir = scratch();
+    let dir = scratch("gatk-cli-base-recalibrator-known-sites-gz");
     let bases = bases();
     write_reference(&dir, &bases);
     write_bam(&dir, &bases);
@@ -222,4 +224,99 @@ fn a_bgzipped_known_sites_file_gives_the_plain_files_table() {
     assert_eq!(status, 3, "{message}");
     let refusal = "htsjdk.tribble.TribbleException$MalformedFeatureFile: Error parsing";
     assert!(message.contains(refusal), "{message}");
+}
+
+/// GATK asks these tracks for what overlaps each read, locus or record, through the index: a line
+/// none of the queries reads is never decoded, and one that a query reads is refused there.
+#[test]
+fn a_malformed_line_is_refused_where_a_query_reads_it() {
+    let dir = scratch("gatk-cli-tracks-by-query");
+    let bases = bases();
+    write_reference(&dir, &bases);
+    write_bam(&dir, &bases);
+    let path = |name: &str| dir.join(name).to_string_lossy().to_string();
+    let evals: String = (sites_vcf(true).split_inclusive('\n'))
+        .filter(|line| !line.starts_with("chrZ\t"))
+        .collect();
+    std::fs::write(path("evals.vcf"), evals).expect("the evals");
+
+    let bed = "chr1\t40\t41\nchr1\t80\t81\nchrZ\t80\t81\n";
+    let vcf = "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=3000>\n\
+               ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"g\">\n\
+               #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ta\n\
+               chr1\t81\t.\tA\tG\t50\t.\t.\tGT\t0/1\n\
+               chrZ\t81\t.\tA\tG\t50\t.\t.\tGT\t0/1\n";
+    // The track, a line no query reads spoilt, and one that a query reads. No tool looks at the
+    // genotypes of a track, so a spoilt one is nothing to it.
+    let bed = (
+        "track.bed",
+        bed,
+        vec![("chrZ\t80", "chrZ\t8x")],
+        ("chr1\t80", "chr1\t8x"),
+    );
+    let vcf = (
+        "track.vcf",
+        vcf,
+        vec![("chrZ\t81\t.\tA\tG\t50", "chrZ\t81\t.\tA\tG\t5x")],
+        ("chr1\t81\t.\tA\tG\t50", "chr1\t81\t.\tA\tG\t5x"),
+    );
+    let recalibrator = "BaseRecalibrator -R {R} -I {I} -O {O} --known-sites {T}";
+    let pileup = "Pileup -R {R} -I {I} -O {O} --metadata {T}";
+    let eval = "VariantEval -R {R} --eval {E} -O {O} -no-ev -no-st -EV CountVariants \
+                -ST IntervalStratification --strat-intervals {T}";
+    for (tool, (name, text, unread, read)) in [
+        (recalibrator, &bed),
+        (recalibrator, &vcf),
+        (pileup, &vcf),
+        (eval, &bed),
+        (eval, &vcf),
+    ] {
+        let track = path(name);
+        let run = |text: &str| -> (i32, String) {
+            std::fs::write(&track, text).expect("the track");
+            let output = path("out");
+            let argv: Vec<String> = (tool.split_whitespace())
+                .map(|word| match word {
+                    "{R}" => path("reference.fasta"),
+                    "{I}" => path("reads.bam"),
+                    "{E}" => path("evals.vcf"),
+                    "{O}" => output.clone(),
+                    "{T}" => track.clone(),
+                    word => word.to_string(),
+                })
+                .collect();
+            let run = gatk_cli::run(&argv);
+            let written = std::fs::read_to_string(&output).unwrap_or_default();
+            (
+                run.status,
+                if run.status == 0 { written } else { run.stderr },
+            )
+        };
+        std::fs::write(&track, text).expect("the track");
+        let index = ["IndexFeatureFile", "-I", &track].map(str::to_string);
+        assert_eq!(gatk_cli::run(&index).status, 0, "{name}");
+        let sound = run(text);
+        assert_eq!(sound.0, 0, "{tool} {name}: {}", sound.1);
+        for (line, spoilt) in unread {
+            assert_eq!(run(&text.replace(line, spoilt)), sound, "{tool} {name}");
+        }
+        let (status, message) = run(&text.replace(read.0, read.1));
+        assert_eq!(status, 3, "{tool} {name}: {message}");
+        assert!(
+            message.contains("htsjdk.tribble.TribbleException$MalformedFeatureFile: Error parsing")
+                || message.contains("GATKException: Exception thrown at chr1:"),
+            "{tool} {name}: {message}"
+        );
+    }
+
+    // `0/7` beside one ALT: nothing asks a known site for its genotypes.
+    for name in ["sound.vcf", "spoilt.vcf"] {
+        std::fs::write(path(name), vcf.1).expect("the track");
+        let index = ["IndexFeatureFile", "-I", &path(name)].map(str::to_string);
+        assert_eq!(gatk_cli::run(&index).status, 0, "{name}");
+    }
+    std::fs::write(path("spoilt.vcf"), vcf.1.replace("0/1", "0/7")).expect("the track");
+    let sound = recalibrate(&dir, "sound", &path("sound.vcf"));
+    assert_eq!(sound.0, 0, "{}", sound.1);
+    assert_eq!(recalibrate(&dir, "spoilt", &path("spoilt.vcf")), sound);
 }

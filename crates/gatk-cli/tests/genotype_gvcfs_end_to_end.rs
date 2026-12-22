@@ -81,6 +81,13 @@ fn every_run_matches_the_golden_in_the_dumps_order() {
     let reference = write_reference(&dir);
     let input = dir.join("input.g.vcf");
     std::fs::write(&input, section(&text, "vcf", "input")).expect("the input");
+    // The dump indexes it: `--include-non-variant-sites` reads its input by interval.
+    let index = [
+        "IndexFeatureFile".to_string(),
+        "-I".to_string(),
+        input.to_string_lossy().to_string(),
+    ];
+    assert_eq!(gatk_cli::run(&index).status, 0, "the input's index");
     let runs: [(&str, &[&str]); 6] = [
         ("default", &[]),
         ("all-sites", &["--include-non-variant-sites", "true"]),

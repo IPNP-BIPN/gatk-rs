@@ -1843,11 +1843,15 @@ fn variant_walker_startup_over(
     variant_walker_validation(parser, input, text, codec, header)
 }
 
-/// `IOUtils.assertFileIsReadable`, which comes before a codec is looked for.
-fn feature_file_refusal(path: &str) -> Result<(), Thrown> {
+/// `IOUtils.assertFileIsReadable`, which comes before a codec is looked for: a pipe is refused and
+/// never read.
+pub(crate) fn feature_file_refusal(path: &str) -> Result<(), Thrown> {
     let problem = match std::fs::metadata(path) {
         Err(_) => "It doesn't exist.",
         Ok(meta) if !meta.is_file() => "It isn't a regular file",
+        Ok(_) if std::fs::File::open(path).is_err() => {
+            "It is not readable, check the file permissions"
+        }
         Ok(_) => return Ok(()),
     };
     Err(Thrown {
@@ -1860,32 +1864,34 @@ fn feature_file_refusal(path: &str) -> Result<(), Thrown> {
     })
 }
 
-/// A driving feature file opened: the codec its name resolves to and its text, decompressed when
-/// it is block compressed.
-fn open_feature_input(input: &str) -> Result<(gatk_tools::feature_codec::Codec, String), Thrown> {
-    let input = input.to_string();
-    feature_file_refusal(&input)?;
-    let codec = gatk_tools::feature_codec::codec_for(&input).ok_or_else(|| {
-        Thrown::user(
-            index_feature_file::Refusal::NoSuitableCodecs {
-                path: input.clone(),
-            }
-            .message(),
-        )
-    })?;
-    let bytes = std::fs::read(&input).map_err(|_| {
+/// `FeatureDataSource.getCodecForFeatureInput`: the codec that claims a file that can be read.
+fn feature_input_codec(input: &str) -> Result<gatk_tools::feature_codec::Codec, Thrown> {
+    feature_file_refusal(input)?;
+    gatk_tools::feature_codec::codec_for(input).ok_or_else(|| {
         Thrown::user(format!(
-            "Couldn't read file file://{}. Error was: It doesn't exist.",
-            java_absolute_path(&input)
+            "Cannot read {} because no suitable codecs found",
+            java_path_uri(input)
         ))
-    })?;
+    })
+}
+
+/// A file that opens and does not read.
+fn broken_input(input: &str, error: std::io::Error) -> Thrown {
+    Thrown::non_user(PORT_FAILURE, format!("could not read {input}: {error}"))
+}
+
+/// A feature file opened: the codec that claims it and its text, decompressed when it is block
+/// compressed.
+fn open_feature_input(input: &str) -> Result<(gatk_tools::feature_codec::Codec, String), Thrown> {
+    let codec = feature_input_codec(input)?;
+    let bytes = std::fs::read(input).map_err(|error| broken_input(input, error))?;
     // A block compressed feature file is read through its own decompression, and its index is a
     // `.tbi` rather than a `.idx`; neither changes what the traversal counts.
-    if !crate::bcf::is_bcf(&input) {
-        crate::bcf::note_vcf(&input);
+    if !crate::bcf::is_bcf(input) {
+        crate::bcf::note_vcf(input);
     }
-    let text = if crate::bcf::is_bcf(&input) {
-        crate::bcf::read_as_text(&input)?
+    let text = if crate::bcf::is_bcf(input) {
+        crate::bcf::read_as_text(input)?
     } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
         gatk_engine::bgzf::decompress_all(&bytes)
             .ok()
@@ -1900,6 +1906,13 @@ fn open_feature_input(input: &str) -> Result<(gatk_tools::feature_codec::Codec, 
         String::from_utf8_lossy(&bytes).into_owned()
     };
     Ok((codec, text))
+}
+
+/// A feature input that is a VCF, read whole: its text and its records.
+fn feature_vcf(path: &str) -> Result<(String, htsjdk_vcf::reader::VcfFile), Thrown> {
+    let (_, text) = open_feature_input(path)?;
+    let file = parsed_vcf(path, &text)?;
+    Ok((text, file))
 }
 
 /// A driving record no traversal gets past.
@@ -2102,23 +2115,10 @@ fn open_feature_stream(
     ),
     Thrown,
 > {
-    feature_file_refusal(input)?;
-    let codec = gatk_tools::feature_codec::codec_for(input).ok_or_else(|| {
-        Thrown::user(
-            index_feature_file::Refusal::NoSuitableCodecs {
-                path: input.to_string(),
-            }
-            .message(),
-        )
-    })?;
-    let missing = || {
-        Thrown::user(format!(
-            "Couldn't read file file://{}. Error was: It doesn't exist.",
-            java_absolute_path(input)
-        ))
-    };
-    let mut file = std::io::BufReader::new(std::fs::File::open(input).map_err(|_| missing())?);
-    let first = std::io::BufRead::fill_buf(&mut file).map_err(|_| missing())?;
+    let codec = feature_input_codec(input)?;
+    let broken = |error| broken_input(input, error);
+    let mut file = std::io::BufReader::new(std::fs::File::open(input).map_err(broken)?);
+    let first = std::io::BufRead::fill_buf(&mut file).map_err(broken)?;
     let reader = if gatk_tools::read_walker_refusal::is_block_compressed(first) {
         crate::vcf_stream::LineReader::new(
             Box::new(std::io::BufReader::new(htsjdk_bgzf::read::BgzfReader::new(
@@ -3247,6 +3247,7 @@ pub fn gather_vcfs_cloud(parser: &Parser) -> Outcome {
     })?;
 
     if flag(parser, "create-output-variant-index") {
+        vcf_stream::index_can_follow(&output)?;
         // The index a feature file's name implies: a `.tbi` for a block compressed output and a
         // Tribble `.idx` for a plain one, both APPENDED to the whole name.
         //
@@ -3258,7 +3259,7 @@ pub fn gather_vcfs_cloud(parser: &Parser) -> Outcome {
         let index = match index_feature_file::index_kind(&output) {
             index_feature_file::IndexKind::Tabix => {
                 let (level, _) = output_compression(parser);
-                index_feature_file::build_tabix(&bytes, &source, &output, level)
+                index_feature_file::build_vcf_tabix(&bytes, &source, level)
                     .map_err(|refusal| Thrown::user(refusal.message()))?
             }
             // A writer's `.idx` is not the one `IndexFeatureFile` builds from the same file.
@@ -3785,7 +3786,7 @@ pub fn pileup(parser: &Parser) -> Outcome {
         intervals,
         filters,
     } = read_walker_startup(parser, "Pileup")?;
-    let metadata = open_pileup_metadata(parser)?;
+    let mut metadata = open_pileup_metadata(parser)?;
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
@@ -3901,15 +3902,6 @@ pub fn pileup(parser: &Parser) -> Outcome {
         gatk_tools::locus_walker::traverse(&records, &header, None, bounds, options, &filter)
             .map_err(locus_traversal_error)?;
 
-    // The first locus queries the metadata, in order, before it asks for its reference base, and a
-    // source without an index cannot be queried. The output is open by then, so it is left empty.
-    if !applied.is_empty() {
-        if let Some(refusal) = pileup_metadata_unqueryable(&metadata) {
-            write_file(&output, b"")?;
-            return Err(refusal);
-        }
-    }
-
     // `MissingContigInSequenceDictionary`, which is raised when a LOCUS asks the reference for its
     // base and not before. Three things follow from that, and all three are measured:
     //
@@ -3920,29 +3912,29 @@ pub fn pileup(parser: &Parser) -> Outcome {
     //     all writes an empty file rather than refusing. Measured on row 4 of this tool's array,
     //     where `--inverted-read-filter PrimaryLineReadFilter` keeps nothing and the reference
     //     wrote an empty pileup over a reference whose only contig is not the reads'.
-    if let Some(known) = known.as_ref() {
-        if let Some(unknown) = applied.iter().find(|one| {
-            !known
-                .iter()
-                .any(|sequence| sequence.name == one.context.contig)
-        }) {
-            return Err(Thrown::user(format!(
-                "Contig {} not present in the sequence dictionary {}\n",
-                unknown.context.contig,
-                gatk_tools::sequence_dictionary::pretty_print(known)
-            )));
-        }
-    }
-
     let mut text = String::new();
     for one in &applied {
+        let contig = &one.context.contig;
+        // The metadata over the locus comes before its reference base. The output is open by then,
+        // and holds the loci before.
+        let features =
+            pileup_features(&mut metadata, contig, one.context.position).or_else(|refusal| {
+                write_file(&output, text.as_bytes())?;
+                Err(refusal)
+            })?;
+        if let Some(known) = known.as_ref() {
+            if !known.iter().any(|sequence| sequence.name == *contig) {
+                return Err(Thrown::user(format!(
+                    "Contig {contig} not present in the sequence dictionary {}\n",
+                    gatk_tools::sequence_dictionary::pretty_print(known)
+                )));
+            }
+        }
         let base = bases
             .get(&one.context.contig)
             .and_then(|contig| contig.get((one.context.position - 1) as usize))
             .map(|base| *base as char)
             .unwrap_or('N');
-        // `FeatureContext.getValues(metadata)`: each source's records over the locus, in file order.
-        let features = pileup_features(&metadata, &one.context.contig, one.context.position)?;
         text.push_str(&gatk_tools::pileup::line(
             &one.context.pileup,
             base,
@@ -3957,80 +3949,80 @@ pub fn pileup(parser: &Parser) -> Outcome {
 }
 
 /// A `--metadata` source of `Pileup` or `PileupSpark`.
-pub(crate) enum PileupMetadata {
-    Vcf(Vec<htsjdk_vcf::variant::VariantContext>),
-    /// BED spans, one-based and closed: a feature only refused once it would be printed.
-    Bed(Vec<(String, i32, i32)>),
+pub(crate) struct PileupMetadata {
+    path: String,
+    /// What each locus asks, where a line the codec refuses ends the run.
+    features: feature_queries::FeatureQueries,
+    /// The records of a VCF, which are printed.
+    records: Option<Vec<htsjdk_vcf::variant::VariantContext>>,
 }
 
 /// Each `--metadata` source opened at startup, in the order the command line gave them.
-pub(crate) fn open_pileup_metadata(
-    parser: &Parser,
-) -> Result<Vec<(String, PileupMetadata)>, Thrown> {
+pub(crate) fn open_pileup_metadata(parser: &Parser) -> Result<Vec<PileupMetadata>, Thrown> {
+    use crate::vcf_stream::{header_end, Body, Records};
     let mut metadata = Vec::new();
     for path in arguments(parser, "metadata") {
-        let (codec, text) = open_feature_input(&path)?;
-        let source = match codec {
-            gatk_tools::feature_codec::Codec::Vcf => {
-                PileupMetadata::Vcf(parsed_vcf(&path, &text)?.records)
-            }
-            gatk_tools::feature_codec::Codec::Bed => PileupMetadata::Bed(
-                (bed_features(&path, &text)?.into_iter())
-                    .map(|feature| (feature.contig, feature.start, feature.end))
-                    .collect(),
-            ),
+        let features = feature_queries::FeatureQueries::open(&path)?.for_reads();
+        let vcf = gatk_tools::feature_codec::codec_for(&path)
+            == Some(gatk_tools::feature_codec::Codec::Vcf);
+        let records = if vcf {
+            let (_, text) = open_feature_input(&path)?;
+            let (header, body) = text.split_at(header_end(&text).unwrap_or(text.len()));
+            let file = parsed_vcf(&path, header)?;
+            // A record the codec refuses is met by the locus that asks for it, or by none; one's
+            // genotypes are printed as they stand.
+            let records = Records::new(Body::Text(body.lines()), &file, header.lines().count());
+            Some(records.deferring(&file).filter_map(Result::ok).collect())
+        } else {
+            None
         };
-        metadata.push((path, source));
+        metadata.push(PileupMetadata {
+            path,
+            features,
+            records,
+        });
     }
     Ok(metadata)
-}
-
-/// The first locus queries every source, and one without an index cannot be queried.
-pub(crate) fn pileup_metadata_unqueryable(metadata: &[(String, PileupMetadata)]) -> Option<Thrown> {
-    let (path, _) = metadata.iter().find(|(path, _)| !has_feature_index(path))?;
-    Some(Thrown::user(format!(
-        "Input {path} must support random access to enable queries by interval. If it's a file, \
-         please index it using the bundled tool IndexFeatureFile"
-    )))
 }
 
 /// `FeatureContext.getValues(metadata)` at one locus, each feature as its `toString`: each source's
 /// records over the locus, in file order.
 pub(crate) fn pileup_features(
-    metadata: &[(String, PileupMetadata)],
+    metadata: &mut [PileupMetadata],
     contig: &str,
     position: i32,
 ) -> Result<Vec<String>, Thrown> {
-    let mut features: Vec<String> = Vec::new();
-    for (path, source) in metadata {
-        match source {
-            PileupMetadata::Vcf(records) => features.extend(
-                records
-                    .iter()
-                    .filter(|record| {
-                        record.contig == contig
-                            && record.start <= i64::from(position)
-                            && i64::from(position) <= record.stop
-                    })
-                    .map(|record| java_variant_context_string(record, "Unknown")),
-            ),
-            PileupMetadata::Bed(spans) => {
-                if spans.iter().any(|(name, start, end)| {
-                    name == contig && *start <= position && position <= *end
-                }) {
-                    return Err(Thrown::non_user(
-                        PORT_LIMITATION,
-                        format!(
-                            "--metadata {path} prints a BED feature as \
-                             Object.toString renders it, an identity hash only the JVM \
-                             knows. This message is the port's own and not GATK's."
-                        ),
-                    ));
-                }
-            }
+    let mut printed: Vec<String> = Vec::new();
+    for PileupMetadata {
+        path,
+        features,
+        records,
+    } in metadata
+    {
+        if features.over(contig, position, position)?.is_empty() {
+            continue;
         }
+        let Some(records) = records else {
+            return Err(Thrown::non_user(
+                PORT_LIMITATION,
+                format!(
+                    "--metadata {path} prints a BED feature as Object.toString renders it, an \
+                     identity hash only the JVM knows. This message is the port's own and not \
+                     GATK's."
+                ),
+            ));
+        };
+        let over = |record: &&htsjdk_vcf::variant::VariantContext| {
+            record.contig == contig
+                && record.start <= i64::from(position)
+                && i64::from(position) <= record.stop
+        };
+        printed.extend(
+            (records.iter().filter(over))
+                .map(|record| java_variant_context_string(record, "Unknown")),
+        );
     }
-    Ok(features)
+    Ok(printed)
 }
 
 /// The reference a megabase at a time, for a locus walker streamed in order: the base the whole
@@ -4538,7 +4530,7 @@ pub fn check_reference_compatibility(parser: &Parser) -> Outcome {
     let (query_name, query) = if let Some(path) = reads.first() {
         (file_name(path), query_records)
     } else if let Some(path) = &vcf {
-        let text = feature_text(path)?;
+        let (_, text) = open_feature_input(path)?;
         // A VCF's dictionary is its `##contig` lines, and the record htsjdk builds from one
         // carries no `M5` whatever the line says.
         (file_name(path), vcf_dictionary(&text).sequences)
@@ -4643,46 +4635,6 @@ pub fn check_reference_compatibility(parser: &Parser) -> Outcome {
         None => print!("{rendered}"),
     }
     Ok(None)
-}
-
-/// A feature file's text, decompressed when it is block compressed.
-///
-/// The codec is chosen as `FeatureManager` chooses it, by content for a VCF and by name for a BED,
-/// and a file no codec claims is the refusal `IndexFeatureFile` gives.
-fn feature_text(path: &str) -> Result<String, Thrown> {
-    if gatk_tools::feature_codec::codec_for(path).is_none() {
-        return Err(Thrown::user(
-            index_feature_file::Refusal::NoSuitableCodecs {
-                path: path.to_string(),
-            }
-            .message(),
-        ));
-    }
-    let bytes = std::fs::read(path).map_err(|_| {
-        Thrown::user(
-            index_feature_file::Refusal::CouldNotReadInputFile {
-                path: path.to_string(),
-            }
-            .message(),
-        )
-    })?;
-    if crate::bcf::is_bcf(path) {
-        return crate::bcf::read_as_text(path);
-    }
-    crate::bcf::note_vcf(path);
-    if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-        gatk_engine::bgzf::decompress_all(&bytes)
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .ok_or_else(|| {
-                Thrown::non_user(
-                    gatk_tools::read_walker_refusal::SAM_FORMAT,
-                    format!("{path} is not a block compressed file"),
-                )
-            })
-    } else {
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
-    }
 }
 
 /// `getMissingSequencesIfSubset`: the reference's sequence names the input does not carry, in the
@@ -5326,19 +5278,8 @@ fn evaluate_info_field_concordance_run(parser: &Parser, stream: bool) -> Outcome
         )
     })?;
 
-    // A missing file stays this tool's user error; a block-compressed one is read as VCFFileReader
-    // reads it, which `read_to_string` could not (the nightly's `.vcf.gz` inputs failed as UTF-8).
-    let text_of = |path: &str| -> Result<String, Thrown> {
-        std::fs::metadata(path).map_err(|error| Thrown::user(format!("{path}: {error}")))?;
-        crate::picard::vcf_text(path)
-    };
-    let read = |path: &str| -> Result<(String, htsjdk_vcf::reader::VcfFile), Thrown> {
-        let text = text_of(path)?;
-        let file = parsed_vcf(path, &text)?;
-        Ok((text, file))
-    };
-    let mut eval_input = VcfInput::open(&eval_path, stream, read)?;
-    let mut truth_input = VcfInput::open(&truth_path, stream, read)?;
+    let mut eval_input = VcfInput::open(&eval_path, stream, feature_vcf)?;
+    let mut truth_input = VcfInput::open(&truth_path, stream, feature_vcf)?;
 
     // `onTraversalStart`'s two checks, which read the HEADERS and not the records: a key no header
     // declares is refused before the walk.
@@ -5719,18 +5660,29 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
     // window, a record's filters read no other record.
     let mut filter_chunk = |kept: Vec<htsjdk_vcf::variant::VariantContext>|
      -> Result<Vec<htsjdk_vcf::variant::VariantContext>, Thrown> {
+        // `apply` with `applyForAllele`: each alternate is filtered as a record of its own, which
+        // has no filter yet.
+        let mut splits = Vec::new();
+        if allele_specific {
+            for record in &kept {
+                let alternates = record.alleles.iter().skip(1);
+                let split = alternates.map(|alternate| simple_split(record, alternate));
+                splits.push(split.collect::<Result<Vec<_>, _>>()?);
+            }
+        }
         let mut mask = filtration::Mask::default();
         if let Some(features) = &mut mask_features {
-            for record in &kept {
-                // A record that has the mask's filter already is not asked about.
-                let filtered = !tool_arguments.invalidate_previous_filters
-                    && (record.filters.iter().flatten()).any(|name| *name == tool_arguments.mask_name);
-                if !filtered {
-                    let extension = tool_arguments.mask_extension;
-                    let start = (record.start as i32).saturating_sub(extension).max(1);
-                    let stop = (record.stop as i32).saturating_add(extension);
-                    features.query(&record.contig, start, stop)?;
-                }
+            // A record that has the mask's filter already is not asked about.
+            let masked = |record: &htsjdk_vcf::variant::VariantContext| {
+                !tool_arguments.invalidate_previous_filters
+                    && (record.filters.iter().flatten()).any(|name| *name == tool_arguments.mask_name)
+            };
+            let whole = kept.iter().filter(|record| !allele_specific && !masked(record));
+            for record in whole.chain(splits.iter().flatten()) {
+                let extension = tool_arguments.mask_extension;
+                let start = (record.start as i32).saturating_sub(extension).max(1);
+                let stop = (record.stop as i32).saturating_add(extension);
+                features.query(&record.contig, start, stop)?;
             }
             mask = features.mask();
         }
@@ -5743,15 +5695,13 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
 
         let mut written = kept;
         if allele_specific {
-            // `apply` with `applyForAllele`: each alternate is filtered as a record of its own, the
-            // results are merged by `addAlleleAndSiteFilters`, and the record's genotypes are never
-            // filtered at all, because the split carries none.
+            // The alternates' results are merged by `addAlleleAndSiteFilters`, and the record's
+            // genotypes are never filtered at all, because the split carries none.
             for (index, record) in written.iter_mut().enumerate() {
                 let original = &record.clone();
                 let mut allele_filters = Vec::new();
-                for alternate in original.alleles.iter().skip(1) {
-                    let split = simple_split(original, alternate)?;
-                    let split = filtration_record(&split, &site, &genotype, genotypes);
+                for split in &splits[index] {
+                    let split = filtration_record(split, &site, &genotype, genotypes);
                     // The neighbours a cluster test reads are the file's, around the split.
                     let saved = std::mem::replace(&mut records[index], split);
                     let one = filtration::filter_one(
@@ -7555,28 +7505,17 @@ fn place_after(last: Option<(&str, i64, i64)>) -> String {
     )
 }
 
-/// The feature a line of the BED at `path` holds, `last` being the one before it.
-// shortcut: a line GATK's queries stay short of is refused as well; ask the file for each stretch
-// of the traversal, as `feature_queries` does, when a run needs that.
-fn bed_feature(
-    path: &str,
-    line: &str,
-    last: Option<(&str, i64, i64)>,
-) -> Result<Option<htsjdk_tribble::bed::BedFeature>, Thrown> {
-    htsjdk_tribble::bed::decode(line, htsjdk_tribble::bed::StartOffset::One).map_err(|error| {
-        let place = place_after(last);
-        unread_line(Some(path), line, error.class(), &error.message(), &place)
-    })
-}
-
-/// Every feature of the BED `text` read from `path`.
+/// Every feature of the BED `text` read from `path`, for a tool that iterates over the whole file.
 fn bed_features(path: &str, text: &str) -> Result<Vec<htsjdk_tribble::bed::BedFeature>, Thrown> {
     let mut features: Vec<htsjdk_tribble::bed::BedFeature> = Vec::new();
     for line in text.lines() {
-        let last =
-            (features.last()).map(|last| (&last.contig[..], last.start.into(), last.end.into()));
-        let feature = bed_feature(path, line, last)?;
-        features.extend(feature);
+        let feature = htsjdk_tribble::bed::decode(line, htsjdk_tribble::bed::StartOffset::One);
+        features.extend(feature.map_err(|error| {
+            let last = (features.last())
+                .map(|last| (&last.contig[..], last.start.into(), last.end.into()));
+            let (class, message) = (error.class(), error.message());
+            unread_line(Some(path), line, class, &message, &place_after(last))
+        })?);
     }
     Ok(features)
 }
@@ -7894,35 +7833,6 @@ fn plain_reference_block(
     })
 }
 
-/// A concordance walker's input read whole.
-fn read_concordance_vcf(path: &str) -> Result<(String, htsjdk_vcf::reader::VcfFile), Thrown> {
-    let bytes = std::fs::read(path).map_err(|_| {
-        Thrown::user(
-            index_feature_file::Refusal::CouldNotReadInputFile {
-                path: path.to_string(),
-            }
-            .message(),
-        )
-    })?;
-    let text = if crate::bcf::is_bcf(path) {
-        crate::bcf::read_as_text(path)?
-    } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-        gatk_engine::bgzf::decompress_all(&bytes)
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .ok_or_else(|| {
-                Thrown::non_user(
-                    gatk_tools::read_walker_refusal::SAM_FORMAT,
-                    format!("{path} is not a block compressed file"),
-                )
-            })?
-    } else {
-        String::from_utf8_lossy(&bytes).into_owned()
-    };
-    let file = parsed_vcf(path, &text)?;
-    Ok((text, file))
-}
-
 /// One record of either side, as the concordance iterator reads it.
 struct ConcordanceLocus {
     index: usize,
@@ -8008,8 +7918,8 @@ fn concordance_run(parser: &Parser, stream: bool) -> Outcome {
             open_feature_input(path)?;
         }
     }
-    let mut truth_input = VcfInput::open(&truth_path, stream, read_concordance_vcf)?;
-    let mut eval_input = VcfInput::open(&eval_path, stream, read_concordance_vcf)?;
+    let mut truth_input = VcfInput::open(&truth_path, stream, feature_vcf)?;
+    let mut eval_input = VcfInput::open(&eval_path, stream, feature_vcf)?;
     let truth_header = truth_input.file.header.clone();
     let eval_header = eval_input.file.header.clone();
 
@@ -9132,18 +9042,7 @@ fn streamed_supporting(
     path: &str,
     wanted: Option<&std::collections::HashSet<SupportingLocus>>,
 ) -> Option<StreamedSupporting> {
-    let mut file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
-    let first = std::io::BufRead::fill_buf(&mut file).ok()?;
-    let mut reader = if gatk_tools::read_walker_refusal::is_block_compressed(first) {
-        crate::vcf_stream::LineReader::new(
-            Box::new(std::io::BufReader::new(htsjdk_bgzf::read::BgzfReader::new(
-                file,
-            ))),
-            true,
-        )
-    } else {
-        crate::vcf_stream::LineReader::new(Box::new(file), false)
-    };
+    let (_, mut reader) = open_feature_stream(path).ok()?;
     let (header, lines) = reader.read_header().ok()?;
     let head = htsjdk_vcf::reader::read_vcf(&header).ok()?;
     let mut records = Vec::new();
@@ -9271,22 +9170,7 @@ fn calculate_genotype_posteriors_run(parser: &Parser, stream: bool) -> Outcome {
             continue;
         }
         // The whole file, as before: the path every refusal takes, with its own message.
-        let bytes = std::fs::read(&path).map_err(|_| {
-            Thrown::user(
-                index_feature_file::Refusal::CouldNotReadInputFile { path: path.clone() }.message(),
-            )
-        })?;
-        let support_text = if crate::bcf::is_bcf(&path) {
-            crate::bcf::read_as_text(&path)?
-        } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-            gatk_engine::bgzf::decompress_all(&bytes)
-                .ok()
-                .and_then(|bytes| String::from_utf8(bytes).ok())
-                .unwrap_or_default()
-        } else {
-            String::from_utf8_lossy(&bytes).into_owned()
-        };
-        let support = parsed_vcf(&path, &support_text)?;
+        let (_, support) = feature_vcf(&path)?;
         push_supporting_dictionary(&mut supporting_dictionaries, &support.header.lines, &path);
         supporting.extend(
             support
@@ -10962,7 +10846,7 @@ where
     };
     let mut dbsnp = match argument(parser, "dbsnp") {
         Some(path) => Some(VcfInput::open(&path, stream, |path| {
-            Ok((String::new(), feature_vcf(path)?))
+            Ok((String::new(), feature_vcf(path)?.1))
         })?),
         None => None,
     };
@@ -14444,7 +14328,7 @@ fn fasta_alternate_reference_maker_run(parser: &Parser, stream: bool) -> Outcome
 
     let open = |path: &str| {
         VcfInput::open(path, stream, |path| {
-            feature_vcf(path).map(|file| (String::new(), file))
+            feature_vcf(path).map(|(_, file)| (String::new(), file))
         })
     };
     let mut variants = open(&variant)?;
@@ -14599,53 +14483,11 @@ pub(crate) fn variant_resources(
 }
 
 /// A `FeatureInput<VariantContext>`: the file's records and the samples its header declares.
-///
-/// The codec is chosen as `FeatureManager` chooses it, by content for a VCF and by name for a BED,
-/// and a file no codec claims is the same refusal `IndexFeatureFile` gives.
 fn feature_variants(
     path: &str,
 ) -> Result<(Vec<htsjdk_vcf::variant::VariantContext>, Vec<String>), Thrown> {
-    let file = feature_vcf(path)?;
+    let (_, file) = feature_vcf(path)?;
     Ok((file.records, file.header.samples))
-}
-
-/// [`feature_variants`]' file.
-fn feature_vcf(path: &str) -> Result<htsjdk_vcf::reader::VcfFile, Thrown> {
-    if gatk_tools::feature_codec::codec_for(path).is_none() {
-        return Err(Thrown::user(
-            index_feature_file::Refusal::NoSuitableCodecs {
-                path: path.to_string(),
-            }
-            .message(),
-        ));
-    }
-    let bytes = std::fs::read(path).map_err(|_| {
-        Thrown::user(
-            index_feature_file::Refusal::CouldNotReadInputFile {
-                path: path.to_string(),
-            }
-            .message(),
-        )
-    })?;
-    if !crate::bcf::is_bcf(path) {
-        crate::bcf::note_vcf(path);
-    }
-    let text = if crate::bcf::is_bcf(path) {
-        crate::bcf::read_as_text(path)?
-    } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-        gatk_engine::bgzf::decompress_all(&bytes)
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .ok_or_else(|| {
-                Thrown::non_user(
-                    gatk_tools::read_walker_refusal::SAM_FORMAT,
-                    format!("{path} is not a block compressed file"),
-                )
-            })?
-    } else {
-        String::from_utf8_lossy(&bytes).into_owned()
-    };
-    parsed_vcf(path, &text)
 }
 
 /// What `FastaAlternateReferenceMaker` refused with, told apart by whose refusal it is.
@@ -17454,7 +17296,9 @@ fn validate_feature_dictionaries(
 }
 
 /// One `--known-sites` file's loci, streamed: a bgzipped one (`Mills.vcf.gz`, dbSNP, the
-/// best-practices form) is inflated as it is read rather than held whole (#1453).
+/// best-practices form) is inflated as it is read rather than held whole (#1453). `false` where
+/// that stops, at a line the codec refuses, or does not start, in another format than VCF and BED:
+/// GATK reads no more of the file than its queries reach, so [`ask_known_sites`] then asks it.
 ///
 /// The codec is chosen by the file's NAME, which is what `FeatureManager` does. Neither is read as
 /// an interval argument: these are features, so they are not checked against the reference's
@@ -17465,133 +17309,96 @@ fn validate_feature_dictionaries(
 fn read_known_sites(
     path: &str,
     known_sites: &mut gatk_tools::base_recalibrator::KnownSites,
-) -> Result<(), Thrown> {
+) -> Result<bool, Thrown> {
+    use crate::vcf_stream::{Body, LineReader, Records, Taken};
     use std::io::BufRead;
-    let cannot_read = || Thrown::user(gatk_tools::read_walker_refusal::cannot_read(path, false));
+    feature_file_refusal(path)?;
+    let broken = |error| broken_input(path, error);
     // The Spark tools' `JoinReadsWithVariants` opens each one untagged; `BaseRecalibrator`'s are
     // `FeatureInput`s, already refused by the dispatcher with their tags.
     feature_index_refusal(&absolute_path(path), path)?;
-    let mut file = std::io::BufReader::new(std::fs::File::open(path).map_err(|_| cannot_read())?);
-    let mut input: Box<dyn BufRead> = if gatk_tools::read_walker_refusal::is_block_compressed(
-        file.fill_buf().map_err(|_| cannot_read())?,
-    ) {
-        Box::new(std::io::BufReader::new(flate2::read::MultiGzDecoder::new(
-            file,
-        )))
+    let mut file = std::io::BufReader::new(std::fs::File::open(path).map_err(broken)?);
+    let head = file.fill_buf().map_err(broken)?;
+    let bcf = head.starts_with(b"BCF\x02");
+    let compressed = gatk_tools::read_walker_refusal::is_block_compressed(head);
+    let reader: Box<dyn BufRead> = if compressed {
+        let text = flate2::read::MultiGzDecoder::new(file);
+        Box::new(std::io::BufReader::new(text))
     } else {
         Box::new(file)
     };
-    // One line as `str::lines` yields it: a non-UTF-8 byte fails the read, which is the refusal the
-    // whole-file read gave.
-    let mut next_line = |line: &mut String| -> Result<bool, Thrown> {
-        line.clear();
-        if input.read_line(line).map_err(|_| cannot_read())? == 0 {
-            return Ok(false);
-        }
-        if line.ends_with('\n') {
-            line.pop();
-            if line.ends_with('\r') {
-                line.pop();
-            }
-        }
-        Ok(true)
-    };
-    let mut line = String::new();
+    let mut lines = LineReader::new(reader, compressed);
 
-    if htsjdk_tribble::bed::can_decode(path) {
-        let mut last: Option<htsjdk_tribble::bed::BedFeature> = None;
-        while next_line(&mut line)? {
-            let before =
-                (last.as_ref()).map(|one| (&one.contig[..], one.start.into(), one.end.into()));
-            if let Some(feature) = bed_feature(path, &line, before)? {
-                known_sites.push(&feature.contig, feature.start, feature.end);
-                last = Some(feature);
+    match gatk_tools::feature_codec::codec_for(path) {
+        Some(gatk_tools::feature_codec::Codec::Bed) => {
+            let mut line = String::new();
+            loop {
+                match lines.next_line(&mut line) {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(true),
+                    Err(_) => return Ok(false),
+                }
+                match htsjdk_tribble::bed::decode(&line, htsjdk_tribble::bed::StartOffset::One) {
+                    Ok(Some(one)) => known_sites.push(&one.contig, one.start, one.end),
+                    Ok(None) => {}
+                    Err(_) => return Ok(false),
+                }
             }
         }
-        return Ok(());
+        Some(gatk_tools::feature_codec::Codec::Vcf) if !bcf => {}
+        _ => return Ok(false),
     }
 
-    let mut last = (String::new(), 0, 0);
-    let mut push = |contig: &str, start: i64, stop: i64| {
-        known_sites.push(contig, start as i32, stop as i32);
-        last.0.clear();
-        last.0.push_str(contig);
-        (last.1, last.2) = (start, stop);
-    };
     // The header is every line up to `#CHROM`, which is where the VCF reader starts the body: a
-    // record's INFO is decoded against the declarations above it, and a reader given an empty
-    // header answers nothing at all.
-    let mut head = String::new();
-    let mut header_lines = 0;
-    while next_line(&mut line)? {
-        header_lines += 1;
-        head.push_str(&line);
-        head.push('\n');
-        if line.starts_with("#CHROM") {
-            break;
-        }
-    }
-    let file = parsed_vcf(path, &head)?;
-    if !file.header.samples.is_empty() {
-        // shortcut: a known-sites file with genotype columns is read whole, so `read_vcf` refuses a
-        // bad genotype as it would; stream it too if one that large ever turns up.
-        while next_line(&mut line)? {
-            head.push_str(&line);
-            head.push('\n');
-        }
-        parsed_vcf(path, &head)?
-            .records
-            .iter()
-            .for_each(|record| push(&record.contig, record.start, record.stop));
-        return Ok(());
-    }
-    // With no `#CHROM` line the header read above was the whole file.
-    file.records
-        .iter()
-        .for_each(|record| push(&record.contig, record.start, record.stop));
-
-    // The body, decoded as `read_vcf` decodes it, against the same header and line counter. A file
-    // that is not UTF-8 anywhere is refused as unreadable even after a bad record, because the
-    // whole-file read refused it before decoding anything.
-    let mut line_number = header_lines;
-    let mut failed = None;
-    while next_line(&mut line)? {
-        if failed.is_some() {
-            continue;
-        }
-        if let Some((contig, start, stop)) = plain_site_span(&line) {
-            line_number += 1;
-            push(contig, start, stop);
-            continue;
-        }
-        match htsjdk_vcf::record_parse::decode_line(
-            &line,
-            &file.header,
-            line_number,
-            file.codec_version,
-        ) {
-            Ok(Some(decoded)) => {
-                line_number += 1;
-                let record = &decoded.variant;
-                push(&record.contig, record.start, record.stop);
-            }
-            // A `#` line: no record, no refusal, and no increment of the counter.
-            Ok(None) => {}
-            Err(error) => failed = Some((line.clone(), error)),
-        }
-    }
-    let Some((line, error)) = failed else {
-        return Ok(());
+    // record's INFO is decoded against the declarations above it.
+    let Ok((header, header_lines)) = lines.read_header() else {
+        return Ok(false);
     };
-    let last = (!last.0.is_empty()).then_some((&last.0[..], last.1, last.2));
-    let place = place_after(last);
-    Err(unread_line(
-        Some(path),
-        &line,
-        error.class(),
-        error.message(),
-        &place,
-    ))
+    let file = parsed_vcf(path, &header)?;
+    // With no `#CHROM` line the header read above was the whole file.
+    for record in &file.records {
+        known_sites.push(&record.contig, record.start as i32, record.stop as i32);
+    }
+    let mut records = Records::new(Body::Stream(lines), &file, header_lines).sites();
+    while let Some(next) = records.next_with(&mut |line| {
+        let (contig, start, stop) = plain_site_span(line)?;
+        known_sites.push(contig, start as i32, stop as i32);
+        Some(())
+    }) {
+        match next {
+            Ok(Taken::Line(())) => {}
+            Ok(Taken::Record(one)) => {
+                known_sites.push(&one.contig, one.start as i32, one.stop as i32)
+            }
+            Err(_) => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+/// The sites of the known-sites `files` no sweep reads through, asked as `BaseRecalibrator` and
+/// `JoinReadsWithVariants` ask them: for what overlaps each read counted, in the traversal's order.
+fn ask_known_sites(
+    header: &SamHeader,
+    reads: impl Iterator<Item = BamRecord>,
+    files: &mut [feature_queries::FeatureQueries],
+    known_sites: &mut gatk_tools::base_recalibrator::KnownSites,
+) -> Result<(), Thrown> {
+    for record in reads {
+        let contig = usize::try_from(record.reference_index).ok();
+        let contig = contig.and_then(|index| header.sequences.get(index));
+        let (start, end) = (record.alignment_start, record.alignment_end());
+        // A read whose span is no valid interval is handed no feature.
+        if let Some(contig) = contig.filter(|_| start >= 1 && end >= start) {
+            for file in files.iter_mut() {
+                file.query(&contig.name, start, end)?;
+                for (contig, from, to) in file.taken() {
+                    known_sites.push(&contig, from, to);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The recalibration table's text, from the reads a startup produced: `BaseRecalibrator`'s
@@ -17613,12 +17420,12 @@ pub(crate) fn recalibration_table(
 }
 
 /// [`recalibration_table`] of the reads under a header, which are asked for once the reference and
-/// the known sites are open.
+/// the known sites are open: twice where a file of sites has to be asked read by read.
 pub(crate) fn recalibration_table_of<R>(
     parser: &Parser,
     (reads_header, reads): (
         &SamHeader,
-        impl FnOnce() -> Result<R, gatk_engine::reads::ReadsError>,
+        impl Fn() -> Result<R, gatk_engine::reads::ReadsError>,
     ),
     header: &SamHeader,
     filters: &[gatk_tools::filter_resolution::ResolvedFilter],
@@ -17642,13 +17449,22 @@ where
         ));
     }
     let mut known_sites = gatk_tools::base_recalibrator::KnownSites::default();
+    let mut asked = Vec::new();
     for path in &sites_paths {
-        read_known_sites(path, &mut known_sites)?;
+        if !read_known_sites(path, &mut known_sites)? {
+            asked.push(feature_queries::FeatureQueries::open(path)?.for_reads());
+        }
     }
-    known_sites.sort();
+    let filter = read_filter(parser, filters, header)?;
     // `FeatureDataSource` asks for the index at the first query, which is the walker's first read;
     // the Spark tools read the sites whole.
     let unindexed = (sites_paths.iter()).find(|path| walker && !has_feature_index(path));
+    if unindexed.is_none() && !asked.is_empty() {
+        // Reads that are refused, all or from one on, are refused by the pass that counts.
+        let reads = reads().into_iter().flatten().map_while(Result::ok);
+        ask_known_sites(header, reads.filter(&filter), &mut asked, &mut known_sites)?;
+    }
+    known_sites.sort();
 
     // The contig each READ is on, whole: the counting pass compares a read's bases against the
     // reference, so the contig it needs is its own and not whichever the reference lists first.
@@ -17729,7 +17545,6 @@ where
         use_original_base_qualities: flag(parser, "use-original-qualities"),
     };
     let quantizing_levels = number_or(parser, "quantizing-levels", 16);
-    let filter = read_filter(parser, filters, header)?;
     let table = reads()
         .map_err(gatk_tools::base_recalibrator::BaseRecalibratorError::Reads)
         .and_then(|reads| {
@@ -17964,6 +17779,7 @@ pub fn get_pileup_summaries(parser: &Parser) -> Outcome {
     let variants = argument(parser, "variant").ok_or_else(|| {
         Thrown::command_line("Argument variant was missing: Argument 'variant' is required")
     })?;
+    feature_file_refusal(&variants)?;
 
     let minimum = fraction_or(parser, "minimum-population-allele-frequency", 0.01);
     let maximum = fraction_or(parser, "maximum-population-allele-frequency", 0.2);
@@ -17993,21 +17809,7 @@ pub fn get_pileup_summaries(parser: &Parser) -> Outcome {
         return answer(text);
     }
 
-    // `read_vcf` takes the file's TEXT and not its path: the reader is the thing being compared,
-    // so the filesystem stays out of it and the runner does the reading.
-    // A `.vcf.gz` is read through the codec's inflating stream; any other file as it was.
-    let mut magic = Vec::new();
-    if let Ok(file) = std::fs::File::open(&variants) {
-        use std::io::Read;
-        file.take(64).read_to_end(&mut magic).ok();
-    }
-    let text = if gatk_tools::read_walker_refusal::is_block_compressed(&magic) {
-        feature_text(&variants)?
-    } else {
-        std::fs::read_to_string(&variants)
-            .map_err(|error| Thrown::user(format!("{variants}: {error}")))?
-    };
-    let file = parsed_vcf(&variants, &text)?;
+    let (_, file) = feature_vcf(&variants)?;
     // `getHeaderForFeatures(variants).getInfoHeaderLines()`, which is the check the tool makes
     // before it opens its writer.
     let declares_allele_frequency = file.header.lines.iter().any(|line| {
@@ -20697,26 +20499,27 @@ fn tagged_values(parser: &Parser, long_name: &str) -> Vec<(String, Option<String
         .unwrap_or_default()
 }
 
-/// A feature file's features, 1-based and closed, as the strat-interval and CNV queries read them.
-fn read_features(path: &str) -> Result<Vec<gatk_tools::variant_eval_engine::Feature>, Thrown> {
-    use gatk_tools::{feature_codec::Codec, variant_eval_engine::Feature};
-    let (codec, text) = open_feature_input(path)?;
-    Ok(match codec {
-        Codec::Vcf => (parsed_vcf(path, &text)?.records.into_iter())
-            .map(|record| Feature {
-                contig: record.contig,
-                start: record.start,
-                end: record.stop,
-            })
-            .collect(),
-        Codec::Bed => (bed_features(path, &text)?.into_iter())
-            .map(|feature| Feature {
-                contig: feature.contig,
-                start: feature.start.into(),
-                end: feature.end.into(),
-            })
-            .collect(),
-    })
+/// The feature file of an argument, asked as `VariantEval` asks its strat intervals and known CNVs.
+fn feature_track(
+    parser: &Parser,
+    name: &str,
+) -> Result<Option<gatk_tools::variant_eval_engine::Track>, Thrown> {
+    let Some(path) = argument(parser, name) else {
+        return Ok(None);
+    };
+    let features = std::cell::RefCell::new(feature_queries::FeatureQueries::open(&path)?);
+    Ok(Some(Box::new(move |contig, start, stop| {
+        let found = (features.borrow_mut())
+            .over(contig, start as i32, stop as i32)
+            .map_err(|thrown| gatk_tools::variant_eval_engine::EvalError {
+                class: thrown.exception,
+                user: thrown.is_user(),
+                message: thrown.message.unwrap_or_default(),
+            })?;
+        Ok((found.into_iter())
+            .map(|(from, to)| (from.into(), to.into()))
+            .collect())
+    })))
 }
 
 /// `BucketUtils.createFile`, which `finalizeReport` opens the report with.
@@ -21002,14 +20805,8 @@ fn variant_eval_report_run(
     }
     selects.sort_by(|a, b| a.name.cmp(&b.name));
 
-    let strat_intervals = match argument(parser, "strat-intervals") {
-        Some(path) => Some(read_features(&path)?),
-        None => None,
-    };
-    let known_cnvs = match argument(parser, "known-cnvs") {
-        Some(path) => Some(read_features(&path)?),
-        None => None,
-    };
+    let strat_intervals = feature_track(parser, "strat-intervals")?;
+    let known_cnvs = feature_track(parser, "known-cnvs")?;
     let gold_standard = match argument(parser, "gold-standard") {
         Some(path) => {
             let (_, text) = open_feature_input(&path)?;
@@ -21043,11 +20840,7 @@ fn variant_eval_report_run(
         traversal,
         eval_filter_names,
         strat_intervals,
-        strat_intervals_unindexed: argument(parser, "strat-intervals")
-            .filter(|path| !has_feature_index(path)),
         known_cnvs,
-        known_cnvs_unindexed: argument(parser, "known-cnvs")
-            .filter(|path| !has_feature_index(path)),
         gold_standard,
         sample_db: Default::default(),
         mendelian_violation_qual_threshold: 50.0,
@@ -21106,7 +20899,7 @@ fn variant_eval_report_run(
             fasta
                 .query(contig, start, end)
                 .map_err(|error| ve::EvalError {
-                    class: "htsjdk.samtools.SAMException".to_string(),
+                    class: "htsjdk.samtools.SAMException",
                     message: error.message(),
                     user: false,
                 })
@@ -21295,7 +21088,7 @@ fn variant_eval_thrown(error: gatk_tools::variant_eval_engine::EvalError) -> Thr
     } else if error.user {
         Thrown::user(error.message)
     } else {
-        Thrown::non_user(java_class_name(&error.class), error.message)
+        Thrown::non_user(error.class, error.message)
     }
 }
 
@@ -24120,11 +23913,10 @@ fn read_track(
     parser: &Parser,
     path: &str,
 ) -> Result<(String, htsjdk_vcf::reader::VcfFile), Thrown> {
-    let text = if genomicsdb_query_runner::genomicsdb_path(path).is_some() {
-        genomicsdb_query_runner::genomicsdb_feature_text(parser, "SelectVariants", path)?
-    } else {
-        open_feature_input(path)?.1
-    };
+    if genomicsdb_query_runner::genomicsdb_path(path).is_none() {
+        return feature_vcf(path);
+    }
+    let text = genomicsdb_query_runner::genomicsdb_feature_text(parser, "SelectVariants", path)?;
     let file = parsed_vcf(path, &text)?;
     Ok((text, file))
 }
@@ -24589,13 +24381,11 @@ fn write_variant_companions(
             } else {
                 bytes
             };
-            gatk_tools::index_feature_file::build_tabix(body, &source, output, level).map_err(
-                |refusal| Thrown {
-                    failure: Failure::User,
-                    exception: refusal.java_class(),
-                    message: Some(refusal.message()),
-                },
-            )?
+            index_feature_file::build_vcf_tabix(body, &source, level).map_err(|refusal| Thrown {
+                failure: Failure::User,
+                exception: refusal.java_class(),
+                message: Some(refusal.message()),
+            })?
         }
         _ => on_the_fly_index(
             text,
@@ -24736,10 +24526,7 @@ impl VariantStreamWriter {
                 if output.ends_with(".gz") || output.ends_with(".bgz") {
                     let (level, _) = output_compression(parser);
                     let writer = gatk_engine::bgzf::writer(file, level);
-                    if create_index
-                        && index_feature_file::codec_for(output)
-                            == Some(gatk_tools::feature_codec::Codec::Vcf)
-                    {
+                    if create_index {
                         tabix = Some(TabixStream {
                             creator: htsjdk_tribble::tabix::TabixIndexCreator::new(
                                 htsjdk_tribble::tabix::TabixFormat::VCF,
@@ -27887,34 +27674,9 @@ fn filter_variant_tranches_run(parser: &Parser, stream: bool) -> Outcome {
     };
 
     // The resources are feature inputs, opened at startup.
-    let read_resource = |path: &str| -> Result<(String, htsjdk_vcf::reader::VcfFile), Thrown> {
-        let bytes = std::fs::read(path).map_err(|_| {
-            Thrown::user(
-                index_feature_file::Refusal::CouldNotReadInputFile {
-                    path: java_absolute_path(path),
-                }
-                .message(),
-            )
-        })?;
-        let text = if crate::bcf::is_bcf(path) {
-            crate::bcf::read_as_text(path)?
-        } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-            let mut inflated = String::new();
-            std::io::Read::read_to_string(
-                &mut flate2::read::MultiGzDecoder::new(bytes.as_slice()),
-                &mut inflated,
-            )
-            .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))?;
-            inflated
-        } else {
-            String::from_utf8_lossy(&bytes).into_owned()
-        };
-        let file = parsed_vcf(path, &text)?;
-        Ok((text, file))
-    };
     let mut resources = Vec::new();
     for path in distinct_feature_inputs(arguments(parser, "resource")) {
-        let input = VcfInput::open(&path, stream, read_resource)?;
+        let input = VcfInput::open(&path, stream, feature_vcf)?;
         resources.push((path, input));
     }
 
@@ -28291,7 +28053,7 @@ pub fn ase_read_counter(parser: &Parser) -> Outcome {
 
     let mut variants = Vec::new();
     for path in &variant_paths {
-        let file = parsed_vcf(path, &feature_text(path)?)?;
+        let (_, file) = feature_vcf(path)?;
         variants.push((path.clone(), file.records));
     }
     let mut reference = match argument(parser, "reference") {
@@ -28742,18 +28504,7 @@ fn open_recal_stream(
     crate::vcf_stream::LineReader,
     usize,
 )> {
-    let mut file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
-    let first = std::io::BufRead::fill_buf(&mut file).ok()?;
-    let mut reader = if gatk_tools::read_walker_refusal::is_block_compressed(first) {
-        crate::vcf_stream::LineReader::new(
-            Box::new(std::io::BufReader::new(htsjdk_bgzf::read::BgzfReader::new(
-                file,
-            ))),
-            true,
-        )
-    } else {
-        crate::vcf_stream::LineReader::new(Box::new(file), false)
-    };
+    let (_, mut reader) = open_feature_stream(path).ok()?;
     let (text, lines) = reader.read_header().ok()?;
     let header = htsjdk_vcf::reader::read_vcf(&text).ok()?;
     Some((header, reader, lines))
@@ -28838,30 +28589,7 @@ fn apply_vqsr_with(parser: &Parser, stream: bool) -> Outcome {
     };
     let recal_file = match recal_header {
         Some(_) => None,
-        None => Some({
-            let recal_bytes = std::fs::read(&recal_path).map_err(|_| {
-                Thrown::user(
-                    index_feature_file::Refusal::CouldNotReadInputFile {
-                        path: java_absolute_path(&recal_path),
-                    }
-                    .message(),
-                )
-            })?;
-            let recal_text = if gatk_tools::read_walker_refusal::is_block_compressed(&recal_bytes) {
-                let mut inflated = String::new();
-                std::io::Read::read_to_string(
-                    &mut flate2::read::MultiGzDecoder::new(recal_bytes.as_slice()),
-                    &mut inflated,
-                )
-                .map_err(|error| {
-                    Thrown::non_user(PORT_FAILURE, format!("{recal_path}: {error}"))
-                })?;
-                inflated
-            } else {
-                String::from_utf8_lossy(&recal_bytes).into_owned()
-            };
-            parsed_vcf(&recal_path, &recal_text)?
-        }),
+        None => Some(feature_vcf(&recal_path)?.1),
     };
     let recal_indexed = has_feature_index(&recal_path);
     // `getValues(recal, vc.getStart())` keeps the records starting where the variant starts: keyed
@@ -29587,35 +29315,8 @@ pub fn sv_concordance(parser: &Parser) -> Outcome {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
 
-    let read_vcf = |path: &str| -> Result<(String, htsjdk_vcf::reader::VcfFile), Thrown> {
-        let bytes = std::fs::read(path).map_err(|_| {
-            Thrown::user(
-                index_feature_file::Refusal::CouldNotReadInputFile {
-                    path: path.to_string(),
-                }
-                .message(),
-            )
-        })?;
-        let text = if crate::bcf::is_bcf(path) {
-            crate::bcf::read_as_text(path)?
-        } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-            gatk_engine::bgzf::decompress_all(&bytes)
-                .ok()
-                .and_then(|bytes| String::from_utf8(bytes).ok())
-                .ok_or_else(|| {
-                    Thrown::non_user(
-                        gatk_tools::read_walker_refusal::SAM_FORMAT,
-                        format!("{path} is not a block compressed file"),
-                    )
-                })?
-        } else {
-            String::from_utf8_lossy(&bytes).into_owned()
-        };
-        let file = parsed_vcf(path, &text)?;
-        Ok((text, file))
-    };
-    let (truth_text, truth_file) = read_vcf(&truth_path)?;
-    let (eval_text, eval_file) = read_vcf(&eval_path)?;
+    let (truth_text, truth_file) = feature_vcf(&truth_path)?;
+    let (eval_text, eval_file) = feature_vcf(&eval_path)?;
 
     // The engine's own validation. The walker's two VCFs are plain strings and not `FeatureInput`s,
     // so `FeatureManager` finds no features and neither is compared with anything here.
@@ -31906,8 +31607,8 @@ fn reference_block_concordance_run(parser: &Parser, stream: bool) -> Outcome {
     let eval_histogram = required("eval-block-histogram")?;
     let concordance_histogram = required("confidence-concordance-histogram")?;
 
-    let mut truth_input = VcfInput::open(&truth_path, stream, read_concordance_vcf)?;
-    let mut eval_input = VcfInput::open(&eval_path, stream, read_concordance_vcf)?;
+    let mut truth_input = VcfInput::open(&truth_path, stream, feature_vcf)?;
+    let mut eval_input = VcfInput::open(&eval_path, stream, feature_vcf)?;
     let traversal = truth_input.dictionary();
     let dictionary: Vec<String> = traversal
         .sequences
@@ -32192,34 +31893,8 @@ pub fn merge_mutect2_calls_with_mc3(parser: &Parser) -> Outcome {
     let truth_path = required("truth")?;
     let eval_path = required("evaluation")?;
     let output = required("output")?;
-    let read_vcf = |path: &str| -> Result<htsjdk_vcf::reader::VcfFile, Thrown> {
-        let bytes = std::fs::read(path).map_err(|_| {
-            Thrown::user(
-                index_feature_file::Refusal::CouldNotReadInputFile {
-                    path: path.to_string(),
-                }
-                .message(),
-            )
-        })?;
-        let text = if crate::bcf::is_bcf(path) {
-            crate::bcf::read_as_text(path)?
-        } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-            gatk_engine::bgzf::decompress_all(&bytes)
-                .ok()
-                .and_then(|bytes| String::from_utf8(bytes).ok())
-                .ok_or_else(|| {
-                    Thrown::non_user(
-                        gatk_tools::read_walker_refusal::SAM_FORMAT,
-                        format!("{path} is not a block compressed file"),
-                    )
-                })?
-        } else {
-            String::from_utf8_lossy(&bytes).into_owned()
-        };
-        parsed_vcf(path, &text)
-    };
-    let truth_file = read_vcf(&truth_path)?;
-    let eval_file = read_vcf(&eval_path)?;
+    let (_, truth_file) = feature_vcf(&truth_path)?;
+    let (_, eval_file) = feature_vcf(&eval_path)?;
     let truth_dictionary = vcf_dictionary(&truth_file.header.write());
     let intervals = concordance_walker_startup(parser, &truth_path, &eval_path, truth_dictionary)?;
     let dictionary: Vec<String> = sequence_dictionary_of(&truth_file.header)
