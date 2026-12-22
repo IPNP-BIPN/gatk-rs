@@ -288,6 +288,20 @@ impl SortedRead {
         }
     }
 
+    pub fn name(&self) -> &[u8] {
+        match self {
+            SortedRead::Encoded { bytes, .. } => name(bytes),
+            SortedRead::Whole(record) => record.read_name.as_bytes(),
+        }
+    }
+
+    pub fn flags(&self) -> u16 {
+        match self {
+            SortedRead::Encoded { bytes, .. } => short(bytes, FLAGS),
+            SortedRead::Whole(record) => record.flags,
+        }
+    }
+
     pub fn into_record(self) -> BamRecord {
         match self {
             SortedRead::Encoded { bytes, .. } => match BamRecord::decode(&bytes) {

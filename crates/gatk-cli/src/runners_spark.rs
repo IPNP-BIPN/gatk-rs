@@ -3383,17 +3383,11 @@ pub fn print_reads_spark(parser: &Parser) -> Outcome {
     })?;
     let filter = read_filter(parser, &filters, &header)?;
     if streams_spark_output(parser, &output) {
-        let refused = |error: ReadsError| Thrown::user(format!("{error:?}"));
+        let traversal: Traversal = (&source, &intervals, &filter);
         if looks_at_no_more(&filters) {
-            let records =
-                gatk_tools::read_walker::traverse_as_read(&source, &intervals, NO_BASES, &filter);
-            let records = records
-                .map_err(refused)?
-                .map(|record| record.map_err(refused));
-            write_spark_streamed(parser, &header, records, &output)?;
+            write_spark_untouched(parser, &header, traversal, &output)?;
         } else {
-            let records = traversed((&source, &intervals, &filter))?;
-            write_spark_streamed(parser, &header, records, &output)?;
+            write_spark_streamed(parser, &header, traversed(traversal)?, &output)?;
         }
         return Ok(None);
     }
@@ -3993,144 +3987,198 @@ fn revert_record(
 /// `generateBestGuess` reduces to this because the schemes' ranges cannot leave `Standard` beside
 /// another format: it needs an ASCII value below 59, which Solexa and Illumina both exclude. All
 /// `I` qualities therefore read as Illumina, and that is what the reference does with them.
-fn quality_offset_applies(records: &[&BamRecord]) -> Result<bool, Thrown> {
-    if records.is_empty() {
-        return Ok(false);
-    }
-    let (mut lowest, mut highest, mut standard) = (u8::MAX, 0u8, false);
-    for record in records {
-        // `getBaseQualityString`, where absent qualities are the one character `*`.
-        let observed: Vec<u8> = if record.base_qualities.is_empty() {
-            vec![b'*']
-        } else {
-            record.base_qualities.iter().map(|q| q + 33).collect()
-        };
-        for ascii in observed {
-            lowest = lowest.min(ascii);
-            highest = highest.max(ascii);
-            standard |= (33..=58).contains(&ascii);
-        }
-    }
-    let in_range = |low: u8| lowest >= low && highest <= 126;
-    if standard && in_range(33) {
-        return Ok(false);
-    }
-    if in_range(59) {
-        return Ok(true);
-    }
-    Err(Thrown::non_user(
-        "htsjdk.samtools.SAMException",
-        "The quality format cannot be determined: all formats were excluded.",
-    ))
+struct QualityRange {
+    reads: u32,
+    lowest: u8,
+    highest: u8,
+    standard: bool,
 }
 
-/// `RevertSamSpark.sanitize`: the reads whose lengths agree, sorted by name unless the input's
-/// header says they are, then each run of one name on a partition judged alone.
-fn sanitize_reads(
-    parser: &Parser,
-    header: &SamHeader,
-    records: Vec<BamRecord>,
+impl QualityRange {
+    const NONE: Self = QualityRange {
+        reads: 0,
+        lowest: u8::MAX,
+        highest: 0,
+        standard: false,
+    };
+
+    fn is_whole(&self) -> bool {
+        self.reads == 10000
+    }
+
+    fn observe(&mut self, qualities: &[u8]) {
+        self.reads += 1;
+        let mut see = |ascii: u8| {
+            self.lowest = self.lowest.min(ascii);
+            self.highest = self.highest.max(ascii);
+            self.standard |= (33..=58).contains(&ascii);
+        };
+        // `getBaseQualityString`, where absent qualities are the one character `*`.
+        if qualities.is_empty() {
+            see(b'*');
+        }
+        qualities.iter().for_each(|quality| see(quality + 33));
+    }
+
+    fn offset_applies(&self) -> Result<bool, Thrown> {
+        if self.reads == 0 {
+            return Ok(false);
+        }
+        let in_range = |low: u8| self.lowest >= low && self.highest <= 126;
+        if self.standard && in_range(33) {
+            return Ok(false);
+        }
+        if in_range(59) {
+            return Ok(true);
+        }
+        Err(Thrown::non_user(
+            "htsjdk.samtools.SAMException",
+            "The quality format cannot be determined: all formats were excluded.",
+        ))
+    }
+}
+
+/// `RevertSamSpark.sanitize` past its sort: each run of one name in a partition judged alone, and
+/// the reads of the `illumina` read groups brought down to Phred.
+fn sanitized(
+    parts: impl Iterator<Item = Part<'static>>,
     keep_first: bool,
-) -> Result<Vec<Vec<BamRecord>>, Thrown> {
+    illumina: std::collections::HashSet<String>,
+) -> impl Iterator<Item = Part<'static>> {
+    let mut parts = parts.peekable();
+    let mut admitted = Vec::new().into_iter();
+    let mut opened = None;
+    std::iter::from_fn(move || loop {
+        if let Some((partition, read)) = admitted.next() {
+            return Some(lowered(read, &illumina).map(|read| (partition, Some(read))));
+        }
+        // A partition is opened by its first read, which may not be kept.
+        let partition = match parts.peek()? {
+            Ok((partition, Some(_))) => *partition,
+            _ => return parts.next(),
+        };
+        if opened.replace(partition) != Some(partition) {
+            return Some(Ok((partition, None)));
+        }
+        let mut run: Vec<SortedRead> = Vec::new();
+        while let Some(Ok((_, Some(read)))) = parts.next_if(|part| match part {
+            Ok((at, Some(Written::Sorted(read)))) => {
+                *at == partition && run.first().is_none_or(|first| first.name() == read.name())
+            }
+            _ => false,
+        }) {
+            run.push(read.into());
+        }
+        let kept: Vec<_> = admit(run, keep_first)
+            .into_iter()
+            .map(|read| (partition, read))
+            .collect();
+        admitted = kept.into_iter();
+    })
+}
+
+/// Which reads of one name `RevertSamSpark.sanitize` keeps.
+fn admit(mut run: Vec<SortedRead>, keep_first: bool) -> Vec<SortedRead> {
     const FIRST: u16 = 0x40;
     const SECOND: u16 = 0x80;
     const PAIRED: u16 = 0x1;
 
-    // `createReadGroupFormatMap`, over the reads before any is dropped.
-    let mut illumina = std::collections::HashSet::new();
-    for group in &header.read_groups {
-        let reads: Vec<&BamRecord> = records
-            .iter()
-            .filter(|record| read_group_of(record, |id| id == Some(group.id.as_str())))
-            .take(10000)
+    let is = |read: &SortedRead, flag: u16| read.flags() & PAIRED != 0 && read.flags() & flag != 0;
+    let count = |flag: u16| run.iter().filter(|read| is(read, flag)).count();
+    let (firsts, seconds) = (count(FIRST), count(SECOND));
+    let unpaired = run.iter().filter(|read| read.flags() & PAIRED == 0).count();
+    let first_of =
+        |wanted: &dyn Fn(&SortedRead) -> bool| run.iter().find(|read| wanted(read)).cloned();
+    if firsts > 0 || seconds > 0 {
+        if firsts == 1 && seconds == 1 {
+            return run;
+        }
+        if keep_first && firsts >= 1 && seconds >= 1 {
+            return [FIRST, SECOND]
+                .into_iter()
+                .filter_map(|flag| first_of(&|read| is(read, flag)))
+                .collect();
+        }
+        return Vec::new();
+    }
+    if unpaired > 1 {
+        if !keep_first {
+            return Vec::new();
+        }
+        run = first_of(&|read| read.flags() & PAIRED == 0)
+            .into_iter()
             .collect();
-        if quality_offset_applies(&reads)? {
-            illumina.insert(group.id.clone());
+    }
+    run
+}
+
+/// `ILLUMINA_TO_PHRED_SUBTRAHEND` off the read's qualities, if its group is one of `illumina`.
+/// Solexa's lowest values go negative, which `setBaseQualities` refuses inside a task.
+fn lowered(
+    read: SortedRead,
+    illumina: &std::collections::HashSet<String>,
+) -> Result<Written<'static>, Thrown> {
+    if illumina.is_empty() {
+        return Ok(Written::Sorted(read));
+    }
+    let mut record = read.into_record();
+    if read_group_of(&record, |id| id.is_some_and(|id| illumina.contains(id))) {
+        for quality in &mut record.base_qualities {
+            *quality = quality.checked_sub(31).ok_or_else(|| {
+                let below = i32::from(*quality) - 31;
+                Thrown::non_user(
+                    "org.apache.spark.SparkException",
+                    format!("Base quality score {below} is invalid"),
+                )
+            })?;
+        }
+    }
+    Ok(record.into())
+}
+
+/// A read, or a partition's opening, on its way to one of the files `RevertSamSpark` writes.
+struct Shelved {
+    file: u32,
+    partition: u32,
+    read: Option<Written<'static>>,
+}
+
+impl gatk_tools::external_sort::Spill for Shelved {
+    fn footprint(&self) -> usize {
+        match &self.read {
+            Some(Written::Sorted(read)) => read.footprint(),
+            // A read held as it was given is held where nothing is to be spilled.
+            _ => 0,
         }
     }
 
-    let kept: Vec<BamRecord> = records
-        .into_iter()
-        .filter(|record| record.read_bases.len() == record.base_qualities.len())
-        .collect();
-    let name_grouped = header.attributes.get("SO") == Some("queryname")
-        || header.attributes.get("GO") == Some("query");
-    let partitions = if name_grouped {
-        vec![kept]
-    } else {
-        let output = argument(parser, "output").unwrap_or_default();
-        let records = kept.into_iter().map(Ok);
-        collect_partitions(sorted_partitions(
-            parser,
-            Some("queryname"),
-            records,
-            &output,
-        )?)?
-    };
-
-    let mut out = Vec::with_capacity(partitions.len());
-    for partition in partitions {
-        let mut admitted = Vec::new();
-        for group in partition.chunk_by(|a, b| a.read_name == b.read_name) {
-            let first = group
-                .iter()
-                .find(|r| r.flags & PAIRED != 0 && r.flags & FIRST != 0);
-            let second = group
-                .iter()
-                .find(|r| r.flags & PAIRED != 0 && r.flags & SECOND != 0);
-            let count = |flag: u16| {
-                group
-                    .iter()
-                    .filter(|r| r.flags & PAIRED != 0 && r.flags & flag != 0)
-                    .count()
-            };
-            let (firsts, seconds) = (count(FIRST), count(SECOND));
-            let unpaired = group.iter().filter(|r| r.flags & PAIRED == 0).count();
-
-            let chosen: Vec<&BamRecord> = if firsts > 0 || seconds > 0 {
-                if firsts == 1 && seconds == 1 {
-                    group.iter().collect()
-                } else if keep_first && firsts >= 1 && seconds >= 1 {
-                    vec![first.expect("counted"), second.expect("counted")]
-                } else {
-                    continue;
-                }
-            } else if unpaired > 1 {
-                if !keep_first {
-                    continue;
-                }
-                vec![group
-                    .iter()
-                    .find(|r| r.flags & PAIRED == 0)
-                    .expect("counted")]
-            } else {
-                group.iter().collect()
-            };
-
-            for record in chosen {
-                let mut record = record.clone();
-                if read_group_of(&record, |id| id.is_some_and(|id| illumina.contains(id))) {
-                    // `ILLUMINA_TO_PHRED_SUBTRAHEND`. Solexa's lowest values go negative, which
-                    // `setBaseQualities` refuses inside a task.
-                    for quality in &mut record.base_qualities {
-                        *quality = match quality.checked_sub(31) {
-                            Some(lowered) => lowered,
-                            None => {
-                                let below = i32::from(*quality) - 31;
-                                return Err(Thrown::non_user(
-                                    "org.apache.spark.SparkException",
-                                    format!("Base quality score {below} is invalid"),
-                                ));
-                            }
-                        };
-                    }
-                }
-                admitted.push(record);
-            }
+    fn spill(&self, out: &mut Vec<u8>) -> std::io::Result<()> {
+        out.extend_from_slice(&self.file.to_le_bytes());
+        out.extend_from_slice(&self.partition.to_le_bytes());
+        out.push(u8::from(self.read.is_some()));
+        match &self.read {
+            Some(Written::Sorted(read)) => read.spill(out),
+            _ => Ok(()),
         }
-        out.push(admitted);
     }
-    Ok(out)
+
+    fn unspill(input: &mut impl std::io::BufRead) -> std::io::Result<Option<Self>> {
+        if input.fill_buf()?.is_empty() {
+            return Ok(None);
+        }
+        let mut fixed = [0; 9];
+        input.read_exact(&mut fixed)?;
+        let int = |at: usize| u32::from_le_bytes(std::array::from_fn(|byte| fixed[at + byte]));
+        let read = match fixed[8] {
+            0 => None,
+            _ => SortedRead::unspill(input)?.map(Written::Sorted),
+        };
+        Ok(Some(Shelved {
+            file: int(0),
+            partition: int(4),
+            read,
+        }))
+    }
 }
 
 /// `RevertSamSpark.runTool`.
@@ -4241,44 +4289,149 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
         let bytes = name.as_bytes();
         !(bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1].is_ascii_alphanumeric())
     };
-    // One output and no read group lookup: each read is reverted and written as it is read.
-    if let [(None, file)] = files.as_slice() {
-        let bam_or_sam = file.ends_with(".bam") || file.ends_with(".sam");
-        // An illegal name fails the job only once a read exists, which the buffered path below knows.
-        let legal = !attributes.iter().any(illegal);
-        if !sanitize && bam_or_sam && legal && streams_spark_output(parser, file) {
-            let out = revert_out_header(&driver, &sort_order, &driver.read_groups, keep_alignment);
-            let revert = |mut record: BamRecord| {
-                revert_record(
-                    &mut record,
-                    restore,
-                    keep_duplicates,
-                    keep_alignment,
-                    &attributes,
-                )
-                .map(|()| record)
-            };
-            write_reverted_streamed(
-                parser,
-                &out,
-                &sort_order,
-                &source,
-                &intervals,
-                &filter,
-                // The tags are written from their list once the cigar goes or one of them does.
-                |cigar| !keep_alignment && (cigar != 0 || !attributes.is_empty()),
-                revert,
-                file,
-            )?;
-            return Ok(None);
+    // The tags are written from their list once the cigar goes or one of them does.
+    let changed = |cigar| !keep_alignment && (cigar != 0 || !attributes.is_empty());
+    let revert = |mut record: BamRecord| {
+        revert_record(
+            &mut record,
+            restore,
+            keep_duplicates,
+            keep_alignment,
+            &attributes,
+        )
+        .map(|()| record)
+    };
+    let traversal = |error: ReadsError| Thrown::user(format!("{error:?}"));
+    let records =
+        gatk_tools::read_walker::traverse_with_ordered_tags(&source, &intervals, changed, &filter)
+            .map_err(traversal)?
+            .map(|record| record.map_err(traversal));
+    // One output and no read group lookup: each read is reverted, or judged, as it is written.
+    let alone = match files.as_slice() {
+        [(None, file)]
+            if (file.ends_with(".bam") || file.ends_with(".sam"))
+                && streams_spark_output(parser, file) =>
+        {
+            Some(file)
+        }
+        _ => None,
+    };
+    let out_header =
+        || revert_out_header(&driver, &sort_order, &driver.read_groups, keep_alignment);
+    // An illegal name fails the job only once a read exists.
+    let illegal = attributes.iter().any(illegal);
+    if let Some(file) = alone.filter(|_| !sanitize && !illegal) {
+        let revert = |record| Ok((0, Some(Written::from(revert(record)?))));
+        write_reverted_streamed(parser, &out_header(), &sort_order, records, revert, file)?;
+        return Ok(None);
+    }
+
+    // Otherwise no file is begun before every read is reverted: they wait in `--tmp-dir`, by name
+    // for `--sanitize`, by file for more than one. A SAM or a CRAM takes its reads as they were
+    // given, from memory.
+    let bams =
+        flag(parser, "sharded-output") || files.iter().all(|(_, file)| file.ends_with(".bam"));
+    let budget = if bams { SORT_BUDGET } else { usize::MAX };
+    let mut shelves = gatk_tools::external_sort::ExternalSorter::new(
+        |a: &Shelved, b: &Shelved| a.file.cmp(&b.file),
+        budget,
+        tmp_dir(parser),
+    );
+    let output = argument(parser, "output").unwrap_or_default();
+    let mut shelve = |(partition, read): (usize, Option<Written<'static>>)| {
+        let partition = partition as u32;
+        let shelved = |(file, read)| Shelved {
+            file: file as u32,
+            partition,
+            read,
+        };
+        let Some(read) = read else {
+            return (0..files.len()).try_for_each(|file| shelves.push(shelved((file, None))));
+        };
+        let record;
+        let (read, group) = match read {
+            _ if files[0].0.is_none() => (read, None),
+            read => {
+                record = read.into_record();
+                let group = read_group_of(&record, |id| id.map(str::to_string));
+                (Written::from(record), group)
+            }
+        };
+        let read = if bams {
+            Written::Sorted(read.into())
+        } else {
+            read
+        };
+        match files.iter().position(|(id, _)| *id == group) {
+            Some(file) => shelves.push(shelved((file, Some(read)))),
+            None => Ok(()),
+        }
+    };
+
+    let name_grouped = driver.attributes.get("SO") == Some("queryname")
+        || driver.attributes.get("GO") == Some("query");
+    let compare: Compare = if name_grouped {
+        |_, _| std::cmp::Ordering::Equal
+    } else {
+        SortedRead::by_query_name
+    };
+    let mut by_name =
+        gatk_tools::external_sort::ExternalSorter::new(compare, SORT_BUDGET, tmp_dir(parser));
+    // `createReadGroupFormatMap`, over the reads before any is dropped.
+    let mut ranges: Vec<(&str, QualityRange)> = driver
+        .read_groups
+        .iter()
+        .map(|group| (group.id.as_str(), QualityRange::NONE))
+        .collect();
+    // `r.getReadGroup().equals(key)` is the first thing to touch a read when a group is looked up:
+    // `--attributes-to-clear RG`, or a read that never had one, fails the first task.
+    let looks_up_group =
+        (sanitize && !driver.read_groups.is_empty()) || flag(parser, "output-by-readgroup");
+    let (mut any, mut refused, mut ungrouped) = (false, None, false);
+    if !sanitize {
+        shelve((0, None)).map_err(sort_failure(&output))?;
+    }
+    for record in records {
+        let record = record?;
+        any = true;
+        if refused.is_some() || (illegal && !sanitize) {
+            continue;
+        }
+        let record = match revert(record) {
+            Ok(record) => record,
+            Err(thrown) => {
+                refused = Some(thrown);
+                continue;
+            }
+        };
+        ungrouped |= looks_up_group && read_group_of(&record, |id| id.is_none());
+        if ungrouped {
+            continue;
+        }
+        if !sanitize {
+            shelve((0, Some(record.into()))).map_err(sort_failure(&output))?;
+            continue;
+        }
+        if ranges.iter().any(|(_, range)| !range.is_whole()) {
+            read_group_of(&record, |id| {
+                for (_, range) in ranges
+                    .iter_mut()
+                    .filter(|(group, range)| Some(*group) == id && !range.is_whole())
+                {
+                    range.observe(&record.base_qualities);
+                }
+            });
+        }
+        if record.read_bases.len() == record.base_qualities.len() {
+            by_name
+                .push(SortedRead::new(record))
+                .map_err(sort_failure(&output))?;
         }
     }
-    let mut records = gatk_tools::read_walker::traverse(&source, &intervals, &filter)
-        .map_err(|error| Thrown::user(format!("{error:?}")))?;
     // `assertAttributeNameIsLegal` runs inside the task that writes the first output, so without
     // `--sanitize` the failure is Hadoop's "Job aborted." and leaves that output's empty `.parts`
     // directory. With `--sanitize` an earlier task fails, whose message names the executor's host.
-    if !sanitize && !records.is_empty() && attributes.iter().any(illegal) {
+    if !sanitize && any && illegal {
         if let Some((_, first)) = files.first() {
             std::fs::create_dir_all(format!("{first}.parts"))
                 .map_err(|error| Thrown::non_user(PORT_FAILURE, error.to_string()))?;
@@ -4288,24 +4441,10 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
             "Job aborted.",
         ));
     }
-    for record in &mut records {
-        revert_record(
-            record,
-            restore,
-            keep_duplicates,
-            keep_alignment,
-            &attributes,
-        )?;
+    if let Some(thrown) = refused {
+        return Err(thrown);
     }
-    // `r.getReadGroup().equals(key)` is the first thing to touch a read when a group is looked up:
-    // `--attributes-to-clear RG`, or a read that never had one, fails the first task.
-    let looks_up_group =
-        (sanitize && !driver.read_groups.is_empty()) || flag(parser, "output-by-readgroup");
-    if looks_up_group
-        && records
-            .iter()
-            .any(|record| read_group_of(record, |id| id.is_none()))
-    {
+    if ungrouped {
         eprintln!("ERROR Executor - Exception in task 0.0 in stage 0.0 (TID 0)");
         return Err(Thrown::non_user(
             "org.apache.spark.SparkException",
@@ -4315,29 +4454,55 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
              is null",
         ));
     }
-    let partitions = if sanitize {
-        sanitize_reads(parser, &driver, records, keep_first)?
-    } else {
-        vec![records]
-    };
+    if sanitize {
+        let mut illumina = std::collections::HashSet::new();
+        for (group, range) in &ranges {
+            if range.offset_applies()? {
+                illumina.insert(group.to_string());
+            }
+        }
+        let partitions = if name_grouped {
+            1
+        } else {
+            recommended_reducers(parser)
+        };
+        let taken = Taken::Sorting(by_name, compare);
+        let parts = partition_reads(taken, partitions, None, &output)?;
+        let mut parts = sanitized(parts, keep_first, illumina);
+        if let Some(file) = alone {
+            write_reverted_streamed(parser, &out_header(), &sort_order, parts, Ok, file)?;
+            return Ok(None);
+        }
+        parts.try_for_each(|part| shelve(part?).map_err(sort_failure(&output)))?;
+    }
+    let mut shelved = shelves
+        .finish()
+        .map_err(sort_failure(&output))?
+        .map(|shelved| shelved.map_err(sort_failure(&output)))
+        .peekable();
 
-    for (group, file) in files {
+    for (index, (group, file)) in files.iter().enumerate() {
+        // The files come in their order, so what is left of the ones before is dropped here.
+        let parts = std::iter::from_fn(|| {
+            let own = |shelved: &Shelved| shelved.file as usize == index;
+            shelved.next_if(|next| next.as_ref().map_or(true, own))
+        })
+        .map(|shelved| shelved.map(|shelved| (shelved.partition as usize, shelved.read)));
         let Some(id) = group else {
-            let out = revert_out_header(&driver, &sort_order, &driver.read_groups, keep_alignment);
-            write_reverted(parser, &out, &sort_order, &partitions, &file)?;
+            write_reverted(parser, &out_header(), &sort_order, parts, file)?;
             continue;
         };
         let groups: Vec<_> = driver
             .read_groups
             .iter()
-            .filter(|group| group.id == id)
+            .filter(|group| group.id == *id)
             .cloned()
             .collect();
         if groups.is_empty() {
             // `headerMap.get(id)` is null for a group only the map names. `writeReads` checks the
             // CRAM version and reference first, then the null header throws: inside a task when
             // sharded, on the driver otherwise, in the SAM text writer or the BAM/CRAM sink.
-            refuse_spark_cram_3_0(parser, &file)?;
+            refuse_spark_cram_3_0(parser, file)?;
             if file.ends_with(".cram") && argument(parser, "reference").is_none() {
                 return Err(Thrown::user(
                     "A reference is required for CRAM input".to_string(),
@@ -4360,45 +4525,28 @@ pub fn revert_sam_spark(parser: &Parser) -> Outcome {
             ));
         }
         let out = revert_out_header(&driver, &sort_order, &groups, keep_alignment);
-        let filtered: Vec<Vec<BamRecord>> = partitions
-            .iter()
-            .map(|partition| {
-                partition
-                    .iter()
-                    .filter(|record| read_group_of(record, |own| own == Some(id.as_str())))
-                    .cloned()
-                    .collect()
-            })
-            .collect();
-        write_reverted(parser, &out, &sort_order, &filtered, &file)?;
+        write_reverted(parser, &out, &sort_order, parts, file)?;
     }
     Ok(None)
 }
 
-/// [`write_reverted`] of one partition, each read reverted and written as it is read.
+/// [`write_reverted`] of reads that come through a refusal of their own, each written as it is
+/// read and passed through `revert`.
 ///
-/// The run it replaces read and reverted every read before writing one, so its refusals come in
-/// that order: a traversal refusal anywhere, then the first read `revert` refuses, then the
-/// writer's. Past a refusal nothing more is written, the rest of the traversal is read for an
-/// earlier-ranked one, and the writer's scratch file is never renamed over `output`.
-#[allow(clippy::too_many_arguments)]
-fn write_reverted_streamed(
+/// The reference has every read reverted before writing one, so the refusals come in that order: a
+/// refusal of `records` anywhere, then the first read `revert` refuses, then the writer's. Past a
+/// refusal nothing more is written, the rest of `records` is read for an earlier-ranked one, and
+/// the writer's scratch file is never renamed over `output`.
+fn write_reverted_streamed<T>(
     parser: &Parser,
     header: &SamHeader,
     sort_order: &str,
-    source: &gatk_engine::reads::ReadsDataSource,
-    intervals: &[gatk_engine::interval::SimpleInterval],
-    filter: &dyn Fn(&BamRecord) -> bool,
-    changed: impl Fn(u16) -> bool + Copy,
-    revert: impl Fn(BamRecord) -> Result<BamRecord, Thrown>,
+    mut records: impl Iterator<Item = Result<T, Thrown>>,
+    revert: impl Fn(T) -> Part<'static>,
     output: &str,
 ) -> Result<(), Thrown> {
-    let mut records =
-        gatk_tools::read_walker::traverse_with_ordered_tags(source, intervals, changed, filter)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?
-            .map(|record| record.map_err(|error| Thrown::user(format!("{error:?}"))));
-    // The directory the writer needs, which the run it replaces made only once every read was
-    // reverted: on a refusal of a read it is removed again.
+    // The directory the writer needs, which the reference makes only once every read is reverted:
+    // on a refusal of a read it is removed again.
     let mut created = None;
     if let Some(parent) = std::path::Path::new(output).parent() {
         created = parent
@@ -4415,7 +4563,6 @@ fn write_reverted_streamed(
         record
             .inspect_err(|_| read_failed.set(true))
             .and_then(|record| revert(record).inspect_err(|_| revert_failed.set(true)))
-            .map(|record| (0, Some(Written::Given(std::borrow::Cow::Owned(record)))))
     }));
     let result = match write_spark_partitions(parser, header, Some(sort_order), parts, output) {
         Err(thrown) if !read_failed.get() => match records.find_map(Result::err) {
@@ -4440,7 +4587,7 @@ fn write_reverted(
     parser: &Parser,
     header: &SamHeader,
     sort_order: &str,
-    partitions: &[Vec<BamRecord>],
+    parts: impl Iterator<Item = Part<'static>>,
     output: &str,
 ) -> Result<(), Thrown> {
     refuse_spark_cram_3_0(parser, output)?;
@@ -4449,7 +4596,6 @@ fn write_reverted(
             Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
         })?;
     }
-    let parts = parts_of(partitions.iter().map(Vec::as_slice));
     write_spark_partitions(parser, header, Some(sort_order), parts, output)
 }
 
@@ -4487,6 +4633,10 @@ pub fn extract_original_alignment_records_by_name_spark(parser: &Parser) -> Outc
     let invert = flag(parser, "invert-match");
     // The name test is the traversal's filter, so only the kept reads are ever held.
     let by_name: Filter = Box::new(|record| names.contains(&record.read_name) != invert);
+    if streams_spark_output(parser, &output) {
+        write_spark_untouched(parser, &header, (&source, &intervals, &by_name), &output)?;
+        return Ok(None);
+    }
     let kept = gatk_tools::read_walker::traverse(&source, &intervals, &by_name)
         .map_err(|error| Thrown::user(format!("{error:?}")))?;
     write_spark_reads(parser, &header, &kept, &output, false, None)?;
@@ -6106,6 +6256,20 @@ fn write_spark_streamed(
         let parts = std::iter::once(Ok((0, None))).chain(reads);
         write_spark_partitions(parser, &header, sort_order.as_deref(), parts, output)
     })
+}
+
+/// [`write_spark_streamed`] of reads no one changes, whose filter looks at [`NO_BASES`].
+fn write_spark_untouched(
+    parser: &Parser,
+    header: &SamHeader,
+    (source, intervals, filter): Traversal,
+    output: &str,
+) -> Result<(), Thrown> {
+    let refused = |error: ReadsError| Thrown::user(format!("{error:?}"));
+    let records = gatk_tools::read_walker::traverse_as_read(source, intervals, NO_BASES, filter)
+        .map_err(refused)?
+        .map(|record| record.map_err(refused));
+    write_spark_streamed(parser, header, records, output)
 }
 
 /// `write` over reads it takes as they come, for a tool whose reference has them all before it
