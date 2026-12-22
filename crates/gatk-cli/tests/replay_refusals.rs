@@ -6,6 +6,7 @@ use std::path::Path;
 
 const VCF: &str = "##fileformat=VCFv4.2\n\
     ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+    ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Quality\">\n\
     ##FORMAT=<ID=RD,Number=1,Type=Integer,Description=\"Depth\">\n\
     #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts2\ts1\n\
     chr2\t10\t.\tC\tT\t50\t.\t.\tGT:GQ:RD\t0/1:9:2\t./.:.:.\n";

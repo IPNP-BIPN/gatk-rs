@@ -27,6 +27,7 @@ use gatk_tools::sv_concordance::{
 use gatk_tools::sv_stratify::SvType;
 use htsjdk_vcf::allele::Allele;
 use htsjdk_vcf::variant::format_vcf_double;
+use std::slice::from_ref;
 
 fn golden() -> String {
     corpus::read_golden(
@@ -822,13 +823,13 @@ fn the_sample_overlap_is_asked_of_carriers_or_of_copy_states() {
         are_clusterable(&linkage, &record(a), &record(b)).result
     };
     let (s1, s2) = (genotype("s1", 1, 2), genotype("s2", 1, 2));
-    assert!(linked(SvType::Del, &[s1.clone()], &[s1.clone()]));
-    assert!(!linked(SvType::Del, &[s1.clone()], &[s2.clone()]));
+    assert!(linked(SvType::Del, from_ref(&s1), from_ref(&s1)));
+    assert!(!linked(SvType::Del, from_ref(&s1), from_ref(&s2)));
     // Each lacks the other's sample, whose copy state is not the expected one.
-    assert!(!linked(SvType::Cnv, &[s1.clone()], &[s2.clone()]));
+    assert!(!linked(SvType::Cnv, from_ref(&s1), from_ref(&s2)));
     assert!(linked(
         SvType::Cnv,
-        &[s1.clone()],
+        from_ref(&s1),
         &[s1.clone(), genotype("s3", 2, 2)]
     ));
     assert!(!linked(SvType::Cnv, &[s1], &[genotype("s1", 3, 2)]));
