@@ -622,7 +622,9 @@ fn a_resource_with_one_count_for_two_alternates_is_refused() {
     );
 }
 
-/// What a callset's record may carry for counts, and the exception of what it may not.
+/// What a callset's record may carry for counts, and the exception of what it may not, as GATK
+/// 4.7.0.0 answers it: HaplotypeCaller in the hc-resources golden, and CalculateGenotypePosteriors
+/// asked the same.
 #[test]
 fn a_callsets_counts_are_read_or_refused_as_gatk_does() {
     let user = "org.broadinstitute.hellbender.exceptions.UserException: Variant does not contain \
