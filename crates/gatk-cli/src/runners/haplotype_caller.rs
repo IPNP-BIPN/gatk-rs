@@ -504,26 +504,15 @@ fn ploidy_regions(
     let (_, text) = open_feature_input(&path)?;
     let mut regions = Vec::new();
     for line in text.lines() {
-        if line.trim().is_empty()
-            || line.starts_with('#')
-            || line.starts_with("track")
-            || line.starts_with("browser")
+        let feature = match htsjdk_tribble::bed::decode(line, htsjdk_tribble::bed::StartOffset::One)
         {
-            continue;
-        }
-        let fields: Vec<&str> = line.split('\t').collect();
-        let contig = fields[0].to_string();
-        let start = fields
-            .get(1)
-            .and_then(|f| f.trim().parse::<i32>().ok())
-            .unwrap_or(0)
-            + 1;
-        let end = fields
-            .get(2)
-            .and_then(|f| f.trim().parse::<i32>().ok())
-            .unwrap_or(0);
+            Ok(Some(feature)) => feature,
+            Ok(None) => continue,
+            Err(error) => return Err(refuse(Thrown::non_user(error.class(), error.message()))),
+        };
+        let (contig, start, end) = (feature.contig, feature.start, feature.end);
         let place = format!("{contig}:{start}-{end}");
-        let count = match fields.get(3).and_then(|f| f.trim().parse::<i64>().ok()) {
+        let count = match feature.name.parse::<i64>().ok() {
             Some(count) if count <= i64::from(i32::MAX) && count >= i64::from(i32::MIN) => count,
             _ => {
                 return Err(refuse(Thrown::non_user(
@@ -836,7 +825,7 @@ fn refuse_unported(parser: &Parser, tool: &str) -> Result<(), Thrown> {
     Ok(())
 }
 
-fn pcr_model(parser: &Parser) -> PcrErrorModel {
+pub(crate) fn pcr_model(parser: &Parser) -> PcrErrorModel {
     match scalar(parser, "pcr-indel-model").as_deref() {
         Some("NONE") => PcrErrorModel::None,
         Some("HOSTILE") => PcrErrorModel::Hostile,
@@ -1357,7 +1346,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
             gap_continuation_penalty: number_or(parser, "pair-hmm-gap-continuation-penalty", 10)
                 as i8,
             log10_global_read_mismapping_rate: if mismapping < 0.0 {
-                -f64::MAX
+                f64::NEG_INFINITY
             } else {
                 mismapping / -10.0
             },
@@ -1821,7 +1810,17 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
                 error.message,
             ));
         }
-        Err(error) if spark_task_failure(spark, &error.message) => {
+        // On Spark a GVCF goes through `GVCFBlockCombiningIterator`, whose constructor pulls calls
+        // until a first record is finished, inside `mapPartitions` and outside the Hadoop writer's
+        // abort handler: a failure there fails the executor task first. Elsewhere the writer logs
+        // the exception itself.
+        Err(error)
+            if spark_task_failure(spark, &error.message)
+                || (spark
+                    && emit_mode == "GVCF"
+                    && !error.at_startup
+                    && streamed.stream.is_none()) =>
+        {
             eprintln!("ERROR Executor - Exception in task 0.0 in stage 0.0 (TID 0)");
             return Err(Thrown::non_user(
                 "org.apache.spark.SparkException",
@@ -2245,7 +2244,7 @@ pub(crate) fn dragstr_params(
 }
 
 /// `VectorLoglessPairHMM`, which `--pair-hmm-implementation AVX_LOGLESS_CACHING(_OMP)` names.
-fn native_pair_hmm(parser: &Parser) -> Option<gatk_engine::pairhmm_gkl::Native> {
+pub(crate) fn native_pair_hmm(parser: &Parser) -> Option<gatk_engine::pairhmm_gkl::Native> {
     matches!(
         scalar(parser, "pair-hmm-implementation").as_deref(),
         Some("AVX_LOGLESS_CACHING") | Some("AVX_LOGLESS_CACHING_OMP")

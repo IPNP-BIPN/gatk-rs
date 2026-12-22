@@ -36,7 +36,8 @@ pub struct ImageIndex {
 
 impl ImageIndex {
     pub fn from_image(image: &[u8]) -> Result<ImageIndex, String> {
-        // bwa-mem3-sys compiles all but its kernels for AVX2, which would be a SIGILL, not an error.
+        // bwa-mem3-sys is compiled for SSE4.2 at least, a SIGILL and not an error without it, and AVX2
+        // is the narrowest CPU this port asks about.
         #[cfg(target_arch = "x86_64")]
         if !Kernel::available().contains(&Kernel::Avx2) {
             return Err("BWA needs an x86-64 CPU with AVX2".to_string());

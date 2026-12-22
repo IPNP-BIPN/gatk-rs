@@ -613,7 +613,7 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
             gap_continuation_penalty: number_or(parser, "pair-hmm-gap-continuation-penalty", 10)
                 as i8,
             log10_global_read_mismapping_rate: if mismapping < 0.0 {
-                -f64::MAX
+                f64::NEG_INFINITY
             } else {
                 mismapping / -10.0
             },
@@ -886,11 +886,27 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
         None
     };
     apply_sites_only(parser, &mut vcf_header, &mut []);
+    // `createVCFWriter` indexes with `getBestAvailableSequenceDictionary()`: the master, then the
+    // reference, then the reads, not the output header's contig lines. Measured on the replay of
+    // Mutect2IntegrationTest, whose `.idx` lists every contig of the b37 reference.
+    let dictionary: Vec<(String, i32)> = master_dictionary(parser)?
+        .or(reference_dictionary(parser)?)
+        .unwrap_or_else(|| header.clone())
+        .sequences
+        .iter()
+        .map(|s| (s.name.clone(), s.length))
+        .collect();
     let mut calls = CallWriter {
         combiner,
         // `--max-variants-per-shard` splits the whole text.
-        sink: (stream && number_or(parser, "max-variants-per-shard", 0) <= 0)
-            .then(|| RecordSink::open(parser, &output, &vcf_header)),
+        sink: (stream && number_or(parser, "max-variants-per-shard", 0) <= 0).then(|| {
+            let mut sink = RecordSink::open(parser, &output, &vcf_header);
+            if let Some(out) = &mut sink.out {
+                out.index_by(dictionary.clone());
+            }
+            sink
+        }),
+        dictionary,
         held: Vec::new(),
         stopped: None,
     };
@@ -1011,6 +1027,8 @@ struct CallWriter<'h> {
     combiner: Option<gatk_tools::gvcf_blocks::SomaticBlockCombiner>,
     /// `None` when the output needs the calls whole: they go to `held`.
     sink: Option<RecordSink<'h>>,
+    /// What the output's `.idx` lists.
+    dictionary: Vec<(String, i32)>,
     held: Vec<htsjdk_vcf::variant::VariantContext>,
     /// Why nothing more is taken, reported once the traversal is over.
     stopped: Option<Thrown>,
@@ -1060,7 +1078,7 @@ impl CallWriter<'_> {
         }
         apply_sites_only(parser, &mut header.clone(), &mut self.held);
         let text = write_vcf_honouring_lenient(parser, header, &self.held)?;
-        write_variant_output(parser, output, &text)
+        super::write_variant_output_indexed_by(parser, output, &text, Some(self.dictionary))
     }
 }
 

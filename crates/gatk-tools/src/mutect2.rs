@@ -1245,7 +1245,7 @@ fn prepare_region(
     if !region.is_active() || region.reads().is_empty() {
         return reference_model_for_no_variation(region, context).map(Prepared::Done);
     }
-    remove_unmarked_duplicates(&mut region, context.header)?;
+    remove_unmarked_duplicates(&mut region, context.header);
     // The given events: the usable records over the padded span, split, wherever they start.
     let given = match &arguments.given_alleles {
         Some(alleles) => crate::given_alleles::given_events(
@@ -1583,10 +1583,7 @@ fn genotype_region(
 /// `removeUnmarkedDuplicates`: among paired reads whose mate maps far away or to another contig,
 /// grouped by sample and signed unclipped start, every read of a minority mate contig and all but
 /// the first of a majority one.
-fn remove_unmarked_duplicates(
-    region: &mut AssemblyRegion,
-    header: &SamHeader,
-) -> Result<(), Mutect2Error> {
+fn remove_unmarked_duplicates(region: &mut AssemblyRegion, header: &SamHeader) {
     let mut groups: Vec<(DuplicateKey, Vec<usize>)> = Vec::new();
     for (i, r) in region.reads().iter().enumerate() {
         let candidate = read::is_paired(r)
@@ -1606,7 +1603,7 @@ fn remove_unmarked_duplicates(
             None => groups.push((key, vec![i])),
         }
     }
-    let mut duplicates: Vec<usize> = Vec::new();
+    let mut duplicates: Vec<BamRecord> = Vec::new();
     for (_, list) in &groups {
         let mut by_contig: Vec<(i32, Vec<usize>)> = Vec::new();
         for &i in list {
@@ -1618,23 +1615,17 @@ fn remove_unmarked_duplicates(
         }
         for (_, members) in by_contig {
             let skip = usize::from(members.len() > list.len() / 2);
-            duplicates.extend(members.into_iter().skip(skip));
+            duplicates.extend(
+                members
+                    .into_iter()
+                    .skip(skip)
+                    .map(|i| region.reads()[i].clone()),
+            );
         }
     }
-    if duplicates.is_empty() {
-        return Ok(());
-    }
-    let kept: Vec<BamRecord> = region
-        .take_reads()
-        .into_iter()
-        .enumerate()
-        .filter(|(i, _)| !duplicates.contains(i))
-        .map(|(_, r)| r)
-        .collect();
-    region.clear_reads();
-    region
-        .add_all(kept, header)
-        .map_err(|e| calling(format!("{e:?}")))
+    // `reads.removeAll` compares contents, so a record the file holds twice loses the copy that was
+    // to be kept as well.
+    region.retain_reads(|read| !duplicates.contains(read));
 }
 
 /// A duplicate group's key: the sample and the signed unclipped start.
@@ -2236,7 +2227,7 @@ fn genotypes(
 /// `GATKVariantContextUtils.trimAlleles(vc, true, true)`, with the trimmed-to-untrimmed allele
 /// map the likelihoods are marginalized through.
 #[allow(clippy::type_complexity)]
-fn trim_alleles(
+pub(crate) fn trim_alleles(
     vc: &VariantContext,
 ) -> Result<(VariantContext, Vec<(Allele, Vec<Allele>)>), String> {
     let identity: Vec<(Allele, Vec<Allele>)> = vc
@@ -2504,5 +2495,42 @@ mod resource_tests {
             }
         }
         assert!(found > 5000, "{found}");
+    }
+}
+
+#[cfg(test)]
+mod remove_unmarked_duplicates_tests {
+    use super::*;
+
+    #[test]
+    fn a_record_the_file_holds_twice_is_not_kept() {
+        let header =
+            htsjdk_bam::reader::parse_header_text("@SQ\tSN:20\tLN:900\n@SQ\tSN:1\tLN:900\n");
+        let left = |names: &[&str]| -> Vec<String> {
+            let span = SimpleInterval::new("20", 1, 100).unwrap();
+            let mut region = AssemblyRegion::new(span.clone(), span, true).unwrap();
+            for name in names {
+                let read = BamRecord {
+                    read_name: name.to_string(),
+                    // Paired, first of its pair, its mate on the other contig.
+                    flags: 65,
+                    reference_index: 0,
+                    alignment_start: 10,
+                    mate_reference_index: 1,
+                    mate_alignment_start: 10,
+                    cigar: htsjdk_bam::text_parse::parse_cigar("4M").unwrap(),
+                    read_bases: b"ACGT".to_vec(),
+                    base_qualities: vec![30; 4],
+                    ..Default::default()
+                };
+                region.add(read, &header).unwrap();
+            }
+            remove_unmarked_duplicates(&mut region, &header);
+            let kept = region.reads().iter();
+            kept.map(|read| read.read_name.clone()).collect()
+        };
+        assert_eq!(left(&["a", "b"]), ["a"]);
+        assert_eq!(left(&["a", "b", "b"]), ["a"]);
+        assert!(left(&["a", "a"]).is_empty());
     }
 }

@@ -58,7 +58,9 @@
 use gatk_engine::genotype_index::GenotypeIndexError;
 use gatk_engine::java_hash::compare_strings;
 use gatk_engine::java_regex::{self, PatternSyntaxError};
-use gatk_engine::jexl::{create_expression, Expression, JexlError, Value as JexlValue};
+use gatk_engine::jexl::{
+    create_expression, create_expression_with_methods, Expression, JexlError, Value as JexlValue,
+};
 use gatk_engine::subset_alleles::{subset_alleles, AssignmentMethod, Genotype};
 use gatk_engine::variant_context_utils::{never_trimmed, trim_alleles, Allele, Variant};
 
@@ -244,6 +246,37 @@ impl SortedSet {
 mod tests {
     use super::*;
 
+    /// `vc.getGenotype("S")` over a filtered half call, `./C`.
+    #[test]
+    fn a_select_expression_calls_the_genotype_s_methods() {
+        use htsjdk_vcf::allele::Allele;
+        let alleles = vec![Allele::no_call(), Allele::create(b"C", false).unwrap()];
+        let mut genotype = htsjdk_vcf::variant::Genotype::new("S", alleles);
+        genotype.dp = Some(3);
+        genotype.filters = Some("lowGQ".to_string());
+        let record = FilterRecord {
+            id: String::new(),
+            filters: Vec::new(),
+            info: Default::default(),
+            genotype_fields: vec![genotype_jexl_context(&genotype)],
+            genotype_objects: vec![("S".to_string(), Default::default())],
+            genotypes_read: Default::default(),
+        };
+        let sample = JexlValue::Str("S".to_string());
+        let get = ("getGenotype".to_string(), vec![sample]);
+        let call = |name: &str| vc_method(&record, "vc", &[get.clone(), (name.into(), vec![])]);
+        for name in ["isCalled", "isMixed", "isAvailable", "isFiltered"] {
+            assert_eq!(call(name).unwrap(), JexlValue::Bool(true), "{name}");
+        }
+        for name in ["isHom", "isHomRef", "isHet", "isHomVar", "isNoCall"] {
+            assert_eq!(call(name).unwrap(), JexlValue::Bool(false), "{name}");
+        }
+        assert_eq!(call("getDP").unwrap(), JexlValue::Int(3));
+        assert_eq!(call("getGQ").unwrap(), JexlValue::Int(-1));
+        assert!(call("isHetNonRef").is_err());
+        assert!(record.genotypes_read.get());
+    }
+
     /// The rows of the corpus's `sv_trio.vcf` (dad, kid, mom), against `fam1`'s one child.
     #[test]
     fn mendelian_violations_judge_complete_trios_only() {
@@ -318,6 +351,11 @@ pub struct SubsetArguments {
     pub keep_original_depth: bool,
     /// `--remove-fraction-genotypes`, which no-calls genotypes of a record the subset rewrote.
     pub remove_fraction_genotypes: f64,
+    /// `--concordance` is given. A record it kept went through `isConcordant`, whose
+    /// `vc.getSampleNames().retainAll(samples)` cut the record's own sample map down to the
+    /// selected samples, so `subContextFromSamples` takes its fast path and the record is written
+    /// as read, with no AC, AN, AF or DP recomputed (broadinstitute/gatk#9646).
+    pub concordance_track: bool,
 }
 
 /// A record and the names its genotype columns carry, which the engine's `Variant` does not hold.
@@ -348,6 +386,10 @@ pub fn into_subset(
     selection: &SampleSelection,
     arguments: &SubsetArguments,
 ) -> Result<Record, GenotypeIndexError> {
+    fn keep<T>(columns: &mut Vec<T>, kept: &[bool]) {
+        let mut kept = kept.iter();
+        columns.retain(|_| kept.next() == Some(&true));
+    }
     if selection.no_samples_specified && !arguments.remove_unused_alternates {
         return Ok(record);
     }
@@ -358,6 +400,13 @@ pub fn into_subset(
         .iter()
         .map(|name| selection.holds(name))
         .collect();
+    if arguments.concordance_track && !arguments.remove_unused_alternates {
+        // The writer prints the header's samples, and only theirs.
+        let mut record = record;
+        keep(&mut record.variant.genotypes, &kept);
+        keep(&mut record.samples, &kept);
+        return Ok(record);
+    }
     let kept_genotypes = || {
         let columns = record.variant.genotypes.iter().zip(&kept);
         columns.filter(|(_, kept)| **kept).map(|(call, _)| call)
@@ -388,10 +437,14 @@ pub fn into_subset(
         return Ok(record);
     }
 
-    fn keep<T>(columns: &mut Vec<T>, kept: &[bool]) {
-        let mut kept = kept.iter();
-        columns.retain(|_| kept.next() == Some(&true));
-    }
+    // The depth is summed over the kept samples' ORIGINAL genotypes (`originalVC.getGenotype`),
+    // so a DP the subsetting clears still counts, skipping the filtered ones, and written only
+    // where at least one of them had a DP at all: where none does, the record keeps its own.
+    let depth = kept_genotypes()
+        .filter(|genotype| !is_filtered(genotype))
+        .filter_map(|genotype| genotype.dp)
+        .reduce(i32::wrapping_add);
+
     let Record {
         mut variant,
         mut samples,
@@ -429,7 +482,7 @@ pub fn into_subset(
     variant
         .attributes
         .retain(|(key, _)| key != "MLEAC" && key != "MLEAF");
-    add_annotations(&mut variant, allele_count, &kept_alleles, arguments);
+    add_annotations(&mut variant, allele_count, depth, &kept_alleles, arguments);
 
     if !arguments.preserve_alleles && !never_trimmed(&variant.alleles) {
         // The trimmer refuses nothing this path can produce: the alleles come from the record's
@@ -457,6 +510,7 @@ fn unseeded_double() -> f64 {
 fn add_annotations(
     subset: &mut Variant,
     allele_count: usize,
+    depth: Option<i32>,
     kept_alleles: &[usize],
     arguments: &SubsetArguments,
 ) {
@@ -502,20 +556,7 @@ fn add_annotations(
         }
     }
 
-    // The depth is summed over the KEPT genotypes, skipping the filtered ones, and written only
-    // where at least one of them had a DP at all: where none does, the record keeps its own.
-    let mut saw_depth = false;
-    let mut depth = 0;
-    for genotype in &subset.genotypes {
-        if is_filtered(genotype) {
-            continue;
-        }
-        if let Some(value) = genotype.dp {
-            depth += value;
-            saw_depth = true;
-        }
-    }
-    if saw_depth {
+    if let Some(depth) = depth {
         set_attribute(subset, "DP", &depth.to_string());
     }
 }
@@ -606,12 +647,21 @@ pub enum VariantType {
 /// The spanning deletion is not symbolic here: `*` is one base against a one-base reference, so a
 /// record whose only alternate is `*` is a SNP, and `--select-type-to-include SNP` keeps it.
 pub fn variant_type(alleles: &[Allele]) -> VariantType {
+    variant_type_of(alleles, false)
+}
+
+/// `vc.getType(ignoreNonRef)`: with it, `<NON_REF>` and `<*>` are skipped, and a record of only
+/// those is NO_VARIATION.
+pub fn variant_type_of(alleles: &[Allele], ignore_non_ref: bool) -> VariantType {
     if alleles.len() < 2 {
         return VariantType::NoVariation;
     }
     let reference = &alleles[0];
     let mut kind: Option<VariantType> = None;
     for alternate in &alleles[1..] {
+        if ignore_non_ref && matches!(alternate.bases.as_slice(), b"<NON_REF>" | b"<*>") {
+            continue;
+        }
         let this = if alternate.is_symbolic() {
             VariantType::Symbolic
         } else if alternate.len() == reference.len() {
@@ -630,6 +680,32 @@ pub fn variant_type(alleles: &[Allele]) -> VariantType {
         }
     }
     kind.unwrap_or(VariantType::NoVariation)
+}
+
+#[cfg(test)]
+mod variant_type_tests {
+    use super::*;
+
+    #[test]
+    fn non_ref_is_ignored_only_when_asked() {
+        let alleles = |alts: &[&str]| -> Vec<Allele> {
+            std::iter::once(Allele::new(b"A", true))
+                .chain(alts.iter().map(|alt| Allele::new(alt.as_bytes(), false)))
+                .collect()
+        };
+        assert_eq!(
+            variant_type_of(&alleles(&["G", "<NON_REF>"]), false),
+            VariantType::Mixed
+        );
+        assert_eq!(
+            variant_type_of(&alleles(&["G", "<NON_REF>"]), true),
+            VariantType::Snp
+        );
+        assert_eq!(
+            variant_type_of(&alleles(&["<NON_REF>"]), true),
+            VariantType::NoVariation
+        );
+    }
 }
 
 /// `getIndelLengths`, which is `null` for anything but an INDEL or a MIXED record.
@@ -658,6 +734,8 @@ pub enum AlleleRestriction {
 pub struct FilterArguments {
     pub types_to_include: Vec<VariantType>,
     pub types_to_exclude: Vec<VariantType>,
+    /// `--ignore-non-ref-in-types`: `vc.getType(true)`, blind to `<NON_REF>` and `<*>`.
+    pub ignore_non_ref_in_types: bool,
     pub allele_restriction: AlleleRestriction,
     pub max_indel_size: i32,
     pub min_indel_size: i32,
@@ -685,6 +763,7 @@ impl Default for FilterArguments {
         FilterArguments {
             types_to_include: Vec::new(),
             types_to_exclude: Vec::new(),
+            ignore_non_ref_in_types: false,
             allele_restriction: AlleleRestriction::All,
             max_indel_size: i32::MAX,
             min_indel_size: 0,
@@ -708,6 +787,14 @@ impl Default for FilterArguments {
 }
 
 impl FilterArguments {
+    /// Whether a `--select` expression calls a method, which [`vc_method`] answers from the
+    /// record's genotypes.
+    pub fn calls_methods(&self) -> bool {
+        let lacks =
+            |text: &String| matches!(create_expression(text), Err(JexlError::Unsupported(_)));
+        self.select_expressions.iter().any(lacks)
+    }
+
     /// `considerFilteredGenotypes`: the gate runs only where an argument moved a default.
     fn consider_filtered_genotypes(&self) -> bool {
         self.max_filtered_genotypes != i32::MAX
@@ -794,7 +881,7 @@ fn jexl_value_class(value: &JexlValue) -> &'static str {
 }
 
 /// As much of a record as the filtering reads, beside the [`Record`] the subsetting works on.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct FilterRecord {
     pub id: String,
     /// The FILTER column: empty for `.` or `PASS`, the names otherwise.
@@ -807,6 +894,78 @@ pub struct FilterRecord {
     pub info: gatk_engine::jexl::Context,
     /// Per sample, the fields a genotype expression reads.
     pub genotype_fields: Vec<gatk_engine::jexl::Context>,
+    /// Per sample, in the same order: its name and its extended attributes alone, which is what
+    /// `vc.getGenotype(name).getExtendedAttribute(key)` reads.
+    pub genotype_objects: Vec<(String, gatk_engine::jexl::Context)>,
+    /// Whether an expression has read a genotype, which decodes the record's: they are then written
+    /// rebuilt, where untouched ones are written as the file's own text.
+    pub genotypes_read: std::cell::Cell<bool>,
+}
+
+/// The methods a `--select` expression may call on `vc`, as `VariantJEXLContext` hands JEXL the
+/// VariantContext itself: `getGenotype(name)`, then `getGQ()`, `getDP()`, `isFiltered()`, a
+/// predicate on the call's type or `getExtendedAttribute(key)` on it. A sample the record lacks is
+/// a null Genotype, and a method on null is the strict engine's `JexlException`.
+///
+/// shortcut: only these methods are answered and any other is refused; extend this match when a
+/// replay reaches another.
+fn vc_method(
+    record: &FilterRecord,
+    root: &str,
+    chain: &[(String, Vec<JexlValue>)],
+) -> Result<JexlValue, JexlError> {
+    {
+        let unsupported = || {
+            JexlError::Unsupported(format!(
+                "method call {root}.{}(...)",
+                chain
+                    .iter()
+                    .map(|(method, _)| method.as_str())
+                    .collect::<Vec<_>>()
+                    .join("(...).")
+            ))
+        };
+        let [(get, arguments), (method, method_arguments)] = chain else {
+            return Err(unsupported());
+        };
+        let (true, [JexlValue::Str(sample)]) =
+            (root == "vc" && get == "getGenotype", arguments.as_slice())
+        else {
+            return Err(unsupported());
+        };
+        record.genotypes_read.set(true);
+        let Some(index) = record
+            .genotype_objects
+            .iter()
+            .position(|(name, _)| name == sample)
+        else {
+            return Err(JexlError::NullReceiver(format!(
+                "{method} on a null Genotype"
+            )));
+        };
+        let fields = &record.genotype_fields[index];
+        let flag = |name: &str, on: &str| {
+            Ok(JexlValue::Bool(
+                fields.get(name) == Some(&JexlValue::Str(on.to_string())),
+            ))
+        };
+        match (method.as_str(), method_arguments.as_slice()) {
+            ("getGQ", []) => Ok(fields.get("GQ").cloned().unwrap_or(JexlValue::Int(-1))),
+            ("getDP", []) => Ok(fields.get("DP").cloned().unwrap_or(JexlValue::Int(-1))),
+            (
+                "isHom" | "isHomRef" | "isHet" | "isHomVar" | "isCalled" | "isNoCall" | "isMixed"
+                | "isAvailable",
+                [],
+            ) => flag(method, "1"),
+            ("isFiltered", []) => flag("isPassFT", "0"),
+            ("getExtendedAttribute", [JexlValue::Str(key)]) => Ok(record.genotype_objects[index]
+                .1
+                .get(key)
+                .cloned()
+                .unwrap_or(JexlValue::Null)),
+            _ => Err(unsupported()),
+        }
+    }
 }
 
 /// `GenotypeJEXLContext.get` for one genotype, in its order: the fixed map, then
@@ -945,14 +1104,24 @@ pub fn passes_variant_filter(
     // the port had dropped.
     let selected_types = selected_types(arguments);
     if !selected_types.is_empty()
-        && !selected_types.contains(&variant_type(&record.variant.alleles))
+        && !selected_types.contains(&variant_type_of(
+            &record.variant.alleles,
+            arguments.ignore_non_ref_in_types,
+        ))
     {
         return false;
     }
-    if !arguments.keep_ids.is_empty() && !arguments.keep_ids.contains(&filter_record.id) {
+    // `VariantIDsVariantFilter` matches any one of the record's `;`-separated IDs.
+    let any_id = |ids: &[String]| {
+        filter_record
+            .id
+            .split(';')
+            .any(|id| ids.iter().any(|k| k == id))
+    };
+    if !arguments.keep_ids.is_empty() && !any_id(&arguments.keep_ids) {
         return false;
     }
-    !arguments.exclude_ids.contains(&filter_record.id)
+    !any_id(&arguments.exclude_ids)
 }
 
 /// `Genotype.getType()`, which `determineType` reads off the alleles.
@@ -1167,25 +1336,34 @@ fn passes_jexl_filters(
         return Ok(true);
     }
     let [select, select_genotype] = arguments.compiled.get_or_init(|| {
+        let compile = |texts: &[String], create: fn(&str) -> Result<Expression, JexlError>| {
+            texts.iter().map(|text| create(text).ok()).collect()
+        };
         [
-            &arguments.select_expressions,
-            &arguments.select_genotype_expressions,
+            compile(
+                &arguments.select_expressions,
+                create_expression_with_methods,
+            ),
+            compile(&arguments.select_genotype_expressions, create_expression),
         ]
-        .map(|texts| {
-            texts
-                .iter()
-                .map(|text| create_expression(text).ok())
-                .collect()
-        })
     });
+    let methods = |root: &str, chain: &[(String, Vec<JexlValue>)]| vc_method(record, root, chain);
     for (index, text) in arguments.select_expressions.iter().enumerate() {
         let expression = (select[index].as_ref()).ok_or_else(|| SelectError::Unparseable {
             index,
             text: text.clone(),
             genotype: false,
         })?;
-        let matched = match expression.evaluate(&record.info) {
+        let matched = match expression.evaluate_with(&record.info, &methods) {
             Ok(JexlValue::Bool(value)) => value,
+            // A method this port does not answer is the refusal it was when it did not parse.
+            Err(JexlError::Unsupported(what)) if what.starts_with("method call") => {
+                return Err(SelectError::Unparseable {
+                    index,
+                    text: text.clone(),
+                    genotype: false,
+                })
+            }
             // `JEXLMap.evaluateExpression` catches `JexlException.Variable` and a null result and
             // answers with the default `TREAT_AS_MISMATCH`, so a name nothing resolves is a false,
             // which `--invert-select` then turns into a true like any other false.

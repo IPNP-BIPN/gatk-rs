@@ -1080,7 +1080,10 @@ pub fn copy_info_annotations(
             let Some(value) = attribute(source, raw_key) else {
                 continue;
             };
-            if needs_subsetting && raw_key.starts_with("AS_") {
+            // `isAlleleSpecificGatkKey`: an `AS_` key, or one declared per alternate allele.
+            if needs_subsetting
+                && (raw_key.starts_with("AS_") || matches!(*raw_key, "HAPCOMP" | "HAPDOM"))
+            {
                 let values = allele_list(value, if reducible { '|' } else { ',' });
                 let mut subset = if reducible {
                     remap_list(&values, relevant, 0, "")
@@ -1116,6 +1119,31 @@ mod tests {
         assert_eq!(remap_list(&values, &[0, 2, 3], 0, ""), vec!["", "b", "c"]);
         let alts: Vec<String> = ["a", "b", "c"].iter().map(|s| s.to_string()).collect();
         assert_eq!(remap_list(&alts, &[0, 2, 3], 1, ""), vec!["b", "c"]);
+    }
+
+    /// As the reference's own test of `-A AssemblyComplexity` writes them: the counts follow the
+    /// alternates kept, `<NON_REF>`'s is zeroed, and HEC, which is not per allele, stays whole.
+    #[test]
+    fn the_counts_of_assembly_complexity_follow_the_alleles_kept() {
+        let entry =
+            gatk_annotation::catalogue::entry("AssemblyComplexity").expect("the annotation");
+        let source = htsjdk_vcf::reader::read_vcf(
+            "##fileformat=VCFv4.2\n##contig=<ID=1,length=1000>\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+             1\t10\t.\tA\tC,G,<NON_REF>\t.\t.\tHAPCOMP=9,1,3;HAPDOM=0.015,0.500,0.00;HEC=2,1,0\n",
+        )
+        .expect("the VCF")
+        .records
+        .remove(0);
+        let mut copied = Vec::new();
+        copy_info_annotations(&[entry], &mut copied, &source, true, &[0, 2, 3]);
+        let text = |key: &str| {
+            let (_, value) = copied.iter().find(|(name, _)| name == key).expect("a key");
+            allele_list(value, ',').join(",")
+        };
+        assert_eq!(text("HAPCOMP"), "1,0");
+        assert_eq!(text("HAPDOM"), "0.500,0");
+        assert_eq!(text("HEC"), "2,1,0");
     }
 
     #[test]

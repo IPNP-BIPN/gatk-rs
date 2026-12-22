@@ -394,10 +394,18 @@ fn has_alt(member: &Member) -> bool {
 
 /// `getCarrierSampleSet`, in genotype order.
 fn carriers(member: &Member) -> Result<Vec<String>, EngineError> {
-    let alt = has_alt(member);
+    carrier_samples(member.call.sv_type, has_alt(member), &member.genotypes)
+}
+
+/// [`carriers`] of a record given by its parts.
+pub fn carrier_samples(
+    sv_type: SvType,
+    alt: bool,
+    genotypes: &[Genotype],
+) -> Result<Vec<String>, EngineError> {
     let mut out = Vec::new();
-    for genotype in &member.genotypes {
-        let carrier = is_carrier(member.call.sv_type, alt, genotype)
+    for genotype in genotypes {
+        let carrier = is_carrier(sv_type, alt, genotype)
             .map_err(|error| EngineError::illegal_argument(error.message()))?;
         if carrier && !out.contains(&genotype.sample_name) {
             out.push(genotype.sample_name.clone());
@@ -707,18 +715,11 @@ impl EngineLinkage for CanonicalLinkage {
         b: &Member,
         (record_b, _): &(CallRecord, i32),
     ) -> Result<bool, EngineError> {
-        // `computeSampleOverlap` compares copy states when either side is a CNV, which carrier
-        // sets cannot express: the records are linked with no sample overlap, and the overlap is
-        // then tested on the members.
-        let mut without_samples = self.linkage;
-        for parameters in [
-            &mut without_samples.depth,
-            &mut without_samples.mixed,
-            &mut without_samples.pesr,
-        ] {
-            parameters.sample_overlap = 0.0;
-        }
-        if !without_samples.are_clusterable(record_a, record_b) {
+        if !self
+            .linkage
+            .without_samples()
+            .are_clusterable(record_a, record_b)
+        {
             return Ok(false);
         }
         let threshold = self

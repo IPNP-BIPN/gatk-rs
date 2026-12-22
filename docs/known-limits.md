@@ -7,16 +7,15 @@ Compressed BGZF and BAM bytes may differ. A limit is one of four kinds:
 
 1. **A port limitation**: the port refuses, by name, something it has not ported. It never answers
    with different bytes instead.
-2. **An exclusion of the reference's own tests**: an invocation of GATK's `src/test/resources`
-   suite that the harness cannot compare, and why.
+2. **A divergence on the reference's own tests**: an invocation of GATK's integration tests that
+   the harness cannot compare, or that differs, and why.
 3. **An instability of the reference**: GATK itself gives different bytes from run to run or from
    host to host, so there is no single byte to match.
 4. **A deliberate divergence**: where GATK 4.7.0.0's htsjdk 5.0.0 loses or corrupts data and a
    later htsjdk release fixes it, htsjdk-rs takes the fix and differs from the reference on purpose.
    gatk-rs does not carry these yet (section 4).
 
-Counts are as of 2026-11-24 (`origin/main` `43faae30`). One of the sources below, PR #1478, is
-not merged yet; its list may still move. PR #1477 has merged since.
+Counts are as of 2026-11-24 (`origin/main` `43faae30`), section 2's as of 2026-12-22.
 
 ## 1. Port limitations
 
@@ -32,15 +31,15 @@ There are 107 construction sites over 20 files, and about 45 more reasons reach 
 |---|---|
 | formats | CRAM in and out of Picard-origin and Spark tools (being closed: see the release checklist); BCF in VcfFormatConverter; HDF5 counts and panels of normals; block-compressed and `.bci` SV evidence; Funcotator `vcf`/`simpleXSV` data sources; an indexless `--features-file` |
 | engine features | some GATK read filters; `-L unmapped`; more than one `--input` where GATK merges them; block gathering in GatherVcfs; a Spark cluster master; Spark sort sampling over several partitions |
-| second algorithms | `--pedigree` family priors (CalculateGenotypePosteriors, VariantEval, VariantAnnotator); FlowBasedHMM and FlowFeatureMapper's GVCF writer; CpxVariantInterpreter; SVCluster `DEFRAGMENT_CNV`; FilterAlignmentArtifacts realignment; the PathSeq Bloom filter |
-| PairHMM | only `LOGLESS_CACHING` (the pure-Java order); every other `-pairHMM` value is refused |
+| second algorithms | `--pedigree` family priors (CalculateGenotypePosteriors, VariantEval, VariantAnnotator); FlowBasedHMM and FlowFeatureMapper's GVCF writer; CpxVariantInterpreter; CompareReferences `FULL_ALIGNMENT`; FilterAlignmentArtifacts realignment |
+| PairHMM | `-pairHMM ORIGINAL` and `EXACT` |
 | DepthOfCoverage | the TABLE format, `--partition-type` beyond sample, gene coverage, `--include-deletions`, partitioned quantiles |
 | JavaScript | Nashorn JavaScript in FilterVcf (R is optional and draws every plot: docs/plots.md) |
 | unseeded randomness | Mutect2 `--genotype-germline-sites-fraction` below 1; GroundTruthReadsBuilder `--subsampling-ratio` (an unseeded `java.util.Random` has no byte to match) |
 | unmeasured hash order | HashMap order in PathSeqBuildReferenceTaxonomy; HashSet layout in ModelSegments |
 | JVM error text | IOException, native-loader and Spark task-failure messages are not reproduced |
 | remote storage | HDFS and remote GenomicsDB workspaces (`gendb.gs://`). `gs://`, `s3://` and `http(s)://` are read and written ([drop-in.md](drop-in.md)); a read walker's BAM is read by ranges, every other remote input is copied in whole first |
-| GenomicsDBImport | 19 options, among them `--bypass-feature-reader`, `--merge-contigs-into-num-partitions`, and `--consolidate` over an update |
+| GenomicsDBImport | 18 options, among them `--merge-contigs-into-num-partitions` and `--consolidate` over an update |
 | Python-backed tools | a missing Python package, `--python-script`, gcnvkernel's host-compiled C |
 
 `grep -rn PORT_LIMITATION crates/` lists every site with its message.
@@ -81,22 +80,35 @@ once the run is over: the exit code and the message are the same, there is no ne
 was there stays as it was. Two refusals leave what GATK leaves: `VariantFiltration`'s of a record with
 a `FILTER` the header does not declare, and `FilterVariantTranches`' of resources that overlap nothing.
 
-## 2. Exclusions of the reference's own tests
+## 2. The reference's own tests
 
-PR #1478 replays GATK 4.7.0.0's integration tests (`src/test/resources`) on both sides: 1,655
-invocations extracted over 168 tools, 1,613 of them for ported tools, and 297 tests not extracted,
-each with its reason. **189 invocations are excluded**, listed with their reason in
-`tools/coverage/test_resources/exclusions.json`:
+`tools/coverage/test_resources.py` replays the tool runs GATK 4.7.0.0's `*IntegrationTest` classes
+make, on both sides: 2,412 invocations over 192 tools, and 103 tests not extracted, each with its
+reason. 102 of the invocations are of 27 tools gatk-rs does not carry (GATK's examples, the walkers
+its tests declare, Picard's NormalizeFasta) and are not replayed. The counts per tool are
+`tools/coverage/test_resources/measured.json`'s.
 
-- **42 AVX runs.** The test asks for `-pairHMM AVX_LOGLESS_CACHING`, which the reference itself
-  refuses on the CI runner ("Machine does not support AVX PairHMM"): HaplotypeCaller 37,
-  HaplotypeCallerSpark 2, DirichletAlleleDepthAndFraction 2, Mutect2 1.
-- **147 port limitations** (section 1), by reason: CRAM input to Spark tools 36; CalibrateDragstrModel
-  parallel collection 12; `--chart` 12; `-L unmapped` 12; non-plain PrintSVEvidence 8; GenotypeGVCFs
-  deprecated RAW_MQ 7; DepthOfCoverage 6; GenotypeGVCFs `--input-is-somatic` 5; VariantEval
-  `--pedigree` 5; Funcotator data sources 5; ReadNameReadFilter 4; AnnotateIntervals tracks 4;
-  CollectSVEvidence `.gz` 4; CalculateGenotypePosteriors `--pedigree` 3; Pileup `--metadata` 3;
-  GenomicsDBImport 3; and 18 more of one or two each.
+**42 invocations are excluded** (`exclusions.json`): the test asks for
+`-pairHMM AVX_LOGLESS_CACHING`, which the reference itself refuses on the CI runner ("Machine does
+not support AVX PairHMM"): HaplotypeCaller 37, HaplotypeCallerSpark 2,
+DirichletAlleleDepthAndFraction 2, Mutect2 1.
+
+**Everything else is replayed and counted**, a refusal of the port as a divergence. The ones that
+stay, and why:
+
+| invocations | why |
+|---|---|
+| CompareReferences `testFullAlignmentMode` (6) | the port has no aligner and says so. The reference fails too, but only in the oracle image: the `nucmer` GATK unpacks from its jar needs `libgomp.so.1`, which the image does not install (exit 127). With that library beside it GATK answers |
+| HaplotypeCaller `testPairHMMResultsFile[0]`, `testVCFModeIsConcordantWithGATK3_8Results` (2), HaplotypeCallerSpark's one | they ask for the AVX PairHMM: the reference refuses, the port runs it |
+| AlleleFrequencyQC, VariantRecalibrator `testInGatkLiteDocker` | they write into the test resources, which are mounted read-only |
+| Mutect2 `testDreamTumorNormal[2]`, `[3]`, `[7]`, and the FilterMutectCalls and LearnReadOrientationModel runs that read them | the Permutect training set is drawn with an unseeded shuffle: the reference differs from itself |
+| Funcotator (2), FuncotateSegments (3) | `simpleXSV` and `vcf` data sources (section 1) |
+| GenomicsDBImport `testGenomicsDBImportFileInputsAgainstCombineGVCFMergeContigsToSinglePartition` | the contig merge (section 1) |
+| FilterAlignmentArtifacts `testDreamTruthData` | the realignment (section 1) |
+| HaplotypeCaller `testPairHMMResultsFile[2]`, `[3]` | the `ORIGINAL` and `EXACT` PairHMM (section 1) |
+| RampedHaplotypeCaller `testOfframp[0]`, `[2]` | the last digit of the haplotypes' `XS` score, a difference of `Math.log10`: HotSpot's x86-64 intrinsic is not its arm64 one, and the port writes what GATK writes on arm64 |
+| DepthOfCoverage `testGeneListAllGenesCompletelyCoveredByIntervals` | the order of a gene's transcripts (section 3) |
+| SelectVariants `testRepeatedLineSelectionAndExludeFiltered` | its input is VCF 3.3, whose header lines no reader here parses |
 
 ## 3. Instabilities of the reference
 
@@ -116,6 +128,7 @@ order of its own instead of the oracle's.
 | AnalyzeSaturationMutagenesis `--write-rejected-reads` | races the async BAM writer (4 of 18 reference runs differ) | held at `false` | #1477 |
 | BwaMemIndexImageCreator | writes heap pointers under ASLR (9 bytes) | compared with them masked | #1477, [pointers-that-reach-the-output.md](pointers-that-reach-the-output.md) |
 | GenomicsDBImport | names fragments by UUID, thread and clock; writes a `Date` and an absolute path | 133 of 134 files identical | #1477 |
+| DepthOfCoverage `--calculate-coverage-over-genes` | the active genes are the keys of a `HashMap`, and `RefSeqFeature` has no `hashCode` of its own, so transcripts that end together are written in their identity hashes' order: the reference on x86-64 and on arm64 give two orders | the genes and their figures, not the order of one gene's transcripts | [depth_of_coverage.rs](../crates/gatk-tools/src/depth_of_coverage.rs) |
 | LocalAssembler traversals | the traversal set is hashed on its contigs' identity hashes and the transit map is keyed by identity, so the order of the GFA's `O` lines, the order of the FASTA's records under `--no-scaffolding` and the orientation kept for a traversal found from both ends are the JVM's | not the oracle's order: the port walks both in insertion order, which is GATK's with a `LinkedHashMap`. A divergence from stock GATK, accepted by the maintainer on 2026-11-30. The default FASTA is unaffected: its scaffolds are sorted by contig id | [local_assembler_engine.rs](../crates/gatk-tools/src/local_assembler_engine.rs) |
 
 ## 4. Deliberate divergences from htsjdk 5.0.0

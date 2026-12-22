@@ -224,3 +224,28 @@ fn the_two_no_call_methods_differ() {
     assert!(plain.starts_with("/|50,0,60|50|10,12|30|"));
     assert_eq!(no_annotations, "/||||30|");
 }
+
+/// `subsetSACAlleles`: two strand counts per kept allele, in the record's order.
+#[test]
+fn sac_keeps_the_strand_counts_of_the_kept_alleles() {
+    let genotype = Genotype {
+        alleles: vec![Some(0), Some(0)],
+        pl: Some(vec![0, 30, 300, 30, 300, 300]),
+        gq: Some(30),
+        ad: Some(vec![10, 0, 0]),
+        dp: Some(10),
+        attributes: vec![("SAC".to_string(), "4,6,1,2,3,5".to_string())],
+    };
+    let ours = subset_alleles(
+        &[genotype],
+        2,
+        3,
+        &[0, 2],
+        AssignmentMethod::DoNotAssignGenotypes,
+    )
+    .expect("a genotype");
+    assert_eq!(
+        ours[0].attributes,
+        vec![("SAC".to_string(), "4,6,3,5".to_string())]
+    );
+}

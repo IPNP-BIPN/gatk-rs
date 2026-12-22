@@ -575,6 +575,11 @@ impl BaseRecalibrationEngine {
             out.base_qualities =
                 vec![self.arguments.default_base_qualities as u8; out.read_bases.len()];
         }
+        if self.arguments.use_original_base_qualities {
+            if let Some(original) = crate::bqsr_transformer::read_original_qualities(&out) {
+                out.base_qualities = original;
+            }
+        }
         // Both clips hand back a copy of the read when they have nothing to cut, which is most
         // reads: no soft clip and an adaptor boundary outside the read (or none). Such a read is
         // returned as it is rather than copied twice.

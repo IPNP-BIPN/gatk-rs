@@ -103,7 +103,8 @@ pub fn write_large_hopscotch_set(output: &mut Output, set: &LargeLongHopscotchSe
 ///
 /// `PSKmerUtils.writeKryoObject` uses a default `new Kryo()`, so references are on and the file
 /// opens with `01`. This is the `else` branch of `PathSeqBuildKmers` (`bloomFpp` zero); the
-/// `PSKmerBloomFilter` it writes when `bloomFpp > 0` is not written by this file.
+/// `PSKmerBloomFilter` it writes when `bloomFpp > 0` is
+/// [`crate::pathseq_filter::LongBloomFilter::kmer_file`]'s.
 pub fn kmer_set_file(kmer_size: i32, kmer_mask: i64, set: &LargeLongHopscotchSet) -> Vec<u8> {
     let mut file = Vec::new();
     write_kmer_set_file(&mut file, kmer_size, kmer_mask, set).expect("a Vec takes every write");

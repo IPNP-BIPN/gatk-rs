@@ -796,15 +796,15 @@ fn recalibrate(parser: &Parser, stream: bool) -> Outcome {
     let mut ignored: Vec<String> = arguments(parser, "ignore-filter");
     ignored.sort();
     ignored.dedup();
-    std::fs::write(&tranches_path, b"").map_err(|_| {
+    std::fs::write(&tranches_path, b"").map_err(|error| {
         if stream {
             // The whole run reads every input before it gets here.
             return restart();
         }
         Thrown::user(format!(
-            "Couldn't write file {} because exception {}",
+            "Couldn't write file {} because exception {tranches_path} ({})",
             java_absolute_path(&tranches_path),
-            tranches_path
+            spark_runners::java_io_reason(&error)
         ))
     })?;
     let mut resources = Vec::new();

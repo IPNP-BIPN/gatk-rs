@@ -78,20 +78,19 @@ jobs:
           target=${{ matrix.target }}
           # What bwa-mem3-sys's C++ takes from a normal Linux host, and zig does not have:
           # - zlib.h: from libz-sys, which this build compiles and links;
-          # - a libz.so for its `-lz`: an empty one. The code comes from libz-sys, and a library that
-          #   gives no symbol leaves no trace in the binary;
+          # - a libz.so for its `-lz`, the code coming from libz-sys: a linker script, in the folder
+          #   where rustc has its own libraries looked for. On x86-64 it brings in __cpu_model, where
+          #   the aligner reads which kernels the CPU can run, from libgcc;
           # - on x86-64, `evex512`: zig turns it off for a baseline CPU, and the aligner's -mavx512f does
-          #   not turn it back on. Without AVX-512 the flag does nothing;
-          # - on x86-64, __cpu_model, where the aligner reads which kernels the CPU can run: from libgcc.
+          #   not turn it back on. Without AVX-512 the flag does nothing.
           zlib=$(cargo metadata --locked --format-version 1 | jq -r '.packages[] | select(.name == "libz-sys").manifest_path')
-          host=/tmp/zigbuild/host
-          mkdir $host
-          /tmp/zigbuild/bin/python -m ziglang cc -target "${target/-unknown/}" -shared -x c /dev/null -o $host/libz.so
-          export CXXFLAGS="-I${zlib%/Cargo.toml}/src/zlib" RUSTFLAGS="-L native=$host"
+          export CXXFLAGS="-I${zlib%/Cargo.toml}/src/zlib"
+          libz=$(rustc --print target-libdir --target "$target")/libz.so
+          echo "/* nothing */" > "$libz"
           if [ "${target%%-*}" = x86_64 ]; then
             CXXFLAGS+=" -mevex512"
-            ar x --output $host "$(gcc -print-libgcc-file-name)" cpuinfo.o
-            RUSTFLAGS+=" -C link-arg=$host/cpuinfo.o"
+            ar x --output /tmp/zigbuild "$(gcc -print-libgcc-file-name)" cpuinfo.o
+            echo "INPUT(/tmp/zigbuild/cpuinfo.o)" > "$libz"
           fi
           cargo zigbuild --profile dist --locked -p gatk-cli --target "$target.2.17"
 

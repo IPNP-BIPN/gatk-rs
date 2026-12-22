@@ -550,8 +550,8 @@ fn parse_numeric(header: &VcfHeader, key: &str, text: &str) -> Option<Numeric> {
     }
 }
 
-/// `SOMATIC_INFO_ANNOTATIONS_TO_MOVE`.
-const SOMATIC_INFO_TO_MOVE: [&str; 1] = ["TLOD"];
+/// `SOMATIC_INFO_ANNOTATIONS_TO_MOVE`: TLOD, and since GATK 4.7 DRAGEN's SQ.
+const SOMATIC_INFO_TO_MOVE: [&str; 2] = ["TLOD", "SQ"];
 /// `SOMATIC_INFO_ANNOTATIONS_TO_DROP`.
 const SOMATIC_INFO_TO_DROP: [&str; 1] = ["POPAF"];
 /// `Mutect2FilteringEngine.STANDARD_MUTECT_INFO_FIELDS_FOR_FILTERING`.

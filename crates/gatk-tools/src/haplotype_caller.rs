@@ -452,6 +452,7 @@ fn call_variants_into(
                 expected_error_rate_per_base: arguments.likelihoods.expected_error_rate_per_base,
                 dynamic_disqualification: arguments.likelihoods.dynamic_disqualification,
                 read_disqualification_scale: arguments.likelihoods.read_disqualification_scale,
+                filter_poorly_modeled: true,
             },
         )
     });

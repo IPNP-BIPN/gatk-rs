@@ -4452,8 +4452,16 @@ public class MakeFixtures {
         // codec claims.
         Files.copy(dir.resolve("sv.counts.tsv"), dir.resolve("sv_idx.counts.tsv"),
                 java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        for (final String rd : new String[] {"depth", "depth2", "depth3"}) {
+            Files.copy(dir.resolve(rd + ".rd.txt"), dir.resolve(rd + "_idx.rd.txt"),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        }
+        Files.writeString(dir.resolve("evidence_idx.list"),
+                "/work/fixtures/depth2_idx.rd.txt\n/work/fixtures/depth3_idx.rd.txt\n");
         for (final String walked : new String[] {"sv_calls.vcf", "sv_bad.vcf", "sv_cluster_input.vcf",
-                "sv_idx.counts.tsv"}) {
+                "sv_fragments.vcf", "sv_idx.counts.tsv", "sv_eval.vcf", "sv_truth.vcf", "rbc_truth.g.vcf", "rbc_eval.g.vcf",
+                "mc3.vcf", "m2.vcf", "annotation.gtf", "depth_idx.rd.txt", "depth2_idx.rd.txt",
+                "depth3_idx.rd.txt", "depth.sd.txt", "depth2.sd.txt", "funco_segments.seg"}) {
             new org.broadinstitute.hellbender.tools.IndexFeatureFile()
                     .instanceMain(new String[] {"-I", dir.resolve(walked).toString()});
         }
@@ -6093,7 +6101,10 @@ public class MakeFixtures {
      * end, and a depth-only deletion and duplication that only `--enable-cnv` groups into a CNV.
      * Every genotype carries `ECN`, which carrier counting requires. `sv_ploidy.tsv` gives both
      * samples a ploidy of two; `sv_ploidy_haploid.tsv` gives `s2` one on chr1, which only a sample
-     * `--fast-mode` dropped ever reads.
+     * `--fast-mode` dropped ever reads. `sv_fragments.vcf` is depth-only calls in pieces, for
+     * `DEFRAGMENT_CNV`: two deletions of one carrier that the default padding joins, a third of two
+     * carriers that a padding of the whole length reaches, and two duplications of one carrier with
+     * different genotypes, which never join.
      */
     static void svClusterFixtures(final Path dir) throws Exception {
         try (final htsjdk.samtools.reference.FastaReferenceWriter writer =
@@ -6136,6 +6147,13 @@ public class MakeFixtures {
                 + "chr2\t3010\tb2\tN\t<BND>\t.\tPASS\tSVTYPE=BND;CHR2=chr2;END2=60010;STRANDS=+-;ALGORITHMS=wham\tGT:ECN\t0/0:2\t0/1:2\n"
                 + "chr2\t9000\tc1\tN\t<DEL>\t.\tPASS\tEND=9500;SVTYPE=DEL;ALGORITHMS=depth\tGT:ECN\t0/1:2\t0/0:2\n"
                 + "chr2\t9020\tc2\tN\t<DUP>\t.\tPASS\tEND=9510;SVTYPE=DUP;ALGORITHMS=depth\tGT:ECN\t0/0:2\t0/1:2\n",
+                StandardCharsets.UTF_8);
+        Files.writeString(dir.resolve("sv_fragments.vcf"), header
+                + "chr1\t1000\tf1\tN\t<DEL>\t.\tPASS\tEND=3000;SVTYPE=DEL;ALGORITHMS=depth\tGT:ECN\t0/1:2\t0/0:2\n"
+                + "chr1\t3300\tf2\tN\t<DEL>\t.\tPASS\tEND=5300;SVTYPE=DEL;ALGORITHMS=depth\tGT:ECN\t0/1:2\t0/0:2\n"
+                + "chr1\t8000\tf3\tN\t<DEL>\t.\tPASS\tEND=9000;SVTYPE=DEL;ALGORITHMS=depth\tGT:ECN\t0/1:2\t0/1:2\n"
+                + "chr2\t1000\tg1\tN\t<DUP>\t.\tPASS\tEND=3000;SVTYPE=DUP;ALGORITHMS=depth\tGT:ECN\t0/1:2\t0/0:2\n"
+                + "chr2\t3100\tg2\tN\t<DUP>\t.\tPASS\tEND=5000;SVTYPE=DUP;ALGORITHMS=depth\tGT:ECN\t1/1:2\t0/0:2\n",
                 StandardCharsets.UTF_8);
         Files.writeString(dir.resolve("sv_ploidy.tsv"),
                 "SAMPLE\tchr1\tchr2\ns1\t2\t2\ns2\t2\t2\n", StandardCharsets.UTF_8);
@@ -7833,6 +7851,12 @@ public class MakeFixtures {
                             path, new htsjdk.variant.vcf.VCFCodec(),
                             htsjdk.tribble.index.IndexFactory.IndexBalanceApproach.FOR_SEEK_TIME)
                     .write(Paths.get(path + ".idx"));
+            // --bypass-feature-reader takes block-compressed inputs with an index only.
+            try (final OutputStream out = new BlockCompressedOutputStream(new File(path + ".gz"))) {
+                Files.copy(path, out);
+            }
+            new org.broadinstitute.hellbender.tools.IndexFeatureFile()
+                    .instanceMain(new String[] {"-I", path + ".gz"});
         }
         // GenomicsDBImport --sample-name-map: the two samples as their headers name them, and B
         // imported as C, which a map may do and --validate-sample-name-map only warns about.

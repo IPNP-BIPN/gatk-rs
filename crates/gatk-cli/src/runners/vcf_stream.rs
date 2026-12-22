@@ -89,8 +89,23 @@ impl VcfStream {
 
     fn open_as(parser: &Parser, output: &str, header_text: &str, spark: bool) -> VcfStream {
         let block_compressed = output.ends_with(".gz") || output.ends_with(".bgz");
-        let create_index =
-            super::flag(parser, "create-output-variant-index") && (!spark || block_compressed);
+        // `write_variant_file`'s dictionary, without which there is no index.
+        let own = super::header_dictionary(header_text);
+        let best = if spark {
+            Ok(Some(own))
+        } else {
+            super::best_index_dictionary(parser, own, None)
+        };
+        let (dictionary, failed) = match best {
+            Ok(dictionary) => (dictionary, None),
+            Err(thrown) => {
+                let message = thrown.message.unwrap_or_default();
+                (None, Some(std::io::Error::other(message)))
+            }
+        };
+        let create_index = super::flag(parser, "create-output-variant-index")
+            && (!spark || block_compressed)
+            && dictionary.is_some();
         let create_md5 = super::flag(parser, "create-output-variant-md5") && !spark;
         let (level, _) = super::output_compression(parser);
         let index = if !create_index {
@@ -117,24 +132,10 @@ impl VcfStream {
             output: output.to_string(),
             body: None,
             index,
-            // The header's `##contig` lines, as `write_variant_file` reads them.
-            dictionary: header_text
-                .lines()
-                .take_while(|line| line.starts_with('#'))
-                .filter_map(|line| {
-                    let body = line.strip_prefix("##contig=<")?.trim_end_matches('>');
-                    let name = body.split(',').find_map(|f| f.strip_prefix("ID="))?;
-                    let length = body
-                        .split(',')
-                        .find_map(|f| f.strip_prefix("length="))
-                        .and_then(|value| value.parse().ok())
-                        .unwrap_or(0);
-                    Some((name.to_string(), length))
-                })
-                .collect(),
+            dictionary: dictionary.unwrap_or_default(),
             level,
             lists: gatk_engine::vcf_text::ListFiller::new(header_text),
-            failed: None,
+            failed,
         };
         match Scratch::create(Path::new(output)) {
             Ok((scratch, _)) if !spark && crate::bcf::is_bcf(output) => {
@@ -170,6 +171,11 @@ impl VcfStream {
             }
         }
         stream
+    }
+
+    /// The dictionary the `.idx` lists, where the tool's best one is not its header's.
+    pub(crate) fn index_by(&mut self, dictionary: Vec<(String, i32)>) {
+        self.dictionary = dictionary;
     }
 
     /// One line of the file, its newline included.

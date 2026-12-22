@@ -184,13 +184,31 @@ pub fn filter_record(
         id: original.id.clone(),
         filters: filters.to_vec(),
         info,
-        genotype_fields: Vec::new(),
+        ..FilterRecord::default()
     }
 }
 
 /// What a genotype expression reads of each genotype, beside [`filter_record`]'s context.
 pub fn genotype_fields(vc: &VariantContext) -> Vec<JexlContext> {
     vc.genotypes.iter().map(genotype_jexl_context).collect()
+}
+
+/// Each genotype's name and its extended attributes, which `vc.getGenotype(name)` finds it by.
+pub fn genotype_objects(vc: &VariantContext) -> Vec<(String, JexlContext)> {
+    vc.genotypes
+        .iter()
+        .map(|genotype| {
+            let extended = genotype
+                .extended
+                .iter()
+                .map(|(key, value)| {
+                    let text = value.format().unwrap_or_default();
+                    (key.clone(), JexlValue::Str(text))
+                })
+                .collect();
+            (genotype.sample_name.clone(), extended)
+        })
+        .collect()
 }
 
 /// An engine allele back as the file's, by identity where the record already had it.
