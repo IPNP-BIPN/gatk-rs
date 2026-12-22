@@ -648,6 +648,9 @@ pub fn subset_alleles_with_priors(
             class: error.java_class().to_string(),
             message: error.message(),
         };
+    // `getNewAlleleBasedReadCountAnnotation`: the reads of `<NON_REF>` are dropped, so that a merge
+    // does not count them again under other alleles.
+    let kept_non_ref = alleles_to_keep.iter().position(|a| *a == non_ref());
     let mut out = Vec::with_capacity(genotypes.len());
     for g in genotypes {
         let ploidy = if g.ploidy() > 0 {
@@ -695,8 +698,12 @@ pub fn subset_alleles_with_priors(
                     key.clone(),
                     Value::List(
                         kept.iter()
-                            .map(|index| {
-                                Value::Int(i64::from(counts.get(*index).copied().unwrap_or(0)))
+                            .enumerate()
+                            .map(|(new, index)| match counts.get(*index) {
+                                Some(count) if Some(new) != kept_non_ref => {
+                                    Value::Int(i64::from(*count))
+                                }
+                                _ => Value::Int(0),
                             })
                             .collect(),
                     ),
@@ -729,7 +736,10 @@ pub fn subset_alleles_with_priors(
             ));
         }
         if let (Some(ad), true) = (&g.ad, built.ad.is_some()) {
-            let new_ad: Vec<i32> = kept.iter().map(|index| ad[*index]).collect();
+            let mut new_ad: Vec<i32> = kept.iter().map(|index| ad[*index]).collect();
+            if let Some(index) = kept_non_ref {
+                new_ad[index] = 0;
+            }
             // "if we have recalculated AD and the original genotype had AF but was then removed,
             // then recalculate AF based on AD counts", without the reference's entry.
             if removed_allele_fraction {
@@ -1207,5 +1217,41 @@ fn extract_p_no_alt(alleles: &[Allele], genotype: &Genotype) -> f64 {
             gatk_engine::math_utils::java_max(0.0, phred_sum(&non_variant))
                 - gatk_engine::math_utils::java_max(0.0, phred_sum(&posteriors))
         }
+    }
+}
+
+#[cfg(test)]
+mod subset_alleles_tests {
+    use super::*;
+
+    /// The reads of `<NON_REF>` go to no allele of the subset.
+    #[test]
+    fn the_reads_of_non_ref_are_dropped() {
+        let allele = |text: &str, reference| Allele::create(text.as_bytes(), reference).unwrap();
+        let alleles = [
+            allele("G", true),
+            allele("T", false),
+            allele("C", false),
+            non_ref(),
+        ];
+        let mut genotype = Genotype::new("s", vec![alleles[0].clone(), alleles[2].clone()]);
+        genotype.ad = Some(vec![35, 4, 7, 2]);
+        genotype.extended = vec![("F1R2".to_string(), Value::Str("20,1,4,2".to_string()))];
+        let kept = [alleles[0].clone(), alleles[2].clone(), alleles[3].clone()];
+        let subset = subset_alleles_with_length_annotations(
+            &[genotype],
+            2,
+            &alleles,
+            &kept,
+            SubsetMethod::BestMatchToOriginal,
+            &["F1R2".to_string()],
+        )
+        .unwrap();
+        assert_eq!(subset[0].ad, Some(vec![35, 7, 0]));
+        let counts = [20, 4, 0].map(Value::Int).to_vec();
+        assert_eq!(
+            subset[0].extended,
+            [("F1R2".to_string(), Value::List(counts))]
+        );
     }
 }

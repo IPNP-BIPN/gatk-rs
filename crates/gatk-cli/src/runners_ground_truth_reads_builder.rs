@@ -272,8 +272,13 @@ pub fn ground_truth_reads_builder(parser: &Parser) -> Outcome {
     };
     let mut maternal_reference = open(&required("maternal-ref")?)?;
     let mut paternal_reference = open(&required("paternal-ref")?)?;
+    let mut base = required("ancestral-translators-base-path")?;
+    // `getURIString()` ends an existing folder with a slash, and the file's name is appended to it.
+    if std::path::Path::new(&base).is_dir() && !base.ends_with('/') {
+        base.push('/');
+    }
     let mut translators = Translators {
-        base: required("ancestral-translators-base-path")?,
+        base,
         tables: Vec::new(),
     };
     let engine =

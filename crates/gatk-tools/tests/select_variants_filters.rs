@@ -168,6 +168,8 @@ fn input(text: &str, label: &str) -> (Vec<String>, Vec<(Record, FilterRecord)>) 
                     filters,
                     info,
                     genotype_fields,
+                    genotype_objects: Vec::new(),
+                    genotypes_read: Default::default(),
                 },
             )
         })
@@ -467,6 +469,7 @@ fn an_expression_over_a_per_allele_annotation_is_a_refusal() {
     // The unparseable one never reaches a record: it is the argument parser's refusal.
     let expected = refusal(&text, "select-unparseable").expect("a refusal");
     let error = SelectError::Unparseable {
+        genotype: false,
         index: 0,
         text: "QD >".to_string(),
     };

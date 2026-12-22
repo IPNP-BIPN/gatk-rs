@@ -437,17 +437,18 @@ impl VidMap {
     }
 }
 
-/// `GenomicsDBCallsetsMapProto`, one row per sample in the sorted order of the sample map.
-pub fn callset_json(samples: &[String]) -> String {
+/// `GenomicsDBCallsetsMapProto`, one row per sample in the sorted order of the sample map: its name
+/// and the stream it came from, which is the file itself under `--bypass-feature-reader`.
+pub fn callset_json(samples: &[(String, String)]) -> String {
     let entries: Vec<String> = samples
         .iter()
         .enumerate()
-        .map(|(row, sample)| {
+        .map(|(row, (sample, stream))| {
             format!(
                 "{{\n    \"sample_name\": {},\n    \"row_idx\": \"{row}\",\n    \
                  \"idx_in_file\": \"0\",\n    \"stream_name\": {}\n  }}",
                 json_string(sample),
-                json_string(&format!("{sample}_stream"))
+                json_string(stream)
             )
         })
         .collect();
@@ -606,22 +607,12 @@ impl Schema {
                 continue;
             }
             let two_dimensional = field.lengths.len() > 1;
-            if two_dimensional {
-                let declared = if is_info { info.get(&field.name) } else { None };
-                if !matches!(declared, Some((LineType::String, _))) {
-                    return Err(format!(
-                        "the multi-D field {} is not declared as an INFO String, which the native \
-                         conversion reads differently.",
-                        field.name
-                    ));
-                }
-                if is_format {
-                    return Err(format!(
-                        "the multi-D field {} is also a FORMAT field, which this port has not \
-                         measured.",
-                        field.name
-                    ));
-                }
+            if two_dimensional && is_format {
+                return Err(format!(
+                    "the multi-D field {} is also a FORMAT field, which this port has not \
+                     measured.",
+                    field.name
+                ));
             }
             let element_types: Vec<CellType> = field
                 .types
@@ -1614,7 +1605,12 @@ impl Schema {
                     .rev()
                     .find(|(key, _)| key == vcf_name)
                     .map(|(_, value)| value);
-                let encoded = encode_site(vcf_name, raw, *line_type, number, vc)?;
+                // The multi-D text is the record's own, whatever type its header line gives it.
+                let line_type = match multi_d {
+                    Some(_) => LineType::String,
+                    None => *line_type,
+                };
+                let encoded = encode_site(vcf_name, raw, line_type, number, vc)?;
                 match multi_d {
                     Some((types, element)) => match encoded {
                         Encoded::Text(text) => {
@@ -1622,7 +1618,7 @@ impl Schema {
                         }
                         _ => Ok(Vec::new()),
                     },
-                    None => cell_bytes(vcf_name, encoded, *line_type, number, attribute),
+                    None => cell_bytes(vcf_name, encoded, line_type, number, attribute),
                 }
             }
             Source::Format { vcf_name } => {
@@ -1681,17 +1677,12 @@ impl Schema {
         }
     }
 
-    /// The filters of the text, and the local-to-global index the cell stores.
+    /// The filters of the text, in the order given, as the local-to-global index the cell stores.
     fn filter_bytes(&self, vc: &VariantContext) -> Result<Vec<u8>, Reason> {
         let names: Vec<String> = match &vc.filters {
             None => Vec::new(),
             Some(filters) if filters.is_empty() => vec!["PASS".to_string()],
-            Some(filters) => gatk_engine::java_hash::hash_set_order(filters).map_err(|_| {
-                format!(
-                    "the record at {}:{} has more filters than this port lays out as a Java set.",
-                    vc.contig, vc.start
-                )
-            })?,
+            Some(filters) => filters.clone(),
         };
         let mut out = Vec::with_capacity(names.len() * 4);
         for name in names {
@@ -2031,10 +2022,11 @@ impl Loader<'_> {
 
 /// TileDB's `CodecGzip`: `deflateInit` at the default level, one `deflate(Z_FINISH)`.
 ///
-/// This is the C zlib on purpose: the workspace's flate2 is built on a different deflate whose
-/// output differs from the library the reference links.
+/// zlib-rs through its zlib API. Its streams differ from the C zlib the reference links, so the
+/// tile files and the offsets into them differ too; what they inflate to is the same, and that is
+/// what the conformance compares.
 fn zlib_deflate(data: &[u8], window_bits: i32) -> Vec<u8> {
-    use libz_sys::*;
+    use libz_rs_sys::*;
 
     /// One stream per thread and window, reset between tiles: `deflateReset` leaves it as
     /// `deflateInit2_` does, without its few hundred kilobytes allocated and freed per tile.
@@ -2095,14 +2087,14 @@ fn zlib_deflate(data: &[u8], window_bits: i32) -> Vec<u8> {
 
 /// A gzip stream (windowBits 15 + 16, the default level) deflated a megabyte at a time.
 struct Gzip {
-    stream: Box<std::mem::MaybeUninit<libz_sys::z_stream>>,
+    stream: Box<std::mem::MaybeUninit<libz_rs_sys::z_stream>>,
     pending: Vec<u8>,
     out: Vec<u8>,
 }
 
 impl Gzip {
     fn new() -> Gzip {
-        use libz_sys::*;
+        use libz_rs_sys::*;
         let mut stream = Box::new(std::mem::MaybeUninit::<z_stream>::zeroed());
         // SAFETY: a zeroed z_stream with null allocators is what `deflateInit2_` documents as the
         // start state; it is boxed so that it never moves.
@@ -2129,12 +2121,12 @@ impl Gzip {
     fn extend_from_slice(&mut self, bytes: &[u8]) {
         self.pending.extend_from_slice(bytes);
         if self.pending.len() >= 1 << 20 {
-            self.deflate(libz_sys::Z_NO_FLUSH);
+            self.deflate(libz_rs_sys::Z_NO_FLUSH);
         }
     }
 
     fn deflate(&mut self, flush: i32) {
-        use libz_sys::*;
+        use libz_rs_sys::*;
         // SAFETY: `deflateInit2_` initialised the stream; `pending` and the spare room of `out`
         // outlive each call, and `out` grows until deflate has taken all of `pending` (and, for
         // Z_FINISH, ended the stream).
@@ -2164,7 +2156,7 @@ impl Gzip {
     }
 
     fn finish(mut self) -> Vec<u8> {
-        self.deflate(libz_sys::Z_FINISH);
+        self.deflate(libz_rs_sys::Z_FINISH);
         std::mem::take(&mut self.out)
     }
 }
@@ -2172,7 +2164,7 @@ impl Gzip {
 impl Drop for Gzip {
     fn drop(&mut self) {
         // SAFETY: the stream was initialised by `deflateInit2_` and is ended once.
-        unsafe { libz_sys::deflateEnd(self.stream.as_mut_ptr()) };
+        unsafe { libz_rs_sys::deflateEnd(self.stream.as_mut_ptr()) };
     }
 }
 

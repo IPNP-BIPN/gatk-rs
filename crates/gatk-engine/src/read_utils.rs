@@ -108,8 +108,12 @@ pub fn unclipped_start(record: &BamRecord) -> i32 {
     unclipped
 }
 
-/// `getUnclippedEnd`: the alignment end plus the soft and hard clips after it.
+/// `GATKRead.getUnclippedEnd`: the alignment end plus the soft and hard clips after it. As for
+/// [`unclipped_start`], the adapter answers the sentinel for an unmapped read, CIGAR or not.
 pub fn unclipped_end(record: &BamRecord) -> i32 {
+    if read::is_unmapped(record) {
+        return UNSET_POSITION;
+    }
     let trailing: i32 = record
         .cigar
         .elements
@@ -488,5 +492,27 @@ pub fn mate_start(read: &BamRecord) -> i32 {
         UNSET_POSITION
     } else {
         read.mate_alignment_start
+    }
+}
+
+#[cfg(test)]
+mod unclipped_tests {
+    use super::*;
+
+    /// An unmapped read placed at its mate keeps its CIGAR in a BAM (`35M66S` at flag 181 in
+    /// GATK's CompareDuplicatesSpark resources); the adapter still answers `UNSET_POSITION`.
+    #[test]
+    fn an_unmapped_read_has_no_unclipped_end_whatever_its_cigar() {
+        let mut record = BamRecord {
+            flags: read::flags::READ_UNMAPPED | read::flags::READ_REVERSE_STRAND,
+            reference_index: 0,
+            alignment_start: 1000158,
+            cigar: htsjdk_bam::text_parse::parse_cigar("35M66S").expect("a cigar"),
+            ..BamRecord::default()
+        };
+        assert_eq!(unclipped_end(&record), UNSET_POSITION);
+        assert_eq!(unclipped_start(&record), UNSET_POSITION);
+        record.flags = read::flags::READ_REVERSE_STRAND;
+        assert_eq!(unclipped_end(&record), 1000158 + 35 - 1 + 66);
     }
 }

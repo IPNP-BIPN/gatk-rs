@@ -6,9 +6,11 @@ it is a golden.
 
 ## The port's own threads
 
-The only parallel path in the Spark tools is bwa-mem4's pool. It is reached by `BwaSpark`,
+The only parallel path in the Spark tools is bwa-mem3's batch, split over threads by
+`gatk_tools::bwa_aligner::align_batch` with one insert-size model and global read numbers for
+the whole batch. It is reached by `BwaSpark`,
 `BwaAndMarkDuplicatesPipelineSpark`, `ReadsPipelineSpark`, `PathSeqBwaSpark`, `PathSeqFilterSpark`
-and `PathSeqPipelineSpark`, and `bwa_threads` ties its `-t` to `RAYON_NUM_THREADS`. No gatk-rs crate
+and `PathSeqPipelineSpark`, and `bwa_threads` ties its thread count to `RAYON_NUM_THREADS`. No gatk-rs crate
 uses rayon. `PileupSpark` reads the core count only for a task number in a stderr message.
 
 Outside BWA, HaplotypeCaller (and `HaplotypeCallerSpark`, `RampedHaplotypeCaller`) and Mutect2

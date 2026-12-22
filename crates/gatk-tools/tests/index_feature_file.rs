@@ -26,9 +26,10 @@
 
 use gatk_corpus as corpus;
 use gatk_tools::index_feature_file::{
-    build, build_tabix, build_tabix_streamed, codec_for, default_output, index_kind, IndexKind,
-    Refusal, Source,
+    build, build_from, build_tabix, build_tabix_streamed, codec_for, default_output, index_kind,
+    IndexKind, Refusal, Source,
 };
+use htsjdk_tribble::index_write::Feature;
 
 fn golden() -> String {
     corpus::read_golden(
@@ -264,5 +265,43 @@ fn the_header_names_the_file_by_its_uri() {
         let index = build(&input(&text, "plain"), &Source::new(path), path).expect("an index");
         let header = String::from_utf8_lossy(&index[..200.min(index.len())]).to_string();
         assert!(header.contains(&format!("{uri}\0")), "{header:?}");
+    }
+}
+
+/// GATK's replayed tests index an Ensembl GTF, a Gencode one and a SAM pileup: a gene is one
+/// feature with everything under it, and a pileup line is one base.
+#[test]
+fn a_gtf_is_indexed_by_gene_and_a_pileup_by_line() {
+    let gtf = "#!genome-build ASM584v2\n\
+        chr1\tena\tgene\t190\t255\t.\t+\t.\tgene_id \"b0001\";\n\
+        chr1\tena\texon\t190\t200\t.\t+\t.\tgene_id \"b0001\";\n\
+        chr1\tena\tgene\t337\t2799\t.\t+\t.\tgene_id \"b0002\";\n";
+    let pileup = "chr1\t10\tA\t1\t.\tI\nchr1 12 C 2 .. II\n";
+    for (name, text, features) in [
+        (
+            "genes.gtf",
+            gtf,
+            [(190, 255, "gene\t190"), (337, 2799, "gene\t337")],
+        ),
+        (
+            "reads.pileup",
+            pileup,
+            [(10, 10, "chr1\t10"), (12, 12, "chr1 12")],
+        ),
+    ] {
+        let expected: Vec<_> = features
+            .into_iter()
+            .map(|(start, end, within)| {
+                let found = text.find(within).expect("the feature's line");
+                let line = text[..found].rfind('\n').map_or(0, |end| end + 1);
+                let contig = "chr1".to_string();
+                (Feature { contig, start, end }, line as i64)
+            })
+            .collect();
+        assert_eq!(
+            build(text, &Source::new(name), name),
+            build_from(&expected, text.len() as i64, &Source::new(name), name),
+            "{name}"
+        );
     }
 }

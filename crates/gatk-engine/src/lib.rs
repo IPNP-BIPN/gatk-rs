@@ -136,6 +136,7 @@ pub mod tandem_repeat_units;
 pub mod threshold_calculator;
 pub mod tranches;
 pub mod tsv_table;
+pub mod two_bit;
 pub mod variant_context_utils;
 pub mod variant_getters;
 pub mod variant_source;

@@ -504,26 +504,15 @@ fn ploidy_regions(
     let (_, text) = open_feature_input(&path)?;
     let mut regions = Vec::new();
     for line in text.lines() {
-        if line.trim().is_empty()
-            || line.starts_with('#')
-            || line.starts_with("track")
-            || line.starts_with("browser")
+        let feature = match htsjdk_tribble::bed::decode(line, htsjdk_tribble::bed::StartOffset::One)
         {
-            continue;
-        }
-        let fields: Vec<&str> = line.split('\t').collect();
-        let contig = fields[0].to_string();
-        let start = fields
-            .get(1)
-            .and_then(|f| f.trim().parse::<i32>().ok())
-            .unwrap_or(0)
-            + 1;
-        let end = fields
-            .get(2)
-            .and_then(|f| f.trim().parse::<i32>().ok())
-            .unwrap_or(0);
+            Ok(Some(feature)) => feature,
+            Ok(None) => continue,
+            Err(error) => return Err(refuse(Thrown::non_user(error.class(), error.message()))),
+        };
+        let (contig, start, end) = (feature.contig, feature.start, feature.end);
         let place = format!("{contig}:{start}-{end}");
-        let count = match fields.get(3).and_then(|f| f.trim().parse::<i64>().ok()) {
+        let count = match feature.name.parse::<i64>().ok() {
             Some(count) if count <= i64::from(i32::MAX) && count >= i64::from(i32::MIN) => count,
             _ => {
                 return Err(refuse(Thrown::non_user(
@@ -836,7 +825,7 @@ fn refuse_unported(parser: &Parser, tool: &str) -> Result<(), Thrown> {
     Ok(())
 }
 
-fn pcr_model(parser: &Parser) -> PcrErrorModel {
+pub(crate) fn pcr_model(parser: &Parser) -> PcrErrorModel {
     match scalar(parser, "pcr-indel-model").as_deref() {
         Some("NONE") => PcrErrorModel::None,
         Some("HOSTILE") => PcrErrorModel::Hostile,
@@ -1127,13 +1116,13 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         }
         Ok(Some(read))
     };
-    // With an index each shard is queried, and a read the transformers refuse refuses when the
-    // traversal reaches it, its class kept here.
+    // Each shard is queried, and a read the transformers refuse refuses when the traversal reaches
+    // it, its class kept here.
     let refused = std::cell::RefCell::new(None);
     let shard_size = number_or(parser, "read-shard-size", 5000).max(1);
     let shard_padding = number_or(parser, "read-shard-padding", 100).max(0);
     let (reads, queried) = if !spark {
-        super::assembly_region_reads(&source, &prepare)?
+        (Vec::new(), true)
     } else if source.has_index() {
         // With an index the shards are queried, and only the reads the refusals below ask about
         // are held: the first, and the first that no shard takes.
@@ -1152,6 +1141,12 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         })?;
         (asked, true)
     } else {
+        // Disq filters a SAM's lines, and needs an index for anything else: with no `-L` the
+        // intervals are the contigs.
+        let input = &arguments(parser, "input")[0];
+        if !pipeline && !input.to_ascii_lowercase().ends_with(".sam") {
+            return Err(super::spark_runners::no_spark_index(input));
+        }
         (super::prepare_reads(&source, &prepare)?, false)
     };
 
@@ -1245,6 +1240,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         region,
         assembler: assembler_arguments(parser, flag(parser, "adaptive-pruning")),
         pileup_detection: super::pileup_detection_arguments(parser),
+        track_pileups: !spark || (pipeline && !flag(parser, "strict")),
         // The pipeline hands its regions no features, so the file is read and then has nothing to say.
         given_alleles: super::given_alleles(parser)?.filter(|_| !pipeline),
         assembly_region_out: argument(parser, "assembly-region-out").map(std::path::PathBuf::from),
@@ -1347,7 +1343,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
             gap_continuation_penalty: number_or(parser, "pair-hmm-gap-continuation-penalty", 10)
                 as i8,
             log10_global_read_mismapping_rate: if mismapping < 0.0 {
-                -f64::MAX
+                f64::NEG_INFINITY
             } else {
                 mismapping / -10.0
             },
@@ -1811,7 +1807,18 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
                 error.message,
             ));
         }
-        Err(error) if spark_task_failure(spark, &error.message) => {
+        // On Spark a GVCF goes through `GVCFBlockCombiningIterator`, whose constructor pulls the
+        // first calls inside `mapPartitions`, outside the Hadoop writer's abort handler: a failure
+        // there fails the executor task first. Elsewhere the writer logs the exception itself.
+        // shortcut: "before any call" stands for "while the combiner fills its first block",
+        // which a failure after a closed first block would contradict; refine if one is measured.
+        Err(error)
+            if spark_task_failure(spark, &error.message)
+                || (spark
+                    && emit_mode == "GVCF"
+                    && !error.at_startup
+                    && error.calls_before.is_empty()) =>
+        {
             eprintln!("ERROR Executor - Exception in task 0.0 in stage 0.0 (TID 0)");
             return Err(Thrown::non_user(
                 "org.apache.spark.SparkException",
@@ -2022,9 +2029,7 @@ impl<'a> StreamedVcf<'a> {
 
     /// What was written goes, as if no call had been made.
     fn discard(&mut self) {
-        if let Some(stream) = self.stream.take() {
-            stream.abandon();
-        }
+        self.stream = None;
         if let Ok(combiner) = &mut self.combiner {
             *combiner = None;
         }
@@ -2049,15 +2054,6 @@ impl<'a> StreamedVcf<'a> {
         self.close()?;
         self.open();
         self.stream.take().expect("just opened").finish()
-    }
-}
-
-/// A run that ends early leaves no partial file behind.
-impl Drop for StreamedVcf<'_> {
-    fn drop(&mut self) {
-        if let Some(stream) = self.stream.take() {
-            stream.abandon();
-        }
     }
 }
 
@@ -2246,7 +2242,7 @@ pub(crate) fn dragstr_params(
 }
 
 /// `VectorLoglessPairHMM`, which `--pair-hmm-implementation AVX_LOGLESS_CACHING(_OMP)` names.
-fn native_pair_hmm(parser: &Parser) -> Option<gatk_engine::pairhmm_gkl::Native> {
+pub(crate) fn native_pair_hmm(parser: &Parser) -> Option<gatk_engine::pairhmm_gkl::Native> {
     matches!(
         scalar(parser, "pair-hmm-implementation").as_deref(),
         Some("AVX_LOGLESS_CACHING") | Some("AVX_LOGLESS_CACHING_OMP")

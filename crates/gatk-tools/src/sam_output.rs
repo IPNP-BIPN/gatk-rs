@@ -182,9 +182,9 @@ pub struct Written {
     pub md5: Option<String>,
 }
 
-/// [`write_stream`] to `path`, through a scratch file beside it that is renamed over `path` only
-/// once everything is written: a refusal partway leaves `path` as it was, which is what writing
-/// the bytes only after the traversal had finished did.
+/// [`write_stream`] to `path`, through a scratch file put in place only once everything is written:
+/// a refusal partway leaves `path` as it was, which is what writing the bytes only after the
+/// traversal had finished did.
 pub fn write_bam_file(
     path: &std::path::Path,
     header: &SamHeader,
@@ -212,54 +212,38 @@ pub fn write_bam_file(
     Ok(written.map(|(index, md5)| Written { index, md5 }))
 }
 
-/// `write` given a stream to `path` through a scratch file beside it, renamed over `path` only
-/// once `write` has succeeded. A refusal from `write` leaves `path` as it was; an error of the
-/// file's own is the inner one.
+/// `write` given a stream to `path` through a scratch file, put in place only once `write` has
+/// succeeded. A refusal from `write` leaves `path` as it was; an error of the file's own is the
+/// inner one. A device or a pipe has nothing to keep, and is written as the bytes come.
 pub fn write_file<T, E>(
     path: &std::path::Path,
     write: impl FnOnce(&mut dyn std::io::Write) -> Result<T, E>,
 ) -> Result<Result<T, std::io::Error>, E> {
-    // A link is written through, as `Files.newOutputStream` does, where a rename would replace it.
-    let target = std::fs::canonicalize(path);
-    let path = target.as_deref().unwrap_or(path);
-    // A device, a pipe or a directory is written, or refused, where it is: there is nothing to
-    // rename over it.
-    let in_place = std::fs::metadata(path).is_ok_and(|metadata| !metadata.is_file());
-    let scratch = if in_place {
-        path.to_path_buf()
+    use crate::output_file::{open, special, Scratch};
+    let made = if special(path) {
+        open(path).map(|out| (None, out))
     } else {
-        scratch_beside(path)
+        Scratch::create(path).map(|(scratch, file)| {
+            let out: Box<dyn std::io::Write> = Box::new(file);
+            (Some(scratch), out)
+        })
     };
-    let file = match std::fs::File::create(&scratch) {
-        Ok(file) => file,
+    let (scratch, out) = match made {
+        Ok(made) => made,
         Err(error) => return Ok(Err(error)),
     };
-    let partial = (!in_place).then(|| PartialFile(scratch));
-    let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
+    let mut out = std::io::BufWriter::with_capacity(1 << 20, out);
     let value = write(&mut out)?;
-    let finished = out
-        .into_inner()
-        .map_err(|error| error.into_error())
-        .and_then(|_| match &partial {
-            Some(partial) => std::fs::rename(&partial.0, path),
-            None => Ok(()),
-        });
+    let finished = std::io::Write::flush(&mut out)
+        .and_then(|()| scratch.map_or(Ok(()), |scratch| scratch.put_in_place(path)));
     Ok(finished.map(|()| value))
-}
-
-/// A file removed when it is dropped, which after the rename onto the output is a no-op.
-pub struct PartialFile(pub std::path::PathBuf);
-
-impl Drop for PartialFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
 }
 
 /// A read walker whose `apply` rewrites a read and hands it to the writer: each read of `records`
 /// through `rewrite`, then to `path` through [`write_bam_file`], so neither the reads nor the BAM
 /// are held. The first refusal, the traversal's or `rewrite`'s, ends the run and leaves `path` as
 /// it was, as writing only once the whole traversal had been rewritten did.
+#[allow(clippy::too_many_arguments)]
 pub fn rewrite_to<E>(
     path: &std::path::Path,
     header: &SamHeader,
@@ -268,6 +252,7 @@ pub fn rewrite_to<E>(
     create_index: bool,
     level: u32,
     deflater: htsjdk_bgzf::Deflater,
+    md5: bool,
 ) -> Result<Written, RewriteError<E>> {
     let mut refusal = None;
     let rewritten = records.into_iter().map(|record| {
@@ -281,9 +266,7 @@ pub fn rewrite_to<E>(
             }
         }
     });
-    // shortcut: always hashed, as these tools did before `write_bam_file` learnt to skip it; pass
-    // `--create-output-bam-md5` down if the hash shows in a rewrite tool's profile.
-    let written = write_bam_file(path, header, rewritten, create_index, level, deflater, true);
+    let written = write_bam_file(path, header, rewritten, create_index, level, deflater, md5);
     match (written, refusal) {
         (Err(_), Some(error)) => Err(RewriteError::Refusal(error)),
         (Err(error), None) => Err(RewriteError::Traversal(error)),
@@ -306,15 +289,6 @@ pub enum RewriteError<E> {
 /// unsorted BAM gets no `.bai`.
 pub fn indexes(header: &SamHeader) -> bool {
     header.attributes.get("SO") == Some("coordinate")
-}
-
-/// A name in `path`'s directory that no other writer uses.
-pub fn scratch_beside(path: &std::path::Path) -> std::path::PathBuf {
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    path.with_file_name(format!(".{name}.{}.partial", std::process::id()))
 }
 
 /// The bytes on their way to the file, hashed as they pass.
@@ -373,6 +347,7 @@ mod tests {
             false,
             2,
             htsjdk_bgzf::Deflater::Jdk,
+            true,
         )
         .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), whole);
@@ -399,6 +374,7 @@ mod tests {
             false,
             2,
             htsjdk_bgzf::Deflater::Jdk,
+            false,
         );
         assert!(matches!(result, Err(RewriteError::Refusal("refused"))));
         assert!(!path.exists());

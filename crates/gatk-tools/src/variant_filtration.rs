@@ -141,7 +141,7 @@ pub fn filter_records(
     records: &[Record],
     site_expressions: &[MatchExp],
     genotype_expressions: &[MatchExp],
-    mask: &[(String, i32, i32)],
+    mask: &Mask,
     arguments: &Arguments,
 ) -> Vec<Filtered> {
     let clusters = ClusterIndex::new(records, arguments);
@@ -160,6 +160,39 @@ pub fn filter_records(
             )
         })
         .collect()
+}
+
+/// Where the mask's features are: by contig, the starts in order, each with the furthest stop of the
+/// features up to it.
+#[derive(Default)]
+pub struct Mask(std::collections::HashMap<String, Vec<(i32, i32)>>);
+
+impl FromIterator<(String, i32, i32)> for Mask {
+    fn from_iter<I: IntoIterator<Item = (String, i32, i32)>>(features: I) -> Self {
+        let mut contigs: std::collections::HashMap<String, Vec<(i32, i32)>> = Default::default();
+        for (contig, start, stop) in features {
+            contigs.entry(contig).or_default().push((start, stop));
+        }
+        for spans in contigs.values_mut() {
+            spans.sort_unstable();
+            let mut furthest = i32::MIN;
+            for (_, stop) in spans {
+                furthest = furthest.max(*stop);
+                *stop = furthest;
+            }
+        }
+        Mask(contigs)
+    }
+}
+
+impl Mask {
+    /// Whether a feature, extended by `extension` both ways, overlaps `record`.
+    fn overlaps(&self, record: &Record, extension: i32) -> bool {
+        self.0.get(&record.contig).is_some_and(|spans| {
+            let reached = spans.partition_point(|(start, _)| start - extension <= record.stop);
+            reached > 0 && record.start <= spans[reached - 1].1 + extension
+        })
+    }
 }
 
 /// The SNP starts of every contig, sorted, so the cluster test of one SNP reads only its window.
@@ -202,7 +235,7 @@ pub fn filter_one(
     index: usize,
     site_expressions: &[MatchExp],
     genotype_expressions: &[MatchExp],
-    mask: &[(String, i32, i32)],
+    mask: &Mask,
     arguments: &Arguments,
 ) -> Filtered {
     let record = &records[index];
@@ -218,11 +251,7 @@ pub fn filter_one(
     // The mask is only added when it is not already there, which is what `isMaskFilterPresent`
     // guards.
     if !filters.contains(&arguments.mask_name) {
-        let overlaps = mask.iter().any(|(contig, start, stop)| {
-            *contig == record.contig
-                && record.start <= stop + arguments.mask_extension
-                && start - arguments.mask_extension <= record.stop
-        });
+        let overlaps = mask.overlaps(record, arguments.mask_extension);
         if overlaps != arguments.filter_records_not_in_mask {
             filters.push(arguments.mask_name.clone());
         }
@@ -523,14 +552,20 @@ mod tests {
         let records = vec![record(100, true, &[("QD", "20.0")], None)];
         let expressions = vec![MatchExp::new("Never", "QD > 1000.0").expect("parses")];
 
-        let kept = filter_records(&records, &expressions, &[], &[], &Arguments::default());
+        let kept = filter_records(
+            &records,
+            &expressions,
+            &[],
+            &Mask::default(),
+            &Arguments::default(),
+        );
         assert_eq!(rendered_filters(&kept[0]), "PASS");
 
         let invalidated = filter_records(
             &records,
             &expressions,
             &[],
-            &[],
+            &Mask::default(),
             &Arguments {
                 invalidate_previous_filters: true,
                 ..Arguments::default()
@@ -552,7 +587,7 @@ mod tests {
             &records,
             &[],
             &expressions,
-            &[],
+            &Mask::default(),
             &Arguments {
                 missing_values_evaluate_as_failing: true,
                 ..Arguments::default()
@@ -565,7 +600,13 @@ mod tests {
     fn the_writer_sorts_what_the_tool_ordered() {
         let records = vec![record(100, true, &[("QD", "1.0")], Some(&["OldFilter"]))];
         let expressions = vec![MatchExp::new("LowQD", "QD < 2.0").expect("parses")];
-        let kept = filter_records(&records, &expressions, &[], &[], &Arguments::default());
+        let kept = filter_records(
+            &records,
+            &expressions,
+            &[],
+            &Mask::default(),
+            &Arguments::default(),
+        );
         // Insertion order is OldFilter then LowQD; the file says otherwise.
         assert_eq!(
             kept[0].filters,
@@ -575,6 +616,34 @@ mod tests {
     }
 
     /// The scan the index replaced: every record, for every SNP.
+    #[test]
+    fn the_mask_answers_as_a_scan_of_its_features_does() {
+        let features = [(5, 40), (10, 12), (11, 11), (60, 61), (60, 80), (90, 95)];
+        let mask: Mask = features
+            .iter()
+            .map(|(start, stop)| (record(1, true, &[], None).contig, *start, *stop))
+            .collect();
+        for extension in [0, 3] {
+            for (start, length) in (1..110).flat_map(|start| [(start, 0), (start, 7)]) {
+                let mut record = record(start, true, &[], None);
+                record.stop = start + length;
+                let scanned = features.iter().any(|(from, to)| {
+                    record.start <= to + extension && from - extension <= record.stop
+                });
+                assert_eq!(
+                    mask.overlaps(&record, extension),
+                    scanned,
+                    "{start} {length}"
+                );
+                let elsewhere = Record {
+                    contig: "2".to_string(),
+                    ..record
+                };
+                assert!(!mask.overlaps(&elsewhere, extension));
+            }
+        }
+    }
+
     fn clustered_by_scan(records: &[Record], index: usize, arguments: &Arguments) -> bool {
         let current = &records[index];
         if arguments.cluster_window < 1 || !current.is_snp {
@@ -667,7 +736,7 @@ mod tests {
             cluster_window: 20,
             ..Arguments::default()
         };
-        let kept = filter_records(&records, &[], &[], &[], &wide);
+        let kept = filter_records(&records, &[], &[], &Mask::default(), &wide);
         let rendered: Vec<String> = kept.iter().map(rendered_filters).collect();
         assert_eq!(
             rendered,
@@ -678,7 +747,7 @@ mod tests {
             cluster_window: 5,
             ..wide
         };
-        let kept = filter_records(&records, &[], &[], &[], &narrow);
+        let kept = filter_records(&records, &[], &[], &Mask::default(), &narrow);
         assert!(kept.iter().all(|one| rendered_filters(one) == "PASS"));
     }
 }

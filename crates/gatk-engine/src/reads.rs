@@ -268,6 +268,11 @@ impl IntervalFilter {
         }
     }
 
+    /// The interval the next record is compared with first.
+    fn wanted(&self) -> Option<&QueryInterval> {
+        self.intervals.get(self.interval_index)
+    }
+
     pub fn compare_to_filter(&mut self, record: &BamRecord) -> FilterState {
         while self.interval_index < self.intervals.len() {
             match compare_interval_to_record(&self.intervals[self.interval_index], record) {
@@ -818,9 +823,15 @@ impl ReadsDataSource {
         Ok(())
     }
 
-    /// Whether an index was loaded, so that an interval query can be answered.
+    /// `indicesAvailable`: whether every input's index was loaded, so that an interval query can be
+    /// answered.
     pub fn has_index(&self) -> bool {
         !self.index.is_empty()
+            && self
+                .merge
+                .iter()
+                .flat_map(|merge| &merge.others)
+                .all(Self::has_index)
     }
 
     /// The header the tool sees, in place of the one the BAM bytes carry: a source transcoded
@@ -1220,6 +1231,92 @@ fn translate(
     }
 }
 
+/// [`ReadsDataSource::query`] for a walker's own intervals, which mostly move forward: the reads
+/// are read once and held while they can overlap, where a query for each would read the blocks
+/// around it again. An interval that goes back or far ahead starts from the index.
+pub struct ReadWindow<'a, K> {
+    source: &'a ReadsDataSource,
+    /// The reads asked for, applied to each as it is read.
+    keep: K,
+    records: Option<Records<'a>>,
+    contig: String,
+    /// The least start the reads held answer for, and the last position `records` reads to.
+    from: i32,
+    to: i32,
+    /// Where the last read read starts.
+    at: i32,
+    held: Vec<BamRecord>,
+}
+
+/// How far a [`ReadWindow`] asks the index for at once.
+const WINDOW_SPAN: i32 = 1 << 20;
+
+/// How far ahead a [`ReadWindow`] reads on rather than start from the index, whose linear part
+/// has a pointer every 16,384 bases.
+const WINDOW_GAP: i32 = 2 << 14;
+
+impl<'a, K: Fn(&BamRecord) -> bool> ReadWindow<'a, K> {
+    pub fn new(source: &'a ReadsDataSource, keep: K) -> Self {
+        ReadWindow {
+            source,
+            keep,
+            records: None,
+            contig: String::new(),
+            from: 0,
+            to: 0,
+            at: 0,
+            held: Vec::new(),
+        }
+    }
+
+    /// The kept reads of `source.query(&[interval])`, in its order.
+    pub fn query(&mut self, interval: &SimpleInterval) -> Result<&[BamRecord], ReadsError> {
+        if interval.end < interval.start {
+            // Not an interval a window has an answer to: the index's.
+            self.contig.clear();
+            self.held = self.source.query(std::slice::from_ref(interval))?;
+            self.held.retain(|read| (self.keep)(read));
+            return Ok(&self.held);
+        }
+        let wanted = convert_simple_interval_to_query_interval(interval, &self.source.header)?;
+        if self.contig != interval.contig
+            || interval.start < self.from
+            || interval.end > self.to
+            || i64::from(interval.start) > i64::from(self.at) + i64::from(WINDOW_GAP)
+        {
+            self.held.clear();
+            self.contig.clone_from(&interval.contig);
+            self.to = interval.end.max(interval.start.saturating_add(WINDOW_SPAN));
+            self.at = interval.start;
+            self.records = Some(self.source.query_iter(&[SimpleInterval {
+                contig: interval.contig.clone(),
+                start: interval.start,
+                end: self.to,
+            }])?);
+        }
+        self.from = interval.start;
+        self.held
+            .retain(|read| compare_interval_to_record(&wanted, read) != IntervalComparison::After);
+        let past = |read: &BamRecord| {
+            compare_interval_to_record(&wanted, read) == IntervalComparison::Before
+        };
+        while self.at <= interval.end {
+            let Some(read) = self.records.as_mut().and_then(Iterator::next).transpose()? else {
+                self.at = self.to;
+                break;
+            };
+            self.at = read.alignment_start;
+            if (self.keep)(&read)
+                && compare_interval_to_record(&wanted, &read) != IntervalComparison::After
+            {
+                self.held.push(read);
+            }
+        }
+        let within = self.held.partition_point(|read| !past(read));
+        Ok(&self.held[..within])
+    }
+}
+
 /// The records a query, a chunk or a traversal reads, a record at a time, in the order the
 /// `Vec` forms return them: those are this collected.
 pub struct Records<'a> {
@@ -1384,6 +1481,10 @@ impl<'a> Records<'a> {
                 };
                 if reading.virtual_pos() >= *end {
                     *cursor = None;
+                    continue;
+                }
+                let wanted = filter.as_ref().and_then(IntervalFilter::wanted);
+                if wanted.is_some_and(|wanted| reading.pass_before(wanted)) {
                     continue;
                 }
                 let Some(record) = reading
@@ -2208,6 +2309,44 @@ struct BlockCursor<'a> {
     scratch: Vec<u8>,
 }
 
+/// The length of the BAM record `bytes` start with, when it is whole there, mapped, and
+/// [`compare_interval_to_record`] puts `wanted` after it. Its other fields are not looked at, so
+/// nothing in them is refused: htsjdk decodes them only when they are asked for.
+fn length_before(bytes: &[u8], wanted: &QueryInterval) -> Option<usize> {
+    let fixed: &[u8; 4 + FIXED_BLOCK_SIZE] = bytes.first_chunk()?;
+    let word = |at: usize| i32::from_le_bytes([0, 1, 2, 3].map(|byte| fixed[at + byte]));
+    // The first base, less one.
+    let (reference, start) = (word(4), word(8));
+    let same = reference == wanted.reference_index;
+    let unmapped = fixed[18] & 4 != 0;
+    // Most records of a long interval start inside it.
+    if same && start >= wanted.start || reference > wanted.reference_index {
+        return None;
+    }
+    if unmapped || reference < 0 || start < 0 {
+        return None;
+    }
+    let length = 4 + usize::try_from(word(0)).ok()?;
+    let cigar = fixed.len() + usize::from(fixed[12]);
+    let operators = usize::from(u16::from_le_bytes([fixed[16], fixed[17]]));
+    let elements = bytes
+        .get(..length)?
+        .get(cigar..cigar + 4 * operators)?
+        .as_chunks::<4>()
+        .0;
+    // `kSmN` stands for the CIGAR of a tag, which htsjdk reads here and refuses when it belies them.
+    if matches!(elements, [[clip, ..], [skip, ..]] if (clip & 15, skip & 15) == (4, 3)) {
+        return None;
+    }
+    let covered: i64 = elements
+        .iter()
+        .map(|element| u32::from_le_bytes(*element))
+        // M, D, N, = and X.
+        .map(|element| i64::from(element >> 4) * i64::from(0b1_1000_1101 >> (element & 15) & 1))
+        .sum();
+    (!same || i64::from(start) + covered < i64::from(wanted.start)).then_some(length)
+}
+
 impl<'a> BlockCursor<'a> {
     /// A cursor at `pointer`, inflating ahead the blocks up to the one `end` points into.
     fn seek(
@@ -2333,6 +2472,15 @@ impl<'a> BlockCursor<'a> {
             read += take;
         }
         Ok(read)
+    }
+
+    /// Steps over the record at hand, undecoded, when it ends before `wanted`: one the interval
+    /// filter would drop and stay where it is.
+    fn pass_before(&mut self, wanted: &QueryInterval) -> bool {
+        let at_hand = &self.block[self.offset.min(self.block.len())..];
+        let passed = length_before(at_hand, wanted);
+        self.offset += passed.unwrap_or(0);
+        passed.is_some()
     }
 
     fn next_record<T>(
@@ -2562,6 +2710,69 @@ mod tests {
             let message = cigar_in_tag(&back).err().unwrap().message;
             assert!(message.starts_with(refusal), "{message:.200}");
         }
+    }
+
+    /// A record passed over undecoded is one the interval filter drops for lying before the
+    /// interval, and every such record is, but for those it leaves to the decoder: the unmapped, and
+    /// one whose CIGAR may be in its tag.
+    #[test]
+    fn a_record_is_passed_over_when_the_filter_would_drop_it() {
+        let cigars = [
+            "10M",
+            "3S7M",
+            "2M5D3M",
+            "4M20N6M",
+            "2H4=1X5=",
+            "5M3I2M1P1M",
+            "6S",
+            "10S5N",
+            "",
+        ];
+        let mut passed = 0;
+        for cigar in cigars {
+            let in_a_tag = cigar == "10S5N";
+            for (reference_index, alignment_start, flags) in [
+                (0, 50, 0),
+                (1, 50, 0),
+                (1, 95, 16),
+                (2, 1, 0),
+                (1, 50, 4),
+                (-1, 0, 4),
+            ] {
+                let cigar = htsjdk_bam::text_parse::parse_cigar(cigar).unwrap_or_default();
+                let bases = cigar.read_length() as usize;
+                let record = BamRecord {
+                    read_name: "read".to_string(),
+                    flags,
+                    reference_index,
+                    alignment_start,
+                    cigar,
+                    read_bases: vec![b'A'; bases],
+                    base_qualities: vec![30; bases],
+                    ..BamRecord::default()
+                };
+                let bytes = [record.encode().unwrap(), vec![7; 9]].concat();
+                for start in 40..130 {
+                    let wanted = QueryInterval {
+                        reference_index: 1,
+                        start,
+                        end: start + 3,
+                    };
+                    let before =
+                        compare_interval_to_record(&wanted, &record) == IntervalComparison::After;
+                    let passes = before && flags & 4 == 0 && !in_a_tag;
+                    let expected = passes.then_some(bytes.len() - 9);
+                    assert_eq!(
+                        length_before(&bytes, &wanted),
+                        expected,
+                        "{record:?} {start}"
+                    );
+                    assert_eq!(length_before(&bytes[..bytes.len() - 10], &wanted), None);
+                    passed += usize::from(expected.is_some());
+                }
+            }
+        }
+        assert!(passed > 1000, "{passed}");
     }
 
     /// Records cut across blocks at awkward places come back as they went in, whether a record

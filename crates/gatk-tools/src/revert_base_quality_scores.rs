@@ -133,6 +133,9 @@ pub fn revert(read: &mut BamRecord) -> Result<(), RevertError> {
     match original_base_qualities(read)? {
         Some(qualities) => {
             read.base_qualities = qualities;
+            // `setBaseQualities` leaves htsjdk's record stale even for the qualities it had, so its
+            // tags are written canonically and not from the bytes read.
+            read.tags.forget_raw();
             Ok(())
         }
         None => Err(RevertError::NoOriginalQualities {
@@ -271,6 +274,24 @@ mod tests {
         assert_eq!(space.class(), "java.lang.IllegalArgumentException");
         let del = fastq_to_phred("\u{7f}").expect_err("del is one past '~'");
         assert!(matches!(del, RevertError::InvalidFastqCharacter { .. }));
+    }
+
+    /// A read whose qualities are already the original ones is set, and so re-encoded, all the same.
+    #[test]
+    fn a_read_reverted_to_the_qualities_it_had_loses_its_stored_tag_types() {
+        let mut read = read_with(Some("????"));
+        read.read_bases = b"ACGT".to_vec();
+        read.tags
+            .insert(htsjdk_bam::tag::Tag::new(b"XX"), TagValue::Int(1));
+        let canonical = read.encode().unwrap();
+        // The same value as an unsigned byte, which is what samtools writes.
+        let mut stored = canonical.clone();
+        let at = stored.windows(3).position(|w| w == b"XXc").unwrap() + 2;
+        stored[at] = b'C';
+        let (mut read, _) = BamRecord::decode(&stored).unwrap().unwrap();
+        assert_eq!(read.encode().unwrap(), stored);
+        revert(&mut read).unwrap();
+        assert_eq!(read.encode().unwrap(), canonical);
     }
 
     /// An absent tag and an empty one reach the same exception, which is the reference's own

@@ -57,7 +57,7 @@
 // `VCFCodec.decodeLoc` and `BEDCodec.decodeLoc` are the codec's rather than this tool's, and two
 // tools reach them now, so they live in [`crate::feature_codec`]. They are re-exported here
 // because a caller that indexes a file names this module, not the codec.
-pub use crate::feature_codec::{codec_for, feature_of_line, features, Codec};
+pub use crate::feature_codec::{codec_for, feature_of_line, features, features_by, Codec};
 
 use htsjdk_tribble::index::{IntervalChrIndex, TribbleIndex, INTERVAL_TREE, LINEAR, VERSION};
 use htsjdk_tribble::index_write::{
@@ -196,6 +196,76 @@ impl Source {
     }
 }
 
+/// The codec a file is indexed with: the walkers' own, or one of two that only this tool reads
+/// here, both known by the file's name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IndexCodec {
+    Walker(Codec),
+    /// `GencodeGtfCodec` and `EnsemblGtfCodec`, which takes any `.gtf` the first does not: one
+    /// feature a gene, whose transcripts, exons and the rest are read into it.
+    // shortcut: the lines under a gene are not checked, so a malformed one is indexed over where
+    // GATK refuses the file, upgrade when a replay meets one.
+    Gtf,
+    /// `SAMPileupCodec`: one feature a line, of one base.
+    // shortcut: only the locus is read, so bases and qualities that disagree are indexed over
+    // where GATK refuses the file, upgrade when a replay meets one.
+    Pileup,
+}
+
+impl IndexCodec {
+    fn for_file(file_name: &str) -> Option<IndexCodec> {
+        let lower = file_name.to_lowercase();
+        let plain = [".gz", ".gzip", ".bgz", ".bgzf"]
+            .iter()
+            .find_map(|extension| lower.strip_suffix(extension))
+            .unwrap_or(&lower);
+        if let Some(codec) = codec_for(file_name) {
+            Some(IndexCodec::Walker(codec))
+        } else if lower.ends_with(".gtf") {
+            Some(IndexCodec::Gtf)
+        } else if plain.ends_with(".pileup") || plain.ends_with(".mpileup") {
+            Some(IndexCodec::Pileup)
+        } else {
+            None
+        }
+    }
+
+    fn feature(self, line: &str) -> Option<Feature> {
+        match self {
+            IndexCodec::Walker(codec) => feature_of_line(line, codec),
+            IndexCodec::Gtf => {
+                let columns: Vec<&str> = line.split('\t').take(5).collect();
+                if line.starts_with('#') || columns.get(2) != Some(&"gene") {
+                    return None;
+                }
+                Some(Feature {
+                    contig: columns[0].to_string(),
+                    start: columns.get(3)?.parse().ok()?,
+                    end: columns.get(4)?.parse().ok()?,
+                })
+            }
+            IndexCodec::Pileup => {
+                let columns = htsjdk_tribble::bed::split_bed_line(line.trim());
+                let start: i32 = columns.get(1)?.parse().ok()?;
+                Some(Feature {
+                    contig: columns[0].to_string(),
+                    start,
+                    end: start,
+                })
+            }
+        }
+    }
+
+    /// `getTabixFormat`. A `.gtf` name is never block compressed, so its codec is never asked.
+    fn tabix_format(self) -> TabixFormat {
+        match self {
+            IndexCodec::Walker(Codec::Vcf) => TabixFormat::VCF,
+            IndexCodec::Walker(Codec::Bed) => TabixFormat::BED,
+            IndexCodec::Gtf | IndexCodec::Pileup => TabixFormat::new(0, 1, 2, 0, b'#', 0),
+        }
+    }
+}
+
 /// `createAppropriateIndexInMemory`'s choice, made from the name alone.
 pub fn index_kind(file_name: &str) -> IndexKind {
     if file_name.ends_with(".gz") || file_name.ends_with(".bgz") {
@@ -295,12 +365,12 @@ pub fn build_tabix(
     file_name: &str,
     level: u32,
 ) -> Result<Vec<u8>, Refusal> {
-    let codec = codec_for(file_name).ok_or_else(|| Refusal::NoSuitableCodecs {
+    let codec = IndexCodec::for_file(file_name).ok_or_else(|| Refusal::NoSuitableCodecs {
         path: source.path.clone(),
     })?;
     let (text, map) = block_map(compressed, &source.path)?;
-    let mut tabix = TabixStream::new(codec, &source.path);
-    for (feature, offset) in features(&text, codec) {
+    let mut tabix = TabixStream::with_format(codec.tabix_format(), &source.path);
+    for (feature, offset) in features_by(&text, |line| codec.feature(line)) {
         tabix.add(feature, map.virtual_offset(offset as usize));
     }
     tabix.finish(map.virtual_offset(map.text_length), level)
@@ -323,12 +393,13 @@ pub struct TabixStream {
 
 impl TabixStream {
     pub fn new(codec: Codec, path: &str) -> TabixStream {
+        TabixStream::with_format(IndexCodec::Walker(codec).tabix_format(), path)
+    }
+
+    fn with_format(format: TabixFormat, path: &str) -> TabixStream {
         TabixStream {
             path: path.to_string(),
-            creator: TabixIndexCreator::new(match codec {
-                Codec::Vcf => TabixFormat::VCF,
-                Codec::Bed => TabixFormat::BED,
-            }),
+            creator: TabixIndexCreator::new(format),
             last: None,
             visited: Vec::new(),
             ordering: None,
@@ -425,17 +496,14 @@ pub fn build_tabix_streamed(
     file_name: &str,
     level: u32,
 ) -> Option<Vec<u8>> {
-    let codec = codec_for(file_name)?;
-    let mut creator = TabixIndexCreator::new(match codec {
-        Codec::Vcf => TabixFormat::VCF,
-        Codec::Bed => TabixFormat::BED,
-    });
+    let codec = IndexCodec::for_file(file_name)?;
+    let mut creator = TabixIndexCreator::new(codec.tabix_format());
     // `check_ordering`'s state: each contig met, and the last feature.
     let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut last: Option<Feature> = None;
     let mut add = |line: &[u8], pointer: i64| -> Option<()> {
         let line = std::str::from_utf8(line).ok()?;
-        let Some(feature) = feature_of_line(line, codec) else {
+        let Some(feature) = codec.feature(line) else {
             return Some(());
         };
         let same_contig = last
@@ -522,10 +590,15 @@ pub fn write_tabix(
 
 /// `IndexFactory.createIndex` for the two branches that write a `.idx`, then `index.write(path)`.
 pub fn build(text: &str, source: &Source, file_name: &str) -> Result<Vec<u8>, Refusal> {
-    let codec = codec_for(file_name).ok_or_else(|| Refusal::NoSuitableCodecs {
+    let codec = IndexCodec::for_file(file_name).ok_or_else(|| Refusal::NoSuitableCodecs {
         path: source.path.clone(),
     })?;
-    build_from(&features(text, codec), text.len() as i64, source, file_name)
+    build_from(
+        &features_by(text, |line| codec.feature(line)),
+        text.len() as i64,
+        source,
+        file_name,
+    )
 }
 
 /// [`build`] over features already placed, each at the file offset its record starts at, in a

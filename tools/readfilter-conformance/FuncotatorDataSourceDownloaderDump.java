@@ -5,7 +5,7 @@
  * bucket is never reached here: the tool's own testing override points it at local files, which is
  * what makes everything but the transport measurable.
  *
- * Nine behaviours this is built to catch.
+ * Ten behaviours this is built to catch.
  *
  *   - THE DESTINATION WITH NO -O IS THE WORKING DIRECTORY, not the source's directory:
  *     getOutputLocation falls back to `dataSourcesPath.getFileName()`, a RELATIVE path, so the
@@ -25,6 +25,8 @@
  *     mutex with --somatic and --germline;
  *   - WITHOUT A DATA SOURCE OR A REFERENCE THE TOOL REFUSES IN onStartup, with two different
  *     messages in a fixed order;
+ *   - A NAME TOO LONG FOR ITS HEADER is read whole, from a GNU entry as from a pax one, and A LINK
+ *     IS MADE, not skipped nor followed;
  *   - AND THE BUCKET PATHS ARE BUILT FROM A VERSION STRING THAT ENCODES THE REFERENCE: the same
  *     major, minor and date, with 38 or 19 in the middle, which is what tells the two apart.
  *
@@ -37,11 +39,15 @@
  *     run\t<label>\tcode=<the value doWork returned>
  *     file\t<label>\t<path>=<sha256 of the file that landed there>
  *     extracted\t<label>\t<path>
+ *     tree\t<path under the destination's parent>[=<sha256>| -> <target of a link>]
  *     error\t<label>\t<exception class>:<message>
  *
  * Usage: FuncotatorDataSourceDownloaderDump
  */
 
+import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
+import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream;
+import org.apache.commons.compress.archivers.tar.TarConstants;
 import org.broadinstitute.hellbender.tools.funcotator.FuncotatorDataSourceDownloader;
 import org.broadinstitute.hellbender.tools.funcotator.dataSources.DataSourceUtils;
 
@@ -51,6 +57,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Comparator;
 import java.util.List;
 import java.util.stream.Stream;
@@ -160,6 +167,22 @@ public class FuncotatorDataSourceDownloaderDump {
                 "-O", dir.resolve("unpack/copied.tar.gz").toString(),
                 "--extract-after-download", "true"));
 
+        // An archive with a name in each of the two long spellings and a link, unpacked whole.
+        final Path links = dir.resolve("links.tar.gz");
+        writeLinks(links);
+        System.out.printf("fixture\tlinks=%s%n",
+                Base64.getEncoder().encodeToString(Files.readAllBytes(links)));
+        final Path tree = Files.createDirectories(dir.resolve("tree"));
+        run(dir, "extracted-links", links, plain, List.of(
+                "-O", tree.resolve("links.tar.gz").toString(), "--extract-after-download", "true"));
+        try (final Stream<Path> paths = Files.walk(tree.resolve("ds"))) {
+            for (final Path path : paths.sorted().toList()) {
+                System.out.printf("tree\t%s%s%n", tree.relativize(path),
+                        Files.isSymbolicLink(path) ? " -> " + Files.readSymbolicLink(path)
+                                : Files.isDirectory(path) ? "" : "=" + sha256(path));
+            }
+        }
+
         // No destination at all, which lands in the working directory rather than beside the
         // source.
         run(dir, "default-output", archive, plain, List.of());
@@ -225,6 +248,35 @@ public class FuncotatorDataSourceDownloaderDump {
                      new java.util.zip.GZIPOutputStream(Files.newOutputStream(path))) {
             out.write(tar.toByteArray());
         }
+    }
+
+    /** Two files whose names take a hundred and sixty bytes, GNU's way then pax's, and a link. */
+    static void writeLinks(final Path path) throws Exception {
+        final byte[] body = "#\tdata\n".getBytes(StandardCharsets.UTF_8);
+        try (final TarArchiveOutputStream tar = new TarArchiveOutputStream(
+                new java.util.zip.GZIPOutputStream(Files.newOutputStream(path)))) {
+            for (final int mode : new int[] {
+                    TarArchiveOutputStream.LONGFILE_GNU, TarArchiveOutputStream.LONGFILE_POSIX}) {
+                tar.setLongFileMode(mode);
+                final TarArchiveEntry file =
+                        new TarArchiveEntry("ds/hg19/" + mode + "n".repeat(150));
+                file.setSize(body.length);
+                put(tar, file, body);
+            }
+            final TarArchiveEntry link = new TarArchiveEntry("ds/hg38", TarConstants.LF_SYMLINK);
+            link.setLinkName("hg19");
+            put(tar, link, new byte[0]);
+        }
+    }
+
+    /** The entry with no trace of when and by whom it was made. */
+    static void put(final TarArchiveOutputStream tar, final TarArchiveEntry entry,
+                    final byte[] body) throws Exception {
+        entry.setModTime(0);
+        entry.setUserName("");
+        tar.putArchiveEntry(entry);
+        tar.write(body);
+        tar.closeArchiveEntry();
     }
 
     static void put(final byte[] header, final int offset, final String text) {
