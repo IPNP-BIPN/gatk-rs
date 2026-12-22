@@ -75,21 +75,25 @@ jobs:
           python3 -m venv /tmp/zigbuild
           /tmp/zigbuild/bin/pip install -q ziglang==0.13.0 cargo-zigbuild==0.24.1
           export PATH=/tmp/zigbuild/bin:$PATH
-          # bwa-mem3-sys includes zlib.h, and zig does not look in the host's /usr/include: the header
-          # comes from libz-sys, which this build compiles and links.
-          zlib=$(cargo metadata --locked --format-version 1 | jq -r '.packages[] | select(.name == "libz-sys").manifest_path')
-          export CXXFLAGS="-I${zlib%/Cargo.toml}/src/zlib"
-          # zig turns off clang 18's `evex512` for a baseline CPU, and the aligner's AVX-512 tier asks for
-          # -mavx512f alone, which does not turn it back on. Without AVX-512 the flag does nothing.
-          case ${{ matrix.target }} in x86_64-*) CXXFLAGS+=" -mevex512" ;; esac
-          # It asks for `-lz` too, and zig takes nothing but a libz.so for that. An empty one does: the
-          # code comes from libz-sys, and a library that gives no symbol leaves no trace in the binary.
-          mkdir /tmp/zigbuild/empty
           target=${{ matrix.target }}
-          /tmp/zigbuild/bin/python -m ziglang cc -target "${target/-unknown/}" -shared -x c /dev/null \
-            -o /tmp/zigbuild/empty/libz.so
-          export RUSTFLAGS="-L native=/tmp/zigbuild/empty"
-          cargo zigbuild --profile dist --locked -p gatk-cli --target ${{ matrix.target }}.2.17
+          # What bwa-mem3-sys's C++ takes from a normal Linux host, and zig does not have:
+          # - zlib.h: from libz-sys, which this build compiles and links;
+          # - a libz.so for its `-lz`: an empty one. The code comes from libz-sys, and a library that
+          #   gives no symbol leaves no trace in the binary;
+          # - on x86-64, `evex512`: zig turns it off for a baseline CPU, and the aligner's -mavx512f does
+          #   not turn it back on. Without AVX-512 the flag does nothing;
+          # - on x86-64, __cpu_model, where the aligner reads which kernels the CPU can run: from libgcc.
+          zlib=$(cargo metadata --locked --format-version 1 | jq -r '.packages[] | select(.name == "libz-sys").manifest_path')
+          host=/tmp/zigbuild/host
+          mkdir $host
+          /tmp/zigbuild/bin/python -m ziglang cc -target "${target/-unknown/}" -shared -x c /dev/null -o $host/libz.so
+          export CXXFLAGS="-I${zlib%/Cargo.toml}/src/zlib" RUSTFLAGS="-L native=$host"
+          if [ "${target%%-*}" = x86_64 ]; then
+            CXXFLAGS+=" -mevex512"
+            ar x --output $host "$(gcc -print-libgcc-file-name)" cpuinfo.o
+            RUSTFLAGS+=" -C link-arg=$host/cpuinfo.o"
+          fi
+          cargo zigbuild --profile dist --locked -p gatk-cli --target "$target.2.17"
 
       - name: Build (macOS)
         if: runner.os == 'macOS'
