@@ -45,6 +45,9 @@ There are 107 construction sites over 20 files, and about 45 more reasons reach 
 
 `grep -rn PORT_LIMITATION crates/` lists every site with its message.
 
+picard-rs and htsjdk-rs have no such type: they refuse through `Failure::Escaped` ("not ported"),
+about 52 sites in picard-rs and 9 in htsjdk-rs.
+
 **Feature inputs.** What GATK takes as "any file with features" (`FeatureInput<Feature>`) is read
 through its codecs' rules, with these gaps, of which the last is silent:
 
@@ -61,18 +64,22 @@ through its codecs' rules, with these gaps, of which the last is silent:
   VCF the port names the record before the line in the file ("just after record at: c1:598-598")
   where GATK names the last one of the interval ("at the first queried after c1:1200"), and a `POS`
   that is no number in a `.vcf.gz` is a bare `java.lang.NumberFormatException` in GATK.
-- Only `--mask` and CalculateGenotypePosteriors `--supporting-callsets` are compared with the run's
-  sequence dictionary. A VCF whose contigs have other lengths, given as VariantAnnotator `--dbsnp` or
-  SelectVariants `--concordance`, is exit 2 in GATK ("Input files best available and features have
-  incompatible contigs") and exit 0 in the port.
+- Beside the driving file, only `--mask` and CalculateGenotypePosteriors `--supporting-callsets` are
+  compared with the run's sequence dictionary. A VCF whose contigs have other lengths, given as
+  VariantAnnotator `--dbsnp` or SelectVariants `--concordance`, is exit 2 in GATK ("Input files best
+  available and features have incompatible contigs") and exit 0 in the port.
 
 **VCF fields htsjdk 5.0.0 reads and the port refuses.** `QUAL` goes through Java's
 `Double.parseDouble`, which takes `50f` and ` 50 `, and an `ALT` of `C,` loses its empty last allele.
 `VariantsToTable -F POS -F QUAL` over such a record is exit 0 in GATK 4.7.0.0 and exit 3 in the port,
 as in every tool that reads a VCF. The parser is htsjdk-rs's, at the revision pinned in `Cargo.toml`.
 
-picard-rs and htsjdk-rs have no such type: they refuse through `Failure::Escaped` ("not ported"),
-about 52 sites in picard-rs and 9 in htsjdk-rs.
+**A run refused part way leaves no output.** GATK opens its output before the first record and leaves
+there what it had written: `VariantFiltration` with a `--mask` whose line at c1:482000 does not parse
+is exit 3 with a VCF of 84 records, up to c1:417000, and its index. The port puts an output in place
+once the run is over: the exit code and the message are the same, there is no new file, and one that
+was there stays as it was. Two refusals leave what GATK leaves: `VariantFiltration`'s of a record with
+a `FILTER` the header does not declare, and `FilterVariantTranches`' of resources that overlap nothing.
 
 ## 2. Exclusions of the reference's own tests
 
