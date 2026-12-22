@@ -2031,10 +2031,11 @@ impl Loader<'_> {
 
 /// TileDB's `CodecGzip`: `deflateInit` at the default level, one `deflate(Z_FINISH)`.
 ///
-/// This is the C zlib on purpose: the workspace's flate2 is built on a different deflate whose
-/// output differs from the library the reference links.
+/// zlib-rs through its zlib API. Its streams differ from the C zlib the reference links, so the
+/// tile files and the offsets into them differ too; what they inflate to is the same, and that is
+/// what the conformance compares.
 fn zlib_deflate(data: &[u8], window_bits: i32) -> Vec<u8> {
-    use libz_sys::*;
+    use libz_rs_sys::*;
 
     /// One stream per thread and window, reset between tiles: `deflateReset` leaves it as
     /// `deflateInit2_` does, without its few hundred kilobytes allocated and freed per tile.
@@ -2095,14 +2096,14 @@ fn zlib_deflate(data: &[u8], window_bits: i32) -> Vec<u8> {
 
 /// A gzip stream (windowBits 15 + 16, the default level) deflated a megabyte at a time.
 struct Gzip {
-    stream: Box<std::mem::MaybeUninit<libz_sys::z_stream>>,
+    stream: Box<std::mem::MaybeUninit<libz_rs_sys::z_stream>>,
     pending: Vec<u8>,
     out: Vec<u8>,
 }
 
 impl Gzip {
     fn new() -> Gzip {
-        use libz_sys::*;
+        use libz_rs_sys::*;
         let mut stream = Box::new(std::mem::MaybeUninit::<z_stream>::zeroed());
         // SAFETY: a zeroed z_stream with null allocators is what `deflateInit2_` documents as the
         // start state; it is boxed so that it never moves.
@@ -2129,12 +2130,12 @@ impl Gzip {
     fn extend_from_slice(&mut self, bytes: &[u8]) {
         self.pending.extend_from_slice(bytes);
         if self.pending.len() >= 1 << 20 {
-            self.deflate(libz_sys::Z_NO_FLUSH);
+            self.deflate(libz_rs_sys::Z_NO_FLUSH);
         }
     }
 
     fn deflate(&mut self, flush: i32) {
-        use libz_sys::*;
+        use libz_rs_sys::*;
         // SAFETY: `deflateInit2_` initialised the stream; `pending` and the spare room of `out`
         // outlive each call, and `out` grows until deflate has taken all of `pending` (and, for
         // Z_FINISH, ended the stream).
@@ -2164,7 +2165,7 @@ impl Gzip {
     }
 
     fn finish(mut self) -> Vec<u8> {
-        self.deflate(libz_sys::Z_FINISH);
+        self.deflate(libz_rs_sys::Z_FINISH);
         std::mem::take(&mut self.out)
     }
 }
@@ -2172,7 +2173,7 @@ impl Gzip {
 impl Drop for Gzip {
     fn drop(&mut self) {
         // SAFETY: the stream was initialised by `deflateInit2_` and is ended once.
-        unsafe { libz_sys::deflateEnd(self.stream.as_mut_ptr()) };
+        unsafe { libz_rs_sys::deflateEnd(self.stream.as_mut_ptr()) };
     }
 }
 
