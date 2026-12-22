@@ -467,6 +467,8 @@ fn baq_leaves_duplicate_and_vendor_failed_reads_out_of_the_tables() {
             )
             .unwrap();
         assert_eq!(engine.num_reads_processed(), 1, "flags {flags:#x}");
+        // The tables hold no count at all before this.
+        engine.finalize_data().unwrap();
         let leaves: usize = engine
             .tables
             .all_tables
@@ -492,6 +494,7 @@ fn the_original_qualities_are_the_ones_counted() {
         engine
             .process_read(read, &header, reference.as_bytes(), &[])
             .unwrap();
+        engine.finalize_data().unwrap();
         engine.tables
     };
     let plain = read("x", "10M", 1, "ACGTTCGTAC", 0);

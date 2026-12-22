@@ -6,6 +6,7 @@
 //! or `hellbender.metrics`, under a metric class of GATK's, so they are ported from there and read
 //! one partition's reads in order.
 
+use htsjdk_bam::cigar::Cigar;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_metrics::file::{Histogram, MetricBean, MetricsFile, Value};
@@ -23,18 +24,23 @@ const SUPPLEMENTARY: u16 = 0x800;
 /// `MetricsReadFilter`, whose secondary and supplementary checks no argument turns off.
 pub fn metrics_read_filter(record: &BamRecord, pf_only: bool, aligned_only: bool) -> bool {
     (!pf_only || record.flags & FAILS_VENDOR_QUALITY == 0)
-        && (!aligned_only || record.flags & UNMAPPED == 0)
+        && (!aligned_only || !gatk_engine::read::is_unmapped(record))
         && record.flags & (SECONDARY | SUPPLEMENTARY) == 0
 }
 
-/// `ReadUtils.getOriginalBaseQualities`: an absent or empty `OQ` is none.
-fn original_qualities(record: &BamRecord) -> Option<Vec<u8>> {
-    match record.tags.get(Tag::new(b"OQ")) {
-        Some(TagValue::Str(text)) if !text.is_empty() => {
-            Some(htsjdk_bam::fastq::fastq_to_phred(text))
-        }
-        _ => None,
-    }
+/// The original qualities, or what a task that reads them fails with.
+pub fn original_qualities(record: &BamRecord) -> Result<Option<Vec<u8>>, String> {
+    gatk_engine::read_utils::original_base_qualities(record).map_err(|refused| {
+        let class = gatk_engine::read_utils::InvalidFastqCharacter::JAVA_CLASS;
+        format!("{class}: {}", refused.message())
+    })
+}
+
+/// What Java's array access throws at `index`.
+fn out_of_bounds(index: i64, length: usize) -> String {
+    format!(
+        "java.lang.ArrayIndexOutOfBoundsException: Index {index} out of bounds for length {length}"
+    )
 }
 
 fn second_of_pair(record: &BamRecord) -> bool {
@@ -49,36 +55,70 @@ fn with_headers(headers: &[String]) -> MetricsFile {
     file
 }
 
+/// A read's values from its first cycle on: a reverse strand read's are stored last cycle first.
+fn by_cycle<'a>(values: &'a [u8], reverse: bool, turned: &'a mut Vec<u8>) -> &'a [u8] {
+    if !reverse {
+        return values;
+    }
+    turned.clear();
+    turned.extend(values.iter().rev());
+    turned
+}
+
+/// The qualities of one end of the pairs, by cycle. Java adds them as doubles, which hold every
+/// sum a file can reach exactly, so the integers here divide to the same means.
+#[derive(Default)]
+struct CycleQualities {
+    totals: Vec<i64>,
+    /// How many reads have each length; a cycle was seen by the reads at least that long.
+    lengths: Vec<u64>,
+}
+
+impl CycleQualities {
+    /// Each cycle from 1 to the longest read's, its total and how many reads reach it.
+    fn cycles(&self) -> Vec<(usize, f64, u64)> {
+        let mut reach = 0;
+        let mut cycles: Vec<_> = (1..self.lengths.len())
+            .rev()
+            .map(|cycle| {
+                reach += self.lengths[cycle];
+                (cycle, self.totals[cycle - 1] as f64, reach)
+            })
+            .collect();
+        cycles.reverse();
+        cycles
+    }
+}
+
 /// `MeanQualityByCycleSpark.HistogramGenerator`.
 #[derive(Default)]
 struct MeanQualities {
-    first_totals: Vec<f64>,
-    first_counts: Vec<u64>,
-    second_totals: Vec<f64>,
-    second_counts: Vec<u64>,
-    longest: usize,
+    first: CycleQualities,
+    second: CycleQualities,
+    turned: Vec<u8>,
 }
 
 impl MeanQualities {
     fn add(&mut self, qualities: &[u8], reverse: bool, second: bool) {
-        let length = qualities.len();
-        if length + 1 > self.longest {
-            self.longest = length + 1;
-            self.first_totals.resize(self.longest, 0.0);
-            self.first_counts.resize(self.longest, 0);
-            self.second_totals.resize(self.longest, 0.0);
-            self.second_counts.resize(self.longest, 0);
+        let end = if second {
+            &mut self.second
+        } else {
+            &mut self.first
+        };
+        if qualities.len() >= end.lengths.len() {
+            end.lengths.resize(qualities.len() + 1, 0);
+            end.totals.resize(qualities.len(), 0);
         }
-        for (index, quality) in qualities.iter().enumerate() {
-            let cycle = if reverse { length - index } else { index + 1 };
-            if second {
-                self.second_totals[cycle] += f64::from(*quality);
-                self.second_counts[cycle] += 1;
-            } else {
-                self.first_totals[cycle] += f64::from(*quality);
-                self.first_counts[cycle] += 1;
-            }
+        end.lengths[qualities.len()] += 1;
+        let qualities = by_cycle(qualities, reverse, &mut self.turned);
+        for (total, quality) in end.totals.iter_mut().zip(qualities) {
+            *total += i64::from(*quality as i8);
         }
+    }
+
+    /// `HistogramGenerator.isEmpty`.
+    fn is_empty(&self) -> bool {
+        self.first.lengths.is_empty() && self.second.lengths.is_empty()
     }
 
     /// `getMeanQualityHistogram`. A first-read cycle counts only if its total is positive, which
@@ -87,17 +127,15 @@ impl MeanQualities {
     fn histogram(&self, label: &str) -> Histogram {
         let mut bins: std::collections::BTreeMap<usize, f64> = std::collections::BTreeMap::new();
         let mut first_length = 0;
-        for cycle in 0..self.first_totals.len() {
-            if self.first_totals[cycle] > 0.0 {
-                *bins.entry(cycle).or_default() +=
-                    self.first_totals[cycle] / self.first_counts[cycle] as f64;
+        for (cycle, total, count) in self.first.cycles() {
+            if total > 0.0 {
+                *bins.entry(cycle).or_default() += total / count as f64;
                 first_length = cycle;
             }
         }
-        for index in 0..self.second_totals.len() {
-            if self.second_counts[index] > 0 {
-                *bins.entry(first_length + index).or_default() +=
-                    self.second_totals[index] / self.second_counts[index] as f64;
+        for (index, total, count) in self.second.cycles() {
+            if count > 0 {
+                *bins.entry(first_length + index).or_default() += total / count as f64;
             }
         }
         Histogram {
@@ -116,24 +154,24 @@ impl MeanQualities {
 pub fn mean_quality_by_cycle<R: std::borrow::Borrow<BamRecord>>(
     records: impl Iterator<Item = R>,
     headers: &[String],
-) -> String {
+) -> Result<String, String> {
     let (mut qualities, mut originals) = (MeanQualities::default(), MeanQualities::default());
     for record in records {
         let record = record.borrow();
         let reverse = record.flags & REVERSE != 0;
         let second = second_of_pair(record);
         qualities.add(&record.base_qualities, reverse, second);
-        if let Some(original) = original_qualities(record) {
+        if let Some(original) = original_qualities(record)? {
             originals.add(&original, reverse, second);
         }
     }
     let mut file = with_headers(headers);
     file.histograms.push(qualities.histogram("MEAN_QUALITY"));
-    if originals.longest != 0 {
+    if !originals.is_empty() {
         file.histograms
             .push(originals.histogram("MEAN_ORIGINAL_QUALITY"));
     }
-    file.write()
+    Ok(file.write())
 }
 
 /// `QualityScoreDistributionSpark`, over reads already filtered.
@@ -143,22 +181,47 @@ pub fn quality_score_distribution<R: std::borrow::Borrow<BamRecord>>(
     records: impl Iterator<Item = R>,
     include_no_calls: bool,
     headers: &[String],
-) -> String {
-    let mut counts = [0u64; 128];
+) -> Result<String, String> {
+    // Four tables taken in turn: a run of one quality in one table would have each count wait for
+    // the one before it.
+    let mut lanes = [[0u64; 128]; 4];
     let mut original_counts = [0u64; 128];
     for record in records {
         let record = record.borrow();
-        let original = original_qualities(record);
+        let original = original_qualities(record)?;
+        let calls = record.read_bases.len() == record.base_qualities.len()
+            && !record.read_bases.iter().fold(false, |seen, base| {
+                seen | matches!(base, b'N' | b'n' | b'.')
+            });
+        if original.is_none() && (include_no_calls || calls) && record.base_qualities.is_ascii() {
+            let (fours, rest) = record.base_qualities.as_chunks::<4>();
+            for four in fours {
+                for (lane, quality) in lanes.iter_mut().zip(four) {
+                    lane[usize::from(*quality)] += 1;
+                }
+            }
+            for quality in rest {
+                lanes[0][usize::from(*quality)] += 1;
+            }
+            continue;
+        }
         for (index, quality) in record.base_qualities.iter().enumerate() {
             let base = record.read_bases.get(index).copied().unwrap_or(b'N');
             if include_no_calls || !matches!(base, b'N' | b'n' | b'.') {
-                counts[usize::from(*quality)] += 1;
+                // `qCounts` is indexed by a signed byte.
+                *lanes[0]
+                    .get_mut(usize::from(*quality))
+                    .ok_or_else(|| out_of_bounds(i64::from(*quality as i8), 128))? += 1;
                 if let Some(original) = &original {
-                    original_counts[usize::from(original[index])] += 1;
+                    let original = original
+                        .get(index)
+                        .ok_or_else(|| out_of_bounds(index as i64, original.len()))?;
+                    original_counts[usize::from(*original)] += 1;
                 }
             }
         }
     }
+    let counts = std::array::from_fn(|quality| lanes.iter().map(|lane| lane[quality]).sum());
     let histogram = |label: &str, counts: &[u64; 128]| Histogram {
         bin_label: "QUALITY".to_string(),
         value_label: label.to_string(),
@@ -176,7 +239,7 @@ pub fn quality_score_distribution<R: std::borrow::Borrow<BamRecord>>(
     if !originals.bins.is_empty() {
         file.histograms.push(originals);
     }
-    file.write()
+    Ok(file.write())
 }
 
 /// `BaseDistributionByCycleMetrics`.
@@ -204,6 +267,19 @@ impl MetricBean for BaseDistributionMetric {
     }
 }
 
+/// The column each base counts in: `A`, `C`, `G`, `T` of either case, then everything else.
+const BINS: [u8; 256] = {
+    let mut bins = [4; 256];
+    let mut bin = 0;
+    while bin < 4 {
+        let base = b"ACGT"[bin];
+        bins[base as usize] = bin as u8;
+        bins[base.to_ascii_lowercase() as usize] = bin as u8;
+        bin += 1;
+    }
+    bins
+};
+
 /// `CollectBaseDistributionByCycleSpark.HistogramGenerator`, over reads already filtered.
 pub fn base_distribution_by_cycle<R: std::borrow::Borrow<BamRecord>>(
     records: impl Iterator<Item = R>,
@@ -211,6 +287,7 @@ pub fn base_distribution_by_cycle<R: std::borrow::Borrow<BamRecord>>(
 ) -> String {
     let (mut first, mut second): (Vec<[u64; 5]>, Vec<[u64; 5]>) = (Vec::new(), Vec::new());
     let mut seen_second = false;
+    let mut turned = Vec::new();
     for record in records {
         let record = record.borrow();
         let length = record.read_bases.len();
@@ -222,16 +299,9 @@ pub fn base_distribution_by_cycle<R: std::borrow::Borrow<BamRecord>>(
         let is_second = second_of_pair(record);
         seen_second |= is_second;
         let totals = if is_second { &mut second } else { &mut first };
-        for (index, base) in record.read_bases.iter().enumerate() {
-            let cycle = if reverse { length - index } else { index + 1 };
-            let bin = match base {
-                b'A' | b'a' => 0,
-                b'C' | b'c' => 1,
-                b'G' | b'g' => 2,
-                b'T' | b't' => 3,
-                _ => 4,
-            };
-            totals[cycle][bin] += 1;
+        let bases = by_cycle(&record.read_bases, reverse, &mut turned);
+        for (totals, base) in totals[1..].iter_mut().zip(bases) {
+            totals[usize::from(BINS[usize::from(*base)])] += 1;
         }
     }
     let metric = |read_end: i64, cycle: usize, offset: usize, totals: &[u64; 5]| {
@@ -260,9 +330,9 @@ pub fn base_distribution_by_cycle<R: std::borrow::Borrow<BamRecord>>(
     file.write()
 }
 
-/// `hellbender.metrics.QualityYieldMetrics`, finished.
+/// `hellbender.metrics.QualityYieldMetrics`, as `QualityYieldMetricsCollectorSpark` fills it.
 #[derive(Default)]
-struct QualityYield {
+pub struct QualityYield {
     total_reads: i64,
     pf_reads: i64,
     read_length: i64,
@@ -322,39 +392,55 @@ pub fn quality_yield<R: std::borrow::Borrow<BamRecord>>(
     records: impl Iterator<Item = R>,
     use_original: bool,
     headers: &[String],
-) -> String {
+) -> Result<String, String> {
     let mut yields = QualityYield::default();
     for record in records {
         let record = record.borrow();
-        yields.total_reads += 1;
+        let original = match use_original {
+            true => original_qualities(record)?,
+            false => None,
+        };
+        yields.add(record, original.as_deref());
+    }
+    Ok(yields.finish(headers))
+}
+
+impl QualityYield {
+    /// Counts `record`, by its `original` qualities where they are asked for and there.
+    pub fn add(&mut self, record: &BamRecord, original: Option<&[u8]>) {
         let length = record.read_bases.len() as i64;
-        let passes = record.flags & FAILS_VENDOR_QUALITY == 0;
-        if passes {
-            yields.pf_reads += 1;
-            yields.pf_bases += length;
-        }
-        yields.total_bases += length;
-        let original = use_original.then(|| original_qualities(record)).flatten();
-        for quality in original.as_deref().unwrap_or(&record.base_qualities) {
-            let value = i64::from(*quality);
-            yields.q20_equivalent_yield += value;
-            yields.q20_bases += i64::from(value >= 20);
-            yields.q30_bases += i64::from(value >= 30);
-            if passes {
-                yields.pf_q20_equivalent_yield += value;
-                yields.pf_q20_bases += i64::from(value >= 20);
-                yields.pf_q30_bases += i64::from(value >= 30);
-            }
+        let qualities = original.unwrap_or(&record.base_qualities);
+        // Sums of one read's bytes, which 32 bits hold.
+        let sum =
+            |of: fn(i8) -> i32| i64::from(qualities.iter().map(|q| of(*q as i8)).sum::<i32>());
+        let equivalent = sum(i32::from);
+        let q20 = sum(|quality| i32::from(quality >= 20));
+        let q30 = sum(|quality| i32::from(quality >= 30));
+        self.total_reads += 1;
+        self.total_bases += length;
+        self.q20_equivalent_yield += equivalent;
+        self.q20_bases += q20;
+        self.q30_bases += q30;
+        if record.flags & FAILS_VENDOR_QUALITY == 0 {
+            self.pf_reads += 1;
+            self.pf_bases += length;
+            self.pf_q20_equivalent_yield += equivalent;
+            self.pf_q20_bases += q20;
+            self.pf_q30_bases += q30;
         }
     }
-    if yields.total_reads != 0 {
-        yields.read_length = yields.total_bases / yields.total_reads;
+
+    /// The metrics file's text.
+    pub fn finish(mut self, headers: &[String]) -> String {
+        if self.total_reads != 0 {
+            self.read_length = self.total_bases / self.total_reads;
+        }
+        self.q20_equivalent_yield /= 20;
+        self.pf_q20_equivalent_yield /= 20;
+        let mut file = with_headers(headers);
+        file.add_metric(&self);
+        file.write()
     }
-    yields.q20_equivalent_yield /= 20;
-    yields.pf_q20_equivalent_yield /= 20;
-    let mut file = with_headers(headers);
-    file.add_metric(&yields);
-    file.write()
 }
 
 /// `InsertSizeMetrics`, GATK's: no `MODE_INSERT_SIZE` and no `WIDTH_OF_95_PERCENT`, which Picard's
@@ -552,8 +638,8 @@ fn insert_size_widths(
     widths
 }
 
-/// `SamPairUtil.getPairOrientation` as htsjdk 4.2.0 has it, indexed as the unit's histograms are:
-/// no mate cigar, and a tie is `RF`.
+/// `SamPairUtil.getPairOrientation`, indexed as the unit's histograms are: 5' ends that meet are
+/// `FR`, and a forward read's mate ends where `MC` says, or where the insert size does without it.
 fn insert_size_orientation(
     record: &BamRecord,
     header: &htsjdk_bam::header::SamHeader,
@@ -587,18 +673,23 @@ fn insert_size_orientation(
     if reverse == (record.flags & MATE_REVERSE != 0) {
         return Ok(1);
     }
+    // `CoordMath.getEnd`, in Java's `int`.
+    let end = |start: i32, length: i32| start.wrapping_add(length).wrapping_sub(1);
     let (positive, negative) = if reverse {
-        (
-            i64::from(record.mate_alignment_start),
-            i64::from(record.alignment_end()),
-        )
+        (record.mate_alignment_start, record.alignment_end())
     } else {
-        (
-            i64::from(record.alignment_start),
-            i64::from(record.alignment_start) + i64::from(record.inferred_insert_size),
-        )
+        let mate_end = match record.tags.get(Tag::new(b"MC")) {
+            Some(TagValue::Str(cigar)) => {
+                let mate = Cigar::new(crate::sv_evidence::text_cigar(cigar)?);
+                end(record.mate_alignment_start, mate.reference_length() as i32)
+            }
+            // shortcut: an `MC` that is no string is read as absent, where htsjdk throws a
+            // `SAMException`, until a file has one.
+            _ => end(record.alignment_start, record.inferred_insert_size),
+        };
+        (record.alignment_start, mate_end)
     };
-    Ok(if positive < negative { 0 } else { 2 })
+    Ok(if positive <= negative { 0 } else { 2 })
 }
 
 /// `InsertSizeMetricsCollector`: the metrics file's text, or `None` when every category fell
@@ -638,10 +729,10 @@ pub fn insert_size(
         let record = record.borrow();
         let insert_size = f64::from(record.inferred_insert_size.unsigned_abs() as i32);
         let orientation = insert_size_orientation(record, header)?;
-        let group = match record.tags.get(Tag::new(b"RG")) {
-            Some(TagValue::Str(id)) => header.read_groups.iter().find(|group| group.id == *id),
-            _ => None,
-        };
+        let group = record.tags.with_str(Tag::new(b"RG"), |id| {
+            id.and_then(|id| gatk_engine::read_group::position(header, id))
+                .map(|group| &header.read_groups[group])
+        });
         for (level, units) in &mut distributors {
             let at = if *level == "ALL_READS" {
                 // A read no group answers for is `unknown`, and only this distributor makes no
@@ -689,4 +780,161 @@ pub fn insert_size(
         }
     }
     Ok((!file.histograms.is_empty()).then(|| file.write()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_read_without_a_place_is_not_aligned_whatever_its_flag() {
+        let placed = BamRecord {
+            reference_index: 0,
+            alignment_start: 7,
+            ..BamRecord::default()
+        };
+        assert!(metrics_read_filter(&placed, false, true));
+        for (reference_index, alignment_start) in [(-1, 7), (0, 0)] {
+            let read = BamRecord {
+                reference_index,
+                alignment_start,
+                ..BamRecord::default()
+            };
+            assert!(!metrics_read_filter(&read, false, true));
+            assert!(metrics_read_filter(&read, false, false));
+        }
+    }
+
+    /// Reads of every length from none to 40, on either strand, of either end, with no-calls,
+    /// lower case and an `OQ` in some.
+    fn reads() -> Vec<BamRecord> {
+        let mut state = 7u32;
+        let mut next = move |below: u32| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) % below
+        };
+        (0..400)
+            .map(|index| {
+                let length = next(41);
+                let mut read = BamRecord {
+                    flags: [0, PAIRED, PAIRED | SECOND_OF_PAIR][next(3) as usize]
+                        | [0, REVERSE][next(2) as usize]
+                        | [0, FAILS_VENDOR_QUALITY][next(2) as usize],
+                    read_bases: (0..length)
+                        .map(|_| {
+                            b"ACGTacgtACGTACGTNn.R"
+                                [next(if index % 2 == 0 { 16 } else { 20 }) as usize]
+                        })
+                        .collect(),
+                    base_qualities: (0..length).map(|_| next(94) as u8).collect(),
+                    ..BamRecord::default()
+                };
+                if index % 5 == 0 {
+                    let original = (0..length)
+                        .map(|_| char::from(33 + next(94) as u8))
+                        .collect();
+                    read.tags.insert(Tag::new(b"OQ"), TagValue::Str(original));
+                }
+                read
+            })
+            .collect()
+    }
+
+    /// The means against the reference's loop: doubles added base by base, and a count beside each.
+    #[test]
+    fn the_means_are_the_doubles_the_reference_adds() {
+        let reads = reads();
+        let mut means = MeanQualities::default();
+        let (mut totals, mut counts) = (vec![[0.0f64; 2]; 41], vec![[0u64; 2]; 41]);
+        for read in &reads {
+            let (reverse, second) = (read.flags & REVERSE != 0, second_of_pair(read));
+            means.add(&read.base_qualities, reverse, second);
+            let length = read.base_qualities.len();
+            for (index, quality) in read.base_qualities.iter().enumerate() {
+                let cycle = if reverse { length - index } else { index + 1 };
+                totals[cycle][usize::from(second)] += f64::from(*quality);
+                counts[cycle][usize::from(second)] += 1;
+            }
+        }
+        for (end, cycles) in [means.first.cycles(), means.second.cycles()]
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(cycles.len(), 40);
+            for (cycle, total, count) in cycles {
+                assert_eq!((*total, *count), (totals[*cycle][end], counts[*cycle][end]));
+            }
+        }
+    }
+
+    /// The counts of `quality_score_distribution` and of `quality_yield` against a count a base.
+    #[test]
+    fn the_counts_are_the_ones_taken_a_base_at_a_time() {
+        for reads in [
+            reads(),
+            reads().into_iter().filter(|r| r.tags.is_empty()).collect(),
+        ] {
+            for no_calls in [false, true] {
+                let (mut counts, mut originals) = ([0u64; 128], [0u64; 128]);
+                for read in &reads {
+                    let original = original_qualities(read).unwrap();
+                    for (index, quality) in read.base_qualities.iter().enumerate() {
+                        if no_calls || !matches!(read.read_bases[index], b'N' | b'n' | b'.') {
+                            counts[usize::from(*quality)] += 1;
+                            if let Some(original) = &original {
+                                originals[usize::from(original[index])] += 1;
+                            }
+                        }
+                    }
+                }
+                let text = quality_score_distribution(reads.iter(), no_calls, &[]).unwrap();
+                let mut rows = 0;
+                for line in text.lines() {
+                    let fields: Vec<&str> = line.split('\t').collect();
+                    if let Ok(quality) = fields[0].parse::<usize>() {
+                        rows += 1;
+                        assert_eq!(fields[1], counts[quality].to_string());
+                        if let Some(original) = fields.get(2) {
+                            assert_eq!(*original, originals[quality].to_string());
+                        }
+                    }
+                }
+                assert!(rows > 80, "{text}");
+            }
+            let mut yields = QualityYield::default();
+            reads.iter().for_each(|read| yields.add(read, None));
+            let passing = |read: &&BamRecord| read.flags & FAILS_VENDOR_QUALITY == 0;
+            let count = |least: u8, pf: bool| {
+                reads
+                    .iter()
+                    .filter(|read| !pf || passing(read))
+                    .flat_map(|read| &read.base_qualities)
+                    .filter(|quality| **quality >= least)
+                    .count() as i64
+            };
+            assert_eq!(
+                [yields.total_bases, yields.q20_bases, yields.q30_bases],
+                [count(0, false), count(20, false), count(30, false)]
+            );
+            assert_eq!(
+                [yields.pf_bases, yields.pf_q20_bases, yields.pf_q30_bases],
+                [count(0, true), count(20, true), count(30, true)]
+            );
+        }
+    }
+
+    /// Each base in its column at its cycle, against a match on the base.
+    #[test]
+    fn the_columns_are_the_bases() {
+        for base in 0..=255u8 {
+            let bin = match base {
+                b'A' | b'a' => 0,
+                b'C' | b'c' => 1,
+                b'G' | b'g' => 2,
+                b'T' | b't' => 3,
+                _ => 4,
+            };
+            assert_eq!(BINS[usize::from(base)], bin);
+        }
+    }
 }

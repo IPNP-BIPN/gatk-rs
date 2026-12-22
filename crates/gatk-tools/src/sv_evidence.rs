@@ -222,7 +222,7 @@ fn padded_reference_length(elements: &[CigarElement]) -> i32 {
 }
 
 /// `TextCigarCodec.decode`, over what the tags hold.
-fn text_cigar(text: &str) -> Result<Vec<CigarElement>, EvidenceError> {
+pub(crate) fn text_cigar(text: &str) -> Result<Vec<CigarElement>, EvidenceError> {
     crate::pathseq_score::text_cigar(text).map_err(|error| match error {
         crate::pathseq_score::ScoreError::BadInput(message)
         | crate::pathseq_score::ScoreError::Other { message, .. } => message,

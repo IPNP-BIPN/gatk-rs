@@ -48,7 +48,9 @@
 //! holding an enum, whose `hashCode` is an identity hash, so THEIR order is not reproducible from
 //! one JVM to the next and [`alt_histograms`] hands them back sorted by label instead.
 
+use gatk_engine::java_exception::at;
 use gatk_engine::java_hash::{hash_map_order, string_hash_code};
+use gatk_engine::pileup::{DELETION_BASE, DELETION_QUAL};
 use htsjdk_metrics::file::Histogram;
 use std::collections::HashMap;
 
@@ -150,9 +152,11 @@ pub type AltCounts = HashMap<(String, u8, ReadOrientation), HashMap<i32, i64>>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Element<'a> {
     pub sample: &'a str,
-    /// `PileupElement.getBase()`, which is `D` for a deletion and counts nowhere.
-    pub base: u8,
-    pub qual: u8,
+    /// The read's, looked into at `offset` only when [`base`](Self::base) or [`qual`](Self::qual)
+    /// is asked for: a read may have none, and a locus or a sample passed over never asks.
+    pub bases: &'a [u8],
+    pub quals: &'a [u8],
+    pub offset: i32,
     pub reverse_strand: bool,
     pub first_of_pair: bool,
     pub mapping_quality: i32,
@@ -164,20 +168,39 @@ pub struct Element<'a> {
 impl<'a> Element<'a> {
     /// What `process` reads of a pileup element, `sample` being its read's.
     pub fn from_pileup(
-        element: &gatk_engine::pileup::PileupElement<'_>,
+        element: &gatk_engine::pileup::PileupElement<'a>,
         sample: Option<&'a str>,
     ) -> Self {
         let flags = element.read.flags;
         Element {
             sample: sample.unwrap_or_default(),
-            base: element.base(),
-            qual: element.qual(),
+            bases: &element.read.read_bases,
+            quals: &element.read.base_qualities,
+            offset: element.offset,
             reverse_strand: flags & 0x10 != 0,
             first_of_pair: flags & 0x1 != 0 && flags & 0x40 != 0,
             mapping_quality: element.mapping_qual() as i32,
             deletion: element.is_deletion(),
             after_insertion: element.is_after_insertion(),
             before_deletion_start: element.is_before_deletion_start(),
+        }
+    }
+
+    /// `PileupElement.getBase()`, which is `D` for a deletion and counts nowhere.
+    pub fn base(&self) -> u8 {
+        if self.deletion {
+            DELETION_BASE
+        } else {
+            at(self.bases, self.offset)
+        }
+    }
+
+    /// `PileupElement.getQual()`.
+    pub fn qual(&self) -> u8 {
+        if self.deletion {
+            DELETION_QUAL
+        } else {
+            at(self.quals, self.offset)
         }
     }
 
@@ -326,14 +349,15 @@ impl Collector {
             let min_base_quality = self.args.min_base_quality;
             let pileup = || {
                 elements.iter().filter(move |element| {
-                    element.sample == sample && element.qual as i32 > min_base_quality
+                    // A quality is a signed byte.
+                    element.sample == sample && i32::from(element.qual() as i8) > min_base_quality
                 })
             };
             let mut base_counts = [0; 4];
             let mut indels = 0;
             self.mapping_qualities.clear();
             for element in pileup() {
-                if let Some(index) = base_index(element.base) {
+                if let Some(index) = base_index(element.base()) {
                     base_counts[index] += 1;
                 }
                 indels += i32::from(
@@ -535,7 +559,7 @@ fn max_element_index(counts: &[i32; 4]) -> usize {
 
 fn count_f1r2<'e>(pileup: impl Iterator<Item = &'e Element<'e>>, base: u8) -> i32 {
     pileup
-        .filter(|element| element.base == base && element.orientation() == ReadOrientation::F1R2)
+        .filter(|element| element.base() == base && element.orientation() == ReadOrientation::F1R2)
         .count() as i32
 }
 

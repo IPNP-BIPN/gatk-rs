@@ -15,6 +15,8 @@
 //! set, so a read that lost its mate loses the mate flags too.
 
 use std::collections::{HashSet, VecDeque};
+use std::hash::BuildHasherDefault;
+use std::io::Read;
 
 use gatk_engine::java_hash::JavaHashMap;
 use gatk_engine::java_random::JavaRandom;
@@ -25,16 +27,17 @@ use htsjdk_bam::sequence::complement;
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_metrics::file::{MetricBean, MetricsFile, Value};
 
+use crate::bwa_aligner::Sequences;
+use crate::external_sort::{Placed, Sorted, SortedRead};
 use crate::pathseq_kmers::{kmerize, Kmer, KmerError};
 use crate::sv_kmer::fnv_long_64;
 
 /// `ADAPTER_SEQUENCES`, each `IlluminaAdapterPair`'s five and three prime in the reference's order.
-const ADAPTERS: [&str; 6] = [
+/// The five prime one, which the three pairs share, is here once: a second look at it finds the same.
+const ADAPTERS: [&str; 4] = [
     "AATGATACGGCGACCACCGAGATCTACACTCTTTCCCTACACGACGCTCTTCCGATCT",
     "AGATCGGAAGAGCTCGTATGCCGTCTTCTGCTTG",
-    "AATGATACGGCGACCACCGAGATCTACACTCTTTCCCTACACGACGCTCTTCCGATCT",
     "AGATCGGAAGAGCGGTTCAGCAGGAATGCCGAGACCGATCTCGTATGCCGTCTTCTGCTTG",
-    "AATGATACGGCGACCACCGAGATCTACACTCTTTCCCTACACGACGCTCTTCCGATCT",
     "AGATCGGAAGAGCACACGTCTGAACTCCAGTCACNNNNNNNNATCTCGTATGCCGTCTTCTGCTTG",
 ];
 
@@ -61,13 +64,24 @@ pub struct FilterArguments {
 
 /// What the tool hands the writer and the logger.
 pub struct Filtered {
-    pub paired: Vec<BamRecord>,
-    pub unpaired: Vec<BamRecord>,
+    /// The reads that stay, in the places they were given.
+    pub reads: Sorted<Placed, fn(&Placed, &Placed) -> std::cmp::Ordering>,
+    pub counts: Counts,
     pub metrics: FilterMetrics,
 }
 
-/// `PSBwaFilter.apply`, given to `do_filter` by whoever holds the image.
-pub type HostFilter<'a> = dyn Fn(Vec<BamRecord>) -> Result<Vec<BamRecord>, String> + 'a;
+/// How many reads have their mate beside them, and how many do not.
+#[derive(Clone, Copy)]
+pub struct Counts {
+    pub paired: usize,
+    pub unpaired: usize,
+}
+
+/// `PSBwaFilter.apply`: the reads on their way to it, and which of them it keeps.
+pub type HostFilter<'a> = (
+    Sequences,
+    &'a dyn Fn(Sequences) -> Result<Vec<bool>, String>,
+);
 
 /// `PSFilterMetrics`.
 #[derive(Debug, Clone, Default)]
@@ -137,7 +151,7 @@ pub enum KmerLibrary {
     Set {
         kmer_size: usize,
         mask: Kmer,
-        values: HashSet<i64>,
+        values: HashSet<i64, BuildHasherDefault<KmerHasher>>,
     },
     Bloom {
         kmer_size: usize,
@@ -279,48 +293,68 @@ impl LongBloomFilter {
 /// `SVUtils.FNV64_DEFAULT_SEED`.
 const FNV64_DEFAULT_SEED: i64 = 14695981039346656037u64 as i64;
 
-/// Kryo's fixed-width reads and its reference marker, over the bytes of a k-mer file.
-struct Input<'a> {
-    bytes: &'a [u8],
-    at: usize,
+/// A k-mer's place in the set: every read of the input is looked up once a base.
+#[derive(Default)]
+pub struct KmerHasher(u64);
+
+impl std::hash::Hasher for KmerHasher {
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("a k-mer is hashed as the long it is")
+    }
+
+    fn write_i64(&mut self, kmer: i64) {
+        let spread = (kmer as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = spread ^ (spread >> 32);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
 }
 
-impl Input<'_> {
-    fn take(&mut self, count: usize) -> Result<&[u8], String> {
-        let end = self
-            .at
-            .checked_add(count)
-            .filter(|end| *end <= self.bytes.len());
-        let end = end.ok_or_else(|| "Buffer underflow.".to_string())?;
-        let taken = &self.bytes[self.at..end];
-        self.at = end;
-        Ok(taken)
+/// Kryo's fixed-width reads and its reference marker, over a k-mer file.
+struct Input<R>(R);
+
+impl<R: Read> Input<R> {
+    fn bytes<const N: usize>(&mut self) -> Result<[u8; N], String> {
+        let mut bytes = [0; N];
+        match self.0.read_exact(&mut bytes) {
+            Ok(()) => Ok(bytes),
+            Err(_) => Err("Buffer underflow.".to_string()),
+        }
+    }
+
+    fn take(&mut self, count: usize) -> Result<Vec<u8>, String> {
+        let mut taken = Vec::new();
+        match self.0.by_ref().take(count as u64).read_to_end(&mut taken) {
+            Ok(read) if read == count => Ok(taken),
+            _ => Err("Buffer underflow.".to_string()),
+        }
     }
 
     fn int(&mut self) -> Result<i32, String> {
-        let bytes = self.take(4)?;
-        Ok(i32::from_be_bytes(bytes.try_into().expect("four bytes")))
+        self.bytes().map(i32::from_be_bytes)
     }
 
     fn long(&mut self) -> Result<i64, String> {
-        let bytes = self.take(8)?;
-        Ok(i64::from_be_bytes(bytes.try_into().expect("eight bytes")))
+        self.bytes().map(i64::from_be_bytes)
     }
 
     fn marker(&mut self) -> Result<(), String> {
-        self.take(1).map(|_| ())
+        self.bytes::<1>().map(|_| ())
     }
 }
 
-/// `PSKmerUtils.readKmerFilter`: the extension chooses the class.
-pub fn read_kmer_library(path: &str, bytes: &[u8]) -> Result<KmerLibrary, String> {
-    let mut input = Input { bytes, at: 0 };
+/// `PSKmerUtils.readKmerFilter`: the extension chooses the class. `size` is the file's.
+pub fn read_kmer_library(path: &str, file: impl Read, size: u64) -> Result<KmerLibrary, String> {
+    let mut input = Input(file);
     if path.ends_with(".hss") {
         input.marker()?;
         let kmer_size = input.int()? as usize;
         let mask = Kmer(input.long()? as u64);
         input.marker()?;
-        let mut values = HashSet::new();
+        // The file is eight bytes a k-mer and little else: a table grown to them is held twice.
+        let mut values = HashSet::with_capacity_and_hasher(size as usize / 8, Default::default());
         for _ in 0..input.int()? {
             let _capacity = input.int()?;
             for _ in 0..input.int()? {
@@ -350,7 +384,7 @@ pub fn read_kmer_library(path: &str, bytes: &[u8]) -> Result<KmerLibrary, String
         } else {
             bucket_array_size
         };
-        buckets.push(input.take(size as usize)?.to_vec());
+        buckets.push(input.take(size as usize)?);
     }
     Ok(KmerLibrary::Bloom {
         kmer_size,
@@ -431,7 +465,7 @@ fn survives_host_alignment(
     if contig.is_some_and(|contig| ignored.contains(contig)) {
         return true;
     }
-    match record.tags.get(Tag::new(b"NM")) {
+    match record.tags.find(Tag::new(b"NM")).as_deref() {
         Some(TagValue::Int(nm)) => {
             matches_less_deletions_of(&record.cigar.elements, *nm as i32) < min_identity
         }
@@ -444,28 +478,30 @@ fn reverse_complement(bases: &[u8]) -> Vec<u8> {
     bases.iter().rev().map(|base| complement(*base)).collect()
 }
 
+/// The flags `clearReadAlignment` leaves a read of these.
+fn cleared_flags(flags: u16) -> u16 {
+    match (flags & 0x1 != 0, flags & 0x40 != 0, flags & 0x80 != 0) {
+        (false, ..) => 0x4,
+        (true, true, _) => 0x4d,
+        (true, false, true) => 0x8d,
+        (true, false, false) => 0xd,
+    }
+}
+
 /// `clearReadAlignment`.
-fn cleared(record: &BamRecord) -> BamRecord {
+fn cleared(record: BamRecord) -> BamRecord {
     // A reverse read stays as it is: the reference reverses `getBases()`, which is a copy.
     let mut out = BamRecord {
-        read_name: record.read_name.clone(),
-        read_bases: record.read_bases.clone(),
-        base_qualities: record.base_qualities.clone(),
+        flags: cleared_flags(record.flags),
         ..BamRecord::default()
     };
-    let mut flags = 0x4u16;
-    if read::is_paired(record) {
-        flags |= 0x1 | 0x8;
-        if read::is_first_of_pair(record) {
-            flags |= 0x40;
-        } else if read::is_second_of_pair(record) {
-            flags |= 0x80;
-        }
+    let group = Tag::new(b"RG");
+    if let Some(value) = record.tags.find(group) {
+        out.tags.insert(group, value.into_owned());
     }
-    out.flags = flags;
-    if let Some(group) = record.tags.get(Tag::new(b"RG")) {
-        out.tags.insert(Tag::new(b"RG"), group.clone());
-    }
+    out.read_name = record.read_name;
+    out.read_bases = record.read_bases;
+    read::set_base_qualities(&mut out, record.base_qualities);
     out
 }
 
@@ -500,84 +536,92 @@ fn hard_clip(record: &mut BamRecord, start: usize, stop: usize) {
     keep(&mut record.base_qualities);
 }
 
-/// `AdapterTrimTransformer`.
+/// The letters of [`ADAPTERS`] but `N`, which any base matches.
+const LETTERS: [u8; 4] = *b"ACGT";
+
+/// `AdapterTrimTransformer`: cut where a read has the fewest mismatches with an adapter, at the
+/// lowest such place, if they are `max_mismatches` at most over `min_clip_length` bases or more.
 fn trim_adapters(record: &mut BamRecord, max_mismatches: i32, min_clip_length: i32) {
     let bases = &record.read_bases;
-    if (bases.len() as i32) < min_clip_length {
+    let length = bases.len();
+    if (length as i32) < min_clip_length || max_mismatches < 0 {
         return;
     }
-    let mut best_mismatches = max_mismatches;
-    let mut best_start = bases.len() as i32;
-    let mut found = false;
-    for adapter in ADAPTERS {
-        let adapter = adapter.as_bytes();
-        let mut alignment_length = min_clip_length;
-        let mut start = bases.len() as i32 - min_clip_length;
-        while start >= 0 {
-            let mut mismatches = 0;
-            for j in 0..alignment_length {
-                // `charAt` past the adapter, for a --min-adapter-length longer than it, throws.
-                let wanted = adapter.get(j as usize).copied().unwrap_or(b'N');
-                let is_no_call = matches!(wanted, b'N' | b'n' | b'.');
-                if !is_no_call && bases[(start + j) as usize] != wanted {
-                    mismatches += 1;
-                    if mismatches > max_mismatches {
-                        break;
-                    }
-                }
+    let starts = length + 1 - min_clip_length.max(1) as usize;
+    // A bit for each base that is not the letter.
+    let mut differs = vec![[0u64; 4]; length / 64 + 2];
+    for (words, bases) in differs.iter_mut().zip(bases.chunks(64)) {
+        for (word, letter) in words.iter_mut().zip(LETTERS) {
+            for (at, base) in bases.iter().enumerate() {
+                *word |= u64::from(*base != letter) << at;
             }
-            if mismatches < best_mismatches || (mismatches == best_mismatches && start < best_start)
-            {
-                best_mismatches = mismatches;
-                best_start = start;
-                found = true;
-            }
-            if (alignment_length as usize) < adapter.len() {
-                alignment_length += 1;
-            }
-            start -= 1;
         }
     }
-    if found {
-        let length = record.read_bases.len();
-        hard_clip(record, best_start as usize, length);
+    let mut best = (max_mismatches.min(length as i32) as usize, length);
+    // A bit for each of 64 places that has more than 0, 1, .. mismatches so far.
+    let mut more_than = vec![0u64; best.0 + 1];
+    for adapter in ADAPTERS {
+        for first in (0..starts).step_by(64) {
+            let within = u64::MAX >> (64 - (starts - first).min(64));
+            let more_than = &mut more_than[..=best.0];
+            more_than.fill(0);
+            for (at, wanted) in (first..length).zip(adapter.bytes()) {
+                let Some(letter) = LETTERS.iter().position(|letter| *letter == wanted) else {
+                    continue;
+                };
+                let (low, high) = (differs[at / 64][letter], differs[at / 64 + 1][letter]);
+                let mut mismatch = low >> (at % 64) | high << 1 << (63 - at % 64);
+                for more in &mut *more_than {
+                    (mismatch, *more) = (mismatch & *more, mismatch | *more);
+                }
+                if more_than[best.0] & within == within {
+                    break;
+                }
+            }
+            let found = more_than.iter().map(|more| !more & within);
+            if let Some((mismatches, found)) = found.enumerate().find(|(_, found)| *found != 0) {
+                best = best.min((mismatches, first + found.trailing_zeros() as usize));
+            }
+        }
     }
+    hard_clip(record, best.1, length);
 }
+
+/// `of` each byte that is one of `letters`, in either case, and `other` of any other.
+const fn by_letter<const N: usize>(letters: [u8; N], of: [u64; N], other: u64) -> [u64; 256] {
+    let mut table = [other; 256];
+    let mut at = 0;
+    while at < N {
+        table[letters[at] as usize] = of[at];
+        table[(letters[at] | 0x20) as usize] = of[at];
+        at += 1;
+    }
+    table
+}
+
+/// Whether a base is A, T or N, and, 32 bits up, whether it is G, C or N: their sums count both.
+const COUNTED: [u64; 256] = by_letter(*b"ATGCN", [1, 1, 1 << 32, 1 << 32, 1 << 32 | 1], 0);
+
+/// The codes of the bases `DUSTReadTransformer` tells apart, and what stands for any other.
+const CODES: [u64; 256] = by_letter(*b"ATCG", [0, 1, 2, 3], NO_CODE as u64);
+const NO_CODE: u8 = 4;
 
 /// `SimpleRepeatMaskTransformer`.
 fn mask_simple_repeats(record: &mut BamRecord, thresh_at: i32, thresh_gc: i32, window: usize) {
-    let original = record.read_bases.clone();
-    let mut counts = [0i8; 256];
-    let is_repeat = |counts: &[i8; 256]| {
-        let count = |base: u8| counts[base as usize] as i32;
-        let n = count(b'N') + count(b'n');
-        let at = count(b'A') + count(b'a') + count(b'T') + count(b't') + n;
-        let gc = count(b'G') + count(b'g') + count(b'C') + count(b'c') + n;
-        at >= thresh_at || gc >= thresh_gc
-    };
-    let mut window_start = 0;
-    let mut window_end = window.min(original.len());
-    for base in &original[..window_end] {
-        counts[*base as usize] = counts[*base as usize].wrapping_add(1);
-    }
-    let (mut mask_start, mut mask_end) = (0, 0);
-    if is_repeat(&counts) {
-        mask_end = window_end;
-    }
-    while window_end < original.len() {
-        let leaving = original[window_start] as usize;
-        counts[leaving] = counts[leaving].wrapping_sub(1);
-        window_start += 1;
-        let entering = original[window_end] as usize;
-        counts[entering] = counts[entering].wrapping_add(1);
-        window_end += 1;
-        if is_repeat(&counts) {
-            if window_end == mask_end + 1 {
+    let bases = record.read_bases.iter();
+    let counted: Vec<u64> = bases.map(|base| COUNTED[usize::from(*base)]).collect();
+    let over = |counts: u64| counts as i32 >= thresh_at || (counts >> 32) as i32 >= thresh_gc;
+    let window = window.min(counted.len());
+    let mut counts: u64 = counted[..window].iter().sum();
+    let (mut mask_start, mut mask_end) = (0, if over(counts) { window } else { 0 });
+    for (start, (leaving, entering)) in (1..).zip(counted.iter().zip(&counted[window..])) {
+        counts = counts + entering - leaving;
+        if over(counts) {
+            if start + window == mask_end + 1 {
                 mask_end += 1;
             } else {
                 mask(record, mask_start, mask_end);
-                mask_start = window_start;
-                mask_end = window_end;
+                (mask_start, mask_end) = (start, start + window);
             }
         }
     }
@@ -601,8 +645,12 @@ struct Perfect {
     score: f64,
 }
 
-fn save_masked_regions(perfect: &mut Vec<Perfect>, intervals: &mut Vec<(i32, i32)>, wstart: i32) {
-    let Some(last) = perfect.last().copied() else {
+fn save_masked_regions(
+    perfect: &mut VecDeque<Perfect>,
+    intervals: &mut Vec<(i32, i32)>,
+    wstart: i32,
+) {
+    let Some(last) = perfect.back().copied() else {
         return;
     };
     if last.start >= wstart {
@@ -614,53 +662,52 @@ fn save_masked_regions(perfect: &mut Vec<Perfect>, intervals: &mut Vec<(i32, i32
         }
         _ => intervals.push((last.start, last.finish)),
     }
-    while perfect.last().is_some_and(|p| p.start < wstart) {
-        perfect.pop();
+    while perfect.back().is_some_and(|p| p.start < wstart) {
+        perfect.pop_back();
     }
 }
 
 /// `DUSTReadTransformer.runDUST`, the sDUST pseudocode as the reference wrote it. `None` is the
 /// `NoSuchElementException` a window of two or less pops from an empty list.
 fn run_dust(bases: &[u8], window: i32, tscore: f64) -> Option<Vec<(i32, i32)>> {
-    let mut rng: Option<JavaRandom> = None;
-    let q: Vec<i32> = bases
-        .iter()
-        .map(|base| match base {
-            b'A' | b'a' => 0,
-            b'T' | b't' => 1,
-            b'C' | b'c' => 2,
-            b'G' | b'g' => 3,
-            _ => rng
-                .get_or_insert_with(|| JavaRandom::new(0))
-                .next_int_bound(4),
-        })
+    let codes = bases.iter().map(|base| CODES[usize::from(*base)] as u8);
+    let mut q: Vec<u8> = codes.collect();
+    if q.contains(&NO_CODE) {
+        let mut rng = JavaRandom::new(0);
+        for code in q.iter_mut().filter(|code| **code == NO_CODE) {
+            *code = rng.next_int_bound(4) as u8;
+        }
+    }
+    let all: Vec<u8> = q
+        .windows(3)
+        .map(|q| q[0] | (q[1] << 2) | (q[2] << 4))
         .collect();
     let mut intervals = Vec::new();
-    let mut perfect: Vec<Perfect> = Vec::new();
+    let mut perfect: VecDeque<Perfect> = VecDeque::new();
     let mut count_suffix = [0i16; 64];
     let mut count_window = [0i16; 64];
     let (mut score_suffix, mut score_window) = (0i32, 0i32);
-    let mut triplets: VecDeque<usize> = VecDeque::new();
+    // The window's triplets are the ones from `first` to the last read.
+    let mut first = 0;
     let mut l = 0i32;
     let length = q.len() as i32;
 
-    let mut wfinish = 2;
-    while wfinish < length {
-        let wstart = (wfinish - window + 1).max(0);
+    for (at, &t) in all.iter().enumerate() {
+        let t = usize::from(t);
+        let wstart = (at as i32 + 2 - window + 1).max(0);
         save_masked_regions(&mut perfect, &mut intervals, wstart);
-        let at = wfinish as usize;
-        let mut t = (q[at - 2] | (q[at - 1] << 2) | (q[at] << 4)) as usize;
-        if triplets.len() as i32 >= window - 2 {
-            let s = triplets.pop_front()?;
+        if (at - first) as i32 >= window - 2 {
+            let s = usize::from(*all[first..at].first()?);
+            first += 1;
             count_window[s] -= 1;
             score_window -= count_window[s] as i32;
-            if l > triplets.len() as i32 {
+            if l > (at - first) as i32 {
                 l -= 1;
                 count_suffix[s] -= 1;
                 score_suffix -= count_suffix[s] as i32;
             }
         }
-        triplets.push_back(t);
+        let triplets = &all[first..=at];
         l += 1;
         score_window += count_window[t] as i32;
         count_window[t] += 1;
@@ -668,7 +715,7 @@ fn run_dust(bases: &[u8], window: i32, tscore: f64) -> Option<Vec<(i32, i32)>> {
         count_suffix[t] += 1;
         if count_suffix[t] as f64 * 10.0 > 2.0 * tscore {
             loop {
-                let s = triplets[triplets.len() - l as usize];
+                let s = usize::from(triplets[triplets.len() - l as usize]);
                 count_suffix[s] -= 1;
                 score_suffix -= count_suffix[s] as i32;
                 l -= 1;
@@ -682,7 +729,7 @@ fn run_dust(bases: &[u8], window: i32, tscore: f64) -> Option<Vec<(i32, i32)>> {
             let mut r = score_suffix;
             // A `ListIterator`: the cursor is the index the next `next()` answers.
             let mut cursor = 0usize;
-            let advance = |cursor: &mut usize, perfect: &Vec<Perfect>| {
+            let advance = |cursor: &mut usize, perfect: &VecDeque<Perfect>| {
                 let next = perfect.get(*cursor).copied();
                 if next.is_some() {
                     *cursor += 1;
@@ -691,9 +738,17 @@ fn run_dust(bases: &[u8], window: i32, tscore: f64) -> Option<Vec<(i32, i32)>> {
             };
             let mut perf = advance(&mut cursor, &perfect);
             let mut max_score = 0.0f64;
-            let mut i = triplets.len() as i32 - l - 1;
-            while i >= 0 {
-                t = triplets[i as usize];
+            // No part of the window scores more than all of it, so one of more triplets than this
+            // is under the threshold. The one more is for the rounding.
+            let most = match tscore > 0.0 {
+                true => ((score_window as f64 * 10.0 / tscore) as i32).saturating_add(1),
+                false => i32::MAX,
+            };
+            let last = (triplets.len() as i32 - 1).saturating_sub(most).max(0);
+            let rest = triplets.len() - l as usize;
+            let searched = triplets.get(last as usize..rest).unwrap_or_default();
+            for (i, &t) in (last..rest as i32).zip(searched).rev() {
+                let t = usize::from(t & 63);
                 r += c[t] as i32;
                 c[t] += 1;
                 let new_score = r as f64 / (triplets.len() as i32 - i - 1) as f64;
@@ -722,10 +777,8 @@ fn run_dust(bases: &[u8], window: i32, tscore: f64) -> Option<Vec<(i32, i32)>> {
                         }
                     }
                 }
-                i -= 1;
             }
         }
-        wfinish += 1;
     }
     let mut wstart = (length - window + 1).max(0);
     while !perfect.is_empty() {
@@ -753,25 +806,25 @@ fn dust(record: &mut BamRecord, mask_quality: i32, window: i32, tscore: f64) -> 
 
 /// `BaseQualityClipReadTransformer`.
 fn clip_low_quality(record: &mut BamRecord, threshold: i32) {
-    let point = |qualities: &mut dyn Iterator<Item = (usize, u8)>| {
-        let (mut sum, mut last_max, mut clip) = (0i32, -1i32, None);
+    fn point<'a>(
+        threshold: i32,
+        qualities: impl Iterator<Item = (usize, &'a u8)>,
+    ) -> Option<usize> {
+        let (mut sum, mut last_max, mut clip) = (0i32, 0i32, None);
         for (at, quality) in qualities {
-            sum += threshold - quality as i8 as i32;
-            if sum >= 0 && sum >= last_max {
+            sum += threshold - *quality as i8 as i32;
+            if sum >= last_max {
                 last_max = sum;
                 clip = Some(at);
             }
         }
         clip
-    };
-    let qualities = record.base_qualities.clone();
-    let right = point(&mut qualities.iter().copied().enumerate().rev());
-    if let Some(right) = right {
+    }
+    if let Some(right) = point(threshold, record.base_qualities.iter().enumerate().rev()) {
         let length = record.read_bases.len();
         hard_clip(record, right, length);
     }
-    let qualities = record.base_qualities.clone();
-    if let Some(left) = point(&mut qualities.iter().copied().enumerate()) {
+    if let Some(left) = point(threshold, record.base_qualities.iter().enumerate()) {
         hard_clip(record, 0, left);
     }
 }
@@ -860,162 +913,204 @@ fn group_by_key<T>(pairs: Vec<(i64, T)>) -> Vec<Vec<T>> {
 }
 
 /// `getPairedAndUnpairedLists`: a name seen twice joins the paired list, ahead of the read waiting.
-fn paired_and_unpaired(reads: Vec<BamRecord>, guess: i32) -> (Vec<BamRecord>, Vec<BamRecord>) {
+/// The reads are by their places in `names`.
+fn paired_and_unpaired(reads: &[u32], names: &[String], guess: i32) -> (Vec<u32>, Vec<u32>) {
     let mut paired = Vec::new();
-    let mut waiting: JavaHashMap<String, BamRecord> = JavaHashMap::with_capacity(guess as usize);
-    for record in reads {
-        match waiting.remove(&record.read_name) {
-            Some(mate) => {
-                paired.push(record);
-                paired.push(mate);
-            }
+    let mut waiting: JavaHashMap<&str, u32> = JavaHashMap::with_capacity(guess as usize);
+    for &read in reads {
+        let name = names[read as usize].as_str();
+        match waiting.remove(&name) {
+            Some(mate) => paired.extend([read, mate]),
             None => {
-                waiting.insert(record.read_name.clone(), record);
+                waiting.insert(name, read);
             }
         }
     }
-    let unpaired = waiting.iter().map(|(_, read)| read.clone()).collect();
+    let unpaired = waiting.iter().map(|(_, read)| *read).collect();
     (paired, unpaired)
 }
 
 /// `setPairFlags`.
-fn set_pair_flags(reads: Vec<BamRecord>, guess: i32) -> Vec<BamRecord> {
-    let (mut all, unpaired) = paired_and_unpaired(reads, guess);
-    for mut record in unpaired {
+fn set_pair_flags(reads: &[u32], names: &[String], flags: &mut [u16], guess: i32) -> Vec<u32> {
+    let (mut all, unpaired) = paired_and_unpaired(reads, names, guess);
+    for &read in &unpaired {
         // `setIsPaired(false)`: the proper-pair flag goes with it, the mate flags stay.
-        record.flags &= !(0x1 | 0x2);
-        all.push(record);
+        flags[read as usize] &= !(0x1 | 0x2);
     }
+    all.extend(unpaired);
     all
 }
 
+/// What `filterDuplicateSequences` groups a read by.
+fn sequence_key(bases: &[u8]) -> i64 {
+    fnv_byte_array_64(bases).min(fnv_byte_array_64(&reverse_complement(bases)))
+}
+
 /// `filterDuplicateSequences`: the first unpaired read of a sequence, else its first read.
-fn filter_duplicate_sequences(reads: Vec<BamRecord>) -> Vec<BamRecord> {
-    let pairs = reads
+fn filter_duplicate_sequences(reads: &[u32], keys: &[i64], flags: &[u16]) -> Vec<u32> {
+    let pairs = reads.iter().map(|&read| (keys[read as usize], read));
+    group_by_key(pairs.collect())
         .into_iter()
-        .map(|record| {
-            let forward = fnv_byte_array_64(&record.read_bases);
-            let reverse = fnv_byte_array_64(&reverse_complement(&record.read_bases));
-            (forward.min(reverse), record)
-        })
-        .collect();
-    group_by_key(pairs)
-        .into_iter()
-        .map(|mut group| {
-            let at = group
-                .iter()
-                .position(|record| !read::is_paired(record))
-                .unwrap_or(0);
-            group.swap_remove(at)
+        .map(|group| {
+            let unpaired = |read: &&u32| flags[**read as usize] & 0x1 == 0;
+            *group.iter().find(unpaired).unwrap_or(&group[0])
         })
         .collect()
 }
 
+/// The transformers and the read filters between the two host filters: whether the read goes on.
+fn passes_quality(record: &mut BamRecord, arguments: &FilterArguments) -> Result<bool, String> {
+    trim_adapters(
+        record,
+        arguments.max_adapter_mismatches,
+        arguments.min_adapter_length,
+    );
+    mask_simple_repeats(record, 29, 29, 30);
+    mask_simple_repeats(record, 87, 89, 100);
+    dust(
+        record,
+        arguments.dust_mask,
+        arguments.dust_window,
+        arguments.dust_t,
+    )?;
+    clip_low_quality(record, arguments.read_trim_threshold);
+    if (record.read_bases.len() as i32) < arguments.min_read_length {
+        return Ok(false);
+    }
+    // `BaseQualityReadTransformer`.
+    if record.base_qualities.len() == record.read_bases.len() {
+        for at in 0..record.read_bases.len() {
+            if (record.base_qualities[at] as i8 as i32) < arguments.quality_threshold {
+                record.read_bases[at] = b'N';
+            }
+        }
+    }
+    let ambiguous = gatk_readfilter::Parameterized::AmbiguousBase {
+        max_fraction: 0.05,
+        max_bases: Some(arguments.max_ambiguous_bases),
+    };
+    Ok(ambiguous.decide(record).unwrap_or(false))
+}
+
+/// `ContainsKmerReadFilter`: whether `threshold` of the read's k-mers are the host's.
+fn is_host(library: &KmerLibrary, bases: &[u8], threshold: i32) -> bool {
+    let mut found = 0;
+    kmerize(bases, library.kmer_size(), 1).any(|kmer| {
+        found += i32::from(library.contains(kmer));
+        found >= threshold && found > 0
+    })
+}
+
 /// `PSFilter.doFilter`, with `load` opening the k-mer file on the first read that needs it, as the
 /// task's filter does. `ambiguous` and the rest stay arguments for the caller's read filters.
-pub fn do_filter(
-    reads: Vec<BamRecord>,
+///
+/// The reads that are not the host's wait in `directory` past what a sort holds in memory: the
+/// steps that need them together look at their names, their flags and a number for their bases.
+/// `place` is where the caller wants each, of so many: the paired ones, mates together, then the
+/// others.
+pub fn do_filter<P: Fn(usize) -> (u32, u32)>(
+    reads: impl Iterator<Item = BamRecord>,
     contigs: &[String],
     arguments: &FilterArguments,
     load_kmers: Option<&dyn Fn() -> Result<KmerLibrary, String>>,
-    host_filter: Option<&HostFilter<'_>>,
+    mut host_filter: Option<HostFilter<'_>>,
+    directory: &std::path::Path,
+    place: impl FnOnce(Counts) -> P,
 ) -> Result<Filtered, String> {
+    let failed = |error: std::io::Error| error.to_string();
     let mut metrics = FilterMetrics::default();
-    let mut reads: Vec<BamRecord> = reads
-        .into_iter()
-        .filter(|record| !read::is_secondary_alignment(record))
-        .filter(|record| !read::is_supplementary_alignment(record))
-        .collect();
-    metrics.primary = reads.len() as i64;
-    if arguments.aligned_input {
-        reads.retain(|record| {
-            survives_host_alignment(
-                record,
+    let mut library: Option<Result<KmerLibrary, String>> = None;
+    let mut kept = Placed::sorter(directory);
+    let (mut names, mut flags, mut keys) = (Vec::new(), Vec::new(), Vec::new());
+    for record in reads {
+        if read::is_secondary_alignment(&record) || read::is_supplementary_alignment(&record) {
+            continue;
+        }
+        metrics.primary += 1;
+        if arguments.aligned_input
+            && !survives_host_alignment(
+                &record,
                 contigs,
                 &arguments.contigs_to_ignore,
                 arguments.min_identity,
             )
-        });
-    }
-    metrics.after_prealigned_host = reads.len() as i64;
-    let mut reads: Vec<BamRecord> = reads.iter().map(cleared).collect();
-    reads.iter_mut().for_each(strip_mate_number);
-
-    if !arguments.skip_filters {
-        let mut kept = Vec::with_capacity(reads.len());
-        for mut record in reads {
-            trim_adapters(
-                &mut record,
-                arguments.max_adapter_mismatches,
-                arguments.min_adapter_length,
-            );
-            mask_simple_repeats(&mut record, 29, 29, 30);
-            mask_simple_repeats(&mut record, 87, 89, 100);
-            dust(
-                &mut record,
-                arguments.dust_mask,
-                arguments.dust_window,
-                arguments.dust_t,
-            )?;
-            clip_low_quality(&mut record, arguments.read_trim_threshold);
-            if (record.read_bases.len() as i32) < arguments.min_read_length {
-                continue;
-            }
-            // `BaseQualityReadTransformer`.
-            if record.base_qualities.len() == record.read_bases.len() {
-                for at in 0..record.read_bases.len() {
-                    if (record.base_qualities[at] as i8 as i32) < arguments.quality_threshold {
-                        record.read_bases[at] = b'N';
+        {
+            continue;
+        }
+        metrics.after_prealigned_host += 1;
+        let mut record = cleared(record);
+        strip_mate_number(&mut record);
+        if !arguments.skip_filters && !passes_quality(&mut record, arguments)? {
+            continue;
+        }
+        metrics.after_quality += 1;
+        if let Some(load) = load_kmers {
+            match library.get_or_insert_with(load) {
+                Ok(library) => {
+                    if is_host(library, &record.read_bases, arguments.host_kmer_threshold) {
+                        continue;
                     }
                 }
-            }
-            let ambiguous = gatk_readfilter::Parameterized::AmbiguousBase {
-                max_fraction: 0.05,
-                max_bases: Some(arguments.max_ambiguous_bases),
-            };
-            if ambiguous.decide(&record).unwrap_or(false) {
-                kept.push(record);
+                // Refused below: a read the filters above refuse comes first.
+                Err(_) => continue,
             }
         }
-        reads = kept;
-    }
-    metrics.after_quality = reads.len() as i64;
-
-    if let Some(load) = load_kmers {
-        if !reads.is_empty() {
-            let library = load()?;
-            let size = library.kmer_size();
-            reads.retain(|record| {
-                let mut found = 0;
-                for kmer in kmerize(&record.read_bases, size, 1) {
-                    if library.contains(kmer) {
-                        found += 1;
-                        if found >= arguments.host_kmer_threshold {
-                            return false;
-                        }
-                    }
-                }
-                true
-            });
+        if let Some((sequences, _)) = &mut host_filter {
+            sequences.push(&record.read_bases).map_err(failed)?;
         }
+        if arguments.filter_duplicates {
+            keys.push(sequence_key(&record.read_bases));
+        }
+        flags.push(record.flags);
+        names.push(record.read_name.clone());
+        let (place, read) = ((0, 0), Some(SortedRead::new(record)));
+        kept.push(Placed { place, read }).map_err(failed)?;
     }
-    if let Some(run) = host_filter {
-        reads = run(reads)?;
+    if let Some(library) = library {
+        library?;
+    }
+    let mut reads: Vec<u32> = (0..names.len() as u32).collect();
+    if let Some((sequences, run)) = host_filter {
+        let keeps = run(sequences)?;
+        reads.retain(|read| keeps[*read as usize]);
     }
     metrics.after_host = reads.len() as i64;
 
     let guess = arguments.reads_per_partition;
     if arguments.filter_duplicates {
-        reads = filter_duplicate_sequences(set_pair_flags(reads, guess));
+        reads = set_pair_flags(&reads, &names, &mut flags, guess);
+        reads = filter_duplicate_sequences(&reads, &keys, &flags);
     }
     metrics.after_deduplication = reads.len() as i64;
 
-    let reads: Vec<BamRecord> = set_pair_flags(reads, guess).iter().map(cleared).collect();
-    let (paired, unpaired) = paired_and_unpaired(reads, guess);
+    let reads = set_pair_flags(&reads, &names, &mut flags, guess);
+    let (paired, unpaired) = paired_and_unpaired(&reads, &names, guess);
     metrics.final_paired = paired.len() as i64;
+    drop(names);
+    let counts = Counts {
+        paired: paired.len(),
+        unpaired: unpaired.len(),
+    };
+    let place = place(counts);
+    let mut places = vec![None; flags.len()];
+    for (at, read) in paired.into_iter().chain(unpaired).enumerate() {
+        places[read as usize] = Some(place(at));
+    }
+    let mut placed = Placed::sorter(directory);
+    let kept = kept.finish().map_err(failed)?;
+    for ((kept, place), flags) in kept.zip(places).zip(flags) {
+        let (mut kept, Some(place)) = (kept.map_err(failed)?, place) else {
+            continue;
+        };
+        kept.place = place;
+        if let Some(read) = &mut kept.read {
+            read.set_flags(cleared_flags(flags));
+        }
+        placed.push(kept).map_err(failed)?;
+    }
     Ok(Filtered {
-        paired,
-        unpaired,
+        reads: placed.finish().map_err(failed)?,
+        counts,
         metrics,
     })
 }
@@ -1080,19 +1175,14 @@ fn spark_xorshift_start(index: i64, bound: i32) -> i32 {
 }
 
 /// `RDD.repartition` of one partition: round the new partitions from where the generator of that
-/// partition starts, each keeping the order items came in.
-pub fn spark_repartition<T>(items: Vec<T>, partitions: usize) -> Vec<Vec<T>> {
-    let mut output: Vec<Vec<T>> = (0..partitions).map(|_| Vec::new()).collect();
-    let mut position = if partitions == 1 {
+/// partition starts. Where each item goes, each partition keeping the order they came in.
+pub fn spark_repartition(partitions: usize) -> impl Fn(usize) -> usize {
+    let start = if partitions == 1 {
         0
     } else {
         spark_xorshift_start(0, partitions as i32) as usize
     };
-    for item in items {
-        position += 1;
-        output[position % partitions].push(item);
-    }
-    output
+    move |item| (start + item + 1) % partitions
 }
 
 #[cfg(test)]
@@ -1118,6 +1208,43 @@ mod tests {
         assert_eq!(record.read_name, "a/3");
     }
 
+    /// The trim point is the one the fewest mismatches, then the lowest start, give when each
+    /// start is compared base by base, in reads longer than one word of starts.
+    #[test]
+    fn adapters_are_cut_where_they_differ_least() {
+        let mut random = JavaRandom::new(3);
+        let mut below = |bound: usize| random.next_int_bound(bound as i32) as usize;
+        for _ in 0..2000 {
+            let mut bases: Vec<u8> = (0..below(300)).map(|_| b"ACGTN"[below(5)]).collect();
+            let (from, adapter) = (below(300), ADAPTERS[below(4)].bytes());
+            for (base, letter) in bases.iter_mut().skip(from).zip(adapter) {
+                if below(20) > 0 {
+                    *base = letter;
+                }
+            }
+            let (max_mismatches, min_clip_length) = (below(5), 1 + below(70));
+            let cut = ADAPTERS
+                .iter()
+                .flat_map(|adapter| (0..bases.len()).map(move |start| (adapter, start)))
+                .filter(|(_, start)| start + min_clip_length <= bases.len())
+                .map(|(adapter, start)| {
+                    let differing =
+                        |(base, letter): &(&u8, u8)| *letter != b'N' && **base != *letter;
+                    let pairs = bases[start..].iter().zip(adapter.bytes());
+                    (pairs.filter(differing).count(), start)
+                })
+                .filter(|(mismatches, _)| *mismatches <= max_mismatches)
+                .min()
+                .map_or(bases.len(), |(_, start)| start);
+            let mut record = BamRecord {
+                read_bases: bases.clone(),
+                ..BamRecord::default()
+            };
+            trim_adapters(&mut record, max_mismatches as i32, min_clip_length as i32);
+            assert_eq!(record.read_bases, bases[..cut]);
+        }
+    }
+
     #[test]
     fn dust_masks_a_poly_a() {
         let bases = vec![b'A'; 60];
@@ -1125,5 +1252,19 @@ mod tests {
         assert_eq!(intervals, [(0, 59)]);
         let plain = b"ACGTTGCAAGGCTTAACCGATCGATGCATCGGATTACGCTAGCTAGGATCCTAGT";
         assert_eq!(run_dust(plain, 64, 20.0).unwrap(), []);
+    }
+
+    /// Reads with a part that scores under the threshold before the one that is masked: what
+    /// bounds the search leaves the intervals the whole search finds.
+    #[test]
+    fn dust_masks_repeats_beside_plain_bases() {
+        let repeats = b"ACACACACACACACACACACACACGTTGCATCGGATTACGCTAGCTAGGATCC";
+        assert_eq!(run_dust(repeats, 64, 20.0).unwrap(), [(0, 23)]);
+        let homopolymers = b"TTTTTTTTTTTTCCATTTTTTTTTAGCATCGACTACGACATCAGCATTTTTTTTTT";
+        assert_eq!(run_dust(homopolymers, 64, 20.0).unwrap(), [(0, 55)]);
+        assert_eq!(
+            run_dust(homopolymers, 20, 20.0).unwrap(),
+            [(0, 23), (46, 55)]
+        );
     }
 }

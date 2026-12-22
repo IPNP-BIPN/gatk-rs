@@ -165,12 +165,8 @@ fn check_consistency(reports: &[&RoleReport<'_>]) -> Result<(), AnalyzeCovariate
 /// two reports built with different indel contexts are combined without a word. (The `15` in
 /// `new LinkedHashMap<>(15)` is the map's initial capacity and not a count of the checks.)
 ///
-/// What is compared here is the intersection of the reference's live comparisons with the
-/// arguments a parsed report actually carries. The three default-quality arguments, the two
-/// platform ones and the binary tag name are compared by the reference and **dropped by its own
-/// report parser**, which keeps four values and a quantizing level, so they cannot differ between
-/// two reports read back from disk either. The order is the reference's, because the message lists
-/// the differences in that order.
+/// The order is the reference's, because the message lists the differences in that order, and an
+/// absent string is an empty pair of braces.
 fn compare_report_arguments(first: &RoleReport<'_>, other: &RoleReport<'_>) -> Vec<String> {
     let mut differences = Vec::new();
     let mut compare = |name: &str, left: String, right: String| {
@@ -194,6 +190,22 @@ fn compare_report_arguments(first: &RoleReport<'_>, other: &RoleReport<'_>) -> V
         left.mismatches_context_size.to_string(),
         right.mismatches_context_size.to_string(),
     );
+    let text = |value: &Option<String>| value.clone().unwrap_or_default();
+    compare(
+        "mismatches_default_quality",
+        left.mismatches_default_quality.to_string(),
+        right.mismatches_default_quality.to_string(),
+    );
+    compare(
+        "deletions_default_quality",
+        left.deletions_default_quality.to_string(),
+        right.deletions_default_quality.to_string(),
+    );
+    compare(
+        "insertions_default_quality",
+        left.insertions_default_quality.to_string(),
+        right.insertions_default_quality.to_string(),
+    );
     compare(
         "maximum_cycle_value",
         left.maximum_cycle_value.to_string(),
@@ -201,8 +213,28 @@ fn compare_report_arguments(first: &RoleReport<'_>, other: &RoleReport<'_>) -> V
     );
     compare(
         "low_quality_tail",
-        left.low_qual_tail.to_string(),
-        right.low_qual_tail.to_string(),
+        (left.low_qual_tail as i8).to_string(),
+        (right.low_qual_tail as i8).to_string(),
+    );
+    compare(
+        "default_platform",
+        text(&left.default_platform),
+        text(&right.default_platform),
+    );
+    compare(
+        "force_platform",
+        text(&left.force_platform),
+        text(&right.force_platform),
+    );
+    compare(
+        "quantizing_levels",
+        first.report.quantizing_levels.to_string(),
+        other.report.quantizing_levels.to_string(),
+    );
+    compare(
+        "binary_tag_name",
+        text(&left.binary_tag_name),
+        text(&right.binary_tag_name),
     );
     differences
 }

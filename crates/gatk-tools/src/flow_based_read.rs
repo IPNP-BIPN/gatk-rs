@@ -132,9 +132,6 @@ pub(crate) fn platform(pl: &str) -> Option<&'static str> {
 }
 
 /// `FlowBasedReadUtils.getReadGroupInfo`: a read without flow tags is refused first.
-///
-/// A group that is not flow-based yields a null flow order, which the matrix construction
-/// dereferences; the port refuses it instead.
 pub fn read_group_info(
     read: &BamRecord,
     header: &SamHeader,
@@ -149,40 +146,64 @@ pub fn read_group_info(
         ));
     }
     let Some(group) = gatk_engine::read_group::resolve(read, header) else {
-        return Err(FlowReadError::limitation(
-            "a flow read whose read group the header does not declare".to_string(),
-        ));
+        // `Utils.nonNull(name)`, or the null `hdr.getReadGroup(name)` answers.
+        return Err(if read.tags.get(Tag::new(b"RG")).is_none() {
+            FlowReadError::thrown(
+                "java.lang.IllegalArgumentException",
+                "Null object is not allowed here.".to_string(),
+            )
+        } else {
+            FlowReadError::thrown(
+                "java.lang.NullPointerException",
+                "Cannot invoke \"htsjdk.samtools.SAMReadGroupRecord.getPlatform()\" because \
+                 \"readGroup\" is null"
+                    .to_string(),
+            )
+        });
     };
     let flow_order = group.attributes.get("FO");
     let platform = group.attributes.get("PL").and_then(platform);
-    match (platform, flow_order) {
-        (Some("ULTIMA"), None) => Err(FlowReadError::thrown(
-            "java.lang.RuntimeException",
-            format!(
-                "Malformed Ultima read group identified, aborting: SAMReadGroupRecord{{ID: {}}}",
-                group.id
-            ),
-        )),
-        (Some(_), Some(order)) => {
-            let max_class = match group.attributes.get("mc") {
-                None => MAX_CLASS,
-                Some(text) => text.parse::<i32>().map_err(|_| {
-                    FlowReadError::thrown(
-                        "java.lang.NumberFormatException",
-                        format!("For input string: \"{text}\""),
-                    )
-                })?,
-            };
-            Ok(ReadGroupInfo {
-                flow_order: order.to_string(),
-                max_class,
-            })
-        }
-        _ => Err(FlowReadError::limitation(format!(
-            "read group {} is not a flow-based read group with a flow order",
-            group.id
-        ))),
+    if platform == Some("ULTIMA") && flow_order.is_none() {
+        return Err(malformed_ultima(group));
     }
+    let max_class = match group.attributes.get("mc").filter(|_| platform.is_some()) {
+        None => MAX_CLASS,
+        Some(text) => text.parse::<i32>().map_err(|_| {
+            FlowReadError::thrown(
+                "java.lang.NumberFormatException",
+                format!("For input string: \"{text}\""),
+            )
+        })?,
+    };
+    // Neither a group of another platform nor an old one has a flow order to give, and the
+    // matrix's construction reads it.
+    match flow_order.filter(|_| platform.is_some()) {
+        Some(order) => Ok(ReadGroupInfo {
+            flow_order: order.to_string(),
+            max_class,
+        }),
+        None => Err(FlowReadError::thrown(
+            "java.lang.NullPointerException",
+            "Cannot invoke \"String.getBytes()\" because \"flowOrder\" is null".to_string(),
+        )),
+    }
+}
+
+/// What `new ReadGroupInfo` throws over an Ultima group without a flow order, the group in it as
+/// `AbstractSAMHeaderRecord.toString` prints one: its attributes, without its identifier.
+pub(crate) fn malformed_ultima(group: &htsjdk_bam::header::ReadGroup) -> FlowReadError {
+    let attributes: Vec<String> = group
+        .attributes
+        .iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect();
+    FlowReadError::thrown(
+        "java.lang.RuntimeException",
+        format!(
+            "Malformed Ultima read group identified, aborting: SAMReadGroupRecord{{{}}}",
+            attributes.join(", ")
+        ),
+    )
 }
 
 /// `FlowBasedReadUtils.isFlowPlatform`: flow tags, and a read group of a flow platform. The Ultima

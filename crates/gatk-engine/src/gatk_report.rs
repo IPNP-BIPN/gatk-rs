@@ -103,15 +103,31 @@ pub enum Value {
 /// though they are not numeric.
 const RIGHT_ALIGN_STRINGS: [&str; 5] = ["null", "NA", "Infinity", "-Infinity", "NaN"];
 
-/// `GATKReportColumn.isRightAlign`: numeric, or one of the five strings above.
-///
-/// The value is **not** trimmed first, which the reference says is deliberate: spaces are taken to
-/// mean the value is already padded.
+/// `GATKReportColumn.isRightAlign`: numeric, or one of the five strings above. The value is trimmed
+/// for the numeric test alone, whatever the reference's own comment says.
 pub fn is_right_align(value: &str) -> bool {
-    if RIGHT_ALIGN_STRINGS.contains(&value) {
-        return true;
+    RIGHT_ALIGN_STRINGS.contains(&value) || is_creatable(value.trim_matches(|c| c <= ' '))
+}
+
+/// `NumberUtils.isCreatable`, commons-lang's test for a number a Java source could hold: `0x1F`,
+/// `017` and `1.5f` are, `08` and `inf` are not.
+fn is_creatable(value: &str) -> bool {
+    let unsigned = value.strip_prefix(['+', '-']).unwrap_or(value);
+    let all =
+        |text: &str, known: fn(&u8) -> bool| !text.is_empty() && text.bytes().all(|b| known(&b));
+    if let Some(rest) = unsigned.strip_prefix('0').filter(|_| !value.contains('.')) {
+        if let Some(digits) = rest.strip_prefix(['x', 'X']) {
+            return all(digits, u8::is_ascii_hexdigit);
+        }
+        if rest.starts_with(|c: char| c.is_ascii_digit()) {
+            return all(rest, |b| (b'0'..=b'7').contains(b));
+        }
     }
-    value.parse::<f64>().is_ok()
+    if let Some(integer) = unsigned.strip_suffix(['l', 'L']) {
+        return all(integer, u8::is_ascii_digit);
+    }
+    let decimal = value.strip_suffix(['d', 'D', 'f', 'F']).unwrap_or(value);
+    all(decimal, |b| b.is_ascii_digit() || b".eE+-".contains(b)) && decimal.parse::<f64>().is_ok()
 }
 
 /// `GATKReportColumn`.
@@ -143,8 +159,11 @@ impl Column {
     }
 
     /// `updateFormatting`: the width grows to the rendering, and one non-numeric value is enough to
-    /// turn the whole column left-aligned.
+    /// turn the whole column left-aligned. An empty one changes neither.
     fn observe(&mut self, rendered: &str) {
+        if rendered.is_empty() {
+            return;
+        }
         self.max_width = self.max_width.max(rendered.chars().count());
         if !is_right_align(rendered) {
             self.alignment = Alignment::Left;
@@ -353,7 +372,9 @@ impl Table {
 
     /// `set(rowKey, columnName, value)`, which creates the row on first use.
     pub fn set(&mut self, row_key: &str, column: &str, value: Value) {
-        let index = match self.row_keys.iter().position(|key| key == row_key) {
+        // The keys are unique, and the row being set is nearly always the newest: searched from
+        // the end, filling a table is linear rather than quadratic in its rows.
+        let index = match self.row_keys.iter().rposition(|key| key == row_key) {
             Some(index) => index,
             None => {
                 self.row_keys.push(row_key.to_string());
@@ -617,6 +638,51 @@ mod tests {
         for value in ["true", "false", "A", "short"] {
             assert!(!is_right_align(value), "{value}");
         }
+    }
+
+    /// The answers of `NumberUtils.isCreatable` in GATK 4.7.0.0's jar (commons-lang 3.14.0).
+    #[test]
+    fn a_number_is_what_commons_lang_can_create() {
+        for value in [
+            "0", "00", "017", "0x1F", "-0X1f", "+5", "1.", ".5", "-.5", "00.5", "1e10", "1E-10",
+            "1.e5", "1e400", "0f", "1.5D", "1e5f", "12L", " 12 ", "0e1",
+        ] {
+            assert!(is_right_align(value), "{value}");
+        }
+        for value in [
+            "", " ", "+", ".", "08", "0180", "-09", "0x", "0x1G", "07L", "1.5L", "1e5L", "1e",
+            "1ef", "1e+", "+-5", "1_000", "nan", "inf", "infinity", "-NaN", "d", ".f", "1.2.3",
+            "1 2",
+        ] {
+            assert!(!is_right_align(value), "{value}");
+        }
+    }
+
+    /// BaseRecalibrator's table when the only context seen is the empty one: GATK keeps the
+    /// column of cycles on the right.
+    #[test]
+    fn an_empty_value_leaves_its_column_on_the_right() {
+        let mut table = Table::new("T", "", Sorting::DoNotSort);
+        table.add_column("CovariateValue", "%s");
+        for (key, value) in [("a", "-12"), ("b", ""), ("c", "7")] {
+            table.set(key, "CovariateValue", Value::Str(value.to_string()));
+        }
+        let mut text = String::new();
+        table.write(&mut text);
+        let rows: Vec<&str> = text.lines().skip(3).collect();
+        assert_eq!(
+            rows[..3],
+            ["           -12", "              ", "             7"]
+        );
+    }
+
+    #[test]
+    fn an_empty_value_does_not_force_a_left_alignment() {
+        let mut column = Column::new("CovariateValue", "%s");
+        for value in ["", "-11"] {
+            column.observe(value);
+        }
+        assert_eq!(column.alignment(), Alignment::Right);
     }
 
     #[test]

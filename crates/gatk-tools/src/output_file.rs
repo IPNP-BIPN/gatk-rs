@@ -10,8 +10,7 @@ use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::Path;
 
 thread_local! {
     static FILLED: Cell<usize> = const { Cell::new(0) };
@@ -35,9 +34,9 @@ pub fn special(output: &Path) -> bool {
 }
 
 /// `output` opened as the reference opens it: made when it is not there, emptied when it is.
-pub fn open(output: &Path) -> io::Result<Box<dyn Write>> {
+pub fn open(output: &Path) -> io::Result<Box<dyn Write + Send>> {
     let special = special(output);
-    let opened: Box<dyn Write> = if output == Path::new("/dev/stdout") {
+    let opened: Box<dyn Write + Send> = if output == Path::new("/dev/stdout") {
         // Not opened again: on Linux that would start over what is already in the file.
         Box::new(io::stdout())
     } else {
@@ -57,24 +56,24 @@ pub fn write(output: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// The file an output's bytes wait in for the run's end. Dropped, it is gone.
-pub struct Scratch(PathBuf);
+pub struct Scratch(tempfile::TempPath);
 
 impl Scratch {
     /// A new file beside `output`, or in the temporary directory when the output is [`special`] or
     /// is there in a directory that takes no new file. An output that cannot be written is refused
     /// now and not at the run's end.
     pub fn create(output: &Path) -> io::Result<(Scratch, File)> {
-        static SCRATCHES: AtomicUsize = AtomicUsize::new(0);
-        let scratch = SCRATCHES.fetch_add(1, Ordering::Relaxed);
-        let name = format!("gatk-rs.partial-{}-{scratch}", std::process::id());
+        // The name is drawn, and drawn again when a file has it: one a killed run left, or one of
+        // another run in the same directory, whose process id is this one's in its own container.
         let create = |directory: &Path, mode| -> io::Result<(Scratch, File)> {
-            let path = directory.join(&name);
-            let mut options = File::options();
-            let file = options
-                .write(true)
-                .create_new(true)
-                .mode(mode)
-                .open(&path)?;
+            let mut named = tempfile::Builder::new();
+            let made = named
+                .prefix("gatk-rs.partial-")
+                .make_in(directory, |path| {
+                    let mut options = File::options();
+                    options.write(true).create_new(true).mode(mode).open(path)
+                })?;
+            let (file, path) = made.into_parts();
             Ok((Scratch(path), file))
         };
         // Others may read the temporary directory.
@@ -110,6 +109,16 @@ impl Scratch {
         to.flush()
     }
 
+    /// The finished file takes `output`'s name, as the one that Disq joins from its parts does:
+    /// what a link of that name leads to, or the file under another name, is left alone.
+    pub fn take_name(self, output: &Path) -> io::Result<()> {
+        if special(output) || std::fs::rename(&self.0, output).is_err() {
+            return self.put_in_place(output);
+        }
+        FILLED.set(FILLED.get() + 1);
+        Ok(())
+    }
+
     /// Whether nothing is lost when this file takes `output`'s name: nothing has it, or a plain
     /// file with no other name, of this one's owner, whose mode this one takes.
     /// shortcut: an old file's access list and extended attributes go; write in place if they matter.
@@ -127,13 +136,6 @@ impl Scratch {
     }
 }
 
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        // Renamed, it is no longer there.
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,6 +145,27 @@ mod tests {
         let (scratch, mut file) = Scratch::create(output)?;
         file.write_all(text.as_bytes())?;
         scratch.put_in_place(output)
+    }
+
+    /// The names this process would once have given its scratch files are other runs' here: one
+    /// was killed, one has the same process id in a container of its own.
+    #[test]
+    fn a_name_that_is_taken_is_passed_over() {
+        let name = format!("gatk-output-taken-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let taken = |n| dir.join(format!("gatk-rs.partial-{}-{n}", std::process::id()));
+        for n in 0..100 {
+            std::fs::write(taken(n), "another run's").unwrap();
+        }
+        fill(&dir.join("new"), "new").unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("new")).unwrap(), "new");
+        for n in 0..100 {
+            assert_eq!(std::fs::read_to_string(taken(n)).unwrap(), "another run's");
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 101);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Each kind of output receives the bytes and stays what it was, as an open that truncates
@@ -182,6 +205,21 @@ mod tests {
         fill(&path("group"), "kept").unwrap();
         let kept = std::fs::metadata(path("group")).unwrap().permissions();
         assert_eq!((kept.mode() & 0o777, read("group")), (0o660, "kept".into()));
+
+        for (name, old, kept) in [
+            ("link", "target", "linked"),
+            ("dangling", "made", "made"),
+            ("one", "other", "both"),
+        ] {
+            let (scratch, mut file) = Scratch::create(&path(name)).unwrap();
+            file.write_all(b"in its place").unwrap();
+            scratch.take_name(&path(name)).unwrap();
+            assert!(!path(name).is_symlink());
+            assert_eq!(
+                (read(name), read(old)),
+                ("in its place".into(), kept.into())
+            );
+        }
 
         // A scratch file that is dropped leaves the output alone.
         drop(Scratch::create(&path("group")).unwrap());

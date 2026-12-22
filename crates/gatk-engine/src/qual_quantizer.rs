@@ -64,6 +64,15 @@ pub enum QuantizerError {
 }
 
 impl QuantizerError {
+    /// The Java class the reference throws.
+    pub fn java_class(&self) -> &'static str {
+        match self {
+            QuantizerError::NoPairToMerge => "java.lang.NullPointerException",
+            QuantizerError::EmptyHistogram => "java.util.NoSuchElementException",
+            _ => "org.broadinstitute.hellbender.exceptions.GATKException",
+        }
+    }
+
     pub fn message(&self) -> String {
         match self {
             QuantizerError::NegativeCounts(histogram) => {

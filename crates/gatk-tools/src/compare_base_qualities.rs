@@ -50,8 +50,9 @@ pub enum CompareError {
     RaggedQualities(usize, usize),
     /// `--round-down-quantized` without `--static-quantized-quals`.
     RoundDownAlone,
-    /// `--throw-on-diff` and the matrix has an off-diagonal entry.
-    QualitiesDiffer,
+    /// `--throw-on-diff` and the matrix has an off-diagonal entry, after the report, given here,
+    /// is written.
+    QualitiesDiffer(String),
 }
 
 impl CompareError {
@@ -72,7 +73,7 @@ impl CompareError {
                  if static-quantized-quals is also used."
                     .to_string()
             }
-            CompareError::QualitiesDiffer => {
+            CompareError::QualitiesDiffer(_) => {
                 "Quality scores from the two BAMs do not match".to_string()
             }
         }
@@ -268,7 +269,7 @@ pub fn compare_base_qualities_of<R: std::borrow::Borrow<BamRecord>>(
 
     let differs = matrix.has_non_diagonal_elements();
     if arguments.throw_on_diff && differs {
-        return Err(CompareError::QualitiesDiffer);
+        return Err(CompareError::QualitiesDiffer(matrix.to_text()));
     }
     Ok(CompareResult {
         report: matrix.to_text(),

@@ -1,8 +1,9 @@
 //! The traversal and the cursor are handed their blocks by a thread that inflates ahead of them.
 //! What they return must be what inflating each block as it was needed returned: the same
-//! records, the same refusal at the same record after the ones before it, and a chunk that still
-//! ends at the first record starting at its end, with blocks past the chunk read by the cursor's
-//! own reader. The file is large enough for many handfuls of blocks.
+//! records, the same refusal at the same record, and a chunk that still ends at the first record
+//! starting at its end, with blocks past the chunk read by the cursor's own reader. A refusal is
+//! htsjdk's, and comes one record early: `BAMFileIterator` decodes a record before it hands out the
+//! one ahead of it. The file is large enough for many handfuls of blocks.
 
 use gatk_engine::reads::{Chunk, ReadsDataSource, ReadsError};
 use htsjdk_bam::cigar::{Cigar, CigarElement, Op};
@@ -10,7 +11,7 @@ use htsjdk_bam::header::{SamHeader, SequenceRecord};
 use htsjdk_bam::reader::BamReader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::writer::BamWriter;
-use htsjdk_bgzf::{vfp, BgzfReader, BgzfWriter};
+use htsjdk_bgzf::{vfp, BgzfWriter};
 use std::io::Write;
 
 const RECORDS: usize = 40_000;
@@ -84,22 +85,6 @@ fn names(
     records.map(|r| r.map(|r| r.read_name)).collect()
 }
 
-/// `BamReader` over the whole inflated stream, which is what the traversal answers to.
-fn whole_stream(header: &[u8], records: &[Vec<u8>]) -> Vec<Result<String, ReadsError>> {
-    let inflated: Vec<u8> = header
-        .iter()
-        .chain(records.iter().flatten())
-        .copied()
-        .collect();
-    BamReader::new(&inflated)
-        .unwrap()
-        .map(|r| {
-            r.map(|r| r.read_name)
-                .map_err(|e| ReadsError::Malformed(format!("{e:?}")))
-        })
-        .collect()
-}
-
 fn expected_names(records: &[Vec<u8>]) -> Vec<Result<String, ReadsError>> {
     records
         .iter()
@@ -108,20 +93,21 @@ fn expected_names(records: &[Vec<u8>]) -> Vec<Result<String, ReadsError>> {
 }
 
 #[test]
-fn a_record_that_does_not_decode_is_refused_after_the_ones_before_it() {
+fn a_record_that_does_not_decode_is_refused_before_the_one_ahead_of_it() {
     let dir = scratch("refused");
     let (header, mut records) = stream();
     let damaged = 35_000;
     // A name longer than the record: the record's length still holds, its decoding fails.
     records[damaged][4 + 8] = 255;
-    let refusal = format!("{:?}", BamRecord::decode(&records[damaged]).unwrap_err());
     let (path, pointers) = write(&dir, &header, &records);
     let source = ReadsDataSource::open_unindexed(&path).unwrap();
 
-    let mut wanted = expected_names(&records[..damaged]);
-    let traversal = names(source.records_all().unwrap());
-    assert_eq!(traversal, whole_stream(&header, &records));
-    wanted.push(Err(ReadsError::Malformed(refusal)));
+    let mut wanted = expected_names(&records[..damaged - 1]);
+    wanted.push(Err(ReadsError::Thrown {
+        class: "java.lang.IndexOutOfBoundsException",
+        message: String::new(),
+    }));
+    assert_eq!(names(source.records_all().unwrap()), wanted);
     let chunk = Chunk {
         start: pointers[0],
         end: pointers[damaged + 10],
@@ -158,7 +144,7 @@ fn a_chunk_ends_at_the_first_record_starting_at_its_end() {
 }
 
 #[test]
-fn a_stream_cut_inside_its_last_record_is_truncated_or_eof_as_before() {
+fn a_stream_cut_inside_its_last_record_is_a_premature_eof() {
     let dir = scratch("cut");
     let (header, mut records) = stream();
     let last = records.last_mut().unwrap();
@@ -167,17 +153,13 @@ fn a_stream_cut_inside_its_last_record_is_truncated_or_eof_as_before() {
     let (path, pointers) = write(&dir, &header, &records);
     let source = ReadsDataSource::open_unindexed(&path).unwrap();
 
-    assert_eq!(
-        names(source.records_all().unwrap()),
-        whole_stream(&header, &records)
-    );
-
-    let mut wanted = expected_names(&records[..RECORDS - 1]);
+    let mut wanted = expected_names(&records[..RECORDS - 2]);
     wanted.push(Err(ReadsError::PrematureEof {
         expected: (length - 4 - 32) as i64,
         received: length - 20 - 4 - 32,
         file: path.display().to_string(),
     }));
+    assert_eq!(names(source.records_all().unwrap()), wanted);
     let chunk = Chunk {
         start: pointers[0],
         end: u64::MAX,
@@ -205,10 +187,6 @@ fn a_block_that_does_not_inflate_is_refused_where_the_records_reach_it() {
     let length = usize::from(u16::from_le_bytes([bam[damaged + 16], bam[damaged + 17]])) + 1;
     bam[damaged + length - 4] ^= 0x01;
     std::fs::write(&path, &bam).unwrap();
-    let refusal = format!(
-        "{:?}",
-        BgzfReader::new(&bam[damaged..]).next_block().unwrap_err()
-    );
 
     // The open no longer inflates the file, so it opens; the reading stops at that block.
     let source = ReadsDataSource::open_unindexed(&path).unwrap();
@@ -221,8 +199,11 @@ fn a_block_that_does_not_inflate_is_refused_where_the_records_reach_it() {
         })
         .count();
     assert!(whole > 0 && whole < RECORDS);
-    let mut wanted = expected_names(&records[..whole]);
-    wanted.push(Err(ReadsError::Malformed(refusal)));
+    let mut wanted = expected_names(&records[..whole - 1]);
+    wanted.push(Err(ReadsError::Thrown {
+        class: "htsjdk.samtools.SAMFormatException",
+        message: "Did not inflate expected amount".to_string(),
+    }));
     assert_eq!(names(source.records_all().unwrap()), wanted);
     let chunk = Chunk {
         start: pointers[0],

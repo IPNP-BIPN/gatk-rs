@@ -49,15 +49,15 @@ about 52 sites in picard-rs and 9 in htsjdk-rs.
 **Feature inputs.** What GATK takes as "any file with features" (`FeatureInput<Feature>`) is read
 through its codecs' rules, with these gaps, of which the last is silent:
 
-- `VariantFiltration --mask` reads VCF, BCF, BED, interval_list, table and GFF3, through the index as
-  GATK does. The other codecs' files (RefSeq, pileup, SEG, MAF, GTF, counts, SV evidence) are a
-  `PortLimitation`.
-- BaseRecalibrator `--known-sites`, Pileup `--metadata` and VariantEval `--strat-intervals` and
-  `--known-cnvs` read VCF, BCF and BED. GATK takes the formats above there too.
-- A line its codec refuses ends the run wherever it is in these files, and in the VCFs that
-  HaplotypeCaller and Mutect2 take beside the reads. GATK reads by the index and never meets a line
-  its queries stay short of, nor parses a genotype nobody asks for: BaseRecalibrator `--known-sites`
-  with a `GT` of `0/7` beside one `ALT` is exit 0 there and exit 3 in the port.
+- `VariantFiltration --mask`, BaseRecalibrator `--known-sites` and VariantEval `--strat-intervals` and
+  `--known-cnvs` read VCF, BCF, BED, interval_list, table and GFF3, through the index as GATK does.
+  The other codecs' files (RefSeq, pileup, SEG, MAF, GTF, counts, SV evidence) are a
+  `PortLimitation`. Pileup `--metadata` reads the same and prints a VCF's records: a feature of
+  another format over a locus is a `PortLimitation`.
+- A line its codec refuses ends the run wherever it is in the VCFs that HaplotypeCaller and Mutect2
+  take beside the reads. GATK reads by the index and never meets a line its queries stay short of:
+  HaplotypeCaller `--dbsnp` with a `GT` of `0/7` beside one `ALT` and samples out of order is exit 0
+  there and exit 3 in the port.
 - An unreadable line is refused in GATK's words, but for two details of a run with `-L`: over a plain
   VCF the port names the record before the line in the file ("just after record at: c1:598-598")
   where GATK names the last one of the interval ("at the first queried after c1:1200"), and a `POS`
@@ -167,7 +167,7 @@ an empty element where an alternate allele has no data (`AS_MQ=57.52,`, the empt
   §1.6.1.8: `key[=value[,...,value]]`. noodles' maintainer, @zaeleus, pointed this out in
   zaeleus/noodles#514. Benjamin decided it on 2026-12-09, under decision 0056.
 - **Where.** Where the file is written, through `gatk_engine::vcf_text::ListFiller`: the two
-  streaming writers (`VcfStream`, `VariantStreamWriter`), `write_variant_output`, the Spark sink and
+  streaming writers (`VcfStream`, `VariantStreamWriter`), `write_variant_output` and
   `encode_vcf_until_refused`. So every GATK tool that writes a VCF follows it, streamed or not.
 - **Fields.** In the port's output, only `AS_MQ` leaves an element empty. It does so at
   annotation, in Mutect2, HaplotypeCaller and VariantAnnotator, when an alternate allele (usually
@@ -198,6 +198,12 @@ with the same sum. Fix open upstream: broadinstitute/gatk#9146.
 **Funcotator, on two odd inputs.** Whether a VCF is on b37 goes by the names and the lengths of its
 contigs; GATK also compares the MD5s where the VCF's contig lines carry them. A gzipped table of a
 `locatableXSV` source is refused when the sources are opened, where GATK fails at its first query.
+
+**A pipe as a Spark tool's output receives the file.** Disq joins a Spark tool's parts in a file of
+its own and gives it the output's name, so in GATK 4.7.0.0 a file takes the pipe's place and the
+pipe's reader receives nothing (`PrintVariantsSpark` and `PrintReadsSpark`, measured). The port
+writes into the pipe, as both do in the other tools. Over an old file or a link it does as GATK: a
+new file has the name, and what the link led to is left alone.
 
 ## 6. Covering arrays that compare refusals only
 

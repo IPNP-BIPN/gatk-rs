@@ -21,8 +21,8 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
         _ => IdMethod::ConcatAll,
     };
     let include_filtered = flag(parser, "INCLUDE_FILTERED");
-    if streamed(&input, &output, include_filtered, method).is_some() {
-        return Ok(0);
+    if let Some(written) = streamed(&input, &output, include_filtered, method) {
+        return written.map(|()| 0).map_err(|_| trouble(&output));
     }
     let list = convert(&vcf_text(&input)?, include_filtered, method)
         .map_err(|error| thrown(error.java_class(), error.message()))?;
@@ -30,11 +30,30 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
     Ok(0)
 }
 
+/// `doWork`'s `catch (IOException)`: an output that took no more is renamed or deleted.
+fn trouble(output: &str) -> Thrown {
+    // Not `/dev/stdout` and the like, which are not this run's alone.
+    if !output.starts_with("/dev/")
+        && std::fs::rename(output, format!("{output}.incomplete")).is_err()
+    {
+        let _ = std::fs::remove_file(output);
+    }
+    Thrown::non_user(
+        "picard.PicardException",
+        "Trouble writing IntervalList. Renamed <OUTPUT> to <OUTPUT>.incomplete to avoid misuse.",
+    )
+}
+
 /// [`convert`] a record at a time, into a scratch file put in place at the end.
 ///
-/// `None` when anything is refused or fails: nothing is written, so the whole-text path refuses in
-/// its own words. The text is the one [`vcf_text`] reads ([`vcf_lines`]).
-fn streamed(input: &str, output: &str, include_filtered: bool, method: IdMethod) -> Option<()> {
+/// `None` when anything is refused or fails before that: nothing is written, so the whole-text path
+/// refuses in its own words. The text is the one [`vcf_text`] reads ([`vcf_lines`]).
+fn streamed(
+    input: &str,
+    output: &str,
+    include_filtered: bool,
+    method: IdMethod,
+) -> Option<std::io::Result<()>> {
     let mut lines = vcf_lines(input)?;
     let (header, header_lines) = lines.read_header().ok()?;
     let vcf = htsjdk_vcf::reader::read_vcf(&header).ok()?;
@@ -57,5 +76,5 @@ fn streamed(input: &str, output: &str, include_filtered: bool, method: IdMethod)
         write_interval(&mut out, &merged).ok()?;
     }
     out.into_inner().ok()?;
-    scratch.put_in_place(output).ok()
+    Some(scratch.put_in_place(output))
 }

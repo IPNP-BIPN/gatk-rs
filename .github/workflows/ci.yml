@@ -712,12 +712,12 @@ jobs:
             suites: "htsget-reader interpreter-tools genomicsdb-import genomicsdb-query sv-evidence"
           - group: oracle-backed
             index: "74/75"
-            slug: "sv-partitions-gcnv-frozen-nvscorevariants-vets-isolation-forest-port-limitations"
-            suites: "sv-partitions gcnv-frozen nvscorevariants vets-isolation-forest port-limitations"
+            slug: "sv-partitions-gcnv-frozen-nvscorevariants-vets-isolation-forest-read-inputs"
+            suites: "sv-partitions gcnv-frozen nvscorevariants vets-isolation-forest read-inputs"
           - group: oracle-backed
             index: "75/75"
-            slug: "gcnv-ploidy-paths"
-            suites: "gcnv-ploidy-paths"
+            slug: "port-limitations-gcnv-ploidy-paths"
+            suites: "port-limitations gcnv-ploidy-paths"
     steps:
       - uses: actions/checkout@v7
 
@@ -1156,6 +1156,9 @@ jobs:
 
       - name: Build the port binary, in the shipped profile (as in `argument-coverage`)
         run: cargo build --profile dist -p gatk-cli
+
+      - name: Room for the Broad's image, which the replay of a tool that needs no python pulls
+        run: sudo rm -rf /usr/local/lib/android
 
       - name: Fuzz the reference and replay against the port
         run: |
@@ -1641,6 +1644,12 @@ jobs:
         # tools/coverage/run_array.py rewrites an output only through a rule it declares, so the
         # set of masks a tool's 100% is judged against stays closed.
         run: python3 tools/coverage/check_normalisations.py
+
+      - name: The covering arrays are made from the fixtures
+        # An array generated without its fixtures has rows with nothing to read, which match.
+        run: |
+          python3 tools/coverage/check_arrays.py
+          python3 tools/coverage/compare_measured.py --self-test
 
       - name: ROADMAP.md's counts are generated, not written
         run: python3 tools/reports/roadmap_counts.py --check

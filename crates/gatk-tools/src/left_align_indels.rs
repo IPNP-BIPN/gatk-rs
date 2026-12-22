@@ -189,7 +189,7 @@ pub fn left_align_indels_to(
         if let Err(error) = left_align(&mut read, &bases) {
             refusal = Some(error);
             // Only stops the writer; the refusal itself is the one kept above.
-            return Err(ReadsError::Malformed(String::new()));
+            return Err(crate::sam_output::refused());
         }
         Ok(read)
     });
@@ -203,12 +203,7 @@ pub fn left_align_indels_to(
         deflater,
         md5,
     );
-    match (written, refusal) {
-        (Err(_), Some(error)) => Err(RewriteError::Refusal(error)),
-        (Err(error), None) => Err(RewriteError::Traversal(error)),
-        (Ok(Err(error)), _) => Err(RewriteError::Io(error)),
-        (Ok(Ok(written)), _) => Ok(written),
-    }
+    crate::sam_output::rewritten(written, refusal)
 }
 
 #[cfg(test)]

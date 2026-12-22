@@ -129,6 +129,34 @@ impl Thrown {
         }
     }
 
+    /// An exception by its binary name, whose class says which handler catches it.
+    pub fn of_class(exception: &'static str, message: impl Into<String>) -> Self {
+        let failure = if exception.starts_with(COMMANDLINE_EXCEPTION) {
+            Failure::CommandLine
+        } else if exception.starts_with(USER_EXCEPTION) {
+            Failure::User
+        } else {
+            Failure::Other
+        };
+        Self {
+            failure,
+            exception,
+            message: Some(message.into()),
+        }
+    }
+
+    /// What `work` answers, or the exception that unwound through it.
+    pub fn catch<T>(work: impl FnOnce() -> Result<T, Self>) -> Result<T, Self> {
+        use gatk_engine::java_exception::JavaException;
+        use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+        catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|payload| {
+            match payload.downcast::<JavaException>() {
+                Ok(thrown) => Err(Self::non_user(thrown.class, thrown.message)),
+                Err(panic) => resume_unwind(panic),
+            }
+        })
+    }
+
     /// Whether `handleUserException` is the handler this reaches.
     pub fn is_user(&self) -> bool {
         is_user_exception(self.failure)

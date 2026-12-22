@@ -1,0 +1,1068 @@
+//! `SamReaderFactory.open` for the tools that open their reads themselves rather than through
+//! [`super::read_walker_startup`]: a BAM is opened as it is, SAM text is parsed a line at a time
+//! and a CRAM decoded a container at a time, where the source is traversed, and into a scratch BAM
+//! only for the callers that seek about in it. Nothing holds the file.
+
+use super::*;
+use gatk_engine::reads::QueryInterval;
+use htsjdk_bam::text_parse::ValidationStringency;
+use std::io::{BufRead, Read};
+use std::path::Path;
+
+/// The reads at `path` as a [`ReadsDataSource`], `index` being what the caller found beside them.
+///
+/// For a BAM, `index` is its `.bai`, opened as [`ReadsDataSource::open`] does; for a CRAM, its
+/// `.crai` or `.bai`, refused here when it is neither. SAM text has no index. Text that does
+/// not start as SAM, and anything else that is not CRAM, goes to the BAM open, so its refusal is
+/// the one it was. A CRAM or a SAM line that does not decode is refused where the traversal reaches
+/// it.
+pub(crate) fn open_reads(
+    parser: &Parser,
+    path: &Path,
+    index: Option<&Path>,
+) -> Result<ReadsDataSource, Thrown> {
+    open_reads_at(parser, path, index, stringency(parser))
+}
+
+/// [`open_reads`] for a tool that opens them with a factory of its own.
+pub(crate) fn open_reads_at(
+    parser: &Parser,
+    path: &Path,
+    index: Option<&Path>,
+    stringency: ValidationStringency,
+) -> Result<ReadsDataSource, Thrown> {
+    open(path, index, stringency, || {
+        argument(parser, "reference").map(Some).ok_or_else(|| {
+            Thrown::user(
+                "A reference file is required when using CRAM files.  A reference is specified \
+                 with the -R command line argument.",
+            )
+        })
+    })
+}
+
+/// [`open_reads`] for a tool that opens its reads with a bare `new ReadsPathDataSource(path)`,
+/// which is given no reference: a CRAM decodes until a slice needs one, and is refused there.
+pub(crate) fn open_reads_without_reference(
+    path: &Path,
+    stringency: ValidationStringency,
+) -> Result<ReadsDataSource, Thrown> {
+    open(path, None, stringency, || Ok(None))
+}
+
+/// What the tool's own argument says of a SAM line that breaks a rule: `--read-validation-stringency`,
+/// SILENT by default, or `--VALIDATION_STRINGENCY`, STRICT by default.
+pub(crate) fn stringency(parser: &Parser) -> ValidationStringency {
+    let given = argument(parser, "read-validation-stringency")
+        .or_else(|| argument(parser, "VALIDATION_STRINGENCY"));
+    match given.as_deref() {
+        Some("STRICT") => ValidationStringency::Strict,
+        Some("LENIENT") => ValidationStringency::Lenient,
+        _ => ValidationStringency::Silent,
+    }
+}
+
+fn open(
+    path: &Path,
+    index: Option<&Path>,
+    stringency: ValidationStringency,
+    cram_reference: impl FnOnce() -> Result<Option<String>, Thrown>,
+) -> Result<ReadsDataSource, Thrown> {
+    let as_bam = || {
+        match index {
+            Some(index) => ReadsDataSource::open(path, index),
+            None => ReadsDataSource::open_unindexed(path),
+        }
+        .map_err(reads_traversal_error)
+    };
+    let mut magic = [0u8; 4];
+    let read = std::fs::File::open(path)
+        .and_then(|mut file| file.read(&mut magic))
+        .unwrap_or(0);
+    let magic = &magic[..read];
+    if magic.is_empty()
+        || magic == gatk_tools::read_walker_refusal::BAM_MAGIC
+        || gatk_tools::read_walker_refusal::is_block_compressed(magic)
+    {
+        return as_bam();
+    }
+    if magic == b"CRAM" {
+        return cram_source(path, cram_reference()?, index, false);
+    }
+    sam_source(path, stringency)?.map_or_else(as_bam, Ok)
+}
+
+thread_local! {
+    /// Where each CRAM or SAM text opened by this thread's tool leaves the refusal its decode ended
+    /// with.
+    static DECODE_REFUSALS: std::cell::RefCell<Vec<Refusal>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+type Refusal = std::sync::Arc<std::sync::Mutex<Option<Thrown>>>;
+
+/// The refusal of the CRAMs and SAM texts opened since the last call, if a traversal reached one: what the tool
+/// ends with, whatever it made of the read error, since nothing in GATK catches htsjdk's.
+pub(crate) fn take_decode_refusal() -> Option<Thrown> {
+    DECODE_REFUSALS
+        .take()
+        .into_iter()
+        .find_map(|refusal| refusal.lock().ok()?.take())
+}
+
+/// The CRAM at `path` as a source, queried by `index` when there is one. Only its header and the
+/// index are read here. `disq` reads the containers its index gives, which need none after them to
+/// end the file.
+pub(crate) fn cram_source(
+    path: &Path,
+    reference: Option<String>,
+    index: Option<&Path>,
+    disq: bool,
+) -> Result<ReadsDataSource, Thrown> {
+    let header = open_cram(path)?.header;
+    let index = index.map(|index| cram_index(index, &header)).transpose()?;
+    let indexed = index.is_some();
+    let at = path.to_path_buf();
+    Ok(decoded_source(path, header, indexed, move |intervals| {
+        let query = index.as_ref().zip(intervals);
+        let query = query.map(|(index, intervals)| Query::new(index, intervals));
+        let needs_end = !(disq && index.is_some());
+        Ok(cram_records(&at, reference.as_deref(), query, needs_end))
+    }))
+}
+
+/// The SAM text at `path` as a source, `None` when its first record does not parse. Only that and
+/// the header are read here.
+pub(crate) fn sam_source(
+    path: &Path,
+    stringency: ValidationStringency,
+) -> Result<Option<ReadsDataSource>, Thrown> {
+    let mut text = SamText::open(path, stringency)?;
+    if matches!(text.next(), Some(Err(_))) {
+        return Ok(None);
+    }
+    let at = path.to_path_buf();
+    Ok(Some(decoded_source(path, text.header, false, move |_| {
+        SamText::open(&at, stringency)
+    })))
+}
+
+/// The file at `path` as a source: decoded where it is traversed, and transcoded to a scratch BAM
+/// when it is asked for more than one traversal of its intervals.
+fn decoded_source<I>(
+    path: &Path,
+    header: SamHeader,
+    indexed: bool,
+    records: impl Fn(Option<&[QueryInterval]>) -> Result<I, Thrown> + Send + Sync + 'static,
+) -> ReadsDataSource
+where
+    I: Iterator<Item = Result<htsjdk_bam::record::BamRecord, Thrown>> + 'static,
+{
+    let refusal = Refusal::default();
+    DECODE_REFUSALS.with_borrow_mut(|refusals| refusals.push(refusal.clone()));
+    let refused = move |thrown: Thrown| {
+        let error = gatk_engine::reads::ReadsError::Malformed(format!("{thrown:?}"));
+        *refusal.lock().expect("no decode panicked") = Some(thrown);
+        error
+    };
+    let records = std::sync::Arc::new(records);
+    let (decoded, decode_refused) = (records.clone(), refused.clone());
+    let decode = move |intervals: Option<&[QueryInterval]>| {
+        let refused = decode_refused.clone();
+        let records = decoded(intervals).map_err(&refused)?;
+        Ok(
+            Box::new(records.map(move |record| record.map_err(&refused)))
+                as gatk_engine::reads::DecodedRecords,
+        )
+    };
+    let own_header = header.clone();
+    let transcode = move || {
+        let mut refusal = None;
+        let records = records(None)
+            .map_err(&refused)?
+            .map_while(|record| record.map_err(|error| refusal = Some(error)).ok());
+        let (scratch, bai) = write_scratch(&own_header, records, indexed).map_err(&refused)?;
+        if let Some(refusal) = refusal {
+            return Err(refused(refusal));
+        }
+        let mut source = ReadsDataSource::open_unindexed(&scratch.0)?;
+        if let Some(bai) = bai {
+            source.load_index_bytes(&bai)?;
+        }
+        Ok(source)
+    };
+    ReadsDataSource::decoded(path, header, indexed, Box::new(decode), Box::new(transcode))
+}
+
+/// Whether `path` is SAM text: not a BAM, a CRAM or block compressed. htsjdk cannot query one,
+/// and it has no index whatever sits beside it.
+pub(crate) fn is_sam_text(path: &Path) -> bool {
+    let mut magic = [0u8; 4];
+    let read = std::fs::File::open(path)
+        .and_then(|mut file| file.read(&mut magic))
+        .unwrap_or(0);
+    let magic = &magic[..read];
+    !magic.is_empty()
+        && magic != gatk_tools::read_walker_refusal::BAM_MAGIC
+        && magic != b"CRAM"
+        && !gatk_tools::read_walker_refusal::is_block_compressed(magic)
+}
+
+/// `ReadsPathDataSource.isQueryableByInterval` for one file: an index found beside it, which SAM
+/// text never has.
+pub(crate) fn is_indexed(path: &Path) -> bool {
+    !is_sam_text(path) && gatk_engine::reads::find_index(path).is_some()
+}
+
+/// The inputs no index was given for or found beside, which SAM text always is.
+pub(crate) fn unindexed_inputs(parser: &Parser) -> Vec<String> {
+    let given = !arguments(parser, "read-index").is_empty();
+    let mut inputs = arguments(parser, "input");
+    inputs.retain(|path| {
+        let path = Path::new(path);
+        is_sam_text(path) || !(given || is_indexed(path))
+    });
+    inputs
+}
+
+/// `ReadsPathDataSource.raiseExceptionForMissingIndex`, which names them.
+pub(crate) fn missing_index(parser: &Parser, reason: &str) -> Thrown {
+    let commands: String = unindexed_inputs(parser)
+        .iter()
+        .map(|path| format!("\nsamtools index {}", java_absolute_path(path)))
+        .collect();
+    Thrown::user(format!(
+        "{reason}\nPlease index all input files:\n{commands}\n"
+    ))
+}
+
+/// `GATKTool.validateSequenceDictionaries` for reads, a reference and a master dictionary, which
+/// the argument turns off wholesale. A CRAM input asks more of both: the master and the reference
+/// must hold every contig the reads do.
+pub(crate) fn validate_reads_dictionaries(
+    parser: &Parser,
+    master: Option<&SamHeader>,
+    reference: Option<&SamHeader>,
+    reads: &SamHeader,
+    cram: bool,
+) -> Result<(), Thrown> {
+    if flag(parser, "disable-sequence-dictionary-validation") {
+        return Ok(());
+    }
+    let check = |name1: &str, dict1: &SamHeader, name2: &str, dict2: &SamHeader, superset: bool| {
+        gatk_tools::sequence_dictionary::validate(
+            name1,
+            &dict1.sequences,
+            name2,
+            &dict2.sequences,
+            superset,
+            false,
+        )
+        .map_err(|refusal| Thrown {
+            failure: Failure::User,
+            exception: refusal.java_class(),
+            message: Some(refusal.message()),
+        })
+    };
+    if let Some(master) = master {
+        check("master sequence dictionary", master, "reads", reads, cram)?;
+        if let Some(reference) = reference {
+            check(
+                "master sequence dictionary",
+                master,
+                "reference",
+                reference,
+                cram,
+            )?;
+        }
+    }
+    if let Some(reference) = reference {
+        check("reference", reference, "reads", reads, cram)?;
+    }
+    Ok(())
+}
+
+/// A scratch BAM in the temporary directory, removed when dropped. The source has opened it by
+/// then, and holds what it needs of it.
+pub(crate) struct Scratch(pub(crate) std::path::PathBuf);
+
+impl Scratch {
+    /// A name of its own, where nothing is yet.
+    pub(crate) fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Scratch(std::env::temp_dir().join(format!(
+            ".gatk-rs-reads.{}.{}.bam",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        )))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// The scratch BAM, written from `records`. Level one: it is read once, right away, so time beats
+/// size. Its `.bai`, when asked for, is built as it is written.
+pub(crate) fn write_scratch(
+    header: &SamHeader,
+    records: impl Iterator<Item = htsjdk_bam::record::BamRecord>,
+    indexed: bool,
+) -> Result<(Scratch, Option<Vec<u8>>), Thrown> {
+    use std::io::Write;
+    let failure = |error: String| Thrown::non_user(PORT_FAILURE, error);
+    let scratch = Scratch::new();
+    let file = std::io::BufWriter::with_capacity(
+        1 << 20,
+        std::fs::File::create(&scratch.0).map_err(|error| failure(error.to_string()))?,
+    );
+    let (mut file, bai) = gatk_tools::sam_output::write_stream(
+        file,
+        header,
+        records.map(Ok),
+        indexed,
+        1,
+        htsjdk_bgzf::Deflater::Gkl,
+    )
+    .map_err(|error| failure(format!("{error:?}")))?;
+    file.flush().map_err(|error| failure(error.to_string()))?;
+    Ok((scratch, bai))
+}
+
+/// The CRAM at `path` as htsjdk-cram reads it, its header read.
+fn open_cram(path: &Path) -> Result<htsjdk_cram::reader::CramReader<'static>, Thrown> {
+    htsjdk_cram::reader::CramReader::from_read(Containers::open(path, None)?).map_err(cram_refusal)
+}
+
+pub(crate) fn cram_refusal(error: htsjdk_cram::reader::CramError) -> Thrown {
+    Thrown {
+        // The crate prints an exception with no message as Java's string concatenation does.
+        message: Some(error.message()).filter(|message| message != "null"),
+        ..Thrown::non_user(error.java_exception(), "")
+    }
+}
+
+/// The threads that decode a CRAM, and the containers decoded at once. Two keep up with a walker, and
+/// htsjdk-cram's reader, which holds as many as the pool of the thread it is on has threads, held
+/// eight on rayon's own, in twice the memory.
+const CRAM_THREADS: usize = 2;
+
+/// A CRAM decoded against `reference` one container at a time, ending with its refusal if it has
+/// one.
+///
+/// [`cram_decode`](super::cram_decode) decodes the containers of one reference it is certain of,
+/// and htsjdk-cram the others, and the rest of the file once they are more: what makes a container
+/// uncertain is most often how the whole file was written.
+fn cram_records(
+    path: &Path,
+    reference: Option<&str>,
+    query: Option<Query>,
+    needs_end: bool,
+) -> impl Iterator<Item = Result<htsjdk_bam::record::BamRecord, Thrown>> {
+    let (path, reference) = (path.to_path_buf(), reference.map(str::to_string));
+    let (sender, containers) = std::sync::mpsc::sync_channel(1);
+    let decode = move || -> Result<(), Thrown> {
+        let _pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(rayon::current_num_threads().min(CRAM_THREADS))
+            .use_current_thread()
+            .build()
+            .map_err(|error| Thrown::non_user(PORT_FAILURE, error.to_string()))?;
+        let unreadable = |error: std::io::Error| Thrown::user(error.to_string());
+        let mut containers = Containers::open(&path, query)?;
+        let mut fasta: Box<dyn htsjdk_cram::reader::ReferenceSource> = match &reference {
+            Some(reference) => cram_reference(reference),
+            // `CRAMLazyReferenceSource`, which throws for the first sequence a slice needs.
+            None => Box::new(htsjdk_cram::reader::LazyReference),
+        };
+        let mut preamble = Vec::new();
+        let mut decoders = None;
+        if let (Some(reference), 3) = (&reference, containers.major) {
+            preamble = containers.take_kept().map_err(unreadable)?;
+            let header = htsjdk_cram::reader::CramReader::from_read(&preamble[..])
+                .map_err(cram_refusal)?
+                .header;
+            let decoder = || super::cram_decode::Decoder::new(&header, Path::new(reference));
+            decoders = decoder().zip(decoder());
+        }
+        let (mut certain, mut uncertain) = (0, 0);
+        loop {
+            // The containers left to htsjdk-cram.
+            let mut left = Vec::new();
+            while let Some((one, other)) = &mut decoders {
+                let Some(first) = containers.take_single().map_err(unreadable)? else {
+                    break;
+                };
+                let second = containers.take_single().map_err(unreadable)?;
+                let decoded = rayon::join(
+                    || one.decode(&first),
+                    || second.as_deref().and_then(|second| other.decode(second)),
+                );
+                for (bytes, records) in [(Some(first), decoded.0), (second, decoded.1)] {
+                    match records {
+                        Some(records) if left.is_empty() => {
+                            certain += 1;
+                            if sender.send(records).is_err() {
+                                // The traversal ended before the file.
+                                return Ok(());
+                            }
+                        }
+                        _ => left.extend(bytes.unwrap_or_default()),
+                    }
+                }
+                if !left.is_empty() {
+                    uncertain += 1;
+                    break;
+                }
+            }
+            if uncertain > certain {
+                decoders = None;
+            }
+            containers.stops_at_single = decoders.is_some();
+            let input = preamble.chain(&left[..]).chain(&mut containers);
+            let mut reader =
+                htsjdk_cram::reader::CramReader::from_read(input).map_err(cram_refusal)?;
+            while let Some(records) = reader
+                .next_container(fasta.as_mut())
+                .map_err(cram_refusal)?
+            {
+                if sender.send(records).is_err() {
+                    return Ok(());
+                }
+            }
+            drop(reader);
+            if !containers.stopped() {
+                break;
+            }
+        }
+        if containers.cut && needs_end {
+            // The end of the file where `CramContainerIterator` reads a container's header.
+            return Err(cram_refusal(htsjdk_cram::file::FileError::Truncated.into()));
+        }
+        Ok(())
+    };
+    let mut decoding = Some(std::thread::spawn(decode));
+    let mut container = Vec::new().into_iter();
+    std::iter::from_fn(move || loop {
+        if let Some(record) = container.next() {
+            return Some(Ok(record));
+        }
+        match containers.recv() {
+            Ok(records) => container = records.into_iter(),
+            Err(_) => {
+                return match decoding.take()?.join() {
+                    Ok(ended) => ended.err().map(Err),
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
+            }
+        }
+    })
+}
+
+/// A CRAM's bytes: all of them, or for a query the containers `CRAMFileReader.query` decodes, those
+/// the index gives whose headers say that a read of theirs may overlap an interval. From the first
+/// header that does not parse on, every byte, so that the reader refuses what it refuses of the
+/// whole file.
+struct Containers {
+    file: htsjdk_nio::Input,
+    length: u64,
+    query: Option<Query>,
+    /// Zero for a file whose start does not parse.
+    major: u8,
+    /// Where the next container starts, and the bytes before it still to hand over.
+    at: u64,
+    kept: std::ops::Range<u64>,
+    /// Whether `kept` is a whole container of one reference, or of none.
+    single: bool,
+    /// Whether reading ends before such a container.
+    stops_at_single: bool,
+    /// Whether no container is left to read, and whether the file ended where one was expected.
+    done: bool,
+    cut: bool,
+}
+
+/// `CRAMFileReader.query` over optimized intervals: what `CramSpanContainerIterator` walks.
+struct Query {
+    intervals: Vec<QueryInterval>,
+    chunks: std::vec::IntoIter<htsjdk_bam::index::Chunk>,
+    /// The offset of the last container of the chunk being read.
+    last: u64,
+}
+
+impl Query {
+    fn new(index: &htsjdk_bam::index::BamIndex, intervals: &[QueryInterval]) -> Self {
+        let chunks: Vec<_> = intervals
+            .iter()
+            .filter_map(|interval| {
+                let reference = index.references.get(interval.reference_index as usize)?;
+                htsjdk_bam::query::chunks_overlapping(
+                    &reference.bins,
+                    &reference.linear_index,
+                    interval.start,
+                    interval.end,
+                )
+            })
+            .flatten()
+            .collect();
+        Query {
+            intervals: intervals.to_vec(),
+            chunks: htsjdk_bam::query::optimize_chunk_list(&chunks, 0).into_iter(),
+            last: 0,
+        }
+    }
+
+    /// The container to read at or after `at`.
+    fn next(&mut self, at: u64) -> Option<u64> {
+        let mut next = at;
+        while next > self.last {
+            let chunk = self.chunks.next()?;
+            next = next.max(chunk.start >> 16);
+            self.last = chunk.end >> 16;
+        }
+        Some(next)
+    }
+
+    /// `CRAMIterator.containerMatchesQuery`. The unmapped reads placed at their mates are outside
+    /// the span a header gives, so a query that reaches nothing else of a container misses them.
+    fn matches(&self, header: &htsjdk_cram::container::ContainerHeader) -> bool {
+        let container = QueryInterval {
+            reference_index: header.reference_context_id,
+            start: header.alignment_start,
+            end: header.alignment_start + header.alignment_span - 1,
+        };
+        header.reference_context_id < 0
+            || self
+                .intervals
+                .iter()
+                .any(|interval| container.overlaps(interval))
+    }
+}
+
+/// `SamIndexes.asBaiSeekableStreamOrNull`: the index at `path`, a `.bai` as it is and a `.crai` as
+/// `CRAIIndex.openCraiFileAsBaiStream` makes one of it, or `CRAMFileReader`'s refusal of it.
+fn cram_index(path: &Path, header: &SamHeader) -> Result<htsjdk_bam::index::BamIndex, Thrown> {
+    let bytes = gatk_engine::reads::open_path(path)
+        .and_then(|file| {
+            let mut bytes = Vec::new();
+            std::io::BufReader::new(file).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })
+        .map_err(|error| Thrown::user(error.to_string()))?;
+    let bai = if bytes.starts_with(b"BAI\x01") {
+        bytes
+    } else if bytes.starts_with(&[0x1f, 0x8b]) {
+        let refused = |message| Thrown::non_user("htsjdk.samtools.cram.CRAMException", message);
+        let mut decoder = flate2::read::MultiGzDecoder::new(&bytes[..]);
+        if decoder.header().is_none() {
+            return Err(Thrown::non_user(
+                "htsjdk.samtools.util.RuntimeIOException",
+                "Error reading CRAI index from output stream",
+            ));
+        }
+        let mut text = Vec::new();
+        // `Scanner` takes a stream that fails for one that has ended.
+        // shortcut: it also forgets the last kilobyte it had read of it, which leaves GATK a cut
+        // index of fewer entries than this one, and most often of none.
+        let _ = decoder.read_to_end(&mut text);
+        let mut entries = Vec::new();
+        for line in String::from_utf8_lossy(&text).lines() {
+            let entry = htsjdk_cram::crai::CraiEntry::parse(line)
+                .map_err(|error| refused(error.message()))?;
+            // `BAIEntry`'s own refusals, of what indexes a slice of several references or none.
+            let (start, span) = (entry.alignment_start, entry.alignment_span);
+            if entry.sequence_id == -2 {
+                let message = "Attempt to create BAI entry from a multi ref context";
+                return Err(refused(message.to_string()));
+            }
+            if entry.sequence_id == -1 && !(matches!(start, -1 | 0) && matches!(span, 0 | 1)) {
+                return Err(refused(format!(
+                    "Attempt to create a bai entry for an unmapped slice with unexpected \
+                     alignment start ({start}) or span ({span}) values"
+                )));
+            }
+            entries.push(htsjdk_cram::bai::BaiEntry {
+                reference: entry.sequence_id,
+                alignment_start: entry.alignment_start,
+                alignment_span: entry.alignment_span,
+                mapped: 0,
+                unmapped: 0,
+                unplaced: 0,
+                container_offset: entry.container_start_byte_offset,
+                slice_offset: i64::from(entry.slice_byte_offset_from_compression_header_start),
+                landmark_index: 0,
+            });
+        }
+        let lengths = header.sequences.iter().map(|sequence| sequence.length);
+        let mut indexer = htsjdk_cram::bai::CramBaiIndexer::new(lengths.collect());
+        indexer.process_container(entries).map_err(cram_refusal)?;
+        indexer.finish()
+    } else {
+        return Err(Thrown::non_user(
+            "java.lang.IllegalArgumentException",
+            "CRAM index must be a BAI or CRAI stream",
+        ));
+    };
+    htsjdk_bam::index::read_bai(&bai)
+        .map_err(|error| Thrown::non_user("htsjdk.samtools.SAMException", format!("{error:?}")))
+}
+
+impl Containers {
+    fn open(path: &Path, query: Option<Query>) -> Result<Self, Thrown> {
+        gatk_engine::reads::open_path(path)
+            .and_then(|file| Self::new(file, query))
+            .map_err(|error| Thrown::user(error.to_string()))
+    }
+
+    fn new(file: htsjdk_nio::Input, query: Option<Query>) -> std::io::Result<Self> {
+        let length = file.len()?;
+        let mut containers = Containers {
+            file,
+            length,
+            query,
+            major: 0,
+            at: length,
+            kept: 0..length,
+            single: false,
+            stops_at_single: false,
+            done: true,
+            cut: false,
+        };
+        if let Some((definition, _, at)) =
+            containers.parse(0, |bytes| htsjdk_cram::file::read_preamble(bytes).ok())?
+        {
+            containers.major = definition.major;
+            containers.at = at as u64;
+            containers.kept = 0..containers.at.min(length);
+            containers.done = false;
+        }
+        Ok(containers)
+    }
+
+    /// What `parse` makes of the bytes from `at`, given more of them until it makes something.
+    fn parse<T>(&self, at: u64, parse: impl Fn(&[u8]) -> Option<T>) -> std::io::Result<Option<T>> {
+        let mut bytes = Vec::new();
+        loop {
+            let read = bytes.len() as u64;
+            let wanted = (read * 4).max(1 << 10).min(self.length - at);
+            if wanted == read {
+                return Ok(None);
+            }
+            bytes.resize(wanted as usize, 0);
+            self.file
+                .read_exact_at(&mut bytes[read as usize..], at + read)?;
+            if let Some(parsed) = parse(&bytes) {
+                return Ok(Some(parsed));
+            }
+        }
+    }
+
+    /// Moves `kept`, once handed over, to the next container to read.
+    fn advance(&mut self) -> std::io::Result<()> {
+        while self.kept.is_empty() && !self.done {
+            if let Some(query) = &mut self.query {
+                let Some(next) = query.next(self.at) else {
+                    self.done = true;
+                    break;
+                };
+                self.at = next;
+            }
+            self.single = false;
+            if self.at >= self.length {
+                (self.done, self.cut) = (true, true);
+                break;
+            }
+            let header = self.parse(self.at, |bytes| {
+                htsjdk_cram::container::ContainerHeader::read(bytes, self.major).ok()
+            })?;
+            let Some(header) = header else {
+                self.done = true;
+                self.kept = self.at..self.length;
+                break;
+            };
+            if header.is_eof() {
+                self.done = true;
+                break;
+            }
+            let end = self.at + header.byte_length as u64 + header.blocks_byte_size.max(0) as u64;
+            if self
+                .query
+                .as_ref()
+                .is_none_or(|query| query.matches(&header))
+            {
+                self.kept = self.at..end.min(self.length);
+                self.single = header.reference_context_id >= -1 && end <= self.length;
+            }
+            self.at = end;
+        }
+        Ok(())
+    }
+
+    /// The bytes kept, all at once.
+    fn take_kept(&mut self) -> std::io::Result<Vec<u8>> {
+        let mut bytes = vec![0; (self.kept.end - self.kept.start) as usize];
+        self.file.read_exact_at(&mut bytes, self.kept.start)?;
+        self.kept.start = self.kept.end;
+        Ok(bytes)
+    }
+
+    /// The next container, if it is one of one reference or of none.
+    fn take_single(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+        self.advance()?;
+        if self.kept.is_empty() || !self.single {
+            return Ok(None);
+        }
+        self.take_kept().map(Some)
+    }
+
+    /// Whether reading ended before a container of one reference, and not at the end.
+    fn stopped(&self) -> bool {
+        self.stops_at_single && self.single && !self.kept.is_empty()
+    }
+}
+
+impl Read for Containers {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.advance()?;
+        if self.stopped() {
+            return Ok(0);
+        }
+        let wanted = (self.kept.end - self.kept.start).min(buffer.len() as u64) as usize;
+        let read = self.file.read_at(&mut buffer[..wanted], self.kept.start)?;
+        self.kept.start += read as u64;
+        Ok(read)
+    }
+}
+
+/// The records of SAM text read a line at a time, as `read_sam` reads it whole: the header is the
+/// leading `@` lines and blank lines are skipped. A line that does not parse ends them. Bytes that
+/// are not UTF-8 are the replacement character, as `BufferedLineReader` decodes them.
+struct SamText {
+    reader: std::io::BufReader<htsjdk_nio::Input>,
+    stringency: ValidationStringency,
+    path: std::path::PathBuf,
+    header: SamHeader,
+    contigs: std::collections::HashMap<String, i32>,
+    /// The next line, empty at the end, and its number from one.
+    line: Vec<u8>,
+    number: usize,
+}
+
+impl SamText {
+    fn open(path: &Path, stringency: ValidationStringency) -> Result<SamText, Thrown> {
+        let unreadable = |error: std::io::Error| Thrown::user(error.to_string());
+        let file = gatk_engine::reads::open_path(path).map_err(unreadable)?;
+        let mut reader = std::io::BufReader::with_capacity(1 << 20, file);
+        let mut line = Vec::new();
+        let text = leading_header_lines(&mut reader, &mut line).map_err(unreadable)?;
+        let text = String::from_utf8_lossy(&text);
+        let header = htsjdk_bam::reader::parse_header_text(&text);
+        let contigs = (0..)
+            .zip(&header.sequences)
+            .map(|(index, sequence)| (sequence.name.clone(), index))
+            .collect();
+        Ok(SamText {
+            reader,
+            stringency,
+            path: path.to_path_buf(),
+            header,
+            contigs,
+            line,
+            number: text.lines().count() + 1,
+        })
+    }
+
+    /// The record of the line, `None` for a blank one.
+    fn parsed(&self) -> Result<Option<htsjdk_bam::record::BamRecord>, Thrown> {
+        use htsjdk_bam::text_parse::ParseError;
+        let refused = |reason: String| {
+            let refusal = gatk_tools::read_walker_refusal::Refusal::NotSamText {
+                reason,
+                file: Some(self.path.display().to_string()),
+                number: self.number,
+                line: String::from_utf8_lossy(&self.line)
+                    .trim_end_matches(['\n', '\r'])
+                    .to_string(),
+            };
+            Thrown::non_user(refusal.exception(), refusal.message())
+        };
+        let line = String::from_utf8_lossy(&self.line);
+        // `str::lines`, which `read_sam` splits by, drops a trailing `\r`.
+        let line = line.trim_end_matches('\n').trim_end_matches('\r');
+        if line.is_empty() {
+            return Ok(None);
+        }
+        let contig = |name: &str| self.contigs.get(name).copied();
+        htsjdk_bam::text_parse::parse_line_with(line, contig, self.stringency)
+            .map(Some)
+            .map_err(|error| {
+                refused(match error {
+                    ParseError::NotEnoughFields(_) => "Not enough fields".to_string(),
+                    // shortcut: the port's own words for the other reasons, until one is pinned.
+                    error => format!("{error:?}"),
+                })
+            })
+    }
+}
+
+impl Iterator for SamText {
+    type Item = Result<htsjdk_bam::record::BamRecord, Thrown>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while !self.line.is_empty() {
+            let parsed = self.parsed();
+            self.line.clear();
+            self.number += 1;
+            if parsed.is_ok() {
+                if let Err(error) = self.reader.read_until(b'\n', &mut self.line) {
+                    return Some(Err(Thrown::user(error.to_string())));
+                }
+            }
+            if let Some(record) = parsed.transpose() {
+                return Some(record);
+            }
+        }
+        None
+    }
+}
+
+/// The leading `@` lines of SAM text, each ended by a bare `\n`; `line` is left holding the first
+/// line past them, empty at the end of the text.
+fn leading_header_lines(reader: &mut impl BufRead, line: &mut Vec<u8>) -> std::io::Result<Vec<u8>> {
+    let mut text = Vec::new();
+    loop {
+        line.clear();
+        reader.read_until(b'\n', line)?;
+        if !line.starts_with(b"@") {
+            return Ok(text);
+        }
+        let end = line
+            .iter()
+            .rposition(|byte| !b"\r\n".contains(byte))
+            .map_or(0, |last| last + 1);
+        text.extend_from_slice(&line[..end]);
+        text.push(b'\n');
+    }
+}
+
+/// The header of reads that are not a BAM, without reading past it: a CRAM's (which, like
+/// `ReadsPathDataSource`, takes a `--reference` to open), or the leading `@` lines of text, so a
+/// VCF or a BED handed over as reads has an empty one.
+pub(crate) fn non_bam_header(parser: &Parser, path: &Path) -> Result<SamHeader, Thrown> {
+    let unreadable = |error: std::io::Error| Thrown::user(error.to_string());
+    let mut reader =
+        std::io::BufReader::new(gatk_engine::reads::open_path(path).map_err(unreadable)?);
+    if reader.fill_buf().map_err(unreadable)?.starts_with(b"CRAM") {
+        if argument(parser, "reference").is_none() {
+            return Err(Thrown::user(
+                "A reference file is required when using CRAM files.  A reference is specified \
+                 with the -R command line argument.",
+            ));
+        }
+        return htsjdk_cram::reader::CramReader::from_read(reader)
+            .map(|reader| reader.header)
+            .map_err(|error| Thrown::non_user(error.java_exception(), error.message()));
+    }
+    let text = leading_header_lines(&mut reader, &mut Vec::new()).map_err(unreadable)?;
+    Ok(htsjdk_bam::reader::parse_header_text(
+        &String::from_utf8_lossy(&text),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// SAM text read a line at a time, decoded or transcoded, is the records and the header
+    /// `read_sam` reads whole, blank lines and `\r\n` included, up to a line that is not SAM.
+    #[test]
+    fn sam_text_is_the_records_read_sam_reads() {
+        let text = "@HD\tVN:1.6\tSO:coordinate\r\n@SQ\tSN:chr1\tLN:100000\n@RG\tID:0\tSM:s\n\
+                    a\t0\tchr1\t10\t60\t4M\t*\t0\t0\tACGT\tIIII\tRG:Z:0\r\n\n\
+                    b\t16\tchr1\t20\t60\t4M\t*\t0\t0\tACGT\tIIII\tRG:Z:0\n\
+                    c\t4\t*\t0\t0\t*\t*\t0\t0\tACGT\tIIII";
+        let path =
+            std::env::temp_dir().join(format!("gatk-rs-reads-input-{}.sam", std::process::id()));
+        std::fs::write(&path, text).unwrap();
+        let strict = || sam_source(&path, ValidationStringency::Strict).unwrap();
+        let source = strict().expect("SAM text");
+        let (expected_header, expected) =
+            htsjdk_bam::sam_file::read_sam(&text.replace('\r', "")).unwrap();
+        assert_eq!(source.header(), &expected_header);
+        assert_eq!(source.iter_all().unwrap(), expected);
+        assert_eq!(source.iter_all().unwrap(), expected);
+        assert_eq!(take_decode_refusal(), None);
+
+        // A mapping quality without a contig, and a comment in Latin-1.
+        let lax = format!(
+            "{}\nd\t0\t*\t0\t60\t*\t*\t0\t0\tACGT\tIIII\tCO:Z:",
+            text.replace('\r', "")
+        );
+        std::fs::write(&path, [lax.as_bytes(), b"\xe9"].concat()).unwrap();
+        assert!(strict().expect("SAM text").iter_all().is_err());
+        assert!(take_decode_refusal().is_some());
+        let silent = ValidationStringency::Silent;
+        let source = sam_source(&path, silent).unwrap().expect("SAM text");
+        let expected = htsjdk_bam::sam_file::read_sam_with(&format!("{lax}\u{fffd}"), silent);
+        assert_eq!(source.iter_all().unwrap(), expected.unwrap().1);
+
+        std::fs::write(&path, format!("{text}\nd\t4\n")).unwrap();
+        let source = strict().expect("SAM text");
+        assert!(source.iter_all().is_err());
+        let _ = std::fs::remove_file(&path);
+        let refusal = take_decode_refusal().unwrap();
+        assert_eq!(refusal.exception, "htsjdk.samtools.SAMFormatException");
+        assert_eq!(
+            refusal.message.unwrap(),
+            format!(
+                "Error parsing text SAM file. Not enough fields; File {}; Line 8\nLine: d\t4",
+                path.display()
+            )
+        );
+    }
+
+    /// Two contigs and unplaced reads, over the four containers htsjdk's writer makes of them.
+    fn cram(name: &str) -> (std::path::PathBuf, std::path::PathBuf, Vec<u8>) {
+        let dir = std::env::temp_dir().join(format!("gatk-rs-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fasta = dir.join("r.fasta");
+        let bases = |length: usize| -> String {
+            (0..length)
+                .map(|i| ['A', 'C', 'G', 'T'][i * i % 7 % 4])
+                .collect()
+        };
+        let (one, two) = (bases(200_000), bases(1_000));
+        std::fs::write(&fasta, format!(">chr1\n{one}\n>chr2\n{two}\n")).unwrap();
+        std::fs::write(
+            dir.join("r.fasta.fai"),
+            "chr1\t200000\t6\t200000\t200001\nchr2\t1000\t200013\t1000\t1001\n",
+        )
+        .unwrap();
+        let mut text = String::from(
+            "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:200000\n@SQ\tSN:chr2\tLN:1000\n",
+        );
+        for i in 0..12_000 {
+            // Every tenth is unmapped at its mate's place.
+            let (flag, cigar) = if i % 10 == 9 { (4, "*") } else { (0, "8M") };
+            text += &format!(
+                "a{i}\t{flag}\tchr1\t{}\t60\t{cigar}\t*\t0\t0\tACGTACGT\tIIIIIIII\n",
+                1 + i * 10
+            );
+        }
+        text += "b\t0\tchr2\t10\t60\t8M\t*\t0\t0\tACGTACGT\tIIIIIIII\n";
+        text += "c\t4\t*\t0\t0\t*\t*\t0\t0\tACGTACGT\tIIIIIIII\n";
+        let (header, records) = htsjdk_bam::sam_file::read_sam(&text).unwrap();
+        let mut reference = htsjdk_cram::reader::FastaReference::open(&fasta);
+        let (cram, bai) = htsjdk_cram::writer::write_cram_with(
+            &header,
+            &records,
+            "id",
+            &mut reference,
+            htsjdk_cram::writer::WriterOptions::default(),
+            true,
+        )
+        .unwrap();
+        let path = dir.join("r.cram");
+        std::fs::write(&path, &cram).unwrap();
+        std::fs::write(path.with_extension("bai"), bai.unwrap()).unwrap();
+        (path, fasta, cram)
+    }
+
+    fn opened(path: &Path, fasta: &Path) -> ReadsDataSource {
+        let fasta = fasta.to_str().map(String::from);
+        cram_source(path, fasta, Some(&path.with_extension("bai")), false).unwrap()
+    }
+
+    /// The first query of a source decodes the containers its intervals reach, and the next is
+    /// answered by the BAM the whole file transcodes to: the same records, fewer bytes read.
+    #[test]
+    fn a_cram_query_decoded_is_the_query_of_its_bam() {
+        let (path, fasta, cram) = cram("cram-query");
+        let open = || opened(&path, &fasta);
+        let of = |contig: &str, start, end| gatk_engine::interval::SimpleInterval {
+            contig: contig.to_string(),
+            start,
+            end,
+        };
+        let all = open().iter_all().unwrap();
+        assert_eq!(all.len(), 12_002);
+        for (intervals, expected) in [
+            (vec![of("chr1", 101, 200)], Some(10)),
+            (vec![of("chr1", 95, 95), of("chr1", 99_000, 101_000)], None),
+            (
+                vec![of("chr1", 119_985, 200_000), of("chr2", 1, 1_000)],
+                None,
+            ),
+            (vec![of("chr2", 900, 1_000)], Some(0)),
+            (
+                vec![of("chr1", 1, 200_000), of("chr2", 1, 1_000)],
+                Some(12_001),
+            ),
+        ] {
+            let source = open();
+            let decoded = source.query(&intervals).unwrap();
+            assert_eq!(decoded, source.query(&intervals).unwrap(), "{intervals:?}");
+            assert!(
+                expected.is_none_or(|count| count == decoded.len()),
+                "{intervals:?}"
+            );
+            // The BAM is there now, and holds every record.
+            assert_eq!(source.iter_all().unwrap(), all);
+        }
+        // An unmapped read at its mate's place, past the span of its container: GATK misses it too.
+        let edge = [of("chr1", 119_990, 200_000)];
+        assert_eq!(open().query(&edge).unwrap(), []);
+        let mut bytes = Vec::new();
+        let index = cram_index(&path.with_extension("bai"), open().header()).unwrap();
+        let query = Query::new(
+            &index,
+            &[QueryInterval {
+                reference_index: 1,
+                start: 1,
+                end: 1_000,
+            }],
+        );
+        Containers::new(gatk_engine::reads::open_path(&path).unwrap(), Some(query))
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert!(
+            bytes.len() < cram.len() / 2,
+            "{} of {}",
+            bytes.len(),
+            cram.len()
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A container that does not decode is refused by the traversal that reaches it, and by no
+    /// other, in htsjdk's words whatever the tool makes of the error.
+    #[test]
+    fn a_damaged_container_is_refused_where_it_is_read() {
+        let (path, fasta, cram) = cram("cram-damaged");
+        let cut = cram.len() - 60;
+        std::fs::write(&path, &cram[..cut]).unwrap();
+        let open = || opened(&path, &fasta);
+        let early = gatk_engine::interval::SimpleInterval {
+            contig: "chr1".to_string(),
+            start: 1,
+            end: 50,
+        };
+        assert_eq!(open().query(std::slice::from_ref(&early)).unwrap().len(), 5);
+        assert_eq!(take_decode_refusal(), None);
+        assert!(open().iter_all().is_err());
+        assert!(take_decode_refusal().is_some());
+        assert_eq!(take_decode_refusal(), None);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Text that is not SAM is left to the BAM open, whose refusal it was.
+    #[test]
+    fn text_that_is_not_sam_is_not_a_source() {
+        let path =
+            std::env::temp_dir().join(format!("gatk-rs-reads-input-{}.vcf", std::process::id()));
+        std::fs::write(&path, "##fileformat=VCFv4.2\n#CHROM\tPOS\n").unwrap();
+        let source = sam_source(&path, ValidationStringency::Strict).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(source.is_none());
+    }
+}

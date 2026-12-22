@@ -21,7 +21,7 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
     });
     assert_writable(&output)?;
     // `SamReaderFactory.open`, which is where a missing input is refused, as the stream's own.
-    let file = std::fs::read(&input).map_err(|_| {
+    let file = crate::runners::open_file(&input).map_err(|_| {
         thrown(
             "htsjdk.samtools.util.RuntimeIOException",
             format!(
@@ -30,7 +30,7 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
             ),
         )
     })?;
-    let bai = build(&file).map_err(|error| thrown(error.java_class(), error.message()))?;
+    let bai = build(file).map_err(|error| thrown(error.java_class(), error.message()))?;
     std::fs::write(&output, bai)
         .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
     Ok(0)
