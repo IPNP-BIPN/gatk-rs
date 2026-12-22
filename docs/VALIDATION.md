@@ -138,7 +138,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | CrosscheckFingerprints | picard-rs | oracle-backed | not vendored | not vendored | 24/24 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | CrosscheckReadGroupFingerprints | picard-rs | oracle-backed | not vendored | not vendored | 20/20 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | DenoiseReadCounts | gatk-rs | oracle-backed | 18 suite | 0 suite | 20/20 (100.0%) | 2 | 1915 probes (+133), 0/9 diverge | 48/48 | 8 | 0 | none | yes |
-| DepthOfCoverage | gatk-rs | oracle-backed | 82 suite | 0 suite | 20/20 (100.0%) | 2 | 3024 probes (+74), 0/14 diverge | 6/7 | 3 | 0 | none | tests |
+| DepthOfCoverage | gatk-rs | oracle-backed | 82 suite | 0 suite | 20/20 (100.0%) | 2 | 3024 probes (+74), 0/14 diverge | 6/7 | 3 | 0 | none; limit [gene-coverage-order](#gene-coverage-order) | tests |
 | DetermineGermlineContigPloidy | gatk-rs | oracle-backed | 521 suite | 317 suite | 18/18 (100.0%) | 2 | 1048 probes (+0), 0/2 diverge | 7/7 | 4 | 0 | none | yes |
 | DiscoverVariantsFromContigAlignmentsSAMSpark | gatk-rs | oracle-backed | 96 | 12 | 19/19 (100.0%) | 2 | 3993 probes (+0), 0/7 diverge | 0/1 | 7 | 0 | none; limit [array-wall-clock](#array-wall-clock), [array-spark-task](#array-spark-task) | tests |
 | DownsampleByDuplicateSet | gatk-rs | oracle-backed | 76 suite | 22 suite | 28/28 (100.0%) | 2 | 2413 probes (+69), 0/20 diverge | 6/6 | 4 | 0 | none; limit [bgzf-deflate](#bgzf-deflate) | yes, same calls |
@@ -420,6 +420,14 @@ Verdict: byte-identical in the refusal's message; the task, stage and TID number
 Verdict: byte-identical once CollectF1R2Counts' histogram columns are put in label order and LocalAssembler's traversals are sorted in one orientation.
 
 CollectF1R2Counts' depth-one histograms come out of a map keyed by a pair holding an enum, whose hash is an identity hash; LocalAssembler keeps its traversals in a `HashSet<Traversal>` hashed by its contigs' identity hashes. The witnesses run the reference twice (`tools/reports/prove_limits.py`), LocalAssembler's second time under HotSpot's other identity-hash generator (`-XX:hashCode=0`): on native x86-64 eight runs with the same CPUs drew one order (run 50627869058, AMD EPYC 9V74), and so did runs with 1 and with 4 CPUs (run 50667221613, Xeon 8573C).
+
+### gene-coverage-order
+
+**DepthOfCoverage writes the transcripts of one gene in an order identity hashes decide.** Tools: DepthOfCoverage.
+
+Verdict: the same rows, with the transcripts of a gene that end together in another order; nothing is masked, so the replay of `testGeneListAllGenesCompletelyCoveredByIntervals` stays a difference.
+
+The genes being covered are the keys of a `HashMap`, and `RefSeqFeature` has no `hashCode`, so the map's order is that of `System.identityHashCode`. Measured 2026-12-23 with the 4.7.0.0 jar on native arm64 (Java 17.0.21.1): the command of `DepthOfCoverageIntegrationTest`'s `testGeneListAllGenesCompletelyCoveredByIntervals`, run seven times, as it is, twice, and with `-XX:+UnlockExperimentalVMOptions -XX:hashCode=N` for N = 5 (the default), 0, 2, 3 and 1. The first three give one order of `sample_gene_summary` and each of the other four an order of its own: gene SLC35E2B's 1425331 comes before its 1530856, and after it with N = 1. Sorted, the rows of all seven are the same. The same jar on x86-64 gives another order again, of the same rows.
 
 ### array-scorer-pickle
 
