@@ -14881,11 +14881,30 @@ pub fn print_distant_mates(parser: &Parser) -> Outcome {
         version: crate::TOOLKIT_VERSION,
     };
     let (level, deflater) = output_compression(parser);
-    let (bytes, bai) = gatk_tools::print_distant_mates::print_distant_mates_with(
-        &source, &options, &filter, level, deflater,
+    if output.ends_with(".sam") || output.ends_with(".cram") {
+        // Text and CRAM are re-encoded from the finished BAM by `createSAMWriter`'s rules.
+        let (bytes, bai) = gatk_tools::print_distant_mates::print_distant_mates_with(
+            &source, &options, &filter, level, deflater,
+        )
+        .map_err(reads_traversal_error)?;
+        return write_bam(parser, &output, &bytes, bai);
+    }
+    // `createSAMWriter` reads `--output-cram-version` for a BAM too, before the file exists.
+    reads_output::cram_minor_version(parser)?;
+    let tmp_dir = argument(parser, "tmp-dir").map_or_else(std::env::temp_dir, Into::into);
+    let written = gatk_tools::print_distant_mates::print_distant_mates_to(
+        std::path::Path::new(&output),
+        &source,
+        &options,
+        &filter,
+        &tmp_dir,
+        level,
+        deflater,
+        flag(parser, "create-output-bam-md5"),
     )
-    .map_err(|error| Thrown::user(format!("{error:?}")))?;
-    write_bam(parser, &output, &bytes, bai)
+    .map_err(reads_traversal_error)?
+    .map_err(|error| could_not_write(&output, error))?;
+    write_bam_companions(parser, &output, written)
 }
 
 /// `CompareIntervalLists.doWork`: two interval lists, and whether they cover the same bases.
