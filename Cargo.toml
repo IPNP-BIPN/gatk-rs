@@ -26,9 +26,12 @@ repository = "https://github.com/IPNP-BIPN/gatk-rs"
 # BWA-MEM for `BwaSpark` and what is built on it: Fulcrum Genomics' bwa-mem3 through its MIT Rust
 # API (decision of 2026-12-14, replacing IPNP-BIPN/bwa-mem4). bwa-mem3 is C++, so this is the one
 # C++ dependency of the default binary, named as such in the C-free build job (#1730).
-# bwa-mem3-sys is listed only for `bwa_shim_set_verbosity`, which the safe crate does not export.
+# bwa-mem3-sys is listed for `bwa_shim_set_verbosity`, which the safe crate does not export, and for
+# `sse42`: by default all but its kernels is compiled for AVX2, a constructor that runs before `main`
+# included, so no command of the binary would start on an x86-64 CPU without AVX. The kernels are
+# picked at run time either way.
 bwa-mem3-rs = "=0.6.3"
-bwa-mem3-sys = "=0.6.3"
+bwa-mem3-sys = { version = "=0.6.3", features = ["sse42"] }
 # bwa-mem3 neither builds an index nor reads bwa 0.7's image, so an image's FASTA is indexed by
 # bwa-mem4's pure-Rust indexer, whose five files are byte for byte those of `bwa-mem2 index`
 # (chr20), the format bwa-mem3 loads. The aligner crates stay only for `ContigAligner` (see there).
