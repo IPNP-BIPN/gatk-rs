@@ -154,20 +154,17 @@ fn pileup(reads: &[Read], locus: usize) -> Vec<Element<'_>> {
         let offset = locus - read.start;
         // The cigar is 12M2D18M, so the two deleted reference positions are the thirteenth and
         // fourteenth of the span and every read base after them sits two further along.
-        let (base, qual, deletion) = if read.deletion && (12..14).contains(&offset) {
-            (b'D', 0u8, true)
+        let deletion = read.deletion && (12..14).contains(&offset);
+        let index = if read.deletion && offset >= 14 {
+            offset - 2
         } else {
-            let index = if read.deletion && offset >= 14 {
-                offset - 2
-            } else {
-                offset
-            };
-            (read.bases[index], read.quals[index], false)
+            offset
         };
         elements.push(Element {
             sample: &read.sample,
-            base,
-            qual,
+            bases: &read.bases,
+            quals: &read.quals,
+            offset: index as i32,
             reverse_strand: read.reverse,
             first_of_pair: false,
             mapping_quality: read.mapping_quality,
@@ -350,6 +347,27 @@ fn the_base_quality_test_is_strict() {
             ..Args::default()
         },
     );
+}
+
+/// To Java a quality of 128 or more is negative.
+#[test]
+fn a_negative_quality_is_not_counted() {
+    let read = |quality: u8| Read {
+        sample: "alpha".to_string(),
+        start: 1,
+        mapping_quality: 60,
+        reverse: false,
+        deletion: false,
+        bases: b"A".to_vec(),
+        quals: vec![quality],
+    };
+    let histograms = |reads: &[Read]| {
+        let mut collector = Collector::new(Args::default(), &["alpha".to_string()]);
+        collector.process(&pileup(reads, 1), Some("CAG"));
+        metrics("alpha", collector.ref_histograms("alpha"))
+    };
+    assert_eq!(histograms(&[read(200)]), histograms(&[]));
+    assert_ne!(histograms(&[read(40)]), histograms(&[]));
 }
 
 #[test]

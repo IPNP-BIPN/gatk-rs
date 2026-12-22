@@ -108,7 +108,11 @@ pub struct Element {
 /// `getCurrentState`.
 ///
 /// `reference_base` is the base at the locus; an N there is answered before any depth is counted.
-pub fn state_at(reference_base: u8, pileup: &[Element], arguments: &Arguments) -> State {
+pub fn state_at(
+    reference_base: u8,
+    pileup: impl IntoIterator<Item = Element>,
+    arguments: &Arguments,
+) -> State {
     if reference_base.eq_ignore_ascii_case(&b'N') {
         return State::RefN;
     }

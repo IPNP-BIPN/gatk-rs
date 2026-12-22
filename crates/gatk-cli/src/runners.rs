@@ -32,8 +32,10 @@ use gatk_engine::interval_arguments::{SetRule, TraversalParameters};
 use gatk_engine::reads::ReadsDataSource;
 use gatk_tools::index_feature_file::{self, Refusal, Source};
 use gatk_tools::main_entry::{Failure, Thrown, PORT_FAILURE, PORT_LIMITATION};
+use gatk_tools::sam_output::PartialFile;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
+use htsjdk_bam::text_parse::ValidationStringency;
 
 mod funcotator;
 pub(crate) mod reads_output;
@@ -1211,7 +1213,7 @@ fn transcode_reads(
     {
         return Ok(None);
     }
-    reads_input::sam_source(path)?.map(transcoded).transpose()
+    (reads_input::sam_source(path, reads_input::stringency(parser))?.map(transcoded)).transpose()
 }
 
 fn read_walker_startup(parser: &Parser, tool: &str) -> Result<ReadWalkerStart, Thrown> {
@@ -2230,16 +2232,43 @@ pub(crate) fn is_coordinate_sorted(bam: &[u8]) -> bool {
         .is_some_and(|line| line.contains("SO:coordinate"))
 }
 
-/// Every record's virtual offset in a BAM, plus the offset after the last one and the file's size.
+/// `std::fs::read`'s refusals without its read: the open, and a directory's.
+pub(crate) fn open_file(path: &str) -> std::io::Result<std::fs::File> {
+    let file = std::fs::File::open(path)?;
+    if file.metadata()?.is_dir() {
+        return Err(std::io::ErrorKind::IsADirectory.into());
+    }
+    Ok(file)
+}
+
+/// The virtual offset of one record in every `granularity` of a BAM, the count of its records, and
+/// the offset after the last one.
 ///
 /// `SBIIndexWriter` is fed one pointer per record and closed with the position the next record
 /// would have gone to, so a walker is what the tool needs from the file and not its records: the
 /// bytes are skipped by their own length prefix and never decoded.
-fn record_offsets(bam: &[u8]) -> Result<(Vec<u64>, u64), Thrown> {
-    use std::io::Read;
+fn record_offsets(
+    bam: impl std::io::Read,
+    granularity: u64,
+) -> Result<(Vec<u64>, u64, u64), Thrown> {
+    use std::io::{BufRead, Read};
 
     let truncated = || Thrown::user("The BAM ends inside a record".to_string());
-    let mut reader = gatk_engine::bgzf::Reader::new(bam);
+    let mut reader =
+        gatk_engine::bgzf::Reader::new(std::io::BufReader::with_capacity(1 << 17, bam));
+    // `take` and `sink`, without the copy between: the end of the stream is no refusal here.
+    let skip = |reader: &mut gatk_engine::bgzf::Reader<_>, length: u64| {
+        let mut left = length;
+        while left > 0 {
+            let at_hand = reader.fill_buf().map_err(|_| truncated())?.len() as u64;
+            if at_hand == 0 {
+                break;
+            }
+            reader.consume(at_hand.min(left) as usize);
+            left -= at_hand.min(left);
+        }
+        Ok::<(), Thrown>(())
+    };
 
     // The header, which is skipped whole: its text and its reference names decide nothing here.
     let mut magic = [0u8; 4];
@@ -2247,47 +2276,39 @@ fn record_offsets(bam: &[u8]) -> Result<(Vec<u64>, u64), Thrown> {
     if magic != htsjdk_bam::writer::BAM_MAGIC {
         return Err(Thrown::user("The file is not a BAM".to_string()));
     }
-    let read_i32 = |reader: &mut gatk_engine::bgzf::Reader<&[u8]>| -> Result<i32, Thrown> {
+    let read_i32 = |reader: &mut gatk_engine::bgzf::Reader<_>| -> Result<i32, Thrown> {
         let mut bytes = [0u8; 4];
         reader.read_exact(&mut bytes).map_err(|_| truncated())?;
         Ok(i32::from_le_bytes(bytes))
     };
     let text_length = read_i32(&mut reader)?;
-    std::io::copy(
-        &mut std::io::Read::by_ref(&mut reader).take(text_length as u64),
-        &mut std::io::sink(),
-    )
-    .map_err(|_| truncated())?;
+    skip(&mut reader, text_length as u64)?;
     let references = read_i32(&mut reader)?;
     for _ in 0..references {
         let name_length = read_i32(&mut reader)?;
-        std::io::copy(
-            &mut std::io::Read::by_ref(&mut reader).take(name_length as u64),
-            &mut std::io::sink(),
-        )
-        .map_err(|_| truncated())?;
+        skip(&mut reader, name_length as u64)?;
         let _length = read_i32(&mut reader)?;
     }
 
     let mut offsets = Vec::new();
+    let mut records = 0u64;
     let mut next_start = u64::from(reader.virtual_position());
     loop {
-        let start = u64::from(reader.virtual_position());
+        let start = next_start;
         let mut size_bytes = [0u8; 4];
         match reader.read_exact(&mut size_bytes) {
             Ok(()) => {}
             Err(_) => break,
         }
         let block_size = i32::from_le_bytes(size_bytes);
-        std::io::copy(
-            &mut std::io::Read::by_ref(&mut reader).take(block_size as u64),
-            &mut std::io::sink(),
-        )
-        .map_err(|_| truncated())?;
-        offsets.push(start);
+        skip(&mut reader, block_size as u64)?;
+        if gatk_tools::create_hadoop_bam_splitting_index::keeps(records, granularity) {
+            offsets.push(start);
+        }
+        records += 1;
         next_start = u64::from(reader.virtual_position());
     }
-    Ok((offsets, next_start))
+    Ok((offsets, records, next_start))
 }
 
 /// `CreateHadoopBamSplittingIndex.doWork`, with the BAM read and the index written.
@@ -2298,6 +2319,7 @@ fn record_offsets(bam: &[u8]) -> Result<(Vec<u64>, u64), Thrown> {
 /// extension; and the last entry is where the next record would have gone, which for an empty BAM
 /// is the file's own length rather than anything inside it.
 pub fn create_hadoop_bam_splitting_index(parser: &Parser) -> Outcome {
+    use gatk_tools::build_bam_index::{build, IndexError};
     use gatk_tools::create_hadoop_bam_splitting_index as sbi;
 
     let granularity = scalar(parser, "splitting-index-granularity")
@@ -2318,36 +2340,32 @@ pub fn create_hadoop_bam_splitting_index(parser: &Parser) -> Outcome {
     // is handed. The golden carries the prefix and the class both.
     sbi::assert_is_bam(&input).map_err(bad_input)?;
 
-    let bytes = std::fs::read(&input)
-        .map_err(|_| Thrown::user(gatk_tools::read_walker_refusal::cannot_read(&input, false)))?;
+    let cannot_read = |_| Thrown::user(gatk_tools::read_walker_refusal::cannot_read(&input, false));
+    let bam = open_file(&input).map_err(cannot_read)?;
+    let bytes = bam.metadata().map_err(cannot_read)?.len();
     // The `.sbi` stream is opened before a record is read, and an `IOException` from it is this
     // user error.
     let output = argument(parser, "output").unwrap_or_else(|| sbi::default_output(&input));
     let not_created = || Thrown::user("Couldn't create splitting index");
     let mut file = std::fs::File::create(&output).map_err(|_| not_created())?;
-    let (offsets, next_start) = record_offsets(&bytes)?;
-    let entries = sbi::offsets(&offsets, granularity as u64, next_start);
-    let index = sbi::write(
-        bytes.len() as u64,
-        offsets.len() as u64,
-        granularity as u64,
-        &entries,
-    );
+    let (mut entries, records, next_start) = record_offsets(bam, granularity as u64)?;
+    entries.push(next_start);
+    let index = sbi::write(bytes, records, granularity as u64, &entries);
 
     std::io::Write::write_all(&mut file, &index).map_err(|_| not_created())?;
 
     if flag(parser, "create-bai") {
         // Only the `.bai` path reads the records, so only it cares how they are sorted.
-        if !is_coordinate_sorted(&bytes) {
-            return Err(bad_input(
+        let bai = build(open_file(&input).map_err(cannot_read)?).map_err(|error| match error {
+            IndexError::NotCoordinateSorted => bad_input(
                 "Cannot create a .bai index for a file that isn't coordinate sorted.".to_string(),
-            ));
-        }
+            ),
+            IndexError::Read(class, message) => Thrown::non_user(class, message),
+            error => Thrown::user(error.message()),
+        })?;
         // The companion's name REPLACES the index's extension, so `reads.bam.sbi` becomes
         // `reads.bam.bai` and an output named `elsewhere.idx` becomes `elsewhere.bai`.
         let companion = sbi::bai_companion(&output);
-        let bai = htsjdk_bam::build_index::build_bam_index(&bytes)
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
         std::fs::write(&companion, bai).map_err(|error| {
             Thrown::non_user(
                 PORT_FAILURE,
@@ -2537,7 +2555,7 @@ impl OnTheFlyIndex {
         TribbleIndex {
             index_type,
             version: VERSION,
-            indexed_path: format!("file://{path}"),
+            indexed_path: gatk_tools::gatk_path::file_uri(path),
             // `close()` writes the index with `writeBasedOnFeaturePath`, which STATS the file it has
             // just finished: the size and the timestamp are the written file's. The md5 is not
             // computed and stays empty.
@@ -3435,7 +3453,7 @@ pub fn preprocess_intervals(parser: &Parser) -> Outcome {
 /// `--max-depth-per-sample` above zero used to be refused here as the port's own limitation. It is
 /// not any more: the reservoir and leveling downsamplers are wired into the read-state managers, so
 /// the argument thins a pileup the way the reference thins it (#1102).
-fn locus_traversal_error(error: gatk_tools::locus_walker::LocusWalkerError) -> Thrown {
+pub(crate) fn locus_traversal_error(error: gatk_tools::locus_walker::LocusWalkerError) -> Thrown {
     match error {
         // `Utils.nonEmpty` in `IntervalOverlappingIterator`, which is not a `UserException`: the
         // handler prints the class. Only `-L unmapped` alone gives a walker an empty list.
@@ -3451,6 +3469,18 @@ fn locus_traversal_error(error: gatk_tools::locus_walker::LocusWalkerError) -> T
             "java.lang.IllegalArgumentException",
             "samples list must not be empty",
         ),
+        gatk_tools::locus_walker::LocusWalkerError::NegativeMaxDepth(depth) => {
+            Thrown::command_line(format!(
+                "Argument max-depth-per-sample has a bad value: {depth}. should be a positive number"
+            ))
+        }
+        // A read of a group the header does not declare, which `WellformedReadFilter` lets through.
+        gatk_tools::locus_walker::LocusWalkerError::States(
+            error @ gatk_engine::read_states::ReadStateError::UndeclaredSample(_),
+        ) => {
+            let error = gatk_engine::assembly_region_walker::WalkerError::from(error);
+            Thrown::non_user(error.class(), error.message())
+        }
         error => Thrown::user(format!("{error:?}")),
     }
 }
@@ -3532,6 +3562,7 @@ pub fn pileup(parser: &Parser) -> Outcome {
     if streamable {
         let scratch = format!("{output}.partial");
         if let Ok(file) = std::fs::File::create(&scratch) {
+            let scratch = PartialFile(scratch.into());
             let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
             let mut window = BaseWindow::default();
             let reads = gatk_tools::read_walker::traverse_iter(
@@ -3568,12 +3599,10 @@ pub fn pileup(parser: &Parser) -> Outcome {
             );
             let written = done.is_ok()
                 && std::io::Write::flush(&mut out).is_ok()
-                && std::fs::rename(&scratch, &output).is_ok();
+                && std::fs::rename(&scratch.0, &output).is_ok();
             if written {
                 return Ok(None);
             }
-            drop(out);
-            let _ = std::fs::remove_file(&scratch);
             bases = load(&mut reference, true)?;
         }
     }
@@ -5864,13 +5893,8 @@ pub fn collect_allelic_counts(parser: &Parser) -> Outcome {
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
 
-    // `ReadUtils.getSamplesFromHeader(...)`: the SM of the first read group, which is the column
-    // name the table carries.
-    let sample = header
-        .read_groups
-        .iter()
-        .find_map(|group| group.attributes.get("SM").map(str::to_string))
-        .unwrap_or_default();
+    // `onTraversalStart`, so before the traversal looks at its own arguments.
+    let sample = sample_name(&header)?;
 
     let filter = read_filter(parser, &filters, &header)?;
     // `hasUserSuppliedIntervals`: `-L unmapped` alone is an EMPTY list of intervals, which the
@@ -5894,7 +5918,8 @@ pub fn collect_allelic_counts(parser: &Parser) -> Outcome {
     // A locus at a time when the traversal allows it; any refusal is answered by the whole-list
     // path below, which refuses as it always did.
     if gatk_tools::locus_walker::streams(&options) && !source.traverses_unmapped() {
-        let mut counts = Vec::new();
+        use std::io::Write;
+        let mut rows = allelic_count_rows(parser)?;
         let reads =
             gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &|_: &BamRecord| {
                 true
@@ -5909,15 +5934,12 @@ pub fn collect_allelic_counts(parser: &Parser) -> Outcome {
             &filter,
             gatk_tools::locus_walker::SEGMENT_READS,
             |one| match allelic_count_at(&mut reference, minimum_base_quality, &one) {
-                Ok(count) => {
-                    counts.extend(count);
-                    true
-                }
+                Ok(count) => count.is_none_or(|count| writeln!(rows, "{count}").is_ok()),
                 Err(_) => false,
             },
         );
         if done.is_ok() {
-            return write_allelic_counts(&header, &sample, &counts, &output);
+            return write_allelic_counts(&header, &sample, rows, &output);
         }
     }
 
@@ -5944,7 +5966,10 @@ fn allelic_counts_table(
     for one in applied {
         counts.extend(allelic_count_at(reference, minimum_base_quality, one)?);
     }
-    write_allelic_counts(header, sample, &counts, output)
+    let sequences = &header.sequences;
+    let table = gatk_tools::collect_allelic_counts::write(sequences, sample, &counts);
+    write_file(output, table.as_bytes())?;
+    Ok(None)
 }
 
 /// `AllelicCountCollector.collectAtLocus` at one locus.
@@ -5956,7 +5981,7 @@ fn allelic_count_at(
     // `referenceContext.getBase()`: the one base under the locus, upper-cased and with its
     // IUPAC codes flattened like every other reference query in this engine.
     let bases = reference
-        .query(
+        .query_windowed(
             &one.context.contig,
             one.context.position,
             one.context.position,
@@ -5988,18 +6013,35 @@ fn allelic_count_at(
     ))
 }
 
+/// Where the table's rows, one a position, wait for the end of a traversal that may refuse the run:
+/// a file in `--tmp-dir`, removed once it is closed.
+fn allelic_count_rows(parser: &Parser) -> Result<std::io::BufWriter<std::fs::File>, Thrown> {
+    let directory = argument(parser, "tmp-dir").map_or_else(std::env::temp_dir, Into::into);
+    let rows = tempfile::tempfile_in(&directory).map_err(|error| {
+        Thrown::non_user(PORT_FAILURE, format!("{}: {error}", directory.display()))
+    })?;
+    Ok(std::io::BufWriter::new(rows))
+}
+
 /// The table, with the whole `@SQ` record, M5 and UR included: `metadata.toHeader()` keeps every
 /// attribute.
 fn write_allelic_counts(
     header: &SamHeader,
     sample: &str,
-    counts: &[gatk_tools::collect_allelic_counts::AllelicCount],
+    rows: std::io::BufWriter<std::fs::File>,
     output: &str,
 ) -> Outcome {
-    write_file(
-        output,
-        gatk_tools::collect_allelic_counts::write(&header.sequences, sample, counts).as_bytes(),
-    )?;
+    use std::io::{Seek, Write};
+    let written = || -> std::io::Result<()> {
+        let mut rows = rows.into_inner()?;
+        rows.rewind()?;
+        let mut table = std::fs::File::create(output)?;
+        let sequences = &header.sequences;
+        table
+            .write_all(gatk_tools::collect_allelic_counts::header(sequences, sample).as_bytes())?;
+        std::io::copy(&mut rows, &mut table).map(drop)
+    };
+    written().map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
     Ok(None)
 }
 
@@ -7909,7 +7951,10 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
                     contexts.peek(),
                     Some(Ok(context)) if context.contig == interval.contig && context.position == position
                 );
-                let locus = if covered {
+                let counted = bases.as_ref().is_none_or(|bases| {
+                    coverage::is_regular_base(bases[(position - interval.start) as usize])
+                });
+                let locus = if covered && counted {
                     let context = contexts.next().expect("peeked").expect("peeked");
                     let elements =
                         context
@@ -7933,9 +7978,6 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
                 } else {
                     coverage::count_pileup(&interval.contig, position, width, [], 0, 0)
                 };
-                let counted = bases.as_ref().is_none_or(|bases| {
-                    coverage::is_regular_base(bases[(position - interval.start) as usize])
-                });
                 gene_tracker.push(&locus, counted);
                 interval_tracker.push(&locus, counted);
                 if !counted {
@@ -12361,7 +12403,7 @@ pub fn calibrate_dragstr_model(parser: &Parser) -> Outcome {
                     let Some((position, shard)) = units.get(unit) else {
                         break;
                     };
-                    let result = collect_shard(&traversal[*position], shard);
+                    let result = Thrown::catch(|| collect_shard(&traversal[*position], shard));
                     done.lock().expect("no worker panicked")[unit] = Some(result);
                 });
             }
@@ -16350,43 +16392,13 @@ pub fn base_recalibrator(parser: &Parser) -> Outcome {
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
-    let table = recalibration_table(parser, &source, &header, &intervals, &filters)?;
+    let table = recalibration_table(parser, &source, &header, &intervals, &filters, true)?
+        .map_err(|error| Thrown::of_class(error.java_class(), error.message()))?;
     std::fs::write(&output, table).map_err(|error| {
         Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
     })?;
     // What `doWork` returns, which `handleResult` prints after `Tool returned:`.
     Ok(Some("SUCCESS".to_string()))
-}
-
-/// The recalibration table's text, from the reads a startup produced: `BaseRecalibrator`'s
-/// traversal and `BaseRecalibratorSparkFn`'s one partition are the same engine over the same
-/// known sites, each read joined with the sites overlapping its own span.
-pub(crate) fn recalibration_table(
-    parser: &Parser,
-    source: &ReadsDataSource,
-    header: &SamHeader,
-    intervals: &[gatk_engine::interval::SimpleInterval],
-    filters: &[gatk_tools::filter_resolution::ResolvedFilter],
-) -> Result<String, Thrown> {
-    recalibration_table_over(
-        parser,
-        header,
-        RecalibrationReads::Traversal {
-            source,
-            intervals,
-            filters,
-        },
-    )
-}
-
-/// What the counting pass reads: the walker's own traversal, or what a pipeline already chose.
-pub(crate) enum RecalibrationReads<'a> {
-    Traversal {
-        source: &'a ReadsDataSource,
-        intervals: &'a [gatk_engine::interval::SimpleInterval],
-        filters: &'a [gatk_tools::filter_resolution::ResolvedFilter],
-    },
-    Chosen(&'a [BamRecord]),
 }
 
 /// One `--known-sites` file's loci, streamed: a bgzipped one (`Mills.vcf.gz`, dbSNP, the
@@ -16519,11 +16531,20 @@ fn read_known_sites(
     }
 }
 
-pub(crate) fn recalibration_table_over(
+/// The recalibration table's text, from the reads a startup produced: `BaseRecalibrator`'s
+/// traversal and `BaseRecalibratorSparkFn`'s one partition are the same engine over the same
+/// known sites, each read joined with the sites overlapping its own span.
+///
+/// The engine's own refusal is apart: `BaseRecalibratorSparkFn` raises it inside a task. `walker`
+/// is `BaseRecalibrator` itself.
+pub(crate) fn recalibration_table(
     parser: &Parser,
+    source: &ReadsDataSource,
     header: &SamHeader,
-    reads: RecalibrationReads<'_>,
-) -> Result<String, Thrown> {
+    intervals: &[gatk_engine::interval::SimpleInterval],
+    filters: &[gatk_tools::filter_resolution::ResolvedFilter],
+    walker: bool,
+) -> Result<Result<String, gatk_engine::base_recalibration_engine::EngineError>, Thrown> {
     let reference_path = argument(parser, "reference").ok_or_else(|| {
         Thrown::command_line("Argument reference was missing: Argument 'reference' is required")
     })?;
@@ -16545,12 +16566,7 @@ pub(crate) fn recalibration_table_over(
     known_sites.sort();
     // `FeatureDataSource` asks for the index at the first query, which is the walker's first read;
     // the Spark tools read the sites whole.
-    let unindexed = match reads {
-        RecalibrationReads::Traversal { .. } => {
-            sites_paths.iter().find(|path| !has_feature_index(path))
-        }
-        RecalibrationReads::Chosen(_) => None,
-    };
+    let unindexed = (sites_paths.iter()).find(|path| walker && !has_feature_index(path));
 
     // The contig each READ is on, whole: the counting pass compares a read's bases against the
     // reference, so the contig it needs is its own and not whichever the reference lists first.
@@ -16606,17 +16622,18 @@ pub(crate) fn recalibration_table_over(
             mismatches_context_size: number_or(parser, "mismatches-context-size", 2),
             indels_context_size: number_or(parser, "indels-context-size", 3),
             maximum_cycle_value: number_or(parser, "maximum-cycle-value", 500),
-            low_qual_tail: u8::try_from(number_or(parser, "low-quality-tail", 2)).unwrap_or(2),
-            mismatches_default_quality: byte("mismatches-default-quality", -1),
-            deletions_default_quality: byte("deletions-default-quality", 45),
-            insertions_default_quality: byte("insertions-default-quality", 45),
+            // The bits of a Java byte: below zero, no tail is low.
+            low_qual_tail: number_or(parser, "low-quality-tail", 2) as u8,
             // `BaseRecalibrator.onTraversalStart` makes a forced platform the default one too; the
             // Spark tools do not.
             default_platform: argument(parser, "force-platform")
-                .filter(|_| matches!(reads, RecalibrationReads::Traversal { .. }))
+                .filter(|_| walker)
                 .or_else(|| argument(parser, "default-platform")),
             force_platform: argument(parser, "force-platform"),
             binary_tag_name: argument(parser, "binary-tag-name"),
+            mismatches_default_quality: number_or(parser, "mismatches-default-quality", -1) as i8,
+            deletions_default_quality: number_or(parser, "deletions-default-quality", 45) as i8,
+            insertions_default_quality: number_or(parser, "insertions-default-quality", 45) as i8,
         },
         baq_gap_open_penalty: fraction_or(
             parser,
@@ -16630,45 +16647,47 @@ pub(crate) fn recalibration_table_over(
         use_original_base_qualities: flag(parser, "use-original-qualities"),
     };
     let quantizing_levels = number_or(parser, "quantizing-levels", 16);
-    match reads {
-        RecalibrationReads::Traversal {
-            source,
-            intervals,
-            filters,
-        } => {
-            let filter = read_filter(parser, filters, header)?;
-            gatk_tools::base_recalibrator::base_recalibrator(
-                source,
-                &mut bases,
-                &known_sites,
-                &arguments_for_engine,
-                quantizing_levels,
-                &filter,
-                intervals,
-            )
+    let filter = read_filter(parser, filters, header)?;
+    let table = gatk_tools::base_recalibrator::base_recalibrator(
+        source,
+        &mut bases,
+        &known_sites,
+        &arguments_for_engine,
+        quantizing_levels,
+        &filter,
+        intervals,
+    );
+    let error = match table {
+        Ok(table) => return Ok(Ok(table)),
+        // The context sizes are looked at before the traversal, on the driver.
+        Err(gatk_tools::base_recalibrator::BaseRecalibratorError::Engine(error))
+            if error.java_class().contains(".CommandLineException") =>
+        {
+            return Err(Thrown::command_line(error.message()))
         }
-        RecalibrationReads::Chosen(records) => gatk_tools::base_recalibrator::table_of_reads(
-            header,
-            records,
-            &mut bases,
-            &known_sites,
-            &arguments_for_engine,
-            quantizing_levels,
-        ),
-    }
-    .map_err(|error| match error {
+        // The quantization is the driver's too, after the traversal.
+        Err(gatk_tools::base_recalibrator::BaseRecalibratorError::Engine(
+            gatk_engine::base_recalibration_engine::EngineError::Quantizer(error),
+        )) => return Err(Thrown::non_user(error.java_class(), error.message())),
+        Err(gatk_tools::base_recalibrator::BaseRecalibratorError::Engine(error)) => {
+            return Ok(Err(error))
+        }
+        Err(gatk_tools::base_recalibrator::BaseRecalibratorError::Reads(error)) => error,
+        Err(unindexed) => {
+            return Err(Thrown::of_class(
+                unindexed.java_class(),
+                unindexed.message(),
+            ))
+        }
+    };
+    Err(match error {
         // A read failure is the reference's own exception, class and all: the EOF on a record body
         // is `RuntimeEOFException` at status three, not a user banner carrying a Rust debug string.
-        gatk_tools::base_recalibrator::BaseRecalibratorError::Reads(
-            gatk_engine::reads::ReadsError::ContigNotInDictionary(contig),
-        ) => Thrown::user(format!(
+        gatk_engine::reads::ReadsError::ContigNotInDictionary(contig) => Thrown::user(format!(
             "Contig {contig} not present in the sequence dictionary {}\n",
             gatk_tools::sequence_dictionary::pretty_print(&dictionary.sequences)
         )),
-        gatk_tools::base_recalibrator::BaseRecalibratorError::Reads(error) => {
-            reads_traversal_error(error)
-        }
-        other => Thrown::of_class(other.java_class(), other.message()),
+        error => reads_traversal_error(error),
     })
 }
 
@@ -17554,18 +17573,20 @@ pub fn callable_loci(parser: &Parser) -> Outcome {
     };
     // The state of one locus, over the reference base under it.
     let state_of = |one: &gatk_tools::locus_walker::Applied<'_>, base: u8| {
-        let pileup: Vec<gatk_tools::callable_loci::Element> = one
-            .context
-            .pileup
-            .elements
-            .iter()
-            .map(|element| gatk_tools::callable_loci::Element {
-                mapping_quality: i32::from(element.read.mapping_quality),
-                base_quality: element.qual() as i32,
+        let pileup = one.context.pileup.elements.iter().map(|element| {
+            let mapping_quality = i32::from(element.read.mapping_quality);
+            gatk_tools::callable_loci::Element {
+                mapping_quality,
+                // A read may have no quality to give, and one mapped too low is never asked.
+                base_quality: if mapping_quality >= thresholds.min_mapping_quality {
+                    i32::from(element.qual() as i8)
+                } else {
+                    0
+                },
                 is_deletion: element.is_deletion(),
-            })
-            .collect();
-        gatk_tools::callable_loci::state_at(base, &pileup, &thresholds)
+            }
+        });
+        gatk_tools::callable_loci::state_at(base, pileup, &thresholds)
     };
 
     // A locus at a time into a file beside the output, when the traversal allows it; any refusal
@@ -17578,6 +17599,7 @@ pub fn callable_loci(parser: &Parser) -> Outcome {
         .then(|| std::fs::File::create(&scratch).ok())
         .flatten()
     {
+        let scratch = PartialFile(scratch.into());
         let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
         let mut window = BaseWindow::default();
         let mut writer = gatk_tools::callable_loci::Writer::new(format);
@@ -17626,18 +17648,16 @@ pub fn callable_loci(parser: &Parser) -> Outcome {
                 // The contigs the whole-list path reads after the traversal, for the refusal one
                 // may raise there.
                 for (name, length) in reference.sequences().to_vec() {
-                    if let Err(error) = reference.query(&name, 1, length as i32) {
-                        let _ = std::fs::remove_file(&scratch);
-                        return Err(Thrown::user(format!("{error:?}")));
-                    }
+                    reference
+                        .query(&name, 1, length as i32)
+                        .map_err(|error| Thrown::user(format!("{error:?}")))?;
                 }
-                if std::fs::rename(&scratch, &output).is_ok() {
+                if std::fs::rename(&scratch.0, &output).is_ok() {
                     write_file(&summary_output, summary.as_bytes())?;
                     return Ok(None);
                 }
             }
         }
-        let _ = std::fs::remove_file(&scratch);
     }
 
     let records = gatk_tools::read_walker::traverse(&source, &intervals, &|_| true)
@@ -17829,7 +17849,10 @@ pub fn transfer_read_tags(parser: &Parser) -> Outcome {
     })?;
     let read_tags = arguments(parser, "read-tags");
     // `new ReadsPathDataSource(unmappedSamFile.toPath())`: no reference reaches it.
-    let unmapped = reads_input::open_reads_without_reference(std::path::Path::new(&unmapped_path))?;
+    let unmapped = reads_input::open_reads_without_reference(
+        std::path::Path::new(&unmapped_path),
+        ValidationStringency::Silent,
+    )?;
 
     let command_line = crate::command_line::expanded("TransferReadTags", parser);
     let options = gatk_tools::sam_output::Options {
@@ -18046,7 +18069,7 @@ pub fn variants_to_table(parser: &Parser) -> Outcome {
     // whole table and write it once, as before, so their failures are unchanged.
     let output = argument(parser, "output");
     let mut partial = output.as_ref().and_then(|path| {
-        let partial = PartialFile(format!("{path}.partial"));
+        let partial = PartialFile(format!("{path}.partial").into());
         let file = std::fs::File::create(&partial.0).ok()?;
         Some((partial, std::io::BufWriter::new(file)))
     });
@@ -18395,7 +18418,7 @@ pub fn compare_base_qualities(parser: &Parser) -> Outcome {
         if argument(parser, "reference").is_some() {
             reads_input::open_reads(parser, path, None)
         } else {
-            reads_input::open_reads_without_reference(path)
+            reads_input::open_reads_without_reference(path, reads_input::stringency(parser))
         }
     };
     let (left, right) = (open(&first)?, open(&second)?);
@@ -23421,15 +23444,6 @@ enum VariantSink {
     Text(String),
 }
 
-/// A file removed when it is dropped, which after the rename onto the output is a no-op.
-struct PartialFile(String);
-
-impl Drop for PartialFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 struct TabixStream {
     creator: htsjdk_tribble::tabix::TabixIndexCreator,
     /// Where a refusal of the finished index says the file is.
@@ -23497,7 +23511,7 @@ impl VariantStreamWriter {
         create_index: bool,
         create_md5: bool,
     ) -> Result<Self, Thrown> {
-        let partial = PartialFile(vcf_stream::waiting_path(output));
+        let partial = PartialFile(vcf_stream::waiting_path(output).into());
         let mut tabix = None;
         // A BCF is encoded from the whole text, as `write_variant_file` does it.
         let sink =

@@ -25,7 +25,7 @@ use htsjdk_bam::header::{ProgramRecord, ReadGroup, SamHeader};
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
 
-use crate::external_sort::ExternalSorter;
+use crate::external_sort::{ExternalSorter, SortedRead};
 use crate::haplotype_caller::BamoutArguments;
 
 /// `DEFAULT_HAPLOTYPE_READ_GROUP_ID`.
@@ -74,13 +74,13 @@ impl JavaHashCode for HaplotypeKey {
 /// What the writer holds of its records before a sorted run of them goes to disk.
 const SORT_BUDGET: usize = 32 << 20;
 
-type Compare = fn(&BamRecord, &BamRecord) -> std::cmp::Ordering;
+type Compare = fn(&SortedRead, &SortedRead) -> std::cmp::Ordering;
 
 /// The writer: its records go through a sort that spills, as htsjdk's do, until it closes.
 pub struct HaplotypeBamWriter {
     kind: WriterType,
     header: SamHeader,
-    records: ExternalSorter<BamRecord, Compare>,
+    records: ExternalSorter<SortedRead, Compare>,
     counter: i64,
 }
 
@@ -112,7 +112,7 @@ impl HaplotypeBamWriter {
         HaplotypeBamWriter {
             kind,
             header,
-            records: ExternalSorter::new(htsjdk_bam::coordinate::compare, SORT_BUDGET, directory),
+            records: ExternalSorter::new(SortedRead::by_coordinate, SORT_BUDGET, directory),
             counter: 1,
         }
     }
@@ -198,6 +198,7 @@ impl HaplotypeBamWriter {
                 for tag in ORIGINAL_SOFTCLIP_TAGS {
                     read.tags.remove(Tag::new(tag));
                 }
+                let read = SortedRead::new(read);
                 self.records.push(read).map_err(|e| e.to_string())?;
             }
         }
@@ -253,6 +254,7 @@ impl HaplotypeBamWriter {
         if haplotype.is_collapsed() {
             set_tag(&mut record, b"XC", TagValue::Str("1".to_string()));
         }
+        let record = SortedRead::new(record);
         self.records.push(record).map_err(|e| e.to_string())
     }
 
@@ -263,7 +265,10 @@ impl HaplotypeBamWriter {
         let written = crate::sam_output::write_bam_file(
             &arguments.path,
             &self.header,
-            records.map(|record| record.map_err(|e| ReadsError::Io(e.to_string()))),
+            records.map(|record| match record {
+                Ok(record) => Ok(record.into_record()),
+                Err(e) => Err(ReadsError::Io(e.to_string())),
+            }),
             arguments.create_index,
             arguments.level,
             arguments.deflater,

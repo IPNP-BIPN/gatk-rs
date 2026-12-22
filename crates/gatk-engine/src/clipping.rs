@@ -259,7 +259,7 @@ impl ClippingOp {
     fn write_q0s(&self, record: &mut BamRecord) {
         let mut quals = record.base_qualities.clone();
         self.overwrite(&mut quals, 0);
-        record.base_qualities = quals;
+        read::set_base_qualities(record, quals);
         // `setBaseQualities`, stale whatever it set, as `setBases` in `write_ns`.
         record.tags.forget_raw();
     }
@@ -353,7 +353,8 @@ pub fn hard_clip_bases(
     // the corpus record that carries no qualities, which this port first got wrong by treating
     // absent qualities as a special case worth surviving.
     clipped.read_bases = array_copy(&record.read_bases, copy_start, new_length)?;
-    clipped.base_qualities = array_copy(&record.base_qualities, copy_start, new_length)?;
+    let kept = array_copy(&record.base_qualities, copy_start, new_length)?;
+    read::set_base_qualities(&mut clipped, kept);
     // `hasBaseIndelQualities`: either tag present, and then BOTH are written back clipped, the
     // absent one from its Q45 default. Mutect2's overlapping-mate correction is what usually
     // writes them, and a region's clip then has to keep them aligned with the bases.
@@ -423,8 +424,10 @@ pub fn hard_clip_bases_owned(
     });
     record.read_bases.truncate(end);
     record.read_bases.drain(..copy_start);
-    record.base_qualities.truncate(end);
-    record.base_qualities.drain(..copy_start);
+    let mut kept = std::mem::take(&mut record.base_qualities);
+    kept.truncate(end);
+    kept.drain(..copy_start);
+    read::set_base_qualities(&mut record, kept);
     if let Some(indel) = indel {
         for (tag, quals) in indel {
             if quals.len() < end {

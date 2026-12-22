@@ -51,6 +51,8 @@ htsjdk-tribble.workspace = true
 htsjdk-vcf.workspace = true
 # FuncotatorDataSourceDownloader's --validate-integrity.
 sha2.workspace = true
+# ReadsPipelineSpark's reads between two steps.
+tempfile = "3"
 
 # HtsgetReader's client: the server is always asked over TLS, and its certificate is checked against
 # the machine's own roots, as the JDK checks it against its own.

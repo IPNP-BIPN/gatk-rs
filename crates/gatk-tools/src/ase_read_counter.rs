@@ -134,7 +134,8 @@ pub fn count_site(
             counts.low_mapping_quality += 1;
             continue;
         }
-        if element.qual() < minimum_base_quality {
+        // A quality is a signed byte.
+        if i32::from(element.qual() as i8) < i32::from(minimum_base_quality) {
             counts.low_base_quality += 1;
             continue;
         }
@@ -211,7 +212,7 @@ pub fn filter_overlapping_fragments<'a>(
 
 /// `ReadPileup.baseQualTieBreaker`: compare the two base qualities.
 fn base_qual_tie_breaker(left: &PileupElement, right: &PileupElement) -> i32 {
-    i32::from(left.qual()) - i32::from(right.qual())
+    i32::from(left.qual() as i8) - i32::from(right.qual() as i8)
 }
 
 /// `filterPileup`: the overlap handling, then the deletions.

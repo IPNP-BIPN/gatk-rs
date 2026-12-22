@@ -98,7 +98,7 @@ pub fn generate_argument_table(
     );
     row(
         "low_quality_tail",
-        Value::Int(arguments.low_qual_tail as i64),
+        Value::Int(i64::from(arguments.low_qual_tail as i8)),
     );
     row("default_platform", or_null(&arguments.default_platform));
     row("force_platform", or_null(&arguments.force_platform));

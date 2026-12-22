@@ -209,33 +209,22 @@ pub fn parse_mask(argument: &str, kmer_size: usize) -> Result<Vec<u8>, KmerError
 ///
 /// `spacing` is `--kmer-spacing`: the counter is rewound to `kmer_size - spacing` after each
 /// k-mer rather than to zero.
-pub fn kmerize(bases: &[u8], kmer_size: usize, spacing: usize) -> Vec<Kmer> {
+pub fn kmerize(bases: &[u8], kmer_size: usize, spacing: usize) -> impl Iterator<Item = Kmer> + '_ {
     let advance = kmer_size as i32 - spacing as i32;
-    let mut out = Vec::new();
     let mut kmer = Kmer(0);
     let mut valid = 0i32;
-    let mut index = 0usize;
-    loop {
-        let mut emitted = false;
-        while index < bases.len() {
-            match base_value(bases[index]) {
-                Some(value) => kmer = kmer.successor(value, kmer_size),
-                // A bad base restarts the count, and the increment below takes -1 back to zero.
-                None => valid = -1,
-            }
-            index += 1;
-            valid += 1;
-            if valid == kmer_size as i32 {
-                out.push(kmer);
-                emitted = true;
-                break;
-            }
+    bases.iter().filter_map(move |base| {
+        match base_value(*base) {
+            Some(value) => kmer = kmer.successor(value, kmer_size),
+            // A bad base restarts the count, and the increment below takes -1 back to zero.
+            None => valid = -1,
         }
-        if !emitted {
-            return out;
-        }
-        valid = advance;
-    }
+        valid += 1;
+        (valid == kmer_size as i32).then(|| {
+            valid = advance;
+            kmer
+        })
+    })
 }
 
 /// `PSKmerCollection.canonicalizeAndMask` over every k-mer of one sequence.
@@ -246,7 +235,6 @@ pub fn masked_kmers(
     mask: Kmer,
 ) -> Result<Vec<u64>, KmerError> {
     kmerize(bases, kmer_size, spacing)
-        .into_iter()
         .map(|kmer| Ok(kmer.canonical(kmer_size)?.mask(mask).0))
         .collect()
 }

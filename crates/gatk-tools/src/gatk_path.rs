@@ -23,8 +23,12 @@ pub fn absolute_path(path: &str) -> String {
 /// directory.
 pub fn file_uri(path: &str) -> String {
     let absolute = absolute_path(path);
-    let mut out = String::from("file://");
+    let mut out = String::from("file:///");
     for byte in absolute.bytes() {
+        // A `Path` keeps no empty name: `a//b` is `a/b`.
+        if byte == b'/' && out.ends_with('/') {
+            continue;
+        }
         let keep = byte.is_ascii_alphanumeric() || b"/-_.!~*'()@&=+$,;:".contains(&byte);
         if keep {
             out.push(byte as char);

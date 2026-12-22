@@ -143,8 +143,11 @@ impl Column {
     }
 
     /// `updateFormatting`: the width grows to the rendering, and one non-numeric value is enough to
-    /// turn the whole column left-aligned.
+    /// turn the whole column left-aligned. An empty one changes neither.
     fn observe(&mut self, rendered: &str) {
+        if rendered.is_empty() {
+            return;
+        }
         self.max_width = self.max_width.max(rendered.chars().count());
         if !is_right_align(rendered) {
             self.alignment = Alignment::Left;
@@ -619,6 +622,15 @@ mod tests {
         for value in ["true", "false", "A", "short"] {
             assert!(!is_right_align(value), "{value}");
         }
+    }
+
+    #[test]
+    fn an_empty_value_does_not_force_a_left_alignment() {
+        let mut column = Column::new("CovariateValue", "%s");
+        for value in ["", "-11"] {
+            column.observe(value);
+        }
+        assert_eq!(column.alignment(), Alignment::Right);
     }
 
     #[test]

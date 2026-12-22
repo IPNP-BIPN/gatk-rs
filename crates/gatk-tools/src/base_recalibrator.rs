@@ -212,27 +212,6 @@ fn base_recalibrator_counted<R: std::borrow::Borrow<BamRecord> + Send>(
     report(engine, arguments, quantizing_levels)
 }
 
-/// The table over reads something else has already chosen, which is what a pipeline hands
-/// `BaseRecalibratorSparkFn`.
-pub fn table_of_reads(
-    header: &htsjdk_bam::header::SamHeader,
-    records: &[BamRecord],
-    contig_bases: &mut ContigBases<'_>,
-    known_sites: &KnownSites,
-    arguments: &EngineArguments,
-    quantizing_levels: i32,
-) -> Result<String, BaseRecalibratorError> {
-    let engine = count_here(
-        header,
-        records.iter().map(Ok),
-        contig_bases,
-        Bases::new(arguments, WINDOW),
-        known_sites,
-        arguments,
-    )?;
-    report(engine, arguments, quantizing_levels)
-}
-
 /// The counting pass on this thread, read by read in the traversal's order.
 fn count_here<R: std::borrow::Borrow<BamRecord>>(
     header: &htsjdk_bam::header::SamHeader,
@@ -498,7 +477,7 @@ fn report(
     engine
         .finalize_data()
         .map_err(BaseRecalibratorError::Engine)?;
-    let quantization = quantization_info(&engine, quantizing_levels);
+    let quantization = quantization_info(&engine, quantizing_levels)?;
     Ok(output_recalibration_report(
         &arguments.covariates,
         quantizing_levels,
@@ -629,7 +608,10 @@ impl KnownSites {
 ///
 /// It is built from the **finalised** tables, so the empirical qualities it bins are the ones the
 /// rounding left behind.
-fn quantization_info(engine: &BaseRecalibrationEngine, levels: i32) -> QuantizationInfo {
+fn quantization_info(
+    engine: &BaseRecalibrationEngine,
+    levels: i32,
+) -> Result<QuantizationInfo, BaseRecalibratorError> {
     let mut histogram = vec![0i64; 94];
     for (_, datum) in engine.tables.quality_score_table().all_leaves() {
         let empirical =
@@ -638,12 +620,12 @@ fn quantization_info(engine: &BaseRecalibrationEngine, levels: i32) -> Quantizat
             histogram[empirical] += datum.borrow().num_observations();
         }
     }
-    match QualQuantizer::new(&histogram, levels, MIN_USABLE_Q_SCORE) {
-        Ok(quantizer) => QuantizationInfo::new(quantizer.original_to_quantized_map, histogram),
-        // `nLevels = 0` is the reference's own null dereference; the tool never passes it, because
-        // its argument's default is sixteen.
-        Err(_) => QuantizationInfo::new(vec![0; 94], histogram),
-    }
+    let quantizer = QualQuantizer::new(&histogram, levels, MIN_USABLE_Q_SCORE)
+        .map_err(|error| BaseRecalibratorError::Engine(EngineError::Quantizer(error)))?;
+    Ok(QuantizationInfo::new(
+        quantizer.original_to_quantized_map,
+        histogram,
+    ))
 }
 
 #[cfg(test)]

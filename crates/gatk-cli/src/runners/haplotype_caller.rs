@@ -986,13 +986,14 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
     } else {
         read_walker_startup(parser, tool)?
     };
-    let mut pipeline_reads = None;
+    let traverses_unmapped = source.traverses_unmapped();
+    let mut source = source;
     let header = if pipeline {
         let (reads, reads_header) = super::spark_runners::reads_pipeline_reads(
             parser, &source, &header, &intervals, &filters,
         )?;
         annotation_broadcast_refusal(parser)?;
-        pipeline_reads = Some(reads);
+        source = reads;
         reads_header
     } else {
         if spark {
@@ -1074,10 +1075,10 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
 
     // `getAllIntervalsForReference` over the reads' dictionary when no `-L` was given.
-    let has_user_intervals = !intervals.is_empty() || source.traverses_unmapped();
+    let has_user_intervals = !intervals.is_empty() || traverses_unmapped;
     // `-L unmapped` alone leaves an EMPTY list of user intervals, not none.
     let traversal: Vec<gatk_engine::interval::SimpleInterval> =
-        if intervals.is_empty() && !source.traverses_unmapped() {
+        if intervals.is_empty() && !traverses_unmapped {
             header
                 .sequences
                 .iter()
@@ -1090,7 +1091,12 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         };
 
     // `makePreReadFilterTransformer`, then the filters.
-    let filter = read_filter(parser, &filters, &header)?;
+    let filter: super::Filter<'_> = if pipeline {
+        // The tool's own came before the duplicates were marked.
+        Box::new(super::standard_hc_read_filter(&header)?)
+    } else {
+        read_filter(parser, &filters, &header)?
+    };
     let transform_mapping_quality = flag(parser, "transform-dragen-mapping-quality");
     // `getReads` on Spark: a `-L` is the traversal the source applies, before any padding.
     let in_spark_traversal = |read: &htsjdk_bam::record::BamRecord| {
@@ -1126,34 +1132,27 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
     let refused = std::cell::RefCell::new(None);
     let shard_size = number_or(parser, "read-shard-size", 5000).max(1);
     let shard_padding = number_or(parser, "read-shard-padding", 100).max(0);
-    let (reads, queried) = match pipeline_reads {
-        Some(mut given) => {
-            given.retain(in_spark_traversal);
-            (given, false)
-        }
+    let (reads, queried) = if !spark {
+        super::assembly_region_reads(&source, &prepare)?
+    } else if source.has_index() {
         // With an index the shards are queried, and only the reads the refusals below ask about
-        // are held: the first, and the first longer than a shard.
-        None if spark && source.has_index() => {
-            let mut asked: Vec<htsjdk_bam::record::BamRecord> = Vec::new();
-            let reads = if has_user_intervals {
-                source.query_iter(&traversal)
-            } else {
-                source.records_all()
-            }
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
-            super::for_each_prepared(reads, &prepare, |read| {
-                let oversized = || {
-                    !read.read_unmapped()
-                        && read.alignment_end() - read.alignment_start + 1 > shard_size
-                };
-                if asked.is_empty() || (asked.len() == 1 && oversized()) {
-                    asked.push(read);
-                }
-            })?;
-            (asked, true)
+        // are held: the first, and the first that no shard takes.
+        let mut asked: Vec<htsjdk_bam::record::BamRecord> = Vec::new();
+        let reads = if has_user_intervals {
+            source.query_iter(&traversal)
+        } else {
+            source.records_all()
         }
-        None if spark => (super::prepare_reads(&source, &prepare)?, false),
-        None => super::assembly_region_reads(&source, &prepare)?,
+        .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        super::for_each_prepared(reads, &prepare, |read| {
+            let unshardable = || super::spark_runners::is_unshardable(&read, shard_size);
+            if asked.is_empty() || (asked.len() == 1 && unshardable()) {
+                asked.push(read);
+            }
+        })?;
+        (asked, true)
+    } else {
+        (super::prepare_reads(&source, &prepare)?, false)
     };
 
     // `DragstrParamUtils.parse(hcArgs.likelihoodArgs.dragstrParams)`.
@@ -1530,7 +1529,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
     });
     if spark {
         super::spark_runners::no_reads_refusal(parser, &reads, &traversal, shard_size)?;
-        super::spark_runners::oversized_read_refusal(parser, &reads, &header, shard_size)?;
+        super::spark_runners::unshardable_read_refusal(parser, &reads, &header, shard_size)?;
     }
     // `makeVCFHeader`.
     let compound =

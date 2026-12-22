@@ -1127,6 +1127,7 @@ dependencies = [
  "rustls",
  "sha2",
  "tar",
+ "tempfile",
  "ureq",
  "zip",
 ]
@@ -1158,6 +1159,7 @@ dependencies = [
  "htsjdk-tribble",
  "htsjdk-vcf",
  "jmath",
+ "memchr",
  "metal",
  "noodles-bgzf",
  "smallvec",
@@ -2149,7 +2151,7 @@ checksum = "8e750e5de14311afaf800926c16a212e848feebf02ad951de176f8279c0fa7b9"
 dependencies = [
  "bitflags",
  "bstr",
- "bzip2 0.6.1",
+ "bzip2",
  "flate2",
  "indexmap",
  "lexical-core",
