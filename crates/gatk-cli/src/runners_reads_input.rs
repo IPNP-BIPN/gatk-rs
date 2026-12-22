@@ -105,8 +105,7 @@ pub(crate) fn cram_source(
         (path.to_path_buf(), reference.clone(), refused.clone());
     let decode = move |intervals: Option<&[gatk_engine::reads::QueryInterval]>| {
         let refused = decode_refused.clone();
-        let records = cram_records(&at, decode_reference.as_deref(), intervals)
-            .map_err(decode_refused.clone())?;
+        let records = cram_records(&at, decode_reference.as_deref(), intervals);
         Ok(
             Box::new(records.map(move |record| record.map_err(&refused)))
                 as gatk_engine::reads::DecodedRecords,
@@ -116,7 +115,6 @@ pub(crate) fn cram_source(
     let transcode = move || {
         let mut refusal = None;
         let records = cram_records(&at, reference.as_deref(), None)
-            .map_err(&refused)?
             .map_while(|record| record.map_err(|error| refusal = Some(error)).ok());
         let (scratch, bai) = write_scratch(&own_header, records, indexed).map_err(&refused)?;
         if let Some(refusal) = refusal {
@@ -275,32 +273,63 @@ fn cram_refusal(error: htsjdk_cram::reader::CramError) -> Thrown {
     Thrown::non_user(error.java_exception(), error.message())
 }
 
+/// The containers of a CRAM read ahead, and the threads its reader has. One beside its own keeps up
+/// with it: restoring the bases, which the reader does itself, takes as long as the decoding.
+const CRAM_THREADS: usize = 2;
+
 /// A CRAM decoded against `reference` one container at a time, ending with its refusal if it has
 /// one.
+///
+/// htsjdk-cram's reader decodes as many containers ahead as the pool of the thread it is on has
+/// threads, so it is given a thread and a small pool of its own: on rayon's own pool it held eight,
+/// in twice the memory, and was no faster.
 fn cram_records(
     path: &Path,
     reference: Option<&str>,
     intervals: Option<&[gatk_engine::reads::QueryInterval]>,
-) -> Result<impl Iterator<Item = Result<htsjdk_bam::record::BamRecord, Thrown>>, Thrown> {
-    let mut reader = open_cram(path, intervals)?;
-    let mut fasta: Box<dyn htsjdk_cram::reader::ReferenceSource> = match reference {
-        Some(reference) => Box::new(htsjdk_cram::reader::FastaReference::open(Path::new(
-            reference,
-        ))),
-        // `CRAMLazyReferenceSource`, which throws for the first sequence a slice needs.
-        None => Box::new(htsjdk_cram::reader::LazyReference),
+) -> impl Iterator<Item = Result<htsjdk_bam::record::BamRecord, Thrown>> {
+    let (path, reference) = (path.to_path_buf(), reference.map(std::path::PathBuf::from));
+    let intervals = intervals.map(<[_]>::to_vec);
+    let (sender, containers) = std::sync::mpsc::sync_channel(1);
+    let decode = move || -> Result<(), Thrown> {
+        let _pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(rayon::current_num_threads().min(CRAM_THREADS))
+            .use_current_thread()
+            .build()
+            .map_err(|error| Thrown::non_user(PORT_FAILURE, error.to_string()))?;
+        let mut reader = open_cram(&path, intervals.as_deref())?;
+        let mut fasta: Box<dyn htsjdk_cram::reader::ReferenceSource> = match reference {
+            Some(reference) => Box::new(htsjdk_cram::reader::FastaReference::open(&reference)),
+            // `CRAMLazyReferenceSource`, which throws for the first sequence a slice needs.
+            None => Box::new(htsjdk_cram::reader::LazyReference),
+        };
+        while let Some(records) = reader
+            .next_container(fasta.as_mut())
+            .map_err(cram_refusal)?
+        {
+            if sender.send(records).is_err() {
+                // The traversal ended before the file.
+                break;
+            }
+        }
+        Ok(())
     };
+    let mut decoding = Some(std::thread::spawn(decode));
     let mut container = Vec::new().into_iter();
-    Ok(std::iter::from_fn(move || loop {
+    std::iter::from_fn(move || loop {
         if let Some(record) = container.next() {
             return Some(Ok(record));
         }
-        match reader.next_container(fasta.as_mut()) {
-            Ok(Some(records)) => container = records.into_iter(),
-            Ok(None) => return None,
-            Err(error) => return Some(Err(cram_refusal(error))),
+        match containers.recv() {
+            Ok(records) => container = records.into_iter(),
+            Err(_) => {
+                return match decoding.take()?.join() {
+                    Ok(ended) => ended.err().map(Err),
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
+            }
         }
-    }))
+    })
 }
 
 /// A CRAM's bytes without the containers whose headers say that no read of theirs overlaps the

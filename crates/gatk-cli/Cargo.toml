@@ -34,6 +34,8 @@ htsjdk-bam.workspace = true
 htsjdk-bgzf.workspace = true
 htsjdk-nio.workspace = true
 md-5.workspace = true
+# The pool htsjdk-cram's reader decodes in, which bounds the containers it holds.
+rayon = "1"
 # SplitCRAM, which walks a CRAM's containers and writes them back.
 htsjdk-cram.workspace = true
 # The index a VCF WRITER builds on the fly, which is not the one IndexFeatureFile builds from the

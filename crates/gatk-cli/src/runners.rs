@@ -1561,24 +1561,14 @@ fn read_walker_startup_with(
         filters: resolved_filters,
     })
 }
-/// A SAM text or CRAM input whose records are decoded one at a time and never held.
-enum Stream {
-    Sam(std::io::BufReader<std::fs::File>),
-    Cram {
-        file: std::fs::File,
-        reference: String,
-    },
-}
-
-/// `CountReads` over SAM text or CRAM with no traversal bounds, which is every record in file
+/// `CountReads` over SAM text with no traversal bounds, which is every record in file
 /// order: the same answer as [`read_walker_startup`] then a whole-file traversal, without the
 /// in-memory BAM that path transcodes to, so the cost is one record at a time.
 ///
 /// `None` hands the command line to that path, which answers for everything this does not take:
-/// a BAM, intervals, a named index, more than one input, and any file whose decode fails here
-/// (text that is not SAM, a CRAM that does not decode), so every refusal stays that path's own.
-/// The checks it makes before the reads are opened are made here in its order, so a refusal from
-/// one of those is the same refusal.
+/// a BAM, a CRAM, intervals, a named index, more than one input, and text that is not SAM, so
+/// every refusal stays that path's own. The checks it makes before the reads are opened are made
+/// here in its order, so a refusal from one of those is the same refusal.
 fn streamed_count_reads(parser: &Parser) -> Result<Option<i64>, Thrown> {
     use std::io::{BufRead, Read};
     let filters = resolve_read_filters(parser, "CountReads")?;
@@ -1601,102 +1591,63 @@ fn streamed_count_reads(parser: &Parser) -> Result<Option<i64>, Thrown> {
     let master = master_dictionary(parser)?;
     let reference = reference_dictionary(parser)?;
 
-    let stream = if &magic == b"CRAM" {
-        let Some(fasta) = argument(parser, "reference") else {
-            return Ok(None);
-        };
-        let Ok(file) = std::fs::File::open(path) else {
-            return Ok(None);
-        };
-        Stream::Cram {
-            file,
-            reference: fasta,
-        }
-    } else if magic == gatk_tools::read_walker_refusal::BAM_MAGIC
+    if &magic == b"CRAM"
+        || magic == gatk_tools::read_walker_refusal::BAM_MAGIC
         || gatk_tools::read_walker_refusal::is_block_compressed(&magic)
     {
         return Ok(None);
-    } else {
-        let Ok(file) = std::fs::File::open(path) else {
-            return Ok(None);
-        };
-        Stream::Sam(std::io::BufReader::with_capacity(1 << 20, file))
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return Ok(None);
     };
+    let mut reader = std::io::BufReader::with_capacity(1 << 20, file);
 
     // The dictionaries are validated against the reads' header, and the filter reads it too.
     let prepare = |header: &SamHeader| {
         validate_sequence_dictionaries(parser, master.as_ref(), reference.as_ref(), header)
     };
     let mut count = 0i64;
-    match stream {
-        Stream::Cram { file, reference } => {
-            // One container in memory at a time, not the file.
-            let Ok(mut reader) =
-                htsjdk_cram::reader::CramReader::from_read(std::io::BufReader::new(file))
-            else {
-                return Ok(None);
-            };
-            let mut fasta =
-                htsjdk_cram::reader::FastaReference::open(std::path::Path::new(&reference));
-            let header = reader.header.clone();
-            prepare(&header)?;
-            let filter = read_filter(parser, &filters, &header)?;
-            loop {
-                match reader.next_container(&mut fasta) {
-                    Ok(Some(records)) => {
-                        count += records.iter().filter(|record| filter(record)).count() as i64
-                    }
-                    Ok(None) => break,
-                    Err(_) => return Ok(None),
-                }
+    // The header lines, and the first record line, which is where the header read stops.
+    let mut line = Vec::new();
+    let mut text = String::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line).is_err() {
+            return Ok(None);
+        }
+        if !line.starts_with(b"@") {
+            break;
+        }
+        let Ok(header_line) = std::str::from_utf8(&line) else {
+            return Ok(None);
+        };
+        text.push_str(header_line.trim_end_matches(['\n', '\r']));
+        text.push('\n');
+    }
+    let header = htsjdk_bam::reader::parse_header_text(&text);
+    prepare(&header)?;
+    let filter = read_filter(parser, &filters, &header)?;
+    let contigs: std::collections::HashMap<&str, i32> = header
+        .sequences
+        .iter()
+        .enumerate()
+        .map(|(index, sequence)| (sequence.name.as_str(), index as i32))
+        .collect();
+    while !line.is_empty() {
+        // `read_sam` skips blank lines, and `str::lines` drops a trailing `\r`.
+        let Ok(text) = std::str::from_utf8(&line) else {
+            return Ok(None);
+        };
+        let text = text.trim_end_matches('\n').trim_end_matches('\r');
+        if !text.is_empty() {
+            match htsjdk_bam::text_parse::parse_line(text, |name| contigs.get(name).copied()) {
+                Ok(record) => count += filter(&record) as i64,
+                Err(_) => return Ok(None),
             }
         }
-        Stream::Sam(mut reader) => {
-            // The header lines, and the first record line, which is where the header read stops.
-            let mut line = Vec::new();
-            let mut text = String::new();
-            loop {
-                line.clear();
-                if reader.read_until(b'\n', &mut line).is_err() {
-                    return Ok(None);
-                }
-                if !line.starts_with(b"@") {
-                    break;
-                }
-                let Ok(header_line) = std::str::from_utf8(&line) else {
-                    return Ok(None);
-                };
-                text.push_str(header_line.trim_end_matches(['\n', '\r']));
-                text.push('\n');
-            }
-            let header = htsjdk_bam::reader::parse_header_text(&text);
-            prepare(&header)?;
-            let filter = read_filter(parser, &filters, &header)?;
-            let contigs: std::collections::HashMap<&str, i32> = header
-                .sequences
-                .iter()
-                .enumerate()
-                .map(|(index, sequence)| (sequence.name.as_str(), index as i32))
-                .collect();
-            while !line.is_empty() {
-                // `read_sam` skips blank lines, and `str::lines` drops a trailing `\r`.
-                let Ok(text) = std::str::from_utf8(&line) else {
-                    return Ok(None);
-                };
-                let text = text.trim_end_matches('\n').trim_end_matches('\r');
-                if !text.is_empty() {
-                    match htsjdk_bam::text_parse::parse_line(text, |name| {
-                        contigs.get(name).copied()
-                    }) {
-                        Ok(record) => count += filter(&record) as i64,
-                        Err(_) => return Ok(None),
-                    }
-                }
-                line.clear();
-                if reader.read_until(b'\n', &mut line).is_err() {
-                    return Ok(None);
-                }
-            }
+        line.clear();
+        if reader.read_until(b'\n', &mut line).is_err() {
+            return Ok(None);
         }
     }
     Ok(Some(count))
