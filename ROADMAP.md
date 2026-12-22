@@ -64,9 +64,12 @@ What the bar admits, decided 2026-11-24:
   and JavaScript are not external services: they have bytes, so they are run.
 - **The scope** is all 312 tools, gatk-rs's 208 and picard-rs's 104, and every box of this file:
   S.6 and S.7, Milestone GPU and the commenting tranches included.
+- **Same calls**, decided 2026-12-16: a tool that meets every criterion and whose only fields set
+  aside are `decision` entries of `tools/reports/limits.json` counts as 100%, and is shown apart. It
+  is bio-identical: the same records and values, with each difference measured, listed and justified.
 
-`docs/VALIDATION.md` prints, per tool, `yes` or the criteria not met yet; a criterion nothing has
-measured counts as not met.
+`docs/VALIDATION.md` prints, per tool, `yes` (bit-identical), `yes, same calls`, or the criteria not
+met yet; a criterion nothing has measured counts as not met.
 
 ---
 
