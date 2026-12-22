@@ -5795,13 +5795,16 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
     };
 
     let allele_specific = flag(parser, "apply-allele-specific-filters");
+    // `filter` rebuilds the genotypes only for these; otherwise they are never parsed and are
+    // written as the file had them, malformed or not, FT and all.
+    let genotypes = !genotype.is_empty() || tool_arguments.set_filtered_genotypes_to_no_call;
     // The records' filters and genotypes, a chunk of them at a time when streamed: with no cluster
     // window, a record's filters read no other record.
     let filter_chunk = |kept: Vec<htsjdk_vcf::variant::VariantContext>|
      -> Result<Vec<htsjdk_vcf::variant::VariantContext>, Thrown> {
         let mut records: Vec<filtration::Record> = kept
             .iter()
-            .map(|record| filtration_record(record, &site, &genotype))
+            .map(|record| filtration_record(record, &site, &genotype, genotypes))
             .collect();
         let clusters = filtration::ClusterIndex::new(&records, &tool_arguments);
         let filtered = filtration::filter_records(&records, &site, &genotype, &mask, &tool_arguments);
@@ -5815,7 +5818,8 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
                 let original = &record.clone();
                 let mut allele_filters = Vec::new();
                 for alternate in original.alleles.iter().skip(1) {
-                    let split = filtration_record(&simple_split(original, alternate)?, &site, &genotype);
+                    let split = simple_split(original, alternate)?;
+                    let split = filtration_record(&split, &site, &genotype, genotypes);
                     // The neighbours a cluster test reads are the file's, around the split.
                     let saved = std::mem::replace(&mut records[index], split);
                     let one = filtration::filter_one(
@@ -5852,6 +5856,9 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
                 "PASS" => Some(Vec::new()),
                 names => Some(names.split(';').map(str::to_string).collect()),
             };
+            if !genotypes {
+                continue;
+            }
             let mut no_calls = false;
             for sample in 0..record.genotypes.len() {
                 if let Some(ft) = filtration::rendered_genotype_filter(&filtered[index], sample) {
@@ -6044,15 +6051,16 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
         let source = htsjdk_vcf::reader::read_vcf(&text).map_err(|_| streamed_run_restart())?;
         apply_sites_only(parser, &mut file.header, &mut []);
         let mut sink = RecordSink::open(parser, &output, &file.header);
-        let mut records = match driven(&input, &source, intervals.as_deref(), Calls::Read) {
-            Ok(records) => records,
+        let mut records = match driving_records(&input, &source, intervals.as_deref()) {
+            Ok(records) if genotypes => records,
+            Ok(records) => records.deferring(&source),
             Err(_) => return sink.restart(),
         };
         loop {
             let mut chunk = Vec::with_capacity(4096);
             for record in records.by_ref().take(4096) {
                 match record {
-                    Ok(record) => chunk.push(record.into_owned()),
+                    Ok(record) => chunk.push(record),
                     Err(_) => return sink.restart(),
                 }
             }
@@ -6185,12 +6193,14 @@ fn simple_split(
     Ok(split)
 }
 
-/// A record as the filtering reads it: the FILTER column, the genotype fields when there are
-/// genotype `expressions`, and the INFO fields those or the `site` ones look up.
+/// A record as the filtering reads it: the FILTER column, its `genotypes` when they are asked for,
+/// their fields when there are genotype `expressions`, and the INFO fields those or the `site`
+/// ones look up.
 fn filtration_record(
     record: &htsjdk_vcf::variant::VariantContext,
     site: &[gatk_tools::variant_filtration::MatchExp],
     expressions: &[gatk_tools::variant_filtration::MatchExp],
+    genotypes: bool,
 ) -> gatk_tools::variant_filtration::Record {
     use gatk_tools::variant_filtration as filtration;
     let read = |name: &str| {
@@ -6235,8 +6245,9 @@ fn filtration_record(
         info.entry(filter.clone())
             .or_insert_with(|| JexlValue::Str("1".to_string()));
     }
-    let genotypes = record
-        .genotypes
+    let genotypes: &[htsjdk_vcf::variant::Genotype] =
+        if genotypes { &record.genotypes } else { &[] };
+    let genotypes = genotypes
         .iter()
         .map(|genotype| filtration::GenotypeFields {
             // `GenotypeJEXLContext`: `GQ` and `DP` the genotype's own, `GT`, `FT` and the `is*`
