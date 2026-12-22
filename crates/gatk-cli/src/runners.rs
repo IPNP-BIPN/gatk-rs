@@ -27068,33 +27068,25 @@ pub fn gather_pileup_summaries(parser: &Parser) -> Outcome {
 
 /// `GatherNormalArtifactData`: every shard's records in the order given, under one header.
 ///
-/// The concatenation is [`gatk_tools::mutect_gathers::gather_normal_artifact_data`]. The writer is
-/// opened before the first shard is read, so a run refused over an unreadable shard still leaves
-/// the file with its header and the records of the shards before it.
+/// A shard's records are [`gatk_tools::mutect_gathers::normal_artifact_records`]. The writer is
+/// opened before the first shard is read, so a run refused over a shard still leaves the file with
+/// its header and the records of the shards before it.
 pub fn gather_normal_artifact_data(parser: &Parser) -> Outcome {
+    use gatk_tools::mutect_gathers::{normal_artifact_header, normal_artifact_records};
+    use std::io::Write;
+
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
-    let inputs = arguments(parser, "input");
-    let mut shards = Vec::new();
-    for path in &inputs {
-        match std::fs::read_to_string(path) {
-            Ok(text) => shards.push(text),
-            Err(_) => {
-                let texts: Vec<&str> = shards.iter().map(String::as_str).collect();
-                write_file(
-                    &output,
-                    gatk_tools::mutect_gathers::gather_normal_artifact_data(&texts).as_bytes(),
-                )?;
-                return Err(table_unreadable(path));
-            }
-        }
+    write_file(&output, normal_artifact_header().as_bytes())?;
+    let failed =
+        |error: std::io::Error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}"));
+    let mut file = (std::fs::File::options().append(true).open(&output)).map_err(failed)?;
+    for path in arguments(parser, "input") {
+        let text = std::fs::read_to_string(&path).map_err(|_| table_unreadable(&path))?;
+        let records = normal_artifact_records(&text, &path).map_err(gather_error)?;
+        file.write_all(records.as_bytes()).map_err(failed)?;
     }
-    let texts: Vec<&str> = shards.iter().map(String::as_str).collect();
-    write_file(
-        &output,
-        gatk_tools::mutect_gathers::gather_normal_artifact_data(&texts).as_bytes(),
-    )?;
     Ok(Some("SUCCESS".to_string()))
 }
 

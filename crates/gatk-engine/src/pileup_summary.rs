@@ -275,7 +275,7 @@ fn get_double(
 
 /// `Double.parseDouble`, for the spellings the writer produces and the ones a hand-written table
 /// may hold.
-fn parse_java_double(value: &str) -> Option<f64> {
+pub fn parse_java_double(value: &str) -> Option<f64> {
     match value {
         "NaN" => Some(f64::NAN),
         "Infinity" | "+Infinity" => Some(f64::INFINITY),
