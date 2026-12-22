@@ -337,10 +337,11 @@ where
     R: Send,
     E: From<WalkerError>,
 {
-    // Enough windows that the next regions are cut before the threads run out of these.
+    // Enough windows that the next regions are cut before the threads run out of these, and enough
+    // regions that the others work on behind one that takes ten times as long as most.
     let (most_windows, most_regions) = match threads {
         0 | 1 => (1, 1),
-        _ => (threads + 1, 2 * threads),
+        _ => (threads + 1, 8 * threads),
     };
     let (look, prepare) = (&stages.look, &stages.prepare);
     let work = |job: Job<T>| match job {
