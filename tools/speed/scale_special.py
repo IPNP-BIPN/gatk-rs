@@ -212,7 +212,7 @@ def rna(fasta, pairs=420):
                     bases = bases[:at] + rng.choice("ACGT") + bases[at + 1:]
                 flag = 3 | (32, 16)[which] | (64 if (which == 0) == first else 128)
                 out.append((start, f"g{i}:{pair}\t{flag}\tchr20\t{start}\t60\t{cigar}\t=\t{ends[1 - which][0]}\t"
-                            f"{-span if which else span}\t{bases}\t{'F' * 100}\tRG:Z:rna\tMC:Z:{ends[1 - which][1]}\n"))
+                            f"{-span if which else span}\t{bases}\t{'F' * 100}\tRG:Z:rna\tMC:Z:{ends[1 - which][1]}\tMQ:i:60\n"))
         out.sort()
         sys.stdout.writelines(line for _, line in out)
 
@@ -482,12 +482,12 @@ def normals(directory, sites=150_000, samples=60):
     write(directory, "normals.vcf", normal_calls(Rng(9), sites, samples))
 
 
-def satellite(directory, copies=20_000):
-    """A 60 Mb reference of one 3 kb unit: every base is work, and few of its k-mers are distinct."""
+def satellite(directory, copies=333_333):
+    """A 60 Mb reference of one 180 bp unit: every base is work, and its k-mers fit the tool's table as it starts."""
     rng = Rng(21)
-    unit = ["".join(rng.choice("ACGT") for _ in range(60)) for _ in range(50)]
+    unit = ["".join(rng.choice("ACGT") for _ in range(60)) for _ in range(3)]
     write(directory, "satellite.fasta", [">satellite"] + unit * copies)
-    length = 3000 * copies
+    length = 180 * copies
     write(directory, "satellite.fasta.fai", [f"satellite\t{length}\t11\t60\t61"])
     write(directory, "satellite.dict", ["@HD\tVN:1.6", f"@SQ\tSN:satellite\tLN:{length}"])
 

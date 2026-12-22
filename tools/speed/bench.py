@@ -388,7 +388,8 @@ def scale_command(step, side, port, threads):
         heap = json.loads(SCALE.read_text()).get("java_options", "")
         java = f"java {run_array.JAVA_OPENS} {heap} {step.get('java_options', '')}".strip()
         return f'{java} -cp "$ORACLE_CP" org.broadinstitute.hellbender.Main {tool} {args}'
-    loader = "/work/glibc/ld-linux-x86-64.so.2 --library-path /work/glibc " if step.get("image") == "broad" else ""
+    in_broad = step.get("image") == "broad" and run_array.past_the_interpreter(tool) != "Rscript"
+    loader = "/work/glibc/ld-linux-x86-64.so.2 --library-path /work/glibc " if in_broad else ""
     return f"{loader}/work/port-binary/{Path(port).name} {tool} {args}"
 
 
@@ -452,7 +453,6 @@ def time_step(step, options, budget=None):
         "oracle": scale_command(step, "oracle", binary, options.threads),
         "port": scale_command(step, "port", binary, options.threads),
     }
-    (here / "spec.json").write_text(json.dumps(spec, indent=1))
     mounts = []
     for need in step["needs"]:
         mounts += ["-v", f"{results / need / 'oracle'}:/work/in/{need}:ro"]
@@ -470,26 +470,38 @@ def time_step(step, options, budget=None):
             "-e", f"NPY_DISABLE_CPU_FEATURES={run_array.NUMPY_WITHOUT_AVX512}",
             "--entrypoint", "sh", run_array.BROAD["image"], "-c", command,
         ]
-    result = subprocess.run(
-        [
-            "docker", "run", "--rm", "--platform", run_array.PLATFORM,
-            f"--memory={options.memory}", f"--memory-swap={options.memory}",
-            f"--cpus={options.threads}",
-            "-e", f"RAYON_NUM_THREADS={options.threads}",
-            "-v", f"{Path(options.data).resolve()}:/work/data:ro",
-            *mounts,
-            "-v", f"{here}:/work/result",
-            "-v", f"{binary.parent}:/work/port-binary:ro",
-            "-v", f"{SPEED}:/harness:ro",
-            "-w", "/work", *image,
-        ],
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0 or not result.stdout.strip():
-        prepared = log_tail(here / "prepare.log") if "prepare" in step else []
-        return None, f"timer failed: {(result.stderr or result.stdout).strip()[-300:]} {' '.join(prepared)[-300:]}".strip()
-    raw = json.loads(result.stdout.strip().splitlines()[-1])
+    containers = [(image, spec)]
+    if broad and run_array.past_the_interpreter(step.get("tool", step["name"])) == "Rscript":
+        # The port's own scripts load ggplot2 and cowplot, which the Broad's image has not and the
+        # port would compile: each side runs in the image `run_array.py` gives it.
+        run_array.build_port_with_r()
+        containers = [(image, spec | {"sides": ["oracle"]}), ([run_array.PORT_WITH_R, command], spec | {"sides": ["port"]})]
+    raw = None
+    for image, spec in containers:
+        (here / "spec.json").write_text(json.dumps(spec, indent=1))
+        result = subprocess.run(
+            [
+                "docker", "run", "--rm", "--platform", run_array.PLATFORM,
+                f"--memory={options.memory}", f"--memory-swap={options.memory}",
+                f"--cpus={options.threads}",
+                "-e", f"RAYON_NUM_THREADS={options.threads}",
+                "-v", f"{Path(options.data).resolve()}:/work/data:ro",
+                *mounts,
+                "-v", f"{here}:/work/result",
+                "-v", f"{binary.parent}:/work/port-binary:ro",
+                "-v", f"{SPEED}:/harness:ro",
+                "-w", "/work", *image,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0 or not result.stdout.strip():
+            prepared = log_tail(here / "prepare.log") if "prepare" in step else []
+            return None, f"timer failed: {(result.stderr or result.stdout).strip()[-300:]} {' '.join(prepared)[-300:]}".strip()
+        part = json.loads(result.stdout.strip().splitlines()[-1])
+        raw = raw or part
+        for side in spec.get("sides", ()):
+            raw["cold"][side] = part["cold"][side]
     return raw, None
 
 

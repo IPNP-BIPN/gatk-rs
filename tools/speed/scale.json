@@ -316,18 +316,26 @@
    "bytes": 150316345
   },
   {
+   "name": "NA12878.pairs.bam",
+   "image": "host",
+   "derive_comment": "The templates that have both their reads.",
+   "derive": "{samtools} view -h NA12878.qname.bam | awk -F'\\t' '/^@/ || $1 == name {{ if (held) print held; print; held = \"\"; next }} {{ name = $1; held = $0 }}' | {samtools} view -b --no-PG -o NA12878.pairs.bam -",
+   "sha256": "764631916a79d3e0bd008a449686198887603a98e3ac6fcefd6a0c7167573948",
+   "bytes": 207970284
+  },
+  {
    "name": "rna.bam",
    "image": "host",
    "derive": "{special} rna chr20.fasta | {samtools} view -b --no-PG -o rna.bam -",
-   "sha256": "3ced7f96542eed45b03ef8776aaea161d84627897376a6c5e29967aad74040ad",
-   "bytes": 44028730
+   "sha256": "f33cc216e42f581028b5111b6d02eca1667dc5bfd6848b82718c174324164724",
+   "bytes": 44239832
   },
   {
    "name": "rna.bam.bai",
    "image": "samtools",
    "derive": "samtools index rna.bam",
-   "sha256": "8a7bb778aee750eab63f9749b89955c48f021b6864319fea34f07cab5352f621",
-   "bytes": 49120
+   "sha256": "13f3839a045db26a8393fc35991abaaca541482af02509f36aed0f7392393b3b",
+   "bytes": 48912
   },
   {
    "name": "amplicon.fasta",
@@ -1699,7 +1707,7 @@
    "args": "-R {prep}/satellite.fasta -O {out}/kmers.txt --spark-master local[{threads}] --conf spark.ui.enabled=false",
    "timeout": 1800,
    "prepare": "python3 /harness/scale_special.py satellite {prep}",
-   "comment": "A made reference: past some 8000 distinct k-mers a slice, GATK 4.7.0.0's hash table never returns (broadinstitute/gatk#9592), and chr20 never ends."
+   "comment": "A made reference whose k-mers fit the hash table as it starts: once it grows, GATK 4.7.0.0's may never return (broadinstitute/gatk#9592), and chr20 never ends."
   },
   {
    "name": "BwaSpark",
@@ -1707,10 +1715,10 @@
    "needs": [
     "BwaMemIndexImageCreator"
    ],
-   "args": "-R {data}/chr20.fasta -I {data}/NA12878.qname.bam --bwa-mem-index-image {in}/BwaMemIndexImageCreator/chr20.img -O {out}/aligned.bam --spark-master local[{threads}] --conf spark.ui.enabled=false",
+   "args": "-R {data}/chr20.fasta -I {data}/NA12878.pairs.bam --bwa-mem-index-image {in}/BwaMemIndexImageCreator/chr20.img -O {out}/aligned.bam --spark-master local[{threads}] --conf spark.ui.enabled=false",
    "timeout": 7200,
    "reps": 1,
-   "comment": "The aligners take name-sorted templates."
+   "comment": "The aligners take whole pairs, sorted by name."
   },
   {
    "name": "BwaAndMarkDuplicatesPipelineSpark",
@@ -1718,10 +1726,10 @@
    "needs": [
     "BwaMemIndexImageCreator"
    ],
-   "args": "-R {data}/chr20.fasta -I {data}/NA12878.qname.bam --bwa-mem-index-image {in}/BwaMemIndexImageCreator/chr20.img -O {out}/aligned.bam --spark-master local[{threads}] --conf spark.ui.enabled=false",
+   "args": "-R {data}/chr20.fasta -I {data}/NA12878.pairs.bam --bwa-mem-index-image {in}/BwaMemIndexImageCreator/chr20.img -O {out}/aligned.bam --spark-master local[{threads}] --conf spark.ui.enabled=false",
    "timeout": 7200,
    "reps": 1,
-   "comment": "The aligners take name-sorted templates."
+   "comment": "The aligners take whole pairs, sorted by name."
   },
   {
    "name": "ExtractSVEvidenceSpark",
@@ -1888,8 +1896,9 @@
    "name": "GroundTruthScorer",
    "group": "flow",
    "needs": [],
-   "args": "-R {data}/chr20.fasta -I {data}/flow.bam --likelihood-calculation-engine FlowBased --output-csv {out}/gt.csv --report-file {out}/gt.report -L chr20:10000000-11000000",
-   "timeout": 1800
+   "args": "-R {data}/chr20.fasta -I {data}/flow.bam --likelihood-calculation-engine FlowBased --output-csv {out}/gt.csv --report-file {out}/gt.report --omit-zeros-from-report true -L chr20:10000000-11000000",
+   "timeout": 1800,
+   "comment": "Without --omit-zeros-from-report the report has five million rows of zeros, and GATK 4.7.0.0 was still at it half an hour after its last read."
   },
   {
    "name": "GroundTruthReadsBuilder",
@@ -1920,7 +1929,7 @@
    "needs": [],
    "args": "-I {data}/rna.bam --gff-file {prep}/genes.gff3 -O {out}/expression.tsv",
    "timeout": 1800,
-   "prepare": "python3 /harness/scale_special.py genes {prep}"
+   "prepare": "python3 /harness/scale_special.py genes {prep} && java -cp \"$ORACLE_CP\" org.broadinstitute.hellbender.Main IndexFeatureFile -I {prep}/genes.gff3"
   },
   {
    "name": "GtfToBed",
@@ -1934,8 +1943,9 @@
    "name": "PostProcessReadsForRSEM",
    "group": "assays",
    "needs": [],
-   "args": "-I {data}/NA12878.qname.bam -O {out}/rsem.bam",
-   "timeout": 1800
+   "args": "-I {data}/NA12878.pairs.bam -O {out}/rsem.bam",
+   "timeout": 1800,
+   "comment": "A template without its first read is a NullPointerException on both sides."
   },
   {
    "name": "TransferReadTags",
@@ -2050,7 +2060,7 @@
    "needs": [
     "FilterMutectCalls"
    ],
-   "args": "--evaluation {in}/FilterMutectCalls/m2.filtered.vcf.gz --truth {prep}/mc3.vcf -O {out}/merged.vcf",
+   "args": "--evaluation {in}/FilterMutectCalls/m2.filtered.vcf.gz --truth {prep}/mc3.vcf -O {out}/merged.vcf --add-output-vcf-command-line false",
    "timeout": 1800,
    "prepare": "python3 /harness/scale_special.py mc3 {prep} {in}/FilterMutectCalls/m2.filtered.vcf.gz"
   },
@@ -2117,7 +2127,7 @@
    "needs": [
     "SvDiscoverFromLocalAssemblyContigAlignmentsSpark.contigs"
    ],
-   "args": "-R {data}/chr20.fasta -I {data}/assembly.bam --cpx-vcf {in}/SvDiscoverFromLocalAssemblyContigAlignmentsSpark.contigs/assembled_Complex.vcf --prefix-out-vcf {out}/reinterpreted --spark-master local[{threads}] --conf spark.ui.enabled=false",
+   "args": "-R {data}/chr20.fasta -I {data}/assembly.bam --cpx-vcf {in}/SvDiscoverFromLocalAssemblyContigAlignmentsSpark.contigs/assembled_NA12878_Complex.vcf --prefix-out-vcf {out}/reinterpreted --spark-master local[{threads}] --conf spark.ui.enabled=false",
    "timeout": 1800
   },
   {
@@ -2137,12 +2147,22 @@
    "prepare": "python3 /harness/scale_special.py taxonomy {prep}"
   },
   {
+   "name": "PathSeqFilterSpark.unaligned",
+   "group": "pathseq",
+   "needs": [],
+   "args": "-I {data}/umi.bam --is-host-aligned false --filter-metrics {out}/filter.metrics --paired-output {out}/paired.bam --unpaired-output {out}/unpaired.bam --spark-master local[{threads}] --conf spark.ui.enabled=false",
+   "timeout": 3600,
+   "tool": "PathSeqFilterSpark",
+   "comment": "Reads no host k-mer takes away, which is what the next two steps align and score."
+  },
+  {
    "name": "PathSeqBwaSpark",
    "group": "pathseq",
    "needs": [
+    "PathSeqFilterSpark.unaligned",
     "BwaMemIndexImageCreator.microbes"
    ],
-   "args": "--paired-input {data}/umi.bam --paired-output {out}/paired.bam --unpaired-output {out}/unpaired.bam --microbe-bwa-image {in}/BwaMemIndexImageCreator.microbes/microbes.img --microbe-dict {data}/microbes.dict --spark-master local[{threads}] --conf spark.ui.enabled=false",
+   "args": "--paired-input {in}/PathSeqFilterSpark.unaligned/paired.bam --unpaired-input {in}/PathSeqFilterSpark.unaligned/unpaired.bam --paired-output {out}/paired.bam --unpaired-output {out}/unpaired.bam --microbe-bwa-image {in}/BwaMemIndexImageCreator.microbes/microbes.img --microbe-dict {data}/microbes.dict --spark-master local[{threads}] --conf spark.ui.enabled=false",
    "timeout": 3600
   },
   {
@@ -2152,7 +2172,7 @@
     "PathSeqBuildReferenceTaxonomy",
     "PathSeqBwaSpark"
    ],
-   "args": "--paired-input {in}/PathSeqBwaSpark/paired.bam --taxonomy-file {in}/PathSeqBuildReferenceTaxonomy/taxonomy.db --scores-output {out}/scores.txt -O {out}/scored.bam --spark-master local[{threads}] --conf spark.ui.enabled=false",
+   "args": "--paired-input {in}/PathSeqBwaSpark/paired.bam --unpaired-input {in}/PathSeqBwaSpark/unpaired.bam --taxonomy-file {in}/PathSeqBuildReferenceTaxonomy/taxonomy.db --scores-output {out}/scores.txt -O {out}/scored.bam --spark-master local[{threads}] --conf spark.ui.enabled=false",
    "timeout": 1800
   },
   {
@@ -2208,8 +2228,8 @@
    ],
    "args": "-R {data}/chr20.fasta -V {prep}/geno.vcf --data-sources-path {prep}/sources --ref-version hg38 --output-file-format VCF -O {out}/funcotated.vcf.gz --add-output-vcf-command-line false",
    "timeout": 1800,
-   "prepare": "python3 /harness/scale_special.py funcotator {prep}/sources {data}/chr20.fasta && java -cp \"$ORACLE_CP\" org.broadinstitute.hellbender.Main IndexFeatureFile -I {prep}/sources/gencode/hg38/gencode.gtf && zcat {in}/GenotypeGVCFs/geno.vcf.gz | awk '!/^##contig/ || /ID=chr20,/' > {prep}/geno.vcf",
-   "comment": "One data source, a GENCODE of 2,400 genes made over chr20: the released ones are a 20 GB tarball. GATK wants every contig of the VCF in the reference."
+   "prepare": "python3 /harness/scale_special.py funcotator {prep}/sources {data}/chr20.fasta && java -cp \"$ORACLE_CP\" org.broadinstitute.hellbender.Main IndexFeatureFile -I {prep}/sources/gencode/hg38/gencode.gtf && zcat {in}/GenotypeGVCFs/geno.vcf.gz | awk '!/^##contig/ || /ID=chr20,/' | awk '/^#/ || $4 $5 ~ /^[ACGT][ACGT]$/' > {prep}/geno.vcf",
+   "comment": "One data source, a GENCODE of 2,400 genes made over chr20: the released ones are a 20 GB tarball. GATK wants every contig of the VCF in the reference. Single-base variants only: the port refuses the GENCODE branches of the others."
   },
   {
    "name": "FuncotateSegments",
@@ -2254,7 +2274,7 @@
    "args": "$(for f in {prep}/*.counts.tsv; do echo -I $f; done) --contig-ploidy-priors {prep}/priors.tsv --output {out} --output-prefix ploidy --max-advi-iter-first-epoch 50 --max-advi-iter-subsequent-epochs 20 --num-thermal-advi-iters 20 --min-training-epochs 1 --max-training-epochs 2 --max-calling-iters 2",
    "timeout": 1800,
    "image": "broad",
-   "prepare": "python3 /python-tools/make_gcnv_fixture.py {prep} 8 200 && . /python-tools/gcnv_frozen_env.sh && export PYTENSOR_FLAGS=\"base_compiledir=/work/prep/pytensor,$PYTENSOR_EXTRA\"",
+   "prepare": "python3 /python-tools/make_gcnv_fixture.py {prep} 8 100 && . /python-tools/gcnv_frozen_env.sh && export PYTENSOR_FLAGS=\"base_compiledir=/work/prep/pytensor,$PYTENSOR_EXTRA\"",
    "comment": "Small on purpose: the time is GATK's own Python, which both sides start."
   },
   {
@@ -2266,7 +2286,7 @@
    "args": "--run-mode COHORT $(for f in {prep}/*.counts.tsv; do echo -I $f; done) --contig-ploidy-calls {in}/DetermineGermlineContigPloidy/ploidy-calls --output {out} --output-prefix cohort --max-advi-iter-first-epoch 50 --max-advi-iter-subsequent-epochs 20 --num-thermal-advi-iters 20 --min-training-epochs 1 --max-training-epochs 2 --max-calling-iters 2",
    "timeout": 1800,
    "image": "broad",
-   "prepare": "python3 /python-tools/make_gcnv_fixture.py {prep} 8 200 && . /python-tools/gcnv_frozen_env.sh && export PYTENSOR_FLAGS=\"base_compiledir=/work/prep/pytensor,$PYTENSOR_EXTRA\"",
+   "prepare": "python3 /python-tools/make_gcnv_fixture.py {prep} 8 100 && . /python-tools/gcnv_frozen_env.sh && export PYTENSOR_FLAGS=\"base_compiledir=/work/prep/pytensor,$PYTENSOR_EXTRA\"",
    "comment": "Small on purpose: the time is GATK's own Python, which both sides start."
   },
   {
@@ -2286,9 +2306,10 @@
    "name": "NVScoreVariants",
    "group": "python",
    "needs": [],
-   "args": "-R {data}/chr20.fasta -V {data}/hapmap.chr20.vcf.gz -L chr20:10000000-10500000 --tensor-type reference -O {out}/scored.vcf --add-output-vcf-command-line false",
+   "args": "-R {data}/chr20.fasta -V {prep}/variants.vcf --tensor-type reference -O {out}/scored.vcf --add-output-vcf-command-line false",
    "timeout": 1800,
    "image": "broad",
+   "prepare": "zcat {data}/hapmap.chr20.vcf.gz | awk '/^#/ || ($2 >= 10000000 && $2 <= 10500000)' > {prep}/variants.vcf",
    "comment": "Small on purpose: the time is PyTorch's, which both sides start."
   },
   {

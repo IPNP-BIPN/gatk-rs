@@ -154,7 +154,7 @@ def main(spec_path):
             if rep and budget and (time.perf_counter() - started) / rep * (rep + 1) > budget:
                 break
             order = ("oracle", "port") if rep % 2 == 0 else ("port", "oracle")
-            for side in order:
+            for side in (side for side in order if side in spec.get("sides", order)):
                 # Both sides write to the same path, /work/out, which points at the side's own
                 # directory: an output records the path it was written to (a BAM's @PG CL).
                 kept = Path(spec["out"][side])
