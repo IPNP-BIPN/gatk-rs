@@ -723,6 +723,26 @@ fn a_quality_no_character_stands_for_is_not_written_as_text() {
     }
 }
 
+/// A name of 255 characters, one more than a BAM record holds, is written as SAM text; a tool that
+/// has to shuffle its reads to sort them refuses it.
+#[test]
+fn a_name_too_long_for_a_record_is_not_shuffled() {
+    let refusal = "Value (256) to large to be written as ubyte.";
+    for (tool, length, expected) in [
+        ("PrintReadsSpark", 255, 0),
+        ("RevertSamSpark", 255, 0),
+        ("SortSamSpark", 254, 0),
+        ("SortSamSpark", 255, 3),
+        ("MarkDuplicatesSpark", 254, 0),
+        ("MarkDuplicatesSpark", 255, 3),
+    ] {
+        let sam = format!("{HEADER}{}\t0\t{READ}\n", "n".repeat(length));
+        let (status, stderr, _) = run("long", &sam, &[tool, "-I", "{in}", "-O", "{sam}"]);
+        assert_eq!(status, expected, "{tool} {length}: {stderr}");
+        assert_eq!(stderr.contains(refusal), expected == 3, "{tool}: {stderr}");
+    }
+}
+
 /// `-L unmapped` is the reads without a place, alone or after those of the other intervals.
 #[test]
 fn duplicates_are_marked_among_the_reads_the_unmapped_interval_names() {
