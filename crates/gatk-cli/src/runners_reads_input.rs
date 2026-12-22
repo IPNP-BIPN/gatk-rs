@@ -926,7 +926,7 @@ mod tests {
 
     fn opened(path: &Path, fasta: &Path) -> ReadsDataSource {
         let fasta = fasta.to_str().map(String::from);
-        cram_source(path, fasta, Some(&path.with_extension("bai"))).unwrap()
+        cram_source(path, fasta, Some(&path.with_extension("bai")), false).unwrap()
     }
 
     /// The first query of a source decodes the containers its intervals reach, and the next is
