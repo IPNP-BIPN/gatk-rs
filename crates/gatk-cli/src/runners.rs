@@ -18900,9 +18900,19 @@ fn fill_empty_list_elements(line: &mut String) {
 /// `--sites-only-vcf-output`, then the encoder, `--lenient` or not.
 struct RecordSink<'h> {
     encoder: htsjdk_vcf::encoder::VcfEncoder<'h>,
-    out: vcf_stream::VcfStream,
+    /// `None` once finished.
+    out: Option<vcf_stream::VcfStream>,
     line: String,
     sites_only: bool,
+}
+
+/// A run that ends early leaves no partial file behind.
+impl Drop for RecordSink<'_> {
+    fn drop(&mut self) {
+        if let Some(out) = self.out.take() {
+            out.abandon();
+        }
+    }
 }
 
 impl<'h> RecordSink<'h> {
@@ -18916,7 +18926,7 @@ impl<'h> RecordSink<'h> {
         };
         RecordSink {
             encoder: VcfEncoder::new(header).with_missing_fields(missing),
-            out: vcf_stream::VcfStream::open(parser, output, &header.write()),
+            out: Some(vcf_stream::VcfStream::open(parser, output, &header.write())),
             line: String::new(),
             sites_only: flag(parser, "sites-only-vcf-output"),
         }
@@ -18928,6 +18938,7 @@ impl<'h> RecordSink<'h> {
         records: &mut Vec<htsjdk_vcf::variant::VariantContext>,
         keep: &dyn Fn(&htsjdk_vcf::variant::VariantContext) -> bool,
     ) -> bool {
+        let out = self.out.as_mut().expect("an unfinished file");
         for mut record in records.drain(..) {
             if !keep(&record) {
                 continue;
@@ -18941,19 +18952,18 @@ impl<'h> RecordSink<'h> {
             }
             fill_empty_list_elements(&mut self.line);
             self.line.push('\n');
-            self.out.write_line(&self.line);
+            out.write_line(&self.line);
         }
         true
     }
 
     /// The run stops: nothing written stays, and the whole run is asked for.
     fn restart(self) -> Outcome {
-        self.out.abandon();
         Err(streamed_run_restart())
     }
 
-    fn finish(self) -> Outcome {
-        self.out.finish()?;
+    fn finish(mut self) -> Outcome {
+        self.out.take().expect("an unfinished file").finish()?;
         Ok(None)
     }
 }

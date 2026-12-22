@@ -171,10 +171,10 @@ pub struct Resources {
 /// run is to start again with the resource held.
 pub const RESOURCE_UNREAD: &str = "gatk_rs::ResourceUnread";
 
-/// What a run produces: the calls, and the callable-site count the stats file carries.
+/// What a run produces beside its calls.
 #[derive(Debug, Clone)]
 pub struct Mutect2Output {
-    pub calls: Vec<VariantContext>,
+    /// The count the stats file carries.
     pub callable_sites: u64,
     /// `--f1r2-tar-gz`'s members, with their histograms, by name.
     pub f1r2_files: Option<Vec<(String, String)>>,
@@ -185,15 +185,12 @@ pub struct Mutect2Output {
 pub struct Mutect2Error {
     pub class: String,
     pub message: String,
-    /// The calls made before the failure, which the reference's writer still writes as it closes.
-    pub calls_before: Vec<VariantContext>,
 }
 
 fn failure(class: &str, message: impl Into<String>) -> Mutect2Error {
     Mutect2Error {
         class: class.to_string(),
         message: message.into(),
-        calls_before: Vec::new(),
     }
 }
 
@@ -217,6 +214,7 @@ pub fn call_variants(
     contig_bases: &mut ContigBases<'_>,
     random: &mut JavaRandom,
     assembly_variants: Option<&std::sync::Mutex<crate::assembly_variants_out::AssemblyVariantsOut>>,
+    emit: &mut dyn FnMut(Vec<VariantContext>),
 ) -> Result<Mutect2Output, Mutect2Error> {
     // `createBamWriter`, closed with the engine, after a failure too.
     let bamout = arguments.bamout.as_ref().map(|b| {
@@ -240,6 +238,7 @@ pub fn call_variants(
         bamout.as_ref(),
         region_out.as_ref(),
         assembly_variants,
+        emit,
     );
     if let (Some(path), Some(text)) = (&arguments.assembly_region_out, region_out) {
         std::fs::write(path, text.into_inner().expect("a sink"))
@@ -266,6 +265,7 @@ fn call_variants_with(
     bamout: Option<&std::sync::Mutex<crate::haplotype_bam_writer::HaplotypeBamWriter>>,
     region_out: Option<&std::sync::Mutex<String>>,
     assembly_variants: Option<&std::sync::Mutex<crate::assembly_variants_out::AssemblyVariantsOut>>,
+    emit: &mut dyn FnMut(Vec<VariantContext>),
 ) -> Result<Mutect2Output, Mutect2Error> {
     let samples = samples_of(header);
     let partition: Vec<Option<String>> = samples.iter().cloned().map(Some).collect();
@@ -296,7 +296,6 @@ fn call_variants_with(
             .collect();
         crate::collect_f1r2_counts::Collector::new(args, &tumor)
     });
-    let mut calls = Vec::new();
     // `MutectDownsampler` starts over at a new contig or a stride past the first read.
     let new_batch = |first: &BamRecord, _: &BamRecord, next: &BamRecord| {
         next.reference_index != first.reference_index
@@ -491,23 +490,12 @@ fn call_variants_with(
                 if let (Some(out), Some(rows)) = (region_out, rows) {
                     out.lock().expect("a sink").push_str(&rows);
                 }
-                match prepared
-                    .and_then(|prepared| genotype_region(prepared, &context, resources, random))
-                {
-                    Ok(region_calls) => {
-                        calls.extend(region_calls);
-                        Ok(())
-                    }
-                    Err(mut error) => {
-                        error.calls_before = std::mem::take(&mut calls);
-                        Err(error)
-                    }
-                }
+                emit(genotype_region(prepared?, &context, resources, random)?);
+                Ok(())
             },
         )?;
     }
     Ok(Mutect2Output {
-        calls,
         callable_sites,
         f1r2_files: f1r2.map(|collector| collector.files(true)),
     })
