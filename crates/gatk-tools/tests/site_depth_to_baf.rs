@@ -201,6 +201,29 @@ fn the_formatter_drops_the_leading_zero() {
     assert_eq!(format_baf(0.135), ".14");
 }
 
+/// The value is what is rounded, not a hundred times it, which can be a tie the value is not.
+/// PrintSVEvidence of GATK 4.7.0.0 wrote these.
+#[test]
+fn the_formatter_rounds_the_value_itself() {
+    for (value, expected) in [
+        (0.005, ".01"),
+        (0.115, ".12"),
+        (0.285, ".28"),
+        (0.325, ".33"),
+        (0.375, ".38"),
+        (0.625, ".62"),
+        (0.995, ".99"),
+        (2.675, "2.67"),
+        (-0.0, "-.00"),
+        (-0.005, "-.01"),
+        (1.0e23, "99999999999999990000000.00"),
+        (f64::NAN, "NaN"),
+        (f64::NEG_INFINITY, "-∞"),
+    ] {
+        assert_eq!(format_baf(value), expected, "{value}");
+    }
+}
+
 #[test]
 fn the_three_refusals_match_the_golden() {
     let text = golden();
