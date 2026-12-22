@@ -174,7 +174,7 @@ fn refusals() {
 
 /// The samples read the same however they were laid out: a fragment for each batch, one more by an
 /// update, both contigs in one array. The golden's `select` run is the reference's reading.
-fn layouts(text: &str) {
+fn layouts(text: &str, root: &std::path::Path) {
     let prefix = "out\tselect\t";
     let expected = (text.lines())
         .find_map(|line| line.strip_prefix(prefix))
@@ -225,6 +225,7 @@ fn layouts(text: &str) {
              --add-output-vcf-command-line false"
         ));
         let produced = std::fs::read_to_string(&output).expect("the selection");
+        let produced = masked(&produced, &root.display().to_string());
         assert_eq!(content(&produced), content(&expected), "{name}");
     }
 }
@@ -243,7 +244,7 @@ fn the_callers_read_the_workspace_as_the_reference_does() {
     let text = corpus::read_golden(&golden);
     replay(&text, &root);
     refusals();
-    layouts(&text);
+    layouts(&text, &root);
     let (plain, all) = plain_records_are_inert(
         "genomicsdb-query-dump/ws",
         "genomicsdb-query-dump/cgv_ref.fasta",
