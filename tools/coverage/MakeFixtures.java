@@ -4446,8 +4446,16 @@ public class MakeFixtures {
         // codec claims.
         Files.copy(dir.resolve("sv.counts.tsv"), dir.resolve("sv_idx.counts.tsv"),
                 java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        for (final String rd : new String[] {"depth", "depth2", "depth3"}) {
+            Files.copy(dir.resolve(rd + ".rd.txt"), dir.resolve(rd + "_idx.rd.txt"),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        }
+        Files.writeString(dir.resolve("evidence_idx.list"),
+                "/work/fixtures/depth2_idx.rd.txt\n/work/fixtures/depth3_idx.rd.txt\n");
         for (final String walked : new String[] {"sv_calls.vcf", "sv_bad.vcf", "sv_cluster_input.vcf",
-                "sv_idx.counts.tsv"}) {
+                "sv_idx.counts.tsv", "sv_eval.vcf", "sv_truth.vcf", "rbc_truth.g.vcf", "rbc_eval.g.vcf",
+                "mc3.vcf", "m2.vcf", "annotation.gtf", "depth_idx.rd.txt", "depth2_idx.rd.txt",
+                "depth3_idx.rd.txt", "depth.sd.txt", "depth2.sd.txt", "funco_segments.seg"}) {
             new org.broadinstitute.hellbender.tools.IndexFeatureFile()
                     .instanceMain(new String[] {"-I", dir.resolve(walked).toString()});
         }
