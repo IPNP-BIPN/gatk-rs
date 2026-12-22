@@ -31,12 +31,11 @@ use crate::pathseq_kmers::{kmerize, Kmer};
 use crate::sv_kmer::fnv_long_64;
 
 /// `ADAPTER_SEQUENCES`, each `IlluminaAdapterPair`'s five and three prime in the reference's order.
-const ADAPTERS: [&str; 6] = [
+/// The five prime one, which the three pairs share, is here once: a second look at it finds the same.
+const ADAPTERS: [&str; 4] = [
     "AATGATACGGCGACCACCGAGATCTACACTCTTTCCCTACACGACGCTCTTCCGATCT",
     "AGATCGGAAGAGCTCGTATGCCGTCTTCTGCTTG",
-    "AATGATACGGCGACCACCGAGATCTACACTCTTTCCCTACACGACGCTCTTCCGATCT",
     "AGATCGGAAGAGCGGTTCAGCAGGAATGCCGAGACCGATCTCGTATGCCGTCTTCTGCTTG",
-    "AATGATACGGCGACCACCGAGATCTACACTCTTTCCCTACACGACGCTCTTCCGATCT",
     "AGATCGGAAGAGCACACGTCTGAACTCCAGTCACNNNNNNNNATCTCGTATGCCGTCTTCTGCTTG",
 ];
 
@@ -424,86 +423,84 @@ fn hard_clip(record: &mut BamRecord, start: usize, stop: usize) {
     keep(&mut record.base_qualities);
 }
 
-/// `AdapterTrimTransformer`.
+/// The letters of [`ADAPTERS`] but `N`, which any base matches.
+const LETTERS: [u8; 4] = *b"ACGT";
+
+/// `AdapterTrimTransformer`: cut where a read has the fewest mismatches with an adapter, at the
+/// lowest such place, if they are `max_mismatches` at most over `min_clip_length` bases or more.
 fn trim_adapters(record: &mut BamRecord, max_mismatches: i32, min_clip_length: i32) {
     let bases = &record.read_bases;
-    if (bases.len() as i32) < min_clip_length {
+    let length = bases.len();
+    if (length as i32) < min_clip_length || max_mismatches < 0 {
         return;
     }
-    let mut best_mismatches = max_mismatches;
-    let mut best_start = bases.len() as i32;
-    let mut found = false;
-    for adapter in ADAPTERS {
-        let adapter = adapter.as_bytes();
-        let mut alignment_length = min_clip_length;
-        let mut start = bases.len() as i32 - min_clip_length;
-        while start >= 0 {
-            let mut mismatches = 0;
-            for j in 0..alignment_length {
-                // `charAt` past the adapter, for a --min-adapter-length longer than it, throws.
-                let wanted = adapter.get(j as usize).copied().unwrap_or(b'N');
-                let is_no_call = matches!(wanted, b'N' | b'n' | b'.');
-                if !is_no_call && bases[(start + j) as usize] != wanted {
-                    mismatches += 1;
-                    if mismatches > max_mismatches {
-                        break;
-                    }
-                }
+    let starts = length + 1 - min_clip_length.max(1) as usize;
+    // A bit for each base that is not the letter.
+    let mut differs = vec![[0u64; 4]; length / 64 + 2];
+    for (words, bases) in differs.iter_mut().zip(bases.chunks(64)) {
+        for (word, letter) in words.iter_mut().zip(LETTERS) {
+            for (at, base) in bases.iter().enumerate() {
+                *word |= u64::from(*base != letter) << at;
             }
-            if mismatches < best_mismatches || (mismatches == best_mismatches && start < best_start)
-            {
-                best_mismatches = mismatches;
-                best_start = start;
-                found = true;
-            }
-            if (alignment_length as usize) < adapter.len() {
-                alignment_length += 1;
-            }
-            start -= 1;
         }
     }
-    if found {
-        let length = record.read_bases.len();
-        hard_clip(record, best_start as usize, length);
+    let mut best = (max_mismatches.min(length as i32) as usize, length);
+    // A bit for each of 64 places that has more than 0, 1, .. mismatches so far.
+    let mut more_than = vec![0u64; best.0 + 1];
+    for adapter in ADAPTERS {
+        for first in (0..starts).step_by(64) {
+            let within = u64::MAX >> (64 - (starts - first).min(64));
+            let more_than = &mut more_than[..=best.0];
+            more_than.fill(0);
+            for (at, wanted) in (first..length).zip(adapter.bytes()) {
+                let Some(letter) = LETTERS.iter().position(|letter| *letter == wanted) else {
+                    continue;
+                };
+                let (low, high) = (differs[at / 64][letter], differs[at / 64 + 1][letter]);
+                let mut mismatch = low >> (at % 64) | high << 1 << (63 - at % 64);
+                for more in &mut *more_than {
+                    (mismatch, *more) = (mismatch & *more, mismatch | *more);
+                }
+                if more_than[best.0] & within == within {
+                    break;
+                }
+            }
+            let found = more_than.iter().map(|more| !more & within);
+            if let Some((mismatches, found)) = found.enumerate().find(|(_, found)| *found != 0) {
+                best = best.min((mismatches, first + found.trailing_zeros() as usize));
+            }
+        }
     }
+    hard_clip(record, best.1, length);
 }
 
 /// `SimpleRepeatMaskTransformer`.
 fn mask_simple_repeats(record: &mut BamRecord, thresh_at: i32, thresh_gc: i32, window: usize) {
-    // How many bases of the window are A, T or N, and how many G, C or N.
-    let counted = |base: u8| match base.to_ascii_uppercase() {
-        b'A' | b'T' => (1, 0),
-        b'G' | b'C' => (0, 1),
-        b'N' => (1, 1),
-        _ => (0, 0),
-    };
-    let original = record.read_bases.clone();
-    let mut window_start = 0;
-    let mut window_end = window.min(original.len());
-    let (mut at, mut gc) = (0, 0);
-    for base in &original[..window_end] {
-        let entering = counted(*base);
-        (at, gc) = (at + entering.0, gc + entering.1);
-    }
-    let (mut mask_start, mut mask_end) = (0, 0);
-    if at >= thresh_at || gc >= thresh_gc {
-        mask_end = window_end;
-    }
-    while window_end < original.len() {
-        let (leaving, entering) = (
-            counted(original[window_start]),
-            counted(original[window_end]),
-        );
-        (at, gc) = (at + entering.0 - leaving.0, gc + entering.1 - leaving.1);
-        window_start += 1;
-        window_end += 1;
-        if at >= thresh_at || gc >= thresh_gc {
-            if window_end == mask_end + 1 {
+    // How many bases of the window are A, T or N, and, 32 bits up, how many G, C or N.
+    let counted: Vec<u64> = record
+        .read_bases
+        .iter()
+        .map(|base| {
+            let one_of = |letters: &[u8; 3]| {
+                letters
+                    .iter()
+                    .fold(false, |found, letter| found | (base & !0x20 == *letter))
+            };
+            u64::from(one_of(b"ATN")) | u64::from(one_of(b"GCN")) << 32
+        })
+        .collect();
+    let over = |counts: u64| counts as i32 >= thresh_at || (counts >> 32) as i32 >= thresh_gc;
+    let window = window.min(counted.len());
+    let mut counts: u64 = counted[..window].iter().sum();
+    let (mut mask_start, mut mask_end) = (0, if over(counts) { window } else { 0 });
+    for (start, (leaving, entering)) in (1..).zip(counted.iter().zip(&counted[window..])) {
+        counts = counts + entering - leaving;
+        if over(counts) {
+            if start + window == mask_end + 1 {
                 mask_end += 1;
             } else {
                 mask(record, mask_start, mask_end);
-                mask_start = window_start;
-                mask_end = window_end;
+                (mask_start, mask_end) = (start, start + window);
             }
         }
     }
@@ -628,9 +625,10 @@ fn run_dust(bases: &[u8], window: i32, tscore: f64) -> Option<Vec<(i32, i32)>> {
                 false => i32::MAX,
             };
             let last = (triplets.len() as i32 - 1).saturating_sub(most).max(0);
-            let mut i = triplets.len() as i32 - l - 1;
-            while i >= last {
-                let t = usize::from(triplets[i as usize]);
+            let rest = triplets.len() - l as usize;
+            let searched = triplets.get(last as usize..rest).unwrap_or_default();
+            for (i, &t) in (last..rest as i32).zip(searched).rev() {
+                let t = usize::from(t & 63);
                 r += c[t] as i32;
                 c[t] += 1;
                 let new_score = r as f64 / (triplets.len() as i32 - i - 1) as f64;
@@ -659,7 +657,6 @@ fn run_dust(bases: &[u8], window: i32, tscore: f64) -> Option<Vec<(i32, i32)>> {
                         }
                     }
                 }
-                i -= 1;
             }
         }
     }
@@ -689,25 +686,25 @@ fn dust(record: &mut BamRecord, mask_quality: i32, window: i32, tscore: f64) -> 
 
 /// `BaseQualityClipReadTransformer`.
 fn clip_low_quality(record: &mut BamRecord, threshold: i32) {
-    let point = |qualities: &mut dyn Iterator<Item = (usize, u8)>| {
-        let (mut sum, mut last_max, mut clip) = (0i32, -1i32, None);
+    fn point<'a>(
+        threshold: i32,
+        qualities: impl Iterator<Item = (usize, &'a u8)>,
+    ) -> Option<usize> {
+        let (mut sum, mut last_max, mut clip) = (0i32, 0i32, None);
         for (at, quality) in qualities {
-            sum += threshold - quality as i8 as i32;
-            if sum >= 0 && sum >= last_max {
+            sum += threshold - *quality as i8 as i32;
+            if sum >= last_max {
                 last_max = sum;
                 clip = Some(at);
             }
         }
         clip
-    };
-    let qualities = record.base_qualities.clone();
-    let right = point(&mut qualities.iter().copied().enumerate().rev());
-    if let Some(right) = right {
+    }
+    if let Some(right) = point(threshold, record.base_qualities.iter().enumerate().rev()) {
         let length = record.read_bases.len();
         hard_clip(record, right, length);
     }
-    let qualities = record.base_qualities.clone();
-    if let Some(left) = point(&mut qualities.iter().copied().enumerate()) {
+    if let Some(left) = point(threshold, record.base_qualities.iter().enumerate()) {
         hard_clip(record, 0, left);
     }
 }
@@ -1063,6 +1060,43 @@ mod tests {
         record.read_name = "a/3".to_string();
         strip_mate_number(&mut record);
         assert_eq!(record.read_name, "a/3");
+    }
+
+    /// The trim point is the one the fewest mismatches, then the lowest start, give when each
+    /// start is compared base by base, in reads longer than one word of starts.
+    #[test]
+    fn adapters_are_cut_where_they_differ_least() {
+        let mut random = JavaRandom::new(3);
+        let mut below = |bound: usize| random.next_int_bound(bound as i32) as usize;
+        for _ in 0..2000 {
+            let mut bases: Vec<u8> = (0..below(300)).map(|_| b"ACGTN"[below(5)]).collect();
+            let (from, adapter) = (below(300), ADAPTERS[below(4)].bytes());
+            for (base, letter) in bases.iter_mut().skip(from).zip(adapter) {
+                if below(20) > 0 {
+                    *base = letter;
+                }
+            }
+            let (max_mismatches, min_clip_length) = (below(5), 1 + below(70));
+            let cut = ADAPTERS
+                .iter()
+                .flat_map(|adapter| (0..bases.len()).map(move |start| (adapter, start)))
+                .filter(|(_, start)| start + min_clip_length <= bases.len())
+                .map(|(adapter, start)| {
+                    let differing =
+                        |(base, letter): &(&u8, u8)| *letter != b'N' && **base != *letter;
+                    let pairs = bases[start..].iter().zip(adapter.bytes());
+                    (pairs.filter(differing).count(), start)
+                })
+                .filter(|(mismatches, _)| *mismatches <= max_mismatches)
+                .min()
+                .map_or(bases.len(), |(_, start)| start);
+            let mut record = BamRecord {
+                read_bases: bases.clone(),
+                ..BamRecord::default()
+            };
+            trim_adapters(&mut record, max_mismatches as i32, min_clip_length as i32);
+            assert_eq!(record.read_bases, bases[..cut]);
+        }
     }
 
     #[test]
