@@ -131,6 +131,8 @@ pub struct ActiveRegionEvaluator {
     samples: Vec<String>,
     // What each pileup element adds to each genotype, per quality and alternate-ness.
     terms: crate::reference_confidence_model::RefVsAnyTerms,
+    /// The last locus' likelihoods, to be written over.
+    likelihoods: Vec<f64>,
 }
 
 impl ActiveRegionEvaluator {
@@ -172,6 +174,7 @@ impl ActiveRegionEvaluator {
             engine,
             samples,
             terms: crate::reference_confidence_model::RefVsAnyTerms::new(ploidy),
+            likelihoods: Vec::new(),
         }
     }
 
@@ -234,11 +237,13 @@ impl ActiveRegionEvaluator {
             ActivityType::None
         };
         let max = max_element_index(&first_gls, 0, first_gls.len());
+        let original_active_prob = first_gls[max] - first_gls[0];
+        self.likelihoods = first_gls;
         Ok(ActivityState {
             prob,
             kind,
             result_value: Some(mean),
-            original_active_prob: first_gls[max] - first_gls[0],
+            original_active_prob,
         })
     }
 
@@ -303,7 +308,9 @@ impl ActiveRegionEvaluator {
     ) -> Vec<f64> {
         let count = self.ploidy + 1;
         let log10_ploidy = self.terms.log10_ploidy;
-        let mut likelihoods = vec![0.0; count];
+        let mut likelihoods = std::mem::take(&mut self.likelihoods);
+        likelihoods.clear();
+        likelihoods.resize(count, 0.0);
         let mut read_count = 0usize;
         for element in &pileup.elements {
             let qual = if element.is_deletion() {

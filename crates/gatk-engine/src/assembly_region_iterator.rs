@@ -327,7 +327,7 @@ pub fn assembly_regions_streaming<C: Located>(
 /// The regions the activity profile cuts, in the order they were emitted, before any read is
 /// added: every locus is evaluated by the time this returns.
 pub fn unfilled_regions<C: Located>(
-    contexts: impl Iterator<Item = C>,
+    mut contexts: impl Iterator<Item = C>,
     shard: &ReadShard,
     args: &AssemblyRegionArgs,
     header: &SamHeader,
@@ -335,7 +335,7 @@ pub fn unfilled_regions<C: Located>(
 ) -> Result<Vec<CutRegion>, RegionError> {
     let mut cutter = RegionCutter::new(shard, args, header);
     for_each_interval_context(
-        contexts,
+        |_| contexts.next(),
         &shard.intervals,
         header,
         |locus: &EmittedLocus, context: Option<&C>| {

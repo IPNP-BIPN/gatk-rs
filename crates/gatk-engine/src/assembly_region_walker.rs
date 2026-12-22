@@ -382,19 +382,30 @@ impl Window {
                 Err(error) => failure = Some(error),
                 Ok(states) => {
                     // Drawn one locus at a time: a contig's pileups held together are gigabytes.
-                    let contexts = locus_iterator::Contexts::new(
+                    let mut contexts = locus_iterator::Contexts::new(
                         &self.reads,
                         samples.to_vec(),
                         header,
                         REGION_LOCUS_OPTIONS,
                         states,
                         &|_| true,
-                    )
-                    .map_while(|context| context.map_err(|error| failure = Some(error)).ok())
-                    .skip_while(|context| context.position < first)
-                    .take_while(|context| context.position <= last);
+                    );
                     let Ok(()) = for_each_interval_context(
-                        contexts,
+                        |mut spent| loop {
+                            if let Some(spent) = spent.take() {
+                                contexts.recycle(spent);
+                            }
+                            match contexts.next()? {
+                                Ok(context) if context.position < first => spent = Some(context),
+                                Ok(context) => {
+                                    return (context.position <= last).then_some(context)
+                                }
+                                Err(error) => {
+                                    failure = Some(error);
+                                    return None;
+                                }
+                            }
+                        },
                         &self.loci,
                         header,
                         |locus, context| {
