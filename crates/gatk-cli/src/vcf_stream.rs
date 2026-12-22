@@ -31,6 +31,31 @@ pub fn header_end(text: &str) -> Option<usize> {
     None
 }
 
+/// `VCFHeader.checkForDeprecatedGenotypeLikelihoodsKey`: a header that declares `GL` and no `PL`
+/// declares `PL` last, the key htsjdk holds a genotype's likelihoods under.
+///
+/// shortcut: a malformed record of a text read whole is then said to be one line further; drop this
+/// once htsjdk-rs's own reader adds the line.
+pub fn declare_pl(mut text: String) -> String {
+    let (mut end, mut gl, mut pl) = (0, false, false);
+    for line in text
+        .split_inclusive('\n')
+        .take_while(|line| line.starts_with("##"))
+    {
+        end += line.len();
+        gl |= line.starts_with("##FORMAT=<ID=GL,");
+        pl |= line.starts_with("##FORMAT=<ID=PL,");
+    }
+    if gl && !pl {
+        text.insert_str(
+            end,
+            "##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"Normalized, Phred-scaled \
+             likelihoods for genotypes as defined in the VCF specification\">\n",
+        );
+    }
+    text
+}
+
 /// A file's lines as `str::lines` splits them, read as they are needed.
 ///
 /// A block compressed file is UTF-8 or refused, as `decompress_all` and `String::from_utf8` are
@@ -128,7 +153,7 @@ impl LineReader {
                 break;
             }
         }
-        Ok((header, count))
+        Ok((declare_pl(header), count))
     }
 }
 

@@ -365,7 +365,7 @@ impl PairHmmLikelihoodEngine {
                 match self.arguments.pair_hmm {
                     PairHmmImplementation::Fastest | PairHmmImplementation::Logless => {
                         self.java_order_likelihoods(
-                            &haplotypes,
+                            haplotypes,
                             &views,
                             &hmm_reads,
                             &mut sample_values,

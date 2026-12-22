@@ -529,8 +529,10 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
     } else {
         super::haplotype_caller::dragstr_params(parser)?
     };
+    let given_alleles = super::given_alleles(parser)?;
+    super::unindexed_alleles(parser)?;
     let arguments = Mutect2Arguments {
-        given_alleles: super::given_alleles(parser)?,
+        given_alleles,
         assembly_region_out: argument(parser, "assembly-region-out").map(std::path::PathBuf::from),
         bamout: argument(parser, "bam-output").map(|path| {
             let (level, deflater) = super::output_compression(parser);

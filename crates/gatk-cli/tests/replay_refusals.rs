@@ -233,6 +233,36 @@ fn a_vcf_3_is_read() {
     assert!(text.ends_with(records), "{text}");
 }
 
+/// A header with `GL` and no `PL` declares `PL`, which htsjdk turns the likelihoods into: the shape
+/// of freebayes's files. The tracks are asked for at the first record, by index.
+#[test]
+fn a_header_with_gl_declares_pl() {
+    let dir = std::env::temp_dir().join(format!("replay-gl-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = |name: &str| dir.join(name).display().to_string();
+    let gl = "##FORMAT=<ID=GL,Number=G,Type=Float,Description=\"Likelihoods\">\n";
+    let text = VCF.replacen("##FORMAT=<ID=GQ", &format!("{gl}##FORMAT=<ID=GQ"), 1);
+    let text = text.replace(
+        "GT:GQ:RD\t0/1:9:2\t./.:.:.",
+        "GT:GL\t0/1:-1,0,-2\t0/0:0,-1,-2",
+    );
+    let (vcf, out) = (at("in.vcf"), at("out.vcf"));
+    std::fs::write(&vcf, text).unwrap();
+    let run = ["SelectVariants", "-V", &vcf, "-sn", "s1", "-O", &out];
+    assert_eq!(refusal(&run), (0, String::new()));
+    let written = std::fs::read_to_string(&out).unwrap();
+    let run = [&run[..], &["--discordance", &vcf]].concat();
+    let unindexed = refusal(&run);
+    std::fs::remove_dir_all(&dir).unwrap();
+    let pl = "##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"Normalized, Phred-scaled \
+        likelihoods for genotypes as defined in the VCF specification\">\n";
+    assert!(written.contains(pl), "{written}");
+    assert!(written.ends_with("GT:PL\t0/0:0,10,20\n"), "{written}");
+    let asked = "must support random access to enable queries by interval. If it's a file, please \
+        index it using the bundled tool IndexFeatureFile";
+    assert_eq!(unindexed, (2, format!("Input {vcf} {asked}")));
+}
+
 /// `MendelianViolation.isViolation` asks a called child for its second allele, so a haploid one
 /// stops the run (broadinstitute/gatk#7304). The evaluation of a site runs when the next one
 /// starts, whose record the message holds, genotypes decoded.

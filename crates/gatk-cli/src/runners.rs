@@ -1879,8 +1879,22 @@ fn variant_walker_startup_over(
 ) -> Result<VariantWalkerStart, Thrown> {
     driving_variant_index_refusal(&input)?;
     let (codec, text) = open_feature_input(&input)?;
+    let end = crate::vcf_stream::header_end(&text).unwrap_or(text.len());
+    driving_header_refusal(&input, codec, &text[..end])?;
     let header = vcf_dictionary(&text);
     variant_walker_validation(parser, input, text, codec, header)
+}
+
+/// `initializeDrivingVariants`, which reads the header of a VCF before a tool starts.
+fn driving_header_refusal(
+    input: &str,
+    codec: gatk_tools::feature_codec::Codec,
+    header: &str,
+) -> Result<(), Thrown> {
+    if codec == gatk_tools::feature_codec::Codec::Vcf {
+        parsed_vcf(input, header)?;
+    }
+    Ok(())
 }
 
 /// `IOUtils.assertFileIsReadable`, which comes before a codec is looked for: a pipe is refused and
@@ -1945,7 +1959,8 @@ fn open_feature_input(input: &str) -> Result<(gatk_tools::feature_codec::Codec, 
     } else {
         String::from_utf8_lossy(&bytes).into_owned()
     };
-    Ok((codec, gatk_engine::vcf3::text(text)))
+    let text = crate::vcf_stream::declare_pl(gatk_engine::vcf3::text(text));
+    Ok((codec, text))
 }
 
 /// A feature input that is a VCF, read whole: its text and its records.
@@ -2143,6 +2158,7 @@ fn variant_walker_startup_streamed(
     let (header, lines) = reader
         .read_header()
         .map_err(|_| not_block_compressed(&input))?;
+    driving_header_refusal(&input, codec, &header)?;
     let dictionary = vcf_dictionary(&header);
     let start = variant_walker_validation(parser, input, header, codec, dictionary)?;
     Ok((start, Some((reader, lines))))
@@ -14698,6 +14714,14 @@ pub(crate) fn tmp_dir(parser: &Parser) -> std::path::PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
+/// What `isActive` throws at the first locus when the `--alleles` it asks for have no index.
+pub(crate) fn unindexed_alleles(parser: &Parser) -> Result<(), Thrown> {
+    match argument(parser, "alleles") {
+        Some(path) if !has_feature_index(&path) => Err(unqueryable(&path)),
+        _ => Ok(()),
+    }
+}
+
 /// `--alleles`, with `--force-call-filtered-alleles`: the records to force-call.
 pub(crate) fn given_alleles(
     parser: &Parser,
@@ -24242,6 +24266,8 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
         mendelian_threshold: fraction(parser, "mendelian-violation-qual-threshold", 0.0),
         discordance: discordance.as_mut().map(&mut lookup).transpose()?,
         concordance: concordance.as_mut().map(&mut lookup).transpose()?,
+        unindexed: ["discordance", "concordance"]
+            .map(|name| argument(parser, name).filter(|path| !has_feature_index(path))),
     };
     // Whether any expression reads a record: `passesJexlFilters` answers without one otherwise.
     let jexl = !(filter_arguments.select_expressions.is_empty()
@@ -24453,7 +24479,12 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
     let mut records = calls.of(records, &file).map(|record| match record {
         Ok(record) => Ok(record),
         Err(crate::vcf_stream::Failure::Record(error)) => {
-            Err(read_failure(htsjdk_vcf::reader::ReadError::Record(error)))
+            // GATK's words for it, from the file read again.
+            let text = open_feature_input(&input)?.1;
+            match read_driving_vcf(&input, &text, intervals.is_some()) {
+                Err(BadRecord::Line(thrown) | BadRecord::Genotypes(_, thrown)) => Err(thrown),
+                Ok(_) => Err(read_failure(htsjdk_vcf::reader::ReadError::Record(error))),
+            }
         }
         Err(crate::vcf_stream::Failure::Read(_)) => Err(not_block_compressed(&input)),
     });
@@ -24777,6 +24808,8 @@ struct SelectTracks<'a> {
     mendelian_threshold: f64,
     discordance: Option<FeatureLookup<'a>>,
     concordance: Option<FeatureLookup<'a>>,
+    /// The paths of the two that have no index, which the first record to ask is refused for.
+    unindexed: [Option<String>; 2],
 }
 
 impl SelectTracks<'_> {
@@ -24806,22 +24839,38 @@ impl SelectTracks<'_> {
             }
         }
         // `featureContext.getValues(track)`: the track's records overlapping this one.
-        let overlapping = |track: &mut FeatureLookup| -> Result<Vec<sv::Record>, Thrown> {
+        let [no_discordance, no_concordance] = &self.unindexed;
+        let overlapping = |track: &mut FeatureLookup, unindexed: &Option<String>| {
+            if let Some(path) = unindexed {
+                return Err(unqueryable(path));
+            }
             track.reach(original)?;
             let records = track.overlapping(original).into_iter();
-            Ok(records.map(crate::variant_bridge::to_engine).collect())
+            Ok(records
+                .map(crate::variant_bridge::to_engine)
+                .collect::<Vec<sv::Record>>())
         };
         let comparison = sv::ComparisonArguments {
             exclude_filtered,
             ..Default::default()
         };
         if let Some(track) = &mut self.discordance {
-            if !sv::is_discordant(record, &overlapping(track)?, selection, &comparison) {
+            if !sv::is_discordant(
+                record,
+                &overlapping(track, no_discordance)?,
+                selection,
+                &comparison,
+            ) {
                 return Ok(false);
             }
         }
         if let Some(track) = &mut self.concordance {
-            if !sv::is_concordant(record, &overlapping(track)?, selection, &comparison) {
+            if !sv::is_concordant(
+                record,
+                &overlapping(track, no_concordance)?,
+                selection,
+                &comparison,
+            ) {
                 return Ok(false);
             }
         }

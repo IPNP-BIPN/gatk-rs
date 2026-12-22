@@ -1217,7 +1217,20 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         pileup_detection: super::pileup_detection_arguments(parser),
         track_pileups: !spark || (pipeline && !flag(parser, "strict")),
         // The pipeline hands its regions no features, so the file is read and then has nothing to say.
-        given_alleles: super::given_alleles(parser)?.filter(|_| !pipeline),
+        given_alleles: match super::given_alleles(parser)? {
+            Some(given) if !pipeline => {
+                super::unindexed_alleles(parser).map_err(|thrown| match spark {
+                    true => super::spark_runners::evidence_task_failure(&format!(
+                        "{}: {}",
+                        thrown.exception,
+                        thrown.message.unwrap_or_default()
+                    )),
+                    false => thrown,
+                })?;
+                Some(given)
+            }
+            _ => None,
+        },
         assembly_region_out: argument(parser, "assembly-region-out").map(std::path::PathBuf::from),
         keep_rg: scalar(parser, "keep-rg"),
         just_determine_active_regions: flag(parser, "just-determine-active-regions"),
