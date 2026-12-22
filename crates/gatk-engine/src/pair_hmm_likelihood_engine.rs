@@ -372,8 +372,10 @@ impl PairHmmLikelihoodEngine {
                 // normalisation and the filter below replace; what prints an answer needs them all.
                 let views: Vec<&[u8]> = haplotype_bases.iter().map(Vec::as_slice).collect();
                 let cap = self.arguments.log10_global_read_mismapping_rate;
+                let barred = (!self.arguments.symmetrically_normalize_alleles_to_reference)
+                    .then(|| haplotypes.iter().position(Haplotype::is_reference))
+                    .flatten();
                 if !(self.arguments.fgkl_pair_hmm
-                    && self.arguments.symmetrically_normalize_alleles_to_reference
                     && self.arguments.results_file.is_none()
                     // The tools hand a disabled cap as `-Double.MAX_VALUE`: no answer to spare.
                     && cap > -f64::MAX
@@ -383,6 +385,7 @@ impl PairHmmLikelihoodEngine {
                         &views,
                         &hmm_reads,
                         cap,
+                        barred,
                         |read| self.min_true_likelihood(read.quals),
                         &mut sample_values,
                     ))

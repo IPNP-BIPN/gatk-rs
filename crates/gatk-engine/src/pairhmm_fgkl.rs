@@ -79,6 +79,8 @@ fn parse(value: &str) -> Result<PairHmm, String> {
 /// fgkl answers every pair. The normalisation raises to `cap` below the read's best answer all
 /// that is lower, and the filter drops a read whose best answer is under `least`, so those answers
 /// need only be known within [`MARGIN`]. Every other one is computed again in the Java order.
+/// `barred` is the haplotype the normalisation does not take for the best, the reference where it
+/// is not symmetric: the filter counts it all the same.
 ///
 /// `false`, with `out` untouched, where [`MARGIN`] does not hold or fgkl refuses the input (an empty
 /// read).
@@ -86,6 +88,7 @@ pub fn reads_likelihoods_to_normalize(
     haplotypes: &[&[u8]],
     reads: &[HmmRead<'_>],
     cap: f64,
+    barred: Option<usize>,
     least: impl Fn(&HmmRead<'_>) -> f64,
     out: &mut [Vec<f64>],
 ) -> bool {
@@ -118,10 +121,16 @@ pub fn reads_likelihoods_to_normalize(
         for (values, &value) in out.iter_mut().zip(row) {
             values[r] = value;
         }
-        let best = row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let (mut best, mut any) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for (a, &value) in row.iter().enumerate() {
+            any = any.max(value);
+            if barred != Some(a) {
+                best = best.max(value);
+            }
+        }
         let floor = if best <= UNDERFLOW {
             f64::NEG_INFINITY
-        } else if best < least(&reads[r]) - MARGIN {
+        } else if any < least(&reads[r]) - MARGIN {
             continue;
         } else {
             // Both the best answer and the one compared may be off.
@@ -249,10 +258,12 @@ mod tests {
             reads_likelihoods_given_haplotypes_log10(&views, &hmm_reads, &mut java);
             let mut out = vec![vec![0.0; reads.len()]; views.len()];
             let (cap, least) = ([-4.5, -1.0][draw(2)], -8.0);
+            let barred = [None, Some(draw(views.len()))][draw(2)];
             assert!(reads_likelihoods_to_normalize(
                 &views,
                 &hmm_reads,
                 cap,
+                barred,
                 |_| least,
                 &mut out
             ));
@@ -264,9 +275,13 @@ mod tests {
                     .filter(|(a, b)| a != b)
                     .count();
                 let normalised = |values: &[f64]| -> Option<Vec<u64>> {
-                    let best = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                    (best >= least)
-                        .then(|| values.iter().map(|v| v.max(best + cap).to_bits()).collect())
+                    let best = (values.iter().enumerate())
+                        .filter(|(a, _)| barred != Some(*a))
+                        .fold(f64::NEG_INFINITY, |best, (_, &value)| best.max(value));
+                    values
+                        .iter()
+                        .any(|&value| value >= least)
+                        .then(|| (values.iter().map(|v| v.max(best + cap).to_bits())).collect())
                 };
                 let expected = normalised(&expected);
                 assert_eq!(expected, normalised(&actual), "round {round}, read {r}");
