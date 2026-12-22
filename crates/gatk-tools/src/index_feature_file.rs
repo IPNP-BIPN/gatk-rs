@@ -344,6 +344,21 @@ pub fn build_tabix(
     let codec = IndexCodec::for_file(file_name).ok_or_else(|| Refusal::NoSuitableCodecs {
         path: source.path.clone(),
     })?;
+    tabix_by(codec, compressed, source, level)
+}
+
+/// [`build_tabix`] of a VCF this run wrote, which is not read to see what it is: a pipe has nothing
+/// to read.
+pub fn build_vcf_tabix(compressed: &[u8], source: &Source, level: u32) -> Result<Vec<u8>, Refusal> {
+    tabix_by(IndexCodec::Walker(Codec::Vcf), compressed, source, level)
+}
+
+fn tabix_by(
+    codec: IndexCodec,
+    compressed: &[u8],
+    source: &Source,
+    level: u32,
+) -> Result<Vec<u8>, Refusal> {
     let (text, map) = block_map(compressed, &source.path)?;
     let mut tabix = TabixStream::with_format(codec.tabix_format(), &source.path);
     for (feature, offset) in features_by(&text, |line| codec.feature(line)) {

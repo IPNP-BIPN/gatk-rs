@@ -56,8 +56,6 @@ enum Index {
     None,
     Tribble(super::OnTheFlyIndex),
     Tabix(Box<TabixStream>),
-    /// `FeatureManager` knows no codec for the name: the refusal `build_tabix` gives.
-    Refused(index_feature_file::Refusal),
 }
 
 pub(crate) struct VcfStream {
@@ -108,25 +106,20 @@ impl VcfStream {
             && dictionary.is_some();
         let create_md5 = super::flag(parser, "create-output-variant-md5") && !spark;
         let (level, _) = super::output_compression(parser);
+        // The name alone says which, as htsjdk has it: what the output holds is about to go, and a
+        // pipe has nothing to read.
         let index = if !create_index {
             Index::None
+        } else if block_compressed {
+            let path = if spark {
+                output.to_string()
+            } else {
+                super::java_absolute_path(output)
+            };
+            let codec = index_feature_file::Codec::Vcf;
+            Index::Tabix(Box::new(TabixStream::new(codec, &path)))
         } else {
-            match index_feature_file::index_kind(output) {
-                index_feature_file::IndexKind::Tabix => {
-                    let path = if spark {
-                        output.to_string()
-                    } else {
-                        super::java_absolute_path(output)
-                    };
-                    match index_feature_file::codec_for(output) {
-                        Some(codec) => Index::Tabix(Box::new(TabixStream::new(codec, &path))),
-                        None => {
-                            Index::Refused(index_feature_file::Refusal::NoSuitableCodecs { path })
-                        }
-                    }
-                }
-                _ => Index::Tribble(super::OnTheFlyIndex::new()),
-            }
+            Index::Tribble(super::OnTheFlyIndex::new())
         };
         let mut stream = VcfStream {
             output: output.to_string(),
@@ -281,7 +274,6 @@ impl VcfStream {
             Index::Tabix(index) => index
                 .finish(end.unwrap_or(0), self.level)
                 .map_err(refused)?,
-            Index::Refused(refusal) => return Err(refused(refusal)),
         };
         std::fs::write(&companion, index).map_err(|error| {
             Thrown::non_user(

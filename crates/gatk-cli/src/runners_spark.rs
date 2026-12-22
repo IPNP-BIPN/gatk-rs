@@ -759,7 +759,7 @@ pub(super) fn write_spark_vcf(
         // appends, where `IndexFeatureFile` reads the whole file and ends the last chunk after it.
         let source = index_feature_file::Source::new(output);
         let records_end = bytes.len() - gatk_engine::bgzf::EOF_BLOCK.len();
-        let index = index_feature_file::build_tabix(&bytes[..records_end], &source, output, level)
+        let index = index_feature_file::build_vcf_tabix(&bytes[..records_end], &source, level)
             .map_err(|refusal| Thrown::user(refusal.message()))?;
         let name = format!("{output}.tbi");
         std::fs::write(&name, index).map_err(|error| failed(error.to_string()))?;

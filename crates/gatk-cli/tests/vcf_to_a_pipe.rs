@@ -140,10 +140,17 @@ fn scratch(name: &str) -> impl Fn(&str) -> String {
     move |name| dir.join(name).display().to_string()
 }
 
+/// A run that is stopped after a minute: one that waits on a pipe would never end.
 fn gatk(args: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_gatk-rs"));
-    command.args(args);
+    let mut command = Command::new("perl");
+    command.args(["-e", "alarm shift; exec @ARGV", "60"]);
+    command.arg(env!("CARGO_BIN_EXE_gatk-rs")).args(args);
     command
+}
+
+fn mkfifo(pipe: &str) {
+    let made = Command::new("mkfifo").arg(pipe).status();
+    assert!(made.expect("mkfifo").success());
 }
 
 /// The run of `command` and what a reader of the pipe it writes got, nothing if it never wrote.
@@ -350,5 +357,83 @@ fn an_output_of_no_known_format_receives_nothing() {
     let got = lines(&got);
     assert_eq!(got.len(), 3, "{got:?}");
     assert!(got[0].ends_with("\tzz"), "{got:?}");
+    let _ = std::fs::remove_dir_all(path(""));
+}
+
+/// The name alone says that a VCF is block compressed and which index goes beside it, as htsjdk has
+/// it: what the file held before is not read, and a pipe has nothing to read.
+#[test]
+fn the_name_alone_says_which_index_an_output_takes() {
+    let path = scratch("output-index");
+    let (vcf, gvcf) = (path("in.vcf"), path("in.g.vcf"));
+    let (reference, summary) = (path("ref.fasta"), path("summary.tsv"));
+    let pipe = path("pipe.vcf.gz");
+    mkfifo(&pipe);
+    let text = |bytes: &[u8]| lines(&gatk_engine::bgzf::decompress_all(bytes).expect("blocks"));
+    for (tool, args) in [
+        ("SelectVariants", vec!["-V", &vcf, "-O"]),
+        ("VariantFiltration", vec!["-V", &vcf, "-O"]),
+        (
+            "LeftAlignAndTrimVariants",
+            vec!["-R", &reference, "-V", &vcf, "-O"],
+        ),
+        ("CombineGVCFs", vec!["-R", &reference, "-V", &gvcf, "-O"]),
+        ("ReblockGVCF", vec!["-R", &reference, "-V", &gvcf, "-O"]),
+        (
+            "Concordance",
+            vec![
+                "--truth",
+                &vcf,
+                "--evaluation",
+                &vcf,
+                "--summary",
+                &summary,
+                "-tpfp",
+            ],
+        ),
+    ] {
+        let command = |output: &str| {
+            let mut command = gatk(&[tool]);
+            command.args(&args).arg(output);
+            command
+        };
+        let mut expected = Vec::new();
+        for (name, old) in [
+            ("new", None),
+            ("empty", Some("")),
+            ("foreign", Some("old\n")),
+        ] {
+            let output = path(&format!("{tool}-{name}.vcf.gz"));
+            if let Some(old) = old {
+                std::fs::write(&output, old).expect("an old file");
+            }
+            let ran = command(&output).output().expect("a run");
+            let stderr = String::from_utf8_lossy(&ran.stderr);
+            assert_eq!(ran.status.code(), Some(0), "{tool} {name}: {stderr}");
+            let written = text(&std::fs::read(&output).expect("the output"));
+            if old.is_none() {
+                expected = written;
+                assert!(expected.len() > 1, "{tool} wrote no record");
+            } else {
+                assert_eq!(written, expected, "{tool} over the {name} file");
+            }
+            let index = std::fs::metadata(format!("{output}.tbi"));
+            assert!(index.is_ok(), "{tool} {name}: no index");
+        }
+        let (ran, got) = piped(command(&pipe), &pipe);
+        let stderr = String::from_utf8_lossy(&ran.stderr);
+        assert_eq!(ran.status.code(), Some(3), "{tool} to a pipe: {stderr}");
+        assert!(
+            stderr.contains("Unable to close index for file://"),
+            "{tool}: {stderr}"
+        );
+        assert_eq!(text(&got), expected, "{tool} to a pipe");
+        let mut command = command(&pipe);
+        command.args(["--create-output-variant-index", "false"]);
+        let (ran, got) = piped(command, &pipe);
+        let stderr = String::from_utf8_lossy(&ran.stderr);
+        assert_eq!(ran.status.code(), Some(0), "{tool} without index: {stderr}");
+        assert_eq!(text(&got), expected, "{tool} without index");
+    }
     let _ = std::fs::remove_dir_all(path(""));
 }

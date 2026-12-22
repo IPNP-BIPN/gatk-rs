@@ -3611,6 +3611,7 @@ pub fn gather_vcfs_cloud(parser: &Parser) -> Outcome {
     })?;
 
     if flag(parser, "create-output-variant-index") {
+        vcf_stream::index_can_follow(&output)?;
         // The index a feature file's name implies: a `.tbi` for a block compressed output and a
         // Tribble `.idx` for a plain one, both APPENDED to the whole name.
         //
@@ -3622,7 +3623,7 @@ pub fn gather_vcfs_cloud(parser: &Parser) -> Outcome {
         let index = match index_feature_file::index_kind(&output) {
             index_feature_file::IndexKind::Tabix => {
                 let (level, _) = output_compression(parser);
-                index_feature_file::build_tabix(&bytes, &source, &output, level)
+                index_feature_file::build_vcf_tabix(&bytes, &source, level)
                     .map_err(|refusal| Thrown::user(refusal.message()))?
             }
             // A writer's `.idx` is not the one `IndexFeatureFile` builds from the same file.
@@ -24853,13 +24854,11 @@ fn write_variant_companions(
             } else {
                 bytes
             };
-            gatk_tools::index_feature_file::build_tabix(body, &source, output, level).map_err(
-                |refusal| Thrown {
-                    failure: Failure::User,
-                    exception: refusal.java_class(),
-                    message: Some(refusal.message()),
-                },
-            )?
+            index_feature_file::build_vcf_tabix(body, &source, level).map_err(|refusal| Thrown {
+                failure: Failure::User,
+                exception: refusal.java_class(),
+                message: Some(refusal.message()),
+            })?
         }
         _ => on_the_fly_index(
             text,
@@ -25000,10 +24999,7 @@ impl VariantStreamWriter {
                 if output.ends_with(".gz") || output.ends_with(".bgz") {
                     let (level, _) = output_compression(parser);
                     let writer = gatk_engine::bgzf::writer(file, level);
-                    if create_index
-                        && index_feature_file::codec_for(output)
-                            == Some(gatk_tools::feature_codec::Codec::Vcf)
-                    {
+                    if create_index {
                         tabix = Some(TabixStream {
                             creator: htsjdk_tribble::tabix::TabixIndexCreator::new(
                                 htsjdk_tribble::tabix::TabixFormat::VCF,
