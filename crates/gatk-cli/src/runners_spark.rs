@@ -1099,7 +1099,8 @@ pub(super) fn shards_of(
 fn locus_task_failure(error: gatk_tools::locus_walker::LocusWalkerError) -> Thrown {
     match error {
         gatk_tools::locus_walker::LocusWalkerError::States(error) => {
-            pathseq_task_failure(format!("States({error:?})"))
+            let error = gatk_engine::assembly_region_walker::WalkerError::from(error);
+            evidence_task_failure(&format!("{}: {}", error.class(), error.message()))
         }
         error => super::locus_traversal_error(error),
     }

@@ -13,6 +13,7 @@ use gatk_annotation::catalogue;
 use gatk_engine::allele_frequency_calculator::Priors;
 use gatk_engine::assembly_region_iterator::AssemblyRegionArgs;
 use gatk_engine::assembly_region_trimmer::TrimmerArguments;
+use gatk_engine::assembly_region_walker::{WalkerError, WalkerReads, MALFORMED_READ};
 use gatk_engine::pair_hmm_likelihood_engine::{LikelihoodEngineArguments, PcrErrorModel};
 use gatk_engine::read_threading_assembler::AssemblerSettings;
 use gatk_tools::genotyping_engine::{Configuration, SubsetMethod};
@@ -474,6 +475,15 @@ fn contamination_downsampling(
             gatk_engine::well19937c::Well19937c::gatk(),
         )),
     }))
+}
+
+/// A read that a task cannot pile up. HaplotypeCallerSpark throws the task's own `UserException`
+/// again where the job that failed is not the one that writes the calls.
+fn malformed_in_a_task(rethrown: bool, message: &str) -> Thrown {
+    if rethrown {
+        return Thrown::user(message);
+    }
+    super::spark_runners::evidence_task_failure(&format!("{MALFORMED_READ}: {message}"))
 }
 
 /// The engine a Spark task built, refusing there what the walker refuses on the driver.
@@ -1521,6 +1531,34 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         )),
     };
     let sizes = (shard_size, shard_padding);
+    // What the strict mode's first job, the activity's, ends with where a read of a shard before
+    // the refusal it met cannot be piled up.
+    let misread = |shuffle: bool| -> Option<Thrown> {
+        use super::spark_runners::reads_per_shard;
+        use gatk_engine::{alignment_state::AlignmentStateMachine, read_states::ReadStateError};
+        let reads = load().ok()?;
+        for shard in reads_per_shard(&contigs, &traversal, sizes, shuffle, &header, reads) {
+            let (shard, reads) = shard.ok()?;
+            for read in reads
+                .iter()
+                .filter(|read| read.alignment_start <= shard.end)
+            {
+                let mut machine = AlignmentStateMachine::new(read);
+                let error = loop {
+                    match machine.step_forward_on_genome() {
+                        Ok(Some(_)) if machine.genome_position() <= shard.end => {}
+                        Ok(_) => break None,
+                        Err(error) => break Some(error),
+                    }
+                };
+                if let Some(error) = error {
+                    let error = WalkerError::from(ReadStateError::malformed(&error, read, &header));
+                    return Some(malformed_in_a_task(!pipeline, &error.message()));
+                }
+            }
+        }
+        None
+    };
     let mut unindexed = Vec::new();
     if spark {
         use super::spark_runners as spark;
@@ -1539,7 +1577,8 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
                 let sharded =
                     spark::reads_per_shard(&contigs, &traversal, sizes, shuffle, &header, reads);
                 for shard in sharded {
-                    let (shard, reads) = shard?;
+                    let (shard, reads) =
+                        shard.map_err(|refusal| misread(false).unwrap_or(refusal))?;
                     if reads.is_empty() && !spark::in_order(&places) {
                         arguments.shards_without_reads.push(shard);
                     }
@@ -1736,7 +1775,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
                 load()?,
             );
             for region in regions {
-                region?;
+                region.map_err(|refusal| misread(true).unwrap_or(refusal))?;
             }
         }
     }
@@ -1768,7 +1807,6 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         }
     };
     let mut streamed = StreamedVcf::new(parser, &output, &final_header, combiner, &lines, spark);
-    use gatk_engine::assembly_region_walker::WalkerReads;
     let called = if spark && !strict {
         use super::spark_runners as spark;
         let read = |_: &()| -> gatk_tools::in_order::Stream<'_, htsjdk_bam::record::BamRecord> {
@@ -1902,6 +1940,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
                 || (spark
                     && emit_mode == "GVCF"
                     && !error.at_startup
+                    && error.class != MALFORMED_READ
                     && streamed.stream.is_none()) =>
         {
             eprintln!("ERROR Executor - Exception in task 0.0 in stage 0.0 (TID 0)");
@@ -1915,11 +1954,11 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
             if error.closing && !spark {
                 streamed.discard();
             }
-            Some(super::walk_failure(
-                refused.take(),
-                &error.class,
-                error.message,
-            ))
+            Some(if spark && error.class == MALFORMED_READ {
+                malformed_in_a_task(strict && !pipeline, &error.message)
+            } else {
+                super::walk_failure(refused.take(), &error.class, error.message)
+            })
         }
     };
 

@@ -516,6 +516,44 @@ fn the_regions_of_a_strict_caller_are_not_shuffled() {
     }
 }
 
+/// A read whose CIGAR starts with a deletion, once no filter is there to drop it, is GATK's
+/// `MalformedRead`: a user error, but for a failed Spark job. Only HaplotypeCallerSpark throws the
+/// task's own exception again, and only outside the job that writes the calls. Recorded, but for
+/// Mutect2 and the locus walkers, which are from the source.
+#[test]
+fn a_read_that_starts_with_a_deletion_is_malformed() {
+    let good = matching(400, "10M", 10, "RG:Z:g1");
+    let good = &good[SHORT.len()..];
+    let bad = matching(120, "2D10M", 10, "RG:Z:g1");
+    let unmapped = "u\t4\tchr1\t500\t0\t*\t*\t0\t0\tACGTACGTAC\t??????????\tRG:Z:g1\n";
+    let said = "Read a chr1:120-131 is malformed: read starts with deletion. Cigar: 2D10M. \
+                Although the SAM spec technically permits such reads, this is often indicative of \
+                malformed files.";
+    let unlike = "Can't do comparison because Locatables' contigs not found in sequence dictionary";
+    let strict = "HaplotypeCallerSpark -O {vcf} --strict true --read-shard-size 100";
+    let coverage = "DepthOfCoverage -O {out} -L chr1";
+    for (tool, after, expected, words) in [
+        ("HaplotypeCaller -O {vcf}", "", 2, said),
+        ("Mutect2 -O {vcf}", "", 2, said),
+        ("Pileup -O {out}", "", 2, said),
+        (coverage, "", 2, said),
+        ("PileupSpark -O {out}", "", 3, said),
+        ("HaplotypeCallerSpark -O {vcf}", "", 3, said),
+        (strict, "", 2, said),
+        // The shard of the malformed read is over once a read past it comes, and only then is it
+        // piled up: a refusal met before that is the job's.
+        (strict, &(good.to_string() + unmapped), 2, said),
+        (strict, unmapped, 3, unlike),
+    ] {
+        let sam = bad.clone() + after;
+        let args = format!("{tool} -I {{in}} -R {{ref}} --disable-tool-default-read-filters true");
+        let args: Vec<_> = args.split_whitespace().collect();
+        let (status, stderr, _) = run_bam("leading", &sam, |_| {}, &args);
+        assert_eq!(status, expected, "{tool} {after}: {stderr}");
+        assert!(stderr.contains(words), "{tool} {after}: {stderr}");
+    }
+}
+
 /// Disq reads every line of SAM text, and keeps the mapped reads that an interval overlaps and,
 /// under `unmapped`, the ones without a place. An index also gives the reads that its bins hold with
 /// no base on the reference.

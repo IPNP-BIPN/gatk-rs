@@ -3810,6 +3810,9 @@ pub(crate) fn locus_traversal_error(error: gatk_tools::locus_walker::LocusWalker
             let error = gatk_engine::assembly_region_walker::WalkerError::from(error);
             Thrown::non_user(error.class(), error.message())
         }
+        gatk_tools::locus_walker::LocusWalkerError::States(
+            gatk_engine::read_states::ReadStateError::Malformed(message),
+        ) => Thrown::user(message),
         gatk_tools::locus_walker::LocusWalkerError::ContigNotInDictionary => Thrown::non_user(
             "java.lang.IllegalArgumentException",
             "Can't do comparison because Locatables' contigs not found in sequence dictionary",
@@ -8841,7 +8844,7 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
             // The reads are the traversal's already, so the walker's own filter has run.
             let mut contexts =
                 gatk_tools::locus_walker::stream(&records, &header, options, &|_| true)
-                    .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{error:?}")))?
+                    .map_err(locus_traversal_error)?
                     .peekable();
             for position in shard_start..=shard_end {
                 // Contexts before this locus (reads hanging past an interval) are not loci of the run.
@@ -8853,7 +8856,8 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
                     }
                 }
                 if let Some(Err(error)) = contexts.peek() {
-                    return Err(Thrown::non_user(PORT_FAILURE, format!("{error:?}")));
+                    let error = gatk_tools::locus_walker::LocusWalkerError::States(error.clone());
+                    return Err(locus_traversal_error(error));
                 }
                 let covered = matches!(
                     contexts.peek(),

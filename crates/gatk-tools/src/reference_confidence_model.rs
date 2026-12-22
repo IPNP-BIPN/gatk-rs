@@ -26,7 +26,6 @@ use gatk_engine::locus_iterator::elements_of;
 use gatk_engine::pair_hmm::approximate_log10_sum_log10;
 use gatk_engine::pileup::PileupElement;
 use gatk_engine::qual_quantizer::qual_to_prob_log10;
-use gatk_engine::read_states::ReadStateError;
 use gatk_engine::read_utils;
 use htsjdk_bam::cigar::Op;
 use htsjdk_bam::record::BamRecord;
@@ -226,7 +225,7 @@ impl<'a> Bases<'a> {
                 each(at, element);
             }
         })
-        .map_err(|e| runtime(format!("{:?}", ReadStateError::Malformed(e))))
+        .map_err(|e| runtime(format!("Malformed({e:?})")))
     }
 }
 
