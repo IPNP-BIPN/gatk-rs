@@ -800,9 +800,15 @@ impl ReadsDataSource {
         Ok(())
     }
 
-    /// Whether an index was loaded, so that an interval query can be answered.
+    /// `indicesAvailable`: whether every input's index was loaded, so that an interval query can be
+    /// answered.
     pub fn has_index(&self) -> bool {
         !self.index.is_empty()
+            && self
+                .merge
+                .iter()
+                .flat_map(|merge| &merge.others)
+                .all(Self::has_index)
     }
 
     /// The header the tool sees, in place of the one the BAM bytes carry: a source transcoded

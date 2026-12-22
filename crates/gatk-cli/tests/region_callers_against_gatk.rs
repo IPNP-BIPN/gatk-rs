@@ -145,3 +145,25 @@ fn the_supported_alleles_follow_a_reads_own_tag() {
         assert_eq!(tags(&second, false), expected, "{tool}");
     }
 }
+
+/// `AssemblyRegionWalker` bounds its reads to each shard with or without `-L`, so an input with no
+/// index is refused; the Spark walker's intervals are then the contigs, which Disq queries.
+#[test]
+fn reads_without_an_index_are_refused_with_no_intervals() {
+    let inputs = inputs("no-index");
+    let bam = inputs.bam("bare", &inputs.sam, false);
+    let indexed = inputs.bam("indexed", &inputs.sam, true);
+    let refusal = "Traversal by intervals was requested but some input files are not indexed.";
+    let spark = "Intervals set but no index file found for file:";
+    for (tool, extra, status, message) in [
+        ("HaplotypeCaller", vec![], 2, refusal),
+        ("HaplotypeCaller", vec!["-I", &indexed], 2, refusal),
+        ("Mutect2", vec![], 2, refusal),
+        ("RampedHaplotypeCaller", vec![], 2, refusal),
+        ("HaplotypeCallerSpark", vec![], 3, spark),
+    ] {
+        let outcome = inputs.run(tool, &bam, "refused", &extra);
+        assert_eq!(outcome.status, status, "{tool}: {}", outcome.stderr);
+        assert!(outcome.stderr.contains(message), "{}", outcome.stderr);
+    }
+}

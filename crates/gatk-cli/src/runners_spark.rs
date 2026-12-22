@@ -311,7 +311,7 @@ pub(super) fn spark_startup(parser: &Parser, tool: &str) -> Result<SparkStart, T
     let mut source = if splits_by_itself {
         spark_split_source(parser, &input, source)?
     } else {
-        spark_traversal_source(parser, &input, source)?
+        spark_traversal_source(parser, &input, source, tool == "HaplotypeCallerSpark")?
     };
     // `getUnfilteredReads` hands Disq the traversal parameters, unmapped bit included, whatever
     // kind of Spark tool asks.
@@ -339,7 +339,7 @@ fn spark_startup_without_reads(parser: &Parser, tool: &str) -> Result<(), Thrown
 
 /// `getUnfilteredReads` with intervals is a Disq traversal, which needs the index beside the BAM.
 /// Without one the reference fails inside the first executor task.
-fn no_spark_index(input: &str) -> Thrown {
+pub(super) fn no_spark_index(input: &str) -> Thrown {
     let path = std::path::Path::new(input);
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     eprintln!("ERROR Executor - Exception in task 0.0 in stage 0.0 (TID 0)");
@@ -378,19 +378,24 @@ fn spark_split_source(
 }
 
 /// What `getUnfilteredReads` traverses: the BAM with its index under intervals, from Disq's first
-/// record.
+/// record. An `AssemblyRegionWalkerSpark` is always under intervals: with no `-L`, `editIntervals`
+/// gives it every contig.
 fn spark_traversal_source(
     parser: &Parser,
     input: &str,
     source: ReadsDataSource,
+    region_walker: bool,
 ) -> Result<ReadsDataSource, Thrown> {
-    let source = if intervals_specified(parser) {
+    let given = intervals_specified(parser);
+    let source = if given || region_walker {
         let path = std::path::Path::new(input);
         match htsjdk_bam::sam_files::find_index(path) {
             // The transcoded source already carries the index its CRAM's `.crai` gave it.
             Some(_) if is_transcoded(input) => source,
             Some(index) => ReadsDataSource::open(path, &index)
                 .map_err(|error| Thrown::user(format!("{error:?}")))?,
+            // Refused, or a SAM read whole, once the region walker has checked its arguments.
+            None if !given => source,
             None => return Err(no_spark_index(input)),
         }
     } else {
@@ -4713,7 +4718,7 @@ pub fn compare_duplicates_spark(parser: &Parser) -> Outcome {
     })?;
     let second_source = spark_reads_header(parser, &input2)?;
     let second_header = second_source.header().clone();
-    let second_source = spark_traversal_source(parser, &input2, second_source)?;
+    let second_source = spark_traversal_source(parser, &input2, second_source, false)?;
 
     let filter = read_filter(parser, &filters, &header)?;
     let keep_all: Filter = Box::new(|_| true);
@@ -5339,7 +5344,7 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
     let sources = inputs
         .iter()
         .zip(sources)
-        .map(|(input, source)| spark_traversal_source(parser, input, source))
+        .map(|(input, source)| spark_traversal_source(parser, input, source, false))
         .collect::<Result<Vec<ReadsDataSource>, Thrown>>()?;
     let filter = read_filter(parser, &filters, &header)?;
     // `getReads`: a union, one partition an input, of the reads under the merged header. A read

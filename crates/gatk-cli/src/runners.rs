@@ -465,7 +465,7 @@ type PrepareRead<'a> = dyn Fn(BamRecord) -> Result<Option<BamRecord>, Thrown> + 
 
 /// Every read of the file through `prepare`, as a walker that read the file whole and then
 /// transformed it refuses: a read the file cannot decode first, wherever it is, then the first read
-/// `prepare` refuses. These are the reads a walker holds when no index lets it query a shard.
+/// `prepare` refuses. These are the reads a Spark tool holds when no index lets it query a shard.
 fn prepare_reads(
     source: &ReadsDataSource,
     prepare: &PrepareRead<'_>,
@@ -499,22 +499,16 @@ fn for_each_prepared(
     refused.map_or(Ok(()), Err)
 }
 
-/// The reads an `AssemblyRegionWalker` holds, and whether it holds none because each shard is
-/// queried instead, as `ReadsPathDataSource` does with an index: then only the reads a shard
-/// overlaps are read, and one that refuses refuses when the traversal reaches it.
-fn assembly_region_reads(
-    source: &ReadsDataSource,
-    prepare: &PrepareRead<'_>,
-) -> Result<(Vec<BamRecord>, bool), Thrown> {
-    if source.has_index() {
-        return Ok((Vec::new(), true));
-    }
-    Ok((prepare_reads(source, prepare)?, false))
-}
+/// `ReadsPathDataSource.setTraversalBounds`' refusal.
+const NOT_INDEXED: &str =
+    "Traversal by intervals was requested but some input files are not indexed.";
 
-/// [`assembly_region_reads`]' query: a shard's reads straight from the file, through `prepare`,
-/// walked `window` loci at a time. A read `prepare` refuses ends the shard's stream, and the
-/// refusal itself, with its class, is left in `refused` for the runner to report.
+/// An `AssemblyRegionWalker`'s reads: a shard's straight from the file, through `prepare`, walked
+/// `window` loci at a time. A read `prepare` refuses ends the shard's stream, and the refusal
+/// itself, with its class, is left in `refused` for the runner to report.
+///
+/// The walker bounds its reads to each shard whether or not `-L` was given, so with an input that
+/// has no index the first shard is refused.
 fn queried_reads<'a>(
     source: &'a ReadsDataSource,
     header: &'a SamHeader,
@@ -525,6 +519,12 @@ fn queried_reads<'a>(
     use gatk_engine::assembly_region_walker::{overlaps_shard, ReadStream, WalkerReads};
     WalkerReads {
         query: Box::new(move |shard| -> ReadStream<'a> {
+            if !source.has_index() {
+                refused
+                    .borrow_mut()
+                    .get_or_insert(Thrown::user(NOT_INDEXED));
+                return Box::new(std::iter::once(Err(NOT_INDEXED.to_string())));
+            }
             let records = match source.query_iter(&shard.padded_intervals) {
                 Ok(records) => records,
                 Err(error) => return Box::new(std::iter::once(Err(format!("{error:?}")))),
@@ -1605,9 +1605,7 @@ fn read_walker_startup_with(
     // unindexed input given `-XL` and no `-L` is refused the same way.
     let intervals_specified = intervals_given || !arguments(parser, "exclude-intervals").is_empty();
     if intervals_specified && index.is_none() && sets_traversal_bounds(tool) {
-        return Err(Thrown::user(
-            "Traversal by intervals was requested but some input files are not indexed.",
-        ));
+        return Err(Thrown::user(NOT_INDEXED));
     }
 
     // And only now the record parse.
@@ -2739,9 +2737,7 @@ fn print_reads_from(
     }
     // `traversalIsBounded` is intervals OR unmapped reads, so `-L unmapped` alone needs the index.
     if (!intervals.is_empty() || traverse_unmapped) && !indexed {
-        return Err(Thrown::user(
-            "Traversal by intervals was requested but some input files are not indexed.",
-        ));
+        return Err(Thrown::user(NOT_INDEXED));
     }
     if let Some(name) = bad_index {
         return Err(Thrown::non_user(
@@ -3457,9 +3453,7 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
     }
     // `traversalIsBounded` is intervals OR unmapped reads, so `-L unmapped` alone needs the index.
     if (!intervals.is_empty() || traverse_unmapped) && index.is_none() {
-        return Err(Thrown::user(
-            "Traversal by intervals was requested but some input files are not indexed.",
-        ));
+        return Err(Thrown::user(NOT_INDEXED));
     }
     if let Some(name) = bad_index {
         return Err(Thrown::non_user(

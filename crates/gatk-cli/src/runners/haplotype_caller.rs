@@ -1121,8 +1121,8 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         }
         Ok(Some(read))
     };
-    // With an index each shard is queried, and a read the transformers refuse refuses when the
-    // traversal reaches it, its class kept here.
+    // Each shard is queried, and a read the transformers refuse refuses when the traversal reaches
+    // it, its class kept here.
     let refused = std::cell::RefCell::new(None);
     let shard_size = number_or(parser, "read-shard-size", 5000).max(1);
     let shard_padding = number_or(parser, "read-shard-padding", 100).max(0);
@@ -1152,8 +1152,16 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
             })?;
             (asked, true)
         }
-        None if spark => (super::prepare_reads(&source, &prepare)?, false),
-        None => super::assembly_region_reads(&source, &prepare)?,
+        // Disq filters a SAM's lines, and needs an index for anything else: with no `-L` the
+        // intervals are the contigs.
+        None if spark => {
+            let input = &arguments(parser, "input")[0];
+            if !input.to_ascii_lowercase().ends_with(".sam") {
+                return Err(super::spark_runners::no_spark_index(input));
+            }
+            (super::prepare_reads(&source, &prepare)?, false)
+        }
+        None => (Vec::new(), true),
     };
 
     // `DragstrParamUtils.parse(hcArgs.likelihoodArgs.dragstrParams)`.
