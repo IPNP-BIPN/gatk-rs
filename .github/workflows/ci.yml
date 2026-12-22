@@ -1505,6 +1505,12 @@ jobs:
         # set of masks a tool's 100% is judged against stays closed.
         run: python3 tools/coverage/check_normalisations.py
 
+      - name: The covering arrays are made from the fixtures
+        # An array generated without its fixtures has rows with nothing to read, which match.
+        run: |
+          python3 tools/coverage/check_arrays.py
+          python3 tools/coverage/compare_measured.py --self-test
+
       - name: ROADMAP.md's counts are generated, not written
         run: python3 tools/reports/roadmap_counts.py --check
 

@@ -209,6 +209,7 @@ fn intervals_specified(parser: &Parser) -> bool {
 
 /// `validateSequenceDictionaries`: the reference against the reads, and nothing else.
 fn validate_reference_against_reads(
+    parser: &Parser,
     reference: &SamHeader,
     reads: &SamHeader,
 ) -> Result<(), Thrown> {
@@ -217,7 +218,7 @@ fn validate_reference_against_reads(
         &reference.sequences,
         "reads",
         &reads.sequences,
-        false,
+        cram_input(parser),
         false,
     )
     .map_err(|refusal| Thrown {
@@ -314,7 +315,7 @@ pub(super) fn spark_startup(parser: &Parser, tool: &str) -> Result<SparkStart, T
         || (tool == "ReadsPipelineSpark" && flag(parser, "align"));
     if !aligning && !flag(parser, "disable-sequence-dictionary-validation") {
         if let Some(reference) = &reference {
-            validate_reference_against_reads(reference, &header)?;
+            validate_reference_against_reads(parser, reference, &header)?;
         }
     }
 
@@ -523,7 +524,7 @@ fn variant_spark_startup(
         };
     if !flag(parser, "disable-sequence-dictionary-validation") {
         if let (Some(reference), Some(reads)) = (&reference, &reads) {
-            validate_reference_against_reads(reference, reads)?;
+            validate_reference_against_reads(parser, reference, reads)?;
         }
     }
 
@@ -2636,7 +2637,7 @@ pub fn pathseq_score_spark(parser: &Parser) -> Outcome {
     }
     if !flag(parser, "disable-sequence-dictionary-validation") {
         if let (Some(reference), Some(reads)) = (&reference, &reads) {
-            validate_reference_against_reads(reference, reads)?;
+            validate_reference_against_reads(parser, reference, reads)?;
         }
     }
     if reads.is_some() {
@@ -3221,7 +3222,7 @@ pub fn find_bad_genomic_kmers_spark(parser: &Parser) -> Outcome {
     interval_arguments(parser, &dictionary)?;
     if !flag(parser, "disable-sequence-dictionary-validation") {
         if let Some(reads) = &reads {
-            validate_reference_against_reads(&dictionary, reads)?;
+            validate_reference_against_reads(parser, &dictionary, reads)?;
         }
     }
     let output = argument(parser, "output").ok_or_else(|| {
@@ -5865,7 +5866,7 @@ pub fn mark_duplicates_spark(parser: &Parser, mode: &Parser) -> Outcome {
     };
     if !flag(parser, "disable-sequence-dictionary-validation") {
         if let Some(reference) = &reference {
-            validate_reference_against_reads(reference, &header)?;
+            validate_reference_against_reads(parser, reference, &header)?;
         }
     }
     let output = argument(parser, "output").ok_or_else(|| {

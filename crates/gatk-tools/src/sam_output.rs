@@ -272,9 +272,8 @@ pub fn write_records_with(
 /// The same, a record at a time into `out`: the BAM is written as the reads arrive and the `.bai`
 /// is built beside it, so neither the reads nor the output are held.
 ///
-/// This thread makes the records and another writes them, in their order. That one deflates each
-/// block itself: handing blocks to rayon's pool, as [`BamWriter`] does by default, cost ApplyBQSR
-/// and PrintReads a tenth of their CPU in wake-ups for a file no sooner written.
+/// This thread makes the records and another writes them, in their order; the blocks are deflated
+/// on every core, as [`BamWriter`] does.
 ///
 /// A refusal from the traversal stops the writing where it came, and `out` holds what came
 /// before it; a caller that must leave no file behind writes to a scratch path, as
@@ -294,7 +293,8 @@ pub fn write_stream<W: std::io::Write + Send>(
     let (to_refill, written) = mpsc::channel::<Vec<BamRecord>>();
     std::thread::scope(|scope| {
         let writing = scope.spawn(move || {
-            let mut writer = serial_writer(out, header, level, deflater)?;
+            let mut writer = BamWriter::with_compression(out, header, level, deflater)
+                .map_err(|e| ReadsError::Io(e.to_string()))?;
             if create_index {
                 writer = writer.with_index();
             }
@@ -394,23 +394,6 @@ pub fn write_text<W: std::io::Write>(
 /// The records handed to the writing thread at once: this many, or fewer of this many bases.
 const BATCH: usize = 1024;
 const BATCH_BASES: usize = 1 << 18;
-
-/// A [`BamWriter`] that deflates on the thread that writes: it asks rayon how many threads there
-/// are, and this one is made the only one of a pool of its own.
-fn serial_writer<W: std::io::Write>(
-    out: W,
-    header: &SamHeader,
-    level: u32,
-    deflater: htsjdk_bgzf::Deflater,
-) -> Result<BamWriter<W>, ReadsError> {
-    let _pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(1)
-        .use_current_thread()
-        .build()
-        .map_err(|e| ReadsError::Io(e.to_string()))?;
-    BamWriter::with_compression(out, header, level, deflater)
-        .map_err(|e| ReadsError::Io(e.to_string()))
-}
 
 /// What a BAM written to disk leaves: its `.bai` when one was asked for, and the MD5 of its bytes
 /// when one was, taken as they were written rather than read back.
