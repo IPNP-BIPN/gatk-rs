@@ -35,6 +35,7 @@
 use std::io::{Read, Write};
 
 use htsjdk_bam::index::{read_bai, BaiParseError, BamIndex};
+use htsjdk_bam::tag::{TagReadError, Tags};
 use htsjdk_cram::block::{BlockHeader, CompressionMethod, ContentType};
 use htsjdk_cram::compression_header::{crc32, CompressionHeader};
 use htsjdk_cram::container::{ContainerHeader, FILE_DEFINITION_LENGTH, MAGIC};
@@ -77,9 +78,12 @@ fn thrown(class: &'static str, message: impl Into<String>) -> DiagnosticsError {
         "ArrayIndexOutOfBoundsException" => "java.lang.ArrayIndexOutOfBoundsException",
         "CRAMException" => "htsjdk.samtools.cram.CRAMException",
         "IllegalArgumentException" => "java.lang.IllegalArgumentException",
+        "NegativeArraySizeException" => "java.lang.NegativeArraySizeException",
+        "NumberFormatException" => "java.lang.NumberFormatException",
         "RuntimeEOFException" => "htsjdk.samtools.util.RuntimeEOFException",
         "RuntimeException" => "java.lang.RuntimeException",
         "RuntimeIOException" => "htsjdk.samtools.util.RuntimeIOException",
+        "SAMFormatException" => "htsjdk.samtools.SAMFormatException",
         qualified => qualified,
     };
     DiagnosticsError::Thrown {
@@ -93,6 +97,18 @@ impl From<FileError> for DiagnosticsError {
         match error {
             FileError::Truncated => DiagnosticsError::Thrown {
                 class: error.java_exception(),
+                message: None,
+            },
+            _ => thrown(error.java_exception(), error.message()),
+        }
+    }
+}
+
+impl From<TagReadError> for DiagnosticsError {
+    fn from(error: TagReadError) -> Self {
+        match error {
+            TagReadError::BufferUnderflow => DiagnosticsError::Thrown {
+                class: "java.nio.BufferUnderflowException",
                 message: None,
             },
             _ => thrown(error.java_exception(), error.message()),
@@ -258,6 +274,7 @@ impl<R: Read> Stream<R> {
                 // A header cut by the window reads as one cut by the end of the file.
                 Ok(header) if whole || header.byte_length <= window => {
                     self.skip(header.byte_length);
+                    check_context(header.reference_context_id)?;
                     return Ok(header);
                 }
                 Err(_) if whole => return Err(FileError::Truncated.into()),
@@ -319,9 +336,37 @@ impl<R: Read> Stream<R> {
                 ));
             }
         }
+        if header.content_type() != Some(ContentType::External) && header.content_id != 0 {
+            return Err(thrown(
+                "CRAMException",
+                "Cannot set a Content ID for non-external blocks.",
+            ));
+        }
         let bytes = bytes[content].to_vec();
         self.skip(total);
         Ok((header, bytes))
+    }
+}
+
+/// `Block.getRawContent`, which a compressed block refuses.
+fn check_raw(block: &BlockHeader) -> Result<(), DiagnosticsError> {
+    match block.method() {
+        Some(CompressionMethod::Raw) => Ok(()),
+        _ => Err(thrown(
+            "IllegalArgumentException",
+            "getRawContent should only be called on blocks with RAW compression method",
+        )),
+    }
+}
+
+/// `new ReferenceContext(int)`.
+fn check_context(reference: i32) -> Result<(), DiagnosticsError> {
+    match reference < MULTIPLE_REFERENCE_ID {
+        true => Err(thrown(
+            "CRAMException",
+            format!("Invalid reference sequence ID: {reference}"),
+        )),
+        false => Ok(()),
     }
 }
 
@@ -509,7 +554,12 @@ fn write_container(
         header.base_count,
         header.global_record_counter,
     );
-    if header.is_eof() {
+    // The library asks for two of the five things htsjdk does.
+    if header.is_eof()
+        && matches!(header.blocks_byte_size, 11 | 15)
+        && header.reference_context_id == UNMAPPED_UNPLACED_ID
+        && header.block_count == 1
+    {
         writeln!(out, "{title}")?;
         return Ok(false);
     }
@@ -526,6 +576,7 @@ fn write_container(
             ),
         ));
     }
+    check_raw(&block)?;
     let compression = CompressionHeader::read_content(&content)
         .map_err(|error| thrown(error.java_exception(), error.message()))?;
     let series = write_encodings(&compression, &mut report)?;
@@ -637,14 +688,34 @@ fn write_slice(
             ),
         ));
     }
+    check_raw(&header_block)?;
     let slice = SliceHeader::read(&content).map_err(FileError::from)?;
+    check_context(slice.reference_context_id)?;
+    if major >= 3 {
+        // Nothing of the tags is printed, but the reference decodes them.
+        Tags::read(&slice.tags)?;
+    }
     let mut core = None;
     let mut externals = std::collections::BTreeMap::new();
     for _ in 0..slice.block_count {
         let (block, _) = cram.block(major)?;
         match block.content_type() {
+            Some(ContentType::Core) if core.is_some() => {
+                return Err(thrown(
+                    "IllegalArgumentException",
+                    "Can't reset slice core block",
+                ))
+            }
             Some(ContentType::Core) => core = Some(block),
-            Some(ContentType::External) => drop(externals.insert(block.content_id, block)),
+            Some(ContentType::External) => {
+                let id = block.content_id;
+                if externals.insert(id, block).is_some() {
+                    return Err(thrown(
+                        "CRAMException",
+                        format!("Attempt to add a duplicate block (id {id} of type EXTERNAL) to compression header encoding map. Existing block is of type EXTERNAL."),
+                    ));
+                }
+            }
             _ => {
                 return Err(thrown(
                     "RuntimeException",
@@ -662,6 +733,14 @@ fn write_slice(
             "A core block is required in a CRAM stream but none was found.",
         )
     })?;
+    if slice.embedded_reference_content_id != EMBEDDED_REFERENCE_ABSENT
+        && !externals.contains_key(&slice.embedded_reference_content_id)
+    {
+        return Err(thrown(
+            "IllegalArgumentException",
+            "Embedded reference block must be non-null cannot be null.",
+        ));
+    }
 
     // The three counts are only ever set on a slice built from records, so a slice read has none.
     writeln!(

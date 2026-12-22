@@ -257,7 +257,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | PreprocessIntervals | gatk-rs | oracle-backed | 21 suite | 0 suite | 20/20 (100.0%) | 2 | 2010 probes (+15), 0/8 diverge | 4 | 0 | none | tests |
 | PrintBGZFBlockInformation | gatk-rs | oracle-backed | 18 suite | 8 suite | 6/6 (100.0%) | 2 | 1005 probes (+4), 0/6 diverge | 0 | 0 | none | tests |
 | PrintDistantMates | gatk-rs | oracle-backed | 75 suite | 0 suite | 19/19 (100.0%) | 2 | 2227 probes (+0), 0/9 diverge | 4 | 0 | run_array:md5-of-compressed | tests, quarantine |
-| PrintFileDiagnostics | gatk-rs | oracle-backed | 9 suite | 0 suite | 6/6 (100.0%) | 2 | 968 probes (+0), 0/4 diverge | 2 | 0 | none | tests |
+| PrintFileDiagnostics | gatk-rs | oracle-backed | 81 suite | 0 suite | 6/6 (100.0%) | 2 | 968 probes (+0), 0/4 diverge | 5 | 0 | none | tests |
 | PrintReadCounts | gatk-rs | oracle-backed | 44 suite | 0 suite | 18/18 (100.0%) | 2 | 2351 probes (+1), 0/9 diverge | 5 | 1 | none | tests, held-out |
 | PrintReads | gatk-rs | oracle-backed | 36322 suite | 18 suite | 21/21 (100.0%) | 2 | 2377 probes (+12), 0/13 diverge | 6 | 0 | run_array:md5-of-compressed | tests, quarantine |
 | PrintReadsHeader | gatk-rs | oracle-backed | 19 suite | 0 suite | 19/19 (100.0%) | 2 | 1811 probes (+0), 0/6 diverge | 4 | 0 | none | tests |
@@ -1968,11 +1968,11 @@ Held out: none.
 
 Suites: `print-file-diagnostics`.
 
-Inputs: `reads.bai`, `reads.vcf`.
+Inputs: `diagnostics.crai`, `multislice.cram`, `reads.bai`, `reads.vcf`, `split.cram`.
 
 Held out: none.
 
-The analyzer is chosen by the EXTENSION and nothing else, so the three values are the three answers: reads.bai is a real index and the only branch this port carries, reads.vcf is a name no analyzer claims, and plain.tbi is claimed by no analyzer either -- the `.cram` and `.crai` branches read a container structure the port refuses in its own words, so they are not in the array.
+The analyzer is chosen by the EXTENSION and nothing else: reads.bai, diagnostics.crai and two CRAMs, one of a slice to a container and one of two, reach the three analyzers, and reads.vcf is a name none claims. The count limit is a number of CRAM containers; 0 prints the file header and empty totals, and 1000 is the default.
 
 ### PrintReadCounts
 

@@ -12,7 +12,7 @@
 //!  * **the CRAM report, whole**: containers of one contig, of two and of unmapped reads, two slices
 //!    to a container, their encodings, their blocks and the totals, with and without a count limit;
 //!  * **and the refusals**: an extension no analyzer claims, which quotes the raw argument, and a
-//!    CRAM cut short, changed or not a CRAM, with what the report holds by then.
+//!    CRAM cut short, changed, malformed or not a CRAM, with what the report holds by then.
 
 use gatk_corpus as corpus;
 use gatk_tools::print_file_diagnostics::{
@@ -150,6 +150,10 @@ fn the_cram_report_matches_the_golden() {
         assert_eq!(refusal, None, "{label}");
         assert_eq!(ours, report(&text, label), "{label}");
     }
+    // A container with the end-of-file one's start, and data.
+    let (ours, refusal) = cram("<dir>/eof-start.cram", &fixture(&text, "eof-start"), 1000);
+    assert_eq!(refusal, None);
+    assert_eq!(ours, report(&text, "eof-start"));
 }
 
 /// What is written before the refusal stays in the report.
@@ -166,7 +170,23 @@ fn a_damaged_cram_is_refused_where_the_reference_refuses_it() {
         ("cram-changed".to_string(), "changed", &changed[..]),
         ("cram-text".to_string(), "text", &b"not a cram\n"[..]),
     ];
-    for (label, name, bytes) in cuts.into_iter().chain(others) {
+    let malformed = [
+        "container-context",
+        "slice-context",
+        "core-twice",
+        "external-twice",
+        "embedded-absent",
+        "tag-type",
+        "tag-cut",
+        "encodings-gzipped",
+        "slice-gzipped",
+        "core-id",
+    ]
+    .map(|label| (label, fixture(&text, label)));
+    let malformed = malformed
+        .iter()
+        .map(|(label, bytes)| (label.to_string(), *label, &bytes[..]));
+    for (label, name, bytes) in cuts.into_iter().chain(others).chain(malformed) {
         let (ours, found) = cram(&format!("<dir>/{name}.cram"), bytes, 1000);
         assert_eq!(found, Some(refusal(&text, &label)), "{label}");
         let prefix = format!("partial\t{label}=");
