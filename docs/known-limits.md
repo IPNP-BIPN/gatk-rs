@@ -107,6 +107,16 @@ stay, and why:
 | GenomicsDBImport `testGenomicsDBImportFileInputsAgainstCombineGVCFMergeContigsToSinglePartition` | the contig merge (section 1) |
 | RampedHaplotypeCaller `testOfframp[0]`, `[2]` | the last digit of the haplotypes' `XS` score, a difference of `Math.log10`: HotSpot's x86-64 intrinsic is not its arm64 one, and the port writes what GATK writes on arm64 |
 | DepthOfCoverage `testGeneListAllGenesCompletelyCoveredByIntervals` | the order of a gene's transcripts (section 3) |
+| PileupSpark over a FASTA without a `.fai` | both sides refuse it, GATK in a worker with exit 3 and the name of a folder it draws, the port at the start with exit 2 |
+
+**Refusals in other words**, with GATK's exit status (measured on the native 4.7.0.0 jar, 2026-12-23):
+
+| input | GATK says | the port says |
+|---|---|---|
+| `-L x.vcf` with no sequence dictionary anywhere | "We require a sequence dictionary from a reference, a source of reads, or a source of variants to process intervals." | "Badly formed genome unclippedLoc" |
+| `-L` on a contig a VCF 3.x does not declare | "Contig 1 given as location, but this contig isn't present in the Fasta sequence dictionary" | "Query interval ... is not valid for this input" |
+| a malformed record a query of a `.vcf.gz` reaches | a line number that counts the header and the decoded lines | the file's line number |
+| a record with two filters its header lacks | the first in a `HashSet`'s order | the first as written |
 
 ## 3. Instabilities of the reference
 
