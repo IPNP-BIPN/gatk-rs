@@ -204,7 +204,7 @@ The cost column is `port / reference` wall clock, cold / steady, from the latest
 | `CondenseDepthEvidence` | unclassified | oracle-backed | condense-depth-evidence | 1 | t=2, 29/29 rows (100%) | 0.002 / 0.055 |
 | `ConvertCountsToDepthFile` | sv-caller | oracle-backed | convert-counts-to-depth-file, port-limitations | 2 | t=2, 22/22 rows (100%) | not measured |
 | `ConvertHeaderlessHadoopBamShardToBam` | record-transform | oracle-backed | convert-headerless-shard | 1 | t=2, 15/15 rows (100%) | 0.003 / 0.087 |
-| `CountBases` | locus-walker | oracle-backed | count-reads-and-bases, counting-walkers | 2 | t=2, 21/21 rows (100%) | 0.002 / 0.047 |
+| `CountBases` | locus-walker | oracle-backed | count-reads-and-bases, counting-walkers, read-inputs | 3 | t=2, 21/21 rows (100%) | 0.002 / 0.047 |
 | `CountBasesInReference` | reference-utility | oracle-backed | reference-walker | 1 | t=2, 19/19 rows (100%) | 0.007 / 0.167 |
 | `CountBasesSpark` | locus-walker | oracle-backed | spark-walkers | 1 | t=2, 20/20 rows (100%) | not measured |
 | `CountFalsePositives` | variant-walker | oracle-backed | count-false-positives | 1 | t=2, 23/23 rows (100%) | 0.002 / 0.052 |

@@ -505,12 +505,6 @@ pub fn write_bam_file(
     })
 }
 
-/// What a filter that is `lean` looks at, beyond what every read has: see [`copy_to`].
-const LOOKED_AT: Fields = Fields {
-    bases: false,
-    tags: &[*b"RG"],
-};
-
 /// [`rewrite_to`] over the reads of `source` that `filter` keeps, for a tool that writes most of
 /// them as they came: `as_is` answers the flags to write such a read with, and nothing for one that
 /// takes `rewrite`.
@@ -518,7 +512,7 @@ const LOOKED_AT: Fields = Fields {
 /// The former are copied as bytes from a BAM to a BAM, which is all htsjdk does with a record nobody
 /// changed: it writes a bin of its own, and what follows the fixed fields as it was read. `lean`
 /// says that the filter looks at no more of a read than its fields, its cigar, its qualities, its
-/// length and its read group, so that the rest need not be decoded.
+/// length and these tags, so that the rest need not be decoded.
 #[allow(clippy::too_many_arguments)]
 pub fn copy_to<E>(
     path: &std::path::Path,
@@ -526,7 +520,7 @@ pub fn copy_to<E>(
     source: &ReadsDataSource,
     intervals: &[SimpleInterval],
     filter: &dyn Fn(&BamRecord) -> bool,
-    lean: bool,
+    lean: Option<&'static [[u8; 2]]>,
     as_is: impl Fn(&BamRecord) -> Option<u16>,
     mut rewrite: impl FnMut(&mut BamRecord) -> Result<(), E>,
     create_index: bool,
@@ -549,7 +543,7 @@ pub fn copy_to<E>(
         );
     }
     let parts = parts(source, intervals, false).map_err(RewriteError::Traversal)?;
-    let mut lean = lean.then(|| Lean::new(LOOKED_AT));
+    let mut lean = lean.map(|tags| Lean::new(Fields { bases: false, tags }));
     let mut order = SortCheck::new(header, path);
     let mut refusal = None;
     // Makes of the bytes of `read` in `batch`, from `at` on, those to write.
@@ -1174,6 +1168,7 @@ mod tests {
         create_index: bool,
         refused: usize,
     ) -> [Result<(Vec<u8>, Option<Vec<u8>>), String>; 2] {
+        const GROUP: &[[u8; 2]] = &[*b"RG"];
         let header = source.header();
         let filter = |read: &BamRecord| read.flags & 0x100 == 0;
         let as_is = |read: &BamRecord| (read.mapping_quality != 7).then_some(read.flags & !0x400);
@@ -1202,7 +1197,7 @@ mod tests {
                     source,
                     intervals,
                     &filter,
-                    lean,
+                    lean.then_some(GROUP),
                     as_is,
                     rewrite,
                     create_index,
