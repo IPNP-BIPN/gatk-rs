@@ -1,0 +1,418 @@
+//! `FeatureDataSource` as a walker asks it where the features of a `FeatureInput<Feature>` are:
+//! through the codec that claims the file and through its index, a stretch of the genome at a time.
+//! What the codec refuses is refused when a query reads it, and not before.
+
+use super::*;
+use crate::vcf_stream::{Body, Failure, LineReader, Records, LOOKAHEAD};
+use gatk_tools::sv_feature_codecs::has_block_compressed_extension;
+use gatk_tools::variant_filtration::Mask;
+use htsjdk_tribble::{bed, index::TribbleIndex, interval_list, tabix_reader::TabixReader};
+use std::fs::File;
+use std::io::{BufReader, Read, Seek, SeekFrom};
+
+const ILLEGAL_ARGUMENT: &str = "java.lang.IllegalArgumentException";
+
+/// A codec, with what the file's header gives it.
+enum Codec {
+    Vcf(Box<htsjdk_vcf::reader::VcfFile>),
+    Bed,
+    IntervalList(SamHeader),
+    Table,
+    Gff3,
+}
+
+/// Why a codec refuses a line: the class and the message of what it throws, and the line.
+struct Unread(&'static str, String, String);
+
+/// Where a feature is, or why its line does not say.
+type Locus = Result<(i32, i32), Unread>;
+
+enum Index {
+    Text(TribbleIndex, File),
+    BlockCompressed(Box<TabixReader<BufReader<File>>>),
+    /// A BCF's features are all in [`FeatureQueries::found`].
+    // shortcut: a BCF is read whole; read it by its index's blocks when one is too large for that.
+    Bcf,
+}
+
+pub(super) struct FeatureQueries {
+    path: String,
+    codec: Codec,
+    /// `None` for a file without one, which the first query refuses and nothing before it: with a
+    /// `-L` that holds no record, GATK takes an unindexed BED (measured).
+    index: Option<Index>,
+    /// The last query the file was read for, which answers those inside it.
+    cached: Option<(String, i32, i32)>,
+    /// The features read since [`Self::mask`], and where the last query's begin.
+    found: Vec<(String, i32, i32)>,
+    last: usize,
+}
+
+impl FeatureQueries {
+    /// The file opened, its header read, as `FeatureManager` opens each feature input at startup.
+    pub(super) fn open(path: &str) -> Result<Self, Thrown> {
+        let refused = || {
+            Thrown::non_user(
+                "org.broadinstitute.hellbender.exceptions.GATKException",
+                format!("Error initializing feature reader for path {path}"),
+            )
+        };
+        // `IOUtils.assertFileIsReadable`.
+        let unreadable = match std::fs::metadata(path) {
+            Err(_) => Some("It doesn't exist."),
+            Ok(meta) if !meta.is_file() => Some("It isn't a regular file"),
+            Ok(_) if File::open(path).is_err() => {
+                Some("It is not readable, check the file permissions")
+            }
+            Ok(_) => None,
+        };
+        if let Some(why) = unreadable {
+            return Err(Thrown::user(format!(
+                "Couldn't read file file://{}. Error was: {why}",
+                java_absolute_path(path)
+            )));
+        }
+        let open = || File::open(path).map_err(|_| refused());
+        let compressed = has_block_compressed_extension(path);
+        let file = BufReader::new(open()?);
+        let mut lines = if compressed {
+            let text = htsjdk_bgzf::read::BgzfReader::new(file);
+            LineReader::new(Box::new(BufReader::new(text)), true)
+        } else {
+            LineReader::new(Box::new(file), false)
+        };
+        let mut magic = [0; 4];
+        if open()?.read_exact(&mut magic).is_ok() && &magic == b"BCF\x02" {
+            return Self::bcf(path);
+        }
+        let claimed = gatk_tools::feature_codec::codec_for(path);
+        let codec = if claimed == Some(gatk_tools::feature_codec::Codec::Vcf) {
+            let (header, _) = lines.read_header().map_err(|_| refused())?;
+            Codec::Vcf(Box::new(
+                htsjdk_vcf::reader::read_vcf(&header).map_err(|_| refused())?,
+            ))
+        } else if claimed == Some(gatk_tools::feature_codec::Codec::Bed) {
+            (lines.next_line(&mut String::new())).map_err(|_| refused())?;
+            Codec::Bed
+        } else if interval_list::can_decode(path) {
+            let (mut header, mut line) = (String::new(), String::new());
+            while lines.next_line(&mut line).map_err(|_| refused())? && line.starts_with('@') {
+                header.push_str(&line);
+                header.push('\n');
+            }
+            Codec::IntervalList(htsjdk_bam::reader::parse_header_text(&header))
+        } else if path.to_lowercase().ends_with(".table") {
+            if !has_table_header(&mut lines).map_err(|_| refused())? {
+                return Err(refused());
+            }
+            Codec::Table
+        } else if is_gff3(path, &mut lines) {
+            // `AbstractFeatureReader` reads block compressed files for line codecs alone.
+            if compressed {
+                return Err(refused());
+            }
+            Codec::Gff3
+        } else if has_unread_format(path) {
+            return Err(Thrown::non_user(
+                PORT_LIMITATION,
+                format!(
+                    "{path} is in a format GATK reads and this port does not read here: only VCF, \
+                     BCF, BED, interval_list, table and GFF3. This message is the port's own and \
+                     not GATK's."
+                ),
+            ));
+        } else {
+            let path = path.to_string();
+            return Err(Thrown::user(
+                index_feature_file::Refusal::NoSuitableCodecs { path }.message(),
+            ));
+        };
+        let index = match std::fs::read(index_feature_file::default_output(path)) {
+            Err(_) => None,
+            Ok(bytes) if compressed => {
+                let text = htsjdk_bgzf::read::BgzfReader::new(BufReader::new(open()?));
+                let reader = TabixReader::new(text, &bytes).map_err(|_| refused())?;
+                Some(Index::BlockCompressed(Box::new(reader)))
+            }
+            Ok(bytes) => {
+                let index = TribbleIndex::read(&bytes).map_err(|_| refused())?;
+                Some(Index::Text(index, open()?))
+            }
+        };
+        Ok(Self::new(path, codec, index, Vec::new()))
+    }
+
+    fn new(path: &str, codec: Codec, index: Option<Index>, found: Vec<(String, i32, i32)>) -> Self {
+        FeatureQueries {
+            path: path.to_string(),
+            codec,
+            index,
+            cached: None,
+            found,
+            last: 0,
+        }
+    }
+
+    fn bcf(path: &str) -> Result<Self, Thrown> {
+        let text = crate::bcf::read_as_text(path)?;
+        let end = crate::vcf_stream::header_end(&text).unwrap_or(text.len());
+        let file = parsed_vcf(path, &text[..end])?;
+        let mut found = Vec::new();
+        for record in Records::new(Body::Text(text[end..].lines()), &file, 0).sites() {
+            match record {
+                Ok(site) => found.push((site.contig, site.start as i32, site.stop as i32)),
+                Err(Failure::Record(error)) => {
+                    let place = place_after(None);
+                    let (class, message) = (error.class(), error.message());
+                    return Err(unread_line(Some(path), "", class, message, &place));
+                }
+                Err(Failure::Read(_)) => unreachable!("a text is read"),
+            }
+        }
+        let index = has_feature_index(path).then_some(Index::Bcf);
+        Ok(Self::new(path, Codec::Vcf(Box::new(file)), index, found))
+    }
+
+    /// `queryAndPrefetch(contig:start-end)`: whatever overlaps it is in the next [`Self::mask`].
+    pub(super) fn query(&mut self, contig: &str, start: i32, end: i32) -> Result<(), Thrown> {
+        if let Some((cached, from, to)) = &mut self.cached {
+            if cached == contig && *from <= start && end <= *to {
+                *from = start;
+                return Ok(());
+            }
+        }
+        let path = &self.path;
+        let end = end.saturating_add(LOOKAHEAD as i32);
+        let unread = |error: String| {
+            Thrown::non_user(
+                "org.broadinstitute.hellbender.exceptions.GATKException",
+                format!(
+                    "Error querying file {} over interval {contig}:{start}-{end}: {error}",
+                    absolute_path(path)
+                ),
+            )
+        };
+        // Both readers take `start - 1`; the lines each decodes for the query, and what stopped it.
+        let (mut texts, mut broken) = (Vec::new(), None);
+        match &mut self.index {
+            None => {
+                return Err(Thrown::user(format!(
+                    "Input {path} must support random access to enable queries by interval. If \
+                     it's a file, please index it using the bundled tool IndexFeatureFile"
+                )))
+            }
+            Some(Index::Bcf) => return Ok(()),
+            Some(Index::Text(index, file)) => {
+                // A contig the index does not name has no feature.
+                for block in index.blocks(contig, start - 1, end).unwrap_or_default() {
+                    let mut bytes = Vec::new();
+                    file.seek(SeekFrom::Start(block.start as u64))
+                        .and_then(|_| file.take(block.size as u64).read_to_end(&mut bytes))
+                        .map_err(|error| unread(error.to_string()))?;
+                    texts.push(String::from_utf8_lossy(&bytes).into_owned());
+                }
+            }
+            Some(Index::BlockCompressed(reader)) => {
+                let mut text = String::new();
+                for line in reader.query_name(contig, start - 1, end) {
+                    match line {
+                        Ok(line) => {
+                            text.push_str(&String::from_utf8_lossy(&line));
+                            text.push('\n');
+                        }
+                        Err(error) => broken = Some(unread(error.message())),
+                    }
+                }
+                texts.push(text);
+            }
+        }
+        self.last = self.found.len();
+        self.cached = Some((contig.to_string(), start, end));
+        let mut place = format!("at the first queried after {contig}:{start}");
+        for text in &texts {
+            for locus in self.codec.features(text) {
+                let (from, to) = locus.map_err(|Unread(class, message, line)| {
+                    unread_line(Some(path), &line, class, &message, &place)
+                })?;
+                if from > end {
+                    break;
+                }
+                if start <= to {
+                    self.found.push((contig.to_string(), from, to));
+                    place = format!("just after record at: {contig}:{from}-{to}");
+                }
+            }
+        }
+        broken.map_or(Ok(()), Err)
+    }
+
+    /// The features the queries since the last call found, with those a later query inside the last
+    /// one may ask for again.
+    pub(super) fn mask(&mut self) -> Mask {
+        let mask = self.found.iter().cloned().collect();
+        self.found.drain(..self.last);
+        self.last = 0;
+        mask
+    }
+}
+
+impl Codec {
+    /// The features of `text`, in the order the codec gives them.
+    fn features<'t>(&'t self, text: &'t str) -> Box<dyn Iterator<Item = Locus> + 't> {
+        match self {
+            Codec::Vcf(file) => {
+                let mut records = Records::new(Body::Text(text.lines()), file, 0).sites();
+                Box::new(std::iter::from_fn(move || {
+                    Some(match records.next()? {
+                        Ok(site) => Ok((site.start as i32, site.stop as i32)),
+                        Err(Failure::Record(error)) => Err(Unread(
+                            error.class(),
+                            error.message().to_string(),
+                            records.line().to_string(),
+                        )),
+                        Err(Failure::Read(_)) => unreachable!("a text is read"),
+                    })
+                }))
+            }
+            Codec::Bed => Box::new(text.lines().filter_map(|line| {
+                bed::decode(line, bed::StartOffset::One)
+                    .map(|feature| feature.map(|feature| (feature.start, feature.end)))
+                    .map_err(|error| Unread(error.class(), error.message(), line.to_string()))
+                    .transpose()
+            })),
+            Codec::IntervalList(dictionary) => Box::new(text.lines().filter_map(|line| {
+                interval_list::decode(line, Some(dictionary))
+                    .map(|interval| interval.map(|interval| (interval.start, interval.end)))
+                    .map_err(|error| Unread(error.class(), error.message(), line.to_string()))
+                    .transpose()
+            })),
+            Codec::Table => Box::new(
+                text.lines()
+                    .filter_map(|line| table_locus(line).transpose()),
+            ),
+            // `Gff3Codec` holds its features until a `###` or the end, so it has read every line of
+            // the block by then.
+            // shortcut: a `###` before the malformed line would let the query end first; read up to
+            // each when a mask needs it.
+            Codec::Gff3 => match gatk_tools::gene_expression_evaluation::parse_gff3(text) {
+                Ok(features) => Box::new(
+                    (features.into_iter())
+                        .map(|feature| Ok((feature.base.start, feature.base.end))),
+                ),
+                Err(message) => Box::new(std::iter::once(Err(Unread(
+                    "htsjdk.tribble.TribbleException",
+                    message,
+                    String::new(),
+                )))),
+            },
+        }
+    }
+}
+
+/// `TableCodec.readActualHeader`, `false` where it refuses: the first line that is no comment must
+/// be the header.
+fn has_table_header(lines: &mut LineReader) -> std::io::Result<bool> {
+    let mut line = String::new();
+    while lines.next_line(&mut line)? {
+        if !line.starts_with('#') {
+            return Ok(line.starts_with("HEADER"));
+        }
+    }
+    Ok(true)
+}
+
+/// `TableCodec.decode`, whose first column is a `SimpleInterval`.
+fn table_locus(line: &str) -> Result<Option<(i32, i32)>, Unread> {
+    if ["HEADER", "#", "track"]
+        .iter()
+        .any(|start| line.starts_with(start))
+    {
+        return Ok(None);
+    }
+    let blank = [' ', '\t', '\x0b', '\x0c', '\r'];
+    if !line.is_empty() && line.trim_matches(blank).is_empty() {
+        let message = format!("TableCodec line = {line} is not a valid table format");
+        return Err(Unread(ILLEGAL_ARGUMENT, message, String::new()));
+    }
+    let text = line.split(blank).next();
+    let (contig, start, end) = gatk_tools::allele_likelihood_writer::parse_simple_interval(text)
+        .map_err(|error| {
+            let value = error
+                .strip_prefix("java.lang.NumberFormatException: For input string: \"")
+                .and_then(|value| value.strip_suffix('"'));
+            match value {
+                Some(value) => Unread(
+                    gatk_tools::main_entry::USER_EXCEPTION,
+                    format!(
+                        "Problem parsing start/end value in interval string. Value was: {value}"
+                    ),
+                    String::new(),
+                ),
+                None => Unread(
+                    ILLEGAL_ARGUMENT,
+                    "str should not be empty".to_string(),
+                    String::new(),
+                ),
+            }
+        })?;
+    if start < 1 || end < start {
+        let message = format!("Invalid interval. Contig:{contig} start:{start} end:{end}");
+        return Err(Unread(ILLEGAL_ARGUMENT, message, String::new()));
+    }
+    Ok(Some((start, end)))
+}
+
+/// `Gff3Codec.canDecode`: by the name, the version directive and the shape of the first feature.
+fn is_gff3(path: &str, lines: &mut LineReader) -> bool {
+    let mut line = String::new();
+    let mut next = |line: &mut String| lines.next_line(line).unwrap_or(false);
+    if ![".gff3", ".gff", ".gff3.gz", ".gff.gz"]
+        .iter()
+        .any(|extension| path.ends_with(extension))
+        || !next(&mut line)
+    {
+        return false;
+    }
+    let version = (line.strip_prefix("##gff-version"))
+        .filter(|version| version.starts_with([' ', '\t']))
+        .and_then(|version| version.trim_start().strip_prefix('3'));
+    if !version.is_some_and(|minor| {
+        (minor.is_empty() || minor.starts_with('.'))
+            && minor.chars().all(|c| c == '.' || c.is_ascii_digit())
+    }) {
+        return false;
+    }
+    while line.starts_with('#') {
+        if !next(&mut line) {
+            return false;
+        }
+    }
+    let fields: Vec<&str> = line.split('\t').collect();
+    fields.len() == 9
+        && fields[3].parse::<i32>().is_ok()
+        && fields[4].parse::<i32>().is_ok()
+        && ["+", "-", ".", "?"].contains(&fields[6])
+}
+
+/// Whether the name is one another of GATK's codecs may claim.
+fn has_unread_format(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    let plain = match lower.rfind('.') {
+        Some(dot) if has_block_compressed_extension(path) => &lower[..dot],
+        _ => &lower,
+    };
+    gatk_tools::sv_feature_codecs::find(path).is_some()
+        || [".pileup", ".mpileup", ".counts.tsv"]
+            .iter()
+            .any(|extension| plain.ends_with(extension))
+        || [
+            ".refseq",
+            ".seg",
+            ".maf",
+            ".maf.annotated",
+            ".gtf",
+            ".config",
+        ]
+        .iter()
+        .any(|extension| path.ends_with(extension))
+}

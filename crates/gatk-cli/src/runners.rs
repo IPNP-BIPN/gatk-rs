@@ -48,6 +48,7 @@ pub use funcotator::{funcotate_segments, funcotator, funcotator_data_source_down
 /// dispatcher with one banner to print for both (`main-non-user`).
 pub type Outcome = Result<Option<String>, Thrown>;
 
+mod feature_queries;
 mod haplotype_caller;
 pub(crate) mod vcf_stream;
 pub use haplotype_caller::{
@@ -5757,11 +5758,13 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
         ));
     }
 
-    let mut file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
-        failure: Failure::User,
-        exception: failure.error.class(),
-        message: Some(failure.error.message()),
-    })?;
+    // `--mask` is any file with features: what the tool asks of it is where they are.
+    let mask_path = argument(parser, "mask");
+    let mut mask_features = (mask_path.as_deref())
+        .map(feature_queries::FeatureQueries::open)
+        .transpose()?;
+
+    let mut file = parsed_vcf(&input, &text)?;
 
     // `onTraversalStart`'s refusals, in its order.
     let bad_value = |name: &str, why: &str| {
@@ -5820,9 +5823,6 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
     let (genotype_pairs, genotype) =
         compiled("genotype-filter-name", "genotype-filter-expression")?;
 
-    // `--mask` is a feature file read whole: what the tool asks of it is where its features are,
-    // and a BED and a VCF answer that the same way.
-
     let flag_of = |name: &str| flag(parser, name);
     let tool_arguments = filtration::Arguments {
         cluster_size: number_or(parser, "cluster-size", 3),
@@ -5843,31 +5843,6 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
             .cloned()
             .collect();
 
-    // `FeatureDataSource` asks the mask for its index at the FIRST query, so a traversal that
-    // reaches no record never asks. The refusal below is conditioned on that.
-    let queries_the_mask = !kept.is_empty();
-    let mask_path = argument(parser, "mask");
-    let mask: filtration::Mask = match &mask_path {
-        None => Default::default(),
-        Some(path) => {
-            // The mask is QUERIED by interval, and `FeatureDataSource` asks for the index at the
-            // first query rather than at startup: a bounded traversal that reaches no record never
-            // queries and never refuses. Measured on rows of this tool's array where `-L` names a
-            // window the file has no record in, and the reference read the unindexed BED happily.
-            if !has_feature_index(path) && queries_the_mask {
-                return Err(Thrown::user(format!(
-                    "Input {path} must support random access to enable queries by interval. If \
-                     it's a file, please index it using the bundled tool IndexFeatureFile"
-                )));
-            }
-            match mask_features(path) {
-                // The whole run refuses the records first.
-                Err(_) if streamed => return Err(streamed_run_restart()),
-                mask => mask?,
-            }
-        }
-    };
-
     let allele_specific = flag(parser, "apply-allele-specific-filters");
     // `filter` rebuilds the genotypes only for these; otherwise they are never parsed and are
     // written as the file had them, malformed or not, FT and all.
@@ -5876,6 +5851,21 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
     // window, a record's filters read no other record.
     let mut filter_chunk = |kept: Vec<htsjdk_vcf::variant::VariantContext>|
      -> Result<Vec<htsjdk_vcf::variant::VariantContext>, Thrown> {
+        let mut mask = filtration::Mask::default();
+        if let Some(features) = &mut mask_features {
+            for record in &kept {
+                // A record that has the mask's filter already is not asked about.
+                let filtered = !tool_arguments.invalidate_previous_filters
+                    && (record.filters.iter().flatten()).any(|name| *name == tool_arguments.mask_name);
+                if !filtered {
+                    let extension = tool_arguments.mask_extension;
+                    let start = (record.start as i32).saturating_sub(extension).max(1);
+                    let stop = (record.stop as i32).saturating_add(extension);
+                    features.query(&record.contig, start, stop)?;
+                }
+            }
+            mask = features.mask();
+        }
         let mut records: Vec<filtration::Record> = kept
             .iter()
             .map(|record| filtration_record(record, &site, &genotype, genotypes))
@@ -6181,33 +6171,6 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
         Some(refusal) => Err(refusal),
         None => Ok(None),
     }
-}
-
-/// The features of `VariantFiltration`'s `--mask`, of which it asks where they are and no more.
-fn mask_features(path: &str) -> Result<gatk_tools::variant_filtration::Mask, Thrown> {
-    let unreadable = |error: std::io::Error| Thrown::user(format!("{path}: {error}"));
-    if path.ends_with(".bed") {
-        let text = std::fs::read_to_string(path).map_err(unreadable)?;
-        return Ok(text
-            .lines()
-            .filter_map(|line| {
-                htsjdk_tribble::bed::decode(line, htsjdk_tribble::bed::StartOffset::One)
-                    .ok()
-                    .flatten()
-            })
-            .map(|feature| (feature.contig, feature.start, feature.end))
-            .collect());
-    }
-    std::fs::File::open(path).map_err(unreadable)?;
-    // A mask that is no VCF masks nothing.
-    let Some(mut mask) = VcfInput::streamed(path) else {
-        return Ok(Default::default());
-    };
-    let features = mask
-        .records(Calls::Skipped)
-        .map(|record| record.map(|site| (site.contig, site.start as i32, site.stop as i32)))
-        .collect::<Result<_, _>>();
-    Ok(features.unwrap_or_default())
 }
 
 /// `calculateChromosomeCounts(vc, attributes, true, samples)`, which `setFilteredGenotypeToNocall`

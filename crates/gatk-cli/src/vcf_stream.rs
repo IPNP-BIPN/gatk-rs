@@ -187,6 +187,11 @@ impl<'a> Records<'a> {
         self.skip = Some(Box::new(skip));
         self
     }
+
+    /// The line read last.
+    pub fn line(&self) -> &str {
+        &self.line
+    }
 }
 
 /// A record, or what [`Records::next_with`]'s `take` made of a record line instead of decoding it.
@@ -493,7 +498,7 @@ pub struct Window<'a> {
 
 /// `VariantWalkerBase.DEFAULT_DRIVING_VARIANTS_LOOKAHEAD_BASES`: a query its feature cache does not hold decodes
 /// every record from its start to this many bases past its end.
-const LOOKAHEAD: i64 = 100_000;
+pub(crate) const LOOKAHEAD: i64 = 100_000;
 
 impl<'a> Window<'a> {
     /// `order` is the contigs in the traversal's order.
