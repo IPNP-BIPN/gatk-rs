@@ -1681,12 +1681,46 @@ Over the whole of chr20, 4 threads, one run each, the output also identical: `Ha
 
 What is left in `HaplotypeCaller`: on this region the Java-order PairHMM (35% of the time), the
 allocator (14%, spread; entry 7 says why the system's stays) and assembly (16%, spread); in a dense
-region, chr20:28.5-28.7 Mb, the PairHMM is 85%. fgkl's double-precision kernel (#1734) takes most of
-that away, but it breaks ties that `LoglessPairHMM` has: over chr20 it moves one GVCF record and 16
-of `Mutect2`'s, so it is not in this entry. In memory, what is left is the contig's bases and the
-allocator's fragmentation. `GenomicsDBImport` is unchanged: half of it is the C zlib deflate
-TileDB's bytes need. `GenotypeGVCFs --include-non-variant-sites` spends 45% in the allocator, a
-record at a time.
+region, chr20:28.5-28.7 Mb, the PairHMM is 85% (entry 13). In memory, what is left is the contig's
+bases and the allocator's fragmentation. `GenomicsDBImport` is unchanged: half of it is the C zlib
+deflate TileDB's bytes need. `GenotypeGVCFs --include-non-variant-sites` spends 45% in the
+allocator, a record at a time.
+
+## 13. The PairHMM answers that do not count
+
+**Ratio.** Entry 12's.
+
+**Where the time goes.** The Java-order PairHMM, most of the time of the callers in a region of many
+haplotypes. fgkl's kernel (#1734) is several times faster, but it breaks ties that `LoglessPairHMM`
+has: alone, over HG002 chr20, it moves one GVCF record and 16 of `Mutect2`'s.
+
+**The optimisation.** With 16 haplotypes or more, fgkl answers every pair in single precision. The
+Java order then answers again those within the mismapping cap of their read's best answer, for the
+reads the engine keeps: 48% of the pairs, 36% of their cells.
+
+**Why it cannot move a byte.** The engine raises the other answers to a floor, or drops their read.
+The comparisons allow for more than fgkl's error, which
+[fgkl-and-lorikeet.md](../fgkl-and-lorikeet.md#the-default) bounds.
+
+**The suites that prove it.** `pairhmm_fgkl`'s test compares the normalised answers with the Java
+order's, bit for bit. The callers' goldens run the default, but most of their regions have too few
+haplotypes for fgkl.
+
+**Result.** HG002 chr20, 4 threads, one run each, macOS arm64, the output identical once decompressed.
+The machine was shared, so only the instructions retired are given.
+
+| | Instructions |
+|---|---:|
+| `HaplotypeCaller` | 8,686 → 6,609 G |
+| `HaplotypeCaller -ERC GVCF` | 10,464 → 8,373 G |
+| `Mutect2` | 9,691 → 7,592 G |
+| `Mutect2`, resource, panel, F1R2 | 11,043 → 8,932 G |
+
+**What was tried and left out.** Two rows of the Java-order sweep at a time, for the same bits: 8%
+more cycles, since the arithmetic bounds it and not the wait on a row's deletions. fgkl below 16
+haplotypes: 80% of the pairs are computed again, for up to 9% more instructions. For
+`GenomicsDBImport`, zlib's match search comparing eight bytes at a time, for the same bytes: 5% fewer
+cycles, too little for a deflate of our own.
 
 ## Scale A. A reads input read whole for its dictionary (`CheckReferenceCompatibility`, the variant walkers given `-I`, `GenomicsDBImport`, the interpreter tools)
 

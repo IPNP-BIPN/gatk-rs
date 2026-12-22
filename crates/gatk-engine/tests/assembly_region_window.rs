@@ -1,18 +1,19 @@
-//! `traverse_with_pileups` walking a shard a window at a time against walking it whole.
+//! `RegionWalk` walking a shard a window at a time against walking it whole.
 //!
-//! The windowed walk holds only the reads overlapping its window, logs what the downsampler did to
-//! the piles it cut, and fills only the active regions from a second read of their spans through
-//! that log, so everything a tool can see has to come out the same: every evaluator call with its
-//! pileup, every active region with its reads in order, and the generator as the regions are drawn.
+//! A window holds only the reads overlapping it, may be walked while later ones are being read, and
+//! a region gets its reads from the windows its loci were in, so everything a tool can see has to
+//! come out the same: every evaluator call with its pileup, every active region with its reads in
+//! order, and the generator as the regions and the downsampler draw from it in turn.
 
 use gatk_engine::assembly_region::RegionError;
 use gatk_engine::assembly_region_iterator::AssemblyRegionArgs;
 use gatk_engine::assembly_region_walker::{
-    traverse_with_pileups, Downsampler, WalkerError, WalkerReads,
+    make_read_shards, Downsampler, RegionWalk, Step, WalkedWindow, WalkerError, WalkerReads, Window,
 };
 use gatk_engine::downsampling::positional_downsample_with;
 use gatk_engine::interval::SimpleInterval;
 use gatk_engine::java_random::JavaRandom;
+use gatk_engine::locus_iterator::elements_of;
 use htsjdk_bam::header::{ReadGroup, SamHeader, SequenceRecord};
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
@@ -77,15 +78,44 @@ fn reads() -> Vec<BamRecord> {
     out
 }
 
-/// Everything the tool sees: the evaluator's calls, then each region and its reads, then the
-/// generator as the regions are drawn.
-fn run(window: Option<i32>, intervals: &[SimpleInterval]) -> Vec<String> {
-    walk(window, false, reads(), intervals).expect("a traversal")
+/// How the tool finds what covers a window's loci.
+#[derive(Clone, Copy, Debug)]
+enum Look {
+    /// In the pileups of a walk, the way the others are to agree with.
+    Pileups,
+    /// In the reads, one after the other.
+    Reads,
 }
 
+/// Everything the tool sees: the evaluator's calls, then each region with its reads and the
+/// generator as the region draws from it.
+fn run(window: Option<i32>, look: Look, ahead: usize, intervals: &[SimpleInterval]) -> Vec<String> {
+    walk(window, false, look, ahead, reads(), intervals).expect("a traversal")
+}
+
+/// The names of the reads over each of the window's loci, which are in the pileup's order.
+fn names_over(window: &Window, samples: &[Option<String>], header: &SamHeader) -> Vec<Vec<String>> {
+    let reads = (window.reads_as_piled_up(samples, header)).expect("reads in order, of the sample");
+    let mut names = Vec::new();
+    for interval in window.loci() {
+        let first = names.len();
+        names.resize_with(first + interval.size() as usize, Vec::new);
+        for read in &reads {
+            elements_of(read, (interval.start, interval.end), |position, _| {
+                names[first + (position - interval.start) as usize].push(read.read_name.clone());
+            })
+            .expect("no malformed read");
+        }
+    }
+    names
+}
+
+/// `ahead` windows are out at once.
 fn walk(
     window: Option<i32>,
     strict_order: bool,
+    look: Look,
+    ahead: usize,
     reads: Vec<BamRecord>,
     intervals: &[SimpleInterval],
 ) -> Result<Vec<String>, WalkerError> {
@@ -105,57 +135,23 @@ fn walk(
         positional_downsample_with(reads, 3, random, false)
     };
     let mut random = JavaRandom::new(42);
-    let mut seen = Vec::new();
-    let groups = gatk_engine::assembly_region_iterator::group_intervals_by_contig(intervals);
-    for group in groups {
-        let regions = traverse_with_pileups(
-            &walker,
-            &group,
-            &[Some("sample1".to_string())],
-            &args,
-            &header,
-            Downsampler {
-                new_batch: &new_batch,
-                run: &run,
-            },
-            &mut random,
-            &mut |locus, context| {
-                let names: Vec<&str> = context
-                    .map(|c| {
-                        c.pileup
-                            .elements
-                            .iter()
-                            .map(|e| e.read.read_name.as_str())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                seen.push(format!(
-                    "{}:{} {}",
-                    locus.contig,
-                    locus.start,
-                    names.join(",")
-                ));
-                (
-                    (names.len().is_multiple_of(5) && !names.is_empty()) as u8 as f64,
-                    None,
-                )
-            },
-            // Only an active region's reads are read: the windowed walk reads no other.
-            &|active| active,
-        )?;
-        for region in regions.into_iter().flatten() {
-            let region = region?;
-            let names: Vec<&str> = if region.is_active {
-                region
-                    .region
-                    .reads()
-                    .iter()
-                    .map(|r| r.read_name.as_str())
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            seen.push(format!(
+    let (mut seen, mut called) = (Vec::new(), Vec::new());
+    let shards = make_read_shards(intervals, args.assembly_region_padding, &header).unwrap();
+    let downsampler = Downsampler {
+        new_batch: &new_batch,
+        run: &run,
+    };
+    let mut walk = RegionWalk::new(&walker, shards, &args, &header, downsampler, true);
+    let mut out: std::collections::VecDeque<WalkedWindow<f64>> = Default::default();
+    loop {
+        // Only an active region's reads are read.
+        while let Some(region) = walk.next_region(&|active| active) {
+            let mut region = region?;
+            region.fill(&header)?;
+            let names: Vec<&str> = (region.region.reads().iter())
+                .map(|r| r.read_name.as_str())
+                .collect();
+            called.push(format!(
                 "{:?} {:?} {} {} next={}",
                 region.region.span(),
                 region.region.padded_span(),
@@ -165,7 +161,50 @@ fn walk(
                 random.next_int(),
             ));
         }
+        if out.len() < ahead {
+            match walk.step(&mut random)? {
+                Step::Window(window) => {
+                    let mut answer = |contig: &str, position: i32, names: Vec<String>| {
+                        seen.push(format!("{contig}:{position} {}", names.join(",")));
+                        f64::from(names.len().is_multiple_of(5) && !names.is_empty())
+                    };
+                    let samples = [Some("sample1".to_string())];
+                    out.push_back(match look {
+                        Look::Pileups => window.walk(&samples, &header, &mut |locus, context| {
+                            let names = context.map(|c| {
+                                (c.pileup.elements.iter())
+                                    .map(|e| e.read.read_name.clone())
+                                    .collect()
+                            });
+                            answer(&locus.contig, locus.start, names.unwrap_or_default())
+                        }),
+                        Look::Reads => {
+                            let loci = (window.loci().iter()).flat_map(|interval| {
+                                let contig = interval.contig.clone();
+                                (interval.start..=interval.end).map(move |p| (contig.clone(), p))
+                            });
+                            let loci: Vec<(String, i32)> = loci.collect();
+                            let names = names_over(&window, &samples, &header);
+                            assert_eq!(names.len(), loci.len());
+                            let answers =
+                                loci.iter().zip(names).map(|((contig, position), names)| {
+                                    (!names.is_empty(), answer(contig, *position, names))
+                                });
+                            window.answered(answers.collect::<Vec<_>>())
+                        }
+                    });
+                    continue;
+                }
+                Step::Draws if out.is_empty() && walk.releasable() == 0 => walk.draw(&mut random),
+                Step::Done if out.is_empty() && walk.releasable() == 0 => break,
+                _ => {}
+            }
+        }
+        if let Some(window) = out.pop_front() {
+            walk.take_back(window, &mut |_, prob| (prob, None))?;
+        }
     }
+    seen.append(&mut called);
     Ok(seen)
 }
 
@@ -176,16 +215,21 @@ fn windows_walk_what_the_whole_shard_walks() {
         SimpleInterval::new("chr1", 2500, 5000).unwrap(),
         SimpleInterval::new("chr2", 40, 2900).unwrap(),
     ];
-    let whole = run(None, &intervals);
+    let whole = run(None, Look::Pileups, 1, &intervals);
     assert!(
         whole.iter().any(|line| line.contains("true")),
         "some region is active"
     );
-    for window in [1, 7, 50, 333, 5000] {
-        let windowed = run(Some(window), &intervals);
-        assert_eq!(windowed.len(), whole.len(), "window {window}");
-        for (a, b) in windowed.iter().zip(&whole) {
-            assert_eq!(a, b, "window {window}");
+    for look in [Look::Pileups, Look::Reads] {
+        for window in [None, Some(1), Some(7), Some(50), Some(333), Some(5000)] {
+            for ahead in [1, 2, 5] {
+                let windowed = run(window, look, ahead, &intervals);
+                let case = format!("{look:?}, window {window:?}, {ahead} out at once");
+                assert_eq!(windowed.len(), whole.len(), "{case}");
+                for (a, b) in windowed.iter().zip(&whole) {
+                    assert_eq!(a, b, "{case}");
+                }
+            }
         }
     }
 }
@@ -197,20 +241,20 @@ fn a_strict_window_refuses_reads_out_of_order() {
     let intervals = [SimpleInterval::new("chr1", 1, 5000).unwrap()];
     let sorted = reads();
     assert_eq!(
-        walk(Some(50), true, sorted.clone(), &intervals),
-        walk(None, false, sorted.clone(), &intervals),
+        walk(Some(50), true, Look::Pileups, 3, sorted.clone(), &intervals),
+        walk(None, false, Look::Pileups, 1, sorted.clone(), &intervals),
     );
     let mut moved = sorted;
     let at = moved.len() / 3;
     moved[at].alignment_start += 30;
     assert_eq!(
-        walk(Some(50), true, moved.clone(), &intervals),
+        walk(Some(50), true, Look::Pileups, 3, moved.clone(), &intervals),
         Err(WalkerError::Unsorted)
     );
     // The whole walk is the one that answers: here with the refusal of `AssemblyRegion.add`, which
     // the reference raises too.
     assert!(matches!(
-        walk(None, true, moved, &intervals),
+        walk(None, true, Look::Pileups, 1, moved, &intervals),
         Err(WalkerError::Region(RegionError::ReadOutOfOrder { .. }))
     ));
 }

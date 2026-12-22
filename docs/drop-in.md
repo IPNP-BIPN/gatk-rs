@@ -126,8 +126,9 @@ The first two are bugs, reported for fixing; they are listed here until they are
 **Read and variant callers (HaplotypeCaller, HaplotypeCallerSpark, RampedHaplotypeCaller, Mutect2).**
 - An argument outside the set the port carries is refused by name ("`--x` is a HaplotypeCaller
   argument this port does not carry yet").
-- `--pair-hmm-implementation FASTEST_AVAILABLE` is always the Java `LOGLESS_CACHING` kernel; GATK
-  takes GKL's when the CPU has AVX and the library loads. Named outright, all of them are carried.
+- `--pair-hmm-implementation FASTEST_AVAILABLE`, the default, gives the calls of the Java
+  `LOGLESS_CACHING` kernel (docs/fgkl-and-lorikeet.md); GATK takes GKL's when the CPU has AVX and the
+  library loads. Named outright, all of them are carried.
 - `--dragen-pd-pair-hmm-implementation` and `--likelihood-calculation-engine` beyond `PairHMM` and
   `FlowBased` are refused.
 - More than one `-I` is refused, so Mutect2 tumor-normal mode is not available. Tumor-only is not

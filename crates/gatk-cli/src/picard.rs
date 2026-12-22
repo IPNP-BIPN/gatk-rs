@@ -115,7 +115,15 @@ pub fn run_external(name: &str, args: &[String]) -> Option<crate::Outcome> {
         status,
     };
     Some(
-        match std::process::Command::new(&program).args(args).status() {
+        match std::process::Command::new(&program)
+            .args(args)
+            // The level Picard's tools default to in GATK's JVM, where picard.jar's own is 5.
+            .env(
+                gatk_tools::gatk_config::COMPRESSION_LEVEL,
+                crate::runners::configured_level().to_string(),
+            )
+            .status()
+        {
             Ok(status) if status.success() => outcome(String::new(), 0),
             Ok(_) => outcome(
                 String::new(),
@@ -459,7 +467,7 @@ pub(crate) fn vcf_prefix(path: &str, records: usize) -> Result<String, Thrown> {
 pub(crate) fn vcf_lines(path: &str) -> Option<crate::vcf_stream::LineReader> {
     use std::io::BufRead;
     let mut file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
-    let reader: Box<dyn BufRead> = if file.fill_buf().ok()?.starts_with(&[0x1f, 0x8b]) {
+    let reader: Box<dyn BufRead + Send> = if file.fill_buf().ok()?.starts_with(&[0x1f, 0x8b]) {
         Box::new(std::io::BufReader::new(htsjdk_bgzf::read::BgzfReader::new(
             file,
         )))

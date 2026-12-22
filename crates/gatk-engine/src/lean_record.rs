@@ -11,7 +11,7 @@ use std::rc::Rc;
 use htsjdk_bam::bases::NIBBLE_TO_BASE;
 use htsjdk_bam::bin;
 use htsjdk_bam::cigar::{CigarElement, Op};
-use htsjdk_bam::record::BamRecord;
+use htsjdk_bam::record::{BamRecord, READ_UNMAPPED_FLAG};
 use htsjdk_bam::tag::{write_tag, Tag, TagValue, Tags};
 
 /// Where a record's name starts, past its length and its fixed fields.
@@ -186,7 +186,8 @@ pub(crate) fn ordered<'a>(bytes: &[u8], out: &'a mut Vec<u8>) -> Option<&'a [u8]
 pub struct Fields {
     /// Whether the bases are decoded. If not there are as many, each an `N`.
     pub bases: bool,
-    /// The tags kept. The record holds no other.
+    /// The tags kept. The record holds no other. With none to keep they are not read at all, so that
+    /// a damaged one is not refused: htsjdk decodes them the first time that one is asked for.
     pub tags: &'static [[u8; 2]],
 }
 
@@ -231,7 +232,10 @@ impl Lean {
         self.wanted.clear();
         self.wanted.extend_from_slice(&[0; NAME + 1]);
         self.wanted[12] = 1;
-        let mut rest = tags;
+        let mut rest = match self.fields.tags {
+            [] => &[],
+            _ => tags,
+        };
         while !rest.is_empty() {
             let (tag, after) = next_tag(rest)?;
             if self.fields.tags.iter().any(|name| tag[..2] == *name) {
@@ -553,6 +557,26 @@ pub fn unplaced(
     Some(out.into())
 }
 
+/// Where the bytes of a record place it, as the indexer of a BAM asks: its reference, its start and
+/// end, and whether it is unmapped. `None` for a CIGAR that is not there whole or has no such operator.
+pub fn place(bytes: &[u8]) -> Option<(i32, i32, i32, bool)> {
+    let unmapped = short(bytes, 18) & READ_UNMAPPED_FLAG != 0;
+    let start = int(bytes, 8) + 1;
+    let mut end = start - 1;
+    let cigar = NAME + usize::from(bytes[12]);
+    let cigar = bytes.get(cigar..cigar + 4 * usize::from(short(bytes, 16)))?;
+    for element in cigar.as_chunks::<4>().0 {
+        let element = u32::from_le_bytes(*element);
+        if Op::from_binary(element & 0xf)?.consumes_reference_bases() {
+            end += (element >> 4) as i32;
+        }
+    }
+    if unmapped {
+        end = bin::NO_ALIGNMENT_START;
+    }
+    Some((int(bytes, 4), start, end, unmapped))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -621,7 +645,7 @@ mod tests {
     fn a_marked_read_is_written_as_the_record_marked() {
         let mut lean = Lean::new(Fields {
             bases: false,
-            tags: &[],
+            tags: const { &[*b"RG"] },
         });
         let dt = Tag::new(b"DT");
         let mut kept = 0;
@@ -724,7 +748,7 @@ mod tests {
     fn a_read_kept_as_its_bytes_is_written_as_them() {
         let mut lean = Lean::new(Fields {
             bases: false,
-            tags: &[],
+            tags: const { &[*b"RG"] },
         });
         let encoded = |bytes: &[u8]| BamRecord::decode(bytes).unwrap().unwrap().0.encode();
         let mut kept = 0;
@@ -749,6 +773,51 @@ mod tests {
             }
         }
         assert_eq!(kept, 8);
+    }
+
+    #[test]
+    fn a_place_is_the_record_s_own() {
+        let every_operator: Vec<u32> = (0..9).map(|op| (op + 1) << 4 | op).collect();
+        for cigar in [&[][..], &[3 << 4], &every_operator] {
+            for change in [None, Some(18), Some(8)] {
+                let mut bytes = read("r1", cigar, b"ACG", 30, b"NMC\x01");
+                match change {
+                    // Of no place, and unmapped where its mate is.
+                    Some(8) => bytes[8..12].fill(0xff),
+                    Some(at) => bytes[at] |= 4,
+                    None => {}
+                }
+                let record = BamRecord::decode(&bytes).unwrap().unwrap().0;
+                assert_eq!(
+                    place(&bytes),
+                    Some((
+                        record.reference_index,
+                        record.alignment_start,
+                        record.alignment_end(),
+                        record.read_unmapped()
+                    )),
+                    "{cigar:?} {change:?}"
+                );
+            }
+        }
+        let mut bytes = read("r1", &[3 << 4], b"ACG", 30, b"");
+        bytes[NAME + 3] |= 0xf;
+        assert_eq!(place(&bytes), None);
+        bytes.truncate(NAME + 3);
+        assert_eq!(place(&bytes), None);
+    }
+
+    #[test]
+    fn tags_that_are_not_asked_for_are_not_read() {
+        let mut lean = Lean::new(Fields {
+            bases: false,
+            tags: &[],
+        });
+        for tags in TAGS {
+            let bytes = read("r1", &[3 << 4], b"ACG", 30, tags);
+            let bare = BamRecord::decode(&read("r1", &[3 << 4], b"NNN", 30, b""));
+            assert_eq!(**lean.decode(&bytes).unwrap(), bare.unwrap().unwrap().0);
+        }
     }
 
     #[test]

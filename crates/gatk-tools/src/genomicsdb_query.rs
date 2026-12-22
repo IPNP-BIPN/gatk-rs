@@ -10,8 +10,10 @@
 //! the order of IDs and of the histogram annotations. What this port has not measured is refused
 //! with a reason rather than guessed at.
 
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use serde_json::Value as Json;
 
@@ -623,7 +625,9 @@ impl Workspace {
         let config = QueryConfig::new(self, &schema)?;
         let contig = self.contig(&array.contig)?;
         let column_begin = contig.offset + begin - 1;
-        let mut cells = Cells::open(&array.path, &schema, &config, column_begin, capacity)?;
+        let fragments = fragments(&array.path)?;
+        let starts = piece_starts(&fragments, schema.len(), column_begin, None)?;
+        let mut cells = Cells::open(&fragments, &schema, &config, &starts[0], capacity)?;
         let column_end = contig.offset + end.min(contig.length) - 1;
         let mut operator = Operator::new(self, &config, options, contig, reference);
         scan(
@@ -636,6 +640,182 @@ impl Workspace {
             out,
             flush,
         )
+    }
+
+    /// [`stream_with`](Self::stream_with) on `threads` threads, each with a reference of its own:
+    /// the same text, a megabyte or so of it handed over at a time.
+    ///
+    /// The array is cut at tiles into pieces. Each is scanned from the calls over its first column,
+    /// which GenomicsDB finds for a query that begins there; when they are not the calls the piece
+    /// before it leaves, the piece is scanned again from those. How many pieces there were, and how
+    /// many of them were scanned again.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_on<R: ReferenceBase + Send>(
+        &self,
+        threads: usize,
+        array: &ArrayDir,
+        begin: i64,
+        end: i64,
+        options: &ExportOptions,
+        reference: impl Fn() -> Result<R, Reason> + Sync,
+        flush: &mut dyn FnMut(&mut String) -> Result<(), Reason>,
+    ) -> Result<(usize, usize), Reason> {
+        // A piece also reads on until it has seen every sample.
+        let piece = (16 * self.samples.len()).max(16_384);
+        let mut own = reference()?;
+        let (schema, capacity) = read_schema(&array.path.join("__array_schema.tdb"))?;
+        let config = QueryConfig::new(self, &schema)?;
+        let contig = self.contig(&array.contig)?;
+        let column_begin = contig.offset + begin - 1;
+        let column_end = contig.offset + end.min(contig.length) - 1;
+        let fragments = fragments(&array.path)?;
+        // The other fragments' cells between two cuts of the first count for the piece too.
+        let tiles = (piece / fragments.len().max(1)).div_ceil(capacity as usize);
+        let every = (threads > 1).then_some((tiles.max(1), column_end));
+        let starts = piece_starts(&fragments, schema.len(), column_begin, every)?;
+        let rows = self.samples.len();
+        if starts.len() < 2 {
+            let mut cells = Cells::open(&fragments, &schema, &config, &starts[0], capacity)?;
+            let mut operator = Operator::new(self, &config, options, contig, &mut own);
+            let mut out = String::new();
+            scan(
+                &config,
+                &mut cells,
+                rows,
+                column_begin,
+                column_end,
+                &mut operator,
+                &mut out,
+                flush,
+            )?;
+            return Ok((1, 0));
+        }
+        let cuts: Vec<_> = starts.iter().map(|_| OnceLock::new()).collect();
+        // The first column of a piece, but the first's: `None` for one with no place to cut at,
+        // which the piece before it takes in.
+        let cut = |number: usize| -> Result<Option<i64>, Reason> {
+            let made =
+                cuts[number].get_or_init(|| cut_column(&fragments[0], &schema, &starts[number][0]));
+            made.clone()
+        };
+        let span = |number: usize| -> Result<Option<(i64, i64)>, Reason> {
+            let first = match number {
+                0 => Some(column_begin),
+                _ => cut(number)?.filter(|first| *first <= column_end),
+            };
+            let Some(first) = first else { return Ok(None) };
+            for later in number + 1..starts.len() {
+                if let Some(next) = cut(later)? {
+                    return Ok(Some((first, column_end.min(next - 1))));
+                }
+            }
+            Ok(Some((first, column_end)))
+        };
+        // The files and the references the pieces before are done with.
+        let (readers, references) = (Mutex::new(Vec::new()), Mutex::new(Vec::new()));
+        let cells_from = |number: usize| -> Result<Cells, Reason> {
+            let left = readers.lock().expect("a push").pop();
+            let start = &starts[number];
+            match left {
+                Some(cells) => {
+                    let mut cells: Cells = cells;
+                    cells.seek(start, capacity)?;
+                    Ok(cells)
+                }
+                None => Cells::open(&fragments, &schema, &config, start, capacity),
+            }
+        };
+        let work = |number: usize| -> Result<Option<Piece>, Reason> {
+            let Some((first, last)) = span(number)? else {
+                return Ok(None);
+            };
+            let mut cells = cells_from(number)?;
+            let mut spare = Vec::new();
+            let start = match number {
+                0 => Some(start_of_query(
+                    &config, &mut cells, rows, first, &mut spare,
+                )?),
+                _ => start_of_piece(&config, &mut cells, rows, first, piece, &mut spare)?,
+            };
+            let Some(start) = start else {
+                return Err("a sample has no cell for long.".into());
+            };
+            let left = references.lock().expect("a push").pop();
+            let mut bases = left.map_or_else(&reference, Ok)?;
+            let mut operator = Operator::new(self, &config, options, contig, &mut bases);
+            let mut before = start.calls.clone();
+            operator.handle_deletions(&mut before, first);
+            let from = first + i64::from(number == 0);
+            let mut text = String::new();
+            let after = scan_from(
+                &config,
+                &mut cells,
+                start,
+                from,
+                last,
+                &mut operator,
+                &mut spare,
+                &mut text,
+                &mut |_| Ok(()),
+            )?;
+            readers.lock().expect("a push").push(cells);
+            references.lock().expect("a push").push(bases);
+            Ok(Some(Piece {
+                before,
+                text,
+                after,
+            }))
+        };
+        // The calls the pieces so far leave, over the next one's first column.
+        let mut standing: Vec<Call> = Vec::new();
+        let (mut number, mut again) = (0, 0);
+        crate::in_order::each_in_order(threads, 0..starts.len(), work, |made| {
+            let at = number;
+            number += 1;
+            let mut operator = Operator::new(self, &config, options, contig, &mut own);
+            if let Ok(None) = made {
+                return Ok(());
+            }
+            let Some((first, last)) = span(at)? else {
+                return Ok(());
+            };
+            // What makes these calls spanning deletions is the same whenever it is done.
+            operator.handle_deletions(&mut standing, first);
+            match made {
+                Ok(Some(mut made)) if at == 0 || same_calls(&made.before, &standing) => {
+                    standing = made.after;
+                    flush(&mut made.text)
+                }
+                _ => {
+                    again += 1;
+                    let mut cells = cells_from(at)?;
+                    let mut spare = Vec::new();
+                    let start = match at {
+                        0 => start_of_query(&config, &mut cells, rows, first, &mut spare)?,
+                        _ => Start {
+                            calls: std::mem::take(&mut standing),
+                            current: first,
+                            ahead: VecDeque::new(),
+                        },
+                    };
+                    let from = first + i64::from(at == 0);
+                    standing = scan_from(
+                        &config,
+                        &mut cells,
+                        start,
+                        from,
+                        last,
+                        &mut operator,
+                        &mut spare,
+                        &mut String::new(),
+                        flush,
+                    )?;
+                    readers.lock().expect("a push").push(cells);
+                    Ok(())
+                }
+            }
+        })?;
+        Ok((number, again))
     }
 
     /// The header `BroadCombinedGVCFOperator`'s constructor leaves in the template, as htslib
@@ -794,7 +974,7 @@ fn header_description(line: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// TileDB: the array schema and the one fragment
+// TileDB: the array schema and the fragments
 // ---------------------------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -847,6 +1027,9 @@ fn read_schema(path: &Path) -> Result<(Vec<SchemaAttribute>, u64), Reason> {
     reader.string()?;
     reader.take(3)?;
     let capacity = u64::from_le_bytes(reader.take(8)?.try_into().expect("eight bytes"));
+    if capacity == 0 {
+        return Err("an array schema gives its tiles no capacity.".into());
+    }
     let count = reader.i32()?.max(0) as usize;
     let names = (0..count)
         .map(|_| reader.string())
@@ -913,10 +1096,14 @@ fn book_skip(input: &mut impl std::io::Read, count: i64) -> Result<(), Reason> {
     Ok(())
 }
 
-/// The fragment's first tile whose last cell is at or past column `begin`, from its
-/// book-keeping (`BookKeeping::load`'s layout), or `None` when that is the first tile: the cells
-/// before it are all before `begin`, which a query never looks at, so it need not inflate them.
-fn tile_start(fragment: &Path, attributes: usize, begin: i64) -> Result<Option<TileStart>, Reason> {
+/// Where the tiles of a fragment that `pick` picks start, from its book-keeping
+/// (`BookKeeping::load`'s layout). `pick` is given the first and the last column of each tile, or
+/// nothing when there is one, and answers in order.
+fn tile_starts(
+    fragment: &Path,
+    attributes: usize,
+    pick: impl FnOnce(&[(i64, i64)]) -> Vec<usize>,
+) -> Result<Vec<TileStart>, Reason> {
     let path = fragment.join("__book_keeping.tdb.gz");
     let file = fs::File::open(&path).map_err(|_| format!("{} cannot be read.", path.display()))?;
     // Streamed: a whole contig's book-keeping is a quarter gigabyte inflated.
@@ -927,49 +1114,143 @@ fn tile_start(fragment: &Path, attributes: usize, begin: i64) -> Result<Option<T
     book_skip(input, domain)?;
     let tiles = book_i64(input)?;
     book_skip(input, tiles.saturating_mul(32))?;
-    if book_i64(input)? != tiles || tiles <= 1 {
-        return Ok(None);
-    }
-    let mut tile = tiles - 1;
-    for at in 0..tiles {
-        let mut bounds = [0i64; 4];
-        for bound in &mut bounds {
-            *bound = book_i64(input)?;
-        }
-        // Cells are in column order, so a tile's last cell has its last column.
-        if bounds[3] >= begin {
-            tile = at;
-            book_skip(input, (tiles - at - 1) * 32)?;
-            break;
+    let mut columns = Vec::new();
+    if book_i64(input)? == tiles && tiles > 1 {
+        for _ in 0..tiles {
+            let mut bounds = [0i64; 4];
+            for bound in &mut bounds {
+                *bound = book_i64(input)?;
+            }
+            // Cells are in column order, so a tile's first cell has its first column and its last
+            // cell its last.
+            columns.push((bounds[1], bounds[3]));
         }
     }
-    if tile == 0 {
-        return Ok(None);
+    let picked = pick(&columns);
+    let mut starts: Vec<TileStart> = (picked.iter())
+        .map(|tile| TileStart {
+            tile: *tile as u64,
+            offsets: vec![0; attributes + 1],
+            var_offsets: vec![0; attributes],
+        })
+        .collect();
+    if picked.iter().all(|tile| *tile == 0) {
+        return Ok(starts);
     }
-    let pick = |input: &mut std::io::BufReader<_>, fixed: bool| -> Result<u64, Reason> {
+    for list in 0..=2 * attributes {
         let count = book_i64(input)?;
-        if fixed && count == 0 {
-            return Ok(0);
+        // A fixed-length attribute has no list of a data file.
+        if list > attributes && count == 0 {
+            continue;
         }
         if count != tiles {
             return Err("an array's book-keeping does not list every tile.".into());
         }
-        book_skip(input, tile * 8)?;
-        let offset = book_i64(input)?;
-        book_skip(input, (tiles - tile - 1) * 8)?;
-        u64::try_from(offset).map_err(|_| "an array's book-keeping has a negative offset.".into())
+        // Where the list is read to, and what it said last: a tile can be picked twice.
+        let (mut at, mut offset) = (0, 0);
+        for (tile, start) in picked.iter().zip(&mut starts) {
+            let tile = *tile as i64;
+            if tile >= at {
+                book_skip(input, (tile - at) * 8)?;
+                offset = u64::try_from(book_i64(input)?)
+                    .map_err(|_| "an array's book-keeping has a negative offset.".to_string())?;
+                at = tile + 1;
+            }
+            match list.checked_sub(attributes + 1) {
+                Some(var) => start.var_offsets[var] = offset,
+                None => start.offsets[list] = offset,
+            }
+        }
+        book_skip(input, (tiles - at) * 8)?;
+    }
+    Ok(starts)
+}
+
+/// Where the pieces of a query start in each of an array's fragments, a list a piece.
+///
+/// The first piece starts at the first tile whose last cell is at or past column `begin`: the cells
+/// before it are all before `begin`, which a query never looks at, so it need not inflate them.
+/// With `every`, a number of tiles and a last column, a piece starts at every so many tiles of the
+/// first fragment after it, up to that column, and in the other fragments at the tile that holds
+/// that one's first column or the next one they have.
+fn piece_starts(
+    fragments: &[PathBuf],
+    attributes: usize,
+    begin: i64,
+    every: Option<(usize, i64)>,
+) -> Result<Vec<Vec<TileStart>>, Reason> {
+    let first_at = |tiles: &[(i64, i64)], column: i64| {
+        let at = tiles.partition_point(|(_, last)| *last < column);
+        at.min(tiles.len().saturating_sub(1))
     };
-    let offsets = (0..=attributes)
-        .map(|_| pick(input, false))
-        .collect::<Result<Vec<_>, _>>()?;
-    let var_offsets = (0..attributes)
-        .map(|_| pick(input, true))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(Some(TileStart {
-        tile: tile as u64,
-        offsets,
-        var_offsets,
-    }))
+    let mut columns = vec![begin];
+    let mut starts = vec![Vec::new()];
+    for (number, fragment) in fragments.iter().enumerate() {
+        let made = tile_starts(fragment, attributes, |tiles| {
+            if number > 0 {
+                return (columns.iter().map(|column| first_at(tiles, *column))).collect();
+            }
+            let mut picked = vec![first_at(tiles, begin)];
+            if let Some((every, end)) = every {
+                let later = tiles.iter().enumerate().skip(picked[0] + every);
+                for (at, (first, _)) in later.step_by(every).take_while(|(_, tile)| tile.0 <= end) {
+                    picked.push(at);
+                    columns.push(*first);
+                }
+            }
+            picked
+        })?;
+        starts.resize_with(columns.len(), Vec::new);
+        for (piece, start) in starts.iter_mut().zip(made) {
+            piece.push(start);
+        }
+    }
+    Ok(starts)
+}
+
+/// The array's fragments, one of each import batch, the one of the most cells first.
+fn fragments(array: &Path) -> Result<Vec<PathBuf>, Reason> {
+    let mut fragments: Vec<PathBuf> = fs::read_dir(array)
+        .map_err(|_| "an array cannot be listed.".to_string())?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.join("__tiledb_fragment.tdb").is_file())
+        .collect();
+    fragments.sort_by_cached_key(|path| {
+        let cells = fs::metadata(path.join("__coords.tdb")).map_or(0, |file| file.len());
+        (std::cmp::Reverse(cells), path.clone())
+    });
+    Ok(fragments)
+}
+
+/// The first column after the tile's first one where a sample's record begins, if there is one in
+/// the tile: every cell of that column is in this tile or a later one, and a query is at that
+/// column between two records.
+fn cut_column(
+    fragment: &Path,
+    schema: &[SchemaAttribute],
+    start: &TileStart,
+) -> Result<Option<i64>, Reason> {
+    let tile = |name: &str, offset: u64| -> Result<Vec<u8>, Reason> {
+        let mut tiles = TileFile::open(&fragment.join(format!("{name}.tdb")), SEEKING_CHUNK)?;
+        tiles.seek(offset);
+        let mut tile = Vec::new();
+        tiles.next_tile_into(&mut tile)?;
+        Ok(tile)
+    };
+    let coordinates = delta_decode(&tile("__coords", start.offsets[schema.len()])?, 2);
+    // END is the first attribute, or the config refused the array.
+    let ends = tile(&schema[0].name, start.offsets[0])?;
+    let columns = coordinates
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[_, column]| *column);
+    let first = columns.clone().next().unwrap_or(i64::MAX);
+    Ok(columns
+        .zip(ends.as_chunks::<8>().0)
+        .find(|(column, end)| *column > first && *column <= i64::from_le_bytes(**end))
+        .map(|(column, _)| column))
 }
 
 /// libdeflate's decompressor, which inflates a whole zlib stream at once.
@@ -1023,12 +1304,18 @@ impl Inflater {
     }
 }
 
+// SAFETY: a decompressor is memory of its own, tied to no thread, and is only used through `&mut`.
+unsafe impl Send for Inflater {}
+
 impl Drop for Inflater {
     fn drop(&mut self) {
         // SAFETY: allocated by `libdeflate_alloc_decompressor`, freed once.
         unsafe { libdeflate_sys::libdeflate_free_decompressor(self.0.as_ptr()) }
     }
 }
+
+/// How much of a file is read at a time by who does not read it from its first tile.
+const SEEKING_CHUNK: usize = 16 << 10;
 
 /// A TileDB file's tiles, each its own zlib stream, inflated one at a time as they are reached:
 /// the file is read a quarter megabyte at a time, since a query holds every attribute open.
@@ -1244,32 +1531,40 @@ struct Cells<'a> {
 }
 
 impl<'a> Cells<'a> {
-    /// The cells from the tile holding column `begin` on, when the fragments' tiles hold
-    /// `capacity` cells each but their last.
+    /// The cells from `starts` on, one of each fragment, when the fragments' tiles hold `capacity`
+    /// cells each but their last.
     fn open(
-        array: &Path,
+        paths: &[PathBuf],
         schema: &[SchemaAttribute],
         config: &'a QueryConfig,
-        begin: i64,
+        starts: &[TileStart],
         capacity: u64,
     ) -> Result<Cells<'a>, Reason> {
-        let paths: Vec<PathBuf> = fs::read_dir(array)
-            .map_err(|_| "an array cannot be listed.".to_string())?
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| path.join("__tiledb_fragment.tdb").is_file())
-            .collect();
         // Every fragment holds a chunk of each of its files, so many of them hold less of each.
-        let chunk = ((256 << 10) / paths.len().max(1)).max(16 << 10);
+        let whole = starts.iter().all(|start| start.tile == 0);
+        let most = if whole { 256 << 10 } else { SEEKING_CHUNK };
+        let chunk = ((256 << 10) / paths.len().max(1)).clamp(4 << 10, most);
         let fragments = paths
             .iter()
-            .map(|path| Fragment::open(path, schema, config, begin, capacity, chunk))
+            .map(|path| Fragment::open(path, schema, config, chunk))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Cells {
-            unread: (0..fragments.len()).collect(),
-            heads: std::collections::BinaryHeap::new(),
+        let mut cells = Cells {
             fragments,
-        })
+            heads: std::collections::BinaryHeap::new(),
+            unread: Vec::new(),
+        };
+        cells.seek(starts, capacity)?;
+        Ok(cells)
+    }
+
+    /// Every fragment from its tile of `starts` on: the cells before it are never handed back.
+    fn seek(&mut self, starts: &[TileStart], capacity: u64) -> Result<(), Reason> {
+        self.heads.clear();
+        self.unread = (0..self.fragments.len()).collect();
+        for (fragment, start) in self.fragments.iter_mut().zip(starts) {
+            fragment.seek(start, capacity)?;
+        }
+        Ok(())
     }
 
     /// [`Fragment::next`] of the fragment whose next cell comes first.
@@ -1300,7 +1595,7 @@ impl<'a> Cells<'a> {
 struct Fragment<'a> {
     config: &'a QueryConfig,
     names: Vec<String>,
-    coordinates: Option<Ints>,
+    coordinates: Ints,
     columns: Vec<Column>,
     index: u64,
     /// This cell's bytes in each column's sequence, kept from one cell to the next.
@@ -1308,12 +1603,11 @@ struct Fragment<'a> {
 }
 
 impl<'a> Fragment<'a> {
+    /// The fragment's files, at no cell yet: [`seek`](Self::seek) comes first.
     fn open(
         fragment: &Path,
         schema: &[SchemaAttribute],
         config: &'a QueryConfig,
-        begin: i64,
-        capacity: u64,
         chunk: usize,
     ) -> Result<Fragment<'a>, Reason> {
         let coordinates = Ints::open(&fragment.join("__coords.tdb"), 2, chunk)?;
@@ -1333,15 +1627,11 @@ impl<'a> Fragment<'a> {
             };
             let file = fragment.join(format!("{}.tdb", attribute.name));
             columns.push(if attribute.values == i32::MAX {
-                let mut offsets = Ints::open(&file, 1, chunk)?;
-                let next = offsets.next()?;
+                let data = fragment.join(format!("{}_var.tdb", attribute.name));
                 Column::Var {
-                    offsets,
-                    next,
-                    bytes: Bytes::open(
-                        &fragment.join(format!("{}_var.tdb", attribute.name)),
-                        chunk,
-                    )?,
+                    offsets: Ints::open(&file, 1, chunk)?,
+                    next: None,
+                    bytes: Bytes::open(&data, chunk)?,
                 }
             } else {
                 Column::Fixed {
@@ -1350,32 +1640,24 @@ impl<'a> Fragment<'a> {
                 }
             });
         }
-        let mut cells = Fragment {
+        Ok(Fragment {
             config,
             names: schema
                 .iter()
                 .map(|attribute| attribute.name.clone())
                 .collect(),
-            coordinates: Some(coordinates),
+            coordinates,
             columns,
             index: 0,
             ranges: Vec::new(),
-        };
-        if capacity > 0 {
-            if let Some(start) = tile_start(fragment, schema.len(), begin)? {
-                cells.seek(&start, capacity)?;
-            }
-        }
-        Ok(cells)
+        })
     }
 
     /// Every file from tile `start.tile` on: the cells before it are never handed back.
     fn seek(&mut self, start: &TileStart, capacity: u64) -> Result<(), Reason> {
         let index = start.tile * capacity;
         self.index = index;
-        if let Some(coordinates) = &mut self.coordinates {
-            coordinates.seek(start.offsets[self.columns.len()]);
-        }
+        self.coordinates.seek(start.offsets[self.columns.len()]);
         for (at, column) in self.columns.iter_mut().enumerate() {
             match column {
                 Column::Fixed { bytes, width } => {
@@ -1389,13 +1671,17 @@ impl<'a> Fragment<'a> {
                     offsets.seek(start.offsets[at]);
                     *next = offsets.next()?;
                     // Offsets are into the whole data, so the tile's first is where it starts.
-                    let base = next.ok_or_else(|| {
-                        format!(
-                            "attribute {} does not have a value for every cell.",
-                            self.names[at]
-                        )
-                    })?;
-                    bytes.seek(start.var_offsets[at], base.max(0) as u64);
+                    let base = match *next {
+                        _ if start.tile == 0 => 0,
+                        Some(offset) => offset.max(0),
+                        None => {
+                            return Err(format!(
+                                "attribute {} does not have a value for every cell.",
+                                self.names[at]
+                            ))
+                        }
+                    };
+                    bytes.seek(start.var_offsets[at], base as u64);
                 }
             }
         }
@@ -1430,15 +1716,10 @@ impl<'a> Fragment<'a> {
 
     /// The column and row of the next cell, which [`next`](Self::next) then reads.
     fn head(&mut self) -> Result<Option<(i64, i64)>, Reason> {
-        let Some(coordinates) = &mut self.coordinates else {
-            return Ok(None);
-        };
-        let Some(row) = coordinates.next()? else {
+        let Some(row) = self.coordinates.next()? else {
             return self.finish().map(|()| None);
         };
-        let column = coordinates
-            .next()?
-            .ok_or("an array's coordinates are cut short.")?;
+        let column = (self.coordinates.next()?).ok_or("an array's coordinates are cut short.")?;
         Ok(Some((column, row)))
     }
 
@@ -1549,7 +1830,6 @@ impl<'a> Fragment<'a> {
 
     /// Past the last cell: every attribute must have ended there too.
     fn finish(&mut self) -> Result<(), Reason> {
-        self.coordinates = None;
         for at in 0..self.columns.len() {
             let ended = match &mut self.columns[at] {
                 Column::Fixed { bytes, width } => bytes.total()? / *width == self.index,
@@ -1845,7 +2125,7 @@ impl QueryConfig {
 // scan_and_operate
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 struct Call {
     valid: bool,
     begin: i64,
@@ -1954,11 +2234,31 @@ fn handle_ranges(
     Ok(())
 }
 
+/// Where a scan starts: the calls over column `current`, or -1 when there is none, and the cells
+/// read to find them, from that column on.
+struct Start {
+    calls: Vec<Call>,
+    current: i64,
+    ahead: VecDeque<Cell>,
+}
+
+/// A piece of a query: the calls it started from, its text, and the calls that go on after it.
+struct Piece {
+    before: Vec<Call>,
+    text: String,
+    after: Vec<Call>,
+}
+
+/// Whether two scans are at the same calls.
+fn same_calls(one: &[Call], other: &[Call]) -> bool {
+    one.len() == other.len()
+        && (one.iter().zip(other)).all(|(one, other)| match (one.valid, other.valid) {
+            (true, true) => one == other,
+            (one, other) => one == other,
+        })
+}
+
 /// `scan_and_operate` over one queried column interval, with spanning deletions handled.
-///
-/// The cells come a tile at a time. The first pass, `gt_get_column`, reads ahead only until
-/// every row has been seen, after which the whole read's pass only skipped; the cells it read
-/// ahead are the main pass's first.
 #[allow(clippy::too_many_arguments)]
 fn scan(
     config: &QueryConfig,
@@ -1970,53 +2270,136 @@ fn scan(
     out: &mut String,
     flush: &mut dyn FnMut(&mut String) -> Result<(), Reason>,
 ) -> Result<(), Reason> {
-    let mut calls = vec![Call::default(); rows];
-    let checked = |cell: Cell| -> Result<Cell, Reason> {
-        if cell.row >= rows {
-            return Err("a cell's row is not one of the workspace's callsets.".into());
-        }
-        Ok(cell)
-    };
+    let mut spare = Vec::new();
+    let start = start_of_query(config, cells, rows, begin, &mut spare)?;
+    scan_from(
+        config,
+        cells,
+        start,
+        begin + 1,
+        end,
+        operator,
+        &mut spare,
+        out,
+        flush,
+    )
+    .map(drop)
+}
+
+/// A cell whose row is one of the workspace's.
+fn checked(cell: Cell, rows: usize) -> Result<Cell, Reason> {
+    if cell.row >= rows {
+        return Err("a cell's row is not one of the workspace's callsets.".into());
+    }
+    Ok(cell)
+}
+
+/// `gt_get_column`: the first cell at or after `begin` in each row.
+///
+/// The cells come a tile at a time. This pass reads ahead only until every row has been seen, after
+/// which the whole read's pass only skipped; the cells it read ahead are the main pass's first.
+fn start_of_query(
+    config: &QueryConfig,
+    cells: &mut Cells,
+    rows: usize,
+    begin: i64,
+    spare: &mut Vec<Vec<Option<Data>>>,
+) -> Result<Start, Reason> {
+    let mut start = calls_over(config, cells, rows, begin, usize::MAX, true, spare)?
+        .expect("as many cells as it takes");
+    if !start.calls.iter().any(|call| call.valid) {
+        start.current = -1;
+    }
+    Ok(start)
+}
+
+/// The calls that go on over `begin`, a column where a record begins: that one is still to be
+/// scanned. `None` when it takes more than `most` cells to see every row.
+fn start_of_piece(
+    config: &QueryConfig,
+    cells: &mut Cells,
+    rows: usize,
+    begin: i64,
+    most: usize,
+    spare: &mut Vec<Vec<Option<Data>>>,
+) -> Result<Option<Start>, Reason> {
+    calls_over(config, cells, rows, begin, most, false, spare)
+}
+
+/// The calls over `begin`, those that begin there too when `begun`, from the first cell from there
+/// on in each row, an END copy for a call that goes on. `None` past `most` cells.
+fn calls_over(
+    config: &QueryConfig,
+    cells: &mut Cells,
+    rows: usize,
+    begin: i64,
+    most: usize,
+    begun: bool,
+    spare: &mut Vec<Vec<Option<Data>>>,
+) -> Result<Option<Start>, Reason> {
     // A cell before `begin` is never looked at; one after it is, and an END copy only here.
     let first_pass = |column: i64, _: i64| column >= begin;
-    let main_pass = |column: i64, cell_end: i64| column >= begin && column <= cell_end;
-    // gt_get_column: the first cell at or after `begin` in each row.
-    let mut ahead: std::collections::VecDeque<Cell> = std::collections::VecDeque::new();
+    let mut start = Start {
+        calls: vec![Call::default(); rows],
+        current: begin,
+        ahead: VecDeque::new(),
+    };
     let mut seen = vec![false; rows];
     let mut unseen = rows;
-    // The field lists of calls a later cell replaced, for the next cells to decode into.
-    let mut spare: Vec<Vec<Option<Data>>> = Vec::new();
     while unseen > 0 {
-        let Some(cell) = cells.next(&first_pass, &mut spare)? else {
+        let Some(cell) = cells.next(&first_pass, spare)? else {
             break;
         };
-        let cell = checked(cell)?;
+        let cell = checked(cell, rows)?;
         if cell.column < begin {
             continue;
         }
         if !seen[cell.row] {
             seen[cell.row] = true;
             unseen -= 1;
-            if cell.column > cell.end || cell.column == begin {
-                fill_row(config, &mut calls[cell.row], cell.clone());
+            if cell.column > cell.end || (begun && cell.column == begin) {
+                fill_row(config, &mut start.calls[cell.row], cell.clone());
             }
         }
-        ahead.push_back(cell);
+        start.ahead.push_back(cell);
+        if start.ahead.len() > most {
+            return Ok(None);
+        }
     }
+    Ok(Some(start))
+}
+
+/// The records from `start` to column `end`, of the cells from column `from` on; the calls that go
+/// on after it.
+#[allow(clippy::too_many_arguments)]
+fn scan_from(
+    config: &QueryConfig,
+    cells: &mut Cells,
+    start: Start,
+    from: i64,
+    end: i64,
+    operator: &mut Operator,
+    spare: &mut Vec<Vec<Option<Data>>>,
+    out: &mut String,
+    flush: &mut dyn FnMut(&mut String) -> Result<(), Reason>,
+) -> Result<Vec<Call>, Reason> {
+    let Start {
+        mut calls,
+        mut current,
+        mut ahead,
+    } = start;
+    let rows = calls.len();
+    let main_pass = |column: i64, cell_end: i64| column >= from && column <= cell_end;
     let mut deletions = calls
         .iter()
         .filter(|call| call.valid && call.deletion_or_mnv)
         .count();
-    let mut current = if calls.iter().any(|call| call.valid) {
-        begin
-    } else {
-        -1
-    };
-    // The cells from `begin + 1`: those read ahead, then the rest of the array.
-    while ahead.front().is_some_and(|cell| cell.column < begin + 1) {
+    // The cells from `from`: those read ahead, then the rest of the array. `spare` holds the field
+    // lists of calls a later cell replaced, for the next cells to decode into.
+    while ahead.front().is_some_and(|cell| cell.column < from) {
         ahead.pop_front();
     }
-    let mut next_cell = |ahead: &mut std::collections::VecDeque<Cell>,
+    let mut next_cell = |ahead: &mut VecDeque<Cell>,
                          spare: &mut Vec<Vec<Option<Data>>>|
      -> Result<Option<Cell>, Reason> {
         if let Some(cell) = ahead.pop_front() {
@@ -2026,19 +2409,19 @@ fn scan(
             let Some(cell) = cells.next(&main_pass, spare)? else {
                 return Ok(None);
             };
-            let cell = checked(cell)?;
-            if cell.column > begin {
+            let cell = checked(cell, rows)?;
+            if cell.column >= from {
                 return Ok(Some(cell));
             }
         }
     };
     if current < 0 {
-        if let Some(cell) = next_cell(&mut ahead, &mut spare)? {
+        if let Some(cell) = next_cell(&mut ahead, spare)? {
             current = cell.column;
             ahead.push_front(cell);
         }
     }
-    while let Some(cell) = next_cell(&mut ahead, &mut spare)? {
+    while let Some(cell) = next_cell(&mut ahead, spare)? {
         if cell.column > cell.end {
             continue;
         }
@@ -2091,7 +2474,8 @@ fn scan(
         operator,
         out,
     )?;
-    flush(out)
+    flush(out)?;
+    Ok(calls)
 }
 
 // ---------------------------------------------------------------------------------------------

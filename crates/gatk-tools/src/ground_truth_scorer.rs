@@ -397,6 +397,47 @@ impl GenomePrior {
     }
 }
 
+/// What the CSV and the report make of an error probability.
+#[derive(Debug, Clone)]
+pub struct ErrorValue {
+    bits: u64,
+    /// What the flow's percentile row is fed.
+    pub phred: f64,
+    /// The row of the quality report, before its bounds are looked at.
+    pub quality: i32,
+    /// The CSV's text.
+    pub text: String,
+}
+
+/// The [`ErrorValue`]s last asked for. The probabilities are made of the base qualities, so a run
+/// has few distinct ones: 64 texts over the 3.9 million flows of twenty thousand reads.
+pub struct ErrorValues(Vec<Option<ErrorValue>>);
+
+impl Default for ErrorValues {
+    fn default() -> Self {
+        ErrorValues(vec![None; 1 << 12])
+    }
+}
+
+impl ErrorValues {
+    pub fn of(&mut self, probability: f64) -> &ErrorValue {
+        let bits = probability.to_bits();
+        let slot = &mut self.0[(bits.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52) as usize];
+        if slot.as_ref().is_none_or(|value| value.bits != bits) {
+            let rounded = precision_round(probability, QUAL_VALUE_MAX / 10 + 1);
+            *slot = Some(ErrorValue {
+                bits,
+                phred: -10.0 * jmath::math::log10(probability),
+                quality: crate::series_stats::java_double_to_int(
+                    (-10.0 * jmath::math::log10(rounded)).ceil(),
+                ),
+                text: error_format(probability),
+            });
+        }
+        slot.as_ref().expect("filled above")
+    }
+}
+
 /// `computeErrorProb`: per flow, one less the normalized probability of the flow's own call, with
 /// the column rescaled by the genome prior of the flow's base when there is one.
 ///
@@ -407,6 +448,7 @@ pub fn error_probabilities(
     prior: Option<&GenomePrior>,
     mut percentiles: Option<&mut Vec<PercentileReport>>,
     exclude_zero_flows: bool,
+    values: &mut ErrorValues,
 ) -> Vec<f64> {
     let max_hmer = read.max_hmer;
     let mut column = vec![0.0f64; max_hmer as usize + 1];
@@ -445,7 +487,7 @@ pub fn error_probabilities(
                 while reports.len() < i + 1 {
                     reports.push(PercentileReport::default());
                 }
-                reports[i].add_probability(*slot);
+                reports[i].stats.add(values.of(*slot).phred);
             }
         }
     }
@@ -590,13 +632,13 @@ pub fn precision_round(x: f64, scale: usize) -> f64 {
     }
 }
 
-/// The qual report: `BooleanAccumulator.newReport(61, 101, 202, 4)`, a tree four levels deep kept
-/// here as one flat array of cells per level.
+/// The qual report: `BooleanAccumulator.newReport(61, 101, 202, 4)`, a tree four levels deep. The
+/// third level is never printed, so it is not kept, and the fourth has five million cells of which
+/// a run fills a few hundred, so a quality and hmer's cells are there from the first one filled.
 pub struct QualReport {
     top: Vec<Accumulator>,
     hmer: Vec<Accumulator>,
-    deviation: Vec<Accumulator>,
-    base: Vec<Accumulator>,
+    base: Vec<Vec<Accumulator>>,
 }
 
 /// The dimensions of the four levels.
@@ -610,8 +652,7 @@ impl Default for QualReport {
         QualReport {
             top: vec![Accumulator::default(); QUALS],
             hmer: vec![Accumulator::default(); QUALS * HMERS],
-            deviation: vec![Accumulator::default(); QUALS * HMERS * DEVIATIONS],
-            base: vec![Accumulator::default(); QUALS * HMERS * DEVIATIONS * BASES],
+            base: vec![Vec::new(); QUALS * HMERS],
         }
     }
 }
@@ -627,10 +668,11 @@ impl QualReport {
         self.top[qual].add(same);
         let h = qual * HMERS + clamp(hmer, HMERS);
         self.hmer[h].add(same);
-        let d = h * DEVIATIONS + clamp(deviation, DEVIATIONS);
-        self.deviation[d].add(same);
-        let b = d * BASES + clamp(base, BASES);
-        self.base[b].add(same);
+        let cells = &mut self.base[h];
+        if cells.is_empty() {
+            cells.resize(DEVIATIONS * BASES, Accumulator::default());
+        }
+        cells[clamp(deviation, DEVIATIONS) * BASES + clamp(base, BASES)].add(same);
     }
 }
 
@@ -645,15 +687,13 @@ pub fn add_to_qual_report(
     flow_order: &[u8],
     reverse: bool,
     error_probabilities: &[f64],
+    values: &mut ErrorValues,
 ) {
     if read_key.len() != reference_key.len() {
         return;
     }
     for flow in 0..read_key.len() {
-        let probability = precision_round(error_probabilities[flow], QUAL_VALUE_MAX / 10 + 1);
-        let qual = crate::series_stats::java_double_to_int(
-            (-10.0 * jmath::math::log10(probability)).ceil(),
-        );
+        let qual = values.of(error_probabilities[flow]).quality;
         let deviation = read_key[flow] - reference_key[flow];
         if qual >= 0 && (qual as usize) < QUALS {
             let base = flow_order[flow % flow_order.len()];
@@ -687,55 +727,65 @@ pub fn add_to_qual_report(
 /// twice: once to size the columns and once to print them. The four-level table has five million
 /// rows when its zeros are kept, which a table held in memory cell by cell cannot afford.
 fn write_table<F>(
-    out: &mut String,
+    out: &mut impl std::io::Write,
     name: &str,
     description: &str,
     columns: &[(&str, &str)],
     rows: F,
-) where
-    F: Fn(&mut dyn FnMut(Vec<String>)),
+) -> std::io::Result<()>
+where
+    F: Fn(&mut dyn FnMut(&[&str])),
 {
     use gatk_engine::gatk_report::is_right_align;
-    use std::fmt::Write as _;
     let mut widths: Vec<usize> = columns.iter().map(|(name, _)| name.len()).collect();
     let mut right: Vec<bool> = vec![true; columns.len()];
     let mut count = 0usize;
-    rows(&mut |row: Vec<String>| {
+    rows(&mut |row| {
         count += 1;
         for (i, value) in row.iter().enumerate() {
-            widths[i] = widths[i].max(value.chars().count());
-            if !is_right_align(value) {
+            widths[i] = widths[i].max(value.len());
+            let digits = !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
+            if !digits && right[i] && !is_right_align(value) {
                 right[i] = false;
             }
         }
     });
-    let _ = write!(out, "#:GATKTable:{}:{}", columns.len(), count);
+    write!(out, "#:GATKTable:{}:{}", columns.len(), count)?;
     for (_, format) in columns {
-        let _ = write!(out, ":{format}");
+        write!(out, ":{format}")?;
     }
-    out.push_str(":;\n");
-    let _ = writeln!(out, "#:GATKTable:{name}:{description}");
+    writeln!(out, ":;\n#:GATKTable:{name}:{description}")?;
     for (i, (column, _)) in columns.iter().enumerate() {
         if i > 0 {
-            out.push_str("  ");
+            write!(out, "  ")?;
         }
-        let _ = write!(out, "{:<width$}", column, width = widths[i]);
+        write!(out, "{:<width$}", column, width = widths[i])?;
     }
-    out.push('\n');
-    rows(&mut |row: Vec<String>| {
+    writeln!(out)?;
+    let mut line = String::new();
+    let mut written = Ok(());
+    rows(&mut |row| {
+        line.clear();
         for (i, value) in row.iter().enumerate() {
             if i > 0 {
-                out.push_str("  ");
+                line.push_str("  ");
             }
+            let padding = value.len()..widths[i];
             if right[i] {
-                let _ = write!(out, "{:>width$}", value, width = widths[i]);
+                line.extend(padding.map(|_| ' '));
+                line.push_str(value);
             } else {
-                let _ = write!(out, "{:<width$}", value, width = widths[i]);
+                line.push_str(value);
+                line.extend(padding.map(|_| ' '));
             }
         }
-        out.push('\n');
+        line.push('\n');
+        if written.is_ok() {
+            written = out.write_all(line.as_bytes());
+        }
     });
-    out.push('\n');
+    written?;
+    writeln!(out)
 }
 
 /// `%f`: six places, HALF_UP.
@@ -749,13 +799,14 @@ fn six(value: f64) -> String {
 
 /// `closeTool`'s report: a `GATKReport` over four tables, which it keeps in a `TreeMap` by name,
 /// so the percentile table comes first whatever order they were handed in.
-pub fn report_text(
+pub fn write_report(
+    out: &mut impl std::io::Write,
     report: &QualReport,
     percentiles: &[PercentileReport],
     quality_percentiles: &str,
     omit_zeros: bool,
-) -> String {
-    let mut out = String::from("#:GATKReport.v1.1:4\n");
+) -> std::io::Result<()> {
+    writeln!(out, "#:GATKReport.v1.1:4")?;
 
     // PhredBinAccumulator
     let names = percentile_columns(quality_percentiles);
@@ -764,7 +815,7 @@ pub fn report_text(
         columns.push((name.as_str(), if i < 2 { "%d" } else { "%f" }));
     }
     write_table(
-        &mut out,
+        out,
         PERCENTILE_TABLE_NAME,
         PERCENTILE_TABLE_NAME,
         &columns,
@@ -773,14 +824,14 @@ pub fn report_text(
                 let values = row.row(index, quality_percentiles);
                 let mut cells = vec![index.to_string(), row.stats.count().to_string()];
                 cells.extend(values[2..].iter().map(|value| six(*value)));
-                emit(cells);
+                emit(&cells.iter().map(String::as_str).collect::<Vec<_>>());
             }
         },
-    );
+    )?;
 
     // qualReport
     write_table(
-        &mut out,
+        out,
         &one_level_table_name("qual"),
         "error rate per qual",
         &[
@@ -795,19 +846,19 @@ pub fn report_text(
                     continue;
                 }
                 let rate = cell.false_rate();
-                emit(vec![
-                    i.to_string(),
-                    cell.count().to_string(),
-                    six(rate),
-                    phred(rate, cell.count(), DEFAULT_RATIO_THRESHOLD).to_string(),
+                emit(&[
+                    &i.to_string(),
+                    &cell.count().to_string(),
+                    &six(rate),
+                    &phred(rate, cell.count(), DEFAULT_RATIO_THRESHOLD).to_string(),
                 ]);
             }
         },
-    );
+    )?;
 
     // qual_hmerReport
     write_table(
-        &mut out,
+        out,
         &two_level_table_name("qual", "hmer"),
         "error rate per qual by hmer",
         &[
@@ -823,20 +874,20 @@ pub fn report_text(
                     if omit_zeros && (i != 0 || j != 0) && cell.count() == 0 {
                         continue;
                     }
-                    emit(vec![
-                        i.to_string(),
-                        j.to_string(),
-                        cell.count().to_string(),
-                        six(cell.false_rate()),
+                    emit(&[
+                        &i.to_string(),
+                        &j.to_string(),
+                        &cell.count().to_string(),
+                        &six(cell.false_rate()),
                     ]);
                 }
             }
         },
-    );
+    )?;
 
     // qual_hmer_deviation_base_Report
     write_table(
-        &mut out,
+        out,
         &four_level_table_name("qual", "hmer", "deviation", "base"),
         "error rate per qual by hmer and deviation",
         &[
@@ -847,29 +898,28 @@ pub fn report_text(
             ("count", "%d"),
         ],
         |emit| {
-            for i in 0..QUALS {
-                for j in 0..HMERS {
-                    for k in 0..DEVIATIONS {
-                        for m in 0..BASES {
-                            let cell = &report.base[((i * HMERS + j) * DEVIATIONS + k) * BASES + m];
-                            if omit_zeros
-                                && (i != 0 || j != 0 || k != 0 || m != 0)
-                                && cell.count() == 0
-                            {
-                                continue;
-                            }
-                            emit(vec![
-                                i.to_string(),
-                                j.to_string(),
-                                bin_to_deviation(k),
-                                bin_to_base(m).to_string(),
-                                cell.count().to_string(),
-                            ]);
-                        }
+            let deviations: Vec<String> = (0..DEVIATIONS).map(bin_to_deviation).collect();
+            let bases: Vec<String> = (0..BASES).map(|m| bin_to_base(m).to_string()).collect();
+            for (at, cells) in report.base.iter().enumerate() {
+                if omit_zeros && at != 0 && cells.is_empty() {
+                    continue;
+                }
+                let (i, j) = ((at / HMERS).to_string(), (at % HMERS).to_string());
+                for bin in 0..DEVIATIONS * BASES {
+                    let count = cells.get(bin).map_or(0, Accumulator::count);
+                    if omit_zeros && (at != 0 || bin != 0) && count == 0 {
+                        continue;
                     }
+                    let seen;
+                    let count = if count == 0 {
+                        "0"
+                    } else {
+                        seen = count.to_string();
+                        &seen
+                    };
+                    emit(&[&i, &j, &deviations[bin / BASES], &bases[bin % BASES], count]);
                 }
             }
         },
-    );
-    out
+    )
 }

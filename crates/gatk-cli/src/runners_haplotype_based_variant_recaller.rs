@@ -5,6 +5,7 @@
 //! file and the reads and haplotypes each record reaches.
 use super::*;
 use gatk_engine::haplotype::Haplotype;
+use gatk_engine::pair_hmm_likelihood_engine::PairHmmImplementation;
 
 /// A read's unclipped start and end, soft and hard clips both counted.
 fn unclipped_span(read: &BamRecord) -> (i32, i32) {
@@ -133,7 +134,11 @@ pub fn haplotype_based_variant_recaller(parser: &Parser) -> Outcome {
             modify_soft_clipped_bases: false,
             dragstr_params: dragstr_params.clone(),
             results_file: argument(parser, "pair-hmm-results-file").map(std::path::PathBuf::from),
-            pair_hmm: haplotype_caller::pair_hmm_implementation(parser),
+            // fgkl leaves the reads no haplotype explains without their likelihoods: here they are kept.
+            pair_hmm: match haplotype_caller::pair_hmm_implementation(parser) {
+                PairHmmImplementation::Fastest => PairHmmImplementation::Logless,
+                named => named,
+            },
         },
         &flow_engine_arguments(parser),
         &flow_hmm_arguments(parser, pcr_error_model, dragstr_params),

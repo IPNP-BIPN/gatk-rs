@@ -8,6 +8,8 @@
 //! `org.broadinstitute.hellbender.tools.funcotator.AminoAcid` and
 //! `org.broadinstitute.hellbender.tools.funcotator.dataSources.gencode.GencodeFuncotationFactory`.
 
+use std::borrow::Cow;
+
 /// `AminoAcid.CODON_LENGTH`.
 pub const CODON_LENGTH: i32 = 3;
 /// `VcfOutputRenderer.FIELD_DELIMITER`, which is also the header-listed one.
@@ -81,10 +83,9 @@ pub const AMINO_ACIDS: &[(&str, &str, &str, &[&str])] = &[
 /// `getEukaryoticAminoAcidByCodon`, which UPPER-CASES the codon before it looks it up and answers
 /// nothing at all for a codon no amino acid claims.
 pub fn eukaryotic_amino_acid_by_codon(codon: &str) -> Option<&'static str> {
-    let codon = codon.to_uppercase();
     AMINO_ACIDS
         .iter()
-        .find(|(_, _, _, codons)| codons.contains(&codon.as_str()))
+        .find(|(_, _, _, codons)| codons.iter().any(|known| known.eq_ignore_ascii_case(codon)))
         .map(|(_, _, letter, _)| *letter)
 }
 
@@ -391,27 +392,35 @@ pub fn transcript_id_without_version_number(transcript_id: &str) -> String {
 }
 
 /// The bad letters `sanitizeFuncotationFieldForVcf` encodes, in the order it lists them.
-const BAD_LETTERS: &[&str] = &[",", ";", "=", "\t", "|", " ", "\n", "#"];
+const BAD_LETTERS: [char; 8] = [',', ';', '=', '\t', '|', ' ', '\n', '#'];
 
 /// `sanitizeFuncotationFieldForVcf`: each of eight characters becomes `_%<HEX>_`, upper case, with
 /// a leading zero under sixteen.
 pub fn sanitize_funcotation_field_for_vcf(field: &str) -> String {
-    let mut sanitized = field.to_string();
-    for letter in BAD_LETTERS {
-        let byte = letter.as_bytes()[0];
-        let hex = if byte < 16 {
-            format!("_%0{:X}_", byte)
-        } else {
-            format!("_%{:X}_", byte)
-        };
-        sanitized = sanitized.replace(letter, &hex);
-    }
+    let mut sanitized = String::with_capacity(field.len());
+    push_sanitized_for_vcf(field, &mut sanitized);
     sanitized
 }
 
+/// [`sanitize_funcotation_field_for_vcf`] onto the end of `out`.
+pub fn push_sanitized_for_vcf(field: &str, out: &mut String) {
+    use std::fmt::Write;
+    let mut rest = field;
+    while let Some(at) = rest.find(BAD_LETTERS) {
+        out.push_str(&rest[..at]);
+        let _ = write!(out, "_%{:02X}_", rest.as_bytes()[at]);
+        rest = &rest[at + 1..];
+    }
+    out.push_str(rest);
+}
+
 /// `sanitizeFuncotationFieldForMaf`, which encodes only the tab and the newline.
-pub fn sanitize_funcotation_field_for_maf(field: &str) -> String {
-    field.replace('\t', "_%09_").replace('\n', "_%0A_")
+pub fn sanitize_funcotation_field_for_maf<'a>(field: impl Into<Cow<'a, str>>) -> Cow<'a, str> {
+    let field = field.into();
+    if !field.contains(['\t', '\n']) {
+        return field;
+    }
+    (field.replace('\t', "_%09_")).replace('\n', "_%0A_").into()
 }
 
 /// `renderSanitizedFuncotationForVcf`: the included fields' values, sanitized, joined by `|`.
