@@ -1015,17 +1015,14 @@ impl Rendering {
     }
 
     /// The MAF renderer, headed by the input's header lines and the tool's own.
-    // GATK takes the tool's lines out of a `HashSet` whose order changes with the date in one of
-    // them, so no order of them is its.
     fn maf(
         &self,
         parser: &Parser,
         tool: &str,
         input: Vec<htsjdk_vcf::header::HeaderLine>,
     ) -> MafOutput {
-        let lines = input
-            .into_iter()
-            .chain(default_tool_vcf_header_lines(parser, tool));
+        let own = in_hash_set_order(default_tool_vcf_header_lines(parser, tool));
+        let lines = input.into_iter().chain(own);
         MafOutput {
             renderer: fe::MafRenderer::new(
                 &self.fields,
@@ -1039,6 +1036,34 @@ impl Rendering {
             text: String::new(),
         }
     }
+}
+
+/// The tool's two header lines in the order of the `HashSet` a MAF takes them from. Their hash
+/// codes follow from their texts, so the order changes with the date in one of them.
+fn in_hash_set_order(
+    lines: Vec<htsjdk_vcf::header::HeaderLine>,
+) -> Vec<htsjdk_vcf::header::HeaderLine> {
+    use gatk_engine::java_hash::{hash_map_order, string_hash_code as hash};
+    use htsjdk_vcf::header::HeaderLine;
+    let plus = |code: i32, more: i32| code.wrapping_mul(31).wrapping_add(more);
+    let hashed: Vec<(HeaderLine, i32)> = lines
+        .into_iter()
+        .map(|line| {
+            let code = match &line {
+                HeaderLine::Unstructured { key, value } => plus(hash(key), hash(value)),
+                // `VCFSimpleHeaderLine`: the key, an empty value, the ID and the map of the fields.
+                HeaderLine::Structured { key, fields } => {
+                    let map = fields
+                        .iter()
+                        .fold(0i32, |sum, (k, v)| sum.wrapping_add(hash(k) ^ hash(v)));
+                    plus(plus(plus(hash(key), 0), hash(&fields[0].1)), map)
+                }
+                _ => unreachable!("the tool's own lines are `source` and `GATKCommandLine`"),
+            };
+            (line, code)
+        })
+        .collect();
+    hash_map_order(&hashed).expect("two lines do not crowd a bucket")
 }
 
 /// The reference as the factories read it, a stretch at a time.
@@ -2137,6 +2162,38 @@ mod data_source_tests {
         assert_eq!(sample_pairs(&header), []);
         header.samples.pop();
         assert_eq!(sample_pairs(&header), [pair("b", "")]);
+    }
+
+    /// Three dates under which GATK's own set was read: apart in each order, and in one bucket.
+    #[test]
+    fn a_maf_s_own_lines_come_in_the_order_of_their_hash_codes() {
+        let line = |key: &str, value: &str| (key.to_string(), value.to_string());
+        for (date, first) in [
+            ("December 23, 2026 at 2:36:51 PM CET", "source"),
+            ("December 27, 2026 at 3:31:34 AM CET", "GATKCommandLine"),
+            ("January 7, 2027 at 10:02:29 PM CET", "source"),
+        ] {
+            let source = HeaderLine::Unstructured {
+                key: "source".to_string(),
+                value: "Funcotator".to_string(),
+            };
+            let command_line = HeaderLine::Structured {
+                key: "GATKCommandLine".to_string(),
+                fields: vec![
+                    line("ID", "Funcotator"),
+                    line("CommandLine", "Funcotator --output x.maf"),
+                    line("Version", "4.7.0.0"),
+                    line("Date", date),
+                ],
+            };
+            let ordered = in_hash_set_order(vec![source, command_line]);
+            assert_eq!(ordered.len(), 2);
+            assert!(
+                ordered[0].render().starts_with(&format!("{first}=")),
+                "{date}"
+            );
+        }
+        assert!(in_hash_set_order(Vec::new()).is_empty());
     }
 
     /// Too old a version and transcripts without an index or a dictionary stop the start; a GTF
