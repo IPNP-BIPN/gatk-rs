@@ -15,6 +15,9 @@ on:
       steps:
         description: Only these steps of scale.json, and those they need, on x86-64 (empty for the whole chain)
         default: ""
+      other_threads:
+        description: "The port alone at these thread counts too, for its serial fraction: 1 2"
+        default: ""
   schedule:
     - cron: "17 1 * * *"
   pull_request:
