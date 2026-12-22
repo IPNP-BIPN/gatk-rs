@@ -279,11 +279,10 @@ fn a_quality_below_the_fix_value_aborts_the_run() {
             .expect("the source reads")
             .expect_err("the run aborts");
 
-    // The golden carries `<class>:<message>`, and the reference prefixes its own message with
-    // "Bad input: ". The class is the nested one rather than UserException itself.
+    // The golden carries `<class>:<message>`. The class is the nested one rather than UserException itself.
     let (class, message) = expected.split_once(':').expect("a class and a message");
     assert_eq!(class, error.class());
-    assert_eq!(message.trim(), format!("Bad input: {}", error.message()));
+    assert_eq!(message.trim(), error.message());
 }
 
 /// The refusal is a property of what the traversal reaches, not of the file. The same fixture

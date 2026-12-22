@@ -55,9 +55,9 @@ impl MisencodedError {
     /// The reference's message, which says the read "was correctly encoded": the tool has been
     /// asked to fix an encoding the read does not have.
     pub fn message(&self) -> String {
-        "while fixing mis-encoded base qualities we encountered a read that was correctly encoded; \
-         we cannot handle such a mixture of reads so unfortunately the BAM must be fixed with some \
-         other tool"
+        "Bad input: while fixing mis-encoded base qualities we encountered a read that was \
+         correctly encoded; we cannot handle such a mixture of reads so unfortunately the BAM \
+         must be fixed with some other tool"
             .to_string()
     }
 

@@ -1205,41 +1205,6 @@ fn transcode_reads(
     reads_input::sam_source(path)?.map(transcoded).transpose()
 }
 
-/// `validateSequenceDictionaries`, which the argument turns off wholesale. The master block
-/// runs first and checks the reference before the reads; then the reference is checked against
-/// the reads on its own.
-fn validate_sequence_dictionaries(
-    parser: &Parser,
-    master: Option<&SamHeader>,
-    reference: Option<&SamHeader>,
-    header: &SamHeader,
-) -> Result<(), Thrown> {
-    if !flag(parser, "disable-sequence-dictionary-validation") {
-        if let Some(master) = master {
-            validate_against_master(master, "reads", &header.sequences)?;
-            if let Some(reference) = reference {
-                validate_against_master(master, "reference", &reference.sequences)?;
-            }
-        }
-        if let Some(reference) = reference {
-            gatk_tools::sequence_dictionary::validate(
-                "reference",
-                &reference.sequences,
-                "reads",
-                &header.sequences,
-                false,
-                false,
-            )
-            .map_err(|refusal| Thrown {
-                failure: Failure::User,
-                exception: refusal.java_class(),
-                message: Some(refusal.message()),
-            })?;
-        }
-    }
-    Ok(())
-}
-
 fn read_walker_startup(parser: &Parser, tool: &str) -> Result<ReadWalkerStart, Thrown> {
     read_walker_startup_with(parser, tool, &mut |intervals, _| Ok(intervals))
 }
@@ -1514,7 +1479,17 @@ fn read_walker_startup_with(
         None => (Vec::new(), false),
     };
 
-    validate_sequence_dictionaries(parser, master.as_ref(), reference.as_ref(), &header)?;
+    // `hasCramInput` goes by the names.
+    let cram = inputs
+        .iter()
+        .any(|input| input.to_ascii_lowercase().ends_with(".cram"));
+    reads_input::validate_reads_dictionaries(
+        parser,
+        master.as_ref(),
+        reference.as_ref(),
+        &header,
+        cram,
+    )?;
 
     // `setTraversalBounds`, which the traversal calls before it reads anything -- if the traversal
     // is a WALKER's. `ReadWalker.traverse` and `LocusWalker.traverse` make that call; a `GATKTool`
@@ -1540,6 +1515,14 @@ fn read_walker_startup_with(
         return Err(Thrown::non_user(refusal.exception(), refusal.message()));
     }
     let mut source = source.expect("a source, since the parse refusal was not taken");
+    // An index that is not one is refused by its magic, when the first query asks for it.
+    if let Some(index) = index.filter(|_| bounded && !source.has_index()) {
+        let name = index.file_name().unwrap_or_default().to_string_lossy();
+        return Err(Thrown::non_user(
+            gatk_tools::read_walker_refusal::SAM_FORMAT,
+            format!("Unknown BAM index file type: {name}"),
+        ));
+    }
     // Every traversal of the source that `read_walker::traverse` makes ends with the unplaced
     // reads now, which is what a `ReadWalker` and a `LocusWalker` ask for. The tools here that are
     // neither never traverse it that way, or drop unmapped reads before they look.
@@ -2388,134 +2371,16 @@ pub(crate) fn output_compression(parser: &Parser) -> (u32, htsjdk_bgzf::Deflater
 /// is added at all. The `CL` that line carries is the expanded command line, which is why this
 /// tool needed [`crate::command_line::expanded`] before it could have a runner.
 pub fn print_reads(parser: &Parser) -> Outcome {
-    let resolved_filters = resolve_read_filters(parser, "PrintReads")?;
-
-    let inputs = arguments(parser, "input");
-    if inputs.len() > 1 {
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            "More than one --input is a GATK feature that this port does not carry yet. This message is the port's own and not GATK's.",
-        ));
-    }
-    let input = inputs.into_iter().next().ok_or_else(|| {
-        Thrown::command_line("Argument input was missing: Argument 'input' is required")
-    })?;
+    let ReadWalkerStart {
+        source,
+        header,
+        intervals,
+        filters,
+    } = read_walker_startup(parser, "PrintReads")?;
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
-    let path = std::path::Path::new(&input);
-
-    // The start of the file decides what it is; for BGZF, the start of the inflated stream.
-    let bytes = gatk_engine::reads::file_start(path)
-        .ok_or_else(|| Thrown::user(gatk_tools::read_walker_refusal::cannot_read(&input, false)))?;
-    // SAM text and CRAM are read as the BAM they transcode to, with the index a CRAM has. Only
-    // they need the whole file; a BAM and any BGZF stream are streamed below.
-    if !(bytes.is_empty()
-        || bytes.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC)
-        || gatk_tools::read_walker_refusal::is_block_compressed(&bytes))
-    {
-        if let Some(transcoded) = transcode_reads(parser, path, Some((0, 1)))? {
-            read_index(parser, 1, bytes.starts_with(b"CRAM"), false)?;
-            let source = transcoded.source;
-            let indexed = source.has_index();
-            return print_reads_from(parser, &resolved_filters, &output, source, indexed, None);
-        }
-    }
-    let is_binary = if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-        gatk_engine::reads::inflated_start(path)
-            .map(|inflated| inflated.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC))
-            .unwrap_or(false)
-    } else {
-        bytes.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC)
-    };
-    let named_index = read_index(
-        parser,
-        1,
-        is_binary,
-        gatk_tools::read_walker_refusal::is_block_compressed(&bytes),
-    )?;
-    let index = if is_binary {
-        named_index.or_else(|| gatk_engine::reads::find_index(path))
-    } else {
-        None
-    };
-    // An index that is not one is refused by its MAGIC, and the refusal WAITS: `initializeReads`
-    // opens the file, `initializeIntervals` runs next, and a query that does not resolve is
-    // refused before anything asks the index what it is.
-    let (source, bad_index) = match &index {
-        // `open` is the unindexed open then the index: a refusal of either leaves the source
-        // unindexed, and the index's is the one that waits.
-        Some(index) => {
-            let mut source = ReadsDataSource::open_unindexed(path)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?;
-            let bad_index = source.load_index(index).err().map(|_| {
-                index
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            });
-            (source, bad_index)
-        }
-        None => (
-            ReadsDataSource::open_unindexed(path)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?,
-            None,
-        ),
-    };
-    print_reads_from(
-        parser,
-        &resolved_filters,
-        &output,
-        source,
-        index.is_some(),
-        bad_index,
-    )
-}
-
-/// `PrintReads` once its reads are open: the dictionaries, the intervals, then the traversal.
-fn print_reads_from(
-    parser: &Parser,
-    resolved_filters: &[gatk_tools::filter_resolution::ResolvedFilter],
-    output: &str,
-    mut source: ReadsDataSource,
-    indexed: bool,
-    bad_index: Option<String>,
-) -> Outcome {
-    let header = source.header().clone();
-    let master = master_dictionary(parser)?;
-    let reference = reference_dictionary(parser)?;
-    // `initializeIntervals` runs before `validateSequenceDictionaries`, against the best
-    // available dictionary, so an interval the master does not hold is refused first.
-    let best = master
-        .clone()
-        .or_else(|| reference.clone())
-        .unwrap_or_else(|| header.clone());
-    let (intervals, traverse_unmapped) = interval_arguments(parser, &best)?
-        .map(|parameters| (parameters.intervals, parameters.traverse_unmapped))
-        .unwrap_or_default();
-    if !flag(parser, "disable-sequence-dictionary-validation") {
-        if let Some(master) = &master {
-            validate_against_master(master, "reads", &header.sequences)?;
-            if let Some(reference) = &reference {
-                validate_against_master(master, "reference", &reference.sequences)?;
-            }
-        }
-    }
-    // `traversalIsBounded` is intervals OR unmapped reads, so `-L unmapped` alone needs the index.
-    if (!intervals.is_empty() || traverse_unmapped) && !indexed {
-        return Err(reads_input::missing_index(
-            parser,
-            "Traversal by intervals was requested but some input files are not indexed.",
-        ));
-    }
-    if let Some(name) = bad_index {
-        return Err(Thrown::non_user(
-            gatk_tools::read_walker_refusal::SAM_FORMAT,
-            format!("Unknown BAM index file type: {name}"),
-        ));
-    }
-    source.set_traverse_unmapped(traverse_unmapped);
-    let filter = read_filter(parser, resolved_filters, &header)?;
+    let filter = read_filter(parser, &filters, &header)?;
 
     let command_line = crate::command_line::expanded("PrintReads", parser);
     let options = gatk_tools::print_reads::Options {
@@ -2526,12 +2391,12 @@ fn print_reads_from(
         version: crate::TOOLKIT_VERSION,
     };
     // The tool returns nothing, so `handleResult` prints nothing.
-    reads_output::write_walked(parser, output, |path, level, deflater, md5| {
+    reads_output::write_walked(parser, &output, |path, level, deflater, md5| {
         gatk_tools::print_reads::print_reads_to(
             path, &source, &options, &filter, level, deflater, md5,
         )
         .map_err(reads_traversal_error)?
-        .map_err(|error| could_not_write(output, error))
+        .map_err(|error| could_not_write(&output, error))
     })
 }
 
@@ -3112,18 +2977,12 @@ pub fn gather_vcfs_cloud(parser: &Parser) -> Outcome {
 /// read WHOLE before the traversal starts, because the transformer needs its covariates before it
 /// can judge a base.
 pub fn apply_bqsr(parser: &Parser) -> Outcome {
-    let resolved_filters = resolve_read_filters(parser, "ApplyBQSR")?;
-
-    let inputs = arguments(parser, "input");
-    if inputs.len() > 1 {
-        return Err(Thrown::non_user(
-            PORT_LIMITATION,
-            "More than one --input is a GATK feature that this port does not carry yet. This message is the port's own and not GATK's.",
-        ));
-    }
-    let input = inputs.into_iter().next().ok_or_else(|| {
-        Thrown::command_line("Argument input was missing: Argument 'input' is required")
-    })?;
+    let ReadWalkerStart {
+        mut source,
+        header,
+        intervals,
+        filters,
+    } = read_walker_startup(parser, "ApplyBQSR")?;
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
@@ -3132,89 +2991,8 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
             "Argument bqsr-recal-file was missing: Argument 'bqsr-recal-file' is required",
         )
     })?;
+    let filter = read_filter(parser, &filters, &header)?;
     let recal_text = read_recalibration_table(&recal)?;
-
-    let path = std::path::Path::new(&input);
-    // The start of the file decides what it is; for BGZF, the start of the inflated stream.
-    let bytes = gatk_engine::reads::file_start(path)
-        .ok_or_else(|| Thrown::user(gatk_tools::read_walker_refusal::cannot_read(&input, false)))?;
-    let compressed = gatk_tools::read_walker_refusal::is_block_compressed(&bytes);
-    let is_binary = if compressed {
-        gatk_engine::reads::inflated_start(path)
-            .map(|inflated| inflated.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC))
-            .unwrap_or(false)
-    } else {
-        bytes.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC)
-    };
-    // A CRAM is indexed like a BAM: by its `.crai`.
-    let is_cram = bytes.starts_with(b"CRAM");
-    let indexable = is_binary || is_cram;
-    let named_index = read_index(parser, 1, indexable, compressed)?;
-    let index = if indexable {
-        named_index.or_else(|| gatk_engine::reads::find_index(path))
-    } else {
-        None
-    };
-    // An index that is not one is refused by its MAGIC, and the refusal WAITS: `initializeReads`
-    // opens the file, `initializeIntervals` runs next, and a query that does not resolve is
-    // refused before anything asks the index what it is.
-    let (mut source, bad_index) = match &index {
-        // A BAM is opened as PrintReads opens it, the header only; the index is loaded after, and
-        // a refusal of it leaves the source unindexed.
-        Some(index) if is_binary => {
-            let mut source = ReadsDataSource::open_unindexed(path)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?;
-            let bad_index = source.load_index(index).err().map(|_| {
-                index
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            });
-            (source, bad_index)
-        }
-        Some(index) => (open_reads(parser, path, Some(index))?, None),
-        None if is_binary => (
-            ReadsDataSource::open_unindexed(path)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?,
-            None,
-        ),
-        None => (open_reads(parser, path, None)?, None),
-    };
-
-    let header = source.header().clone();
-    let master = master_dictionary(parser)?;
-    let reference = reference_dictionary(parser)?;
-    // `initializeIntervals` runs before `validateSequenceDictionaries`, against the best
-    // available dictionary, so an interval the master does not hold is refused first.
-    let best = master
-        .clone()
-        .or_else(|| reference.clone())
-        .unwrap_or_else(|| header.clone());
-    let (intervals, traverse_unmapped) = interval_arguments(parser, &best)?
-        .map(|parameters| (parameters.intervals, parameters.traverse_unmapped))
-        .unwrap_or_default();
-    reads_input::validate_reads_dictionaries(
-        parser,
-        master.as_ref(),
-        reference.as_ref(),
-        &header,
-        is_cram,
-    )?;
-    // `traversalIsBounded` is intervals OR unmapped reads, so `-L unmapped` alone needs the index.
-    if (!intervals.is_empty() || traverse_unmapped) && index.is_none() {
-        return Err(reads_input::missing_index(
-            parser,
-            "Traversal by intervals was requested but some input files are not indexed.",
-        ));
-    }
-    if let Some(name) = bad_index {
-        return Err(Thrown::non_user(
-            gatk_tools::read_walker_refusal::SAM_FORMAT,
-            format!("Unknown BAM index file type: {name}"),
-        ));
-    }
-    source.set_traverse_unmapped(traverse_unmapped);
-    let filter = read_filter(parser, &resolved_filters, &header)?;
 
     // Every read has its `BI` and `BD` cleared, and is written with its tags in order.
     source.sort_tags();
@@ -13331,6 +13109,7 @@ pub fn gene_expression_evaluation(parser: &Parser) -> Outcome {
 pub fn cram_issue_8768_detector(parser: &Parser) -> Outcome {
     use gatk_tools::cram_issue_8768 as detector;
     use htsjdk_cram::external_codecs::SliceReadStreams;
+    use htsjdk_cram::reader::ReferenceSource as _;
     use htsjdk_cram::record_read::{read_record, RecordReaders, SliceContext};
 
     let input = argument(parser, "input").ok_or_else(|| {
@@ -13384,9 +13163,9 @@ pub fn cram_issue_8768_detector(parser: &Parser) -> Outcome {
         .map(|s| s.name.clone())
         .collect();
 
+    // `ReferenceSource`, whose bases keep the ambiguity codes GATK's own reference makes `N` of.
     let mut reference =
-        gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
-            .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        htsjdk_cram::reader::FastaReference::open(std::path::Path::new(&reference_path));
 
     // The shape of every container, read without decoding a record.
     let metas: Vec<detector::ContainerMeta> = walk
@@ -13439,7 +13218,8 @@ pub fn cram_issue_8768_detector(parser: &Parser) -> Outcome {
             )
         };
         let contig_length = reference
-            .sequence_length(&name)
+            .region_bases(&name, 0, 0)
+            .map(|(_, length)| length)
             .filter(|length| *length > 0)
             .ok_or_else(no_bases)? as i32;
         let matrix = htsjdk_cram::substitution_matrix::SubstitutionMatrix::from_encoded(
@@ -13481,8 +13261,9 @@ pub fn cram_issue_8768_detector(parser: &Parser) -> Outcome {
             let (first, last) = (first.max(1), last.min(contig_length));
             let reference_bases = if first <= last {
                 reference
-                    .query(&name, first, last)
-                    .map_err(|_| no_bases())?
+                    .region_bases(&name, first as usize - 1, (last + 1 - first) as usize)
+                    .ok_or_else(no_bases)?
+                    .0
             } else {
                 Vec::new()
             };
@@ -16971,9 +16752,25 @@ fn rewrite_failure<E>(
     }
 }
 
-/// A BAM written a read at a time that could not be, in [`reads_output::write_file`]'s words.
+/// A reads output that could not be written: `SAMFileWriterFactory`'s words for a file it cannot
+/// open, [`reads_output::write_file`]'s for one that failed later.
 fn could_not_write(output: &str, error: std::io::Error) -> Thrown {
-    Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"))
+    use std::io::ErrorKind::{IsADirectory, NotADirectory, NotFound, PermissionDenied};
+    if !matches!(
+        error.kind(),
+        NotFound | PermissionDenied | IsADirectory | NotADirectory
+    ) {
+        return Thrown::non_user(PORT_FAILURE, format!("could not write {output}: {error}"));
+    }
+    let refused = match output.rsplit_once('.') {
+        Some((_, "cram")) => "Error creating CRAM file",
+        Some((_, "bai")) => "Error creating index file for",
+        _ => "Error opening file",
+    };
+    Thrown::non_user(
+        "htsjdk.samtools.util.RuntimeIOException",
+        format!("{refused}: {}", funcotator::java_file_uri(output)),
+    )
 }
 
 /// `GetPileupSummaries.apply`, which writes one row per biallelic SNP the population VCF carries.
@@ -23885,14 +23682,24 @@ fn catalog_text(path: &str) -> Result<String, Thrown> {
     gunzip(&bytes).map_err(|_| Thrown::user("Error reading from catalog file".to_string()))
 }
 
-/// A `--bqsr-recal-file`, which `GATKReport` reads through `makeZippedInputStream`: gzipped or not.
+/// A `--bqsr-recal-file`, which `BucketUtils.openFile` inflates by its name, not by its bytes.
 pub(crate) fn read_recalibration_table(path: &str) -> Result<String, Thrown> {
-    let refused = || Thrown::user(gatk_tools::read_walker_refusal::cannot_read(path, false));
-    let bytes = std::fs::read(path).map_err(|_| refused())?;
-    if bytes.starts_with(&[0x1f, 0x8b]) {
-        return gunzip(&bytes).map_err(|_| refused());
+    let refused = |reason: &str| {
+        Thrown::user(format!(
+            "Couldn't read file. Error was: {path} with exception: {reason}"
+        ))
+    };
+    let bytes = std::fs::read(path).map_err(|error| {
+        let reason = spark_runners::java_io_reason(&error);
+        refused(&format!("{path} ({reason})"))
+    })?;
+    if [".gz", ".gzip", ".bgz", ".bgzf"]
+        .iter()
+        .any(|extension| path.to_ascii_lowercase().ends_with(extension))
+    {
+        return gunzip(&bytes).map_err(|_| refused("Not in GZIP format"));
     }
-    String::from_utf8(bytes).map_err(|_| refused())
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn gunzip(bytes: &[u8]) -> std::io::Result<String> {

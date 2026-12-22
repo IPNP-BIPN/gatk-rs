@@ -139,6 +139,10 @@ fn write_cram_stream(
     if index {
         writer = writer.with_index();
     }
+    if index {
+        // `createCRAMWriter` opens the index first.
+        OutputFile::create(&index_path)?;
+    }
     let mut out = OutputFile::create(output)?;
     let refused = |error: htsjdk_cram::reader::CramError| {
         if index {

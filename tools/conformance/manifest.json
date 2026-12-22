@@ -8894,6 +8894,7 @@
         "ClipReads",
         "CountReads",
         "CountReadsSpark",
+        "FixMisencodedBaseQualityReads",
         "FlagStat",
         "HaplotypeCaller",
         "PostProcessReadsForRSEM",
