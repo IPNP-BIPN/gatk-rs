@@ -144,6 +144,17 @@ an empty element where an alternate allele has no data (`AS_MQ=57.52,`, the empt
   htsjdk (`VCFEncoder` writing an empty element read back from a file). Once they are accepted,
   the divergence goes away.
 
+## 6. Covering arrays that compare refusals only
+
+An array row the reference refuses is compared like any other, so a tool can stand at share 1.000
+with no accepted run behind it. Two do, because no row of theirs can be accepted offline in the
+pinned image. `compare_measured.py` fails CI when a tool goes from some accepted rows to none.
+
+| tool | why | what compares an accepted run |
+|---|---|---|
+| NVScoreVariants | the image has no python, so the import in `onStartup` fails before an input is opened | the `nvscorevariants` CI job, in the Broad image ([nvscorevariants.md](nvscorevariants.md)) |
+| ParallelCopyGCSDirectoryIntoHDFSSpark | `runTool` demands `gs://` and `hdfs://` paths, then connects to an HDFS name node and lists the bucket | nothing: past those two refusals the port stops with its own `PortLimitation` (section 1) |
+
 ## Compressed size of block-compressed VCFs
 
 VCFs written through `gatk_engine::bgzf` (noodles-bgzf, deflate by zlib-rs) are text-identical

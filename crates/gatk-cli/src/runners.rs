@@ -5542,6 +5542,32 @@ fn legacy_segments_path(output: &str) -> String {
     format!("{directory}{stem}.igv.seg")
 }
 
+/// `VariantContextUtils.initializeMatchExps(names, exps)`'s refusal of lists of two lengths.
+fn a_name_for_each_expression(names: &[String], expressions: &[String]) -> Result<(), Thrown> {
+    if names.len() == expressions.len() {
+        return Ok(());
+    }
+    Err(Thrown::non_user(
+        "java.lang.IllegalArgumentException",
+        format!(
+            "Inconsistent number of provided filter names and expressions: names=[{}] exps=[{}]",
+            names.join(", "),
+            expressions.join(", ")
+        ),
+    ))
+}
+
+/// Its refusal of an expression JEXL does not parse.
+fn invalid_expression(name: &str, text: &str) -> Thrown {
+    Thrown::non_user(
+        "java.lang.IllegalArgumentException",
+        format!(
+            "Argument {name}has a bad value. Invalid expression used ({text}). Please see the JEXL \
+             docs for correct syntax."
+        ),
+    )
+}
+
 /// `VariantFiltration.apply`: JEXL over the record, JEXL over each genotype, and a mask beside
 /// them.
 ///
@@ -5604,42 +5630,62 @@ fn variant_filtration_run(parser: &Parser, stream: bool) -> Outcome {
         message: Some(failure.error.message()),
     })?;
 
-    // `filterExpressions` and `filterNames` are read in step: the nth expression carries the nth
-    // name, and a name list shorter than the expression list is the parser's refusal rather than
-    // this tool's.
+    // `onTraversalStart`'s refusals, in its order.
+    let bad_value = |name: &str, why: &str| {
+        Err(Thrown::command_line(format!(
+            "Argument {name} has a bad value: {why}"
+        )))
+    };
+    if number_or(parser, "cluster-size", 3) <= 1 {
+        return bad_value("cluster-size", "values lower than 2 are not allowed");
+    }
+    if number_or(parser, "mask-extension", 0) < 0 {
+        return bad_value("mask-extension", "negative values are not allowed");
+    }
+    let no_mask = argument(parser, "mask").is_none();
+    for (name, given) in [
+        ("filter-not-in-mask", flag(parser, "filter-not-in-mask")),
+        (
+            "mask-description",
+            argument(parser, "mask-description").is_some(),
+        ),
+    ] {
+        if no_mask && given {
+            return bad_value(
+                name,
+                "argument not allowed if mask argument is not provided",
+            );
+        }
+    }
     // `initializeMatchExps(names, exps)` puts the pairs in a `HashMap`, so a repeated name keeps its
     // LAST expression and is applied, and declared, once. Measured on GATK 4.7.0.0.
-    let paired = |expressions: Vec<String>, names: Vec<String>| -> Vec<(String, String)> {
+    type Compiled = (Vec<(String, String)>, Vec<filtration::MatchExp>);
+    let compiled = |names: &str, expressions: &str| -> Result<Compiled, Thrown> {
+        let (names, expressions) = (arguments(parser, names), arguments(parser, expressions));
+        a_name_for_each_expression(&names, &expressions)?;
         let mut pairs: Vec<(String, String)> = Vec::new();
-        for (index, text) in expressions.into_iter().enumerate() {
-            let name = names.get(index).cloned().unwrap_or_default();
+        for (name, text) in names.into_iter().zip(expressions) {
             match pairs.iter_mut().find(|(known, _)| *known == name) {
                 Some(slot) => slot.1 = text,
                 None => pairs.push((name, text)),
             }
         }
-        pairs
-    };
-    let site_pairs = paired(
-        arguments(parser, "filter-expression"),
-        arguments(parser, "filter-name"),
-    );
-    let genotype_pairs = paired(
-        arguments(parser, "genotype-filter-expression"),
-        arguments(parser, "genotype-filter-name"),
-    );
-    let compile = |pairs: &[(String, String)]| -> Result<Vec<filtration::MatchExp>, Thrown> {
-        pairs
+        let expressions = pairs
             .iter()
             .map(|(name, text)| {
-                filtration::MatchExp::new(name, text).map_err(|error| {
-                    Thrown::user(format!("Invalid JEXL expression detected: {error:?}"))
+                filtration::MatchExp::new(name, text).map_err(|error| match error {
+                    gatk_engine::jexl::JexlError::Unsupported(_) => {
+                        Thrown::user(format!("Invalid JEXL expression detected: {error:?}"))
+                    }
+                    _ => invalid_expression(name, text),
                 })
             })
-            .collect()
+            .collect::<Result<_, _>>()?;
+        Ok((pairs, expressions))
     };
-    let site = compile(&site_pairs)?;
-    let genotype = compile(&genotype_pairs)?;
+    let (site_pairs, site) = compiled("filter-name", "filter-expression")?;
+    let (genotype_pairs, genotype) =
+        compiled("genotype-filter-name", "genotype-filter-expression")?;
 
     // `--mask` is a feature file read whole: what the tool asks of it is where its features are,
     // and a BED and a VCF answer that the same way.
@@ -7854,6 +7900,15 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
         _ => ',',
     };
 
+    let minimum = number_or(parser, "min-base-quality", 0) as i64;
+    let maximum = number_or(parser, "max-base-quality", 127) as i64;
+    for (name, value) in [("min-base-quality", minimum), ("max-base-quality", maximum)] {
+        // Every one of the three is the PARSER's refusal, which is a `CommandLineException` and
+        // therefore status one, whichever side of the byte range the value fell out on.
+        coverage::check_base_quality(name, value)
+            .map_err(|error| Thrown::command_line(error.message()))?;
+    }
+
     let omissions = coverage::Omissions {
         locus_table: flag(parser, "omit-locus-table"),
         depth_output_at_each_base: flag(parser, "omit-depth-output-at-each-base"),
@@ -7902,7 +7957,8 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
 
     // `writeCoverageOutputHeaders`, which `SimpleCSVWriterWrapperWithHeader` refuses when a header
     // repeats a column: two partitions naming one id (a sample and its library both `NA12878`), or
-    // a threshold given twice. The writer has opened every file by then, and each is left empty.
+    // a threshold given twice. The writer has opened every file by then, and each is left empty, by
+    // this refusal and by the later ones (the bins, the reference's contig, the fragment modes).
     // shortcut: the per-sample summary's header is written at the END, so a threshold repeated
     // under `--omit-interval-statistics` fails there in GATK and is not refused here; upgrade if
     // a command line ever repeats one.
@@ -7945,32 +8001,32 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
             let mut seen = std::collections::HashSet::new();
             !header.split(separator).all(|column| seen.insert(column))
         };
+        if !omissions.depth_output_at_each_base {
+            write_file(&output, b"")?;
+        }
+        for (partition, _) in &partitions {
+            let base = format!("{output}.{}", file_partition(partition));
+            let mut empty = Vec::new();
+            if genes_too && *partition == "sample" {
+                empty.extend(["_gene_summary", "_gene_statistics"]);
+            }
+            if !omissions.interval_statistics {
+                empty.extend(["_interval_summary", "_interval_statistics"]);
+            }
+            if !omissions.per_sample_statistics {
+                empty.extend(["_summary", "_statistics"]);
+            }
+            if !omissions.locus_table {
+                empty.extend([
+                    "_cumulative_coverage_counts",
+                    "_cumulative_coverage_proportions",
+                ]);
+            }
+            for suffix in empty {
+                write_file(&format!("{base}{suffix}"), b"")?;
+            }
+        }
         if headers.iter().any(repeats) {
-            if !omissions.depth_output_at_each_base {
-                write_file(&output, b"")?;
-            }
-            for (partition, _) in &partitions {
-                let base = format!("{output}.{}", file_partition(partition));
-                let mut empty = Vec::new();
-                if genes_too && *partition == "sample" {
-                    empty.extend(["_gene_summary", "_gene_statistics"]);
-                }
-                if !omissions.interval_statistics {
-                    empty.extend(["_interval_summary", "_interval_statistics"]);
-                }
-                if !omissions.per_sample_statistics {
-                    empty.extend(["_summary", "_statistics"]);
-                }
-                if !omissions.locus_table {
-                    empty.extend([
-                        "_cumulative_coverage_counts",
-                        "_cumulative_coverage_proportions",
-                    ]);
-                }
-                for suffix in empty {
-                    write_file(&format!("{base}{suffix}"), b"")?;
-                }
-            }
             return Err(Thrown::non_user(
                 "org.broadinstitute.hellbender.exceptions.GATKException",
                 "Only allow unique column headings",
@@ -7995,15 +8051,6 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
                     .to_string(),
             ),
         });
-    }
-
-    let minimum = number_or(parser, "min-base-quality", 0) as i64;
-    let maximum = number_or(parser, "max-base-quality", 127) as i64;
-    for (name, value) in [("min-base-quality", minimum), ("max-base-quality", maximum)] {
-        // Every one of the three is the PARSER's refusal, which is a `CommandLineException` and
-        // therefore status one, whichever side of the byte range the value fell out on.
-        coverage::check_base_quality(name, value)
-            .map_err(|error| Thrown::command_line(error.message()))?;
     }
 
     let filter = read_filter(parser, &filters, &header)?;
@@ -8041,14 +8088,11 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
 
     // The traversal still runs when no file will be written, and two refusals live inside it.
     //
-    // The REFERENCE is asked for the bases under each interval, so a `--reference` that does not
-    // carry the interval's contig is refused here rather than at startup: measured on a row whose
-    // dictionary validation is turned off and whose reference is the corpus's other contig.
-    //
-    // And it is asked only when `--print-base-counts` is on: the base-count field is the one thing
-    // in this table that needs a reference base, so a run without it writes its rows whatever the
-    // reference carries and a run with it is refused. Both rows are in this tool's array.
-    if flag(parser, "print-base-counts") {
+    // `apply` asks the REFERENCE for the base under each locus unless `--include-ref-n-sites`, so a
+    // `--reference` that does not carry the interval's contig is refused here rather than at
+    // startup: measured on rows whose dictionary validation is turned off and whose reference is
+    // the corpus's other contig, with and without `--print-base-counts`, which changes nothing.
+    if !flag(parser, "include-ref-n-sites") {
         if let Some(path) = argument(parser, "reference") {
             let mut reference =
                 gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&path))
@@ -8081,8 +8125,8 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
     }
     // `apply` counts a locus only where the reference base is A, C, G or T, unless
     // `--include-ref-n-sites`. The reference is required, so it is there.
-    // shortcut: an interval the reference cannot answer for (validation off, contig absent) counts
-    // every locus, as the port did before; upgrade if a row measures GATK there.
+    // shortcut: an interval past the end of the reference's contig (validation off) counts every
+    // locus, as the port did before; upgrade if a row measures GATK there.
     let reference_bases: Vec<Option<Vec<u8>>> = match argument(parser, "reference") {
         Some(path) if !flag(parser, "include-ref-n-sites") => {
             let mut reference =
@@ -20274,16 +20318,7 @@ fn variant_eval_report_run(
     // `VariantContextUtils.initializeMatchExps(names, exps)`: the pairs go through a `HashMap`, so a
     // repeated name keeps its first slot and its last expression, and the expressions are created
     // in the map's order. The engine then files them in a `TreeSet` sorted by name.
-    if select_expressions.len() != select_names.len() {
-        return Err(Thrown::non_user(
-            "java.lang.IllegalArgumentException",
-            format!(
-                "Inconsistent number of provided filter names and expressions: names=[{}] exps=[{}]",
-                select_names.join(", "),
-                select_expressions.join(", ")
-            ),
-        ));
-    }
+    a_name_for_each_expression(&select_names, &select_expressions)?;
     let mut paired: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
     for (name, text) in select_names.iter().zip(&select_expressions) {
         paired.insert(name, text);
@@ -20297,13 +20332,7 @@ fn variant_eval_report_run(
             if let gatk_engine::jexl::JexlError::Unsupported(what) = error {
                 return limitation(&format!("JEXL construct not ported: {what}"));
             }
-            Thrown::non_user(
-                "java.lang.IllegalArgumentException",
-                format!(
-                    "Argument {name}has a bad value. Invalid expression used ({text}). Please see \
-                     the JEXL docs for correct syntax."
-                ),
-            )
+            invalid_expression(&name, text)
         })?;
         selects.push(ve::SelectExpression { name, expression });
     }
@@ -22555,6 +22584,8 @@ pub fn select_variants(parser: &Parser) -> Outcome {
     let jexl = !(filter_arguments.select_expressions.is_empty()
         && filter_arguments.select_genotype_expressions.is_empty());
     let jexl_after_subset = jexl && !filter_arguments.apply_jexl_filters_first;
+    gatk_tools::select_variants::check_expressions(&filter_arguments)
+        .map_err(|error| Thrown::non_user(error.java_class(), error.message()))?;
 
     // `--variant-output-filtering` wraps the writer here as it does on the other two tools that
     // write a VCF: the traversal reached the record and the writer decides whether it lands.

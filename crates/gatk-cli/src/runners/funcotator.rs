@@ -188,6 +188,8 @@ fn java_first_line(text: &str) -> String {
 
 /// `IOUtils.extractTarGz(tarGz, destination, overwrite)`: every entry resolved against the
 /// destination, an existing path refused unless overwriting, a directory created, a file written.
+/// GNU long names are followed. The archive is streamed (16 GB), as GATK streams it, so a refusal
+/// leaves the entries before it on disk.
 fn extract_tar_gz(
     archive: &str,
     destination: &std::path::Path,
@@ -196,91 +198,74 @@ fn extract_tar_gz(
     use std::io::Read;
 
     let archive_uri = java_file_uri(archive);
-    let refusal = || Thrown::user(format!("Could not extract data from: {archive_uri}"));
-    let compressed = std::fs::read(archive).map_err(|_| refusal())?;
-    let mut tar = Vec::new();
-    flate2::read::MultiGzDecoder::new(&compressed[..])
-        .read_to_end(&mut tar)
-        .map_err(|_| refusal())?;
-    for entry in tar_entries(&tar) {
-        let path = normalized_join(destination, &entry.name);
-        let shown = path.display().to_string();
-        if path.exists() && !overwrite {
-            return Err(Thrown::user(format!(
-                "Output destination already exists: {}",
-                java_file_uri(&shown)
-            )));
-        }
-        if entry.directory {
-            std::fs::create_dir_all(&path).map_err(|_| refusal())?;
-        } else {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).map_err(|_| refusal())?;
-            }
-            std::fs::write(&path, &entry.data).map_err(|_| refusal())?;
-        }
-    }
-    Ok(())
-}
-
-/// One entry of a tar stream.
-struct TarEntry {
-    name: String,
-    directory: bool,
-    data: Vec<u8>,
-}
-
-/// The directory and regular entries of an uncompressed tar stream, GNU long names followed.
-fn tar_entries(tar: &[u8]) -> Vec<TarEntry> {
-    let field = |block: &[u8], from: usize, to: usize| -> String {
-        let raw = &block[from..to];
+    let refusal =
+        |_: std::io::Error| Thrown::user(format!("Could not extract data from: {archive_uri}"));
+    let file = std::fs::File::open(archive).map_err(refusal)?;
+    let mut tar = flate2::read::MultiGzDecoder::new(std::io::BufReader::new(file));
+    let field = |raw: &[u8]| -> String {
         let end = raw.iter().position(|byte| *byte == 0).unwrap_or(raw.len());
         String::from_utf8_lossy(&raw[..end]).into_owned()
     };
-    let mut out = Vec::new();
-    let mut offset = 0;
     let mut long_name: Option<String> = None;
-    while offset + 512 <= tar.len() {
-        let block = &tar[offset..offset + 512];
-        if block.iter().all(|byte| *byte == 0) {
-            break;
+    loop {
+        let mut block = Vec::with_capacity(512);
+        tar.by_ref()
+            .take(512)
+            .read_to_end(&mut block)
+            .map_err(refusal)?;
+        if block.len() < 512 || block.iter().all(|byte| *byte == 0) {
+            return Ok(());
         }
-        let size = usize::from_str_radix(field(block, 124, 136).trim(), 8).unwrap_or(0);
-        let data_start = offset + 512;
-        let data = &tar[data_start..(data_start + size).min(tar.len())];
-        let mut name = || {
-            long_name.take().unwrap_or_else(|| {
-                let prefix = field(block, 345, 500);
-                let name = field(block, 0, 100);
-                if prefix.is_empty() {
-                    name
-                } else {
-                    format!("{prefix}/{name}")
-                }
-            })
+        // An entry of 8 GB or more has its size in binary, marked by the high bit.
+        let size = if block[124] & 0x80 != 0 {
+            block[128..136]
+                .iter()
+                .fold(0, |size, byte| size << 8 | u64::from(*byte))
+        } else {
+            u64::from_str_radix(field(&block[124..136]).trim(), 8).unwrap_or(0)
         };
+        let mut data = tar.by_ref().take(size);
+        let mut written = 0;
         match block[156] {
-            b'L' => long_name = Some(field(data, 0, data.len())),
-            b'5' => out.push(TarEntry {
-                name: name(),
-                directory: true,
-                data: Vec::new(),
-            }),
-            b'0' | 0 => {
-                let name = name();
-                // A pre-POSIX archive marks a directory by its trailing slash alone.
-                let directory = name.ends_with('/');
-                out.push(TarEntry {
-                    name,
-                    directory,
-                    data: data.to_vec(),
+            b'L' => {
+                let mut name = Vec::new();
+                written = data.read_to_end(&mut name).map_err(refusal)? as u64;
+                long_name = Some(field(&name));
+            }
+            b'0' | b'5' | 0 => {
+                let name = long_name.take().unwrap_or_else(|| {
+                    match (field(&block[345..500]), field(&block[..100])) {
+                        (prefix, name) if prefix.is_empty() => name,
+                        (prefix, name) => format!("{prefix}/{name}"),
+                    }
                 });
+                let path = normalized_join(destination, &name);
+                if path.exists() && !overwrite {
+                    return Err(Thrown::user(format!(
+                        "Output destination already exists: {}",
+                        java_file_uri(&path.display().to_string())
+                    )));
+                }
+                // A pre-POSIX archive marks a directory by its trailing slash alone.
+                if block[156] == b'5' || name.ends_with('/') {
+                    std::fs::create_dir_all(&path).map_err(refusal)?;
+                } else {
+                    if let Some(parent) = path.parent() {
+                        std::fs::create_dir_all(parent).map_err(refusal)?;
+                    }
+                    let mut file = std::fs::File::create(&path).map_err(refusal)?;
+                    written = std::io::copy(&mut data, &mut file).map_err(refusal)?;
+                }
             }
             _ => {}
         }
-        offset = data_start + size.div_ceil(512) * 512;
+        written += std::io::copy(&mut data, &mut std::io::sink()).map_err(refusal)?;
+        if written < size {
+            return Err(refusal(std::io::ErrorKind::UnexpectedEof.into()));
+        }
+        let padding = size.next_multiple_of(512) - size;
+        std::io::copy(&mut tar.by_ref().take(padding), &mut std::io::sink()).map_err(refusal)?;
     }
-    out
 }
 
 /// `destination.resolve(name).normalize()`: `.` dropped and `..` taken back, lexically.
@@ -1794,7 +1779,7 @@ pub fn funcotator(parser: &Parser) -> Outcome {
 
 #[cfg(test)]
 mod copy_hashed_tests {
-    use super::copy_hashed;
+    use super::{copy_hashed, extract_tar_gz};
 
     /// A copy longer than one buffer is the source and carries its digest; a destination that cannot
     /// be created refuses.
@@ -1815,6 +1800,55 @@ mod copy_hashed_tests {
         assert!(std::fs::read(&copy).unwrap() == bytes);
         let nowhere = dir.join("missing/copy").display().to_string();
         assert!(copy_hashed(&source, &nowhere).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A directory, a file longer than a block and one of exactly a block, the first sized in octal
+    /// and the second in binary; an archive cut inside a file refuses.
+    #[test]
+    fn the_archive_is_unpacked_from_its_stream() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("gatk-rs-extract-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = |name: &str, kind: u8, size: &[u8], data: &[u8]| {
+            let mut block = vec![0u8; 512];
+            block[..name.len()].copy_from_slice(name.as_bytes());
+            block[124..124 + size.len()].copy_from_slice(size);
+            block[156] = kind;
+            block.extend(data);
+            block.resize(block.len().next_multiple_of(512), 0);
+            block
+        };
+        let long: Vec<u8> = (0..700u32).map(|i| (i % 251) as u8).collect();
+        let block = [7u8; 512];
+        let tar = [
+            entry("ds/", b'5', b"00000000000", b""),
+            entry("ds/long", b'0', b"00000001274", &long),
+            entry(
+                "ds/block",
+                b'0',
+                &[0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0],
+                &block,
+            ),
+            vec![0u8; 1024],
+        ]
+        .concat();
+        let gzip = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            let file = std::fs::File::create(&path).unwrap();
+            let mut out = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+            out.write_all(bytes).unwrap();
+            out.finish().unwrap();
+            path.display().to_string()
+        };
+        let whole = gzip("whole.tar.gz", &tar);
+        assert!(extract_tar_gz(&whole, &dir, false).is_ok());
+        assert!(std::fs::read(dir.join("ds/long")).unwrap() == long);
+        assert!(std::fs::read(dir.join("ds/block")).unwrap() == block);
+        assert!(extract_tar_gz(&whole, &dir, false).is_err());
+        assert!(extract_tar_gz(&whole, &dir, true).is_ok());
+        let cut = gzip("cut.tar.gz", &tar[..1200]);
+        assert!(extract_tar_gz(&cut, &dir, true).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
