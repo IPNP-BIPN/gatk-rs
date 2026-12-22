@@ -22,7 +22,7 @@
 
 use gatk_engine::allele_frequency_calculator::{AlleleFrequencyCalculator, Priors};
 use gatk_engine::assembly_region_iterator::{
-    group_intervals_by_contig, AssemblyRegionArgs, TraversedRegion,
+    group_intervals_by_contig, ActivityAnswer, AssemblyRegionArgs, TraversedRegion,
 };
 use gatk_engine::assembly_region_trimmer::{AssemblyRegionTrimmer, TrimmerArguments};
 use gatk_engine::assembly_region_walker::{
@@ -39,7 +39,9 @@ use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 
 use crate::genotyping_engine::{Configuration, GenotypePriors, GenotypingEngine};
-use crate::haplotype_caller_engine::{ActiveRegionEvaluator, ActivityType, IsActiveArguments};
+use crate::haplotype_caller_engine::{
+    ActiveRegionEvaluator, ActivityState, ActivityType, IsActiveArguments,
+};
 use crate::hc_genotyping::{CallAnnotator, HcGenotypingArguments, VariantResources};
 use crate::hc_region::{
     assembler_from, genotype_ahead, genotype_region, prepare_region, Ahead, AssemblerArguments,
@@ -547,6 +549,19 @@ fn call_variants_into(
             seen: crate::pileup_based_alleles::SeenReads,
             failure: Option<HaplotypeCallerError>,
         }
+        // A locus a usable given record overlaps is active, before anything else.
+        let forced = |contig: &str, position: i32| {
+            (arguments.given_alleles.as_ref())
+                .is_some_and(|alleles| alleles.forced_at(contig, position))
+        };
+        let activity = |state: &ActivityState| -> ActivityAnswer {
+            let soft_clips = state.kind == ActivityType::HighQualitySoftClips;
+            (state.prob, state.result_value.filter(|_| soft_clips))
+        };
+        // Only the activity looks at the pileups, and by one evaluator: no pileup is made.
+        let by_read = samples.len() == 1
+            && arguments.ploidy_regions.is_empty()
+            && !detection.use_pileup_detection;
         let look = |window: Window| {
             let (mut evaluator, mut custom_evaluators) =
                 (evaluator.clone(), custom_evaluators.clone());
@@ -565,18 +580,34 @@ fn call_variants_into(
                     detection,
                 )
             };
+            let reads = by_read.then(|| window.reads_as_piled_up(&partition, header));
+            let answers = reads.flatten().and_then(|reads| {
+                let mut answers = Vec::new();
+                for interval in window.loci() {
+                    // The walk below stops where a read is malformed.
+                    let states = evaluator.are_active(&reads, interval, bases).ok()?;
+                    answers.extend((interval.start..).zip(states).map(|(position, state)| {
+                        let answer = if forced(&interval.contig, position) {
+                            (1.0, None)
+                        } else {
+                            state.as_ref().map_or((0.0, None), activity)
+                        };
+                        (state.is_some(), answer)
+                    }));
+                }
+                Some(answers)
+            });
+            if let Some(answers) = answers {
+                return (window.answered(answers), looked);
+            }
             let walked = window.walk(&partition, header, &mut |locus, context| {
                 let ref_base = bases[locus.start as usize - 1];
-                // A locus a usable given record overlaps is active, before anything else.
-                if let Some(alleles) = &arguments.given_alleles {
-                    if alleles.forced_at(&locus.contig, locus.start) {
-                        if detection.use_pileup_detection {
-                            (looked.loci).extend(
-                                context.and_then(|context| summary(context, 0.0, ref_base)),
-                            );
-                        }
-                        return (1.0, None);
+                if forced(&locus.contig, locus.start) {
+                    if detection.use_pileup_detection {
+                        (looked.loci)
+                            .extend(context.and_then(|context| summary(context, 0.0, ref_base)));
                     }
+                    return (1.0, None);
                 }
                 let Some(context) = context else {
                     return (0.0, None);
@@ -600,12 +631,7 @@ fn call_variants_into(
                     looked.loci.extend(summary(context, score, ref_base));
                 }
                 match state {
-                    Ok(state) => (
-                        state.prob,
-                        (state.kind == ActivityType::HighQualitySoftClips)
-                            .then_some(state.result_value)
-                            .flatten(),
-                    ),
+                    Ok(state) => activity(&state),
                     Err(error) => {
                         looked.failure.get_or_insert_with(|| {
                             HaplotypeCallerError::new("IllegalStateException", format!("{error:?}"))
