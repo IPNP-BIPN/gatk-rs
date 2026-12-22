@@ -1007,6 +1007,10 @@ fn reference_dictionary(parser: &Parser) -> Result<Option<SamHeader>, Thrown> {
             )),
         });
     }
+    // A `.2bit` is not a FASTA and has neither companion checked.
+    if !path.ends_with(".2bit") {
+        missing_companion_refusal(&path)?;
+    }
     let dictionary = dictionary_path(&path);
     let text = std::fs::read_to_string(&dictionary)
         .map_err(|_| Thrown::user(gatk_tools::read_walker_refusal::cannot_read(&path, false)))?;
@@ -2018,10 +2022,28 @@ fn variant_walker_startup_over(
     variant_walker_validation(parser, input, text, codec, header)
 }
 
+/// `IOUtils.assertFileIsReadable`, which comes before a codec is looked for.
+fn feature_file_refusal(path: &str) -> Result<(), Thrown> {
+    let problem = match std::fs::metadata(path) {
+        Err(_) => "It doesn't exist.",
+        Ok(meta) if !meta.is_file() => "It isn't a regular file",
+        Ok(_) => return Ok(()),
+    };
+    Err(Thrown {
+        failure: Failure::User,
+        exception: "org.broadinstitute.hellbender.exceptions.UserException$CouldNotReadInputFile",
+        message: Some(format!(
+            "Couldn't read file {}. Error was: {problem}",
+            java_path_uri(path)
+        )),
+    })
+}
+
 /// A driving feature file opened: the codec its name resolves to and its text, decompressed when
 /// it is block compressed.
 fn open_feature_input(input: &str) -> Result<(gatk_tools::feature_codec::Codec, String), Thrown> {
     let input = input.to_string();
+    feature_file_refusal(&input)?;
     let codec = gatk_tools::feature_codec::codec_for(&input).ok_or_else(|| {
         Thrown::user(
             index_feature_file::Refusal::NoSuitableCodecs {
@@ -2176,6 +2198,7 @@ fn open_feature_stream(
     ),
     Thrown,
 > {
+    feature_file_refusal(input)?;
     let codec = gatk_tools::feature_codec::codec_for(input).ok_or_else(|| {
         Thrown::user(
             index_feature_file::Refusal::NoSuitableCodecs {
@@ -2814,14 +2837,7 @@ fn print_reads_from(
     let (intervals, traverse_unmapped) = interval_arguments(parser, &best)?
         .map(|parameters| (parameters.intervals, parameters.traverse_unmapped))
         .unwrap_or_default();
-    if !flag(parser, "disable-sequence-dictionary-validation") {
-        if let Some(master) = &master {
-            validate_against_master(master, "reads", &header.sequences)?;
-            if let Some(reference) = &reference {
-                validate_against_master(master, "reference", &reference.sequences)?;
-            }
-        }
-    }
+    validate_sequence_dictionaries(parser, master.as_ref(), reference.as_ref(), &header)?;
     // `traversalIsBounded` is intervals OR unmapped reads, so `-L unmapped` alone needs the index.
     if (!intervals.is_empty() || traverse_unmapped) && !indexed {
         return Err(Thrown::user(
@@ -3560,14 +3576,7 @@ pub fn apply_bqsr(parser: &Parser) -> Outcome {
     let (intervals, traverse_unmapped) = interval_arguments(parser, &best)?
         .map(|parameters| (parameters.intervals, parameters.traverse_unmapped))
         .unwrap_or_default();
-    if !flag(parser, "disable-sequence-dictionary-validation") {
-        if let Some(master) = &master {
-            validate_against_master(master, "reads", &header.sequences)?;
-            if let Some(reference) = &reference {
-                validate_against_master(master, "reference", &reference.sequences)?;
-            }
-        }
-    }
+    validate_sequence_dictionaries(parser, master.as_ref(), reference.as_ref(), &header)?;
     // `traversalIsBounded` is intervals OR unmapped reads, so `-L unmapped` alone needs the index.
     if (!intervals.is_empty() || traverse_unmapped) && index.is_none() {
         return Err(Thrown::user(
@@ -7632,39 +7641,18 @@ pub fn concordance(parser: &Parser) -> Outcome {
         Thrown::command_line("Argument summary was missing: Argument 'summary' is required")
     })?;
 
-    let read_vcf = |path: &str| -> Result<(String, htsjdk_vcf::reader::VcfFile), Thrown> {
-        let bytes = std::fs::read(path).map_err(|_| {
-            Thrown::user(
-                index_feature_file::Refusal::CouldNotReadInputFile {
-                    path: path.to_string(),
-                }
-                .message(),
-            )
-        })?;
-        let text = if crate::bcf::is_bcf(path) {
-            crate::bcf::read_as_text(path)?
-        } else if gatk_tools::read_walker_refusal::is_block_compressed(&bytes) {
-            gatk_engine::bgzf::decompress_all(&bytes)
-                .ok()
-                .and_then(|bytes| String::from_utf8(bytes).ok())
-                .ok_or_else(|| {
-                    Thrown::non_user(
-                        gatk_tools::read_walker_refusal::SAM_FORMAT,
-                        format!("{path} is not a block compressed file"),
-                    )
-                })?
-        } else {
-            String::from_utf8_lossy(&bytes).into_owned()
-        };
-        let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|failure| Thrown {
+    // Both readers are opened, codec and all, before either decodes a record.
+    let (_, truth_text) = open_feature_input(&truth_path)?;
+    let (_, eval_text) = open_feature_input(&eval_path)?;
+    let read_vcf = |text: &str| {
+        htsjdk_vcf::reader::read_vcf(text).map_err(|failure| Thrown {
             failure: Failure::User,
             exception: "htsjdk.tribble.TribbleException",
             message: Some(failure.error.message()),
-        })?;
-        Ok((text, file))
+        })
     };
-    let (truth_text, truth_file) = read_vcf(&truth_path)?;
-    let (_, eval_file) = read_vcf(&eval_path)?;
+    let truth_file = read_vcf(&truth_text)?;
+    let eval_file = read_vcf(&eval_text)?;
 
     // `validateSequenceDictionaries` still runs, and it is the ENGINE's: the master against the
     // reads, the reference and the features, then the reference against the reads. Only the best
@@ -14235,23 +14223,37 @@ fn compare_references_read(
     Ok(references)
 }
 
-/// `UserException.MissingReferenceFaiFile`, which `CachingIndexedFastaSequenceFile.checkAndCreate`
-/// raises for a FASTA with no `.fai` beside it.
-fn missing_fai_refusal(reference: &str) -> Result<(), Thrown> {
-    let fai = format!("{reference}.fai");
-    if std::path::Path::new(reference).exists() && !std::path::Path::new(&fai).exists() {
-        return Err(Thrown {
-            failure: Failure::User,
-            exception:
-                "org.broadinstitute.hellbender.exceptions.UserException$MissingReferenceFaiFile",
-            message: Some(format!(
-                "Fasta index file file://{} for reference file://{} does not exist. Please see \
-                 https://gatk.broadinstitute.org/hc/articles/360035531652-FASTA-Reference-genome-format \
-                 for help creating it.",
-                java_absolute_path(&fai),
-                java_absolute_path(reference)
-            )),
-        });
+/// `UserException.MissingReferenceFaiFile` and then `MissingReferenceDictFile`, which
+/// `CachingIndexedFastaSequenceFile.checkFastaPath` raises for a FASTA without either beside it.
+fn missing_companion_refusal(reference: &str) -> Result<(), Thrown> {
+    if !std::path::Path::new(reference).exists() {
+        return Ok(());
+    }
+    for (kind, companion, exception) in [
+        (
+            "index",
+            format!("{reference}.fai"),
+            "org.broadinstitute.hellbender.exceptions.UserException$MissingReferenceFaiFile",
+        ),
+        (
+            "dict",
+            dictionary_path(reference),
+            "org.broadinstitute.hellbender.exceptions.UserException$MissingReferenceDictFile",
+        ),
+    ] {
+        if !std::path::Path::new(&companion).exists() {
+            return Err(Thrown {
+                failure: Failure::User,
+                exception,
+                message: Some(format!(
+                    "Fasta {kind} file {} for reference {} does not exist. Please see \
+                     https://gatk.broadinstitute.org/hc/articles/360035531652-FASTA-Reference-genome-format \
+                     for help creating it.",
+                    java_path_uri(&companion),
+                    java_path_uri(reference)
+                )),
+            });
+        }
     }
     Ok(())
 }
@@ -18219,7 +18221,7 @@ pub fn shift_fasta(parser: &Parser) -> Outcome {
     // validates the dictionaries whether or not its traversal uses any of them, so those refusals
     // are this tool's refusals too.
     let master = master_dictionary(parser)?;
-    missing_fai_refusal(&reference_path)?;
+    missing_companion_refusal(&reference_path)?;
     let mut reference =
         gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&reference_path))
             .map_err(|error| Thrown::user(format!("{error:?}")))?;
@@ -25974,20 +25976,7 @@ pub(crate) fn annotated_intervals(
     path: &str,
 ) -> Result<gatk_tools::annotated_interval::AnnotatedIntervalCollection, Thrown> {
     let uri = format!("file://{}", java_absolute_path(path));
-    let meta = std::fs::metadata(path);
-    let problem = match &meta {
-        Err(_) => Some("It doesn't exist."),
-        Ok(meta) if !meta.is_file() => Some("It isn't a regular file"),
-        Ok(_) => None,
-    };
-    if let Some(problem) = problem {
-        return Err(Thrown {
-            failure: Failure::User,
-            exception:
-                "org.broadinstitute.hellbender.exceptions.UserException$CouldNotReadInputFile",
-            message: Some(format!("Couldn't read file {uri}. Error was: {problem}")),
-        });
-    }
+    feature_file_refusal(path)?;
     if !(path.ends_with(".seg") || path.ends_with(".maf") || path.ends_with(".maf.annotated")) {
         return Err(bad_input(format!("Could not parse xsv file: {uri}")));
     }
