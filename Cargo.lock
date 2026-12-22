@@ -1224,7 +1224,6 @@ dependencies = [
  "libdeflate-sys",
  "libz-rs-sys",
  "md-5",
- "rayon",
  "regex",
  "serde_json",
  "sha2",
