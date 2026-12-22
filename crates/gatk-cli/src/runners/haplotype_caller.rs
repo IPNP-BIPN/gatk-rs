@@ -1231,6 +1231,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         priors
     });
     let arguments = HaplotypeCallerArguments {
+        intervals_apart: spark && !flag(parser, "strict"),
         trimmer: TrimmerArguments {
             assembly_region_padding: region.assembly_region_padding,
             indel_padding_for_genotyping: region.indel_padding_for_genotyping,
@@ -1713,66 +1714,95 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         } else {
             Box::new(std::iter::empty())
         };
-        let mut stream = stream.peekable();
-        let mut held: Vec<htsjdk_bam::record::BamRecord> = Vec::new();
-        let mut outcome = Ok(());
-        'shards: for interval in &traversal {
-            let (contig_index, contig_length) = header
-                .sequences
-                .iter()
-                .position(|sequence| sequence.name == interval.contig)
-                .map_or((-1, interval.end), |index| {
+        let shards: Vec<gatk_engine::interval::SimpleInterval> = (traversal.iter())
+            .flat_map(|interval| {
+                (interval.start..=interval.end)
+                    .step_by(shard_size as usize)
+                    .map(|start| gatk_engine::interval::SimpleInterval {
+                        contig: interval.contig.clone(),
+                        start,
+                        end: (start + shard_size - 1).min(interval.end),
+                    })
+            })
+            .collect();
+        let held: Vec<htsjdk_bam::record::BamRecord> = Vec::new();
+        let ahead = std::cell::RefCell::new((stream.peekable(), held));
+        let stopped = std::cell::RefCell::new(None);
+        // The shards come in order, each once.
+        let reads_of = |shard: &gatk_engine::interval::SimpleInterval| -> Result<Vec<_>, Thrown> {
+            let (contig_index, contig_length) = (header.sequences.iter())
+                .position(|sequence| sequence.name == shard.contig)
+                .map_or((-1, shard.end), |index| {
                     (index as i32, header.sequences[index].length)
                 });
-            for start in (interval.start..=interval.end).step_by(shard_size as usize) {
-                let shard = gatk_engine::interval::SimpleInterval {
-                    contig: interval.contig.clone(),
-                    start,
-                    end: (start + shard_size - 1).min(interval.end),
-                };
-                let padded_start = (shard.start - shard_padding).max(1);
-                let padded_end = (shard.end + shard_padding).min(contig_length);
-                let in_shard = |read: &htsjdk_bam::record::BamRecord| {
-                    read.reference_index == contig_index
-                        && read.alignment_start <= padded_end
-                        && read.alignment_end() >= padded_start
-                };
-                if queried {
-                    held.retain(in_shard);
-                    while let Some(read) = stream.next_if(|read| {
-                        !read.as_ref().is_ok_and(|read| {
-                            (read.reference_index, read.alignment_start)
-                                > (contig_index, padded_end)
-                        })
-                    }) {
-                        let read = read.map_err(Thrown::user)?;
-                        held.extend(prepare(read)?.filter(in_shard));
-                    }
-                } else {
-                    held = reads
-                        .iter()
-                        .filter(|read| in_shard(read))
-                        .cloned()
-                        .collect();
-                }
-                let shard_reads =
-                    gatk_engine::assembly_region_walker::WalkerReads::held(&held, &header);
-                outcome = hc::call_variants_to(
-                    &shard_reads,
-                    &header,
-                    std::slice::from_ref(&shard),
-                    &arguments,
-                    &annotator,
-                    &resources,
-                    &mut contig_bases,
-                    &mut random,
-                    assembly_variants.as_ref().map(|(_, queue)| queue),
-                    &mut |calls| streamed.take(calls),
-                );
-                if outcome.is_err() {
-                    break 'shards;
-                }
+            let padded_start = (shard.start - shard_padding).max(1);
+            let padded_end = (shard.end + shard_padding).min(contig_length);
+            let in_shard = |read: &htsjdk_bam::record::BamRecord| {
+                read.reference_index == contig_index
+                    && read.alignment_start <= padded_end
+                    && read.alignment_end() >= padded_start
+            };
+            if !queried {
+                let reads = reads.iter().filter(|read| in_shard(read));
+                return Ok(reads.cloned().collect());
             }
+            let (stream, held) = &mut *ahead.borrow_mut();
+            held.retain(in_shard);
+            while let Some(read) = stream.next_if(|read| {
+                !read.as_ref().is_ok_and(|read| {
+                    (read.reference_index, read.alignment_start) > (contig_index, padded_end)
+                })
+            }) {
+                let read = read.map_err(Thrown::user)?;
+                held.extend(prepare(read)?.filter(in_shard));
+            }
+            Ok(held.clone())
+        };
+        let shard_reads = gatk_engine::assembly_region_walker::WalkerReads {
+            query: Box::new(|shard| match reads_of(&shard.intervals[0]) {
+                Ok(reads) => {
+                    let (shard, header) = (shard.clone(), &header);
+                    let overlaps = gatk_engine::assembly_region_walker::overlaps_shard;
+                    Box::new(
+                        (reads.into_iter())
+                            .filter(move |read| overlaps(read, &shard, header))
+                            .map(Ok),
+                    )
+                }
+                Err(thrown) => {
+                    stopped.borrow_mut().get_or_insert(thrown);
+                    Box::new(std::iter::once(Err(String::new())))
+                }
+            }),
+            window: None,
+            strict_order: false,
+        };
+        // A file beside the calls is each shard's own, as are the loci and the reads pileup
+        // detection gathers.
+        let apart = arguments.leaves_files() || arguments.pileup_detection.use_pileup_detection;
+        let at_once = if apart { 1 } else { shards.len().max(1) };
+        let outcome = gatk_tools::in_order::write_behind(
+            |calls| streamed.take(calls),
+            |emit| {
+                shards.chunks(at_once).try_for_each(|shards| {
+                    hc::call_variants_to(
+                        &shard_reads,
+                        &header,
+                        shards,
+                        &arguments,
+                        &annotator,
+                        &resources,
+                        &mut contig_bases,
+                        &mut random,
+                        assembly_variants.as_ref().map(|(_, queue)| queue),
+                        emit,
+                    )
+                })
+            },
+        );
+        drop(shard_reads);
+        if let Some(thrown) = stopped.into_inner() {
+            return Err(thrown);
         }
         outcome
     } else {
@@ -1787,17 +1817,22 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         } else {
             gatk_engine::assembly_region_walker::WalkerReads::held(&reads, &header)
         };
-        hc::call_variants_to(
-            &walker_reads,
-            &header,
-            &traversal,
-            &arguments,
-            &annotator,
-            &resources,
-            &mut contig_bases,
-            &mut random,
-            assembly_variants.as_ref().map(|(_, queue)| queue),
-            &mut |calls| streamed.take(calls),
+        gatk_tools::in_order::write_behind(
+            |calls| streamed.take(calls),
+            |emit| {
+                hc::call_variants_to(
+                    &walker_reads,
+                    &header,
+                    &traversal,
+                    &arguments,
+                    &annotator,
+                    &resources,
+                    &mut contig_bases,
+                    &mut random,
+                    assembly_variants.as_ref().map(|(_, queue)| queue),
+                    emit,
+                )
+            },
         )
     };
     drop(random);
@@ -1916,7 +1951,7 @@ fn gvcf_combiner(
 /// the combiner's, then the encoder's, and a refusal leaves the output untouched, as when the
 /// held text was refused before it was written.
 struct StreamedVcf<'a> {
-    parser: &'a Parser,
+    opening: super::vcf_stream::Opening,
     output: &'a str,
     header: &'a VcfHeader,
     encoder: htsjdk_vcf::encoder::VcfEncoder<'a>,
@@ -1929,8 +1964,6 @@ struct StreamedVcf<'a> {
     /// Opened at the first record, so a run that fails before any writes nothing.
     stream: Option<super::vcf_stream::VcfStream>,
     line: String,
-    /// `VariantsSparkSink`'s file: see [`super::vcf_stream::VcfStream::open_spark`].
-    spark: bool,
 }
 
 impl<'a> StreamedVcf<'a> {
@@ -1942,7 +1975,7 @@ impl<'a> StreamedVcf<'a> {
         spark: bool,
     ) -> Self {
         StreamedVcf {
-            parser,
+            opening: super::vcf_stream::Opening::of(parser, spark),
             output,
             header,
             encoder: htsjdk_vcf::encoder::VcfEncoder::new(header)
@@ -1953,7 +1986,6 @@ impl<'a> StreamedVcf<'a> {
             encoding: None,
             stream: None,
             line: String::new(),
-            spark,
         }
     }
 
@@ -2010,14 +2042,9 @@ impl<'a> StreamedVcf<'a> {
 
     /// The file, opened with its header at the first use.
     fn open(&mut self) -> &mut super::vcf_stream::VcfStream {
-        let (parser, output, header, spark) = (self.parser, self.output, self.header, self.spark);
+        let (opening, output, header) = (self.opening, self.output, self.header);
         self.stream.get_or_insert_with(|| {
-            let open = if spark {
-                super::vcf_stream::VcfStream::open_spark
-            } else {
-                super::vcf_stream::VcfStream::open
-            };
-            open(parser, output, &header.write())
+            super::vcf_stream::VcfStream::open_as(opening, output, &header.write())
         })
     }
 

@@ -116,9 +116,66 @@ pub struct DbsnpCursor {
     passed: std::collections::HashSet<String>,
     /// Whether the index has moved the cursor, past contigs that `passed` does not name.
     moved: bool,
+    /// What reading ahead on `contig` met: every later site of it meets it too.
+    failed: Option<String>,
+}
+
+/// The records that start in a stretch of a contig, read ahead of the sites in it.
+#[derive(Debug, Clone, Default)]
+pub struct StartingIn {
+    records: Vec<VariantContext>,
+    /// What reading them met, and the start of the last record before it: a site from there on
+    /// meets it.
+    failure: Option<(i64, String)>,
+}
+
+impl StartingIn {
+    /// [`Dbsnp::starting_at`] for a site of the stretch.
+    pub fn at(&self, start: i64) -> Result<Vec<&VariantContext>, String> {
+        match &self.failure {
+            Some((last, message)) if start >= *last => Err(message.clone()),
+            _ => Ok((self.records.iter())
+                .filter(|record| record.start == start)
+                .collect()),
+        }
+    }
 }
 
 impl DbsnpCursor {
+    fn starting_in(&mut self, contig: &str, from: i64, to: i64) -> StartingIn {
+        if self.contig.as_deref() != Some(contig) {
+            self.failed = None;
+        }
+        let mut stretch = StartingIn::default();
+        let mut last = i64::MIN;
+        let read = (|| -> Result<(), String> {
+            if let Some(message) = self.failed.take() {
+                return Err(message);
+            }
+            stretch.records = self.starting_at(contig, from)?;
+            last = from;
+            while let Some(record) = self.read()? {
+                if record.contig != contig || record.start > to {
+                    self.ahead = Some(record);
+                    break;
+                }
+                last = record.start;
+                stretch.records.push(record);
+            }
+            Ok(())
+        })();
+        self.start = to;
+        self.found = (stretch.records.iter())
+            .filter(|record| record.start == to)
+            .cloned()
+            .collect();
+        if let Err(message) = read {
+            self.failed = Some(message.clone());
+            stretch.failure = Some((last, message));
+        }
+        stretch
+    }
+
     fn read(&mut self) -> Result<Option<VariantContext>, String> {
         if let Some(record) = self.ahead.take() {
             return Ok(Some(record));
@@ -242,6 +299,7 @@ impl Dbsnp {
             found: Vec::new(),
             passed: std::collections::HashSet::new(),
             moved: false,
+            failed: None,
         })))
     }
 
@@ -275,6 +333,20 @@ impl Dbsnp {
                 .map(|index| records[*index].clone())
                 .collect()),
             Dbsnp::Cursor(cursor) => cursor.borrow_mut().starting_at(contig, start),
+        }
+    }
+
+    /// The records starting from `from` to `to`, for the sites there. Stretches come as sites do:
+    /// in increasing order on a contig.
+    pub fn starting_in(&self, contig: &str, from: i64, to: i64) -> StartingIn {
+        match self {
+            Dbsnp::Index { .. } => StartingIn {
+                records: (from..=to)
+                    .flat_map(|start| self.starting_at(contig, start).expect("an index"))
+                    .collect(),
+                failure: None,
+            },
+            Dbsnp::Cursor(cursor) => cursor.borrow_mut().starting_in(contig, from, to),
         }
     }
 }
@@ -1371,5 +1443,45 @@ mod dbsnp_tests {
             Box::new(|_, _| None),
         );
         assert!(unsorted.starting_at("chr1", 31).is_err());
+    }
+
+    /// A stretch read ahead answers each of its sites as the cursor would asked there, a refusal
+    /// included, and a refusal met ahead of the sites waits for the first one that meets it.
+    #[test]
+    fn a_stretch_answers_each_site_as_the_cursor_does() {
+        let mut unsorted = records();
+        unsorted.swap(2, 3);
+        for file in [records(), unsorted] {
+            let cursor = || {
+                let file = file.clone();
+                Dbsnp::cursor(Box::new(file.into_iter().map(Ok)), Box::new(|_, _| None))
+            };
+            let mut refused = 0;
+            for length in [1, 2, 7, 25, 100] {
+                let ahead = cursor();
+                for contig in ["chr1", "chr2", "chr3"] {
+                    for from in (1..=50).step_by(length) {
+                        let to = from + length as i64 - 1;
+                        let stretch = ahead.starting_in(contig, from, to);
+                        for start in from..=to {
+                            let want = cursor().starting_at(contig, start);
+                            let found = stretch.at(start);
+                            assert_eq!(found.is_err(), want.is_err(), "{contig}:{start} {length}");
+                            if let Ok(want) = want {
+                                let found = found.unwrap().into_iter().cloned().collect();
+                                assert_eq!(ids(Ok(found)), ids(Ok(want)), "{contig}:{start}");
+                            } else {
+                                refused += 1;
+                            }
+                        }
+                    }
+                    if refused > 0 {
+                        // The run ends at its first refusal.
+                        break;
+                    }
+                }
+            }
+            assert_eq!(refused > 0, file != records());
+        }
     }
 }

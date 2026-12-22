@@ -237,6 +237,22 @@ pub struct Collector {
     alt_tables: HashMap<String, Vec<AltSiteRecord>>,
 }
 
+/// Per sample, per context, counts by depth bin: `more`'s added to `counts`.
+fn add_counts<K: std::hash::Hash + Eq>(
+    counts: &mut HashMap<String, HashMap<K, HashMap<i32, i64>>>,
+    more: HashMap<String, HashMap<K, HashMap<i32, i64>>>,
+) {
+    for (sample, contexts) in more {
+        let counts = counts.entry(sample).or_default();
+        for (context, bins) in contexts {
+            let counts = counts.entry(context).or_default();
+            for (bin, count) in bins {
+                *counts.entry(bin).or_default() += count;
+            }
+        }
+    }
+}
+
 /// A place in a run to come back to: the counts there, and how many rows each alt table had.
 #[derive(Debug, Clone)]
 pub struct Mark {
@@ -268,6 +284,15 @@ impl Collector {
             alt_tables: tables,
             ..mark.counts.clone()
         };
+    }
+
+    /// The loci `later` processed, after this one's.
+    pub fn append(&mut self, later: Collector) {
+        add_counts(&mut self.ref_counts, later.ref_counts);
+        add_counts(&mut self.alt_counts, later.alt_counts);
+        for (sample, rows) in later.alt_tables {
+            self.alt_tables.entry(sample).or_default().extend(rows);
+        }
     }
 
     pub fn new(args: Args, samples: &[String]) -> Self {

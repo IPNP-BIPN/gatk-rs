@@ -245,24 +245,6 @@ pub struct TraversedRegion {
     pub is_active: bool,
 }
 
-/// A locus with its position, as the traversal sees it.
-struct LocusPosition {
-    contig: String,
-    position: i32,
-}
-
-impl Located for LocusPosition {
-    fn contig(&self) -> &str {
-        &self.contig
-    }
-    fn start(&self) -> i32 {
-        self.position
-    }
-    fn stop(&self) -> i32 {
-        self.position
-    }
-}
-
 /// `AssemblyRegionIterator`, run to exhaustion.
 ///
 /// `contexts` is what `LocusIteratorByState` produced over the shard's reads, in order;
@@ -343,7 +325,9 @@ pub fn unfilled_regions<C: Located>(
         contexts,
         &shard.intervals,
         header,
-        |locus: &EmittedLocus, context: Option<&C>| cutter.add(locus, || is_active(locus, context)),
+        |locus: &EmittedLocus, context: Option<&C>| {
+            cutter.add(locus.interval.start, || is_active(locus, context))
+        },
     )?;
     cutter.finish()
 }
@@ -448,34 +432,29 @@ impl<'a> RegionCutter<'a> {
         Ok(())
     }
 
-    /// One locus: `is_active` is asked only once the profile has been popped.
+    /// One locus of the shard, by its position: `is_active` is asked only once the profile has been
+    /// popped.
     pub fn add(
         &mut self,
-        locus: &EmittedLocus,
+        position: i32,
         is_active: impl FnOnce() -> ActivityAnswer,
     ) -> Result<(), RegionError> {
         // Ordering matters: the profile is popped before the pileup is added, and the force flag
         // is "this locus does not continue the profile".
         if !self.profile.is_empty() {
-            let force = locus.interval.start != self.profile.end() + 1;
+            let force = position != self.profile.end() + 1;
             self.push_popped(force)?;
         }
 
         let (prob, hq_soft_clips) = is_active();
-        self.profile
-            .add_state(locus.interval.start, prob, hq_soft_clips);
+        self.profile.add_state(position, prob, hq_soft_clips);
 
         // A pending region becomes ready only once the loci have advanced past the end of its
         // padded span, which is what guarantees its reads have been read.
-        if let Some(front) = self.pending.front() {
-            let here = LocusPosition {
-                contig: locus.interval.contig.clone(),
-                position: locus.interval.start,
-            };
-            if is_after(&here, front.padded_span(), self.header) == Some(true) {
-                let region = self.pending.pop_front().expect("just peeked");
-                self.ready.push(self.cut(&region));
-            }
+        if let Some(region) =
+            (self.pending).pop_front_if(|front| position > front.padded_span().end)
+        {
+            self.ready.push(self.cut(&region));
         }
         Ok(())
     }
@@ -517,8 +496,10 @@ impl<'a> RegionCutter<'a> {
 /// `reads` is the shard's reads in the order the read cache hands them over, pulled only as far as
 /// the region being filled needs: a read is gone once it is behind the region and not in it.
 pub struct RegionFiller<'h, I: Iterator<Item = BamRecord>> {
-    reads: std::iter::Peekable<I>,
-    ready: std::vec::IntoIter<CutRegion>,
+    reads: I,
+    /// The reads drawn and not yet behind the regions.
+    drawn: std::collections::VecDeque<BamRecord>,
+    ready: std::collections::VecDeque<CutRegion>,
     force_active: bool,
     header: &'h SamHeader,
     previous_region_reads: Vec<BamRecord>,
@@ -532,12 +513,52 @@ impl<'h, I: Iterator<Item = BamRecord>> RegionFiller<'h, I> {
         header: &'h SamHeader,
     ) -> RegionFiller<'h, I> {
         RegionFiller {
-            reads: reads.peekable(),
-            ready: ready.into_iter(),
+            reads,
+            drawn: Default::default(),
+            ready: ready.into(),
             force_active,
             header,
             previous_region_reads: Vec::new(),
         }
+    }
+
+    /// More regions, after those not handed out yet.
+    pub fn add_regions(&mut self, regions: Vec<CutRegion>) {
+        self.ready.extend(regions);
+    }
+
+    /// More reads, after those given so far.
+    pub fn add_reads(&mut self, reads: impl Iterator<Item = BamRecord>) {
+        self.drawn.extend(reads);
+    }
+
+    /// The regions not handed out yet.
+    pub fn ready(&self) -> &std::collections::VecDeque<CutRegion> {
+        &self.ready
+    }
+
+    /// The next region without its reads, for a caller that will not look at them. The reads that
+    /// end before the region after it are dropped, so a stretch nobody reads holds none.
+    pub fn next_unfilled(&mut self) -> Option<Result<TraversedRegion, RegionError>> {
+        let cut = self.ready.pop_front()?;
+        let from = self.ready.front().map_or(i32::MIN, |next| next.padded.0);
+        self.previous_region_reads
+            .retain(|read| read_utils::end(read) >= from);
+        while let Some(read) = self
+            .drawn
+            .pop_front_if(|read| read_utils::start(read) <= cut.padded.1)
+        {
+            if read_utils::end(&read) >= from {
+                self.previous_region_reads.push(read);
+            }
+        }
+        Some(cut.region(self.header).map(|mut region| {
+            region.set_is_active(cut.is_active || self.force_active);
+            TraversedRegion {
+                is_active: region.is_active(),
+                region,
+            }
+        }))
     }
 
     fn fill(&mut self, mut region: AssemblyRegion) -> Result<TraversedRegion, RegionError> {
@@ -553,7 +574,13 @@ impl<'h, I: Iterator<Item = BamRecord>> RegionFiller<'h, I> {
                 region.add(read, header)?;
             }
         }
-        while let Some(read) = self.reads.peek() {
+        loop {
+            if self.drawn.is_empty() {
+                self.drawn.extend(self.reads.next());
+            }
+            let Some(read) = self.drawn.front() else {
+                break;
+            };
             // `IntervalUtils.isAfter(read, paddedSpan, dict)` on the read, whose end matters: a
             // read is left in the cache only when its **start** is past the region's end.
             let read_interval = Span {
@@ -564,7 +591,7 @@ impl<'h, I: Iterator<Item = BamRecord>> RegionFiller<'h, I> {
             if is_after(&read_interval, &padded, header) == Some(true) {
                 break;
             }
-            let read = self.reads.next().expect("just peeked");
+            let read = self.drawn.pop_front().expect("just looked");
             if padded.overlaps(read_interval.contig, read_interval.start, read_interval.end) {
                 region.add(read, header)?;
             }
@@ -572,7 +599,7 @@ impl<'h, I: Iterator<Item = BamRecord>> RegionFiller<'h, I> {
 
         // `previousRegionReads`, of which the next fill adds back only those that overlap its padded
         // span, in this order: those are the only ones copied.
-        self.previous_region_reads = match self.ready.as_slice().first() {
+        self.previous_region_reads = match self.ready.front() {
             Some(next) => {
                 let next = next.padded_span(header);
                 region
@@ -601,37 +628,11 @@ impl<'h, I: Iterator<Item = BamRecord>> RegionFiller<'h, I> {
     }
 }
 
-impl<'s> RegionFiller<'_, Box<dyn Iterator<Item = BamRecord> + 's>> {
-    /// More regions to fill, after those already handed out, and the reads they add.
-    pub fn extend(
-        &mut self,
-        reads: Box<dyn Iterator<Item = BamRecord> + 's>,
-        regions: Vec<CutRegion>,
-    ) {
-        let rest: Vec<BamRecord> = std::mem::replace(
-            &mut self.reads,
-            (Box::new(std::iter::empty()) as Box<dyn Iterator<Item = BamRecord> + 's>).peekable(),
-        )
-        .collect();
-        self.reads = (Box::new(rest.into_iter().chain(reads))
-            as Box<dyn Iterator<Item = BamRecord> + 's>)
-            .peekable();
-        self.ready = self
-            .ready
-            .as_slice()
-            .iter()
-            .copied()
-            .chain(regions)
-            .collect::<Vec<_>>()
-            .into_iter();
-    }
-}
-
 impl<I: Iterator<Item = BamRecord>> Iterator for RegionFiller<'_, I> {
     type Item = Result<TraversedRegion, RegionError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let region = self.ready.next()?.region(self.header);
+        let region = self.ready.pop_front()?.region(self.header);
         Some(region.and_then(|region| self.fill(region)))
     }
 }

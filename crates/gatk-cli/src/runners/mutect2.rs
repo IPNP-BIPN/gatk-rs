@@ -902,17 +902,22 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
         held: Vec::new(),
         stopped: None,
     };
-    let called = m2::call_variants(
-        &walker_reads,
-        &header,
-        &traversal,
-        &arguments,
-        &resources,
-        &annotator,
-        &mut contig_bases,
-        &mut random,
-        assembly_variants.as_ref().map(|(_, queue)| queue),
-        &mut |region| calls.take(region),
+    let called = gatk_tools::in_order::write_behind(
+        |region| calls.take(region),
+        |emit| {
+            m2::call_variants(
+                &walker_reads,
+                &header,
+                &traversal,
+                &arguments,
+                &resources,
+                &annotator,
+                &mut contig_bases,
+                &mut random,
+                assembly_variants.as_ref().map(|(_, queue)| queue),
+                emit,
+            )
+        },
     );
     // `--debug-assembly-variants-out`: an empty header, the queue, indexed on the fly.
     if let Some((path, queue)) = &assembly_variants {
@@ -1074,7 +1079,7 @@ impl CallWriter<'_> {
 
 /// Whether a read overlaps a shard's padded intervals, which is all `ReadShard`'s query hands the
 /// walker. A read none of them reaches is never seen, filtered or clipped by the reference, and
-/// holding it held the whole BAM, which `traverse_with_pileups` then scanned once per shard. A
+/// holding it held the whole BAM, which the traversal then scanned once per shard. A
 /// padding `validate()` will refuse keeps every read, as before.
 fn shard_reach(
     traversal: &[gatk_engine::interval::SimpleInterval],
@@ -1148,8 +1153,10 @@ fn resource(
     traversal: &[gatk_engine::interval::SimpleInterval],
     near: bool,
 ) -> Result<m2::Resource, Thrown> {
-    if let Some(indexed) = near.then(|| IndexedResource::open(path)).flatten() {
-        return Ok(m2::Resource::near(Box::new(indexed)));
+    // Opened twice: once for the loci's activity, once for the regions called behind them.
+    let indexed = || near.then(|| IndexedResource::open(path)).flatten();
+    if let (Some(first), Some(second)) = (indexed(), indexed()) {
+        return Ok(m2::Resource::near([Box::new(first), Box::new(second)]));
     }
     Ok(m2::Resource::held(match resource_near(path, traversal) {
         Some(records) => records,

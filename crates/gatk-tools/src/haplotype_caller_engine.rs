@@ -122,6 +122,7 @@ impl RunningAverage {
 }
 
 /// The active-region evaluator: `isActive` with the engine it builds for it.
+#[derive(Clone)]
 pub struct ActiveRegionEvaluator {
     arguments: IsActiveArguments,
     ploidy: usize,

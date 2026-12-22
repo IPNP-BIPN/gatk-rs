@@ -1,11 +1,13 @@
-//! Work spread over threads, its results taken back in the order of the items (#1467): what lets
-//! HaplotypeCaller prepare assembly regions on every core while everything observable (the
-//! generator's draws, the genotyping engine's state, the writers) still happens region by region.
+//! An assembly region traversal spread over threads (#1467): the loci are walked and the regions
+//! called on every core, while what one region hands the next (the generator's draws, the
+//! genotyping engine's memory) stays in order on the calling thread, and the output is written
+//! behind it.
 
-use std::collections::BTreeMap;
+use gatk_engine::assembly_region_walker::{RegionWalk, Step, WalkedWindow, WalkerError, Window};
+use gatk_engine::java_random::JavaRandom;
+use std::collections::{HashMap, VecDeque};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Mutex};
+use std::sync::{Condvar, Mutex, MutexGuard};
 
 /// `RAYON_NUM_THREADS` when it is a positive count, else the cores: the one knob
 /// `tools/coverage/thread_independence.py` turns, as for the Spark tools' BWA.
@@ -17,150 +19,405 @@ pub fn threads() -> usize {
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |count| count.get()))
 }
 
-/// `finish(work(item))` for each item, in the items' order, as a plain loop would.
-///
-/// With more than one thread, `work` runs on `threads` threads, at most `2 * threads` items ahead
-/// of the one being finished, which bounds the memory. The items are pulled, and `finish` runs, on
-/// the calling thread only. The first error, of a pull or of `finish`, is returned once every
-/// earlier item is finished and no later one has been: what the loop would have done, provided
-/// `work` has no effect beyond its result. A panic in `work` is resumed here, at its item's turn.
-pub fn map_in_order<T: Send, R: Send, E>(
-    mut items: impl Iterator<Item = Result<T, E>>,
-    threads: usize,
-    work: impl Fn(T) -> R + Sync,
-    mut finish: impl FnMut(R) -> Result<(), E>,
-) -> Result<(), E> {
-    if threads <= 1 {
-        for item in items {
-            finish(work(item?))?;
-        }
-        return Ok(());
+/// `work`, with what it hands out taken by `take` in order, on a thread of its own when there is
+/// more than one.
+pub fn write_behind<T: Send, O>(
+    mut take: impl FnMut(T) + Send,
+    work: impl FnOnce(&mut dyn FnMut(T)) -> O,
+) -> O {
+    if threads() <= 1 {
+        return work(&mut take);
     }
-    let window = 2 * threads;
-    let (jobs, queue) = mpsc::channel::<(usize, T)>();
-    let queue = Mutex::new(queue);
-    let (results, done) = mpsc::channel::<(usize, std::thread::Result<R>)>();
-    // Set once the caller stops early: the jobs still queued are dropped, not worked.
-    let stop = AtomicBool::new(false);
     std::thread::scope(|scope| {
-        for _ in 0..threads {
-            let (queue, work, stop, results) = (&queue, &work, &stop, results.clone());
-            scope.spawn(move || loop {
-                // The guard dies with this statement: only the wait for a job is serialised.
-                let job = queue.lock().expect("the job queue").recv();
-                let Ok((index, item)) = job else {
-                    break;
-                };
-                if stop.load(Ordering::Relaxed) {
-                    continue;
-                }
-                let result = catch_unwind(AssertUnwindSafe(|| work(item)));
-                if results.send((index, result)).is_err() {
-                    break;
-                }
-            });
+        let (sender, receiver) = std::sync::mpsc::sync_channel(256);
+        let writer = scope.spawn(move || receiver.into_iter().for_each(take));
+        // Only a writer that panicked is gone.
+        let out = work(&mut |item| drop(sender.send(item)));
+        drop(sender);
+        if let Err(panic) = writer.join() {
+            resume_unwind(panic);
         }
-        let mut pending = BTreeMap::new();
-        let (mut pulled, mut next) = (0usize, 0usize);
-        let mut more = true;
-        let mut pull_error = None;
-        let outcome = loop {
-            while more && pull_error.is_none() && pulled - next < window {
-                match items.next() {
-                    Some(Ok(item)) => {
-                        jobs.send((pulled, item))
-                            .expect("the workers outlive the jobs");
-                        pulled += 1;
-                    }
-                    Some(Err(error)) => pull_error = Some(error),
-                    None => more = false,
-                }
-            }
-            if next == pulled {
-                break pull_error.map_or(Ok(()), Err);
-            }
-            let result = loop {
-                if let Some(result) = pending.remove(&next) {
-                    break result;
-                }
-                let (index, result) = done.recv().expect("a worker answers every job");
-                pending.insert(index, result);
+        out
+    })
+}
+
+/// Jobs for the threads, answered in any order and taken back by number.
+struct Board<J, R> {
+    state: Mutex<State<J, R>>,
+    /// A job came, or the end.
+    jobs: Condvar,
+    /// The answer the caller sleeps for came.
+    answered: Condvar,
+}
+
+struct State<J, R> {
+    jobs: VecDeque<(usize, J)>,
+    answers: HashMap<usize, std::thread::Result<R>>,
+    /// The threads asleep, so a job wakes one only when there is one.
+    idle: usize,
+    awaited: [Option<usize>; 2],
+    /// The caller is gone: the jobs left are dropped, not worked.
+    stop: bool,
+}
+
+/// Stops the threads when the caller leaves, by an error or a panic too.
+struct StopOnDrop<'b, J, R>(&'b Board<J, R>);
+
+impl<J, R> Drop for StopOnDrop<'_, J, R> {
+    fn drop(&mut self) {
+        self.0.lock().stop = true;
+        self.0.jobs.notify_all();
+    }
+}
+
+impl<J, R> Board<J, R> {
+    fn new() -> Self {
+        Board {
+            state: Mutex::new(State {
+                jobs: VecDeque::new(),
+                answers: HashMap::new(),
+                idle: 0,
+                awaited: [None; 2],
+                stop: false,
+            }),
+            jobs: Condvar::new(),
+            answered: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State<J, R>> {
+        self.state.lock().expect("no job runs under the lock")
+    }
+
+    /// A thread's life: a job, its answer, the next one, under one lock each time.
+    fn serve(&self, work: &impl Fn(J) -> R) {
+        let mut state = self.lock();
+        while !state.stop {
+            let Some((number, job)) = state.jobs.pop_front() else {
+                state.idle += 1;
+                state = self.jobs.wait(state).expect("no job runs under the lock");
+                state.idle -= 1;
+                continue;
             };
-            next += 1;
-            let finished = match result {
-                Ok(value) => finish(value),
-                Err(panic) => {
-                    stop.store(true, Ordering::Relaxed);
-                    drop(jobs);
-                    resume_unwind(panic)
-                }
-            };
-            if let Err(error) = finished {
-                break Err(error);
+            drop(state);
+            let answer = catch_unwind(AssertUnwindSafe(|| work(job)));
+            state = self.lock();
+            state.answers.insert(number, answer);
+            if state.awaited.contains(&Some(number)) {
+                self.answered.notify_one();
             }
+        }
+    }
+
+    fn put(&self, number: usize, job: J) {
+        let mut state = self.lock();
+        state.jobs.push_back((number, job));
+        let wake = state.idle > 0;
+        drop(state);
+        if wake {
+            self.jobs.notify_one();
+        }
+    }
+
+    /// The answer to the first of `wanted` that has one, waited for. With `alone`, no thread
+    /// serves: the jobs are worked here, in their order, until one answers. A panic in a job is
+    /// resumed here.
+    fn take(&self, wanted: [Option<usize>; 2], alone: Option<&dyn Fn(J) -> R>) -> R {
+        let mut state = self.lock();
+        loop {
+            for number in wanted.iter().flatten() {
+                if let Some(answer) = state.answers.remove(number) {
+                    drop(state);
+                    return answer.unwrap_or_else(|panic| resume_unwind(panic));
+                }
+            }
+            if let Some(work) = alone {
+                let (number, job) = state.jobs.pop_front().expect("what is wanted was put");
+                drop(state);
+                let answer = work(job);
+                state = self.lock();
+                state.answers.insert(number, Ok(answer));
+            } else {
+                state.awaited = wanted;
+                state = (self.answered.wait(state)).expect("no job runs under the lock");
+                state.awaited = [None; 2];
+            }
+        }
+    }
+}
+
+enum Job<T> {
+    Window(Window),
+    Region(T),
+}
+
+enum Answer<A, S, P> {
+    Window(WalkedWindow<A>, S),
+    Region(P),
+}
+
+/// What a tool does at each step of [`call_regions`].
+pub struct Stages<L, B, N, P, F> {
+    /// A window walked, on any thread: each locus's answer, and what else was seen there.
+    pub look: L,
+    /// A window taken back ([`RegionWalk::take_back`]), in order, on the calling thread.
+    pub take_back: B,
+    /// The next region ([`RegionWalk::next_region`]) as `prepare` wants it, on the calling thread.
+    pub next: N,
+    /// A region's work, on any thread: no effect beyond its result.
+    pub prepare: P,
+    /// The rest of it, in order, on the calling thread, with the generator.
+    pub finish: F,
+}
+
+/// Calls every region of `walk` on `threads` threads as one thread would: the generator is drawn
+/// from by the downsampler and by `finish` in the reference's order.
+///
+/// The regions a failure comes after are finished first, whatever the number of threads: those
+/// of the windows before the one that failed. `finish`'s own failure ends the run at its region.
+pub fn call_regions<A, S, T, R, E>(
+    walk: &mut RegionWalk<'_, '_>,
+    threads: usize,
+    random: &mut JavaRandom,
+    mut stages: Stages<
+        impl Fn(Window) -> (WalkedWindow<A>, S) + Sync,
+        impl FnMut(&mut RegionWalk<'_, '_>, WalkedWindow<A>, S) -> Result<(), E>,
+        impl FnMut(&mut RegionWalk<'_, '_>) -> Option<Result<T, E>>,
+        impl Fn(T) -> R + Sync,
+        impl FnMut(R, &mut JavaRandom) -> Result<(), E>,
+    >,
+) -> Result<(), E>
+where
+    A: Send,
+    S: Send,
+    T: Send,
+    R: Send,
+    E: From<WalkerError>,
+{
+    // Enough windows that the next regions are cut before the threads run out of these.
+    let (most_windows, most_regions) = match threads {
+        0 | 1 => (1, 1),
+        _ => (threads + 1, 2 * threads),
+    };
+    let (look, prepare) = (&stages.look, &stages.prepare);
+    let work = |job: Job<T>| match job {
+        Job::Window(window) => {
+            let (walked, seen) = look(window);
+            Answer::Window(walked, seen)
+        }
+        Job::Region(region) => Answer::Region(prepare(region)),
+    };
+    let alone: Option<&dyn Fn(Job<T>) -> Answer<A, S, R>> =
+        if threads <= 1 { Some(&work) } else { None };
+    let board = Board::new();
+    std::thread::scope(|scope| {
+        let _stop = StopOnDrop(&board);
+        if alone.is_none() {
+            for _ in 0..threads {
+                scope.spawn(|| board.serve(&work));
+            }
+        }
+        let (mut windows, mut regions) = (VecDeque::new(), VecDeque::new());
+        let mut number = 0;
+        let mut put = |queue: &mut VecDeque<usize>, job| {
+            board.put(number, job);
+            queue.push_back(number);
+            number += 1;
         };
-        stop.store(true, Ordering::Relaxed);
-        drop(jobs);
-        outcome
+        // What ended the walk, and whether the regions it cut may still be handed out.
+        let (mut failure, mut whole) = (None, true);
+        loop {
+            let waiting = whole && walk.releasable() > 0;
+            if waiting && regions.len() < most_regions {
+                match (stages.next)(walk).expect("one is waiting") {
+                    Ok(region) => put(&mut regions, Job::Region(region)),
+                    // The regions handed out before it are still finished.
+                    Err(error) => {
+                        (failure, whole) = (Some(error), false);
+                        windows.clear();
+                    }
+                }
+                continue;
+            }
+            if failure.is_none() && windows.len() < most_windows {
+                let quiet = windows.is_empty() && regions.is_empty();
+                match walk.step(random) {
+                    Ok(Step::Window(window)) => {
+                        put(&mut windows, Job::Window(window));
+                        continue;
+                    }
+                    Ok(step) if quiet && walk.releasable() == 0 => match step {
+                        Step::Draws => {
+                            walk.draw(random);
+                            continue;
+                        }
+                        _ => return Ok(()),
+                    },
+                    Ok(_) => {}
+                    Err(error) => failure = Some(E::from(error)),
+                }
+            }
+            // A window is taken back once every region before it is handed out, so a failure in it
+            // comes after the same regions whatever the threads did first.
+            let window = windows.front().copied().filter(|_| !waiting);
+            let wanted = [regions.front().copied(), window];
+            if wanted == [None; 2] {
+                match failure {
+                    Some(error) => return Err(error),
+                    None => continue,
+                }
+            }
+            match board.take(wanted, alone) {
+                Answer::Region(prepared) => {
+                    regions.pop_front();
+                    (stages.finish)(prepared, random)?;
+                }
+                Answer::Window(walked, seen) => {
+                    windows.pop_front();
+                    if let Err(error) = (stages.take_back)(walk, walked, seen) {
+                        (failure, whole) = (Some(error), false);
+                        windows.clear();
+                    }
+                }
+            }
+        }
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::map_in_order;
+    use super::*;
+    use gatk_engine::assembly_region_iterator::{ActivityAnswer, AssemblyRegionArgs};
+    use gatk_engine::assembly_region_walker::{make_read_shards, Downsampler, WalkerReads};
+    use gatk_engine::downsampling::positional_downsample_with;
+    use gatk_engine::interval::SimpleInterval;
+    use htsjdk_bam::header::{ReadGroup, SamHeader, SequenceRecord};
+    use htsjdk_bam::record::BamRecord;
 
-    /// Uneven work finishes in item order, an error stops at its item with every earlier one
-    /// finished, at one thread and at several.
-    #[test]
-    fn in_order_and_stops_where_the_loop_would() {
-        for threads in [1, 2, 7] {
-            let items = (0..200u64).map(|i| if i == 150 { Err(i) } else { Ok(i) });
-            let mut seen = Vec::new();
-            let outcome = map_in_order(
-                items,
-                threads,
-                |i| {
-                    std::thread::sleep(std::time::Duration::from_micros((i * 7919) % 300));
-                    i * 2
+    /// Reads every few bases, with piles the downsampler draws from.
+    fn reads(random: &mut JavaRandom) -> Vec<BamRecord> {
+        let mut out = Vec::new();
+        let mut start = 1;
+        while start < 19_000 {
+            let pile = match random.next_int_bound(60) {
+                0 => 6,
+                _ => 1 + random.next_int_bound(3),
+            };
+            for _ in 0..pile {
+                let mut tags = htsjdk_bam::tag::Tags::new();
+                tags.insert(
+                    htsjdk_bam::tag::Tag::new(b"RG"),
+                    htsjdk_bam::tag::TagValue::Str("rg1".to_string()),
+                );
+                out.push(BamRecord {
+                    read_name: format!("r{}", out.len()),
+                    reference_index: 0,
+                    alignment_start: start,
+                    mapping_quality: 60,
+                    read_bases: vec![b'A'; 50],
+                    base_qualities: vec![30; 50],
+                    cigar: htsjdk_bam::text_parse::parse_cigar("50M").expect("a cigar"),
+                    tags,
+                    ..Default::default()
+                });
+            }
+            start += 1 + random.next_int_bound(12);
+        }
+        out
+    }
+
+    /// What a run hands out, in order, up to a failure at the locus `fail_at`. The regions draw
+    /// from the generator, and `panic_at` makes the one there panic on its thread.
+    fn run(threads: usize, fail_at: i32, panic_at: i32) -> (Vec<String>, Result<(), WalkerError>) {
+        let mut header = SamHeader::default();
+        header.sequences.push(SequenceRecord::new("chr1", 20_000));
+        let mut group = ReadGroup::new("rg1");
+        group.attributes.set("SM", "sample1");
+        header.read_groups.push(group);
+        let mut random = JavaRandom::new(7);
+        let reads = reads(&mut random);
+        let mut walker = WalkerReads::held(&reads, &header);
+        walker.window = Some(700);
+        let args = AssemblyRegionArgs {
+            max_reads_per_alignment_start: 3,
+            ..Default::default()
+        };
+        let shard = [SimpleInterval::new("chr1", 1, 20_000).unwrap()];
+        let shards = make_read_shards(&shard, 100, &header).unwrap();
+        let downsampler = Downsampler {
+            new_batch: &|_, previous, next| previous.alignment_start != next.alignment_start,
+            run: &|reads, random| positional_downsample_with(reads, 3, random, false),
+        };
+        let mut walk = RegionWalk::new(&walker, shards, &args, &header, downsampler, true);
+        let mut log = Vec::new();
+        let outcome = call_regions(
+            &mut walk,
+            threads,
+            &mut random,
+            Stages {
+                look: |window: Window| {
+                    let mut failed = false;
+                    let samples = [Some("sample1".to_string())];
+                    let walked = window.walk(&samples, &header, &mut |locus, context| {
+                        failed |= locus.start == fail_at;
+                        let depth = context.map_or(0, |context| context.pileup.elements.len());
+                        (f64::from(depth % 7 == 5), None)
+                    });
+                    (walked, failed)
                 },
-                |r| {
-                    seen.push(r);
-                    if r == 2 * 120 {
-                        Err(1000)
-                    } else {
-                        Ok(())
+                take_back: |walk: &mut RegionWalk<'_, '_>, walked, failed| {
+                    if failed {
+                        return Err(WalkerError::Reads("failed".to_string()));
                     }
+                    walk.take_back(walked, &mut |_, answer: ActivityAnswer| answer)
                 },
-            );
-            assert_eq!(outcome, Err(1000));
-            assert_eq!(seen, (0..=120).map(|i| i * 2).collect::<Vec<_>>());
+                next: |walk: &mut RegionWalk<'_, '_>| walk.next_region(&|active| active),
+                prepare: |region: gatk_engine::assembly_region_iterator::TraversedRegion| {
+                    let span = region.region.span().clone();
+                    assert!(!(span.start..=span.end).contains(&panic_at), "a region's");
+                    // Uneven work.
+                    let pause = (span.start * 7919) % 200;
+                    std::thread::sleep(std::time::Duration::from_micros(pause as u64));
+                    let names: Vec<String> = (region.region.reads().iter())
+                        .map(|read| read.read_name.clone())
+                        .collect();
+                    format!("{}-{} {}", span.start, span.end, names.join(","))
+                },
+                finish: |region: String, random: &mut JavaRandom| {
+                    log.push(format!("{region} next={}", random.next_int()));
+                    Ok(())
+                },
+            },
+        );
+        (log, outcome)
+    }
 
-            let mut seen = Vec::new();
-            let items = (0..200u64).map(|i| if i == 150 { Err(i) } else { Ok(i) });
-            let outcome = map_in_order(
-                items,
-                threads,
-                |i| i,
-                |r| {
-                    seen.push(r);
-                    Ok::<_, u64>(())
-                },
-            );
-            assert_eq!(outcome, Err(150));
-            assert_eq!(seen, (0..150).collect::<Vec<_>>());
+    #[test]
+    fn any_number_of_threads_calls_what_one_does() {
+        let (alone, outcome) = run(1, -1, -1);
+        assert_eq!(outcome, Ok(()));
+        assert!(alone.len() > 60, "{} regions", alone.len());
+        for threads in [2, 7] {
+            assert_eq!(run(threads, -1, -1), (alone.clone(), Ok(())), "{threads}");
+        }
+    }
+
+    /// The regions before a failure are the same ones, and the first ones.
+    #[test]
+    fn a_failure_ends_every_run_at_the_same_region() {
+        let (whole, _) = run(1, -1, -1);
+        let (alone, outcome) = run(1, 9000, -1);
+        assert_eq!(outcome, Err(WalkerError::Reads("failed".to_string())));
+        assert!(!alone.is_empty() && alone[..] == whole[..alone.len()]);
+        for threads in [2, 7] {
+            assert_eq!(run(threads, 9000, -1), (alone.clone(), outcome.clone()));
         }
     }
 
     #[test]
-    fn a_panic_in_work_reaches_the_caller() {
-        let caught = std::panic::catch_unwind(|| {
-            map_in_order(
-                (0..50).map(Ok::<_, ()>),
-                4,
-                |i| assert_ne!(i, 30),
-                |_| Ok(()),
-            )
-        });
-        assert!(caught.is_err());
+    fn a_panic_on_a_thread_reaches_the_caller() {
+        for threads in [1, 4] {
+            assert!(catch_unwind(|| run(threads, -1, 5000)).is_err());
+        }
     }
 }

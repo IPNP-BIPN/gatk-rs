@@ -104,11 +104,14 @@ impl From<gatk_engine::allele_frequency_calculator::AfCalcError> for EngineError
 }
 
 /// The engine, with the upstream deletions it has emitted.
+#[derive(Clone)]
 pub struct GenotypingEngine {
     pub configuration: Configuration,
     calculator: AlleleFrequencyCalculator,
     /// `upstreamDeletionsLoc`: contig, start and end of each deletion emitted so far.
     upstream_deletions: VecDeque<(String, i64, i64)>,
+    /// Whether a `*` was met that none of them covers.
+    uncovered: bool,
     /// The genotype prior calculator HaplotypeCaller passes to `calculateGenotypes`; `None` for
     /// the tools that pass null.
     genotype_priors: Option<GenotypePriors>,
@@ -847,6 +850,7 @@ impl GenotypingEngine {
             configuration,
             calculator,
             upstream_deletions: VecDeque::new(),
+            uncovered: false,
             genotype_priors: None,
             use_posteriors_to_calculate_qual: false,
         }
@@ -872,6 +876,35 @@ impl GenotypingEngine {
                 .filter(|g| !(is_no_call(g) || is_hom_ref(g)))
                 .all(|g| g.pl.is_some())
             && vc.genotypes.iter().any(|g| g.pl.is_some()))
+    }
+
+    /// The engine without the deletions it has emitted, for a region genotyped before those ahead
+    /// of it are.
+    pub fn apart(&self) -> GenotypingEngine {
+        GenotypingEngine {
+            upstream_deletions: VecDeque::new(),
+            uncovered: false,
+            ..self.clone()
+        }
+    }
+
+    /// Whether what an engine [`Self::apart`] answered could change with the deletions emitted in
+    /// earlier regions: more of them only keep a `*` it dropped.
+    pub fn is_unsure(&self) -> bool {
+        self.uncovered
+    }
+
+    /// Takes in the deletions `next`, an engine [`Self::apart`], emitted in the region after.
+    pub fn follow(&mut self, next: GenotypingEngine) {
+        // Those `record_deletions` drops at the first of its sites.
+        if let Some((contig, start, _)) = next.upstream_deletions.front() {
+            while (self.upstream_deletions.front())
+                .is_some_and(|(c, _, end)| c != contig || end < start)
+            {
+                self.upstream_deletions.pop_front();
+            }
+        }
+        self.upstream_deletions.extend(next.upstream_deletions);
     }
 
     /// `recordDeletions`.
@@ -993,6 +1026,8 @@ impl GenotypingEngine {
             &reduced_genotypes,
             default_ploidy,
         )?;
+        self.uncovered |=
+            reduced_alleles.iter().any(is_span_del) && !self.is_covered_by_deletion(vc);
         let (alternatives, mle_counts, monomorphic) =
             self.output_allele_subset(&result, &reduced_alleles, vc, forced);
 

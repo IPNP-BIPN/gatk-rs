@@ -72,25 +72,39 @@ pub(crate) struct VcfStream {
     failed: Option<std::io::Error>,
 }
 
+/// What the arguments say of an output, to open it later and on any thread.
+#[derive(Clone, Copy)]
+pub(crate) struct Opening {
+    index: bool,
+    md5: bool,
+    level: u32,
+    spark: bool,
+}
+
+impl Opening {
+    /// `spark` for `VariantsSparkSink`'s single file, [`super::spark_runners`]' `write_spark_vcf`:
+    /// the header in blocks of its own, an index only beside a block compressed file, and no md5.
+    pub(crate) fn of(parser: &Parser, spark: bool) -> Opening {
+        Opening {
+            index: super::flag(parser, "create-output-variant-index"),
+            md5: super::flag(parser, "create-output-variant-md5"),
+            level: super::output_compression(parser).0,
+            spark,
+        }
+    }
+}
+
 impl VcfStream {
     /// The output opened and its header written, with the md5 and index the arguments ask for.
     pub(crate) fn open(parser: &Parser, output: &str, header_text: &str) -> VcfStream {
-        Self::open_as(parser, output, header_text, false)
+        Self::open_as(Opening::of(parser, false), output, header_text)
     }
 
-    /// [`Self::open`] for `VariantsSparkSink`'s single file, [`super::spark_runners`]'
-    /// `write_spark_vcf`: the header in blocks of its own, an index only beside a block compressed
-    /// file, and no md5.
-    pub(crate) fn open_spark(parser: &Parser, output: &str, header_text: &str) -> VcfStream {
-        Self::open_as(parser, output, header_text, true)
-    }
-
-    fn open_as(parser: &Parser, output: &str, header_text: &str, spark: bool) -> VcfStream {
+    pub(crate) fn open_as(opening: Opening, output: &str, header_text: &str) -> VcfStream {
+        let (level, spark) = (opening.level, opening.spark);
         let block_compressed = output.ends_with(".gz") || output.ends_with(".bgz");
-        let create_index =
-            super::flag(parser, "create-output-variant-index") && (!spark || block_compressed);
-        let create_md5 = super::flag(parser, "create-output-variant-md5") && !spark;
-        let (level, _) = super::output_compression(parser);
+        let create_index = opening.index && (!spark || block_compressed);
+        let create_md5 = opening.md5 && !spark;
         let partial = waiting_path(output);
         let index = if !create_index {
             Index::None

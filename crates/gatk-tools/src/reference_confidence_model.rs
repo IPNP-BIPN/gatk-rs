@@ -508,6 +508,7 @@ impl InformativeCache {
 /// genotype and `nonRefLikelihood + log10(ploidy)` to hom-non-ref. Those depend on the element's
 /// quality and on whether it is an alternate only, so each is computed once, by the reference's
 /// own expressions, the first time it is asked for.
+#[derive(Clone)]
 pub(crate) struct RefVsAnyTerms {
     count: usize,
     pub(crate) log10_ploidy: f64,
