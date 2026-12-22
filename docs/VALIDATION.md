@@ -300,7 +300,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | SortVcf | gatk-rs | oracle-backed | 28 suite | 0 suite | 16/16 (100.0%) | 2 | 923 probes (+13), 0/7 diverge | not measured | 6 | 0 | run_array:tribble-mtime | tests, quarantine |
 | SplitCRAM | gatk-rs | oracle-backed | 31 suite | 0 suite | 11/11 (100.0%) | 2 | 983 probes (+2), 0/7 diverge | 1/1 | 2 | 0 | none | yes |
 | SplitIntervals | gatk-rs | oracle-backed | 78 suite | 0 suite | 25/25 (100.0%) | 2 | 1924 probes (+6), 0/12 diverge | 10/10 | 4 | 0 | none | yes |
-| SplitNCigarReads | gatk-rs | oracle-backed | 140 suite | 0 suite | 21/21 (100.0%) | 2 | 2775 probes (+4), 0/11 diverge | 9/9 | 6 | 0 | run_array:md5-of-compressed | quarantine |
+| SplitNCigarReads | gatk-rs | oracle-backed | 172 suite | 0 suite | 21/21 (100.0%) | 2 | 2775 probes (+4), 0/11 diverge | 9/9 | 6 | 0 | run_array:md5-of-compressed | quarantine |
 | SplitReads | gatk-rs | oracle-backed | 103 suite | 0 suite | 20/20 (100.0%) | 2 | 2179 probes (+3), 0/9 diverge | 0/0 (1 unextracted) | 4 | 0 | run_array:md5-of-compressed | tests, quarantine |
 | SplitSamByLibrary | picard-rs | oracle-backed | not vendored | not vendored | 9/9 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
 | SplitSamByNumberOfReads | picard-rs | oracle-backed | not vendored | not vendored | 13/13 (100.0%) | 2 | not measured | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |

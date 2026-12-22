@@ -163,10 +163,11 @@ impl SplitRead {
 }
 
 /// `setRead`'s location: only when the read is mapped **and** its soft start is strictly before its
-/// soft end, so a read consuming no reference is left without one.
+/// soft end, so a read consuming no reference is left without one. It may begin before the contig
+/// does: `createGenomeLoc` does not ask for a place on the reference.
 fn unclipped(record: &BamRecord, header: &SamHeader) -> Option<(i32, i32)> {
     let (start, end) = (read_utils::soft_start(record), read_utils::soft_end(record));
-    (!read::is_unmapped(record) && start < end && start > 0 && contig_of(record, header).is_some())
+    (!read::is_unmapped(record) && start < end && contig_of(record, header).is_some())
         .then_some((start, end))
 }
 

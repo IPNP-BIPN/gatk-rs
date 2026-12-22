@@ -39,6 +39,8 @@ order-anonymize-unsorted|ReadAnonymizer -I inputs/ties_unsorted.sam -R inputs/r.
 order-mates-names|PrintDistantMates -I inputs/mates_names.sam -O {out}/o.sam
 order-split-names|SplitNCigarReads -I inputs/spliced_names.sam -R inputs/r.fasta -O {out}/o.sam
 order-split-unsorted|SplitNCigarReads -I inputs/spliced_unsorted.sam -R inputs/r.fasta -O {out}/o.sam
+overhang-past-start|SplitNCigarReads -I inputs/overhang_past_start.sam -R inputs/r.fasta -O {out}/o.sam
+overhang-past-start-unsorted|SplitNCigarReads -I inputs/overhang_past_start_unsorted.sam -R inputs/r.fasta -O {out}/o.sam
 order-split-reads|SplitReads -I inputs/unsorted.sam --split-read-group true -O {out}
 order-split-reads-sam|SplitReads -I inputs/ties.sam --split-read-group true -O {out}
 order-rsem|PostProcessReadsForRSEM -I inputs/pairs_names.sam -O {out}/o.sam
