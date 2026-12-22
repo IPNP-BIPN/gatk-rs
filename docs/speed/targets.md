@@ -2001,6 +2001,111 @@ identical to main's, and the records and headers identical to GATK's. The duplic
 1.2 GB over an MD5 per duplicate. On a 3 Mb slice, against six of `MarkDuplicatesSpark`'s outputs
 under different options, the summaries, the `-O/-O2` files and the refusals are main's.
 
+## Scale Z. The Spark tools held the BAM, or decoded all of every read
+
+**Ratio.** Nightly scale run (x86-64, 4 cores, chr20 NA12878): `ApplyBQSRSpark`, `BQSRPipelineSpark`
+and `CollectMultipleMetricsSpark` were killed at the 14 GiB limit, and the metrics tools took up to
+1.55 times GATK's wall time.
+
+**Where the time and the memory go.** The pipelines, the sorts and `PathSeqFilterSpark` held every
+read. The tools that count or measure decoded names, tags, bases and qualities they never look at.
+`MarkDuplicatesSpark`, `SortSamSpark` and `RevertSamSpark` decoded each read only to encode it again.
+
+**The optimisation.**
+- Sorts spill to `--tmp-dir`, and what goes through them is the encoded record with a short key.
+- A tool names the fields it looks at (`lean_record::Fields`), and a read is decoded to those; its
+  bytes are kept, and are what is written where the tool changes nothing else.
+- A flag, a duplicate's tags or a reverted read is written in the bytes of the record.
+- `PathSeqFilterSpark` compares 64 places of a read with an adapter at once, and its DUST search
+  stops where no longer suffix can score above the threshold.
+
+**Why it cannot move a byte.** The fields, the order and the refusals are the ones the whole record
+gave: a record a lean decode cannot vouch for is decoded whole. Unit tests compare each edit of the
+bytes with the edit of the record. Old against new, 1,463 runs (83 command lines over sound,
+unsorted, empty, truncated and damaged BAMs) give the same files, output and messages, with one
+exception: `BwaSpark` and `BwaAndMarkDuplicatesPipelineSpark` now refuse an input that is not sorted
+by name before they read it, so one that is damaged too gets that message. `CountVariantsSpark` now
+takes a `.vcf.gz` block whose checksum is wrong, as `CountVariants` and the reference do.
+
+**Result.** macOS arm64, chr20 (17.7 M reads), same outputs; CPU is user and system. Medians
+of three, one run where marked *.
+
+| Tool | CPU before | after | RSS before | after |
+|---|---:|---:|---:|---:|
+| `CountReadsSpark` | 13.8 s | 7.7 s | 0.03 GiB | 0.03 GiB |
+| `CountBasesSpark` | 14.2 s | 8.0 s | 0.03 GiB | 0.03 GiB |
+| `FlagStatSpark` | 14.8 s | 8.1 s | 0.03 GiB | 0.03 GiB |
+| `MeanQualityByCycleSpark` | 21.8 s | 8.4 s | 0.03 GiB | 0.03 GiB |
+| `QualityScoreDistributionSpark` | 25.2 s | 9.5 s | 0.03 GiB | 0.03 GiB |
+| `CollectBaseDistributionByCycleSpark` | 19.9 s | 9.1 s | 0.03 GiB | 0.03 GiB |
+| `CollectQualityYieldMetricsSpark` | 21.8 s | 8.7 s | 0.03 GiB | 0.03 GiB |
+| `CollectInsertSizeMetricsSpark` | 18.1 s | 8.8 s | 0.03 GiB | 0.03 GiB |
+| `CollectMultipleMetricsSpark` | 23.7 s | 9.4 s | 19.48 GiB | 0.03 GiB |
+| `CalcMetadataSpark` | 22.2 s | 10.0 s | 3.10 GiB | 0.04 GiB |
+| `CreateHadoopBamSplittingIndex` | 8.2 s | 5.7 s | 1.05 GiB | 0.01 GiB |
+| `BuildBamIndex` | 10.3 s | 5.9 s | 0.92 GiB | 0.02 GiB |
+| `CountVariantsSpark` (dbSNP 138) | 0.7 s | 0.6 s | 0.42 GiB | 0.01 GiB |
+| `PileupSpark` (1 Mb) | 5.1 s | 0.8 s | 0.10 GiB | 0.10 GiB |
+| `CollectAllelicCountsSpark` (10 Mb) | 17.6 s | 9.0 s | 0.79 GiB | 0.04 GiB |
+| `ExtractOriginalAlignmentRecordsByNameSpark` | 14.0 s | 8.8 s | 0.04 GiB | 0.04 GiB |
+| `PrintReadsSpark` * | 38.0 s | 30.2 s | 0.04 GiB | 0.03 GiB |
+| `SortSamSpark` * | 70.5 s | 33.9 s | 2.48 GiB | 0.30 GiB |
+| `SortSamSpark` by name * | 92.7 s | 48.8 s | 2.89 GiB | 0.41 GiB |
+| `RevertSamSpark` * | 41.3 s | 30.4 s | 0.04 GiB | 0.03 GiB |
+| `RevertSamSpark --sanitize` * | 97.0 s | 50.5 s | 23.47 GiB | 0.39 GiB |
+| `RevertSamSpark --output-by-readgroup` * | 108.8 s | 43.5 s | 20.51 GiB | 0.46 GiB |
+| `MarkDuplicatesSpark` * | 111.2 s | 56.5 s | 4.59 GiB | 0.32 GiB |
+| `CompareDuplicatesSpark` * | 47.5 s | 30.3 s | 3.50 GiB | 0.49 GiB |
+| `PathSeqFilterSpark` * | 175.5 s | 68.2 s | 31.28 GiB | 0.68 GiB |
+| `BwaSpark` (2 M reads) * | 71.3 s | 70.8 s | 6.21 GiB | 5.09 GiB |
+| `ApplyBQSRSpark` * | 216.4 s | 176.3 s | 25.64 GiB | 0.32 GiB |
+| `BQSRPipelineSpark` * | 370.1 s | 338.4 s | 27.39 GiB | 0.40 GiB |
+| `ReadsPipelineSpark` (10 Mb) * | 211.4 s | 202.0 s | 7.10 GiB | 1.76 GiB |
+
+Second round: what still held its reads. chr20:1-16,000,000 (four threads, one run, same outputs),
+except the last two, on 1.7 M and 0.3 M reads of it.
+
+| Tool | Instructions before | after | RSS before | after |
+|---|---:|---:|---:|---:|
+| `RevertSamSpark --output-by-readgroup` to SAM | 80 G | 83 G | 2.77 GiB | 0.19 GiB |
+| `RevertSamSpark` to CRAM | 536 G | 537 G | 3.48 GiB | 0.26 GiB |
+| `PrintReadsSpark` to CRAM | 401 G | 395 G | 6.84 GiB | 0.17 GiB |
+| `PrintReadsSpark --sharded-output` | | | 2.53 GiB | 0.19 GiB |
+| `PathSeqFilterSpark` | 304 G | 294 G | 4.36 GiB | 0.85 GiB |
+| `PathSeqBwaSpark` | 450 G | 478 G | 4.39 GiB | 1.99 GiB |
+| `PathSeqScoreSpark` | 65 G | 59 G | 2.22 GiB | 0.28 GiB |
+| `PathSeqPipelineSpark` | 725 G | 761 G | 7.42 GiB | 1.66 GiB |
+| `BwaAndMarkDuplicatesPipelineSpark` | 740 G | 763 G | 5.44 GiB | 4.38 GiB |
+| `ReadsPipelineSpark --align` | 4,876 G | 4,858 G | 3.26 GiB | 3.27 GiB |
+
+The last one gains nothing at this size: the index and one batch of the aligner are the peak.
+
+The end of a string tag is found by the `memchr` crate rather than by `CStr`: `CountReadsSpark`
+13.4 to 12.3 G instructions and 1.4% fewer cycles (median of 12), and as many instructions less in
+every tool that walks the tags.
+
+Tried and not kept: noodles-bgzf's `libdeflate` feature, on the instructions of `PrintReadsSpark`
+(60 to 67 G, for a file 9% smaller), `SortSamSpark` (89 to 90 G) and `PrintReads` (71 G both).
+
+`--enable-baq` (off by default) more than doubled `BaseRecalibrator`'s instructions. BAQ now keeps
+two rows of its backward matrix, its forward matrix is one allocation, and its loops walk the band as
+slices: on chr20:1-16M, 1,159 to 857 G instructions and 20% fewer cycles, the same table. A read
+of 66,000 bases with as many cigar operators went from 83 to 40 GB, all of it the forward matrix.
+
+**What is left.** Counting and measuring: BGZF inflate (70% of `CountReadsSpark`, 52% of
+`MeanQualityByCycleSpark`) and the walk over each record's tags. Writing a BAM: deflate, about
+half of `RevertSamSpark` and of `MarkDuplicatesSpark`'s second pass. `ApplyBQSRSpark`: the
+recalibration itself (86%). `PathSeqFilterSpark`: DUST (60%). `BwaSpark`: bwa-mem4, which aligns a
+partition as one batch.
+
+**Java PR.** Branch `perf/dust-search-bound` of the GATK clone holds the last item, on top of
+`perf/pathseq-filter-transformers`; not sent. The reads kept as bytes and the search for the end of
+a tag are a matter of the port's memory layout and have no Java counterpart. Two failures of GATK
+met on the way have a branch each, not sent either: `fix/mark-duplicates-spark-128-libraries`
+(`MarkDuplicatesSpark` ends with an exception for 129 to 255 libraries) and
+`fix/spark-codec-long-cigar` (and for a read of more than 65,535 cigar operators). The two rows of
+BAQ are `perf/baq-two-backward-rows`: half the memory in Java too, but no less CPU time.
+
 ## Not targets yet
 
 Superseded by entry 6 for these two, kept for the record. `HaplotypeBasedVariantRecaller` (1.30

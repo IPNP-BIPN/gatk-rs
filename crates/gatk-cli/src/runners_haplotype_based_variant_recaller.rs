@@ -81,10 +81,12 @@ pub fn haplotype_based_variant_recaller(parser: &Parser) -> Outcome {
     let haplotypes_are_text = reads_input::is_sam_text(std::path::Path::new(&haplotypes_path));
     let haplotype_source = {
         let path = std::path::Path::new(&haplotypes_path);
-        open_reads(
+        // `SamReaderFactory.makeDefault()`, whatever `--read-validation-stringency` says.
+        reads_input::open_reads_at(
             parser,
             path,
             gatk_engine::reads::find_index(path).as_deref(),
+            htsjdk_bam::text_parse::ValidationStringency::Strict,
         )?
     };
     let filter = read_filter(parser, &filters, &header)?;

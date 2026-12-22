@@ -141,6 +141,8 @@ pub enum EngineError {
     Covariate(CovariateError),
     Nested(NestedArrayError),
     Datum(RecalDatumError),
+    /// `new QuantizationInfo` after the last read, on `--quantizing-levels`.
+    Quantizer(crate::qual_quantizer::QuantizerError),
 }
 
 impl EngineError {
@@ -164,6 +166,7 @@ impl EngineError {
             EngineError::Cigar(error) => error.java_class(),
             EngineError::Clip(error) => error.java_class(),
             EngineError::Covariate(error) => error.java_class(),
+            EngineError::Quantizer(error) => error.java_class(),
             EngineError::RoundToZeroPlaces | EngineError::Nested(_) | EngineError::Datum(_) => {
                 "java.lang.IllegalArgumentException"
             }
@@ -203,6 +206,7 @@ impl EngineError {
             EngineError::Covariate(error) => error.message(),
             EngineError::Nested(error) => error.message(),
             EngineError::Datum(error) => error.message(),
+            EngineError::Quantizer(error) => error.message(),
         }
     }
 }
@@ -452,7 +456,8 @@ fn skip_into(
     for ((known, base), &quality) in skip.iter_mut().zip(&record.read_bases).zip(qualities) {
         let base = base.to_ascii_uppercase();
         let regular = (base == b'A') | (base == b'C') | (base == b'G') | (base == b'T');
-        *known |= !regular | (i32::from(quality) < preserve_qscores_less_than);
+        // Java's qualities are signed bytes: one of 128 or more is below any threshold.
+        *known |= !regular | (i32::from(quality as i8) < preserve_qscores_less_than);
     }
 }
 

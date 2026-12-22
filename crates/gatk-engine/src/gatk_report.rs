@@ -677,6 +677,15 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_value_does_not_force_a_left_alignment() {
+        let mut column = Column::new("CovariateValue", "%s");
+        for value in ["", "-11"] {
+            column.observe(value);
+        }
+        assert_eq!(column.alignment(), Alignment::Right);
+    }
+
+    #[test]
     fn the_table_header_carries_the_formats_and_not_the_widths() {
         let text = types_table().write();
         let lines: Vec<&str> = text.lines().collect();

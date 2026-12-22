@@ -36,3 +36,31 @@ pub fn attribute<'a>(record: &BamRecord, header: &'a SamHeader, key: &str) -> Op
 pub fn flow_order<'a>(record: &BamRecord, header: &'a SamHeader) -> Option<&'a str> {
     attribute(record, header, "FO")
 }
+
+/// The place of the first `@RG` line of this id. The ids of one header mostly differ near their
+/// ends, a lane or a barcode after the same sample, so they are compared from there.
+pub fn position(header: &SamHeader, id: &str) -> Option<usize> {
+    header
+        .read_groups
+        .iter()
+        .position(|group| group.id.len() == id.len() && group.id.bytes().rev().eq(id.bytes().rev()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_group_is_found_by_its_whole_id() {
+        let ids = ["a.1", "b.1", "a.1", "a.12", "", "é.1"];
+        let header = SamHeader {
+            read_groups: ids.map(ReadGroup::new).to_vec(),
+            ..Default::default()
+        };
+        let places = ["b.1", "a.1", "a.12", "", "é.1", ".1", "c.1"].map(|id| position(&header, id));
+        assert_eq!(
+            places,
+            [Some(1), Some(0), Some(3), Some(4), Some(5), None, None]
+        );
+    }
+}

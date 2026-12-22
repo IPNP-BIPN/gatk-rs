@@ -228,6 +228,18 @@ fn the_quality_thresholds_match_the_golden() {
     assert_eq!(mine, expected[1..]);
 }
 
+/// To Java a quality of 128 or more is negative: under every threshold, and under its mate's. From
+/// the source, not run.
+#[test]
+fn a_negative_quality_is_low() {
+    let mut records = reads();
+    records[1].base_qualities = vec![200; 20];
+    for (count_type, low) in [(CountType::CountReads, 1), (CountType::CountFragments, 0)] {
+        let counts = counted(&records, 12, count_type, 0, 0);
+        assert_eq!(counts.low_base_quality, low);
+    }
+}
+
 /// The improperly paired read is charged to one column and no other, whatever else is true of it.
 #[test]
 fn the_cascade_charges_each_read_once() {

@@ -134,11 +134,11 @@ fn loci(
             } else {
                 pileup_from_reads(contig, -1, reads, |_| true, |_| true)
             };
-            let elements: Vec<Element> = pileup.elements.iter().map(element).collect();
+            let elements = pileup.elements.iter().map(element);
             out.push((
                 (*contig).to_string(),
                 position,
-                state_at(reference_base(contig, position), &elements, arguments),
+                state_at(reference_base(contig, position), elements, arguments),
             ));
         }
     }

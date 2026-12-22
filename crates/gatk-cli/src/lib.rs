@@ -72,7 +72,7 @@ fn run_capturing(
 ) -> Result<Option<String>, Thrown> {
     let _ = gatk_tools::tool_stdout::take();
     let _ = runners::reads_input::take_decode_refusal();
-    let result = runner(main_entry::tool_arguments(args));
+    let result = Thrown::catch(|| runner(main_entry::tool_arguments(args)));
     stdout.push_str(&gatk_tools::tool_stdout::take());
     runners::reads_input::take_decode_refusal().map_or(result, Err)
 }

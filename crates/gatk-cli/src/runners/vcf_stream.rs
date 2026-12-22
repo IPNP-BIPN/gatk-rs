@@ -267,7 +267,7 @@ impl VcfStream {
             return Err(could_not(error));
         }
         drop(file);
-        put_in_place(&self.partial, &output).map_err(could_not)?;
+        put_in_place(self.partial.as_ref(), &output).map_err(could_not)?;
         if let Some(md5) = md5 {
             let digest = u128::from_be_bytes(md5.finalize().into());
             super::write_file(
@@ -336,7 +336,7 @@ pub(super) fn waiting_path(output: &str) -> String {
 }
 
 /// The finished file at `partial` becomes `output`.
-pub(super) fn put_in_place(partial: &str, output: &str) -> std::io::Result<()> {
+pub(super) fn put_in_place(partial: &std::path::Path, output: &str) -> std::io::Result<()> {
     if !special(output) {
         return std::fs::rename(partial, output);
     }

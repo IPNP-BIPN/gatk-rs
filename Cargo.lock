@@ -1127,6 +1127,7 @@ dependencies = [
  "rustls",
  "sha2",
  "tar",
+ "tempfile",
  "ureq",
  "zip",
 ]
@@ -1158,6 +1159,7 @@ dependencies = [
  "htsjdk-tribble",
  "htsjdk-vcf",
  "jmath",
+ "memchr",
  "metal",
  "noodles-bgzf",
  "smallvec",
