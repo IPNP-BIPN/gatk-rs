@@ -204,7 +204,7 @@ The cost column is `port / reference` wall clock, cold / steady, from the latest
 | `CondenseDepthEvidence` | unclassified | oracle-backed | condense-depth-evidence | 1 | t=2, 29/29 rows (100%) | 0.002 / 0.055 |
 | `ConvertCountsToDepthFile` | sv-caller | oracle-backed | convert-counts-to-depth-file, port-limitations | 2 | t=2, 22/22 rows (100%) | not measured |
 | `ConvertHeaderlessHadoopBamShardToBam` | record-transform | oracle-backed | convert-headerless-shard | 1 | t=2, 15/15 rows (100%) | 0.003 / 0.087 |
-| `CountBases` | locus-walker | oracle-backed | count-reads-and-bases, counting-walkers | 2 | t=2, 21/21 rows (100%) | 0.002 / 0.047 |
+| `CountBases` | locus-walker | oracle-backed | count-reads-and-bases, counting-walkers, read-inputs | 3 | t=2, 21/21 rows (100%) | 0.002 / 0.047 |
 | `CountBasesInReference` | reference-utility | oracle-backed | reference-walker | 1 | t=2, 19/19 rows (100%) | 0.007 / 0.167 |
 | `CountBasesSpark` | locus-walker | oracle-backed | spark-walkers | 1 | t=2, 20/20 rows (100%) | not measured |
 | `CountFalsePositives` | variant-walker | oracle-backed | count-false-positives | 1 | t=2, 23/23 rows (100%) | 0.002 / 0.052 |
@@ -269,7 +269,7 @@ The cost column is `port / reference` wall clock, cold / steady, from the latest
 | `JointGermlineCNVSegmentation` | sv-caller | oracle-backed | joint-germline-cnv-segmentation, multi-variant-walker, port-limitations | 3 | t=2, 23/23 rows (100%) | 0.003 / 0.065 |
 | `LearnReadOrientationModel` | assembly-caller | oracle-backed | learn-read-orientation-model | 1 | t=2, 12/12 rows (100%) | 0.023 / 0.302 |
 | `LeftAlignAndTrimVariants` | variant-transform | oracle-backed | left-align-and-trim-variants | 1 | t=2, 22/22 rows (100%) | 0.004 / 0.091 |
-| `LeftAlignIndels` | record-transform | oracle-backed | left-align-indels-tool | 1 | t=2, 19/19 rows (100%) | 0.003 / 0.044 |
+| `LeftAlignIndels` | record-transform | oracle-backed | left-align-indels-tool, read-inputs | 2 | t=2, 19/19 rows (100%) | 0.003 / 0.044 |
 | `LocalAssembler` | locus-walker | oracle-backed | local-assembler | 1 | t=2, 20/20 rows (100%) | 0.004 / 0.105 |
 | `MTLowHeteroplasmyFilterTool` | unclassified | oracle-backed | mt-low-heteroplasmy | 1 | t=2, 26/26 rows (100%) | 0.002 / 0.055 |
 | `MarkDuplicatesSpark` | record-transform | oracle-backed | spark-walkers | 1 | t=2, 29/29 rows (100%) | not measured |
@@ -334,7 +334,7 @@ The cost column is `port / reference` wall clock, cold / steady, from the latest
 | `TagGermlineEvents` | unclassified | oracle-backed | tag-germline-events | 1 | t=2, 24/24 rows (100%) | 0.002 / 0.054 |
 | `TrainVariantAnnotationsModel` | variant-transform | oracle-backed | interpreter-tools, vets-isolation-forest | 2 | t=2, 11/11 rows (100%) | not measured |
 | `TransferReadTags` | record-transform | oracle-backed | transfer-read-tags | 1 | t=2, 21/21 rows (100%) | 0.002 / 0.035 |
-| `UnmarkDuplicates` | record-transform | oracle-backed | record-transform | 1 | t=2, 19/19 rows (100%) | 0.003 / 0.042 |
+| `UnmarkDuplicates` | record-transform | oracle-backed | read-inputs, record-transform | 2 | t=2, 19/19 rows (100%) | 0.003 / 0.042 |
 | `UpdateVCFSequenceDictionary` | variant-transform | oracle-backed | update-vcf-sequence-dictionary | 1 | t=2, 26/26 rows (100%) | 0.002 / 0.055 |
 | `VCFComparator` | unclassified | oracle-backed | multi-variant-walker, vcf-comparator | 2 | t=2, 55/55 rows (100%), **1 distinct output** | 0.003 / 0.056 |
 | `ValidateBasicSomaticShortMutations` | variant-walker | oracle-backed | validate-basic-somatic-short-mutations | 1 | t=2, 24/24 rows (100%) | 0.002 / 0.049 |
