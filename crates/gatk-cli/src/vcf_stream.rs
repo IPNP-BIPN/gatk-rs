@@ -352,29 +352,39 @@ pub fn decode_piece(
         .collect()
 }
 
-/// The records of `pieces`, `ahead` of them being decoded while one is read: `put` hands a piece
-/// over and `take` waits for its records.
-pub fn decoded_ahead<T>(
-    mut pieces: Pieces,
+/// The size of the pieces of each of `inputs` read side by side: many hold smaller ones.
+pub fn piece_size(inputs: usize) -> usize {
+    ((1 << 20) / inputs.max(1)).clamp(1 << 13, 1 << 16)
+}
+
+/// What `take` makes of each of `pieces`, `ahead` of them in the making while one is used: `put`
+/// hands a piece over and `take` waits for what became of it.
+pub fn made_ahead<P, T, R, E>(
+    mut pieces: impl Iterator<Item = Result<P, E>>,
     ahead: usize,
-    put: impl Fn(String) -> T,
-    take: impl Fn(T) -> Result<Vec<VariantContext>, Failure>,
-) -> impl Iterator<Item = Result<VariantContext, Failure>> {
+    put: impl Fn(P) -> T,
+    take: impl Fn(T) -> Result<Vec<R>, E>,
+) -> impl Iterator<Item = Result<R, E>> {
     let mut asked = VecDeque::new();
-    let mut records = Vec::new().into_iter();
+    let mut made = Vec::new().into_iter();
+    // Refused after the pieces before it.
+    let mut refused = None;
     std::iter::from_fn(move || loop {
-        if let Some(record) = records.next() {
-            return Some(Ok(record));
+        if let Some(one) = made.next() {
+            return Some(Ok(one));
         }
-        while asked.len() <= ahead {
+        while asked.len() <= ahead && refused.is_none() {
             match pieces.next() {
                 Some(Ok(piece)) => asked.push_back(put(piece)),
-                Some(Err(failure)) => return Some(Err(failure)),
+                Some(Err(failure)) => refused = Some(failure),
                 None => break,
             }
         }
-        match take(asked.pop_front()?) {
-            Ok(decoded) => records = decoded.into_iter(),
+        let Some(next) = asked.pop_front() else {
+            return refused.take().map(Err);
+        };
+        match take(next) {
+            Ok(next) => made = next.into_iter(),
             Err(failure) => return Some(Err(failure)),
         }
     })

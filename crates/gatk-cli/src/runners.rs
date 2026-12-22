@@ -19270,7 +19270,7 @@ fn walk_streamed<S: Send>(
         &mut Vec<S>,
     ) -> Option<()>,
 ) -> Option<Outcome> {
-    use crate::vcf_stream::{decode_piece, decoded_ahead, Failure, Pieces, Traversal};
+    use crate::vcf_stream::{decode_piece, made_ahead, piece_size, Failure, Pieces, Traversal};
     use gatk_tools::in_order::{threads, with_pool, write_behind};
     enum Job<S> {
         Decode(usize, String, Option<Traversal>),
@@ -19318,8 +19318,8 @@ fn walk_streamed<S: Send>(
         write_behind(write, |write| -> Option<()> {
             let records = driving.stream_by(readers, intervals, |input, lines, traversal| {
                 let through = traversal.clone();
-                decoded_ahead(
-                    Pieces::new(lines, traversal, 1 << 16),
+                made_ahead(
+                    Pieces::new(lines, traversal, piece_size(files.len())),
                     ahead,
                     move |piece| pool.put(Job::Decode(input, piece, through.clone())),
                     move |ticket| match pool.take(ticket) {
