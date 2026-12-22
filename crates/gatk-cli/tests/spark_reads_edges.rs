@@ -633,6 +633,18 @@ fn a_negative_quality_is_not_counted_and_not_given_to_a_read() {
     let row = quality_row(&table);
     assert_eq!((row[1], row[4]), ("30", "9"), "{row:?}");
 
+    // The base alignment quality looks every quality up, once a read has a mismatch.
+    let baq = "BaseRecalibrator -I {in} -R {ref} --known-sites {sites} -O {out} --enable-baq true";
+    let baq: Vec<_> = baq.split(' ').collect();
+    assert_eq!(run(&baq).0, 0);
+    let mismatched = sam.replace("\tACGTTGCAAC\t", "\tACTTTGNAAC\t");
+    assert_ne!(mismatched, sam);
+    let high = |read: &mut htsjdk_bam::record::BamRecord| read.base_qualities[6] = 200;
+    let (status, stderr, _) = run_bam("negative", &mismatched, high, &baq);
+    assert_eq!(status, 3, "{stderr}");
+    let refusal = "ArrayIndexOutOfBoundsException: Index -56 out of bounds for length 94";
+    assert!(stderr.contains(refusal), "{stderr}");
+
     for tool in ["CollectAllelicCounts", "CollectAllelicCountsSpark"] {
         let args = "-I {in} -R {ref} -O {out} -L chr1:13-14";
         let args: Vec<_> = [tool].into_iter().chain(args.split(' ')).collect();

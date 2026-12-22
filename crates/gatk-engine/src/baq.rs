@@ -99,6 +99,8 @@ pub enum BaqError {
     TagBelowZero { read: String },
     /// `UserException.MisencodedQualityScoresRead`: a quality too far above its BAQ.
     MisencodedQuality { read: String, quality: i8, baq: i8 },
+    /// `calcEpsilon`: a quality its table has no cell for, 128 and more being negative to Java.
+    NoSuchQuality(i8),
 }
 
 impl BaqError {
@@ -106,6 +108,7 @@ impl BaqError {
     pub fn java_class(&self) -> &'static str {
         match self {
             BaqError::MissingTag(_) => "java.lang.IllegalStateException",
+            BaqError::NoSuchQuality(_) => "java.lang.ArrayIndexOutOfBoundsException",
             BaqError::BaqLargerThanQuality { .. } => {
                 "org.broadinstitute.hellbender.exceptions.UserException$MalformedRead"
             }
@@ -142,6 +145,10 @@ impl BaqError {
                 "Read {read} is malformed: Read is using the wrong encoding for quality scores: we \
                  encountered an extremely high quality score ({quality}) with BAQ correction factor \
                  of {baq}"
+            ),
+            BaqError::NoSuchQuality(quality) => format!(
+                "Index {quality} out of bounds for length {}",
+                MAX_PHRED_SCORE + 1
             ),
         }
     }
@@ -272,6 +279,10 @@ impl Baq {
         }
         if qstart < 0 {
             return Err(BaqError::NegativeQueryStart(qstart));
+        }
+        let mut asked = iqual.iter().skip(qstart as usize).take(l_query as usize);
+        if let Some(&quality) = asked.find(|&&quality| usize::from(quality) > MAX_PHRED_SCORE) {
+            return Err(BaqError::NoSuchQuality(quality as i8));
         }
 
         let l_ref = reference.len() as i32;
