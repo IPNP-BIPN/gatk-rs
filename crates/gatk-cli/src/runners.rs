@@ -15224,11 +15224,17 @@ pub fn flow_feature_mapper(parser: &Parser) -> Outcome {
         lines.push(compound("INFO", id, one, kind, description));
     }
     for attribute in &settings.copy_attributes {
+        let kind = line_type(&attribute.kind)?;
         lines.push(compound(
             "INFO",
             &attribute.key(&settings.copy_attribute_prefix),
-            one,
-            line_type(&attribute.kind)?,
+            // htsjdk's constructor rewrites a flag's count of one to zero.
+            if kind == LineType::Flag {
+                Cardinality::Fixed(0)
+            } else {
+                one
+            },
+            kind,
             &attribute.description,
         ));
     }
@@ -15247,7 +15253,7 @@ pub fn flow_feature_mapper(parser: &Parser) -> Outcome {
         lines.push(compound(
             "INFO",
             "X_ADJACENT_REF_DIFF",
-            one,
+            Cardinality::Fixed(0),
             LineType::Flag,
             "Adjacent base filter indication: indel in the adjacent 5 bases to the considered base on the read",
         ));
