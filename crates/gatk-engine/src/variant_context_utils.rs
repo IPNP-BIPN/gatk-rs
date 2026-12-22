@@ -520,11 +520,13 @@ pub fn split_variant_context_to_biallelics_keeping_counts(
         )
         .map_err(SplitError::GenotypeIndex)?;
         // And then they are recomputed from the genotypes, which is why a record with none loses
-        // all three however well they survived the filter.
+        // all three however well they survived the filter. The genotypes are the ORIGINAL ones: the
+        // builder is given the subset after `addInfoFieldAnnotations`, so a call the subset turns
+        // into a no-call is still counted.
         let mut attributes = if no_annotations {
             attributes
         } else {
-            chromosome_counts(&genotypes, variant.genotypes.len())
+            chromosome_counts(&variant.genotypes, alternate)
         };
         if keep_original_chr_counts && !no_annotations {
             attributes.extend(original_chr_counts(variant, alternate)?);
@@ -608,16 +610,13 @@ fn has_het_non_ref(variant: &Variant) -> bool {
 /// AN is every called allele, AC is the alternate's, and AF is the one over the other. A record
 /// with no genotypes gets none of the three, which is why they vanish however well they survived
 /// the attribute filter.
-fn chromosome_counts(genotypes: &[Genotype], original_samples: usize) -> Vec<(String, String)> {
-    if original_samples == 0 {
-        return Vec::new();
-    }
+fn chromosome_counts(genotypes: &[Genotype], alternate: usize) -> Vec<(String, String)> {
     let mut allele_number = 0;
     let mut allele_count = 0;
     for genotype in genotypes {
         for allele in genotype.alleles.iter().flatten() {
             allele_number += 1;
-            if *allele == 1 {
+            if *allele == alternate {
                 allele_count += 1;
             }
         }
