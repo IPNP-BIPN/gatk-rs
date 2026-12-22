@@ -2019,6 +2019,22 @@ fn read_driving_vcf(
     Err(BadRecord::Line(thrown))
 }
 
+/// What GATK throws where the stream of the driving file `input` stops at `failure`, a malformed
+/// record in the words [`read_driving_vcf`] finds in the file read again.
+fn record_refusal(input: &str, queried: bool, failure: crate::vcf_stream::Failure) -> Thrown {
+    let crate::vcf_stream::Failure::Record(error) = failure else {
+        return not_block_compressed(input);
+    };
+    let text = match open_feature_input(input) {
+        Ok((_, text)) => text,
+        Err(thrown) => return thrown,
+    };
+    match read_driving_vcf(input, &text, queried) {
+        Err(BadRecord::Line(thrown) | BadRecord::Genotypes(_, thrown)) => thrown,
+        Ok(_) => Thrown::non_user(error.class(), error.message().to_string()),
+    }
+}
+
 /// `new SimpleInterval(variant)`, which a walker by variant makes of each record it reaches.
 fn check_variant_interval(record: &htsjdk_vcf::variant::VariantContext) -> Result<(), Thrown> {
     check_interval(&record.contig, record.start, record.stop)
@@ -2352,7 +2368,7 @@ fn variant_walker_validation(
 
 pub fn count_variants(parser: &Parser) -> Outcome {
     if let Some(count) = count_variants_streamed(parser) {
-        return Ok(Some(count.to_string()));
+        return count.map(|count| Some(count.to_string()));
     }
     let VariantWalkerStart {
         input,
@@ -2394,37 +2410,37 @@ pub fn count_variants(parser: &Parser) -> Outcome {
     Ok(Some(count.to_string()))
 }
 
-/// [`count_variants`] for a VCF, whose count is every line `features` would find, or every record
-/// `-L` reaches, counted as the lines are read. `None` on any refusal, with nothing written, so the whole run
-/// refuses in its own words.
-fn count_variants_streamed(parser: &Parser) -> Option<i64> {
+/// [`count_variants`] for a VCF, whose records are counted as they are decoded, or the refusal of
+/// the first one the codec does not take. `None` on any other refusal, with nothing written, so
+/// the whole run refuses in its own words.
+fn count_variants_streamed(parser: &Parser) -> Option<Result<i64, Thrown>> {
     let (start, stream) = variant_walker_startup_streamed(parser, "CountVariants").ok()?;
-    let (mut lines, _) = stream?;
+    stream?;
     let codec = gatk_tools::feature_codec::Codec::Vcf;
     if start.codec != codec || !start.text.lines().any(|line| line.starts_with("#CHROM")) {
         return None;
     }
-    let mut count = 0i64;
     let intervals = start.intervals.as_deref();
-    if gatk_engine::variant_source::intervals_for_traversal(intervals).is_some() {
-        let file = htsjdk_vcf::reader::read_vcf(&start.text).ok()?;
-        let mut records = driving_records(&start.input, &file, intervals).ok()?;
-        while let Some(record) = records.next_with(&mut |_| Some(())) {
-            record.ok()?;
-            count += 1;
+    let file = htsjdk_vcf::reader::read_vcf(&start.text).ok()?;
+    let mut count = 0i64;
+    let mut records = driving_records(&start.input, &file, intervals)
+        .ok()?
+        .sites();
+    while let Some(record) = records.next_counted() {
+        let passed = match record {
+            Ok(crate::vcf_stream::Taken::Line(())) => Ok(()),
+            Ok(crate::vcf_stream::Taken::Record(record)) => check_variant_interval(&record),
+            Err(failure) => Err(record_refusal(&start.input, intervals.is_some(), failure)),
+        };
+        if let Err(thrown) = passed {
+            return Some(Err(thrown));
         }
-    } else {
-        let mut line = String::new();
-        while lines.next_line(&mut line).ok()? {
-            if gatk_tools::feature_codec::feature_of_line(&line, codec).is_some() {
-                count += 1;
-            }
-        }
+        count += 1;
     }
     let output = argument(parser, "output");
     gatk_tools::count_variants::write_output(output.as_deref().map(std::path::Path::new), count)
         .ok()?;
-    Some(count)
+    Some(Ok(count))
 }
 
 /// The sequence dictionary a reads input carries: a BAM's or a CRAM's header, or the leading `@`
@@ -24382,18 +24398,10 @@ fn select_variants_run(parser: &Parser, stream_intervals: bool) -> Outcome {
             Ok(())
         };
 
-    let mut records = calls.of(records, &file).map(|record| match record {
-        Ok(record) => Ok(record),
-        Err(crate::vcf_stream::Failure::Record(error)) => {
-            // GATK's words for it, from the file read again.
-            let text = open_feature_input(&input)?.1;
-            match read_driving_vcf(&input, &text, intervals.is_some()) {
-                Err(BadRecord::Line(thrown) | BadRecord::Genotypes(_, thrown)) => Err(thrown),
-                Ok(_) => Err(read_failure(htsjdk_vcf::reader::ReadError::Record(error))),
-            }
-        }
-        Err(crate::vcf_stream::Failure::Read(_)) => Err(not_block_compressed(&input)),
-    });
+    let queried = intervals.is_some();
+    let mut records = calls
+        .of(records, &file)
+        .map(|record| record.map_err(|failure| record_refusal(&input, queried, failure)));
     match gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref()) {
         // The whole file in file order, which needs no record but the one being selected.
         None => {

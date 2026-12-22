@@ -490,3 +490,47 @@ fn a_streamed_vcf_is_indexed_with_the_references_contigs() {
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(index.contains("DICT:chr1 18000 "));
 }
+
+/// CountVariants decodes what it counts: GATK 4.7.0.0's answers to a malformed second record.
+#[test]
+fn count_variants_refuses_a_record_the_codec_refuses() {
+    let dir = std::env::temp_dir().join(format!("replay-count-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let vcf = dir.join("in.vcf").display().to_string();
+    let header = "##fileformat=VCFv4.2\n##contig=<ID=20,length=63025520>\n\
+                  #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
+    let good = "20\t100\t.\tA\tC\t9\t.\tDP=3\n";
+    for (second, status, said) in [
+        ("20\t200\t.\tA\tC,\t9\t.\tDP=3\n", 0, ""),
+        (
+            "20\tq\t.\tA\tC\t9\t.\tDP=3\n",
+            3,
+            "q is not a valid start position",
+        ),
+        (
+            "20\t200\t.\tAQ\tC\t9\t.\tDP=3\n",
+            3,
+            "unparsable vcf record with allele AQ",
+        ),
+        (
+            "20\t0\t.\tA\tC\t9\t.\tDP=3\n",
+            3,
+            "Invalid interval. Contig:20 start:0 end:0",
+        ),
+        (
+            "20\t200\t.\tA\tC\t9\t.\tEND=20\n",
+            3,
+            "Contig:20 start:200 end:20",
+        ),
+    ] {
+        std::fs::write(&vcf, format!("{header}{good}{second}")).unwrap();
+        let run = std::process::Command::new(env!("CARGO_BIN_EXE_gatk-rs"))
+            .args(["CountVariants", "-V", &vcf])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert_eq!(run.status.code(), Some(status), "{second}");
+        assert!(stderr.contains(said), "{second}: {stderr}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

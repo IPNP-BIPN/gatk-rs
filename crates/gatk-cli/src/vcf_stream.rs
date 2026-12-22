@@ -192,8 +192,16 @@ impl<'a> LineDecoder<'a> {
             &self.info_types,
             *line_number,
             self.version,
-        )
-        .map_err(Failure::Record)?;
+        );
+        let decoded = match decoded {
+            Ok(decoded) => decoded,
+            Err(error) => {
+                return match without_empty_alts(line) {
+                    Some(line) => self.decode(&line, line_number, sites, deferred),
+                    None => Err(Failure::Record(error)),
+                }
+            }
+        };
         let Some(decoded) = decoded else {
             return Ok(None);
         };
@@ -399,6 +407,17 @@ impl Records<'_> {
         }
     }
 
+    /// [`next_with`](Self::next_with) for a tool that only counts the records: one whose line
+    /// plainly holds a record at a valid interval is not decoded.
+    pub fn next_counted(&mut self) -> Option<Result<Taken<()>, Failure>> {
+        let sorted = self.decoder.samples_were_already_sorted;
+        let genotypes = !self.decoder.samples.is_empty();
+        self.next_with(&mut |line| {
+            let span = line_span(line).filter(|(_, start, stop)| *start > 0 && stop.is_some());
+            (sorted && span.is_some() && ordinary(line, genotypes)).then_some(())
+        })
+    }
+
     /// The next line into `self.line`; `false` at the end.
     fn read_line(&mut self) -> Result<bool, Failure> {
         match &mut self.body {
@@ -448,6 +467,15 @@ fn line_span(line: &str) -> Option<(&str, i64, Option<i64>)> {
     let has_end = info.split(';').any(|field| field.starts_with("END"));
     let stop = (!has_end).then(|| start + reference.len() as i64 - 1);
     Some((contig, start, stop))
+}
+
+/// A record line less the empty alleles that end its ALT, which htsjdk's `String.split` drops.
+/// shortcut: not in a file read whole by `read_vcf`, which refuses them: htsjdk-rs's to fix.
+fn without_empty_alts(line: &str) -> Option<String> {
+    let mut fields: Vec<&str> = line.split('\t').collect();
+    let alts = fields.get(4)?.strip_suffix(',')?.trim_end_matches(',');
+    fields[4] = if alts.is_empty() { "." } else { alts };
+    Some(fields.join("\t"))
 }
 
 /// Whether a record line without an `END` is one the codec decodes, whatever its genotypes: the
