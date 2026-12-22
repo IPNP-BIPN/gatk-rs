@@ -724,7 +724,9 @@ fn create_factories(
         )?;
         let gtf_text = std::fs::read_to_string(gtf_path)
             .map_err(|_| Thrown::user(format!("Couldn't read file {}", gtf_path.display())))?;
-        let genes = fe::parse_gencode_gtf(&gtf_text).map_err(|error| Thrown::user(error.0))?;
+        let file_name = gtf_path.file_name().unwrap_or_default().to_string_lossy();
+        let gencode = fe::gencode_version(&file_name, &gtf_text);
+        let genes = fe::parse_gtf(&gtf_text, gencode).map_err(engine_thrown)?;
         let fasta_text = std::fs::read_to_string(&fasta_path)
             .map_err(|_| Thrown::user(format!("Couldn't read file {}", fasta_path.display())))?;
         let name = source.properties["name"].clone();
@@ -739,6 +741,7 @@ fn create_factories(
             three_prime_flank: settings.three_prime_flank,
             splice_site_window: settings.splice_site_window,
             prefer_mane: settings.prefer_mane,
+            ensembl: gencode.is_none(),
             segment_funcotation: settings.segment_funcotation,
             min_bases_for_segment: settings.min_bases_for_segment,
             overrides: Vec::new(),
