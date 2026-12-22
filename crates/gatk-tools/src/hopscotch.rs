@@ -80,10 +80,13 @@ impl HopscotchFailed {
 }
 
 pub struct Hopscotch<T: HopscotchEntry> {
+    /// The capacity it was made with, which [`clear`](Self::clear) goes back to.
+    initial: i32,
     capacity: i32,
     size: i32,
-    /// One more than the entry's place in `entries`, and 0 for an empty bucket.
-    buckets: Vec<u32>,
+    /// One more than the entry's place in `entries`, and 0 for an empty bucket; then its hash, for
+    /// which no chain is then followed into `entries`.
+    buckets: Vec<(u32, i32)>,
     /// A bit per bucket, set when it holds something: a table fills to the last bucket before it
     /// grows, and the search for an empty one is then most of an insertion.
     occupied: Vec<u64>,
@@ -91,6 +94,8 @@ pub struct Hopscotch<T: HopscotchEntry> {
     entries: Vec<Option<T>>,
     free: Vec<u32>,
     find_again: bool,
+    /// The arrays of the size before this one, for the next.
+    spare: (Vec<(u32, i32)>, Vec<u64>, Vec<i8>),
 }
 
 impl<T: HopscotchEntry> Hopscotch<T> {
@@ -98,15 +103,36 @@ impl<T: HopscotchEntry> Hopscotch<T> {
     pub fn new(capacity: i32) -> Hopscotch<T> {
         let capacity = compute_capacity(capacity);
         Hopscotch {
+            initial: capacity,
             capacity,
             size: 0,
-            buckets: vec![0; capacity as usize],
-            occupied: empty_bits(capacity),
+            buckets: vec![(0, 0); capacity as usize],
+            occupied: empty_bits(Vec::new(), capacity),
             status: vec![0; capacity as usize],
             entries: Vec::new(),
             free: Vec::new(),
             find_again: false,
+            spare: Default::default(),
         }
+    }
+
+    /// The table as it was made, in the memory it has grown into.
+    pub fn clear(&mut self) {
+        self.spare = self.take_arrays(self.initial);
+        self.size = 0;
+        self.entries.clear();
+        self.free.clear();
+    }
+
+    /// Empty arrays for a capacity, in the place of those there are, which come back.
+    fn take_arrays(&mut self, capacity: i32) -> (Vec<(u32, i32)>, Vec<u64>, Vec<i8>) {
+        let (buckets, occupied, status) = std::mem::take(&mut self.spare);
+        self.capacity = capacity;
+        (
+            std::mem::replace(&mut self.buckets, zeroed(buckets, capacity as usize)),
+            std::mem::replace(&mut self.occupied, empty_bits(occupied, capacity)),
+            std::mem::replace(&mut self.status, zeroed(status, capacity as usize)),
+        )
     }
 
     /// The table that, after a resize, retries in the bucket the entry now hashes to.
@@ -117,19 +143,26 @@ impl<T: HopscotchEntry> Hopscotch<T> {
 
     fn entry(&self, bucket: i32) -> Option<&T> {
         match self.buckets[bucket as usize] {
-            0 => None,
-            held => self.entries[held as usize - 1].as_ref(),
+            (0, _) => None,
+            (held, _) => self.entries[held as usize - 1].as_ref(),
         }
     }
 
-    fn is_empty_bucket(&self, bucket: i32) -> bool {
-        self.buckets[bucket as usize] == 0
+    /// The entry a bucket holds, if it has this hash.
+    fn entry_of(&self, bucket: i32, hash: i32) -> Option<&T> {
+        (self.buckets[bucket as usize].1 == hash)
+            .then(|| self.entry(bucket))
+            .flatten()
     }
 
-    /// Put the entry `held` numbers, or 0 for none, in a bucket.
-    fn set(&mut self, bucket: i32, held: u32) {
+    fn is_empty_bucket(&self, bucket: i32) -> bool {
+        self.buckets[bucket as usize].0 == 0
+    }
+
+    /// Put the entry `held` numbers, or 0 for none, in a bucket, with its hash.
+    fn set(&mut self, bucket: i32, held: (u32, i32)) {
         let (word, bit) = (bucket as usize / 64, 1u64 << (bucket % 64));
-        if held == 0 {
+        if held.0 == 0 {
             self.occupied[word] &= !bit;
         } else {
             self.occupied[word] |= bit;
@@ -138,15 +171,16 @@ impl<T: HopscotchEntry> Hopscotch<T> {
     }
 
     /// An entry, under the number a bucket will hold it by.
-    fn store(&mut self, entry: T) -> u32 {
+    fn store(&mut self, entry: T) -> (u32, i32) {
+        let hash = entry.key_hash();
         match self.free.pop() {
             Some(held) => {
                 self.entries[held as usize - 1] = Some(entry);
-                held
+                (held, hash)
             }
             None => {
                 self.entries.push(Some(entry));
-                self.entries.len() as u32
+                (self.entries.len() as u32, hash)
             }
         }
     }
@@ -159,7 +193,7 @@ impl<T: HopscotchEntry> Hopscotch<T> {
     /// Move what a bucket holds to another, which leaves it empty.
     fn shift(&mut self, to: i32, from: i32) {
         let held = self.buckets[from as usize];
-        self.set(from, 0);
+        self.set(from, (0, 0));
         self.set(to, held);
     }
 
@@ -177,13 +211,24 @@ impl<T: HopscotchEntry> Hopscotch<T> {
 
     /// `add`: false when an entry that collides was already there.
     pub fn add(&mut self, entry: T) -> Result<bool, HopscotchFailed> {
+        self.add_testing(entry, true)
+    }
+
+    /// `add` of an entry [`find_mut`](Self::find_mut) has just not found.
+    pub fn add_absent(&mut self, entry: T) -> Result<bool, HopscotchFailed> {
+        self.add_testing(entry, false)
+    }
+
+    fn add_testing(&mut self, entry: T, mut test: bool) -> Result<bool, HopscotchFailed> {
         if self.size == self.capacity {
             self.resize()?;
+            // A resize puts back in its chain an entry that an earlier one had misplaced.
+            test = true;
         }
-        let hash = entry.key_hash();
-        let bucket = self.hash_to_index(hash);
         let held = self.store(entry);
-        let added = match self.insert(held, bucket, true) {
+        let hash = held.1;
+        let bucket = self.hash_to_index(hash);
+        let added = match self.insert(held, bucket, test) {
             Err(HopscotchFailed::State(_)) => match self.resize() {
                 Ok(()) if self.find_again => self.insert(held, self.hash_to_index(hash), true),
                 Ok(()) => self.insert(held, bucket, true),
@@ -192,7 +237,7 @@ impl<T: HopscotchEntry> Hopscotch<T> {
             added => added,
         };
         if !matches!(added, Ok(true)) {
-            self.release(held);
+            self.release(held.0);
         }
         added
     }
@@ -204,8 +249,8 @@ impl<T: HopscotchEntry> Hopscotch<T> {
             return None;
         }
         loop {
-            if matches(self.entry(bucket)?) {
-                let held = self.buckets[bucket as usize] as usize;
+            if self.entry_of(bucket, hash).is_some_and(&matches) {
+                let held = self.buckets[bucket as usize].0 as usize;
                 return self.entries[held - 1].as_mut();
             }
             let offset = self.offset(bucket);
@@ -218,24 +263,14 @@ impl<T: HopscotchEntry> Hopscotch<T> {
 
     /// `iterator`: every chain from its head, heads in bucket order.
     pub fn iter(&self) -> impl Iterator<Item = &T> + '_ {
-        let mut order = Vec::with_capacity(self.size as usize);
-        for head in 0..self.capacity {
-            if !self.is_chain_head(head) {
-                continue;
-            }
-            let mut bucket = head;
-            loop {
-                if let Some(entry) = self.entry(bucket) {
-                    order.push(entry);
-                }
-                let offset = self.offset(bucket);
-                if offset == 0 {
-                    break;
-                }
-                bucket = self.index(bucket, offset);
-            }
-        }
-        order.into_iter()
+        let next = |bucket: &i32| {
+            let offset = self.offset(*bucket);
+            (offset != 0).then(|| self.index(*bucket, offset))
+        };
+        (0..self.capacity)
+            .filter(|bucket| self.is_chain_head(*bucket))
+            .flat_map(move |head| std::iter::successors(Some(head), next))
+            .filter_map(|bucket| self.entry(bucket))
     }
 
     /// `contains`, of whatever is in the bucket for this hash.
@@ -251,10 +286,7 @@ impl<T: HopscotchEntry> Hopscotch<T> {
             return found;
         }
         loop {
-            let entry = self.entry(bucket).expect("a chain holds no empty bucket");
-            if matches(entry) {
-                found.push(entry);
-            }
+            found.extend(self.entry_of(bucket, hash).filter(|entry| matches(entry)));
             let offset = self.offset(bucket);
             if offset == 0 {
                 return found;
@@ -346,9 +378,9 @@ impl<T: HopscotchEntry> Hopscotch<T> {
     /// `removeAtIndex`.
     fn remove_at_index(&mut self, bucket: i32, predecessor: i32) {
         let offset = self.offset(bucket);
-        self.release(self.buckets[bucket as usize]);
+        self.release(self.buckets[bucket as usize].0);
         if offset == 0 {
-            self.set(bucket, 0);
+            self.set(bucket, (0, 0));
             self.status[bucket as usize] = 0;
             if predecessor != -1 {
                 let offset = self.offset(predecessor);
@@ -381,8 +413,13 @@ impl<T: HopscotchEntry> Hopscotch<T> {
         }
     }
 
-    /// `insert`, of an entry already stored under `held`.
-    fn insert(&mut self, held: u32, bucket: i32, test: bool) -> Result<bool, HopscotchFailed> {
+    /// `insert`, of an entry already stored under `held`, which comes with its hash.
+    fn insert(
+        &mut self,
+        held: (u32, i32),
+        bucket: i32,
+        test: bool,
+    ) -> Result<bool, HopscotchFailed> {
         if !self.is_empty_bucket(bucket) && !self.is_chain_head(bucket) {
             self.evict(bucket)?;
         }
@@ -395,9 +432,9 @@ impl<T: HopscotchEntry> Hopscotch<T> {
         let mut end_of_chain = bucket;
         loop {
             if test {
-                let entry = self.entries[held as usize - 1].as_ref().expect("stored");
+                let entry = self.entries[held.0 as usize - 1].as_ref().expect("stored");
                 if self
-                    .entry(end_of_chain)
+                    .entry_of(end_of_chain, held.1)
                     .is_some_and(|in_chain| in_chain.collides(entry))
                 {
                     return Ok(false);
@@ -461,7 +498,7 @@ impl<T: HopscotchEntry> Hopscotch<T> {
     }
 
     fn evict(&mut self, to_evict: i32) -> Result<(), HopscotchFailed> {
-        let hash = self.entry(to_evict).expect("a squatter").key_hash();
+        let (_, hash) = self.buckets[to_evict as usize];
         let bucket = self.hash_to_index(hash);
         let offset_to_evictee = self.index_diff(bucket, to_evict);
         let mut empty = self.find_empty_bucket(bucket);
@@ -547,7 +584,7 @@ impl<T: HopscotchEntry> Hopscotch<T> {
 
     fn hopscotch(&mut self, from: i32, empty: i32) -> Result<i32, HopscotchFailed> {
         let from_to_empty = self.index_diff(from, empty);
-        let mut offset_to_empty = i8::MAX as i32;
+        let mut offset_to_empty = self.first_that_may_move(from_to_empty, empty);
         while offset_to_empty > 1 {
             let bucket = self.index(empty, -offset_to_empty);
             let in_bucket = self.offset(bucket);
@@ -565,6 +602,32 @@ impl<T: HopscotchEntry> Hopscotch<T> {
             "Hopscotching failed at load factor {}",
             self.size as f64 / self.capacity as f64
         )))
+    }
+
+    /// The first offset, from 127 down, that [`hopscotch`](Self::hopscotch) need look at: over the
+    /// status bytes sixteen at a time, where they lie together.
+    fn first_that_may_move(&self, from_to_empty: i32, empty: i32) -> i32 {
+        const WINDOW: i32 = i8::MAX as i32;
+        let Some(start) = (empty - WINDOW).try_into().ok() else {
+            return WINDOW;
+        };
+        let start: usize = start;
+        let closest = from_to_empty.min(WINDOW + 1) as u8;
+        let mut offset = WINDOW;
+        for block in self.status[start..empty as usize].chunks_exact(16) {
+            let mut found = false;
+            for (at, status) in block.iter().enumerate() {
+                let link = (status & i8::MAX) as u8;
+                // What the link leaves of the way to the empty bucket; past 127, it goes beyond it.
+                let left = (offset as u8 - at as u8).wrapping_sub(link);
+                found |= (link != 0) & (left != 0) & (left < closest);
+            }
+            if found {
+                return offset;
+            }
+            offset -= 16;
+        }
+        offset
     }
 
     /// `move`, a keyword here.
@@ -599,18 +662,14 @@ impl<T: HopscotchEntry> Hopscotch<T> {
         let old_capacity = self.capacity;
         let old_size = self.size;
         let new_capacity = legal_size_above(old_capacity);
-        let old_buckets = std::mem::replace(&mut self.buckets, vec![0; new_capacity as usize]);
-        let old_occupied = std::mem::replace(&mut self.occupied, empty_bits(new_capacity));
-        let old_status = std::mem::replace(&mut self.status, vec![0; new_capacity as usize]);
-        self.capacity = new_capacity;
+        let (old_buckets, old_occupied, old_status) = self.take_arrays(new_capacity);
         self.size = 0;
         // Not in bucket order: a stride of 127 around the old table.
         let mut index = 0;
         loop {
             let held = old_buckets[index as usize];
-            if held != 0 {
-                let entry = self.entries[held as usize - 1].as_ref().expect("stored");
-                let bucket = self.hash_to_index(entry.key_hash());
+            if held.0 != 0 {
+                let bucket = self.hash_to_index(held.1);
                 if let Err(failed) = self.insert(held, bucket, false) {
                     if failed == HopscotchFailed::Endless {
                         return Err(failed);
@@ -631,13 +690,24 @@ impl<T: HopscotchEntry> Hopscotch<T> {
                 break;
             }
         }
+        self.spare = (old_buckets, old_occupied, old_status);
         Ok(())
     }
 }
 
+/// So many zeros, in the memory of `spare` if it has enough.
+fn zeroed<T: Copy + Default>(mut spare: Vec<T>, length: usize) -> Vec<T> {
+    if spare.capacity() < length {
+        return vec![T::default(); length];
+    }
+    spare.clear();
+    spare.resize(length, T::default());
+    spare
+}
+
 /// The occupancy of an empty table: no bit set but those past its last bucket.
-fn empty_bits(capacity: i32) -> Vec<u64> {
-    let mut bits = vec![0; (capacity as usize).div_ceil(64)];
+fn empty_bits(spare: Vec<u64>, capacity: i32) -> Vec<u64> {
+    let mut bits = zeroed(spare, (capacity as usize).div_ceil(64));
     if let (Some(last), over @ 1..) = (bits.last_mut(), capacity % 64) {
         *last = u64::MAX << over;
     }
@@ -720,5 +790,23 @@ mod tests {
         let mut seen: Vec<i32> = table.iter().map(|key| key.0).collect();
         seen.sort_unstable();
         assert_eq!(seen, (0..5000).map(|v: i32| v * 31).collect::<Vec<_>>());
+    }
+
+    /// What an output's order rests on: the memory of an earlier filling leaves no trace.
+    #[test]
+    fn a_cleared_table_fills_as_a_new_one_does() {
+        let fill = |table: &mut Hopscotch<Key>, step: i32| -> Vec<i32> {
+            for value in 1..9000i32 {
+                let _ = table.add(Key(value.wrapping_mul(step)));
+            }
+            table.iter().map(|key| key.0).collect()
+        };
+        let new = |step| fill(&mut Hopscotch::new(0).finding_the_bucket_again(), step);
+        let mut table = Hopscotch::new(0).finding_the_bucket_again();
+        for step in [0x9E37_79B1u32 as i32, 77_777, 31] {
+            table.clear();
+            assert_eq!(table.capacity(), 251);
+            assert_eq!(fill(&mut table, step), new(step));
+        }
     }
 }

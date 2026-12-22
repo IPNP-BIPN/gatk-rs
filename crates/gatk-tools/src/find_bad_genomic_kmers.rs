@@ -23,7 +23,7 @@
 //! a hopscotch set sized for both lists, holding the first list then the second, and iterated.
 
 use crate::hopscotch::{Hopscotch, HopscotchEntry, HopscotchFailed};
-use crate::sv_kmer::{DustFilteredKmerizer, SvKmerLong};
+use crate::sv_kmer::{kmer_of, DustFilteredKmerizer, SvKmerLong};
 
 /// What stops the tool once a k-mer exists.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +62,84 @@ struct KmerAndCount {
     kmer: SvKmerLong,
     hash: i32,
     count: i32,
+    /// Where the slice holds it first: its chunk, by the length of one, and the place in it.
+    at: u32,
+}
+
+/// One slice's counts, by the partition they go to and then in the order of its table. A k-mer is
+/// where the slice holds it, in the low [`PLACE_BITS`], under its count, or under none if that is
+/// more than fits, which is then the next number.
+struct SliceCounts {
+    counts: Vec<u32>,
+    /// Where each partition's start, and the end.
+    starts: Vec<u32>,
+}
+
+/// A slice is some 104 chunks of 10000 bases.
+const PLACE_BITS: u32 = 21;
+
+impl SliceCounts {
+    fn of(table: &Hopscotch<KmerAndCount>, partitions: usize) -> SliceCounts {
+        // Where each number goes, and the number.
+        let mut sent: Vec<(u32, u32)> = Vec::with_capacity(table.len());
+        for entry in table.iter() {
+            assert!(
+                entry.at < 1 << PLACE_BITS,
+                "a slice of more than its chunks"
+            );
+            // `Partitioner.nonNegativeMod`.
+            let target = entry.hash.rem_euclid(partitions as i32) as u32;
+            let count = entry.count as u32;
+            if 0 < count && count < 1 << (32 - PLACE_BITS) {
+                sent.push((target, count << PLACE_BITS | entry.at));
+            } else {
+                sent.extend([(target, entry.at), (target, count)]);
+            }
+        }
+        let mut starts = vec![0u32; partitions + 1];
+        for (target, _) in &sent {
+            starts[*target as usize + 1] += 1;
+        }
+        for partition in 0..partitions {
+            starts[partition + 1] += starts[partition];
+        }
+        let mut counts = vec![0; sent.len()];
+        let mut next = starts.clone();
+        for (target, number) in sent {
+            let next = &mut next[target as usize];
+            counts[*next as usize] = number;
+            *next += 1;
+        }
+        SliceCounts { counts, starts }
+    }
+
+    /// The counts that go to a partition, of the slice of these chunks.
+    fn of_partition<'a>(
+        &'a self,
+        partition: usize,
+        chunks: &'a [&[u8]],
+        k: i32,
+    ) -> impl Iterator<Item = KmerAndCount> + 'a {
+        let range = self.starts[partition] as usize..self.starts[partition + 1] as usize;
+        let mut counts = self.counts[range].iter();
+        std::iter::from_fn(move || {
+            let packed = *counts.next()?;
+            let at = packed & ((1 << PLACE_BITS) - 1);
+            let count = match packed >> PLACE_BITS {
+                0 => *counts.next()? as i32,
+                count => count as i32,
+            };
+            let chunk = chunks[at as usize / REF_RECORD_LEN];
+            let start = at as usize % REF_RECORD_LEN;
+            let kmer = kmer_of(&chunk[start..start + k as usize], k).canonical(k);
+            Some(KmerAndCount {
+                kmer,
+                hash: kmer.hash_code(),
+                count,
+                at,
+            })
+        })
+    }
 }
 
 impl HopscotchEntry for KmerAndCount {
@@ -102,7 +180,7 @@ fn bump(table: &mut Hopscotch<KmerAndCount>, counted: KmerAndCount) -> Result<()
     match table.find_mut(counted.hash, |entry| entry.kmer == counted.kmer) {
         Some(entry) => entry.count = entry.count.wrapping_add(counted.count),
         None => {
-            table.add(counted)?;
+            table.add_absent(counted)?;
         }
     }
     Ok(())
@@ -136,38 +214,41 @@ fn count_kmers(
 ) -> Result<Vec<SvKmerLong>, KmerFailure> {
     let partitions = chunks.len() / REF_RECORDS_PER_PARTITION + 1;
 
-    let mut shuffled: Vec<Vec<KmerAndCount>> = vec![Vec::new(); partitions];
-    for slice in 0..partitions {
+    let slice_of = |slice: usize| {
         // `ParallelCollectionRDD.slice`'s positions.
         let start = slice * chunks.len() / partitions;
-        let end = (slice + 1) * chunks.len() / partitions;
-        let mut counts = new_table();
-        for chunk in &chunks[start..end] {
-            for kmer in DustFilteredKmerizer::new(chunk, k, max_dust) {
+        &chunks[start..(slice + 1) * chunks.len() / partitions]
+    };
+
+    let mut shuffled = Vec::with_capacity(partitions);
+    let mut counts = new_table();
+    for slice in 0..partitions {
+        counts.clear();
+        for (chunk_at, chunk) in slice_of(slice).iter().enumerate() {
+            let mut kmers = DustFilteredKmerizer::new(chunk, k, max_dust);
+            while let Some((kmer, start)) = kmers.next_at() {
                 let kmer = canonical(kmer, k)?;
-                let hash = kmer.hash_code();
                 bump(
                     &mut counts,
                     KmerAndCount {
                         kmer,
-                        hash,
+                        hash: kmer.hash_code(),
                         count: 1,
+                        at: (chunk_at * REF_RECORD_LEN + start) as u32,
                     },
                 )?;
             }
         }
-        for entry in counts.iter() {
-            // `Partitioner.nonNegativeMod`.
-            let target = entry.hash.rem_euclid(partitions as i32) as usize;
-            shuffled[target].push(entry.clone());
-        }
+        shuffled.push(SliceCounts::of(&counts, partitions));
     }
 
     let mut kept = Vec::new();
-    for arrived in shuffled {
-        let mut counts = new_table();
-        for entry in arrived {
-            bump(&mut counts, entry)?;
+    for partition in 0..partitions {
+        counts.clear();
+        for (slice, arrived) in shuffled.iter().enumerate() {
+            for entry in arrived.of_partition(partition, slice_of(slice), k) {
+                bump(&mut counts, entry)?;
+            }
         }
         kept.extend(
             counts

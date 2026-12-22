@@ -301,6 +301,49 @@ impl<'a> DustFilteredKmerizer<'a> {
     }
 }
 
+impl DustFilteredKmerizer<'_> {
+    /// The next k-mer, with where in the sequence it starts.
+    pub fn next_at(&mut self) -> Option<(SvKmerLong, usize)> {
+        let start = self.index.wrapping_sub(self.k as usize);
+        self.next().map(|kmer| (kmer, start))
+    }
+}
+
+/// What a [`DustFilteredKmerizer`] gives of a window of K bases that it did not refuse.
+pub fn kmer_of(window: &[u8], k: i32) -> SvKmerLong {
+    // A K-mer keeps two halves of K bits each and no more than 63.
+    let mask = mask(k);
+    if k > 63 {
+        let kept = &window[window.len() - 64..];
+        return (kept.iter()).fold(SvKmerLong::default(), |kmer, base| {
+            kmer.successor(i64::from(two_bits(*base)), k)
+        });
+    }
+    let mut bits = 0u128;
+    let mut eights = window.chunks_exact(8);
+    for eight in &mut eights {
+        let eight = u64::from_be_bytes(eight.try_into().expect("eight bytes"));
+        let codes = (eight >> 1) & 0x0303_0303_0303_0303;
+        let codes = codes ^ ((codes >> 1) & 0x0101_0101_0101_0101);
+        let codes = (codes | (codes >> 6)) & 0x000f_000f_000f_000f;
+        let codes = (codes | (codes >> 12)) & 0x0000_00ff_0000_00ff;
+        bits = bits << 16 | u128::from((codes | (codes >> 24)) & 0xffff);
+    }
+    for base in eights.remainder() {
+        bits = bits << 2 | u128::from(two_bits(*base));
+    }
+    SvKmerLong {
+        high: (bits >> k) as i64 & mask,
+        low: bits as i64 & mask,
+    }
+}
+
+/// A, C, G and T, in either case, as 0 to 3.
+fn two_bits(base: u8) -> u8 {
+    let code = (base >> 1) & 3;
+    code ^ (code >> 1)
+}
+
 impl Iterator for DustFilteredKmerizer<'_> {
     type Item = SvKmerLong;
 
@@ -337,6 +380,24 @@ mod tests {
         let polya = vec![b'A'; 20];
         assert_eq!(DustFilteredKmerizer::new(&polya, 7, 5).count(), 0);
         assert_eq!(DustFilteredKmerizer::new(&polya, 7, 10).count(), 14);
+    }
+
+    #[test]
+    fn a_window_gives_the_kmer_the_walk_gave() {
+        let bases: Vec<u8> = (0..400u32)
+            .map(|at| {
+                b"ACGTacgtN"[(at * at / 3 + at / 7) as usize % if at % 90 == 0 { 9 } else { 8 }]
+            })
+            .collect();
+        for k in [4, 7, 21, 31, 32, 33, 51, 62, 63, 64, 65, 95, 127, 128, 131] {
+            let mut kmers = DustFilteredKmerizer::new(&bases, k, i32::MAX);
+            let mut seen = 0;
+            while let Some((kmer, start)) = kmers.next_at() {
+                assert_eq!(kmer, kmer_of(&bases[start..start + k as usize], k), "{k}");
+                seen += 1;
+            }
+            assert!(seen > 50, "{k}: {seen}");
+        }
     }
 
     #[test]
