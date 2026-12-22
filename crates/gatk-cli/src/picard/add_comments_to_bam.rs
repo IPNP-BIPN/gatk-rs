@@ -71,7 +71,7 @@ fn reheader(
 ) -> Result<Vec<u8>, String> {
     let plain = gatk_engine::bgzf::decompress_all(bam).map_err(|e| format!("{e:?}"))?;
     let reader = htsjdk_bam::reader::BamReader::new(&plain).map_err(|e| format!("{e:?}"))?;
-    let decoded = gatk_engine::read_validation::decode_header(&reader.header.raw_text, None);
+    let decoded = gatk_engine::read_validation::decode_header(&reader.header.raw_text);
     let (mut header, _) = decoded.map_err(|error| format!("{error:?}"))?;
     for comment in comments {
         header.add_comment(comment);

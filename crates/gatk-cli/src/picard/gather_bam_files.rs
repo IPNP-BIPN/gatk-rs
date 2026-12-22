@@ -150,8 +150,10 @@ fn unroll(inputs: &[String]) -> Result<Vec<String>, Thrown> {
 
 /// `SamReaderFactory.open` with the run's reference and stringency.
 pub(super) fn read_reads(parser: &Parser, path: &str) -> Result<ReadsDataSource, Thrown> {
-    let reference = argument(parser, "REFERENCE_SEQUENCE");
-    open_reads_against(std::path::Path::new(path), reference, stringency(parser))
+    // `new ReferenceSource(null)` finds no sequence, as one over a FASTA that is not there.
+    let reference = argument(parser, "REFERENCE_SEQUENCE").unwrap_or_default();
+    let path = std::path::Path::new(path);
+    open_reads_against(path, Some(reference), stringency(parser))
 }
 
 /// `SAMFileWriterFactory.makeWriter(header, true, output, reference)` and each of `records` written

@@ -18,10 +18,12 @@
 //!   the index beside the BAM itself.
 use super::*;
 use gatk_engine::lean_record::{self, AsRead, Fields, Lean};
-use gatk_engine::reads::{ReadsError, Records};
+use gatk_engine::reads::{ask_for_contigs, ReadsError, Records};
 use gatk_tools::external_sort::{file_order, Placed, SortedRead};
 use gatk_tools::filter_resolution::ResolvedFilter;
+use gatk_tools::sam_output::not_written;
 use gatk_tools::{sv_breakpoints, sv_evidence};
+use htsjdk_bam::writer::WriteError;
 use std::borrow::Borrow;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -200,7 +202,8 @@ fn spark_reads_open(
         ReadsDataSource::open_unindexed(path)
     };
     source
-        .and_then(|source| source.validating(reads_input::stringency(parser)))
+        // Disq's reader has the path as it was given.
+        .and_then(|source| source.validating(input, reads_input::stringency(parser)))
         .map_err(|error| match error {
             ReadsError::Thrown { .. } => caught(reads_traversal_error(error)),
             error => failed(format!("{error:?}")),
@@ -416,7 +419,7 @@ fn spark_split_source(
     let source =
         ReadsDataSource::open_for_splits(path, Some(&index)).map_err(reads_traversal_error)?;
     source
-        .validating(reads_input::stringency(parser))
+        .validating(input, reads_input::stringency(parser))
         .map_err(reads_traversal_error)
 }
 
@@ -433,7 +436,7 @@ fn spark_traversal_source(
             // The transcoded source already carries the index its CRAM's `.crai` gave it.
             Some(_) if is_transcoded(input) => source,
             Some(index) => ReadsDataSource::open(path, &index)
-                .and_then(|source| source.validating(reads_input::stringency(parser)))
+                .and_then(|source| source.validating(input, reads_input::stringency(parser)))
                 .map_err(reads_traversal_error)?,
             None => return Err(no_spark_index(input)),
         }
@@ -1996,6 +1999,11 @@ pub(super) fn task_failed(cause: Thrown) -> Thrown {
         cause.exception,
         message.unwrap_or_default()
     ))
+}
+
+/// [`task_failed`] over a read that a task was refused; a decode's own refusal is that already.
+fn read_refused(error: ReadsError) -> Thrown {
+    reads_input::take_decode_refusal().unwrap_or_else(|| task_failed(reads_traversal_error(error)))
 }
 
 /// `SparkHadoopWriter.write` over a failure of its job: the task's exception stays in the log.
@@ -6551,7 +6559,7 @@ fn write_spark_untouched(
     (source, intervals, filter): Traversal,
     output: &str,
 ) -> Result<(), Thrown> {
-    let refused = reads_traversal_error;
+    let refused = read_refused;
     let as_read = lean_record::unchanged;
     let records =
         gatk_tools::read_walker::traverse_as_read(source, intervals, NO_BASES, as_read, filter)
@@ -6691,6 +6699,13 @@ impl Written {
         })
     }
 
+    fn contigs(&self) -> [i32; 2] {
+        match self {
+            Written::Given(record) => [record.reference_index, record.mate_reference_index],
+            Written::Sorted(read) => read.contigs(),
+        }
+    }
+
     fn name(&self) -> std::borrow::Cow<'_, str> {
         match self {
             Written::Given(record) => record.read_name.as_str().into(),
@@ -6767,7 +6782,13 @@ fn write_spark_indexed(
     use std::io::Write;
     let (level, deflater) = output_compression(parser);
     let failed = write_failure;
-    let parts = parts.into_iter().map(|part| part.map_err(write_job));
+    let parts = parts.into_iter().map(|part| {
+        let (index, record) = part.map_err(write_job)?;
+        if let Some(record) = &record {
+            ask_for_contigs(record.contigs()).map_err(|error| write_job(read_refused(error)))?;
+        }
+        Ok((index, record))
+    });
     if flag(parser, "sharded-output") {
         let directory = std::path::Path::new(output);
         std::fs::create_dir_all(directory).map_err(|error| failed(output, error.to_string()))?;
@@ -6811,10 +6832,11 @@ fn write_spark_indexed(
                 let record = record.into_record();
                 sorted
                     .check(&record)
-                    .map_err(|refused| write_job(task_failed(reads_traversal_error(refused))))?;
+                    .map_err(|error| write_job(read_refused(error)))?;
                 writer
                     .write(&record)
-                    .map_err(|error| failed(output, error.to_string()))?;
+                    .map_err(|error| not_written(header, &record, false, error))
+                    .map_err(|error| write_job(read_refused(error)))?;
             }
         }
         if let Some((_, writer)) = current {
@@ -6859,6 +6881,8 @@ fn write_spark_indexed(
                     name_of(record.mate_reference_index),
                 )
                 .ok_or_else(|| failed(output, "the SAM text could not be built".to_string()))?;
+                // Disq trims each line: a read without a name loses its first tab.
+                let line = line.trim_matches(|each| each <= ' ');
                 out.write_all(line.as_bytes()).map_err(io)?;
                 out.write_all(b"\n").map_err(io)?;
             }
@@ -6942,7 +6966,10 @@ fn write_bam_parts(
                     encoded.clear();
                     record
                         .encode_into(&mut encoded)
-                        .map_err(|error| failed(output, format!("{error:?}")))?;
+                        .map_err(|error| {
+                            not_written(header, record, false, WriteError::Encode(error))
+                        })
+                        .map_err(|error| write_job(read_refused(error)))?;
                 }
                 let encoded = match &record {
                     Written::Sorted(SortedRead::Encoded { bytes, .. }) => bytes,
@@ -7541,7 +7568,7 @@ pub fn count_reads_spark(parser: &Parser) -> Outcome {
     let filter = read_filter(parser, &filters, &header)?;
     let count = glanced(&filters, (&source, &intervals, &filter), NO_BASES)
         .and_then(|mut reads| reads.try_fold(0, |count, read| read.map(|_| count + 1)))
-        .map_err(reads_traversal_error)?;
+        .map_err(read_refused)?;
     gatk_tools::tool_stdout::println(&count.to_string());
     spark_output(parser, &gatk_tools::count_reads::output(count))?;
     Ok(None)
@@ -7560,7 +7587,7 @@ pub fn count_bases_spark(parser: &Parser) -> Outcome {
         .and_then(|mut reads| {
             reads.try_fold(0, |count, read| Ok(count + read?.read_bases.len() as i64))
         })
-        .map_err(reads_traversal_error)?;
+        .map_err(read_refused)?;
     gatk_tools::tool_stdout::println(&count.to_string());
     spark_output(parser, &gatk_tools::count_reads::output(count))?;
     Ok(None)
@@ -7578,11 +7605,11 @@ pub fn flag_stat_spark(parser: &Parser) -> Outcome {
     } = spark_startup(parser, "FlagStatSpark")?;
     let filter = read_filter(parser, &filters, &header)?;
     // A read at a time, as `FlagStat` reads them: a refusal partway is the same refusal.
-    let records = glanced(&filters, (&source, &intervals, &filter), NO_BASES)
-        .map_err(reads_traversal_error)?;
+    let records =
+        glanced(&filters, (&source, &intervals, &filter), NO_BASES).map_err(read_refused)?;
     let mut status = gatk_tools::counting_walkers::FlagStatus::default();
     for record in records {
-        let record = record.map_err(reads_traversal_error)?;
+        let record = record.map_err(read_refused)?;
         status.add(
             &record,
             contig_name(&header, record.reference_index),

@@ -148,6 +148,10 @@ fn more_libraries_than_a_key_holds_are_refused() {
     }
 }
 
+/// What a job that writes reads ends with. The task's own failure is in the log, which goes to the
+/// error stream as it comes and not through [`run`].
+const WRITING: &str = "org.apache.spark.SparkException: Job aborted.\n";
+
 #[test]
 fn original_qualities_that_are_none_are_refused() {
     let space = format!("{HEADER}a\t0\t{READ}\tOQ:Z:IIII IIIII\n");
@@ -155,13 +159,7 @@ fn original_qualities_that_are_none_are_refused() {
     let distribution = "QualityScoreDistributionSpark";
     let index = "java.lang.ArrayIndexOutOfBoundsException: Index 7 out of bounds for length 7";
     for (case, sam, tool, output, refusal) in [
-        (
-            "revert",
-            &space,
-            "RevertSamSpark",
-            "{bam}",
-            "Invalid fastq character:  ",
-        ),
+        ("revert", &space, "RevertSamSpark", "{bam}", WRITING),
         (
             "cycle",
             &space,
@@ -324,7 +322,37 @@ fn what_a_recalibration_task_refuses_is_the_jobs_failure() {
     let (status, stderr, _) = run("apply", &long, &args);
     let _ = std::fs::remove_file(&path);
     assert_eq!(status, 3, "{stderr}");
-    assert!(stderr.contains(cycle), "{stderr}");
+    assert!(stderr.contains(WRITING), "{stderr}");
+}
+
+/// `JoinReadsWithVariants` looks 100,000 bases ahead. The golden of the read inputs cannot hold what
+/// it says: the message ends with the copy Spark made of the sites, in a folder of a random name.
+#[test]
+fn a_malformed_site_ahead_of_the_reads_stops_the_task() {
+    let inputs = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tools/argument-conformance/read_inputs"
+    );
+    let [reads, reference, sites] =
+        ["bqsr.sam", "r.fasta", "sites_ahead.vcf.gz"].map(|name| format!("{inputs}/{name}"));
+    let args = [
+        "BaseRecalibratorSpark",
+        "-I",
+        &reads,
+        "-R",
+        &reference,
+        "--known-sites",
+        &sites,
+        "-O",
+        "{out}",
+    ];
+    let (status, stderr, _) = run("ahead", "", &args);
+    let refusal = "org.apache.spark.SparkException: Job aborted due to stage failure: Task 0 in \
+                   stage 0.0 failed 1 times: htsjdk.tribble.TribbleException: The provided VCF \
+                   file is malformed at approximately line number 6: unparsable vcf record with \
+                   allele ?, for input source: ";
+    assert_eq!(status, 3, "{stderr}");
+    assert!(stderr.starts_with(refusal), "{stderr}");
 }
 
 #[test]

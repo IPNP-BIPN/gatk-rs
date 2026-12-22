@@ -36,12 +36,12 @@
 //! are this programme's own ports, because what a record *is* is htsjdk's decision.
 
 use std::borrow::Borrow;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::mpsc::{sync_channel, Receiver};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use htsjdk_bam::cigar::{Cigar, CigarElement, Op};
@@ -581,6 +581,38 @@ impl CompressedFile {
 
 pub const SAM_FORMAT: &str = "htsjdk.samtools.SAMFormatException";
 
+/// The contigs that lines of SAM text name and their header lacks, with the index each is given.
+/// htsjdk keeps the name, and goes on with it until the read reaches a writer.
+static UNKNOWN_CONTIGS: Mutex<BTreeMap<String, i32>> = Mutex::new(BTreeMap::new());
+
+/// The index of the contig `name`, which its header lacks: past those of any header.
+pub fn unknown_contig(name: &str) -> i32 {
+    let mut contigs = UNKNOWN_CONTIGS.lock().expect("no one panics with it");
+    let next = i32::MAX - contigs.len() as i32;
+    *contigs.entry(name.to_string()).or_insert(next)
+}
+
+/// The name [`unknown_contig`] gave `index` for.
+fn unknown_name(index: i32) -> Option<String> {
+    let contigs = UNKNOWN_CONTIGS.lock().expect("no one panics with it");
+    let mut contigs = contigs.iter();
+    Some(contigs.find(|(_, known)| **known == index)?.0.clone())
+}
+
+/// `SAMRecord.setHeaderStrict`, which each read goes through to a writer: the refusal of one whose
+/// contig, or whose mate's, is an [`unknown_contig`].
+pub fn ask_for_contigs(contigs: [i32; 2]) -> Result<(), ReadsError> {
+    // No header has a billion.
+    let mut unknown = contigs.into_iter().filter(|index| *index > i32::MAX / 2);
+    match unknown.find_map(unknown_name) {
+        None => Ok(()),
+        Some(name) => Err(ReadsError::Thrown {
+            class: "java.lang.IllegalArgumentException",
+            message: format!("Reference index for '{name}' not found in sequence dictionary."),
+        }),
+    }
+}
+
 /// What `BAMRecordCodec.decode` throws over a record [`BamRecord::decode`] refuses.
 fn record_refused(error: DecodeError) -> ReadsError {
     let (class, message) = match error {
@@ -771,7 +803,7 @@ fn read_header(
         });
     }
     let length = int(read(4)?);
-    let (mut header, errors) = decode_header(&string(read(length)?), Some(&compressed.name))?;
+    let (mut header, errors) = decode_header(&string(read(length)?))?;
     let count = int(read(4)?);
     // The text may name no sequence, and then the binary ones are the header's.
     let binary_only = header.sequences.is_empty();
@@ -837,7 +869,7 @@ pub fn open_path(path: &Path) -> std::io::Result<htsjdk_nio::Input> {
 
 /// What htsjdk's refusals call the file at `path`: `Path.toString`, which `GATKPath.toPath` made
 /// absolute, or the URL.
-fn named_path(path: &Path) -> String {
+pub fn named_path(path: &Path) -> String {
     let text = path.to_string_lossy();
     if htsjdk_nio::is_remote(&text) {
         return text.into_owned();
@@ -873,11 +905,15 @@ pub fn find_index(path: &Path) -> Option<std::path::PathBuf> {
 /// [`file_start`] of the inflated stream: a block it cannot inflate is refused.
 pub fn inflated_start(path: &Path) -> Result<Vec<u8>, ReadsError> {
     let compressed = CompressedFile::open(path)?;
-    let mut blocks = compressed.blocks_from(0);
+    let (mut blocks, mut address) = (compressed.blocks_from(0), 0);
     let mut start = Vec::new();
     while !decides(&start) {
-        match blocks.next_block().map_err(malformed)? {
-            Some(block) => start.extend_from_slice(&block.data),
+        let block = blocks.next_block();
+        match block.map_err(|error| compressed.refused(error, address))? {
+            Some(block) => {
+                start.extend_from_slice(&block.data);
+                address += block.block_compressed_size as u64;
+            }
             None => break,
         }
     }
@@ -1070,10 +1106,14 @@ impl ReadsDataSource {
         }
     }
 
-    /// The source of a BAM, whose header is validated at `stringency`, and its records as they are
-    /// read. To be asked while the header is still the file's own.
-    pub fn validating(self, stringency: ValidationStringency) -> Result<Self, ReadsError> {
-        report(&self.header_errors, stringency)?;
+    /// The source of a BAM, whose header is validated at `stringency` as the one of `file`, and its
+    /// records as they are read. To be asked while the header is still the file's own.
+    pub fn validating(
+        self,
+        file: &str,
+        stringency: ValidationStringency,
+    ) -> Result<Self, ReadsError> {
+        report(&self.header_errors, Some(file), stringency)?;
         let validation = Validation::new(&self.header, stringency, false);
         Ok(self.validated_by(validation))
     }
@@ -1251,7 +1291,8 @@ impl ReadsDataSource {
         if let Some(record) = record.as_ref().map(T::borrow) {
             let known = -1..self.header.sequences.len() as i32;
             for index in [record.reference_index, record.mate_reference_index] {
-                if !known.contains(&index) {
+                // A scratch BAM holds what the SAM text it was made of did.
+                if !known.contains(&index) && unknown_name(index).is_none() {
                     return Err(ReadsError::Thrown {
                         class: "java.lang.IllegalArgumentException",
                         message: format!(
@@ -1450,7 +1491,9 @@ impl ReadsDataSource {
         let mut address = 0u64;
         let mut blocks = bam.compressed.blocks_from(0);
         while address < bam.compressed.len() {
-            let Some(block) = blocks.next_block().map_err(malformed)? else {
+            let block = blocks.next_block();
+            let refused = |error| bam.compressed.refused(error, address);
+            let Some(block) = block.map_err(refused)? else {
                 break;
             };
             if consumed + block.data.len() > header_end {
@@ -1853,7 +1896,7 @@ impl<'a> Validator<'a> {
         }
     }
 
-    fn check(&mut self, bytes: &[u8]) -> Result<(), ReadsError> {
+    fn check(&mut self, bytes: &[u8], asks_for_cigars: bool) -> Result<(), ReadsError> {
         self.read += 1;
         let whole;
         let read = match self.lean.decode(bytes) {
@@ -1867,7 +1910,9 @@ impl<'a> Validator<'a> {
             class: SAM_FORMAT,
             message,
         };
-        self.validation.check(read, self.read).map_err(refused)
+        self.validation
+            .check(read, self.read, asks_for_cigars)
+            .map_err(refused)
     }
 }
 
@@ -1884,7 +1929,7 @@ fn advance<'a, T: Borrow<BamRecord> + From<BamRecord>>(
     kind.advance(source, &mut |bytes: &[u8]| {
         let record = source.resolved(decode(bytes))?;
         if record.is_some() {
-            validator.check(bytes)?;
+            validator.check(bytes, source.asks_for_cigars)?;
         }
         Ok(record)
     })
@@ -2408,7 +2453,8 @@ fn readers_block_table(data: &CompressedFile, limit: u64) -> Result<Vec<BlockEnt
     let (mut address, mut linear) = (0u64, 0u64);
     let mut reader = data.blocks_from(0);
     while address < data.len() {
-        let Some(block) = reader.next_block().map_err(malformed)? else {
+        let block = reader.next_block();
+        let Some(block) = block.map_err(|error| data.refused(error, address))? else {
             break;
         };
         blocks.push(BlockEntry {

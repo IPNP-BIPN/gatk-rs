@@ -164,8 +164,8 @@ pub fn build(
             BamStreamError::Io(error) => IndexError::Unreadable(format!("{error:?}")),
         })?
         .header;
-    let text = decode_header(&header.raw_text, Some(name))
-        .and_then(|(text, errors)| report(&errors, stringency).map(|()| text))
+    let text = decode_header(&header.raw_text)
+        .and_then(|(text, errors)| report(&errors, Some(name), stringency).map(|()| text))
         .map_err(refused)?;
     // `getSortOrder()` reads `SO` and defaults to `unsorted` when the header has none.
     if text.attributes.get("SO") != Some("coordinate") {
@@ -238,7 +238,7 @@ fn index_reads(
         if let Some(validation) = validation {
             read += 1;
             validation
-                .check(record, read)
+                .check(record, read, true)
                 .map_err(|refusal| IndexError::Read(SAM_FORMAT, refusal))?;
         }
         let indexed = indexer.process(

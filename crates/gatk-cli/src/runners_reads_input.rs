@@ -5,7 +5,7 @@
 
 use super::*;
 use gatk_engine::read_validation::{decode_header, report, HeaderError, Validation};
-use gatk_engine::reads::QueryInterval;
+use gatk_engine::reads::{named_path, unknown_contig, QueryInterval};
 use gatk_tools::read_walker_refusal::{ILLEGAL_ARGUMENT, SAM_FORMAT};
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_bam::text_parse::{self, ParseError, ValidationStringency};
@@ -58,9 +58,9 @@ pub(crate) fn open_reads_at(
     })
 }
 
-/// [`open_reads`] for a tool that may give htsjdk no `reference`, a Picard one or one that opens its
-/// reads with a bare `new ReadsPathDataSource(path)`: a CRAM then decodes until a slice needs it, and
-/// is refused there.
+/// [`open_reads`] for a tool that may give htsjdk no `reference`, as a bare
+/// `new ReadsPathDataSource(path)` does: a CRAM then decodes until a slice needs it, and is refused
+/// there.
 pub(crate) fn open_reads_against(
     path: &Path,
     reference: Option<String>,
@@ -80,7 +80,7 @@ fn open(
             Some(index) => ReadsDataSource::open(path, index),
             None => ReadsDataSource::open_unindexed(path),
         }
-        .and_then(|source| source.validating(stringency))
+        .and_then(|source| source.validating(&named_path(path), stringency))
         .map_err(reads_traversal_error)
     };
     if magic(path) == b"CRAM" {
@@ -161,7 +161,7 @@ pub(crate) fn cram_source(
             let records = records.zip(1..).map(move |(record, number)| {
                 let record = record?;
                 if let Some(validation) = &validation {
-                    let checked = validation.check(&record, number);
+                    let checked = validation.check(&record, number, true);
                     checked.map_err(|refusal| Thrown::non_user(SAM_FORMAT, refusal))?;
                 }
                 Ok(record)
@@ -190,7 +190,7 @@ pub(crate) fn sam_source(
     disq: bool,
 ) -> Result<Option<ReadsDataSource>, Thrown> {
     let mut text = SamText::open(path, stringency)?;
-    report(&text.header_errors, stringency).map_err(reads_traversal_error)?;
+    report(&text.header_errors, None, stringency).map_err(reads_traversal_error)?;
     if text.number == 1 && matches!(text.next(), Some(Err(_))) {
         return Ok(None);
     }
@@ -200,13 +200,9 @@ pub(crate) fn sam_source(
         text.header,
         false,
         None,
-        move |_, counted, _| {
+        move |_, _, _| {
             let text = SamText::open(&at, stringency)?;
-            let text = SamText {
-                counted,
-                disq,
-                ..text
-            };
+            let text = SamText { disq, ..text };
             Ok(text.map(move |record| record.map_err(|thrown| refused_by(disq, thrown))))
         },
     )))
@@ -729,7 +725,7 @@ impl Containers {
                 containers.kept = 0..containers.at.min(length);
                 containers.done = false;
             }
-            Some(Err(damaged)) => containers.damaged = Some(damaged.thrown()),
+            Some(Err(damaged)) => containers.damaged = Some(super::cram_damage(damaged)),
             None => {}
         }
         Ok(containers)
@@ -742,7 +738,7 @@ impl Containers {
         let damaged =
             header.and_then(|header| super::damaged_cram_block(container, &header, self.major));
         if let Some(damaged) = damaged {
-            self.damaged = Some(damaged.thrown());
+            self.damaged = Some(super::cram_damage(damaged));
             self.done = true;
             self.kept = 0..0;
         }
@@ -795,16 +791,17 @@ impl Containers {
                 break;
             }
             let end = self.at + header.byte_length as u64 + header.blocks_byte_size.max(0) as u64;
-            if self
-                .query
-                .as_ref()
-                .is_none_or(|query| query.matches(&header))
-            {
-                self.kept = self.at..end.min(self.length);
+            self.kept = self.at..end.min(self.length);
+            self.at = end;
+            let query = self.query.as_ref();
+            if query.is_none_or(|query| query.matches(&header)) {
                 self.container = true;
                 self.single = header.reference_context_id >= -1 && end <= self.length;
+            } else {
+                // One that a query passes over is read all the same.
+                let passed = self.take_kept()?;
+                self.intact(&passed);
             }
-            self.at = end;
         }
         Ok(())
     }
@@ -868,8 +865,6 @@ struct SamText {
     contigs: std::collections::HashMap<String, i32>,
     stringency: ValidationStringency,
     validation: Option<std::sync::Arc<Validation>>,
-    /// Whether its reads are only counted, never written.
-    counted: bool,
     /// Whether it is read as [`sam_source`] says of Disq.
     disq: bool,
     /// The next line, empty at the end, and its number from one.
@@ -883,7 +878,7 @@ impl SamText {
         let mut line = Vec::new();
         let text = leading_header_lines(&mut reader, &mut line).map_err(not_inflated)?;
         let text = String::from_utf8_lossy(&text);
-        let (header, header_errors) = decode_header(&text, None).map_err(reads_traversal_error)?;
+        let (header, header_errors) = decode_header(&text).map_err(reads_traversal_error)?;
         let contigs = (0..)
             .zip(&header.sequences)
             .map(|(index, sequence)| (sequence.name.clone(), index))
@@ -896,18 +891,18 @@ impl SamText {
             header_errors,
             contigs,
             stringency,
-            counted: false,
             disq: false,
             line,
             number: text.lines().count() + 1,
         })
     }
 
-    /// What a sequence is called without its description, and where the header has it, or -1.
+    /// What a sequence is called without its description, and its index.
     fn place<'a>(&self, name: &'a str) -> (Option<&'a str>, i32) {
         let blank = [' ', '\x0b', '\x0c', '\r'];
         let name = name.split(blank).next().unwrap_or(name);
-        (Some(name), self.contigs.get(name).copied().unwrap_or(-1))
+        let index = self.contigs.get(name).copied();
+        (Some(name), index.unwrap_or_else(|| unknown_contig(name)))
     }
 
     /// `SAMLineParser.parseLine`: the record of the line, or why there is none. For most of what is
@@ -962,7 +957,7 @@ impl SamText {
         let flags: u16 = flags.parse().map_err(|_| not_numeric("FLAG"))?;
         let flag = |mask| flags & mask != 0;
         let known = |column: &str, (name, index): (Option<&str>, i32)| match name {
-            Some(name) if index < 0 && !self.contigs.is_empty() => {
+            Some(name) if index as usize >= self.contigs.len() && !self.contigs.is_empty() => {
                 wrong(&format!("{column} '{name}' not found in any SQ record"))
             }
             _ => Ok(()),
@@ -1108,19 +1103,7 @@ impl SamText {
                 wrong(&error.message)?;
             }
         }
-        // Only a writer refuses a name the header lacks, and the default filters drop a mapped read on
-        // such a contig.
-        let dropped = reference.is_some() && reference_index < 0 && !flag(0x4);
-        let unknown = [(reference, reference_index), (mate, mate_reference_index)]
-            .into_iter()
-            .find_map(|(name, index)| name.filter(|_| index < 0));
-        match unknown {
-            Some(name) if !self.counted && !dropped => Err(refused((
-                ILLEGAL_ARGUMENT,
-                format!("Reference index for '{name}' not found in sequence dictionary."),
-            ))),
-            _ => Ok(record),
-        }
+        Ok(record)
     }
 }
 
@@ -1137,6 +1120,11 @@ fn tag(field: &str) -> Result<(Tag, TagValue), (&'static str, String)> {
         let reason = format!("String tag does not have length() == 2: {name}");
         return Err((ILLEGAL_ARGUMENT, reason));
     }
+    // `String.split` leaves out the last values of an array that are empty.
+    let field = match typed.starts_with("B:") {
+        true => field.trim_end_matches(','),
+        false => field,
+    };
     let tag = text_parse::parse_tag(field).map_err(line_refusal)?;
     let range = match field.get(2..7) {
         Some(":B:c,") => -128..=127,
@@ -1265,8 +1253,8 @@ pub(crate) fn non_bam_header(parser: &Parser, path: &Path) -> Result<SamHeader, 
             .map_err(|error| Thrown::non_user(error.java_exception(), error.message()));
     }
     let text = leading_header_lines(&mut reader, &mut Vec::new()).map_err(unreadable)?;
-    decode_header(&String::from_utf8_lossy(&text), None)
-        .and_then(|(header, errors)| report(&errors, stringency(parser)).map(|()| header))
+    decode_header(&String::from_utf8_lossy(&text))
+        .and_then(|(header, errors)| report(&errors, None, stringency(parser)).map(|()| header))
         .map_err(reads_traversal_error)
 }
 

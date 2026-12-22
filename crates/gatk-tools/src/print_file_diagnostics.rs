@@ -33,11 +33,12 @@
 //! the compression headers are opened, so the memory a run needs is one block's.
 
 use std::io::{Read, Write};
+use std::ops::Range;
 
 use htsjdk_bam::index::{read_bai, BaiParseError, BamIndex};
 use htsjdk_bam::tag::{TagReadError, Tags};
 use htsjdk_cram::block::{BlockHeader, CompressionMethod, ContentType};
-use htsjdk_cram::compression_header::{crc32, CompressionHeader};
+use htsjdk_cram::compression_header::CompressionHeader;
 use htsjdk_cram::container::{ContainerHeader, FILE_DEFINITION_LENGTH, MAGIC};
 use htsjdk_cram::encoding_factory::{create_encoding, DataSeriesType, Encoding};
 use htsjdk_cram::encoding_map::{DataSeries, EncodingDescriptor, DATA_SERIES};
@@ -283,69 +284,81 @@ impl<R: Read> Stream<R> {
         }
     }
 
-    /// `Block.read`: the header and the compressed content, whose checksum is verified.
+    /// The header and the compressed content of the next block.
     fn block(&mut self, major: u8) -> Result<(BlockHeader, Vec<u8>), DiagnosticsError> {
         // Two bytes and three ITF8 integers of five at most.
-        let bytes = self.peek(17)?;
-        // `InputStream.read()` answers -1 past the end, and that is what htsjdk looks up.
-        let id = |at: usize| bytes.get(at).map_or(-1, |byte| i32::from(*byte));
-        for (kind, id, known) in [
-            (
-                "BlockCompressionMethod",
-                id(0),
-                CompressionMethod::from_id(id(0)).is_some(),
-            ),
-            (
-                "BlockContentType",
-                id(1),
-                ContentType::from_id(id(1)).is_some(),
-            ),
-        ] {
-            if !known {
-                return Err(thrown(
-                    "CRAMException",
-                    format!("Could not find {kind} for: {id}"),
-                ));
-            }
-        }
-        let header = BlockHeader::read(bytes).map_err(FileError::from)?;
-        let content =
-            header.byte_length..header.byte_length + header.compressed_size.max(0) as usize;
-        let total = header.total_length(major);
+        let header = BlockHeader::read(self.peek(17)?);
+        let total = header.map_or(17, |header| header.total_length(major));
         let bytes = self.peek(total)?;
-        if bytes.len() < content.end {
-            // htsjdk's checksum stream counts the -1 of the end of the file as a length.
-            return Err(match major {
-                ..3 => FileError::Truncated.into(),
-                _ => DiagnosticsError::Thrown {
-                    class: "java.lang.ArrayIndexOutOfBoundsException",
-                    message: None,
-                },
-            });
-        }
-        if major >= 3 {
-            let expected = crc32(&bytes[..content.end]);
-            // A checksum cut short is not an end of file either: its missing bytes read as -1.
-            let mut found = [0xff; 4];
-            found[..bytes.len() - content.end].copy_from_slice(&bytes[content.end..]);
-            let found = u32::from_le_bytes(found);
-            if found != expected {
-                return Err(thrown(
-                    "RuntimeException",
-                    format!("Block CRC32 mismatch, actual: {found:04x} expected: {expected:04x}"),
-                ));
-            }
-        }
-        if header.content_type() != Some(ContentType::External) && header.content_id != 0 {
+        let (header, content) = read_block(bytes, major)?;
+        let content = bytes[content].to_vec();
+        self.skip(total);
+        Ok((header, content))
+    }
+}
+
+/// `Block.read` over what follows in the file, no less of it than the block: its header and where its
+/// compressed content lies, whose checksum is verified.
+pub fn read_block(
+    bytes: &[u8],
+    major: u8,
+) -> Result<(BlockHeader, Range<usize>), DiagnosticsError> {
+    // `InputStream.read()` answers -1 past the end, and that is what htsjdk looks up.
+    let id = |at: usize| bytes.get(at).map_or(-1, |byte| i32::from(*byte));
+    for (kind, id, known) in [
+        (
+            "BlockCompressionMethod",
+            id(0),
+            CompressionMethod::from_id(id(0)).is_some(),
+        ),
+        (
+            "BlockContentType",
+            id(1),
+            ContentType::from_id(id(1)).is_some(),
+        ),
+    ] {
+        if !known {
             return Err(thrown(
                 "CRAMException",
-                "Cannot set a Content ID for non-external blocks.",
+                format!("Could not find {kind} for: {id}"),
             ));
         }
-        let bytes = bytes[content].to_vec();
-        self.skip(total);
-        Ok((header, bytes))
     }
+    let header = BlockHeader::read(bytes).map_err(FileError::from)?;
+    let content = header.byte_length..header.byte_length + header.compressed_size.max(0) as usize;
+    if bytes.len() < content.end {
+        // htsjdk's checksum stream counts the -1 of the end of the file as a length.
+        return Err(match major {
+            ..3 => FileError::Truncated.into(),
+            _ => DiagnosticsError::Thrown {
+                class: "java.lang.ArrayIndexOutOfBoundsException",
+                message: None,
+            },
+        });
+    }
+    if major >= 3 {
+        let mut expected = flate2::Crc::new();
+        expected.update(&bytes[..content.end]);
+        let expected = expected.sum();
+        // A checksum cut short is not an end of file either: its missing bytes read as -1.
+        let mut found = [0xff; 4];
+        let checksum = &bytes[content.end..bytes.len().min(content.end + 4)];
+        found[..checksum.len()].copy_from_slice(checksum);
+        let found = u32::from_le_bytes(found);
+        if found != expected {
+            return Err(thrown(
+                "RuntimeException",
+                format!("Block CRC32 mismatch, actual: {found:04x} expected: {expected:04x}"),
+            ));
+        }
+    }
+    if header.content_type() != Some(ContentType::External) && header.content_id != 0 {
+        return Err(thrown(
+            "CRAMException",
+            "Cannot set a Content ID for non-external blocks.",
+        ));
+    }
+    Ok((header, content))
 }
 
 /// `Block.getRawContent`, which a compressed block refuses.

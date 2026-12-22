@@ -9,7 +9,6 @@ use std::sync::Arc;
 use htsjdk_bam::cigar::Op;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
-use htsjdk_bam::tag::Tag;
 use htsjdk_bam::text_parse::ValidationStringency;
 
 use crate::reads::{ReadsError, SAM_FORMAT};
@@ -18,19 +17,16 @@ use crate::reads::{ReadsError, SAM_FORMAT};
 /// be.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeaderError {
-    /// What STRICT throws.
-    refusal: String,
-    /// What LENIENT prints; a sort order it only logs.
-    warning: Option<String>,
+    reason: String,
+    /// The number of the line and the name of the `SAMValidationError`'s type; not for a sort order,
+    /// which LENIENT only logs.
+    of_line: Option<(usize, &'static str)>,
 }
 
 /// `SAMTextHeaderCodec.decode`: the header of the leading `@` lines of `text` without the lines and
 /// the fields it leaves out, and what is wrong with it, for [`report`]. The rest is refused at any
-/// stringency. `file` is what a refusal names.
-pub fn decode_header(
-    text: &str,
-    file: Option<&str>,
-) -> Result<(SamHeader, Vec<HeaderError>), ReadsError> {
+/// stringency.
+pub fn decode_header(text: &str) -> Result<(SamHeader, Vec<HeaderError>), ReadsError> {
     let refused = |class, message| Err(ReadsError::Thrown { class, message });
     const ILLEGAL_ARGUMENT: &str = "java.lang.IllegalArgumentException";
     let mut errors = Vec::new();
@@ -39,17 +35,9 @@ pub fn decode_header(
     let lines = text.lines().take_while(|line| line.starts_with('@'));
     for (line, number) in lines.zip(1..) {
         // `reportErrorParsingLine`.
-        let error = |kind: &str, reason: String| {
-            let severity = match kind {
-                "INVALID_DATE_STRING" => "WARNING",
-                _ => "ERROR",
-            };
-            let reason = format!("Error parsing SAM header. {reason}. Line:\n{line}");
-            let file = file.map_or(String::new(), |file| format!("File {file}"));
-            HeaderError {
-                refusal: format!("{reason}; {file}; Line number {number}"),
-                warning: Some(format!("{severity}::{kind}:{reason}")),
-            }
+        let error = |kind, reason: String| HeaderError {
+            reason: format!("Error parsing SAM header. {reason}. Line:\n{line}"),
+            of_line: Some((number, kind)),
         };
         let mut fields: Vec<&str> = line.split('\t').collect();
         // `StringUtil.split` leaves out a last one that is empty.
@@ -91,11 +79,11 @@ pub fn decode_header(
                 )),
                 None if key == "SO" && !SORT_ORDERS.contains(&value) => {
                     errors.push(HeaderError {
-                        refusal: format!(
+                        reason: format!(
                             "Found non-conforming header SO tag: {value}, exiting because \
                              VALIDATION_STRINGENCY=STRICT"
                         ),
-                        warning: None,
+                        of_line: None,
                     });
                     tags.push((key, "unknown"));
                 }
@@ -189,17 +177,33 @@ pub fn decode_header(
     Ok((htsjdk_bam::reader::parse_header_text(&kept), errors))
 }
 
-/// What `stringency` makes of the `errors` of a header: STRICT refuses it for the first, and LENIENT
-/// prints them.
-pub fn report(errors: &[HeaderError], stringency: ValidationStringency) -> Result<(), ReadsError> {
+/// What `stringency` makes of the `errors` of the header of `file`, if it has a name: STRICT refuses
+/// it for the first, and LENIENT prints them.
+pub fn report(
+    errors: &[HeaderError],
+    file: Option<&str>,
+    stringency: ValidationStringency,
+) -> Result<(), ReadsError> {
     match (stringency, errors.first()) {
-        (ValidationStringency::Strict, Some(error)) => Err(ReadsError::Thrown {
-            class: SAM_FORMAT,
-            message: error.refusal.clone(),
-        }),
+        (ValidationStringency::Strict, Some(HeaderError { reason, of_line })) => {
+            let file = file.map_or(String::new(), |file| format!("File {file}"));
+            Err(ReadsError::Thrown {
+                class: SAM_FORMAT,
+                message: match of_line {
+                    Some((number, _)) => format!("{reason}; {file}; Line number {number}"),
+                    None => reason.clone(),
+                },
+            })
+        }
         (ValidationStringency::Lenient, _) => {
-            for warning in errors.iter().filter_map(|error| error.warning.as_ref()) {
-                eprintln!("Ignoring SAM validation error: {warning}");
+            let file = file.map_or(String::new(), |file| format!("File {file}, "));
+            for HeaderError { reason, of_line } in errors {
+                let Some((_, kind)) = of_line else { continue };
+                let severity = match *kind {
+                    "INVALID_DATE_STRING" => "WARNING",
+                    _ => "ERROR",
+                };
+                eprintln!("Ignoring SAM validation error: {severity}::{kind}:{file}{reason}");
             }
             Ok(())
         }
@@ -304,13 +308,22 @@ impl Validation {
     /// What `BAMFileIterator.advance` or `CRAMIterator.next` does of `read`, the `number`th it
     /// reads: the message of what STRICT throws. The latter numbers them from 0, which is not
     /// printed, and has made their CIGARs itself, which are then not validated alone.
-    pub fn check(&self, read: &BamRecord, number: u64) -> Result<(), String> {
+    ///
+    /// That of a read without bases is validated only if the tool `asks_for_cigars`.
+    pub fn check(
+        &self,
+        read: &BamRecord,
+        number: u64,
+        asks_for_cigars: bool,
+    ) -> Result<(), String> {
         if self.of_cram {
             return self.process(read, number - 1, &self.errors(read, false));
         }
         self.process(read, number, &self.errors(read, true))?;
         if !read.read_bases.is_empty() {
             crate::reads::ask_for_cigar(read);
+        } else if asks_for_cigars {
+            self.process(read, 0, &self.of_cigar(read))?;
         }
         Ok(())
     }
@@ -371,7 +384,7 @@ impl Validation {
                     errors.push(invalid(kind, message));
                 }
             }
-            if read.mate_reference_index != -1 {
+            if self.sequence(read.mate_reference_index).is_some() {
                 errors.push(invalid(
                     "INVALID_MATE_REF_INDEX",
                     "MRNM should not be set for unpaired read.",
@@ -429,8 +442,8 @@ impl Validation {
                 ));
             }
         }
-        read.tags.with_str(Tag::new(b"RG"), |id| {
-            if let Some(id) = id.filter(|id| !self.read_groups.contains(*id)) {
+        crate::read::read_group(read, |id| {
+            if !self.read_groups.contains(id) {
                 errors.push(invalid(
                     "READ_GROUP_NOT_FOUND",
                     format!("RG ID on SAMRecord not found in header: {id}"),
@@ -455,13 +468,8 @@ impl Validation {
                 format!("The unaligned mate start position is {start}, should be 0"),
             ));
         }
-        if decodes_cigar && !flag(0x4) {
-            self.cigar(read, |kind, message| {
-                errors.push(Invalid {
-                    of_cigar: true,
-                    ..invalid(kind, message)
-                });
-            });
+        if decodes_cigar {
+            errors.extend(self.of_cigar(read));
         }
         let covered = read.cigar.read_length() as usize;
         if bases != 0 && covered != 0 && covered != bases {
@@ -511,8 +519,18 @@ impl Validation {
     }
 
     /// `SAMRecord.validateCigar`: a mapped read's CIGAR alone, then against its reference.
-    fn cigar(&self, read: &BamRecord, mut add: impl FnMut(&'static str, String)) {
+    fn of_cigar(&self, read: &BamRecord) -> Vec<Invalid> {
         const KIND: &str = "INVALID_CIGAR";
+        let mut errors = Vec::new();
+        if read.read_unmapped() {
+            return errors;
+        }
+        let mut add = |kind: &'static str, message: String| {
+            errors.push(Invalid {
+                of_cigar: true,
+                ..invalid(kind, message)
+            });
+        };
         let elements = &read.cigar.elements;
         let is = |at: usize, op| elements[at].op == op;
         let indel = |op| matches!(op, Op::I | Op::D);
@@ -599,5 +617,6 @@ impl Validation {
                 "Read CIGAR M operator maps off end of reference".to_string(),
             );
         }
+        errors
     }
 }

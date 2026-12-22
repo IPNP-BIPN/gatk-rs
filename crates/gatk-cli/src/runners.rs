@@ -32,6 +32,7 @@ use gatk_engine::interval_arguments::{SetRule, TraversalParameters};
 use gatk_engine::reads::ReadsDataSource;
 use gatk_tools::index_feature_file::{self, Refusal, Source};
 use gatk_tools::main_entry::{Failure, Thrown, PORT_FAILURE, PORT_LIMITATION};
+use gatk_tools::print_file_diagnostics::{read_block, DiagnosticsError};
 use gatk_tools::sam_output::PartialFile;
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
@@ -1021,7 +1022,7 @@ fn reference_dictionary(parser: &Parser) -> Result<Option<SamHeader>, Thrown> {
 
 /// `SAMTextHeaderCodec.decode` of a dictionary or of another tool's text, which is SILENT.
 fn decoded_header(text: &str) -> Result<SamHeader, Thrown> {
-    let decoded = gatk_engine::read_validation::decode_header(text, None);
+    let decoded = gatk_engine::read_validation::decode_header(text);
     Ok(decoded.map_err(reads_traversal_error)?.0)
 }
 
@@ -1392,33 +1393,28 @@ fn open_walker_reads(
         None
     } else if let Some(transcoded) = transcoded {
         Some(transcoded.source)
-    } else if let (Some(_), true, Some(_)) = (bytes, compressed, decompressed) {
-        // The answer is `open`'s or its fallback's: a header that does not parse is the
-        // fallback's refusal, and an index that does not parse is no index.
-        let mut source = ReadsDataSource::open_unindexed(path).map_err(reads_traversal_error)?;
-        if let Some(index) = &index {
-            let _ = source.load_index(index);
-        }
-        Some(
-            source
-                .validating(stringency)
-                .map_err(reads_traversal_error)?,
-        )
     } else {
-        let source = match &index {
-            // An index that does not parse is not refused here: htsjdk opens it lazily, so the
-            // checks after this one run first and one of them is usually what refuses.
-            Some(index) => match ReadsDataSource::open(path, index) {
-                Ok(source) => source,
-                Err(_) => ReadsDataSource::open_unindexed(path).map_err(reads_traversal_error)?,
-            },
-            None => ReadsDataSource::open_unindexed(path).map_err(reads_traversal_error)?,
+        let source = if let (Some(_), true, Some(_)) = (bytes, compressed, decompressed) {
+            // The answer is `open`'s or its fallback's: a header that does not parse is the
+            // fallback's refusal, and an index that does not parse is no index.
+            ReadsDataSource::open_unindexed(path).map(|mut source| {
+                if let Some(index) = &index {
+                    let _ = source.load_index(index);
+                }
+                source
+            })
+        } else {
+            match &index {
+                // An index that does not parse is not refused here: htsjdk opens it lazily, so the
+                // checks after this one run first and one of them is usually what refuses.
+                Some(index) => ReadsDataSource::open(path, index)
+                    .or_else(|_| ReadsDataSource::open_unindexed(path)),
+                None => ReadsDataSource::open_unindexed(path),
+            }
         };
-        Some(
-            source
-                .validating(stringency)
-                .map_err(reads_traversal_error)?,
-        )
+        let file = gatk_engine::reads::named_path(path);
+        let source = source.and_then(|source| source.validating(&file, stringency));
+        Some(source.map_err(reads_traversal_error)?)
     };
     Ok((source, index, deferred_parse_refusal))
 }
@@ -10958,7 +10954,7 @@ pub fn split_cram(parser: &Parser) -> Outcome {
         .grown(0, 0, cram_preamble)
         .ok_or_else(missing)?
         .unwrap_or_else(|error| Err(error.into()))
-        .map_err(CramWalkError::thrown)?;
+        .map_err(cram_damage)?;
     let major = definition.major;
 
     // `CramIO.readSAMFileHeader`: a little-endian length, then that many bytes of text.
@@ -11010,7 +11006,7 @@ pub fn split_cram(parser: &Parser) -> Outcome {
         let (container, blocks, end) = cram
             .container(at, major)
             .ok_or_else(missing)?
-            .map_err(CramWalkError::thrown)?;
+            .map_err(cram_damage)?;
         let place = if container.header.is_eof() {
             split::Place::Nowhere
         } else {
@@ -11078,88 +11074,60 @@ type CramBlocks = (
     usize,
 );
 
-/// Why a [`CramFile::walk`] stopped short of the end.
-pub(crate) enum CramWalkError {
-    File(htsjdk_cram::file::FileError),
-    /// `Block.read`'s checksum, `java.lang.RuntimeException`.
-    Checksum(String),
-}
-
-impl From<htsjdk_cram::file::FileError> for CramWalkError {
-    fn from(error: htsjdk_cram::file::FileError) -> Self {
-        CramWalkError::File(error)
+/// What htsjdk throws at a CRAM it cannot walk.
+pub(crate) fn cram_damage(error: DiagnosticsError) -> Thrown {
+    Thrown {
+        failure: Failure::Other,
+        exception: error.java_class(),
+        message: error.message(),
     }
 }
 
-impl CramWalkError {
-    fn thrown(self) -> Thrown {
-        match self {
-            CramWalkError::File(error) => reads_input::cram_refusal(error.into()),
-            CramWalkError::Checksum(message) => {
-                Thrown::non_user("java.lang.RuntimeException", message)
-            }
-        }
-    }
-}
-
-/// `Block.read`'s checksums over the blocks of the container `bytes` starts with.
-fn check_cram_blocks(
-    bytes: &[u8],
-    header: &htsjdk_cram::container::ContainerHeader,
-    major: u8,
-) -> Result<(), CramWalkError> {
-    use htsjdk_cram::file::FileError::Truncated;
-    // An EOF container is recognised by its header and its blocks skipped.
-    if major < 3 || header.is_eof() {
-        return Ok(());
-    }
-    let mut at = header.byte_length;
-    let end = at + header.blocks_byte_size.max(0) as usize;
-    while at < end {
-        let block = bytes.get(at..end).ok_or(Truncated)?;
-        let length = htsjdk_cram::block::BlockHeader::read(block)
-            .map_err(htsjdk_cram::file::FileError::from)?
-            .total_length(major);
-        let (content, checksum) = block
-            .get(..length)
-            .and_then(|block| block.split_last_chunk::<4>())
-            .ok_or(Truncated)?;
-        let mut actual = flate2::Crc::new();
-        actual.update(content);
-        let (actual, checksum) = (actual.sum(), u32::from_le_bytes(*checksum));
-        if actual != checksum {
-            // The two are the reference's way round.
-            return Err(CramWalkError::Checksum(format!(
-                "Block CRC32 mismatch, actual: {checksum:04x} expected: {actual:04x}"
-            )));
-        }
-        at += length;
-    }
-    Ok(())
-}
-
-/// [`check_cram_blocks`]' refusal alone: a cut container is for its reader to refuse.
+/// `Block.read`'s refusal of a block of the container that `bytes` holds, whole unless the file ends
+/// in it.
 pub(crate) fn damaged_cram_block(
     bytes: &[u8],
     header: &htsjdk_cram::container::ContainerHeader,
     major: u8,
-) -> Option<CramWalkError> {
-    check_cram_blocks(bytes, header, major)
-        .err()
-        .filter(|error| matches!(error, CramWalkError::Checksum(_)))
+) -> Option<DiagnosticsError> {
+    // An EOF container is recognised by its header and its blocks skipped.
+    if major < 3 || header.is_eof() {
+        return None;
+    }
+    let mut at = header.byte_length;
+    let end = at + header.blocks_byte_size.max(0) as usize;
+    let cut = bytes.len() < end;
+    while at < end {
+        let block = bytes.get(at..).unwrap_or_default();
+        let length = htsjdk_cram::block::BlockHeader::read(block)
+            .map_or(0, |header| header.total_length(major));
+        // One that does not end in its container is for the container's reader.
+        if !cut && (length == 0 || at + length > end) {
+            return None;
+        }
+        if let Err(damaged) = read_block(block, major) {
+            return Some(damaged);
+        }
+        at += length;
+    }
+    None
 }
 
 /// What a CRAM starts with: the definition, the SAM header's block and where the containers start.
 type CramPreamble = (htsjdk_cram::container::FileDefinition, Vec<u8>, usize);
 
-/// [`htsjdk_cram::file::read_preamble`], the block's checksum compared.
+/// [`htsjdk_cram::file::read_preamble`], the block's checksum compared once the container, which is
+/// read first, is whole.
 pub(crate) fn cram_preamble(
     bytes: &[u8],
-) -> Result<Result<CramPreamble, CramWalkError>, htsjdk_cram::file::FileError> {
+) -> Result<Result<CramPreamble, DiagnosticsError>, htsjdk_cram::file::FileError> {
     use htsjdk_cram::container::{ContainerHeader, FileDefinition, FILE_DEFINITION_LENGTH};
     let major = FileDefinition::read(bytes)?.major;
     let container = &bytes[FILE_DEFINITION_LENGTH..];
     let header = ContainerHeader::read(container, major)?;
+    let size = header.byte_length + header.blocks_byte_size.max(0) as usize;
+    let container = container.get(..size);
+    let container = container.ok_or(htsjdk_cram::file::FileError::Truncated)?;
     match damaged_cram_block(container, &header, major) {
         Some(damaged) => Ok(Err(damaged)),
         None => htsjdk_cram::file::read_preamble(bytes).map(Ok),
@@ -11205,7 +11173,7 @@ impl CramFile {
 
     /// The container at `at` as `new Container` reads it, its blocks left compressed and their
     /// checksums compared, and where it ends. `None` where the file cannot be read.
-    fn container(&mut self, at: usize, major: u8) -> Option<Result<CramBlocks, CramWalkError>> {
+    fn container(&mut self, at: usize, major: u8) -> Option<Result<CramBlocks, DiagnosticsError>> {
         use htsjdk_cram::container::ContainerHeader;
         let header = match self.grown(at, 0, |bytes| Ok(ContainerHeader::read(bytes, major)?))? {
             Ok(header) => header,
@@ -11225,7 +11193,7 @@ impl CramFile {
     }
 
     /// [`htsjdk_cram::file::read_file`]'s walk, `None` where the file cannot be read.
-    fn walk(&mut self) -> Option<Result<CramWalk, CramWalkError>> {
+    fn walk(&mut self) -> Option<Result<CramWalk, DiagnosticsError>> {
         let (definition, sam_header, mut at) = match self.grown(0, 0, cram_preamble)? {
             Ok(Ok(preamble)) => preamble,
             Ok(Err(damaged)) => return Some(Err(damaged)),
@@ -13372,10 +13340,7 @@ pub fn cram_issue_8768_detector(parser: &Parser) -> Outcome {
             "Input does not have a valid CRAM header.",
         ));
     }
-    let walk = cram
-        .walk()
-        .ok_or_else(unreadable)?
-        .map_err(CramWalkError::thrown)?;
+    let walk = cram.walk().ok_or_else(unreadable)?.map_err(cram_damage)?;
     let text_length = walk
         .sam_header
         .get(..4)
@@ -15944,13 +15909,9 @@ pub fn read_anonymizer(parser: &Parser) -> Outcome {
 /// written when they refuse.
 pub fn print_file_diagnostics(parser: &Parser) -> Outcome {
     use gatk_tools::print_file_diagnostics::{
-        analyzer_for, bai_report, crai_report, cram_report, Analyzer, DiagnosticsError,
+        analyzer_for, bai_report, crai_report, cram_report, Analyzer,
     };
-    let refused = |error: DiagnosticsError| Thrown {
-        failure: Failure::Other,
-        exception: error.java_class(),
-        message: error.message(),
-    };
+    let refused = cram_damage;
 
     let input = argument(parser, "input").ok_or_else(|| {
         Thrown::command_line("Argument input was missing: Argument 'input' is required")
@@ -18350,8 +18311,9 @@ pub fn compare_base_qualities(parser: &Parser) -> Outcome {
     }
     let open = |path: &str| {
         let path = std::path::Path::new(path);
-        let reference = argument(parser, "reference");
-        reads_input::open_reads_against(path, reference, reads_input::stringency(parser))
+        // `new ReferenceSource(null)` finds no sequence, as one over a FASTA that is not there.
+        let reference = argument(parser, "reference").unwrap_or_default();
+        reads_input::open_reads_against(path, Some(reference), reads_input::stringency(parser))
     };
     let (left, right) = (open(&first)?, open(&second)?);
     let failure = std::cell::RefCell::new(None);

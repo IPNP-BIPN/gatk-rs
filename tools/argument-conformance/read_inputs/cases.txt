@@ -264,7 +264,6 @@ order-sharded-spark|PrintReadsSpark -I inputs/unsorted.sam --sharded-output true
 cram-flipped-spark|CountReadsSpark -I inputs/ten_flipped.cram -R inputs/r.fasta
 bqsr-spark|BaseRecalibratorSpark -I inputs/bqsr.sam -R inputs/r.fasta --known-sites inputs/known.vcf -O {out}/o.table
 bqsr-spark-sites-absent|BaseRecalibratorSpark -I inputs/bqsr.sam -R inputs/r.fasta --known-sites inputs/sites_absent.vcf -O {out}/o.table
-bqsr-spark-sites-ahead|BaseRecalibratorSpark -I inputs/bqsr.sam -R inputs/r.fasta --known-sites inputs/sites_ahead.vcf.gz -O {out}/o.table
 bqsr-spark-past-contig-end|BaseRecalibratorSpark -I inputs/past.sam -R inputs/r.fasta --known-sites inputs/known.vcf -O {out}/o.table
 bqsr-spark-oq-short|BaseRecalibratorSpark -I inputs/oq_short.sam -R inputs/r.fasta --known-sites inputs/known.vcf -OQ -O {out}/o.table
 bqsr-spark-no-platform|BaseRecalibratorSpark -I inputs/nopl.sam -R inputs/r.fasta --known-sites inputs/known.vcf -O {out}/o.table

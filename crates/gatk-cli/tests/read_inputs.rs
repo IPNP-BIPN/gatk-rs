@@ -17,11 +17,16 @@ fn rows(text: &str, kind: &str) -> Vec<Vec<String>> {
 }
 
 fn unescape(field: &str) -> String {
-    field
-        .replace("\\\\", "\0")
-        .replace("\\t", "\t")
-        .replace("\\n", "\n")
-        .replace('\0', "\\")
+    let mut chars = field.chars();
+    std::iter::from_fn(|| match chars.next()? {
+        '\\' => chars.next().map(|escaped| match escaped {
+            't' => '\t',
+            'n' => '\n',
+            backslash => backslash,
+        }),
+        plain => Some(plain),
+    })
+    .collect()
 }
 
 /// What the binary prints of the invalid reads that LENIENT lets through. They go to stderr as they
@@ -140,11 +145,11 @@ fn every_case_is_the_reference_s_answer() {
                 .filter(|line| line[0] == *case)
                 .map(|line| line[1].replace(&theirs, &ours))
                 .collect();
-            if printed != expected {
+            let mut each = 0..printed.len().max(expected.len());
+            if let Some(at) = each.find(|at| printed.get(*at) != expected.get(*at)) {
+                let (printed, expected) = (printed.get(at), expected.get(at));
                 wrong.push(format!(
-                    "{case}: warned\n{}\nfor\n{}",
-                    printed.join("\n"),
-                    expected.join("\n")
+                    "{case}: warning {at} is {printed:?} for {expected:?}"
                 ));
             }
         }

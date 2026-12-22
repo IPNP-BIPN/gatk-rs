@@ -184,15 +184,13 @@ pub fn run(name: &str, args: &[String]) -> Option<crate::Outcome> {
             ))
         }
         Ok(parser) => {
-            let _ = gatk_tools::tool_stdout::take();
-            let result = Thrown::catch(|| work(&parser, &mut stderr));
+            let result = crate::run_capturing(|| work(&parser, &mut stderr), &mut stdout);
             // `instanceMain`'s `finally`: a non-zero return earns the FAQ link, the run's last line.
             if matches!(result, Ok(code) if code != 0) && !flag(&parser, "QUIET") {
                 stderr.push_str(
                     "To get help, see http://broadinstitute.github.io/picard/index.html#GettingHelp\n",
                 );
             }
-            stdout.push_str(&gatk_tools::tool_stdout::take());
             result
         }
     };

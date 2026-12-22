@@ -401,6 +401,16 @@ impl SortedRead {
         }
     }
 
+    /// The reference index of the read, and of its mate.
+    pub fn contigs(&self) -> [i32; 2] {
+        match self {
+            SortedRead::Encoded { bytes, .. } => {
+                [REFERENCE_INDEX, MATE_REFERENCE_INDEX].map(|at| int(bytes, at))
+            }
+            SortedRead::Whole(record) => [record.reference_index, record.mate_reference_index],
+        }
+    }
+
     /// Where the read lies, as `BAMIndexer.processAlignment` asks for it: its reference index, its
     /// start and its end, and whether it is unmapped.
     pub fn span(&self) -> (i32, i32, i32, bool) {
