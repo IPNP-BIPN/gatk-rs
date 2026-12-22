@@ -480,3 +480,44 @@ fn a_read_the_iterator_refuses_stops_the_stream() {
         assert_eq!(run(refused_at), (refused_at - 101, false), "{second}");
     }
 }
+
+/// A locus on a contig the reads' header lacks cannot be compared with a covered one, which is
+/// what GATK refuses; with nothing covered to come it is an empty locus like any other.
+#[test]
+fn a_contig_the_reads_lack_is_refused_before_a_covered_locus() {
+    let sam = "@SQ\tSN:chr1\tLN:100\n@SQ\tSN:chr3\tLN:100\n@RG\tID:a\tSM:s1\n\
+               r\t0\tchr3\t10\t60\t4M\t*\t0\t0\tACGT\tIIII\tRG:Z:a\n";
+    let (header, reads) = htsjdk_bam::sam_file::read_sam(sam).expect("the SAM parses");
+    let run = |contigs: [&str; 3]| {
+        let intervals = contigs.map(|contig| SimpleInterval::new(contig, 1, 20).unwrap());
+        let options = Options {
+            emit_empty_loci: true,
+            ..Options::default()
+        };
+        let every = |_: &BamRecord| true;
+        let whole =
+            locus_walker::traverse(&reads, &header, None, Some(&intervals), options, &every)
+                .map(|loci| loci.len());
+        let mut streamed = 0;
+        let done = locus_walker::for_each_streamed(
+            reads.iter().cloned().map(Ok::<_, ()>),
+            &header,
+            Some(&intervals),
+            options,
+            &every,
+            |_| {
+                streamed += 1;
+                true
+            },
+        );
+        (whole, done.map(|()| streamed).ok())
+    };
+    let (whole, streamed) = run(["chr1", "chr2", "chr3"]);
+    assert!(matches!(
+        whole,
+        Err(LocusWalkerError::ContigNotInDictionary)
+    ));
+    assert_eq!(streamed, None);
+    let (whole, streamed) = run(["chr1", "chr3", "chr4"]);
+    assert_eq!((whole.unwrap(), streamed), (60, Some(60)));
+}

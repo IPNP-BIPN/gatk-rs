@@ -3889,6 +3889,10 @@ fn locus_traversal_error(error: gatk_tools::locus_walker::LocusWalkerError) -> T
             "java.lang.IllegalArgumentException",
             "BUG: GenomeLoc in Alignment context is null",
         ),
+        gatk_tools::locus_walker::LocusWalkerError::ContigNotInDictionary => Thrown::non_user(
+            "java.lang.IllegalArgumentException",
+            "Can't do comparison because Locatables' contigs not found in sequence dictionary",
+        ),
         error => Thrown::user(format!("{error:?}")),
     }
 }
@@ -8582,14 +8586,10 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
             .position(|sequence| sequence.name == name)
             .unwrap_or(usize::MAX)
     };
-    let interval_contigs: Vec<usize> = intervals
-        .iter()
-        .map(|interval| contig_index(&interval.contig))
-        .collect();
 
-    // The depths a read at a time, in one pass over the reads of every interval. `next` is the
-    // interval and position of the first locus not reported; a read of a later locus settles it.
-    let mut next = (0, intervals.first().map_or(0, |interval| interval.start));
+    // The depths a read at a time, in one pass over the reads of every interval: a read of a later
+    // locus settles the ones before it.
+    let mut loci = coverage::Loci::new(&intervals, &header);
     let mut window = coverage::Window::new(
         width,
         print_base_counts,
@@ -8603,41 +8603,26 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
         depths: vec![0; width],
         base_counts: vec![[0; 6]; width],
     };
-    let mut report_before = |next: &mut (usize, i32),
-                             window: &coverage::Window,
-                             window_contig: usize,
-                             before: (usize, i32)|
-     -> Result<(), Thrown> {
-        while let Some(interval) = intervals.get(next.0) {
-            let contig = interval_contigs[next.0];
-            if locus.contig != interval.contig {
-                locus.contig.clone_from(&interval.contig);
-            }
-            while next.1 <= interval.end {
-                if (contig, next.1) >= before {
-                    return Ok(());
-                }
-                if contig == window_contig {
-                    window.read(next.1, &mut locus);
-                } else {
-                    locus.position = next.1;
-                    locus.depths.fill(0);
-                    locus.base_counts.fill([0; 6]);
-                }
-                apply(next.0, &locus)?;
-                next.1 += 1;
-            }
-            next.0 += 1;
-            next.1 = intervals.get(next.0).map_or(0, |interval| interval.start);
+    let mut report = |window: Option<&coverage::Window>, at: usize, position: i32| {
+        if locus.contig != intervals[at].contig {
+            locus.contig.clone_from(&intervals[at].contig);
         }
-        Ok(())
+        match window {
+            Some(window) => window.read(position, &mut locus),
+            None => {
+                locus.position = position;
+                locus.depths.fill(0);
+                locus.base_counts.fill([0; 6]);
+            }
+        }
+        apply(at, &locus)
     };
-    let mut last = (0, 0);
-    let mut irregular = intervals.is_empty();
-    if !irregular {
+    if let Some(loci) = loci.as_mut().filter(|_| !intervals.is_empty()) {
         let reads =
             gatk_tools::read_walker::traverse_iter(&source, &intervals, false, |read| filter(read))
                 .map_err(reads_traversal_error)?;
+        let mut last = (0, 0);
+        let mut regular = true;
         for read in reads {
             // The reads a pileup is needed for, or refuses: the walk below takes over from the
             // first locus not reported.
@@ -8650,11 +8635,20 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
                 (at >= last && coverage::Window::takes(&read)).then_some((read, at, columns))
             });
             let Some((read, at, columns)) = taken else {
-                irregular = true;
+                regular = false;
                 break;
             };
             last = at;
-            report_before(&mut next, &window, window_contig, at)?;
+            regular = loci.before(at, |index, contig, position| {
+                report(
+                    (contig == window_contig).then_some(&window),
+                    index,
+                    position,
+                )
+            })?;
+            if !regular {
+                break;
+            }
             if window_contig != at.0 {
                 window.clear();
                 window_contig = at.0;
@@ -8662,14 +8656,21 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
             window.forget_before(at.1);
             window.add(&read, columns);
         }
-        if !irregular {
-            report_before(&mut next, &window, window_contig, (usize::MAX, i32::MAX))?;
+        if regular {
+            loci.before((usize::MAX, i32::MAX), |index, contig, position| {
+                report(
+                    (contig == window_contig).then_some(&window),
+                    index,
+                    position,
+                )
+            })?;
         }
     }
-    drop(report_before);
+    let first = intervals.first().map_or(0, |interval| interval.start);
+    let next = loci.map_or((0, first), |loci| loci.next);
 
     for (index, interval) in intervals.iter().enumerate().skip(next.0) {
-        let here = interval_contigs[index];
+        let here = contig_index(&interval.contig);
         // A shard of the interval at a time, with only the reads that overlap it: a read across
         // two shards is in both, and each shard reports only its own loci, so every pileup is
         // whole and the run never holds more than a shard's reads.
@@ -18294,68 +18295,98 @@ pub fn callable_loci(parser: &Parser) -> Outcome {
         emit_empty_loci: true,
         max_depth_per_sample: number_or(parser, "max-depth-per-sample", 0),
     };
-    // The state of one locus, over the reference base under it.
-    let state_of = |one: &gatk_tools::locus_walker::Applied<'_>, base: u8| {
-        let pileup: Vec<gatk_tools::callable_loci::Element> = one
-            .context
-            .pileup
-            .elements
-            .iter()
-            .map(|element| gatk_tools::callable_loci::Element {
-                mapping_quality: i32::from(element.read.mapping_quality),
-                base_quality: element.qual() as i32,
-                is_deletion: element.is_deletion(),
-            })
-            .collect();
-        gatk_tools::callable_loci::state_at(base, &pileup, &thresholds)
-    };
-
     // A locus at a time into a file beside the output, when the traversal allows it; any refusal
     // is answered by the whole-list path below, which refuses as it always did.
+    // The state of a locus is three depths, so its reads are counted one at a time.
     let streamable = gatk_tools::locus_walker::streams(&options)
         && !source.traverses_unmapped()
-        && std::fs::metadata(&output).map_or(true, |metadata| metadata.is_file());
+        && std::fs::metadata(&output).map_or(true, |metadata| metadata.is_file())
+        && requested.iter().all(|interval| {
+            let mut contigs = known.sequences.iter();
+            contigs.any(|sequence| sequence.name == interval.contig)
+        });
     let scratch = format!("{output}.partial");
     if let Some(file) = streamable
         .then(|| std::fs::File::create(&scratch).ok())
         .flatten()
     {
+        use gatk_tools::{callable_loci, depth_of_coverage::Loci, depth_of_coverage::Window};
         let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
-        let mut window = BaseWindow::default();
-        let mut writer = gatk_tools::callable_loci::Writer::new(format);
+        let mut bases = BaseWindow::default();
+        let mut writer = callable_loci::Writer::new(format);
         let mut bed = String::new();
-        let reads =
-            gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &|_: &BamRecord| {
-                true
-            })
+        let samples = gatk_tools::locus_walker::samples_in_iteration_order(&header);
+        // Every element, then those of a low mapping quality; and those that pass.
+        let mut raw = Window::new(2, false, 0..=u8::MAX, true);
+        let passing = u8::try_from(thresholds.min_base_quality.max(0))
+            .map_or(std::ops::RangeInclusive::new(1, 0), |least| least..=u8::MAX);
+        let mut qc = Window::new(1, false, passing, true);
+        let mut window_contig = usize::MAX;
+        let mut report = |windows: Option<[&Window; 2]>, at: usize, position: i32| {
+            let contig = &requested[at].contig;
+            let base = match bases.base_at(&mut reference, contig, position) {
+                Ok(Some(base)) => base,
+                Ok(None) => return Err(()),
+                Err(()) => b'N',
+            };
+            let depths = windows.map_or_else(Default::default, |[raw, qc]| callable_loci::Depths {
+                raw: raw.depth(0, position),
+                low_mapq: raw.depth(1, position),
+                qc: qc.depth(0, position),
+            });
+            bed.clear();
+            let state = callable_loci::state_of(base, depths, &thresholds);
+            writer.push(contig, position, state, &mut bed);
+            std::io::Write::write_all(&mut out, bed.as_bytes()).map_err(|_| ())
+        };
+        let reads = gatk_tools::read_walker::traverse_iter(&source, &intervals, false, &filter)
             .map_err(reads_traversal_error)?;
-        let done = gatk_tools::locus_walker::for_each_streamed(
-            reads,
-            &header,
-            Some(&requested),
-            options,
-            &filter,
-            |one| {
-                let known = known
-                    .sequences
-                    .iter()
-                    .any(|sequence| sequence.name == one.context.contig);
-                let Some(base) = window.base(Some(&mut reference), &one) else {
-                    return false;
-                };
-                if !known {
-                    return false;
-                }
-                bed.clear();
-                writer.push(
-                    &one.context.contig,
-                    one.context.position,
-                    state_of(&one, base as u8),
-                    &mut bed,
+        // `Err` is anything the pileups refuse or are needed for.
+        let run = || -> Result<(), ()> {
+            let mut loci = Loci::new(&requested, &header).ok_or(())?;
+            let mut last = (0, 0);
+            for read in reads {
+                let read = read.map_err(|_| ())?;
+                let at = (
+                    usize::try_from(read.reference_index).map_err(|_| ())?,
+                    read.alignment_start,
                 );
-                std::io::Write::write_all(&mut out, bed.as_bytes()).is_ok()
-            },
-        );
+                let sample = gatk_engine::read_group::attribute(&read, &header, "SM");
+                if at < last
+                    || !Window::takes(&read)
+                    || !samples.iter().any(|known| known.as_deref() == sample)
+                {
+                    return Err(());
+                }
+                last = at;
+                let settled = loci.before(at, |index, contig, position| {
+                    let windows = (contig == window_contig).then_some([&raw, &qc]);
+                    report(windows, index, position)
+                })?;
+                if !settled {
+                    return Err(());
+                }
+                if window_contig != at.0 {
+                    raw.clear();
+                    qc.clear();
+                    window_contig = at.0;
+                }
+                raw.forget_before(at.1);
+                qc.forget_before(at.1);
+                let quality = i32::from(read.mapping_quality);
+                let low = quality <= thresholds.max_low_mapq;
+                raw.add(&read, if low { &[0, 1] } else { &[0] });
+                if quality >= thresholds.min_mapping_quality {
+                    qc.add(&read, &[0]);
+                }
+            }
+            loci.before((usize::MAX, i32::MAX), |index, contig, position| {
+                let windows = (contig == window_contig).then_some([&raw, &qc]);
+                report(windows, index, position)
+            })
+            .map(|_| ())
+        };
+        let done = run();
         if done.is_ok() {
             bed.clear();
             let summary = writer.finish(&mut bed);
@@ -18416,6 +18447,22 @@ pub fn callable_loci(parser: &Parser) -> Outcome {
             gatk_tools::sequence_dictionary::pretty_print(&known.sequences)
         )));
     }
+
+    // The state of one locus, over the reference base under it.
+    let state_of = |one: &gatk_tools::locus_walker::Applied<'_>, base: u8| {
+        let pileup: Vec<gatk_tools::callable_loci::Element> = one
+            .context
+            .pileup
+            .elements
+            .iter()
+            .map(|element| gatk_tools::callable_loci::Element {
+                mapping_quality: i32::from(element.read.mapping_quality),
+                base_quality: element.qual() as i32,
+                is_deletion: element.is_deletion(),
+            })
+            .collect();
+        gatk_tools::callable_loci::state_at(base, &pileup, &thresholds)
+    };
 
     // A locus with no reference base at all cannot be read from the map, and the reference would
     // have refused before the traversal; `N` is what the state machine answers for one.

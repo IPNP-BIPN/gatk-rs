@@ -72,6 +72,9 @@ pub enum LocusWalkerError {
     /// `Utils.nonNull` in `AlignmentContext` from `IntervalAlignmentContextIterator`: empty loci
     /// were asked for over an empty list of intervals and no read covered any locus.
     NoLoci,
+    /// `IntervalUtils.compareContigs`: empty loci were asked for on a contig the reads' dictionary
+    /// lacks, with a covered locus still to come.
+    ContigNotInDictionary,
     /// The state layer refused, including the downsampling this port does not reproduce.
     States(ReadStateError),
 }
@@ -206,6 +209,7 @@ pub fn traverse<'a>(
                 return Err(LocusWalkerError::NoLoci);
             }
             context_iterator::with_empty_loci(covered, requested, header)
+                .map_err(|_| LocusWalkerError::ContigNotInDictionary)?
         }
         Route::RejectedEmptyIntervalList => unreachable!("checked above"),
     };
@@ -443,7 +447,12 @@ impl Walk<'_> {
         let refuse = |error| Stopped::Locus(LocusWalkerError::States(error));
         while let Some(&(name, contig, _, end)) = self.spans.get(self.span) {
             if (contig, self.position) >= before {
-                return Ok(true);
+                // A read is to come, and none of its loci can follow those of an unknown contig.
+                return if contig == i32::MAX {
+                    Err(Stopped::Unsorted)
+                } else {
+                    Ok(true)
+                };
             }
             if contig != self.contig {
                 self.settle(i32::MAX).map_err(refuse)?;

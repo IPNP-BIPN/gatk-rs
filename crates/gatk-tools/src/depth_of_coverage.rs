@@ -8,7 +8,9 @@
 //! Reading the BAM and the intervals is not ported. Which bases are counted, how they are counted
 //! and which files a set of arguments produces are.
 
+use gatk_engine::interval::SimpleInterval;
 use htsjdk_bam::cigar::Op;
+use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 
 /// One read, reduced to what the counter reads off it.
@@ -253,6 +255,56 @@ pub struct Window {
     deletions: bool,
 }
 
+/// The loci of a traversal's intervals, visited as the reads that could cover them go by.
+pub struct Loci<'a> {
+    intervals: &'a [SimpleInterval],
+    /// Each interval's contig in the reads' header, `usize::MAX` for one it lacks.
+    contigs: Vec<usize>,
+    /// The next locus: its interval and position.
+    pub next: (usize, i32),
+}
+
+impl<'a> Loci<'a> {
+    /// `None` when the intervals are not in the order of the reads' header.
+    pub fn new(intervals: &'a [SimpleInterval], header: &SamHeader) -> Option<Loci<'a>> {
+        let index = |name: &str| header.sequences.iter().position(|s| s.name == name);
+        let contigs: Vec<usize> = intervals
+            .iter()
+            .map(|interval| index(&interval.contig).unwrap_or(usize::MAX))
+            .collect();
+        let known = contigs.iter().filter(|contig| **contig != usize::MAX);
+        known.is_sorted().then(|| Loci {
+            intervals,
+            contigs,
+            next: (0, intervals.first().map_or(0, |interval| interval.start)),
+        })
+    }
+
+    /// Visits the loci before the contig and start of the next read, each with its interval, its
+    /// contig and its position. False when a read is to come and the next locus is on a contig the
+    /// header lacks, which no read settles.
+    pub fn before<E>(
+        &mut self,
+        read: (usize, i32),
+        mut visit: impl FnMut(usize, usize, i32) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        while let Some(interval) = self.intervals.get(self.next.0) {
+            let contig = self.contigs[self.next.0];
+            while self.next.1 <= interval.end {
+                if (contig, self.next.1) >= read {
+                    return Ok(contig != usize::MAX);
+                }
+                visit(self.next.0, contig, self.next.1)?;
+                self.next.1 += 1;
+            }
+            self.next.0 += 1;
+            let next = self.intervals.get(self.next.0);
+            self.next.1 = next.map_or(0, |interval| interval.start);
+        }
+        Ok(true)
+    }
+}
+
 /// Counts forgotten at once, so a read's start does not move every column down.
 const WINDOW_SLACK: i32 = 1 << 12;
 
@@ -368,12 +420,18 @@ impl Window {
         }
     }
 
+    /// One column's count at `position`, which no read still to come covers.
+    pub fn depth(&self, column: usize, position: i32) -> i32 {
+        let at = (position - self.start) as usize;
+        self.depths[column].get(at).copied().unwrap_or(0)
+    }
+
     /// The counts at `position`, which no read still to come covers, written over `locus`.
     pub fn read(&self, position: i32, locus: &mut Locus) {
         let at = (position - self.start) as usize;
         locus.position = position;
-        for (depth, column) in locus.depths.iter_mut().zip(&self.depths) {
-            *depth = column.get(at).copied().unwrap_or(0);
+        for (column, depth) in locus.depths.iter_mut().enumerate() {
+            *depth = self.depth(column, position);
         }
         if let Some(counts) = &self.base_counts {
             for (count, column) in locus.base_counts.iter_mut().zip(counts) {
