@@ -4098,7 +4098,7 @@ pub fn pileup(parser: &Parser) -> Outcome {
 
 /// A `--metadata` source of `Pileup` or `PileupSpark`.
 pub(crate) enum PileupMetadata {
-    Vcf(Vec<(gatk_tools::variants_to_table::Record, String)>),
+    Vcf(Vec<htsjdk_vcf::variant::VariantContext>),
     /// BED spans, one-based and closed: a feature only refused once it would be printed.
     Bed(Vec<(String, i32, i32)>),
 }
@@ -4111,11 +4111,11 @@ pub(crate) fn open_pileup_metadata(
     for path in arguments(parser, "metadata") {
         let (codec, text) = open_feature_input(&path)?;
         let source = match codec {
-            gatk_tools::feature_codec::Codec::Vcf => PileupMetadata::Vcf(vcf_records(
-                &text,
-                &samples_in_file_order(&text),
-                &vcf_declarations(&text),
-            )),
+            gatk_tools::feature_codec::Codec::Vcf => PileupMetadata::Vcf(
+                htsjdk_vcf::reader::read_vcf(&text)
+                    .map_err(|failure| Thrown::user(format!("{:?}", failure.error)))?
+                    .records,
+            ),
             gatk_tools::feature_codec::Codec::Bed => PileupMetadata::Bed(
                 text.lines()
                     .filter(|line| {
@@ -4161,15 +4161,12 @@ pub(crate) fn pileup_features(
             PileupMetadata::Vcf(records) => features.extend(
                 records
                     .iter()
-                    .filter(|(record, _)| {
+                    .filter(|record| {
                         record.contig == contig
-                            && record.start <= position
-                            && position < record.start + record.reference.len() as i32
+                            && record.start <= i64::from(position)
+                            && i64::from(position) <= record.stop
                     })
-                    .map(|(record, raw)| {
-                        // A sites-only record's genotypes are an empty list, not lazy text.
-                        variant_context_to_string(record, if raw.is_empty() { "[]" } else { raw })
-                    }),
+                    .map(|record| java_variant_context_string(record, "Unknown")),
             ),
             PileupMetadata::Bed(spans) => {
                 if spans.iter().any(|(name, start, end)| {
@@ -18897,56 +18894,22 @@ pub fn post_process_reads_for_rsem(parser: &Parser) -> Outcome {
 ///     what keeps a genotype column out of a table nobody asked one for;
 ///   - and a file with no samples and no fields is refused rather than answered with an empty table.
 pub fn variants_to_table(parser: &Parser) -> Outcome {
-    if arguments(parser, "intervals").is_empty()
-        && arguments(parser, "exclude-intervals").is_empty()
-    {
-        return variants_to_table_run(parser, false);
-    }
-    streamed_first(|stream| variants_to_table_run(parser, stream))
+    streamed_walk(parser, |stream| variants_to_table_run(parser, stream))
 }
 
-/// The tool, the records `-L` names read as they are reached when `stream_intervals` says so.
-fn variants_to_table_run(parser: &Parser, stream_intervals: bool) -> Outcome {
-    let (start, mut stream) = variant_walker_startup_streamed(parser, "VariantsToTable")?;
+fn variants_to_table_run(parser: &Parser, stream: bool) -> Outcome {
     let VariantWalkerStart {
         input,
-        mut text,
+        text,
         intervals,
         ..
-    } = start;
-    let stream_intervals = stream_intervals
-        && stream.is_some()
-        && gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref()).is_some();
-    if !stream_intervals
-        && gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref()).is_some()
-    {
-        if let Some((mut reader, _)) = stream.take() {
-            let mut line = String::new();
-            while reader
-                .next_line(&mut line)
-                .map_err(|_| not_block_compressed(&input))?
-            {
-                text.push_str(&line);
-                text.push('\n');
-            }
-        }
-    }
-    // With the records still in the file, a refusal that precedes them must still lose to a file
-    // that cannot be decompressed, which the whole-text startup refused before anything else.
-    let refuse = |stream: Option<(crate::vcf_stream::LineReader, usize)>, thrown: Thrown| {
-        if let Some((mut reader, _)) = stream {
-            let mut line = String::new();
-            loop {
-                match reader.next_line(&mut line) {
-                    Ok(true) => {}
-                    Ok(false) => break,
-                    Err(_) => return not_block_compressed(&input),
-                }
-            }
-        }
-        thrown
+    } = if stream || genomicsdb_input(parser) {
+        variant_walker_startup_streamed(parser, "VariantsToTable")?.0
+    } else {
+        variant_walker_startup(parser, "VariantsToTable")?
     };
-
+    let file = htsjdk_vcf::reader::read_vcf(&text)
+        .map_err(|failure| Thrown::user(format!("{:?}", failure.error)))?;
     let declared = vcf_declarations(&text);
     let mut fields = arguments(parser, "fields");
     let mut genotype_fields = arguments(parser, "genotype-fields");
@@ -18977,7 +18940,7 @@ fn variants_to_table_run(parser: &Parser, stream_intervals: bool) -> Outcome {
         if genotype_fields.is_empty() && allele_specific_genotype_fields.is_empty() {
             Vec::new()
         } else {
-            let mut names = vcf_samples(&text);
+            let mut names = samples_in_file_order(&text);
             names.sort();
             names.dedup();
             names
@@ -18988,9 +18951,8 @@ fn variants_to_table_run(parser: &Parser, stream_intervals: bool) -> Outcome {
         genotype_fields.clear();
         allele_specific_genotype_fields.clear();
         if fields.is_empty() && allele_specific_fields.is_empty() {
-            return Err(refuse(
-                stream,
-                Thrown::user("There are no samples and no fields - no output will be produced"),
+            return Err(Thrown::user(
+                "There are no samples and no fields - no output will be produced",
             ));
         }
     }
@@ -19027,136 +18989,95 @@ fn variants_to_table_run(parser: &Parser, stream_intervals: bool) -> Outcome {
     }
     out.push('\n');
 
-    let in_file_order = samples_in_file_order(&text);
+    // Where each sample's genotype is in a record: the last, for a name the file holds twice.
+    let positions: Vec<usize> = samples
+        .iter()
+        .filter_map(|name| file.header.samples.iter().rposition(|other| other == name))
+        .collect();
+    let mut rows = Vec::new();
     let mut emitted = 0_usize;
-    let mut emit =
-        |record: &gatk_tools::variants_to_table::Record, raw: &str| -> Result<(), Thrown> {
-            // `showFiltered || vc.isNotFiltered()`: a record whose FILTER is neither `.` nor `PASS` is
-            // skipped, and the counter that numbers the moltenized rows never sees it.
-            if !table_arguments.show_filtered && !record.filters.is_empty() {
-                return Ok(());
-            }
-            emitted += 1;
-            let rows = gatk_tools::variants_to_table::extract_fields(
-                record,
-                &samples,
-                &table_arguments,
-                &declared.per_allele,
-            )
-            .map_err(|refusal| match refusal {
-                // `String.format("Missing field %s in vc %s at %s", field, vc.getSource(), vc)`: the
-                // source is the driving input's NAME, which for a `-V` with no logical name is
-                // `Unknown`, and the third is the whole `VariantContext.toString()`.
-                gatk_tools::variants_to_table::Refusal::Missing(missing) => Thrown::user(format!(
-                    "Missing field {} in vc Unknown at {}",
-                    missing.field,
-                    variant_context_to_string(record, raw)
-                )),
-                gatk_tools::variants_to_table::Refusal::NullExtendedAttribute => Thrown::non_user(
-                    "java.lang.NullPointerException",
-                    gatk_tools::variants_to_table::Refusal::NULL_EXTENDED_ATTRIBUTE,
-                ),
-            })?;
-            for row in rows {
-                if table_arguments.moltenize {
-                    let mut index = 0;
-                    for field in &table_arguments.fields {
-                        out.push_str(&format!("{emitted}\tsite\t{field}\t{}\n", row[index]));
-                        index += 1;
-                    }
-                    for sample in &samples {
-                        for field in &table_arguments.genotype_fields {
-                            out.push_str(&format!(
-                                "{emitted}\t{}\t{field}\t{}\n",
-                                sample.replace(' ', "_"),
-                                row[index]
-                            ));
-                            index += 1;
-                        }
-                    }
+    let mut emit = |record: &htsjdk_vcf::variant::VariantContext| -> Result<(), Thrown> {
+        use gatk_tools::variants_to_table::Refusal;
+        // `showFiltered || vc.isNotFiltered()`: a record whose FILTER is neither `.` nor `PASS` is
+        // skipped, and the counter that numbers the moltenized rows never sees it.
+        if !table_arguments.show_filtered && record.is_filtered() {
+            return Ok(());
+        }
+        emitted += 1;
+        gatk_tools::variants_to_table::extract_fields(
+            record,
+            &positions,
+            &table_arguments,
+            &declared.per_allele,
+            &mut rows,
+        )
+        .map_err(|refusal| match refusal {
+            // `String.format("Missing field %s in vc %s at %s", field, vc.getSource(), vc)`: the
+            // source is the driving input's NAME, which for a `-V` with no logical name is
+            // `Unknown`, and the third is the whole `VariantContext.toString()`.
+            Refusal::Missing { field } => {
+                let record = if record.genotypes.is_empty() || record.genotypes.unparsed().is_some()
+                {
+                    java_variant_context_string(record, "Unknown")
                 } else {
-                    out.push_str(&row.join("\t"));
-                    out.push('\n');
-                }
+                    java_variant_context_string_decoded(record, "Unknown")
+                };
+                Thrown::user(format!("Missing field {field} in vc Unknown at {record}"))
             }
-            if out.len() >= 1 << 20 {
-                if let Some((_, file)) = partial.as_mut() {
-                    std::io::Write::write_all(file, out.as_bytes()).map_err(|error| {
-                        Thrown::non_user(
-                            PORT_FAILURE,
-                            format!("{}: {error}", output.as_deref().unwrap_or_default()),
-                        )
-                    })?;
-                    out.clear();
-                }
+            Refusal::NullPointer(message) => {
+                Thrown::non_user("java.lang.NullPointerException", message)
             }
-            Ok(())
+        })?;
+        for row in &rows {
+            if table_arguments.moltenize {
+                let mut cells = row.cells();
+                let mut line = |sample: &str, field: &str| {
+                    let cell = cells.next().unwrap_or_default();
+                    out.push_str(&format!("{emitted}\t{sample}\t{field}\t{cell}\n"));
+                };
+                for field in &table_arguments.fields {
+                    line("site", field);
+                }
+                for sample in &samples {
+                    for field in &table_arguments.genotype_fields {
+                        line(&sample.replace(' ', "_"), field);
+                    }
+                }
+            } else {
+                for (at, cell) in row.cells().enumerate() {
+                    if at > 0 {
+                        out.push('\t');
+                    }
+                    out.push_str(cell);
+                }
+                out.push('\n');
+            }
+        }
+        if out.len() >= 1 << 20 {
+            if let Some((_, file)) = partial.as_mut() {
+                std::io::Write::write_all(file, out.as_bytes()).map_err(|error| {
+                    Thrown::non_user(
+                        PORT_FAILURE,
+                        format!("{}: {error}", output.as_deref().unwrap_or_default()),
+                    )
+                })?;
+                out.clear();
+            }
+        }
+        Ok(())
+    };
+    if stream {
+        let calls = if table_arguments.read_genotypes() {
+            Calls::Read
+        } else {
+            Calls::Copied
         };
-    match stream {
-        Some(_) if stream_intervals => {
-            let file = htsjdk_vcf::reader::read_vcf(&text).map_err(|_| streamed_run_restart())?;
-            let mut records = driving_records(&input, &file, intervals.as_deref())?;
-            while let Some(record) =
-                records.next_with(&mut |line| Some(vcf_record(line, &in_file_order, &declared)))
-            {
-                if let Ok(crate::vcf_stream::Taken::Line((record, raw))) = record {
-                    emit(&record, &raw)?;
-                } else {
-                    return Err(streamed_run_restart());
-                }
-            }
+        for record in driven(&input, &file, intervals.as_deref(), calls)? {
+            emit(&*record?)?;
         }
-        // The records one line at a time, as `vcf_records` would split them from the text.
-        Some((mut reader, _)) => {
-            let mut line = String::new();
-            while reader
-                .next_line(&mut line)
-                .map_err(|_| not_block_compressed(&input))?
-            {
-                if line.starts_with('#') || line.trim().is_empty() {
-                    continue;
-                }
-                let (record, raw) = vcf_record(&line, &in_file_order, &declared);
-                if let Err(thrown) = emit(&record, &raw) {
-                    return Err(refuse(Some((reader, 0)), thrown));
-                }
-            }
-        }
-        None => {
-            let all = vcf_records(&text, &in_file_order, &declared);
-            // `-L` is the traversal and not a filter the tool applies: the driving variants are queried by
-            // interval, which is why an input with no random access is refused before a record is read.
-            // Measured on rows 0, 4 and 12 of this tool's array, where the reference emitted the ONE record
-            // the window holds and the port emitted all eight.
-            let spans: Vec<Locus> = all
-                .iter()
-                .map(|(record, _)| Locus {
-                    contig: record.contig.clone(),
-                    start: record.start,
-                    stop: record.start + record.reference.len() as i32 - 1,
-                })
-                .collect();
-            if gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref()).is_some()
-                && !has_feature_index(&input)
-            {
-                return Err(Thrown::user(
-                    gatk_tools::count_variants::CountVariantsError::IntervalsWithoutRandomAccess {
-                        path: input.clone(),
-                    }
-                    .message(),
-                ));
-            }
-            let kept: Vec<usize> =
-                gatk_engine::variant_source::traverse(&spans, intervals.as_deref())
-                    .into_iter()
-                    .map(|span| index_in(&spans, span))
-                    .collect();
-            let records: Vec<&(gatk_tools::variants_to_table::Record, String)> =
-                kept.into_iter().map(|index| &all[index]).collect();
-
-            for (record, raw) in records {
-                emit(record, raw)?;
-            }
+    } else {
+        for record in variants_in_traversal(&file.records, intervals.as_deref(), &input)? {
+            emit(record)?;
         }
     }
 
@@ -19181,24 +19102,21 @@ struct VcfDeclarations {
     info: Vec<String>,
     /// The FORMAT ids, in the same order.
     format: Vec<String>,
-    /// Every id whose `Number` is `R`, which is what `-ASF` and `-ASGF` split.
+    /// Every id and whether its `Number` is `R`, which is what `-ASF` and `-ASGF` split.
     per_allele: gatk_tools::variants_to_table::CountTypes,
-    /// Every id whose `Number` is not `1`, whose value is therefore a list.
-    lists: std::collections::HashSet<String>,
 }
 
 fn vcf_declarations(text: &str) -> VcfDeclarations {
     let mut declared = VcfDeclarations {
         info: Vec::new(),
         format: Vec::new(),
-        per_allele: gatk_tools::variants_to_table::CountTypes::new(),
-        lists: std::collections::HashSet::new(),
+        per_allele: gatk_tools::variants_to_table::CountTypes::default(),
     };
     for line in text.lines() {
-        let (kind, rest) = if let Some(rest) = line.strip_prefix("##INFO=<") {
-            ("INFO", rest)
+        let (rest, ids, per_allele) = if let Some(rest) = line.strip_prefix("##INFO=<") {
+            (rest, &mut declared.info, &mut declared.per_allele.info)
         } else if let Some(rest) = line.strip_prefix("##FORMAT=<") {
-            ("FORMAT", rest)
+            (rest, &mut declared.format, &mut declared.per_allele.format)
         } else {
             continue;
         };
@@ -19208,16 +19126,8 @@ fn vcf_declarations(text: &str) -> VcfDeclarations {
                 .map(|value| value.trim_end_matches('>').to_string())
         };
         let Some(id) = field("ID") else { continue };
-        let number = field("Number").unwrap_or_default();
-        if kind == "INFO" {
-            declared.info.push(id.clone());
-        } else {
-            declared.format.push(id.clone());
-        }
-        declared.per_allele.insert(id.clone(), number == "R");
-        if number != "1" {
-            declared.lists.insert(id);
-        }
+        per_allele.insert(id.clone(), field("Number").as_deref() == Some("R"));
+        ids.push(id);
     }
     declared
 }
@@ -19233,103 +19143,6 @@ fn samples_in_file_order(text: &str) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-fn vcf_samples(text: &str) -> Vec<String> {
-    samples_in_file_order(text)
-}
-
-/// The records, projected to what the table reads.
-///
-/// A value is a LIST where the file wrote commas and the header said its `Number` is not one, which
-/// is the same rule the tool's own suite uses: the table prints a list differently from a string
-/// that happens to hold a comma.
-fn vcf_records(
-    text: &str,
-    samples: &[String],
-    declared: &VcfDeclarations,
-) -> Vec<(gatk_tools::variants_to_table::Record, String)> {
-    text.lines()
-        .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
-        .map(|line| vcf_record(line, samples, declared))
-        .collect()
-}
-
-/// One record line of [`vcf_records`].
-fn vcf_record(
-    line: &str,
-    samples: &[String],
-    declared: &VcfDeclarations,
-) -> (gatk_tools::variants_to_table::Record, String) {
-    let value = |text: &str, key: &str| -> gatk_tools::variants_to_table::Value {
-        if declared.lists.contains(key) && text.contains(',') {
-            gatk_tools::variants_to_table::Value::Many(
-                text.split(',').map(|part| part.to_string()).collect(),
-            )
-        } else {
-            gatk_tools::variants_to_table::Value::One(text.to_string())
-        }
-    };
-    {
-        let field: Vec<&str> = line.split('\t').collect();
-        let info = field
-            .get(7)
-            .map(|column| {
-                column
-                    .split(';')
-                    .filter_map(|entry| entry.split_once('='))
-                    .map(|(key, text)| (key.to_string(), value(text, key)))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let keys: Vec<&str> = field
-            .get(8)
-            .map(|f| f.split(':').collect())
-            .unwrap_or_default();
-        let genotypes = (0..samples.len())
-            .map(|index| {
-                field
-                    .get(9 + index)
-                    .map(|column| {
-                        column
-                            .split(':')
-                            .enumerate()
-                            // `AbstractVCFCodec.createGenotypeMap` adds no `.` value to the
-                            // genotype except GT's and FT's, so `hasGQ()`, `hasDP()` and
-                            // `hasAnyAttribute` are false and the cell is `NA`, not `.`.
-                            .filter(|(at, text)| {
-                                *text != "." || matches!(keys.get(*at), Some(&"GT" | &"FT"))
-                            })
-                            .filter_map(|(at, text)| {
-                                keys.get(at)
-                                    .map(|key| ((*key).to_string(), value(text, key)))
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            })
-            .collect();
-        // The FORMAT column and the sample columns as the file wrote them, which is what a
-        // record's `toString` prints while its genotypes are still lazy.
-        let raw = field[8..].join("\t");
-        (
-            gatk_tools::variants_to_table::Record {
-                contig: field[0].to_string(),
-                start: field[1].parse().unwrap_or(0),
-                id: field[2].to_string(),
-                reference: field[3].to_string(),
-                alternates: field[4].split(',').map(|alt| alt.to_string()).collect(),
-                qual: field[5].parse().ok(),
-                filters: match field[6] {
-                    "." | "PASS" => Vec::new(),
-                    names => names.split(';').map(|name| name.to_string()).collect(),
-                },
-                info,
-                genotypes,
-            },
-            raw,
-        )
-    }
 }
 
 /// `CompareBaseQualities`, which is no GATK tool at all.
@@ -19410,61 +19223,6 @@ pub fn compare_base_qualities(parser: &Parser) -> Outcome {
     // The report is written where `printOutResults` writes it: the file `-O` names, or stdout.
     write_report(&argument(parser, "output"), &result.report)?;
     Ok(Some(result.exit_code.to_string()))
-}
-
-/// `VariantContext.toString()`, which a refusal prints whole.
-///
-/// The lazy branch, `toStringUnparsedGenotypes`, because a record read from a file keeps its
-/// genotype text until something decodes it: what the string carries is the FORMAT column and the
-/// sample columns as they were written, tabs and all. Measured on row 9 of `VariantsToTable`'s
-/// array, which is the only place this port prints one.
-fn variant_context_to_string(
-    record: &gatk_tools::variants_to_table::Record,
-    raw_genotypes: &str,
-) -> String {
-    let stop = record.start + record.reference.len() as i32 - 1;
-    let position = if stop == record.start {
-        format!("{}:{}", record.contig, record.start)
-    } else {
-        format!("{}:{}-{}", record.contig, record.start, stop)
-    };
-    // `hasLog10PError()`, which is false for a QUAL the file wrote as `.`.
-    let qual = match record.qual {
-        Some(value) => format!("{value:.2}"),
-        None => ".".to_string(),
-    };
-    // `ParsingUtils.sortList(getAlleles())`: the reference allele carries a `*`, and the list is
-    // sorted by `Allele.compareTo`, which puts the reference first and the rest by their bases.
-    let mut alleles: Vec<String> = record.alternates.clone();
-    alleles.sort();
-    let alleles = std::iter::once(format!("{}*", record.reference))
-        .chain(alleles)
-        .collect::<Vec<String>>()
-        .join(", ");
-    // `ParsingUtils.sortedString(getAttributes())`: a `TreeMap`'s `toString`, so `{}` when empty and
-    // `{k=v, k=v}` sorted by key otherwise.
-    let mut attributes: Vec<String> = record
-        .info
-        .iter()
-        .map(|(key, value)| format!("{key}={}", attribute_to_string(value)))
-        .collect();
-    attributes.sort();
-    let attributes = format!("{{{}}}", attributes.join(", "));
-    format!(
-        "[VC Unknown @ {position} Q{qual} of type={} alleles=[{alleles}] attr={attributes} GT={} filters={}",
-        gatk_tools::variant_type::type_name(&record.reference, &record.alternates),
-        raw_genotypes,
-        record.filters.join(",")
-    )
-}
-
-/// An attribute's `toString`, which for a list is Java's `[a, b]` and not the comma join a column
-/// carries.
-fn attribute_to_string(value: &gatk_tools::variants_to_table::Value) -> String {
-    match value {
-        gatk_tools::variants_to_table::Value::One(one) => one.clone(),
-        gatk_tools::variants_to_table::Value::Many(many) => format!("[{}]", many.join(", ")),
-    }
 }
 
 /// The records a variant walker's traversal reaches, which is a QUERY by interval and not a filter.
@@ -27762,13 +27520,11 @@ pub fn ase_read_counter(parser: &Parser) -> Outcome {
 
 /// `VariantContext.toString()` for a record read from a VCF, which a walker's wrapper prints whole.
 ///
-/// The same string [`variant_context_to_string`] builds for `VariantsToTable`'s own record type, over
-/// htsjdk-rs's instead. The source is the caller's: `MultiVariantDataSource` names each record by
-/// the path it came from, where a plain variant walker's records say `Unknown`. The span is
-/// `getEnd()` and so reads `END`, the
-/// alleles are sorted reference first, the attributes are a `TreeMap`'s `toString`, and the
-/// genotypes are the unparsed text while they are still lazy and `GenotypesContext.toString()`
-/// otherwise, which for a file with no samples is `[]`.
+/// The source is the caller's: `MultiVariantDataSource` names each record by the path it came from,
+/// where a plain variant walker's records say `Unknown`. The span is `getEnd()` and so reads `END`,
+/// the alleles are sorted reference first, the attributes are a `TreeMap`'s `toString`, the filters
+/// are a `HashSet`'s, and the genotypes are the unparsed text while they are still lazy and
+/// `GenotypesContext.toString()` otherwise, which for a file with no samples is `[]`.
 fn java_variant_context_string(
     record: &htsjdk_vcf::variant::VariantContext,
     source: &str,
@@ -27798,7 +27554,8 @@ fn java_variant_context_string(
         .join(", ");
     fn java(value: &Value) -> String {
         match value {
-            Value::Missing => "null".to_string(),
+            // `VCFConstants.MISSING_VALUE_v4`, what the codec stores for a bare or empty key.
+            Value::Missing => ".".to_string(),
             Value::Bool(flag) => flag.to_string(),
             Value::Str(text) => text.clone(),
             Value::List(items) => format!(
@@ -27827,7 +27584,10 @@ fn java_variant_context_string(
     format!(
         "[VC {source} @ {position} Q{qual} of type={} alleles=[{alleles}] attr={{{attributes}}} GT={genotypes} filters={}",
         gatk_tools::variant_type::type_name(&reference, &alternates),
-        record.filters.clone().unwrap_or_default().join(",")
+        gatk_tools::variants_to_table::filters_in_set_order(
+            record.filters.as_deref().unwrap_or_default()
+        )
+        .join(",")
     )
 }
 
@@ -33057,30 +32817,5 @@ mod overlap_index_tests {
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod variants_to_table_record_tests {
-    use super::*;
-
-    /// A `.` FORMAT value is no attribute at all, except GT's and FT's: GATK writes `NA` for
-    /// `0/1:.:.` under `-GF GQ -GF DP` (oracle, 4.7.0.0), where the port once wrote `.`.
-    #[test]
-    fn a_missing_format_value_is_not_an_attribute() {
-        let text = "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"g\">\n\
-                    ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"q\">\n\
-                    ##FORMAT=<ID=FT,Number=.,Type=String,Description=\"f\">\n";
-        let declared = vcf_declarations(text);
-        let (record, _) = vcf_record(
-            "chr1\t10\t.\tA\tC\t.\t.\t.\tGT:GQ:FT\t0/1:.:.",
-            &["s1".to_string()],
-            &declared,
-        );
-        let keys: Vec<&str> = record.genotypes[0]
-            .iter()
-            .map(|(key, _)| key.as_str())
-            .collect();
-        assert_eq!(keys, ["GT", "FT"]);
     }
 }
