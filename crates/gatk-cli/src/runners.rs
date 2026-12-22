@@ -4538,10 +4538,15 @@ impl CsvOutput {
     }
 
     fn row(&mut self, row: &str) -> Result<(), Thrown> {
+        self.rows(format!("{row}\n").as_bytes())
+    }
+
+    /// Rows that have their line ends.
+    fn rows(&mut self, rows: &[u8]) -> Result<(), Thrown> {
         use std::io::Write;
         match &mut self.file {
-            CsvFile::Plain(file) => writeln!(file, "{row}"),
-            CsvFile::Gzip(file) => writeln!(file, "{row}"),
+            CsvFile::Plain(file) => file.write_all(rows),
+            CsvFile::Gzip(file) => file.write_all(rows),
         }
         .map_err(|error| csv_failure(&self.path, error))
     }
@@ -16338,9 +16343,7 @@ pub fn ground_truth_scorer(parser: &Parser) -> Outcome {
     let report_path = argument(parser, "report-file");
     let quality_percentiles = scalar(parser, "quality-percentiles")
         .unwrap_or_else(|| gts::DEFAULT_QUALITY_PERCENTILES.to_string());
-    let mut qual_report = report_path.as_ref().map(|_| gts::QualReport::default());
-    let mut percentiles: Option<Vec<gts::PercentileReport>> =
-        report_path.as_ref().map(|_| Vec::new());
+    let mut report = report_path.as_ref().map(|_| gts::Report::default());
 
     let traversed = ground_truth_scorer_traverse(
         parser,
@@ -16350,23 +16353,19 @@ pub fn ground_truth_scorer(parser: &Parser) -> Outcome {
         &filter,
         prior.as_ref(),
         &mut csv,
-        qual_report.as_mut(),
-        percentiles.as_mut(),
+        report.as_mut(),
         add_mean_call,
     );
 
     // `closeTool`, which runs whether or not the traversal finished.
     csv.close()?;
-    if let (Some(path), Some(report), Some(percentiles)) =
-        (&report_path, &qual_report, &percentiles)
-    {
+    if let (Some(path), Some(report)) = (&report_path, &report) {
         std::fs::File::create(path)
             .and_then(|file| {
                 let mut file = std::io::BufWriter::new(file);
                 gts::write_report(
                     &mut file,
                     report,
-                    percentiles,
                     &quality_percentiles,
                     flag(parser, "omit-zeros-from-report"),
                 )?;
@@ -16378,7 +16377,8 @@ pub fn ground_truth_scorer(parser: &Parser) -> Outcome {
     Ok(None)
 }
 
-/// `GroundTruthScorer.apply` over every read the traversal reaches.
+/// `GroundTruthScorer.apply` over every read the traversal reaches: scored on every thread, and
+/// added to the report and the CSV in the reads' order.
 #[allow(clippy::too_many_arguments)]
 fn ground_truth_scorer_traverse(
     parser: &Parser,
@@ -16388,14 +16388,18 @@ fn ground_truth_scorer_traverse(
     filter: &Filter,
     prior: Option<&gatk_tools::ground_truth_scorer::GenomePrior>,
     csv: &mut CsvOutput,
-    mut qual_report: Option<&mut gatk_tools::ground_truth_scorer::QualReport>,
-    mut percentiles: Option<&mut Vec<gatk_tools::ground_truth_scorer::PercentileReport>>,
+    mut report: Option<&mut gatk_tools::ground_truth_scorer::Report>,
     add_mean_call: bool,
 ) -> Result<(), Thrown> {
+    use gatk_engine::interval::SimpleInterval;
     use gatk_engine::read_utils;
     use gatk_tools::flow_based_read::FlowRead;
     use gatk_tools::flow_pairhmm_align_reads_to_haplotypes::FlowHaplotype;
     use gatk_tools::ground_truth_scorer as gts;
+    use gatk_tools::in_order;
+    use htsjdk_bam::cigar::Op;
+    use htsjdk_bam::tag::{Tag, TagValue};
+    use std::borrow::Cow;
 
     let flow = flow_arguments(parser);
     let use_softclipped = flag(parser, "use-softclipped-bases");
@@ -16406,7 +16410,8 @@ fn ground_truth_scorer_traverse(
     );
     let no_output = flag(parser, "gt-no-output");
     let exclude_zero_flows = flag(parser, "exclude-zero-flows");
-    let features = match argument(parser, "features-file") {
+    // A feature is looked at for its place alone.
+    let features: Option<Vec<Locus>> = match argument(parser, "features-file") {
         Some(path) => {
             if !has_feature_index(&path) {
                 return Err(Thrown::non_user(
@@ -16416,10 +16421,19 @@ fn ground_truth_scorer_traverse(
                 ));
             }
             let (_, text) = open_feature_input(&path)?;
-            Some(parsed_vcf(&path, &text)?.records)
+            let records = parsed_vcf(&path, &text)?.records.into_iter();
+            let locus = |record: htsjdk_vcf::variant::VariantContext| Locus {
+                contig: record.contig,
+                start: record.start as i32,
+                stop: record.stop as i32,
+            };
+            Some(records.map(locus).collect())
         }
         None => None,
     };
+    let features = features
+        .as_deref()
+        .map(gatk_engine::contig_spans::ContigSpans::new);
     let mut reference = match argument(parser, "reference") {
         Some(path) => Some(
             gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&path))
@@ -16427,8 +16441,49 @@ fn ground_truth_scorer_traverse(
         ),
         None => None,
     };
+    let contig = |read: &BamRecord| {
+        usize::try_from(read.reference_index)
+            .ok()
+            .and_then(|at| header.sequences.get(at))
+            .map_or("", |sequence| sequence.name.as_str())
+    };
+    // `isSoftClipped`: soft-clipped at exactly one end.
+    let soft_clipped = |read: &BamRecord| {
+        let soft = |element: Option<&htsjdk_bam::cigar::CigarElement>| {
+            element.is_some_and(|element| element.op == Op::S)
+        };
+        soft(read.cigar.elements.first()) != soft(read.cigar.elements.last())
+    };
+
+    // Each read with the start of its window and the reference's bases in it, or the refusal to
+    // read them, which a refusal to clip the read comes before.
     let reads = gatk_tools::read_walker::traverse_iter(source, intervals, false, filter)
         .map_err(reads_traversal_error)?;
+    let mapped = reads.filter(|read| !matches!(read, Ok(read) if read.flags & 0x4 != 0));
+    let windowed = mapped.map(|read| {
+        let read = read.map_err(reads_traversal_error)?;
+        let (mut start, mut end) = (read_utils::start(&read), read_utils::end(&read));
+        if use_softclipped && soft_clipped(&read) {
+            let length = match reference.as_ref() {
+                Some(reference) => reference.sequence_length(contig(&read)).unwrap_or(0) as i32,
+                None => (header.sequences.iter())
+                    .find(|sequence| sequence.name == contig(&read))
+                    .map_or(0, |sequence| sequence.length),
+            };
+            start = read_utils::unclipped_start(&read).max(1);
+            end = read_utils::unclipped_end(&read).min(length);
+        }
+        // Without a reference the context still has its window, over no bases, so the read goes on
+        // to the haplotype its empty bases make.
+        let window = match reference.as_mut() {
+            Some(reference) => reference
+                .query_windowed(contig(&read), start, end)
+                .map_err(|error| Thrown::user(format!("{error:?}"))),
+            None => Ok(Vec::new()),
+        };
+        Ok((read, start, window))
+    });
+
     let period_guard = |bases: &[u8], flow_order: &str| {
         Thrown::non_user(
             "org.broadinstitute.hellbender.exceptions.GATKException",
@@ -16438,98 +16493,44 @@ fn ground_truth_scorer_traverse(
             ),
         )
     };
-    let clip_failed = |error: gatk_engine::clipping::ClipError| {
-        Thrown::non_user(error.java_class(), error.message())
-    };
-    let mut error_values = gts::ErrorValues::default();
-    let mut row = String::new();
-    for read in reads {
-        let read = &read.map_err(reads_traversal_error)?;
-        if read.flags & 0x4 != 0 {
-            continue;
-        }
-        let contig = usize::try_from(read.reference_index)
-            .ok()
-            .and_then(|at| header.sequences.get(at))
-            .map(|sequence| sequence.name.clone())
-            .unwrap_or_default();
-        // Without a reference the context still has its window, over no bases, so the read goes on
-        // to the haplotype its empty bases make.
-        let contig_length = match reference.as_ref() {
-            Some(reference) => reference.sequence_length(&contig).unwrap_or(0) as i32,
-            None => header
-                .sequences
-                .iter()
-                .find(|sequence| sequence.name == contig)
-                .map_or(0, |sequence| sequence.length),
-        };
-        let (mut window_start, mut window_end) = (read_utils::start(read), read_utils::end(read));
-
-        // `isSoftClipped`: soft-clipped at exactly one end.
-        let first = read.cigar.elements.first().map(|element| element.op);
-        let last = read.cigar.elements.last().map(|element| element.op);
-        let soft = |op: Option<htsjdk_bam::cigar::Op>| op == Some(htsjdk_bam::cigar::Op::S);
-        let clipped = if first.is_some() && (soft(first) != soft(last)) {
-            if use_softclipped {
-                let leading = read_utils::start(read) - read_utils::unclipped_start(read);
-                // `getUnclippedEnd() - getEnd()`: the soft and hard clips at the tail.
-                let trailing: i32 = read
-                    .cigar
-                    .elements
-                    .iter()
-                    .rev()
-                    .take_while(|element| {
-                        matches!(
-                            element.op,
-                            htsjdk_bam::cigar::Op::S | htsjdk_bam::cigar::Op::H
-                        )
-                    })
-                    .map(|element| element.length as i32)
-                    .sum();
-                window_start = (window_start - leading).max(1);
-                window_end = (window_end + trailing).min(contig_length);
-                gatk_engine::clipping::revert_soft_clipped_bases(read, Some(header))
-                    .map_err(clip_failed)?
-            } else {
-                gatk_engine::clipping::hard_clip_soft_clipped_bases(read, Some(header), 0)
-                    .map_err(clip_failed)?
-            }
+    // `apply` on one read, whose row goes to `rows` and what it adds to the report to `added`.
+    let with_report = report.is_some();
+    let score = |(read, window_start, window): (BamRecord, i32, Result<Vec<u8>, Thrown>),
+                 error_values: &mut gts::ErrorValues,
+                 rows: &mut Vec<u8>,
+                 added: &mut gts::ReadReport|
+     -> Result<(), Thrown> {
+        let clipped = if !soft_clipped(&read) {
+            Ok(Cow::Borrowed(&read))
+        } else if use_softclipped {
+            gatk_engine::clipping::revert_soft_clipped_bases(&read, Some(header)).map(Cow::Owned)
         } else {
-            read.clone()
-        };
-        let window = match reference.as_mut() {
-            Some(reference) => reference
-                .query_windowed(&contig, window_start, window_end)
-                .map_err(|error| Thrown::user(format!("{error:?}")))?,
-            None => Vec::new(),
-        };
+            gatk_engine::clipping::hard_clip_soft_clipped_bases(&read, Some(header), 0)
+                .map(Cow::Owned)
+        }
+        .map_err(|error| Thrown::non_user(error.java_class(), error.message()))?;
+        let window = window?;
 
-        if let Some(records) = &features {
-            let (start, end) = (read_utils::start(&clipped), read_utils::end(&clipped));
-            let mut agrees = true;
-            'records: for record in records.iter().filter(|record| {
-                record.contig == contig
-                    && record.start <= i64::from(end)
-                    && record.stop >= i64::from(start)
-            }) {
-                for coordinate in record.start..=record.stop {
-                    let base = match read_utils::read_base_at_reference_coordinate(
-                        &clipped,
-                        coordinate as i32,
-                    ) {
-                        read_utils::BaseAt::Present(base) => base,
-                        read_utils::BaseAt::Absent => {
-                            agrees = false;
-                            break 'records;
-                        }
-                        read_utils::BaseAt::Threw => {
-                            return Err(Thrown::non_user(
-                                "java.lang.ArrayIndexOutOfBoundsException",
-                                "a read base past the end of the read".to_string(),
-                            ))
-                        }
-                    };
-                    let index = coordinate - i64::from(window_start);
+        if let Some(features) = &features {
+            let under = SimpleInterval {
+                contig: contig(&read).to_string(),
+                start: read_utils::start(&clipped),
+                end: read_utils::end(&clipped),
+            };
+            for feature in features.overlapping(&under) {
+                for coordinate in feature.start..=feature.stop {
+                    let base =
+                        match read_utils::read_base_at_reference_coordinate(&clipped, coordinate) {
+                            read_utils::BaseAt::Present(base) => base,
+                            read_utils::BaseAt::Absent => return Ok(()),
+                            read_utils::BaseAt::Threw => {
+                                return Err(Thrown::non_user(
+                                    "java.lang.ArrayIndexOutOfBoundsException",
+                                    "a read base past the end of the read".to_string(),
+                                ))
+                            }
+                        };
+                    let index = i64::from(coordinate) - i64::from(window_start);
                     let Some(reference_base) =
                         usize::try_from(index).ok().and_then(|at| window.get(at))
                     else {
@@ -16539,13 +16540,9 @@ fn ground_truth_scorer_traverse(
                         ));
                     };
                     if *reference_base != base {
-                        agrees = false;
-                        break 'records;
+                        return Ok(());
                     }
                 }
-            }
-            if !agrees {
-                continue;
             }
         }
 
@@ -16563,7 +16560,7 @@ fn ground_truth_scorer_traverse(
         let haplotype = FlowHaplotype::new(&window, &info.flow_order)
             .ok_or_else(|| period_guard(&window, &info.flow_order))?;
         if !flow_read.valid {
-            continue;
+            return Ok(());
         }
         let score = gatk_tools::flow_feature_mapper::compute_likelihood_local(
             &flow_read,
@@ -16573,15 +16570,20 @@ fn ground_truth_scorer_traverse(
         .map_err(flow_refusal)?;
         let normalized = score / flow_read.key.len() as f64;
         if normalized < threshold {
-            continue;
+            return Ok(());
         }
-        let errors = gts::error_probabilities(
-            &flow_read,
-            prior,
-            percentiles.as_deref_mut(),
-            exclude_zero_flows,
-            &mut error_values,
-        );
+        let errors = gts::error_probabilities(&flow_read, prior);
+        let mut qualities = Vec::with_capacity(errors.len());
+        let mut error_column = Vec::with_capacity(12 * errors.len());
+        for (flow, (error, hmer)) in errors.iter().zip(&flow_read.key).enumerate() {
+            let error = error_values.of(*error);
+            if with_report && !(exclude_zero_flows && *hmer == 0) {
+                added.add_phred(flow, error);
+            }
+            qualities.push(error.quality);
+            error_column.extend_from_slice(error.text.as_bytes());
+            error_column.push(b',');
+        }
         // `getFlowOrder()`: the first four flows of the read's own order.
         let read_flow_order: String = flow_read
             .flow_order
@@ -16599,24 +16601,25 @@ fn ground_truth_scorer_traverse(
             gts::cycle_skip_status(&clipped.read_bases, &cigar, &window, &read_flow_order)
                 .map_err(|guard| period_guard(&guard.bases, &read_flow_order))?;
         let reverse = clipped.flags & 0x10 != 0;
-        if cycle_skip != gts::CycleSkipStatus::CS {
-            if let Some(report) = qual_report.as_deref_mut() {
-                let reference_key = FlowHaplotype::new(&window, &read_flow_order)
-                    .ok_or_else(|| period_guard(&window, &read_flow_order))?;
-                gts::add_to_qual_report(
-                    report,
-                    &flow_read.key,
-                    &reference_key.key,
-                    read_flow_order.as_bytes(),
-                    reverse,
-                    &errors,
-                    &mut error_values,
-                );
-            }
+        if with_report && cycle_skip != gts::CycleSkipStatus::CS {
+            // The haplotype's key again where the read group's order is of four flows.
+            let own = match read_flow_order == info.flow_order {
+                true => None,
+                false => Some(
+                    FlowHaplotype::new(&window, &read_flow_order)
+                        .ok_or_else(|| period_guard(&window, &read_flow_order))?,
+                ),
+            };
+            added.add_quals(
+                &flow_read.key,
+                &own.as_ref().unwrap_or(&haplotype).key,
+                read_flow_order.as_bytes(),
+                reverse,
+                &qualities,
+            );
         }
 
         // `emit`.
-        use htsjdk_bam::tag::{Tag, TagValue};
         let rq = match clipped.tags.get(Tag::new(b"rq")) {
             None => "null".to_string(),
             Some(TagValue::Float(value)) => java_float_to_string(*value),
@@ -16629,17 +16632,14 @@ fn ground_truth_scorer_traverse(
                 ))
             }
         };
-        let tp: Vec<i8> = match clipped.tags.get(Tag::new(b"tp")) {
-            Some(TagValue::ByteArray { values, .. }) => values.clone(),
-            _ => {
-                return Err(Thrown::non_user(
-                    PORT_LIMITATION,
-                    "a flow read without a byte-array tp tag. This message is the port's own and not GATK's."
-                        .to_string(),
-                ))
-            }
+        let Some(TagValue::ByteArray { values: tp, .. }) = clipped.tags.get(Tag::new(b"tp")) else {
+            return Err(Thrown::non_user(
+                PORT_LIMITATION,
+                "a flow read without a byte-array tp tag. This message is the port's own and not GATK's."
+                    .to_string(),
+            ));
         };
-        let lowest = gts::lowest_q_base_tp(&flow_read.key, &tp, &clipped.base_qualities).map_err(
+        let lowest = gts::lowest_q_base_tp(&flow_read.key, tp, &clipped.base_qualities).map_err(
             |index| {
                 Thrown::non_user(
                     "java.lang.ArrayIndexOutOfBoundsException",
@@ -16651,63 +16651,94 @@ fn ground_truth_scorer_traverse(
             },
         )?;
         if no_output {
-            continue;
+            return Ok(());
         }
-        row.clear();
-        row.push_str(&clipped.read_name);
-        quoted_column(&mut row, &flow_read.key, push_integer);
-        row.push_str(if reverse { ",1," } else { ",0," });
-        push_integer(&mut row, &i32::from(clipped.mapping_quality));
-        row.push(',');
-        row.push_str(&rq);
-        quoted_column(&mut row, &haplotype.key, push_integer);
-        row.push(',');
-        row.push_str(&String::from_utf8_lossy(&clipped.read_bases));
+        rows.extend_from_slice(clipped.read_name.as_bytes());
+        quoted_integers(rows, &flow_read.key);
+        rows.extend_from_slice(if reverse { b",1," } else { b",0," });
+        rows.extend_from_slice(clipped.mapping_quality.to_string().as_bytes());
+        rows.push(b',');
+        rows.extend_from_slice(rq.as_bytes());
+        quoted_integers(rows, &haplotype.key);
+        rows.push(b',');
+        rows.extend_from_slice(String::from_utf8_lossy(&clipped.read_bases).as_bytes());
         for score in [score, normalized] {
-            row.push(',');
-            row.push_str(&gatk_engine::tsv_table::java_double_to_string(score));
+            rows.push(b',');
+            rows.extend_from_slice(gatk_engine::tsv_table::java_double_to_string(score).as_bytes());
         }
-        let mut push_error = |row: &mut String, v: &f64| row.push_str(&error_values.of(*v).text);
-        quoted_column(&mut row, &errors, &mut push_error);
+        quoted_column(rows, |rows| rows.append(&mut error_column));
         for length in [flow_read.key.len(), haplotype.key.len()] {
-            row.push(',');
-            push_integer(&mut row, &(length as i32));
+            rows.push(b',');
+            rows.extend_from_slice(length.to_string().as_bytes());
         }
-        row.push(',');
-        row.push_str(cycle_skip.name());
-        row.push(',');
-        row.push_str(&read.cigar.to_text());
-        quoted_column(&mut row, &lowest, |row, v| {
-            push_integer(row, &i32::from(*v))
-        });
+        rows.push(b',');
+        rows.extend_from_slice(cycle_skip.name().as_bytes());
+        rows.push(b',');
+        rows.extend_from_slice(read.cigar.to_text().as_bytes());
+        quoted_integers(rows, &lowest);
         if add_mean_call {
             let (probs, mean_call) = gts::read_probs(&flow_read);
-            quoted_column(&mut row, &probs, &mut push_error);
-            quoted_column(&mut row, &mean_call, &mut push_error);
+            for values in [probs, mean_call] {
+                quoted_column(rows, |rows| {
+                    for value in values {
+                        rows.extend_from_slice(error_values.of(value).text.as_bytes());
+                        rows.push(b',');
+                    }
+                });
+            }
         }
-        csv.row(&row)?;
-    }
-    Ok(())
+        rows.push(b'\n');
+        Ok(())
+    };
+
+    let spare_values = in_order::Spares::<gts::ErrorValues>::default();
+    let spare_buffers = in_order::Spares::<(Vec<u8>, gts::ReadReport)>::default();
+    in_order::each_in_order_apart(
+        in_order::threads(),
+        in_order::batches(windowed),
+        |reads| {
+            let (mut rows, mut added) = spare_buffers.take(Default::default);
+            let outcome = spare_values.with(Default::default, |error_values| {
+                (reads.into_iter())
+                    .try_for_each(|read| score(read, error_values, &mut rows, &mut added))
+            });
+            (rows, added, outcome)
+        },
+        |(mut rows, mut added, outcome)| {
+            if let Some(report) = report.as_deref_mut() {
+                report.add(&added);
+            }
+            csv.rows(&rows)?;
+            rows.clear();
+            added.clear();
+            spare_buffers.put((rows, added));
+            outcome
+        },
+    )
 }
 
-/// A comma, and the values joined by commas between quotes.
-fn quoted_column<T>(row: &mut String, values: &[T], mut push: impl FnMut(&mut String, &T)) {
-    row.push_str(",\"");
-    for (at, value) in values.iter().enumerate() {
-        if at != 0 {
-            row.push(',');
-        }
-        push(row, value);
+/// A comma, and between quotes the values that `write` puts there, each with a comma after it: the
+/// last one's makes way for the quote.
+fn quoted_column(row: &mut Vec<u8>, write: impl FnOnce(&mut Vec<u8>)) {
+    row.extend_from_slice(b",\"");
+    write(row);
+    if row.ends_with(b",") {
+        row.pop();
     }
-    row.push('"');
+    row.push(b'"');
 }
 
-/// The number in decimal, most of them a single digit.
-fn push_integer(row: &mut String, value: &i32) {
-    match value {
-        0..=9 => row.push((b'0' + *value as u8) as char),
-        _ => row.push_str(&value.to_string()),
-    }
+/// [`quoted_column`] of integers, most of them a single digit.
+fn quoted_integers<T: Copy + Into<i32>>(row: &mut Vec<u8>, values: &[T]) {
+    quoted_column(row, |row| {
+        for value in values {
+            match (*value).into() {
+                digit @ 0..=9 => row.extend_from_slice(&[b'0' + digit as u8, b',']),
+                digit @ -9..=-1 => row.extend_from_slice(&[b'-', b'0' - digit as u8, b',']),
+                other => row.extend_from_slice(format!("{other},").as_bytes()),
+            }
+        }
+    });
 }
 
 /// `Float.toString` as the pinned Java 17 prints it (htsjdk-rs decision 0046).

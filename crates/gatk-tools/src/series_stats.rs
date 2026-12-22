@@ -5,7 +5,9 @@
 //! an observed value rather than an interpolation, and `getUniq` counts bins rather than distinct
 //! numbers, which is not the same thing once a negative zero is involved.
 
-use std::collections::BTreeMap;
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
 
 use gatk_engine::java_format::format_decimals;
 
@@ -26,15 +28,16 @@ impl Key {
         if a > b {
             return std::cmp::Ordering::Greater;
         }
-        // `doubleToLongBits` collapses every NaN to one pattern, so two of them are equal.
-        let bits = |value: f64| {
-            if value.is_nan() {
-                f64::NAN.to_bits() as i64
-            } else {
-                value.to_bits() as i64
-            }
-        };
-        bits(a).cmp(&bits(b))
+        (double_to_long_bits(a) as i64).cmp(&(double_to_long_bits(b) as i64))
+    }
+}
+
+/// `Double.doubleToLongBits`, which collapses every NaN to one pattern, so two of them are equal.
+fn double_to_long_bits(value: f64) -> u64 {
+    if value.is_nan() {
+        f64::NAN.to_bits()
+    } else {
+        value.to_bits()
     }
 }
 
@@ -55,6 +58,23 @@ impl Ord for Key {
     }
 }
 
+/// The bits of a value, spread by a multiplication: adding a value is one look at its count, and
+/// the standard hasher alone would take longer than that.
+#[derive(Default)]
+struct BitsHasher(u64);
+
+impl Hasher for BitsHasher {
+    fn write_u64(&mut self, bits: u64) {
+        self.0 = bits.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("a value is written as one word");
+    }
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+}
+
 /// The accumulator.
 #[derive(Debug, Clone, Default)]
 pub struct SeriesStats {
@@ -63,7 +83,10 @@ pub struct SeriesStats {
     sum: f64,
     min: f64,
     max: f64,
-    bins: BTreeMap<Key, i32>,
+    /// How often each value was added, by its `doubleToLongBits`: the reference's map, unsorted.
+    counts: HashMap<u64, i32, BuildHasherDefault<BitsHasher>>,
+    /// The same map sorted, from the first look at it to the next value added.
+    bins: OnceCell<BTreeMap<Key, i32>>,
     /// How many values arrived through `add(int)`, which is what decides the CSV's format.
     int_count: i32,
 }
@@ -76,7 +99,8 @@ impl SeriesStats {
             sum: 0.0,
             min: f64::NAN,
             max: f64::NAN,
-            bins: BTreeMap::new(),
+            counts: HashMap::default(),
+            bins: OnceCell::new(),
             int_count: 0,
         }
     }
@@ -100,7 +124,8 @@ impl SeriesStats {
             self.max = value;
         }
         self.count += 1;
-        *self.bins.entry(Key(value)).or_insert(0) += 1;
+        *self.counts.entry(double_to_long_bits(value)).or_insert(0) += 1;
+        self.bins.take();
     }
 
     pub fn last(&self) -> f64 {
@@ -129,7 +154,7 @@ impl SeriesStats {
 
     /// `getUniq`: the number of BINS, so a negative zero and a zero count as two.
     pub fn uniq(&self) -> usize {
-        self.bins.len()
+        self.counts.len()
     }
 
     pub fn mean(&self) -> f64 {
@@ -158,14 +183,14 @@ impl SeriesStats {
         }
         let target = (self.count as f64 * percentile / 100.0) as i32;
         let mut index = 0;
-        for (key, size) in &self.bins {
+        for (key, size) in self.bins() {
             if target >= index && target < index + size {
                 return key.0;
             }
             index += size;
         }
         // Past the last bin, which is where a percentile of 100 lands.
-        self.bins
+        self.bins()
             .keys()
             .next_back()
             .map(|key| key.0)
@@ -180,14 +205,19 @@ impl SeriesStats {
         }
         let mean = self.mean();
         let mut sum = 0.0;
-        for (key, size) in &self.bins {
+        for (key, size) in self.bins() {
             sum += (key.0 - mean).powi(2) * *size as f64;
         }
         (sum / self.count as f64).sqrt()
     }
 
     pub fn bins(&self) -> &BTreeMap<Key, i32> {
-        &self.bins
+        self.bins.get_or_init(|| {
+            let counts = self.counts.iter();
+            counts
+                .map(|(bits, count)| (Key(f64::from_bits(*bits)), *count))
+                .collect()
+        })
     }
 
     /// `isIntKeys`: every value arrived through `add(int)`. A property of the ADD PATH rather than
@@ -201,7 +231,7 @@ impl SeriesStats {
     pub fn csv(&self) -> String {
         let mut out = String::from("value,count\n");
         let integers = self.is_int_keys();
-        for (key, size) in &self.bins {
+        for (key, size) in self.bins() {
             if integers {
                 out.push_str(&format!("{},{size}\n", key.0 as i32));
             } else {
@@ -224,7 +254,7 @@ impl SeriesStats {
                 java_double_to_int(self.min()),
                 java_double_to_int(self.max()),
                 java_double_to_int(self.median()),
-                self.bins.len()
+                self.uniq()
             )
         } else {
             format!(
@@ -233,7 +263,7 @@ impl SeriesStats {
                 format_decimals(self.min(), 6),
                 format_decimals(self.max(), 6),
                 format_decimals(self.median(), 6),
-                self.bins.len()
+                self.uniq()
             )
         }
     }
