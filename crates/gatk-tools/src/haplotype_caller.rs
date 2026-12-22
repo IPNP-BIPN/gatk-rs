@@ -36,7 +36,7 @@ use htsjdk_bam::record::BamRecord;
 
 use crate::genotyping_engine::{Configuration, GenotypePriors, GenotypingEngine};
 use crate::haplotype_caller_engine::{ActiveRegionEvaluator, ActivityType, IsActiveArguments};
-use crate::hc_genotyping::{CallAnnotator, HcGenotypingArguments};
+use crate::hc_genotyping::{CallAnnotator, HcGenotypingArguments, VariantResources};
 use crate::hc_region::{
     assembler_from, genotype_region, prepare_region, AssemblerArguments, CallRegionContext,
     RegionAssemblyArguments, RegionAssemblyError,
@@ -240,6 +240,7 @@ pub fn call_variants_to(
     intervals: &[SimpleInterval],
     arguments: &HaplotypeCallerArguments,
     annotator: &AnnotatorEngine,
+    resources: &VariantResources,
     contig_bases: &mut crate::mutect2::ContigBases<'_>,
     random: &mut JavaRandom,
     assembly_variants: Option<&std::sync::Mutex<crate::assembly_variants_out::AssemblyVariantsOut>>,
@@ -314,6 +315,7 @@ pub fn call_variants_to(
         intervals,
         arguments,
         annotator,
+        resources,
         contig_bases,
         random,
         pd_engine.as_ref(),
@@ -357,6 +359,7 @@ fn call_variants_into(
     intervals: &[SimpleInterval],
     arguments: &HaplotypeCallerArguments,
     annotator: &AnnotatorEngine,
+    resources: &VariantResources,
     contig_bases: &mut crate::mutect2::ContigBases<'_>,
     random: &mut JavaRandom,
     pd_engine: Option<&gatk_engine::pair_hmm_likelihood_engine::PairHmmLikelihoodEngine>,
@@ -810,6 +813,7 @@ fn call_variants_into(
                                     local_engine,
                                     Some(CallAnnotator {
                                         engine: annotator,
+                                        resources,
                                         random: &mut *random,
                                     }),
                                 )

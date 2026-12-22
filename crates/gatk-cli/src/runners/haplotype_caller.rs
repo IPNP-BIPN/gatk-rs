@@ -1382,7 +1382,6 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
         genotyping: HcGenotypingArguments {
             contamination: contamination.clone(),
             population: population.clone(),
-            resources,
             sample_ploidy: ploidy,
             informative_read_overlap_margin: number_or(
                 parser,
@@ -1757,6 +1756,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
                     std::slice::from_ref(&shard),
                     &arguments,
                     &annotator,
+                    &resources,
                     &mut contig_bases,
                     &mut random,
                     assembly_variants.as_ref().map(|(_, queue)| queue),
@@ -1786,6 +1786,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
             &traversal,
             &arguments,
             &annotator,
+            &resources,
             &mut contig_bases,
             &mut random,
             assembly_variants.as_ref().map(|(_, queue)| queue),

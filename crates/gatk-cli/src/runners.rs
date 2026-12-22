@@ -13776,41 +13776,51 @@ pub(crate) fn variant_resources(
 > {
     let comps = tagged_values(parser, "comparison");
     let dbsnp = argument(parser, "dbsnp");
-    let dbsnp_records = match &dbsnp {
-        Some(path) => Some(feature_variants(path)?.0),
-        None => None,
+    // A tabix file is read as the calls advance; any other is indexed by position in memory.
+    let records = |path: &str| -> Result<gatk_tools::hc_genotyping::FeatureRecords, Thrown> {
+        let cursor = std::path::Path::new(&format!("{path}.tbi"))
+            .is_file()
+            .then(|| dbsnp_cursor(path))
+            .flatten();
+        let records = match cursor {
+            Some(cursor) => cursor,
+            None => gatk_tools::genotype_gvcfs::Dbsnp::new(feature_variants(path)?.0),
+        };
+        Ok(std::rc::Rc::new(records))
     };
+    let dbsnp_records = dbsnp.as_deref().map(records).transpose()?;
     let mut comp_records = Vec::new();
     for (path, _) in &comps {
-        comp_records.push(feature_variants(path)?.0);
+        comp_records.push(records(path)?);
     }
     let overlaps = overlap_map(&comps, dbsnp.as_deref())?;
     let names = overlaps.iter().map(|(_, name, _)| name.clone()).collect();
     let resources = gatk_tools::hc_genotyping::VariantResources {
         overlaps: overlaps
             .iter()
-            .map(|(_, _, source)| {
+            .filter_map(|(_, _, source)| {
                 comp_records
                     .get(*source)
                     .or(dbsnp_records.as_ref())
                     .cloned()
-                    .unwrap_or_default()
             })
             .collect(),
         dbsnp: dbsnp_records,
     };
     let population = match argument(parser, "population-callset") {
         Some(path) => Some(gatk_tools::population_priors::PopulationPriors {
-            records: feature_variants(&path)?
-                .0
-                .iter()
-                .map(|vc| {
-                    (
-                        vc.contig.clone(),
-                        gatk_tools::calculate_genotype_posteriors::record_from_vc(vc),
-                    )
-                })
-                .collect(),
+            records: {
+                let mut records: std::collections::HashMap<
+                    String,
+                    std::collections::HashMap<_, Vec<_>>,
+                > = Default::default();
+                for vc in feature_variants(&path)?.0 {
+                    let record = gatk_tools::calculate_genotype_posteriors::record_from_vc(&vc);
+                    let starts = records.entry(vc.contig).or_default();
+                    starts.entry(record.start).or_default().push(record);
+                }
+                records
+            },
             num_ref_if_missing: number_or(parser, "num-reference-samples-if-no-call", 0),
         }),
         None => None,
