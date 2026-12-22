@@ -36,6 +36,7 @@ use htsjdk_bam::writer::BamWriter;
 use gatk_engine::interval::SimpleInterval;
 
 use crate::external_sort::{ExternalSorter, SortedRead};
+use crate::output_file::Scratch;
 
 /// The arguments a read-writing tool has in common. Only those that change the output bytes.
 ///
@@ -421,7 +422,7 @@ pub fn write_bam_file(
         order.check(&record)?;
         Ok(record)
     });
-    let written = write_file(path, |out| {
+    let written = write_file(path, Scratch::put_in_place, |out| {
         let out = Md5Writer {
             inner: out,
             // Hashing every byte costs as much as a tenth of the deflate, so only when asked.
@@ -443,14 +444,15 @@ pub fn write_bam_file(
     Ok(written.map(|(index, md5)| Written { index, md5 }))
 }
 
-/// `write` given a stream to `path` through a scratch file, put in place only once `write` has
+/// `write` given a stream to `path` through a scratch file, given to `place` only once `write` has
 /// succeeded. A refusal from `write` leaves `path` as it was; an error of the file's own is the
 /// inner one. A device or a pipe has nothing to keep, and is written as the bytes come.
 pub fn write_file<T, E>(
     path: &std::path::Path,
+    place: fn(Scratch, &std::path::Path) -> std::io::Result<()>,
     write: impl FnOnce(&mut (dyn std::io::Write + Send)) -> Result<T, E>,
 ) -> Result<Result<T, std::io::Error>, E> {
-    use crate::output_file::{open, special, Scratch};
+    use crate::output_file::{open, special};
     let made = if special(path) {
         open(path).map(|out| (None, out))
     } else {
@@ -466,7 +468,7 @@ pub fn write_file<T, E>(
     let mut out = std::io::BufWriter::with_capacity(1 << 20, out);
     let value = write(&mut out)?;
     let finished = std::io::Write::flush(&mut out)
-        .and_then(|()| scratch.map_or(Ok(()), |scratch| scratch.put_in_place(path)));
+        .and_then(|()| scratch.map_or(Ok(()), |scratch| place(scratch, path)));
     Ok(finished.map(|()| value))
 }
 

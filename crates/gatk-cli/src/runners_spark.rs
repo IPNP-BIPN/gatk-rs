@@ -7105,6 +7105,18 @@ fn write_failure(what: &str, error: String) -> Thrown {
     Thrown::non_user(PORT_FAILURE, format!("could not write {what}: {error}"))
 }
 
+/// `output` as Disq joins it from its parts: a file of its own, which takes the name from a link or
+/// a file that has it.
+fn write_joined<T>(
+    output: &str,
+    write: impl FnOnce(&mut (dyn std::io::Write + Send)) -> Result<T, Thrown>,
+) -> Result<T, Thrown> {
+    let path = std::path::Path::new(output);
+    let place = gatk_tools::output_file::Scratch::take_name;
+    let written = gatk_tools::sam_output::write_file(path, place, write)?;
+    written.map_err(|error| write_failure(output, error.to_string()))
+}
+
 /// [`write_spark_partitions`], told which of the `.bai` and the `.sbi` to write.
 ///
 /// The reads are written as they come, to a scratch file put in `output`'s place once they all are,
@@ -7184,7 +7196,6 @@ fn write_spark_indexed(
     }
 
     if output.ends_with(".sam") {
-        let path = std::path::Path::new(output);
         // Disq's SAM writer: the text, whatever the partitions, and no index of any kind.
         let name_of = |index: i32| -> &str {
             usize::try_from(index)
@@ -7198,7 +7209,7 @@ fn write_spark_indexed(
             htsjdk_bam::header::VERSION_TAG,
             htsjdk_bam::header::CURRENT_VERSION,
         );
-        let written = gatk_tools::sam_output::write_file(path, |out| {
+        return write_joined(output, |out| {
             let io = |error: std::io::Error| failed(output, error.to_string());
             out.write_all(text_header.encode().as_bytes()).map_err(io)?;
             for part in parts {
@@ -7215,8 +7226,7 @@ fn write_spark_indexed(
                 out.write_all(b"\n").map_err(io)?;
             }
             Ok(())
-        })?;
-        return written.map_err(|error| failed(output, error.to_string()));
+        });
     }
 
     let granularity = number_or(parser, "splitting-index-granularity", 4096).max(1) as u64;
@@ -7256,7 +7266,7 @@ fn write_bam_parts(
     });
     let mut sbi = htsjdk_bam::sbi::SbiIndexWriter::new(1);
     let mut records = 0u64;
-    let written = gatk_tools::sam_output::write_file(std::path::Path::new(output), |out| {
+    let length = write_joined(output, |out| {
         let io = |error: std::io::Error| failed(output, error.to_string());
         // The header part, by the writer that keeps the header's own version: the input's in the
         // PathSeq tools, which read it past the merger.
@@ -7339,7 +7349,6 @@ fn write_bam_parts(
         out.write_all(&gatk_engine::bgzf::EOF_BLOCK).map_err(io)?;
         Ok(length)
     })?;
-    let length = written.map_err(|error| failed(output, error.to_string()))?;
 
     if let Some(indexer) = indexer {
         std::fs::write(format!("{output}.bai"), indexer.finish())
@@ -7406,7 +7415,7 @@ fn write_disq_cram(
     let (start, terminator) = empty.split_at(empty.len() - eof);
     let io = |error: std::io::Error| write_failure(output, error.to_string());
     let mut parts = parts.peekable();
-    let written = gatk_tools::sam_output::write_file(std::path::Path::new(output), |out| {
+    write_joined(output, |out| {
         out.write_all(start).map_err(io)?;
         while let Some(Ok((partition, _))) = parts.peek() {
             let partition = *partition;
@@ -7426,8 +7435,7 @@ fn write_disq_cram(
             return Err(thrown);
         }
         out.write_all(terminator).map_err(io)
-    })?;
-    written.map_err(io)
+    })
 }
 
 /// `BAMIndexer.processAlignment` for a read `BuildBamIndex` read back, with its refusal.

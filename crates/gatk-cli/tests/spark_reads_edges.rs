@@ -1229,10 +1229,10 @@ fn a_reverted_read_is_not_written_with_the_tags_as_they_were_read() {
     }
 }
 
-/// An output that is a link stays one, and the file it leads to holds the reads. Not measured: Java
-/// opens the output by its name, and so writes through the link.
+/// An output that is a link is replaced by the reads, and the file it leads to is left alone, where
+/// a walker writes through the link.
 #[test]
-fn reads_are_written_through_a_link() {
+fn a_link_is_replaced_by_the_reads() {
     let dir = std::env::temp_dir().join(format!("gatk-cli-links-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     let sam = matching(9, "10M", 10, "RG:Z:g1");
@@ -1252,9 +1252,9 @@ fn reads_are_written_through_a_link() {
         ];
         let (status, stderr, _) = run("link", &sam, &args);
         assert_eq!(status, 0, "{kind}: {stderr}");
-        assert!(link.is_symlink(), "{kind}");
-        let written = std::fs::read(&file).expect("the file");
-        assert_ne!(written, b"before", "{kind}");
+        assert!(!link.is_symlink(), "{kind}");
+        assert_ne!(std::fs::read(&link).expect("the reads"), b"before");
+        assert_eq!(std::fs::read(&file).expect("the file"), b"before");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
