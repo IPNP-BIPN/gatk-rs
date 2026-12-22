@@ -32,7 +32,7 @@ use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue, Tags};
 
-use crate::in_order::map_in_order;
+use crate::in_order::each_in_order;
 
 /// The files both aligners load an index from, which an image's is written out as.
 fn write_index(image: &[u8], prefix: &std::path::Path) -> Result<(), String> {
@@ -381,19 +381,21 @@ fn align_batch<S: AsRef<[u8]> + Send>(
     if paired {
         // The one model is inferred from what seeding found for every read, which is all held.
         let mut found = Vec::new();
-        map_in_order(chunks, threads, seed, |regs| {
-            found.push(regs?);
-            Ok::<_, String>(())
-        })?;
+        each_in_order(
+            threads,
+            chunks,
+            |reads| seed(reads?),
+            |regs| {
+                found.push(regs?);
+                Ok::<_, String>(())
+            },
+        )?;
         let model = MemPeStat::infer_cohort(index, opts, &found).map_err(failed)?;
-        let found = found.into_iter().enumerate().map(Ok);
         let emit = |(at, regs)| emit(at, regs, Some(&model));
-        map_in_order(found, threads, emit, write)
+        each_in_order(threads, found.into_iter().enumerate(), emit, write)
     } else {
-        let chunks = chunks.enumerate();
-        let chunks = chunks.map(|(at, reads)| Ok::<_, String>((at, reads?)));
-        let align = |(at, reads)| emit(at, seed(reads)?, None);
-        map_in_order(chunks, threads, align, write)
+        let align = |(at, reads): (usize, Result<_, String>)| emit(at, seed(reads?)?, None);
+        each_in_order(threads, chunks.enumerate(), align, write)
     }
 }
 

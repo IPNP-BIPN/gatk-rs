@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use htsjdk_vcf::variant::{format_vcf_double, Value, VariantContext};
 
 use crate::calculate_genotype_posteriors::{self as posteriors, record_from_vc, Options, Record};
+use crate::genotyping_engine::EngineError;
 
 /// The supporting callset and the reference samples assumed where it is silent.
 #[derive(Debug, Clone)]
@@ -39,7 +40,7 @@ impl PopulationPriors {
     /// `calculatePosteriorProbs(vc, getMatchingPriors(position, ...), numRefSamplesForPrior, options)`,
     /// which refuses a record whose largest ploidy (two without genotypes) is not two: a haploid
     /// or triploid `--ploidy-regions` interval meets that refusal at its first record.
-    pub fn apply(&self, vc: &VariantContext) -> Result<VariantContext, String> {
+    pub fn apply(&self, vc: &VariantContext) -> Result<VariantContext, EngineError> {
         let max_ploidy = vc
             .genotypes
             .iter()
@@ -48,7 +49,10 @@ impl PopulationPriors {
             .filter(|&ploidy| ploidy > 0)
             .unwrap_or(2);
         if max_ploidy != 2 {
-            return Err("Genotype posteriors not yet implemented for ploidy != 2".to_string());
+            return Err(EngineError::Runtime {
+                class: "java.lang.IllegalStateException".to_string(),
+                message: "Genotype posteriors not yet implemented for ploidy != 2".to_string(),
+            });
         }
         let matching = i32::try_from(vc.start)
             .ok()
@@ -60,7 +64,10 @@ impl PopulationPriors {
             self.num_ref_if_missing,
             &OPTIONS,
         )
-        .map_err(|refusal| refusal.message(&vc.contig))?;
+        .map_err(|refusal| EngineError::Runtime {
+            class: refusal.class().to_string(),
+            message: refusal.message(&vc.contig),
+        })?;
         let mut out = vc.clone();
         for called in &answer.genotypes {
             let Some(genotype) = out

@@ -199,12 +199,16 @@ fn rescaled_non_log_likelihoods(by_allele_and_read: &[Vec<f64>]) -> (Vec<Vec<f64
 /// infinity. `jmath::math::round` returns an `i64`, as `Math.round` returns a `long`, and `as i32`
 /// keeps its low 32 bits, as Java's `(int)` does; after the cap the value always fits anyway.
 pub fn gls_to_pls(log10_likelihoods: &[f64]) -> Vec<i32> {
+    each_pl(log10_likelihoods).collect()
+}
+
+/// [`gls_to_pls`], for a caller with a place for them.
+pub fn each_pl(log10_likelihoods: &[f64]) -> impl Iterator<Item = i32> + '_ {
     let adjust = log10_likelihoods
         .iter()
         .copied()
         .fold(f64::NEG_INFINITY, f64::max);
     log10_likelihoods
         .iter()
-        .map(|value| jmath::math::round((-10.0 * (value - adjust)).min(MAX_PL)) as i32)
-        .collect()
+        .map(move |value| jmath::math::round((-10.0 * (value - adjust)).min(MAX_PL)) as i32)
 }

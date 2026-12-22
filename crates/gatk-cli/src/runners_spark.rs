@@ -1078,7 +1078,7 @@ pub(super) fn shard_size(parser: &Parser, name: &str, default: i32) -> Result<i3
 }
 
 /// `Shard.divideIntervalIntoShards` with no padding.
-fn shards_of(
+pub(super) fn shards_of(
     whole: &[SimpleInterval],
     shard_size: i32,
 ) -> impl Iterator<Item = SimpleInterval> + '_ {

@@ -467,7 +467,7 @@ pub(crate) fn vcf_prefix(path: &str, records: usize) -> Result<String, Thrown> {
 pub(crate) fn vcf_lines(path: &str) -> Option<crate::vcf_stream::LineReader> {
     use std::io::BufRead;
     let mut file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
-    let reader: Box<dyn BufRead> = if file.fill_buf().ok()?.starts_with(&[0x1f, 0x8b]) {
+    let reader: Box<dyn BufRead + Send> = if file.fill_buf().ok()?.starts_with(&[0x1f, 0x8b]) {
         Box::new(std::io::BufReader::new(htsjdk_bgzf::read::BgzfReader::new(
             file,
         )))
