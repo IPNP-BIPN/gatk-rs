@@ -9745,27 +9745,49 @@ pub fn denoise_read_counts(parser: &Parser) -> Outcome {
 /// VCF and the summary. What decides a judgment is
 /// [`gatk_tools::validate_basic_somatic_short_mutations`], where a golden measures it.
 pub fn validate_basic_somatic_short_mutations(parser: &Parser) -> Outcome {
-    use gatk_tools::validate_basic_somatic_short_mutations as validate;
+    streamed_first(|stream| validate_basic_somatic_run(parser, stream))
+}
 
-    let VariantWalkerStart {
-        input,
-        text,
-        intervals,
-        ..
-    } = variant_walker_startup(parser, "ValidateBasicSomaticShortMutations")?;
+fn validate_basic_somatic_run(parser: &Parser, stream: bool) -> Outcome {
+    use gatk_tools::validate_basic_somatic_short_mutations as validate;
+    use htsjdk_vcf::variant::VariantContext;
+
+    const TOOL: &str = "ValidateBasicSomaticShortMutations";
+    let streamed = match stream {
+        true => Some(
+            StreamedVariants::open(parser, TOOL, Calls::Read).ok_or_else(streamed_run_restart)?,
+        ),
+        false => None,
+    };
+    let whole = match stream {
+        true => None,
+        false => Some(variant_walker_startup(parser, TOOL)?),
+    };
     let output = argument(parser, "output").ok_or_else(|| {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
-    if gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref()).is_some()
-        && !has_feature_index(&input)
-    {
-        return Err(Thrown::user(
-            gatk_tools::count_variants::CountVariantsError::IntervalsWithoutRandomAccess {
-                path: input.clone(),
+    let whole = match whole {
+        Some(VariantWalkerStart {
+            input,
+            text,
+            intervals,
+            ..
+        }) => {
+            if gatk_engine::variant_source::intervals_for_traversal(intervals.as_deref()).is_some()
+                && !has_feature_index(&input)
+            {
+                return Err(Thrown::user(
+                    gatk_tools::count_variants::CountVariantsError::IntervalsWithoutRandomAccess {
+                        path: input,
+                    }
+                    .message(),
+                ));
             }
-            .message(),
-        ));
-    }
+            let file = parsed_vcf(&input, &text)?;
+            Some((input, intervals, file))
+        }
+        None => None,
+    };
 
     let options = validate::Arguments {
         discovery_sample: argument(parser, "discovery-sample-name").unwrap_or_default(),
@@ -9786,64 +9808,33 @@ pub fn validate_basic_somatic_short_mutations(parser: &Parser) -> Outcome {
         ),
     };
 
-    let file = parsed_vcf(&input, &text)?;
-    let located: Vec<LocatedRecord> = file
-        .records
-        .iter()
-        .enumerate()
-        .map(|(index, record)| LocatedRecord {
-            index,
-            contig: record.contig.clone(),
-            start: record.start as i32,
-            stop: record.stop as i32,
-        })
-        .collect();
-
     // The reads of every `--input`: the sample a read belongs to is its read group's, and the two
     // names above pick which pileup a read lands in.
-    let resolved = resolve_read_filters(parser, "ValidateBasicSomaticShortMutations")?;
-    let sites = gatk_engine::variant_source::traverse(&located, intervals.as_deref());
-    let mut spans: Vec<gatk_engine::interval::SimpleInterval> = Vec::new();
-    for site in &sites {
-        match spans.iter_mut().find(|span| span.contig == site.contig) {
-            Some(span) => {
-                span.start = span.start.min(site.start);
-                span.end = span.end.max(site.start);
-            }
-            None => spans.extend(gatk_engine::interval::SimpleInterval::new(
-                &site.contig,
-                site.start,
-                site.start,
-            )),
-        }
-    }
+    let resolved = resolve_read_filters(parser, TOOL)?;
     let mut sources = Vec::new();
     for path in arguments(parser, "input") {
         let path = std::path::Path::new(&path);
         let index = gatk_engine::reads::find_index(path);
         let source = open_reads(parser, path, index.as_deref())?;
-        let reached: Vec<_> = spans
-            .iter()
-            .filter(|span| {
-                source.has_index()
-                    && source
-                        .header()
-                        .sequences
-                        .iter()
-                        .any(|sequence| sequence.name == span.contig)
-            })
-            .cloned()
-            .collect();
         let header = source.header().clone();
-        sources.push((source, header, reached));
+        sources.push((source, header));
     }
     let mut windows = Vec::new();
-    for (source, header, reached) in &sources {
+    for (source, header) in &sources {
         let filter = std::rc::Rc::new(read_filter(parser, &resolved, header)?);
-        let window = crate::read_window::ReadWindow::new(source, move || {
+        let window = crate::read_window::ReadWindow::new(source, move |contig, start| {
             let filter = std::rc::Rc::clone(&filter);
-            gatk_tools::read_walker::traverse_iter(source, reached, false, move |read| filter(read))
-                .map(|reads| Box::new(reads) as _)
+            let rest = source.has_index().then(|| {
+                let sequence = header.sequences.iter().find(|s| s.name == contig);
+                let length = sequence.map_or(start, |sequence| sequence.length);
+                let start = start.max(1);
+                gatk_engine::interval::SimpleInterval::new(contig, start, length.max(start))
+                    .expect("an interval that ends after its start")
+            });
+            gatk_tools::read_walker::traverse_iter(source, rest.as_slice(), false, move |read| {
+                filter(read)
+            })
+            .map(|reads| Box::new(reads) as _)
         });
         windows.push((window, header));
     }
@@ -9851,15 +9842,14 @@ pub fn validate_basic_somatic_short_mutations(parser: &Parser) -> Outcome {
     let mut table: Vec<gatk_engine::basic_somatic_short_mutation_validator::BasicValidationResult> =
         Vec::new();
     let mut summary = gatk_tools::concordance::Summary::default();
-    let mut annotated: Vec<htsjdk_vcf::variant::VariantContext> = Vec::new();
-    for located in sites {
-        let record = &file.records[located.index];
+    // A record as the annotated file has it, or nothing for one the tool passes over.
+    let mut judge = |record: VariantContext| -> Result<Option<VariantContext>, Thrown> {
         let Some(genotype) = record
             .genotypes
             .iter()
             .find(|genotype| genotype.sample_name == options.discovery_sample)
         else {
-            continue;
+            return Ok(None);
         };
         let allele =
             |allele: &htsjdk_vcf::allele::Allele| gatk_engine::variant_context_utils::Allele {
@@ -9915,7 +9905,7 @@ pub fn validate_basic_somatic_short_mutations(parser: &Parser) -> Outcome {
             message: Some(error.message()),
         })?;
         let Some(applied) = applied else {
-            continue;
+            return Ok(None);
         };
         if let Some(result) = &applied.result {
             table.push(result.clone());
@@ -9923,12 +9913,12 @@ pub fn validate_basic_somatic_short_mutations(parser: &Parser) -> Outcome {
         validate::count_towards_summary(
             &mut summary,
             &applied,
-            gatk_tools::remove_nearby_indels::variant_type(record)
+            gatk_tools::remove_nearby_indels::variant_type(&record)
                 == gatk_tools::remove_nearby_indels::VariantType::Snp,
         );
         // The annotated record is the input's with the judgment in INFO; the genotypes travel with
         // it, because the writer's header carries the input's samples.
-        let mut copy = record.clone();
+        let mut copy = record;
         copy.attributes.retain(|(key, _)| {
             key != validate::JUDGMENT_KEY
                 && key != validate::POWER_KEY
@@ -9952,17 +9942,9 @@ pub fn validate_basic_somatic_short_mutations(parser: &Parser) -> Outcome {
                 htsjdk_vcf::variant::Value::Str(format!("{reference_count},{alternate_count}")),
             ));
         }
-        annotated.push(copy);
-    }
-
-    write_file(
-        &output,
-        gatk_engine::basic_somatic_short_mutation_validator::write_table(&table).as_bytes(),
-    )?;
-    if let Some(path) = argument(parser, "summary") {
-        write_file(&path, summary.table().as_bytes())?;
-    }
-    if let Some(path) = argument(parser, "annotated-vcf") {
+        Ok(Some(copy))
+    };
+    let annotated_header = |file: &htsjdk_vcf::reader::VcfFile| {
         // `new VCFHeader(headerLines, inputHeader.getGenotypeSamples())`: the input's lines, the
         // three this tool declares, the tool's default lines, and the input's OWN samples, so the
         // annotated file keeps its genotype columns.
@@ -10001,28 +9983,55 @@ pub fn validate_basic_somatic_short_mutations(parser: &Parser) -> Outcome {
                 .lines
                 .push(htsjdk_vcf::header::HeaderLine::Unstructured {
                     key: "source".to_string(),
-                    value: "ValidateBasicSomaticShortMutations".to_string(),
+                    value: TOOL.to_string(),
                 });
-            if let Some(command_line) =
-                command_line_header_line(parser, "ValidateBasicSomaticShortMutations")
-            {
+            if let Some(command_line) = command_line_header_line(parser, TOOL) {
                 header.lines.push(command_line);
             }
         }
-        // `--sites-only-vcf-output` empties the sample set on the header and the genotypes on the
-        // records, the same way it does on every other writer here.
-        let mut records = annotated.clone();
-        if flag(parser, "sites-only-vcf-output") {
-            header.samples.clear();
-            for record in &mut records {
-                record.genotypes.clear();
-            }
+        header
+    };
+    let annotated_path = argument(parser, "annotated-vcf");
+    if let Some(input) = &streamed {
+        let judged = match &annotated_path {
+            Some(path) => write_streamed(
+                parser,
+                input,
+                path,
+                false,
+                annotated_header(&input.file),
+                |record| judge(record).ok(),
+            )
+            .and_then(|writer| put_in_place(parser, writer)),
+            None => input.each(|record| judge(record).ok().map(drop)).map(Ok),
+        };
+        judged.ok_or_else(streamed_run_restart)??;
+    }
+    let mut annotated = Vec::new();
+    if let Some((input, intervals, file)) = &whole {
+        for record in variants_in_traversal(&file.records, intervals.as_deref(), input)? {
+            annotated.extend(judge(record.clone())?);
         }
-        let text = htsjdk_vcf::vcf_file::write_vcf(&header, &records).map_err(|error| Thrown {
-            failure: Failure::User,
-            exception: "org.broadinstitute.hellbender.exceptions.UserException",
-            message: Some(format!("{error:?}")),
-        })?;
+    }
+
+    write_file(
+        &output,
+        gatk_engine::basic_somatic_short_mutation_validator::write_table(&table).as_bytes(),
+    )?;
+    if let Some(path) = argument(parser, "summary") {
+        write_file(&path, summary.table().as_bytes())?;
+    }
+    if let (Some(path), Some((_, intervals, file))) = (annotated_path, &whole) {
+        let mut header = annotated_header(file);
+        let keep = variant_output_filter(parser, intervals.as_deref())?;
+        annotated.retain(|record| keep(record));
+        apply_sites_only(parser, &mut header, &mut annotated);
+        let text =
+            htsjdk_vcf::vcf_file::write_vcf(&header, &annotated).map_err(|error| Thrown {
+                failure: Failure::User,
+                exception: "org.broadinstitute.hellbender.exceptions.UserException",
+                message: Some(format!("{error:?}")),
+            })?;
         write_variant_output(parser, &path, &text)?;
     }
     // What `doWork` returns, which `handleResult` prints after `Tool returned:`.
