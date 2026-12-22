@@ -69,21 +69,34 @@ fn open(
         }
         .map_err(reads_traversal_error)
     };
-    let mut magic = [0u8; 4];
-    let read = std::fs::File::open(path)
-        .and_then(|mut file| file.read(&mut magic))
-        .unwrap_or(0);
-    let magic = &magic[..read];
-    if magic.is_empty()
-        || magic == gatk_tools::read_walker_refusal::BAM_MAGIC
-        || gatk_tools::read_walker_refusal::is_block_compressed(magic)
-    {
-        return as_bam();
-    }
-    if magic == b"CRAM" {
+    if magic(path) == b"CRAM" {
         return cram_source(path, cram_reference()?, index, false);
     }
+    if !is_sam_text(path) {
+        return as_bam();
+    }
     sam_source(path, stringency)?.map_or_else(as_bam, Ok)
+}
+
+/// The first four bytes of the file at `path`, or as many as can be read.
+fn magic(path: &Path) -> Vec<u8> {
+    let mut magic = Vec::new();
+    if let Ok(file) = gatk_engine::reads::open_path(path) {
+        let _ = file.take(4).read_to_end(&mut magic);
+    }
+    magic
+}
+
+/// The file at `path`, inflated when it is compressed, and whether it is.
+fn text(path: &Path) -> std::io::Result<(Box<dyn BufRead + Send>, bool)> {
+    let file = gatk_engine::reads::open_path(path)?;
+    let mut file = std::io::BufReader::with_capacity(1 << 20, file);
+    if !gatk_tools::read_walker_refusal::is_block_compressed(file.fill_buf()?) {
+        return Ok((Box::new(file), false));
+    }
+    let inflated = flate2::bufread::MultiGzDecoder::new(file);
+    let inflated = std::io::BufReader::with_capacity(1 << 20, inflated);
+    Ok((Box::new(inflated), true))
 }
 
 thread_local! {
@@ -201,18 +214,19 @@ where
     ReadsDataSource::decoded(path, header, indexed, Box::new(decode), Box::new(transcode))
 }
 
-/// Whether `path` is SAM text: not a BAM, a CRAM or block compressed. htsjdk cannot query one,
-/// and it has no index whatever sits beside it.
+/// Whether `path` is SAM text, which `SamReaderFactory.open` takes any file for that is no BAM and
+/// no CRAM, one in BGZF or gzip too. htsjdk cannot query it, and it has no index whatever sits
+/// beside it.
 pub(crate) fn is_sam_text(path: &Path) -> bool {
-    let mut magic = [0u8; 4];
-    let read = std::fs::File::open(path)
-        .and_then(|mut file| file.read(&mut magic))
-        .unwrap_or(0);
-    let magic = &magic[..read];
-    !magic.is_empty()
-        && magic != gatk_tools::read_walker_refusal::BAM_MAGIC
-        && magic != b"CRAM"
-        && !gatk_tools::read_walker_refusal::is_block_compressed(magic)
+    use gatk_tools::read_walker_refusal::{is_block_compressed, BAM_MAGIC};
+    let magic = magic(path);
+    if is_block_compressed(&magic) {
+        let mut inflated = [0; 4];
+        let read = gatk_engine::reads::open_path(path)
+            .and_then(|file| flate2::read::MultiGzDecoder::new(file).read_exact(&mut inflated));
+        return read.is_ok() && inflated != BAM_MAGIC;
+    }
+    !magic.is_empty() && magic != BAM_MAGIC && magic != b"CRAM"
 }
 
 /// `ReadsPathDataSource.isQueryableByInterval` for one file: an index found beside it, which SAM
@@ -792,8 +806,9 @@ impl Read for Containers {
 /// The records of SAM text read a line at a time: the header is the leading `@` lines. A line that
 /// does not parse ends them.
 struct SamText {
-    reader: std::io::BufReader<htsjdk_nio::Input>,
-    path: std::path::PathBuf,
+    reader: Box<dyn BufRead + Send>,
+    /// The file its refusals name, which a compressed one has lost by then.
+    file: Option<String>,
     header: SamHeader,
     contigs: std::collections::HashMap<String, i32>,
     stringency: ValidationStringency,
@@ -805,9 +820,8 @@ struct SamText {
 impl SamText {
     /// `None` for a file whose header is not text.
     fn open(path: &Path, stringency: ValidationStringency) -> Result<Option<SamText>, Thrown> {
-        let file =
-            gatk_engine::reads::open_path(path).map_err(|error| Thrown::user(error.to_string()))?;
-        let mut reader = std::io::BufReader::with_capacity(1 << 20, file);
+        let (mut reader, compressed) =
+            text(path).map_err(|error| Thrown::user(error.to_string()))?;
         let mut line = Vec::new();
         let Ok(Ok(text)) = leading_header_lines(&mut reader, &mut line).map(String::from_utf8)
         else {
@@ -820,7 +834,7 @@ impl SamText {
             .collect();
         Ok(Some(SamText {
             reader,
-            path: path.to_path_buf(),
+            file: (!compressed).then(|| path.display().to_string()),
             header,
             contigs,
             stringency,
@@ -839,7 +853,7 @@ impl SamText {
             }
             let refusal = gatk_tools::read_walker_refusal::Refusal::NotSamText {
                 reason,
-                file: Some(self.path.display().to_string()),
+                file: self.file.clone(),
                 number: self.number,
                 line: String::from_utf8_lossy(&self.line)
                     .trim_end_matches(['\n', '\r'])
@@ -1041,8 +1055,7 @@ fn leading_header_lines(reader: &mut impl BufRead, line: &mut Vec<u8>) -> std::i
 /// VCF or a BED handed over as reads has an empty one.
 pub(crate) fn non_bam_header(parser: &Parser, path: &Path) -> Result<SamHeader, Thrown> {
     let unreadable = |error: std::io::Error| Thrown::user(error.to_string());
-    let mut reader =
-        std::io::BufReader::new(gatk_engine::reads::open_path(path).map_err(unreadable)?);
+    let (mut reader, _) = text(path).map_err(unreadable)?;
     if reader.fill_buf().map_err(unreadable)?.starts_with(b"CRAM") {
         if argument(parser, "reference").is_none() {
             return Err(Thrown::user(

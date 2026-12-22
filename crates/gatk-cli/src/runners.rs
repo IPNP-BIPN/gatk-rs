@@ -1194,9 +1194,9 @@ struct Transcoded {
     inflated_start: Vec<u8>,
 }
 
-/// `SamReaderFactory.open` for the two formats that are not BAM: `None` for a BAM, a block
-/// compressed or empty file, a file that cannot be read, and text that does not start as SAM
-/// (whose refusal is `read_walker_refusal`'s). A CRAM with no `--reference` is refused as GATK
+/// `SamReaderFactory.open` for the two formats that are not BAM: `None` for a BAM, an empty file, a
+/// file that cannot be read, and text, compressed or not, that does not start as SAM (whose refusal
+/// is `read_walker_refusal`'s). A CRAM with no `--reference` is refused as GATK
 /// refuses it, and one that does not decode, or a line that does not parse, where the traversal
 /// reaches it.
 /// It is the `at`th of so many inputs, which is what gives a CRAM its `--read-index`; `None` for
@@ -1254,9 +1254,9 @@ fn transcode_reads(
         }
         return transcoded(source).map(Some);
     }
-    if start.is_empty()
-        || start.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC)
-        || gatk_tools::read_walker_refusal::is_block_compressed(&start)
+    // Disq takes a compressed text for no format that it knows.
+    if !reads_input::is_sam_text(path)
+        || (at.is_none() && gatk_tools::read_walker_refusal::is_block_compressed(&start))
     {
         return Ok(None);
     }
@@ -1302,18 +1302,8 @@ fn open_walker_reads(
     // traversal reads it, as `SamReaderFactory.open` reads only the header.
     let bytes = gatk_engine::reads::file_start(path);
     // SAM text and CRAM are read as the BAM they transcode to, a BGZF stream whose inflated
-    // start is what the checks below see; a BAM, a block-compressed or an empty file goes on as
-    // before.
-    let transcoded = match &bytes {
-        Some(start)
-            if !start.is_empty()
-                && !start.starts_with(&gatk_tools::read_walker_refusal::BAM_MAGIC)
-                && !gatk_tools::read_walker_refusal::is_block_compressed(start) =>
-        {
-            transcode_reads(parser, path, Some((at, count)))?
-        }
-        _ => None,
-    };
+    // start is what the checks below see; a BAM or an empty file goes on as before.
+    let transcoded = transcode_reads(parser, path, Some((at, count)))?;
     let compressed = transcoded.is_some()
         || bytes
             .as_deref()
@@ -2212,11 +2202,8 @@ fn reads_dictionary(
     // `--read-index` is refused while the reads are OPENED, so it refuses here too: a walker that
     // only wants the dictionary still opens them.
     let _ = read_index(parser, inputs, is_binary || is_cram, compressed)?;
-    if is_cram || (!is_binary && !compressed) {
-        return Ok(reads_input::non_bam_header(parser, file)?.sequences);
-    }
     if !is_binary {
-        return Ok(Vec::new());
+        return Ok(reads_input::non_bam_header(parser, file)?.sequences);
     }
     let source = ReadsDataSource::open_unindexed(file).map_err(reads_traversal_error)?;
     Ok(source.header().sequences.clone())

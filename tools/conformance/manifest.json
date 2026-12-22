@@ -8908,6 +8908,7 @@
         "PrintDistantMates",
         "PrintFileDiagnostics",
         "PrintReads",
+        "PrintReadsHeader",
         "PrintReadsSpark",
         "ReadAnonymizer",
         "SplitCRAM",

@@ -218,6 +218,10 @@ text-valid-strict|PrintReads -I inputs/text_valid.sam --disable-read-filter Well
 text-tags|PrintReads -I inputs/text_tags.sam --disable-read-filter WellformedReadFilter -O {out}/o.sam
 text-tags-bam|PrintReads -I inputs/text_tags.sam --disable-read-filter WellformedReadFilter -O {out}/o.bam
 text-tags-strict|PrintReads -I inputs/text_tags.sam --disable-read-filter WellformedReadFilter -VS STRICT -O {out}/o.sam
+text-gzip|PrintReads -I inputs/text_valid.sam.gz --disable-read-filter WellformedReadFilter -O {out}/o.sam
+text-gzip-intervals|CountReads -I inputs/text_valid.sam.gz -L chr1:1-200
+text-gzip-header|PrintReadsHeader -I inputs/text_valid.sam.gz -O {out}/o.txt
+text-bgzip|PrintReads -I inputs/text_position.sam.gz -O {out}/o.sam
 text-names|PrintReads -I inputs/text_names.sam -O {out}/o.sam
 text-names-strict|CountReads -I inputs/text_names.sam -VS STRICT
 text-blank|PrintReads -I inputs/text_blank.sam -O {out}/o.sam
