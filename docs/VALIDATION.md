@@ -259,7 +259,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | PrintDistantMates | gatk-rs | oracle-backed | 87 suite | 0 suite | 19/19 (100.0%) | 2 | 2227 probes (+0), 0/9 diverge | 4 | 0 | run_array:md5-of-compressed | tests, quarantine |
 | PrintFileDiagnostics | gatk-rs | oracle-backed | 81 suite | 0 suite | 6/6 (100.0%) | 2 | 968 probes (+0), 0/4 diverge | 5 | 0 | none | tests |
 | PrintReadCounts | gatk-rs | oracle-backed | 44 suite | 0 suite | 18/18 (100.0%) | 2 | 2351 probes (+1), 0/9 diverge | 5 | 1 | none | tests, held-out |
-| PrintReads | gatk-rs | oracle-backed | 36877 suite | 18 suite | 21/21 (100.0%) | 2 | 2377 probes (+12), 0/13 diverge | 6 | 0 | run_array:md5-of-compressed | tests, quarantine |
+| PrintReads | gatk-rs | oracle-backed | 36885 suite | 18 suite | 21/21 (100.0%) | 2 | 2377 probes (+12), 0/13 diverge | 6 | 0 | run_array:md5-of-compressed | tests, quarantine |
 | PrintReadsHeader | gatk-rs | oracle-backed | 19 suite | 0 suite | 19/19 (100.0%) | 2 | 1811 probes (+0), 0/6 diverge | 4 | 0 | none | tests |
 | PrintReadsSpark | gatk-rs | oracle-backed | 27 | 11 | 25/25 (100.0%) | 2 | 2332 probes (+4), 0/11 diverge | 6 | 0 | none | tests |
 | PrintSVEvidence | gatk-rs | oracle-backed | 27 suite | 0 suite | 17/17 (100.0%) | 2 | 2287 probes (+0), 0/9 diverge | 7 | 2 | none | tests, held-out |
@@ -312,7 +312,7 @@ Each run's inputs, toolchain and container are in the `provenance` artefact CI k
 | TrainVariantAnnotationsModel | gatk-rs | oracle-backed | 131 suite | 10 suite | 11/11 (100.0%) | 2 | 1228 probes (+1), 0/10 diverge | 5 | 0 | none; limit [hdf5-clock](#hdf5-clock), [array-scorer-pickle](#array-scorer-pickle) | tests |
 | TransferReadTags | gatk-rs | oracle-backed | 65 suite | 0 suite | 21/21 (100.0%) | 2 | 1970 probes (+0), 0/10 diverge | 6 | 0 | run_array:md5-of-compressed | tests, quarantine |
 | UmiAwareMarkDuplicatesWithMateCigar | picard-rs | oracle-backed | not vendored | not vendored | 26/26 (100.0%) | 2 | not measured | 0 | 0 | none | tests, fuzzer, masks unmeasured |
-| UnmarkDuplicates | gatk-rs | oracle-backed | 63 suite | 0 suite | 19/19 (100.0%) | 2 | 2177 probes (+0), 0/8 diverge | 4 | 0 | run_array:md5-of-compressed | tests, quarantine |
+| UnmarkDuplicates | gatk-rs | oracle-backed | 71 suite | 0 suite | 19/19 (100.0%) | 2 | 2177 probes (+0), 0/8 diverge | 4 | 0 | run_array:md5-of-compressed | tests, quarantine |
 | UpdateVCFSequenceDictionary | gatk-rs | oracle-backed | 71 suite | 0 suite | 26/26 (100.0%) | 2 | 2411 probes (+4), 0/15 diverge | 5 | 0 | none | tests |
 | UpdateVcfSequenceDictionary | gatk-rs | oracle-backed | 24 suite | 0 suite | 18/18 (100.0%) | 2 | 882 probes (+13), 0/6 diverge | 7 | 0 | run_array:tribble-mtime | tests, quarantine |
 | VCFComparator | gatk-rs | oracle-backed | 279 suite | 0 suite | 55/55 (100.0%) | 2 | 3581 probes (+1), 0/23 diverge | 3 | 0 | none | tests |

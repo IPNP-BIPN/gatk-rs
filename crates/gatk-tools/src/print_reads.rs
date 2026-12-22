@@ -82,7 +82,7 @@ pub fn print_reads_to(
     source: &ReadsDataSource,
     options: &Options,
     filter: &dyn Fn(&BamRecord) -> bool,
-    lean: bool,
+    lean: Option<&'static [[u8; 2]]>,
     level: u32,
     deflater: htsjdk_bgzf::Deflater,
     md5: bool,
