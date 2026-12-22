@@ -329,6 +329,16 @@ mod tests {
     /// What a run hands out, in order, up to a failure at the locus `fail_at`. The regions draw
     /// from the generator, and `panic_at` makes the one there panic on its thread.
     fn run(threads: usize, fail_at: i32, panic_at: i32) -> (Vec<String>, Result<(), WalkerError>) {
+        run_until(threads, fail_at, panic_at, usize::MAX)
+    }
+
+    /// [`run`], ended by `finish` itself after `most` regions.
+    fn run_until(
+        threads: usize,
+        fail_at: i32,
+        panic_at: i32,
+        most: usize,
+    ) -> (Vec<String>, Result<(), WalkerError>) {
         let mut header = SamHeader::default();
         header.sequences.push(SequenceRecord::new("chr1", 20_000));
         let mut group = ReadGroup::new("rg1");
@@ -384,6 +394,9 @@ mod tests {
                     format!("{}-{} {}", span.start, span.end, names.join(","))
                 },
                 finish: |region: String, random: &mut JavaRandom| {
+                    if log.len() == most {
+                        return Err(WalkerError::Reads("refused".to_string()));
+                    }
                     log.push(format!("{region} next={}", random.next_int()));
                     Ok(())
                 },
@@ -411,6 +424,16 @@ mod tests {
         assert!(!alone.is_empty() && alone[..] == whole[..alone.len()]);
         for threads in [2, 7] {
             assert_eq!(run(threads, 9000, -1), (alone.clone(), outcome.clone()));
+        }
+    }
+
+    #[test]
+    fn a_region_refused_in_turn_is_the_last() {
+        let (whole, _) = run(1, -1, -1);
+        for threads in [1, 2, 7] {
+            let (log, outcome) = run_until(threads, -1, -1, 20);
+            assert_eq!(outcome, Err(WalkerError::Reads("refused".to_string())));
+            assert_eq!(log, whole[..20]);
         }
     }
 
