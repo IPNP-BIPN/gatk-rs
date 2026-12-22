@@ -1017,7 +1017,8 @@ fn tabix_names(bytes: &[u8]) -> Option<(i32, Vec<&str>, usize)> {
     Some((int(4)?, names, bins))
 }
 
-/// The contigs the `.tbi` at `index` lists, in the file's order.
+/// The contigs the `.tbi` at `index` lists, in the file's order: htsjdk and htslib both name a
+/// contig when they meet its first record.
 pub(crate) fn tabix_contigs(index: &str) -> Option<Vec<String>> {
     let bytes = tabix_bytes(index)?;
     let (_, names, _) = tabix_names(&bytes)?;

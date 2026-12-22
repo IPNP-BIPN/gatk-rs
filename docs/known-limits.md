@@ -144,6 +144,11 @@ an empty element where an alternate allele has no data (`AS_MQ=57.52,`, the empt
   htsjdk (`VCFEncoder` writing an empty element read back from a file). Once they are accepted,
   the divergence goes away.
 
+**A total above 2^31 is not negative.** GATK's `MathUtils.sum(long[])` adds in an `int`. On a chr20
+genome (2.63 G bases) its `CompareBaseQualities` writes `-156.2881` as the `%total` of the equal
+qualities; the port writes the percentage, and the same counts. `DepthOfCoverage` takes its quartiles
+with the same sum. Fix open upstream: broadinstitute/gatk#9146.
+
 ## Compressed size of block-compressed VCFs
 
 VCFs written through `gatk_engine::bgzf` (noodles-bgzf, deflate by zlib-rs) are text-identical

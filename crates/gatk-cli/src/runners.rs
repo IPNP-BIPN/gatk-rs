@@ -8030,6 +8030,7 @@ fn concordance_run(parser: &Parser, stream: bool) -> Outcome {
     // truth file, and the comparator orders by the contig's index in that same dictionary.
     // Measured on three rows of this tool's array, where the port refused the interval the
     // reference walked.
+    //
     // The comparator orders by the contig's INDEX in that dictionary, so only the names matter to
     // it; the lengths matter to `-L`, which validates against them.
     let dictionary: Vec<String> = features
