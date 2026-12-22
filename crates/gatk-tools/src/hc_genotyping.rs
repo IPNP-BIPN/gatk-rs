@@ -29,9 +29,6 @@
 //! `retainEvidence` share and narrow it in the reference. With a DRAGstr table the priors are
 //! resolved per event from the STR at the site, and an indel call is annotated with the period,
 //! the repeat count and the table's values there.
-//!
-//! Not ported here: contamination downsampling, and the reduction of sites with more alleles than
-//! the genotype count allows (refused).
 
 use gatk_engine::allele_likelihoods::AlleleLikelihoods;
 use gatk_engine::allele_mapping::{
@@ -351,13 +348,15 @@ pub fn assign_genotype_likelihoods_full(
             continue;
         };
         let mut merged_allele_count = merged.alleles.len();
-        let mapper = create_allele_mapper(&merged, loc, haplotypes, spanning)
+        let mut mapper = create_allele_mapper(&merged, loc, haplotypes, spanning)
             .map_err(|e| refused(format!("{e:?}")))?;
         // `removeAltAllelesIfTooManyGenotypes`.
-        if mapper.len() > max_acceptable_allele_count(ploidy, arguments.max_genotype_count) {
-            return Err(EngineError::Limitation(
-                "a site with more alleles than --max-genotype-count allows".to_string(),
-            ));
+        let most = max_acceptable_allele_count(ploidy, arguments.max_genotype_count);
+        if mapper.len() > most {
+            keep_best_scored(&mut mapper, haplotypes, most);
+            merged
+                .alleles
+                .retain(|allele| mapper.iter().any(|(kept, _)| kept == allele));
         }
         let new_to_old: Vec<(Allele, Vec<Haplotype>)> = mapper
             .iter()
@@ -1060,6 +1059,35 @@ fn max_acceptable_allele_count(ploidy: usize, max_genotype_count: usize) -> usiz
     alleles
 }
 
+/// `whichAllelesToKeepBasedonHapScores`: the reference, then the alleles whose haplotypes have the
+/// best score, the best second score, the lowest bases; those kept stay in the mapper's order.
+fn keep_best_scored(
+    mapper: &mut Vec<(Allele, Vec<usize>)>,
+    haplotypes: &[Haplotype],
+    count: usize,
+) {
+    let mut ranked: Vec<(bool, f64, f64, String, usize)> = mapper
+        .iter()
+        .enumerate()
+        .map(|(at, (allele, members))| {
+            let mut scores: Vec<f64> = members.iter().map(|&h| haplotypes[h].score()).collect();
+            scores.sort_by(|a, b| b.total_cmp(a));
+            let score = |n: usize| scores.get(n).copied().unwrap_or(f64::NEG_INFINITY);
+            let bases = allele.base_string();
+            (allele.is_reference(), score(0), score(1), bases, at)
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        (b.0.cmp(&a.0))
+            .then(b.1.total_cmp(&a.1))
+            .then(b.2.total_cmp(&a.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    let mut kept: Vec<usize> = ranked[..count].iter().map(|ranked| ranked.4).collect();
+    kept.sort_unstable();
+    *mapper = kept.iter().map(|&at| mapper[at].clone()).collect();
+}
+
 /// The `--debug-genotyper-output` block for one event: the merged context, which haplotypes
 /// back each allele, and the read-by-allele matrix as is and less each read's best value. A read
 /// is numbered by its place among the region's reads, before the overlap kept a subset.
@@ -1150,5 +1178,40 @@ fn print_event(
                 println(&line);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_reference_and_the_best_scored_alleles_are_kept_in_order() {
+        let haplotypes: Vec<Haplotype> = [f64::NAN, -9.0, -2.0, -2.0, -7.0, -2.0]
+            .into_iter()
+            .map(|score| {
+                let mut haplotype = Haplotype::new(b"ACGT", false).unwrap();
+                haplotype.set_score(score);
+                haplotype
+            })
+            .collect();
+        let allele = |bases: &str, reference| Allele::from_str(bases, reference).unwrap();
+        // C is tied with G on its best haplotype and wins on its second; T is the worst.
+        let mapper = vec![
+            (allele("A", true), vec![0]),
+            (allele("T", false), vec![1]),
+            (allele("G", false), vec![2]),
+            (allele("C", false), vec![4, 3]),
+            (allele("AA", false), vec![5]),
+        ];
+        let kept = |count| {
+            let mut mapper = mapper.clone();
+            keep_best_scored(&mut mapper, &haplotypes, count);
+            let bases = mapper.iter().map(|(allele, _)| allele.base_string());
+            bases.collect::<Vec<_>>().join(",")
+        };
+        assert_eq!(kept(2), "A,C");
+        assert_eq!(kept(3), "A,C,AA");
+        assert_eq!(kept(4), "A,G,C,AA");
     }
 }
