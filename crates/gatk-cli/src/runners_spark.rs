@@ -1995,7 +1995,7 @@ fn sv_partitioned_metadata(
     builder.finish().map_err(sv_metadata_failure)
 }
 
-fn evidence_task_failure(message: &str) -> Thrown {
+pub(super) fn evidence_task_failure(message: &str) -> Thrown {
     eprintln!("ERROR Executor - Exception in task 0.0 in stage 0.0 (TID 0)");
     Thrown::non_user(
         "org.apache.spark.SparkException",
@@ -7742,13 +7742,19 @@ pub fn bqsr_pipeline_spark(parser: &Parser) -> Outcome {
 }
 
 /// `addVCFsForSpark`: a known-sites file is shipped to the executors by its extension, so a BED,
-/// which the walker reads, is refused before a read is.
+/// which the walker reads, is refused before a read is, and so is a file that is not there.
 fn spark_known_sites(parser: &Parser) -> Result<(), Thrown> {
     for path in arguments(parser, "known-sites") {
         if !(path.ends_with(".vcf") || path.ends_with(".vcf.gz")) {
             return Err(Thrown::non_user(
                 "java.lang.IllegalArgumentException",
                 "Unrecognized known sites file extension. Must be .vcf or .vcf.gz",
+            ));
+        }
+        if !std::path::Path::new(&path).exists() {
+            return Err(Thrown::non_user(
+                "java.io.FileNotFoundException",
+                format!("File file:{} does not exist", absolute_path(&path)),
             ));
         }
     }

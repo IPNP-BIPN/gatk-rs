@@ -186,6 +186,9 @@ fn the_reads_of_a_pipeline_are_deflated_between_its_steps() {
     ] {
         std::fs::write(dir.join(name), text).expect("an input");
     }
+    let sites = dir.join("sites.vcf").to_string_lossy().to_string();
+    let index = gatk_cli::run(&["IndexFeatureFile".to_string(), "-I".into(), sites]);
+    assert_eq!(index.status, 0, "{}", index.stderr);
     // No file past a thousand blocks, of 512 bytes or of 1024 as the shell has it.
     let line = "ulimit -f 1000 && exec \"$0\" ReadsPipelineSpark -I in.sam -R ref.fasta \
                 --known-sites sites.vcf -O out.vcf --tmp-dir .";
