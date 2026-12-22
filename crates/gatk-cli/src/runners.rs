@@ -1135,6 +1135,14 @@ fn sets_traversal_bounds(tool: &str) -> bool {
     )
 }
 
+/// `hasCramInput`, which goes by the names: the reference must then hold every contig of the reads.
+fn cram_input(parser: &Parser) -> bool {
+    let inputs = arguments(parser, "input");
+    inputs
+        .iter()
+        .any(|input| input.to_ascii_lowercase().ends_with(".cram"))
+}
+
 /// A SAM text or CRAM input as the reads source reads it, the file never held: text as a scratch
 /// BAM written a line at a time and unlinked once open, a CRAM as [`reads_input::cram_source`].
 struct Transcoded {
@@ -1184,25 +1192,6 @@ fn transcode_reads(
         let index = index.or_else(|| gatk_engine::reads::find_index(path));
         let source =
             reads_input::cram_source(path, Some(reference), index.as_deref(), at.is_none())?;
-        // `initializeReference` and then `validateCRAMDictionaryAgainstReference`, which asks the
-        // reference to carry every contig the reads name, all before the traversal decodes a read.
-        if let Some(dictionary) = reference_dictionary(parser)? {
-            if !flag(parser, "disable-sequence-dictionary-validation") {
-                gatk_tools::sequence_dictionary::validate(
-                    "reference",
-                    &dictionary.sequences,
-                    "reads",
-                    &source.header().sequences,
-                    true,
-                    false,
-                )
-                .map_err(|refusal| Thrown {
-                    failure: Failure::User,
-                    exception: refusal.java_class(),
-                    message: Some(refusal.message()),
-                })?;
-            }
-        }
         return transcoded(source).map(Some);
     }
     if start.is_empty()
@@ -1489,16 +1478,12 @@ fn read_walker_startup_with(
         None => (Vec::new(), false),
     };
 
-    // `hasCramInput` goes by the names.
-    let cram = inputs
-        .iter()
-        .any(|input| input.to_ascii_lowercase().ends_with(".cram"));
     reads_input::validate_reads_dictionaries(
         parser,
         master.as_ref(),
         reference.as_ref(),
         &header,
-        cram,
+        cram_input(parser),
     )?;
 
     // `setTraversalBounds`, which the traversal calls before it reads anything -- if the traversal
