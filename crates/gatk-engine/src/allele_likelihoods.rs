@@ -864,11 +864,27 @@ impl<E: Clone + PartialEq, A: AlleleType> AlleleLikelihoods<E, A> {
 
     /// The marginal likelihoods over what `evidence` makes of each piece of evidence, those it
     /// answers `None` for left out.
+    ///
+    /// `marginalLikelihoodsDirect`, a new allele's likelihood for a read being the best of its old
+    /// ones':
+    ///
+    /// ```java
+    /// newSampleValues[newAllele][finalR] = oldAlleleSet.stream()
+    ///         .mapToDouble(oldA -> oldSampleValues[oldA][finalR])
+    ///         .max()
+    ///         .orElse(Double.NEGATIVE_INFINITY);
+    /// ```
+    ///
+    /// The reference copies the list of evidence and drops from the copy afterwards. Its list holds
+    /// references; here it holds the reads themselves, so the caller says beforehand which it
+    /// wants, and what it wants of them.
     fn marginalize_as<F: Clone + PartialEq, B: AlleleType>(
         &self,
         new_to_old: &[(B, Vec<A>)],
         evidence: impl Fn(&E) -> Option<F>,
     ) -> Result<AlleleLikelihoods<F, B>, LikelihoodsError> {
+        // `newToOldAlleleIndexMap`: where each new allele's old ones are, looked up once for all
+        // samples and reads.
         let mut old_indices: Vec<Vec<usize>> = Vec::with_capacity(new_to_old.len());
         for (_, old_alleles) in new_to_old {
             // `IllegalArgumentException("missing old allele ...")`.
@@ -881,6 +897,7 @@ impl<E: Clone + PartialEq, A: AlleleType> AlleleLikelihoods<E, A> {
         let mut new_values: Vec<Vec<Vec<f64>>> = Vec::with_capacity(self.number_of_samples());
         let mut new_evidence: Vec<Vec<F>> = Vec::with_capacity(self.number_of_samples());
         for (all, values) in self.evidence_by_sample.iter().zip(&self.values) {
+            // The evidence kept, and the column each had: its likelihoods are read from there.
             let (kept, evidence): (Vec<usize>, Vec<F>) = all
                 .iter()
                 .enumerate()
@@ -889,6 +906,9 @@ impl<E: Clone + PartialEq, A: AlleleType> AlleleLikelihoods<E, A> {
             let sample_values = old_indices
                 .iter()
                 .map(|indices| {
+                    // `orElse(Double.NEGATIVE_INFINITY)`: what an allele with no old one keeps, and
+                    // where the maximum starts. The test below differs from `max()` on a NaN alone,
+                    // which `max()` would hand on.
                     let mut row = vec![f64::NEG_INFINITY; kept.len()];
                     for &old_index in indices {
                         let old_row = &values[old_index];

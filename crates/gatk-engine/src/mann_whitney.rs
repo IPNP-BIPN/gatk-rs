@@ -334,6 +334,21 @@ pub fn median(sorted: &[f64]) -> f64 {
 
 /// `permutationTest`: the exact test, used when both series are shorter than ten.
 ///
+/// `permutationTest`: the exact p-value of `U` for small samples.
+///
+/// ```java
+/// for (List<Integer> currPerm : allPermutations) {
+///     // newSeries1 takes ranks[i].rank wherever currPerm.get(i) is 0
+///     double newU = MathUtils.sum(newSeries1) - ((n1 * (n1 + 1)) / 2.0);
+///     histo.increment(FastMath.round(2 * newU));
+/// }
+/// double sumOfAllSmallerBins = histo.get(FastMath.round(2 * testStatU)).getValue() / 2.0;
+/// for (final Histogram.Bin<Long> bin : histo.values()) {
+///     if (bin.getId() < FastMath.round(2 * testStatU)) sumOfAllSmallerBins += bin.getValue();
+/// }
+/// return sumOfAllSmallerBins / histo.getCount();
+/// ```
+///
 /// The reference walks every way to give `n1` of the ranks to series 1 (up to C(18, 9) = 48,620
 /// lists, kept in a static cache) and counts them in a `Histogram` of twice the U each gives.
 /// Those counts are the numbers of `n1`-element subsets of the ranks with each rank sum, so they
@@ -341,14 +356,17 @@ pub fn median(sorted: &[f64]) -> f64 {
 /// far have a doubled sum of `s`. Every count and every partial sum is a multiple of one half far
 /// below 2^53, so the p-value has the same bits.
 fn permutation_test(ranks: &[Rank], n1: usize, test_stat_u: f64) -> f64 {
-    // Ranks are integers or half-integers, so twice a rank is exact, and so is U.
+    // Ranks are integers or half-integers, so twice a rank is exact, and so is U. A tie band of
+    // three or more has the mean of consecutive integers, which is one or the other too.
     let doubled = |rank: &Rank| (2.0 * rank.rank) as usize;
     let width = ranks.iter().map(doubled).sum::<usize>() + 1;
     let mut ways = vec![0u32; (n1 + 1) * width];
     ways[0] = 1;
     for rank in ranks {
         let rank = doubled(rank);
-        // Downwards, so that a rank is taken once.
+        // A subset of `k` ranks either leaves this one out (its count is already there) or is a
+        // subset of `k - 1` earlier ranks and this one. Downwards, so that a rank is taken once:
+        // `ways[k - 1]` still speaks of the earlier ranks alone when `ways[k]` reads it.
         for k in (1..=n1).rev() {
             let (fewer, these) = ways[(k - 1) * width..(k + 1) * width].split_at_mut(width);
             for (slot, &count) in these[rank..].iter_mut().zip(fewer.iter()) {
@@ -358,7 +376,8 @@ fn permutation_test(ranks: &[Rank], n1: usize, test_stat_u: f64) -> f64 {
     }
     let histogram = &ways[n1 * width..];
 
-    // `FastMath.round(2 * newU)`, with `newU = sum - n1 * (n1 + 1) / 2`.
+    // The bins are doubled rank sums, the reference's are doubled Us. The two differ by the
+    // constant in `newU = sum - n1 * (n1 + 1) / 2`, added back here instead of taken off each bin.
     let observed = jmath::fast_math::round(2.0 * test_stat_u) + (n1 * (n1 + 1)) as i64;
     // Half of the observed bin, plus everything more extreme. `histo.get(key)` would raise a
     // NullPointerException for a key the histogram does not hold. For `FirstDominates`, the only

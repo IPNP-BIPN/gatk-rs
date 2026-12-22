@@ -129,7 +129,8 @@ fn gatk_exception(message: String) -> EngineError {
 
 /// `allele.equals(Allele.NON_REF_ALLELE)`: the symbolic `<NON_REF>`.
 fn is_non_ref(allele: &Allele) -> bool {
-    // Compared as bases with one made once, not as a string made for every site.
+    // Compared as bases with one made once, not as a string made for every site. `OnceLock` is a
+    // `static final` field filled at its first use.
     static NON_REF: std::sync::OnceLock<Allele> = std::sync::OnceLock::new();
     let non_ref =
         NON_REF.get_or_init(|| Allele::from_str("<NON_REF>", false).expect("a symbolic allele"));
@@ -955,6 +956,49 @@ impl BlockCombiner {
     /// [`BlockCombiner::submit`] of the site's record, without building it unless it is written:
     /// `submit`'s hom-ref path and `addHomRefSite`, from the site's values. Reblocking, a ploidy of
     /// zero and a site whose alternate is not `<NON_REF>` take the record's own path.
+    ///
+    /// HaplotypeCaller hands over one such site for nearly every base of the genome, and nearly
+    /// every one ends in the block that is already open, where all that is read of it is a
+    /// position, a GQ, three PLs and a depth. The record around them cost more than the block.
+    ///
+    /// The part of `submit` it follows. The test of the genotype is always true of a `RefSite`: hom
+    /// ref by construction, with one alternate that the check below has seen is `<NON_REF>`.
+    ///
+    /// ```java
+    /// if (currentBlock != null && !currentBlock.isContiguous(vc)) {
+    ///     // we've made a non-contiguous step (across interval, onto another chr), so finalize
+    ///     emitCurrentBlock();
+    /// }
+    /// ```
+    ///
+    /// and `addHomRefSite`:
+    ///
+    /// ```java
+    /// if (nextAvailableStart != -1) {
+    ///     if ( vc.getStart() <= nextAvailableStart && vc.getContig().equals(contigOfNextAvailableStart) ) {
+    ///         if (vc.getEnd() <= nextAvailableStart) {
+    ///             return null;
+    ///         }
+    ///     }
+    ///     // otherwise, reset to non-relevant
+    ///     nextAvailableStart = -1;
+    ///     contigOfNextAvailableStart = null;
+    /// }
+    ///
+    /// final VariantContext result;
+    /// if (genotypeCanBeMergedInCurrentBlock(g)) {
+    ///     currentBlock.add(vc.getStart(), vc.getAttributeAsInt(VCFConstants.END_KEY, vc.getStart()), g);
+    ///     result = null;
+    /// } else {
+    ///     result = currentBlock != null ? currentBlock.toVariantContext(sampleName, floorBlocks): null;
+    ///     currentBlock = createNewBlock(vc, g);
+    /// }
+    /// return result;
+    /// ```
+    ///
+    /// The two tests of `nextAvailableStart` are one here, a site's end being its start.
+    ///
+    /// `tests/gvcf_blocks_sites.rs` holds it to `submit` over runs of drawn sites.
     pub fn submit_site(&mut self, site: RefSite) -> Result<(), EngineError> {
         if self.reblocking.is_some() || site.ploidy == 0 || !is_non_ref(&site.non_ref) {
             return self.submit(site.into_variant_context());
@@ -962,7 +1006,8 @@ impl BlockCombiner {
         if self.sample_name.is_none() {
             self.sample_name = Some(site.sample.to_string());
         }
-        // `isContiguous`, for a record of one base.
+        // `isContiguous` is `vc.withinDistanceOf(this, 1)`: the same contig, and the two spans, one
+        // of them grown by a base each way, overlapping. The site is one base long.
         if self.current_block.as_ref().is_some_and(|block| {
             !(block.starting.contig.as_str() == &*site.contig
                 && site.position <= block.end + 1
@@ -979,7 +1024,10 @@ impl BlockCombiner {
             self.next_available_start = -1;
             self.contig_of_next_available_start = None;
         }
+        // `RefVsAnyResult.getDP()`, the `DP` the site's record would have.
         let depth = site.ref_depth + site.non_ref_depth;
+        // The block that is open takes it: the common case, and nothing is allocated for it. The
+        // site has no `END`, so it ends where it starts, and no `PP`.
         if self.can_merge_values(Some(site.gq), site.ploidy, Some(site.pl.len())) {
             return self
                 .current_block
@@ -995,7 +1043,8 @@ impl BlockCombiner {
                     Some(depth),
                 );
         }
-        // `createNewBlock`, then `HomRefBlock`'s constructor, for a genotype with a PL and no PP.
+        // `createNewBlock`: the band `gqPartitions.get(gq)` finds, closed below and open above, for
+        // the GQ capped at 99. The refusal is worded as [`BlockCombiner::create_new_block`]'s.
         let gq = site.gq.min(MAX_GENOTYPE_QUAL);
         let Some((lower, upper)) = self
             .partitions
@@ -1008,6 +1057,8 @@ impl BlockCombiner {
                 site.contig, site.position
             )));
         };
+        // `HomRefBlock`'s constructor for a genotype with a PL and no PP:
+        // `minGQ = GATKVariantContextUtils.calculateGQFromPLs(minPLs)`, not the site's own GQ.
         let min_gq = calculate_gq_from_pls(&site.pl)?;
         let block = HomRefBlock {
             starting: VariantContext {
@@ -1028,6 +1079,10 @@ impl BlockCombiner {
             min_pps: None,
             min_gq,
         };
+        // The Java copies the old block into its record, then makes the new one. Here the old one
+        // becomes its record, so the new one is made first: a refusal leaves the old one open, as
+        // in the Java, whose field is assigned last. `replace` puts the new block in and hands the
+        // old one back.
         let sample = self.sample_name.as_deref().unwrap_or_default();
         if let Some(done) = self.current_block.replace(block) {
             let vc = done.into_variant_context(sample, self.floor_blocks);
@@ -1444,101 +1499,6 @@ impl ReblockingWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A run of sites over every case `submit_site` sorts: merges, band changes, a gap, an
-    /// overlap, a ploidy change, a contig change and a call in between.
-    #[test]
-    fn a_site_submitted_from_its_values_gives_the_blocks_its_record_does() {
-        let site = |contig: &str, position: i64, ploidy: usize, gq: i32, dp: i32| RefSite {
-            contig: contig.into(),
-            position,
-            sample: "s".into(),
-            ref_allele: Allele::from_str("A", true).unwrap(),
-            non_ref: Allele::from_str("<NON_REF>", false).unwrap(),
-            ploidy,
-            ref_depth: dp,
-            non_ref_depth: 1,
-            gq,
-            pl: if ploidy == 1 {
-                vec![0, gq]
-            } else {
-                vec![0, gq, gq + 3]
-            },
-        };
-        let call = {
-            let mut vc = site("1", 9, 2, 50, 4).into_variant_context();
-            vc.alleles[1] = Allele::from_str("C", false).unwrap();
-            vc
-        };
-        let mut sites = Vec::new();
-        for (position, gq) in [
-            (1, 30),
-            (2, 35),
-            (3, 12),
-            (4, 13),
-            (6, 40),
-            (6, 40),
-            (7, 99),
-        ] {
-            sites.push(Some(site("1", position, 2, gq, position as i32)));
-        }
-        sites.push(Some(site("1", 8, 1, 30, 2)));
-        sites.push(None);
-        sites.push(Some(site("1", 9, 2, 30, 2)));
-        sites.push(Some(site("1", 10, 2, 30, 2)));
-        sites.push(Some(site("2", 11, 2, 30, 2)));
-        sites.push(Some(site("2", 12, 2, 0, 0)));
-        // A long run with drawn GQs and depths, the odd gap, repeat and call among them.
-        let mut state = 12345u64;
-        let mut position = 20;
-        for _ in 0..400 {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            let draw = (state >> 33) as i32;
-            match draw % 23 {
-                0 => position += 3,
-                1 => position -= 1,
-                2 => {
-                    sites.push(None);
-                    continue;
-                }
-                _ => position += 1,
-            }
-            let gq = if draw % 5 == 0 {
-                draw % 100
-            } else {
-                25 + draw % 7
-            };
-            sites.push(Some(site("2", position, 2, gq, draw % 40 - 1)));
-        }
-        let run = |light: bool, floor_blocks: bool| {
-            let partitions = parse_partitions(&[10, 20, 60]).unwrap();
-            let mut combiner = BlockCombiner::new(partitions, floor_blocks, None);
-            let mut out = Vec::new();
-            for entry in &sites {
-                let outcome = match entry {
-                    None => combiner.submit(call.clone()),
-                    Some(s) if light => combiner.submit_site(s.clone()),
-                    Some(s) => combiner.submit(s.clone().into_variant_context()),
-                };
-                out.push(format!("{outcome:?}"));
-                out.extend(combiner.drain().iter().map(|vc| format!("{vc:?}")));
-            }
-            combiner.end_of_input();
-            out.extend(combiner.drain().iter().map(|vc| format!("{vc:?}")));
-            out
-        };
-        for floor_blocks in [false, true] {
-            let expected = run(false, floor_blocks);
-            assert!(expected.len() > sites.len() + 4, "the run makes blocks");
-            assert_eq!(
-                run(true, floor_blocks),
-                expected,
-                "floor_blocks {floor_blocks}"
-            );
-        }
-    }
 
     #[test]
     fn partitions_close_below_and_open_above_with_a_last_band_to_one_hundred() {
