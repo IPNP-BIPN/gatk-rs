@@ -2020,6 +2020,11 @@ every tool that walks the tags.
 Tried and not kept: noodles-bgzf's `libdeflate` feature, on the instructions of `PrintReadsSpark`
 (60 to 67 G, for a file 9% smaller), `SortSamSpark` (89 to 90 G) and `PrintReads` (71 G both).
 
+`--enable-baq` (off by default) more than doubled `BaseRecalibrator`'s instructions. BAQ now keeps
+two rows of its backward matrix, its forward matrix is one allocation, and its loops walk the band as
+slices: on chr20:1-16M, 1,159 to 857 G instructions and 20% fewer cycles, the same table. A read
+of 66,000 bases with as many cigar operators went from 83 to 40 GB, all of it the forward matrix.
+
 **What is left.** Counting and measuring: BGZF inflate (70% of `CountReadsSpark`, 52% of
 `MeanQualityByCycleSpark`) and the walk over each record's tags. Writing a BAM: deflate, about
 half of `RevertSamSpark` and of `MarkDuplicatesSpark`'s second pass. `ApplyBQSRSpark`: the
@@ -2031,7 +2036,8 @@ partition as one batch.
 a tag are a matter of the port's memory layout and have no Java counterpart. Two failures of GATK
 met on the way have a branch each, not sent either: `fix/mark-duplicates-spark-128-libraries`
 (`MarkDuplicatesSpark` ends with an exception for 129 to 255 libraries) and
-`fix/spark-codec-long-cigar` (and for a read of more than 65,535 cigar operators).
+`fix/spark-codec-long-cigar` (and for a read of more than 65,535 cigar operators). The two rows of
+BAQ are `perf/baq-two-backward-rows`: half the memory in Java too, but no less CPU time.
 
 ## Not targets yet
 
