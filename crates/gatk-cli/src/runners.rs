@@ -12594,7 +12594,9 @@ fn filter_mutect_calls_run(parser: &Parser, stream: bool) -> Outcome {
             strand_bias_table: info(variant, "AS_SB_TABLE").map(|values| values.join(",")),
             n_count: single_int("NCount"),
             event_count_in_region: single_int("ECNT"),
-            event_count_in_haplotype: single_int("ECNTH"),
+            // One count per alternate, of which the filter compares the largest.
+            event_count_in_haplotype: ints(variant, "ECNTH")
+                .and_then(|counts| counts.into_iter().max()),
             repeats_per_allele: info(variant, "RPA"),
             repeat_unit: info(variant, "RU").map(|values| values.join(",")),
             in_panel_of_normals: variant.attributes.iter().any(|(key, _)| key == "PON"),
