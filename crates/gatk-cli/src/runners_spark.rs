@@ -914,6 +914,16 @@ pub fn pileup_spark(parser: &Parser) -> Outcome {
             &|_| true,
         )
         .map_err(|error| Thrown::user(format!("{error:?}")))?;
+        // Every locus queries the metadata inside `saveAsTextFile`'s job, so a source without an
+        // index fails the job, which leaves the output directory it had made, empty.
+        if !applied.is_empty() && super::pileup_metadata_unqueryable(&metadata).is_some() {
+            std::fs::create_dir_all(&output)
+                .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{output}: {error}")))?;
+            return Err(Thrown::non_user(
+                "org.apache.spark.SparkException",
+                "Job aborted.",
+            ));
+        }
         for one in &applied {
             let base = bases
                 .get(&one.context.contig)
