@@ -75,6 +75,10 @@ jobs:
           python3 -m venv /tmp/zigbuild
           /tmp/zigbuild/bin/pip install -q ziglang==0.13.0 cargo-zigbuild==0.24.1
           export PATH=/tmp/zigbuild/bin:$PATH
+          # bwa-mem3-sys includes zlib.h, and zig does not look in the host's /usr/include: the header
+          # comes from libz-sys, which this build compiles and links.
+          zlib=$(cargo metadata --locked --format-version 1 | jq -r '.packages[] | select(.name == "libz-sys").manifest_path')
+          export CXXFLAGS="-I${zlib%/Cargo.toml}/src/zlib"
           cargo zigbuild --profile dist --locked -p gatk-cli --target ${{ matrix.target }}.2.17
 
       - name: Build (macOS)
