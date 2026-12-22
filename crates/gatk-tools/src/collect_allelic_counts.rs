@@ -104,10 +104,11 @@ pub fn collect_at_locus(
     }
 
     // Deletions first, then the quality threshold: both are per element, and an `N` survives both
-    // and is then not counted by either total.
+    // and is then not counted by either total. A quality is a signed byte.
     let mut counts = [0i32; 4];
+    let minimum = i32::from(minimum_base_quality);
     for element in &pileup.elements {
-        if element.is_deletion() || element.qual() < minimum_base_quality {
+        if element.is_deletion() || i32::from(element.qual() as i8) < minimum {
             continue;
         }
         if let Some(index) = BASES.iter().position(|base| *base == element.base()) {

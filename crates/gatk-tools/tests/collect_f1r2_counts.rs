@@ -343,6 +343,27 @@ fn the_base_quality_test_is_strict() {
     );
 }
 
+/// To Java a quality of 128 or more is negative.
+#[test]
+fn a_negative_quality_is_not_counted() {
+    let read = |quality: u8| Read {
+        sample: "alpha".to_string(),
+        start: 1,
+        mapping_quality: 60,
+        reverse: false,
+        deletion: false,
+        bases: b"A".to_vec(),
+        quals: vec![quality],
+    };
+    let histograms = |reads: &[Read]| {
+        let mut collector = Collector::new(Args::default(), &["alpha".to_string()]);
+        collector.process(&pileup(reads, 1), Some("CAG"));
+        metrics("alpha", collector.ref_histograms("alpha"))
+    };
+    assert_eq!(histograms(&[read(200)]), histograms(&[]));
+    assert_ne!(histograms(&[read(40)]), histograms(&[]));
+}
+
 #[test]
 fn every_context_is_present_and_the_reference_order_is_the_maps() {
     let text = golden();

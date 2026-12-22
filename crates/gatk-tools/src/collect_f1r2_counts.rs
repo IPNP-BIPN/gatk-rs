@@ -311,7 +311,9 @@ impl Collector {
             let pileup: Vec<&Element> = elements
                 .iter()
                 .filter(|element| {
-                    element.sample == sample && element.qual() as i32 > self.args.min_base_quality
+                    // A quality is a signed byte.
+                    element.sample == sample
+                        && i32::from(element.qual() as i8) > self.args.min_base_quality
                 })
                 .collect();
             let base_counts = base_counts(&pileup);

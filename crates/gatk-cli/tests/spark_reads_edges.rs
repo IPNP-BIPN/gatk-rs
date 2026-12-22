@@ -600,8 +600,8 @@ fn a_cigar_its_tag_belies_is_refused_where_one_is_asked_for() {
     assert_eq!(status, 0, "{stderr}");
 }
 
-/// To Java a quality of 128 or more is negative: too low to be recalibrated, and refused where a
-/// read is given its qualities.
+/// To Java a quality of 128 or more is negative: too low to be recalibrated or counted, and refused
+/// where a read is given its qualities.
 #[test]
 fn a_negative_quality_is_not_counted_and_not_given_to_a_read() {
     let sam = matching(9, "10M", 10, "RG:Z:g1");
@@ -610,6 +610,15 @@ fn a_negative_quality_is_not_counted_and_not_given_to_a_read() {
     assert_eq!(status, 0, "{stderr}");
     let row = quality_row(&table);
     assert_eq!((row[1], row[4]), ("30", "9"), "{row:?}");
+
+    for tool in ["CollectAllelicCounts", "CollectAllelicCountsSpark"] {
+        let args = "-I {in} -R {ref} -O {out} -L chr1:13-14";
+        let args: Vec<_> = [tool].into_iter().chain(args.split(' ')).collect();
+        let (status, stderr, counts) = run(&args);
+        assert_eq!(status, 0, "{tool}: {stderr}");
+        let expected = "\nchr1\t13\t1\t0\tT\tN\nchr1\t14\t0\t0\tG\tN\n";
+        assert!(counts.ends_with(expected), "{tool}: {counts}");
+    }
 
     let recalibrate = "BQSRPipelineSpark -I {in} -R {ref} --known-sites {sites} -O {bam}";
     let filter = "PathSeqFilterSpark -I {in} --unpaired-output {bam} --min-clipped-read-length 5";
