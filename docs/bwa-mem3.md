@@ -22,7 +22,7 @@ Still on bwa-mem4, at the same pin:
   `BwaMemIndexImageCreator` never used bwa-mem4 and is unchanged.
 - **`ContigAligner`** (FindBreakpointEvidenceSpark's contig alignment, and the JNI's
   intra-contig case). It needs the Z-dropoff GATK sets (`--z-dropoff`, default 20), and
-  `bwa-mem3-rs` has no setter for it (upstream draft below). It also reproduces a GATK quirk the
+  `bwa-mem3-rs` has no setter for it (fg-labs/bwa-mem3-rs#112). It also reproduces a GATK quirk the
   safe API cannot express: `setIntraCtgOptions` sets `b = 9` without refilling the scoring
   matrix. **Decided (Benjamin, 2026-12-16):** it stays on the pinned bwa-mem4 crates, which are no
   longer developed, until bwa-mem3-rs can express both; it is not re-baselined.
@@ -70,7 +70,7 @@ directly. The speed-up was not broken down between that and the aligner itself.
 ## C++ in the default binary
 
 `bwa-mem3-sys` compiles bwa-mem3's C++ with `cc`. It is the one C++ dependency of the shipped
-binary, and a **named, permanent exception** for the C-free build job (#1730):
+binary, and a **named, permanent exception** in the list of the `pure-rust` CI job:
 
 - `bwa-mem3-sys`: C++ by decision (2026-12-14), no plan to remove it.
 - `libsais-sys`: from `bwa-mem4-index`. It was due to leave with IPNP-BIPN/bwa-mem4#158, which is
@@ -79,18 +79,15 @@ binary, and a **named, permanent exception** for the C-free build job (#1730):
 - `bzip2-sys` and `zstd-sys` leave the graph with this change. They came from bwa-mem4's CLI
   crate, which gatk-rs no longer depends on.
 
-When #1730 lands, its documented list needs these updates.
-
 ## Known limits
 
 - **x86-64 needs AVX2.** bwa-mem3-sys compiles its non-kernel sources with `-mavx2 -msse4.1`
   by default (upstream's `BASELINE_ARCH`); only the SIMD kernels dispatch at run time. BWA tools
-  therefore need an AVX2 CPU on x86-64, unlike the rest of the binary. The release workflow's
-  `qemu64` and CentOS 7 smoke tests, and its zig toolchain (clang 18, below bwa-mem3-sys's
-  advisory floor of clang 19 / gcc 15), run only on tags. A dry run of `release.yml` should
-  precede the next tag. Below the floor it is not only advisory: Debian bullseye's gcc 10 fails
-  to parse `bandedSWA_compact16_256.inc`, so `gatk-native.yml` builds with clang 19 from
-  apt.llvm.org on bullseye.
+  therefore refuse an x86-64 CPU without AVX2, unlike the rest of the binary, which `release.yml`
+  runs under `qemu64`.
+- **The compiler.** bwa-mem3-sys's advisory floor is clang 19 / gcc 15. Below it, Debian
+  bullseye's gcc 10 fails to parse `bandedSWA_compact16_256.inc`, so `gatk-native.yml` builds with
+  clang 19 from apt.llvm.org on bullseye; `release.yml` builds with zig's clang 18.
 - Every call that opens an image re-indexes its reference: seconds for chr20, minutes for a human
   genome. Reusing an index built once beside the image is the upgrade (the same shortcut as
   before).
@@ -99,8 +96,8 @@ When #1730 lands, its documented list needs these updates.
 
 ## Upstream
 
-- fg-labs/bwa-mem3-rs: **`MemOpts` has no setter for the Z-dropoff (`-d`)**. Drafted, not filed.
-  It is what keeps `ContigAligner` on bwa-mem4.
+- fg-labs/bwa-mem3-rs#112: **`MemOpts` has no setter for the Z-dropoff (`-d`)**. It is what keeps
+  `ContigAligner` on bwa-mem4.
 - broadinstitute/gatk: **`setIntraCtgOptions` sets `b` without refilling the scoring matrix**, so
   the contig alignments differ from `bwa mem -x intractg`. Drafted, not filed. It would change
   GATK's SV output, so it is the maintainers' call.
