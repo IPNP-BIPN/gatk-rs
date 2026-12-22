@@ -915,7 +915,7 @@ fn recalibrate(parser: &Parser, stream: bool) -> Outcome {
     // A streamed traversal that stops for any reason starts again: the whole run reads every input
     // before the first record is looked at, so a reader's refusal would come first there.
     let records: Box<dyn Iterator<Item = Traversed<'_>>> = match readers.take() {
-        Some(readers) => Box::new(driving.stream(readers).map(|item| {
+        Some(readers) => Box::new(driving.stream_copied(readers).map(|item| {
             item.map(|(input, record)| (input, Cow::Owned(record)))
                 .map_err(|_| restart())
         })),
