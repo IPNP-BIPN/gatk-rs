@@ -319,7 +319,7 @@ The cost column is `port / reference` wall clock, cold / steady, from the latest
 | `SVCluster` | sv-caller | oracle-backed | multi-variant-walker, port-limitations, sv-cluster | 3 | t=2, 24/24 rows (100%) | 0.002 / 0.048 |
 | `SVConcordance` | sv-caller | oracle-backed | sv-concordance | 1 | t=2, 41/41 rows (100%) | 0.003 / 0.064 |
 | `SVStratify` | sv-caller | oracle-backed | multi-variant-walker, sv-stratify | 2 | t=2, 17/17 rows (100%) | 0.002 / 0.059 |
-| `ScoreVariantAnnotations` | variant-transform | oracle-backed | interpreter-tools, vets-isolation-forest | 2 | t=2, 27/27 rows (100%) | not measured |
+| `ScoreVariantAnnotations` | variant-transform | oracle-backed | interpreter-tools, vets-isolation-forest | 2 | t=2, 30/30 rows (100%) | not measured |
 | `SelectVariants` | variant-transform | oracle-backed | genomicsdb-query, select-variants-concordance, select-variants-filters, select-variants-header, select-variants-output, select-variants-samples, select-variants-subset, tool-argument-declarations, tool-argument-enums | 9 | t=2, 53/53 rows (100%) | 0.002 / 0.055 |
 | `ShiftFasta` | reference-utility | oracle-backed | shift-fasta | 1 | t=2, 20/20 rows (100%) | 0.003 / 0.086 |
 | `SiteDepthtoBAF` | sv-caller | oracle-backed | site-depth-to-baf | 1 | t=2, 19/19 rows (100%) | 0.002 / 0.055 |
@@ -339,7 +339,7 @@ The cost column is `port / reference` wall clock, cold / steady, from the latest
 | `VCFComparator` | unclassified | oracle-backed | multi-variant-walker, vcf-comparator | 2 | t=2, 55/55 rows (100%), **1 distinct output** | 0.003 / 0.056 |
 | `ValidateBasicSomaticShortMutations` | variant-walker | oracle-backed | validate-basic-somatic-short-mutations | 1 | t=2, 22/22 rows (100%) | 0.002 / 0.049 |
 | `ValidateVariants` | variant-walker | oracle-backed | validate-variants | 1 | t=2, 35/35 rows (100%), **1 distinct output** | 0.003 / 0.065 |
-| `VariantAnnotator` | unclassified | oracle-backed | variant-annotator | 1 | t=2, 114/114 rows (100%) | 0.003 / 0.061 |
+| `VariantAnnotator` | unclassified | oracle-backed | variant-annotator | 1 | t=2, 131/131 rows (100%) | 0.003 / 0.061 |
 | `VariantEval` | variant-walker | oracle-backed | multi-variant-walker, variant-eval | 2 | t=2, 83/83 rows (100%) | 0.002 / 0.066 |
 | `VariantFiltration` | variant-transform | oracle-backed | variant-filtration | 1 | t=2, 27/27 rows (100%) | 0.002 / 0.055 |
 | `VariantRecalibrator` | variant-transform | oracle-backed | expanded-command-line, multi-variant-walker, variant-recalibrator | 3 | t=2, 27/27 rows (100%) | 0.081 / 1.010 |

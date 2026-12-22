@@ -552,11 +552,11 @@
       ]
     },
     "ScoreVariantAnnotations": {
-      "rows": 27,
+      "rows": 30,
       "accepted": 8,
-      "rejected": 19,
-      "distinct_outputs": 12,
-      "matched": 27,
+      "rejected": 22,
+      "distinct_outputs": 11,
+      "matched": 30,
       "t": 2,
       "share": 1.0,
       "normalised": [
@@ -1834,11 +1834,11 @@
       "normalised": []
     },
     "VariantAnnotator": {
-      "rows": 114,
-      "accepted": 74,
-      "rejected": 40,
-      "distinct_outputs": 71,
-      "matched": 114,
+      "rows": 131,
+      "accepted": 80,
+      "rejected": 51,
+      "distinct_outputs": 79,
+      "matched": 131,
       "t": 2,
       "share": 1.0,
       "normalised": [
@@ -2099,6 +2099,7 @@
       "t": 2,
       "share": 1.0,
       "normalised": [
+        "as-mq-missing-element",
         "histogram-columns",
         "identity-hashes",
         "md5-of-compressed",
