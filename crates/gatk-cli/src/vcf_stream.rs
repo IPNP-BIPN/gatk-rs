@@ -118,7 +118,8 @@ pub struct Records<'a> {
     samples_were_already_sorted: bool,
     /// A record line this answers `true` for is counted and passed over without being decoded.
     skip: Option<Skip<'a>>,
-    /// The genotype columns are passed over: the records are sites.
+    /// The records are sites: their genotypes are dropped, and not parsed when the samples are
+    /// sorted.
     sites: bool,
     /// Where a deferred parse reads the header from, and the last record's contig.
     deferred: Option<(Arc<VcfGenotypeSource>, Arc<str>)>,
@@ -160,7 +161,8 @@ impl<'a> Records<'a> {
     }
 
     /// The same records without their genotypes, which are not even parsed: a malformed one is not
-    /// refused.
+    /// refused. Samples not in sorted order are parsed at the read and then dropped, as
+    /// `parseVCFLine` parses them whoever asks.
     pub fn sites(mut self) -> Self {
         self.sites = true;
         self
@@ -285,7 +287,8 @@ impl Records<'_> {
         };
         self.line_number += 1;
         let mut variant = decoded.variant;
-        if let Some(block) = decoded.genotype_block.filter(|_| !self.sites) {
+        let parsed = !self.sites || !self.samples_were_already_sorted;
+        if let Some(block) = decoded.genotype_block.filter(|_| parsed) {
             if let Some((source, contig)) = &mut self.deferred {
                 // The codec's state a late parse quotes: the line read last.
                 source.advance(self.line_number, line);
@@ -312,6 +315,9 @@ impl Records<'_> {
             };
             let genotypes =
                 parse_genotypes(&block, &variant.alleles, &context).map_err(Failure::Record)?;
+            if self.sites {
+                return Ok(Some(variant));
+            }
             variant.genotypes = GenotypesContext::lazy(genotypes, block, self.samples.clone());
             if !self.samples_were_already_sorted {
                 variant.genotypes.decode();
@@ -538,8 +544,12 @@ impl<'a> Window<'a> {
 
     /// `None` when the line, which no query asks for, does not decode.
     fn pass_over(&mut self, ends: Option<i64>) -> Option<()> {
-        if ends.is_none() || !ordinary(&self.records.line, !self.records.samples.is_empty()) {
-            self.records.decode().ok()?;
+        let records = &mut self.records;
+        if ends.is_none()
+            || !records.samples_were_already_sorted
+            || !ordinary(&records.line, !records.samples.is_empty())
+        {
+            records.decode().ok()?;
         }
         Some(())
     }

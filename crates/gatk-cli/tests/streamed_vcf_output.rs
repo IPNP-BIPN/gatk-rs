@@ -74,6 +74,15 @@ fn run(args: &[&str]) -> (i32, String) {
     (outcome.status, outcome.stderr)
 }
 
+/// The columns of a VCF's records.
+fn columns(path: &str) -> Vec<Vec<String>> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let records = text.lines().filter(|line| !line.starts_with('#'));
+    records
+        .map(|line| line.split('\t').map(str::to_string).collect())
+        .collect()
+}
+
 /// Two samples and two records, the second at `position` with this genotype.
 fn genotyped(samples: &str, position: i32, genotype: &str) -> String {
     format!(
@@ -84,6 +93,51 @@ fn genotyped(samples: &str, position: i32, genotype: &str) -> String {
          chr1\t10\t.\tA\tC\t50\t.\t.\tGT\t0/1\t0/1\n\
          chr1\t{position}\t.\tA\tC\t50\t.\t.\tGT\t{genotype}\t0/1\n"
     )
+}
+
+/// htsjdk parses the genotypes as it reads when the samples are not in alphabetical order, and
+/// leaves them unread otherwise. The record is one a tool asks for, or lies between two it does.
+#[test]
+fn a_bad_genotype_is_refused_where_the_samples_are_unsorted() {
+    let path = scratch("bad-genotype");
+    let (input, bad, out) = (path("in.vcf"), path("bad.vcf"), path("out.vcf"));
+    for position in [15, 20] {
+        for (samples, status) in [("b\ta", 3), ("a\tb", 0)] {
+            std::fs::write(&bad, genotyped(samples, position, "0/7")).expect("an input");
+            assert_eq!(run(&["IndexFeatureFile", "-I", &bad]).0, 0);
+            for (args, source) in [
+                (&["MakeSitesOnlyVcf", "-I", &bad][..], "file://"),
+                (&["SelectVariants", "-V", &input, "--concordance", &bad], ""),
+                (&["VariantAnnotator", "-V", &input, "--dbsnp", &bad], ""),
+                (
+                    &[
+                        "VariantFiltration",
+                        "-V",
+                        &input,
+                        "--mask",
+                        &bad,
+                        "--mask-name",
+                        "M",
+                    ],
+                    "",
+                ),
+            ] {
+                let (ran, stderr) = run(&[args, &["-O", &out]].concat());
+                let tool = args[0];
+                assert_eq!(ran, status, "{tool} {samples} {position}: {stderr}");
+                let refusal = format!(
+                    "htsjdk.tribble.TribbleException$InternalCodecException: The allele with \
+                     index 7 is not defined in the REF/ALT columns in the record, for input \
+                     source: {source}{bad}\n"
+                );
+                assert_eq!(stderr.contains(&refusal), status == 3, "{tool}: {stderr}");
+                if tool == "MakeSitesOnlyVcf" && status == 0 {
+                    let widths: Vec<usize> = columns(&out).iter().map(Vec::len).collect();
+                    assert_eq!(widths, [8, 8]);
+                }
+            }
+        }
+    }
 }
 
 /// `--warn-on-errors` keeps going past what the validation finds, and not past a genotype that
