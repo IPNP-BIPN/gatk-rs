@@ -31824,8 +31824,19 @@ pub fn analyze_saturation_mutagenesis(parser: &Parser) -> Outcome {
     };
     let mut run = asm::Run::start(settings, coordinate_sorted, contigs, &bases).map_err(thrown)?;
 
-    let reads = source.iter_all().map_err(reads_traversal_error)?;
-    run.traverse(reads).map_err(thrown)?;
+    let mut broken = None;
+    let mut reads = source.records_all().map_err(reads_traversal_error)?;
+    let traversed = run.traverse(std::iter::from_fn(|| match reads.next()? {
+        Ok(read) => Some(read),
+        Err(error) => {
+            broken = Some(error);
+            None
+        }
+    }));
+    if let Some(error) = broken {
+        return Err(reads_traversal_error(error));
+    }
+    traversed.map_err(thrown)?;
 
     // `onTraversalSuccess`: the eight reports in their order, then the rejected reads' writer is
     // closed.
