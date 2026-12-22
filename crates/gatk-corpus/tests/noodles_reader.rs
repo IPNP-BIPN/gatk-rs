@@ -1061,15 +1061,24 @@ const KNOWN: &[(&str, &str, &str)] = &[
     ),
     (
         "vcf: hc_resources.txt.gz:",
-        "InvalidInteger",
-        "population callsets made malformed on purpose (AC=4.0, AN=40,41); htsjdk decodes INFO \
-         lazily and GATK's answer to each is what the golden holds",
+        "InvalidValue(\"AC\", InvalidInteger",
+        "a population callset made malformed on purpose (AC=4.0); htsjdk decodes INFO lazily and \
+         GATK's answer to it is what the golden holds",
     ),
     (
         "vcf: hc_resources.txt.gz:",
-        "MissingValue",
-        "population callsets whose AC and whose AN are given no value, on purpose and with the \
-         same end",
+        "MissingValue(\"AC\")",
+        "the same with AC given no value",
+    ),
+    (
+        "vcf: hc_resources.txt.gz:",
+        "InvalidValue(\"AN\", InvalidInteger",
+        "the same with AN=40,41",
+    ),
+    (
+        "vcf: hc_resources.txt.gz:",
+        "MissingValue(\"AN\")",
+        "the same with AN given no value",
     ),
 ];
 

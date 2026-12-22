@@ -18,7 +18,7 @@ with those around it, and what keeps it in the reference's order. The loop is
 | Finish a region | calling thread, in order | the genotyping engine's list of deletions, a region called again, what is written |
 | Write | a thread of its own, in order | GVCF blocks, VCF text, compression |
 
-At most `threads + 1` windows, `2 * threads` regions and some 2,500 reads not yet downsampled are out
+At most `threads + 1` windows, `8 * threads` regions and some 2,500 reads not yet downsampled are out
 at once, which is what bounds the memory.
 
 A thread with nothing to call takes parts of the PairHMM matrix of a region that has a long one
