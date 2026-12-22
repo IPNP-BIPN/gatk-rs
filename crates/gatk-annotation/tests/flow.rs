@@ -115,6 +115,44 @@ fn every_flow_key_matches_the_reference() {
     println!("{count} flow keys identical");
 }
 
+/// `baseArrayToKey` as the reference walks it, a flow at a time, and the flow of each base.
+fn walked(bases: &[u8], order: &[u8]) -> Option<(Vec<i32>, Vec<usize>)> {
+    let (mut key, mut flows) = (Vec::new(), Vec::new());
+    let mut zeros = 0;
+    while flows.len() < bases.len() {
+        let (before, flow) = (flows.len(), key.len());
+        let read = |base: &u8| *base == order[flow % order.len()] || *base == b'N';
+        let run = bases[before..].iter().take_while(|base| read(base)).count();
+        key.push(run as i32);
+        flows.resize(before + run, flow);
+        zeros = if run == 0 { zeros + 1 } else { 0 };
+        if zeros > order.len() {
+            return None;
+        }
+    }
+    Some((key, flows))
+}
+
+/// The key and each base's flow, for every sequence of up to five letters under orders that read
+/// each base once, twice, or not at all.
+#[test]
+fn every_short_sequence_has_the_key_a_walk_over_the_flows_gives() {
+    let letters = b"ACGTNx";
+    for order in ["TGCA", "ACGT", "TG", "TACGTC", "TGCAN"] {
+        for length in 0..=5 {
+            for number in 0..letters.len().pow(length) {
+                let digit = |at| number / letters.len().pow(at) % letters.len();
+                let bases: Vec<u8> = (0..length).map(|at| letters[digit(at)]).collect();
+                let mut flows = Vec::new();
+                let each = |flow| flows.push(flow);
+                let key = flow::base_array_to_key_and_flows(&bases, order, each);
+                let ours = key.map(|key| (key, flows));
+                assert_eq!(ours, walked(&bases, order.as_bytes()), "{bases:?} {order}");
+            }
+        }
+    }
+}
+
 #[test]
 fn every_annotation_answers_as_the_reference_answers() {
     let text = golden();

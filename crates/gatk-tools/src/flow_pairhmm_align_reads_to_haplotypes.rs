@@ -262,8 +262,7 @@ impl FlowHaplotype {
     /// `None` where `baseArrayToKey`'s period guard trips.
     pub fn new(bases: &[u8], flow_order: &str) -> Option<FlowHaplotype> {
         let key = crate::flow_based_read::base_array_to_key(bases, flow_order)?;
-        let order = flow_order.as_bytes();
-        let flow_order = (0..key.len()).map(|i| order[i % order.len()]).collect();
+        let flow_order = crate::flow_based_read::cycled(flow_order, key.len());
         Some(FlowHaplotype { key, flow_order })
     }
 }

@@ -110,7 +110,72 @@ const GC_CONTENT_SIZE: usize = 10;
 /// flow order does not contain. The reference never returns `null`. The golden's `key X TGCA` row
 /// (`flow.txt.gz`) is that error.
 pub fn base_array_to_key(bases: &[u8], flow_order: &str) -> Option<Vec<i32>> {
-    let flow = flow_order.as_bytes();
+    base_array_to_key_and_flows(bases, flow_order, |_| ())
+}
+
+/// [`base_array_to_key`], with the flow of each base given to `each`, in the bases' order.
+///
+/// **What**: the same key, and beside it what the `tp` and quality of a base belong to. `each` is a
+/// callback, a `java.util.function.IntConsumer`: the compiler copies its body into the loop, so a
+/// caller that has no use for the flows passes one that does nothing and pays nothing.
+///
+/// **How**: where every base is once in the flow order, as in Ultima's `TGCA`, the walk is over the
+/// bases and not over the flows. A base's flow is as far from the flow of the base before as their
+/// places in the order are apart, going round it: no way at all within a run, or for an `N`. Under
+/// `TGCA`, a `G` (place 1) after a `C` (place 2) is 4 + 1 - 2 = 3 flows on: past `A` and `T`. Each
+/// base adds one to its flow, and the flows stepped over keep the zero they started with.
+///
+/// **Why**: whether the next flow reads the next base is close to a coin toss, and the processor's
+/// wrong guesses make the walk over the flows twice as long as this one, which has nothing to
+/// guess. The flow tools make a key or more for every read.
+///
+/// Any other order, such as one of the longer ones that read a base twice, takes the reference's
+/// walk.
+pub fn base_array_to_key_and_flows(
+    bases: &[u8],
+    flow_order: &str,
+    mut each: impl FnMut(usize),
+) -> Option<Vec<i32>> {
+    const NOWHERE: u8 = u8::MAX;
+    let order = flow_order.as_bytes();
+    let period = order.len();
+    // The place in the order of each of the 256 bytes a base could be, looked up by the byte.
+    let mut places = [NOWHERE; 256];
+    // Whether that says it all: no byte has two places, and an `N`, which goes anywhere, has none.
+    let mut once = period < usize::from(NOWHERE) && !order.contains(&b'N');
+    for (place, base) in order.iter().enumerate() {
+        once &= places[usize::from(*base)] == NOWHERE;
+        places[usize::from(*base)] = place as u8;
+    }
+    if !once {
+        return walk_flows(bases, order, each);
+    }
+    // Zeros for as many flows as there can be, a base being less than a period past the one before
+    // it. The key is cut to its length at the end.
+    let mut key = vec![0i32; period * bases.len()];
+    // The flow of the base before and its place in the order: the first flow, before the first base.
+    let (mut flow, mut here) = (0usize, 0usize);
+    for base in bases {
+        let place = match *base {
+            b'N' => here,
+            base => usize::from(places[usize::from(base)]),
+        };
+        // A base that no flow reads: the reference goes round the order once and gives up.
+        if place == usize::from(NOWHERE) {
+            return None;
+        }
+        let round = if place < here { period } else { 0 };
+        flow += round + place - here;
+        here = place;
+        key[flow] += 1;
+        each(flow);
+    }
+    key.truncate(if bases.is_empty() { 0 } else { flow + 1 });
+    Some(key)
+}
+
+/// The reference's own walk, a flow at a time.
+fn walk_flows(bases: &[u8], flow: &[u8], mut each: impl FnMut(usize)) -> Option<Vec<i32>> {
     let period = flow.len();
     let mut result: Vec<i32> = Vec::new();
     let mut loc = 0usize;
@@ -132,6 +197,7 @@ pub fn base_array_to_key(bases: &[u8], flow_order: &str) -> Option<Vec<i32>> {
             while loc < bases.len() && (bases[loc] == flow_base || bases[loc] == b'N') {
                 loc += 1;
                 count += 1;
+                each(flow_number);
             }
             result.push(count);
             period_guard = 0;
