@@ -461,6 +461,7 @@ pub fn prepare_region(
         // `goodAndBadPileupEvents`: the bad ones leave the trimmer's events, the good ones join.
         if let Some((detection, loci)) = context.pileup {
             let (good, bad) = crate::pileup_based_alleles::good_and_bad_pileup_events(
+                &region.span().contig,
                 crate::pileup_based_alleles::region_loci(loci, &region),
                 detection,
                 context.contig_bases,

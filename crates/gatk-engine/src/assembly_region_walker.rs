@@ -281,6 +281,10 @@ pub struct WalkerReads<'r> {
 /// How wide [`WalkerReads::window`] walks: the reads held are the depth times this plus a read.
 pub const WINDOW: i32 = 20_000;
 
+/// How many ready regions a [`ShardWalk`] that stops at the draws hands out without one: the tool
+/// may hold what it saw at every locus and in every read until their region is called.
+const REGIONS_AT_ONCE: usize = 4096;
+
 impl<'r> WalkerReads<'r> {
     /// Every filtered read of the file, in hand: each shard picks out its own.
     pub fn held(reads: &'r [BamRecord], header: &'r SamHeader) -> WalkerReads<'r> {
@@ -678,7 +682,8 @@ impl Gated<'_> {
 }
 
 /// One shard's traversal, which can stop at each draw its downsampler makes from the generator
-/// until the regions the reference calls before that draw are called.
+/// until the regions the reference calls before that draw are called, and after every few thousand
+/// regions.
 ///
 /// The reference pulls reads lazily. `PushToPullIterator` downsamples a start's reads when it hands
 /// out the last read before them, htsjdk's `PeekableIterator` under `LocusIteratorByState` holds one
@@ -885,9 +890,14 @@ impl<'a, 'h: 'a, 'r: 's, 's> ShardWalk<'a, 'h, 'r, 's> {
             if let Some((loci, bounds)) = walked {
                 self.walk_window(&loci, bounds, is_active)?;
             }
-            if let Some((_, after)) = draws {
-                if self.release_before(after, needs_reads) {
-                    return Ok(true);
+            // The regions called before a draw later on hold those called before one here, so
+            // enough of them are handed out without waiting for it.
+            let after = match draws {
+                Some((_, after)) => after,
+                None if self.stop_at_draws
+                    && self.cutter.as_ref().expect("not done").ready_len() >= REGIONS_AT_ONCE =>
+                {
+                    self.stream.last[0]
                 }
                 None => continue,
             };

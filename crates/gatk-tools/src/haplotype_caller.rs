@@ -522,9 +522,7 @@ fn call_variants_into(
         let loci: std::cell::RefCell<Vec<crate::pileup_based_alleles::LocusSummary>> =
             Default::default();
         // The reads `isActive` gives `MZ`: every read of a non-empty pileup it examines.
-        let seen: std::cell::RefCell<
-            std::collections::HashSet<crate::pileup_based_alleles::ReadKey>,
-        > = Default::default();
+        let seen: std::cell::RefCell<crate::pileup_based_alleles::SeenReads> = Default::default();
         let is_active: &mut dyn FnMut(
             &SimpleInterval,
             Option<&gatk_engine::locus_iterator::AlignmentContext<'_>>,
@@ -540,37 +538,21 @@ fn call_variants_into(
                     *force_call_filtered,
                 ) {
                     if detection.use_pileup_detection {
-                        let summary = match context {
-                            Some(context) => crate::pileup_based_alleles::LocusSummary::new(
+                        loci.borrow_mut().extend(context.and_then(|context| {
+                            crate::pileup_based_alleles::LocusSummary::new(
                                 context,
                                 0.0,
                                 ref_base,
                                 &bases,
                                 i32::from(arguments.assembly.min_base_quality_score),
                                 detection,
-                            ),
-                            None => crate::pileup_based_alleles::LocusSummary::empty(
-                                &locus.contig,
-                                locus.start,
-                                0.0,
-                                ref_base,
-                            ),
-                        };
-                        loci.borrow_mut().push(summary);
+                            )
+                        }));
                     }
                     return (1.0, None);
                 }
             }
             let Some(context) = context else {
-                if detection.use_pileup_detection {
-                    loci.borrow_mut()
-                        .push(crate::pileup_based_alleles::LocusSummary::empty(
-                            &locus.contig,
-                            locus.start,
-                            0.0,
-                            ref_base,
-                        ));
-                }
                 return (0.0, None);
             };
             // `getLocalActiveGenotyper(ref)`: the activity engine of the locus's ploidy.
@@ -587,13 +569,10 @@ fn call_variants_into(
             };
             let state = local.is_active(context, ref_base, header);
             if detection.use_pileup_detection {
-                for element in &context.pileup.elements {
-                    seen.borrow_mut()
-                        .insert(crate::pileup_based_alleles::read_key(element.read));
-                }
+                seen.borrow_mut().see(context);
                 let score = state.as_ref().map_or(0.0, |s| s.original_active_prob);
                 loci.borrow_mut()
-                    .push(crate::pileup_based_alleles::LocusSummary::new(
+                    .extend(crate::pileup_based_alleles::LocusSummary::new(
                         context,
                         score,
                         ref_base,
@@ -744,12 +723,13 @@ fn call_variants_into(
                 if let Some(failure) = failure.borrow_mut().take() {
                     return Err(failure);
                 }
-                let loci = loci.borrow();
+                let walked = loci.borrow();
                 let context = CallRegionContext {
                     pileup: (detection.use_pileup_detection && !genotyping.ramped_engine)
-                        .then_some((detection, loci.as_slice())),
+                        .then_some((detection, walked.as_slice())),
                     ..context.clone()
                 };
+                let mut called_to = 0;
                 let items = std::iter::from_fn(|| walk.next_region()).map(|traversed| {
                     let mut traversed = traversed.map_err(|error| {
                         HaplotypeCallerError::new(error.class(), error.message())
@@ -774,6 +754,7 @@ fn call_variants_into(
                     // `getLocalGenotypingEngine(region)`: the engine, and the arguments, of the span's
                     // ploidy.
                     let span = traversed.region.span().clone();
+                    called_to = span.end;
                     let local = ploidy_at(
                         &arguments.ploidy_regions,
                         &span.contig,
@@ -826,6 +807,13 @@ fn call_variants_into(
                 if !more {
                     break;
                 }
+                drop(walked);
+                // The next region starts after those called, its reads up to a padding before.
+                let mut loci = loci.borrow_mut();
+                let done = loci.partition_point(|locus| locus.position <= called_to);
+                loci.drain(..done);
+                seen.borrow_mut()
+                    .forget_before(called_to - arguments.region.assembly_region_padding);
             }
         }
     }

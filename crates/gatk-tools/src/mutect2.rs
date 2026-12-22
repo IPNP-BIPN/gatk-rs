@@ -322,8 +322,7 @@ fn call_variants_with(
         let detection = &arguments.pileup_detection;
         let mut loci: Vec<crate::pileup_based_alleles::LocusSummary> = Vec::new();
         // The reads `isActive` gives `MZ`: every read of a non-empty pileup it examines.
-        let mut seen: std::collections::HashSet<crate::pileup_based_alleles::ReadKey> =
-            std::collections::HashSet::new();
+        let mut seen = crate::pileup_based_alleles::SeenReads::default();
         // A windowed walk the clipper's order breaks is undone, `isActive`'s counts with it, and
         // the shard walked whole, as the reference's lazy iterator takes the reads.
         let windowed = WalkerReads {
@@ -370,30 +369,22 @@ fn call_variants_with(
                             });
                     if detection.use_pileup_detection {
                         let ref_base = bases[locus.start as usize - 1];
-                        loci.push(match context {
-                            Some(context) => crate::pileup_based_alleles::LocusSummary::new(
+                        loci.extend(context.and_then(|context| {
+                            crate::pileup_based_alleles::LocusSummary::new(
                                 context,
                                 0.0,
                                 ref_base,
                                 &bases,
                                 i32::from(arguments.assembly.min_base_quality_score),
                                 detection,
-                            ),
-                            None => crate::pileup_based_alleles::LocusSummary::empty(
-                                &locus.contig,
-                                locus.start,
-                                0.0,
-                                ref_base,
-                            ),
-                        });
+                            )
+                        }));
                     }
                     if forced {
                         return (1.0, None);
                     }
                     if let Some(context) = context.filter(|_| detection.use_pileup_detection) {
-                        for element in &context.pileup.elements {
-                            seen.insert(crate::pileup_based_alleles::read_key(element.read));
-                        }
+                        seen.see(context);
                     }
                     if active_error.is_some() {
                         return (0.0, None);
@@ -1276,6 +1267,7 @@ fn prepare_region(
     // `goodAndBadPileupEvents`: the good events join the trimmer's, the bad ones are not taken
     // out of them.
     let (good_pileup_events, _) = crate::pileup_based_alleles::good_and_bad_pileup_events(
+        &region.span().contig,
         crate::pileup_based_alleles::region_loci(context.pileup_loci, &region),
         &arguments.pileup_detection,
         context.contig_bases,

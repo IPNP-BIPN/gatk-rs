@@ -35,12 +35,13 @@ use gatk_engine::haplotype::Haplotype;
 use gatk_engine::java_hash::{byte_array_hash_code, JavaHashCode, JavaHashMap};
 use gatk_engine::locus_iterator::AlignmentContext;
 use gatk_engine::read::flags;
-use gatk_engine::read_utils::{read_index_for_reference_coordinate, READ_INDEX_NOT_FOUND};
+use gatk_engine::read_utils::{self, read_index_for_reference_coordinate, READ_INDEX_NOT_FOUND};
 use gatk_engine::smith_waterman::{SmithWatermanAligner, SwOverhangStrategy, SwParameters};
 use htsjdk_bam::cigar::Op;
 use htsjdk_bam::record::BamRecord;
 use htsjdk_bam::tag::{Tag, TagValue};
 use htsjdk_vcf::allele::Allele;
+use std::collections::HashMap;
 
 /// `MISMATCH_BASES_PERCENTAGE_TAG`.
 pub const MISMATCH_BASES_PERCENTAGE_TAG: [u8; 2] = *b"MZ";
@@ -116,7 +117,6 @@ struct ElementSummary {
 /// One locus of `region.getAlignmentData()`: its score and what its pileup counts.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LocusSummary {
-    pub contig: String,
     pub position: i32,
     /// `getActivityScore()`, the `originalActiveProb` of the locus's activity state.
     pub activity_score: f64,
@@ -127,20 +127,9 @@ pub struct LocusSummary {
 }
 
 impl LocusSummary {
-    /// A locus no read covers.
-    pub fn empty(contig: &str, position: i32, activity_score: f64, ref_base: u8) -> LocusSummary {
-        LocusSummary {
-            contig: contig.to_string(),
-            position,
-            activity_score,
-            ref_base,
-            depth: 0,
-            elements: Vec::new(),
-        }
-    }
-
     /// The counting half of `goodAndBadPileupEvents` for one locus, over `contig_bases` (the whole
-    /// contig, 0-based) for the reads' mismatch rates.
+    /// contig, 0-based) for the reads' mismatch rates. `None` for a locus that counts nothing and
+    /// whose score does not matter to the locus before it, as one no read covers always is.
     pub fn new(
         context: &AlignmentContext<'_>,
         activity_score: f64,
@@ -148,7 +137,7 @@ impl LocusSummary {
         contig_bases: &[u8],
         min_base_quality_score: i32,
         arguments: &PileupDetectionArguments,
-    ) -> LocusSummary {
+    ) -> Option<LocusSummary> {
         let mut depth = context.pileup.elements.len() as i32;
         let mut elements = Vec::new();
         for element in &context.pileup.elements {
@@ -180,14 +169,18 @@ impl LocusSummary {
                 bad_assembly: is_bad_assembly_read(mismatch, arguments),
             });
         }
-        LocusSummary {
-            contig: context.contig.clone(),
+        let threshold = arguments.active_region_phred_threshold;
+        if elements.is_empty() && !(threshold > 0.0 && activity_score > threshold) {
+            return None;
+        }
+        elements.shrink_to_fit();
+        Some(LocusSummary {
             position: context.position,
             activity_score,
             ref_base,
             depth,
             elements,
-        }
+        })
     }
 }
 
@@ -228,18 +221,78 @@ pub fn mismatch_percentage(read: &BamRecord, contig_bases: &[u8]) -> i32 {
     (MISMATCH_BASES_PERCENTAGE_ADJUSTMENT * f64::from(nm - indel) / f64::from(aligned)) as i32
 }
 
-/// A read as `isActive`'s pileups hold it: what identifies it among the walker's reads.
-pub type ReadKey = (String, u16, i32);
+/// The reads `isActive` saw in its pileups, each by what identifies it among the walker's reads:
+/// under its name, its flags and start, and its end.
+#[derive(Debug, Default)]
+pub struct SeenReads {
+    reads: HashMap<String, Vec<(u16, i32, i32)>>,
+    /// The last pileup seen: its position, and where its reads keep their names.
+    last: (i32, Vec<*const u8>),
+}
 
-pub fn read_key(read: &BamRecord) -> ReadKey {
-    (read.read_name.clone(), read.flags, read.alignment_start)
+impl SeenReads {
+    /// The reads of a locus's pileup, which come in the same order at every locus.
+    pub fn see(&mut self, context: &AlignmentContext<'_>) {
+        let (last_position, last) = std::mem::take(&mut self.last);
+        let mut last = last.as_slice();
+        let elements = &context.pileup.elements;
+        for read in elements.iter().map(|element| element.read) {
+            // A name's address is its read's own while the read lives, and one freed since goes to
+            // a read that starts later.
+            let name = read.read_name.as_ptr();
+            if read.alignment_start <= last_position && !read.read_name.is_empty() {
+                if let Some(at) = last.iter().position(|&before| before == name) {
+                    last = &last[at + 1..];
+                    continue;
+                }
+            }
+            self.insert(read);
+        }
+        let names = elements
+            .iter()
+            .map(|element| element.read.read_name.as_ptr());
+        self.last = (context.position, names.collect());
+    }
+
+    fn insert(&mut self, read: &BamRecord) {
+        if self.contains(read) {
+            return;
+        }
+        let read_and_end = (read.flags, read.alignment_start, read_utils::end(read));
+        match self.reads.get_mut(&read.read_name) {
+            Some(reads) => reads.push(read_and_end),
+            None => {
+                self.reads
+                    .insert(read.read_name.clone(), vec![read_and_end]);
+            }
+        }
+    }
+
+    fn contains(&self, read: &BamRecord) -> bool {
+        self.reads.get(&read.read_name).is_some_and(|reads| {
+            (reads.iter())
+                .any(|&(flags, start, _)| (flags, start) == (read.flags, read.alignment_start))
+        })
+    }
+
+    /// Drops the reads that end before `position`.
+    pub fn forget_before(&mut self, position: i32) {
+        self.reads.retain(|_, reads| {
+            reads.retain(|&(_, _, end)| end >= position);
+            !reads.is_empty()
+        });
+    }
+
+    pub fn clear(&mut self) {
+        *self = SeenReads::default();
+    }
 }
 
 /// `addMismatchPercentageToRead` as `isActive` calls it on every read of a non-empty pileup with
 /// pileup detection: each of the region's reads the walker saw gains `MZ`, computed as it was then.
 pub fn tag_mismatch_percentage(
     region: &mut gatk_engine::assembly_region::AssemblyRegion,
-    seen: &std::collections::HashSet<ReadKey>,
+    seen: &SeenReads,
     contig_bases: &[u8],
 ) {
     for read in region.reads_mut() {
@@ -247,7 +300,7 @@ pub fn tag_mismatch_percentage(
             .tags
             .get(Tag::new(&MISMATCH_BASES_PERCENTAGE_TAG))
             .is_some()
-            || !seen.contains(&read_key(read))
+            || !seen.contains(read)
         {
             continue;
         }
@@ -366,9 +419,10 @@ fn to_event_map<K: JavaHashCode + PartialEq + Clone>(
 }
 
 /// `goodAndBadPileupEvents(alignmentData, args, header, minBaseQualityScore)`: the good and the bad
-/// events, each in its `HashSet`'s iteration order. `contig_bases` is the whole contig, for the
-/// deletions' reference alleles.
+/// events, each in its `HashSet`'s iteration order. `contig_bases` is the whole of `contig`, for
+/// the deletions' reference alleles.
 pub fn good_and_bad_pileup_events(
+    contig: &str,
     loci: &[LocusSummary],
     arguments: &PileupDetectionArguments,
     contig_bases: &[u8],
@@ -383,8 +437,10 @@ pub fn good_and_bad_pileup_events(
         let mut only_track_deletions = false;
         if threshold > 0.0 && locus.activity_score < threshold {
             if arguments.detect_indels
-                && i + 1 < loci.len()
-                && loci[i + 1].activity_score > threshold
+                // A region has no gap, and a locus that is not there scored no more than this.
+                && loci.get(i + 1).is_some_and(|next| {
+                    next.position == locus.position + 1 && next.activity_score > threshold
+                })
             {
                 only_track_deletions = true;
             } else {
@@ -416,7 +472,7 @@ pub fn good_and_bad_pileup_events(
         }
         let reference = || Allele::create(&[locus.ref_base], true).map_err(|e| format!("{e:?}"));
         let event = |r: Allele, a: Allele| {
-            Event::new(&locus.contig, locus.position, r, a).map_err(|e| e.message())
+            Event::new(contig, locus.position, r, a).map_err(|e| e.message())
         };
         let snp_events = to_event_map(&snps, |base| {
             event(
@@ -798,4 +854,69 @@ fn filter_pileup_haplotypes(
         .take(count.max(0) as usize)
         .map(|(_, h)| h)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gatk_engine::pileup::PileupElement;
+    use gatk_engine::read_pileup::ReadPileup;
+    use htsjdk_bam::cigar::{Cigar, CigarElement};
+
+    /// The walker's windows let go of the reads behind them, so a name's address comes back on
+    /// another read: `see` still has every read of every pileup.
+    #[test]
+    fn every_read_of_every_pileup_is_seen() {
+        let mut random = gatk_engine::java_random::JavaRandom::new(11);
+        let (mut start, mut starts) = (1, Vec::new());
+        for _ in 0..3000 {
+            start += random.next_int_bound(3);
+            starts.push((start, 1 + random.next_int_bound(40)));
+        }
+        let read = |i: usize, (start, length): (i32, i32)| BamRecord {
+            read_name: format!("a read's name, long enough for an allocation {i}"),
+            alignment_start: start,
+            cigar: Cigar {
+                elements: vec![CigarElement {
+                    length: length as u32,
+                    op: Op::M,
+                }],
+            },
+            read_bases: vec![b'A'; length as usize],
+            base_qualities: vec![30; length as usize],
+            ..BamRecord::default()
+        };
+        let mut seen = SeenReads::default();
+        let (mut held, mut next) = (Vec::<BamRecord>::new(), 0);
+        for window in (1..start + 40).step_by(25) {
+            held.retain(|read| read_utils::end(read) >= window);
+            while next < starts.len() && starts[next].0 < window + 25 {
+                held.push(read(next, starts[next]));
+                next += 1;
+            }
+            // A locus in ten is not examined, as one a given allele overlaps.
+            for position in (window..window + 25).filter(|position| position % 10 != 3) {
+                let elements: Vec<_> = (held.iter())
+                    .filter(|read| read.alignment_start <= position)
+                    .filter_map(|read| {
+                        PileupElement::for_read_and_offset(read, position - read.alignment_start)
+                    })
+                    .collect();
+                let contig = "chr1".to_string();
+                let pileup = ReadPileup::new(&contig, position, elements);
+                let context = AlignmentContext {
+                    contig,
+                    position,
+                    pileup,
+                };
+                seen.see(&context);
+                for element in &context.pileup.elements {
+                    assert!(seen.contains(element.read), "{position}");
+                }
+            }
+            seen.forget_before(window - 10);
+        }
+        assert_eq!(next, starts.len());
+        assert!(seen.reads.len() < 100, "{}", seen.reads.len());
+    }
 }
