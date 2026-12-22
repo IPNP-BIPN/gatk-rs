@@ -287,12 +287,10 @@ pub fn undo_distant_mate_alterations(
     Ok(copy)
 }
 
-/// `PrintDistantMates`: every read the traversal reaches, moved onto its mate, coordinate-sorted.
+/// `PrintDistantMates`: every read the traversal reaches, moved onto its mate, sorted.
 ///
 /// The sort is `preSorted = false`, not a tidying step: the transform makes the traversal order
-/// wrong, and htsjdk's sorting collection sorts what it is handed with
-/// [`htsjdk_bam::coordinate::compare`]. A stable sort, because two records that compare equal keep
-/// the order they arrived in.
+/// wrong, and htsjdk's sorting collection puts what it is handed in the header's order.
 pub fn print_distant_mates(
     source: &ReadsDataSource,
     options: &Options,
@@ -359,21 +357,29 @@ pub fn print_distant_mates_to(
 /// `maxRecordsInRam`.
 const SORT_BUDGET: usize = 64 << 20;
 
-/// Every read the traversal reaches, moved onto its mate, in coordinate order.
-fn moved_reads(
-    source: &ReadsDataSource,
+/// Every read the traversal reaches, moved onto its mate, in the header's order.
+fn moved_reads<'a>(
+    source: &'a ReadsDataSource,
     options: &Options,
-    filter: &dyn Fn(&BamRecord) -> bool,
+    filter: &'a dyn Fn(&BamRecord) -> bool,
     tmp_dir: &std::path::Path,
-) -> Result<impl Iterator<Item = Result<BamRecord, ReadsError>>, ReadsError> {
+) -> Result<Box<dyn Iterator<Item = Result<BamRecord, ReadsError>> + 'a>, ReadsError> {
     let unspilled = |error: std::io::Error| ReadsError::Io(error.to_string());
-    let mut sorter = ExternalSorter::new(SortedRead::by_coordinate, SORT_BUDGET, tmp_dir);
-    for read in crate::read_walker::traverse_iter(source, &options.intervals, false, filter)? {
-        let moved = move_to_mate(read?, source.header());
-        sorter.push(SortedRead::new(moved)).map_err(unspilled)?;
+    let header = source.header();
+    let moved = crate::read_walker::traverse_iter(source, &options.intervals, false, filter)?
+        .map(|read| Ok(move_to_mate(read?, header)));
+    let compare: fn(&SortedRead, &SortedRead) -> Ordering = match header.attributes.get("SO") {
+        Some("coordinate") => SortedRead::by_coordinate,
+        Some("queryname") => SortedRead::by_query_name,
+        _ => return Ok(Box::new(moved)),
+    };
+    let mut sorter = ExternalSorter::new(compare, SORT_BUDGET, tmp_dir);
+    for read in moved {
+        sorter.push(SortedRead::new(read?)).map_err(unspilled)?;
     }
     let sorted = sorter.finish().map_err(unspilled)?;
-    Ok(sorted.map(move |read| read.map(SortedRead::into_record).map_err(unspilled)))
+    let sorted = sorted.map(move |read| read.map(SortedRead::into_record).map_err(unspilled));
+    Ok(Box::new(sorted))
 }
 
 /// The output order of a set of altered records, for a caller that wants the order without the

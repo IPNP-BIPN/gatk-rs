@@ -165,10 +165,8 @@ fn check_consistency(reports: &[&RoleReport<'_>]) -> Result<(), AnalyzeCovariate
 /// two reports built with different indel contexts are combined without a word. (The `15` in
 /// `new LinkedHashMap<>(15)` is the map's initial capacity and not a count of the checks.)
 ///
-/// The order is the reference's, because the message lists the differences in that order.
-///
-/// shortcut: the reference compares `default_platform` and `force_platform` too, which the port
-/// writes as `null` whatever the hidden arguments say; compare them once it carries them.
+/// The order is the reference's, because the message lists the differences in that order, and an
+/// absent string is an empty pair of braces.
 fn compare_report_arguments(first: &RoleReport<'_>, other: &RoleReport<'_>) -> Vec<String> {
     let mut differences = Vec::new();
     let mut compare = |name: &str, left: String, right: String| {
@@ -192,6 +190,7 @@ fn compare_report_arguments(first: &RoleReport<'_>, other: &RoleReport<'_>) -> V
         left.mismatches_context_size.to_string(),
         right.mismatches_context_size.to_string(),
     );
+    let text = |value: &Option<String>| value.clone().unwrap_or_default();
     compare(
         "mismatches_default_quality",
         left.mismatches_default_quality.to_string(),
@@ -218,14 +217,24 @@ fn compare_report_arguments(first: &RoleReport<'_>, other: &RoleReport<'_>) -> V
         (right.low_qual_tail as i8).to_string(),
     );
     compare(
+        "default_platform",
+        text(&left.default_platform),
+        text(&right.default_platform),
+    );
+    compare(
+        "force_platform",
+        text(&left.force_platform),
+        text(&right.force_platform),
+    );
+    compare(
         "quantizing_levels",
         first.report.quantizing_levels.to_string(),
         other.report.quantizing_levels.to_string(),
     );
     compare(
         "binary_tag_name",
-        left.binary_tag_name.clone().unwrap_or_default(),
-        right.binary_tag_name.clone().unwrap_or_default(),
+        text(&left.binary_tag_name),
+        text(&right.binary_tag_name),
     );
     differences
 }

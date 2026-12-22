@@ -214,7 +214,7 @@ pub fn read_anonymizer(
     filter: &dyn Fn(&BamRecord) -> bool,
 ) -> Result<(Vec<u8>, Option<Vec<u8>>), ReadsError> {
     let records = crate::read_walker::traverse(source, &options.intervals, filter)?;
-    let anonymised: Vec<BamRecord> = records
+    let mut anonymised: Vec<BamRecord> = records
         .into_iter()
         .map(|record| {
             let start = gatk_engine::read_utils::start(&record).max(1) as usize - 1;
@@ -223,6 +223,7 @@ pub fn read_anonymizer(
         })
         .collect();
     let header = header_for_sam_writer(source.header(), TOOL_NAME, options);
+    crate::sam_output::sort_as_written(&header, &mut anonymised);
     write_records(&header, &anonymised, options.create_output_bam_index)
 }
 
@@ -264,6 +265,7 @@ pub fn read_anonymizer_with(
         anonymised.push(anonymize_read(entry.read, &bases, arguments));
     }
     let header = header_for_sam_writer(source.header(), TOOL_NAME, options);
+    crate::sam_output::sort_as_written(&header, &mut anonymised);
     crate::sam_output::write_records_with(
         &header,
         &anonymised,
@@ -306,10 +308,12 @@ pub fn read_anonymizer_to(
         Ok(anonymize_read(read, &bases, arguments))
     });
     let header = header_for_sam_writer(source_header, TOOL_NAME, options);
+    // `createSAMWriter(output, false)`: reads at one place change order.
+    let sorted = crate::sam_output::sorted_as_written(&header, anonymised)?;
     crate::sam_output::write_bam_file(
         path,
         &header,
-        anonymised,
+        sorted,
         options.create_output_bam_index,
         level,
         deflater,

@@ -82,15 +82,15 @@ pub fn generate_argument_table(
     );
     row(
         "mismatches_default_quality",
-        Value::Int(arguments.mismatches_default_quality.into()),
+        Value::Int(arguments.mismatches_default_quality as i64),
     );
     row(
         "deletions_default_quality",
-        Value::Int(arguments.deletions_default_quality.into()),
+        Value::Int(arguments.deletions_default_quality as i64),
     );
     row(
         "insertions_default_quality",
-        Value::Int(arguments.insertions_default_quality.into()),
+        Value::Int(arguments.insertions_default_quality as i64),
     );
     row(
         "maximum_cycle_value",
@@ -100,21 +100,17 @@ pub fn generate_argument_table(
         "low_quality_tail",
         Value::Int(i64::from(arguments.low_qual_tail as i8)),
     );
-    row("default_platform", Value::Str("null".to_string()));
-    row("force_platform", Value::Str("null".to_string()));
+    row("default_platform", or_null(&arguments.default_platform));
+    row("force_platform", or_null(&arguments.force_platform));
     row("quantizing_levels", Value::Int(quantizing_levels as i64));
     row("recalibration_report", Value::Str("null".to_string()));
-    row(
-        "binary_tag_name",
-        Value::Str(
-            arguments
-                .binary_tag_name
-                .as_deref()
-                .unwrap_or("null")
-                .to_string(),
-        ),
-    );
+    row("binary_tag_name", or_null(&arguments.binary_tag_name));
     table
+}
+
+/// A string argument, `null` where it was not given.
+fn or_null(value: &Option<String>) -> Value {
+    Value::Str(value.as_deref().unwrap_or("null").to_string())
 }
 
 /// `QuantizationInfo.generateReportTable()`: one row per quality score, all 94 of them.

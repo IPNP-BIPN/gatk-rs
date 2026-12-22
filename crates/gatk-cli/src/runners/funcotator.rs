@@ -6,7 +6,8 @@
 //! writer's arguments) through `super`.
 
 use super::*;
-use gatk_tools::index_feature_file::java_file_uri;
+
+pub(super) use gatk_tools::gatk_path::file_uri as java_file_uri;
 
 /// `FuncotatorDataSourceDownloader`: a data source archive copied, checked and unpacked.
 ///

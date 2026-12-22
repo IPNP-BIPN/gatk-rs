@@ -35,9 +35,9 @@ pub fn special(output: &Path) -> bool {
 }
 
 /// `output` opened as the reference opens it: made when it is not there, emptied when it is.
-pub fn open(output: &Path) -> io::Result<Box<dyn Write>> {
+pub fn open(output: &Path) -> io::Result<Box<dyn Write + Send>> {
     let special = special(output);
-    let opened: Box<dyn Write> = if output == Path::new("/dev/stdout") {
+    let opened: Box<dyn Write + Send> = if output == Path::new("/dev/stdout") {
         // Not opened again: on Linux that would start over what is already in the file.
         Box::new(io::stdout())
     } else {

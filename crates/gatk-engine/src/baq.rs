@@ -94,9 +94,28 @@ pub enum BaqError {
     /// `UserException.MalformedRead`: the tag's difference takes the quality below zero. Only a
     /// hand-written tag can reach this, because `encode_bq_tag` cannot produce one.
     BaqLargerThanQuality { name: String, locus: String },
+    /// `encodeBQTag`: a BAQ further above the quality than a tag character can say, with the read
+    /// as `GATKRead.toString` prints it.
+    TagBelowZero { read: String },
+    /// `UserException.MisencodedQualityScoresRead`: a quality too far above its BAQ.
+    MisencodedQuality { read: String, quality: i8, baq: i8 },
 }
 
 impl BaqError {
+    /// The Java class the reference throws.
+    pub fn java_class(&self) -> &'static str {
+        match self {
+            BaqError::MissingTag(_) => "java.lang.IllegalStateException",
+            BaqError::BaqLargerThanQuality { .. } => {
+                "org.broadinstitute.hellbender.exceptions.UserException$MalformedRead"
+            }
+            BaqError::MisencodedQuality { .. } => {
+                "org.broadinstitute.hellbender.exceptions.UserException$MisencodedQualityScoresRead"
+            }
+            _ => "org.broadinstitute.hellbender.exceptions.GATKException",
+        }
+    }
+
     pub fn message(&self) -> String {
         match self {
             BaqError::QualityLengthMismatch => {
@@ -115,6 +134,14 @@ impl BaqError {
             BaqError::BaqLargerThanQuality { name, locus } => format!(
                 "Read {name} {locus} is malformed: BAQ tag error: the BAQ value is larger than the \
                  base quality"
+            ),
+            BaqError::TagBelowZero { read } => {
+                format!("BAQ tag calculation error.  BAQ value above base quality at {read}")
+            }
+            BaqError::MisencodedQuality { read, quality, baq } => format!(
+                "Read {read} is malformed: Read is using the wrong encoding for quality scores: we \
+                 encountered an extremely high quality score ({quality}) with BAQ correction factor \
+                 of {baq}"
             ),
         }
     }
@@ -487,15 +514,27 @@ pub fn state_aligned_position(state: i32) -> i32 {
 /// `encodeBQTag(read, baq)`: the **difference** between the quality and the BAQ, not the BAQ.
 ///
 /// `(char)(quality - baq + 64)`, so a read whose BAQ equals its quality carries a tag of all `@`,
-/// and a BAQ above the quality encodes below `@` rather than being refused.
-pub fn encode_bq_tag(qualities: &[u8], baq: &[u8]) -> String {
+/// and a BAQ above the quality encodes below `@`. What a byte cannot hold is refused, `read` naming
+/// the read there.
+pub fn encode_bq_tag(
+    qualities: &[u8],
+    baq: &[u8],
+    read: impl Fn() -> String,
+) -> Result<Vec<u8>, BaqError> {
     qualities
         .iter()
         .zip(baq)
-        .map(|(quality, baq)| {
-            // The arithmetic is on Java `int`s, so it can leave the byte range before the cast.
-            let bq = 64 + *quality as i32 - *baq as i32;
-            char::from_u32(bq as u32).unwrap_or('\u{0}')
+        .map(|(&quality, &baq)| {
+            let (quality, baq) = (quality as i8, baq as i8);
+            match 64 + i32::from(quality) - i32::from(baq) {
+                tag @ 0..=127 => Ok(tag as u8),
+                ..0 => Err(BaqError::TagBelowZero { read: read() }),
+                _ => Err(BaqError::MisencodedQuality {
+                    read: read(),
+                    quality,
+                    baq,
+                }),
+            }
         })
         .collect()
 }
@@ -668,9 +707,22 @@ mod tests {
     #[test]
     fn the_tag_is_the_difference_and_not_the_value() {
         // Equal quality and BAQ is the zero of the encoding.
-        assert_eq!(encode_bq_tag(&[40, 40, 40, 40], &[40, 40, 40, 40]), "@@@@");
+        let encode = |quality: &[u8], baq: &[u8]| encode_bq_tag(quality, baq, || "r".to_string());
+        assert_eq!(encode(&[40; 4], &[40; 4]), Ok(b"@@@@".to_vec()));
         // A BAQ above the quality encodes below `@`.
-        assert_eq!(encode_bq_tag(&[40], &[41]), "?");
+        assert_eq!(encode(&[40], &[41]), Ok(b"?".to_vec()));
+        // `encodeBQTag`'s two refusals.
+        assert_eq!(
+            encode(&[0], &[65]),
+            Err(BaqError::TagBelowZero {
+                read: "r".to_string()
+            })
+        );
+        assert_eq!(
+            encode(&[70], &[4]).unwrap_err().message(),
+            "Read r is malformed: Read is using the wrong encoding for quality scores: we \
+             encountered an extremely high quality score (70) with BAQ correction factor of 4"
+        );
         assert_eq!(
             calc_baq_from_tag("r", "chr1:1-4", &[40, 40, 40, 40], Some("@@@@"), false).unwrap(),
             vec![40, 40, 40, 40]

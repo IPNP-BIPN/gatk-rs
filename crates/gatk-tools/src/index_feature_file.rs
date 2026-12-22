@@ -153,34 +153,10 @@ fn wrapped(error: &htsjdk_tribble::index_write::CreateError) -> String {
     format!("{}: {}", error.class().replace('$', "."), error.message())
 }
 
-/// `Path.toUri().toString()` for a local path: `file://` in front of the ABSOLUTE path, the
-/// characters a URI cannot carry escaped, and a trailing slash when the path is an existing
-/// directory.
-pub fn java_file_uri(path: &str) -> String {
-    let absolute = std::env::current_dir().unwrap_or_default().join(path);
-    let mut out = String::from("file:///");
-    for byte in absolute.to_string_lossy().bytes() {
-        // A `Path` keeps no empty name: `a//b` is `a/b`.
-        if byte == b'/' && out.ends_with('/') {
-            continue;
-        }
-        let keep = byte.is_ascii_alphanumeric() || b"/-_.!~*'()@&=+$,;:".contains(&byte);
-        if keep {
-            out.push(byte as char);
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    if absolute.is_dir() && !out.ends_with('/') {
-        out.push('/');
-    }
-    out
-}
-
 /// The file whose identity the index header records.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Source {
-    /// The path, whose [`java_file_uri`] is in the header: htsjdk refuses an index with any other.
+    /// The path, whose [`file_uri`](crate::gatk_path::file_uri) is in the header: htsjdk refuses an index with any other.
     pub path: String,
     /// `lastModified()` in milliseconds. The golden masks it, so this defaults to zero and a
     /// caller that wants the reference's bytes supplies the real one.
@@ -618,7 +594,7 @@ pub fn build_from(
         }
     })?;
 
-    let indexed_path = java_file_uri(&source.path);
+    let indexed_path = crate::gatk_path::file_uri(&source.path);
     let (index_type, properties, contigs, interval_contigs) = match index_kind(file_name) {
         IndexKind::Tabix => {
             // A tabix index is not a Tribble index with a different header, and it is not built

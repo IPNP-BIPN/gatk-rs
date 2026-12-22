@@ -502,6 +502,7 @@ fn mutect2_run(parser: &Parser, stream: bool) -> Outcome {
     // walked again whole (`mutect2::call_variants`).
     let refused = std::cell::RefCell::new(None);
     let mut walker_reads = super::queried_reads(
+        parser,
         &source,
         &header,
         &prepare,

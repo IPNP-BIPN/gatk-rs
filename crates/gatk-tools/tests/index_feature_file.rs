@@ -259,7 +259,7 @@ fn the_header_names_the_file_by_its_uri() {
         ("//data//./a.vcf", "file:///data/./a.vcf".to_string()),
         (
             "a.vcf",
-            format!("{}a.vcf", gatk_tools::index_feature_file::java_file_uri("")),
+            format!("{}a.vcf", gatk_tools::gatk_path::file_uri("")),
         ),
     ] {
         let index = build(&input(&text, "plain"), &Source::new(path), path).expect("an index");

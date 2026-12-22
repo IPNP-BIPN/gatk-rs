@@ -349,7 +349,7 @@ fn the_base_quality_test_is_strict() {
     );
 }
 
-/// To Java a quality of 128 or more is negative.
+/// To Java a quality of 128 or more is negative. From the source, not run.
 #[test]
 fn a_negative_quality_is_not_counted() {
     let read = |quality: u8| Read {

@@ -29,8 +29,10 @@ pub fn metrics_read_filter(record: &BamRecord, pf_only: bool, aligned_only: bool
 
 /// The original qualities, or what a task that reads them fails with.
 pub fn original_qualities(record: &BamRecord) -> Result<Option<Vec<u8>>, String> {
-    gatk_engine::read_utils::original_base_qualities(record)
-        .map_err(|message| format!("java.lang.IllegalArgumentException: {message}"))
+    gatk_engine::read_utils::original_base_qualities(record).map_err(|refused| {
+        let class = gatk_engine::read_utils::InvalidFastqCharacter::JAVA_CLASS;
+        format!("{class}: {}", refused.message())
+    })
 }
 
 /// What Java's array access throws at `index`.

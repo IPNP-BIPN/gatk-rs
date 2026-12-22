@@ -21,7 +21,6 @@
 
 use htsjdk_bam::cigar::{Cigar, Op};
 use htsjdk_bam::record::BamRecord;
-use htsjdk_bam::tag::Tag;
 
 use crate::read;
 
@@ -306,6 +305,57 @@ pub const BQSR_BASE_INSERTION_QUALITIES: [u8; 2] = *b"BI";
 /// `ReadUtils.BQSR_BASE_DELETION_QUALITIES`.
 pub const BQSR_BASE_DELETION_QUALITIES: [u8; 2] = *b"BD";
 
+/// A character `SAMUtils.fastqToPhred` refuses, with an `IllegalArgumentException`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidFastqCharacter(pub char);
+
+impl InvalidFastqCharacter {
+    pub const JAVA_CLASS: &'static str = "java.lang.IllegalArgumentException";
+
+    pub fn message(&self) -> String {
+        format!("Invalid fastq character: {}", self.0)
+    }
+}
+
+/// `SAMUtils.fastqToPhred`: ASCII minus 33, refusing anything outside the printable range.
+pub fn fastq_to_phred(text: &str) -> Result<Vec<u8>, InvalidFastqCharacter> {
+    text.chars()
+        .map(|character| match character {
+            '!'..='~' => Ok(character as u8 - 33),
+            _ => Err(InvalidFastqCharacter(character)),
+        })
+        .collect()
+}
+
+/// `ReadUtils.getOriginalBaseQualities`: `None` for no `OQ` tag and for an empty one, which leaves
+/// `resetOriginalBaseQualities` nothing to set. A tag of another type is read as its text
+/// (`getAttributeAsString`), so `OQ:i:5` is one quality.
+pub fn original_base_qualities(
+    record: &BamRecord,
+) -> Result<Option<Vec<u8>>, InvalidFastqCharacter> {
+    use htsjdk_bam::tag::TagValue;
+    let tag = htsjdk_bam::tag::Tag::new(b"OQ");
+    let phred = |text: &str| {
+        Some(text)
+            .filter(|text| !text.is_empty())
+            .map(fastq_to_phred)
+            .transpose()
+    };
+    if let Some(phred) = record.tags.with_str(tag, |text| text.map(phred)) {
+        return phred;
+    }
+    match record.tags.get(tag) {
+        Some(TagValue::Char(value)) => phred(&char::from(*value).to_string()),
+        Some(TagValue::Int(value)) => phred(&value.to_string()),
+        Some(TagValue::Float(value)) => phred(&htsjdk_bam::text::java_float_to_string(*value)),
+        Some(TagValue::ByteArray { values, .. }) => phred(&String::from_utf8_lossy(
+            &values.iter().map(|b| *b as u8).collect::<Vec<_>>(),
+        )),
+        // shortcut: the other arrays print their identity hash there, which differs by run.
+        _ => Ok(None),
+    }
+}
+
 /// `SAMUtils.fastqToPhred` over a tag: the tag is FASTQ text, not raw phred bytes.
 ///
 /// Returns `None` where the reference returns null, which is what makes the caller fall back to
@@ -317,20 +367,6 @@ fn indel_qualities(record: &BamRecord, tag: [u8; 2]) -> Option<Vec<u8>> {
         }
         _ => None,
     }
-}
-
-/// `getOriginalBaseQualities`: an absent or an empty `OQ` is none, and one that holds no quality is
-/// refused with the message of the `IllegalArgumentException` out of `SAMUtils.fastqToPhred`.
-pub fn original_base_qualities(record: &BamRecord) -> Result<Option<Vec<u8>>, String> {
-    let phred = |character: char| match u8::try_from(character) {
-        Ok(byte @ 33..=126) => Ok(byte - 33),
-        _ => Err(format!("Invalid fastq character: {character}")),
-    };
-    record.tags.with_str(Tag::new(b"OQ"), |text| {
-        text.filter(|text| !text.is_empty())
-            .map(|text| text.chars().map(phred).collect())
-            .transpose()
-    })
 }
 
 /// `ReadUtils.getBaseInsertionQualities`.

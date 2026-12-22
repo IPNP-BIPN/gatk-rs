@@ -1773,6 +1773,7 @@ fn run(parser: &Parser, tool: &str) -> Outcome {
     } else {
         let walker_reads = if queried {
             super::queried_reads(
+                parser,
                 &source,
                 &header,
                 &prepare,

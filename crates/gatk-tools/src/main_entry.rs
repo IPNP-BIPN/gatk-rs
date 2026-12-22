@@ -129,6 +129,22 @@ impl Thrown {
         }
     }
 
+    /// An exception by its binary name, whose class says which handler catches it.
+    pub fn of_class(exception: &'static str, message: impl Into<String>) -> Self {
+        let failure = if exception.starts_with(COMMANDLINE_EXCEPTION) {
+            Failure::CommandLine
+        } else if exception.starts_with(USER_EXCEPTION) {
+            Failure::User
+        } else {
+            Failure::Other
+        };
+        Self {
+            failure,
+            exception,
+            message: Some(message.into()),
+        }
+    }
+
     /// What `work` answers, or the exception that unwound through it.
     pub fn catch<T>(work: impl FnOnce() -> Result<T, Self>) -> Result<T, Self> {
         use gatk_engine::java_exception::JavaException;
