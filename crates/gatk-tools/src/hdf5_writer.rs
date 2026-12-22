@@ -44,9 +44,9 @@ pub struct Hdf5File {
 
 /// A group's children, by name.
 #[derive(Default)]
-struct Group {
-    groups: BTreeMap<String, Group>,
-    datasets: BTreeMap<String, Data>,
+struct Group<'a> {
+    groups: BTreeMap<&'a str, Group<'a>>,
+    datasets: BTreeMap<&'a str, &'a Data>,
 }
 
 impl Hdf5File {
@@ -55,6 +55,11 @@ impl Hdf5File {
     }
 
     /// A one-dimensional array of doubles.
+    /// A dataset handed over as it is held.
+    pub fn dataset(&mut self, path: &str, data: Data) {
+        self.datasets.insert(path.to_string(), data);
+    }
+
     pub fn double_array(&mut self, path: &str, values: &[f64]) {
         self.datasets.insert(
             path.to_string(),
@@ -92,9 +97,9 @@ impl Hdf5File {
             };
             let mut group = &mut root;
             for parent in parents {
-                group = group.groups.entry((*parent).to_string()).or_default();
+                group = group.groups.entry(parent).or_default();
             }
-            group.datasets.insert((*name).to_string(), data.clone());
+            group.datasets.insert(name, data);
         }
         let mut out = vec![0u8; 48];
         let root_address = write_group(&root, &mut out);
@@ -178,7 +183,8 @@ fn write_group(group: &Group, out: &mut Vec<u8>) -> u64 {
 
 /// A dataset: the raw data first, then the header that points at it.
 fn write_dataset(data: &Data, out: &mut Vec<u8>) -> u64 {
-    let (shape, datatype, raw): (Vec<u64>, Vec<u8>, Vec<u8>) = match data {
+    let at = out.len();
+    let (shape, datatype): (Vec<u64>, Vec<u8>) = match data {
         Data::Doubles { shape, values } => {
             let mut datatype = vec![0x11, 0x20, 0x3f, 0x00];
             datatype.extend_from_slice(&8u32.to_le_bytes());
@@ -186,36 +192,30 @@ fn write_dataset(data: &Data, out: &mut Vec<u8>) -> u64 {
             datatype.extend_from_slice(&64u16.to_le_bytes());
             datatype.extend_from_slice(&[52, 11, 0, 52]);
             datatype.extend_from_slice(&1023u32.to_le_bytes());
-            let raw = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-            (shape.clone(), datatype, raw)
+            out.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+            (shape.clone(), datatype)
         }
         Data::Strings(values) => {
             let width = values.iter().map(String::len).max().unwrap_or(0).max(1);
             // Class 3, version 1; null padded, ASCII.
             let mut datatype = vec![0x13, 0x01, 0x00, 0x00];
             datatype.extend_from_slice(&(width as u32).to_le_bytes());
-            let mut raw = Vec::with_capacity(width * values.len());
             for value in values {
-                raw.extend_from_slice(value.as_bytes());
-                raw.resize(raw.len() + width - value.len(), 0);
+                out.extend_from_slice(value.as_bytes());
+                out.resize(out.len() + width - value.len(), 0);
             }
-            (vec![values.len() as u64], datatype, raw)
+            (vec![values.len() as u64], datatype)
         }
     };
-    let address = if raw.is_empty() {
-        UNDEFINED
-    } else {
-        let at = out.len() as u64;
-        out.extend_from_slice(&raw);
-        at
-    };
+    let length = out.len() - at;
+    let address = if length == 0 { UNDEFINED } else { at as u64 };
     let mut dataspace = vec![2u8, shape.len() as u8, 0, 1];
     for dimension in &shape {
         dataspace.extend_from_slice(&dimension.to_le_bytes());
     }
     let mut layout = vec![3u8, 1];
     layout.extend_from_slice(&address.to_le_bytes());
-    layout.extend_from_slice(&(raw.len() as u64).to_le_bytes());
+    layout.extend_from_slice(&(length as u64).to_le_bytes());
     let messages = [
         Message {
             kind: 0x01,

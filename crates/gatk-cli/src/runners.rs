@@ -22413,12 +22413,81 @@ impl<'a> SortedSpans<'a> {
     }
 }
 
-/// A variant walker over one file with its records read, mapped and written one at a time, for a
-/// traversal in the file's own order.
+/// The driving variants of a walker over one file, read one at a time in the file's own order.
+struct StreamedVariants {
+    walker: VariantWalkerStart,
+    /// The input as its header alone.
+    file: htsjdk_vcf::reader::VcfFile,
+    /// What follows the header, until it is read.
+    lines: std::cell::Cell<Option<crate::vcf_stream::LineReader>>,
+    header_lines: usize,
+}
+
+impl StreamedVariants {
+    /// `None` on any refusal and for an input or intervals that cannot be read this way, so that
+    /// the tool then reads the whole file and refuses in its own words and order.
+    fn open(parser: &Parser, tool: &str) -> Option<StreamedVariants> {
+        let (walker, stream) = variant_walker_startup_streamed(parser, tool).ok()?;
+        let (lines, header_lines) = stream?;
+        let file = htsjdk_vcf::reader::read_vcf(&walker.text).ok()?;
+        let input = StreamedVariants {
+            walker,
+            file,
+            lines: Some(lines).into(),
+            header_lines,
+        };
+        input.spans()?;
+        Some(input)
+    }
+
+    /// What the traversal keeps, if it is not the whole file.
+    fn spans(&self) -> Option<Option<SortedSpans<'_>>> {
+        let intervals = self.walker.intervals.as_deref();
+        match gatk_engine::variant_source::intervals_for_traversal(intervals) {
+            Some(_) if !has_feature_index(&self.walker.input) => None,
+            Some(intervals) => Some(Some(SortedSpans::new(intervals)?)),
+            None => Some(None),
+        }
+    }
+
+    /// `apply` over the variants of the traversal, once. `None` as soon as `apply` answers it, and for a
+    /// record that is refused or whose contig the intervals name in another order than the file.
+    fn each(
+        &self,
+        mut apply: impl FnMut(htsjdk_vcf::variant::VariantContext) -> Option<()>,
+    ) -> Option<()> {
+        let spans = &self.spans()?;
+        let mut contig = 0;
+        let records = crate::vcf_stream::Records::new(
+            crate::vcf_stream::Body::Stream(self.lines.take()?),
+            &self.file,
+            self.header_lines,
+        )
+        .skipping(|line| spans.as_ref().is_some_and(|spans| spans.miss(line)));
+        for record in records {
+            let record = record.ok()?;
+            if let Some(spans) = spans {
+                if !spans.reach(&record.contig, record.start, record.stop) {
+                    continue;
+                }
+                // Contigs in another order than the intervals' are traversed in the intervals'.
+                let before = contig;
+                contig = (spans.contigs.iter()).position(|(name, _)| *name == record.contig)?;
+                if contig < before {
+                    return None;
+                }
+            }
+            apply(record)?;
+        }
+        Some(())
+    }
+}
+
+/// A variant walker over one file with its records read, mapped and written one at a time.
 ///
 /// `start` makes, of the input as its header alone, the output's header and the function from a
-/// record to what the tool writes for it, if anything. `None` on any refusal, having written
-/// nothing, so that the tool then reads the whole file and refuses in its own words and order.
+/// record to what the tool writes for it, if anything. `None` where [`StreamedVariants`] answers
+/// it, and on any refusal.
 fn variants_streamed<A>(
     parser: &Parser,
     tool: &str,
@@ -22429,56 +22498,46 @@ where
         htsjdk_vcf::variant::VariantContext,
     ) -> Option<Option<htsjdk_vcf::variant::VariantContext>>,
 {
+    let output = argument(parser, "output")?;
+    let input = StreamedVariants::open(parser, tool)?;
+    let (header, apply) = start(&input.file)?;
+    write_streamed(parser, &input, &output, true, header, apply)
+}
+
+/// [`variants_streamed`] from the output's header on, to a file `--output` may only begin to name.
+///
+/// `lenient` is for a tool whose whole-file writer is [`write_vcf_honouring_lenient`]: `--lenient`
+/// is looked at, and an empty list element is filled. The others write as `write_vcf` does.
+fn write_streamed(
+    parser: &Parser,
+    input: &StreamedVariants,
+    output: &str,
+    lenient: bool,
+    mut header: htsjdk_vcf::VcfHeader,
+    mut apply: impl FnMut(
+        htsjdk_vcf::variant::VariantContext,
+    ) -> Option<Option<htsjdk_vcf::variant::VariantContext>>,
+) -> Option<()> {
     use htsjdk_vcf::encoder::{MissingFields, VcfEncoder};
 
-    let (walker, stream) = variant_walker_startup_streamed(parser, tool).ok()?;
-    let (lines, header_lines) = stream?;
-    let intervals = walker.intervals.as_deref();
-    let spans = match gatk_engine::variant_source::intervals_for_traversal(intervals) {
-        Some(_) if !has_feature_index(&walker.input) => return None,
-        Some(intervals) => Some(SortedSpans::new(intervals)?),
-        None => None,
-    };
-    let output = argument(parser, "output")?;
-    let file = htsjdk_vcf::reader::read_vcf(&walker.text).ok()?;
-    let (mut header, mut apply) = start(&file)?;
-    let keep = variant_output_filter(parser, intervals).ok()?;
+    let keep = variant_output_filter(parser, input.walker.intervals.as_deref()).ok()?;
     let sites_only = flag(parser, "sites-only-vcf-output");
     apply_sites_only(parser, &mut header, &mut []);
 
-    let missing = if flag(parser, "lenient") {
+    let missing = if lenient && flag(parser, "lenient") {
         MissingFields::Allow
     } else {
         MissingFields::Refuse
     };
     let encoder = VcfEncoder::new(&header).with_missing_fields(missing);
-    let mut writer = VariantStreamWriter::create(parser, &output, &header.write(), None).ok()?;
+    let mut writer = VariantStreamWriter::create(parser, output, &header.write(), None).ok()?;
     let mut line = String::new();
-    let mut contig = 0;
-    let records = crate::vcf_stream::Records::new(
-        crate::vcf_stream::Body::Stream(lines),
-        &file,
-        header_lines,
-    )
-    .skipping(|line| spans.as_ref().is_some_and(|spans| spans.miss(line)));
-    for record in records {
-        let record = record.ok()?;
-        if let Some(spans) = &spans {
-            if !spans.reach(&record.contig, record.start, record.stop) {
-                continue;
-            }
-            // Contigs in another order than the intervals' are traversed in the intervals'.
-            let before = contig;
-            contig = (spans.contigs.iter()).position(|(name, _)| *name == record.contig)?;
-            if contig < before {
-                return None;
-            }
-        }
+    input.each(|record| {
         let Some(mut out) = apply(record)? else {
-            continue;
+            return Some(());
         };
         if !keep(&out) {
-            continue;
+            return Some(());
         }
         if sites_only {
             out.genotypes = Vec::new().into();
@@ -22486,10 +22545,13 @@ where
         line.clear();
         encoder.encode_into(&out, &mut line).ok()?;
         line.push('\n');
-        writer
-            .write_line(&gatk_engine::vcf_text::fill_empty_list_elements(&line))
-            .ok()?;
-    }
+        if lenient {
+            writer.write_line(&gatk_engine::vcf_text::fill_empty_list_elements(&line))
+        } else {
+            writer.write_line(&line)
+        }
+        .ok()
+    })?;
     writer.finish(parser).ok()
 }
 
@@ -26409,14 +26471,15 @@ pub fn calculate_average_combined_annotations(parser: &Parser) -> Outcome {
     use gatk_tools::calculate_average_combined_annotations as average;
 
     let annotations = arguments(parser, "summed-annotation-to-divide");
-    let streamed = variants_streamed(parser, "CalculateAverageCombinedAnnotations", |file| {
-        let header = average::header_with_averages(&file.header, &annotations).ok()?;
-        let annotations = &annotations;
-        Some((header, move |record| {
-            average::apply(&record, annotations).ok().map(Some)
-        }))
-    });
-    if streamed.is_some() {
+    let streamed = || {
+        let output = argument(parser, "output")?;
+        let input = StreamedVariants::open(parser, "CalculateAverageCombinedAnnotations")?;
+        let header = average::header_with_averages(&input.file.header, &annotations).ok()?;
+        write_streamed(parser, &input, &output, false, header, |record| {
+            average::apply(&record, &annotations).ok().map(Some)
+        })
+    };
+    if streamed().is_some() {
         return Ok(None);
     }
     let VariantWalkerStart {
