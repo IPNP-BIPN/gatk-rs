@@ -27667,7 +27667,7 @@ pub fn calculate_average_combined_annotations(parser: &Parser) -> Outcome {
         let input = StreamedVariants::open(parser, "CalculateAverageCombinedAnnotations")?;
         let header = average::header_with_averages(&input.file.header, &annotations).ok()?;
         let writer = write_streamed(parser, &input, &output, false, header, |record| {
-            average::apply(&record, &annotations).ok().map(Some)
+            average::apply(record, &annotations).ok().map(Some)
         });
         put_in_place(parser, writer?)
     };
@@ -27684,8 +27684,11 @@ pub fn calculate_average_combined_annotations(parser: &Parser) -> Outcome {
         Thrown::command_line("Argument output was missing: Argument 'output' is required")
     })?;
     let refused = |error: average::AverageError| Thrown {
-        failure: Failure::User,
-        exception: "org.broadinstitute.hellbender.exceptions.UserException",
+        failure: match error {
+            average::AverageError::Java(..) => Failure::Other,
+            _ => Failure::User,
+        },
+        exception: error.java_class(),
         message: Some(error.message()),
     };
 
@@ -27696,7 +27699,7 @@ pub fn calculate_average_combined_annotations(parser: &Parser) -> Outcome {
     let mut written = Vec::new();
     let mut failure = None;
     for record in kept {
-        match average::apply(record, &annotations) {
+        match average::apply(record.clone(), &annotations) {
             Ok(out) => {
                 if keep(&out) {
                     written.push(out);
