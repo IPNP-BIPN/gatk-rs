@@ -7854,6 +7854,15 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
         _ => ',',
     };
 
+    let minimum = number_or(parser, "min-base-quality", 0) as i64;
+    let maximum = number_or(parser, "max-base-quality", 127) as i64;
+    for (name, value) in [("min-base-quality", minimum), ("max-base-quality", maximum)] {
+        // Every one of the three is the PARSER's refusal, which is a `CommandLineException` and
+        // therefore status one, whichever side of the byte range the value fell out on.
+        coverage::check_base_quality(name, value)
+            .map_err(|error| Thrown::command_line(error.message()))?;
+    }
+
     let omissions = coverage::Omissions {
         locus_table: flag(parser, "omit-locus-table"),
         depth_output_at_each_base: flag(parser, "omit-depth-output-at-each-base"),
@@ -7902,7 +7911,8 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
 
     // `writeCoverageOutputHeaders`, which `SimpleCSVWriterWrapperWithHeader` refuses when a header
     // repeats a column: two partitions naming one id (a sample and its library both `NA12878`), or
-    // a threshold given twice. The writer has opened every file by then, and each is left empty.
+    // a threshold given twice. The writer has opened every file by then, and each is left empty, by
+    // this refusal and by the later ones (the bins, the reference's contig, the fragment modes).
     // shortcut: the per-sample summary's header is written at the END, so a threshold repeated
     // under `--omit-interval-statistics` fails there in GATK and is not refused here; upgrade if
     // a command line ever repeats one.
@@ -7945,32 +7955,32 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
             let mut seen = std::collections::HashSet::new();
             !header.split(separator).all(|column| seen.insert(column))
         };
+        if !omissions.depth_output_at_each_base {
+            write_file(&output, b"")?;
+        }
+        for (partition, _) in &partitions {
+            let base = format!("{output}.{}", file_partition(partition));
+            let mut empty = Vec::new();
+            if genes_too && *partition == "sample" {
+                empty.extend(["_gene_summary", "_gene_statistics"]);
+            }
+            if !omissions.interval_statistics {
+                empty.extend(["_interval_summary", "_interval_statistics"]);
+            }
+            if !omissions.per_sample_statistics {
+                empty.extend(["_summary", "_statistics"]);
+            }
+            if !omissions.locus_table {
+                empty.extend([
+                    "_cumulative_coverage_counts",
+                    "_cumulative_coverage_proportions",
+                ]);
+            }
+            for suffix in empty {
+                write_file(&format!("{base}{suffix}"), b"")?;
+            }
+        }
         if headers.iter().any(repeats) {
-            if !omissions.depth_output_at_each_base {
-                write_file(&output, b"")?;
-            }
-            for (partition, _) in &partitions {
-                let base = format!("{output}.{}", file_partition(partition));
-                let mut empty = Vec::new();
-                if genes_too && *partition == "sample" {
-                    empty.extend(["_gene_summary", "_gene_statistics"]);
-                }
-                if !omissions.interval_statistics {
-                    empty.extend(["_interval_summary", "_interval_statistics"]);
-                }
-                if !omissions.per_sample_statistics {
-                    empty.extend(["_summary", "_statistics"]);
-                }
-                if !omissions.locus_table {
-                    empty.extend([
-                        "_cumulative_coverage_counts",
-                        "_cumulative_coverage_proportions",
-                    ]);
-                }
-                for suffix in empty {
-                    write_file(&format!("{base}{suffix}"), b"")?;
-                }
-            }
             return Err(Thrown::non_user(
                 "org.broadinstitute.hellbender.exceptions.GATKException",
                 "Only allow unique column headings",
@@ -7995,15 +8005,6 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
                     .to_string(),
             ),
         });
-    }
-
-    let minimum = number_or(parser, "min-base-quality", 0) as i64;
-    let maximum = number_or(parser, "max-base-quality", 127) as i64;
-    for (name, value) in [("min-base-quality", minimum), ("max-base-quality", maximum)] {
-        // Every one of the three is the PARSER's refusal, which is a `CommandLineException` and
-        // therefore status one, whichever side of the byte range the value fell out on.
-        coverage::check_base_quality(name, value)
-            .map_err(|error| Thrown::command_line(error.message()))?;
     }
 
     let filter = read_filter(parser, &filters, &header)?;
@@ -8041,14 +8042,11 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
 
     // The traversal still runs when no file will be written, and two refusals live inside it.
     //
-    // The REFERENCE is asked for the bases under each interval, so a `--reference` that does not
-    // carry the interval's contig is refused here rather than at startup: measured on a row whose
-    // dictionary validation is turned off and whose reference is the corpus's other contig.
-    //
-    // And it is asked only when `--print-base-counts` is on: the base-count field is the one thing
-    // in this table that needs a reference base, so a run without it writes its rows whatever the
-    // reference carries and a run with it is refused. Both rows are in this tool's array.
-    if flag(parser, "print-base-counts") {
+    // `apply` asks the REFERENCE for the base under each locus unless `--include-ref-n-sites`, so a
+    // `--reference` that does not carry the interval's contig is refused here rather than at
+    // startup: measured on rows whose dictionary validation is turned off and whose reference is
+    // the corpus's other contig, with and without `--print-base-counts`, which changes nothing.
+    if !flag(parser, "include-ref-n-sites") {
         if let Some(path) = argument(parser, "reference") {
             let mut reference =
                 gatk_engine::reference::ReferenceFileSource::open(std::path::Path::new(&path))
@@ -8081,8 +8079,8 @@ pub fn depth_of_coverage(parser: &Parser) -> Outcome {
     }
     // `apply` counts a locus only where the reference base is A, C, G or T, unless
     // `--include-ref-n-sites`. The reference is required, so it is there.
-    // shortcut: an interval the reference cannot answer for (validation off, contig absent) counts
-    // every locus, as the port did before; upgrade if a row measures GATK there.
+    // shortcut: an interval past the end of the reference's contig (validation off) counts every
+    // locus, as the port did before; upgrade if a row measures GATK there.
     let reference_bases: Vec<Option<Vec<u8>>> = match argument(parser, "reference") {
         Some(path) if !flag(parser, "include-ref-n-sites") => {
             let mut reference =
