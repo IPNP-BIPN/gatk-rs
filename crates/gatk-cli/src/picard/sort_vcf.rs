@@ -15,7 +15,7 @@ use std::io::{BufRead, Write};
 use super::{
     absolute, assert_readable, thrown, vcf_lines, vcf_text, with_contigs, write_vcf, VcfStream,
 };
-use crate::runners::{argument, arguments, dictionary_from_any, flag};
+use crate::runners::{argument, arguments, flag, sam_file_dictionary};
 use crate::vcf_stream::{Body, Records};
 
 pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> {
@@ -28,7 +28,7 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
         None => None,
         Some(path) => {
             assert_readable(&path)?;
-            Some(dictionary_from_any(&path)?)
+            Some(sam_file_dictionary(&path)?)
         }
     };
 

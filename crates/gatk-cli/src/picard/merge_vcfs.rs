@@ -15,7 +15,7 @@ use super::{
     absolute, assert_readable, thrown, unroll_paths, vcf_lines, vcf_text, with_contigs,
     write_vcf_with_dictionary, VcfStream,
 };
-use crate::runners::{argument, arguments, dictionary_from_any, flag};
+use crate::runners::{argument, arguments, flag, sam_file_dictionary};
 use crate::vcf_stream::{Body, Records};
 
 pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> {
@@ -23,13 +23,7 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
     // `SamReaderFactory.open(SEQUENCE_DICTIONARY)`, with no readability check in front of it.
     let mut dictionary = match argument(parser, "SEQUENCE_DICTIONARY") {
         None => None,
-        Some(path) if !std::path::Path::new(&path).exists() => {
-            return Err(thrown(
-                "htsjdk.samtools.util.RuntimeIOException",
-                format!("java.io.FileNotFoundException: {path} (No such file or directory)"),
-            ))
-        }
-        Some(path) => Some(dictionary_from_any(&path)?),
+        Some(path) => Some(sam_file_dictionary(&path)?),
     };
     let paths = unroll_paths(&arguments(parser, "INPUT"))?;
     if streamed(parser, &output, dictionary.clone(), &paths).is_some() {

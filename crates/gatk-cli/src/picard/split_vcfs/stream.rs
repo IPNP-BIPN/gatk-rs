@@ -44,8 +44,8 @@ use htsjdk_vcf::reader::read_vcf;
 use super::super::vcf_format_converter::output_type;
 use super::block;
 use crate::runners::{
-    argument, dictionary_from_any, flag, header_dictionary, java_absolute_path, modified_millis,
-    output_compression, OnTheFlyIndex,
+    argument, flag, header_dictionary, java_absolute_path, modified_millis, output_compression,
+    sam_file_dictionary, OnTheFlyIndex,
 };
 use crate::vcf_stream::{Body, Records};
 
@@ -73,7 +73,7 @@ fn run(parser: &Parser, input: &str, outputs: [&str; 2], create_index: bool) -> 
     let given: Option<Vec<(String, i32)>> = match argument(parser, "SEQUENCE_DICTIONARY") {
         None => None,
         Some(path) => Some(
-            dictionary_from_any(&path)
+            sam_file_dictionary(&path)
                 .ok()?
                 .into_iter()
                 .map(|record| (record.name.clone(), record.length))
