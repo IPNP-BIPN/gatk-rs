@@ -49,7 +49,7 @@ pub enum Refusal {
 
 pub const COULD_NOT_READ: &str =
     "org.broadinstitute.hellbender.exceptions.UserException$CouldNotReadInputFile";
-pub const SAM_FORMAT: &str = "htsjdk.samtools.SAMFormatException";
+pub use gatk_engine::reads::SAM_FORMAT;
 pub const ILLEGAL_ARGUMENT: &str = "java.lang.IllegalArgumentException";
 /// `BinaryCodec.readBytes` when the record body it was promised is not there.
 pub const RUNTIME_EOF: &str = "htsjdk.samtools.util.RuntimeEOFException";

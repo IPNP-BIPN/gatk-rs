@@ -1238,6 +1238,7 @@ fn transcode_reads(
     let Some(start) = gatk_engine::reads::file_start(path) else {
         return Ok(None);
     };
+    let stringency = reads_input::stringency(parser);
     let transcoded = |source: ReadsDataSource| {
         let (empty, _) = reads_input::write_scratch(source.header(), std::iter::empty(), false)?;
         let inflated_start = gatk_engine::reads::inflated_start(&empty.0)
@@ -1260,8 +1261,13 @@ fn transcode_reads(
             None => None,
         };
         let index = index.or_else(|| gatk_engine::reads::find_index(path));
-        let source =
-            reads_input::cram_source(path, Some(reference), index.as_deref(), at.is_none())?;
+        let source = reads_input::cram_source(
+            path,
+            Some(reference),
+            index.as_deref(),
+            stringency,
+            at.is_none(),
+        )?;
         return transcoded(source).map(Some);
     }
     // Disq takes a compressed text for no format that it knows.
@@ -1275,7 +1281,7 @@ fn transcode_reads(
         let compressed = gatk_tools::read_walker_refusal::is_block_compressed(&start);
         read_index_at(parser, inputs, at, false, compressed)?;
     }
-    let text = reads_input::sam_source(path, reads_input::stringency(parser), at.is_none())?;
+    let text = reads_input::sam_source(path, stringency, at.is_none())?;
     text.map(transcoded).transpose()
 }
 
@@ -1375,6 +1381,7 @@ fn open_walker_reads(
     } else {
         None
     };
+    let stringency = reads_input::stringency(parser);
     let source = if deferred_parse_refusal.is_some() {
         None
     } else if let Some(transcoded) = transcoded {
@@ -1386,9 +1393,9 @@ fn open_walker_reads(
         if let Some(index) = &index {
             let _ = source.load_index(index);
         }
-        Some(source)
+        Some(source.validating(stringency))
     } else {
-        Some(match &index {
+        let source = match &index {
             // An index that does not parse is not refused here: htsjdk opens it lazily, so the
             // checks after this one run first and one of them is usually what refuses.
             Some(index) => match ReadsDataSource::open(path, index) {
@@ -1396,7 +1403,8 @@ fn open_walker_reads(
                 Err(_) => ReadsDataSource::open_unindexed(path).map_err(reads_traversal_error)?,
             },
             None => ReadsDataSource::open_unindexed(path).map_err(reads_traversal_error)?,
-        })
+        };
+        Some(source.validating(stringency))
     };
     Ok((source, index, deferred_parse_refusal))
 }
@@ -16676,7 +16684,7 @@ pub fn gtf_to_bed(parser: &Parser) -> Outcome {
 /// row 9 of `UnmarkDuplicates`' array, where a BAM is handed the OTHER BAM's index: the query
 /// lands mid-file, the next record's length reads as zero, and the port answered a user banner
 /// where the reference answered `htsjdk.samtools.SAMFormatException: Invalid record length: 0`.
-fn reads_traversal_error(error: gatk_engine::reads::ReadsError) -> Thrown {
+pub(crate) fn reads_traversal_error(error: gatk_engine::reads::ReadsError) -> Thrown {
     use gatk_engine::reads::ReadsError;
     match error {
         ReadsError::Malformed(detail) => {

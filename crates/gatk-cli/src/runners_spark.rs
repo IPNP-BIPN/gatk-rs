@@ -187,11 +187,14 @@ fn spark_reads_open(
     if !path.exists() {
         return Err(failed(format!("File {input} does not exist")));
     }
-    if splits_by_itself {
-        return ReadsDataSource::open_for_splits(path, None)
-            .map_err(|error| failed(format!("{error:?}")));
-    }
-    ReadsDataSource::open_unindexed(path).map_err(|error| failed(format!("{error:?}")))
+    let source = if splits_by_itself {
+        ReadsDataSource::open_for_splits(path, None)
+    } else {
+        ReadsDataSource::open_unindexed(path)
+    };
+    source
+        .map(|source| source.validating(reads_input::stringency(parser)))
+        .map_err(|error| failed(format!("{error:?}")))
 }
 
 /// `SparkContextFactory.getSparkContext(name, getSparkProperties(), master)`: the properties are
@@ -400,7 +403,9 @@ fn spark_split_source(
     if is_transcoded(input) {
         return Ok(source);
     }
-    ReadsDataSource::open_for_splits(path, Some(&index)).map_err(reads_traversal_error)
+    let source =
+        ReadsDataSource::open_for_splits(path, Some(&index)).map_err(reads_traversal_error)?;
+    Ok(source.validating(reads_input::stringency(parser)))
 }
 
 /// What `getUnfilteredReads` traverses: the BAM with its index under intervals, from Disq's first
@@ -415,7 +420,9 @@ fn spark_traversal_source(
         match htsjdk_bam::sam_files::find_index(path) {
             // The transcoded source already carries the index its CRAM's `.crai` gave it.
             Some(_) if is_transcoded(input) => source,
-            Some(index) => ReadsDataSource::open(path, &index).map_err(reads_traversal_error)?,
+            Some(index) => ReadsDataSource::open(path, &index)
+                .map_err(reads_traversal_error)?
+                .validating(reads_input::stringency(parser)),
             None => return Err(no_spark_index(input)),
         }
     } else {

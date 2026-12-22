@@ -16,7 +16,10 @@ use htsjdk_bam::record::BamRecord;
 
 use super::add_comments_to_bam::block_copy;
 use super::{absolute, assert_readable, assert_writable, thrown};
-use crate::runners::{argument, arguments, flag, is_coordinate_sorted, output_compression};
+use crate::runners::reads_input::open_reads;
+use crate::runners::{
+    argument, arguments, flag, is_coordinate_sorted, output_compression, reads_traversal_error,
+};
 
 pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> {
     let inputs = unroll(&arguments(parser, "INPUT"))?;
@@ -29,10 +32,10 @@ pub(super) fn run(parser: &Parser, _stderr: &mut String) -> Result<i32, Thrown> 
     let create_md5 = flag(parser, "CREATE_MD5_FILE");
 
     if !inputs.iter().all(|input| input.ends_with(".bam")) {
-        let (header, _) = read_reads(&inputs[0])?;
+        let (header, _) = read_reads(parser, &inputs[0])?;
         let mut records = Vec::new();
         for input in &inputs {
-            records.extend(read_reads(input)?.1);
+            records.extend(read_reads(parser, input)?.1);
         }
         return write_reads(parser, &output, &header, &records, create_index, create_md5)
             .map(|()| 0);
@@ -138,29 +141,21 @@ fn unroll(inputs: &[String]) -> Result<Vec<String>, Thrown> {
     Ok(out)
 }
 
-/// `SamReaderFactory.open` over a BAM or a SAM text file: the header and every record.
-pub(super) fn read_reads(path: &str) -> Result<(SamHeader, Vec<BamRecord>), Thrown> {
-    let malformed = |error: String| thrown("htsjdk.samtools.SAMFormatException", error);
-    let raw = std::fs::read(path)
-        .map_err(|error| Thrown::non_user(PORT_FAILURE, format!("{path}: {error}")))?;
+/// `SamReaderFactory.open` over a BAM or a SAM text file: the header and every record, each validated
+/// at the run's stringency.
+pub(super) fn read_reads(
+    parser: &Parser,
+    path: &str,
+) -> Result<(SamHeader, Vec<BamRecord>), Thrown> {
     if path.ends_with(".cram") {
         return Err(Thrown::non_user(
             PORT_LIMITATION,
             "A CRAM input to a Picard tool is not read by this port yet. This message is the port's own.",
         ));
     }
-    if !raw.starts_with(&[0x1f, 0x8b]) {
-        return htsjdk_bam::sam_file::read_sam(&String::from_utf8_lossy(&raw))
-            .map_err(|error| malformed(format!("{error:?}")));
-    }
-    let plain = gatk_engine::bgzf::decompress_all(&raw).map_err(|e| malformed(format!("{e:?}")))?;
-    let reader =
-        htsjdk_bam::reader::BamReader::new(&plain).map_err(|e| malformed(format!("{e:?}")))?;
-    let header = reader.header.text.clone();
-    let records = reader
-        .map(|record| record.map_err(|e| malformed(format!("{e:?}"))))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok((header, records))
+    let source = open_reads(parser, std::path::Path::new(path), None)?;
+    let records = source.iter_all().map_err(reads_traversal_error)?;
+    Ok((source.header().clone(), records))
 }
 
 /// `SAMFileWriterFactory.makeWriter(header, true, output, reference)`: SAM text for a `.sam`

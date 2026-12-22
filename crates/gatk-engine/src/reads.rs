@@ -48,12 +48,14 @@ use htsjdk_bam::cigar::{Cigar, CigarElement, Op};
 use htsjdk_bam::header::SamHeader;
 use htsjdk_bam::record::{cg_tag, is_sentinel_cigar, BamRecord, DecodeError, MAX_CIGAR_OPERATORS};
 use htsjdk_bam::tag::TagValue;
+use htsjdk_bam::text_parse::ValidationStringency;
 use htsjdk_bgzf::read::{BgzfError, BgzfReader};
 use htsjdk_bgzf::vfp;
 
 use crate::interval::SimpleInterval;
 use crate::java_exception::{throw, JavaException};
 use crate::lean_record::{self, AsRead, Lean};
+use crate::read_validation::Validation;
 
 /// `BAMFileConstants.FIXED_BLOCK_SIZE`: the part of a record before its name.
 const FIXED_BLOCK_SIZE: usize = 32;
@@ -577,7 +579,7 @@ impl CompressedFile {
     }
 }
 
-const SAM_FORMAT: &str = "htsjdk.samtools.SAMFormatException";
+pub const SAM_FORMAT: &str = "htsjdk.samtools.SAMFormatException";
 
 /// What `BAMRecordCodec.decode` throws over a record [`BamRecord::decode`] refuses.
 fn record_refused(error: DecodeError) -> ReadsError {
@@ -903,6 +905,8 @@ pub struct ReadsDataSource {
     /// Whether the CIGAR of each read is asked for, which is when htsjdk refuses one of a BAM that
     /// its `CG` tag belies.
     asks_for_cigars: bool,
+    /// What [`Self::validating`] asked for.
+    validation: Option<Arc<Validation>>,
     /// The other inputs when `--input` named more than one: this source is the first, its header
     /// the merged one, and its traversals `MergingSamRecordIterator`'s over every input.
     merge: Option<Box<Merge>>,
@@ -988,6 +992,7 @@ impl ReadsDataSource {
             traverse_unmapped: false,
             sorts_tags: false,
             asks_for_cigars: true,
+            validation: None,
             merge: None,
         }
     }
@@ -1016,6 +1021,7 @@ impl ReadsDataSource {
             traverse_unmapped: false,
             sorts_tags: false,
             asks_for_cigars: false,
+            validation: None,
             merge: None,
         }
     }
@@ -1050,6 +1056,13 @@ impl ReadsDataSource {
         for other in self.merge.iter_mut().flat_map(|merge| &mut merge.others) {
             other.sort_tags();
         }
+    }
+
+    /// The source of a BAM, whose records are validated at `stringency` as they are read. To be asked
+    /// while the header is still the file's own.
+    pub fn validating(mut self, stringency: ValidationStringency) -> Self {
+        self.validation = Validation::new(&self.header, stringency);
+        self
     }
 
     /// The reads are for a caller that asks for the CIGAR of none.
@@ -1479,6 +1492,7 @@ impl ReadsDataSource {
             source: self,
             kind,
             sorter: self.sorts_tags.then(TagSorter::default),
+            validator: self.validation.as_deref().map(Validator::new),
             ahead: Default::default(),
         }
     }
@@ -1648,6 +1662,7 @@ pub struct Records<'a> {
     source: &'a ReadsDataSource,
     kind: Kind<'a>,
     sorter: Option<TagSorter>,
+    validator: Option<Validator<'a>>,
     /// The records read and not handed out: one that does not decode is refused before them.
     ahead: std::collections::VecDeque<BamRecord>,
 }
@@ -1689,11 +1704,12 @@ impl Iterator for Records<'_> {
             source,
             kind,
             sorter,
+            validator,
             ahead,
         } = self;
         let mut decode = |bytes: &[u8]| decoded(sorted_tags(sorter, bytes));
         let next = loop {
-            match kind.advance(source, &mut decode) {
+            match advance(kind, source, validator, &mut decode) {
                 Ok(Some(record)) if ahead.len() < held => ahead.push_back(record),
                 Ok(Some(record)) => {
                     ahead.push_back(record);
@@ -1789,7 +1805,7 @@ impl<'a> Records<'a> {
         &mut self,
         decode: &mut impl FnMut(&[u8]) -> Result<Option<T>, ReadsError>,
     ) -> Option<Result<T, ReadsError>> {
-        let next = self.kind.advance(self.source, decode);
+        let next = advance(&mut self.kind, self.source, &mut self.validator, decode);
         if let (Ok(Some(record)), true) = (&next, self.source.asks_for_cigars) {
             ask_for_cigar(record.borrow());
         }
@@ -1811,6 +1827,62 @@ impl<'a> Records<'a> {
             _ => None,
         }
     }
+}
+
+/// Validates the records of one traversal, as `BAMFileIterator.advance` does each it reads.
+struct Validator<'a> {
+    validation: &'a Validation,
+    lean: Lean,
+    read: u64,
+}
+
+impl<'a> Validator<'a> {
+    fn new(validation: &'a Validation) -> Self {
+        Validator {
+            validation,
+            lean: Lean::new(lean_record::Fields {
+                bases: false,
+                tags: const { &[*b"RG"] },
+            }),
+            read: 0,
+        }
+    }
+
+    fn check(&mut self, bytes: &[u8]) -> Result<(), ReadsError> {
+        self.read += 1;
+        let whole;
+        let read = match self.lean.decode(bytes) {
+            Some(read) => read,
+            None => {
+                whole = Rc::new(decoded(bytes)?.unwrap_or_default());
+                &whole
+            }
+        };
+        let refused = |message| ReadsError::Thrown {
+            class: SAM_FORMAT,
+            message,
+        };
+        self.validation.check(read, self.read).map_err(refused)
+    }
+}
+
+/// [`Kind::advance`], each record validated as it is read when there is a `validator`.
+fn advance<'a, T: Borrow<BamRecord> + From<BamRecord>>(
+    kind: &mut Kind<'a>,
+    source: &'a ReadsDataSource,
+    validator: &mut Option<Validator<'a>>,
+    decode: &mut impl FnMut(&[u8]) -> Result<Option<T>, ReadsError>,
+) -> Result<Option<T>, ReadsError> {
+    let Some(validator) = validator else {
+        return kind.advance(source, decode);
+    };
+    kind.advance(source, &mut |bytes: &[u8]| {
+        let record = source.resolved(decode(bytes))?;
+        if record.is_some() {
+            validator.check(bytes)?;
+        }
+        Ok(record)
+    })
 }
 
 impl<'a> Kind<'a> {

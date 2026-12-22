@@ -4,6 +4,7 @@
 //! only for the callers that seek about in it. Nothing holds the file.
 
 use super::*;
+use gatk_engine::read_validation::Validation;
 use gatk_engine::reads::QueryInterval;
 use gatk_tools::read_walker_refusal::{ILLEGAL_ARGUMENT, SAM_FORMAT};
 use htsjdk_bam::tag::{Tag, TagValue};
@@ -77,10 +78,11 @@ fn open(
             Some(index) => ReadsDataSource::open(path, index),
             None => ReadsDataSource::open_unindexed(path),
         }
+        .map(|source| source.validating(stringency))
         .map_err(reads_traversal_error)
     };
     if magic(path) == b"CRAM" {
-        return cram_source(path, cram_reference()?, index, false);
+        return cram_source(path, cram_reference()?, index, stringency, false);
     }
     if !is_sam_text(path) {
         return as_bam();
@@ -127,15 +129,17 @@ pub(crate) fn take_decode_refusal() -> Option<Thrown> {
 }
 
 /// The CRAM at `path` as a source, queried by `index` when there is one. Only its header and the
-/// index are read here. `disq` reads the containers its index gives, which need none after them to
+/// index are read here, and each read is validated at `stringency` as it is decoded. `disq` reads the containers its index gives, which need none after them to
 /// end the file.
 pub(crate) fn cram_source(
     path: &Path,
     reference: Option<String>,
     index: Option<&Path>,
+    stringency: ValidationStringency,
     disq: bool,
 ) -> Result<ReadsDataSource, Thrown> {
     let header = open_cram(path)?.header;
+    let validation = Validation::new(&header, stringency);
     let index = index.map(|index| cram_index(index, &header)).transpose()?;
     let indexed = index.is_some();
     let at = path.to_path_buf();
@@ -148,7 +152,20 @@ pub(crate) fn cram_source(
             let query = query.map(|(index, intervals)| Query::new(index, intervals));
             let needs_end = !(disq && index.is_some());
             let reference = reference.as_deref();
+            let validation = validation.clone();
+            // What is wrong with a read is said with its name.
+            let counted = counted && validation.is_none();
             let records = cram_records(&at, reference, query, needs_end, counted);
+            // `CRAMIterator` numbers them from none, which it does not print.
+            let records = records.zip(0..).map(move |(record, number)| {
+                let record = record?;
+                if let Some(validation) = &validation {
+                    validation
+                        .process(&record, number, &validation.errors(&record, false))
+                        .map_err(|refusal| Thrown::non_user(SAM_FORMAT, refusal))?;
+                }
+                Ok(record)
+            });
             Ok(records.map(move |record| record.map_err(|thrown| refused_by(disq, thrown))))
         },
     ))
@@ -838,6 +855,7 @@ struct SamText {
     header: SamHeader,
     contigs: std::collections::HashMap<String, i32>,
     stringency: ValidationStringency,
+    validation: Option<std::sync::Arc<Validation>>,
     /// Whether its reads are only counted, never written.
     counted: bool,
     /// Whether it is read as [`sam_source`] says of Disq.
@@ -861,6 +879,7 @@ impl SamText {
         Ok(SamText {
             reader,
             file: (!compressed).then(|| path.display().to_string()),
+            validation: Validation::new(&header, stringency),
             header,
             contigs,
             stringency,
@@ -871,10 +890,16 @@ impl SamText {
         })
     }
 
-    /// The record of the line. At a stringency other than STRICT `SAMLineParser` reads on from most
-    /// of what it finds wrong. `parse_line_with` does so for the first columns alone, so the bases,
-    /// the qualities and the tags are read here.
-    fn parsed(&self) -> Result<htsjdk_bam::record::BamRecord, Thrown> {
+    /// What a sequence is called without its description, and where the header has it, or -1.
+    fn place<'a>(&self, name: &'a str) -> (Option<&'a str>, i32) {
+        let blank = [' ', '\x0b', '\x0c', '\r'];
+        let name = name.split(blank).next().unwrap_or(name);
+        (Some(name), self.contigs.get(name).copied().unwrap_or(-1))
+    }
+
+    /// `SAMLineParser.parseLine`: the record of the line, or why there is none. For most of what is
+    /// wrong with one only STRICT refuses it: LENIENT prints it and reads on, as SILENT does.
+    fn parsed(&self) -> Result<BamRecord, Thrown> {
         // A byte that is not UTF-8 is read as U+FFFD.
         let line = String::from_utf8_lossy(&self.line);
         let line = line.trim_end_matches('\n').trim_end_matches('\r');
@@ -890,53 +915,141 @@ impl SamText {
             };
             Thrown::non_user(refusal.exception(), refusal.message())
         };
-        let format = |reason: &str| Err(refused((SAM_FORMAT, reason.to_string())));
-        let strict = self.stringency == ValidationStringency::Strict;
-        // `StringUtil.split` drops one empty field from the end.
-        let line = line.strip_suffix('\t').unwrap_or(line);
-        let mut tabs = line.match_indices('\t').map(|(at, _)| at);
-        let (Some(bases), Some(qualities)) = (tabs.nth(8), tabs.next()) else {
-            return format("Not enough fields");
+        let format = |reason: &str| refused((SAM_FORMAT, reason.to_string()));
+        // `reportErrorParsingLine`.
+        let wrong = |reason: &str| match self.stringency {
+            ValidationStringency::Silent => Ok(()),
+            ValidationStringency::Strict => Err(format(reason)),
+            ValidationStringency::Lenient => {
+                let message = format(reason).message.unwrap_or_default();
+                eprintln!("Ignoring SAM validation error due to lenient parsing:\n{message}");
+                Ok(())
+            }
         };
-        let tags = tabs.next();
-        let first = &line[..bases];
-        let bases = &line[bases + 1..qualities];
-        let qualities = &line[qualities + 1..tags.unwrap_or(line.len())];
+        let silent = self.stringency == ValidationStringency::Silent;
 
-        let contig = |name: &str| self.contigs.get(name).copied();
-        let unread = if bases.is_empty() { "" } else { "*" };
-        let mandatory = format!("{first}\t{unread}\t{qualities}\t");
-        let mut record = text_parse::parse_line_with(&mandatory, contig, self.stringency)
-            .map_err(|error| refused(line_refusal(error)))?;
-        let column = |at| first.split('\t').nth(at).unwrap_or_default();
-        for (at, title, index) in [
-            (2, "RNAME", record.reference_index),
-            (6, "MRNM", record.mate_reference_index),
-        ] {
-            let name = column(at);
-            if index >= 0 || matches!(name, "*" | "=") {
-                continue;
+        // `StringUtil.split` drops one empty field from the end.
+        let mut fields = line.strip_suffix('\t').unwrap_or(line).split('\t');
+        let all = fields.clone();
+        let mut column = || fields.next().ok_or_else(|| format("Not enough fields"));
+        let (name, flags, contig) = (column()?, column()?, column()?);
+        let (start, mapping_quality, cigar) = (column()?, column()?, column()?);
+        let (mate, mate_start, insert_size) = (column()?, column()?, column()?);
+        let (bases, qualities) = (column()?, column()?);
+        if !silent {
+            for (at, _) in all.enumerate().filter(|(_, field)| field.is_empty()) {
+                wrong(&format!("Empty field at position {at} (zero-based)"))?;
             }
-            if strict && !self.contigs.is_empty() {
-                return format(&format!("{title} '{name}' not found in any SQ record"));
-            }
-            // Only a writer refuses the name, and the default filters drop a mapped read on such a
-            // contig.
-            if self.counted || (at == 2 && !record.read_unmapped()) {
-                break;
-            }
-            return Err(refused((
-                ILLEGAL_ARGUMENT,
-                format!("Reference index for '{name}' not found in sequence dictionary."),
-            )));
         }
-        // shortcut: GATK keeps any number until the read is written to a BAM.
-        if column(4).parse::<u8>().is_err() {
-            return format("MAPQ should be < 256.");
+
+        let not_numeric = |column| format(&format!("Non-numeric value in {column} column"));
+        let int = |field: &str, column| field.parse::<i32>().map_err(|_| not_numeric(column));
+        // shortcut: `SamFlagField` reads a flag in hexadecimal, in octal and in letters too, and has
+        // words of its own for one of no notation it knows.
+        let flags: u16 = flags.parse().map_err(|_| not_numeric("FLAG"))?;
+        let flag = |mask| flags & mask != 0;
+        let known = |column: &str, (name, index): (Option<&str>, i32)| match name {
+            Some(name) if index < 0 && !self.contigs.is_empty() => {
+                wrong(&format!("{column} '{name}' not found in any SQ record"))
+            }
+            _ => Ok(()),
+        };
+        let (reference, reference_index) = match contig {
+            "*" => {
+                if !flag(0x4) {
+                    wrong("RNAME is not specified but flags indicate mapped")?;
+                }
+                (None, -1)
+            }
+            _ => {
+                if contig == "=" {
+                    wrong("= is not a valid value for RNAME field.")?;
+                }
+                let place = self.place(contig);
+                known("RNAME", place)?;
+                place
+            }
+        };
+        let alignment_start = int(start, "POS")?;
+        let mapping_quality = int(mapping_quality, "MAPQ")?;
+        for (is_wrong, reason) in match reference {
+            Some(_) => [
+                (
+                    alignment_start == 0,
+                    "POS must be non-zero if RNAME is specified",
+                ),
+                (
+                    !flag(0x4) && cigar == "*",
+                    "CIGAR must not be '*' if RNAME is specified",
+                ),
+                (false, ""),
+            ],
+            None => [
+                (
+                    alignment_start != 0,
+                    "POS must be zero if RNAME is not specified",
+                ),
+                (
+                    mapping_quality != 0,
+                    "MAPQ must be zero if RNAME is not specified",
+                ),
+                (cigar != "*", "CIGAR must be '*' if RNAME is not specified"),
+            ],
+        } {
+            if is_wrong {
+                wrong(reason)?;
+            }
         }
+        let (mate, mate_reference_index) = match mate {
+            "*" => {
+                if flag(0x1) && !flag(0x8) {
+                    wrong("MRNM not specified but flags indicate mate mapped")?;
+                }
+                (None, -1)
+            }
+            _ => {
+                if !flag(0x1) {
+                    wrong("MRNM specified but flags indicate unpaired")?;
+                }
+                if mate == "=" {
+                    (reference, reference_index)
+                } else {
+                    let place = self.place(mate);
+                    known("MRNM", place)?;
+                    place
+                }
+            }
+        };
+        let mate_alignment_start = int(mate_start, "MPOS")?;
+        let inferred_insert_size = int(insert_size, "ISIZE")?;
+        if mate.is_some() {
+            if mate_alignment_start == 0 {
+                wrong("MPOS must be non-zero if MRNM is specified")?;
+            }
+        } else {
+            if mate_alignment_start != 0 {
+                wrong("MPOS must be zero if MRNM is not specified")?;
+            }
+            if inferred_insert_size != 0 {
+                wrong("ISIZE must be zero if MRNM is not specified")?;
+            }
+        }
+        let mut record = BamRecord {
+            read_name: name.to_string(),
+            flags,
+            reference_index,
+            alignment_start,
+            // shortcut: GATK keeps any number until the read is written to a BAM.
+            mapping_quality: u8::try_from(mapping_quality)
+                .map_err(|_| format("MAPQ should be < 256."))?,
+            mate_reference_index,
+            mate_alignment_start,
+            inferred_insert_size,
+            ..BamRecord::default()
+        };
         if bases != "*" {
-            if strict && !bases.bytes().all(text_parse::is_valid_read_base) {
-                return format("Invalid character in read bases");
+            if !silent && !bases.bytes().all(text_parse::is_valid_read_base) {
+                wrong("Invalid character in read bases")?;
             }
             // `SAMUtils.normalizeBases`.
             let normal = bases.bytes().map(|base| match base.to_ascii_uppercase() {
@@ -946,25 +1059,55 @@ impl SamText {
             record.read_bases.extend(normal);
         }
         if qualities != "*" {
+            if bases == "*" {
+                wrong("QUAL should not be specified if SEQ is not specified")?;
+            }
+            // The string of no bases is `*`.
+            if qualities.len() != record.read_bases.len().max(1) {
+                wrong("length(QUAL) != length(SEQ)")?;
+            }
             if let Some(bad) = qualities.chars().find(|bad| !('!'..='~').contains(bad)) {
                 let reason = format!("Invalid fastq character: {bad}");
                 return Err(refused((ILLEGAL_ARGUMENT, reason)));
             }
+            record.base_qualities = text_parse::fastq_to_phred(qualities);
         }
-        let tags = tags.map(|at| line[at + 1..].split('\t'));
-        for (at, field) in tags.into_iter().flatten().enumerate() {
-            let read = match field {
-                "" => Err(line_refusal(ParseError::EmptyField(11 + at))),
-                field => tag(field),
-            };
-            match read {
+        for field in fields {
+            match tag(field) {
                 Ok((name, value)) => record.tags.insert(name, value),
-                Err(refusal) if strict || refusal.0 != SAM_FORMAT => return Err(refused(refusal)),
-                // `reportErrorParsingLine`, and the tag is left out.
-                Err(_) => {}
+                // The tag is left out.
+                Err((SAM_FORMAT, reason)) => wrong(&reason)?,
+                Err(refusal) => return Err(refused(refusal)),
             }
         }
-        Ok(record)
+        // shortcut: GATK looks at it once it is asked for, which SILENT may never do.
+        record.cigar =
+            text_parse::parse_cigar(cigar).map_err(|error| refused(line_refusal(error)))?;
+
+        if let Some(validation) = &self.validation {
+            let errors = validation.errors_as_named(&record, [reference, mate], true);
+            let (of_cigar, errors): (Vec<_>, Vec<_>) =
+                errors.into_iter().partition(|error| error.of_cigar);
+            validation
+                .process(&record, 0, &of_cigar)
+                .map_err(|refusal| Thrown::non_user(SAM_FORMAT, refusal))?;
+            for error in errors {
+                wrong(&error.message)?;
+            }
+        }
+        // Only a writer refuses a name the header lacks, and the default filters drop a mapped read on
+        // such a contig.
+        let dropped = reference.is_some() && reference_index < 0 && !flag(0x4);
+        let unknown = [(reference, reference_index), (mate, mate_reference_index)]
+            .into_iter()
+            .find_map(|(name, index)| name.filter(|_| index < 0));
+        match unknown {
+            Some(name) if !self.counted && !dropped => Err(refused((
+                ILLEGAL_ARGUMENT,
+                format!("Reference index for '{name}' not found in sequence dictionary."),
+            ))),
+            _ => Ok(record),
+        }
     }
 }
 
@@ -1215,7 +1358,15 @@ mod tests {
 
     fn opened(path: &Path, fasta: &Path) -> ReadsDataSource {
         let fasta = fasta.to_str().map(String::from);
-        cram_source(path, fasta, Some(&path.with_extension("bai")), false).unwrap()
+        let index = path.with_extension("bai");
+        cram_source(
+            path,
+            fasta,
+            Some(&index),
+            ValidationStringency::Silent,
+            false,
+        )
+        .unwrap()
     }
 
     /// The first query of a source decodes the containers its intervals reach, and the next is
