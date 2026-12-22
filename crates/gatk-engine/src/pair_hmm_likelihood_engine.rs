@@ -127,7 +127,7 @@ pub struct LikelihoodEngineArguments {
     /// Java one.
     pub native_pair_hmm: Option<crate::pairhmm_gkl::Native>,
     /// `FASTEST_AVAILABLE`, the reference's default: fgkl's kernel ([`crate::pairhmm_fgkl`])
-    /// instead of the Java-order one.
+    /// before the Java-order one, for the same normalised likelihoods.
     pub fgkl_pair_hmm: bool,
 }
 
@@ -368,13 +368,22 @@ impl PairHmmLikelihoodEngine {
             } else if !hmm_reads.is_empty() {
                 // Every haplotype against the reads at once. The Java-order kernel resumes each
                 // from the columns of the earlier haplotype it shares the longest prefix with: the
-                // same bits as one pair at a time. It also runs where fgkl refuses the reads.
+                // same bits as one pair at a time. fgkl spares it the pairs whose answer the
+                // normalisation and the filter below replace; what prints an answer needs them all.
                 let views: Vec<&[u8]> = haplotype_bases.iter().map(Vec::as_slice).collect();
+                let cap = self.arguments.log10_global_read_mismapping_rate;
                 if !(self.arguments.fgkl_pair_hmm
-                    && crate::pairhmm_fgkl::reads_likelihoods_given_haplotypes_log10(
-                        crate::pairhmm_fgkl::kernel(),
+                    && self.arguments.symmetrically_normalize_alleles_to_reference
+                    && self.arguments.results_file.is_none()
+                    // The tools hand a disabled cap as `-Double.MAX_VALUE`: no answer to spare.
+                    && cap > -f64::MAX
+                    && views.len() >= crate::pairhmm_fgkl::FEWEST_HAPLOTYPES
+                    && !crate::genotyper_debug::is_enabled()
+                    && crate::pairhmm_fgkl::reads_likelihoods_to_normalize(
                         &views,
                         &hmm_reads,
+                        cap,
+                        |read| self.min_true_likelihood(read.quals),
                         &mut sample_values,
                     ))
                 {
@@ -444,6 +453,21 @@ impl PairHmmLikelihoodEngine {
 }
 
 impl PairHmmLikelihoodEngine {
+    /// The best likelihood under which [`Self::filter_poorly_modeled`] drops a read of these HMM
+    /// qualities.
+    fn min_true_likelihood(&self, qualities: &[u8]) -> f64 {
+        let error_rate = self.arguments.expected_error_rate_per_base;
+        if !self.arguments.dynamic_disqualification {
+            return log10_min_true_likelihood(qualities.len(), error_rate, true);
+        }
+        let scale = self.arguments.read_disqualification_scale;
+        log10_dynamic_read_qual_threshold(qualities, scale).min(log10_min_true_likelihood(
+            qualities.len(),
+            error_rate,
+            false,
+        ))
+    }
+
     /// `filterPoorlyModeledEvidence(result, dynamicDisqualification, ...)`: the fixed threshold
     /// from each read's HMM qualities, or the dynamic one where it is lower.
     fn filter_poorly_modeled(
@@ -451,32 +475,24 @@ impl PairHmmLikelihoodEngine {
         result: &mut AlleleLikelihoods<BamRecord, Haplotype>,
         hmm_qualities: &[Vec<Vec<u8>>],
     ) -> Result<(), LikelihoodEngineError> {
-        let fixed = |length: usize, cap: bool| {
-            log10_min_true_likelihood(length, self.arguments.expected_error_rate_per_base, cap)
-        };
+        let error_rate = self.arguments.expected_error_rate_per_base;
         let dynamic = self.arguments.dynamic_disqualification;
-        let scale = self.arguments.read_disqualification_scale;
         let name = |read: &BamRecord| read.read_name.clone();
         result
             .filter_poorly_modeled_evidence_named(
                 |sample, evidence, read: &BamRecord| {
                     let qualities = &hmm_qualities[sample][evidence];
-                    if !dynamic {
-                        return fixed(qualities.len(), true);
-                    }
-                    let threshold = log10_dynamic_read_qual_threshold(qualities, scale);
-                    let maximum = fixed(qualities.len(), false);
-                    if threshold < maximum {
+                    let threshold = self.min_true_likelihood(qualities);
+                    let maximum = log10_min_true_likelihood(qualities.len(), error_rate, false);
+                    if dynamic && threshold < maximum {
                         crate::genotyper_debug::println(&format!(
                             "For read {} replacing old threshold ({}) with new threshold: {}",
                             read.read_name,
                             java_double_to_string(maximum),
                             java_double_to_string(threshold)
                         ));
-                        threshold
-                    } else {
-                        maximum
                     }
+                    threshold
                 },
                 Some(&name),
             )

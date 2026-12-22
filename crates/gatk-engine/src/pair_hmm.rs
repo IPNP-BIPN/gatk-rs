@@ -393,6 +393,14 @@ impl Kernel {
         })
     }
 
+    /// How many reads it takes at a time.
+    pub fn lanes(self) -> usize {
+        match self {
+            Kernel::Portable | Kernel::Avx2 => 4,
+            Kernel::Portable8 | Kernel::Avx512 => 8,
+        }
+    }
+
     /// The widest vector kernel this host can run: AVX-512, else AVX2, else the four-lane portable.
     pub fn best() -> Kernel {
         let available = Kernel::available();

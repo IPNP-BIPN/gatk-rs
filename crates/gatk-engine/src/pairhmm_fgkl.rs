@@ -1,23 +1,40 @@
-//! Fulcrum Genomics' PairHMM (`fgkl-pairhmm`, MIT, pure Rust): the kernel
-//! `--pair-hmm-implementation FASTEST_AVAILABLE` (the default) runs. `LOGLESS_CACHING` (the
-//! Java-order kernel) and `AVX_LOGLESS_CACHING` (GKL's) stay selectable by name.
+//! Fulcrum Genomics' PairHMM (`fgkl-pairhmm`, MIT, pure Rust), ahead of the Java-order kernel:
+//! `--pair-hmm-implementation FASTEST_AVAILABLE` (the default) has it answer every pair, and the
+//! Java order answer again those that count, so the calls are the Java order's bit for bit
+//! ([`reads_likelihoods_to_normalize`]). `LOGLESS_CACHING` (the Java-order kernel alone) and
+//! `AVX_LOGLESS_CACHING` (GKL's) stay selectable by name.
 //!
-//! By default it runs in double precision on the widest backend the CPU has, chosen at run time:
-//! AVX-512, then AVX2, then NEON, then scalar. It is not bit-identical to `LoglessPairHMM`: on the
-//! goldens, the 4 Mb GIAB window and full chr20 it gave the same records and GIAB metrics. On
-//! another full chr20 it moved 16 Mutect2 records (`ECNTH` mostly, two FILTERs) and one GVCF record,
-//! where ties of the Java order are broken here (docs/fgkl-and-lorikeet.md).
+//! On its own fgkl's kernel moves calls, in double precision too: 16 Mutect2 records and one GVCF
+//! record on HG002 chr20, where it breaks ties of the Java order (docs/fgkl-and-lorikeet.md).
 //!
-//! `GATK_RS_FGKL_PAIRHMM=<backend>-<precision>` picks another configuration. `<backend>` is
-//! `widest`, `scalar`, `neon`, `avx2` or `avx512`; `<precision>` is `double` or `float`. **Float**
-//! (GKL's policy: f32, f64 for pairs that underflow) is a little faster but moves QUAL, PL and AD
-//! at some sites, and Mutect2's `ECNTH` and so FilterMutectCalls' `clustered_events`.
+//! It runs on the widest backend the CPU has, chosen at run time: AVX-512, then AVX2, then NEON,
+//! then scalar. `GATK_RS_FGKL_PAIRHMM=<backend>-<precision>` picks another: `<backend>` is `widest`,
+//! `scalar`, `neon`, `avx2` or `avx512`; `<precision>` is `float` (the default, and the faster) or
+//! `double`. None changes a call.
 
-use crate::pair_hmm::HmmRead;
+use crate::pair_hmm::{reads_likelihoods_given_haplotypes_log10, HmmRead, Kernel};
 use fgkl_pairhmm::{Backend, Config, PairHmm, Precision, ReadRef};
 use std::sync::LazyLock;
 
-/// The kernel `GATK_RS_FGKL_PAIRHMM` names, or `widest-double` when it is unset.
+/// More than fgkl's error on one answer, in log10. The two recurrences are the same, and only add
+/// and multiply numbers that are not negative (the model's `1 - x` are taken in `f64`), so an answer
+/// is off by one rounding per operation at most: under ten per base of the read and of the
+/// haplotype, 0.008 in single precision for [`LONGEST`] bases.
+const MARGIN: f64 = 0.01;
+
+/// The bases of a read and a haplotype together up to which [`MARGIN`] holds.
+const LONGEST: usize = 30_000;
+
+/// Where the best answer is below this, `f64` may underflow in either kernel.
+const UNDERFLOW: f64 = -500.0;
+
+/// The fewest haplotypes worth it: with fewer, most answers are computed twice.
+pub const FEWEST_HAPLOTYPES: usize = 16;
+
+/// The reads considered for the next lane: as good as all of them, on the regions measured.
+const NEAR: usize = 64;
+
+/// The kernel `GATK_RS_FGKL_PAIRHMM` names, or `widest-float` when it is unset.
 ///
 /// # Panics
 ///
@@ -28,7 +45,7 @@ pub fn kernel() -> &'static PairHmm {
         let value = std::env::var("GATK_RS_FGKL_PAIRHMM")
             .ok()
             .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| "widest-double".to_string());
+            .unwrap_or_else(|| "widest-float".to_string());
         parse(&value).unwrap_or_else(|e| panic!("GATK_RS_FGKL_PAIRHMM={value}: {e}"))
     });
     &KERNEL
@@ -49,14 +66,24 @@ fn parse(value: &str) -> Result<PairHmm, String> {
     PairHmm::new(&config).map_err(|e| e.to_string())
 }
 
-/// Every read against every haplotype into `out[h][r]`; `false`, with `out` untouched, where fgkl
-/// refuses the input (an empty read), so the caller can run the Java kernel instead.
-pub fn reads_likelihoods_given_haplotypes_log10(
-    kernel: &PairHmm,
+/// The reads against the haplotypes into `out[h][r]`: once `normalizeLikelihoods(cap)` and
+/// `filterPoorlyModeledEvidence(least)` have run, the bits the Java-order kernel gives.
+///
+/// fgkl answers every pair. The normalisation raises to `cap` below the read's best answer all
+/// that is lower, and the filter drops a read whose best answer is under `least`, so those answers
+/// need only be known within [`MARGIN`]. Every other one is computed again in the Java order.
+///
+/// `false`, with `out` untouched, where fgkl refuses the input (an empty read).
+pub fn reads_likelihoods_to_normalize(
     haplotypes: &[&[u8]],
     reads: &[HmmRead<'_>],
+    cap: f64,
+    least: impl Fn(&HmmRead<'_>) -> f64,
     out: &mut [Vec<f64>],
 ) -> bool {
+    let longest = |lengths: &mut dyn Iterator<Item = usize>| lengths.max().unwrap_or(0);
+    let bases = longest(&mut haplotypes.iter().map(|h| h.len()))
+        + longest(&mut reads.iter().map(|r| r.bases.len()));
     let refs: Vec<ReadRef<'_>> = reads
         .iter()
         .map(|r| ReadRef {
@@ -68,15 +95,71 @@ pub fn reads_likelihoods_given_haplotypes_log10(
         })
         .collect();
     let mut flat = vec![0.0; refs.len() * haplotypes.len()];
-    if kernel
-        .compute_log10_likelihoods(&refs, haplotypes, &mut flat)
-        .is_err()
+    if bases > LONGEST
+        || kernel()
+            .compute_log10_likelihoods(&refs, haplotypes, &mut flat)
+            .is_err()
     {
         return false;
     }
-    for (r, row) in flat.chunks(haplotypes.len().max(1)).enumerate() {
-        for (h, &value) in row.iter().enumerate() {
-            out[h][r] = value;
+    // The reads that stay, each with a bit per haplotype to compute again.
+    let mut again: Vec<(usize, Vec<u64>)> = Vec::with_capacity(reads.len());
+    for (r, row) in flat.chunks(haplotypes.len()).enumerate() {
+        for (values, &value) in out.iter_mut().zip(row) {
+            values[r] = value;
+        }
+        let best = row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let floor = if best <= UNDERFLOW {
+            f64::NEG_INFINITY
+        } else if best < least(&reads[r]) - MARGIN {
+            continue;
+        } else {
+            // Both the best answer and the one compared may be off.
+            best + cap - 2.0 * MARGIN
+        };
+        let mut wanted = vec![0; haplotypes.len().div_ceil(64)];
+        for (a, &value) in row.iter().enumerate() {
+            // A NaN is computed again too.
+            if value.partial_cmp(&floor) != Some(std::cmp::Ordering::Less) {
+                wanted[a / 64] |= 1 << (a % 64);
+            }
+        }
+        again.push((r, wanted));
+    }
+    // A vector of reads at a time: the longest left, then those of about its length whose
+    // haplotypes differ least from the vector's.
+    again.sort_by_key(|(r, _)| reads[*r].bases.len());
+    let mut answers = Vec::new();
+    while let Some((first, mut wanted)) = again.pop() {
+        let mut group = vec![first];
+        while group.len() < Kernel::best().lanes() && !again.is_empty() {
+            let from = again.len().saturating_sub(NEAR);
+            let apart = |(_, other): &(usize, Vec<u64>)| -> u32 {
+                (wanted.iter().zip(other))
+                    .map(|(a, b)| (a ^ b).count_ones())
+                    .sum()
+            };
+            let nearest = (from..again.len())
+                .min_by_key(|&i| apart(&again[i]))
+                .expect("a read is left");
+            let (r, other) = again.remove(nearest);
+            for (a, b) in wanted.iter_mut().zip(&other) {
+                *a |= b;
+            }
+            group.push(r);
+        }
+        let wanted: Vec<usize> = (0..haplotypes.len())
+            .filter(|&a| wanted[a / 64] >> (a % 64) & 1 == 1)
+            .collect();
+        let some_haplotypes: Vec<&[u8]> = wanted.iter().map(|&a| haplotypes[a]).collect();
+        let some_reads: Vec<HmmRead<'_>> = group.iter().map(|&r| reads[r]).collect();
+        answers.clear();
+        answers.resize(wanted.len() * group.len(), 0.0);
+        reads_likelihoods_given_haplotypes_log10(&some_haplotypes, &some_reads, &mut answers);
+        for (&a, answers) in wanted.iter().zip(answers.chunks(group.len())) {
+            for (&r, &answer) in group.iter().zip(answers) {
+                out[a][r] = answer;
+            }
         }
     }
     true
@@ -84,6 +167,112 @@ pub fn reads_likelihoods_given_haplotypes_log10(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// Haplotypes a few changes apart and reads of them, some of another sequence: normalised and
+    /// filtered, the answers are the Java-order kernel's bits, though some are fgkl's.
+    #[test]
+    fn normalised_answers_are_the_java_order_kernels() {
+        let mut state = 7u64;
+        let mut draw = |below: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize % below
+        };
+        let (mut left, mut dropped, mut kept) = (0, 0, 0);
+        for round in 0..30 {
+            // Every third round a repeat, where reads fit in several places.
+            let unit = if round % 3 == 0 { 5 } else { 220 };
+            let motif: Vec<u8> = (0..unit).map(|_| b"ACGT"[draw(4)]).collect();
+            let reference: Vec<u8> = motif.iter().copied().cycle().take(220).collect();
+            let haplotypes: Vec<Vec<u8>> = (0..2 + draw(70))
+                .map(|_| {
+                    let mut bases = reference.clone();
+                    for _ in 0..draw(5) {
+                        let at = draw(bases.len());
+                        match draw(4) {
+                            0 => drop(bases.remove(at)),
+                            1 => bases.insert(at, b"ACGT"[draw(4)]),
+                            _ => bases[at] = b"ACGTN"[draw(5)],
+                        }
+                    }
+                    bases
+                })
+                .collect();
+            let reads: Vec<(Vec<u8>, Vec<u8>)> = (0..1 + draw(40))
+                .map(|_| {
+                    let haplotype = &haplotypes[draw(haplotypes.len())];
+                    let from = draw(150);
+                    let stranger = draw(8) == 0;
+                    (haplotype[from..from + 20 + draw(45)].iter())
+                        .map(|&base| {
+                            let quality = [2, 6, 12, 25, 30, 37, 40][draw(7)];
+                            let wrong = stranger || draw(200) == 0;
+                            (if wrong { b"ACGTN"[draw(5)] } else { base }, quality)
+                        })
+                        .unzip()
+                })
+                .collect();
+            let gaps: Vec<(Vec<u8>, Vec<u8>)> = (reads.iter())
+                .map(|(bases, _)| {
+                    // Every fourth round the low, varied penalties of a DRAGstr model.
+                    let (mut open, mut extend) = (vec![45; bases.len()], vec![10; bases.len()]);
+                    if round % 4 == 0 {
+                        open.fill_with(|| 1 + draw(40) as u8);
+                        extend.fill_with(|| 1 + draw(12) as u8);
+                    }
+                    (open, extend)
+                })
+                .collect();
+            let views: Vec<&[u8]> = haplotypes.iter().map(Vec::as_slice).collect();
+            let hmm_reads: Vec<HmmRead<'_>> = (reads.iter().zip(&gaps))
+                .map(|((bases, quals), (open, extend))| HmmRead {
+                    bases,
+                    quals,
+                    insertion_quals: open,
+                    deletion_quals: open,
+                    gap_continuation: extend,
+                })
+                .collect();
+            let mut java = vec![0.0; views.len() * reads.len()];
+            reads_likelihoods_given_haplotypes_log10(&views, &hmm_reads, &mut java);
+            let mut out = vec![vec![0.0; reads.len()]; views.len()];
+            let (cap, least) = ([-4.5, -1.0][draw(2)], -8.0);
+            assert!(reads_likelihoods_to_normalize(
+                &views,
+                &hmm_reads,
+                cap,
+                |_| least,
+                &mut out
+            ));
+            for r in 0..reads.len() {
+                let expected: Vec<f64> =
+                    java.iter().skip(r).step_by(reads.len()).copied().collect();
+                let actual: Vec<f64> = out.iter().map(|values| values[r]).collect();
+                left += (expected.iter().zip(&actual))
+                    .filter(|(a, b)| a != b)
+                    .count();
+                let normalised = |values: &[f64]| -> Option<Vec<u64>> {
+                    let best = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    (best >= least)
+                        .then(|| values.iter().map(|v| v.max(best + cap).to_bits()).collect())
+                };
+                let expected = normalised(&expected);
+                assert_eq!(expected, normalised(&actual), "round {round}, read {r}");
+                if expected.is_some() {
+                    kept += 1;
+                } else {
+                    dropped += 1;
+                }
+            }
+        }
+        assert!(
+            left > 1000 && dropped > 20 && kept > 200,
+            "{left} {dropped} {kept}"
+        );
+    }
+
     #[test]
     fn parses_the_documented_settings_and_refuses_others() {
         assert!(super::parse("widest-float").is_ok());
