@@ -451,7 +451,7 @@ fn a_read_group_without_a_platform_is_refused() {
 fn baq_leaves_duplicate_and_vendor_failed_reads_out_of_the_tables() {
     let reference = "ACGTACGTACGTACGT";
     let header = header(reference);
-    for flags in [0x400u16, 0x200] {
+    for flags in [0u16, 0x400, 0x200] {
         let arguments = EngineArguments {
             enable_baq: true,
             ..EngineArguments::default()
@@ -475,6 +475,6 @@ fn baq_leaves_duplicate_and_vendor_failed_reads_out_of_the_tables() {
             .iter()
             .map(|t| t.all_leaves().len())
             .sum();
-        assert_eq!(leaves, 0, "flags {flags:#x}");
+        assert_eq!(leaves == 0, flags != 0, "flags {flags:#x}: {leaves}");
     }
 }
