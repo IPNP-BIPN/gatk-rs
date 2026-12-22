@@ -776,17 +776,17 @@ mod tests {
 
     #[test]
     fn the_overhang_predicates_are_mixed_strict_and_non_strict() {
-        let splice = SimpleInterval::new("chr1", 50, 60).expect("a valid splice");
-        let starts_at_splice_start = SimpleInterval::new("chr1", 50, 70).expect("valid");
-        let starts_one_later = SimpleInterval::new("chr1", 51, 70).expect("valid");
-        let spans_the_splice = SimpleInterval::new("chr1", 40, 70).expect("valid");
-        let ends_inside = SimpleInterval::new("chr1", 40, 55).expect("valid");
+        let splice = (50, 60);
+        let starts_at_splice_start = (50, 70);
+        let starts_one_later = (51, 70);
+        let spans_the_splice = (40, 70);
+        let ends_inside = (40, 55);
 
-        assert!(!is_left_overhang(&starts_at_splice_start, &splice));
-        assert!(is_left_overhang(&starts_one_later, &splice));
-        assert!(!is_left_overhang(&spans_the_splice, &splice));
-        assert!(!is_right_overhang(&spans_the_splice, &splice));
-        assert!(is_right_overhang(&ends_inside, &splice));
+        assert!(!is_left_overhang(starts_at_splice_start, splice));
+        assert!(is_left_overhang(starts_one_later, splice));
+        assert!(!is_left_overhang(spans_the_splice, splice));
+        assert!(!is_right_overhang(spans_the_splice, splice));
+        assert!(is_right_overhang(ends_inside, splice));
     }
 
     #[test]
